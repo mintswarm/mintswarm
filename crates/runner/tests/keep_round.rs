@@ -550,9 +550,11 @@ fn review_round_no_address_ignores_address() {
 
 #[test]
 fn review_round_titles_may_follow_a_frontmatter() {
-    let review = "---\nstatus: complete\nartefact: review\nquestions: []\nreason: \"\"\n---\n\
+    let review = "---\nstatus: complete\nartefact: review\nquestions: []\nreason: \"\"\n\
+                  findings: []\n---\n\
                   # Review round 1: clean\n";
-    let address = "---\nstatus: complete\nartefact: address\nquestions: []\nreason: \"\"\n---\n\
+    let address = "---\nstatus: complete\nartefact: address\nquestions: []\nreason: \"\"\n\
+                   responses: []\n---\n\
                    # Address round 1: answered\n";
     let fixture = Fixture::new();
     fixture.write(OUT_REVIEW, review);

@@ -1209,6 +1209,7 @@ status: complete
 artefact: handoff
 questions: []
 reason: ""
+verification: []
 ---
 # Handoff: done
 
@@ -1227,6 +1228,7 @@ artefact: handoff
 questions:
   - {id: q1, kind: must_decide, question: Which colour should the button be?, why: The design leaves it open., shape: open}
 reason: ""
+verification: []
 ---
 # Handoff: one question
 
@@ -1248,6 +1250,7 @@ status: complete
 artefact: handoff
 questions: []
 reason: ""
+verification: []
 ---
 # Handoff: done
 
@@ -1801,7 +1804,7 @@ tool_result() {
 fence='````'
 # document STATUS QUESTIONS: a stage reply's document, its frontmatter opening it, JSON-escaped:
 # \n stays two characters.
-document() { printf '%smarkdown\\n---\\nstatus: %s\\nartefact: handoff\\nquestions: %s\\nreason: \x27\x27\\n---\\n# Handoff: x\\n\\nDone.\\n%s' "$fence" "$1" "$2" "$fence"; }
+document() { printf '%smarkdown\\n---\\nstatus: %s\\nartefact: handoff\\nquestions: %s\\nreason: \x27\x27\\nverification: []\\n---\\n# Handoff: x\\n\\nDone.\\n%s' "$fence" "$1" "$2" "$fence"; }
 case "$scenario" in
     complete)
         emit "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed\",\"resetsAt\":1767225600,\"rateLimitType\":\"five_hour\"},\"session_id\":\"$sid\",\"uuid\":\"$(uuid)\"}"

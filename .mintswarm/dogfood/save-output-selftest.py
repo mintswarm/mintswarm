@@ -61,6 +61,15 @@ Checks:
   size `xl`, four reasons and a failed reply whose footprint has a bad
   path, each refused by rule 5 with nothing written; a failed plan without
   either key, saved;
+- review replies, built from the review worked example: severity
+  `critical`, a finding without `id`, two findings with one id, no
+  `findings` key and a findings list given only as a fence in the prose,
+  each refused by rule 5 with nothing written; handoff replies, built from
+  the implement worked example: no `verification`, a row without `evidence`
+  and a row with an unknown key, each refused by rule 5; address replies
+  without `responses`, with response `maybe` and `disputed` with a blank
+  `detail`, each refused by rule 5; address replies with `responses: []`
+  and a `fixed` response with and without a commit, saved;
 - every stage definition in .mintswarm/stages/ (README.md excepted) lists
   the `outputs` fragment in its includes and ends with a worked example,
   its last `markdown` fence, which the saver accepts; no stage definition
@@ -112,10 +121,8 @@ AGENT_DIR = ROOT / ".claude" / "agents"
 BREAKS = re.compile(r"^breaks (rule [1-9]|Questions) of \.mintswarm/stages\.md: ", re.MULTILINE)
 OPENER = re.compile(r"(`{4,})markdown[ \t]*")
 
-FRONTMATTER = '---\nstatus: complete\nartefact: review\nquestions: []\nreason: ""\n---\n'
-DOCUMENT = (
-    FRONTMATTER + "# Review round 1: An issue\n\nPass, no findings.\n\n## Findings\n\n```yaml\nfindings: []\n```\n"
-)
+FRONTMATTER = '---\nstatus: complete\nartefact: review\nquestions: []\nreason: ""\nfindings: []\n---\n'
+DOCUMENT = FRONTMATTER + "# Review round 1: An issue\n\nPass, no findings.\n\n## Checks\n\n```text\nls crates\n```\n"
 REPLY = "Review done.\n\n````markdown\n" + DOCUMENT + "````\n"
 SUMMARY = "The review is complete: no findings, verdict pass."
 MSW_RESULT_FENCE = "```yaml\nmsw-result:\n  status: complete\n  artefact: review\n```\n"
@@ -409,7 +416,7 @@ class SaveOutput(Harness):
             "     options: [{id: a, label: domain, consequence: Types and parser together.},\n"
             "               {id: b, label: runner, consequence: Only the runner parses.}],\n"
             "     recommendation: {choice: [a], reason: The types live in domain.}}\n"
-            'reason: ""\ncommit: "feat(domain): add the parser"\npr_title: "feat(domain): a parser"\n---\n'
+            'reason: ""\ncommit: "feat(domain): add the parser"\npr_title: "feat(domain): a parser"\nfindings: []\n---\n'
         )
         document = frontmatter + "# Review round 1: An issue\n\nOne question.\n"
         path = self.reply_file("````markdown\n" + document + "````\n")
@@ -477,7 +484,7 @@ class SaveOutput(Harness):
         cases = [
             ("rule 1", SUMMARY + "\n", "no document block"),
             ("rule 2", "````markdown\n" + DOCUMENT, "never closed"),
-            ("rule 3", broken(REPLY, "```yaml\nfindings", "````yaml\nfindings"), "a run of 4 backticks"),
+            ("rule 3", broken(REPLY, "```text\nls", "````text\nls"), "a run of 4 backticks"),
             ("rule 4", "````markdown\n" + body + "````\n", "line 2"),
             ("rule 4", "````markdown\n---\nstatus: complete\n" + body + "````\n", "line 2"),
             ("rule 5", broken(REPLY, 'reason: ""\n', 'reason: ""\nextra: 1\n'), "line 4"),
@@ -487,8 +494,8 @@ class SaveOutput(Harness):
             ("rule 6", REPLY + "\nAnd again:\n\n" + REPLY, "2 document blocks"),
             ("rule 7", "```text\n" + REPLY + "```\n", "inside the code fence opened on line 1"),
             ("rule 8", broken(REPLY, "```\n````\n", "```\n\n```json\n{}\n````\n"), "never closed in the document"),
-            ("rule 9", broken(REPLY, "```yaml\nfindings", "```msw-result\nfindings"), "msw-result"),
-            ("rule 9", broken(REPLY, "```yaml\nfindings", "```plan\nfindings"), "plan"),
+            ("rule 9", broken(REPLY, "```text\nls", "```msw-result\nls"), "msw-result"),
+            ("rule 9", broken(REPLY, "```text\nls", "```plan\nls"), "plan"),
             ("Questions", broken(REPLY, "status: complete", "status: needs_input"), "needs_input"),
         ]
         for rule, reply, fragment in cases:
@@ -783,6 +790,87 @@ class Plans(Harness):
         proc = self.run_script("--text", str(path), str(self.out))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.saved(), document)
+
+
+REVIEW_FINDING = (
+    "findings:\n  - id: F1\n    severity: major\n    location: path/to/file.rs:42\n"
+    '    claim: "…"\n    evidence: "…"\n    suggested_fix: "…"\n'
+)
+HANDOFF_ROW = 'verification:\n  - {criterion: "<criterion>", evidence: "<test or check>"}\n'
+ADDRESS_FRONTMATTER = '---\nstatus: complete\nartefact: address\nquestions: []\nreason: ""\n'
+ADDRESS_BODY = "---\n# Address round 1: Export reports\n\n1 fixed, 0 disputed, 0 left.\n"
+
+
+class ReviewLoop(Harness):
+    def test_bad_reviews_are_refused(self):
+        example = stage_example("review")
+        self.assertIn(REVIEW_FINDING, example)
+        fenced = broken(example, REVIEW_FINDING, "") + "\n"
+        fenced = broken(
+            fenced, "## Findings\n", "## Findings\n\n```yaml\nfindings:\n  - id: F1\n    severity: major\n```\n"
+        )
+        cases = [
+            ("severity critical", broken(example, "severity: major", "severity: critical")),
+            ("a finding without id", broken(example, "  - id: F1\n    severity", "  - severity")),
+            (
+                "two findings with one id",
+                broken(example, REVIEW_FINDING, REVIEW_FINDING + REVIEW_FINDING[len("findings:\n") :]),
+            ),
+            ("no findings key", broken(example, REVIEW_FINDING, "")),
+            ("a findings list only in a fence", fenced),
+        ]
+        for name, reply in cases:
+            with self.subTest(case=name):
+                self.assertNotEqual(reply, example)
+                path = self.reply_file(reply, "review.txt")
+                self.assert_rejected(self.run_script("--text", str(path), str(self.out)), "rule 5")
+
+    def test_bad_handoffs_are_refused(self):
+        example = stage_example("implement")
+        self.assertIn(HANDOFF_ROW, example)
+        cases = [
+            ("no verification", broken(example, HANDOFF_ROW, "")),
+            ("a row without evidence", broken(example, ', evidence: "<test or check>"}', "}")),
+            ("a row with an unknown key", broken(example, '"<test or check>"}', '"<test or check>", extra: 1}')),
+        ]
+        for name, reply in cases:
+            with self.subTest(case=name):
+                self.assertNotEqual(reply, example)
+                path = self.reply_file(reply, "implement.txt")
+                self.assert_rejected(self.run_script("--text", str(path), str(self.out)), "rule 5")
+
+    def address(self, responses):
+        """An address reply whose frontmatter holds `responses`, a YAML line, or none when it is None."""
+        listed = "" if responses is None else f"responses: {responses}\n"
+        return "````markdown\n" + ADDRESS_FRONTMATTER + listed + ADDRESS_BODY + "````\n"
+
+    def test_bad_address_documents_are_refused(self):
+        cases = [
+            ("no responses", None),
+            ("response maybe", "[{finding: F1, response: maybe, detail: Done.}]"),
+            ("disputed with a blank detail", '[{finding: F1, response: disputed, detail: ""}]'),
+        ]
+        for name, responses in cases:
+            with self.subTest(case=name):
+                path = self.reply_file(self.address(responses), "address.txt")
+                self.assert_rejected(self.run_script("--text", str(path), str(self.out)), "rule 5")
+
+    def test_address_documents_are_saved(self):
+        cases = [
+            ("no responses", "[]"),
+            ("a fixed response with a commit", "[{finding: F1, response: fixed, commit: abc1234, detail: Fixed.}]"),
+            ("a fixed response without a commit", "[{finding: F1, response: fixed, detail: Fixed.}]"),
+        ]
+        for name, responses in cases:
+            with self.subTest(case=name):
+                for path in (self.out, self.out.with_name("review.result.json")):
+                    if path.exists():
+                        path.unlink()
+                reply = self.address(responses)
+                path = self.reply_file(reply, "address.txt")
+                proc = self.run_script("--text", str(path), str(self.out))
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(self.saved(), reply[len("````markdown\n") : -len("````\n")])
 
 
 @unittest.skipIf(RUST, "runs save-output.py itself")
