@@ -1,6 +1,6 @@
 ---
 name: msw-landing-post
-description: "Record a mintswarm landing decision: run decision.py from a base-ref copy, publish the Landing assessment and Landing record, comment on the PR and set its verdict band. Use after msw-landing-pre and the landing stage."
+description: "Record a mintswarm landing decision: run decision.py from a base-ref copy, publish the landing artefact and the landing decision record through the publish helper, comment on the PR and set its verdict band. Use after msw-landing-pre and the landing stage."
 allowed-tools: Bash(bash .claude/skills/msw-landing-post/landing-post.sh *)
 ---
 
@@ -12,7 +12,7 @@ Run:
 bash .claude/skills/msw-landing-post/landing-post.sh ISSUE SLUG
 ```
 
-Steps 5 and 6 of the landing sequence in the docstring of `.mintswarm/dogfood/landing/decision.py`: runs `decision.py` from a fresh base-ref copy at the head msw-landing-pre recorded, publishes `outputs/landing.md` as `Landing assessment` and `outputs/landing.json` as `Landing record`, posts the decision's comment on the PR as the bee with the artefact URLs, and sets the PR's verdict band with `msw-state.py verdict set` (Session procedure, step 16).
+Steps 5 and 6 of the landing sequence in the docstring of `.mintswarm/dogfood/landing/decision.py`: runs `decision.py` from a fresh base-ref copy at the head msw-landing-pre recorded, publishes `outputs/landing.md` as a `landing` artefact and `outputs/landing.json`, the landing decision record, as a `decision` artefact, each with its kind given through the publish helper (`.mintswarm/dogfood/github/publish.sh`), keeps the decision record's binding line in `outputs/landing-record.binding` for msw-judged-land, posts the decision's comment on the PR as the bee with the artefact URLs, and sets the PR's verdict band with `msw-state.py verdict set` (Session procedure, step 16).
 
 **Refusals:** `no-job-dir`, `pr-not-found`. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
 

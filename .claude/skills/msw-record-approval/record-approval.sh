@@ -5,7 +5,8 @@
 #   for the issue, with the package digest; for a plan, a design or a decomposition approved by
 #   comment, the cited comment by the issue owner with write access, unedited, after the latest
 #   package, with `approve` (or, for a plan, `/approve-plan`) as its first line.
-#   Then the keeper's approval record, the maintainer object in the decision record and the shadow
+#   Then the keeper's approval record, the maintainer object in the decision record, published
+#   again with its kind given through the publish helper (as the next `decision` round), and the shadow
 #   record (plans), the release and, for a plan, `plan approved` then `implementing`.
 #   Last, the decision_taken facts watch-plan-approvals.py does not record: a plan comment whose
 #   first line is `approve`, and every design or decomposition comment, with the root of a
@@ -92,7 +93,7 @@ echo "record $record"
 
 if [ "$kind" = plan ] && [ -f "$job/outputs/decision.json" ]; then
     line="$(python3 -I "$MSW_SKILLS/msw-record-approval/maintainer.py" "$job/outputs/decision.json" approved "$login" "$at" "$record")"
-    msw_publish "$issue" "Plan approval decision" "$job/outputs/decision.json"
+    msw_publish_kind "$issue" decision "$job/outputs/decision.json"
     identities="$(msw_check python3 -I "$precondition" identities)"
     bee="$(sed -n 1p <<<"$identities")"
     [ -n "$bee" ] || msw_fail "preconditions.py identities printed no bee login"

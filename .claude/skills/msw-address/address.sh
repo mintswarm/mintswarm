@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # address.sh ISSUE SLUG ROUND TITLE ADDRESS [--force-with-lease=SHA] [--workflows-write] : one
 #   address round with tool address N (Session procedure, "Address round (address)"): commit of
-#   the round's staged work, push, `Address round N` artefact, review inputs and `in review`,
+#   the round's staged work, push, the round's `address` artefact (rendered name, verified), review
+#   inputs and `in review`,
 #   with one bee token; then the dependency inputs. After a rebase round, pass
 #   --force-with-lease=<sha the branch has on GitHub>. A rerun resumes at the failed step.
 # Refuses no-job-dir.
