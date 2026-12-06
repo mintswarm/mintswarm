@@ -93,6 +93,10 @@ fn detail<'a>(event: &'a WatchEvent, key: &str) -> Option<&'a str> {
     webhook(event).detail.get(key).map(|t| t.text.as_str())
 }
 
+fn attribute<'a>(event: &'a WatchEvent, key: &str) -> Option<&'a str> {
+    event.attributes.get(key).map(String::as_str)
+}
+
 fn roles<'a>(event: &'a WatchEvent, role: &str) -> Vec<&'a str> {
     event
         .parties
@@ -408,6 +412,11 @@ fn summary_never_carries_untrusted_text() {
             || webhook.detail.values().any(|d| d.text == MARKER);
         assert!(reached, "{name}: the marker reached no untrusted field");
         assert!(!out.summary.contains(MARKER), "{name}: {}", out.summary);
+        assert!(
+            !out.attributes.values().any(|v| v.contains(MARKER)),
+            "{name}: {:?}",
+            out.attributes
+        );
         assert!(out.summary.starts_with(&format!("{WEBHOOK_KIND} {event}")));
     }
 }
@@ -719,4 +728,302 @@ fn malformed_deliveries_are_invalid_arguments() {
         assert!(matches!(error, WatchError::Payload(_)));
         assert_eq!(tonic::Status::from(error).code(), Code::InvalidArgument);
     }
+}
+
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
+
+/// A `check_suite` or `check_run` delivery with `action` and the fields of `check` under the
+/// event's own key.
+fn check(event: &str, action: &str, check: Value) -> WatchEvent {
+    let payload = json!({
+        "action": action,
+        event: check,
+        "repository": {"full_name": "owner/name"},
+        "sender": {"login": "contributor-1", "type": "User"},
+    });
+    run_value(event, &payload).event
+}
+
+/// A `push` delivery to `reference`, with `after` and, when given, `deleted`.
+fn push(reference: Value, after: Value, deleted: Option<bool>) -> WatchEvent {
+    let mut payload = json!({
+        "ref": reference,
+        "before": SHA,
+        "after": after,
+        "repository": {"full_name": "owner/name"},
+        "sender": {"login": "contributor-1", "type": "User"},
+    });
+    if let Some(deleted) = deleted {
+        payload["deleted"] = json!(deleted);
+    }
+    run_value("push", &payload).event
+}
+
+/// A `pull_request_review` delivery with `action` and the review state `state`, or none.
+fn review(action: &str, state: Option<Value>) -> WatchEvent {
+    let mut payload = json!({
+        "action": action,
+        "review": {"body": null},
+        "pull_request": {"number": 7, "title": "A change"},
+        "repository": {"full_name": "owner/name"},
+        "sender": {"login": "contributor-1", "type": "User"},
+    });
+    if let Some(state) = state {
+        payload["review"]["state"] = state;
+    }
+    run_value("pull_request_review", &payload).event
+}
+
+/// The values a branch name must refuse wherever it comes from.
+fn hostile_names() -> Vec<String> {
+    vec![
+        String::new(),
+        "a".repeat(256),
+        "a..b".to_owned(),
+        "-x".to_owned(),
+        "/x".to_owned(),
+        "a b".to_owned(),
+        "a\nb".to_owned(),
+        "a\u{7}b".to_owned(),
+        "m\u{0430}in".to_owned(),
+        "a;b".to_owned(),
+    ]
+}
+
+#[test]
+fn check_suite_completed_gives_validated_facts() {
+    let (out, payload) = recorded("check_suite", "check_suite.completed");
+    let event = &out.event;
+    assert_eq!(attribute(event, "conclusion"), Some("success"));
+    assert_eq!(
+        attribute(event, "head_sha"),
+        Some(str_at(&payload, "/check_suite/head_sha"))
+    );
+    assert_eq!(attribute(event, "pull_requests"), Some("524"));
+    assert_eq!(
+        detail(event, "head_branch"),
+        Some(str_at(&payload, "/check_suite/head_branch"))
+    );
+    assert_eq!(attribute(event, "review_state"), None);
+}
+
+#[test]
+fn conclusion_outside_the_set_is_other() {
+    let members = [
+        "success",
+        "failure",
+        "neutral",
+        "cancelled",
+        "skipped",
+        "timed_out",
+        "action_required",
+        "stale",
+        "startup_failure",
+    ];
+    for event in ["check_suite", "check_run"] {
+        for member in members {
+            let out = check(event, "completed", json!({"conclusion": member}));
+            assert_eq!(attribute(&out, "conclusion"), Some(member), "{event}");
+        }
+        for hostile in ["SUCCESS", "weird", "success\n", "succ\u{1b}ess", ""] {
+            let out = check(event, "completed", json!({"conclusion": hostile}));
+            assert_eq!(
+                attribute(&out, "conclusion"),
+                Some("other"),
+                "{event} {hostile:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn conclusion_absent_when_missing_or_not_completed() {
+    for event in ["check_suite", "check_run"] {
+        for value in [json!(null), json!(3)] {
+            let out = check(event, "completed", json!({"conclusion": value}));
+            assert_eq!(attribute(&out, "conclusion"), None, "{event} {value}");
+        }
+        let out = check(event, "completed", json!({}));
+        assert_eq!(attribute(&out, "conclusion"), None, "{event}");
+        for action in ["requested", "in_progress"] {
+            let out = check(event, action, json!({"conclusion": "success"}));
+            assert_eq!(attribute(&out, "conclusion"), None, "{event} {action}");
+        }
+    }
+}
+
+#[test]
+fn push_gives_head_sha_and_ref() {
+    for (deleted, before) in [(Some(false), ZERO_SHA), (None, SHA)] {
+        let mut payload = json!({
+            "ref": "refs/heads/feature/one",
+            "before": before,
+            "after": SHA,
+            "repository": {"full_name": "owner/name"},
+            "sender": {"login": "contributor-1", "type": "User"},
+        });
+        if let Some(deleted) = deleted {
+            payload["deleted"] = json!(deleted);
+        }
+        let out = run_value("push", &payload).event;
+        assert_eq!(attribute(&out, "head_sha"), Some(SHA), "{before}");
+        assert_eq!(detail(&out, "ref"), Some("feature/one"), "{before}");
+    }
+}
+
+#[test]
+fn branch_deletion_has_no_head_sha() {
+    let out = push(json!("refs/heads/gone"), json!(SHA), Some(true));
+    assert_eq!(attribute(&out, "head_sha"), None);
+    assert_eq!(detail(&out, "ref"), Some("gone"));
+    for deleted in [Some(false), None] {
+        let out = push(json!("refs/heads/gone"), json!(ZERO_SHA), deleted);
+        assert_eq!(attribute(&out, "head_sha"), None, "{deleted:?}");
+    }
+    let (out, payload) = recorded("push", "push");
+    assert_eq!(payload["deleted"], json!(true));
+    assert_eq!(attribute(&out.event, "head_sha"), None);
+    assert_eq!(
+        detail(&out.event, "ref"),
+        str_at(&payload, "/ref").strip_prefix("refs/heads/")
+    );
+}
+
+#[test]
+fn head_sha_absent_for_bad_shas() {
+    let bad = [
+        json!(&SHA[..39]),
+        json!(format!("{SHA}0")),
+        json!(SHA.to_uppercase()),
+        json!(format!("g{}", &SHA[1..])),
+        json!(format!("{}\n", &SHA[..39])),
+        json!(format!("{SHA}\n")),
+        json!(42),
+        json!(null),
+    ];
+    for value in bad {
+        let out = push(json!("refs/heads/main"), value.clone(), None);
+        assert_eq!(attribute(&out, "head_sha"), None, "push {value}");
+        let out = check("check_suite", "completed", json!({"head_sha": value}));
+        assert_eq!(attribute(&out, "head_sha"), None, "check_suite {value}");
+    }
+}
+
+#[test]
+fn check_suite_head_sha_for_any_action() {
+    for action in ["requested", "rerequested", "completed"] {
+        let out = check(
+            "check_suite",
+            action,
+            json!({
+                "head_sha": SHA,
+                "head_branch": "main",
+                "conclusion": "success",
+                "pull_requests": [{"number": 3}],
+            }),
+        );
+        assert_eq!(attribute(&out, "head_sha"), Some(SHA), "{action}");
+        assert_eq!(detail(&out, "head_branch"), Some("main"), "{action}");
+        let completed = action == "completed";
+        assert_eq!(
+            attribute(&out, "conclusion").is_some(),
+            completed,
+            "{action}"
+        );
+        assert_eq!(
+            attribute(&out, "pull_requests").is_some(),
+            completed,
+            "{action}"
+        );
+    }
+}
+
+#[test]
+fn pull_requests_skip_non_integers() {
+    let out = check(
+        "check_suite",
+        "completed",
+        json!({"pull_requests": [
+            {"number": 4},
+            {"number": "5"},
+            {"number": -3},
+            {"number": 1.5},
+            {"number": null},
+            {"url": "x"},
+            {"number": 12},
+        ]}),
+    );
+    assert_eq!(attribute(&out, "pull_requests"), Some("4,12"));
+    let out = check(
+        "check_suite",
+        "completed",
+        json!({"pull_requests": [{"number": "5"}, {"number": -3}, {"number": 1.5}]}),
+    );
+    assert_eq!(attribute(&out, "pull_requests"), None);
+    let out = check("check_suite", "completed", json!({"pull_requests": []}));
+    assert_eq!(attribute(&out, "pull_requests"), None);
+}
+
+#[test]
+fn review_state_only_for_submitted() {
+    for state in ["approved", "changes_requested", "commented", "dismissed"] {
+        let out = review("submitted", Some(json!(state)));
+        assert_eq!(attribute(&out, "review_state"), Some(state));
+    }
+    for hostile in ["APPROVED", "pending", "approved\n", "appr\u{1b}oved"] {
+        let out = review("submitted", Some(json!(hostile)));
+        assert_eq!(
+            attribute(&out, "review_state"),
+            Some("other"),
+            "{hostile:?}"
+        );
+    }
+    for state in [Some(json!(1)), Some(json!(null)), None] {
+        let out = review("submitted", state.clone());
+        assert_eq!(attribute(&out, "review_state"), None, "{state:?}");
+    }
+    let out = review("dismissed", Some(json!("dismissed")));
+    assert_eq!(attribute(&out, "review_state"), None);
+    assert_eq!(detail(&out, "review_state"), Some("dismissed"));
+}
+
+#[test]
+fn branch_names_pass_the_form_check() {
+    let longest = "b".repeat(255);
+    for name in [
+        "main",
+        "feat/12-runner_stream.client",
+        "a-",
+        "A.b/C",
+        longest.as_str(),
+    ] {
+        let out = check("check_suite", "requested", json!({"head_branch": name}));
+        assert_eq!(detail(&out, "head_branch"), Some(name));
+        let out = push(json!(format!("refs/heads/{name}")), json!(SHA), None);
+        assert_eq!(detail(&out, "ref"), Some(name));
+    }
+}
+
+#[test]
+fn hostile_branch_names_give_no_key() {
+    for name in hostile_names() {
+        let out = check("check_suite", "completed", json!({"head_branch": name}));
+        assert_eq!(detail(&out, "head_branch"), None, "{name:?}");
+        let out = push(json!(format!("refs/heads/{name}")), json!(SHA), None);
+        assert_eq!(detail(&out, "ref"), None, "{name:?}");
+    }
+    for value in [json!(null), json!(7)] {
+        let out = check("check_suite", "completed", json!({"head_branch": value}));
+        assert_eq!(detail(&out, "head_branch"), None, "{value}");
+    }
+    let out = push(json!("refs/heads/"), json!(SHA), None);
+    assert_eq!(detail(&out, "ref"), None);
+}
+
+#[test]
+fn tag_push_has_head_sha_but_no_ref() {
+    let out = push(json!("refs/tags/v1"), json!(SHA), Some(false));
+    assert_eq!(attribute(&out, "head_sha"), Some(SHA));
+    assert_eq!(detail(&out, "ref"), None);
 }
