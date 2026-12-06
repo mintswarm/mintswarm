@@ -368,14 +368,15 @@ enum Tool {
         operands: Vec<OsString>,
     },
     /// Fill the runner directory's tracker corpus from the project's GitHub tracker with
-    /// MSW_TOKEN, in one incremental pass (sync)
+    /// MSW_TOKEN, in one incremental pass (sync), or write an issue's tracker seed from it into
+    /// the job's inputs (seed)
     #[command(
         name = "corpus",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool corpus sync --runner-dir DIR --project-setup FILE [--rebuild]"
+        override_usage = "mintswarm-runner tool corpus sync --runner-dir DIR --project-setup FILE [--rebuild]\n       mintswarm-runner tool corpus seed --issue N --runner-dir DIR --stage S --round R"
     )]
     Corpus {
-        /// `sync ...`, checked by the tool itself
+        /// `sync ...` or `seed ...`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -834,11 +835,14 @@ fn main() -> ExitCode {
             )
         }
         Command::Tool(Tool::Corpus { .. }) => {
+            // the tool's own exit code: seed's set-up and unknown-issue classes pass through
             let (argv, cwd) = operands_and_cwd();
-            corpus::dispatch(
+            let code = corpus::dispatch(
                 &argv,
                 &corpus::Context {
                     cwd,
+                    // an unknown path is refused by seed before it writes anything
+                    runner_binary: std::env::current_exe().unwrap_or_default(),
                     env: &|name| std::env::var_os(name),
                     api_base: GITHUB_API,
                     embedder: &|dir| {
@@ -849,7 +853,8 @@ fn main() -> ExitCode {
                 },
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
-            )
+            );
+            return ExitCode::from(code);
         }
         Command::Tool(Tool::RenderAgents { .. }) => {
             let (argv, cwd) = operands_and_cwd();

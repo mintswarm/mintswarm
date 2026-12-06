@@ -487,6 +487,21 @@ impl CorpusReader {
         &self.conn
     }
 
+    /// Begin one read transaction on the reader's connection and take its snapshot at once.
+    /// While the guard lives, every read and search on the reader runs on that connection and
+    /// sees the corpus as it was when the snapshot was taken, whatever a writer commits
+    /// meanwhile; dropping the guard ends the transaction. A second snapshot while one lives
+    /// fails with [`CorpusError::Sqlite`].
+    pub fn snapshot(&self) -> Result<Snapshot<'_>, CorpusError> {
+        self.conn
+            .execute_batch("BEGIN DEFERRED")
+            .map_err(sql("cannot begin a corpus read snapshot"))?;
+        let snapshot = Snapshot { conn: &self.conn };
+        // a deferred transaction takes its snapshot at its first read
+        read_seq(&self.conn)?;
+        Ok(snapshot)
+    }
+
     /// The lexical query of §6.5.
     pub fn lexical(&self, query: &str, filters: &Filters) -> Result<Vec<LexicalHit>, CorpusError> {
         lexical(&self.conn, query, filters)
@@ -501,6 +516,20 @@ impl CorpusReader {
         embedder: &mut dyn Embedder,
     ) -> Result<Vec<SearchHit>, CorpusError> {
         search(&self.conn, query, filters, limit, embedder)
+    }
+}
+
+/// A read transaction a [`CorpusReader`] holds, from [`CorpusReader::snapshot`]; it ends with a
+/// `ROLLBACK` when dropped, since it writes nothing.
+#[derive(Debug)]
+pub struct Snapshot<'a> {
+    conn: &'a Connection,
+}
+
+impl Drop for Snapshot<'_> {
+    fn drop(&mut self) {
+        // a failed rollback leaves nothing to undo: the transaction wrote nothing
+        let _ = self.conn.execute_batch("ROLLBACK");
     }
 }
 

@@ -1,28 +1,34 @@
-//! `mintswarm-runner tool corpus`: the tools over the runner's tracker corpus, design #848 §7.1
-//! and §14. [`dispatch`] runs `sync` through [`sync::run`]; any other subcommand is the usage
-//! line on stderr and exit 2.
+//! `mintswarm-runner tool corpus`: the tools over the runner's tracker corpus, design #848 §7.1,
+//! §10 and §14. [`dispatch`] runs `sync` through [`sync::run`] and `seed` through [`seed::run`],
+//! and returns the process exit code; any other subcommand is the usage on stderr and exit 2.
 
+pub mod seed;
 pub mod sync;
 
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use mintswarm_rules::exit::{Outcome, Unusable};
+use mintswarm_rules::exit;
 
 use super::run_gates::Env;
 use crate::corpus::embed::Embedder;
 
-/// The usage line, listing every subcommand as `main.rs` does.
-pub const USAGE: &str = sync::USAGE;
+/// The usage, listing every subcommand as `main.rs` does.
+pub const USAGE: &str =
+    "usage: mintswarm-runner tool corpus sync --runner-dir DIR --project-setup FILE [--rebuild]
+       mintswarm-runner tool corpus seed --issue N --runner-dir DIR --stage S --round R";
 
 /// Opens the embedder of a runner directory, or says why it cannot.
 pub type OpenEmbedder<'a> = &'a dyn Fn(&Path) -> Result<Box<dyn Embedder>, String>;
 
 /// What `tool corpus` reads from its environment.
 pub struct Context<'a> {
-    /// The working directory, which relative paths resolve against.
+    /// The working directory, which relative paths resolve against: the job's worktree for
+    /// `seed`, which writes its files under it.
     pub cwd: PathBuf,
+    /// The path of the running `mintswarm-runner` binary, which `seed` names in `corpus.json`.
+    pub runner_binary: PathBuf,
     /// The environment, read for `MSW_TOKEN`, `HOME` and the App config variables.
     pub env: Env<'a>,
     /// The GitHub API the source reads.
@@ -32,18 +38,22 @@ pub struct Context<'a> {
     pub embedder: OpenEmbedder<'a>,
 }
 
-/// Runs `tool corpus` on `argv`, the arguments after `tool corpus`.
+/// Runs `tool corpus` on `argv`, the arguments after `tool corpus`, and returns the exit code:
+/// `sync`'s verdict through [`exit::code`], `seed`'s own code.
 pub fn dispatch(
     argv: &[OsString],
     context: &Context<'_>,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
-) -> Outcome {
+) -> u8 {
     match argv.split_first() {
-        Some((command, rest)) if command == "sync" => sync::run(rest, context, stdout, stderr),
+        Some((command, rest)) if command == "sync" => {
+            exit::code(&sync::run(rest, context, stdout, stderr))
+        }
+        Some((command, rest)) if command == "seed" => seed::run(rest, context, stdout, stderr),
         _ => {
             let _ = writeln!(stderr, "corpus: {USAGE}");
-            Err(Unusable::new(USAGE))
+            2
         }
     }
 }

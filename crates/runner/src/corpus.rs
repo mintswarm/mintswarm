@@ -13,7 +13,9 @@
 //! - [`search`]: the two halves fused by reciprocal rank fusion (§6.5);
 //! - [`source`]: the corpus sources, the [`source::CorpusSource`] trait and the GitHub source's
 //!   incremental pass (§7, §7.1);
-//! - [`stored`]: what the corpus holds, read back for a source's change detection;
+//! - [`stored`]: what the corpus holds, read back for a source's change detection and for the
+//!   seed;
+//! - [`rebuild`]: an item's body and comments rebuilt from its stored chunks, for the seed (§10);
 //! - [`trackers`]: the format of `meta.trackers`, the trackers the corpus was last synced with;
 //! - [`OWNED_ENTRIES`]: the top-level names the corpus may hold in a runner directory, which
 //!   [`crate::runner_dir::is_owned`] accepts. The runner store neither creates nor opens them.
@@ -21,6 +23,7 @@
 pub mod apply;
 pub mod embed;
 pub mod lexical;
+pub mod rebuild;
 pub mod search;
 pub mod source;
 pub mod store;
