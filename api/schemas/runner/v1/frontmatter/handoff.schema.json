@@ -187,6 +187,30 @@
         "failed"
       ],
       "type": "string"
+    },
+    "verification": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "criterion": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "evidence": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "criterion",
+          "evidence"
+        ],
+        "type": "object"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
     }
   },
   "required": [

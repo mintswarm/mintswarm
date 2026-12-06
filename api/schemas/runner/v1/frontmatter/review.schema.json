@@ -14,6 +14,55 @@
         "null"
       ]
     },
+    "findings": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "claim": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "evidence": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "id": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "location": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "severity": {
+            "enum": [
+              "blocker",
+              "major",
+              "minor",
+              "nit"
+            ],
+            "type": "string"
+          },
+          "suggested_fix": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "claim",
+          "evidence",
+          "id",
+          "location",
+          "severity",
+          "suggested_fix"
+        ],
+        "type": "object"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
     "pr_title": {
       "pattern": "^[^\r\n]*$",
       "type": [
