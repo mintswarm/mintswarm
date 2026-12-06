@@ -234,7 +234,9 @@
     "console-mcp": {
       "description": "console MCP server used from people's own agent sessions",
       "paths": [
-        "crates/console-mcp/**"
+        "mcp/*",
+        "mcp/scripts/**",
+        "mcp/packages/console-mcp/**"
       ]
     },
     "cli": {
