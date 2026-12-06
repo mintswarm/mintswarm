@@ -96,7 +96,8 @@ The table maps every entry under `github/` to the subcommand that replaces it, w
 | `msw-state.py verdict set\|get`, `fields resolve` | #1097 (verdicts, after #900's mapping) | no |
 | `push.sh` | `mintswarm-runner tool push` (#940, landed in #1057) | yes |
 | `README.md` | not a plane stand-in: documentation | — |
-| `reclassify.py` (`split`, `check-parent`) | `mintswarm-server reclassify split\|check-parent` (#1096) | yes |
+| `reclassify.py split` | `mintswarm-server reclassify split` (#1096) | yes |
+| `reclassify.py check-parent` | `mintswarm-server reclassify check-parent` (#1096); `.claude/skills/msw-judged-decomposition/file-children.py` still runs the kept script until that skill's tools are ported | no |
 | `request-review.py` | #1095 (review requests) | no |
 | `selftest.sh` | not a plane stand-in: the directory's self-test | — |
 | `store-credentials.sh create`, `bot-id` | #675 and #750 | no |
