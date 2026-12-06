@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # plan-package.sh ISSUE SLUG ASSESSMENT NOTE_FILE [--widened] : a plan that goes to the maintainer
 #   (plan-approval/README.md, "Outcomes" and "The approval package"): the assessment, the plan
-#   artefact and the plan's assessment artefact, published through the publish helper, the decision, the shadow record, the TL;DR, the approval package
-#   with NOTE_FILE's lines and the plan's related list rendered by `tool frontmatter render --key
-#   related`, the owner's assignment, the pipeline state and `awaiting approval`.
+#   artefact and the plan's assessment artefact, published through the publish helper, the decision,
+#   the shadow record, the TL;DR, the approval package with NOTE_FILE's lines and the plan's related
+#   list rendered by `tool frontmatter render --key related`, the owner's assignment, the pipeline
+#   state and `awaiting approval`.
 #   --widened publishes the edited plan as the next plan round and refreshes the held copy landing
 #   reads.
 #   Last, it records the package's decision_requested (plan_approval) with msw_fact, and exits 1

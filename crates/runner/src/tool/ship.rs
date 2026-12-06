@@ -61,8 +61,8 @@
 //! 12. `review-inputs`: moves `.mintswarm/job/inputs/artefacts` to `.mintswarm/job/held/`, then
 //!     writes `.mintswarm/job/inputs/diff.patch` from `msw-vcs diff --job`.
 //! 13. `pipeline-state`: rewrites the first `**Status:** …;` of the issue's pipeline state
-//!     artefact, [`artefact::PIPELINE_STATE`], to `Reviewing, round 1 (PR #N);` and appends one history row dated today (UTC),
-//!     unless the artefact already has it.
+//!     artefact, [`artefact::PIPELINE_STATE`], to `Reviewing, round 1 (PR #N);` and appends one
+//!     history row dated today (UTC), unless the artefact already has it.
 //! 14. `state`: `tool field state set "in review"`, with the config at `origin/<work branch>`.
 //!
 //! Dependency inputs are no step: the session produces them after ship, which neither produces

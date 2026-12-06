@@ -8,11 +8,11 @@
 #   recorded) counts as merged. Last, the keeper's review as the landing's decision_taken, by a
 #   delegated actor. The landing record's URL in the review and the steer comes from the binding
 #   line landing-post.sh keeps in outputs/landing-record.binding, never from an artefact name.
-# Refuses factory-branch first; no-job-dir; no-landing-record, offline before any tracker call,
-#   when outputs/landing-record.binding is missing or holds no URL; not-mergeable when the PR does
-#   not become mergeable; head-mismatch when the record, the PR head and the pushed branch differ; on a failed check
-#   passes its refusal code through, having touched nothing; fact-not-recorded after finish.sh when
-#   a fact was not recorded.
+# Refuses factory-branch first; no-job-dir; no-landing-record, offline before any tracker call, when
+#   outputs/landing-record.binding is missing or holds no URL; not-mergeable when the PR does not
+#   become mergeable; head-mismatch when the record, the PR head and the pushed branch differ; on a
+#   failed check passes its refusal code through, having touched nothing; fact-not-recorded after
+#   finish.sh when a fact was not recorded.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"

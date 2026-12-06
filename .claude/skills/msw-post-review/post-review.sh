@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # post-review.sh ISSUE SLUG ROUND [--no-address] : publishes the saved review round as the issue's
-#   review artefact, from its result record through the publish helper, posts it on the PR as a bee review once (skipped when a review
-#   already names the round), posts its PATH:LINE findings inline, and keeps the round.
-#   Pass --no-address for the last round before landing. Before publishing, lays the review and its
-#   result record out under inputs/artefacts with tool job-inputs, for the next address round.
+#   review artefact, from its result record through the publish helper, posts it on the PR as a bee
+#   review once (skipped when a review already names the round), posts its PATH:LINE findings
+#   inline, and keeps the round. Pass --no-address for the last round before landing. Before
+#   publishing, lays the review and its result record out under inputs/artefacts with tool
+#   job-inputs, for the next address round.
 # Refuses round-mismatch unless outputs/review.md is that round; no-result-record without
 #   outputs/review.result.json; no-job-dir; pr-not-found.
 set -euo pipefail
