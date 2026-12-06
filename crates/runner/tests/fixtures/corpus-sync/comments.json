@@ -1,0 +1,38 @@
+[
+  {
+    "id": 9001,
+    "node_id": "IC_kwDOA1",
+    "url": "https://api.github.com/repos/acme/widgets/issues/comments/9001",
+    "html_url": "https://github.com/acme/widgets/issues/180#issuecomment-9001",
+    "issue_url": "https://api.github.com/repos/acme/widgets/issues/180",
+    "user": { "login": "helper", "id": 5, "type": "User" },
+    "author_association": "COLLABORATOR",
+    "body": "The listing should keep pull requests.",
+    "created_at": "2026-11-26T09:31:00Z",
+    "updated_at": "2026-11-26T09:32:00Z"
+  },
+  {
+    "id": 9002,
+    "node_id": "IC_kwDOA2",
+    "url": "https://api.github.com/repos/acme/widgets/issues/comments/9002",
+    "html_url": "https://github.com/acme/widgets/pull/185#issuecomment-9002",
+    "issue_url": "https://api.github.com/repos/acme/widgets/issues/185",
+    "user": { "login": "newcomer", "id": 6, "type": "User" },
+    "author_association": "FIRST_TIME_CONTRIBUTOR",
+    "body": "Does this close #180?",
+    "created_at": "2026-11-26T09:35:00Z",
+    "updated_at": "2026-11-26T09:35:00Z"
+  },
+  {
+    "id": 9003,
+    "node_id": "IC_kwDOA3",
+    "url": "https://api.github.com/repos/acme/widgets/issues/comments/9003",
+    "html_url": "https://github.com/acme/widgets/issues/180#issuecomment-9003",
+    "issue_url": "https://api.github.com/repos/acme/widgets/issues/180",
+    "user": { "login": "passer-by", "id": 4, "type": "User" },
+    "author_association": "NONE",
+    "body": "+1",
+    "created_at": "2026-11-26T09:36:00Z",
+    "updated_at": "2026-11-26T09:36:00Z"
+  }
+]

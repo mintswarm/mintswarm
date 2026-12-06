@@ -78,6 +78,10 @@
 //! responses on an issue's ancestors with `MSW_TOKEN`, and `assemble` writes the decisions they
 //! record. It is checked by `rust-test` rather than a self-test.
 //!
+//! [`corpus`] has no Python counterpart: `corpus sync` fills the runner directory's tracker corpus
+//! from one GitHub tracker with `MSW_TOKEN`, through the GitHub corpus source's incremental pass.
+//! It is checked by `rust-test` rather than a self-test.
+//!
 //! [`render_agents`] is the port of `render-agents.py`: it writes the Claude agents from the
 //! stages, or reports their drift, in the format `check sync` checks. [`size`] is the port of
 //! `plan-approval/size.py`: it reads an analysis's or a plan's size from its frontmatter, and
@@ -124,6 +128,7 @@ pub mod changed;
 pub mod check;
 pub mod commit;
 pub(crate) mod composite;
+pub mod corpus;
 pub mod decomposition_floor;
 pub mod dependencies;
 pub mod fact;

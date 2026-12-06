@@ -26,6 +26,8 @@ use super::apply::{Applied, Change, apply_in};
 use super::embed::{EmbedError, Embedder};
 use super::lexical::{Filters, LexicalHit, lexical};
 use super::search::{SearchHit, search};
+use super::stored::AuthorRow;
+use super::trackers::{self, SyncedTracker};
 use super::vectors::{self, follow, sync_model};
 use super::{CORPUS_FILE, LOCK_FILE};
 
@@ -298,6 +300,21 @@ impl CorpusWriter {
     /// the schema, or rebuilds the file empty when `meta.source` is not `source` or
     /// `meta.schema_version` is not [`SCHEMA_VERSION`].
     pub fn open(dir: &Path, source: SourceKind) -> Result<CorpusWriter, CorpusError> {
+        CorpusWriter::open_with(dir, source, false)
+    }
+
+    /// Open the corpus in `dir` as [`CorpusWriter::open`] does, but rebuild the file empty under
+    /// the lock whatever it holds: `tool corpus sync --rebuild`.
+    pub fn open_rebuilt(dir: &Path, source: SourceKind) -> Result<CorpusWriter, CorpusError> {
+        CorpusWriter::open_with(dir, source, true)
+    }
+
+    /// [`CorpusWriter::open`], rebuilding the file empty when `rebuild`.
+    fn open_with(
+        dir: &Path,
+        source: SourceKind,
+        rebuild: bool,
+    ) -> Result<CorpusWriter, CorpusError> {
         let lock = take_lock(dir)?;
         vectors::register()?;
         let path = dir.join(CORPUS_FILE);
@@ -315,7 +332,11 @@ impl CorpusWriter {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql("cannot begin the corpus schema check"))?;
-        ensure_schema(&tx, source)?;
+        if rebuild {
+            create_schema(&tx, source)?;
+        } else {
+            ensure_schema(&tx, source)?;
+        }
         tx.commit()
             .map_err(sql("cannot commit the corpus schema"))?;
         Ok(CorpusWriter { conn, _lock: lock })
@@ -324,6 +345,51 @@ impl CorpusWriter {
     /// The last applied change, `meta.seq`; 0 for an empty corpus.
     pub fn seq(&self) -> Result<i64, CorpusError> {
         read_seq(&self.conn)
+    }
+
+    /// The trackers the corpus was last synced with, `meta.trackers`; empty when NULL.
+    pub fn trackers(&self) -> Result<Vec<SyncedTracker>, CorpusError> {
+        read_trackers(&self.conn)
+    }
+
+    /// The connection, for the stored-state reads.
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// End a source's pass in one transaction: write each of `authors`, by tracker, into the
+    /// `authors` cache, replacing a row of the same login, and set `meta.trackers` to
+    /// `trackers`. `meta.seq` is not touched.
+    pub fn finish_pass(
+        &mut self,
+        trackers: &[SyncedTracker],
+        authors: &[(TrackerKey, AuthorRow)],
+    ) -> Result<(), CorpusError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql("cannot begin the end of a pass"))?;
+        {
+            let mut insert = tx
+                .prepare(
+                    "INSERT INTO authors (tracker_key, login, trusted, read_at) \
+                     VALUES (?1, ?2, ?3, ?4) \
+                     ON CONFLICT (tracker_key, login) DO UPDATE SET \
+                     trusted = excluded.trusted, read_at = excluded.read_at",
+                )
+                .map_err(sql("cannot write the authors cache"))?;
+            for (tracker, row) in authors {
+                insert
+                    .execute((tracker.as_str(), &row.login, row.trusted, &row.read_at))
+                    .map_err(sql("cannot write the authors cache"))?;
+            }
+        }
+        tx.execute(
+            "UPDATE meta SET trackers = ?1 WHERE id = 1",
+            [trackers::to_json(trackers)],
+        )
+        .map_err(sql("cannot write the corpus trackers"))?;
+        tx.commit().map_err(sql("cannot commit the end of a pass"))
     }
 
     /// Apply `change` in one transaction with the advance of `meta.seq`: either all of it is
@@ -411,6 +477,16 @@ impl CorpusReader {
         read_seq(&self.conn)
     }
 
+    /// The trackers the corpus was last synced with, `meta.trackers`; empty when NULL.
+    pub fn trackers(&self) -> Result<Vec<SyncedTracker>, CorpusError> {
+        read_trackers(&self.conn)
+    }
+
+    /// The connection, for the stored-state reads.
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
     /// The lexical query of §6.5.
     pub fn lexical(&self, query: &str, filters: &Filters) -> Result<Vec<LexicalHit>, CorpusError> {
         lexical(&self.conn, query, filters)
@@ -426,6 +502,26 @@ impl CorpusReader {
     ) -> Result<Vec<SearchHit>, CorpusError> {
         search(&self.conn, query, filters, limit, embedder)
     }
+}
+
+/// The `meta.source` of the corpus in `dir`, read read-only without the lock, whatever its
+/// schema version: `None` when there is no `corpus.sqlite`, or it has no `meta` row. A refusal
+/// needs it before any write, since a writer rebuilds a file of another source.
+pub fn stored_source(dir: &Path) -> Result<Option<String>, CorpusError> {
+    let path = dir.join(CORPUS_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(io(&path, "cannot read")(err)),
+    }
+    let conn = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(sql("cannot open the corpus"))?;
+    conn.busy_timeout(BUSY_TIMEOUT)
+        .map_err(sql("cannot set the corpus busy timeout"))?;
+    Ok(read_meta(&conn)?.map(|(source, _)| source))
 }
 
 /// Take `dir`'s `corpus.lock` without waiting, creating it with mode 0600.
@@ -467,6 +563,16 @@ fn read_meta(conn: &Connection) -> Result<Option<(String, i64)>, CorpusError> {
     .map_err(sql("cannot read the corpus meta"))
 }
 
+/// `meta.trackers`, parsed.
+fn read_trackers(conn: &Connection) -> Result<Vec<SyncedTracker>, CorpusError> {
+    let text: Option<String> = conn
+        .query_row("SELECT trackers FROM meta WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .map_err(sql("cannot read the corpus trackers"))?;
+    trackers::parse(text.as_deref())
+}
+
 /// `meta.seq`.
 fn read_seq(conn: &Connection) -> Result<i64, CorpusError> {
     conn.query_row("SELECT seq FROM meta WHERE id = 1", [], |row| row.get(0))
@@ -482,6 +588,11 @@ fn ensure_schema(tx: &Transaction<'_>, source: SourceKind) -> Result<(), CorpusE
     {
         return Ok(());
     }
+    create_schema(tx, source)
+}
+
+/// Drop every table and create the schema with `meta.seq` 0.
+fn create_schema(tx: &Transaction<'_>, source: SourceKind) -> Result<(), CorpusError> {
     drop_all(tx)?;
     tx.execute_batch(SCHEMA)
         .map_err(sql("cannot create the corpus schema"))?;
