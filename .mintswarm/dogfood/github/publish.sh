@@ -66,7 +66,8 @@ else
   usage
 fi
 
-top="$(cd "$MSW_HERE/../.." && pwd)"
+# MSW_HERE is .mintswarm/dogfood/github; the repository root is three levels up.
+top="$(cd "$MSW_HERE/../../.." && pwd)"
 
 if [ -n "${MSW_RUST_BIN:-}" ]; then
   runner() { "$MSW_RUST_BIN" tool artefact "$@"; }

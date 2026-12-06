@@ -51,7 +51,9 @@
 # artefact publisher, against a fake runner given as MSW_RUST_BIN that logs its
 # argv and whether MSW_TOKEN is set (each form passed through, the binding line
 # and a read-back mismatch's exit 1 passed through, bad arguments refused with
-# exit 2 before the runner or a mint), README.md's requirement that every
+# exit 2 before the runner or a mint) and, without MSW_RUST_BIN, a stub
+# runner-at-base.sh run from the repository root of a copied tree for the
+# mint and the tool, README.md's requirement that every
 # artefact goes through it, and a scoped check that no publish call in the
 # skills or this directory, no jq artefact selector (but new-job.sh's pipeline
 # state) and no runner source outside tests names an artefact by a retired
@@ -4879,6 +4881,39 @@ pub_refused() {  # every bad command line exits 2 without starting the runner or
   [ "$(pub_calls)" = "$before" ] && [ "$(gh_calls)" = "$gh_before" ] && [ "$(curl_calls)" = "$curl_before" ]
 }
 check "publish.sh refuses bad arguments with exit 2 before the runner or a mint" pub_refused
+
+# Without MSW_RUST_BIN, publish.sh runs runner-at-base.sh from the repository root: a copy of
+# this directory in a tree whose runner-at-base.sh is a stub that logs its directory and argv,
+# mints a token for `--server ... token` and prints a binding line for the tool.
+pub_tree="$pub/tree"
+mkdir -p "$pub_tree/.mintswarm/dogfood/github"
+cp "$here/publish.sh" "$here/common.sh" "$pub_tree/.mintswarm/dogfood/github/"
+printf '%s\n' 'print("develop")' > "$pub_tree/.mintswarm/dogfood/project-setup.py"
+cat > "$pub_tree/.mintswarm/dogfood/runner-at-base.sh" <<'FAKE'
+#!/usr/bin/env bash
+token=false
+[ -z "${MSW_TOKEN:-}" ] || token=true
+printf '%s\n' "$@" | jq -R . | jq -cs --arg pwd "$PWD" --argjson token "$token" \
+  '{pwd: $pwd, argv: ., token: $token}' >> "$MSW_FAKE_PUBLISH_LOG"
+case " $* " in
+  *" --server "*) printf '%s\n' ghs_MintedByTheStub ;;
+  *) printf '%s\n' "plan 0123abcd 3 https://github.com/acme/widgets/issues/7/artifacts/3" ;;
+esac
+FAKE
+pub_at_base() {
+  local out before
+  before="$(pub_calls)"
+  out="$(cd "$pub" && env -u MSW_RUST_BIN -u MSW_TOKEN MSW_REPO=acme/widgets \
+    "$pub_tree/.mintswarm/dogfood/github/publish.sh" --issue 7 --result plan.result.json)" || return 1
+  eq "$out" "plan 0123abcd 3 https://github.com/acme/widgets/issues/7/artifacts/3" || return 1
+  eq "$(($(pub_calls) - before))" 2 || return 1
+  eq "$(tail -n 2 "$MSW_FAKE_PUBLISH_LOG" | jq -cs --arg top "$pub_tree" 'map(.pwd == $top) | all')" true || return 1
+  eq "$(tail -n 2 "$MSW_FAKE_PUBLISH_LOG" | head -n 1 | jq -c '[.argv[0:4], .token]')" \
+     '[["--server","--head","origin/develop","token"],false]' || return 1
+  eq "$(tail -n 1 "$MSW_FAKE_PUBLISH_LOG" | jq -c '.argv[0:4] + [.argv[-1], .token]')" \
+     "$(jq -cn --arg r "$pub/plan.result.json" '["--head","origin/develop","artefact","publish",$r,true]')"
+}
+check "without MSW_RUST_BIN publish.sh mints and runs runner-at-base.sh from the repository root" pub_at_base
 
 # The session procedure requires the helper for every artefact.
 check "README.md requires every artefact the session publishes to go through publish.sh" \
