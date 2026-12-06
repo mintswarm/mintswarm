@@ -1,6 +1,7 @@
 //! The generated `StageResult` schema: it uses only the keyword subset, a
 //! fully populated message and the stage-result fixtures fit it exactly, and
-//! the walker refuses the field kinds the subset cannot describe.
+//! the walker refuses the field kinds the subset cannot describe, and a
+//! repeated field of a message with an external schema is a `$ref`.
 
 #![cfg(test)]
 
@@ -19,7 +20,7 @@ use mintswarm_proto::prost_types::{
 use mintswarm_proto::runner::v1::{
     QuestionKind, QuestionReferenceKind, QuestionShape, StageStatus,
 };
-use mintswarm_proto::schema::{self, Error};
+use mintswarm_proto::schema::{self, Error, ExternalSchemaProblem};
 use prost_reflect::DescriptorPool;
 use serde_json::Value;
 use subset::problems;
@@ -528,4 +529,110 @@ fn a_positive_field_of_another_kind_is_refused() {
         generate_positive("Text"),
         Err(Error::PositiveKind { .. })
     ));
+}
+
+/// The number of the `mintswarm.runner.v1.external_schema` message option.
+const EXTERNAL_SCHEMA_OPTION: u32 = 50120;
+
+/// `message` encoded with its options holding `external_schema = reference`,
+/// appended by hand because `prost_types` options drop extensions.
+fn external_message(message: &DescriptorProto, reference: &str) -> Vec<u8> {
+    use prost::encoding::{WireType, encode_key, encode_varint};
+    let mut options = Vec::new();
+    encode_key(EXTERNAL_SCHEMA_OPTION, WireType::LengthDelimited, &mut options);
+    encode_varint(reference.len() as u64, &mut options);
+    options.extend_from_slice(reference.as_bytes());
+    let mut bytes = prost::Message::encode_to_vec(message);
+    append_message(&mut bytes, 7, &options);
+    bytes
+}
+
+/// The generator's result for the message `name` of a test file added to the
+/// crate's own pool. `Ref` is an empty message with an external schema,
+/// `RefWithFields` one with a field and `RefEmpty` one whose option is empty;
+/// `Repeated` holds a repeated `Ref`, `Singular` a singular one, `WithFields`
+/// a repeated `RefWithFields` and `Empty` a repeated `RefEmpty`.
+fn generate_external(name: &str) -> Result<Value, Error> {
+    let uses = |type_name: &str, repeated: bool| {
+        let mut a = field("a", Type::Message, Some(type_name), None);
+        if repeated {
+            a.label = Some(Label::Repeated.into());
+        }
+        a
+    };
+    let file = FileDescriptorProto {
+        name: Some("test/v1/external.proto".to_owned()),
+        package: Some("test.v1".to_owned()),
+        syntax: Some("proto3".to_owned()),
+        dependency: vec!["mintswarm/runner/v1/artefact.proto".to_owned()],
+        message_type: vec![
+            message("Repeated", vec![uses(".test.v1.Ref", true)], &[]),
+            message("Singular", vec![uses(".test.v1.Ref", false)], &[]),
+            message(
+                "WithFields",
+                vec![uses(".test.v1.RefWithFields", true)],
+                &[],
+            ),
+            message("Empty", vec![uses(".test.v1.RefEmpty", true)], &[]),
+        ],
+        ..FileDescriptorProto::default()
+    };
+    let mut bytes = prost::Message::encode_to_vec(&file);
+    let referenced = [
+        (message("Ref", vec![], &[]), "other.schema.yaml#/$defs/A"),
+        (
+            message(
+                "RefWithFields",
+                vec![field("b", Type::String, None, None)],
+                &[],
+            ),
+            "other.schema.yaml#/$defs/A",
+        ),
+        (message("RefEmpty", vec![], &[]), ""),
+    ];
+    for (descriptor, reference) in &referenced {
+        append_message(&mut bytes, 4, &external_message(descriptor, reference));
+    }
+    let mut pool = mintswarm_proto::descriptor_pool()
+        .expect("the crate's pool decodes")
+        .clone();
+    pool.decode_file_descriptor_proto(bytes.as_slice())
+        .expect("the test file builds");
+    let descriptor = pool
+        .get_message_by_name(&format!("test.v1.{name}"))
+        .expect("the message exists");
+    schema::message_schema(&descriptor)
+}
+
+#[test]
+fn a_repeated_field_of_an_external_message_is_a_reference() {
+    let repeated = generate_external("Repeated").expect("a repeated reference maps");
+    assert_eq!(
+        repeated["properties"]["a"],
+        serde_json::json!({
+            "type": "array",
+            "items": { "$ref": "other.schema.yaml#/$defs/A" },
+        })
+    );
+}
+
+#[test]
+fn an_external_message_used_otherwise_is_refused() {
+    let refused = [
+        ("Singular", "test.v1.Singular.a", ExternalSchemaProblem::Singular),
+        (
+            "WithFields",
+            "test.v1.RefWithFields",
+            ExternalSchemaProblem::HasFields,
+        ),
+        ("Empty", "test.v1.RefEmpty", ExternalSchemaProblem::Empty),
+    ];
+    for (name, expected_at, expected) in refused {
+        match generate_external(name) {
+            Err(Error::ExternalSchema { at, problem }) => {
+                assert_eq!((at.as_str(), problem), (expected_at, expected), "{name}");
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+    }
 }

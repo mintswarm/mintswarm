@@ -18,6 +18,13 @@
 //! messages are refused with an [`Error`], so a proto change that needs more
 //! keywords fails generation instead of drifting.
 //!
+//! One case leaves the subset: a repeated field whose message carries the
+//! [`EXTERNAL_SCHEMA`] option gets `{"$ref": <the option's value>}` as its item
+//! schema, a reference relative to [`FRONTMATTER_SCHEMAS`] into a schema that
+//! another source defines, such as the glossary schema's `Entry`. Generation
+//! fails for a singular field of such a message, for such a message with
+//! fields, and for an empty value ([`Error::ExternalSchema`]).
+//!
 //! The two [`Naming`] modes:
 //!
 //! - [`Naming::ProtoJson`], the stage result's: the proto3 JSON mapping's
@@ -74,6 +81,10 @@ const WITHOUT_FRONTMATTER: &str = "mintswarm.runner.v1.artefact_without_frontmat
 /// The full name of the option marking a `uint32` or `fixed32` field whose
 /// values are positive.
 const POSITIVE: &str = "mintswarm.runner.v1.positive";
+
+/// The full name of the option pointing a placeholder message to a schema
+/// defined outside the proto files.
+const EXTERNAL_SCHEMA: &str = "mintswarm.runner.v1.external_schema";
 
 /// The package of the well-known types, which the subset cannot describe.
 const WELL_KNOWN_PACKAGE: &str = "google.protobuf";
@@ -135,6 +146,38 @@ pub enum Error {
         /// The field's full name.
         field: String,
     },
+    /// A message carrying the [`EXTERNAL_SCHEMA`] option is used in a way
+    /// the generator cannot reference.
+    ExternalSchema {
+        /// The full name of the field, or of the message for a problem of
+        /// the message itself.
+        at: String,
+        /// What is wrong.
+        problem: ExternalSchemaProblem,
+    },
+}
+
+/// Why a message carrying the [`EXTERNAL_SCHEMA`] option cannot be
+/// referenced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalSchemaProblem {
+    /// A singular field has the message as its type; only a repeated field's
+    /// items are referenced.
+    Singular,
+    /// The message has fields, which the reference would ignore.
+    HasFields,
+    /// The option's value is empty.
+    Empty,
+}
+
+impl std::fmt::Display for ExternalSchemaProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Singular => "is a singular field of a message with an external schema",
+            Self::HasFields => "has an external schema but declares fields",
+            Self::Empty => "has an empty external schema",
+        })
+    }
 }
 
 impl std::fmt::Display for Error {
@@ -174,6 +217,7 @@ impl std::fmt::Display for Error {
                 f,
                 "{field} is marked positive but is not a uint32 or fixed32"
             ),
+            Self::ExternalSchema { at, problem } => write!(f, "{at} {problem}"),
         }
     }
 }
@@ -474,6 +518,48 @@ fn positive(field: &FieldDescriptor) -> bool {
     options.has_extension(&option) && options.get_extension(&option).as_bool() == Some(true)
 }
 
+/// The value of `message`'s [`EXTERNAL_SCHEMA`] option, when it carries one.
+/// A pool that does not define the option has no such messages.
+fn external_schema(message: &MessageDescriptor) -> Option<String> {
+    let option = message
+        .parent_pool()
+        .get_extension_by_name(EXTERNAL_SCHEMA)?;
+    let options = message.options();
+    options
+        .has_extension(&option)
+        .then(|| options.get_extension(&option).as_str().map(str::to_owned))
+        .flatten()
+}
+
+/// The `$ref` item schema of `field`, whose message `descriptor` carries
+/// `reference` as its [`EXTERNAL_SCHEMA`] option.
+fn external_reference(
+    field: &FieldDescriptor,
+    descriptor: &MessageDescriptor,
+    reference: String,
+) -> Result<Value, Error> {
+    let refused = |at: &str, problem| Error::ExternalSchema {
+        at: at.to_owned(),
+        problem,
+    };
+    if reference.is_empty() {
+        return Err(refused(
+            descriptor.full_name(),
+            ExternalSchemaProblem::Empty,
+        ));
+    }
+    if descriptor.fields().next().is_some() {
+        return Err(refused(
+            descriptor.full_name(),
+            ExternalSchemaProblem::HasFields,
+        ));
+    }
+    if !field.is_list() {
+        return Err(refused(field.full_name(), ExternalSchemaProblem::Singular));
+    }
+    Ok(json!({ "$ref": reference }))
+}
+
 /// The schema of `field`'s value in `naming`.
 fn field_schema(
     field: &FieldDescriptor,
@@ -523,7 +609,10 @@ fn field_schema(
             if descriptor.package_name() == WELL_KNOWN_PACKAGE {
                 return Err(unsupported("well-known type"));
             }
-            walk_message(&descriptor, naming, stack)?
+            match external_schema(&descriptor) {
+                Some(reference) => external_reference(field, &descriptor, reference)?,
+                None => walk_message(&descriptor, naming, stack)?,
+            }
         }
         Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => return Err(unsupported("int32")),
         Kind::Uint32 | Kind::Fixed32 => {
