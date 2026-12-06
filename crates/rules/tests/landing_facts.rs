@@ -1,6 +1,7 @@
 //! The landing facts on in-memory pages and rounds: one or more tests per `assemble` case class of
 //! `facts-selftest.py` (`assemble_tests`, `runner_state_tests`, `review_requests_tests` and the
-//! short rounds), the edge cases of the review `findings:` block, the argument rules and the
+//! short rounds), the edge cases of the review frontmatter's `findings` and of a kept address
+//! document, the argument rules and the
 //! listing rule. The pages are the saved fixtures under `tests/fixtures/landing_facts/responses/`,
 //! which `test_fixtures::LANDING_PAGES` exports to other crates; the rounds are built here.
 
@@ -211,25 +212,25 @@ const GATE_ROUNDS: [[(&str, &str); 2]; 3] = [
     [("whitespace", "passed"), ("agents-drift", "passed")],
 ];
 
-const REVIEW_1: &str = "# Review round 1: Keep rounds
+const REVIEW_1: &str = "---
+status: complete
+artefact: review
+reason: \"\"
+findings:
+  - { id: F1, severity: major, location: \"a.py:1\", claim: \"a claim: with a colon\", evidence: A test., suggested_fix: Fix it. }
+  - { id: F2, severity: minor, location: b.py, claim: Stale., evidence: The text., suggested_fix: Update it. }
+  - { id: F3, severity: \"minor\", location: c.py, claim: Stale., evidence: The text., suggested_fix: Update it. }
+  - { id: F4, severity: nit, location: d.py, claim: A typo., evidence: The word., suggested_fix: Spell it. }
+---
+# Review round 1: Keep rounds
 
 Changes required: 1 major, 2 minor, 1 nit.
 
 ## Findings
 
-```yaml
-findings:
-  - id: F1
-    severity: major           # blocker | major | minor | nit
-    location: a.py:1
-    claim: \"a claim: with a colon\"
-  - id: F2
-    severity: minor
-  - id: F3
-    severity: \"minor\"
-  - id: F4
-    severity: nit
-```
+### F1
+
+The claim needs a longer note.
 
 A quoted template is not the verdict:
 
@@ -243,17 +244,30 @@ pass
 changes_required
 ";
 
-const ADDRESS_1: &str = "# Address round 1: Keep rounds\n\n2 fixed, 2 disputed.\n";
+const ADDRESS_1: &str = "---
+status: complete
+artefact: address
+reason: \"\"
+responses:
+  - { finding: F1, response: fixed, commit: abc1234, detail: Fixed. }
+  - { finding: F2, response: fixed, detail: Fixed. }
+  - { finding: F3, response: disputed, detail: It holds. }
+  - { finding: F4, response: left, detail: Below the setting. }
+---
+# Address round 1: Keep rounds
 
-const REVIEW_2: &str = "# Review round 2: Keep rounds
+2 fixed, 1 disputed, 1 left.
+";
+
+const REVIEW_2: &str = "---
+status: complete
+artefact: review
+reason: \"\"
+findings: []
+---
+# Review round 2: Keep rounds
 
 Pass, no findings.
-
-## Findings
-
-```yaml
-findings: []
-```
 
 ## Verdict
 pass
@@ -1238,32 +1252,32 @@ fn a_review_round_with_the_wrong_title_is_refused() {
 }
 
 #[test]
-fn a_review_round_title_may_follow_a_frontmatter() {
-    let frontmatter = "---\nstatus: complete\nartefact: review\nquestions: []\nreason: \"\"\n---\n";
-    let fronted = format!(
-        "{frontmatter}{}",
-        review_with("```yaml\nfindings:\n  - severity: nit\n```\n")
-    );
+fn a_review_round_without_frontmatter_is_refused() {
+    let bare = REVIEW_2
+        .split_once("---\n# Review")
+        .map(|(_, rest)| format!("# Review{rest}"))
+        .expect("the sample has a frontmatter");
     let mut case = Case::new();
-    case.rounds = only(vec![review(1, HEAD, &fronted)]);
-    assert_eq!(counts(&case), [0, 0, 0, 1]);
-
-    let mut case = Case::new();
-    let (_, entry) = review(2, HEAD, &format!("{frontmatter}{REVIEW_1}"));
+    let (_, entry) = review(2, HEAD, &bare);
     case.rounds = rounds_with("review-2", entry);
-    case.refused("review-2/review.md is not titled '# Review round 2:'");
+    case.refused("review-2/review.md: the document does not open with a --- line");
 }
 
-// --- the findings block --------------------------------------------------------------------------
+// --- the findings in the frontmatter -------------------------------------------------------------
 
-/// A review round 1 whose findings section is `findings`, with verdict `pass`.
-fn review_with(findings: &str) -> String {
-    format!("# Review round 1: x\n\n## Findings\n\n{findings}\n## Verdict\n\npass\n")
+/// A review round 1 whose frontmatter `findings` key is `findings`, a YAML value or nothing, and
+/// whose prose is `prose`, with verdict `pass`.
+fn review_with(findings: Option<&str>, prose: &str) -> String {
+    let key = findings.map_or_else(String::new, |value| format!("findings: {value}\n"));
+    format!(
+        "---\nstatus: complete\nartefact: review\nreason: \"\"\n{key}---\n\
+         # Review round 1: x\n\n## Findings\n\n{prose}\n## Verdict\n\npass\n"
+    )
 }
 
-fn findings_case(findings: &str) -> Case {
+fn findings_case(findings: Option<&str>) -> Case {
     let mut case = Case::new();
-    case.rounds = only(vec![review(1, HEAD, &review_with(findings))]);
+    case.rounds = only(vec![review(1, HEAD, &review_with(findings, ""))]);
     case
 }
 
@@ -1272,74 +1286,100 @@ fn counts(case: &Case) -> [u32; 4] {
     [f.blocker, f.major, f.minor, f.nit]
 }
 
-#[test]
-fn findings_null_counts_as_none() {
-    assert_eq!(counts(&findings_case("```yaml\nfindings:\n```\n")), [0; 4]);
+/// A finding with `id` and `severity`, as a YAML flow mapping.
+fn finding(id: &str, severity: &str) -> String {
+    format!(
+        "{{ id: {id}, severity: {severity}, location: a.rs, claim: A claim., evidence: A test., \
+         suggested_fix: Fix it. }}"
+    )
 }
 
 #[test]
-fn findings_empty_list_counts_as_none() {
-    assert_eq!(
-        counts(&findings_case("```yaml\nfindings: []\n```\n")),
-        [0; 4]
+fn an_empty_findings_list_counts_as_none() {
+    assert_eq!(counts(&findings_case(Some("[]"))), [0; 4]);
+}
+
+#[test]
+fn every_severity_is_counted() {
+    let list = format!(
+        "[{}, {}, {}, {}, {}]",
+        finding("F1", "blocker"),
+        finding("F2", "major"),
+        finding("F3", "minor"),
+        finding("F4", "minor"),
+        finding("F5", "nit")
     );
-}
-
-#[test]
-fn findings_that_are_not_a_list_are_refused() {
-    findings_case("```yaml\nfindings: {severity: major}\n```\n").refused("findings is not a list");
+    assert_eq!(counts(&findings_case(Some(&list))), [1, 1, 2, 1]);
 }
 
 #[test]
 fn a_finding_with_an_unknown_severity_is_refused() {
-    findings_case("```yaml\nfindings:\n  - severity: critical\n```\n")
-        .refused("a finding with severity 'critical'");
-    findings_case("```yaml\nfindings:\n  - id: F1\n```\n").refused("a finding with severity None");
+    findings_case(Some(&format!("[{}]", finding("F1", "critical"))))
+        .refused("review-1/review.md: the frontmatter does not read");
 }
 
 #[test]
-fn zero_or_two_findings_blocks_are_refused() {
-    findings_case("no block\n").refused("has 0 yaml blocks starting with 'findings:', not one");
-    findings_case("```yaml\nfindings: []\n```\n\n```yaml\nfindings: []\n```\n")
-        .refused("has 2 yaml blocks starting with 'findings:', not one");
+fn an_absent_or_null_findings_list_is_refused() {
+    for findings in [None, Some("null")] {
+        findings_case(findings).refused("review-1/review.md: the frontmatter does not read");
+    }
 }
 
 #[test]
-fn a_findings_block_inside_an_outer_fence_is_not_the_block() {
-    let quoted = "````markdown\n```yaml\nfindings:\n  - severity: blocker\n```\n````\n\n";
-    let case = findings_case(&format!(
-        "{quoted}```yaml\nfindings:\n  - severity: nit\n```\n"
-    ));
-    assert_eq!(counts(&case), [0, 0, 0, 1]);
-    findings_case(quoted).refused("has 0 yaml blocks");
+fn a_review_document_of_another_kind_is_refused() {
+    let text = review_with(Some("[]"), "")
+        .replace("artefact: review", "artefact: address")
+        .replace("findings: []", "responses: []");
+    let mut case = Case::new();
+    case.rounds = only(vec![review(1, HEAD, &text)]);
+    case.refused("review-1/review.md is not a review document");
 }
 
 #[test]
-fn a_tilde_fence_and_an_upper_case_info_are_the_block() {
-    let case = findings_case("~~~yaml\nfindings:\n  - severity: major\n~~~\n");
-    assert_eq!(counts(&case), [0, 1, 0, 0]);
-    let case = findings_case("```YAML\nfindings:\n  - severity: minor\n  - severity: minor\n```\n");
-    assert_eq!(counts(&case), [0, 0, 2, 0]);
+fn a_fenced_findings_list_in_the_prose_is_not_counted() {
+    let text = review_with(
+        Some("[]"),
+        &format!(
+            "```yaml\nfindings:\n  - {}\n```\n",
+            finding("F1", "blocker")
+        ),
+    );
+    let mut case = Case::new();
+    case.rounds = only(vec![review(1, HEAD, &text)]);
+    assert_eq!(counts(&case), [0; 4]);
+}
+
+/// The baseline with review round 1's address document replaced by `address`.
+fn with_address(address: &str) -> Case {
+    let mut case = Case::new();
+    case.rounds.entries.extend([kept(
+        "review",
+        1,
+        HEAD,
+        &[
+            ("address.md", address.as_bytes().to_vec()),
+            ("review.md", REVIEW_1.as_bytes().to_vec()),
+        ],
+    )]);
+    case
 }
 
 #[test]
-fn duplicate_or_merge_keys_in_the_findings_block_are_refused() {
-    findings_case("```yaml\nfindings: []\nfindings: []\n```\n")
-        .refused("cannot read the findings block");
-    findings_case("```yaml\nfindings:\n  - &a {severity: nit}\n  - <<: *a\n    id: F2\n```\n")
-        .refused("cannot read the findings block");
+fn an_unreadable_or_other_address_document_is_refused() {
+    with_address("# Address round 1: Keep rounds\n\n| F1 | fixed |\n")
+        .refused("review-1/address.md: the document does not open with a --- line");
+    with_address(&ADDRESS_1.replace("responses:", "verification:"))
+        .refused("review-1/address.md: the frontmatter does not read");
+    with_address(REVIEW_2).refused("review-1/address.md is not an address document");
 }
 
 #[test]
 fn verdict_lines_inside_fences_do_not_count_and_crlf_is_read() {
-    let text = review_with("```yaml\nfindings: []\n```\n").replace('\n', "\r\n");
+    let text = review_with(Some("[]"), "").replace('\n', "\r\n");
     let mut case = Case::new();
     case.rounds = only(vec![review(1, HEAD, &text)]);
     assert_eq!(case.facts().review_rounds[0].verdict, ReviewVerdict::Pass);
-    let two = format!(
-        "{}\n## Verdict\n\npass\n",
-        review_with("```yaml\nfindings: []\n```\n")
-    );
+    let two = format!("{}\n## Verdict\n\npass\n", review_with(Some("[]"), ""));
     let mut case = Case::new();
     case.rounds = only(vec![review(1, HEAD, &two)]);
     case.refused("has 2 '## Verdict' lines outside code fences, not one");
