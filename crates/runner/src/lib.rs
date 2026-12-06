@@ -3,11 +3,11 @@
 //! It holds the git VCS adapter, `exec::git`, the runner's local state, `exec::store` (the
 //! locked runner directory, the SQLite database, the blob store, the outbox and leases), the
 //! machine's gate slots and the fair, bounded wait for one, `exec::gate_slots`, the
-//! per-attempt tool directory that serves `msw-vcs` to a stage, `exec::tools`, the stage
-//! definitions rendered from the trusted store, `harness::render`, and the ported dogfood tools
-//! behind `mintswarm-runner tool <name>`: [`tool::save_output`], the port of `save-output.py`,
-//! [`tool::msw_vcs`], the port of the `msw-vcs` shim, and [`tool::plan_floor`] and
-//! [`tool::plan_decision`], the ports of `plan-approval/floor.py` and `decision.py`. It also
+//! per-attempt tool directory that serves `msw-vcs` and `msw-tracker` to a stage, `exec::tools`,
+//! the stage definitions rendered from the trusted store, `harness::render`, and the ported
+//! dogfood tools behind `mintswarm-runner tool <name>`: [`tool::save_output`], the port of
+//! `save-output.py`, [`tool::msw_vcs`], the port of the `msw-vcs` shim, and [`tool::plan_floor`]
+//! and [`tool::plan_decision`], the ports of `plan-approval/floor.py` and `decision.py`. It also
 //! embeds the default activity rules, [`activity`], and the typosquat reference list,
 //! [`popular_names`]. The runner directory, the directory the runner is started in, is joined,
 //! opened and given a service file by [`runner_dir`]. The gate

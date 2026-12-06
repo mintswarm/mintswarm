@@ -25,9 +25,9 @@ use mintswarm_runner::tool::landing_floor;
 use mintswarm_runner::tool::report_gates;
 use mintswarm_runner::tool::{
     address, artefact, check, commit, corpus, decomposition_floor, fact, frontmatter, gate_launch,
-    gate_paths, gate_select, glossary, guideline_pack, job_inputs, msw_vcs, plan_decision,
-    plan_floor, pr, pr_labels, push, readiness, related, render_agents, run_gates, save_output,
-    ship, size,
+    gate_paths, gate_select, glossary, guideline_pack, job_inputs, msw_tracker, msw_vcs,
+    plan_decision, plan_floor, pr, pr_labels, push, readiness, related, render_agents, run_gates,
+    save_output, ship, size,
 };
 
 /// The mintswarm runner
@@ -71,6 +71,18 @@ enum Tool {
     )]
     MswVcs {
         /// The arguments of `msw-vcs`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Search and view the tracker corpus the job's corpus.json names, logging every call:
+    /// msw-tracker search and view
+    #[command(
+        name = "msw-tracker",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool msw-tracker (search QUERY [--state open|closed|all] [--type T]... [--tracker KEY] [--limit N] | view N [--tracker KEY])"
+    )]
+    MswTracker {
+        /// The arguments of `msw-tracker`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -597,6 +609,25 @@ fn main() -> ExitCode {
             let code = msw_vcs::run(
                 &argv,
                 &cwd,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            );
+            return ExitCode::from(code);
+        }
+        Command::Tool(Tool::MswTracker { .. }) => {
+            // as for msw-vcs: the arguments after `tool msw-tracker`, exactly as given
+            let (argv, cwd) = operands_and_cwd();
+            let code = msw_tracker::run(
+                &argv,
+                &msw_tracker::Context {
+                    cwd,
+                    embedder: &|dir| {
+                        model_dir::open(dir)
+                            .map(|embedder| Box::new(embedder) as Box<dyn Embedder>)
+                            .map_err(|err| chain(&err))
+                    },
+                    clock: SystemTime::now,
+                },
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             );

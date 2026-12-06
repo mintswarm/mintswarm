@@ -21,12 +21,13 @@
 //!
 //! It then builds each item's documents with the domain model and compares them with the corpus:
 //! an item record (fields, trust and edges) that differs gives an `Item` change, and a document
-//! that is missing, deleted, or differs in its text hash or its chunk hashes gives an `Upsert`. A
-//! listed comment whose live document is no longer admitted gives a `Tombstone`. A stored child
-//! that a parent read in the pass no longer lists, or a child it newly lists, gets an `Item`
-//! change from its stored record. The changes go by item number, each item's `Item` change first,
-//! then its item document, then its comments by id, numbered from `meta.seq + 1`. The next
-//! cursor is the item listing's `Date`, never the local clock.
+//! that is missing, deleted, or differs in its text hash or its chunk hashes gives an `Upsert`, a
+//! comment's with its author's login and its `created_at`. A listed comment whose live document is
+//! no longer admitted gives a `Tombstone`. A stored child that a parent read in the pass no longer
+//! lists, or a child it newly lists, gets an `Item` change from its stored record. The changes go
+//! by item number, each item's `Item` change first, then its item document, then its comments by
+//! id, numbered from `meta.seq + 1`. The next cursor is the item listing's `Date`, never the local
+//! clock.
 //!
 //! A source made with [`GitHubSource::full_pass`] makes a full pass instead, design #848 §7.1.
 //! It lists in step 2 without `since`, whatever `meta.trackers` holds, so the listings hold every
@@ -65,7 +66,7 @@ use mintswarm_github::{
 use serde_json::Value;
 
 use super::{CorpusSource, Head, Pass, SourceError, StoredView};
-use crate::corpus::apply::{Change, Edge, EdgeKind, ItemRecord};
+use crate::corpus::apply::{Change, CommentMeta, Edge, EdgeKind, ItemRecord};
 use crate::corpus::stored::{AuthorRow, sha256_hex, sort_edges};
 use crate::corpus::trackers::SyncedTracker;
 
@@ -696,7 +697,18 @@ impl GitHubSource {
             for document in documents {
                 kept.insert(document.key.part);
                 if changed(&document, stored)? {
-                    entry.push(Planned::Upsert(document));
+                    let meta =
+                        match document.key.part {
+                            Part::Comment(id) => comments
+                                .iter()
+                                .find(|comment| comment.id == id)
+                                .map(|comment| CommentMeta {
+                                    author: comment.author.0.clone(),
+                                    created_at: comment.created_at.clone(),
+                                }),
+                            _ => None,
+                        };
+                    entry.push(Planned::Upsert(document, meta));
                 }
             }
             for comment in comments {
@@ -888,7 +900,7 @@ fn changed(document: &Document, stored: &dyn StoredView) -> Result<bool, SourceE
 #[derive(Debug)]
 enum Planned {
     Item(ItemRecord),
-    Upsert(Document),
+    Upsert(Document, Option<CommentMeta>),
     Tombstone(DocumentKey),
 }
 
@@ -897,7 +909,11 @@ impl Planned {
     fn numbered(self, seq: i64) -> Change {
         match self {
             Planned::Item(item) => Change::Item { seq, item },
-            Planned::Upsert(document) => Change::Upsert { seq, document },
+            Planned::Upsert(document, comment) => Change::Upsert {
+                seq,
+                document,
+                comment,
+            },
             Planned::Tombstone(key) => Change::Tombstone { seq, key },
         }
     }

@@ -859,3 +859,29 @@ terms:
     kind: "project"
     see: ["artefact kind", "result record"]
     refs: ["docs/architecture/runner-protocol.md#frontmatter"]
+
+  - term: "finding"
+    definition: >-
+      One problem a review round raises about a change: an id, a severity (blocker, major, minor
+      or nit), a location, a claim, evidence and a suggested fix. A round lists the findings
+      still open.
+    kind: "project"
+    see: ["review round"]
+    refs: [".mintswarm/stages/review.md"]
+
+  - term: "address round"
+    definition: >-
+      The implement stage's answer to a review round, giving each open finding a response:
+      fixed, disputed with its reasoning, or left with a reason.
+    kind: "project"
+    see: ["review round", "finding"]
+    refs: [".mintswarm/stages/implement.md"]
+
+  - term: "handoff"
+    definition: >-
+      The document the implement stage's first round returns with its commits, holding what
+      changed, the deviations from the plan, and the verification rows that tie each acceptance
+      criterion to its evidence.
+    kind: "project"
+    see: ["stage"]
+    refs: [".mintswarm/stages/implement.md"]

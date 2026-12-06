@@ -610,6 +610,31 @@ async fn sync_stores_the_recorded_items_and_prs() {
     assert_eq!(authors, 6);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_synced_comment_stores_its_author_and_time() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let meta = |part: &str| -> (Option<String>, Option<String>) {
+        world
+            .db()
+            .query_row(
+                "SELECT author, created_at FROM documents WHERE number = 180 AND part = ?1",
+                [part],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        meta("comment:9001"),
+        (
+            Some("helper".to_owned()),
+            Some("2026-11-26T09:31:00Z".to_owned())
+        )
+    );
+    assert_eq!(meta("item"), (None, None));
+}
+
 // --- criterion 2 ----------------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]

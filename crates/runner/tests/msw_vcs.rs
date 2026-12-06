@@ -26,7 +26,7 @@ use std::{env, fs};
 use mintswarm_domain::ids::{RepoKey, RevId};
 use mintswarm_domain::probe::{ProbeResult, ProbeValue};
 use mintswarm_runner::exec::git::{GitStore, store_path};
-use mintswarm_runner::exec::tools::{RequestRecord, RequestSink, ToolDir};
+use mintswarm_runner::exec::tools::{RequestRecord, RequestSink, ToolDir, TrackerJob};
 
 const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-runner");
 const CLIENT: &str = env!("CARGO_BIN_EXE_msw-vcs");
@@ -338,7 +338,9 @@ fn a_missing_or_invalid_job_input_exits_4() {
 struct Discard;
 
 impl RequestSink for Discard {
-    fn record(&self, _request: &RequestRecord) {}
+    fn record(&self, _request: &RequestRecord) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[test]
@@ -386,10 +388,14 @@ fn the_client_answers_with_only_its_path() {
     let attempt = format!("e2e{}", process::id());
     let tools = ToolDir::create(
         &attempt,
-        Path::new(CLIENT),
+        Path::new(CLIENT).parent().expect("the clients' directory"),
         Arc::new(store),
         RevId(base.clone()),
         RevId(head.clone()),
+        TrackerJob {
+            corpus_dir: dir.path().join("no-corpus"),
+            embedder: Box::new(|_| Err("no model".to_owned())),
+        },
         Arc::new(Discard),
     )
     .expect("a tool directory");
@@ -408,7 +414,7 @@ fn the_client_answers_with_only_its_path() {
         })
         .collect();
     names.sort();
-    assert_eq!(names, ["msw-vcs", "s"]);
+    assert_eq!(names, ["msw-tracker", "msw-vcs", "s"]);
 
     let elsewhere = dir.path().join("elsewhere");
     fs::create_dir(&elsewhere).expect("a working directory");

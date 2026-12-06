@@ -15,7 +15,10 @@
 //!   incremental and full passes (§7, §7.1);
 //! - [`stored`]: what the corpus holds, read back for a source's change detection and for the
 //!   seed;
-//! - [`rebuild`]: an item's body and comments rebuilt from its stored chunks, for the seed (§10);
+//! - [`served`]: the further reads `msw-tracker` serves from: the source kind, an item's
+//!   `first_seq`, one chunk by id and an item's comment authors and times (§11);
+//! - [`rebuild`]: an item's body and comments rebuilt from its stored chunks, for the seed (§10),
+//!   and one chunk's or an item's artefacts' text, for `msw-tracker` (§11);
 //! - [`trackers`]: the format of `meta.trackers`, the trackers the corpus was last synced with;
 //! - [`OWNED_ENTRIES`]: the top-level names the corpus may hold in a runner directory, which
 //!   [`crate::runner_dir::is_owned`] accepts. The runner store neither creates nor opens them.
@@ -25,6 +28,7 @@ pub mod embed;
 pub mod lexical;
 pub mod rebuild;
 pub mod search;
+pub mod served;
 pub mod source;
 pub mod store;
 pub mod stored;

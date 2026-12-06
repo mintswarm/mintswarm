@@ -83,7 +83,10 @@
 //! or its full pass on `--full`, after 24 hours or when the synced tracker list changes, and
 //! `corpus seed` writes an issue's tracker seed, built from that corpus alone in one read
 //! snapshot, into the job's inputs with the `corpus.json` the job's tracker tools read. It is
-//! checked by `rust-test` rather than a self-test.
+//! checked by `rust-test` rather than a self-test. [`msw_tracker`] has none either: `msw-tracker
+//! search` and `view` read that corpus, with no network, and append every call to the job's
+//! served-results log; the per-attempt server of [`crate::exec::tools`] runs the same pipeline.
+//! It is checked by `rust-test` too.
 //!
 //! [`render_agents`] is the port of `render-agents.py`: it writes the Claude agents from the
 //! stages, or reports their drift, in the format `check sync` checks. [`size`] is the port of
@@ -151,6 +154,7 @@ pub mod job_inputs;
 pub mod keep_round;
 pub mod landing_facts;
 pub mod landing_floor;
+pub mod msw_tracker;
 pub mod msw_vcs;
 pub mod plan_args;
 pub mod plan_decision;
