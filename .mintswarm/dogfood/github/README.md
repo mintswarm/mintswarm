@@ -494,6 +494,26 @@ For each record it copies the one document the record lists, checked against the
 
     A design approval package and the decomposition package of step 11, item 4, are followed by the `msw-package-request` skill with the package's URL; the skills of steps 4, 13 and 14 record their own facts. A dispatch the session did not record leaves its decision on a placeholder run, `unrecorded-<stage>`, with the gap `run_unrecorded`.
 
+20. **Tracker corpus:** right before it dispatches each analyse, design, plan and decompose stage, the session syncs the tracker corpus and writes the job's tracker seed, so the stage reads the seed and searches with `msw-tracker` (`.mintswarm/stages/fragments/tracker.md`, `docs/architecture/tracker-corpus.md`).
+    - **The corpus directory:** `build/corpus/` of the main checkout is the session's corpus directory, and its interim runner directory: it holds `runner.yaml`, which sets `embedding_model_dir: models/bge-small-en-v1.5`, the model files and the corpus files. The session sets it up once, writing `runner.yaml` and fetching the model with `cargo xtask model-fetch --pins crates/runner/tests/fixtures/bge-small-en-v1.5.tsv --dir build/corpus`; the first sync then fills the corpus. It is never `join`ed. There is one per checkout, the corpus of the project that checkout belongs to, and it never serves two project setups: a session that dogfoods a second project syncs into that project's checkout's own `build/corpus/`.
+    - **Sync:** from the main checkout, after `git fetch origin <work branch>`, with a bee token minted for reads only, the way every session mint goes (`mintswarm-server token` through `runner-at-base.sh --server`, captured into `msw_token` and chained with `&&`), run `corpus sync` through runner-at-base.sh with `--head origin/<work branch>`. Syncing just before dispatch is what keeps the seed and the searches fresh.
+    - **Seed:** with the job's worktree as the working directory, run `corpus seed` for the issue, with the main checkout's `build/corpus` as its `--runner-dir` and the stage and round being dispatched. It writes `.mintswarm/job/inputs/tracker.md` and `.mintswarm/job/corpus.json`, through which the `msw-tracker` shim finds the corpus.
+
+    ```
+    cd <main checkout> && \
+      msw_token="$(bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> \
+      --permissions '{"issues":"read","pull_requests":"read","metadata":"read"}')" && MSW_TOKEN="$msw_token" \
+      bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> \
+      corpus sync --runner-dir build/corpus --project-setup .mintswarm/dogfood/project-setup.yaml
+    cd <job worktree> && \
+      bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> \
+      corpus seed --issue <issue> --runner-dir <main checkout>/build/corpus --stage <stage> --round <round>
+    ```
+
+    A non-zero exit of either stops the dispatch until the cause is fixed.
+    - **Sandbox fallback:** when the stage sandbox refuses reads of `build/corpus/`, the session copies the corpus into the job's worktree before dispatch, after the sync and with no writer running: `corpus.sqlite`, with its `corpus.sqlite-wal` when there is one, and `runner.yaml` go into `.mintswarm/job/corpus/`, and the model files are hard-linked into `.mintswarm/job/corpus/models/bge-small-en-v1.5/`. It then runs seed with `--runner-dir .mintswarm/job/corpus`, naming the copy, so `corpus.json`, and through it the shim and `msw-tracker`, point at the copy. Once the stage's run ends, the session removes `.mintswarm/job/corpus/`, so the copy never reaches the job archive; the `msw-tracker` log is under `records/` and stays, and the next dispatch copies and seeds afresh. If the sandbox also refuses to run the runner binary that `corpus.json` names, this fallback does not cover it, and the session reports that rather than dispatching.
+    - **Archive:** every `msw-tracker` call is logged under `.mintswarm/job/records/` of the job's worktree, and that log is kept with the job. For a merged job, `.claude/skills/msw-land/finish.sh` archives `.mintswarm/job/`, `records/` included, to `build/job-archive/<issue>/` of the main checkout. For a job that ends without a PR, such as a design or plan issue that is decomposed, the session copies `.mintswarm/job/` to `build/job-archive/<issue>/` of the main checkout itself before it removes the worktree.
+
 A full URL is the `https://github.com/…` URL GitHub returned for the artifact or comment (its `html_url`), never `#N` or a relative link. `<base commit>` is the job's base commit, the one plan approval reads the config at; without `--base`, `assign` reads the local `origin/<work branch>`, which the session does not fetch. `release` removes every assignment the bot made on the item, whatever its reason, and leaves those a person made.
 
 Each Bash call in the session is a fresh shell, so the scripts mint a token per call; that stays far inside the rate limits below.
