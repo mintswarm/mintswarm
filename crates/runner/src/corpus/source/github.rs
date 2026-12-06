@@ -1,62 +1,74 @@
-//! The GitHub corpus source, design #848 §5.2, §5.4 and §7.1: one tracking tracker read with
-//! `MSW_TOKEN`, under the dogfood session only. It never mints a token.
+//! The GitHub corpus source, design #848 §5.2, §5.4 and §7.1: the project's GitHub trackers,
+//! tracking and source, read with `MSW_TOKEN`, under the dogfood session only. It never mints a
+//! token.
 //!
-//! [`GitHubSource::changes`] makes one incremental pass. Every GitHub read comes first, in this
-//! order:
+//! [`GitHubSource::changes`] makes one incremental pass over its trackers, in the order they were
+//! given. Every GitHub read comes first: step 1 once, then steps 2 to 6 for each tracker in turn,
+//! against that tracker's repository:
 //!
 //! 1. the head of the settings location's branch, then its `config.yaml` at that commit, for
 //!    `tracker.ingest.trusted.authors` and `tracker.kinds`: the interim rule of a settings
-//!    commit that holds `config.yaml` in place of `settings.yaml`;
+//!    commit that holds `config.yaml` in place of `settings.yaml`. The one `tracker.kinds` types
+//!    the items of every tracker;
 //! 2. the items, issues and pull requests, then the comments, each updated since the tracker's
-//!    `since` in `meta.trackers` (everything without one), deduplicated by number and by id;
+//!    own `since` in `meta.trackers` (everything without one), deduplicated by number and by id;
 //! 3. for each listed item by number, its parent and sub-issues when `sub_issues_summary.total`
 //!    is positive, and its blocked-by links when `total_blocked_by` is; nothing for any other.
-//!    Every link into another repository is skipped;
+//!    Every link into another repository is skipped, another synced tracker's included;
 //! 4. for each item with listed comments that the item listing lacks, the item and its comments
 //!    since the cursor; a 404 drops the item and its comments from the pass;
 //! 5. for each item whose title differs from the stored one, all its comments, since every comment
 //!    chunk carries the title;
-//! 6. the permission of each author login in play whose `authors` row is missing or older than 24
-//!    hours by the item listing's `Date`, in sorted lower-case order; a 404 is no permission.
+//! 6. on a tracking tracker or a source with an installation, the permission of each author
+//!    login in play whose `authors` row of that tracker is missing or older than 24 hours by the
+//!    tracker's item listing `Date`, in sorted lower-case order; a 404 is no permission. A source
+//!    without an installation reads no permission.
 //!
-//! It then builds each item's documents with the domain model and compares them with the corpus:
-//! an item record (fields, trust and edges) that differs gives an `Item` change, and a document
-//! that is missing, deleted, or differs in its text hash or its chunk hashes gives an `Upsert`, a
-//! comment's with its author's login and its `created_at`. A listed comment whose live document is
-//! no longer admitted gives a `Tombstone`. A stored child that a parent read in the pass no longer
-//! lists, or a child it newly lists, gets an `Item` change from its stored record. The changes go
-//! by item number, each item's `Item` change first, then its item document, then its comments by
-//! id, numbered from `meta.seq + 1`. The next cursor is the item listing's `Date`, never the local
+//! Trust is judged per tracker, design #848 §5.2: on a tracking tracker, a login listed in
+//! `trusted.authors` or one that can write on the repository; on a source with an installation,
+//! one that can write on the source's repository only; on a source without one, an item or
+//! comment whose `author_association` is `OWNER`, `MEMBER` or `COLLABORATOR`. Factory markers
+//! count only on a tracking tracker.
+//!
+//! It then builds each item's documents with the domain model, with its own tracker's key and
+//! role, and compares them with the corpus: an item record (fields, trust and edges) that differs
+//! gives an `Item` change, and a document that is missing, deleted, or differs in its text hash or
+//! its chunk hashes gives an `Upsert`, a comment's with its author's login and its `created_at`. A
+//! listed comment whose live document is no longer admitted gives a `Tombstone`. A stored child
+//! that a parent read in the pass no longer lists, or a child it newly lists, gets an `Item` change
+//! from its stored record. The changes go by tracker in the order given, then by item number,
+//! each item's `Item` change first, then its item document, then its comments by id, numbered from
+//! `meta.seq + 1`. Each tracker's next cursor is its own item listing's `Date`, never the local
 //! clock.
 //!
 //! A source made with [`GitHubSource::full_pass`] makes a full pass instead, design #848 §7.1.
 //! It lists in step 2 without `since`, whatever `meta.trackers` holds, so the listings hold every
-//! item and comment of the tracker. Since the listings page by offset, an entry deleted while
+//! item and comment of each tracker. Since the listings page by offset, an entry deleted while
 //! they page can push a live one out of them, so after step 3 it reads directly, with all its
-//! comments, each item of this tracker with a live document that the item listing lacks, and each
+//! comments, each item of the tracker with a live document that the item listing lacks, and each
 //! listed item with a live comment document that the comment listing lacks, by number. An item
-//! that reads back in this repository under its number is kept as read, with its step 3 reads;
-//! comments that read back are kept; a 404, a 410 or a reply naming another repository keeps
-//! nothing. It skips steps 4 and 5, and drops every listed comment whose item is still missing.
-//! Against [`StoredView::live_documents`] it then tombstones what is gone: every live document of
-//! an item still missing, its item document first, and every live comment document of a kept item
-//! still missing, each after that item's other changes. A stored child that is gone gets no `Item`
-//! change, and a kept item's parent is only what the pass read, never a stored edge. Every live
-//! document of a tracker other than this one, which is no longer synced, is tombstoned too,
-//! numbered after all of this tracker's changes. The head records the item listing's `Date` as
-//! `meta.full_pass_at`.
+//! that reads back in the tracker's repository under its number is kept as read, with its step 3
+//! reads; comments that read back are kept; a 404, a 410 or a reply naming another repository
+//! keeps nothing. It skips steps 4 and 5, and drops every listed comment whose item is still
+//! missing. Against [`StoredView::live_documents`] it then tombstones what is gone: every live
+//! document of an item still missing, its item document first, and every live comment document of
+//! a kept item still missing, each after that item's other changes. A stored child that is gone
+//! gets no `Item` change, and a kept item's parent is only what the pass read, never a stored
+//! edge. Every live document of a tracker that is not one of the source's, which is no longer
+//! synced, is tombstoned too, numbered after every tracker's changes. The head records the first
+//! tracker's item listing `Date`, the earliest of the pass, as `meta.full_pass_at`.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use mintswarm_config::{CONFIG_FILE, RepoConfig, load_repo_config};
 use mintswarm_domain::corpus::{
-    CommentFacts, Document, DocumentKey, Evidence, FactoryLogins, ItemFacts, ItemState, ItemType,
-    Part, Status, documents, is_trusted,
+    AuthorAssociation, CommentFacts, Document, DocumentKey, Evidence, FactoryLogins, ItemFacts,
+    ItemState, ItemType, Part, Status, documents, is_trusted,
 };
 use mintswarm_domain::hosting::RepoReads;
 use mintswarm_domain::ids::IssueNumber;
-use mintswarm_domain::project::{Location, Tracker};
+use mintswarm_domain::project::{Location, Tracker, TrackerRole};
 use mintswarm_domain::time::parse_utc_seconds;
 use mintswarm_domain::tracker::{Cursor, Direction, Login, RepoRole};
 use mintswarm_domain::vcs::RepoPath;
@@ -76,38 +88,57 @@ const AUTHOR_TTL: u64 = 24 * 60 * 60;
 /// The bot login the reads are built with; no corpus read uses it.
 const UNUSED_BOT: &str = "mintswarm-runner-corpus";
 
-/// The GitHub source of one tracking tracker.
+/// The GitHub source of a project's GitHub trackers, tracking and source.
 #[derive(Debug)]
 pub struct GitHubSource {
     api_base: String,
     token: Token,
-    tracker: Tracker,
-    owner: String,
-    name: String,
+    /// The trackers, in the order they are read and numbered.
+    targets: Vec<Target>,
     settings: Location,
     factory: FactoryLogins,
     /// Whether [`CorpusSource::changes`] makes a full pass.
     full: bool,
 }
 
+/// One tracker the source reads, with its repository's owner and name.
+#[derive(Debug)]
+struct Target {
+    tracker: Tracker,
+    owner: String,
+    name: String,
+}
+
 impl GitHubSource {
-    /// The source of `tracker`, read on the API at `api_base` with `token`, taking its config
-    /// from the settings location `settings` and judging marker comments by `factory`'s logins. A locator that is
-    /// not `owner/name` is [`SourceError::Unusable`].
+    /// The source of `trackers`, read in that order on the API at `api_base` with `token`, taking
+    /// its config from the settings location `settings` and judging marker comments by
+    /// `factory`'s logins. An empty list, or a locator that is not `owner/name`, is
+    /// [`SourceError::Unusable`].
     pub fn new(
         api_base: &str,
         token: Token,
-        tracker: &Tracker,
+        trackers: &[Tracker],
         settings: &Location,
         factory: FactoryLogins,
     ) -> Result<GitHubSource, SourceError> {
-        let (owner, name) = split(&tracker.locator)?;
+        if trackers.is_empty() {
+            return Err(SourceError::Unusable("no tracker to sync".to_owned()));
+        }
+        let targets = trackers
+            .iter()
+            .map(|tracker| {
+                let (owner, name) = split(&tracker.locator)?;
+                Ok(Target {
+                    tracker: tracker.clone(),
+                    owner: owner.to_owned(),
+                    name: name.to_owned(),
+                })
+            })
+            .collect::<Result<_, SourceError>>()?;
         Ok(GitHubSource {
             api_base: api_base.to_owned(),
             token,
-            tracker: tracker.clone(),
-            owner: owner.to_owned(),
-            name: name.to_owned(),
+            targets,
             settings: settings.clone(),
             factory,
             full: false,
@@ -164,7 +195,7 @@ struct Edges {
     blocked: BTreeMap<u64, Vec<u64>>,
 }
 
-/// What one pass read from GitHub.
+/// What one pass read from GitHub for one tracker.
 struct Reads {
     /// The items in play by number: the listed ones and those of listed comments.
     items: BTreeMap<u64, CorpusItem>,
@@ -180,67 +211,197 @@ struct Reads {
     date: String,
 }
 
-impl GitHubSource {
-    /// One pass: every read, then the comparison with `stored`.
-    async fn pass(&self, seq: i64, stored: &dyn StoredView) -> Result<Pass, SourceError> {
-        let config = self.read_config().await?;
-        let reads = GitHubReads::new(
-            &self.api_base,
-            &self.owner,
-            &self.name,
-            config.kinds().clone(),
-            Vec::new(),
-            Login(UNUSED_BOT.to_owned()),
-        )
-        .map_err(|error| SourceError::Unusable(error.to_string()))?;
-        let key = &self.tracker.tracker_key;
-        let since = if self.full {
-            None
-        } else {
-            stored
-                .trackers()?
-                .into_iter()
-                .find(|synced| {
-                    synced.tracker_key == *key
-                        && synced.locator.eq_ignore_ascii_case(&self.tracker.locator)
-                })
-                .and_then(|synced| synced.since)
+/// How one tracker judges whether an author is trusted, design #848 §5.2, by the tracker's role
+/// and installation. The permissions are by lower-case login, `true` when the login can write.
+#[derive(Debug)]
+enum Judge<'a> {
+    /// A tracking tracker: listed in `trusted.authors`, or a writer.
+    Tracking {
+        trusted_authors: &'a [Login],
+        writers: HashMap<String, bool>,
+    },
+    /// A source tracker with an installation: a writer on its repository.
+    Source { writers: HashMap<String, bool> },
+    /// A source tracker without an installation: by `author_association`, with no permission.
+    SourceWithoutInstallation,
+}
+
+impl<'a> Judge<'a> {
+    /// Whether `tracker`'s judge reads permissions: on a tracking tracker, and on a source with an
+    /// installation.
+    fn reads_permission(tracker: &Tracker) -> bool {
+        tracker.role == TrackerRole::Tracking || tracker.installation_id.is_some()
+    }
+
+    /// The judge of `tracker`, with the config's `trusted_authors` and the `writers` read for it.
+    fn new(
+        tracker: &Tracker,
+        trusted_authors: &'a [Login],
+        writers: HashMap<String, bool>,
+    ) -> Judge<'a> {
+        match (tracker.role, &tracker.installation_id) {
+            (TrackerRole::Tracking, _) => Judge::Tracking {
+                trusted_authors,
+                writers,
+            },
+            (TrackerRole::Source, Some(_)) => Judge::Source { writers },
+            (TrackerRole::Source, None) => Judge::SourceWithoutInstallation,
+        }
+    }
+
+    /// Whether the author `login`, whose item or comment GitHub gives `association`, is trusted.
+    fn trusted(&self, login: &Login, association: &AuthorAssociation) -> bool {
+        let permission = |writers: &HashMap<String, bool>| {
+            writers
+                .get(&login.0.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(false)
+                .then_some(RepoRole::Write)
         };
-        let read = self.read_items(&reads, since, stored).await?;
-        let now = parse_utc_seconds(&read.date)
-            .ok_or_else(|| SourceError::Unusable(format!("unreadable Date {}", read.date)))?;
-        let (trust, authors) = self.read_trust(&reads, &read, stored, now).await?;
-        let trusted_authors = &config.trust().authors;
-        let trusted = |login: &Login| {
-            is_trusted(&Evidence::Tracking {
+        is_trusted(&match self {
+            Judge::Tracking {
+                trusted_authors,
+                writers,
+            } => Evidence::Tracking {
                 login,
                 trusted_authors,
-                permission: trust
-                    .get(&login.0.to_ascii_lowercase())
-                    .copied()
-                    .unwrap_or(false)
-                    .then_some(RepoRole::Write),
-            })
+                permission: permission(writers),
+            },
+            Judge::Source { writers } => Evidence::Source {
+                permission: permission(writers),
+            },
+            Judge::SourceWithoutInstallation => Evidence::SourceWithoutInstallation { association },
+        })
+    }
+}
+
+/// One tracker's side of a pass: the source and the tracker it reads.
+#[derive(Clone, Copy)]
+struct OnTracker<'a> {
+    source: &'a GitHubSource,
+    target: &'a Target,
+}
+
+/// What a pass read of one tracker, and how it judges trust.
+struct TrackerRead<'a> {
+    on: OnTracker<'a>,
+    read: Reads,
+    judge: Judge<'a>,
+    /// The `authors` rows read now.
+    authors: Vec<AuthorRow>,
+}
+
+impl GitHubSource {
+    /// One pass: every read, tracker by tracker, then the comparison with `stored`.
+    async fn pass(&self, seq: i64, stored: &dyn StoredView) -> Result<Pass, SourceError> {
+        let config = self.read_config().await?;
+        let synced = if self.full {
+            Vec::new()
+        } else {
+            stored.trackers()?
         };
-        let (planned, dropped) = self.compare(&read, stored, &trusted)?;
+        let mut reads_of = Vec::with_capacity(self.targets.len());
+        for target in &self.targets {
+            let on = OnTracker {
+                source: self,
+                target,
+            };
+            let reads = GitHubReads::new(
+                &self.api_base,
+                &target.owner,
+                &target.name,
+                config.kinds().clone(),
+                Vec::new(),
+                Login(UNUSED_BOT.to_owned()),
+            )
+            .map_err(|error| SourceError::Unusable(error.to_string()))?;
+            let since = synced
+                .iter()
+                .find(|synced| {
+                    synced.tracker_key == target.tracker.tracker_key
+                        && synced.locator.eq_ignore_ascii_case(&target.tracker.locator)
+                })
+                .and_then(|synced| synced.since.clone());
+            let read = on.read_items(&reads, since, stored).await?;
+            let now = parse_utc_seconds(&read.date)
+                .ok_or_else(|| SourceError::Unusable(format!("unreadable Date {}", read.date)))?;
+            let (writers, authors) = if Judge::reads_permission(&target.tracker) {
+                on.read_trust(&reads, &read, stored, now).await?
+            } else {
+                (HashMap::new(), Vec::new())
+            };
+            let judge = Judge::new(&target.tracker, &config.trust().authors, writers);
+            reads_of.push(TrackerRead {
+                on,
+                read,
+                judge,
+                authors,
+            });
+        }
+        let mut planned = Vec::new();
+        for tracker in &reads_of {
+            planned.extend(
+                tracker
+                    .on
+                    .compare(&tracker.read, stored, &tracker.judge)?
+                    .into_values()
+                    .flatten(),
+            );
+        }
+        if self.full {
+            planned.extend(self.unsynced(stored)?);
+        }
         let changes = (seq + 1..)
-            .zip(planned.into_values().flatten().chain(dropped))
+            .zip(planned)
             .map(|(seq, planned)| planned.numbered(seq))
             .collect();
+        let full_pass_at = reads_of
+            .first()
+            .filter(|_| self.full)
+            .map(|first| first.read.date.clone());
+        let mut head = Head {
+            trackers: Vec::with_capacity(reads_of.len()),
+            authors: Vec::new(),
+            full_pass_at,
+        };
+        for TrackerRead {
+            on, read, authors, ..
+        } in reads_of
+        {
+            let tracker = &on.target.tracker;
+            head.trackers.push(SyncedTracker {
+                tracker_key: tracker.tracker_key.clone(),
+                locator: tracker.locator.clone(),
+                role: tracker.role,
+                since: Some(read.date),
+            });
+            head.authors.extend(
+                authors
+                    .into_iter()
+                    .map(|row| (tracker.tracker_key.clone(), row)),
+            );
+        }
         Ok(Pass {
             from_seq: seq,
             changes,
-            head: Head {
-                trackers: vec![SyncedTracker {
-                    tracker_key: key.clone(),
-                    locator: self.tracker.locator.clone(),
-                    role: self.tracker.role,
-                    since: Some(read.date.clone()),
-                }],
-                authors: authors.into_iter().map(|row| (key.clone(), row)).collect(),
-                full_pass_at: self.full.then(|| read.date.clone()),
-            },
+            head,
         })
+    }
+
+    /// In a full pass, the tombstones of every live document of a tracker that is not one of
+    /// this source's, which is no longer synced, in [`StoredView::live_documents`] order.
+    fn unsynced(&self, stored: &dyn StoredView) -> Result<Vec<Planned>, SourceError> {
+        Ok(stored
+            .live_documents()?
+            .into_iter()
+            .filter(|document| {
+                !self
+                    .targets
+                    .iter()
+                    .any(|target| target.tracker.tracker_key == document.tracker_key)
+            })
+            .map(Planned::Tombstone)
+            .collect())
     }
 
     /// The repository config in `config.yaml` at the head of the settings location's branch.
@@ -272,7 +433,9 @@ impl GitHubSource {
             .ok_or_else(|| SourceError::Unusable(format!("no {path} at {}", head.0)))?;
         load_repo_config(&text).map_err(|error| SourceError::Unusable(format!("{path}: {error}")))
     }
+}
 
+impl OnTracker<'_> {
     /// Steps 2 to 5 of the pass: the listings, the edges, the items of orphan comments and the
     /// comments of retitled items. A full pass confirms what the listings lack instead of steps 4
     /// and 5, and drops every comment whose item is still missing.
@@ -282,7 +445,7 @@ impl GitHubSource {
         since: Option<String>,
         stored: &dyn StoredView,
     ) -> Result<Reads, SourceError> {
-        let token = &self.token;
+        let token = &self.source.token;
         let listed = reads
             .list_corpus_items(token, since.as_deref())
             .await
@@ -307,7 +470,7 @@ impl GitHubSource {
         for item in items.values() {
             self.read_edges(reads, item, &mut edges).await?;
         }
-        if self.full {
+        if self.source.full {
             self.confirm_gone(reads, stored, &mut items, &mut comments, &mut edges)
                 .await?;
         }
@@ -321,7 +484,7 @@ impl GitHubSource {
             .copied()
             .filter(|number| !items.contains_key(number))
             .collect();
-        if self.full {
+        if self.source.full {
             for number in orphans {
                 comments.remove(&number);
             }
@@ -355,7 +518,7 @@ impl GitHubSource {
                 Err(error) => return Err(failed(format!("item #{number}"))(error)),
             }
         }
-        let key = &self.tracker.tracker_key;
+        let key = &self.target.tracker.tracker_key;
         let mut retitled = Vec::new();
         for (&number, item) in &items {
             if let Some(stored) = stored.item(key, &IssueNumber(number))?
@@ -404,7 +567,11 @@ impl GitHubSource {
         }
         if item.blocked_by > 0 {
             let dependencies = reads
-                .read_dependencies(&self.token, IssueNumber(number), Direction::BlockedBy)
+                .read_dependencies(
+                    &self.source.token,
+                    IssueNumber(number),
+                    Direction::BlockedBy,
+                )
                 .await
                 .map_err(failed(format!("the blocked-by links of #{number}")))?;
             let same_repo = dependencies
@@ -412,7 +579,7 @@ impl GitHubSource {
                 .filter(|dependency| {
                     dependency
                         .repository
-                        .eq_ignore_ascii_case(&self.tracker.locator)
+                        .eq_ignore_ascii_case(&self.target.tracker.locator)
                 })
                 .map(|dependency| dependency.number.0)
                 .collect();
@@ -441,7 +608,7 @@ impl GitHubSource {
     ) -> Result<(), SourceError> {
         let mut unconfirmed = BTreeSet::new();
         for document in stored.live_documents()? {
-            if document.tracker_key != self.tracker.tracker_key {
+            if document.tracker_key != self.target.tracker.tracker_key {
                 continue;
             }
             let number = document.number.0;
@@ -458,7 +625,7 @@ impl GitHubSource {
         }
         for number in unconfirmed {
             let read = match reads
-                .read_corpus_item(&self.token, IssueNumber(number), None)
+                .read_corpus_item(&self.source.token, IssueNumber(number), None)
                 .await
             {
                 Ok(read) if self.lives_here(&read.item, number) => read,
@@ -493,7 +660,8 @@ impl GitHubSource {
             });
         item.number.0 == number
             && repository.is_some_and(|(owner, name)| {
-                owner.eq_ignore_ascii_case(&self.owner) && name.eq_ignore_ascii_case(&self.name)
+                owner.eq_ignore_ascii_case(&self.target.owner)
+                    && name.eq_ignore_ascii_case(&self.target.name)
             })
     }
 
@@ -505,7 +673,7 @@ impl GitHubSource {
         reads: &GitHubReads,
         number: u64,
     ) -> Result<(Option<u64>, Vec<u64>), SourceError> {
-        let token = &self.token;
+        let token = &self.source.token;
         let parent = match reads
             .read_parent_reply(token, IssueNumber(number))
             .await
@@ -551,7 +719,7 @@ impl GitHubSource {
             .map(|(_, repository)| repository.trim_end_matches('/'));
         match (number, repository) {
             (Some(number), Some(repository)) => Ok(repository
-                .eq_ignore_ascii_case(&self.tracker.locator)
+                .eq_ignore_ascii_case(&self.target.tracker.locator)
                 .then_some(number)),
             _ => Err(SourceError::Unusable(format!(
                 "{what}: an entry names no number or repository"
@@ -559,8 +727,9 @@ impl GitHubSource {
         }
     }
 
-    /// Step 6 of the pass: whether each author login in play can write, by lower-case login,
-    /// from the `authors` cache or read now, and the rows read now.
+    /// Step 6 of the pass, on a tracker whose judge reads permissions: whether each author login
+    /// in play can write on this tracker's repository, by lower-case login, from this tracker's
+    /// `authors` cache or read now, and the rows read now.
     async fn read_trust(
         &self,
         reads: &GitHubReads,
@@ -569,7 +738,7 @@ impl GitHubSource {
         now: u64,
     ) -> Result<(HashMap<String, bool>, Vec<AuthorRow>), SourceError> {
         let cached: HashMap<String, AuthorRow> = stored
-            .authors(&self.tracker.tracker_key)?
+            .authors(&self.target.tracker.tracker_key)?
             .into_iter()
             .map(|row| (row.login.clone(), row))
             .collect();
@@ -590,7 +759,7 @@ impl GitHubSource {
                 Some(row) => row.trusted,
                 None => {
                     let role = reads
-                        .read_permission(&self.token, &Login(login.clone()))
+                        .read_permission(&self.source.token, &Login(login.clone()))
                         .await
                         .map_err(failed(format!("the permission of {login}")))?;
                     rows.push(AuthorRow {
@@ -606,17 +775,16 @@ impl GitHubSource {
         Ok((trust, rows))
     }
 
-    /// The changes the pass's reads make against `stored`, not yet numbered: those of this
-    /// tracker by item number, then, in a full pass, the tombstones of the trackers no longer
-    /// synced.
+    /// The changes the pass's reads of this tracker make against `stored`, judged by `judge`,
+    /// not yet numbered, by item number.
     fn compare(
         &self,
         read: &Reads,
         stored: &dyn StoredView,
-        trusted: &dyn Fn(&Login) -> bool,
-    ) -> Result<(ByItem<Planned>, Vec<Planned>), SourceError> {
-        let key = &self.tracker.tracker_key;
-        let (gone, dropped) = self.gone(read, stored)?;
+        judge: &Judge<'_>,
+    ) -> Result<ByItem<Planned>, SourceError> {
+        let key = &self.target.tracker.tracker_key;
+        let gone = self.gone(read, stored)?;
         let listed_by: BTreeMap<u64, u64> = read
             .subs
             .iter()
@@ -629,7 +797,7 @@ impl GitHubSource {
             if let Some(&own) = read.own_parent.get(&number) {
                 return own;
             }
-            if self.full {
+            if self.source.full {
                 return None;
             }
             stored_parent.filter(|parent| !read.subs.contains_key(parent))
@@ -647,7 +815,7 @@ impl GitHubSource {
                 Some(blocked) => blocked.clone(),
                 None => edge_target(&stored_edges, EdgeKind::BlockedBy).collect(),
             };
-            let facts = self.item_facts(item, trusted, parent, &blocked_by)?;
+            let facts = self.item_facts(item, judge, parent, &blocked_by)?;
             let comments: Vec<&CorpusComment> = read
                 .comments
                 .get(&number)
@@ -659,12 +827,12 @@ impl GitHubSource {
                     id: comment.id,
                     author: comment.author.clone(),
                     author_is_bot: comment.author_is_bot,
-                    author_trusted: trusted(&comment.author),
+                    author_trusted: judge.trusted(&comment.author, &comment.author_association),
                     body: comment.body.clone(),
                     created_at: comment.created_at.clone(),
                 })
                 .collect();
-            let documents = documents(&facts, &comment_facts, &self.factory);
+            let documents = documents(&facts, &comment_facts, &self.source.factory);
             let Some(fields) = documents.first().map(|document| document.fields.clone()) else {
                 continue;
             };
@@ -772,26 +940,23 @@ impl GitHubSource {
                 .or_default()
                 .extend(tombstones.into_iter().map(Planned::Tombstone));
         }
-        Ok((planned, dropped))
+        Ok(planned)
     }
 
     /// In a full pass, the live documents the listings no longer return, by item number: every
     /// one of an item the item listing lacks, and each comment of a listed item that the comment
-    /// listing lacks; and every live document of another tracker, which is no longer synced, in
-    /// [`StoredView::live_documents`] order. An incremental pass finds nothing gone.
+    /// listing lacks, of this tracker only. An incremental pass finds nothing gone.
     fn gone(
         &self,
         read: &Reads,
         stored: &dyn StoredView,
-    ) -> Result<(ByItem<DocumentKey>, Vec<Planned>), SourceError> {
-        let (mut gone, mut dropped): (ByItem<DocumentKey>, Vec<Planned>) =
-            (BTreeMap::new(), Vec::new());
-        if !self.full {
-            return Ok((gone, dropped));
+    ) -> Result<ByItem<DocumentKey>, SourceError> {
+        let mut gone: ByItem<DocumentKey> = BTreeMap::new();
+        if !self.source.full {
+            return Ok(gone);
         }
         for document in stored.live_documents()? {
-            if document.tracker_key != self.tracker.tracker_key {
-                dropped.push(Planned::Tombstone(document));
+            if document.tracker_key != self.target.tracker.tracker_key {
                 continue;
             }
             let number = document.number.0;
@@ -807,14 +972,14 @@ impl GitHubSource {
                 gone.entry(number).or_default().push(document);
             }
         }
-        Ok((gone, dropped))
+        Ok(gone)
     }
 
     /// The domain facts of `item`.
     fn item_facts(
         &self,
         item: &CorpusItem,
-        trusted: &dyn Fn(&Login) -> bool,
+        judge: &Judge<'_>,
         parent: Option<u64>,
         blocked_by: &[u64],
     ) -> Result<ItemFacts, SourceError> {
@@ -843,8 +1008,8 @@ impl GitHubSource {
         let status = Status::new(item_type, state)
             .map_err(|error| SourceError::Unusable(format!("#{}: {error}", item.number.0)))?;
         Ok(ItemFacts {
-            tracker_key: self.tracker.tracker_key.clone(),
-            role: self.tracker.role,
+            tracker_key: self.target.tracker.tracker_key.clone(),
+            role: self.target.tracker.role,
             number: item.number.clone(),
             title: item.title.clone(),
             body: item.body.clone(),
@@ -852,7 +1017,7 @@ impl GitHubSource {
             labels: item.labels.clone(),
             milestone: item.milestone.clone(),
             author: item.author.clone(),
-            author_trusted: trusted(&item.author),
+            author_trusted: judge.trusted(&item.author, &item.author_association),
             url: item.url.clone(),
             created_at: item.created_at.clone(),
             closed_at: item.closed_at.clone(),
@@ -866,7 +1031,7 @@ impl GitHubSource {
     fn edge(&self, kind: EdgeKind, target: u64) -> Edge {
         Edge {
             kind,
-            target_tracker: self.tracker.tracker_key.clone(),
+            target_tracker: self.target.tracker.tracker_key.clone(),
             target_number: IssueNumber(target),
         }
     }

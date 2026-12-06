@@ -12,20 +12,21 @@
 //!    rebuilds a daemon's corpus, with `--rebuild` or without;
 //! 4. that the embedder `runner.yaml` configures opens;
 //! 5. `MSW_TOKEN`, never minted;
-//! 6. the project setup FILE, whose first tracking tracker of kind `github` is synced; any other
-//!    tracker is named on one stderr line and left out;
+//! 6. the project setup FILE, whose every tracker of kind `github`, tracking and source, is
+//!    synced in setup order; a tracker of any other kind is named on one stderr line and left
+//!    out, and a setup with no `github` tracker is refused;
 //! 7. the keeper's and the bee's logins, from their App configs.
 //!
 //! It then runs the pass against the corpus as it stands, or against an empty one when there is
 //! no corpus, its schema version is another, or `--rebuild` is given. The pass is a full one when
 //! `--full` is given, when `meta.full_pass_at` is missing, unreadable or more than 24 hours before
 //! the local clock, or when `meta.trackers`, compared by key, locator (ASCII case-insensitively)
-//! and role, is not the synced tracker list; otherwise it is incremental. An empty corpus has
+//! and role in order, is not the synced tracker list; otherwise it is incremental. An empty corpus has
 //! neither, so its pass is a full one. Only then does it open the writer (rebuilding the file with
 //! `--rebuild`), check that `meta.seq` is still the number the pass counted from, apply each
 //! change in its own transaction and end the pass, writing the `authors` cache, `meta.trackers`
-//! and, after a full pass, `meta.full_pass_at`. It prints one line with the tracker, the pass, the
-//! number of changes and the new `meta.seq`, exit 0. Every refusal and failure is one
+//! and, after a full pass, `meta.full_pass_at`. It prints one line naming each synced tracker with
+//! its locator, the pass, the number of changes and the new `meta.seq`, exit 0. Every refusal and failure is one
 //! `corpus sync: ` line on stderr and exit 2; a failed GitHub read leaves the corpus as it was,
 //! and a failed change leaves the changes before it applied, which a rerun does not apply again.
 
@@ -35,7 +36,7 @@ use std::path::{Path, PathBuf};
 
 use mintswarm_domain::corpus::FactoryLogins;
 use mintswarm_domain::hosting::Host;
-use mintswarm_domain::project::{Tracker, TrackerRole};
+use mintswarm_domain::project::Tracker;
 use mintswarm_domain::time::parse_utc_seconds;
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::AppConfig;
@@ -163,7 +164,7 @@ fn full_pass_due(
     full_pass_at: Option<&str>,
     now: u64,
     stored: &[SyncedTracker],
-    synced: &[&Tracker],
+    synced: &[Tracker],
 ) -> bool {
     let stale = full_pass_at
         .and_then(parse_utc_seconds)
@@ -200,24 +201,20 @@ fn sync(
         crate::tool::project_setup::SetupError::Missing => format!("there is no {shown}"),
         other => other.to_string(),
     })?;
-    let tracker = record
+    let (trackers, others): (Vec<Tracker>, Vec<Tracker>) = record
         .trackers()
         .iter()
-        .find(|tracker| tracker.role == TrackerRole::Tracking && tracker.kind == Host::Github)
-        .ok_or_else(|| format!("{shown} lists no tracking tracker on github"))?;
-    let others: Vec<&str> = record
-        .trackers()
-        .iter()
-        .filter(|other| other.tracker_key != tracker.tracker_key)
-        .map(|other| other.tracker_key.as_str())
-        .collect();
+        .cloned()
+        .partition(|tracker| tracker.kind == Host::Github);
+    if trackers.is_empty() {
+        return Err(format!("{shown} lists no tracker on github"));
+    }
     if !others.is_empty() {
-        let _ = writeln!(
-            stderr,
-            "corpus sync: syncing {} only; left out: {}",
-            tracker.tracker_key,
-            others.join(", ")
-        );
+        let names: Vec<&str> = others
+            .iter()
+            .map(|other| other.tracker_key.as_str())
+            .collect();
+        let _ = writeln!(stderr, "corpus sync: left out: {}", names.join(", "));
     }
     let keeper = app_login(
         context.env,
@@ -235,8 +232,14 @@ fn sync(
         keeper: Some(Login(keeper)),
         bee: Some(Login(bee)),
     };
-    let source = GitHubSource::new(context.api_base, token, tracker, record.settings(), factory)
-        .map_err(|error| chain(&error))?;
+    let source = GitHubSource::new(
+        context.api_base,
+        token,
+        &trackers,
+        record.settings(),
+        factory,
+    )
+    .map_err(|error| chain(&error))?;
     let github = source_kind.as_deref() == Some(SourceKind::GitHub.as_str());
     let view: Box<dyn StoredView> = if args.rebuild || !github {
         Box::new(EmptyCorpus)
@@ -256,7 +259,7 @@ fn sync(
                 .as_deref(),
             context.now,
             &view.trackers().map_err(|error| chain(&error))?,
-            &[tracker],
+            &trackers,
         );
     let mut source = if full { source.full_pass() } else { source };
     let seq = view.seq().map_err(|error| chain(&error))?;
@@ -290,10 +293,13 @@ fn sync(
         )
         .map_err(|error| chain(&error))?;
     let seq = writer.seq().map_err(|error| chain(&error))?;
+    let synced: Vec<String> = trackers
+        .iter()
+        .map(|tracker| format!("{} ({})", tracker.tracker_key, tracker.locator))
+        .collect();
     Ok(format!(
-        "synced {} ({}) in a {} pass: {} changes, meta.seq {seq}",
-        tracker.tracker_key,
-        tracker.locator,
+        "synced {} in a {} pass: {} changes, meta.seq {seq}",
+        synced.join(", "),
         if full { "full" } else { "incremental" },
         pass.changes.len()
     ))
