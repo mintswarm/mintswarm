@@ -188,7 +188,7 @@ fn wrong_arguments_print_the_usage() {
         &["check", "design.md"],
         &["check", "--artefact"],
         &["check", "--artefact", "design.md", "extra"],
-        &["write", "--artefact", "design.md"],
+        &["apply", "--artefact", "design.md"],
     ];
     for args in cases {
         let output = dir.run(args);
