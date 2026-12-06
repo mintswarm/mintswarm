@@ -64,9 +64,9 @@ this script is kept, but it is not in the sequence.
    round is left.
 3. Write inputs/gates.json from pipeline.gates.run.
 4. Dispatch the gates stage and save gates.md. The stage runs
-   `tool run-gates --cache <cache dir>`, which selects in-process and looks
+   `tool run-gates --worktree . --cache <cache dir>`, which selects in-process and looks
    up cached passes, so nothing in the round calls `gate-launch`.
-5. `tool run-gates --verdict` for the verdict. It fails when the report is
+5. `tool run-gates --worktree . --verdict` for the verdict. It fails when the report is
    missing or older than inputs/gates.json.
 6. runner-at-base.sh report-gates --worktree . --config <work-branch
    checkout>/.mintswarm/config.yaml, noting any warnings.

@@ -24,7 +24,7 @@
 //!
 //! **Cache.** With `--cache DIR`, `DIR` resolved against the job's worktree, the selection
 //! looks every unit's gate key up in the [`gate_cache`](crate::gate_cache) under `DIR`, as
-//! `tool gate-select --cache` does, and is told why when it cannot ([`gate_select`]'s run-wide
+//! `tool gate-select --worktree DIR --cache` does, and is told why when it cannot ([`gate_select`]'s run-wide
 //! conditions). A selected gate whose every unit has a recorded pass is a cached pass: it is not
 //! run, and it is `passed` with duration 0 and message `cached pass`. Every other selected gate
 //! runs its command over its uncached units. After the gates, when the working tree is clean

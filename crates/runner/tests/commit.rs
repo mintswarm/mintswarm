@@ -189,7 +189,7 @@ impl Fixture {
         fs::read_to_string(self.repo.join(name)).expect("a readable file")
     }
 
-    /// `tool commit ARGS` in `dir`, with the bee config.
+    /// `tool commit --worktree . ARGS` in `dir`, with the bee config.
     fn tool_in(&self, dir: &Path, args: &[&str]) -> Output {
         self.tool_with(dir, args, &self.dir().join("bee-app.json"))
     }
@@ -198,7 +198,7 @@ impl Fixture {
         self.tool_in(&self.repo, args)
     }
 
-    /// `tool commit ARGS` in `dir`, with `MSW_APP_CONFIG` set to `bee`.
+    /// `tool commit --worktree . ARGS` in `dir`, with `MSW_APP_CONFIG` set to `bee`.
     fn tool_with(&self, dir: &Path, args: &[&str], bee: &Path) -> Output {
         let mut command = Command::new(BIN);
         self.clear(&mut command);

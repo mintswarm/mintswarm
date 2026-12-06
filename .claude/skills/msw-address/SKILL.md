@@ -12,7 +12,7 @@ Run:
 bash .claude/skills/msw-address/address.sh ISSUE SLUG ROUND TITLE ADDRESS [--force-with-lease=SHA] [--workflows-write]
 ```
 
-Fetches the work branch, mints one bee token and runs `tool address ROUND` from the job's worktree (Session procedure, "Address round (address)"; `.mintswarm/dogfood/README.md`, "Address"). ADDRESS is the address round's saved document or transcript. After a rebase round, pass `--force-with-lease=<sha the branch has on GitHub>`; without it address never forces. Then it runs the dependency-inputs step. A failed round is resumed by invoking the skill again.
+Fetches the work branch, mints one bee token and runs `tool address --worktree . ROUND` from the job's worktree (Session procedure, "Address round (address)"; `.mintswarm/dogfood/README.md`, "Address"). ADDRESS is the address round's saved document or transcript. After a rebase round, pass `--force-with-lease=<sha the branch has on GitHub>`; without it address never forces. Then it runs the dependency-inputs step. A failed round is resumed by invoking the skill again.
 
 **Refusals:** `no-job-dir`. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
 

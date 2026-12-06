@@ -753,7 +753,7 @@ def merge(keeper: Keeper, pr: int, sha: str, title: str) -> dict:
 
 
 def fact_command(args: list) -> list:
-    """The seam: $MSW_RUST_BIN tool fact ARGS when MSW_RUST_BIN is set, else runner-at-base.sh fact ARGS."""
+    """The seam: `$MSW_RUST_BIN tool fact ...` with ARGS when MSW_RUST_BIN is set, else `runner-at-base.sh fact ...`."""
     rust = os.environ.get("MSW_RUST_BIN")
     if rust:
         return [rust, "tool", "fact"] + args

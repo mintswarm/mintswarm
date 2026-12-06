@@ -1,4 +1,4 @@
-//! `mintswarm-runner tool gate-paths --setup FILE --location DIR` in temporary git repositories,
+//! `mintswarm-runner tool gate-paths --worktree DIR --setup FILE --location DIR` in temporary git repositories,
 //! with an untracked setup file whose locations are at `.mintswarm`: findings from the config in
 //! the working tree and the scripts at `HEAD` on stdout with exit 1, exit 0 with an empty stdout
 //! when there are none, uncommitted config edits seen and uncommitted script edits unseen, the

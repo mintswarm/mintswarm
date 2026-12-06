@@ -257,8 +257,8 @@ msw_keeper_comment_at() {
     msw_keeper api -X POST "repos/{owner}/{repo}/issues/$1/comments" -F "body=@$2" --jq '.html_url + " " + .created_at'
 }
 
-# msw_fact SUBCOMMAND ARGS...: records a fact with `mintswarm-runner tool fact [--worktree DIR]
-# SUBCOMMAND --repo <repo> ARGS`, built at the work branch (docs/architecture/metrics.md, "Who
+# msw_fact SUBCOMMAND ARGS...: records a fact with `mintswarm-runner tool fact`, then
+# SUBCOMMAND, `--repo <repo>` and ARGS, built at the work branch (docs/architecture/metrics.md, "Who
 # records what"). For `root` and `append`, which read the issue, it adds `--worktree <main
 # checkout>` before the subcommand and `--base <origin/work branch>` after it, and mints a bee token
 # with issues read into MSW_TOKEN; `request` and `decision` read only the journal and take no

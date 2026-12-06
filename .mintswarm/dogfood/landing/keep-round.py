@@ -120,7 +120,7 @@ again fails.
 
 Session sequence. report-gates.py's docstring numbers the runner's steps in
 every gates round (1 --check, 2 --clean, 3 write inputs/gates.json, 4
-dispatch gates and save gates.md, 5 tool run-gates --verdict, 6 tool
+dispatch gates and save gates.md, 5 tool run-gates --worktree . --verdict, 6 tool
 report-gates). The dogfooding session adds:
 
 - Gates round N is kept with `keep-round.py gates N --head SHA --rounds
@@ -144,7 +144,7 @@ report-gates). The dogfooding session adds:
   never read that copy.
 
 run-gates.py and report-gates.py are unchanged by this: the verdict of a
-round is still tool run-gates --verdict while the round runs, and the kept
+round is still tool run-gates --worktree . --verdict while the round runs, and the kept
 copies are read later by `mintswarm-runner tool landing-facts assemble`,
 run as `runner-at-base.sh landing-facts --worktree . assemble`.
 

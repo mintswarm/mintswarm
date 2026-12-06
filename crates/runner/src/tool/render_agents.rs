@@ -1,4 +1,4 @@
-//! `mintswarm-runner tool render-agents [--check]`, the port of
+//! `mintswarm-runner tool render-agents --worktree DIR [--check]`, the port of
 //! `.mintswarm/dogfood/render-agents.py`.
 //!
 //! It renders every stage under `.mintswarm/stages/` of the job's worktree (`README.md`

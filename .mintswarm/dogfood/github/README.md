@@ -305,7 +305,7 @@ msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --
 
 The body file is written as step 2 says: the session saves the implement reply first, renders the handoff's verification rows from that saved handoff onto the PR description, and passes the same saved handoff to `--handoff`. When the change touches `.github/workflows/`, add `"workflows":"write"` to the token and `--workflows-write`; with external steps (step 8), add `--refs`. Then run the dependency-inputs step, which ship neither produces nor reads. Steps 1, 2 and 12 stay the forms for pushes, PRs and state writes outside ship and address. A ship that fails on authentication is rerun with a freshly minted token and resumes at the failed step.
 
-**Address round (address):** each address round's commit, review inputs, push, `Address round N` artefact and `in review` state are one `tool address N` run (`.mintswarm/dogfood/README.md`, "Address"). After `git fetch origin <work branch>`, with the job worktree as the working directory and the round's staged work in its index, run it through the work-branch checkout's runner-at-base.sh, with one token:
+**Address round (address):** each address round's commit, review inputs, push, `Address round N` artefact and `in review` state are one `tool address --worktree . N` run (`.mintswarm/dogfood/README.md`, "Address"). After `git fetch origin <work branch>`, with the job worktree as the working directory and the round's staged work in its index, run it through the work-branch checkout's runner-at-base.sh, with one token:
 
 ```
 MSW_TOKEN="$(<work-branch checkout>/.mintswarm/dogfood/github/mint-token.sh token '{"contents":"write","pull_requests":"write","issues":"write"}')" \
@@ -354,7 +354,7 @@ For each record it copies the one document the record lists, checked against the
    bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh frontmatter render .mintswarm/job/outputs/handoff.md --key verification >><file>
    ```
 
-   The handoff's prose holds no verification table, so the rows reach people only through this section. The same saved handoff is the file passed to `tool ship --handoff` (First push).
+   The handoff's prose holds no verification table, so the rows reach people only through this section. The same saved handoff is the file passed to `tool ship --worktree . --handoff` (First push).
 
    The tool prints the PR's number. A rerun for a branch that already has an open PR opens no second one: it labels that PR and prints its number. It records `pr_opened` for the issue, its item read with the repository config at `--config-commit`, through `project-setup.yaml`; exit 2 after the number names a PR that is open with the fact not recorded, which the session reports, opening nothing again.
 3. **Request review:** `request-review.py <number> --branch mintswarm/<id>-<slug> --base <base commit>`. The reviewers are the code owners it chooses: one user code owner for each approval group of the paths the PR changes, as few as cover them all, from CODEOWNERS at the base. GitHub requests team code owners itself.
@@ -490,7 +490,7 @@ For each record it copies the one document the record lists, checked against the
     - any other decision given in the session, plan, design, decomposition and landing approvals and `round_cap` answers (`continue` or `accept`), with `tool fact decision`, before acting on it;
     - an `intervention` when it relays a steer, overrules an assumption or relays a human review, and `picked_up` at an item's first dispatch;
     - `regression_linked` at triage;
-    - the root of a `Refs` issue, with `tool fact root --outcome merged`, when it closes after its external steps (step 8).
+    - the root of a `Refs` issue, with `tool fact --worktree . root --outcome merged`, when it closes after its external steps (step 8).
 
     A design approval package and the decomposition package of step 11, item 4, are followed by the `msw-package-request` skill with the package's URL; the skills of steps 4, 13 and 14 record their own facts. A dispatch the session did not record leaves its decision on a placeholder run, `unrecorded-<stage>`, with the gap `run_unrecorded`.
 

@@ -3,7 +3,7 @@
 
     project-setup.py work-branch    print the work branch
     project-setup.py diff-check     git diff --check origin/<work branch>...HEAD
-    project-setup.py packs-check    mintswarm-runner tool guideline-pack check --base origin/<work branch>
+    project-setup.py packs-check    mintswarm-runner tool guideline-pack --worktree . check --base origin/<work branch>
 
 The setup is project-setup.yaml beside this script, read from the checkout
 and never at a ref, with `yq -o=json . FILE`. It stands in for the project

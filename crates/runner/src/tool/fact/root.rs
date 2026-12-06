@@ -1,5 +1,5 @@
 //! `mintswarm-runner tool fact --worktree DIR root`: the writer of an item's root span, from the issue's
-//! creation to its landing, and `tool fact append --repo --issue --base`, which fills a fact's
+//! creation to its landing, and `tool fact --worktree DIR append --repo --issue --base`, which fills a fact's
 //! `item` from the issue. Both read the issue through GitHub with the token in `MSW_TOKEN`, and
 //! the config at `--base`, through [`item`].
 //!
@@ -182,7 +182,7 @@ fn write_root(
     write_all(&[fact], dir, origin, clock)
 }
 
-/// Runs `tool fact append --repo ...` on `argv`, the arguments after `append`.
+/// Runs `tool fact --worktree DIR append --repo ...` on `argv`, the arguments after `append`.
 #[allow(
     clippy::too_many_arguments,
     reason = "plain append's inputs and the tracker it reads"

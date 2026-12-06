@@ -50,7 +50,7 @@ use crate::py::{repr, repr_str};
 pub use rounds::{KeptRounds, RoundEntry};
 
 /// The usage line, appended to the argument refusals.
-pub const USAGE: &str = "usage: mintswarm-runner tool landing-facts assemble --responses DIR \
+pub const USAGE: &str = "usage: mintswarm-runner tool landing-facts --worktree DIR assemble --responses DIR \
                          --pr N --issue N --head REF --base REF --approver LOGIN \
                          --approved-at TIME [--approval-url URL] [--approval-id ID] \
                          [--decision PATH] [--kickoff-floor PATH] [--assessment PATH] \

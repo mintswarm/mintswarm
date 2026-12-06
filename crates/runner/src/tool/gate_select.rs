@@ -229,7 +229,7 @@ pub(super) struct Local {
 /// `cwd`, in diff mode: the config read at `HEAD`, the declarations at the merge base, and, when
 /// they need it, the member graph `cargo metadata` gives at the top of the worktree, as it stands.
 /// With `cache`, the gate result cache directory, the passes recorded there are looked up and
-/// marked as `tool gate-select --cache` does; without it, nothing is. This is
+/// marked as `tool gate-select --worktree DIR --cache` does; without it, nothing is. This is
 /// [`super::run_gates`]' local selection.
 pub(super) fn local(cwd: &Path, base: &str, cache: Option<&Path>) -> Result<Local, Unusable> {
     let repo = open(cwd)?;

@@ -3106,7 +3106,7 @@ journal_keys() {
   cat "$fact_journal"/*.jsonl 2>/dev/null | jq -c '(.resourceLogs[]?.scopeLogs[].logRecords[] | [.eventName] + [.attributes[].key]),
     (.resourceSpans[]?.scopeSpans[].spans[] | [.name] + [.attributes[].key])'
 }
-# real_fact ARGS...: the real binary's tool fact ARGS on the sandbox journal (MSW_IMPL=rust only)
+# real_fact ARGS...: the real binary's `tool fact` with ARGS on the sandbox journal (MSW_IMPL=rust only)
 real_fact() { "$real_runner" tool fact "$@" >/dev/null; }
 # seed_started ISSUE RUN STAGE TIME_NS and seed_confidence ISSUE JUDGE TIME_NS: real lines for issue ISSUE
 fact_item() { jq -nc --argjson n "$1" '{"mintswarm.item.tracker": "github.com", "mintswarm.item.repository": "mintswarm/mintswarm",

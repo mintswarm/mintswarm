@@ -2,7 +2,7 @@
 # keep.sh ISSUE SLUG [--no-address] : keeps the job's current review round, as the next review-K,
 #   at the worktree's HEAD, with tool keep-round, into the runner-state rounds directory
 #   ($XDG_STATE_HOME, or $HOME/.local/state, then mintswarm/jobs/mintswarm-<issue>-<slug>/rounds).
-#   The gates rounds are kept by tool ship and tool address with --local-gates.
+#   The gates rounds are kept by tool ship and tool address when they run with --local-gates.
 # Refuses no-job-dir.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
