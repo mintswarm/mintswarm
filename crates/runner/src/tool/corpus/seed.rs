@@ -131,7 +131,7 @@ struct Args {
 }
 
 /// Whether `stage` matches `[a-z][a-z0-9-]*`.
-fn stage_name(stage: &str) -> bool {
+pub(crate) fn stage_name(stage: &str) -> bool {
     let mut chars = stage.chars();
     chars.next().is_some_and(|c| c.is_ascii_lowercase())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
@@ -202,7 +202,7 @@ pub fn run(
 
 /// The marks a seed row shows for an item of `item_type` on a tracker of `role`; a Decision's
 /// state is not stored.
-fn marks(item_type: Option<ItemType>, role: TrackerRole) -> Marks {
+pub(crate) fn marks(item_type: Option<ItemType>, role: TrackerRole) -> Marks {
     Marks {
         ungroomed: item_type == Some(ItemType::Idea),
         decision: (item_type == Some(ItemType::Decision)).then_some(None),

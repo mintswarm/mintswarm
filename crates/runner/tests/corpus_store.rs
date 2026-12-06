@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use mintswarm_domain::corpus::{Document, DocumentKey, Fields, ItemState, ItemType, Marks, Part};
 use mintswarm_domain::ids::{IssueNumber, TrackerKey};
 use mintswarm_domain::project::TrackerRole;
-use mintswarm_runner::corpus::apply::{Applied, Change, Edge, EdgeKind, ItemRecord};
+use mintswarm_runner::corpus::apply::{Applied, Change, CommentMeta, Edge, EdgeKind, ItemRecord};
 use mintswarm_runner::corpus::embed::{EmbedError, Embedder, ModelId, normalise};
 use mintswarm_runner::corpus::lexical::{
     Filters, LEXICAL_TOP, LexicalHit, StateFilter, match_expression,
@@ -20,7 +20,7 @@ use mintswarm_runner::corpus::lexical::{
 use mintswarm_runner::corpus::search::SearchHit;
 use mintswarm_runner::corpus::source::StoredView;
 use mintswarm_runner::corpus::store::{
-    CorpusError, CorpusReader, CorpusWriter, SourceKind, stored_source,
+    CorpusError, CorpusReader, CorpusWriter, SCHEMA_VERSION, SourceKind, stored_source,
 };
 use mintswarm_runner::corpus::stored::{AuthorRow, sha256_hex, sort_edges};
 use mintswarm_runner::corpus::trackers::SyncedTracker;
@@ -79,6 +79,7 @@ fn upsert(seq: i64, key: &str, number: u64, part: Part, fields: Fields, text: &s
             fields,
             marks: Marks::default(),
         },
+        comment: None,
     }
 }
 
@@ -598,13 +599,87 @@ fn other_schema_version_rebuilds_empty() {
             err,
             CorpusError::SchemaMismatch {
                 found: 0,
-                expected: 2
+                expected: SCHEMA_VERSION
             }
         ),
         "{err:?}"
     );
     let writer = CorpusWriter::open(tmp.path(), SourceKind::GitHub).unwrap();
     assert_empty(tmp.path(), &writer, "github");
+}
+
+#[test]
+fn a_schema_version_2_file_rebuilds_empty() {
+    let tmp = filled();
+    raw(tmp.path())
+        .execute("UPDATE meta SET schema_version = 2", [])
+        .unwrap();
+    assert!(matches!(
+        CorpusReader::open(tmp.path()),
+        Err(CorpusError::SchemaMismatch { found: 2, .. })
+    ));
+    let writer = CorpusWriter::open(tmp.path(), SourceKind::GitHub).unwrap();
+    assert_empty(tmp.path(), &writer, "github");
+}
+
+#[test]
+fn an_upsert_stores_a_comment_author_and_time() {
+    let (tmp, mut writer) = writer();
+    writer
+        .apply(&item(1, TRACKER, 7, open_fields("Seven")))
+        .unwrap();
+    writer
+        .apply(&upsert_item(2, TRACKER, 7, open_fields("Seven"), "apples"))
+        .unwrap();
+    let comment = match upsert(
+        3,
+        TRACKER,
+        7,
+        Part::Comment(5),
+        open_fields("Seven"),
+        "pears",
+    ) {
+        Change::Upsert { seq, document, .. } => Change::Upsert {
+            seq,
+            document,
+            comment: Some(CommentMeta {
+                author: "Maintainer".to_owned(),
+                created_at: "2026-12-02T10:00:00Z".to_owned(),
+            }),
+        },
+        _ => unreachable!(),
+    };
+    writer.apply(&comment).unwrap();
+    let meta = |part: &str| -> (Option<String>, Option<String>) {
+        raw(tmp.path())
+            .query_row(
+                "SELECT author, created_at FROM documents WHERE part = ?1",
+                [part],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        meta("comment:5"),
+        (
+            Some("Maintainer".to_owned()),
+            Some("2026-12-02T10:00:00Z".to_owned())
+        )
+    );
+    assert_eq!(meta("item"), (None, None));
+
+    // a later upsert without the meta clears it, as it replaces the whole row
+    writer
+        .apply(&upsert(
+            4,
+            TRACKER,
+            7,
+            Part::Comment(5),
+            open_fields("Seven"),
+            "plums",
+        ))
+        .unwrap();
+    assert_eq!(meta("comment:5"), (None, None));
 }
 
 #[test]
@@ -1545,6 +1620,7 @@ fn stored_reads_give_back_what_apply_wrote() {
         .apply(&Change::Upsert {
             seq: 2,
             document: document.clone(),
+            comment: None,
         })
         .unwrap();
     writer

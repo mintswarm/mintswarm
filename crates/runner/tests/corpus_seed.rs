@@ -220,10 +220,11 @@ impl Item {
                 edges,
             },
         }];
-        changes.extend(
-            docs.into_iter()
-                .map(|document| Change::Upsert { seq: 0, document }),
-        );
+        changes.extend(docs.into_iter().map(|document| Change::Upsert {
+            seq: 0,
+            document,
+            comment: None,
+        }));
         changes
     }
 }
@@ -232,7 +233,13 @@ impl Item {
 fn numbered(change: Change, seq: i64) -> Change {
     match change {
         Change::Item { item, .. } => Change::Item { seq, item },
-        Change::Upsert { document, .. } => Change::Upsert { seq, document },
+        Change::Upsert {
+            document, comment, ..
+        } => Change::Upsert {
+            seq,
+            document,
+            comment,
+        },
         Change::Tombstone { key, .. } => Change::Tombstone { seq, key },
     }
 }

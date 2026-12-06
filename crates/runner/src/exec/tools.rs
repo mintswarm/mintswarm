@@ -1,12 +1,16 @@
-//! The per-attempt tool directory, design §8 "Read tools for stages": `msw-attempt-<id>/` in the
-//! system temp directory, mode 0700, holding the `msw-vcs` client and the Unix socket `s`, mode
-//! 0600, that a server thread answers on. The directory is the stage's `PATH` entry; the client
-//! finds the socket next to its own executable, so no environment variable or argument given to
-//! the stage names the runner directory or the store.
+//! The per-attempt tool directory, design §8 "Read tools for stages" and design #848 §11:
+//! `msw-attempt-<id>/` in the system temp directory, mode 0700, holding the clients of
+//! [`CLIENTS`], `msw-vcs` and `msw-tracker`, and the Unix socket `s`, mode 0600, that one server
+//! thread answers both on. The directory is the stage's `PATH` entry; a client finds the socket
+//! next to its own executable and names its tool in each request ([`wire`]), so no environment
+//! variable or argument given to the stage names the runner directory, the store or the corpus.
 //!
-//! The server is scoped to the job: it runs the same pipeline as `mintswarm-runner tool msw-vcs`
-//! ([`crate::tool::msw_vcs`]) over the job's base and head, and passes every request to a
-//! [`RequestSink`]. [`ToolDir`] holds an exclusive `flock` on the directory while it lives and
+//! The server is scoped to the job. An `msw-vcs` request runs the same pipeline as
+//! `mintswarm-runner tool msw-vcs` ([`crate::tool::msw_vcs`]) over the job's base and head; an
+//! `msw-tracker` request runs [`crate::tool::msw_tracker::call`] over the corpus of the
+//! [`TrackerJob`], with one embedder opened on the first search and kept for the attempt. Every
+//! request goes to a [`RequestSink`], a tracker request with the facts its served-results log
+//! line needs; [`crate::tool::msw_tracker::log::TrackerLog`] is the sink that writes that log. [`ToolDir`] holds an exclusive `flock` on the directory while it lives and
 //! removes the directory when it is closed or dropped; [`sweep`] removes those whose lock no
 //! process holds, the ones a killed runner left behind.
 
@@ -29,16 +33,19 @@ use mintswarm_domain::vcs::Vcs;
 use rustix::fs::{FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
 
+use crate::corpus::embed::Embedder;
 use crate::exec::git::GitError;
+use crate::tool::msw_tracker::{self, Facts, LazyEmbedder};
 use crate::tool::msw_vcs::args::{self, Fail};
 use crate::tool::msw_vcs::{JobScope, Setup, execute};
-use wire::Reply;
+use wire::{Reply, Tool};
 
 /// The prefix of a tool directory's name.
 pub const PREFIX: &str = "msw-attempt-";
 
-/// The client's name in the tool directory.
-pub const CLIENT: &str = "msw-vcs";
+/// The clients' names in the tool directory, each copied from the directory of the same name's
+/// binary.
+pub const CLIENTS: [&str; 2] = [Tool::Vcs.name(), Tool::Tracker.name()];
 
 /// The socket's name in the tool directory.
 pub const SOCKET: &str = "s";
@@ -67,14 +74,31 @@ const SUN_PATH: usize = 104;
 const SUN_PATH: usize = 108;
 
 /// One request the server answered, for the executor to record.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RequestRecord {
     /// The attempt whose stage made it.
     pub attempt: String,
+    /// The tool it called.
+    pub tool: Tool,
     /// Its arguments, as given.
     pub argv: Vec<Vec<u8>>,
     /// The exit code it got.
     pub exit: u8,
+    /// For an `msw-tracker` request, what its served-results log line records.
+    pub tracker: Option<Facts>,
+    /// For an `msw-tracker` view, the exact stdout it got.
+    pub stdout: Option<Vec<u8>>,
+}
+
+/// Opens the embedder of a corpus directory, or says why it cannot.
+pub type OpenEmbedder = dyn Fn(&Path) -> Result<Box<dyn Embedder>, String> + Send + Sync;
+
+/// The corpus an attempt's `msw-tracker` serves.
+pub struct TrackerJob {
+    /// The corpus directory: the runner directory, or the session's corpus directory.
+    pub corpus_dir: PathBuf,
+    /// Opens its embedder: `corpus::embed::model_dir::open` in the runner.
+    pub embedder: Box<OpenEmbedder>,
 }
 
 /// Where the server passes every request, refused and failed ones included.
@@ -148,16 +172,18 @@ impl std::fmt::Debug for ToolDir {
 }
 
 impl ToolDir {
-    /// Create `<temp_dir>/msw-attempt-<attempt>` with mode 0700, copy `client` into it as
-    /// `msw-vcs` with mode 0755, bind the socket `s` with mode 0600 and serve the job of `base`
-    /// and `head` on it. The directory must not exist; a symlink in its place is refused too.
-    /// The directory is locked before anything is put in it, and held until it is removed.
+    /// Create `<temp_dir>/msw-attempt-<attempt>` with mode 0700, copy each of [`CLIENTS`] into
+    /// it from `clients_dir` with mode 0755, bind the socket `s` with mode 0600 and serve on it
+    /// the job of `base` and `head` and the corpus of `tracker`. The directory must not exist; a
+    /// symlink in its place is refused too. The directory is locked before anything is put in
+    /// it, and held until it is removed.
     pub fn create<V>(
         attempt: &str,
-        client: &Path,
+        clients_dir: &Path,
         vcs: Arc<V>,
         base: RevId,
         head: RevId,
+        tracker: TrackerJob,
         sink: Arc<dyn RequestSink>,
     ) -> Result<ToolDir, ToolError>
     where
@@ -184,7 +210,9 @@ impl ToolDir {
         std::fs::set_permissions(&path, Permissions::from_mode(0o700)).map_err(io_error(
             format!("cannot set the mode of {}", path.display()),
         ))?;
-        copy_client(client, &path.join(CLIENT))?;
+        for client in CLIENTS {
+            copy_client(&clients_dir.join(client), &path.join(client))?;
+        }
         let listener = UnixListener::bind(&socket)
             .map_err(io_error(format!("cannot bind {}", socket.display())))?;
         std::fs::set_permissions(&socket, Permissions::from_mode(0o600)).map_err(io_error(
@@ -203,9 +231,9 @@ impl ToolDir {
         let thread = {
             let shared = Arc::clone(&shared);
             std::thread::Builder::new()
-                .name(format!("msw-vcs-{attempt}"))
-                .spawn(move || serve(&listener, &shared, &*vcs, &*sink))
-                .map_err(io_error("cannot start the msw-vcs server".to_owned()))?
+                .name(format!("msw-tools-{attempt}"))
+                .spawn(move || serve(&listener, &shared, &*vcs, &tracker, &*sink))
+                .map_err(io_error("cannot start the read tools' server".to_owned()))?
         };
         made.keep();
         Ok(ToolDir {
@@ -336,11 +364,18 @@ fn copy_client(client: &Path, to: &Path) -> Result<(), ToolError> {
         .map_err(io_error(context()))
 }
 
-/// The server loop: one connection at a time, until stopped.
-fn serve<V>(listener: &UnixListener, shared: &Shared, vcs: &V, sink: &dyn RequestSink)
-where
+/// The server loop: one connection at a time, until stopped. The tracker's embedder is opened
+/// on the attempt's first search and kept.
+fn serve<V>(
+    listener: &UnixListener,
+    shared: &Shared,
+    vcs: &V,
+    tracker: &TrackerJob,
+    sink: &dyn RequestSink,
+) where
     V: Vcs<Error = GitError>,
 {
+    let mut embedder = LazyEmbedder::new(&*tracker.embedder);
     for stream in listener.incoming() {
         if shared.stop.load(Ordering::SeqCst) {
             return;
@@ -354,14 +389,32 @@ where
             continue;
         }
         // A client that stalls, disconnects or is killed mid-frame sent no request.
-        let Ok(argv) = wire::read_request(&mut stream) else {
+        let Ok((tool, argv)) = wire::read_request(&mut stream) else {
             continue;
         };
-        let reply = answer(&argv, shared, vcs);
+        let (reply, facts) = match tool {
+            Tool::Vcs => (answer(&argv, shared, vcs), None),
+            Tool::Tracker => {
+                let call = msw_tracker::call(&argv, &tracker.corpus_dir, &mut embedder);
+                let reply = Reply {
+                    exit: call.exit,
+                    stdout: call.stdout,
+                    stderr: call.stderr,
+                };
+                (reply, Some(call.facts))
+            }
+        };
+        let stdout = facts
+            .as_ref()
+            .filter(|facts| facts.view)
+            .map(|_| reply.stdout.clone());
         sink.record(&RequestRecord {
             attempt: shared.attempt.clone(),
+            tool,
             argv,
             exit: reply.exit,
+            tracker: facts,
+            stdout,
         });
         let _ = wire::write_reply(&mut stream, &reply);
     }

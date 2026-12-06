@@ -9,8 +9,11 @@ use std::sync::{Arc, Mutex};
 use mintswarm_domain::ids::{JobId, RepoKey, RevId};
 use tempfile::TempDir;
 
-use super::wire::{self, Reply};
-use super::{PREFIX, RequestRecord, RequestSink, ToolDir, ToolError, lock_new, sweep, try_lock};
+use super::wire::{self, Reply, Tool};
+use super::{
+    CLIENTS, PREFIX, RequestRecord, RequestSink, ToolDir, ToolError, TrackerJob, lock_new, sweep,
+    try_lock,
+};
 use crate::exec::git::tests::{fixture_command, fixture_git, git_probe, run_fixture, text};
 use crate::exec::git::{GitStore, job_head_ref, store_path};
 
@@ -97,23 +100,38 @@ impl Job {
         }
     }
 
-    /// A stand-in client to copy into the tool directory.
-    fn client(&self) -> PathBuf {
-        let client = self.dir.path().join("client");
-        std::fs::write(&client, "#!/bin/sh\nexit 0\n").unwrap();
-        client
+    /// A directory of stand-in clients to copy into the tool directory.
+    fn clients(&self) -> PathBuf {
+        let dir = self.dir.path().join("clients");
+        std::fs::create_dir_all(&dir).unwrap();
+        for client in CLIENTS {
+            std::fs::write(dir.join(client), "#!/bin/sh\nexit 0\n").unwrap();
+        }
+        dir
     }
 
-    fn tools(&self, attempt: &str, sink: Arc<dyn RequestSink>) -> ToolDir {
+    /// A tracker job over a corpus directory that holds no corpus, whose embedder never opens.
+    fn tracker(&self) -> TrackerJob {
+        TrackerJob {
+            corpus_dir: self.dir.path().join("no-corpus"),
+            embedder: Box::new(|_| Err("no model".to_owned())),
+        }
+    }
+
+    fn create(&self, attempt: &str, sink: Arc<dyn RequestSink>) -> Result<ToolDir, ToolError> {
         ToolDir::create(
-            &unique(attempt),
-            &self.client(),
+            attempt,
+            &self.clients(),
             Arc::clone(&self.store),
             self.base.clone(),
             self.head.clone(),
+            self.tracker(),
             sink,
         )
-        .unwrap()
+    }
+
+    fn tools(&self, attempt: &str, sink: Arc<dyn RequestSink>) -> ToolDir {
+        self.create(&unique(attempt), sink).unwrap()
     }
 }
 
@@ -136,9 +154,13 @@ fn nowhere() -> Arc<dyn RequestSink> {
     Arc::new(Memory::default())
 }
 
-fn call(tools: &ToolDir, args: &[&str]) -> Reply {
+fn call_tool(tools: &ToolDir, tool: Tool, args: &[&str]) -> Reply {
     let argv: Vec<Vec<u8>> = args.iter().map(|arg| arg.as_bytes().to_vec()).collect();
-    wire::call(&tools.path().join("s"), &argv).unwrap()
+    wire::call(&tools.path().join("s"), tool, &argv).unwrap()
+}
+
+fn call(tools: &ToolDir, args: &[&str]) -> Reply {
+    call_tool(tools, Tool::Vcs, args)
 }
 
 fn mode(path: &Path) -> u32 {
@@ -157,6 +179,7 @@ fn directory_socket_and_client_have_their_modes() {
     assert_eq!(dir.parent().unwrap(), std::env::temp_dir());
     assert_eq!(mode(&dir), 0o700);
     assert_eq!(mode(&dir.join("msw-vcs")), 0o755);
+    assert_eq!(mode(&dir.join("msw-tracker")), 0o755);
     assert_eq!(mode(&dir.join("s")), 0o600);
     let socket = std::fs::symlink_metadata(dir.join("s")).unwrap();
     assert!(socket.file_type().is_socket());
@@ -165,7 +188,7 @@ fn directory_socket_and_client_have_their_modes() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names, ["msw-vcs", "s"]);
+    assert_eq!(names, ["msw-tracker", "msw-vcs", "s"]);
     tools.close().unwrap();
     assert!(!dir.exists());
 }
@@ -173,16 +196,7 @@ fn directory_socket_and_client_have_their_modes() {
 #[test]
 fn unsafe_and_overlong_ids_are_refused() {
     let job = Job::new();
-    let create = |attempt: &str| {
-        ToolDir::create(
-            attempt,
-            &job.client(),
-            Arc::clone(&job.store),
-            job.base.clone(),
-            job.head.clone(),
-            nowhere(),
-        )
-    };
+    let create = |attempt: &str| job.create(attempt, nowhere());
     for attempt in ["", ".hidden", "a/b", "a\0b", ".."] {
         assert!(
             matches!(create(attempt), Err(ToolError::AttemptId(_))),
@@ -201,16 +215,7 @@ fn unsafe_and_overlong_ids_are_refused() {
 #[test]
 fn an_existing_directory_or_symlink_is_refused_and_kept() {
     let job = Job::new();
-    let create = |attempt: &str| {
-        ToolDir::create(
-            attempt,
-            &job.client(),
-            Arc::clone(&job.store),
-            job.base.clone(),
-            job.head.clone(),
-            nowhere(),
-        )
-    };
+    let create = |attempt: &str| job.create(attempt, nowhere());
     let attempt = unique("precreated");
     let dir = std::env::temp_dir().join(format!("{PREFIX}{attempt}"));
     std::fs::create_dir(&dir).unwrap();
@@ -257,7 +262,7 @@ fn a_killed_stage_or_client_leaves_nothing() {
 
     // a client that dies mid-frame: half a request, then the connection drops
     let mut frame = Vec::new();
-    wire::write_request(&mut frame, &[b"log".to_vec()]).unwrap();
+    wire::write_request(&mut frame, Tool::Vcs, &[b"log".to_vec()]).unwrap();
     {
         let mut stream = UnixStream::connect(dir.join("s")).unwrap();
         std::io::Write::write_all(&mut stream, &frame[..frame.len() - 1]).unwrap();
@@ -398,11 +403,47 @@ fn every_request_reaches_the_sink_in_order() {
         .zip([0, 2, 3, 2])
         .map(|(args, exit)| RequestRecord {
             attempt: attempt.clone(),
+            tool: Tool::Vcs,
             argv: args.iter().map(|arg| arg.as_bytes().to_vec()).collect(),
             exit,
+            tracker: None,
+            stdout: None,
         })
         .collect();
     assert_eq!(records, expected);
+}
+
+#[test]
+fn a_tracker_request_is_answered_and_reaches_the_sink() {
+    let job = Job::new();
+    let sink = Arc::new(Memory::default());
+    let tools = job.tools("tracker", Arc::clone(&sink) as Arc<dyn RequestSink>);
+    let reply = call_tool(&tools, Tool::Tracker, &["view", "7"]);
+    // the job's corpus directory holds no corpus: a set-up error
+    assert_eq!(reply.exit, 4);
+    assert!(reply.stdout.is_empty());
+    let stderr = String::from_utf8(reply.stderr).unwrap();
+    assert!(stderr.starts_with("msw-tracker: "), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1);
+    assert_eq!(call_tool(&tools, Tool::Tracker, &["search"]).exit, 2);
+    // the vcs tool still answers on the same socket
+    assert_eq!(call(&tools, &["log"]).exit, 0);
+
+    let records = sink.0.lock().unwrap().clone();
+    let tools_called: Vec<(Tool, u8)> = records.iter().map(|r| (r.tool, r.exit)).collect();
+    assert_eq!(
+        tools_called,
+        [(Tool::Tracker, 4), (Tool::Tracker, 2), (Tool::Vcs, 0)]
+    );
+    let view = records[0].tracker.clone().unwrap();
+    assert!(view.view);
+    assert_eq!(view.corpus, None);
+    assert_eq!(records[0].stdout, Some(Vec::new()));
+    assert_eq!(records[0].attempt, unique("tracker"));
+    let usage = records[1].tracker.clone().unwrap();
+    assert!(!usage.view);
+    assert_eq!(records[1].stdout, None);
+    assert_eq!(records[2].tracker, None);
 }
 
 #[test]
