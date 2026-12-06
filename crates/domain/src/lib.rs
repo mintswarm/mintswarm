@@ -16,6 +16,7 @@ pub mod facts;
 pub mod field;
 pub mod frontmatter;
 pub mod glossary;
+pub mod handoff;
 pub mod hosting;
 pub mod ids;
 pub mod item_dag;
@@ -34,6 +35,7 @@ pub mod queue;
 pub mod records;
 pub mod related;
 pub mod retry;
+pub mod review;
 pub mod role;
 pub mod scale;
 pub mod setup;
@@ -50,12 +52,14 @@ pub use artefact::ArtefactKind;
 pub use assessment::{AssessmentData, AssessmentEnvelope, LandingData};
 pub use decomposition::{ChildKind, DecompositionChild, DecompositionData};
 pub use frontmatter::{Frontmatter, FrontmatterError, Header, KindFrontmatter, NoData, read_kind};
+pub use handoff::{HandoffData, VerificationRow};
 pub use plan::{Assumption, Dependency, Footprint, PlanData};
 pub use question::{
     Question, QuestionKind, QuestionOption, QuestionShape, QuestionViolation, Recommendation,
     Reference, ReferenceKind,
 };
 pub use related::{RelatedData, RelatedItem, Relation};
+pub use review::{AddressData, Finding, FindingResponse, Response, ReviewData, Severity};
 pub use scale::SizeJudgement;
 
 /// Test fixtures exported to other crates' tests, behind the `test-fixtures` feature.
