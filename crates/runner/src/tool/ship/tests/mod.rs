@@ -7,12 +7,16 @@
 use std::ffi::OsString;
 
 use mintswarm_config::SETUP_FILE;
+use mintswarm_domain::ArtefactKind;
+use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::time::format_utc_seconds;
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::test_fixtures::writes::{ARTIFACT_CREATED, ARTIFACT_UPDATED, REFUSED};
+use mintswarm_rules::render::artefact::name;
 use serde_json::{Value, json};
 
 use super::{closing_line, pipeline_state, run_with, steps};
+use crate::tool::artefact::PIPELINE_STATE;
 use crate::tool::composite::tests::{
     ADA, BOT, BRANCH, HANDOFF, Job, NOW, REVIEW, Ran, TITLE, artefacts, assert_exit, body, config,
     issue, methods_and_paths, transcript,
@@ -24,6 +28,7 @@ const PULLS_PATH: &str = "/repos/acme/widgets/pulls";
 const LIST_PATH: &str = "/repos/acme/widgets/issues/1/artifacts?per_page=100&page=1";
 const ARTIFACTS_PATH: &str = "/repos/acme/widgets/issues/1/artifacts";
 const STATE_PATH: &str = "/repos/acme/widgets/issues/1/artifacts/1";
+const HANDOFF_PATH: &str = "/repos/acme/widgets/issues/1/artifacts/2";
 const ISSUE_PATH: &str = "/repos/acme/widgets/issues/1";
 const LABELS_PATH: &str = "/repos/acme/widgets/issues/1/labels";
 const CREATED_PULL: &str =
@@ -103,9 +108,20 @@ fn open_pull() -> String {
     .to_string()
 }
 
+/// The handoff artefact's rendered name on issue 1, round 1.
+pub(crate) fn handoff_name() -> String {
+    name(ArtefactKind::Handoff, &IssueNumber(1), 1)
+}
+
+/// GitHub's answer to reading the artefact `name` holding `body`.
+pub(crate) fn read_reply(name: &str, body: &str) -> String {
+    json!({ "artifact": { "name": name, "body": body } }).to_string()
+}
+
 /// Scripts the replies of a run from the `pr` step to the end, the PR opened when `opened`.
 pub(crate) fn script_from_pr(responder: &Responder, opened: bool) {
-    let both = artefacts(&["Pipeline state", "Handoff"]);
+    let handoff = handoff_name();
+    let both = artefacts(&[PIPELINE_STATE, &handoff]);
     if opened {
         responder.reply(200, "[]");
         responder.reply(201, CREATED_PULL);
@@ -114,17 +130,15 @@ pub(crate) fn script_from_pr(responder: &Responder, opened: bool) {
     }
     // the issue read for pr_opened
     responder.reply(200, issue(&["mintswarm"]));
-    // handoff-artefact
-    responder.reply(200, artefacts(&["Pipeline state"]));
+    // handoff-artefact: the list, the create, the list again and the read-back
+    responder.reply(200, artefacts(&[PIPELINE_STATE]));
     responder.reply(201, ARTIFACT_CREATED);
     responder.reply(200, both.clone());
+    responder.reply(200, read_reply(&handoff, HANDOFF));
     // pipeline-state
     responder.reply(200, open_pull());
     responder.reply(200, both.clone());
-    responder.reply(
-        200,
-        json!({ "artifact": { "name": "Pipeline state", "body": STATE } }).to_string(),
-    );
+    responder.reply(200, read_reply(PIPELINE_STATE, STATE));
     responder.reply(200, both.clone());
     responder.reply(200, ARTIFACT_UPDATED);
     responder.reply(200, both);
@@ -145,6 +159,7 @@ fn requests_from_pr(opened: bool) -> Vec<(String, String)> {
         ("GET", LIST_PATH),
         ("POST", ARTIFACTS_PATH),
         ("GET", LIST_PATH),
+        ("GET", HANDOFF_PATH),
         ("GET", LOOKUP_PATH),
         ("GET", LIST_PATH),
         ("GET", STATE_PATH),
@@ -249,9 +264,19 @@ async fn a_full_run_with_local_gates_takes_the_fourteen_steps_in_order() {
     assert_eq!(opened["base"], "master");
     assert_eq!(opened["title"], TITLE);
     assert_eq!(opened["body"], "The body.\n\nCloses #1\n");
-    assert_eq!(body(&requests[4])["name"], "Handoff");
+    assert_eq!(body(&requests[4])["name"], handoff_name());
+    assert_eq!(body(&requests[4])["body"], HANDOFF);
+    let binding = format!(
+        "step handoff-artefact: handoff {} 2 https://github.com/acme/widgets/issues/1/artifacts/2",
+        mintswarm_domain::digest::sha256_hex(HANDOFF.as_bytes())
+    );
+    assert!(
+        ran.stdout.lines().any(|line| line == binding),
+        "{}",
+        ran.stdout
+    );
     let date = format_utc_seconds(NOW);
-    let state = body(&requests[10]);
+    let state = body(&requests[11]);
     assert_eq!(
         state["body"],
         format!(
@@ -288,7 +313,7 @@ async fn without_local_gates_no_gate_runs() {
     assert!(!job.path(".mintswarm/job/outputs/gates.md").exists());
     assert!(!job.rounds().exists());
     assert!(
-        body(&responder.requests()[10])["body"]
+        body(&responder.requests()[11])["body"]
             .as_str()
             .is_some_and(|text| text.contains("gates left to CI; pushed; draft PR #42"))
     );

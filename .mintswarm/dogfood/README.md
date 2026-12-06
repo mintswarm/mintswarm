@@ -47,7 +47,7 @@ Ported tools:
 | `keep-round` | `landing/keep-round.py` | `mintswarm-runner tool keep-round` | `rust-test` |
 | `landing-facts` | `landing/collect-facts.py fetch`, `assemble` | `mintswarm-runner tool landing-facts fetch`, `mintswarm-runner tool landing-facts assemble` | `rust-test` |
 | `landing-floor` | `landing/floor.py` | `mintswarm-runner tool landing-floor` | `rust-test` |
-| `artefact`, `pr` | `bot-gh.sh api` (artefacts and PRs) | `mintswarm-runner tool artefact publish`, `mintswarm-runner tool pr open` | `rust-test` |
+| `artefact`, `pr` | `bot-gh.sh api` (artefacts and PRs) | `mintswarm-runner tool artefact publish` and `state`, `mintswarm-runner tool artefact-name`, `mintswarm-runner tool pr open` | `rust-test` |
 | `push` | `github/push.sh` | `mintswarm-runner tool push` | `rust-test` |
 | `field` | `github/msw-state.py set`, `github/msw-state.py short-title set` | `mintswarm-runner tool field` | `rust-test` |
 | `ship` | the session's ship wrapper | `mintswarm-runner tool ship` | `rust-test` |
@@ -106,12 +106,14 @@ The table maps every entry under `github/` to the subcommand that replaces it, w
 
 ## Artefacts and PRs
 
-`tool artefact publish` and `tool pr open` are the tracker writes, over `crates/github`, with no Python counterpart; the session calls them in place of `bot-gh.sh api` (`github/README.md`, "Session procedure", steps 2 and 5). Each reads its token from `MSW_TOKEN` only, a bee installation token the session mints, and never mints one; an empty one is no token. Each checks its arguments and files before it reads the token, and sends nothing before all of these pass. Neither runs a script.
+`tool artefact` and `tool pr open` are the tracker writes, over `crates/github`, with no Python counterpart; the session calls them in place of `bot-gh.sh api` (`github/README.md`, "Session procedure", steps 2 and 5), `tool artefact` only through `github/publish.sh`. Each reads its token from `MSW_TOKEN` only, a bee installation token the session mints, and never mints one; an empty one is no token. Each checks its arguments and files before it reads the token, and sends nothing before all of these pass. Neither runs a script.
 
-- `mintswarm-runner tool artefact publish --repo OWNER/NAME --issue N --name NAME --file PATH` publishes the UTF-8 text of PATH as the artefact named NAME on issue N: it updates the one artefact with that name, or creates it when there is none, and prints the artefact's URL. `MSW_TOKEN` needs `issues` write.
+- `mintswarm-runner tool artefact-name --kind KIND --issue N --round R` prints the name a KIND artefact of issue N carries at round R, `<Label> <issue> r<round>` from `crates/rules`' renderer, such as `Decision 850 r2`; KIND is an artefact kind by its serde name. It reads no file and sends nothing; an unknown kind, an issue or round that is not a positive decimal integer, or a missing or repeated flag exits 2 with one `artefact-name: ` line and nothing on stdout.
+- `mintswarm-runner tool artefact publish --repo OWNER/NAME --issue N --result PATH` publishes a saved output: PATH ends in `.result.json` and lists exactly one output, and the body is the bytes of the `.md` beside it, sent unchanged, whose sha256 must equal the output's. `--kind KIND --file PATH` in place of `--result` publishes an output no saver records, sending PATH's canonical form and binding its sha256. The artefact is named by the renderer `tool artefact-name` prints, its round counted per issue and kind: the issue's artefacts are listed once, a round already holding the bound canonical sha256 is reused with no write, and otherwise the artefact is created under the first rendered name no artefact carries; nothing is overwritten. A created artefact is read back by number, and on a canonical sha256 equal to the bound one the tool prints the binding line `<kind> <sha256> <number> <html_url>` and exits 0. A read-back that differs exits 1 with one `artefact: ` line naming both digests and the number, and nothing on stdout. `MSW_TOKEN` needs `issues` write.
+- `mintswarm-runner tool artefact state --repo OWNER/NAME --issue N --file PATH` creates or updates, in place, the issue's `Pipeline state` artefact, the one artefact named without a kind, with the UTF-8 text of PATH, and prints its URL.
 - `mintswarm-runner tool pr open --repo OWNER/NAME --head BRANCH --base BRANCH --title TITLE --body-file PATH --issue N --config-commit COMMIT [--labels NAMES]` opens a draft PR from the head branch into the base, with the title and the UTF-8 text of PATH as its body, adds the comma-separated labels, each trimmed of surrounding whitespace, and prints the PR's number alone. When the head already has an open PR, it opens none: it labels that one and prints its number. Both branches must be valid branch names and differ, and no label may be empty once trimmed. Then it reads issue N and records `pr_opened` for it in the fact journal, its item from the repository config at COMMIT, read through `project-setup.yaml` as `tool field` reads its mapping; a PR found open records the same fact id again. `MSW_TOKEN` needs `pull_requests` and `issues` write. `tool ship` records the same fact at its pr step, at the work branch's head.
 
-Both exit 0 on success, including a PR found open, and 2, with one `artefact: ` or `pr: ` line on stderr, on a usage error, an unreadable file, a missing token, an artefact name GitHub refuses (blank, or holding `:` or `,`) or that two artefacts carry, or any GitHub or transport failure. Neither has a verdict, so neither exits 1, but for `pr open` once the PR is open: a `pr_opened` it cannot record exits 2 with `PR #N is open but pr_opened was not recorded: …`.
+Both exit 0 on success, including a PR found open, and 2, with one `artefact: ` or `pr: ` line on stderr, on a usage error, an unreadable or inconsistent file or record, a missing token, a name that two artefacts carry, or any GitHub or transport failure. `tool artefact publish` exits 1 only on a read-back mismatch; `pr open` has no verdict and exits 1 only once the PR is open: a `pr_opened` it cannot record exits 2 with `PR #N is open but pr_opened was not recorded: …`.
 
 `tool field state set` records `state_changed` (from the value it replaced, `none` when the issue held no single state value: none, several, or one not among the options; to the value written) after a write that changed the state, and nothing when the value was already set; a write it cannot record exits 1 with `wrote VALUE but state_changed was not recorded: …`. Its `MSW_TOKEN` reads the issue too.
 
@@ -148,9 +150,9 @@ The steps, in order, with the names the record and the `step <name>: ` lines on 
 8. `keep-gates`: writes `outputs/gates.md` from the CTRF report and keeps the round under `--rounds` as the next `gates-K` at HEAD.
 9. `push`: `tool push` of the branch.
 10. `pr`: opens the draft PR, or finds the branch's open one.
-11. `handoff-artefact`: publishes the handoff as the `Handoff` artefact.
+11. `handoff-artefact`: publishes the handoff as the issue's `handoff` artefact through `tool artefact`'s core, from its result record when step 5 saved one and with its kind given otherwise, and prints the binding line in its step summary.
 12. `review-inputs`: moves `inputs/artefacts` to `held/`, and writes `inputs/diff.patch` from `msw-vcs diff --job`.
-13. `pipeline-state`: rewrites the first `**Status:** …;` of the `Pipeline state` artefact to `Reviewing, round 1 (PR #N);` and appends one history row dated today in UTC, unless it is there already.
+13. `pipeline-state`: rewrites the first `**Status:** …;` of the pipeline state artefact to `Reviewing, round 1 (PR #N);` and appends one history row dated today in UTC, unless it is there already.
 14. `state`: `tool field state set "in review"`.
 
 Steps 7 and 8 run only with `--local-gates`; without it they complete at once and the gates are left to CI.
@@ -187,7 +189,7 @@ The steps, in order, with the names the record and the `step <name>: ` lines on 
 6. `keep-gates`: writes `outputs/gates.md` from the CTRF report and keeps the round under `--rounds` as the next `gates-K` at HEAD.
 7. `vcs-json`: writes `inputs/vcs.json` with the merge base of HEAD and `origin/<work branch>`.
 8. `push`: `tool push` of the branch, with `--force-with-lease=SHA` when it is given, and no force otherwise.
-9. `address-artefact`: publishes the address document as the `Address round N` artefact.
+9. `address-artefact`: publishes the address document as the issue's `address` artefact through `tool artefact`'s core, from its result record when step 3 saved one and with its kind given otherwise, its round counted per issue and kind, and prints the binding line in its step summary.
 10. `review-inputs`: writes `inputs/diff.patch` from `msw-vcs diff --job`, and copies the address document to `inputs/address.md`.
 11. `state`: `tool field state set "in review"`.
 

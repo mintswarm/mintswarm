@@ -1,7 +1,8 @@
 //! Reactions, comment edits and artifact creates and updates against a scripted local server
 //! answering with fixtures trimmed from live recordings of the keeper App changing
 //! `mintswarm-dev-bee`'s comment and artifact; only the refusal and the create's reply are
-//! hand-written, as neither was recorded.
+//! hand-written, as neither was recorded. The link writes, a blocker and a sub-issue, answer with
+//! hand-written replies holding only the fields the writes read.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -14,8 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{Artifact, Comment, Login};
 use mintswarm_github::{
-    Clock, ContentLimiter, Exhausted, Failure, IssueWrites, Permissions, RetryPolicy, Token,
-    WriteError,
+    Clock, ContentLimiter, Exhausted, Failure, IssueWrites, LinkWrite, Permissions, RetryPolicy,
+    Token, WriteError,
 };
 use support::{Request, Responder};
 
@@ -573,4 +574,144 @@ async fn a_refused_or_missing_type_write_is_classed_by_status() {
         client.set_issue_type(&token(), ISSUE, "Plan").await,
         Err(WriteError::NotFound { endpoint })
     );
+}
+
+const BLOCKED_BY_PATH: &str = "/repos/mintswarm/mintswarm/issues/593/dependencies/blocked_by";
+const BLOCKERS_LIST_PATH: &str =
+    "/repos/mintswarm/mintswarm/issues/593/dependencies/blocked_by?per_page=100&page=1";
+const SUB_ISSUES_PATH: &str = "/repos/mintswarm/mintswarm/issues/593/sub_issues";
+const PARENT_PATH: &str = "/repos/mintswarm/mintswarm/issues/601/parent";
+const BLOCKER_ID: u64 = 3_600_000_001;
+const CHILD: IssueNumber = IssueNumber(601);
+const CHILD_ID: u64 = 3_600_000_601;
+
+/// An issue reply with only the fields the link writes read.
+fn issue_reply(id: u64, number: u64) -> String {
+    format!(r#"{{"id":{id},"number":{number}}}"#)
+}
+
+#[tokio::test]
+async fn a_blocker_is_added_with_its_id() {
+    let responder = Responder::start().await;
+    responder.reply(201, issue_reply(4_000, ISSUE.0));
+    let (client, _) = client(&responder, single_attempt());
+    assert_eq!(
+        client.add_blocked_by(&token(), ISSUE, BLOCKER_ID).await,
+        Ok(LinkWrite::Added)
+    );
+    let requests = responder.requests();
+    assert_eq!(methods(&requests), ["POST"]);
+    assert_eq!(requests[0].path, BLOCKED_BY_PATH);
+    assert_eq!(
+        body(&requests[0]),
+        serde_json::json!({ "issue_id": BLOCKER_ID })
+    );
+}
+
+#[tokio::test]
+async fn a_blocker_already_listed_after_a_422_is_present() {
+    let responder = Responder::start().await;
+    responder.reply(422, r#"{"message":"Validation Failed"}"#);
+    responder.reply(200, format!("[{}]", issue_reply(BLOCKER_ID, 12)));
+    let (client, _) = client(&responder, single_attempt());
+    assert_eq!(
+        client.add_blocked_by(&token(), ISSUE, BLOCKER_ID).await,
+        Ok(LinkWrite::Present)
+    );
+    let requests = responder.requests();
+    assert_eq!(methods(&requests), ["POST", "GET"]);
+    assert_eq!(requests[1].path, BLOCKERS_LIST_PATH);
+}
+
+#[tokio::test]
+async fn a_422_without_the_blocker_listed_stays_a_failure() {
+    let responder = Responder::start().await;
+    responder.reply(422, r#"{"message":"Validation Failed"}"#);
+    responder.reply(200, format!("[{}]", issue_reply(BLOCKER_ID + 1, 13)));
+    let (client, _) = client(&responder, single_attempt());
+    assert_eq!(
+        client.add_blocked_by(&token(), ISSUE, BLOCKER_ID).await,
+        Err(WriteError::Status {
+            endpoint: format!("POST {BLOCKED_BY_PATH}"),
+            status: 422,
+        })
+    );
+    assert_eq!(methods(&responder.requests()), ["POST", "GET"]);
+}
+
+#[tokio::test]
+async fn a_sub_issue_is_added_without_replace_parent() {
+    let responder = Responder::start().await;
+    responder.reply(201, issue_reply(4_000, ISSUE.0));
+    let (client, _) = client(&responder, single_attempt());
+    assert_eq!(
+        client.add_sub_issue(&token(), ISSUE, CHILD, CHILD_ID).await,
+        Ok(LinkWrite::Added)
+    );
+    let requests = responder.requests();
+    assert_eq!(methods(&requests), ["POST"]);
+    assert_eq!(requests[0].path, SUB_ISSUES_PATH);
+    let sent = body(&requests[0]);
+    assert_eq!(sent, serde_json::json!({ "sub_issue_id": CHILD_ID }));
+    assert!(sent.get("replace_parent").is_none(), "{sent}");
+}
+
+#[tokio::test]
+async fn a_sub_issue_whose_child_has_the_parent_after_a_422_is_present() {
+    let responder = Responder::start().await;
+    responder.reply(422, r#"{"message":"Validation Failed"}"#);
+    responder.reply(200, issue_reply(4_000, ISSUE.0));
+    let (client, _) = client(&responder, single_attempt());
+    assert_eq!(
+        client.add_sub_issue(&token(), ISSUE, CHILD, CHILD_ID).await,
+        Ok(LinkWrite::Present)
+    );
+    let requests = responder.requests();
+    assert_eq!(methods(&requests), ["POST", "GET"]);
+    assert_eq!(requests[1].path, PARENT_PATH);
+}
+
+#[tokio::test]
+async fn a_422_on_a_child_with_another_parent_or_none_stays_a_failure() {
+    let responder = Responder::start().await;
+    // Another parent, then no parent at all.
+    responder.reply(422, r#"{"message":"Validation Failed"}"#);
+    responder.reply(200, issue_reply(4_001, 700));
+    responder.reply(422, r#"{"message":"Validation Failed"}"#);
+    responder.reply(404, r#"{"message":"Not Found"}"#);
+    let (client, _) = client(&responder, single_attempt());
+    for _ in 0..2 {
+        assert_eq!(
+            client.add_sub_issue(&token(), ISSUE, CHILD, CHILD_ID).await,
+            Err(WriteError::Status {
+                endpoint: format!("POST {SUB_ISSUES_PATH}"),
+                status: 422,
+            })
+        );
+    }
+    assert_eq!(
+        methods(&responder.requests()),
+        ["POST", "GET", "POST", "GET"]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_link_is_refused() {
+    let responder = Responder::start().await;
+    responder.reply(403, REFUSED);
+    responder.reply(403, REFUSED);
+    let (client, _) = client(&responder, single_attempt());
+    assert_eq!(
+        client.add_blocked_by(&token(), ISSUE, BLOCKER_ID).await,
+        Err(WriteError::Refused {
+            endpoint: format!("POST {BLOCKED_BY_PATH}")
+        })
+    );
+    assert_eq!(
+        client.add_sub_issue(&token(), ISSUE, CHILD, CHILD_ID).await,
+        Err(WriteError::Refused {
+            endpoint: format!("POST {SUB_ISSUES_PATH}")
+        })
+    );
+    assert_eq!(methods(&responder.requests()), ["POST", "POST"]);
 }

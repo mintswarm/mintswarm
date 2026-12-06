@@ -208,11 +208,51 @@ msw_tool() {
     bash "$MSW_DOGFOOD/runner-at-base.sh" "$@"
 }
 
-# msw_publish ISSUE NAME FILE: creates or updates the named artefact, printing its URL.
+# Every artefact is published through .mintswarm/dogfood/github/publish.sh, which names it by the
+# rendered rule (tool artefact-name), counting the round per issue and kind, never publishes
+# identical bytes twice, reads it back and prints its binding line, `<kind> <sha256> <number>
+# <html_url>`; a read-back mismatch exits 1 with nothing on stdout.
+#
+# msw_publish ISSUE RECORD: publishes the saved output RECORD (a `.result.json`) lists, the `.md`
+# beside it sent unchanged, printing the binding line.
 msw_publish() {
     msw_setup
-    msw_mint '{"issues":"write"}' && (cd "$MSW_ROOT" && MSW_TOKEN="$msw_token" msw_tool --head "origin/$MSW_WORK_BRANCH" \
-        artefact publish --repo "$MSW_REPO" --issue "$1" --name "$2" --file "$3")
+    msw_mint '{"issues":"write"}' && MSW_TOKEN="$msw_token" MSW_REPO="$MSW_REPO" \
+        bash "$MSW_GITHUB/publish.sh" --issue "$1" --result "$(msw_abs "$2")"
+}
+
+# msw_publish_kind ISSUE KIND FILE: publishes FILE, an output no saver records, as a KIND artefact
+# in its canonical form, printing the binding line.
+msw_publish_kind() {
+    msw_setup
+    msw_mint '{"issues":"write"}' && MSW_TOKEN="$msw_token" MSW_REPO="$MSW_REPO" \
+        bash "$MSW_GITHUB/publish.sh" --issue "$1" --kind "$2" --file "$(msw_abs "$3")"
+}
+
+# msw_publish_state ISSUE FILE: creates or updates the issue's pipeline state with FILE, printing
+# its URL. The pipeline state is the one artefact not named by a kind.
+msw_publish_state() {
+    msw_setup
+    msw_mint '{"issues":"write"}' && MSW_TOKEN="$msw_token" MSW_REPO="$MSW_REPO" \
+        bash "$MSW_GITHUB/publish.sh" --issue "$1" --state "$(msw_abs "$2")"
+}
+
+# msw_binding_url LINE: the html_url, the fourth field, of a binding line; fails on a line with no
+# URL there.
+msw_binding_url() {
+    local url
+    url="$(printf '%s\n' "$1" | awk 'NF == 4 { print $4 }')"
+    case "$url" in
+    https://*) printf '%s\n' "$url" ;;
+    *) return 1 ;;
+    esac
+}
+
+# msw_artefact_name KIND ISSUE ROUND: the name a KIND artefact of ISSUE carries at ROUND, from tool
+# artefact-name built at the work branch.
+msw_artefact_name() {
+    msw_setup
+    (cd "$MSW_ROOT" && msw_tool --head "origin/$MSW_WORK_BRANCH" artefact-name --kind "$1" --issue "$2" --round "$3")
 }
 
 # msw_state ISSUE VALUE: the issue's msw-state value, read against the work branch's config.
@@ -295,8 +335,8 @@ msw_facts_done() {
         msw_refuse fact-not-recorded "the tracker writes are done, but a fact was not recorded; see the lines above"
 }
 
-# msw_pipeline_state ISSUE STATUS EVENT: rewrites the Pipeline state artefact's Status line and
-# appends one history row dated today in UTC.
+# msw_pipeline_state ISSUE STATUS EVENT: rewrites the pipeline state artefact's Status line and
+# appends one history row dated today in UTC, through msw_publish_state.
 msw_pipeline_state() {
     local tmp number
     tmp="$(mktemp -d)"
@@ -308,7 +348,7 @@ msw_pipeline_state() {
         msw_fail "cannot read the Pipeline state of #$1"
     python3 -I "$(msw_helper pipeline-state.py)" update "$2" "$3" <"$tmp/state.md" >"$tmp/new.md" ||
         msw_fail "cannot update the Pipeline state of #$1"
-    msw_publish "$1" "Pipeline state" "$tmp/new.md"
+    msw_publish_state "$1" "$tmp/new.md"
     rm -rf "$tmp"
 }
 

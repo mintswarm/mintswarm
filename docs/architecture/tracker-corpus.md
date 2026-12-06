@@ -20,7 +20,7 @@ The tracker corpus is an index of a project's issues and pull requests that the 
 - [`crates/runner/src/tool/corpus.rs`](../../crates/runner/src/tool/corpus.rs), [`crates/runner/src/tool/corpus/sync.rs`](../../crates/runner/src/tool/corpus/sync.rs) and [`crates/runner/src/tool/corpus/seed.rs`](../../crates/runner/src/tool/corpus/seed.rs): `mintswarm-runner tool corpus`, its `sync` and its `seed`.
 - [`crates/runner/src/tool/msw_tracker.rs`](../../crates/runner/src/tool/msw_tracker.rs), with `args.rs`, `format.rs` and `log.rs` under [`crates/runner/src/tool/msw_tracker/`](../../crates/runner/src/tool/msw_tracker/): `msw-tracker`'s one pipeline, its arguments, its output and the served-results log.
 - [`crates/runner/src/bin/msw-tracker.rs`](../../crates/runner/src/bin/msw-tracker.rs): the client on a stage's `PATH`, and [`.mintswarm/dogfood/msw-tracker`](../../.mintswarm/dogfood/msw-tracker), the dogfood shim.
-- [`.mintswarm/stages/fragments/tracker.md`](../../.mintswarm/stages/fragments/tracker.md): the `tracker` fragment, which the planning stages include, and [`.mintswarm/stages/fragments/tracker-review.md`](../../.mintswarm/stages/fragments/tracker-review.md): the `tracker-review` fragment, which the assessments include.
+- [`.mintswarm/stages/fragments/tracker.md`](../../.mintswarm/stages/fragments/tracker.md): the `tracker` fragment, which the planning stages and the assessments include, and [`.mintswarm/stages/fragments/tracker-review.md`](../../.mintswarm/stages/fragments/tracker-review.md): the `tracker-review` fragment, which the assessments include.
 - [`.mintswarm/dogfood/github/README.md`](../../.mintswarm/dogfood/github/README.md), step 20 of the session procedure: the session's corpus step.
 - [`crates/runner/tests/corpus_store.rs`](../../crates/runner/tests/corpus_store.rs): the store's tests.
 - [`crates/runner/tests/corpus_sync.rs`](../../crates/runner/tests/corpus_sync.rs): the tests of `tool corpus sync` against a scripted GitHub, over the recorded pages in `crates/runner/tests/fixtures/corpus-sync/`.
@@ -274,7 +274,7 @@ The CLI appends the line before it writes any output, and a call whose line cann
 
 ## Stage contract
 
-The planning stages, analyse, design, plan and decompose, use the corpus through the `tracker` fragment, [`.mintswarm/stages/fragments/tracker.md`](../../.mintswarm/stages/fragments/tracker.md), which each splices in at its `<!-- fragment: tracker -->` marker. Implement, gates, review and landing do not include it: code stages do not look for overlapping work. The fragment tells a stage to:
+The planning stages, analyse, design, plan and decompose, use the corpus through the `tracker` fragment, [`.mintswarm/stages/fragments/tracker.md`](../../.mintswarm/stages/fragments/tracker.md), which each splices in at its `<!-- fragment: tracker -->` marker. The assessments, `assess` and `assess-decomposition`, include it too, as judges: its seed, commands, data, source and decision rules govern them, while its `related` key and its stop are for the stage they judge, so they write no `related` and never stop for input. Implement, gates, review and landing do not include it: code stages do not look for overlapping work. The fragment tells a stage to:
 
 - read the seed, `.mintswarm/job/inputs/tracker.md`, first;
 - search with `msw-tracker` before writing `related`, at least on the item's own subject and on each distinct part of its scope, even when the seed looks complete;
@@ -287,6 +287,8 @@ The planning stages, analyse, design, plan and decompose, use the corpus through
 
 **The stop.** A stage that declares a `duplicate` or `contradicts` row returns status `needs_input` with a `must_decide` question naming the other item.
 
+**Relation write.** After a design, plan or decomposition approval, `tool related write` records the approved artefact's `related` list as tracker links of the approved issue, run as the keeper. A `depends_on` row is a blocked-by link on the issue, a `blocks` row a blocked-by link on the other issue, and a decomposition's `existing` children become sub-issues of the issue only when they have no parent: a child that has one is never reparented. Rows of the other relations are not links. A row on a source tracker or on another repository is skipped, so nothing is written to a source tracker. The tool reads every link before it writes, writes only the missing ones, and counts a link GitHub answers as already there as present, so a second run only reads. It posts no text, and records one `link_changed` fact per link it adds ([metrics](metrics.md)). The links of a decomposition's filed children, from their `depends_on` and `external_waits`, are written by the child filing step.
+
 **Boundaries.** [`.mintswarm/stages.md`](../../.mintswarm/stages.md) lists `msw-tracker search` and `msw-tracker view` among the `Bash` reads beside `msw-vcs`. The tool makes no network call, so the offline stages may run it, and its appends to the served-results log are not a change to the repository.
 
 ## Review of the tracker work
@@ -298,14 +300,17 @@ The `tracker-review` fragment, [`.mintswarm/stages/fragments/tracker-review.md`]
 - every evidence line must match the served text, the calls' `rows` and the views' `served` output;
 - a shortfall is a finding, which an assessment states as a doubt, and a check it cannot make from its inputs is an unverified part.
 
-Until the session gives the assessments those two inputs, the fragment does not apply and changes nothing in them.
+Without those inputs the fragment does not apply, and the judge judges `related` from the artefact alone.
+
+**Missed duplicates.** The assessments also search the corpus themselves, through `msw-tracker` with the `shell` capability, for work that duplicates the judged artefact. `missed-duplicate` is an unusable hard trigger of both, which forces the band `blocked`: an existing item duplicates the work, the judged artefact does not name it (in `related`, and for a decomposition also in no child's `existing` or `external_waits`; for a decomposition the item may duplicate the decomposed item or any child), the judge viewed it, and its `first_seq`, read from the `rows` of the judge's own log or of `tracker-calls.jsonl`, is at or below the `seq` that `tracker-seed.md` records, so it was in the index when the judged stage ran. The trigger names the item and the `msw-tracker search` query that finds it. With either input missing, a seed that records no `seq`, or `msw-tracker` exiting 4 or 5, the trigger cannot hold, and the judge states an unverified part. The trigger is in `HARD_TRIGGERS` of `.mintswarm/dogfood/plan-approval/decision.py` and of `crates/rules/src/render.rs`.
 
 ## Dogfood session
 
-The dogfood session runs step 20 of its procedure, [Tracker corpus](../../.mintswarm/dogfood/github/README.md#session-procedure), right before it dispatches analyse, design, plan or decompose:
+The dogfood session runs step 20 of its procedure, [Tracker corpus](../../.mintswarm/dogfood/github/README.md#session-procedure), right before it dispatches analyse, design, plan or decompose, a review of their artefacts, or assess or assess-decomposition:
 
 - **The corpus directory:** `build/corpus/` of the main checkout is the session's interim runner directory, holding `runner.yaml` with `embedding_model_dir: models/bge-small-en-v1.5`, the model files and the corpus. It is set up once, never `join`ed, and serves one project setup.
 - **Sync:** `tool corpus sync --runner-dir build/corpus --project-setup .mintswarm/dogfood/project-setup.yaml` from the main checkout, through `runner-at-base.sh --head origin/<work branch>`, with a read-only bee token in `MSW_TOKEN`.
+- **Review and assessment inputs:** before a judge is seeded, the session copies the judged stage's seed, its `.mintswarm/job/inputs/tracker.md`, to the judge's `.mintswarm/job/inputs/tracker-seed.md`, and that stage's log for the judged round, `.mintswarm/job/records/tracker-<stage>-r<round>.jsonl`, to `.mintswarm/job/inputs/tracker-calls.jsonl`. The copy comes first, because the judge's own seed rewrites `tracker.md`, and nothing is copied when the judged stage had none.
 - **Seed:** `tool corpus seed --issue N --runner-dir <main checkout>/build/corpus --stage S --round R` in the job's worktree.
 - **Sandbox fallback:** when the stage sandbox refuses reads of `build/corpus/`, the session copies `corpus.sqlite` (with its `-wal` file) and `runner.yaml`, after the sync and with no writer running, into `.mintswarm/job/corpus/` of the job's worktree, hard-links the model files there, and runs seed with `--runner-dir .mintswarm/job/corpus`, so `corpus.json` and the shim point at the copy. It removes `.mintswarm/job/corpus/` once the stage's run ends, so the copy is never archived.
 - **Archive:** the served-results log under `.mintswarm/job/records/` is archived with the job to `build/job-archive/<issue>/` of the main checkout: by `finish.sh` for a merged job, and by the session for a job that ends without a PR.
@@ -316,6 +321,4 @@ The dogfood session runs step 20 of its procedure, [Tracker corpus](../../.mints
 - Edges between trackers: parent, sub-issue and blocked-by links from one synced tracker into another.
 - The plane feed, with its snapshot resync into the store's `tmp/`.
 - The plane's own corpus, which the plane feed follows.
-- The assessments' tracker inputs, the judged stage's log as `tracker-calls.jsonl` and its seed as `tracker-seed.md`, and the `missed-duplicate` hard trigger.
 - Review stages for planning artefacts ([#771](https://github.com/mintswarm/mintswarm/issues/771)), which include the `tracker-review` fragment.
-- The relation write after an approval, `tool related write`.

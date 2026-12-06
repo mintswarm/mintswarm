@@ -6,11 +6,13 @@
 #   threads resolved, the keeper's APPROVE review and approval steer, land.py and finish.sh.
 #   land.py gets --issue and records pr_merged and the item root; its exit 3 (merged, a fact not
 #   recorded) counts as merged. Last, the keeper's review as the landing's decision_taken, by a
-#   delegated actor.
-# Refuses factory-branch first; no-job-dir; not-mergeable when the PR does not become mergeable;
-#   head-mismatch when the record, the PR head and the pushed branch differ; on a failed check
-#   passes its refusal code through, having touched nothing; fact-not-recorded after finish.sh when
-#   a fact was not recorded.
+#   delegated actor. The landing record's URL in the review and the steer comes from the binding
+#   line landing-post.sh keeps in outputs/landing-record.binding, never from an artefact name.
+# Refuses factory-branch first; no-job-dir; no-landing-record, offline before any tracker call, when
+#   outputs/landing-record.binding is missing or holds no URL; not-mergeable when the PR does not
+#   become mergeable; head-mismatch when the record, the PR head and the pushed branch differ; on a
+#   failed check passes its refusal code through, having touched nothing; fact-not-recorded after
+#   finish.sh when a fact was not recorded.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
@@ -22,6 +24,10 @@ job="$(msw_job_dir "$issue" "$slug")"
 precondition="$(msw_helper preconditions.py)"
 landing="$job/outputs/landing.json"
 msw_check python3 -I "$precondition" landing --record "$landing" --record-only
+bound="$job/outputs/landing-record.binding"
+binding="$(cat "$bound" 2>/dev/null || true)"
+record="$(msw_binding_url "$binding")" ||
+    msw_refuse no-landing-record "$bound is missing or holds no URL; run msw-landing-post to publish the landing record"
 
 msw_fetch
 cd "$MSW_ROOT"
@@ -55,17 +61,15 @@ case "$state" in
 "APPROVED CLEAN draft=false" | "REVIEW_REQUIRED BLOCKED draft=false" | "REVIEW_REQUIRED CLEAN draft=false") ;;
 *) msw_refuse not-mergeable "PR #$pr is $state" ;;
 esac
-record="$(msw_gh api --paginate "repos/{owner}/{repo}/issues/$issue/artifacts?per_page=100" \
-    --jq '.[] | select(.name == "Landing record") | .html_url' | head -1)"
 bash "$(msw_helper resolve-threads.sh)" fixed "$issue" "$pr" "$head"
 review="$(msw_keeper api -X POST "repos/{owner}/{repo}/pulls/$pr/reviews" -f event=APPROVE -f commit_id="$head" \
-    -f body="Judged landing approval under the maintainer's standing judged-80 policy: ${record:-the landing record}" \
+    -f body="Judged landing approval under the maintainer's standing judged-80 policy: $record" \
     --jq '"\(.state) \(.html_url) \(.submitted_at) \(.user.login)"')"
 read -r review_state review_url review_at reviewer <<<"$review"
 echo "$review_state"
 {
     printf '<!-- mintswarm: steer -->\n<!-- mintswarm: steer approval -->\nApproved head: %s\n\n' "$head"
-    printf "> Approved by the keeper under the maintainer's standing judged-80 policy (landing record: %s).\n" "${record:-none found}"
+    printf "> Approved by the keeper under the maintainer's standing judged-80 policy (landing record: %s).\n" "$record"
 } >"$tmp/approve.md"
 echo "steer $(msw_keeper_comment "$pr" "$tmp/approve.md")"
 land_exit=0

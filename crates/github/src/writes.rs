@@ -1,6 +1,7 @@
 //! Writes to issue content as an App's installation, design §6.3–§6.4: a `+1` reaction on a
 //! comment, a comment's edited body, an artifact created or its body updated, an issue's
-//! assignees added or removed, and an issue's type set.
+//! assignees added or removed, an issue's type set, and an issue's links added: a blocker
+//! ([`IssueWrites::add_blocked_by`]) and a sub-issue ([`IssueWrites::add_sub_issue`]).
 //!
 //! Every write but a create is safe to repeat: GitHub answers a repeated `+1` with the reaction
 //! it already holds, an edit or an update sets the body whatever it held, setting a type sets it
@@ -11,6 +12,12 @@
 //! landed, the issue's artifacts are listed, and the one artifact with the name and the body sent
 //! is taken as the landed attempt instead of sending again. As each attempt of any write changes content, each
 //! attempt takes a grant from a [`ContentLimiter`] first.
+//!
+//! A link is sent as a create with a probe too: a blocker probes the issue's blocked-by list for
+//! the blocker's id, and a sub-issue probes the child's parent for the parent's number. GitHub
+//! answers a link that is already there with a 422, so a final 422 asks the probe once: a link
+//! that is there is [`LinkWrite::Present`], and anything else stays the 422. A sub-issue is never
+//! sent with `replace_parent`, so a child that has another parent is never moved.
 //!
 //! An artifact name is checked before any request: an empty or blank name, or one holding a
 //! colon or a comma, which GitHub refuses, is [`WriteError::InvalidName`].
@@ -80,6 +87,15 @@ pub enum WriteError {
         /// The method and path of the list.
         endpoint: String,
     },
+}
+
+/// What a link write found: the link was added, or it was already there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkWrite {
+    /// The write added the link.
+    Added,
+    /// GitHub refused the write with a 422, and the link was there when the probe read it.
+    Present,
 }
 
 /// The artifacts of one issue that carry one name, as a paged list found them.
@@ -325,6 +341,125 @@ impl IssueWrites {
         }
     }
 
+    /// Adds the issue whose database id is `blocker_id` as a blocker of `issue`: a POST of
+    /// `{"issue_id": blocker_id}` to `issues/{issue}/dependencies/blocked_by`, sent as a create
+    /// whose probe lists `issue`'s blockers and looks for `blocker_id`.
+    ///
+    /// A success is [`LinkWrite::Added`]. A final 422 asks the probe once: a blocker that is
+    /// listed is [`LinkWrite::Present`], and otherwise the 422 is [`WriteError::Status`]. A 403
+    /// that is not a rate limit is [`WriteError::Refused`]. Each attempt takes a grant.
+    pub async fn add_blocked_by(
+        &self,
+        token: &Token,
+        issue: IssueNumber,
+        blocker_id: u64,
+    ) -> Result<LinkWrite, WriteError> {
+        let path = format!("{}/dependencies/blocked_by", self.issue_path(issue.0));
+        let body = serde_json::json!({ "issue_id": blocker_id });
+        let probe = move || -> Probe<'_> {
+            Box::new(move || Box::pin(self.probe_blocked_by(token, issue.0, blocker_id)))
+        };
+        self.add_link(token, &path, &body, probe).await
+    }
+
+    /// Adds the issue numbered `child` whose database id is `child_id` as a sub-issue of
+    /// `parent`: a POST of `{"sub_issue_id": child_id}` to `issues/{parent}/sub_issues`, never
+    /// with `replace_parent`, sent as a create whose probe reads `child`'s parent and compares
+    /// its number with `parent`.
+    ///
+    /// A success is [`LinkWrite::Added`]. A final 422 asks the probe once: a child whose parent
+    /// is `parent` is [`LinkWrite::Present`], and otherwise, as for a child with another parent,
+    /// the 422 is [`WriteError::Status`]. A 403 that is not a rate limit is
+    /// [`WriteError::Refused`]. Each attempt takes a grant.
+    pub async fn add_sub_issue(
+        &self,
+        token: &Token,
+        parent: IssueNumber,
+        child: IssueNumber,
+        child_id: u64,
+    ) -> Result<LinkWrite, WriteError> {
+        let path = format!("{}/sub_issues", self.issue_path(parent.0));
+        let body = serde_json::json!({ "sub_issue_id": child_id });
+        let probe = move || -> Probe<'_> {
+            Box::new(move || Box::pin(self.probe_parent(token, child.0, parent.0)))
+        };
+        self.add_link(token, &path, &body, probe).await
+    }
+
+    /// Sends the link create `body` to `path` with the probe `probe` makes, and reads a final
+    /// 422 through a second one, as [`add_blocked_by`](IssueWrites::add_blocked_by) describes.
+    async fn add_link<'a>(
+        &'a self,
+        token: &'a Token,
+        path: &str,
+        body: &Value,
+        probe: impl Fn() -> Probe<'a>,
+    ) -> Result<LinkWrite, WriteError> {
+        self.grant().await;
+        // Every attempt is a content-creating request, so each takes a grant of its own.
+        let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
+        let reply = match self.rest.create(path, token, body, probe(), gate).await {
+            Ok(reply) if reply.status == StatusCode::UNPROCESSABLE_ENTITY => {
+                return match probe()().await {
+                    Landing::Landed(_) => Ok(LinkWrite::Present),
+                    Landing::NotLanded | Landing::Unknown => Err(WriteError::Status {
+                        endpoint: reply.endpoint,
+                        status: reply.status.as_u16(),
+                    }),
+                };
+            }
+            sent => sent,
+        };
+        self.success(reply)?;
+        Ok(LinkWrite::Added)
+    }
+
+    /// Whether `issue`'s blockers, read [`PER_PAGE`] a page, list the issue with database id
+    /// `blocker_id`: listed is landed, with the page's reply, unlisted is not, and a failed or
+    /// unreadable list, or one longer than [`MAX_PAGES`] pages, cannot tell.
+    async fn probe_blocked_by(&self, token: &Token, issue: u64, blocker_id: u64) -> Landing {
+        let path = format!("{}/dependencies/blocked_by", self.issue_path(issue));
+        for number in 1..=MAX_PAGES {
+            let page = format!("{path}?per_page={PER_PAGE}&page={number}");
+            let Ok(reply) = self.success(self.rest.get(&page, token, None).await) else {
+                return Landing::Unknown;
+            };
+            let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&reply.body) else {
+                return Landing::Unknown;
+            };
+            let last = !reply.next_page.unwrap_or(items.len() >= PER_PAGE);
+            if items
+                .iter()
+                .any(|item| item.get("id").and_then(Value::as_u64) == Some(blocker_id))
+            {
+                return Landing::Landed(reply);
+            }
+            if last {
+                return Landing::NotLanded;
+            }
+        }
+        Landing::Unknown
+    }
+
+    /// Whether `child`'s parent is `parent`: it is landed, with the parent's reply, no parent
+    /// (a 404) or another one is not, and a failed or unreadable read cannot tell.
+    async fn probe_parent(&self, token: &Token, child: u64, parent: u64) -> Landing {
+        let path = format!("{}/parent", self.issue_path(child));
+        let reply = match self.rest.get(&path, token, None).await {
+            Ok(reply) if reply.status == StatusCode::NOT_FOUND => return Landing::NotLanded,
+            Ok(reply) if reply.status.is_success() => reply,
+            Ok(_) | Err(_) => return Landing::Unknown,
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&reply.body) else {
+            return Landing::Unknown;
+        };
+        match value.get("number").and_then(Value::as_u64) {
+            Some(number) if number == parent => Landing::Landed(reply),
+            Some(_) => Landing::NotLanded,
+            None => Landing::Unknown,
+        }
+    }
+
     /// A PATCH of `{"body": body}` to `path`, each attempt behind a grant.
     async fn patch(&self, token: &Token, path: &str, body: &str) -> Result<Reply, WriteError> {
         self.patch_json(token, path, &serde_json::json!({ "body": body }))
@@ -448,8 +583,12 @@ impl IssueWrites {
         format!("/repos/{}/{}", self.owner, self.repo)
     }
 
+    fn issue_path(&self, issue: u64) -> String {
+        format!("{}/issues/{issue}", self.repo_path())
+    }
+
     fn artifacts_path(&self, issue: u64) -> String {
-        format!("{}/issues/{issue}/artifacts", self.repo_path())
+        format!("{}/artifacts", self.issue_path(issue))
     }
 
     fn assignees_path(&self, issue: IssueNumber) -> String {
