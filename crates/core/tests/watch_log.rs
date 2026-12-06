@@ -88,6 +88,11 @@ async fn append_after_an_emptying_prune_follows_pruned_through() {
     spec::append_after_an_emptying_prune_follows_pruned_through(memory).await;
 }
 
+#[tokio::test]
+async fn feed_leaves_out_dropped_and_opt_in_events() {
+    spec::feed_leaves_out_dropped_and_opt_in_events(memory).await;
+}
+
 #[test]
 fn the_epoch_is_a_fixed_uuid_v7_per_store() {
     let store = MemoryWatchLog::new();

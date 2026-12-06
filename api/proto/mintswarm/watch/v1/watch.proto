@@ -11,9 +11,9 @@ import "mintswarm/watch/v1/github.proto";
 //
 // Every RPC is unary or server-streaming; there are no client-streaming or
 // bidirectional RPCs. Adding kinds, fields, enum values, attributes, party
-// roles or mark kinds is a minor change, counted in
-// `GetServerInfoResponse.protocol_minor`. A breaking change gets a `v2/`
-// package beside this one.
+// roles or mark kinds, or giving an absent message or value a new meaning, is
+// a minor change, counted in `GetServerInfoResponse.protocol_minor`. A
+// breaking change gets a `v2/` package beside this one.
 //
 // Every RPC returns `UNAUTHENTICATED` for a call with no session, or with an
 // unknown, expired, revoked or no longer admitted one, and
@@ -39,22 +39,23 @@ service WatchService {
   // reaches its absolute limit, is revoked or fails admission. Link changes
   // never end a stream: they arrive as `availability.link_changed` events.
   //
-  // Errors: `INVALID_ARGUMENT` for an empty `filter.kinds`, a malformed
-  // filter or an `after` cursor that does not parse; `RESOURCE_EXHAUSTED`
-  // when the server already has 64 open streams; `UNAUTHENTICATED` and
-  // `PERMISSION_DENIED` as for every RPC; `UNAVAILABLE` as for every RPC, and
-  // when the client has not read from the stream for 10 minutes, in which
-  // case the client resumes from its cursor. A cursor that parses but points
-  // before pruned events is not an error: it gets a `GAP` mark.
+  // Errors: `INVALID_ARGUMENT` for a present filter with an empty `kinds`, a
+  // malformed filter or an `after` cursor that does not parse;
+  // `RESOURCE_EXHAUSTED` when the server already has 64 open streams;
+  // `UNAUTHENTICATED` and `PERMISSION_DENIED` as for every RPC; `UNAVAILABLE`
+  // as for every RPC, and when the client has not read from the stream for 10
+  // minutes, in which case the client resumes from its cursor. A cursor that
+  // parses but points before pruned events is not an error: it gets a `GAP`
+  // mark.
   rpc Subscribe(SubscribeRequest) returns (stream SubscribeResponse);
 
   // Returns one page of stored events after a cursor; the pull path.
   //
-  // Errors: `INVALID_ARGUMENT` for an empty `filter.kinds`, a malformed
-  // filter or an `after` cursor that does not parse; `UNAUTHENTICATED`,
-  // `PERMISSION_DENIED` and `UNAVAILABLE` as for every RPC. A cursor that
-  // parses but points before pruned events is not an error: the response
-  // carries a `GAP` mark.
+  // Errors: `INVALID_ARGUMENT` for a present filter with an empty `kinds`, a
+  // malformed filter or an `after` cursor that does not parse;
+  // `UNAUTHENTICATED`, `PERMISSION_DENIED` and `UNAVAILABLE` as for every RPC.
+  // A cursor that parses but points before pruned events is not an error: the
+  // response carries a `GAP` mark.
   rpc ListWatchEvents(ListWatchEventsRequest) returns (ListWatchEventsResponse);
 }
 
@@ -240,15 +241,21 @@ enum Verdict {
 
 // Which events a stream or a page carries. The server applies the whole
 // filter. Values within a field are ORed and fields are ANDed; an empty field
-// matches everything, except `kinds`, which must not be empty, so nothing is
-// sent by default.
+// matches everything, except `kinds`, which a present filter must not leave
+// empty.
+//
+// A request without a filter gets the watch feed: events of every kind in
+// `GetServerInfoResponse.kinds`, without the events whose verdict is
+// `VERDICT_DROP` or `VERDICT_OPT_IN`.
 //
 // Phase 2 verdicts: an event with verdict `VERDICT_OPT_IN` is sent only when
 // its `opt_in` is in `include_opt_in`, and an event with verdict
 // `VERDICT_DROP` only with `include_dropped`.
 message WatchFilter {
-  // Required: exact kind names, or prefixes such as `github.*`. A client
-  // receives a kind it did not name exactly only through a prefix.
+  // Required in a present filter: exact kind names, or prefixes such as
+  // `github.*`. With a present filter, a client receives a kind it did not
+  // name exactly only through a prefix; the watch feed carries every kind the
+  // server reports, new ones included.
   repeated string kinds = 1;
   // Repositories, `owner/name`.
   repeated string repositories = 2;
@@ -296,7 +303,8 @@ enum StartAt {
 
 // The `Subscribe` request, sent once.
 message SubscribeRequest {
-  // Which events the stream carries.
+  // Which events the stream carries; an absent filter carries the watch feed
+  // (see `WatchFilter`).
   WatchFilter filter = 1;
   // Where the stream starts; unset reads as `START_AT_NOW`.
   oneof start {
@@ -379,7 +387,8 @@ enum GapReason {
 
 // The `ListWatchEvents` request.
 message ListWatchEventsRequest {
-  // Which events the page carries.
+  // Which events the page carries; an absent filter carries the watch feed
+  // (see `WatchFilter`).
   WatchFilter filter = 1;
   // List the events after this cursor; empty lists from the oldest stored
   // event.
