@@ -1,4 +1,5 @@
-//! `mintswarm-runner tool artefact publish` and `tool pr open` against a scripted local GitHub:
+//! `mintswarm-runner tool artefact` and `tool pr open` against a scripted local GitHub, the fake
+//! GitHub of the publish helper's cases (a) to (i):
 //! each tool's `run` is called with an environment closure and the responder's address, so the
 //! caller's `MSW_TOKEN` plays no part. `pr open` runs in a temporary repository whose config is
 //! committed at `--config-commit`, and records `pr_opened` in a temporary `MINTSWARM_JOURNAL`.
@@ -10,13 +11,18 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use mintswarm_domain::ArtefactKind;
+use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::facts::Fact;
 use mintswarm_domain::facts::catalogue::PrAuthor;
+use mintswarm_domain::ids::IssueNumber;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
 use mintswarm_github::test_fixtures::writes::{ARTIFACT_CREATED, ARTIFACT_UPDATED};
 use mintswarm_rules::exit::{self, Outcome};
+use mintswarm_rules::render::artefact::name;
 use mintswarm_runner::journal;
-use mintswarm_runner::tool::{artefact, pr};
+use mintswarm_runner::tool::artefact::{self, PIPELINE_STATE};
+use mintswarm_runner::tool::pr;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -211,21 +217,6 @@ fn strings(args: &[&str]) -> Vec<String> {
     args.iter().map(|arg| (*arg).to_owned()).collect()
 }
 
-/// `artefact publish` of `file` as `name` on issue 7.
-fn publish_args(name: &str, file: &Path) -> Vec<String> {
-    strings(&[
-        "publish",
-        "--repo",
-        "acme/widgets",
-        "--issue",
-        "7",
-        "--name",
-        name,
-        "--file",
-        file.to_str().unwrap(),
-    ])
-}
-
 /// `pr open` from `mintswarm/941-x` into `master` with `body`, for issue 941 with the config at
 /// `commit`, plus `extra`.
 fn open_args_at(body: &Path, commit: &str, extra: &[&str]) -> Vec<String> {
@@ -322,20 +313,267 @@ fn file(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     (dir, path)
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn artefact_publish_creates_then_updates() {
-    let (_dir, path) = file("# Scratch artefact\n\nVersion 1.");
-    let responder = Responder::start().await;
-    responder.reply(200, "[]");
+/// A saved plan document and its result record in a directory of their own, the record's sha256
+/// the document's.
+fn saved_plan(document: &str) -> (TempDir, PathBuf) {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("plan.md"), document).unwrap();
+    let record = serde_json::json!({
+        "status": "complete",
+        "artefact": "plan",
+        "round": 1,
+        "outputs": [{ "kind": "plan", "path": "plan.md", "sha256": sha256_hex(document.as_bytes()) }],
+        "questions": [],
+        "reason": "",
+        "commit": null,
+        "pr_title": null,
+    });
+    let path = dir.path().join("plan.result.json");
+    std::fs::write(&path, record.to_string()).unwrap();
+    (dir, path)
+}
+
+/// `artefact publish --result` of `record` on issue 7.
+fn result_args(record: &Path) -> Vec<String> {
+    strings(&[
+        "publish",
+        "--repo",
+        "acme/widgets",
+        "--issue",
+        "7",
+        "--result",
+        record.to_str().unwrap(),
+    ])
+}
+
+/// `artefact publish --kind KIND --file PATH` on issue 7.
+fn kind_args(kind: &str, file: &Path) -> Vec<String> {
+    strings(&[
+        "publish",
+        "--repo",
+        "acme/widgets",
+        "--issue",
+        "7",
+        "--kind",
+        kind,
+        "--file",
+        file.to_str().unwrap(),
+    ])
+}
+
+/// The rendered name of a `kind` artefact on issue 7 at `round`.
+fn rendered(kind: ArtefactKind, round: u32) -> String {
+    name(kind, &IssueNumber(7), round)
+}
+
+/// GitHub's answer to reading the artefact `name` holding `body`.
+fn read_reply(name: &str, body: &str) -> String {
+    serde_json::json!({ "artifact": { "name": name, "body": body } }).to_string()
+}
+
+/// The path that reads artefact `number` on issue 7.
+fn read_path(number: u64) -> String {
+    format!("{ARTIFACTS_PATH}/{number}")
+}
+
+/// The binding line of artefact `number` with `kind` and the sha256 of `bound`.
+fn binding(kind: &str, bound: &str, number: u64) -> String {
+    format!(
+        "{kind} {} {number} https://github.com/acme/widgets/issues/7/artifacts/{number}\n",
+        sha256_hex(bound.as_bytes())
+    )
+}
+
+const PLAN: &str = "---\nartefact: plan\n---\n# Plan: x\n\nThe steps.\n";
+
+/// Scripts a create on an issue whose artefacts before it are `before`, none of them holding the
+/// body: the list, a read of each `taken` number, the create, the list with `created` added and
+/// the read-back holding `read_back`.
+fn script_create(
+    responder: &Responder,
+    before: &[&str],
+    taken: &[(&str, &str)],
+    created: &str,
+    read_back: &str,
+) {
+    responder.reply(200, artefacts(before));
+    for (name, body) in taken {
+        responder.reply(200, read_reply(name, body));
+    }
     responder.reply(201, ARTIFACT_CREATED);
-    responder.reply(200, artefacts(&["Scratch artefact"]));
+    let after: Vec<&str> = before.iter().copied().chain([created]).collect();
+    responder.reply(200, artefacts(&after));
+    responder.reply(200, read_reply(created, read_back));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_output_is_published_under_its_rendered_name_with_its_exact_bytes() {
+    // (a): the POST carries the rendered name and the .md's bytes; stdout is the binding line
+    let (_dir, record) = saved_plan(PLAN);
+    let r1 = rendered(ArtefactKind::Plan, 1);
+    let responder = Responder::start().await;
+    script_create(&responder, &[], &[], &r1, PLAN);
     let ran = run(
         Tool::Artefact,
-        publish_args("Scratch artefact", &path),
+        result_args(&record),
         Some(TOKEN),
         &responder.base,
     )
     .await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.stdout, binding("plan", PLAN, 1));
+    let requests = responder.requests();
+    assert_eq!(methods(&requests), ["GET", "POST", "GET", "GET"]);
+    assert_eq!(
+        paths(&requests),
+        [LIST_PATH, ARTIFACTS_PATH, LIST_PATH, read_path(1).as_str()]
+    );
+    assert_eq!(
+        json(&requests[1]),
+        serde_json::json!({ "name": r1, "body": PLAN })
+    );
+    assert_authorised(&requests);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_output_of_the_kind_takes_the_next_round() {
+    // (b): r1 holds other bytes, so the plan goes to r2
+    let (_dir, record) = saved_plan(PLAN);
+    let (r1, r2) = (
+        rendered(ArtefactKind::Plan, 1),
+        rendered(ArtefactKind::Plan, 2),
+    );
+    let responder = Responder::start().await;
+    script_create(&responder, &[&r1], &[(&r1, "# Plan: earlier\n")], &r2, PLAN);
+    let ran = run(
+        Tool::Artefact,
+        result_args(&record),
+        Some(TOKEN),
+        &responder.base,
+    )
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.stdout, binding("plan", PLAN, 2));
+    let requests = responder.requests();
+    assert_eq!(
+        paths(&requests),
+        [
+            LIST_PATH,
+            read_path(1).as_str(),
+            ARTIFACTS_PATH,
+            LIST_PATH,
+            read_path(2).as_str()
+        ]
+    );
+    assert_eq!(json(&requests[2])["name"], r2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn identical_bytes_are_never_published_twice() {
+    // (c): r1 already holds the bytes, with CRLF line endings: no POST, r1's binding
+    let (_dir, record) = saved_plan(PLAN);
+    let r1 = rendered(ArtefactKind::Plan, 1);
+    let responder = Responder::start().await;
+    responder.reply(200, artefacts(&[&r1]));
+    responder.reply(200, read_reply(&r1, &PLAN.replace('\n', "\r\n")));
+    let ran = run(
+        Tool::Artefact,
+        result_args(&record),
+        Some(TOKEN),
+        &responder.base,
+    )
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.stdout, binding("plan", PLAN, 1));
+    let requests = responder.requests();
+    assert_eq!(methods(&requests), ["GET", "GET"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_back_differing_only_in_line_endings_or_the_final_newline_binds() {
+    // (d)
+    for read_back in [
+        PLAN.replace('\n', "\r\n"),
+        PLAN.trim_end_matches('\n').to_owned(),
+    ] {
+        let (_dir, record) = saved_plan(PLAN);
+        let r1 = rendered(ArtefactKind::Plan, 1);
+        let responder = Responder::start().await;
+        script_create(&responder, &[], &[], &r1, &read_back);
+        let ran = run(
+            Tool::Artefact,
+            result_args(&record),
+            Some(TOKEN),
+            &responder.base,
+        )
+        .await;
+        assert_eq!(ran.code, 0, "{read_back:?}: {}", ran.stderr);
+        assert_eq!(ran.stdout, binding("plan", PLAN, 1));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_back_with_other_text_exits_1_without_a_binding() {
+    // (e)
+    let (_dir, record) = saved_plan(PLAN);
+    let r1 = rendered(ArtefactKind::Plan, 1);
+    let responder = Responder::start().await;
+    script_create(&responder, &[], &[], &r1, "# Plan: x\n\nOther steps.\n");
+    let ran = run(
+        Tool::Artefact,
+        result_args(&record),
+        Some(TOKEN),
+        &responder.base,
+    )
+    .await;
+    assert_eq!(ran.code, 1, "{}", ran.stderr);
+    assert!(ran.stdout.is_empty());
+    assert!(ran.stderr.starts_with("artefact: "), "{}", ran.stderr);
+    assert_eq!(ran.stderr.lines().count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_explicit_kind_sends_the_canonical_form() {
+    // (f)
+    let (_dir, path) = file("{\"verdict\": \"approve\"}\r\n\r\n");
+    let canonical = "{\"verdict\": \"approve\"}\n";
+    let r1 = rendered(ArtefactKind::Decision, 1);
+    let responder = Responder::start().await;
+    script_create(&responder, &[], &[], &r1, canonical);
+    let ran = run(
+        Tool::Artefact,
+        kind_args("decision", &path),
+        Some(TOKEN),
+        &responder.base,
+    )
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.stdout, binding("decision", canonical, 1));
+    let requests = responder.requests();
+    assert_eq!(
+        json(&requests[1]),
+        serde_json::json!({ "name": r1, "body": canonical })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn state_creates_then_updates_in_place() {
+    // (g)
+    let (_dir, path) = file("# Pipeline state\n\nVersion 1.");
+    let args = strings(&[
+        "state",
+        "--repo",
+        "acme/widgets",
+        "--issue",
+        "7",
+        "--file",
+        path.to_str().unwrap(),
+    ]);
+    let responder = Responder::start().await;
+    responder.reply(200, "[]");
+    responder.reply(201, ARTIFACT_CREATED);
+    responder.reply(200, artefacts(&[PIPELINE_STATE]));
+    let ran = run(Tool::Artefact, args.clone(), Some(TOKEN), &responder.base).await;
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(ran.stdout, format!("{ARTEFACT_URL}\n"));
     let created = responder.requests();
@@ -343,21 +581,15 @@ async fn artefact_publish_creates_then_updates() {
     assert_eq!(paths(&created), [LIST_PATH, ARTIFACTS_PATH, LIST_PATH]);
     assert_eq!(
         json(&created[1]),
-        serde_json::json!({ "name": "Scratch artefact", "body": "# Scratch artefact\n\nVersion 1." })
+        serde_json::json!({ "name": PIPELINE_STATE, "body": "# Pipeline state\n\nVersion 1." })
     );
     assert_authorised(&created);
 
-    std::fs::write(&path, "# Scratch artefact\n\nVersion 2.").unwrap();
-    responder.reply(200, artefacts(&["Scratch artefact"]));
+    std::fs::write(&path, "# Pipeline state\n\nVersion 2.").unwrap();
+    responder.reply(200, artefacts(&[PIPELINE_STATE]));
     responder.reply(200, ARTIFACT_UPDATED);
-    responder.reply(200, artefacts(&["Scratch artefact"]));
-    let ran = run(
-        Tool::Artefact,
-        publish_args("Scratch artefact", &path),
-        Some(TOKEN),
-        &responder.base,
-    )
-    .await;
+    responder.reply(200, artefacts(&[PIPELINE_STATE]));
+    let ran = run(Tool::Artefact, args, Some(TOKEN), &responder.base).await;
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(ran.stdout, format!("{ARTEFACT_URL}\n"));
     let updated = &responder.requests()[created.len()..];
@@ -365,9 +597,52 @@ async fn artefact_publish_creates_then_updates() {
     assert_eq!(updated[1].path, format!("{ARTIFACTS_PATH}/1"));
     assert_eq!(
         json(&updated[1]),
-        serde_json::json!({ "body": "# Scratch artefact\n\nVersion 2." })
+        serde_json::json!({ "body": "# Pipeline state\n\nVersion 2." })
     );
     assert_authorised(updated);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_past_a_gap_holding_the_bytes_is_reused() {
+    // (h): r1 is free, r2 holds the bytes: r2 is reused with no POST
+    let (_dir, record) = saved_plan(PLAN);
+    let r2 = rendered(ArtefactKind::Plan, 2);
+    let responder = Responder::start().await;
+    responder.reply(200, artefacts(&[PIPELINE_STATE, &r2]));
+    responder.reply(200, read_reply(&r2, PLAN));
+    let ran = run(
+        Tool::Artefact,
+        result_args(&record),
+        Some(TOKEN),
+        &responder.base,
+    )
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.stdout, binding("plan", PLAN, 2));
+    assert_eq!(
+        paths(&responder.requests()),
+        [LIST_PATH, read_path(2).as_str()]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_artefacts_under_one_candidate_name_write_nothing() {
+    // (i)
+    let (_dir, record) = saved_plan(PLAN);
+    let r1 = rendered(ArtefactKind::Plan, 1);
+    let responder = Responder::start().await;
+    responder.reply(200, artefacts(&[&r1, &r1]));
+    let ran = run(
+        Tool::Artefact,
+        result_args(&record),
+        Some(TOKEN),
+        &responder.base,
+    )
+    .await;
+    assert_eq!(ran.code, 2, "{}", ran.stderr);
+    assert!(ran.stdout.is_empty());
+    assert!(ran.stderr.starts_with("artefact: "), "{}", ran.stderr);
+    assert_eq!(methods(&responder.requests()), ["GET"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -466,7 +741,7 @@ async fn without_a_token_neither_tool_sends_a_request() {
     let responder = Responder::start().await;
     for token in [None, Some("")] {
         for (tool, args, prefix) in [
-            (Tool::Artefact, publish_args("plan", &path), "artefact: "),
+            (Tool::Artefact, kind_args("plan", &path), "artefact: "),
             (
                 Tool::Pr,
                 open_args_at(&path, &repo.commit, &["--labels", "mintswarm"]),
@@ -496,8 +771,13 @@ async fn usage_errors_send_no_request() {
             strings(&["publish", "--repo", "acme/widgets"]),
         ),
         (Tool::Artefact, strings(&["show"])),
-        (Tool::Artefact, publish_args("a:b", &path)),
-        (Tool::Artefact, publish_args("plan", &missing)),
+        (Tool::Artefact, kind_args("nonsense", &path)),
+        (Tool::Artefact, kind_args("plan", &missing)),
+        (Tool::Artefact, result_args(&path)),
+        (
+            Tool::Artefact,
+            result_args(&missing.with_file_name("missing.result.json")),
+        ),
         (Tool::Pr, strings(&["open", "--repo", "acme/widgets"])),
         (Tool::Pr, strings(&[])),
         (

@@ -50,7 +50,10 @@
 //! with OSV as its first implementation.
 //!
 //! [`artefact`] and [`pr`] are the tracker writes, with no Python counterpart, over
-//! `mintswarm_github`: publishing a stage artefact on an issue, and opening a job's draft PR.
+//! `mintswarm_github`: publishing a stage artefact on an issue under its rendered name and
+//! checking it reads back with the bound sha256, and opening a job's draft PR.
+//! [`artefact_name`] prints the name an artefact of a kind, issue and round carries, from the one
+//! renderer [`artefact`] names by.
 //! [`tracker`] holds the helpers [`artefact`], [`pr`], [`field`] and [`glossary`] share: the token
 //! read, the repository split, the runtime and the reads client.
 //!
@@ -65,12 +68,12 @@
 //!
 //! [`ship`] is the first-push composite over the single-step tools, under the `ship` step record:
 //! it commits the staged work as the bot, writes the review inputs, runs the local gates round
-//! when asked, pushes the job branch, opens its draft PR, publishes the handoff, updates the
-//! Pipeline state and sets the issue's state to `in review`, and replaces the session's ship
+//! when asked, pushes the job branch, opens its draft PR, publishes the handoff artefact, updates
+//! the pipeline state and sets the issue's state to `in review`, and replaces the session's ship
 //! wrapper. [`address`] is the second composite, under the `address-N` step record, and replaces
 //! the session's address wrapper: each address round commits the staged work, writes the next
 //! review's inputs, runs the local gates round when asked, pushes the job branch, with a lease
-//! only after a rebase round, publishes the address document and sets the state to `in review`.
+//! only after a rebase round, publishes the address artefact and sets the state to `in review`.
 //! [`composite`] holds what the two share: their settings, step context, driver and the steps both
 //! run.
 //!
@@ -135,6 +138,7 @@
 pub mod address;
 pub mod ancestor_decisions;
 pub mod artefact;
+pub mod artefact_name;
 pub mod atomic_write;
 pub mod changed;
 pub mod check;

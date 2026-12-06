@@ -54,11 +54,14 @@
 //! 10. `pr`: opens the draft PR with the body and the closing line, or finds the branch's open
 //!     one, and records `pr_opened` for the issue with the config at `origin/<work branch>`, as
 //!     `tool pr open` does.
-//! 11. `handoff-artefact`: publishes the handoff as the issue's `Handoff` artefact.
+//! 11. `handoff-artefact`: publishes the handoff as the issue's `handoff` artefact through
+//!     `tool artefact`'s verifying publisher, from its result record when the handoff step saved
+//!     one and with its kind given otherwise, under its rendered name, and prints its binding
+//!     line as the step's summary.
 //! 12. `review-inputs`: moves `.mintswarm/job/inputs/artefacts` to `.mintswarm/job/held/`, then
 //!     writes `.mintswarm/job/inputs/diff.patch` from `msw-vcs diff --job`.
-//! 13. `pipeline-state`: rewrites the first `**Status:** …;` of the issue's `Pipeline state`
-//!     artefact to `Reviewing, round 1 (PR #N);` and appends one history row dated today (UTC),
+//! 13. `pipeline-state`: rewrites the first `**Status:** …;` of the issue's pipeline state
+//!     artefact, [`artefact::PIPELINE_STATE`], to `Reviewing, round 1 (PR #N);` and appends one history row dated today (UTC),
 //!     unless the artefact already has it.
 //! 14. `state`: `tool field state set "in review"`, with the config at `origin/<work branch>`.
 //!
@@ -144,9 +147,8 @@ const HELD_ARTEFACTS: &str = ".mintswarm/job/held/artefacts";
 /// The saved handoff.
 const HANDOFF: &str = ".mintswarm/job/outputs/handoff.md";
 
-/// The artefact names ship writes.
-const HANDOFF_ARTEFACT: &str = "Handoff";
-const STATE_ARTEFACT: &str = "Pipeline state";
+/// The pipeline state's artefact name, the one name not rendered from a kind.
+const STATE_ARTEFACT: &str = artefact::PIPELINE_STATE;
 /// The Status line's opening.
 const STATUS: &str = "**Status:** ";
 
@@ -228,7 +230,7 @@ fn steps<'a>() -> [(&'static str, StepWork<Ship<'a>>); 14] {
         ("push", |ship| composite::push(&mut ship.core, None)),
         ("pr", Ship::pr),
         ("handoff-artefact", |ship| {
-            composite::publish(&mut ship.core, HANDOFF_ARTEFACT, HANDOFF)
+            composite::publish(&mut ship.core, ArtefactKind::Handoff, HANDOFF)
         }),
         ("review-inputs", Ship::review_inputs),
         ("pipeline-state", Ship::pipeline_state),
@@ -466,7 +468,7 @@ impl Ship<'_> {
         ))
     }
 
-    /// Step 13: updates the `Pipeline state` artefact.
+    /// Step 13: updates the pipeline state artefact.
     fn pipeline_state(&mut self) -> StepResult {
         let number = self.open_pr()?;
         let core = &self.core;
@@ -519,10 +521,9 @@ impl Ship<'_> {
             )?;
         let token = core.token()?;
         core.runtime
-            .block_on(artefact::publish(
+            .block_on(artefact::publish_state(
                 &core.common.repo,
                 IssueNumber(issue),
-                STATE_ARTEFACT,
                 &updated,
                 token,
                 core.settings.api_base,
