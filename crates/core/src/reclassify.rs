@@ -58,9 +58,9 @@ pub enum ReclassifyError {
     #[error("the tracker mapping at the base: {error}")]
     Mapping {
         /// The loader's error.
-        error: ProjectConfigError,
+        error: Box<ProjectConfigError>,
         /// The keeper error behind it, when a read kept one.
-        keeper: Option<KeeperError>,
+        keeper: Option<Box<KeeperError>>,
     },
     /// The mapping's `kinds` block is refused.
     #[error("{document} at the base: {error}")]
@@ -154,8 +154,8 @@ pub async fn mapping_kinds(
     let loaded = load_tracker_mapping(&reader, record, &tracker.tracker_key, base).await;
     let kept = reader.into_error();
     let document = loaded.map_err(|error| ReclassifyError::Mapping {
-        error,
-        keeper: kept,
+        error: Box::new(error),
+        keeper: kept.map(Box::new),
     })?;
     let mapping = TrackerMapping::from_document(document.typed()).map_err(|error| {
         ReclassifyError::MappingDocument {
