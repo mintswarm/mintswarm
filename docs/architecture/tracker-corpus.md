@@ -16,7 +16,7 @@ The tracker corpus is an index of a project's issues and pull requests that the 
 - [`crates/runner/src/corpus/rebuild.rs`](../../crates/runner/src/corpus/rebuild.rs): `item_texts`, an item's body and comments rebuilt from its chunks, `chunk_text`, one chunk's text, and `artefact_texts`, an item's artefact documents.
 - [`crates/runner/src/corpus/served.rs`](../../crates/runner/src/corpus/served.rs): the further reads `msw-tracker` serves from: `meta.source`, an item's `first_seq`, one chunk by id and an item's comment authors and times.
 - [`crates/runner/src/corpus/source.rs`](../../crates/runner/src/corpus/source.rs): the `CorpusSource` and `StoredView` traits, `EmptyCorpus`, `Pass`, `Head` and `SourceError`.
-- [`crates/runner/src/corpus/source/github.rs`](../../crates/runner/src/corpus/source/github.rs): `GitHubSource` and its incremental pass.
+- [`crates/runner/src/corpus/source/github.rs`](../../crates/runner/src/corpus/source/github.rs): `GitHubSource`, its incremental pass and its full pass.
 - [`crates/runner/src/tool/corpus.rs`](../../crates/runner/src/tool/corpus.rs), [`crates/runner/src/tool/corpus/sync.rs`](../../crates/runner/src/tool/corpus/sync.rs) and [`crates/runner/src/tool/corpus/seed.rs`](../../crates/runner/src/tool/corpus/seed.rs): `mintswarm-runner tool corpus`, its `sync` and its `seed`.
 - [`crates/runner/src/tool/msw_tracker.rs`](../../crates/runner/src/tool/msw_tracker.rs), with `args.rs`, `format.rs` and `log.rs` under [`crates/runner/src/tool/msw_tracker/`](../../crates/runner/src/tool/msw_tracker/): `msw-tracker`'s one pipeline, its arguments, its output and the served-results log.
 - [`crates/runner/src/bin/msw-tracker.rs`](../../crates/runner/src/bin/msw-tracker.rs): the client on a stage's `PATH`, and [`.mintswarm/dogfood/msw-tracker`](../../.mintswarm/dogfood/msw-tracker), the dogfood shim.
@@ -74,7 +74,7 @@ The schema version, `SCHEMA_VERSION`, is 3. Every table but the virtual ones is 
 [{ "tracker_key": "mintswarm--mintswarm", "locator": "mintswarm/mintswarm", "role": "tracking", "since": "2026-12-05T10:00:00Z" }]
 ```
 
-`locator` is `owner/name` on GitHub, `role` is `tracking` or `source`, and `since` is the cursor of the tracker's next incremental pass, in GitHub's form, or `null` before a pass has completed. NULL reads as no trackers; a value of another shape is `CorpusError::Value` naming `meta.trackers`. `CorpusReader::trackers()` and `CorpusWriter::trackers()` read it. The GitHub source writes it, with the `authors` rows it read, through `CorpusWriter::finish_pass` at the end of each pass, in one transaction that does not touch `meta.seq`. The seed reads it to resolve `owner/repo#N` references, and the full pass compares it with the project setup. The writer of `meta.full_pass_at` is the full pass (planned).
+`locator` is `owner/name` on GitHub, `role` is `tracking` or `source`, and `since` is the cursor of the tracker's next incremental pass, in GitHub's form, or `null` before a pass has completed. NULL reads as no trackers; a value of another shape is `CorpusError::Value` naming `meta.trackers`. `CorpusReader::trackers()` and `CorpusWriter::trackers()` read it. The GitHub source writes it, with the `authors` rows it read, through `CorpusWriter::finish_pass` at the end of each pass, in one transaction that does not touch `meta.seq`. At the end of a full pass, `finish_pass` sets `meta.full_pass_at` in the same transaction to the full pass's item listing `Date`, and an incremental pass leaves it as it was. `CorpusReader::full_pass_at()` and `CorpusWriter::full_pass_at()` read it. The seed reads `meta.trackers` to resolve `owner/repo#N` references, and `tool corpus sync` compares it with the project setup to decide on a full pass.
 
 ## Applying a change
 
@@ -123,7 +123,7 @@ A corpus source gives the changes the store applies. The trait `CorpusSource` ha
 - `changes(seq, stored)`: the changes that bring the corpus that `stored` shows in step with the source, numbered from `seq + 1`, where `seq` is the `meta.seq` they will be applied after, in a `Pass` with the `Head` to record once every change has applied. Nothing is written.
 - `snapshot()`: every current document, for a corpus too far behind to follow changes. Only the plane feed serves it; the GitHub source answers `SourceError::Unsupported`.
 
-A source reads the corpus through `StoredView`: `meta.seq`, `meta.trackers`, an item's stored record with its edges, a document's text hash and chunk hashes, a parent's stored children and a tracker's `authors` rows. `CorpusReader` and `CorpusWriter` implement it, and `EmptyCorpus` stands for a missing file, a file of another schema version or source, and `--rebuild`. A source's failures are `SourceError`s.
+A source reads the corpus through `StoredView`: `meta.seq`, `meta.trackers`, `meta.full_pass_at`, an item's stored record with its edges, a document's text hash and chunk hashes, a parent's stored children, a tracker's `authors` rows and every live document, by tracker key, number and part (the item, then the comments by id, then the artefacts). `CorpusReader` and `CorpusWriter` implement it, and `EmptyCorpus` stands for a missing file, a file of another schema version or source, and `--rebuild`. A source's failures are `SourceError`s.
 
 ## The GitHub source's incremental pass
 
@@ -144,9 +144,28 @@ Then the domain model builds each item's documents and the pass compares them wi
 - **Numbering.** The changes go by item number: an item's `Item` change first, then its item document, then its comments by id. They are numbered from `meta.seq + 1`, one number per change. A body or comment edit therefore advances `meta.seq` by one; an edit that also changes the item's fields adds an `Item` change, and a title change re-chunks every comment document of the item.
 - **Cursor and resume.** The next `since` is the item listing's `Date`, GitHub's clock, never the local one. It is written with the `authors` rows read in the pass, by `finish_pass`, only after every change has applied. A pass that stops part-way leaves the cursor where it was, so a rerun lists the same window, finds the applied changes equal and numbers the rest from `meta.seq`.
 
+## The GitHub source's full pass
+
+`GitHubSource::full_pass` turns a source into one that makes a full pass, which finds what an incremental pass cannot: a deleted comment, a deleted or transferred issue, and the items of a tracker no longer synced. It differs from the incremental pass in these ways:
+
+- **The listings** are made without `since`, whatever `meta.trackers` holds, so they return every item and comment of the tracker.
+- **Confirming reads.** The listings page by offset, so an item or comment deleted while they page shifts the later pages and can push a live one out of them. After step 3, each item of this tracker with a live document that the item listing lacks, and each listed item with a live comment document that the comment listing lacks, is read directly with all its comments, by number. An item that reads back in this repository under its number is kept as read, with its parent, sub-issue and blocked-by reads as in step 3, and the comments that read back are kept. A 404, a 410, or a reply naming another repository or number, as a transferred issue's does, keeps nothing, so what the listings lack stays gone.
+- **No rereads.** Steps 4 and 5 are skipped, since the listings and the confirming reads already hold every item and every comment. A listed comment whose item is still missing is dropped from the pass.
+- **Parents.** A kept item's `parent` comes only from what the pass read: a listed parent that lists it, or its own parent read. It never falls back to a stored edge, because a parent the full listing lacks no longer exists.
+- **Tombstones,** found by comparing the listings with every live document the corpus holds:
+  - every live document of an item of this tracker that the item listing lacks and the confirming read did not keep, its item document first, which marks the `items` row deleted;
+  - every live comment document of a kept item that neither the comment listing nor the confirming read returned;
+  - every live document of a tracker other than the synced one, which is no longer synced, whatever `meta.trackers` names, so leftovers of an interrupted pass go too.
+
+  Artefact documents of listed items are left alone. A stored child that is gone gets no `Item` change.
+- **Numbering.** The tombstones of an item of this tracker follow that item's other changes, in the item-number order of the incremental pass. The tombstones of trackers no longer synced follow every change of the synced tracker, by tracker key, number and part.
+- **`meta.full_pass_at`.** The head records the item listing's `Date`, which `finish_pass` writes after every change has applied.
+
+A full pass compares only against live rows, so no tombstone is issued twice: a full pass that finds nothing gone writes no tombstone, and advances `meta.seq` only by the documents and items that changed. A pass that stops part-way leaves `meta.full_pass_at` and `meta.trackers` as they were, so the 24-hour and tracker-list triggers stay in place and the rerun finds the applied tombstones already deleted. `--full` is not recorded, so a `--full` run that stops part-way must be rerun with `--full`. When the synced tracker keeps its key but moves to another locator, the full pass runs under the same key: the items the new repository lacks are tombstoned, and those it shares are overwritten.
+
 ## `tool corpus sync`
 
-`mintswarm-runner tool corpus sync --runner-dir DIR --project-setup FILE [--rebuild]` runs one incremental pass into the corpus of the runner directory DIR. DIR and FILE resolve against the working directory. Before anything is written it checks, in this order:
+`mintswarm-runner tool corpus sync --runner-dir DIR --project-setup FILE [--rebuild] [--full]` runs one incremental or full pass into the corpus of the runner directory DIR. DIR and FILE resolve against the working directory. Before anything is written it checks, in this order:
 
 1. the arguments;
 2. that DIR is a directory whose every entry `runner_dir::is_owned` accepts: `runner.yaml`, which the dogfood session's runner directory holds, and the store's and the corpus's entries are accepted, and anything else is refused;
@@ -156,7 +175,13 @@ Then the domain model builds each item's documents and the pass compares them wi
 6. the project setup FILE, loaded with `load_project_setup`. Its first tracking tracker of kind `github` is synced; any other tracker is named on one stderr line and left out;
 7. the keeper's and the bee's logins, `<slug>[bot]`, from their App configs (`MSW_KEEPER_CONFIG` or `$HOME/.config/mintswarm/keeper-app.json`, `MSW_APP_CONFIG` or `$HOME/.config/mintswarm/bee-app.json`), which comment selection needs.
 
-It then runs the pass against the corpus as it stands, or against `EmptyCorpus` with `--rebuild` or when the file is missing or of another schema version. Only then does it open the writer, with `open_rebuilt` for `--rebuild`, and check that `meta.seq` is still the number the pass counted from, since another writer may have moved it. It applies each change in its own transaction, ends the pass with `finish_pass`, and prints one line with the tracker, the number of changes and the new `meta.seq`: exit 0.
+It then runs the pass against the corpus as it stands, or against `EmptyCorpus` with `--rebuild` or when the file is missing or of another schema version. The pass is a full one when any of these triggers holds, and incremental otherwise:
+
+- `--full` is given;
+- `meta.full_pass_at` is missing, unreadable, or more than 24 hours before the local clock, which the tool's context injects (the system clock in the binary, a fixed one in the tests) and compares with the `Date` GitHub gave the last full pass;
+- `meta.trackers`, compared by tracker key, locator (ASCII case-insensitively) and role, and ignoring `since`, is not the synced tracker list, which is the one tracking tracker synced.
+
+A first pass and a rebuild see no `meta.trackers` and no `meta.full_pass_at`, so they are full passes. Only then does it open the writer, with `open_rebuilt` for `--rebuild`, and check that `meta.seq` is still the number the pass counted from, since another writer may have moved it. It applies each change in its own transaction, ends the pass with `finish_pass`, and prints one line with the tracker, whether the pass was full or incremental, the number of changes and the new `meta.seq`: exit 0.
 
 Every refusal and failure is one `corpus sync: ` line on stderr and exit 2: the arguments, the directory, a plane-fed corpus, the model, the token, the setup, an App config, any GitHub read, the lock, a moved `meta.seq` and a failed change. A failed GitHub read leaves the corpus as it was, and creates no corpus entry in a fresh directory. A failed change leaves the changes before it applied, and a rerun resumes from `meta.seq` without applying them again. A model whose id differs from `meta.model` is re-embedded by the first change's transaction, as for any write.
 
@@ -240,7 +265,6 @@ The CLI appends the line before it writes any output, and a call whose line cann
 ## Planned
 
 - The model download at registration with the plane-held pin.
-- The full pass: `--full`, its 24-hour and tracker-list triggers, `meta.full_pass_at`, and the tombstones of what GitHub no longer returns.
 - Source trackers: more than one tracker, and the trust rows of sources.
 - The plane feed, with its snapshot resync into the store's `tmp/`.
 - The plane's own corpus, which the plane feed follows.

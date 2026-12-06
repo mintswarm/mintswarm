@@ -324,6 +324,7 @@ fn msw_tracker_needs_no_network() {
                 since: None,
             }],
             &[],
+            None,
         )
         .unwrap();
     drop(writer);

@@ -12,7 +12,7 @@
 //!   step with the chunks, and the KNN half of search (§6.2, §6.4, §6.5);
 //! - [`search`]: the two halves fused by reciprocal rank fusion (§6.5);
 //! - [`source`]: the corpus sources, the [`source::CorpusSource`] trait and the GitHub source's
-//!   incremental pass (§7, §7.1);
+//!   incremental and full passes (§7, §7.1);
 //! - [`stored`]: what the corpus holds, read back for a source's change detection and for the
 //!   seed;
 //! - [`served`]: the further reads `msw-tracker` serves from: the source kind, an item's

@@ -299,6 +299,7 @@ fn fill(dir: &Path, items: &[Item]) {
                 since: None,
             }],
             &[],
+            None,
         )
         .unwrap();
 }
@@ -592,6 +593,7 @@ fn the_type_cell_matches_the_seed() {
         env: &|_| None,
         api_base: "http://127.0.0.1:9",
         embedder: &fake,
+        now: 0,
     };
     let argv: Vec<OsString> = [
         "seed",
