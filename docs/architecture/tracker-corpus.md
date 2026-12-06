@@ -287,6 +287,8 @@ The planning stages, analyse, design, plan and decompose, use the corpus through
 
 **The stop.** A stage that declares a `duplicate` or `contradicts` row returns status `needs_input` with a `must_decide` question naming the other item.
 
+**Relation write.** After a design, plan or decomposition approval, `tool related write` records the approved artefact's `related` list as tracker links of the approved issue, run as the keeper. A `depends_on` row is a blocked-by link on the issue, a `blocks` row a blocked-by link on the other issue, and a decomposition's `existing` children become sub-issues of the issue only when they have no parent: a child that has one is never reparented. Rows of the other relations are not links. A row on a source tracker or on another repository is skipped, so nothing is written to a source tracker. The tool reads every link before it writes, writes only the missing ones, and counts a link GitHub answers as already there as present, so a second run only reads. It posts no text, and records one `link_changed` fact per link it adds ([metrics](metrics.md)). The links of a decomposition's filed children, from their `depends_on` and `external_waits`, are written by the child filing step.
+
 **Boundaries.** [`.mintswarm/stages.md`](../../.mintswarm/stages.md) lists `msw-tracker search` and `msw-tracker view` among the `Bash` reads beside `msw-vcs`. The tool makes no network call, so the offline stages may run it, and its appends to the served-results log are not a change to the repository.
 
 ## Review of the tracker work
@@ -318,4 +320,3 @@ The dogfood session runs step 20 of its procedure, [Tracker corpus](../../.mints
 - The plane's own corpus, which the plane feed follows.
 - The assessments' tracker inputs, the judged stage's log as `tracker-calls.jsonl` and its seed as `tracker-seed.md`, and the `missed-duplicate` hard trigger.
 - Review stages for planning artefacts ([#771](https://github.com/mintswarm/mintswarm/issues/771)), which include the `tracker-review` fragment.
-- The relation write after an approval, `tool related write`.
