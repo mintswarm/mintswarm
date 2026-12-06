@@ -2,12 +2,12 @@
 # resolve-threads.sh fixed ISSUE PR SHA : for every address artefact of the issue, replies to and
 #   resolves each unresolved bot review thread of address round N whose finding that round marks
 #   `fixed` in the `responses` of its frontmatter, read with `tool frontmatter show`, citing SHA.
-#   Each address artefact is found by its rendered name (`tool artefact-name --kind address`, K =
-#   1, 2, ... up to the first K no artefact carries, matched against one listing of the issue's
-#   artefacts), never by parsing a name; its round N is read from the document's
-#   `# Address round N:` title, the first line after its frontmatter. A document without that
-#   title is skipped with one line on stderr. A round whose frontmatter does not read has no
-#   responses: its threads stay open.
+#   Each address artefact is found by its rendered name (`tool artefact-name --kind address`, K from
+#   1 to the number of the issue's artefacts + 1, as the publisher counts rounds, matched against
+#   one listing of them, a K no artefact carries skipped), never by parsing a name; its round N is
+#   read from the document's `# Address round N:` title, the first line after its frontmatter. A
+#   document without that title is skipped with one line on stderr. A round whose frontmatter does
+#   not read has no responses: its threads stay open.
 # resolve-threads.sh accepted PR ROUND URL : after review round ROUND passed with no findings,
 #   replies to and resolves every unresolved bot review thread, each a dispute the round accepted.
 # The msw-land skill owns it; land and judged-land call it.
@@ -41,12 +41,12 @@ fixed)
     trap 'rm -rf "$tmp"' EXIT
     msw_gh api --paginate "repos/{owner}/{repo}/issues/$issue/artifacts?per_page=100" \
         --jq '.[] | "\(.number)\t\(.name)"' >"$tmp/listed"
-    k=1
-    while :; do
-        wanted="$(msw_artefact_name address "$issue" "$k")" || msw_fail "tool artefact-name failed for address round $k"
+    last=$(($(wc -l <"$tmp/listed") + 1))
+    for ((k = 1; k <= last; k++)); do
+        wanted="$(msw_artefact_name address "$issue" "$k")" ||
+            msw_fail "tool artefact-name failed for address round $k"
         number="$(awk -F'\t' -v wanted="$wanted" '$2 == wanted { print $1; exit }' "$tmp/listed")"
-        [ -n "$number" ] || break
-        k=$((k + 1))
+        [ -n "$number" ] || continue
         msw_gh api "repos/{owner}/{repo}/issues/$issue/artifacts/$number" --jq .artifact.body >"$tmp/artefact.md"
         # The title is the first line after the frontmatter block (line 1 `---` up to the next
         # line that is exactly `---`).

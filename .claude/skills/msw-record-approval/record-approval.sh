@@ -6,8 +6,9 @@
 #   comment, the cited comment by the issue owner with write access, unedited, after the latest
 #   package, with `approve` (or, for a plan, `/approve-plan`) as its first line.
 #   Then the keeper's approval record, the maintainer object in the decision record, published
-#   again with its kind given through the publish helper (as the next `decision` round), and the shadow
-#   record (plans), the release and, for a plan, `plan approved` then `implementing`.
+#   again with its kind given through the publish helper (as the next `decision` round), and the
+#   shadow record (plans), which gains the maintainer's line and that round's URL; the release
+#   and, for a plan, `plan approved` then `implementing`.
 #   Last, the decision_taken facts watch-plan-approvals.py does not record: a plan comment whose
 #   first line is `approve`, and every design or decomposition comment, with the root of a
 #   decomposed issue; --hand-set and `/approve-plan` record nothing, the watcher being the writer.
@@ -93,7 +94,10 @@ echo "record $record"
 
 if [ "$kind" = plan ] && [ -f "$job/outputs/decision.json" ]; then
     line="$(python3 -I "$MSW_SKILLS/msw-record-approval/maintainer.py" "$job/outputs/decision.json" approved "$login" "$at" "$record")"
-    msw_publish_kind "$issue" decision "$job/outputs/decision.json"
+    decided="$(msw_publish_kind "$issue" decision "$job/outputs/decision.json")" ||
+        msw_fail "the decision artefact was not published"
+    decided_url="$(msw_binding_url "$decided")" || msw_fail "the publish helper printed no binding: $decided"
+    echo "decision $decided"
     identities="$(msw_check python3 -I "$precondition" identities)"
     bee="$(sed -n 1p <<<"$identities")"
     [ -n "$bee" ] || msw_fail "preconditions.py identities printed no bee login"
@@ -101,7 +105,7 @@ if [ "$kind" = plan ] && [ -f "$job/outputs/decision.json" ]; then
         --jq ".[] | select(.user.login == \"$bee\") | select(.body | contains(\"[Plan approval decision](\")) | .id" | tail -1)"
     if [ -n "$shadow" ]; then
         msw_gh api "repos/{owner}/{repo}/issues/comments/$shadow" --jq .body >"$tmp/shadow.md"
-        printf '\n%s\n' "$line" >>"$tmp/shadow.md"
+        printf "\n%s\nDecision with the maintainer's ruling: %s\n" "$line" "$decided_url" >>"$tmp/shadow.md"
         msw_gh api -X PATCH "repos/{owner}/{repo}/issues/comments/$shadow" -F "body=@$tmp/shadow.md" --jq .html_url
     fi
 fi

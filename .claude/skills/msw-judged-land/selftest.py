@@ -27,7 +27,8 @@ It checks, with no network and no credential:
   and `fmt-review.py`'s summary, findings section and inline comments, which come from the
   frontmatter's findings alone, a fenced findings list in the prose never posted;
 - `resolve-threads.sh fixed`, which finds each address artefact by its rendered name (a stubbed
-  `tool artefact-name` in the renderer's form, asked once per round present plus one), resolves a
+  `tool artefact-name` in the renderer's form, asked for each round from 1 to the number of
+  listed artefacts + 1, a missing round skipped), resolves a
   thread whose finding an address round's frontmatter `responses` marks fixed, leaves the others
   open, leaves every thread of a round whose frontmatter does not read open while it carries on
   with the other rounds, and skips an address artefact without an `# Address round N:` title;
@@ -1095,6 +1096,15 @@ msw_gh() {
     *artifacts* | *graphql*) ;;
     *--slurp*) cat "$MSW_STUB/comments.json" ;;
     *collaborators*) echo admin ;;
+    *"/comments?per_page=100 --jq "*) cat "$MSW_STUB/shadow-id" 2>/dev/null || true ;;
+    *"-X PATCH "*issues/comments/*)
+        local arg
+        for arg in "$@"; do
+            case "$arg" in body=@*) msw_stub_log "patch"; cat "${arg#body=@}" >>"$MSW_STUB/log" ;; esac
+        done
+        echo https://example.invalid/shadow
+        ;;
+    *"issues/comments/"*" --jq .body"*) echo "Shadow record. [Plan approval decision](https://example.invalid/d1)" ;;
     *issues/comments/*) cat "$MSW_STUB/comment.json" ;;
     *) msw_fail "unstubbed msw_gh $*" ;;
     esac
@@ -1344,8 +1354,8 @@ def test_resolve_threads(tmp: Path):
           done.returncode == 0 and resolved == ["resolve T1"]
           and "F2 (round 1) left open (disputed)" in done.stdout and "F3 (round 1) left open (no response)" in done.stdout,
           f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
-    check("resolve-threads renders the address names once per round present plus one",
-          names == ["artefact-name address 1 1", "artefact-name address 1 2", "artefact-name address 1 3"],
+    check("resolve-threads renders an address name for each round from 1 to the artefacts listed + 1",
+          names == [f"artefact-name address 1 {k}" for k in range(1, 6)],
           f"log {log!r}")  # fmt: skip
     # Round 1's frontmatter does not read; round 2's marks F4 fixed.
     (stub / "frontmatter" / "address-1.json").unlink()
@@ -1364,6 +1374,14 @@ def test_resolve_threads(tmp: Path):
     resolved = [line for line in log.splitlines() if line.startswith("resolve ")]
     check("resolve-threads skips an address artefact without its title and resolves the other rounds",
           done.returncode == 0 and resolved == ["resolve T4"] and "has no '# Address round N:' title" in done.stderr,
+          f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
+    # Round 1's artefact is gone: the gap is skipped and round 2 is still read and resolved.
+    gap = ["10\tPipeline state", "12\tAddress 1 r2", "13\tReview 1 r1"]
+    (stub / "artifacts").write_text("\n".join(gap) + "\n")
+    done, log = stub_run(f'bash "{script}" fixed 1 5 abcdef0', stub, tmp)
+    resolved = [line for line in log.splitlines() if line.startswith("resolve ")]
+    check("resolve-threads skips a missing address round and resolves the rounds after it",
+          done.returncode == 0 and resolved == ["resolve T4"],
           f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
 
 
@@ -1412,6 +1430,29 @@ def test_record_approval(tmp: Path):
             ok = done.returncode == 1 and refused(done) == refusal and clean and "record" not in log
         check(f"record-approval plan comment {name}", ok,
               f"exit {done.returncode}, refused {refused(done)}, log {log[-200:]!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+
+
+def test_record_approval_shadow(tmp: Path):
+    """A plan approval publishes the decision record again and links that round from the shadow record."""
+    repo, job, stub = stubbed(tmp)
+    script = repo / ".claude" / "skills" / "msw-record-approval" / "record-approval.sh"
+    plan = job / "outputs" / "plan.md"
+    plan.write_text("# Plan: x\n")
+    write(job / "outputs", "decision.json", {"tool": "t", "judged_decision": "human", "decision": "human"})
+    sha = hashlib.sha256(plan.read_bytes()).hexdigest()
+    url = "https://example.invalid/issues/1#issuecomment-42"
+    package = {"user": {"login": "bee"}, "created_at": "2026-12-01T10:00:00Z", "html_url": "https://example.invalid/p"}
+    package["body"] = f"<!-- mintswarm: plan approval package -->\nPlan sha256: {sha}\n\n## Approval package: plan\n"
+    write(stub, "comments.json", [[package]])
+    data = {"user": {"login": "owner", "type": "User"}, "body": "Approve", "created_at": "2026-12-02T10:00:00Z"}
+    data["updated_at"] = data["created_at"]
+    write(stub, "comment.json", data)
+    (stub / "shadow-id").write_text("77\n")
+    done, log = stub_run(f'bash "{script}" 1 x "{url}" likely-safe plan', stub, tmp)
+    ok = done.returncode == 0 and "publish-kind 1 decision decision.json" in log
+    ok = ok and "patch\n" in log and "Decision with the maintainer's ruling: https://example.invalid/artefact/1" in log
+    check("record-approval links the decision round with the maintainer's ruling from the shadow record", ok,
+          f"exit {done.returncode}, log {log[-400:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
 
 def test_record_approval_facts(tmp: Path):
@@ -2092,6 +2133,7 @@ def main() -> int:
             test_post_review,
             test_resolve_threads,
             test_record_approval,
+            test_record_approval_shadow,
             test_record_approval_facts,
             test_package_request,
             test_pr_ready,
