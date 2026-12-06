@@ -122,6 +122,10 @@ components:                          # system and domain: the profile tenets' ap
     description: "web UI and its generated API client"
     paths: ["web/**"]
     system: { lang: ["typescript"], framework: ["react"] }
+  session-plugin:
+    description: "the mintswarm-session Claude Code plugin: its event listener, session module and marketplace"
+    paths: ["mcp/packages/session-plugin/**", ".claude-plugin/**"]
+    system: { lang: ["typescript"] }
   agents:
     description: "stage agent definitions, stage conventions, local tenets, the glossary, prompt templates and the dogfooding glue"
     paths: [".claude/agents/**", ".mintswarm/stages.md", ".mintswarm/stages/**", ".mintswarm/tenets.yaml", ".mintswarm/tenets/**", ".mintswarm/glossary.yaml", ".mintswarm/glossary/**", ".mintswarm/dogfood/**", "defaults/prompts/**", "defaults/packs/**", ".claude/skills/**", ".claude/settings.json"]
