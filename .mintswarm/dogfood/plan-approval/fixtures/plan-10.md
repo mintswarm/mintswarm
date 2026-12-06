@@ -1,3 +1,23 @@
+---
+status: "complete"
+artefact: "plan"
+questions: []
+reason: ""
+footprint:
+  files:
+    - "AGENTS.md"
+  new_files: []
+  estimated_lines: 2
+  production_lines: 2
+  new_dependencies: []
+  external_steps: []
+  gate_changes: []
+  overridden_assumptions: []
+size:
+  value: "XS"
+  reasons:
+    - "Historic plan, sized at its lines floor."
+---
 # Plan: Say who writes mintswarm/* branches
 
 Fixture modelled on the plan of #10 (component `docs`), for selftest.py.
@@ -9,21 +29,3 @@ Derived from the change of #10, merged as d56cbb7 through #17, component `docs`.
 ## Steps
 
 1. **Say who writes `mintswarm/*` branches** — files: `AGENTS.md`.
-
-## Footprint
-
-```json
-{
-  "footprint": {
-    "files": [
-      "AGENTS.md"
-    ],
-    "new_files": [],
-    "estimated_lines": 2,
-    "new_dependencies": [],
-    "external_steps": [],
-    "gate_changes": [],
-    "overridden_assumptions": []
-  }
-}
-```

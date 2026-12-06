@@ -254,10 +254,10 @@ pub fn evaluate(
         .files
         .iter()
         .any(|path| !matching(&view.non_production, path, false).is_empty());
-    // The limit counts production_lines, which a footprint without them sets to estimated_lines;
-    // the reason names them so when they differ or a declared path is non-production.
-    let lines = footprint.production_lines;
-    let lines_label = if split || lines < footprint.estimated_lines {
+    // The limit counts production_lines; the reason names them so when they differ from
+    // estimated_lines or a declared path is non-production.
+    let lines = u64::from(footprint.production_lines);
+    let lines_label = if split || lines < u64::from(footprint.estimated_lines) {
         "production_lines"
     } else {
         "lines"

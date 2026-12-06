@@ -1,3 +1,40 @@
+---
+status: "complete"
+artefact: "plan"
+questions: []
+reason: ""
+footprint:
+  files:
+    - ".mintswarm/dogfood/render-agents.py"
+    - ".mintswarm/dogfood/save-output.py"
+    - ".mintswarm/stages.md"
+    - ".mintswarm/stages/analyse.md"
+    - ".mintswarm/stages/decompose.md"
+    - ".mintswarm/stages/plan.md"
+    - ".mintswarm/stages/review.md"
+    - ".mintswarm/stages/gates.md"
+    - ".mintswarm/stages/implement.md"
+    - ".claude/agents/msw-analyse.md"
+    - ".claude/agents/msw-decompose.md"
+    - ".claude/agents/msw-plan.md"
+    - ".claude/agents/msw-review.md"
+    - ".claude/agents/msw-gates.md"
+    - ".claude/agents/msw-implement.md"
+    - ".mintswarm/stages/README.md"
+  new_files:
+    - ".mintswarm/dogfood/save-output.py"
+  estimated_lines: 342
+  production_lines: 342
+  new_dependencies: []
+  external_steps: []
+  gate_changes:
+    - "agents-drift: its script render-agents.py changes"
+  overridden_assumptions: []
+size:
+  value: "L"
+  reasons:
+    - "Historic plan, sized at its lines floor."
+---
 # Plan: Stage agents return their output documents as text
 
 Fixture modelled on the plan of #9 (component `agents`), for selftest.py.
@@ -13,40 +50,3 @@ Derived from the approved plan of #9, merged as e867c3f, component `agents`. `fi
 3. **Convention** — files: `.mintswarm/stages.md`.
 4. **Stage definitions** — files: `.mintswarm/stages/analyse.md`, `.mintswarm/stages/decompose.md`, `.mintswarm/stages/plan.md`, `.mintswarm/stages/review.md`, `.mintswarm/stages/gates.md`, `.mintswarm/stages/implement.md`, and the regenerated `.claude/agents/msw-analyse.md`, `.claude/agents/msw-decompose.md`, `.claude/agents/msw-plan.md`, `.claude/agents/msw-review.md`, `.claude/agents/msw-gates.md`, `.claude/agents/msw-implement.md`.
 5. **Vocabulary and README** — files: `.mintswarm/stages/README.md`.
-
-## Footprint
-
-```json
-{
-  "footprint": {
-    "files": [
-      ".mintswarm/dogfood/render-agents.py",
-      ".mintswarm/dogfood/save-output.py",
-      ".mintswarm/stages.md",
-      ".mintswarm/stages/analyse.md",
-      ".mintswarm/stages/decompose.md",
-      ".mintswarm/stages/plan.md",
-      ".mintswarm/stages/review.md",
-      ".mintswarm/stages/gates.md",
-      ".mintswarm/stages/implement.md",
-      ".claude/agents/msw-analyse.md",
-      ".claude/agents/msw-decompose.md",
-      ".claude/agents/msw-plan.md",
-      ".claude/agents/msw-review.md",
-      ".claude/agents/msw-gates.md",
-      ".claude/agents/msw-implement.md",
-      ".mintswarm/stages/README.md"
-    ],
-    "new_files": [
-      ".mintswarm/dogfood/save-output.py"
-    ],
-    "estimated_lines": 342,
-    "new_dependencies": [],
-    "external_steps": [],
-    "gate_changes": [
-      "agents-drift: its script render-agents.py changes"
-    ],
-    "overridden_assumptions": []
-  }
-}
-```

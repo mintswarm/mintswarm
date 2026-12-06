@@ -582,10 +582,11 @@ fn plan(files: &[&str], new_files: &[&str]) -> String {
             .join(", ")
     };
     format!(
-        "# Plan\n\n## Steps\n1. Change it.\n\n## Footprint\n\n```json\n{{\n  \"footprint\": {{\n    \"files\": [{}],\n    \
-         \"new_files\": [{}],\n    \"estimated_lines\": 100,\n    \"production_lines\": 80,\n    \
-         \"new_dependencies\": [],\n    \"external_steps\": [],\n    \"gate_changes\": [],\n    \
-         \"overridden_assumptions\": []\n  }}\n}}\n```\n",
+        "---\nstatus: complete\nartefact: plan\nquestions: []\nreason: \"\"\n\
+         footprint: {{\"files\": [{}], \"new_files\": [{}], \"estimated_lines\": 100, \
+         \"production_lines\": 80, \"new_dependencies\": [], \"external_steps\": [], \
+         \"gate_changes\": [], \"overridden_assumptions\": []}}\n\
+         size: {{value: M, reasons: [One change.]}}\n---\n# Plan\n\n## Steps\n1. Change it.\n",
         list(files),
         list(new_files)
     )

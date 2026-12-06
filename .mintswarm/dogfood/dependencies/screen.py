@@ -9,7 +9,9 @@ review.
 
 Run by the dispatching session, with network access to the registry hosts
 and `api.osv.dev` only. It reads the `new_dependencies` of the plan's
-`## Footprint` block and screens every declared package for the version the
+frontmatter `footprint`, through `mintswarm-runner tool frontmatter show`
+($MSW_RUST_BIN when it is set, `runner-at-base.sh` in the dogfood directory
+otherwise), and screens every declared package for the version the
 plan would bring in: what `cargo add` picks (the newest non-yanked,
 non-prerelease version on crates.io, or the newest non-prerelease one when
 all are yanked) or what `pnpm add` picks (npm's `dist-tags.latest`). A
@@ -101,7 +103,8 @@ request to a crates.io host. prefetch.py and advisories.py are loaded by file
 path, so `python3 -I` works.
 
 Standard library only, apart from running yq. Exit 0 whatever happens to
-single packages; 2 on bad arguments, an unreadable plan or footprint, a
+single packages; 2 on bad arguments, an unreadable plan, a frontmatter the
+runner refuses, that is another kind's or holds no footprint, a
 malformed `packages.json` or `prefetch.json`, an unreadable typosquat list,
 a stale output that cannot be removed or an output that cannot be written.
 """
@@ -110,6 +113,7 @@ import argparse
 import datetime
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -987,31 +991,38 @@ def review_main(directory: str, source) -> int:
 # --- the plan ---------------------------------------------------------------
 
 
+def frontmatter_command(path: str) -> list:
+    """`tool frontmatter show PATH`: $MSW_RUST_BIN when it is set, else runner-at-base.sh in the dogfood
+    directory."""
+    binary = os.environ.get("MSW_RUST_BIN", "")
+    if binary:
+        return [binary, "tool", "frontmatter", "show", path]
+    return ["bash", str(HERE.parent / "runner-at-base.sh"), "frontmatter", "show", path]
+
+
 def new_dependencies(path: str) -> list:
-    """The footprint's new_dependencies; InputError when the plan or its footprint cannot be read."""
+    """The new_dependencies of the plan's frontmatter footprint, an empty list when absent or null; InputError when
+    the plan cannot be read, the runner refuses its frontmatter, it is another kind's or it holds no footprint."""
     try:
-        text = Path(path).read_text(encoding="utf-8")
+        Path(path).read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise InputError(f"cannot read the plan {path}: {exc}") from exc
-    lines = [line.rstrip("\r") for line in text.split("\n")]
-    sections = [i for i, line in enumerate(lines) if line == "## Footprint"]
-    if len(sections) != 1:
-        raise InputError(f"the plan has {len(sections)} '## Footprint' sections, expected 1")
-    start = next((i for i in range(sections[0] + 1, len(lines)) if lines[i] == "```json"), None)
-    end = next((i for i in range(start + 1, len(lines)) if lines[i] == "```"), None) if start is not None else None
-    if end is None:
-        raise InputError("the footprint has no closed ```json block")
     try:
-        document = json.loads("\n".join(lines[start + 1 : end]))
-    except (ValueError, RecursionError) as exc:
-        raise InputError(f"the footprint is not JSON: {exc}") from exc
-    deps = P.mapping(P.mapping(document).get("footprint")).get("new_dependencies")
-    if not isinstance(deps, list) or not all(
-        isinstance(d, dict) and set(d) == {"name", "manifest"} and all(isinstance(v, str) for v in d.values())
-        for d in deps
-    ):
-        raise InputError("footprint.new_dependencies must be a list of {name, manifest} strings")
-    return deps
+        shown = subprocess.run(frontmatter_command(path), capture_output=True)
+    except OSError as exc:
+        raise InputError(f"cannot run mintswarm-runner: {exc}") from exc
+    if shown.returncode != 0:
+        raise InputError("the plan's frontmatter is not usable")
+    try:
+        frontmatter = json.loads(shown.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise InputError("the plan's frontmatter is not usable") from exc
+    if not isinstance(frontmatter, dict) or frontmatter.get("artefact") != "plan":
+        raise InputError("the plan's frontmatter is not usable")
+    footprint = frontmatter.get("footprint")
+    if not isinstance(footprint, dict):
+        raise InputError("the plan's frontmatter holds no footprint")
+    return footprint.get("new_dependencies") or []
 
 
 class Parser(argparse.ArgumentParser):
