@@ -885,3 +885,66 @@ terms:
     kind: "project"
     see: ["stage"]
     refs: [".mintswarm/stages/implement.md"]
+
+  - term: "job log"
+    definition: >-
+      The control plane's single append-only history of events about jobs and runners, ordered
+      by one UUIDv7 sequence in commit order and notified on msw_job_log.
+    kind: "project"
+    see: ["job", "runner"]
+    not: ["watch log", "attempt log"]
+    refs: ["docs/architecture/job-log.md"]
+    symbols: ["PgJobLog"]
+
+  - term: "watch log"
+    definition: >-
+      The control plane's log of watch events, such as verified GitHub webhook deliveries, which
+      clients stream or page through with a resumable cursor, and which retention prunes with a
+      gap mark for cursors it passes.
+    kind: "project"
+    see: ["watch feed"]
+    not: ["job log"]
+    refs: ["crates/core/src/watch.rs", "api/proto/mintswarm/watch/v1/watch.proto"]
+    symbols: ["WatchLog", "PgWatchLog", "WatchService"]
+
+  - term: "watch feed"
+    definition: >-
+      What a watch stream or page with no filter carries: every kind the control plane produces,
+      without the events its forwarding verdicts drop or keep for an opt-in.
+    kind: "project"
+    see: ["watch log", "session plugin"]
+    refs: ["api/proto/mintswarm/watch/v1/watch.proto"]
+
+  - term: "session MCP"
+    definition: >-
+      The dogfood session's MCP server: it starts, stops and restarts the session's runner
+      daemon, talks to it, and offers the runner's tools to the session itself.
+    kind: "project"
+    see: ["dogfooding", "runner", "session plugin"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/1106"]
+
+  - term: "session plugin"
+    definition: >-
+      The Claude Code plugin the dogfood session installs at local scope in the mintswarm
+      checkout from this repository's marketplace: it bundles the session MCP, subscribes to the
+      control plane's watch feed over gRPC, and by its own rules turns each event into a toast,
+      a prompt or nothing, according to that session's opt-ins.
+    kind: "project"
+    see: ["session MCP", "watch feed", "toast", "dogfooding"]
+    not: ["channel"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/1106"]
+
+  - term: "toast"
+    definition: >-
+      A short notice a harness shows to the person in an interactive session, outside the
+      conversation, which the model never reads.
+    kind: "domain"
+    see: ["session plugin"]
+
+  - term: "channel"
+    definition: >-
+      A Claude Code feature through which an MCP server pushes messages into a connected
+      interactive session; it needs launch flags and a development-channel opt-in.
+    kind: "domain"
+    not: ["session plugin"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/418"]
