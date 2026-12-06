@@ -3,7 +3,7 @@ name: assess-decomposition
 description: mintswarm assess-decomposition stage. Rates one decomposition's quality, 0 to 100 in the plan assessor's named bands, with hard triggers, a reason and doubts, from the parent issue, its analysis, the approved design and the decomposition only — never the decomposer's reasoning. Read-only.
 capabilities: [read]
 tier: strong
-includes: [outputs]
+includes: [tracker-review, outputs]
 ---
 
 # Assess decomposition stage
@@ -72,6 +72,8 @@ When none of the bands' conditions is met exactly, take `needs-review`.
 The value inside a band starts at the band's highest value and only goes down, never below the band's lowest value. Each step down is tied to a doubt or an unverified part that you state in the section it concerns; an unverified part is something you could not check from the inputs. State no reasons for raising the value, and none for why the decomposition is good: your work is finding flaws and saying what you could not check, and the value follows from those. The envelope `reason` names what decided the band and the value.
 
 A doubt is something that, if wrong, would make approving the decomposition as it stands the wrong call. Each doubt names the `statement` you doubt, its `consequence` if wrong, and the `resolution` that would settle it. Every doubt you state in any section is also an entry in `doubts`, and `safe` means you state no doubt anywhere in the assessment. State at most 10.
+
+<!-- fragment: tracker-review -->
 
 <!-- fragment: outputs -->
 
