@@ -1,8 +1,9 @@
-//! `mintswarm-runner tool corpus sync --runner-dir DIR --project-setup FILE [--rebuild] [--full]`:
-//! one incremental or full pass of the GitHub source into the corpus of the runner directory DIR,
-//! design #848 §7.1 and §15, under the dogfood session only.
+//! `mintswarm-runner [--work-dir DIR] tool corpus sync --project-setup FILE [--rebuild] [--full]`:
+//! one incremental or full pass of the GitHub source into the corpus of the work directory DIR,
+//! the runner directory, design #848 §7.1 and §15, under the dogfood session only. It works on
+//! no job's checkout, so it refuses `--worktree`.
 //!
-//! DIR and FILE resolve against the working directory. Before anything is written, it checks, in
+//! FILE resolves against the current directory. Before anything is written, it checks, in
 //! this order:
 //!
 //! 1. the arguments;
@@ -53,14 +54,13 @@ use crate::tool::project_setup::record_from;
 use crate::tool::tracker::{app_login, read_token};
 
 /// The usage line.
-pub const USAGE: &str = "usage: mintswarm-runner tool corpus sync --runner-dir DIR --project-setup FILE [--rebuild] [--full]";
+pub const USAGE: &str = "usage: mintswarm-runner [--work-dir DIR] tool corpus sync --project-setup FILE [--rebuild] [--full]";
 
 /// How old the last full pass may be before a sync makes another, in seconds.
 const FULL_PASS_TTL: u64 = 24 * 60 * 60;
 
 /// The arguments.
 struct Args {
-    runner_dir: PathBuf,
     project_setup: PathBuf,
     rebuild: bool,
     full: bool,
@@ -98,11 +98,10 @@ fn chain(error: &dyn std::error::Error) -> String {
 
 /// The arguments, or the usage.
 fn parse(argv: &[OsString], cwd: &Path) -> Result<Args, String> {
-    let (mut runner_dir, mut project_setup, mut rebuild, mut full) = (None, None, false, false);
+    let (mut project_setup, mut rebuild, mut full) = (None, false, false);
     let mut rest = argv.iter();
     while let Some(arg) = rest.next() {
         let slot = match arg.to_str() {
-            Some("--runner-dir") => &mut runner_dir,
             Some("--project-setup") => &mut project_setup,
             Some("--rebuild") if !rebuild => {
                 rebuild = true;
@@ -119,14 +118,13 @@ fn parse(argv: &[OsString], cwd: &Path) -> Result<Args, String> {
             _ => return Err(USAGE.to_owned()),
         }
     }
-    match (runner_dir, project_setup) {
-        (Some(runner_dir), Some(project_setup)) => Ok(Args {
-            runner_dir,
+    match project_setup {
+        Some(project_setup) => Ok(Args {
             project_setup,
             rebuild,
             full,
         }),
-        _ => Err(USAGE.to_owned()),
+        None => Err(USAGE.to_owned()),
     }
 }
 
@@ -185,8 +183,13 @@ fn sync(
     context: &Context<'_>,
     stderr: &mut impl Write,
 ) -> Result<String, String> {
+    if context.worktree.is_some() {
+        return Err(format!(
+            "sync works on the work directory, not a job's checkout, and takes no --worktree; {USAGE}"
+        ));
+    }
     let args = parse(argv, &context.cwd)?;
-    let dir = &args.runner_dir;
+    let dir = &context.work_dir;
     check_dir(dir)?;
     let source_kind = stored_source(dir).map_err(|error| chain(&error))?;
     if source_kind.as_deref() == Some(SourceKind::Plane.as_str()) {

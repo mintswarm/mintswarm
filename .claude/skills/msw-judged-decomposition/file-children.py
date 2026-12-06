@@ -23,8 +23,8 @@ goes through bot-gh.sh, and every script runs from the checkout this file sits i
 
 After its last tracker write, or when filing stops early (check-parent refusing or a call
 failing), it records the links made so far, one `link_changed` each, with
-`tool fact append --repo $MSW_REPO --issue N --base BASE` through the seam ($MSW_RUST_BIN tool
-fact when set, else runner-at-base.sh fact) and the token its caller puts in MSW_TOKEN: on the
+`tool fact --worktree <this checkout> append --repo $MSW_REPO --issue N --base BASE` through the
+seam ($MSW_RUST_BIN tool fact ... when set, else runner-at-base.sh fact ...) and the token its caller puts in MSW_TOKEN: on the
 parent, `sub_issue` to each child filed in this run, at the child's created_at; on a blocked
 issue, `blocked_by` to each blocker added in this run (an `already` answer records nothing), at
 the time it was added. Every call runs; a failure is one stderr line.
@@ -172,7 +172,8 @@ def record(facts: list, base: str) -> bool:
         return False
     recorded = True
     for issue, fact in facts:
-        args = ["append", "--repo", repo, "--issue", issue, "--base", base, "--json", json.dumps(fact)]
+        args = ["--worktree", str(ROOT), "append", "--repo", repo, "--issue", issue, "--base", base]
+        args += ["--json", json.dumps(fact)]
         try:
             done = subprocess.run(fact_command(args), cwd=ROOT, capture_output=True, text=True, input="")
         except OSError as err:

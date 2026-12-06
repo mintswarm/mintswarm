@@ -13,7 +13,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -218,10 +218,14 @@ impl World {
     }
 
     async fn sync(&self, extra: &[&str]) -> Ran {
+        self.sync_in(None, extra).await
+    }
+
+    /// The sync with the work directory as the runner directory and `worktree` as the
+    /// `--worktree` the binary split off.
+    async fn sync_in(&self, worktree: Option<PathBuf>, extra: &[&str]) -> Ran {
         let mut argv: Vec<OsString> = vec![
             "sync".into(),
-            "--runner-dir".into(),
-            self.dir().into(),
             "--project-setup".into(),
             self.session.path().join("project-setup.yaml").into(),
         ];
@@ -240,6 +244,7 @@ impl World {
         let (api, embeds, model) = (self.github.base.clone(), self.embeds.clone(), self.model);
         let now = self.clock.load(Ordering::SeqCst);
         let cwd = self.session.path().to_owned();
+        let work_dir = self.dir().to_owned();
         tokio::task::spawn_blocking(move || {
             let open = move |_: &Path| -> Result<Box<dyn Embedder>, String> {
                 if !model {
@@ -255,7 +260,8 @@ impl World {
             };
             let context = corpus::Context {
                 cwd,
-                runner_binary: "/usr/local/bin/mintswarm-runner".into(),
+                work_dir,
+                worktree,
                 env: &|name| env.get(name).cloned(),
                 api_base: &api,
                 embedder: &open,
@@ -802,10 +808,16 @@ async fn bad_arguments_exit_2_and_send_nothing() {
         &["--rebuild", "--rebuild"][..],
         &["--force"][..],
         &["--runner-dir"][..],
+        &["--runner-dir", "."][..],
     ] {
         let ran = world.sync(extra).await;
         assert_failed(&ran);
     }
+    let ran = world
+        .sync_in(Some(world.session.path().to_owned()), &[])
+        .await;
+    assert_failed(&ran);
+    assert!(ran.stderr.contains("--worktree"), "{}", ran.stderr);
     assert!(world.corpus_entries().is_empty());
     assert!(world.github.requests().is_empty());
 }

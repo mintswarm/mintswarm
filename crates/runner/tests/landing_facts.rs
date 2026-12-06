@@ -257,6 +257,7 @@ impl Fixture {
         command
             .arg("tool")
             .arg("landing-facts")
+            .args(["--worktree", "."])
             .args(args)
             .current_dir(cwd)
             .env_remove("GIT_DIR")

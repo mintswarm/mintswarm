@@ -6,7 +6,7 @@
 //!
 //! Inputs:
 //!
-//! - DIR, the pack root, default `defaults/packs` relative to the working directory, which must
+//! - DIR, the pack root, default `defaults/packs` relative to the job's worktree, which must
 //!   be a directory. Its entries are seen by walking the filesystem with `symlink_metadata`, so
 //!   untracked files count; a symlink is never followed, and only a symlink in the root itself is
 //!   resolved, to tell whether it points at a directory.
@@ -42,21 +42,21 @@ use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::guideline_pack::{self, EntryKind, Rendered, Tree};
 use mintswarm_rules::py::repr_str;
 
-/// The pack root when `--root` is not given, relative to the working directory.
+/// The pack root when `--root` is not given, relative to the job's worktree.
 pub const DEFAULT_ROOT: &str = "defaults/packs";
 
 /// The usage line.
 pub const USAGE: &str = "usage: mintswarm-runner tool guideline-pack check [--root DIR] [--base REF] | mintswarm-runner tool guideline-pack render PACK [--root DIR] [name=value ...]";
 
 /// Runs the tool on `argv`, the arguments after `tool guideline-pack` exactly as given, in the
-/// working directory `cwd`. Failures to write either stream are ignored.
+/// job's worktree `worktree`. Failures to write either stream are ignored.
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
-    let outcome = command(argv, cwd).map(|output| {
+    let outcome = command(argv, worktree).map(|output| {
         for line in &output.stdout {
             let _ = writeln!(stdout, "{line}");
         }

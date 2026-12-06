@@ -203,7 +203,8 @@ msw_mint() {
         token --role bee --repo "$MSW_REPO" --permissions "$1")"
 }
 
-# msw_tool ARGS...: a ported runner tool, built at the work branch, in the current directory.
+# msw_tool ARGS...: a ported runner tool, built at the work branch, run from the current directory;
+# a worker tool names the job's checkout with `--worktree DIR` right after its name.
 msw_tool() {
     bash "$MSW_DOGFOOD/runner-at-base.sh" "$@"
 }
@@ -221,7 +222,7 @@ msw_state() {
     msw_setup
     base="$(git -C "$MSW_ROOT" rev-parse "origin/$MSW_WORK_BRANCH")" || msw_fail "no origin/$MSW_WORK_BRANCH"
     msw_mint '{"issues":"write"}' && (cd "$MSW_ROOT" && MSW_TOKEN="$msw_token" msw_tool --head "origin/$MSW_WORK_BRANCH" \
-        field state set "$2" --issue "$1" --base "$base" --repo "$MSW_REPO")
+        field --worktree "$MSW_ROOT" state set "$2" --issue "$1" --base "$base" --repo "$MSW_REPO")
 }
 
 # msw_short_title ISSUE NAME: the issue's short title, written only when it holds none.
@@ -230,7 +231,7 @@ msw_short_title() {
     msw_setup
     base="$(git -C "$MSW_ROOT" rev-parse "origin/$MSW_WORK_BRANCH")" || msw_fail "no origin/$MSW_WORK_BRANCH"
     msw_mint '{"issues":"write"}' && (cd "$MSW_ROOT" && MSW_TOKEN="$msw_token" msw_tool --head "origin/$MSW_WORK_BRANCH" \
-        field short-title set "$2" --issue "$1" --base "$base" --repo "$MSW_REPO")
+        field --worktree "$MSW_ROOT" short-title set "$2" --issue "$1" --base "$base" --repo "$MSW_REPO")
 }
 
 # msw_comment ISSUE_OR_PR FILE: a comment as the bee, printing its URL.
@@ -256,8 +257,9 @@ msw_keeper_comment_at() {
 
 # msw_fact SUBCOMMAND ARGS...: records a fact with `mintswarm-runner tool fact SUBCOMMAND --repo
 # <repo> ARGS`, built at the work branch (docs/architecture/metrics.md, "Who records what"). For
-# `root` and `append`, which read the issue, it adds `--base <origin/work branch>` and mints a bee
-# token with issues read into MSW_TOKEN; `request` and `decision` read only the journal. A failure
+# `root` and `append`, which read the issue, it adds `--worktree <main checkout>` before the
+# subcommand and `--base <origin/work branch>` after it, and mints a bee token with issues read
+# into MSW_TOKEN; `request` and `decision` read only the journal and take no `--worktree`. A failure
 # prints `fact not recorded: SUBCOMMAND ...` on stderr, sets MSW_FACT_FAILED=1 and returns 0, so
 # the calls after it still run; msw_facts_done ends the script.
 msw_fact() {
@@ -274,11 +276,20 @@ msw_fact() {
             return 0
         fi
         (cd "$MSW_ROOT" && MSW_TOKEN="$msw_token" msw_tool --head "origin/$MSW_WORK_BRANCH" \
-            fact "$sub" --repo "$MSW_REPO" --base "$base" "$@") >/dev/null || status=$?
+            fact --worktree "$MSW_ROOT" "$sub" --repo "$MSW_REPO" --base "$base" "$@") >/dev/null || status=$?
+        ;;
+    request)
+        (cd "$MSW_ROOT" && msw_tool --head "origin/$MSW_WORK_BRANCH" fact request --repo "$MSW_REPO" "$@") \
+            >/dev/null || status=$?
+        ;;
+    decision)
+        (cd "$MSW_ROOT" && msw_tool --head "origin/$MSW_WORK_BRANCH" fact decision --repo "$MSW_REPO" "$@") \
+            >/dev/null || status=$?
         ;;
     *)
-        (cd "$MSW_ROOT" && msw_tool --head "origin/$MSW_WORK_BRANCH" fact "$sub" --repo "$MSW_REPO" "$@") \
-            >/dev/null || status=$?
+        printf 'fact not recorded: %s %s: no such fact subcommand\n' "$sub" "$*" >&2
+        MSW_FACT_FAILED=1
+        return 0
         ;;
     esac
     if [ "$status" -ne 0 ]; then
@@ -319,7 +330,7 @@ msw_ancestors() {
     base="$(msw_job_base "$2/.mintswarm/job")"
     msw_mint '{"issues":"read","metadata":"read"}' && (cd "$2" && MSW_TOKEN="$msw_token" msw_tool \
         --head "origin/$MSW_WORK_BRANCH" ancestor-decisions fetch --repo "$MSW_REPO" --issue "$1") &&
-        (cd "$2" && msw_tool --head "origin/$MSW_WORK_BRANCH" ancestor-decisions assemble \
+        (cd "$2" && msw_tool --head "origin/$MSW_WORK_BRANCH" ancestor-decisions --worktree . assemble \
             --responses .mintswarm/job/ancestors/responses --issue "$1" --base "$base")
 }
 

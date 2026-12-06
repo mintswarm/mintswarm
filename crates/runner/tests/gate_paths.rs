@@ -154,7 +154,7 @@ impl Fixture {
 /// The tool run in `dir` with `args`.
 fn run_in(dir: &Path, args: &[&str]) -> Output {
     Command::new(BIN)
-        .args(["tool", "gate-paths"])
+        .args(["tool", "gate-paths", "--worktree", "."])
         .args(args)
         .current_dir(dir)
         .env_remove("GIT_DIR")

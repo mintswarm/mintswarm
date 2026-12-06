@@ -1,7 +1,7 @@
 //! `mintswarm-runner tool render-agents [--check]`, the port of
 //! `.mintswarm/dogfood/render-agents.py`.
 //!
-//! It renders every stage under `.mintswarm/stages/` of the working directory (`README.md`
+//! It renders every stage under `.mintswarm/stages/` of the job's worktree (`README.md`
 //! aside), with the fragments it includes from `.mintswarm/stages/fragments/`, as the Claude
 //! agent of [`crate::harness::claude`] whose header names [`GENERATOR`], so the agents it writes
 //! are the ones `tool check sync` checks.
@@ -39,17 +39,17 @@ use crate::harness::render::{STAGES_DIR, parse};
 /// The usage line.
 pub const USAGE: &str = "usage: mintswarm-runner tool render-agents [--check]";
 
-/// The directory the agents are written to, relative to the working directory.
+/// The directory the agents are written to, relative to the job's worktree.
 pub const AGENTS_DIR: &str = ".claude/agents";
 
 /// The last line of a drift report.
 pub const REGENERATE: &str = "run mintswarm-runner tool render-agents to regenerate";
 
 /// Runs the tool on `argv`, the arguments after `tool render-agents` exactly as given, in the
-/// working directory `cwd`. Failures to write either stream are ignored.
+/// job's worktree `worktree`. Failures to write either stream are ignored.
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
@@ -61,11 +61,11 @@ pub fn run(
             return Err(Unusable::new(USAGE));
         }
     };
-    let outcome = render(cwd).and_then(|rendered| {
+    let outcome = render(worktree).and_then(|rendered| {
         if check {
-            drift(cwd, &rendered, stdout)
+            drift(worktree, &rendered, stdout)
         } else {
-            write(cwd, &rendered, stdout)
+            write(worktree, &rendered, stdout)
         }
     });
     let _ = stdout.flush();
@@ -84,7 +84,7 @@ fn cannot_read(path: &Path, error: &std::io::Error) -> Unusable {
     ))
 }
 
-/// The agent path, relative to the working directory, of each stage, and its rendered text.
+/// The agent path, relative to the job's worktree, of each stage, and its rendered text.
 pub(crate) fn render(cwd: &Path) -> Result<Vec<(PathBuf, String)>, Unusable> {
     let stage_dir = Path::new(STAGES_DIR);
     let fragments_dir = stage_dir.join(FRAGMENTS);
@@ -133,7 +133,7 @@ pub(crate) fn render(cwd: &Path) -> Result<Vec<(PathBuf, String)>, Unusable> {
 }
 
 /// The `msw-*.md` files in the agents directory that no rendered agent names, relative to the
-/// working directory, sorted.
+/// job's worktree, sorted.
 fn orphans(cwd: &Path, rendered: &[(PathBuf, String)]) -> Result<Vec<PathBuf>, Unusable> {
     let dir = Path::new(AGENTS_DIR);
     let files = markdown_files(&cwd.join(dir), true).map_err(|error| cannot_read(dir, &error))?;

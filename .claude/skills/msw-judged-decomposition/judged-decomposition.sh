@@ -28,7 +28,7 @@ decomposition="$job/inputs/artefacts/decomposition.md"
 msw_save_document "$assessment" "$job/outputs/assessment.md"
 msw_fetch
 floor_exit=0
-(cd "$worktree" && msw_tool decomposition-floor --decomposition .mintswarm/job/inputs/artefacts/decomposition.md \
+(cd "$worktree" && msw_tool decomposition-floor --worktree . --decomposition .mintswarm/job/inputs/artefacts/decomposition.md \
     --issue-document .mintswarm/job/inputs/issue.md --base "$base") || floor_exit=$?
 msw_check python3 -I "$(msw_helper preconditions.py)" decomposition --decomposition "$decomposition" \
     --assessment "$job/outputs/assessment.md" --floor-exit "$floor_exit"

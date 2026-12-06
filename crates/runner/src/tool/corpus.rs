@@ -1,6 +1,7 @@
-//! `mintswarm-runner tool corpus`: the tools over the runner's tracker corpus, design #848 §7.1,
-//! §10 and §14. [`dispatch`] runs `sync` through [`sync::run`] and `seed` through [`seed::run`],
-//! and returns the process exit code; any other subcommand is the usage on stderr and exit 2.
+//! `mintswarm-runner tool corpus`: the tools over the tracker corpus of the runner's work
+//! directory, design #848 §7.1, §10 and §14. [`dispatch`] runs `sync` through [`sync::run`] and
+//! `seed` through [`seed::run`], and returns the process exit code; any other subcommand is the
+//! usage on stderr and exit 2.
 
 pub mod seed;
 pub mod sync;
@@ -16,19 +17,21 @@ use crate::corpus::embed::Embedder;
 
 /// The usage, listing every subcommand as `main.rs` does.
 pub const USAGE: &str =
-    "usage: mintswarm-runner tool corpus sync --runner-dir DIR --project-setup FILE [--rebuild] [--full]
-       mintswarm-runner tool corpus seed --issue N --runner-dir DIR --stage S --round R";
+    "usage: mintswarm-runner [--work-dir DIR] tool corpus sync --project-setup FILE [--rebuild] [--full]
+       mintswarm-runner [--work-dir DIR] tool corpus --worktree W seed --issue N --stage S --round R";
 
 /// Opens the embedder of a runner directory, or says why it cannot.
 pub type OpenEmbedder<'a> = &'a dyn Fn(&Path) -> Result<Box<dyn Embedder>, String>;
 
 /// What `tool corpus` reads from its environment.
 pub struct Context<'a> {
-    /// The working directory, which relative paths resolve against: the job's worktree for
-    /// `seed`, which writes its files under it.
+    /// The current directory, which `sync`'s `--project-setup` resolves against.
     pub cwd: PathBuf,
-    /// The path of the running `mintswarm-runner` binary, which `seed` names in `corpus.json`.
-    pub runner_binary: PathBuf,
+    /// The work directory, the runner directory whose corpus both subcommands read.
+    pub work_dir: PathBuf,
+    /// The job's worktree `--worktree` names: required by `seed`, which writes its files under
+    /// it, and refused by `sync`.
+    pub worktree: Option<PathBuf>,
     /// The environment, read for `MSW_TOKEN`, `HOME` and the App config variables.
     pub env: Env<'a>,
     /// The GitHub API the source reads.

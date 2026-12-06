@@ -1,5 +1,5 @@
 //! `mintswarm-runner tool run-gates`: the gate runner, which runs a job's gates round in the
-//! working directory, the worktree root, and records it as a CTRF report.
+//! job's worktree, the root `--worktree` names, and records it as a CTRF report.
 //!
 //! ```text
 //! run-gates              run the selected gates and write the report
@@ -22,7 +22,7 @@
 //! says how many gates are selected and, when any is a cached pass, how many come from the cache,
 //! or why every gate runs.
 //!
-//! **Cache.** With `--cache DIR`, `DIR` resolved against the working directory, the selection
+//! **Cache.** With `--cache DIR`, `DIR` resolved against the job's worktree, the selection
 //! looks every unit's gate key up in the [`gate_cache`](crate::gate_cache) under `DIR`, as
 //! `tool gate-select --cache` does, and is told why when it cannot ([`gate_select`]'s run-wide
 //! conditions). A selected gate whose every unit has a recorded pass is a cached pass: it is not
@@ -117,24 +117,36 @@ const BACKOFF: (Duration, Duration) = (Duration::from_millis(5), Duration::from_
 /// The environment lookup the slot settings are read through.
 pub type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
-/// Runs the tool on `argv`, the arguments after `tool run-gates`, in the worktree root `cwd`, with
-/// a `--cache DIR` resolved against `cwd`: slot settings come from `env` and `cwd`'s `runner.yaml`,
-/// the slot directory under `slot_root`, and the build prune runs only when `prune` holds. Lines go
-/// to `stdout` and `stderr`, failures to write them ignored. Returns the exit code.
+/// Runs the tool on `argv`, the arguments after `tool run-gates` and its `--worktree`, in the
+/// job's worktree root `worktree`, with a `--cache DIR` resolved against `worktree`: slot settings
+/// come from `env` and the `runner.yaml` of the work directory `work_dir`, the slot directory under
+/// `slot_root`, and the build prune runs only when `prune` holds. Lines go to `stdout` and
+/// `stderr`, failures to write them ignored. Returns the exit code.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the job's worktree and the runner's work directory beside the slot inputs"
+)]
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
+    work_dir: &Path,
     env: Env<'_>,
     slot_root: &Path,
     prune: bool,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> i32 {
+    let cwd = worktree;
+    let slots = Slots {
+        env,
+        work_dir,
+        root: slot_root,
+    };
     let code = match argv {
-        [] => round(cwd, None, env, slot_root, prune, stdout, stderr),
+        [] => round(cwd, None, &slots, prune, stdout, stderr),
         [flag, dir] if flag == "--cache" => {
             let dir = cwd.join(dir);
-            round(cwd, Some(&dir), env, slot_root, prune, stdout, stderr)
+            round(cwd, Some(&dir), &slots, prune, stdout, stderr)
         }
         [flag] if flag == "--verdict" => Ok(verdict(cwd, stdout, stderr)),
         [flag] if flag == "--failures" => Ok(failures(cwd, stdout, stderr)),
@@ -328,12 +340,19 @@ fn now_ms() -> u64 {
         .map_or(0, |since| since.as_millis() as u64)
 }
 
+/// Where a round's gate slot comes from: the environment and the work directory's `runner.yaml`
+/// for its settings, and the slot directory's root.
+struct Slots<'a> {
+    env: Env<'a>,
+    work_dir: &'a Path,
+    root: &'a Path,
+}
+
 /// The round; its exit code.
 fn round(
     cwd: &Path,
     cache: Option<&Path>,
-    env: Env<'_>,
-    slot_root: &Path,
+    slots: &Slots<'_>,
     prune: bool,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
@@ -366,8 +385,9 @@ fn round(
         .iter()
         .any(|chosen| matches!(chosen.choice, Choice::Run(_)))
     {
-        let settings = gate_slots::resolve(env, cwd, std::thread::available_parallelism().ok())?;
-        Some(GateSlots::open(slot_root, settings)?.acquire(stderr)?)
+        let cpus = std::thread::available_parallelism().ok();
+        let settings = gate_slots::resolve(slots.env, slots.work_dir, cpus)?;
+        Some(GateSlots::open(slots.root, settings)?.acquire(stderr)?)
     } else {
         None
     };

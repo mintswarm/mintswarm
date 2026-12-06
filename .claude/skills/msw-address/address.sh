@@ -29,7 +29,7 @@ msw_job_dir "$issue" "$slug" >/dev/null
 worktree="$(msw_worktree "$issue" "$slug")"
 msw_fetch
 code=0
-msw_mint "{$perms}" && (cd "$worktree" && MSW_TOKEN="$msw_token" msw_tool address "$round" --repo "$MSW_REPO" \
+msw_mint "{$perms}" && (cd "$worktree" && MSW_TOKEN="$msw_token" msw_tool address --worktree . "$round" --repo "$MSW_REPO" \
     --issue "$issue" --branch "mintswarm/$issue-$slug" --work-branch "$MSW_WORK_BRANCH" --title "$title" \
     --address "$address" ${extra[@]+"${extra[@]}"}) || code=$?
 [ "$code" -eq 0 ] || msw_fail "tool address exited $code; rerun the skill to resume at the failed step"

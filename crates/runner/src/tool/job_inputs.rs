@@ -4,7 +4,7 @@
 //! Run at the root of the new job's worktree, it copies the one document each RECORD lists into
 //! `.mintswarm/job/inputs/artefacts/`, with the record beside it, all or none. Each RECORD is a
 //! `<name>.result.json` a saver wrote, read as a [`StageOutcome`]; a relative RECORD is taken
-//! against the working directory. The document is found by the path its one output records: an
+//! against the job's worktree. The document is found by the path its one output records: an
 //! absolute path is used as it is, and a relative one, as ship and address record, is taken
 //! against the upstream worktree root, the nearest ancestor of the record that holds
 //! `.mintswarm/job`. The document's bytes must have the sha256 the record holds. The document
@@ -15,7 +15,7 @@
 //! Every record and document is read and checked before anything is written. The refusals,
 //! exit 1, are a record that does not list exactly one output, a relative recorded path with no
 //! upstream root, bytes that do not match the recorded sha256, two files with one target name,
-//! and a target named `parent` or `rounds`. Exit 2 is usage, a working directory without
+//! and a target named `parent` or `rounds`. Exit 2 is usage, a worktree without
 //! `.mintswarm/job`, a record or document that cannot be read or does not decode, and a write
 //! that fails. Neither writes anything: every file is staged beside its target first and then
 //! renamed into place. A file of the same name from an earlier run is kept as a hard link until
@@ -49,7 +49,7 @@ pub const USAGE: &str = "usage: mintswarm-runner tool job-inputs RECORD...";
 /// A job's directory, relative to its worktree root.
 const JOB: &str = ".mintswarm/job";
 
-/// Where the tool writes, relative to the working directory.
+/// Where the tool writes, relative to the job's worktree.
 const ARTEFACTS: &str = ".mintswarm/job/inputs/artefacts";
 
 /// Target names the tool refuses, so that it never writes over the directories other steps own.
@@ -249,28 +249,25 @@ fn restore(placed: &Path, backup: Option<tempfile::NamedTempFile<()>>) -> Option
 }
 
 /// Runs the tool on its operands, the arguments after `tool job-inputs` exactly as given, in the
-/// working directory `cwd`, writing what it reports to `stdout` and `stderr`. Failures to write
+/// job's worktree `worktree`, writing what it reports to `stdout` and `stderr`. Failures to write
 /// either are ignored.
 pub fn run(
     operands: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
     let Some(records) = parse_operands(operands) else {
         return unusable(stderr, USAGE);
     };
-    if !cwd.join(JOB).is_dir() {
-        return unusable(
-            stderr,
-            &format!("job-inputs: the working directory holds no {JOB}"),
-        );
+    if !worktree.join(JOB).is_dir() {
+        return unusable(stderr, &format!("job-inputs: the worktree holds no {JOB}"));
     }
 
     let mut ready = Vec::with_capacity(records.len());
     let mut refused = Vec::new();
     for operand in records {
-        match check_record(cwd, operand) {
+        match check_record(worktree, operand) {
             Ok(Checked::Ready(hand_over)) => ready.push(hand_over),
             Ok(Checked::Refused(why)) => refused.push(why),
             Err(why) => return unusable(stderr, &format!("job-inputs: {why}")),
@@ -291,7 +288,7 @@ pub fn run(
         return Ok(Verdict::Hit);
     }
 
-    let artefacts = cwd.join(ARTEFACTS);
+    let artefacts = worktree.join(ARTEFACTS);
     let writes: Vec<(PathBuf, &[u8])> = ready
         .iter()
         .flat_map(|hand_over| [&hand_over.document, &hand_over.record])

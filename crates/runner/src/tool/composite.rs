@@ -64,6 +64,8 @@ const MESSAGE_CHARS: usize = 2000;
 pub(crate) struct Settings<'a> {
     /// The API the GitHub steps send to.
     pub api_base: &'a str,
+    /// The runner's work directory, whose `runner.yaml` sets the gate slots.
+    pub work_dir: &'a Path,
     /// Where the gate slots live.
     pub slot_root: &'a Path,
     /// Whether `run-gates` prunes the build.
@@ -679,6 +681,7 @@ pub(crate) fn gates(core: &mut Composite<'_>) -> StepResult {
     let ran = run_gates::run(
         &[],
         &core.top,
+        core.settings.work_dir,
         core.env,
         slots,
         prune,
@@ -691,6 +694,7 @@ pub(crate) fn gates(core: &mut Composite<'_>) -> StepResult {
     let verdict = run_gates::run(
         &["--verdict".into()],
         &core.top,
+        core.settings.work_dir,
         core.env,
         slots,
         prune,

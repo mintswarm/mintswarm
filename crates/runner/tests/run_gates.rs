@@ -32,9 +32,10 @@ struct Ran {
     stderr: String,
 }
 
-/// A job worktree and its slot root.
+/// A job worktree, the runner's work directory and its slot root.
 struct Job {
     dir: TempDir,
+    work_dir: TempDir,
     slots: Arc<TempDir>,
 }
 
@@ -48,6 +49,7 @@ impl Job {
     fn sharing(slots: Arc<TempDir>) -> Job {
         Job {
             dir: TempDir::new().expect("a worktree"),
+            work_dir: TempDir::new().expect("a work directory"),
             slots,
         }
     }
@@ -83,17 +85,22 @@ impl Job {
 
     /// The tool with `args`, one slot and a wait of `wait` seconds.
     fn run_with(&self, args: &[&str], wait: &str) -> Ran {
-        let argv: Vec<_> = args.iter().map(Into::into).collect();
-        let env = |name: &str| match name {
+        self.run_env(args, &|name: &str| match name {
             "MSW_GATE_SLOTS" => Some("1".into()),
             "MSW_GATE_WAIT_SECS" => Some(wait.into()),
             _ => None,
-        };
+        })
+    }
+
+    /// The tool with `args` and the environment `env`.
+    fn run_env(&self, args: &[&str], env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Ran {
+        let argv: Vec<_> = args.iter().map(Into::into).collect();
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let code = run_gates::run(
             &argv,
             self.path(),
-            &env,
+            self.work_dir.path(),
+            env,
             self.slots.path(),
             false,
             &mut stdout,
@@ -239,7 +246,7 @@ fn unusable_arguments_and_input_exit_2_without_a_report() {
 fn the_binary_refuses_unknown_arguments() {
     let dir = TempDir::new().expect("a directory");
     let output = Command::new(BIN)
-        .args(["tool", "run-gates", "--bogus"])
+        .args(["tool", "run-gates", "--worktree", ".", "--bogus"])
         .current_dir(dir.path())
         .output()
         .expect("the binary runs");
@@ -264,6 +271,27 @@ fn a_slot_wait_that_reaches_its_deadline_exits_2() {
         ran.stderr
     );
     assert!(!job.report_path().exists());
+}
+
+#[test]
+fn the_work_directory_runner_yaml_sets_the_slots_and_the_worktree_one_is_not_read() {
+    let job = Job::new();
+    job.gates(&[("a", "true", 60)]);
+    fs::write(
+        job.work_dir.path().join("runner.yaml"),
+        "gate_slots: 1\ngate_wait: 1\n",
+    )
+    .expect("the work directory's runner.yaml");
+    // read, this one would refuse the run as an invalid runner config
+    job.write("runner.yaml", "gate_wait: never\n");
+    let _slot = job.hold_slot();
+    let ran = job.run_env(&[], &|_| None);
+    assert_eq!(ran.code, 2);
+    assert!(
+        ran.stderr.contains("run-gates: gate slot wait reached"),
+        "{}",
+        ran.stderr
+    );
 }
 
 #[test]

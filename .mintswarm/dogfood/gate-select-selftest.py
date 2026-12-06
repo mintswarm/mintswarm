@@ -46,7 +46,8 @@ The cases cover gate-select.sh's protocols and refusals, and protocol 2: its too
 still read after `--no-cache`; a `src` with an untracked file, a modified tracked file or no
 worktree at all is added again under an installed binary without a second build, and a `src` that
 stays unclean ends in a failure that names it; and a protocol-2 helper nested in an outer
-`runner-at-base.sh --checkout gate-launch` run, as `tool gate-launch` runs it under run-gates.py,
+`runner-at-base.sh --checkout gate-launch --worktree .` run, as `tool gate-launch` runs it under
+run-gates.py,
 finishes without waiting when the outer run found `src` with an untracked file. They cover the
 helper's pass-through of any tool, default base of origin/<work branch>, refusals, shared and
 exclusive locks, bounded steps, crash leftovers and pruning, and that MSW_TOKEN reaches the tool
@@ -54,6 +55,9 @@ alone, never stub cargo or rustup. The `--server` cases cover a server subcomman
 unchanged without the `tool` word, the server's and the runner's binaries under one merge base with
 one build each, MSW_TOKEN reaching the server alone, `--server --checkout` refused, and `--server
 --head origin/<work branch>` building at the work branch's tip, not at HEAD's older fork point.
+gate-select.sh passes `--worktree` naming the caller's directory right after `gate-select`, and the
+helper places `--work-dir DIR` before `tool`, passes none without it, and refuses it without a
+value, empty, twice or with `--server`.
 The onnxruntime case covers a merge base whose `.cargo/config.toml` names ORT_LIB_LOCATION: the
 helper copies the repository's `build/ort` into `src/build/`, runs `cargo xtask ort-fetch` there
 before the build, and leaves `src` clean.
@@ -454,7 +458,9 @@ class Case:
 
 def expect_tool(f: Case, out: bytes, commit: str, args, cwd=None, tool="gate-select") -> None:
     where = os.path.realpath(cwd or f.repo)
-    argv = json.dumps(["tool", tool, *args])
+    # gate-select.sh names the caller's directory as the job's worktree
+    worktree = ["--worktree", where] if tool == "gate-select" else []
+    argv = json.dumps(["tool", tool, *worktree, *args])
     source = f.git("show", f"{commit}:file.txt").strip()
     expected = f"commit={commit}\nsource={source}\ncwd={where}\nargs={argv}\n".encode()
     expect(out == expected, f"tool stdout {out!r}, expected {expected!r}")
@@ -485,12 +491,20 @@ def protocol_2(f: Case, *args) -> dict:
     return stub_output(out)
 
 
+def gate_select_args(f: Case, argv: list) -> list:
+    """argv with the `--worktree` value gate-select.sh passes resolved, so it compares to the repository."""
+    if argv[2:3] == ["--worktree"] and len(argv) > 3:
+        return argv[:3] + [os.path.realpath(argv[3])] + argv[4:]
+    return argv
+
+
 def expect_checkout(f: Case, got: dict, commit: str, args) -> None:
     """The tool got ARGS and then `--checkout` with the merge base's src, at commit and clean."""
     src = f.mb(commit) / "src"
     expect(got["commit"] == commit, f"built at {got['commit']}, expected {commit}")
-    argv = got["args"]
-    expect(argv[:-1] == ["tool", "gate-select", *args, "--checkout"], f"tool arguments {argv}")
+    argv = gate_select_args(f, got["args"])
+    where = os.path.realpath(f.repo)
+    expect(argv[:-1] == ["tool", "gate-select", "--worktree", where, *args, "--checkout"], f"tool arguments {argv}")
     expect(os.path.realpath(argv[-1]) == os.path.realpath(src), f"--checkout {argv[-1]}, expected {src}")
     expect(f.git("rev-parse", "HEAD", cwd=src).strip() == commit, "the checkout is not at the merge base")
     status = f.git("status", "--porcelain", "--untracked-files=normal", cwd=src)
@@ -503,7 +517,9 @@ def case_protocol_2_checkout(f: Case) -> None:
     expect_checkout(f, protocol_2(f, *args), commit, args)
     code, out, err = f.helper("--protocol", "1", *args)
     expect(code == 0, f"--protocol 1 exited {code}: {err!r}")
-    expect(stub_output(out)["args"] == ["tool", "gate-select", *args], "protocol 1 passed more than ARGS")
+    got = gate_select_args(f, stub_output(out)["args"])
+    where = os.path.realpath(f.repo)
+    expect(got == ["tool", "gate-select", "--worktree", where, *args], "protocol 1 passed more than ARGS")
     expect(f.calls("cargo") == 1, f"{f.calls('cargo')} builds for one merge base")
 
 
@@ -561,11 +577,12 @@ def case_nested_protocol_2(f: Case) -> None:
     (src / "untracked.txt").write_text("new\n")
     nest = {"GATE_SELECT_STUB_TOOL_NEST": str(HELPER)}
     before = f.calls("tool")
-    code, out, err = f.runner(*args, "--checkout", "gate-launch", *args, extra_env=nest).finish()
+    code, out, err = f.runner(*args, "--checkout", "gate-launch", "--worktree", ".", *args, extra_env=nest).finish()
     expect(code == 0, f"the outer run exited {code}: {err!r}")
     got = stub_output(out)
     outer = got["args"]
-    expect(outer[:-1] == ["tool", "gate-launch", *args, "--checkout"], f"outer tool arguments {outer}")
+    expected = ["tool", "gate-launch", "--worktree", ".", *args, "--checkout"]
+    expect(outer[:-1] == expected, f"outer tool arguments {outer}")
     expect(got["nested_exit"] == "0", f"the nested helper exited {got['nested_exit']}: {err!r}")
     expect_checkout(f, stub_output(json.loads(got["nested"]).encode()), commit, args)
     calls = f.calls("tool") - before
@@ -603,7 +620,10 @@ def case_onnxruntime(f: Case) -> None:
     f.git("commit", "-q", "-m", "links onnxruntime")
     commit = f.head()
     f.write("build/ort/copied.txt", "from the main checkout\n")
-    code, out, err = f.runner("--base", commit, "--head", commit, "--checkout", "gate-select").finish()
+    worktree = os.path.realpath(f.repo)
+    code, out, err = f.runner(
+        "--base", commit, "--head", commit, "--checkout", "gate-select", "--worktree", worktree
+    ).finish()
     expect(code == 0, f"the run exited {code}: {err!r}")
     src = f.mb(commit) / "src"
     expect_tool(f, out, commit, ["--checkout", str(src)])
@@ -923,11 +943,28 @@ def case_explicit_base(f: Case) -> None:
     expect(not f.mb(f.c[5]).exists(), "--base did not override origin/<work branch>")
 
 
+def case_work_dir(f: Case) -> None:
+    args = ["--worktree", ".", "x"]
+    for given, expected in (
+        ([], []),
+        (["--work-dir", "work dir"], ["--work-dir", "work dir"]),
+        (["--work-dir", "tool"], ["--work-dir", "tool"]),
+    ):
+        code, out, err = f.runner("--base", f.c[2], *given, "--head", f.c[4], "some-tool", *args).finish()
+        expect(code == 0, f"{given}: the helper exited {code}: {err!r}")
+        got = stub_output(out)["args"]
+        expect(got == [*expected, "tool", "some-tool", *args], f"{given}: the runner got {got}")
+    expect(f.calls("cargo") == 1, f"{f.calls('cargo')} builds for one merge base")
+
+
 def case_runner_refusals(f: Case) -> None:
     cases = (
         ((), {}),
         (("--base",), {}),
         (("--base", f.c[1], "--head"), {}),
+        (("--base", f.c[1], "--work-dir"), {}),
+        (("--base", f.c[1], "--work-dir", "", "some-tool"), {}),
+        (("--base", f.c[1], "--work-dir", "a", "--work-dir", "b", "some-tool"), {}),
         (("--frob", f.c[1], "some-tool"), {}),
         (("some-tool",), {}),
         (("--base", f.c[1], "some-tool"), {"MSW_RUNNER_AT_BASE_BACKSTOP": "soon"}),
@@ -1143,6 +1180,8 @@ def case_server_checkout_refused(f: Case) -> None:
     for args in (
         ("--server", "--checkout", "--base", f.c[3], *SERVER_ARGS),
         ("--checkout", "--server", "--base", f.c[3], *SERVER_ARGS),
+        ("--server", "--work-dir", "w", "--base", f.c[3], *SERVER_ARGS),
+        ("--work-dir", "w", "--server", "--base", f.c[3], *SERVER_ARGS),
     ):
         code, out, err = f.runner(*args).finish()
         expect(code == 2 and out == b"", f"{args} gave {code}, {out!r}")
@@ -1199,6 +1238,7 @@ CASES = [
     ("any-tool", case_any_tool),
     ("head-only-change", case_head_only_change),
     ("explicit-base", case_explicit_base),
+    ("work-dir", case_work_dir),
     ("runner-refusals", case_runner_refusals),
     ("shared-run", case_shared_run),
     ("concurrent-build", case_concurrent_build),

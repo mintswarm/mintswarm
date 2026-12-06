@@ -229,7 +229,14 @@ impl Fixture {
         let _ = fs::remove_file(self.record_path());
         let mut command = Command::new(BIN);
         command
-            .args(["tool", "gate-launch", "--base", &self.base])
+            .args([
+                "tool",
+                "gate-launch",
+                "--worktree",
+                ".",
+                "--base",
+                &self.base,
+            ])
             .args(args)
             .current_dir(self.dir())
             .env_remove("GIT_DIR")

@@ -2,7 +2,7 @@
 //! `.mintswarm/dogfood/decomposition-approval/floor.py`.
 //!
 //! It deletes a stale `.mintswarm/job/outputs/floor.json` first, checks its arguments with
-//! [`super::plan_args`], reads the base from a [`FreshStore`] of the working directory's
+//! [`super::plan_args`], reads the base from a [`FreshStore`] of the job's worktree's
 //! repository, takes the config's source path from the project config at the base
 //! ([`config_source`]), builds the bundle with [`decomposition_floor_bundle`], applies
 //! [`mintswarm_rules::decomposition_floor::floor`], writes `floor.json` atomically, and prints one
@@ -26,7 +26,7 @@ use crate::exec::git::{FreshStore, decomposition_floor_bundle};
 pub const USAGE: &str = "usage: mintswarm-runner tool decomposition-floor --decomposition PATH \
                          --issue-document PATH --base REF";
 
-/// The verdict, relative to the working directory.
+/// The verdict, relative to the job's worktree.
 pub const VERDICT: &str = ".mintswarm/job/outputs/floor.json";
 
 /// The arguments, `floor.py`'s `ARGS`, all required.
@@ -38,15 +38,15 @@ const SPEC: Spec = Spec {
 };
 
 /// Runs the tool on `argv`, the arguments after `tool decomposition-floor` exactly as given, in
-/// the working directory `cwd`, writing what it reports to `stdout` and `stderr`. Failures to
+/// the job's worktree `worktree`, writing what it reports to `stdout` and `stderr`. Failures to
 /// write either are ignored.
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
-    match floor(argv, cwd) {
+    match floor(argv, worktree) {
         Ok((lines, outcome)) => {
             let _ = stdout.write_all(lines.as_bytes());
             outcome

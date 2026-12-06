@@ -36,7 +36,7 @@ msw_job_dir "$issue" "$slug" >/dev/null
 worktree="$(msw_worktree "$issue" "$slug")"
 msw_fetch
 code=0
-msw_mint "{$perms}" && (cd "$worktree" && MSW_TOKEN="$msw_token" msw_tool ship --repo "$MSW_REPO" --issue "$issue" \
+msw_mint "{$perms}" && (cd "$worktree" && MSW_TOKEN="$msw_token" msw_tool ship --worktree . --repo "$MSW_REPO" --issue "$issue" \
     --branch "mintswarm/$issue-$slug" --work-branch "$MSW_WORK_BRANCH" --title "$title" --body-file "$body" \
     --handoff "$handoff" ${extra[@]+"${extra[@]}"}) || code=$?
 [ "$code" -eq 0 ] || msw_fail "tool ship exited $code; rerun the skill to resume at the failed step"

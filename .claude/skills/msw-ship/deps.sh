@@ -17,7 +17,7 @@ base="$(git merge-base HEAD "origin/$MSW_WORK_BRANCH")" || msw_fail "no merge ba
 out=.mintswarm/job/inputs/dependencies
 rm -rf "$out"
 mkdir -p "$out"
-msw_tool new-packages --base "$base" --head HEAD --out "$out" | tail -1
+msw_tool new-packages --worktree . --base "$base" --head HEAD --out "$out" | tail -1
 if [ -f "$out/packages.json" ]; then
     msw_tool prefetch --dir "$out" | tail -1
     msw_tool screen review --dir "$out" | tail -1

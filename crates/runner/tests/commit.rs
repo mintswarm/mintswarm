@@ -6,7 +6,7 @@
 //! new files, a wrecker that deletes and rewrites files and then fails, a linker that retargets
 //! links, a blocker that puts a link where an untracked file was, a waller that puts a directory
 //! there and fails, and a flattener that puts a file where a directory was. The hook cases install
-//! a `pre-commit` hook that runs `tool commit --hook` and run a real `git commit`, also from a
+//! a `pre-commit` hook that runs `tool commit --worktree . --hook` and run a real `git commit`, also from a
 //! linked worktree. Each repository has a setup file for its branch `trunk` in its work tree,
 //! which [`Fixture::new`] commits with the config. Failures are checked by exit code and the
 //! tool's own wording, never by text git writes.
@@ -205,18 +205,18 @@ impl Fixture {
         command
             .current_dir(dir)
             .env("MSW_APP_CONFIG", bee)
-            .args(["tool", "commit"])
+            .args(["tool", "commit", "--worktree", "."])
             .args(args);
         command.output().expect("the tool runs")
     }
 
-    /// The `pre-commit` hook, running `tool commit --hook`.
+    /// The `pre-commit` hook, running `tool commit --worktree . --hook`.
     fn install_hook(&self) {
         let hook = self.repo.join(".git/hooks/pre-commit");
         fs::create_dir_all(hook.parent().expect("a hooks directory")).expect("the hooks directory");
         fs::write(
             &hook,
-            format!("#!/bin/sh\nexec \"{BIN}\" tool commit --hook\n"),
+            format!("#!/bin/sh\nexec \"{BIN}\" tool commit --worktree . --hook\n"),
         )
         .expect("the hook");
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("an executable hook");

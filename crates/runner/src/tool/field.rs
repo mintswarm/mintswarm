@@ -132,18 +132,18 @@ enum Done {
     AlreadySet,
 }
 
-/// Runs `tool field` with the arguments after it, in the working directory `cwd`, reading the
+/// Runs `tool field` with the arguments after it, in the job's worktree `worktree`, reading the
 /// environment through `env` and sending to the API at `api_base`, on a runtime of its own.
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     env: Env<'_>,
     api_base: &str,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
     match runtime() {
-        Ok(runtime) => runtime.block_on(set(argv, cwd, env, api_base, stdout, stderr)),
+        Ok(runtime) => runtime.block_on(set(argv, worktree, env, api_base, stdout, stderr)),
         Err(message) => report(Stop::Unusable(message), stderr),
     }
 }

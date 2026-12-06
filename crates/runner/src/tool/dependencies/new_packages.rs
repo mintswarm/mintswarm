@@ -168,15 +168,15 @@ enum Done {
     Written { packages: usize, problems: usize },
 }
 
-/// Run the tool with `argv`, the arguments after `new-packages`, in `cwd`.
+/// Run the tool with `argv`, the arguments after `new-packages`, in `worktree`.
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
     let mut summary_path = String::new();
-    match execute(argv, cwd, &mut summary_path) {
+    match execute(argv, worktree, &mut summary_path) {
         Ok(done) => {
             let line = match done {
                 Done::Off => "dependency review: off".to_owned(),

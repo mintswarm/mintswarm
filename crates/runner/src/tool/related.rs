@@ -2,7 +2,8 @@
 //! relation write after an approval.
 //!
 //! `check --artefact PATH` checks a design, which has no floor, before its approval package is
-//! posted. PATH is read as UTF-8, relative to the working directory, through
+//! posted. It opens no checkout and refuses `--worktree`. PATH is read as UTF-8, relative to the
+//! current directory, through
 //! [`mintswarm_rules::frontmatter::read`]. Its related list is checked against the `must_decide`
 //! questions of its frontmatter header by [`mintswarm_rules::related::unquestioned`], the rule the
 //! plan and decomposition floors apply:
@@ -18,7 +19,8 @@
 //!
 //! `write --artefact PATH --repo OWNER/NAME --issue N --project-setup FILE --config-commit
 //! COMMIT` records an approved design's, plan's or decomposition's related list as tracker
-//! links of issue N of OWNER/NAME, the home repository, run as the keeper:
+//! links of issue N of OWNER/NAME, the home repository, run as the keeper. It requires
+//! `--worktree DIR`, the checkout that holds COMMIT, which PATH and FILE resolve against:
 //!
 //! - a `depends_on` row is a blocked-by link on N, and a `blocks` row a blocked-by link on the
 //!   row's issue, blocked by N;
@@ -86,7 +88,7 @@ use super::tracker::{read_token, reads, runtime, split_repo};
 use crate::journal::{self, JOURNAL_ENV};
 
 /// The usage line.
-pub const USAGE: &str = "usage: mintswarm-runner tool related check --artefact PATH | mintswarm-runner tool related write --artefact PATH --repo OWNER/NAME --issue N --project-setup FILE --config-commit COMMIT";
+pub const USAGE: &str = "usage: mintswarm-runner tool related check --artefact PATH | mintswarm-runner tool related --worktree DIR write --artefact PATH --repo OWNER/NAME --issue N --project-setup FILE --config-commit COMMIT";
 
 const WRITE_SPEC: Spec = Spec {
     required: &[
@@ -101,11 +103,14 @@ const WRITE_SPEC: Spec = Spec {
     issue: true,
 };
 
-/// Runs the tool on `argv`, the arguments after `tool related` exactly as given, in the working
-/// directory `cwd`, reading the environment through `env` and sending to the API at
-/// `api_base`. Failures to write either stream are ignored.
+/// Runs the tool on `argv`, the arguments after `tool related` and its `--worktree` exactly as
+/// given, reading the environment through `env` and sending to the API at `api_base`. `write`
+/// works on the job's checkout `worktree`, which it requires and resolves its paths against;
+/// `check` opens no checkout, refuses one and resolves its path against the current directory
+/// `cwd`. Failures to write either stream are ignored.
 pub fn run(
     argv: &[OsString],
+    worktree: Option<&Path>,
     cwd: &Path,
     env: Env<'_>,
     api_base: &str,
@@ -116,7 +121,23 @@ pub fn run(
         .split_first()
         .and_then(|(verb, rest)| verb.to_str().map(|verb| (verb, rest)))
     {
-        return write_verb(rest, cwd, env, api_base, stdout, stderr);
+        let Some(worktree) = worktree else {
+            return refuse(
+                Unusable::new(format!(
+                    "write works on the job's checkout and needs --worktree DIR; {USAGE}"
+                )),
+                stderr,
+            );
+        };
+        return write_verb(rest, worktree, env, api_base, stdout, stderr);
+    }
+    if worktree.is_some() {
+        return refuse(
+            Unusable::new(format!(
+                "check opens no checkout and takes no --worktree; {USAGE}"
+            )),
+            stderr,
+        );
     }
     match check(argv, cwd) {
         Ok(findings) => {

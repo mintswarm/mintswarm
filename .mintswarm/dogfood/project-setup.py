@@ -359,7 +359,16 @@ def check_command(action: str, name: str) -> list:
     """The argv of the check ACTION names, against origin/NAME."""
     if action == "diff-check":
         return ["git", "diff", "--check", f"origin/{name}...HEAD"]
-    return ["build/target/debug/mintswarm-runner", "tool", "guideline-pack", "check", "--base", f"origin/{name}"]
+    return [
+        "build/target/debug/mintswarm-runner",
+        "tool",
+        "guideline-pack",
+        "--worktree",
+        ".",
+        "check",
+        "--base",
+        f"origin/{name}",
+    ]
 
 
 def main(argv: list) -> int:

@@ -250,7 +250,7 @@ impl Fixture {
             repo.put(".mintswarm/config.yaml", Some(&File::Text(text)));
         }
         let rendered = Command::new(BIN)
-            .args(["tool", "render-agents"])
+            .args(["tool", "render-agents", "--worktree", "."])
             .current_dir(repo.path())
             .output()
             .expect("render-agents runs");
@@ -351,7 +351,7 @@ impl Repo {
     fn command(&self, args: &[&str], env: &[(&str, &OsStr)]) -> Command {
         let mut command = Command::new(BIN);
         command
-            .args(["tool", "readiness"])
+            .args(["tool", "readiness", "--worktree", "."])
             .args(args)
             .current_dir(self.path())
             .env_remove("GIT_DIR")
@@ -592,7 +592,7 @@ fn unusable_input_exits_2() {
         let mut argv = vec!["--json", stale_text];
         argv.extend(args);
         let output = Command::new(BIN)
-            .args(["tool", "readiness"])
+            .args(["tool", "readiness", "--worktree", "."])
             .args(&argv)
             .current_dir(dir)
             .env_remove("GIT_DIR")
@@ -1222,7 +1222,7 @@ fn agents_drift_matches_render_agents_check() {
         .after_render(".claude/agents/msw-gone.md", Some("old\n"))
         .build();
     let check = Command::new(BIN)
-        .args(["tool", "render-agents", "--check"])
+        .args(["tool", "render-agents", "--worktree", ".", "--check"])
         .current_dir(repo.path())
         .output()
         .unwrap();

@@ -18,5 +18,5 @@ cd "$(msw_worktree "$issue" "$slug")"
 kept="$(find "$rounds" -mindepth 1 -maxdepth 1 -name 'review-*' | wc -l | tr -d ' ')"
 round=$((kept + 1))
 head="$(git rev-parse HEAD)"
-msw_tool keep-round review "$round" --head "$head" --rounds "$rounds" "$@"
+msw_tool keep-round --worktree . review "$round" --head "$head" --rounds "$rounds" "$@"
 echo "kept review-$round at ${head:0:7} in $rounds"

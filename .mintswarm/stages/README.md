@@ -78,7 +78,7 @@ In `.mintswarm/config.yaml`, `pipeline.<stage>.agent` over `pipeline.agent`, key
 ## Changing a stage
 
 1. Edit `.mintswarm/stages/<stage>.md`, or the fragment in `.mintswarm/stages/fragments/`.
-2. Run `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh render-agents` from the worktree root.
+2. Run `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh render-agents --worktree .` from the worktree root.
 3. Commit both the source and the regenerated `.claude/agents/msw-<stage>.md`, every stage that includes the fragment.
 
 The `agents-drift` gate runs `render-agents.py --check`, which fails when the generated files differ from the sources, are missing or have no source, and on any source error. `mintswarm-runner tool render-agents --check` reports the same drift, and the `sync-check` gate keeps the committed agents equal to the Rust rendering. `.mintswarm/dogfood/render-agents-selftest.py` tests the Python renderer on fixture trees; `github/selftest.sh` runs it. The Rust tests of `tool render-agents` run under the `rust-test` gate.

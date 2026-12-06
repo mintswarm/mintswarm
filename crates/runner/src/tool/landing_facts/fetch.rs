@@ -46,7 +46,7 @@ use crate::tool::tracker::{read_token, reads, runtime, split_repo};
 pub const FETCH_USAGE: &str = "usage: mintswarm-runner tool landing-facts fetch --repo OWNER/NAME \
                                --pr N --issue N --head SHA [--out DIR]";
 
-/// Where the pages are saved without `--out`, relative to the working directory.
+/// Where the pages are saved without `--out`, relative to the job's worktree.
 pub const RESPONSES: &str = ".mintswarm/job/landing/responses";
 
 /// The items on one full page.
@@ -108,7 +108,7 @@ struct Request {
     head: String,
 }
 
-/// Runs `fetch` with `argv`, the arguments after `fetch`, in the working directory `cwd`, with
+/// Runs `fetch` with `argv`, the arguments after `fetch`, in the job's worktree `cwd`, with
 /// the environment `env` and GitHub at `api_base`. Failures to write stdout or stderr are
 /// ignored.
 pub(super) fn fetch(

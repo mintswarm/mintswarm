@@ -23,8 +23,8 @@ plan's Verification table quotes and whose comments hold a decoy criteria
 section, and an analysis with no questions, and no --screen.
 
 MSW_IMPL picks the implementation under test. Unset or empty, the checks run
-floor.py and decision.py; `rust`, they run `$MSW_RUST_BIN tool plan-floor` and
-`$MSW_RUST_BIN tool plan-decision`, the mintswarm-runner binary, whose path is
+floor.py and decision.py; `rust`, they run `$MSW_RUST_BIN tool plan-floor --worktree .` and
+`$MSW_RUST_BIN tool plan-decision --worktree .`, the mintswarm-runner binary, whose path is
 resolved against the starting directory. Any other value, or `rust` without an
 executable MSW_RUST_BIN, exits 2 before any check runs. MSW_RUST_BIN is
 required without MSW_IMPL too, because floor.py reads frontmatter through
@@ -399,7 +399,7 @@ EXCEPTION_TEXT = (r"\{exc\}", r"\{exc!", r"exc\.msg", r"str\(exc\)", r"\.stderr\
 def tool_argv(script: Path, args: list) -> list:
     """The argv that runs floor.py or decision.py, or under Rust its `tool` command."""
     if RUST:
-        return [RUST_BIN, "tool", RUST_TOOLS[script], *args]
+        return [RUST_BIN, "tool", RUST_TOOLS[script], "--worktree", ".", *args]
     return [sys.executable, str(script), *args]
 
 

@@ -63,7 +63,7 @@ pub const MARKER: &str = "<!-- mintswarm: glossary -->";
 /// Runs `tool glossary` with the arguments after it.
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
@@ -81,7 +81,7 @@ pub fn run(
     };
     match propose_args(rest) {
         None => usage(stderr, USAGE.to_owned()),
-        Some(request) => match propose(&request, cwd, stdout) {
+        Some(request) => match propose(&request, worktree, stdout) {
             Ok(verdict) => Ok(verdict),
             Err(message) => usage(stderr, message),
         },

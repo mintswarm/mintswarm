@@ -53,11 +53,12 @@ pub const ROOT_USAGE: &str = "usage: mintswarm-runner tool fact root --repo OWNE
 pub const APPEND_ISSUE_USAGE: &str = "usage: mintswarm-runner tool fact append --repo OWNER/NAME \
      --issue N --base COMMIT [--json TEXT]";
 
-/// Where the tracker tools read from: the working directory, the environment and the API.
+/// Where the tracker tools read from: the job's worktree, the environment and the API.
 #[derive(Clone, Copy)]
 pub struct Tracker<'a> {
-    /// The working directory, whose repository holds the base commit.
-    pub cwd: &'a Path,
+    /// The job's worktree, the checkout `--worktree` names, whose repository holds the base
+    /// commit.
+    pub worktree: &'a Path,
     /// The environment, read for `MSW_TOKEN` only.
     pub env: Env<'a>,
     /// The API the reads go to.
@@ -74,7 +75,8 @@ fn read_item(
     let (owner, repo) =
         split_repo(flags.required("--repo")).map_err(|e| Unusable::new(format!("{e}; {usage}")))?;
     let issue = issue_number(flags.required("--issue"))?;
-    let config = item::base_config(tracker.cwd, flags.required("--base")).map_err(Unusable::new)?;
+    let config =
+        item::base_config(tracker.worktree, flags.required("--base")).map_err(Unusable::new)?;
     let reads = reads(tracker.api_base, owner, repo).map_err(Unusable::new)?;
     let token = read_token(tracker.env).map_err(Unusable::new)?;
     runtime()

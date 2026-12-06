@@ -7,8 +7,8 @@
 //! report-gates --clean                delete the reports of an earlier round; reads no config
 //! ```
 //!
-//! Paths are relative to the working directory, the worktree root, and `--config` is resolved
-//! against it. Outputs are under `.mintswarm/job/outputs/` ([`OUTPUTS`]).
+//! Paths are relative to the job's worktree, the root `--worktree` names, and `--config` is
+//! resolved against it. Outputs are under `.mintswarm/job/outputs/` ([`OUTPUTS`]).
 //!
 //! **Trust.** The config named by `--config` decides which converter commands run, so it is
 //! required for a plain run and `--check`. The caller names the config whose converters may run:
@@ -29,7 +29,7 @@
 //! `wrote <path>`; each failure prints `warning: report <format>: <reason>` to stderr, and the
 //! next format still runs.
 //!
-//! **A configured converter** runs from the working directory as its `command` followed by two
+//! **A configured converter** runs from the job's worktree as its `command` followed by two
 //! absolute paths, `CTRF_IN OUT_PATH`: a read-only copy of `gates.ctrf.json` in a temporary
 //! directory outside the repository, and the final file's `.tmp`. Its stdin is null, its
 //! environment inherited, and its stdout and stderr go to the caller's output sink (the binary's
@@ -88,18 +88,19 @@ pub const DEFAULT_TIMEOUT_S: u64 = 300;
 /// The sink a configured converter's stdout and stderr go to, opened once for each.
 pub type ConverterOutput<'a> = &'a dyn Fn() -> Stdio;
 
-/// Runs the tool on `argv`, the arguments after `tool report-gates`, in the worktree root `cwd`.
+/// Runs the tool on `argv`, the arguments after `tool report-gates`, in the job's worktree
+/// `worktree`.
 /// A configured converter's output goes to `converter_output`; the tool's own lines go to `stdout`
 /// and `stderr`, failures to write them ignored. Returns the exit code.
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     converter_output: ConverterOutput<'_>,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> i32 {
-    let code = match parse(argv, cwd) {
-        Ok(Mode::Clean) => Ok(clean(cwd, stdout, stderr)),
+    let code = match parse(argv, worktree) {
+        Ok(Mode::Clean) => Ok(clean(worktree, stdout, stderr)),
         Ok(Mode::Check(config)) => formats(&config).map(|formats| {
             let names: Vec<&str> = std::iter::once("ctrf")
                 .chain(formats.iter().map(|format| format.name.as_str()))
@@ -108,7 +109,7 @@ pub fn run(
             0
         }),
         Ok(Mode::Convert(config)) => formats(&config)
-            .and_then(|formats| convert_all(cwd, &formats, converter_output, stdout, stderr)),
+            .and_then(|formats| convert_all(worktree, &formats, converter_output, stdout, stderr)),
         Err(unusable) => Err(unusable),
     };
     let code = code.unwrap_or_else(|unusable| {

@@ -993,16 +993,20 @@ msw_stub_save() {
     fi
     printf '{"outputs": [{"path": "%s"}]}\n' "$2" >"${2%.md}.result.json"
 }
-# msw_tool --head REF save-output ARGS...: msw_stub_save; job-inputs RECORD: logs the record's name,
+# msw_tool --head REF TOOL [--worktree DIR] ARGS..., the --worktree dropped but for fact:
+# save-output ARGS...: msw_stub_save; job-inputs RECORD: logs the record's name,
 # then exits $MSW_STUB_JOB_INPUTS (0 when unset); keep-round KIND N: logs both; frontmatter show
 # PATH: $MSW_STUB/frontmatter/<the path's name without .md>.json, or exit 2 when the case has none,
 # as for a frontmatter that does not read;
 # frontmatter render ARGS...: that binary's output with $MSW_STUB_REAL, else a fixed related table;
-# fact ARGS...: one JSON line in $MSW_STUB/facts.jsonl; the call numbered $MSW_STUB_FACT_FAIL exits
-# 2; with $MSW_STUB_REAL, request and decision run on that binary too.
+# fact [--worktree DIR] ARGS...: one JSON line in $MSW_STUB/facts.jsonl, ARGS with DIR beside them;
+# the call numbered $MSW_STUB_FACT_FAIL exits 2; with $MSW_STUB_REAL, request and decision run on
+# that binary too.
 msw_tool() {
     local n
     if [ "${1:-}" = --head ]; then shift 2; fi
+    # a worker tool's --worktree goes; fact keeps its own, which the fact log records
+    if [ "${1:-}" != fact ] && [ "${2:-}" = --worktree ]; then set -- "$1" "${@:4}"; fi
     if [ "${1:-}" = decomposition-floor ]; then return "${MSW_STUB_FLOOR:-0}"; fi
     if [ "${1:-}" = frontmatter ] && [ "${2:-}" = render ]; then
         if [ -n "${MSW_STUB_REAL:-}" ]; then
@@ -1033,7 +1037,12 @@ msw_tool() {
     fi
     [ "${1:-}" = fact ] || msw_fail "unstubbed msw_tool $*"
     shift
-    python3 -I -c 'import json, os, sys; print(json.dumps({"argv": sys.argv[1:], "token": os.environ.get("MSW_TOKEN", "")}))' \
+    local worktree=""
+    if [ "${1:-}" = --worktree ]; then
+        worktree="$2"
+        shift 2
+    fi
+    MSW_STUB_WORKTREE="$worktree" python3 -I -c 'import json, os, sys; print(json.dumps({"argv": sys.argv[1:], "worktree": os.environ["MSW_STUB_WORKTREE"], "token": os.environ.get("MSW_TOKEN", "")}))' \
         "$@" >>"$MSW_STUB/facts.jsonl"
     n="$(wc -l <"$MSW_STUB/facts.jsonl")"
     [ "${MSW_STUB_FACT_FAIL:-0}" != "$((n))" ] || return 2
@@ -1147,8 +1156,17 @@ def stub_run(script: str, stub: Path, tmp: Path, **env: str) -> tuple:
 
 
 def facts(stub: Path) -> list:
-    """The argv of each `tool fact` call of the last stub_run, after `fact`."""
-    return [json.loads(line)["argv"] for line in (stub / "facts.jsonl").read_text().splitlines()]
+    """The argv of each `tool fact` call of the last stub_run, after `fact` and its `--worktree`. A
+    call whose `--worktree` breaks the rule, required by root and append, refused by the others, has
+    its subcommand marked `!worktree`, so no expected argv matches it."""
+    calls = []
+    for line in (stub / "facts.jsonl").read_text().splitlines():
+        call = json.loads(line)
+        argv = call["argv"]
+        if bool(call["worktree"]) != (bool(argv) and argv[0] in ("root", "append")):
+            argv = ["!worktree", *argv]
+        calls.append(argv)
+    return calls
 
 
 def flag(argv: list, name: str) -> str:
@@ -1564,7 +1582,7 @@ if [ "${2:-}" = frontmatter ]; then
     exit 0
 fi
 log="${MSW_STUB:?}/facts.jsonl"
-python3 -I -c 'import json, os, sys; print(json.dumps({"argv": sys.argv[3:], "token": os.environ.get("MSW_TOKEN", "")}))' "$@" >>"$log"
+python3 -I -c 'import json, os, sys; a = sys.argv[3:]; w = a[1] if a[:1] == ["--worktree"] else ""; a = a[2:] if w else a; print(json.dumps({"argv": a, "worktree": w, "token": os.environ.get("MSW_TOKEN", "")}))' "$@" >>"$log"
 [ "${MSW_STUB_FACT_FAIL:-0}" != "$(( $(wc -l <"$log") ))" ] || exit 2
 """
 
@@ -1627,7 +1645,9 @@ def test_file_children(tmp: Path):
         if not already:
             want.append(("11", "blocked_by", "github.com/example/repo#7"))
             want.append(("12", "blocked_by", "github.com/example/repo#11"))
+        here = os.path.realpath(repo)
         ok = got == want and all(c["token"] == "stub-token" and c["argv"][6] == base for c in calls)
+        ok = ok and all(os.path.realpath(c["worktree"]) == here for c in calls)
         ok = ok and done.returncode == (3 if fail == "1" else 0)
         check(f"file-children {name}", ok, f"exit {done.returncode}, calls {got}, {done.stderr.strip()[-600:]}")
     created = (github / "bot-gh.created").read_text()

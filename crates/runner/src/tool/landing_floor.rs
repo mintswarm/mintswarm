@@ -30,7 +30,7 @@ use crate::exec::git::{FreshStore, LandingInputs, landing_floor_bundle};
 pub const USAGE: &str = "usage: mintswarm-runner tool landing-floor --plan PATH --components NAMES \
                          --base REF --head REF --facts PATH";
 
-/// The verdict, relative to the working directory.
+/// The verdict, relative to the job's worktree.
 pub const VERDICT: &str = ".mintswarm/job/outputs/landing-floor.json";
 
 /// The arguments, all five required, as `floor.py` requires them.
@@ -42,15 +42,15 @@ const SPEC: Spec = Spec {
 };
 
 /// Runs the tool on `argv`, the arguments after `tool landing-floor` exactly as given, in the
-/// working directory `cwd`, writing what it reports to `stdout` and `stderr`. Failures to write
+/// job's worktree `worktree`, writing what it reports to `stdout` and `stderr`. Failures to write
 /// either are ignored.
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
-    match floor(argv, cwd) {
+    match floor(argv, worktree) {
         Ok((lines, warnings, outcome)) => {
             for warning in warnings {
                 let _ = writeln!(stderr, "warning: {warning}");

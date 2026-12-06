@@ -250,7 +250,7 @@ jobs:
                 echo "merge-base worktree status:"
                 git -C "$WORKTREE" status --porcelain --untracked-files=normal
                 status=0
-                doc=$("$GITHUB_WORKSPACE/$RUNNER_PATH" tool gate-select --base "$BASE_SHA" --head "$HEAD_SHA" --tree "$GITHUB_SHA" --checkout "$WORKTREE" 2>"$RUNNER_TEMP/gate-select.err") || status=$?
+                doc=$("$GITHUB_WORKSPACE/$RUNNER_PATH" tool gate-select --worktree "$GITHUB_WORKSPACE" --base "$BASE_SHA" --head "$HEAD_SHA" --tree "$GITHUB_SHA" --checkout "$WORKTREE" 2>"$RUNNER_TEMP/gate-select.err") || status=$?
                 cat "$RUNNER_TEMP/gate-select.err" >&2
                 if [ "$status" -eq 0 ]; then
                   selected=true

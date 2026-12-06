@@ -75,16 +75,16 @@ pub const WORKFLOWS: &str = ".github/workflows";
 /// Reads one environment variable.
 pub type Lookup<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
-/// Runs `tool push` with the arguments after it, in the worktree `cwd`, with `lookup` reading the
-/// environment.
+/// Runs `tool push` with the arguments after it, in the job's worktree `worktree`, with `lookup`
+/// reading the environment.
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     lookup: Lookup<'_>,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
-    run_with(argv, cwd, lookup, None, stdout, stderr)
+    run_with(argv, worktree, lookup, None, stdout, stderr)
 }
 
 /// [`run`], pushing to `url` in place of GitHub when given: for in-crate callers that push to a
@@ -92,13 +92,13 @@ pub fn run(
 /// The binary calls [`run`] only.
 pub(crate) fn run_with(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     lookup: Lookup<'_>,
     url: Option<&str>,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
-    match push(argv, cwd, lookup, url, stdout, stderr) {
+    match push(argv, worktree, lookup, url, stdout, stderr) {
         Ok(()) => Ok(Verdict::Clean),
         Err(Stop::Refused(message)) => {
             let _ = writeln!(stderr, "push: {message}");

@@ -1,7 +1,7 @@
 //! `mintswarm-runner tool readiness --ref REF [--json PATH] [--run-gates]`, the port of
 //! `.mintswarm/dogfood/readiness/check.py`.
 //!
-//! It reports, at the commit REF resolves to in the working directory's repository, which pipeline
+//! It reports, at the commit REF resolves to in the worktree's repository, which pipeline
 //! features the repository is missing, as the signals of [`mintswarm_rules::readiness`]. The commit
 //! is read through git alone, with the neutral git environment of [`GitStore`]: the file list with
 //! `ls-tree`, blobs with `cat-file`, and the config parsed with [`parse_yaml`], section by section,
@@ -72,14 +72,14 @@ const VALUED: [&str; 2] = ["--ref", "--json"];
 const DRIFT_PREFIXES: [&str; 3] = ["missing: ", "differs: ", "orphan: "];
 
 /// Runs the tool on `argv`, the arguments after `tool readiness` exactly as given, in the working
-/// directory `cwd`. Failures to write either stream are ignored.
+/// directory `worktree`. Failures to write either stream are ignored.
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
-    match readiness(argv, cwd) {
+    match readiness(argv, worktree) {
         Ok((verdict, lines)) => {
             let _ = stdout.write_all(lines.as_bytes());
             let _ = stdout.flush();

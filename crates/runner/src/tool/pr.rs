@@ -10,7 +10,7 @@
 //!
 //! Once the pull request is open and labelled, found or new, it records it: it reads issue N
 //! (`GET issues/N`) for the fact's item, through [`fact::item`] and the repository config at
-//! `--config-commit` (a full commit id of the repository at the working directory; `--base`
+//! `--config-commit` (a full commit id of the repository at the job's worktree; `--base`
 //! stays the target branch), read through the setup file's definitions location as `tool field`
 //! reads its mapping, and appends `pr_opened` with the number and
 //! `mintswarm.pr.authored_by: factory` to the fact journal (`MINTSWARM_JOURNAL`, else under
@@ -72,17 +72,17 @@ const SPEC: Spec = Spec {
     issue: true,
 };
 
-/// Runs `tool pr` with the arguments after it, in the working directory `cwd`, reading the
+/// Runs `tool pr` with the arguments after it, in the job's worktree `worktree`, reading the
 /// environment through `env` and sending to the API at `api_base`.
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     env: Env<'_>,
     api_base: &str,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
-    match open_command(argv, cwd, env, api_base) {
+    match open_command(argv, worktree, env, api_base) {
         Ok(number) => {
             let _ = writeln!(stdout, "{number}");
             Ok(Verdict::Clean)

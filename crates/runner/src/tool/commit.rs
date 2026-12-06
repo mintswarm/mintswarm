@@ -20,7 +20,7 @@
 //! 2. In `--hook` mode, a temporary index is refused: a commit with paths (`git commit <paths>`,
 //!    `--only`) gives the hook an index other than the repository's index or its `.lock`, which
 //!    would take the formatted files while the index kept them unformatted.
-//! 3. PATHS are staged with `git add -A --`, relative to the working directory and read
+//! 3. PATHS are staged with `git add -A --`, relative to the job's worktree and read
 //!    literally, not as globs.
 //! 4. An unmerged path, then a staged path that also has unstaged changes, is refused, naming
 //!    each path and committing nothing. The staged set is every path the index adds or modifies
@@ -98,10 +98,10 @@ fn unusable<T>(message: impl Into<String>) -> Outcome<T> {
     Err(Failure::Unusable(message.into()))
 }
 
-/// Runs the tool on `argv`, the arguments after `tool commit`, in the working directory `cwd`,
+/// Runs the tool on `argv`, the arguments after `tool commit`, in the job's worktree `worktree`,
 /// reading its variables through `env`; its lines go to `stderr`. Returns the exit code.
-pub fn run(argv: &[OsString], cwd: &Path, env: Env<'_>, stderr: &mut impl Write) -> i32 {
-    let (code, message) = match parse(argv).and_then(|args| commit(&args, cwd, env, stderr)) {
+pub fn run(argv: &[OsString], worktree: &Path, env: Env<'_>, stderr: &mut impl Write) -> i32 {
+    let (code, message) = match parse(argv).and_then(|args| commit(&args, worktree, env, stderr)) {
         Ok(()) => return 0,
         Err(Failure::Refused(message)) => (1, message),
         Err(Failure::Unusable(message)) => (2, message),

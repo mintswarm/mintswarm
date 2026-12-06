@@ -133,7 +133,7 @@ report-gates). The dogfooding session adds:
   before the next review round overwrites review.md. SHA is the head of the
   diff.patch the session gave review round N.
 - The last review round is kept before `mintswarm-runner tool
-  landing-facts assemble` (run as `runner-at-base.sh landing-facts
+  landing-facts assemble` (run as `runner-at-base.sh landing-facts --worktree .
   assemble`) runs, with --no-address, and must be at the final head, or
   the landing floor hits. A gates round, when one is run locally, is kept
   the same way; it is reported, never required: gates run in CI, and the
@@ -146,7 +146,7 @@ report-gates). The dogfooding session adds:
 run-gates.py and report-gates.py are unchanged by this: the verdict of a
 round is still tool run-gates --verdict while the round runs, and the kept
 copies are read later by `mintswarm-runner tool landing-facts assemble`,
-run as `runner-at-base.sh landing-facts assemble`.
+run as `runner-at-base.sh landing-facts --worktree . assemble`.
 
 Exits 0 when the round is kept; 1 when DIR/<kind>-<N> already exists,
 changing nothing; 2 on unusable input (bad arguments, a DIR in the wrong

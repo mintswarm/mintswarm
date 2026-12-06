@@ -107,7 +107,7 @@ impl Tree {
     /// `tool render-agents` with `args`, in the tree.
     fn run(&self, args: &[&str]) -> Output {
         Command::new(BIN)
-            .args(["tool", "render-agents"])
+            .args(["tool", "render-agents", "--worktree", "."])
             .args(args)
             .current_dir(self.dir.path())
             .output()
@@ -370,7 +370,7 @@ fn runs_no_script() {
     .expect("executable");
     for args in [&[][..], &["--check"]] {
         let output = Command::new(BIN)
-            .args(["tool", "render-agents"])
+            .args(["tool", "render-agents", "--worktree", "."])
             .args(args)
             .env_clear()
             .env("PATH", &bin)

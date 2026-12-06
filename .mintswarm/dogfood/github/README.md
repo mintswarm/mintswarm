@@ -298,7 +298,7 @@ The session mints its bee tokens with `mintswarm-server token` (`crates/server/R
 ```
 msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> \
   --permissions '{"contents":"write","pull_requests":"write","issues":"write"}')" && MSW_TOKEN="$msw_token" \
-  bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh ship --repo <repo> --issue <issue> \
+  bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh ship --worktree . --repo <repo> --issue <issue> \
   --branch mintswarm/<id>-<slug> --work-branch <work branch> --title 'feat(<components>): …' \
   --body-file <file> --handoff <saved document or transcript> [--round N] [--refs]
 ```
@@ -309,7 +309,7 @@ The body file is written as step 2 says: the session saves the implement reply f
 
 ```
 MSW_TOKEN="$(<work-branch checkout>/.mintswarm/dogfood/github/mint-token.sh token '{"contents":"write","pull_requests":"write","issues":"write"}')" \
-  bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh address N --repo <repo> --issue <issue> \
+  bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh address --worktree . N --repo <repo> --issue <issue> \
   --branch mintswarm/<id>-<slug> --work-branch <work branch> --title 'feat(<components>): …' \
   --address <saved document or transcript>
 ```
@@ -319,7 +319,7 @@ After a rebase round, fetch the branch's old tip and add `--force-with-lease=<sh
 **Job inputs:** a job receives the documents earlier stages saved from their result records, through `tool job-inputs` (`.mintswarm/dogfood/README.md`, "Ported tools"); no step copies an artefact file by hand. Every skill save writes a result record beside the document it saves, and `msw-save-output` runs the tool on the record it saves. After `git fetch origin <work branch>`, with the receiving job's worktree as the working directory, run it through the work-branch checkout's runner-at-base.sh on the result record of each upstream document the stage reads, for a new job and again on a refresh, after an upstream document is saved again:
 
 ```
-bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> job-inputs \
+bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> job-inputs --worktree . \
   <upstream worktree>/.mintswarm/job/outputs/<name>.result.json ...
 ```
 
@@ -330,7 +330,7 @@ For each record it copies the one document the record lists, checked against the
    ```
    msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> \
      --permissions '{"contents":"write"}')" && MSW_TOKEN="$msw_token" \
-     bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh push mintswarm/<id>-<slug> \
+     bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh push --worktree . mintswarm/<id>-<slug> \
      --repo <repo> --work-branch <work branch>
    ```
 
@@ -340,7 +340,7 @@ For each record it copies the one document the record lists, checked against the
    ```
    msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> \
      --permissions '{"pull_requests":"write","issues":"write"}')" && MSW_TOKEN="$msw_token" \
-     bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh pr open --repo mintswarm/mintswarm \
+     bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh pr --worktree . open --repo mintswarm/mintswarm \
      --head mintswarm/<id>-<slug> --base <work branch> --title 'feat(<components>): …' --body-file <file> \
      --issue <id> --config-commit "$(git rev-parse origin/<work branch>)" [--labels NAMES]
    ```
@@ -375,7 +375,7 @@ For each record it copies the one document the record lists, checked against the
 11. **Decomposition:** an issue is split into children in this order.
     1. When the analysis of an implementation issue is published, run `reclassify.py split <issue> --analysis <path> --analysis-url <artifact html_url> --base <base commit>`, with the analysis as published. An exit of 1 or 2 is handled as `needs_input` (step 7). `kind: implementation` means no split: the issue goes on to plan.
     2. Update the `<!-- mintswarm: state -->` comment to the printed `state:` text, when one is printed.
-    3. Dispatch decompose as a new job whose `issue.md` has the printed `kind:`, and hand it the analysis with the **Job inputs** step, on the analysis's result record. The analyse job's inputs are never edited. Once decompose's decomposition is saved, and before assess-decomposition runs, apply the decomposition floor from the decompose job's worktree: `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh decomposition-floor --decomposition <path> --issue-document <issue.md path> --base <base commit>`. Exit 1 reruns decompose once, with the floor's reasons as a steer; a second hit, or exit 2, is handled as `needs_input` (step 7). A clean result goes on to the assessment, dispatched after step 20 gives it its tracker inputs and seed, and the decomposition approval package (item 4) states the floor's `floor: clean` line.
+    3. Dispatch decompose as a new job whose `issue.md` has the printed `kind:`, and hand it the analysis with the **Job inputs** step, on the analysis's result record. The analyse job's inputs are never edited. Once decompose's decomposition is saved, and before assess-decomposition runs, apply the decomposition floor from the decompose job's worktree: `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh decomposition-floor --worktree . --decomposition <path> --issue-document <issue.md path> --base <base commit>`. Exit 1 reruns decompose once, with the floor's reasons as a steer; a second hit, or exit 2, is handled as `needs_input` (step 7). A clean result goes on to the assessment, dispatched after step 20 gives it its tracker inputs and seed, and the decomposition approval package (item 4) states the floor's `floor: clean` line.
     4. The comment that asks the maintainer to approve the decomposition (the decomposition approval package) opens with the line `<!-- mintswarm: decomposition approval package -->`, then the printed `package:` line, when there is one, and ends with the output of `watch-plan-approvals.py --commands decomposition`. Once it is posted, run the `msw-package-request` skill with the issue, `decomposition` and the package's URL, which records the request. Once the decomposition's assessment is saved and published, and before the package is posted, run `msw-state.py verdict set <issue> decomp <band> --base <base commit>` with the band of the assessment's envelope: the `envelope.band` that `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh frontmatter show <assessment path>` prints (step 16). The package's assessment and doubt lines are the output of `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh frontmatter render <assessment path> --key envelope`. After its list items, the package holds the decomposition's related list, each overlaps, depends_on, blocks, supersedes, duplicate and contradicts row with its evidence, or `None.`: the output of `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh frontmatter render <decomposition path> --key related`, as `judged-decomposition.sh` puts it in its package.
     5. Decompositions are always approved by a human. The maintainer answers the package with a comment whose first line is the command:
        - `approve`: post a `decomposition approved` record on the issue with `mintswarm-server comment`, run as in step 5, laid out as in step 14, then release the issue with `assign-approvers.py release <issue> plan` and file the children, as in the next item, with `.claude/skills/msw-judged-decomposition/file-children.py` and a bee token minted with `'{"issues":"read"}'` in `MSW_TOKEN`: its exit 3 means filed, a `link_changed` not recorded, which the session reports before it goes on to `implementing`. The `msw-record-approval` skill posts the record and records the decision and the decomposed root. A decomposition the maintainer approves in the session gets the same record. A filing that `check-parent` stops, before or between children (item 6), leaves the issue `escalated` (steps 7 and 12). Once every child is filed, set `implementing` with `field state set implementing`, as step 12 defines the write: a decomposed parent stays `implementing` until all its children are done, and `blocked` means open blocked-by dependencies only.
@@ -388,7 +388,7 @@ For each record it copies the one document the record lists, checked against the
     ```
     msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> \
       --permissions '{"issues":"write"}')" && MSW_TOKEN="$msw_token" \
-      bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh field state set <value> \
+      bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh field --worktree . state set <value> \
       --issue <issue> --base <base commit> --repo mintswarm/mintswarm
     ```
 
@@ -436,7 +436,7 @@ For each record it copies the one document the record lists, checked against the
     The `- <Kind> sha256:` line is what lets `land.py --glossary` take a plan or design record as a glossary PR's source (step 18). The answer marker is what marks a command as handled, so each command is reported once; the `command-reply` marker does the same for a help or a hint. Only the keeper's records and markers count. An approval given in the session also gets the approval record (without the answer marker) before `plan approved` is set.
 
     Records, steers and answers the bee posted count only when created before the cut-over, 2026-12-01 (`BEE_CUTOVER` in `mintswarm-runner tool ancestor-decisions`, and in `ancestor-decisions.py` for `watch-plan-approvals.py`): as ancestor decisions (step 17), and in `watch-plan-approvals.py`, where the commands the bee answered and the `plan approved` records it posted before then stay handled. Elsewhere, in `land.py` and `collect-facts.py`, they no longer count.
-15. **Commits and merges:** the session makes its own commits on a job branch, including a stage's work that the permission classifier refused to commit, with `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh commit -m <msg> -- <paths>`, never with plain `git commit`. It concludes a merge of the work branch (`master` here) into a job branch the same way: it stages the conflict resolutions by name and runs the tool without `-m`, which keeps git's merge message. The tool runs the `pipeline.gates.format` formatters whose `paths` match a staged path, re-stages only the staged paths and commits them formatted; it refuses a partially staged or unmerged path and stops when a formatter fails, committing nothing. Any other file a formatter changed is put back and named on stderr. The commit's author and committer are the bot identity, from the bee's App config (`MSW_APP_CONFIG` or `~/.config/mintswarm/bee-app.json`); without that config the tool exits 2 and commits nothing.
+15. **Commits and merges:** the session makes its own commits on a job branch, including a stage's work that the permission classifier refused to commit, with `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh commit --worktree . -m <msg> -- <paths>`, never with plain `git commit`. It concludes a merge of the work branch (`master` here) into a job branch the same way: it stages the conflict resolutions by name and runs the tool without `-m`, which keeps git's merge message. The tool runs the `pipeline.gates.format` formatters whose `paths` match a staged path, re-stages only the staged paths and commits them formatted; it refuses a partially staged or unmerged path and stops when a formatter fails, committing nothing. Any other file a formatter changed is put back and named on stderr. The commit's author and committer are the bot identity, from the bee's App config (`MSW_APP_CONFIG` or `~/.config/mintswarm/bee-app.json`); without that config the tool exits 2 and commits nothing.
 16. **Verdicts:** the session records each approval stage's band with `msw-state.py verdict set` (see [Verdicts](#verdicts)):
     - the plan assessment: `verdict set <issue> plan <band> --base <base commit>`, after the plan-approval decision is recorded (`.mintswarm/dogfood/plan-approval/README.md`, step 10), and again after a re-assessment;
     - the decomposition assessment: `verdict set <issue> decomp <band> --base <base commit>`, as step 11, item 4 says;
@@ -449,9 +449,9 @@ For each record it copies the one document the record lists, checked against the
     ```
     MSW_TOKEN="$(<work-branch checkout>/.mintswarm/dogfood/github/mint-token.sh token '{"issues":"read","metadata":"read"}')" \
       bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> \
-      ancestor-decisions fetch --repo <repo> --issue <issue>
+      ancestor-decisions --worktree . fetch --repo <repo> --issue <issue>
     bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> \
-      ancestor-decisions assemble --responses .mintswarm/job/ancestors/responses --issue <issue> --base <base commit>
+      ancestor-decisions --worktree . assemble --responses .mintswarm/job/ancestors/responses --issue <issue> --base <base commit>
     ```
 
     A non-zero exit stops the job until the cause is fixed. No decision is ever copied into a child issue or into a job input by hand: the ancestor is the single source.
@@ -494,9 +494,9 @@ For each record it copies the one document the record lists, checked against the
 
     A design approval package and the decomposition package of step 11, item 4, are followed by the `msw-package-request` skill with the package's URL; the skills of steps 4, 13 and 14 record their own facts. A dispatch the session did not record leaves its decision on a placeholder run, `unrecorded-<stage>`, with the gap `run_unrecorded`.
 
-20. **Tracker corpus:** right before it dispatches each analyse, design, plan and decompose stage, each review of their artefacts, and assess and assess-decomposition, the session syncs the tracker corpus and writes the job's tracker seed, so the stage reads the seed and searches with `msw-tracker` (`.mintswarm/stages/fragments/tracker.md`, `.mintswarm/stages/fragments/tracker-review.md`, `docs/architecture/tracker-corpus.md`).
-    - **The corpus directory:** `build/corpus/` of the main checkout is the session's corpus directory, and its interim runner directory: it holds `runner.yaml`, which sets `embedding_model_dir: models/bge-small-en-v1.5`, the model files and the corpus files. The session sets it up once, writing `runner.yaml` and fetching the model with `cargo xtask model-fetch --pins crates/runner/tests/fixtures/bge-small-en-v1.5.tsv --dir build/corpus`; the first sync then fills the corpus. It is never `join`ed. There is one per checkout, the corpus of the project that checkout belongs to, and it never serves two project setups: a session that dogfoods a second project syncs into that project's checkout's own `build/corpus/`.
-    - **Sync:** from the main checkout, after `git fetch origin <work branch>`, with a bee token minted for reads only, the way every session mint goes (`mintswarm-server token` through `runner-at-base.sh --server`, captured into `msw_token` and chained with `&&`), run `corpus sync` through runner-at-base.sh with `--head origin/<work branch>`. Syncing just before dispatch is what keeps the seed and the searches fresh.
+20. **Tracker corpus:** right before it dispatches each analyse, design, plan and decompose stage, each review of their artefacts, and assess and assess-decomposition, the session syncs the tracker corpus and writes the job's tracker seed, so the stage reads the seed and searches with `tool tracker` (`.mintswarm/stages/fragments/tracker.md`, `.mintswarm/stages/fragments/tracker-review.md`, `docs/architecture/tracker-corpus.md`).
+    - **The corpus directory:** `build/corpus/` of the main checkout is the session's corpus directory, and the work directory, `--work-dir`, of every runner call that reads the corpus: it holds `runner.yaml`, which sets `embedding_model_dir: models/bge-small-en-v1.5`, the model files and the corpus files. The session sets it up once, writing `runner.yaml` and fetching the model with `cargo xtask model-fetch --pins crates/runner/tests/fixtures/bge-small-en-v1.5.tsv --dir build/corpus`; the first sync then fills the corpus. It is never `join`ed. There is one per checkout, the corpus of the project that checkout belongs to, and it never serves two project setups: a session that dogfoods a second project syncs into that project's checkout's own `build/corpus/`.
+    - **Sync:** from the main checkout, after `git fetch origin <work branch>`, with a bee token minted for reads only, the way every session mint goes (`mintswarm-server token` through `runner-at-base.sh --server`, captured into `msw_token` and chained with `&&`), run `corpus sync` through runner-at-base.sh with `--head origin/<work branch>` and `--work-dir build/corpus`. Syncing just before dispatch is what keeps the seed and the searches fresh.
     - **Review and assessment inputs:** before a review or an assessment is seeded, the session gives it the judged stage's tracker work, the seed first and then the log:
       - it copies the judged stage's seed, `.mintswarm/job/inputs/tracker.md` of that stage's worktree, to the judge's `.mintswarm/job/inputs/tracker-seed.md`;
       - it copies the judged stage's served-results log for the round whose artefact is judged, `.mintswarm/job/records/tracker-<stage>-r<round>.jsonl` of that stage's worktree, to the judge's `.mintswarm/job/inputs/tracker-calls.jsonl`;
@@ -504,22 +504,30 @@ For each record it copies the one document the record lists, checked against the
       - nothing is copied when the judged stage had no seed or no log, and the judge then judges without them, as its stage says.
 
       The seed then runs with `--stage assess` or `--stage assess-decomposition`, or the review stage's own name.
-    - **Seed:** with the job's worktree as the working directory, run `corpus seed` for the issue, with the main checkout's `build/corpus` as its `--runner-dir` and the stage and round being dispatched. It writes `.mintswarm/job/inputs/tracker.md` and `.mintswarm/job/corpus.json`, through which the `msw-tracker` shim finds the corpus.
+    - **Seed:** with the job's worktree as the working directory, run `corpus --worktree . seed` for the issue, with the main checkout's `build/corpus` as the helper's `--work-dir` and the stage and round being dispatched. It writes `.mintswarm/job/inputs/tracker.md` and `.mintswarm/job/inputs/attempt.json`, which names the stage and round that `tool tracker` logs its calls under.
 
     ```
     cd <main checkout> && \
       msw_token="$(bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> \
       --permissions '{"issues":"read","pull_requests":"read","metadata":"read"}')" && MSW_TOKEN="$msw_token" \
-      bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> \
-      corpus sync --runner-dir build/corpus --project-setup .mintswarm/dogfood/project-setup.yaml
+      bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> --work-dir build/corpus \
+      corpus sync --project-setup .mintswarm/dogfood/project-setup.yaml
     cd <job worktree> && \
-      bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> \
-      corpus seed --issue <issue> --runner-dir <main checkout>/build/corpus --stage <stage> --round <round>
+      bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> --work-dir <main checkout>/build/corpus \
+      corpus --worktree . seed --issue <issue> --stage <stage> --round <round>
     ```
 
     A non-zero exit of either stops the dispatch until the cause is fixed.
-    - **Sandbox fallback:** when the stage sandbox refuses reads of `build/corpus/`, the session copies the corpus into the job's worktree before dispatch, after the sync and with no writer running: `corpus.sqlite`, with its `corpus.sqlite-wal` when there is one, and `runner.yaml` go into `.mintswarm/job/corpus/`, and the model files are hard-linked into `.mintswarm/job/corpus/models/bge-small-en-v1.5/`. It then runs seed with `--runner-dir .mintswarm/job/corpus`, naming the copy, so `corpus.json`, and through it the shim and `msw-tracker`, point at the copy. Once the stage's run ends, the session removes `.mintswarm/job/corpus/`, so the copy never reaches the job archive; the `msw-tracker` log is under `records/` and stays, and the next dispatch copies and seeds afresh. If the sandbox also refuses to run the runner binary that `corpus.json` names, this fallback does not cover it, and the session reports that rather than dispatching.
-    - **Archive:** every `msw-tracker` call is logged under `.mintswarm/job/records/` of the job's worktree, and that log is kept with the job. For a merged job, `.claude/skills/msw-land/finish.sh` archives `.mintswarm/job/`, `records/` included, to `build/job-archive/<issue>/` of the main checkout. For a job that ends without a PR, such as a design or plan issue that is decomposed, the session copies `.mintswarm/job/` to `build/job-archive/<issue>/` of the main checkout itself before it removes the worktree.
+    - **Dispatch:** each dispatch names the stage's tracker command as a prefix to put `search` or `view` after, the binary the seed ran, built at `origin/<work branch>`, with the corpus as its work directory and the job's worktree as its `--worktree`:
+
+    ```
+    <job worktree>/build/runner-at-base/<origin/work branch sha>/mintswarm-runner --work-dir <main checkout>/build/corpus tool tracker --worktree <job worktree>
+    ```
+
+    Each call it serves is logged under that worktree's `.mintswarm/job/records/`, for the stage and round `attempt.json` names.
+    - **Session searches:** the orchestration session searches the corpus itself with `tool tracker search`, from the main checkout with `--work-dir build/corpus` and without `--worktree`, so its calls are served the same and logged nowhere, before it files, groups or orders work.
+    - **Sandbox fallback:** when the stage sandbox refuses reads of `build/corpus/`, the session copies the corpus into the job's worktree before dispatch, after the sync and with no writer running: `corpus.sqlite`, with its `corpus.sqlite-wal` when there is one, and `runner.yaml` go into `.mintswarm/job/corpus/`, and the model files are hard-linked into `.mintswarm/job/corpus/models/bge-small-en-v1.5/`. It then runs seed with `--work-dir .mintswarm/job/corpus`, naming the copy, and the dispatch names `<job worktree>/.mintswarm/job/corpus` as the tracker command's `--work-dir`. Once the stage's run ends, the session removes `.mintswarm/job/corpus/`, so the copy never reaches the job archive; the `tool tracker` log is under `records/` and stays, and the next dispatch copies and seeds afresh. If the sandbox also refuses to run the runner binary the dispatch names, this fallback does not cover it, and the session reports that rather than dispatching.
+    - **Archive:** every `tool tracker` call of a stage is logged under `.mintswarm/job/records/` of the job's worktree, and that log is kept with the job. For a merged job, `.claude/skills/msw-land/finish.sh` archives `.mintswarm/job/`, `records/` included, to `build/job-archive/<issue>/` of the main checkout. For a job that ends without a PR, such as a design or plan issue that is decomposed, the session copies `.mintswarm/job/` to `build/job-archive/<issue>/` of the main checkout itself before it removes the worktree.
     - **Relation write:** after a design, plan or decomposition approval (step 14), the session records the approved artefact's related list as tracker links by running `tool related write` as the keeper, design §14 step 5 of #848. After `git fetch origin <work branch>`, with a keeper token minted with issues write and metadata read in `MSW_TOKEN`, it runs the tool through runner-at-base.sh from the main checkout, naming the approved artefact, the repository, the approved issue, the project setup file and the job's base commit as `--config-commit`. It writes `depends_on` rows as blocked-by links on the issue, `blocks` rows as blocked-by links on the other issue, and a decomposition's parentless `existing` children as sub-issues of the issue; it reads every link first, writes only the missing ones, never reparents an issue and never writes to a source tracker, and records one `link_changed` per link it adds. A second run writes nothing. The links of a decomposition's filed children, from their `depends_on` and `external_waits`, stay with the child filing step.
 
     ```
@@ -527,7 +535,7 @@ For each record it copies the one document the record lists, checked against the
       msw_token="$(bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role keeper --repo <repo> \
       --permissions '{"issues":"write","metadata":"read"}')" && MSW_TOKEN="$msw_token" \
       bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> \
-      related write --artefact <approved artefact> --repo <repo> --issue <issue> \
+      related --worktree . write --artefact <approved artefact> --repo <repo> --issue <issue> \
       --project-setup .mintswarm/dogfood/project-setup.yaml --config-commit <base commit>
     ```
 

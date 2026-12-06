@@ -1,9 +1,16 @@
-//! The `mintswarm-runner` binary: `join`, `run` and `add-service` in the runner directory, the
-//! current directory, and the ported dogfood tools under `tool`.
+//! The `mintswarm-runner` binary: `join`, `run` and `add-service` in the runner directory, and the
+//! ported dogfood tools under `tool`.
+//!
+//! Every subcommand runs as `mintswarm-runner [--work-dir DIR] <subcommand>`. The work directory,
+//! the current directory unless `--work-dir` names another, is the runner directory: every
+//! subcommand reads the runner's config and runner-wide data, `runner.yaml` and the tracker
+//! corpus, from it. A worker tool names the job's checkout it works on with `--worktree DIR`, the
+//! first argument after the tool's name ([`tool::worktree`]), and never takes the current
+//! directory as its checkout.
 
 use std::ffi::OsString;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,6 +30,7 @@ use mintswarm_runner::tool::keep_round;
 use mintswarm_runner::tool::landing_facts;
 use mintswarm_runner::tool::landing_floor;
 use mintswarm_runner::tool::report_gates;
+use mintswarm_runner::tool::worktree;
 use mintswarm_runner::tool::{
     address, artefact, check, commit, corpus, decomposition_floor, fact, frontmatter, gate_launch,
     gate_paths, gate_select, glossary, guideline_pack, job_inputs, msw_tracker, msw_vcs,
@@ -34,17 +42,21 @@ use mintswarm_runner::tool::{
 #[derive(Debug, Parser)]
 #[command(name = "mintswarm-runner", version, arg_required_else_help = true)]
 struct Cli {
+    /// The runner's work directory, the runner directory every subcommand reads its config and
+    /// runner-wide data from; the current directory when not given
+    #[arg(long, value_name = "PATH")]
+    work_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Make the current directory a runner directory: its store and a runner.yaml
+    /// Make the work directory a runner directory: its store and a runner.yaml
     Join,
-    /// Run in the current directory, which `join` made a runner directory
+    /// Run in the work directory, which `join` made a runner directory
     Run,
-    /// Write a systemd unit or launchd plist that runs the current runner directory
+    /// Write a systemd unit or launchd plist that runs the work directory
     AddService,
     /// Run a ported dogfood tool, with the command line of its Python script
     #[command(subcommand)]
@@ -63,25 +75,25 @@ enum Tool {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
-    /// Read the history of the working directory's job: msw-vcs log, diff and show
+    /// Read the history of the job whose worktree --worktree names: msw-vcs log, diff and show
     #[command(
         name = "msw-vcs",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool msw-vcs (log | diff | show) ..."
+        override_usage = "mintswarm-runner tool msw-vcs --worktree DIR (log | diff | show) ..."
     )]
     MswVcs {
         /// The arguments of `msw-vcs`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
-    /// Search and view the tracker corpus the job's corpus.json names, logging every call:
-    /// msw-tracker search and view
+    /// Search and view the work directory's tracker corpus; with --worktree, log every call in
+    /// that job's served-results log
     #[command(
-        name = "msw-tracker",
+        name = "tracker",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool msw-tracker (search QUERY [--state open|closed|all] [--type T]... [--tracker KEY] [--limit N] | view N [--tracker KEY])"
+        override_usage = "mintswarm-runner [--work-dir DIR] tool tracker [--worktree DIR] (search QUERY [--state open|closed|all] [--type T]... [--tracker KEY] [--limit N] | view N [--tracker KEY])"
     )]
-    MswTracker {
+    Tracker {
         /// The arguments of `msw-tracker`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
@@ -380,13 +392,13 @@ enum Tool {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
-    /// Fill the runner directory's tracker corpus from the project's GitHub tracker with
+    /// Fill the work directory's tracker corpus from the project's GitHub tracker with
     /// MSW_TOKEN, in one incremental or full pass (sync), or write an issue's tracker seed from it
-    /// into the job's inputs (seed)
+    /// into the inputs of the job --worktree names (seed)
     #[command(
         name = "corpus",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool corpus sync --runner-dir DIR --project-setup FILE [--rebuild] [--full]\n       mintswarm-runner tool corpus seed --issue N --runner-dir DIR --stage S --round R"
+        override_usage = "mintswarm-runner [--work-dir DIR] tool corpus sync --project-setup FILE [--rebuild] [--full]\n       mintswarm-runner [--work-dir DIR] tool corpus --worktree DIR seed --issue N --stage S --round R"
     )]
     Corpus {
         /// `sync ...` or `seed ...`, checked by the tool itself
@@ -407,8 +419,8 @@ enum Tool {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
-    /// Write the Claude agents from the stages in the working directory, or with --check report
-    /// their drift: the port of `render-agents.py`
+    /// Write the Claude agents from the stages in the worktree, or with --check report their
+    /// drift: the port of `render-agents.py`
     #[command(
         name = "render-agents",
         disable_help_flag = true,
@@ -518,12 +530,79 @@ enum Tool {
     },
 }
 
-/// The arguments after `tool <name>`, exactly as given, and the working directory; an unreadable
-/// working directory is then not in a repository.
-fn operands_and_cwd() -> (Vec<OsString>, PathBuf) {
-    let argv: Vec<OsString> = std::env::args_os().skip(3).collect();
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    (argv, cwd)
+/// The arguments after `tool <name>` in `args`, the binary's arguments after its own name,
+/// exactly as given: clap drops a `--` separator, and the tools check their arguments
+/// themselves. The global `--work-dir X` or `--work-dir=X` before `tool` is skipped, so a work
+/// directory named `tool` is not taken for the subcommand.
+fn tool_operands_of(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        if arg == "--work-dir" {
+            args.next();
+        } else if arg == "tool" {
+            args.next();
+            return args.collect();
+        }
+    }
+    Vec::new()
+}
+
+/// The arguments after `tool <name>`, exactly as given.
+fn tool_operands() -> Vec<OsString> {
+    tool_operands_of(std::env::args_os().skip(1))
+}
+
+/// The current directory; an unreadable one is then not in a repository.
+fn cwd() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// A refusal of a tool's `--worktree`: one `mintswarm-runner: tool <name>: ` line, exit 2.
+fn refuse(name: &str, message: &str) -> ExitCode {
+    eprintln!("mintswarm-runner: tool {name}: {message}");
+    ExitCode::from(2)
+}
+
+/// The tool's operands after its leading `--worktree`, and the worktree it names, if any; a
+/// malformed `--worktree` is refused.
+fn split_worktree(name: &str) -> Result<(Vec<OsString>, Option<PathBuf>), ExitCode> {
+    match worktree::split(&tool_operands(), &cwd()) {
+        Ok((worktree, operands)) => Ok((operands, worktree)),
+        Err(err) => Err(refuse(name, &err.to_string())),
+    }
+}
+
+/// A worker tool's operands and the job's worktree, which it requires.
+fn worker(name: &str) -> Result<(Vec<OsString>, PathBuf), ExitCode> {
+    match split_worktree(name)? {
+        (operands, Some(worktree)) => Ok((operands, worktree)),
+        (_, None) => Err(refuse(
+            name,
+            "needs --worktree DIR, the job's checkout, as its first argument",
+        )),
+    }
+}
+
+/// A path-only tool's operands and the current directory, which its paths resolve against; it
+/// opens no checkout, so a `--worktree` is refused.
+fn path_only(name: &str) -> Result<(Vec<OsString>, PathBuf), ExitCode> {
+    match split_worktree(name)? {
+        (operands, None) => Ok((operands, cwd())),
+        (_, Some(_)) => Err(refuse(
+            name,
+            "opens no checkout and takes no --worktree; its paths resolve against the current directory",
+        )),
+    }
+}
+
+/// The value of `result`, or the exit code it gives.
+macro_rules! or_exit {
+    ($result:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err(code) => return code,
+        }
+    };
 }
 
 /// `error` and its sources, each after a `: `.
@@ -537,27 +616,27 @@ fn chain(error: &dyn std::error::Error) -> String {
     text
 }
 
-/// The current directory, the runner directory of every command.
-fn runner_dir() -> Result<PathBuf, Unusable> {
-    std::env::current_dir()
-        .map_err(|err| Unusable::new(format!("cannot read the current directory: {err}")))
+/// The work directory, the runner directory of every command: `--work-dir`, resolved against the
+/// current directory, or the current directory itself.
+fn work_dir(given: Option<&Path>) -> Result<PathBuf, Unusable> {
+    let cwd = std::env::current_dir()
+        .map_err(|err| Unusable::new(format!("cannot read the current directory: {err}")))?;
+    Ok(match given {
+        Some(dir) => cwd.join(dir).components().collect(),
+        None => cwd,
+    })
 }
 
 /// `mintswarm-runner join`.
-fn join() -> Result<Verdict, Unusable> {
-    let dir = runner_dir()?;
-    runner_dir::claim(&dir).map_err(|err| Unusable::new(chain(&err)))?;
+fn join(dir: &Path) -> Result<Verdict, Unusable> {
+    runner_dir::claim(dir).map_err(|err| Unusable::new(chain(&err)))?;
     println!("joined {}", dir.display());
     Ok(Verdict::Clean)
 }
 
 /// `mintswarm-runner run`: hold the runner directory until a signal ends the process.
-fn run() -> Unusable {
-    let dir = match runner_dir() {
-        Ok(dir) => dir,
-        Err(err) => return err,
-    };
-    match runner_dir::open(&dir) {
+fn run(dir: &Path) -> Unusable {
+    match runner_dir::open(dir) {
         Ok((_config, _store)) => {
             eprintln!("mintswarm-runner: running in {}", dir.display());
             // The job loop attaches here. Until then the store, and with it the lock, is held
@@ -571,12 +650,11 @@ fn run() -> Unusable {
 }
 
 /// `mintswarm-runner add-service`.
-fn add_service() -> Result<Verdict, Unusable> {
-    let dir = runner_dir()?;
+fn add_service(dir: &Path) -> Result<Verdict, Unusable> {
     let binary = std::env::current_exe()
         .and_then(std::path::absolute)
         .map_err(|err| Unusable::new(format!("cannot find this binary: {err}")))?;
-    let (path, instructions) = runner_dir::add_service(&dir, &binary, ServiceKind::host())
+    let (path, instructions) = runner_dir::add_service(dir, &binary, ServiceKind::host())
         .map_err(|err| Unusable::new(chain(&err)))?;
     println!("wrote {}\n\n{instructions}", path.display());
     Ok(Verdict::Clean)
@@ -591,14 +669,19 @@ fn report(outcome: Outcome) -> Outcome {
 }
 
 fn main() -> ExitCode {
-    let outcome = match Cli::parse().command {
-        Command::Join => report(join()),
-        Command::Run => report(Err(run())),
-        Command::AddService => report(add_service()),
+    let cli = Cli::parse();
+    let work_dir = match work_dir(cli.work_dir.as_deref()) {
+        Ok(dir) => dir,
+        Err(err) => return ExitCode::from(exit::code(&report(Err(err)))),
+    };
+    let outcome = match cli.command {
+        Command::Join => report(join(&work_dir)),
+        Command::Run => report(Err(run(&work_dir))),
+        Command::AddService => report(add_service(&work_dir)),
         Command::Tool(Tool::SaveOutput { .. }) => {
             // clap drops a `--` separator, which save-output.py rejects; the tool checks the
             // arguments after `tool save-output` exactly as given
-            let operands: Vec<OsString> = std::env::args_os().skip(3).collect();
+            let (operands, _) = or_exit!(path_only("save-output"));
             save_output::run(
                 &operands,
                 &mut io::stdout().lock(),
@@ -607,22 +690,24 @@ fn main() -> ExitCode {
         }
         Command::Tool(Tool::MswVcs { .. }) => {
             // as for save-output: the arguments after `tool msw-vcs`, exactly as given
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("msw-vcs"));
             let code = msw_vcs::run(
                 &argv,
-                &cwd,
+                &worktree,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             );
             return ExitCode::from(code);
         }
-        Command::Tool(Tool::MswTracker { .. }) => {
-            // as for msw-vcs: the arguments after `tool msw-tracker`, exactly as given
-            let (argv, cwd) = operands_and_cwd();
+        Command::Tool(Tool::Tracker { .. }) => {
+            // as for msw-vcs: the arguments after `tool tracker`, exactly as given; --worktree
+            // names the job whose served-results log records the call, and is optional
+            let (argv, worktree) = or_exit!(split_worktree("tracker"));
             let code = msw_tracker::run(
                 &argv,
                 &msw_tracker::Context {
-                    cwd,
+                    work_dir,
+                    worktree,
                     embedder: &|dir| {
                         model_dir::open(dir)
                             .map(|embedder| Box::new(embedder) as Box<dyn Embedder>)
@@ -636,85 +721,86 @@ fn main() -> ExitCode {
             return ExitCode::from(code);
         }
         Command::Tool(Tool::PlanFloor { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("plan-floor"));
             plan_floor::run(
                 &argv,
-                &cwd,
+                &worktree,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )
         }
         Command::Tool(Tool::DecompositionFloor { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("decomposition-floor"));
             decomposition_floor::run(
                 &argv,
-                &cwd,
+                &worktree,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )
         }
         Command::Tool(Tool::PlanDecision { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("plan-decision"));
             plan_decision::run(
                 &argv,
-                &cwd,
+                &worktree,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )
         }
         Command::Tool(Tool::PrLabels { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("pr-labels"));
             pr_labels::run(
                 &argv,
-                &cwd,
+                &worktree,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )
         }
         Command::Tool(Tool::GateSelect { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("gate-select"));
             gate_select::run(
                 &argv,
-                &cwd,
+                &worktree,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )
         }
         Command::Tool(Tool::GateLaunch { .. }) => {
             // the helper's exit code passes through, so the tool returns its own
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("gate-launch"));
             let code = gate_launch::run(
                 &argv,
-                &cwd,
+                &worktree,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             );
             return ExitCode::from(code);
         }
         Command::Tool(Tool::Glossary { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("glossary"));
             glossary::run(
                 &argv,
-                &cwd,
+                &worktree,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )
         }
         Command::Tool(Tool::GatePaths { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("gate-paths"));
             gate_paths::run(
                 &argv,
-                &cwd,
+                &worktree,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )
         }
         Command::Tool(Tool::RunGates { .. }) => {
             // the tool's own exit code: 0 passed, 1 failed, 2 could not run
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("run-gates"));
             let code = run_gates::run(
                 &argv,
-                &cwd,
+                &worktree,
+                &work_dir,
                 &|name| std::env::var_os(name),
                 std::path::Path::new(SLOT_ROOT),
                 true,
@@ -725,10 +811,10 @@ fn main() -> ExitCode {
         }
         Command::Tool(Tool::Commit { .. }) => {
             // the tool's own exit code: 0 committed, 1 refused, 2 could not run
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("commit"));
             let code = commit::run(
                 &argv,
-                &cwd,
+                &worktree,
                 &|name| std::env::var_os(name),
                 &mut io::stderr().lock(),
             );
@@ -736,10 +822,10 @@ fn main() -> ExitCode {
         }
         Command::Tool(Tool::ReportGates { .. }) => {
             // the tool's own exit code: 0 written, 1 a format failed, 2 could not run
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("report-gates"));
             let code = report_gates::run(
                 &argv,
-                &cwd,
+                &worktree,
                 &|| Stdio::from(io::stderr()),
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
@@ -747,34 +833,34 @@ fn main() -> ExitCode {
             return ExitCode::from(u8::try_from(code).unwrap_or(2));
         }
         Command::Tool(Tool::KeepRound { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("keep-round"));
             keep_round::run(
                 &argv,
-                &cwd,
+                &worktree,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )
         }
         Command::Tool(Tool::JobInputs { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("job-inputs"));
             job_inputs::run(
                 &argv,
-                &cwd,
+                &worktree,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )
         }
         Command::Tool(Tool::NewPackages { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("new-packages"));
             new_packages::run(
                 &argv,
-                &cwd,
+                &worktree,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )
         }
         Command::Tool(Tool::Prefetch { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, cwd) = or_exit!(path_only("prefetch"));
             prefetch::run(
                 &argv,
                 &cwd,
@@ -784,7 +870,7 @@ fn main() -> ExitCode {
             )
         }
         Command::Tool(Tool::Screen { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, cwd) = or_exit!(path_only("screen"));
             screen::run(
                 &argv,
                 &cwd,
@@ -796,10 +882,10 @@ fn main() -> ExitCode {
             )
         }
         Command::Tool(Tool::LandingFacts { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("landing-facts"));
             landing_facts::run(
                 &argv,
-                &cwd,
+                &worktree,
                 &|name| std::env::var_os(name),
                 GITHUB_API,
                 &mut io::stdout().lock(),
@@ -807,16 +893,16 @@ fn main() -> ExitCode {
             )
         }
         Command::Tool(Tool::LandingFloor { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("landing-floor"));
             landing_floor::run(
                 &argv,
-                &cwd,
+                &worktree,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )
         }
         Command::Tool(Tool::Artefact { .. }) => {
-            let (argv, _) = operands_and_cwd();
+            let (argv, _) = or_exit!(path_only("artefact"));
             artefact::run(
                 &argv,
                 &|name| std::env::var_os(name),
@@ -826,10 +912,10 @@ fn main() -> ExitCode {
             )
         }
         Command::Tool(Tool::Pr { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("pr"));
             pr::run(
                 &argv,
-                &cwd,
+                &worktree,
                 &|name| std::env::var_os(name),
                 GITHUB_API,
                 &mut io::stdout().lock(),
@@ -837,20 +923,20 @@ fn main() -> ExitCode {
             )
         }
         Command::Tool(Tool::Push { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("push"));
             push::run(
                 &argv,
-                &cwd,
+                &worktree,
                 &|name| std::env::var_os(name),
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )
         }
         Command::Tool(Tool::Field { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("field"));
             field::run(
                 &argv,
-                &cwd,
+                &worktree,
                 &|name| std::env::var_os(name),
                 GITHUB_API,
                 &mut io::stdout().lock(),
@@ -859,10 +945,11 @@ fn main() -> ExitCode {
         }
         Command::Tool(Tool::Ship { .. }) => {
             // 0 shipped, 1 the gates verdict failed, 2 any other step stopped the run
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("ship"));
             ship::run(
                 &argv,
-                &cwd,
+                &worktree,
+                &work_dir,
                 &|name| std::env::var_os(name),
                 GITHUB_API,
                 &mut io::stdout().lock(),
@@ -870,10 +957,10 @@ fn main() -> ExitCode {
             )
         }
         Command::Tool(Tool::AncestorDecisions { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("ancestor-decisions"));
             ancestor_decisions::run(
                 &argv,
-                &cwd,
+                &worktree,
                 &|name| std::env::var_os(name),
                 GITHUB_API,
                 &mut io::stdout().lock(),
@@ -882,13 +969,14 @@ fn main() -> ExitCode {
         }
         Command::Tool(Tool::Corpus { .. }) => {
             // the tool's own exit code: seed's set-up and unknown-issue classes pass through
-            let (argv, cwd) = operands_and_cwd();
+            // seed requires --worktree and sync refuses it, so the tool decides
+            let (argv, worktree) = or_exit!(split_worktree("corpus"));
             let code = corpus::dispatch(
                 &argv,
                 &corpus::Context {
-                    cwd,
-                    // an unknown path is refused by seed before it writes anything
-                    runner_binary: std::env::current_exe().unwrap_or_default(),
+                    cwd: cwd(),
+                    work_dir,
+                    worktree,
                     env: &|name| std::env::var_os(name),
                     api_base: GITHUB_API,
                     embedder: &|dir| {
@@ -907,25 +995,25 @@ fn main() -> ExitCode {
             return ExitCode::from(code);
         }
         Command::Tool(Tool::RenderAgents { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("render-agents"));
             render_agents::run(
                 &argv,
-                &cwd,
+                &worktree,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )
         }
         Command::Tool(Tool::Readiness { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("readiness"));
             readiness::run(
                 &argv,
-                &cwd,
+                &worktree,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )
         }
         Command::Tool(Tool::Size { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, cwd) = or_exit!(path_only("size"));
             size::run(
                 &argv,
                 &cwd,
@@ -934,7 +1022,7 @@ fn main() -> ExitCode {
             )
         }
         Command::Tool(Tool::Frontmatter { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, cwd) = or_exit!(path_only("frontmatter"));
             frontmatter::run(
                 &argv,
                 &cwd,
@@ -945,10 +1033,12 @@ fn main() -> ExitCode {
         Command::Tool(Tool::Related { .. }) => {
             // 0 clean or every link written, 1 a row no must_decide question names, 2 unusable
             // input or a failed read, write or fact
-            let (argv, cwd) = operands_and_cwd();
+            // write requires --worktree and check refuses it, so the tool decides
+            let (argv, worktree) = or_exit!(split_worktree("related"));
             related::run(
                 &argv,
-                &cwd,
+                worktree.as_deref(),
+                &cwd(),
                 &|name| std::env::var_os(name),
                 GITHUB_API,
                 &mut io::stdout().lock(),
@@ -956,20 +1046,21 @@ fn main() -> ExitCode {
             )
         }
         Command::Tool(Tool::GuidelinePack { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("guideline-pack"));
             guideline_pack::run(
                 &argv,
-                &cwd,
+                &worktree,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )
         }
         Command::Tool(Tool::Address { .. }) => {
             // 0 addressed, 1 the gates verdict failed, 2 any other step stopped the run
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, worktree) = or_exit!(worker("address"));
             address::run(
                 &argv,
-                &cwd,
+                &worktree,
+                &work_dir,
                 &|name| std::env::var_os(name),
                 GITHUB_API,
                 &mut io::stdout().lock(),
@@ -977,7 +1068,9 @@ fn main() -> ExitCode {
             )
         }
         Command::Tool(Tool::Fact { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            // end, root and append --repo require --worktree and the others refuse it, so the
+            // tool decides
+            let (argv, worktree) = or_exit!(split_worktree("fact"));
             let home = std::env::var_os("HOME");
             let journal =
                 journal::directory(std::env::var_os(JOURNAL_ENV).as_deref(), home.as_deref());
@@ -989,8 +1082,8 @@ fn main() -> ExitCode {
                         journal,
                         home,
                         claude_config_dir: std::env::var_os("CLAUDE_CONFIG_DIR"),
-                        cwd,
                     },
+                    worktree,
                     env: &|name| std::env::var_os(name),
                     api_base: GITHUB_API,
                 },
@@ -1001,7 +1094,7 @@ fn main() -> ExitCode {
             )
         }
         Command::Tool(Tool::Check { .. }) => {
-            let (argv, cwd) = operands_and_cwd();
+            let (argv, cwd) = or_exit!(path_only("check"));
             check::run(
                 &argv,
                 &cwd,
@@ -1015,11 +1108,31 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::Cli;
+    use super::{Cli, tool_operands_of};
     use clap::CommandFactory;
+    use std::ffi::OsString;
+
+    fn args(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
+    }
 
     #[test]
     fn command_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn tool_operands_skip_the_work_dir() {
+        let rest = args(&["--", "x", "--work-dir", "y"]);
+        for prefix in [
+            &["tool", "save-output"][..],
+            &["--work-dir", "w", "tool", "save-output"],
+            &["--work-dir=w", "tool", "save-output"],
+            &["--work-dir", "tool", "tool", "save-output"],
+        ] {
+            let mut argv = args(prefix);
+            argv.extend(rest.clone());
+            assert_eq!(tool_operands_of(argv), rest, "{prefix:?}");
+        }
     }
 }

@@ -9,10 +9,11 @@
 # `--protocol` alone prints the protocol versions this helper speaks, space-separated (`1 2`), and
 # exits 0. `--protocol 1 ARGS` reads --base and --head (default HEAD) from ARGS as the tool does
 # and delegates to runner-at-base.sh beside this script (exit 2 when it is missing), as
-# `runner-at-base.sh --base B --head H gate-select ARGS`, which builds `mintswarm-runner` at the one
-# merge base of the two and runs `tool gate-select ARGS` in the caller's working directory, passing
-# ARGS, stdout, stderr and the exit code through unchanged. `--protocol 2 ARGS` delegates the same
-# way as `runner-at-base.sh --base B --head H --checkout gate-select ARGS`, so the tool also gets
+# `runner-at-base.sh --base B --head H gate-select --worktree "$PWD" ARGS`, which builds
+# `mintswarm-runner` at the one merge base of the two and runs `tool gate-select --worktree "$PWD"
+# ARGS` in the caller's working directory, the job's checkout, passing ARGS, stdout, stderr and the
+# exit code through unchanged. `--protocol 2 ARGS` delegates the same way as `runner-at-base.sh
+# --base B --head H --checkout gate-select --worktree "$PWD" ARGS`, so the tool also gets
 # `--checkout <merge-base>/src`, a clean worktree of the merge base, after ARGS; `--cache DIR` and
 # `--no-cache` reach the tool unchanged among ARGS. Any other protocol exits 3.
 #
@@ -73,6 +74,6 @@ read_flags "$@"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || fail "cannot find the directory of gate-select.sh"
 [ -f "$here/runner-at-base.sh" ] || fail "no runner-at-base.sh beside gate-select.sh in $here"
 if [ "$protocol" = 2 ]; then
-    exec bash "$here/runner-at-base.sh" --base "$base" --head "$head" --checkout gate-select "$@"
+    exec bash "$here/runner-at-base.sh" --base "$base" --head "$head" --checkout gate-select --worktree "$PWD" "$@"
 fi
-exec bash "$here/runner-at-base.sh" --base "$base" --head "$head" gate-select "$@"
+exec bash "$here/runner-at-base.sh" --base "$base" --head "$head" gate-select --worktree "$PWD" "$@"
