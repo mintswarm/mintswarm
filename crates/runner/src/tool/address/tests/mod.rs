@@ -8,16 +8,20 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use mintswarm_domain::ArtefactKind;
+use mintswarm_domain::ids::IssueNumber;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
 use mintswarm_github::test_fixtures::writes::{ARTIFACT_CREATED, REFUSED};
+use mintswarm_rules::render::artefact::name;
 use serde_json::{Value, json};
 
 use super::{run_with, steps};
+use crate::tool::artefact::PIPELINE_STATE;
 use crate::tool::composite::tests::{
     ADA, BOT, BRANCH, Job, REVIEW, Ran, TITLE, artefacts, assert_exit, body, issue,
     methods_and_paths, run, transcript,
 };
-use crate::tool::ship::tests::script_from_pr;
+use crate::tool::ship::tests::{handoff_name, read_reply, script_from_pr};
 
 const LIST_PATH: &str = "/repos/acme/widgets/issues/1/artifacts?per_page=100&page=1";
 const ARTIFACTS_PATH: &str = "/repos/acme/widgets/issues/1/artifacts";
@@ -104,32 +108,59 @@ impl Job {
     }
 }
 
-/// Scripts the replies of round `round` from the `address-artefact` step to the end: the
-/// artefact created, then the issue read without the `in review` label, the label written and the
-/// issue read once more for `state_changed`.
+/// The address artefact's rendered name on issue 1 at `round`.
+fn address_name(round: u32) -> String {
+    name(ArtefactKind::Address, &IssueNumber(1), round)
+}
+
+/// The artefacts on issue 1 before round `round` publishes: the pipeline state, the handoff and
+/// the earlier rounds' address artefacts, numbered from 1.
+fn listed_before(round: u32) -> Vec<String> {
+    let mut names = vec![PIPELINE_STATE.to_owned(), handoff_name()];
+    names.extend((1..round).map(address_name));
+    names
+}
+
+/// Scripts the replies of round `round` from the `address-artefact` step to the end: the list,
+/// each earlier round's address artefact read and found to hold other bytes, the artefact
+/// created, listed and read back, then the issue read without the `in review` label, the label
+/// written and the issue read once more for `state_changed`.
 fn script_from_artefact(responder: &Responder, round: u32) {
-    let name = format!("Address round {round}");
-    responder.reply(200, artefacts(&["Pipeline state", "Handoff"]));
+    script_reading_back(responder, round, &document(round));
+}
+
+/// As [`script_from_artefact`], with the created artefact reading back as `read_back`.
+fn script_reading_back(responder: &Responder, round: u32, read_back: &str) {
+    let mut names = listed_before(round);
+    let listed: Vec<&str> = names.iter().map(String::as_str).collect();
+    responder.reply(200, artefacts(&listed));
+    for earlier in 1..round {
+        responder.reply(200, read_reply(&address_name(earlier), &document(earlier)));
+    }
     responder.reply(201, ARTIFACT_CREATED);
-    responder.reply(200, artefacts(&["Pipeline state", "Handoff", &name]));
+    names.push(address_name(round));
+    let listed: Vec<&str> = names.iter().map(String::as_str).collect();
+    responder.reply(200, artefacts(&listed));
+    responder.reply(200, read_reply(&address_name(round), read_back));
     responder.reply(200, issue(&["mintswarm"]));
     responder.reply(200, "[]");
     responder.reply(200, issue(&["mintswarm", "msw-state:in review"]));
 }
 
-/// The requests of one round from the `address-artefact` step to the end.
-fn requests_from_artefact() -> Vec<(String, String)> {
-    [
-        ("GET", LIST_PATH),
-        ("POST", ARTIFACTS_PATH),
-        ("GET", LIST_PATH),
-        ("GET", ISSUE_PATH),
-        ("POST", LABELS_PATH),
-        ("GET", ISSUE_PATH),
-    ]
-    .into_iter()
-    .map(|(method, path)| (method.to_owned(), path.to_owned()))
-    .collect()
+/// The requests of round `round` from the `address-artefact` step to the end.
+fn requests_from_artefact(round: u32) -> Vec<(String, String)> {
+    let read = |number: u32| ("GET".to_owned(), format!("{ARTIFACTS_PATH}/{number}"));
+    let pair = |method: &str, path: &str| (method.to_owned(), path.to_owned());
+    let mut pairs = vec![pair("GET", LIST_PATH)];
+    pairs.extend((1..round).map(|earlier| read(earlier + 2)));
+    pairs.extend([pair("POST", ARTIFACTS_PATH), pair("GET", LIST_PATH)]);
+    pairs.push(read(round + 2));
+    pairs.extend([
+        pair("GET", ISSUE_PATH),
+        pair("POST", LABELS_PATH),
+        pair("GET", ISSUE_PATH),
+    ]);
+    pairs
 }
 
 /// Whether `requests` hold an issue read or a label write.
@@ -220,8 +251,8 @@ async fn a_full_run_with_local_gates_takes_the_eleven_steps_in_order() {
 
     // address-artefact and state, in that order, the label write last
     let requests = responder.requests();
-    assert_eq!(methods_and_paths(&requests), requests_from_artefact());
-    assert_eq!(body(&requests[1])["name"], "Address round 1");
+    assert_eq!(methods_and_paths(&requests), requests_from_artefact(1));
+    assert_eq!(body(&requests[1])["name"], address_name(1));
     assert_eq!(body(&requests[1])["body"], document(1));
     let label = &requests[requests.len() - 2];
     assert_eq!(body(label), json!({ "labels": ["msw-state:in review"] }));
@@ -320,7 +351,7 @@ async fn address_1_after_a_completed_ship_runs_every_step() {
     let requests = responder.requests();
     assert_eq!(
         methods_and_paths(&requests[shipped..]),
-        requests_from_artefact()
+        requests_from_artefact(1)
     );
     let label = &requests[requests.len() - 2];
     assert_eq!(body(label), json!({ "labels": ["msw-state:in review"] }));
@@ -345,14 +376,41 @@ async fn two_rounds_in_a_row_with_nothing_staged_each_run_every_step() {
     assert_eq!(job.read(".mintswarm/job/inputs/address.md"), document(2));
 
     let requests = responder.requests();
-    let mut both = requests_from_artefact();
-    both.extend(requests_from_artefact());
+    let mut both = requests_from_artefact(1);
+    both.extend(requests_from_artefact(2));
     assert_eq!(methods_and_paths(&requests), both);
-    assert_eq!(body(&requests[1])["name"], "Address round 1");
-    assert_eq!(body(&requests[7])["name"], "Address round 2");
+    assert_eq!(body(&requests[1])["name"], address_name(1));
+    assert_eq!(body(&requests[9])["name"], address_name(2));
     let labels = json!({ "labels": ["msw-state:in review"] });
-    assert_eq!(body(&requests[4]), labels);
-    assert_eq!(body(&requests[10]), labels);
+    assert_eq!(body(&requests[5]), labels);
+    assert_eq!(body(&requests[13]), labels);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copied_round_after_a_transcript_round_publishes_its_own_bytes() {
+    // Round 1 is saved from a transcript, with its record; round 2 is copied as given, which
+    // removes round 1's record, so round 2 publishes its own bytes by kind.
+    let job = pushed("true");
+    job.write(SAVED, &transcript(&document(1)));
+    let responder = Responder::start().await;
+    script_from_artefact(&responder, 1);
+    let ran = job.address(&responder.base, 1, &[]).await;
+    assert_exit(&ran, 0);
+    assert!(job.path(OUT_RECORD).is_file());
+
+    job.write(SAVED, &document(2));
+    script_from_artefact(&responder, 2);
+    let ran = job.address(&responder.base, 2, &[]).await;
+    assert_exit(&ran, 0);
+    assert_eq!(ran.steps(), DOCUMENTED);
+    assert_eq!(job.read(OUT_ADDRESS), document(2));
+    assert!(!job.path(OUT_RECORD).exists());
+    let requests = responder.requests();
+    let mut both = requests_from_artefact(1);
+    both.extend(requests_from_artefact(2));
+    assert_eq!(methods_and_paths(&requests), both);
+    assert_eq!(body(&requests[9])["name"], address_name(2));
+    assert_eq!(body(&requests[9])["body"], document(2));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -621,10 +679,25 @@ async fn an_address_transcript_is_saved_with_its_record_naming_the_relative_path
     );
     job.write(SAVED, &transcript(&fixed));
     let responder = Responder::start().await;
-    script_from_artefact(&responder, 1);
+    script_reading_back(&responder, 1, &fixed);
     let ran = job.address(&responder.base, 1, &[]).await;
     assert_exit(&ran, 0);
     assert_eq!(job.read(OUT_ADDRESS), fixed);
     let record: Value = serde_json::from_str(&job.read(OUT_RECORD)).expect("the record is JSON");
     assert_eq!(record["outputs"][0]["path"], OUT_ADDRESS);
+    // the saved output is published from its record, its bytes unchanged
+    let sent = body(&responder.requests()[1]);
+    assert_eq!(sent["name"], address_name(1));
+    assert_eq!(sent["body"], fixed.as_str());
+    let binding = format!(
+        "address {} 3 ",
+        record["outputs"][0]["sha256"].as_str().expect("a sha256")
+    );
+    assert!(
+        ran.stdout
+            .lines()
+            .any(|line| line.starts_with(&format!("step address-artefact: {binding}"))),
+        "{}",
+        ran.stdout
+    );
 }

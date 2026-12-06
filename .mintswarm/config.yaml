@@ -124,7 +124,11 @@ components:                          # system and domain: the profile tenets' ap
     system: { lang: ["typescript"], framework: ["react"] }
   session-plugin:
     description: "the mintswarm-session Claude Code plugin: its event listener, session module and marketplace"
-    paths: ["mcp/packages/session-plugin/**", ".claude-plugin/**"]
+    paths: ["mcp/packages/session-plugin/**", "mcp/packages/session-mcp/**", ".claude-plugin/**"]
+    system: { lang: ["typescript"] }
+  job-mcp:
+    description: "the job MCP the dogfood session's stage agents use to save and recall memories through the runner"
+    paths: ["mcp/packages/job-mcp/**"]
     system: { lang: ["typescript"] }
   agents:
     description: "stage agent definitions, stage conventions, local tenets, the glossary, prompt templates and the dogfooding glue"
