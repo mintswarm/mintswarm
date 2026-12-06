@@ -1610,3 +1610,516 @@ async fn a_full_pass_tombstones_an_unlisted_item_that_reads_back_in_another_repo
     assert_eq!(world.seq(), seq + 1);
     assert!(world.document_deleted("widgets", 186, "item"));
 }
+
+// --- two trackers ----------------------------------------------------------------------------------
+
+/// The source tracker's repository, and its API path.
+const UP: &str = "acme-up/widgets";
+const UP_REPO: &str = "/repos/acme-up/widgets";
+
+/// A later listing's `Date` than `LATER`, and the cursor it gives.
+const LATEST: &str = "Mon, 01 Jan 2001 02:00:00 GMT";
+
+/// The steer marker, a known factory marker.
+const STEER: &str = "<!-- mintswarm: steer -->";
+
+/// `SETUP` with a source tracker `upstream` on `acme-up/widgets` after `widgets`.
+fn two_tracker_setup() -> String {
+    SETUP.replace(
+        "  - { tracker_key: widgets, repo: acme/widgets }\n",
+        "  - { tracker_key: widgets, repo: acme/widgets }\n  \
+         - { tracker_key: upstream, repo: acme-up/widgets, role: source, target: widgets }\n",
+    )
+}
+
+/// `value` with every `acme/widgets` moved to `acme-up/widgets`.
+fn upstream(value: &Value) -> Value {
+    serde_json::from_str(&value.to_string().replace("acme/widgets", UP)).unwrap()
+}
+
+/// A comment on `number` of `repository` with `id`, by `login` of `association`, saying `body`.
+fn comment(
+    repository: &str,
+    number: u64,
+    id: u64,
+    login: &str,
+    association: &str,
+    body: &str,
+) -> Value {
+    json!({
+        "id": id,
+        "node_id": format!("IC_{id}"),
+        "url": format!("https://api.github.com/repos/{repository}/issues/comments/{id}"),
+        "html_url": format!("https://github.com/{repository}/issues/{number}#issuecomment-{id}"),
+        "issue_url": format!("https://api.github.com/repos/{repository}/issues/{number}"),
+        "user": { "login": login, "id": id, "type": "User" },
+        "author_association": association,
+        "body": body,
+        "created_at": "2026-11-27T09:31:00Z",
+        "updated_at": "2026-11-27T09:32:00Z",
+    })
+}
+
+impl World {
+    /// A world whose project setup lists `widgets` and the source `upstream`.
+    async fn two_trackers() -> World {
+        let world = World::new().await;
+        fs::write(
+            world.session.path().join("project-setup.yaml"),
+            two_tracker_setup(),
+        )
+        .unwrap();
+        world
+    }
+
+    /// #180's edge reads on the source tracker: its parent #100, its sub-issues #181 and #182,
+    /// and its blocked-by links, #175 there and #42 in another repository.
+    fn upstream_edges_180(&self) {
+        self.links_180(&issue(100, UP), &[issue(181, UP), issue(182, UP)]);
+        self.ok(&json!([
+            {
+                "number": 175,
+                "state": "closed",
+                "repository_url": format!("https://api.github.com/repos/{UP}"),
+            },
+            {
+                "number": 42,
+                "state": "open",
+                "repository_url": "https://api.github.com/repos/acme-tools/gadgets",
+            },
+        ]));
+    }
+
+    /// The source tracker's reads, listing `items` and `comments` at `date`; it reads no
+    /// permission.
+    fn upstream_pass(&self, items: &Value, comments: &Value, date: &str) {
+        self.items(items, date);
+        self.comments(comments, date);
+        let lists_180 = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["number"] == 180);
+        if lists_180 {
+            self.upstream_edges_180();
+        }
+    }
+
+    /// Every reply of a first sync of both trackers over the recorded pages, `widgets` listed
+    /// at `date` and `upstream` at `upstream_date`.
+    fn first_two_tracker_pass(&self, date: &str, upstream_date: &str) {
+        self.first_pass(date);
+        self.upstream_pass(
+            &upstream(&recorded_items()),
+            &upstream(&recorded_comments()),
+            upstream_date,
+        );
+    }
+
+    /// The replies of a later pass of both trackers within the cache's 24 hours, over the
+    /// recorded pages.
+    fn later_two_tracker_pass(&self, upstream_date: &str) {
+        self.later_pass(&recorded_items(), &recorded_comments());
+        self.upstream_pass(
+            &upstream(&recorded_items()),
+            &upstream(&recorded_comments()),
+            upstream_date,
+        );
+    }
+
+    /// `meta.trackers`.
+    fn meta_trackers(&self) -> Value {
+        let trackers: String = self
+            .db()
+            .query_row("SELECT trackers FROM meta", [], |row| row.get(0))
+            .unwrap();
+        serde_json::from_str(&trackers).unwrap()
+    }
+
+    /// The text of the document `number`/`part` of `tracker`, its chunks joined.
+    fn text_of(&self, tracker: &str, number: i64, part: &str) -> String {
+        let db = self.db();
+        let mut statement = db
+            .prepare(
+                "SELECT text FROM chunks WHERE tracker_key = ?1 AND number = ?2 AND part = ?3 \
+                 ORDER BY ordinal",
+            )
+            .unwrap();
+        statement
+            .query_map((tracker, number, part), |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n")
+    }
+
+    /// The live document parts of `tracker`, by number and part.
+    fn live_parts(&self, tracker: &str) -> Vec<(i64, String)> {
+        let db = self.db();
+        let mut statement = db
+            .prepare(
+                "SELECT number, part FROM documents WHERE tracker_key = ?1 AND deleted = 0 \
+                 ORDER BY number, part",
+            )
+            .unwrap();
+        statement
+            .query_map([tracker], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_trackers_are_synced_and_each_row_carries_its_key_and_role() {
+    let world = World::two_trackers().await;
+    world.first_two_tracker_pass(DATE, LATER);
+    let ran = world.sync(&[]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(
+        ran.stdout.contains("widgets (acme/widgets)")
+            && ran.stdout.contains("upstream (acme-up/widgets)"),
+        "{}",
+        ran.stdout
+    );
+    assert_eq!(world.seq(), 18, "four items and five documents on each");
+
+    let rows = |query: &str| -> Vec<(String, i64, String)> {
+        let db = world.db();
+        let mut statement = db.prepare(query).unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let expected: Vec<(String, i64, String)> = [("upstream", "source"), ("widgets", "tracking")]
+        .into_iter()
+        .flat_map(|(key, role)| {
+            [170, 180, 185, 186].map(|number| (key.to_owned(), number, role.to_owned()))
+        })
+        .collect();
+    assert_eq!(
+        rows("SELECT tracker_key, number, role FROM items ORDER BY tracker_key, number"),
+        expected
+    );
+    let chunk_roles =
+        rows("SELECT DISTINCT tracker_key, number, role FROM chunks ORDER BY tracker_key, number");
+    assert_eq!(chunk_roles, expected);
+    for tracker in ["widgets", "upstream"] {
+        assert_eq!(
+            world.live_parts(tracker),
+            [
+                (170, "item".to_owned()),
+                (180, "comment:9001".to_owned()),
+                (180, "item".to_owned()),
+                (185, "item".to_owned()),
+                (186, "item".to_owned()),
+            ],
+            "{tracker}"
+        );
+    }
+
+    let reader = mintswarm_runner::corpus::store::CorpusReader::open(world.dir()).unwrap();
+    let mut embedder = FakeEmbedder {
+        model: ModelId {
+            name: "fake".to_owned(),
+            sha256: "00".to_owned(),
+        },
+        embeds: Embeds::default(),
+    };
+    let hits = reader
+        .search(
+            "REST reads with paging",
+            &mintswarm_runner::corpus::lexical::Filters::default(),
+            None,
+            &mut embedder,
+        )
+        .unwrap();
+    let found: BTreeSet<(String, u64)> = hits
+        .iter()
+        .map(|hit| (hit.tracker_key.as_str().to_owned(), hit.number.0))
+        .collect();
+    assert!(found.contains(&("widgets".to_owned(), 180)), "{found:?}");
+    assert!(found.contains(&("upstream".to_owned(), 180)), "{found:?}");
+
+    let edges = rows(
+        "SELECT tracker_key, number, kind || ':' || target_tracker || '#' || target_number \
+         FROM edges ORDER BY tracker_key, number, kind",
+    );
+    assert_eq!(
+        edges,
+        [
+            (
+                "upstream".to_owned(),
+                180,
+                "blocked_by:upstream#175".to_owned()
+            ),
+            ("upstream".to_owned(), 180, "parent:upstream#100".to_owned()),
+            (
+                "widgets".to_owned(),
+                180,
+                "blocked_by:widgets#175".to_owned()
+            ),
+            ("widgets".to_owned(), 180, "parent:widgets#100".to_owned()),
+        ]
+    );
+    assert_eq!(
+        world.meta_trackers(),
+        json!([
+            { "tracker_key": "widgets", "locator": "acme/widgets", "role": "tracking", "since": SINCE },
+            { "tracker_key": "upstream", "locator": UP, "role": "source", "since": "2001-01-01T01:00:00Z" },
+        ])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_without_an_installation_indexes_bodies_by_author_association() {
+    let world = World::two_trackers().await;
+    let mut items = upstream(&recorded_items());
+    for item in items.as_array_mut().unwrap() {
+        if item["number"] == 186 {
+            item["body"] = json!("Reads the Date header of every reply.");
+        }
+        // owner is listed in trusted.authors, which a source ignores.
+        if item["number"] == 170 {
+            item["user"]["login"] = json!("owner");
+            item["author_association"] = json!("NONE");
+            item["body"] = json!("The sweep reads every open issue.");
+        }
+    }
+    world.first_pass(DATE);
+    world.upstream_pass(&items, &upstream(&recorded_comments()), DATE);
+    let ran = world.sync(&[]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+
+    let body = |number: i64, text: &str| world.text_of("upstream", number, "item").contains(text);
+    assert!(body(180, "M1 reads issues as the runner App."), "MEMBER");
+    assert!(body(185, "Closes #180."), "OWNER");
+    assert!(!body(186, "Reads the Date header"), "CONTRIBUTOR");
+    assert!(!body(170, "The sweep reads"), "NONE, listed");
+    assert!(
+        world
+            .text_of("upstream", 186, "item")
+            .contains("read the Date header")
+    );
+    let trusted: Vec<(i64, bool)> = {
+        let db = world.db();
+        let mut statement = db
+            .prepare(
+                "SELECT number, author_trusted FROM items WHERE tracker_key = 'upstream' \
+                 ORDER BY number",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        trusted,
+        [(170, false), (180, true), (185, true), (186, false)]
+    );
+    // COLLABORATOR 9001 is indexed; FIRST_TIME_CONTRIBUTOR 9002 and NONE 9003 are not.
+    let comments: Vec<(i64, String)> = world
+        .live_parts("upstream")
+        .into_iter()
+        .filter(|(_, part)| part.starts_with("comment:"))
+        .collect();
+    assert_eq!(comments, [(180, "comment:9001".to_owned())]);
+    assert!(
+        world
+            .paths()
+            .iter()
+            .all(|path| !path.starts_with(&format!("{UP_REPO}/collaborators/"))),
+        "{:?}",
+        world.paths()
+    );
+    let rows: i64 = world
+        .db()
+        .query_row(
+            "SELECT count(*) FROM authors WHERE tracker_key = 'upstream'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_steer_marked_comment_on_a_source_is_never_indexed_as_a_factory_comment() {
+    let world = World::two_trackers().await;
+    let steer = format!("{STEER}\nThe maintainer chose the second option.");
+    let keeper = "acme-keeper[bot]";
+    let mut tracking = recorded_comments();
+    tracking
+        .as_array_mut()
+        .unwrap()
+        .push(comment(OWN, 180, 9101, keeper, "MEMBER", &steer));
+    let mut source = upstream(&recorded_comments());
+    let list = source.as_array_mut().unwrap();
+    list.push(comment(UP, 180, 9101, keeper, "MEMBER", &steer));
+    list.push(comment(UP, 180, 9102, "maintainer", "MEMBER", &steer));
+
+    world.config();
+    world.items(&recorded_items(), DATE);
+    world.comments(&tracking, DATE);
+    world.edges_180();
+    // The keeper's login sorts first.
+    world.permission(false);
+    world.permissions();
+    world.upstream_pass(&upstream(&recorded_items()), &source, DATE);
+    let ran = world.sync(&[]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+
+    assert!(
+        world
+            .live_parts("widgets")
+            .contains(&(180, "comment:9101".to_owned()))
+    );
+    let upstream_comments: Vec<(i64, String)> = world
+        .live_parts("upstream")
+        .into_iter()
+        .filter(|(_, part)| part.starts_with("comment:"))
+        .collect();
+    assert_eq!(
+        upstream_comments,
+        [
+            (180, "comment:9001".to_owned()),
+            (180, "comment:9102".to_owned())
+        ]
+    );
+    let role: String = world
+        .db()
+        .query_row(
+            "SELECT DISTINCT role FROM chunks WHERE tracker_key = 'upstream' AND number = 180 \
+             AND part = 'comment:9102'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(role, "source");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pass_over_two_trackers_tombstones_neither() {
+    let world = World::two_trackers().await;
+    world.first_two_tracker_pass(DATE, DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let (seq, first) = (world.seq(), world.paths().len());
+
+    world.later_two_tracker_pass(LATEST);
+    let ran = world.sync(&["--full"]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let listings = world.listings(first);
+    assert_eq!(listings.len(), 4, "{listings:?}");
+    assert!(listings.iter().all(|path| !path.contains("since=")));
+    assert_eq!(world.seq(), seq);
+    for tracker in ["widgets", "upstream"] {
+        assert_eq!(world.deleted_and_live("documents", tracker), (0, 5));
+        assert_eq!(world.deleted_and_live("items", tracker), (0, 4));
+    }
+    assert_eq!(
+        world.full_pass_at().as_deref(),
+        Some("2001-01-01T01:00:00Z"),
+        "the first tracker's Date"
+    );
+    let trackers = world.meta_trackers();
+    assert_eq!(trackers[0]["since"], json!("2001-01-01T01:00:00Z"));
+    assert_eq!(trackers[1]["since"], json!("2001-01-01T02:00:00Z"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_incremental_pass_lists_each_tracker_since_its_own_date() {
+    let world = World::two_trackers().await;
+    world.first_two_tracker_pass(DATE, LATER);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let first = world.paths().len();
+
+    world.later_pass(&json!([]), &json!([]));
+    world.upstream_pass(&json!([]), &json!([]), LATEST);
+    let ran = world.sync(&[]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let listings = world.listings(first);
+    assert_eq!(listings.len(), 4, "{listings:?}");
+    for listing in &listings[..2] {
+        assert!(listing.starts_with(&format!("{REPO}/")), "{listing}");
+        assert!(listing.contains(&format!("since={SINCE}")), "{listing}");
+    }
+    for listing in &listings[2..] {
+        assert!(listing.starts_with(&format!("{UP_REPO}/")), "{listing}");
+        assert!(listing.contains("since=2001-01-01T01:00:00Z"), "{listing}");
+    }
+    let trackers = world.meta_trackers();
+    assert_eq!(trackers[0]["since"], json!("2001-01-01T01:00:00Z"));
+    assert_eq!(trackers[1]["since"], json!("2001-01-01T02:00:00Z"));
+    assert_eq!(world.full_pass_at().as_deref(), Some(SINCE));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_read_on_the_second_tracker_leaves_the_corpus_as_it_was() {
+    let world = World::two_trackers().await;
+    world.first_two_tracker_pass(DATE, DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let before = world.dump();
+
+    type Script = fn(&World);
+    let cases: [(&str, Script); 3] = [
+        ("/issues?state=all", |world| world.refuse()),
+        ("/issues/comments?", |world| {
+            world.items(&upstream(&recorded_items()), LATER);
+            world.refuse();
+        }),
+        ("/issues/180/parent", |world| {
+            world.items(&upstream(&recorded_items()), LATER);
+            world.comments(&upstream(&recorded_comments()), LATER);
+            world.refuse();
+        }),
+    ];
+    for (failing, script) in cases {
+        let mut items = recorded_items();
+        items[0]["body"] = json!("An edit the failed pass must not apply.");
+        world.later_pass(&items, &recorded_comments());
+        script(&world);
+        let ran = world.sync(&[]).await;
+        assert_failed(&ran);
+        let last = world.paths().pop().unwrap();
+        assert!(
+            last.starts_with(&format!("{UP_REPO}{failing}")),
+            "{failing}: {last}"
+        );
+        assert_eq!(world.dump(), before, "{failing}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tracker_dropped_from_the_setup_is_tombstoned_and_the_other_kept() {
+    let world = World::two_trackers().await;
+    world.first_two_tracker_pass(DATE, DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let seq = world.seq();
+
+    fs::write(world.session.path().join("project-setup.yaml"), SETUP).unwrap();
+    world.later_pass(&recorded_items(), &recorded_comments());
+    let ran = world.sync(&[]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(world.seq(), seq + 5, "the five live documents of upstream");
+    assert_eq!(world.deleted_and_live("documents", "upstream"), (5, 0));
+    assert_eq!(world.deleted_and_live("items", "upstream"), (4, 0));
+    assert_eq!(world.deleted_and_live("documents", "widgets"), (0, 5));
+    assert_eq!(world.deleted_and_live("items", "widgets"), (0, 4));
+    let leftover: i64 = world
+        .db()
+        .query_row(
+            "SELECT count(*) FROM chunks WHERE tracker_key = 'upstream'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(leftover, 0);
+    assert_eq!(
+        world.meta_trackers(),
+        json!([{ "tracker_key": "widgets", "locator": "acme/widgets", "role": "tracking", "since": "2001-01-01T01:00:00Z" }])
+    );
+}
