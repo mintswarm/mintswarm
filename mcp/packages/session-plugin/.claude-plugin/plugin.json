@@ -1,0 +1,12 @@
+{
+  "name": "mintswarm-session",
+  "description": "The mintswarm dogfood session's plugin: runner control, plane events, and opt-in toasts and prompts.",
+  "userConfig": {
+    "plane_watch_url": {
+      "type": "string",
+      "title": "Plane watch URL",
+      "description": "The URL of the plane's event stream that the session's listener connects to.",
+      "default": "http://127.0.0.1:8788"
+    }
+  }
+}

@@ -362,9 +362,9 @@ pipeline:
         command: "bash .mintswarm/dogfood/web-install.sh && ./mcp/node_modules/.bin/prettier --check --ignore-path mcp/.prettierignore mcp && cd ./web && ./node_modules/.bin/prettier --check ."
         paths: *web
       - name: typescript-test
-        command: "bash .mintswarm/dogfood/web-install.sh && node mcp/scripts/generate.mjs && ./mcp/packages/console-mcp/node_modules/.bin/vitest run --root mcp/packages/console-mcp && cd ./web/apps/ui && ./node_modules/.bin/vitest run"
+        command: "bash .mintswarm/dogfood/web-install.sh && node mcp/scripts/generate.mjs && ./mcp/packages/console-mcp/node_modules/.bin/vitest run --root mcp/packages/console-mcp && ./mcp/packages/session-plugin/node_modules/.bin/vitest run --root mcp/packages/session-plugin && cd ./web/apps/ui && ./node_modules/.bin/vitest run"
         crates: [mintswarm-proto]
-        paths: *web
+        paths: ["web/**", "mcp/**", "api/**", ".mintswarm/dogfood/web-install.sh", ".claude-plugin/**"]
       - name: commit-selftest
         command: "python3 .mintswarm/dogfood/commit-selftest.py"
         paths: [".mintswarm/dogfood/commit-selftest.py", ".mintswarm/dogfood/commit.py", ".mintswarm/dogfood/plan-approval/floor.py", ".mintswarm/dogfood/errors.py", ".mintswarm/config.yaml"]

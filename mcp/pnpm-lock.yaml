@@ -67,6 +67,15 @@ importers:
         specifier: 5.1.1
         version: 5.1.1(@types/node@24.19.4)(vite@7.3.8(@types/node@24.19.4))
 
+  packages/session-plugin:
+    devDependencies:
+      vite:
+        specifier: 7.3.8
+        version: 7.3.8(@types/node@24.19.4)
+      vitest:
+        specifier: 5.1.1
+        version: 5.1.1(@types/node@24.19.4)(vite@7.3.8(@types/node@24.19.4))
+
 packages:
 
   '@bufbuild/protobuf@2.17.0':

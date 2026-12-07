@@ -35,5 +35,14 @@
       "Skill(msw-ship)",
       "Skill(msw-ship *)"
     ]
+  },
+  "extraKnownMarketplaces": {
+    "mintswarm": {
+      "source": {
+        "source": "github",
+        "repo": "mintswarm/mintswarm"
+      },
+      "autoUpdate": true
+    }
   }
 }

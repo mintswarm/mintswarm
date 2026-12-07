@@ -1,0 +1,13 @@
+{
+  "name": "mintswarm",
+  "owner": {
+    "name": "mintswarm"
+  },
+  "plugins": [
+    {
+      "name": "mintswarm-session",
+      "source": "./mcp/packages/session-plugin",
+      "description": "The mintswarm dogfood session's plugin: runner control, plane events, and opt-in toasts and prompts."
+    }
+  ]
+}
