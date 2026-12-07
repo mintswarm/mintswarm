@@ -73,7 +73,7 @@ Each reference form is spelled once:
   with: { plan: { provided: origin_run, ref: plan:plan } }
   ```
 
-- **Binding with a path** (planned, under `format_template`'s `with` only): `{ ref: <artefact reference or $in.<name>>, path: <value path> }`, and `{ provided: <name>, path: <value path> }`, with `ref` beside `provided` for `previous_run` and `origin_run`. Here `ref:` takes an artefact reference or `$in.<name>`, never `$param.`. The value path is spelled in [Values and paths](#values-and-paths).
+- **Binding with a path** (planned, under `format_template`'s `with` only): `{ ref: <artefact reference or $in.<name>>, path: <value path> }`, and `{ provided: <name>, path: <value path> }`, with `ref` beside `provided` for `previous_run` and `origin_run`. In the first form, `ref:` takes an artefact reference or `$in.<name>`, read in the current sequence, never `$param.`; beside `provided`, it takes a call path, as in Provider with ref. The value path is spelled in [Values and paths](#values-and-paths).
 
   ```yaml
   with: { findings: { ref: review_external:findings, path: findings } }
@@ -383,7 +383,7 @@ A template turns a data artefact into text a person reads: the agents fill in th
 
   ```yaml
   - call: format_template
-    params: { template: "@mintswarm/pipeline/templates/external-review.md" }
+    params: { template: "@mintswarm/pipeline/templates/findings-summary.md" }
     with:
       findings: { ref: review_external:findings, path: findings }
       login: { provided: pr, path: author.login }
@@ -492,7 +492,13 @@ mintswarm-runner tool template render --definitions <dir> [--packs <dir>]… --t
 - **The set.** The tool reads `pipelines/templates/` and `pipelines/overrides/` of the definitions directory, and each pipeline pack directory `--packs` names. In a pipeline pack, and in an override, only files under a `templates` directory are templates. Example data and hidden files are left out.
 - **The inputs.** `--template` is a full reference. Each `--with` binds the file it names: a `.md` file binds as an artefact, its frontmatter the data and its body the prose, and a `.yaml`, `.yml` or `.json` file as plain data. Each `--path` narrows the input of its name, as a binding's `path:` does.
 - **Missing values.** `--strict` renders with `missing: fail`.
-- **The output.** The rendered text goes to stdout with exit 0. A load or render fault is written to stderr with exit 1, followed by the engine's own message for a load fault, and for a render fault under `--strict`. An argument that does not read is exit 2.
+- **The output.** The rendered text goes to stdout with exit 0. A load or render fault is written to stderr with exit 1, followed by the engine's own message for a load fault, and for a render fault under `--strict`. These are written to stderr with exit 2, and nothing goes to stdout:
+  - a missing, repeated or unknown argument;
+  - a `--path` that does not parse, or that names no `--with` input;
+  - a `--template` the set does not hold;
+  - an input of another extension, or an input or template file that cannot be read or is not UTF-8;
+  - a definitions or pipeline pack directory that is missing or cannot be read;
+  - a template that two pipeline pack directories both give.
 
 ## Durations
 
