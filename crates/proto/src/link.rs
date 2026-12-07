@@ -7,9 +7,10 @@
 //! conformance suite in `fakes::conformance` runs the scenario list's link-level cases
 //! against any implementation.
 //!
-//! The conversions between the credential messages and the memory store's
-//! location and their `mintswarm_domain::plane` types live here too, one to
-//! one.
+//! The conversions between the credential messages, the granted `Credential`
+//! and the memory store's location and their `mintswarm_domain::plane` types
+//! live here too, one to one; a granted `Credential` converts from the wire
+//! only.
 
 use std::fmt;
 use std::future::Future;
@@ -17,7 +18,7 @@ use std::sync::Arc;
 
 use mintswarm_domain::ids::{AttemptId, JobId, LeaseEpoch, RepoKey, RevId, Seq};
 use mintswarm_domain::plane::{
-    CredentialBinding, CredentialFence, CredentialRequest, CredentialTarget, Fence,
+    Credential, CredentialBinding, CredentialFence, CredentialRequest, CredentialTarget, Fence,
     MemoryStoreLocation,
 };
 use mintswarm_domain::vcs::BranchName;
@@ -258,6 +259,27 @@ pub fn credential_request(request_id: &str, req: &CredentialRequest) -> wire::Cr
         target: Some((&req.target).into()),
         fence: req.fence.as_ref().map(Into::into),
         binding: Some((&req.binding).into()),
+    }
+}
+
+impl TryFrom<&wire::Credential> for Credential {
+    type Error = FromWireError;
+
+    /// The domain credential `m` grants, its expiry in RFC 3339.
+    fn try_from(m: &wire::Credential) -> Result<Self, FromWireError> {
+        let token = m
+            .token
+            .as_ref()
+            .ok_or_else(|| FromWireError::new("token", Rule::Missing))?;
+        let expires_at = m
+            .expires_at
+            .as_ref()
+            .ok_or_else(|| FromWireError::new("expires_at", Rule::Missing))?;
+        Ok(Credential {
+            token: token.value.clone(),
+            expires_at: expires_at.to_string(),
+            permissions: m.permissions.clone(),
+        })
     }
 }
 
