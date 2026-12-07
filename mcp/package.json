@@ -7,7 +7,7 @@
     "lint": "node scripts/generate.mjs && eslint .",
     "format": "prettier --check .",
     "test": "pnpm --filter @mintswarm/console-mcp test",
-    "build": "pnpm --filter @mintswarm/console-mcp build && pnpm --filter @mintswarm/session-plugin build && pnpm --filter @mintswarm/job-mcp build"
+    "build": "pnpm --filter @mintswarm/console-mcp build && pnpm --filter @mintswarm/session-plugin build && pnpm --filter @mintswarm/job-mcp build && pnpm --filter @mintswarm/session-mcp build"
   },
   "devDependencies": {
     "@bufbuild/protobuf": "catalog:",

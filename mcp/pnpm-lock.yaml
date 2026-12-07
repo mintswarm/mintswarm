@@ -95,6 +95,37 @@ importers:
         specifier: 5.1.1
         version: 5.1.1(@types/node@24.19.4)(vite@7.3.8(@types/node@24.19.4))
 
+  packages/session-mcp:
+    dependencies:
+      '@bufbuild/protobuf':
+        specifier: 'catalog:'
+        version: 2.17.0
+      '@mintswarm/job-mcp':
+        specifier: workspace:*
+        version: link:../job-mcp
+      '@modelcontextprotocol/sdk':
+        specifier: 1.32.2
+        version: 1.32.2(zod@4.6.7)
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@connectrpc/connect':
+        specifier: 2.3.0
+        version: 2.3.0(@bufbuild/protobuf@2.17.0)
+      '@connectrpc/connect-node':
+        specifier: 2.3.0
+        version: 2.3.0(@bufbuild/protobuf@2.17.0)(@connectrpc/connect@2.3.0(@bufbuild/protobuf@2.17.0))
+      esbuild:
+        specifier: 0.28.2
+        version: 0.28.2
+      vite:
+        specifier: 7.3.8
+        version: 7.3.8(@types/node@24.19.4)
+      vitest:
+        specifier: 5.1.1
+        version: 5.1.1(@types/node@24.19.4)(vite@7.3.8(@types/node@24.19.4))
+
   packages/session-plugin:
     dependencies:
       '@bufbuild/protobuf':
