@@ -186,7 +186,7 @@ pipeline:
                                      # shadow: floor, assess and the decision run and are recorded on every plan, while a human decides
       require_human:                 # any declared match sends the plan to a human
         components: [agents]
-        paths: [".mintswarm/config.yaml", ".mintswarm/dogfood/github/**", "AGENTS.md", "CLAUDE.md", ".github/workflows/**"]
+        paths: [".mintswarm/config.yaml", ".mintswarm/dogfood/github/**", "AGENTS.md", "CLAUDE.md", ".github/workflows/**", "Makefile"]
       limits: { files: 10, lines: 500, new_files: 3 }
       limits_by_component: { domain: { lines: 2000, files: 15, new_files: 12 }, runner: { lines: 2000, files: 15, new_files: 12 } }  # <component>: { <limit>: N }; per-component values override the flat limits key by key
   assess:
