@@ -11,6 +11,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+use mintswarm_domain::ids::{InstallationId, RevId};
+use mintswarm_domain::plane::CredentialBinding;
 use mintswarm_github::{Clock, Permissions, RetryPolicy, TokenClient, TokenError};
 use serde::Deserialize;
 use support::{Capture, Fakes, Home, Responder};
@@ -558,5 +560,353 @@ async fn no_debug_of_an_in_memory_client_shows_the_key_or_the_token() {
         assert!(!text.contains(key_line), "{text}");
         assert!(!text.contains(TOKEN), "{text}");
         assert!(!text.contains("T0kenSecret"), "{text}");
+    }
+}
+
+/// Scripts one access_tokens reply for `token` on the repositories `full_names`, or with no
+/// `repositories` field when `full_names` is `None`.
+fn script_installation_mint(server: &Responder, token: &str, full_names: Option<&[&str]>) {
+    let repositories = full_names.map_or_else(String::new, |names| {
+        let list: Vec<String> = names
+            .iter()
+            .map(|name| format!(r#"{{"full_name": "{name}"}}"#))
+            .collect();
+        format!(r#", "repositories": [{}]"#, list.join(", "))
+    });
+    server.reply(
+        201,
+        format!(r#"{{"token": "{token}", "expires_at": "{EXPIRES_AT}"{repositories}}}"#),
+    );
+}
+
+const OURS: &[&str] = &["mintswarm/mintswarm"];
+
+fn installation(id: i64) -> InstallationId {
+    InstallationId(id)
+}
+
+fn contents_write() -> Permissions {
+    Permissions::write(["contents"])
+}
+
+#[tokio::test]
+async fn minting_for_an_installation_asks_for_exactly_the_one_repository_and_permissions() {
+    let setup = setup().await;
+    script_installation_mint(&setup.server, TOKEN, Some(OURS));
+    let token = setup
+        .client
+        .token_for_installation(
+            &installation(4242),
+            "mintswarm",
+            "mintswarm",
+            &contents_write(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(token.expose(), TOKEN);
+    assert_eq!(token.expires_at(), NOW + 3600);
+
+    let requests = setup.server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/app/installations/4242/access_tokens");
+    let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"repositories": ["mintswarm"], "permissions": {"contents": "write"}})
+    );
+}
+
+#[tokio::test]
+async fn an_installation_reply_for_another_repository_is_refused() {
+    let capture = capture();
+    let setup = setup().await;
+    let id = installation(9191);
+    for full_names in [
+        Some(&["other/mintswarm"][..]),
+        None,
+        Some(&["mintswarm/mintswarm", "mintswarm/other"][..]),
+        Some(&[][..]),
+    ] {
+        script_installation_mint(&setup.server, TOKEN, full_names);
+        let error = setup
+            .client
+            .token_for_installation(&id, "mintswarm", "mintswarm", &contents_read())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, TokenError::Response { .. }), "{error}");
+        for text in [
+            error.to_string(),
+            format!("{error:?}"),
+            format!("{error:#?}"),
+        ] {
+            assert!(!text.contains(TOKEN), "{text}");
+            assert!(!text.contains("T0kenSecret"), "{text}");
+            assert!(!text.contains("other"), "{text}");
+        }
+    }
+    let minted = capture.lines().into_iter().filter(|line| {
+        line.contains("installation=9191") && line.contains("minted an installation token")
+    });
+    assert_eq!(minted.count(), 0);
+
+    // The refused tokens were not cached: the next call mints again.
+    script_installation_mint(&setup.server, OTHER_TOKEN, Some(OURS));
+    let token = setup
+        .client
+        .token_for_installation(&id, "mintswarm", "mintswarm", &contents_read())
+        .await
+        .unwrap();
+    assert_eq!(token.expose(), OTHER_TOKEN);
+    assert_eq!(setup.server.requests().len(), 5);
+}
+
+#[tokio::test]
+async fn an_installation_reply_naming_the_repository_in_another_case_is_accepted() {
+    let setup = setup().await;
+    script_installation_mint(&setup.server, TOKEN, Some(&["mintswarm/mintswarm"]));
+    let token = setup
+        .client
+        .token_for_installation(
+            &installation(4242),
+            "MintSwarm",
+            "MintSwarm",
+            &contents_read(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(token.expose(), TOKEN);
+    let requests = setup.server.requests();
+    assert_eq!(requests.len(), 1);
+    let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(body["repositories"], serde_json::json!(["MintSwarm"]));
+}
+
+#[tokio::test]
+async fn an_installation_token_is_cached_per_installation() {
+    let setup = setup().await;
+    script_installation_mint(&setup.server, TOKEN, Some(OURS));
+    script_installation_mint(&setup.server, OTHER_TOKEN, Some(OURS));
+    let first = setup
+        .client
+        .token_for_installation(
+            &installation(4242),
+            "mintswarm",
+            "mintswarm",
+            &contents_read(),
+        )
+        .await
+        .unwrap();
+    let again = setup
+        .client
+        .token_for_installation(
+            &installation(4242),
+            "mintswarm",
+            "mintswarm",
+            &contents_read(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again, first);
+    assert_eq!(setup.server.requests().len(), 1);
+
+    let other = setup
+        .client
+        .token_for_installation(
+            &installation(4343),
+            "mintswarm",
+            "mintswarm",
+            &contents_read(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.expose(), TOKEN);
+    assert_eq!(other.expose(), OTHER_TOKEN);
+    let requests = setup.server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].path, "/app/installations/4343/access_tokens");
+}
+
+#[tokio::test]
+async fn installation_and_lookup_tokens_never_cross() {
+    // An installation mint first, then the lookup path.
+    let one = setup().await;
+    script_installation_mint(&one.server, TOKEN, Some(OURS));
+    script_mint(&one.server, OTHER_TOKEN);
+    let by_installation = one
+        .client
+        .token_for_installation(
+            &installation(4242),
+            "mintswarm",
+            "mintswarm",
+            &contents_read(),
+        )
+        .await
+        .unwrap();
+    let by_lookup = one
+        .client
+        .token("mintswarm", "mintswarm", &contents_read())
+        .await
+        .unwrap();
+    assert_eq!(by_installation.expose(), TOKEN);
+    assert_eq!(by_lookup.expose(), OTHER_TOKEN);
+    let paths: Vec<_> = one
+        .server
+        .requests()
+        .into_iter()
+        .map(|request| request.path)
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "/app/installations/4242/access_tokens",
+            "/repos/mintswarm/mintswarm/installation",
+            "/app/installations/4242/access_tokens",
+        ]
+    );
+
+    // The lookup path first, then an installation mint.
+    let two = setup().await;
+    script_mint(&two.server, TOKEN);
+    script_installation_mint(&two.server, OTHER_TOKEN, Some(OURS));
+    let by_lookup = two
+        .client
+        .token("mintswarm", "mintswarm", &contents_read())
+        .await
+        .unwrap();
+    let by_installation = two
+        .client
+        .token_for_installation(
+            &installation(4242),
+            "mintswarm",
+            "mintswarm",
+            &contents_read(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(by_lookup.expose(), TOKEN);
+    assert_eq!(by_installation.expose(), OTHER_TOKEN);
+    assert_eq!(two.server.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn a_non_positive_installation_id_is_refused_before_any_request() {
+    let setup = setup().await;
+    for id in [0, -1, i64::MIN] {
+        let error = setup
+            .client
+            .token_for_installation(
+                &installation(id),
+                "mintswarm",
+                "mintswarm",
+                &contents_read(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, TokenError::InvalidName { .. }), "{error}");
+    }
+    assert!(setup.server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn each_binding_maps_to_exactly_its_permission_and_never_workflows() {
+    let rev = |c: char| RevId(c.to_string().repeat(40));
+    let cases = [
+        (
+            CredentialBinding::Fetch,
+            serde_json::json!({"contents": "read"}),
+        ),
+        (
+            CredentialBinding::Push {
+                branch: String::from("mintswarm/1389-token-mint"),
+                commit: rev('a'),
+                expected_remote_head: None,
+                changes_bundle_sha256: "0".repeat(64),
+            },
+            serde_json::json!({"contents": "write"}),
+        ),
+        (
+            CredentialBinding::OpenPullRequest {
+                head_branch: String::from("mintswarm/1389-token-mint"),
+                base_branch: String::from("master"),
+                head_commit: rev('b'),
+            },
+            serde_json::json!({"pull_requests": "write"}),
+        ),
+    ];
+    assert_eq!(Permissions::for_binding(&cases[0].0), contents_read());
+    assert_eq!(Permissions::for_binding(&cases[1].0), contents_write());
+    assert_eq!(
+        Permissions::for_binding(&cases[2].0),
+        Permissions::write(["pull_requests"])
+    );
+
+    let setup = setup().await;
+    for (index, (binding, expected)) in cases.iter().enumerate() {
+        script_installation_mint(&setup.server, TOKEN, Some(OURS));
+        setup
+            .client
+            .token_for_installation(
+                &installation(4242),
+                "mintswarm",
+                "mintswarm",
+                &Permissions::for_binding(binding),
+            )
+            .await
+            .unwrap();
+        let requests = setup.server.requests();
+        let body: serde_json::Value = serde_json::from_str(&requests[index].body).unwrap();
+        assert_eq!(&body["permissions"], expected);
+        assert!(body["permissions"].get("workflows").is_none());
+    }
+}
+
+#[tokio::test]
+async fn no_log_line_or_debug_of_an_installation_mint_holds_the_token() {
+    const SECRET: &str = "ghs_1nstallationSecret0123456789abcdef";
+    let capture = capture();
+    let setup = setup().await;
+    script_installation_mint(&setup.server, SECRET, Some(OURS));
+    let id = installation(7373);
+    let token = setup
+        .client
+        .token_for_installation(&id, "mintswarm", "mintswarm", &contents_read())
+        .await
+        .unwrap();
+    setup
+        .client
+        .token_for_installation(&id, "mintswarm", "mintswarm", &contents_read())
+        .await
+        .unwrap();
+    assert_eq!(token.expose(), SECRET);
+
+    let lines: Vec<_> = capture
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains("installation=7373"))
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("minted an installation token")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.contains("using the cached")),
+        "{lines:#?}"
+    );
+    for line in capture.lines() {
+        assert!(!line.contains(SECRET), "{line}");
+        assert!(!line.contains("1nstallationSecret"), "{line}");
+        assert!(!line.contains("eyJ"), "{line}");
+    }
+    for text in [
+        format!("{token:?}"),
+        format!("{token:#?}"),
+        format!("{:?}", setup.client),
+        format!("{:#?}", setup.client),
+    ] {
+        assert!(!text.contains(SECRET), "{text}");
+        assert!(!text.contains("1nstallationSecret"), "{text}");
     }
 }

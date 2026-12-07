@@ -11,6 +11,8 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
+use mintswarm_domain::ids::InstallationId;
+use mintswarm_domain::plane::CredentialBinding;
 use mintswarm_domain::retry::{Exhausted, RetryPolicy};
 
 use crate::config::{AppConfig, ConfigError};
@@ -110,6 +112,17 @@ impl Permissions {
     /// reading the repository's metadata.
     pub fn merge() -> Self {
         Self::write(["contents", "pull_requests"]).and(Self::read(["metadata"]))
+    }
+
+    /// What a credential intention is granted on its repository, as GitHub names it: reading
+    /// contents to fetch, writing contents to push, and writing pull requests to open one. GitHub
+    /// adds `metadata: read` itself, and no binding is granted `workflows`.
+    pub fn for_binding(binding: &CredentialBinding) -> Self {
+        match binding {
+            CredentialBinding::Fetch => Self::read(["contents"]),
+            CredentialBinding::Push { .. } => Self::write(["contents"]),
+            CredentialBinding::OpenPullRequest { .. } => Self::write(["pull_requests"]),
+        }
     }
 
     /// The set a JSON object gives: each name once, at `"read"` or `"write"`, for example
@@ -290,14 +303,27 @@ pub enum TokenError {
     },
 }
 
+/// A cached token's key. A token minted through the repository's installation lookup and one
+/// minted for a given installation never share an entry, whatever their repository.
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct CacheKey {
-    owner: String,
-    repo: String,
-    permissions: Permissions,
+enum CacheKey {
+    /// Minted through `GET /repos/{owner}/{repo}/installation`, by [`TokenClient::token`].
+    Lookup {
+        owner: String,
+        repo: String,
+        permissions: Permissions,
+    },
+    /// Minted for the installation given, by [`TokenClient::token_for_installation`].
+    Installation {
+        installation: u64,
+        owner: String,
+        repo: String,
+        permissions: Permissions,
+    },
 }
 
-/// One slot per owner, repository and permission set. The map's lock is held only to find a
+/// One slot per key: the path, the installation where one is given, the owner, the repository
+/// and the permission set. The map's lock is held only to find a
 /// slot; a slot's own lock is held while its token is minted, so a slow mint delays only the
 /// callers that want the same token.
 #[derive(Default)]
@@ -379,6 +405,14 @@ struct Installation {
 struct AccessToken {
     token: String,
     expires_at: String,
+    /// The repositories the token is for; GitHub lists them when the request names them.
+    #[serde(default)]
+    repositories: Option<Vec<GrantedRepository>>,
+}
+
+#[derive(Deserialize)]
+struct GrantedRepository {
+    full_name: String,
 }
 
 impl TokenClient {
@@ -462,53 +496,117 @@ impl TokenClient {
         repo: &str,
         permissions: &Permissions,
     ) -> Result<Token, TokenError> {
-        if permissions.is_empty() {
-            return Err(TokenError::NoPermissions);
-        }
-        for name in permissions.0.keys() {
-            if name.is_empty() || !name.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
-                return Err(TokenError::InvalidName {
-                    what: "permission",
-                    value: name.clone(),
-                });
-            }
-        }
-        for (what, value) in [("owner", owner), ("repository", repo)] {
-            if !crate::config::valid_name(value) {
-                return Err(TokenError::InvalidName {
-                    what,
-                    value: value.to_owned(),
-                });
-            }
-        }
-        let key = CacheKey {
+        validate(owner, repo, permissions)?;
+        let key = CacheKey::Lookup {
             owner: owner.to_owned(),
             repo: repo.to_owned(),
             permissions: permissions.clone(),
         };
+        self.cached(
+            key,
+            || {
+                tracing::debug!(owner, repo, "using the cached installation token");
+            },
+            |now| async move {
+                tracing::debug!(owner, repo, ?permissions, "minting an installation token");
+                let jwt = self.app_jwt(now).await?;
+                let path = format!("/repos/{owner}/{repo}/installation");
+                let installation: Installation = self.call(&path, &jwt, None).await?;
+                self.access_token(&jwt, installation.id, owner, repo, permissions, None)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// An installation token from the installation `installation`, for `owner/repo` with
+    /// `permissions` only, each at its level: the cached one while more than
+    /// [`REFRESH_MARGIN_SECS`] remain, otherwise a new one, minted with no repository lookup.
+    ///
+    /// The installation fixes the account, so only `repo` goes into the request; GitHub's reply
+    /// must then name exactly one repository, whose `full_name` is `owner/repo` up to ASCII case
+    /// (GitHub's names are case-insensitive), or the token is refused as
+    /// [`TokenError::Response`] and neither logged as minted nor cached. A token cached here is
+    /// never returned by [`TokenClient::token`], nor for another installation. An id that is not
+    /// positive is refused as [`TokenError::InvalidName`] before any request.
+    pub async fn token_for_installation(
+        &self,
+        installation: &InstallationId,
+        owner: &str,
+        repo: &str,
+        permissions: &Permissions,
+    ) -> Result<Token, TokenError> {
+        let id = u64::try_from(installation.0)
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| TokenError::InvalidName {
+                what: "installation id",
+                value: installation.0.to_string(),
+            })?;
+        validate(owner, repo, permissions)?;
+        let key = CacheKey::Installation {
+            installation: id,
+            owner: owner.to_owned(),
+            repo: repo.to_owned(),
+            permissions: permissions.clone(),
+        };
+        self.cached(
+            key,
+            || {
+                tracing::debug!(
+                    owner,
+                    repo,
+                    installation = id,
+                    "using the cached installation token"
+                );
+            },
+            |now| async move {
+                tracing::debug!(
+                    owner,
+                    repo,
+                    installation = id,
+                    ?permissions,
+                    "minting an installation token"
+                );
+                let jwt = self.app_jwt(now).await?;
+                let full_name = format!("{owner}/{repo}");
+                self.access_token(&jwt, id, owner, repo, permissions, Some(&full_name))
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// The token in `key`'s slot while more than [`REFRESH_MARGIN_SECS`] remain, after calling
+    /// `on_cached`, otherwise the one `mint` makes at the current time, kept in the slot. A mint
+    /// that fails leaves the slot as it was.
+    async fn cached<F, Fut>(
+        &self,
+        key: CacheKey,
+        on_cached: impl FnOnce(),
+        mint: F,
+    ) -> Result<Token, TokenError>
+    where
+        F: FnOnce(u64) -> Fut,
+        Fut: Future<Output = Result<Token, TokenError>>,
+    {
         let slot = Arc::clone(self.cache.lock().await.0.entry(key).or_default());
         let mut slot = slot.lock().await;
         let now = self.clock.now();
         if let Some(token) = slot.as_ref()
             && token.expires_at() >= now + REFRESH_MARGIN_SECS
         {
-            tracing::debug!(owner, repo, "using the cached installation token");
+            on_cached();
             return Ok(token.clone());
         }
-        let token = self.mint(owner, repo, permissions, now).await?;
+        let token = mint(now).await?;
         *slot = Some(token.clone());
         Ok(token)
     }
 
-    async fn mint(
-        &self,
-        owner: &str,
-        repo: &str,
-        permissions: &Permissions,
-        now: u64,
-    ) -> Result<Token, TokenError> {
-        tracing::debug!(owner, repo, ?permissions, "minting an installation token");
-        let jwt = match &self.key {
+    /// The App JWT at `now`, signed with the key the client's key source gives.
+    async fn app_jwt(&self, now: u64) -> Result<Token, TokenError> {
+        Ok(match &self.key {
             KeySource::Store(source) => {
                 let config = AppConfig::load(&source.app_config_path)?;
                 store_jwt(&config, &source.tools, &source.env, now).await?
@@ -517,17 +615,28 @@ impl TokenClient {
                 store_jwt(&loaded.config, &loaded.tools, &loaded.env, now).await?
             }
             KeySource::Memory { app_id, key } => sign_jwt(&app_id.to_string(), key, now)?,
-        };
+        })
+    }
 
-        let path = format!("/repos/{owner}/{repo}/installation");
-        let installation: Installation = self.call(&path, &jwt, None).await?;
-
-        let path = format!("/app/installations/{}/access_tokens", installation.id);
+    /// A token from the installation `installation` for `repo` with `permissions`, asked for
+    /// with `jwt`. When `expected_full_name` is given, the reply must name exactly that one
+    /// repository, checked before the token is logged as minted or returned. No error or log
+    /// line echoes the token or the reply's names.
+    async fn access_token(
+        &self,
+        jwt: &Token,
+        installation: u64,
+        owner: &str,
+        repo: &str,
+        permissions: &Permissions,
+        expected_full_name: Option<&str>,
+    ) -> Result<Token, TokenError> {
+        let path = format!("/app/installations/{installation}/access_tokens");
         let body = serde_json::json!({
             "repositories": [repo],
             "permissions": permissions.body(),
         });
-        let response: AccessToken = self.call(&path, &jwt, Some(&body)).await?;
+        let response: AccessToken = self.call(&path, jwt, Some(&body)).await?;
         let endpoint = || format!("POST {path}");
         if !response.token.starts_with("ghs_") || response.token.len() <= 4 {
             return Err(TokenError::Response {
@@ -539,10 +648,22 @@ impl TokenClient {
             endpoint: endpoint(),
             what: "expires_at is not YYYY-MM-DDTHH:MM:SSZ",
         })?;
+        if let Some(expected) = expected_full_name {
+            let named = match response.repositories.as_deref() {
+                Some([only]) => only.full_name.eq_ignore_ascii_case(expected),
+                _ => false,
+            };
+            if !named {
+                return Err(TokenError::Response {
+                    endpoint: endpoint(),
+                    what: "the token is not for the named repository",
+                });
+            }
+        }
         tracing::debug!(
             owner,
             repo,
-            installation = installation.id,
+            installation,
             expires_at,
             "minted an installation token"
         );
@@ -573,6 +694,30 @@ impl TokenClient {
             what: "not the expected JSON",
         })
     }
+}
+
+/// Refuses an empty permission set and an invalid permission, owner or repository name.
+fn validate(owner: &str, repo: &str, permissions: &Permissions) -> Result<(), TokenError> {
+    if permissions.is_empty() {
+        return Err(TokenError::NoPermissions);
+    }
+    for name in permissions.0.keys() {
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+            return Err(TokenError::InvalidName {
+                what: "permission",
+                value: name.clone(),
+            });
+        }
+    }
+    for (what, value) in [("owner", owner), ("repository", repo)] {
+        if !crate::config::valid_name(value) {
+            return Err(TokenError::InvalidName {
+                what,
+                value: value.to_owned(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The App JWT for `config`, signed with the key read from the key store it names.
