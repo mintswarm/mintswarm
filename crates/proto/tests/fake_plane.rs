@@ -19,13 +19,15 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use mintswarm_proto::check::Receive;
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::fakes::plane::{
-    ASSERTION_TYPE, CHUNK_BYTES, CLOCK_SKEW, FakePlane, RunningFakePlane,
+    ASSERTION_TYPE, CHUNK_BYTES, CLOCK_SKEW, DEV_RUNNER_ID, DevCalls, FakePlane, RunningFakePlane,
 };
 use mintswarm_proto::runner::v1::runner_service_client::RunnerServiceClient;
 use mintswarm_proto::runner::v1::{
-    AuthenticateRequest, AuthenticateResponse, BlobPurpose, ConnectRequest, GetBlobRequest,
-    MemoryStoreLocation, ProjectRepository, PutBlobHeader, PutBlobRequest, PutBlobResponse,
-    RegisterRequest, RegisterResponse, StatBlobsRequest, get_blob_response, put_blob_request,
+    AuthenticateRequest, AuthenticateResponse, BlobPurpose, ConnectRequest, ConnectResponse,
+    GetBlobRequest, Hello, HelloAccepted, MemoryStoreLocation, ProjectRepository, PutBlobHeader,
+    PutBlobRequest, PutBlobResponse, RegisterRequest, RegisterResponse, RunnerMode,
+    StatBlobsRequest, connect_request, connect_response, get_blob_response, hello_ack,
+    put_blob_request,
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -598,4 +600,113 @@ async fn requests_failing_the_receive_checks_are_failed_precondition() {
         Code::FailedPrecondition,
         "GetBlob, unspecified purpose"
     );
+}
+
+/// A seeded development plane: [`plane`] with its memory store, in development mode.
+fn development_plane() -> FakePlane {
+    plane().memory_store(memory_store()).development()
+}
+
+/// Opens `Connect` with no `authorization` header and sends an observer
+/// `Hello`; returns the first response, or the call's error.
+async fn connect_without_bearer(client: &mut Client) -> Result<ConnectResponse, Status> {
+    let hello = Hello {
+        runner_version: "0.1.0".to_owned(),
+        outbox_epoch: "epoch-dev".to_owned(),
+        mode: RunnerMode::Observer.into(),
+        ..Hello::default()
+    };
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    sender
+        .send(ConnectRequest {
+            body: Some(connect_request::Body::Hello(hello)),
+        })
+        .unwrap();
+    let outbound = tokio_stream::wrappers::UnboundedReceiverStream::new(receiver);
+    let mut inbound = client.connect(outbound).await?.into_inner();
+    let first = tokio::time::timeout(Duration::from_secs(10), inbound.message())
+        .await
+        .expect("the plane answers within 10 s")?
+        .expect("a first message");
+    drop(sender);
+    Ok(first)
+}
+
+fn accepted(response: ConnectResponse) -> HelloAccepted {
+    let response = response.receive().unwrap();
+    let Some(connect_response::Body::HelloAck(ack)) = response.body else {
+        panic!("the first message is not a HelloAck");
+    };
+    let Some(hello_ack::Result::Accepted(accepted)) = ack.result else {
+        panic!("the Hello is not accepted");
+    };
+    accepted
+}
+
+#[tokio::test]
+async fn a_development_plane_accepts_empty_authentication_and_a_connect_without_bearer() {
+    let (running, mut client) = start(development_plane()).await;
+
+    let registered = client
+        .register(RegisterRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(registered.runner_id, DEV_RUNNER_ID);
+    assert_eq!(registered.project, "acme");
+    assert_eq!(registered.repositories, vec![repository()]);
+    assert_eq!(registered.memory_store, Some(memory_store()));
+
+    let authenticated = client
+        .authenticate(AuthenticateRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(authenticated, AuthenticateResponse::default());
+    assert_eq!(
+        running.dev_calls(),
+        DevCalls {
+            register: 1,
+            authenticate: 1
+        }
+    );
+
+    let accepted = accepted(connect_without_bearer(&mut client).await.unwrap());
+    assert!(!accepted.session_id.is_empty());
+    assert_eq!(accepted.repositories, vec![repository()]);
+    assert_eq!(accepted.memory_store, Some(memory_store()));
+}
+
+#[tokio::test]
+async fn without_development_mode_empty_authentication_and_no_bearer_are_refused() {
+    let (running, mut client) = start(plane().memory_store(memory_store())).await;
+
+    let status = client
+        .register(RegisterRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::FailedPrecondition, "Register");
+    let status = client
+        .authenticate(AuthenticateRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::FailedPrecondition, "Authenticate");
+    let status = connect_without_bearer(&mut client).await.unwrap_err();
+    assert_eq!(status.code(), Code::Unauthenticated, "Connect");
+    assert_eq!(running.dev_calls(), DevCalls::default());
+}
+
+#[tokio::test]
+async fn a_stopped_plane_starts_again_on_the_same_address() {
+    let running = development_plane().start().await.unwrap();
+    let url = running.url().to_owned();
+    let addr = url.strip_prefix("http://").unwrap().parse().unwrap();
+    running.stop().await;
+
+    let restarted = development_plane().start_at(addr).await.unwrap();
+    assert_eq!(restarted.url(), url);
+    let channel = Endpoint::from_shared(url).unwrap().connect().await.unwrap();
+    let mut client = RunnerServiceClient::new(channel);
+    let accepted = accepted(connect_without_bearer(&mut client).await.unwrap());
+    assert_eq!(accepted.memory_store, Some(memory_store()));
 }
