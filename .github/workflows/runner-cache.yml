@@ -69,7 +69,7 @@ jobs:
         run: |
           set -euo pipefail
           export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/build/runner-at-base/target"
-          cargo build --locked -p mintswarm-runner
+          make -f Makefile cargo-build -- -p mintswarm-runner
           install -D -m 0755 "$CARGO_TARGET_DIR/debug/mintswarm-runner" "$GITHUB_WORKSPACE/$RUNNER_PATH"
       - name: Save the runner to the cache
         if: ${{ steps.lookup.outputs.cache-hit != 'true' }}

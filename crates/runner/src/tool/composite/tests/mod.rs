@@ -400,7 +400,7 @@ impl Job {
                 // a work directory without a runner.yaml: the default slot settings
                 work_dir: &slots,
                 slot_root: &slots,
-                prune: false,
+                cargo_sweep: None,
                 converter_output: &converter,
                 remote_url: Some(&remote),
                 clock: &clock,

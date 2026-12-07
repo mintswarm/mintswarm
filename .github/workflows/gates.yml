@@ -27,7 +27,10 @@
 # fetches them with the pinned, hash-checked xtask tasks and saves the entry. Each gate job needs
 # it, and one whose command runs cargo restores the entry before its gate (fetching only if its own
 # restore misses); on the cached-runner chain, a merge base that links onnxruntime gets its own
-# build/ort the same way before its runner build, without saving. The gates job succeeds only when
+# build/ort the same way before its runner build, without saving. Each gate job installs
+# cargo-sweep at the cargo-sweep action's pin, and one whose command runs a Makefile cargo target
+# runs `make -f Makefile cargo-sweep-stamp` before it and `make -f Makefile cargo-sweep-run` after
+# it, as a local gate round sweeps; the gate's own exit code stands. The gates job succeeds only when
 # the matrix job, the embed-assets job and every gate job succeeded: it is the one check that
 # stands for the whole run.
 name: gates
@@ -182,6 +185,7 @@ jobs:
           set -euo pipefail
           # The target directory is outside the worktree, which tool gate-select requires clean.
           export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/build/runner-at-base/target"
+          # cargo itself, not the Makefile's cargo-build: a merge base may predate those targets.
           cargo build --locked -p mintswarm-runner
           install -D -m 0755 "$CARGO_TARGET_DIR/debug/mintswarm-runner" "$GITHUB_WORKSPACE/$RUNNER_PATH"
       - name: Read pipeline.gates.run
@@ -385,6 +389,10 @@ jobs:
           tar -xzf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C "$RUNNER_TEMP/bin" cargo-nextest
           echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
           test "$("$RUNNER_TEMP/bin/cargo-nextest" nextest --version | awk 'NR == 1 { print $2 }')" = "$VERSION"
+      # The cargo-sweep the Makefile's stamp and sweep targets run, at the action's pinned version.
+      - name: cargo-sweep
+        if: ${{ !matrix.skip && hashFiles('rust-toolchain.toml') != '' }}
+        uses: ./.github/actions/cargo-sweep
       - name: black at pyproject.toml's required-version
         if: ${{ !matrix.skip && hashFiles('pyproject.toml') != '' }}
         run: |
@@ -406,7 +414,7 @@ jobs:
         with:
           package_json_file: web/package.json
       - name: Embedding assets
-        if: ${{ !matrix.skip && contains(matrix.command, 'cargo') }}
+        if: ${{ !matrix.skip && (contains(matrix.command, 'cargo') || contains(matrix.command, 'make -f Makefile')) }}
         uses: ./.github/actions/embed-assets
         with:
           models: "true"
@@ -418,10 +426,24 @@ jobs:
         run: |
           set -uo pipefail
           printf 'gate command: %s\n' "$GATE_COMMAND"
+          # A gate that runs a Makefile cargo target is swept as a local round is: the access-time
+          # reset and stamp before it, and cargo-sweep after it whatever its outcome. The gate's
+          # exit code stands; a sweep failure is only a warning.
+          sweep=false
+          case "$GATE_COMMAND" in
+            *"make -f Makefile cargo-"*) sweep=true ;;
+          esac
+          if [ "$sweep" = true ] && ! make -f Makefile cargo-sweep-stamp; then
+            echo "::warning::the cargo-sweep stamp failed; the gate runs unswept"
+            sweep=false
+          fi
           status=0
           timeout --kill-after=30 "$GATE_TIMEOUT" bash -c "$GATE_COMMAND" || status=$?
           if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
             echo "::error::the gate exceeded its timeout of ${GATE_TIMEOUT} s"
+          fi
+          if [ "$sweep" = true ] && ! make -f Makefile cargo-sweep-run; then
+            echo "::warning::cargo-sweep failed after the gate"
           fi
           exit "$status"
 

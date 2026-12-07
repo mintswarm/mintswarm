@@ -36,8 +36,9 @@
 //! up, recorded or evicted.
 //!
 //! **The round.** It deletes the stale report, reads the input and selects. It then takes the
-//! round's start and prepares the build prune (`prune`), and only then, when at least one gate
-//! runs, waits for one gate slot ([`GateSlots`]), which it holds while the gates run and no longer.
+//! round's start and prepares the cargo sweep (`cargo_sweep`: the access-time reset and the
+//! stamp), and only then, when at least one gate runs, waits for one gate slot ([`GateSlots`]),
+//! which it holds while the gates run and no longer.
 //! Each gate runs with `bash -c` in its own process group, with stdin closed and
 //! `CARGO_INCREMENTAL=0`, its stdout and stderr on one pipe of which the last [`TAIL_LINES`] lines
 //! are kept. Its timeout counts from its own spawn: at that deadline its group is killed and it
@@ -47,10 +48,10 @@
 //! given up after [`GRACE`].
 //!
 //! After the gates, the round writes [`REPORT_PATH`], one [`Test`] per input gate in order, prints
-//! one line per gate (`pass`, `cached`, `FAIL`, `timeout` or `skip`), prunes outside the slot and
-//! prints the prune's line, then the `gate cache: ` line when `--cache` is given, then prints the
-//! tracked files that differ from `HEAD` after a `modified tracked files:` line, or `modified
-//! tracked files: unknown (<reason>)`.
+//! one line per gate (`pass`, `cached`, `FAIL`, `timeout` or `skip`), runs cargo-sweep outside
+//! the slot under the profiles' `.cargo-lock`s and prints its `cargo sweep: ` line, then the
+//! `gate cache: ` line when `--cache` is given, then prints the tracked files that differ from
+//! `HEAD` after a `modified tracked files:` line, or `modified tracked files: unknown (<reason>)`.
 //!
 //! **Exits.** 0 when every gate that ran passed and at least one ran, 1 otherwise, 2 when the
 //! arguments, the input or the slot settings are unusable or the slot wait reached its deadline:
@@ -59,10 +60,10 @@
 //! prints `== <name>: <message>` and the trace of each failed gate, or `no failed gates`, and
 //! exits 2 when the report cannot give them.
 
-mod prune;
+mod cargo_sweep;
 
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -120,8 +121,8 @@ pub type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 /// Runs the tool on `argv`, the arguments after `tool run-gates` and its `--worktree`, in the
 /// job's worktree root `worktree`, with a `--cache DIR` resolved against `worktree`: slot settings
 /// come from `env` and the `runner.yaml` of the work directory `work_dir`, the slot directory under
-/// `slot_root`, and the build prune runs only when `prune` holds. Lines go to `stdout` and
-/// `stderr`, failures to write them ignored. Returns the exit code.
+/// `slot_root`, and the cargo sweep runs only when `cargo_sweep` names the cargo program to run it
+/// with. Lines go to `stdout` and `stderr`, failures to write them ignored. Returns the exit code.
 #[allow(
     clippy::too_many_arguments,
     reason = "the job's worktree and the runner's work directory beside the slot inputs"
@@ -132,7 +133,7 @@ pub fn run(
     work_dir: &Path,
     env: Env<'_>,
     slot_root: &Path,
-    prune: bool,
+    cargo_sweep: Option<&OsStr>,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> i32 {
@@ -143,10 +144,10 @@ pub fn run(
         root: slot_root,
     };
     let code = match argv {
-        [] => round(cwd, None, &slots, prune, stdout, stderr),
+        [] => round(cwd, None, &slots, cargo_sweep, stdout, stderr),
         [flag, dir] if flag == "--cache" => {
             let dir = cwd.join(dir);
-            round(cwd, Some(&dir), &slots, prune, stdout, stderr)
+            round(cwd, Some(&dir), &slots, cargo_sweep, stdout, stderr)
         }
         [flag] if flag == "--verdict" => Ok(verdict(cwd, stdout, stderr)),
         [flag] if flag == "--failures" => Ok(failures(cwd, stdout, stderr)),
@@ -353,7 +354,7 @@ fn round(
     cwd: &Path,
     cache: Option<&Path>,
     slots: &Slots<'_>,
-    prune: bool,
+    cargo_sweep: Option<&OsStr>,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<i32, Unusable> {
@@ -375,10 +376,9 @@ fn round(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     let started = Instant::now();
-    let prepared = if prune {
-        prune::prepare(cwd)
-    } else {
-        Err("off".to_owned())
+    let prepared = match cargo_sweep {
+        Some(cargo) => cargo_sweep::prepare(cwd, cargo),
+        None => Err(cargo_sweep::NoSweep::Skipped("off".to_owned())),
     };
 
     let slot = if chosen
@@ -447,13 +447,13 @@ fn round(
         let _ = writeln!(stdout, "{state:7} {} ({seconds:.1}s)", test.name);
     }
     let line = match &prepared {
-        Ok(prepared) => {
-            let floor = i128::from(start.as_secs()) * 1_000_000_000;
-            let pruned = prune::prune(&prepared.target, floor, &prepared.reset, prune::LOCK_WAIT);
-            prune::line(Ok((&prepared.target, &pruned)))
-        }
-        Err(reason) => prune::line(Err(reason)),
+        Ok(prepared) => match cargo_sweep::sweep(prepared, cwd, cargo_sweep::LOCK_WAIT) {
+            Ok(()) => cargo_sweep::line(Ok(&prepared.target)),
+            Err(why) => cargo_sweep::line(Err(&why)),
+        },
+        Err(why) => cargo_sweep::line(Err(why)),
     };
+    drop(prepared);
     let _ = writeln!(stdout, "{line}");
     if let Some(dir) = cache {
         let now = now_ms() / 1000;
