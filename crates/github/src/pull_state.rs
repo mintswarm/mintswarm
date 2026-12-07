@@ -4,10 +4,11 @@
 //! often it is repeated, so each is retried as a gated idempotent call, and each attempt takes a
 //! grant of the [`ContentLimiter`] first.
 //!
-//! GitHub refuses to reopen a pull request whose head branch was force-pushed or deleted while it
-//! was closed, or whose fork is gone, and answers that refusal with a 422. The request body is
-//! always the same fixed `{"state": "open"}`, so a 422 on reopen is that refusal: it is told by
-//! its status alone, never by GitHub's wording, and comes back as [`ReopenOutcome::Refused`].
+//! GitHub answers a reopen it refuses with a 422, for example when the head branch was
+//! force-pushed or deleted while the pull request was closed, or when its fork is gone. The
+//! request body is always the same fixed `{"state": "open"}`, so every 422 on reopen is GitHub
+//! refusing the reopen, whatever its reason: it is told by its status alone, never by GitHub's
+//! wording, and comes back as [`ReopenOutcome::Refused`].
 
 use std::sync::Arc;
 
@@ -28,8 +29,8 @@ use crate::token::Permissions;
 pub enum ReopenOutcome {
     /// The pull request is open again.
     Reopened,
-    /// GitHub refused to reopen it: its head branch was force-pushed or deleted while it was
-    /// closed, or its fork is gone.
+    /// GitHub refused the reopen with a 422, for example because the head branch was
+    /// force-pushed or deleted while the pull request was closed, or because its fork is gone.
     Refused,
 }
 
