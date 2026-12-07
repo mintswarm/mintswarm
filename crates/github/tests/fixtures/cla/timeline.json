@@ -1,0 +1,124 @@
+[
+  {
+    "id": 9001,
+    "node_id": "LE_lADOExample1",
+    "url": "https://api.github.com/repos/acme/widgets/issues/events/9001",
+    "actor": {
+      "login": "ada",
+      "id": 2001,
+      "type": "User"
+    },
+    "event": "labeled",
+    "commit_id": null,
+    "commit_url": null,
+    "created_at": "2026-12-01T10:01:00Z",
+    "label": {
+      "name": "cla-pending",
+      "color": "fbca04"
+    },
+    "performed_via_github_app": null
+  },
+  {
+    "url": "https://api.github.com/repos/acme/widgets/issues/comments/7001",
+    "html_url": "https://github.com/acme/widgets/pull/7#issuecomment-7001",
+    "id": 7001,
+    "node_id": "IC_kwDOExample1",
+    "user": {
+      "login": "ada",
+      "id": 2001,
+      "type": "User"
+    },
+    "created_at": "2026-12-01T10:02:00Z",
+    "updated_at": "2026-12-01T10:02:00Z",
+    "body": "Thanks!",
+    "author_association": "CONTRIBUTOR",
+    "event": "commented",
+    "actor": {
+      "login": "ada",
+      "id": 2001,
+      "type": "User"
+    }
+  },
+  {
+    "sha": "1111111111111111111111111111111111111111",
+    "node_id": "C_kwDOExample1",
+    "url": "https://api.github.com/repos/acme/widgets/git/commits/1111111111111111111111111111111111111111",
+    "author": {
+      "name": "Ada Lovelace",
+      "email": "ada@example.com",
+      "date": "2026-12-01T10:00:00Z"
+    },
+    "committer": {
+      "name": "Ada Lovelace",
+      "email": "ada@example.com",
+      "date": "2026-12-01T10:00:00Z"
+    },
+    "message": "feat(widgets): add the gear",
+    "verification": {
+      "verified": false,
+      "reason": "unsigned"
+    },
+    "event": "committed"
+  },
+  {
+    "id": 9002,
+    "node_id": "UNLE_lADOExample2",
+    "url": "https://api.github.com/repos/acme/widgets/issues/events/9002",
+    "actor": {
+      "login": "mintswarm-dev-keeper[bot]",
+      "id": 3001,
+      "type": "Bot"
+    },
+    "event": "unlabeled",
+    "commit_id": null,
+    "commit_url": null,
+    "created_at": "2026-12-01T10:03:00Z",
+    "label": {
+      "name": "cla-pending",
+      "color": "fbca04"
+    },
+    "performed_via_github_app": {
+      "id": 4001,
+      "slug": "mintswarm-dev-keeper",
+      "name": "mintswarm-dev-keeper"
+    }
+  },
+  {
+    "id": 9003,
+    "node_id": "LE_lADOExample3",
+    "url": "https://api.github.com/repos/acme/widgets/issues/events/9003",
+    "actor": {
+      "login": "mintswarm-dev-keeper[bot]",
+      "id": 3001,
+      "type": "Bot"
+    },
+    "event": "labeled",
+    "commit_id": null,
+    "commit_url": null,
+    "created_at": "2026-12-01T10:03:01Z",
+    "label": {
+      "name": "cla-signed",
+      "color": "0e8a16"
+    },
+    "performed_via_github_app": {
+      "id": 4001,
+      "slug": "mintswarm-dev-keeper",
+      "name": "mintswarm-dev-keeper"
+    }
+  },
+  {
+    "id": 9004,
+    "node_id": "UNLE_lADOExample4",
+    "url": "https://api.github.com/repos/acme/widgets/issues/events/9004",
+    "actor": null,
+    "event": "unlabeled",
+    "commit_id": null,
+    "commit_url": null,
+    "created_at": "2026-12-01T11:00:00Z",
+    "label": {
+      "name": "cla-signed",
+      "color": "0e8a16"
+    },
+    "performed_via_github_app": null
+  }
+]
