@@ -110,6 +110,8 @@
 //! the grant for the attempt's current lease, if it has one. Revoking or
 //! re-granting a lease denies its held requests and discards its armed grant
 //! at once. The target's repo key and the `PushBinding` are not checked.
+//! [`RunningFakePlane::fault_credentials`] makes every minted credential
+//! carry a [`CredentialFault`], for tests of a runner's answer to it.
 //!
 //! A stream ends with OK after a rejected `HelloAck`, `GoAway{superseded}`,
 //! `GoAway{token_expired}` or the runner's `Goodbye`; with `GoAway{shutdown}`
@@ -133,10 +135,28 @@
 //!
 //! The fence and purpose of a blob call are receive-checked only: the blob
 //! calls do not consult the lease table.
+//!
+//! # Development mode
+//!
+//! [`FakePlane::development`] mirrors the plane's loopback development flag,
+//! under which authentication is relaxed and its messages are sent but
+//! ignored:
+//!
+//! - `Register` skips its receive check and the registration token, and
+//!   answers [`DEV_RUNNER_ID`] with the seeded repositories and memory store;
+//! - `Authenticate` skips its checks and answers a default
+//!   `AuthenticateResponse`, with no access token;
+//! - `Connect` without an `authorization` header runs as [`DEV_RUNNER_ID`],
+//!   its token expiry [`DEV_TOKEN_LIFETIME`] after now; a stream that sends a
+//!   bearer is checked as usual.
+//!
+//! [`RunningFakePlane::dev_calls`] counts the `Register` and `Authenticate`
+//! calls. [`FakePlane::start_at`] binds a given address, so a plane stopped
+//! with [`RunningFakePlane::stop`] can start again under the same URL.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -144,8 +164,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tonic::codegen::tokio_stream;
 use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
@@ -166,6 +187,7 @@ mod credentials;
 mod ledger;
 mod stream;
 
+pub use credentials::CredentialFault;
 pub use ledger::{AttemptRecord, AttemptState, Counters, StoredEvent};
 use ledger::{EndReason, Ledger};
 use stream::Command;
@@ -222,6 +244,23 @@ pub const NEED_BLOBS: &str = "need_blobs";
 /// seconds from the restart.
 pub const RESTART_GRACE: Duration = Duration::from_secs(120);
 
+/// The runner id a development plane answers `Register` with and runs a
+/// `Connect` without a bearer as.
+pub const DEV_RUNNER_ID: &str = "runner-dev";
+
+/// How far after now a development plane sets the expiry of a `Connect`
+/// without a bearer: ten years, so it never falls due in a test.
+pub const DEV_TOKEN_LIFETIME: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
+
+/// The `Register` and `Authenticate` calls a development plane has answered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DevCalls {
+    /// `Register` calls.
+    pub register: u64,
+    /// `Authenticate` calls.
+    pub authenticate: u64,
+}
+
 /// The fake plane's settings, before it starts.
 #[derive(Debug, Clone)]
 pub struct FakePlane {
@@ -240,6 +279,7 @@ pub struct FakePlane {
     protocol_minor: u32,
     min_protocol_minor: u32,
     features: Vec<String>,
+    development: bool,
 }
 
 impl FakePlane {
@@ -267,6 +307,7 @@ impl FakePlane {
             protocol_minor: 0,
             min_protocol_minor: 0,
             features: DEFAULT_FEATURES.iter().map(|&f| f.to_owned()).collect(),
+            development: false,
         }
     }
 
@@ -368,6 +409,14 @@ impl FakePlane {
         self
     }
 
+    /// Relaxes authentication as the plane's development flag does; see the
+    /// module's "Development mode".
+    #[must_use]
+    pub fn development(mut self) -> Self {
+        self.development = true;
+        self
+    }
+
     /// Binds an ephemeral port on `127.0.0.1` and serves `RunnerService` there
     /// on the current tokio runtime until the returned handle is dropped.
     ///
@@ -376,13 +425,36 @@ impl FakePlane {
     /// Returns the error of binding the listener or reading its address.
     pub async fn start(self) -> std::io::Result<RunningFakePlane> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        self.serve(listener)
+    }
+
+    /// Binds `addr`, with `SO_REUSEADDR` so a plane stopped on it a moment
+    /// ago leaves it free, and serves `RunnerService` there as
+    /// [`start`](Self::start) does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of binding the listener or reading its address.
+    pub async fn start_at(self, addr: SocketAddr) -> std::io::Result<RunningFakePlane> {
+        let socket = if addr.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        socket.set_reuseaddr(true)?;
+        socket.bind(addr)?;
+        self.serve(socket.listen(1024)?)
+    }
+
+    /// Serves `RunnerService` on `listener` on the current tokio runtime.
+    fn serve(self, listener: TcpListener) -> std::io::Result<RunningFakePlane> {
         let url = format!("http://{}", listener.local_addr()?);
         let audience = self.audience.clone().unwrap_or_else(|| url.clone());
         let plane = Arc::new(self.into_plane(audience.clone()));
         let (shutdown, stopped) = oneshot::channel::<()>();
         let incoming = TcpIncoming::from(listener);
         let service = Service(Arc::clone(&plane));
-        tokio::spawn(async move {
+        let server = tokio::spawn(async move {
             // The server ends only on shutdown or a listener failure, and a
             // fake has no one to report the latter to: its callers see their
             // calls fail.
@@ -398,6 +470,7 @@ impl FakePlane {
             audience,
             plane,
             shutdown: Some(shutdown),
+            server: Some(server),
         })
     }
 
@@ -418,6 +491,7 @@ impl FakePlane {
             protocol_minor: self.protocol_minor,
             min_protocol_minor: self.min_protocol_minor,
             features: self.features,
+            development: self.development,
             state: Mutex::new(State {
                 registration_tokens: self.registration_tokens,
                 clock: Clock {
@@ -472,6 +546,7 @@ pub struct RunningFakePlane {
     audience: String,
     plane: Arc<Plane>,
     shutdown: Option<oneshot::Sender<()>>,
+    server: Option<JoinHandle<()>>,
 }
 
 impl RunningFakePlane {
@@ -590,6 +665,12 @@ impl RunningFakePlane {
         Plane::grant_push(&mut self.plane.lock(), attempt_id, expires_in);
     }
 
+    /// Puts `fault` in every credential minted from now on, or none again with `None`; the
+    /// faulty answers are sent without the fake's own receive check.
+    pub fn fault_credentials(&self, fault: Option<CredentialFault>) {
+        self.plane.lock().ledger.credentials.fault = fault;
+    }
+
     /// Revokes the attempt's lease: its heartbeats are answered `revoked`,
     /// its events are fenced and its held push requests denied. Returns
     /// whether the attempt was known.
@@ -676,18 +757,41 @@ impl RunningFakePlane {
     pub fn counters(&self) -> Counters {
         self.plane.lock().ledger.counters
     }
-}
 
-impl Drop for RunningFakePlane {
-    fn drop(&mut self) {
+    /// The `Register` and `Authenticate` calls a development plane has
+    /// answered; a plane without the mode counts none.
+    pub fn dev_calls(&self) -> DevCalls {
+        self.plane.lock().dev_calls
+    }
+
+    /// Stops the plane as dropping it does, and returns once the server has
+    /// ended, so its port is free.
+    pub async fn stop(mut self) {
+        self.shut_down();
+        if let Some(server) = self.server.take() {
+            // A server task that panicked has stopped serving all the same.
+            let _ = server.await;
+        }
+    }
+
+    /// Sends every live stream `GoAway{shutdown}` and `UNAVAILABLE`, then
+    /// signals the server's shutdown, once.
+    fn shut_down(&mut self) {
+        let Some(shutdown) = self.shutdown.take() else {
+            return;
+        };
         for session in self.plane.lock().ledger.live.values() {
             // A session that ended has nothing to close.
             let _ = session.send(Command::End(EndReason::Restarted));
         }
-        if let Some(shutdown) = self.shutdown.take() {
-            // The server may have stopped already, which leaves nothing to do.
-            let _ = shutdown.send(());
-        }
+        // The server may have stopped already, which leaves nothing to do.
+        let _ = shutdown.send(());
+    }
+}
+
+impl Drop for RunningFakePlane {
+    fn drop(&mut self) {
+        self.shut_down();
     }
 }
 
@@ -723,6 +827,8 @@ struct Plane {
     protocol_minor: u32,
     min_protocol_minor: u32,
     features: Vec<String>,
+    /// Whether authentication is relaxed; see the module's "Development mode".
+    development: bool,
     state: Mutex<State>,
 }
 
@@ -759,6 +865,8 @@ struct State {
     access_token_count: u64,
     /// The `Connect` side: sessions, leases, outboxes, events and directives.
     ledger: Ledger,
+    /// The `Register` and `Authenticate` calls a development plane answered.
+    dev_calls: DevCalls,
 }
 
 /// A minted access token.
@@ -861,6 +969,17 @@ impl RunnerService for Service {
         &self,
         request: Request<RegisterRequest>,
     ) -> Result<Response<RegisterResponse>, Status> {
+        if self.development {
+            self.lock().dev_calls.register += 1;
+            return Ok(Response::new(RegisterResponse {
+                runner_id: DEV_RUNNER_ID.to_owned(),
+                project: self.project.clone(),
+                default_tags: Vec::new(),
+                audience: self.audience.clone(),
+                repositories: self.repositories.clone(),
+                memory_store: self.memory_store.clone(),
+            }));
+        }
         let request = received(request.into_inner())?;
         let key: [u8; 32] = request.public_key.as_slice().try_into().map_err(|_| {
             Status::failed_precondition("public_key is not a 32-byte Ed25519 public key")
@@ -893,6 +1012,10 @@ impl RunnerService for Service {
         &self,
         request: Request<AuthenticateRequest>,
     ) -> Result<Response<AuthenticateResponse>, Status> {
+        if self.development {
+            self.lock().dev_calls.authenticate += 1;
+            return Ok(Response::new(AuthenticateResponse::default()));
+        }
         let request = received(request.into_inner())?;
         if request.client_assertion_type != ASSERTION_TYPE {
             return Err(Status::unauthenticated(format!(
@@ -923,7 +1046,13 @@ impl RunnerService for Service {
         &self,
         request: Request<Streaming<ConnectRequest>>,
     ) -> Result<Response<Self::ConnectStream>, Status> {
-        let (runner_id, token_expiry) = self.bearer(&request)?;
+        let unauthorised = !request.metadata().contains_key("authorization");
+        let (runner_id, token_expiry) = if self.development && unauthorised {
+            let expiry = self.lock().clock.now() + DEV_TOKEN_LIFETIME;
+            (DEV_RUNNER_ID.to_owned(), expiry)
+        } else {
+            self.bearer(&request)?
+        };
         let responses = stream::spawn(
             Arc::clone(&self.0),
             runner_id,

@@ -184,6 +184,16 @@ impl Session {
         let _ = self.out.send(Ok(response));
     }
 
+    /// Sends a credential answer, checked unless a test has set a credential fault.
+    fn send_credential(&self, response: CredentialResponse) {
+        let body = connect_response::Body::CredentialResponse(response);
+        if self.plane.lock().ledger.credentials.fault.is_some() {
+            self.send(body);
+        } else {
+            self.send_checked(body);
+        }
+    }
+
     /// Answers the claim `request_id` with `assignments`.
     fn send_work(&self, request_id: String, assignments: Vec<Assignment>) {
         self.send_checked(connect_response::Body::ClaimResult(ClaimResult {
@@ -290,7 +300,7 @@ impl Session {
             }
             Command::WorkQueued => self.serve_claims(),
             Command::Credential(response) => {
-                self.send_checked(connect_response::Body::CredentialResponse(response));
+                self.send_credential(response);
                 Flow::Continue
             }
             Command::End(reason) => self.end(reason),
@@ -507,7 +517,7 @@ impl Session {
                 };
                 match answer {
                     Ok(Some(response)) => {
-                        self.send_checked(connect_response::Body::CredentialResponse(response));
+                        self.send_credential(response);
                         Flow::Continue
                     }
                     Ok(None) => Flow::Continue,

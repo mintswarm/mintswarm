@@ -30,7 +30,13 @@ sqlite-vec = { workspace = true }
 tar = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["rt", "time", "net"] }
+# `sync` and `macros` for the daemon's session client in `src/daemon`: its supervisor task's
+# `select!` loop, its `watch` facts and its `oneshot` credential answers.
+tokio = { workspace = true, features = ["rt", "time", "net", "sync", "macros"] }
+# The `Connect` stream of the daemon's session client in `src/daemon`: tonic's channel, and
+# `tokio-stream` for the outbound request stream.
+tokio-stream = { workspace = true }
+tonic = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 unicase = { workspace = true }
@@ -43,7 +49,8 @@ uuid = { workspace = true }
 mintswarm-config = { path = "../config", features = ["test-fixtures"] }
 # The fact id fixture and the golden journal lines, for `tests/fact_append.rs`.
 mintswarm-domain = { path = "../domain", features = ["test-fixtures"] }
-mintswarm-proto = { path = "../proto", features = ["test-fixtures"] }
+# `fakes` for the seeded `FakePlane` the daemon tests in `tests/daemon.rs` connect to.
+mintswarm-proto = { path = "../proto", features = ["fakes", "test-fixtures"] }
 # The scripted GitHub responder and recorded replies, for `tests/tracker_writes.rs`, which drives
 # the tracker write tools from blocking threads of a multi-thread test runtime.
 mintswarm-github = { path = "../github", features = ["test-fixtures"] }

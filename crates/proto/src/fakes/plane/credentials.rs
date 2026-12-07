@@ -25,6 +25,18 @@ pub(super) struct Credentials {
     armed: HashMap<String, ArmedGrant>,
     /// The number of credentials minted, which numbers the next token.
     token_count: u64,
+    /// The fault every minted credential carries, when a test sets one.
+    pub(super) fault: Option<CredentialFault>,
+}
+
+/// A fault [`RunningFakePlane::fault_credentials`](super::RunningFakePlane::fault_credentials)
+/// puts in every credential the fake mints, which the runner's receive check refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialFault {
+    /// The token is empty.
+    EmptyToken,
+    /// The credential has no `expires_at`.
+    NoExpiry,
 }
 
 /// A push request waiting for a grant.
@@ -70,15 +82,21 @@ impl Credentials {
         permission: &str,
     ) -> CredentialResponse {
         self.token_count = self.token_count.saturating_add(1);
+        let mut credential = Credential {
+            token: Some(Secret {
+                value: format!("fake-credential-{}", self.token_count),
+            }),
+            expires_at: Some(expires_at.into()),
+            permissions: vec![permission.to_owned()],
+        };
+        match self.fault {
+            Some(CredentialFault::EmptyToken) => credential.token = Some(Secret::default()),
+            Some(CredentialFault::NoExpiry) => credential.expires_at = None,
+            None => {}
+        }
         CredentialResponse {
             request_id: request_id.to_owned(),
-            result: Some(credential_response::Result::Credential(Credential {
-                token: Some(Secret {
-                    value: format!("fake-credential-{}", self.token_count),
-                }),
-                expires_at: Some(expires_at.into()),
-                permissions: vec![permission.to_owned()],
-            })),
+            result: Some(credential_response::Result::Credential(credential)),
         }
     }
 }

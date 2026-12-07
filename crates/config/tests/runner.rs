@@ -199,3 +199,43 @@ fn embedding_model_dir_must_be_a_non_empty_path() {
         assert_eq!(error.path(), "embedding_model_dir", "{value}: {error}");
     }
 }
+
+#[test]
+fn plane_address_is_optional_and_kept_as_written() {
+    let config = load_runner_config("{}").expect("loads");
+    assert_eq!(config.plane_address(), None);
+    for url in [
+        "http://127.0.0.1:50051",
+        "http://localhost",
+        "https://plane.example.com/",
+        "http://[::1]:9",
+        "https://plane.example.com:443/runner",
+    ] {
+        let text = format!("{}: '{url}'\n", RunnerConfig::PLANE_ADDRESS);
+        let config = load_runner_config(&text).expect(url);
+        assert_eq!(config.plane_address(), Some(url));
+    }
+}
+
+#[test]
+fn plane_address_must_be_an_http_url_with_a_host() {
+    for value in [
+        "''",
+        "7",
+        "[http://127.0.0.1]",
+        "null",
+        "'ftp://127.0.0.1'",
+        "'grpc://127.0.0.1:9'",
+        "'127.0.0.1:9'",
+        "'http://'",
+        "'https:///path'",
+        "'http://:9'",
+        "'http://[]:9'",
+        "'http://user@:9'",
+        "'http://127.0.0.1 :9'",
+    ] {
+        let text = format!("plane_address: {value}\n");
+        let error = load_runner_config(&text).expect_err(value);
+        assert_eq!(error.path(), "plane_address", "{value}: {error}");
+    }
+}

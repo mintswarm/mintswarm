@@ -18,7 +18,8 @@
 //! `request` and `decision` read with, are [`journal`]. The runner's tracker corpus, its one
 //! project's issues and pull requests indexed for search, is [`corpus`],
 //! with its embedding facade [`corpus::embed`]. A memory's layout, its reader and writer, and
-//! the output check that passes or refuses it before it is written are [`memory`].
+//! the output check that passes or refuses it before it is written are [`memory`]. The daemon
+//! `mintswarm-runner run` starts, with its session with the plane, is [`daemon`].
 
 /// What stays on the runner whoever owns the job loop.
 pub mod exec {
@@ -31,6 +32,8 @@ pub mod exec {
 pub mod activity;
 
 pub mod corpus;
+
+pub mod daemon;
 
 pub mod gate_cache;
 

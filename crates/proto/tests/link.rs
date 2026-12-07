@@ -1,13 +1,14 @@
 //! The conversions in `mintswarm_proto::link` between the credential
 //! messages and the memory store's location and their domain types: each
 //! round-trips unchanged, from the wire and from the domain, and a wire
-//! message with no domain value is refused with its field and rule.
+//! message with no domain value is refused with its field and rule. A granted
+//! credential converts from the wire only, its expiry in RFC 3339.
 
 #![cfg(test)]
 
 use mintswarm_domain::ids::{AttemptId, JobId, LeaseEpoch, RepoKey, RevId};
 use mintswarm_domain::plane::{
-    CredentialBinding, CredentialFence, CredentialRequest, CredentialTarget, Fence,
+    Credential, CredentialBinding, CredentialFence, CredentialRequest, CredentialTarget, Fence,
     MemoryStoreLocation,
 };
 use mintswarm_domain::vcs::BranchName;
@@ -197,4 +198,42 @@ fn a_wire_request_without_a_domain_value_is_refused() {
     let refused = CredentialRequest::try_from(&missing_intention).expect_err("refused");
     assert_eq!(refused, error("binding", Rule::Missing));
     assert!(refused.to_string().starts_with("binding: "), "{refused}");
+}
+
+fn wire_credential() -> wire::Credential {
+    wire::Credential {
+        token: Some(mintswarm_proto::common::v1::Secret {
+            value: "fake-credential-1".into(),
+        }),
+        expires_at: Some(mintswarm_proto::prost_types::Timestamp {
+            seconds: 1_796_000_000,
+            nanos: 0,
+        }),
+        permissions: vec!["contents: write".into()],
+    }
+}
+
+#[test]
+fn a_granted_credential_converts_with_an_rfc3339_expiry() {
+    let credential = Credential::try_from(&wire_credential()).expect("a full credential");
+    assert_eq!(credential.token, "fake-credential-1");
+    assert_eq!(credential.expires_at, "2026-11-30T00:53:20Z");
+    assert_eq!(credential.permissions, vec!["contents: write".to_owned()]);
+}
+
+#[test]
+fn a_credential_without_its_token_or_expiry_is_refused() {
+    let mut no_token = wire_credential();
+    no_token.token = None;
+    let mut no_expiry = wire_credential();
+    no_expiry.expires_at = None;
+    for (message, field) in [(no_token, "token"), (no_expiry, "expires_at")] {
+        assert_eq!(
+            Credential::try_from(&message).expect_err(field),
+            FromWireError {
+                field: field.into(),
+                rule: Rule::Missing,
+            }
+        );
+    }
 }

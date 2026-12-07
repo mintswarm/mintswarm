@@ -19,6 +19,7 @@ use clap::{Parser, Subcommand};
 use mintswarm_github::GITHUB_API;
 use mintswarm_rules::exit::{self, Outcome, Unusable, Verdict};
 use mintswarm_runner::corpus::embed::{Embedder, model_dir};
+use mintswarm_runner::daemon;
 use mintswarm_runner::exec::gate_slots::SLOT_ROOT;
 use mintswarm_runner::journal::{self, JOURNAL_ENV};
 use mintswarm_runner::popular_names;
@@ -646,19 +647,27 @@ fn join(dir: &Path) -> Result<Verdict, Unusable> {
     Ok(Verdict::Clean)
 }
 
-/// `mintswarm-runner run`: hold the runner directory until a signal ends the process.
+/// `mintswarm-runner run`: hold the runner directory and keep a session with the plane, on a
+/// current-thread tokio runtime, until a signal ends the process.
 fn run(dir: &Path) -> Unusable {
-    match runner_dir::open(dir) {
-        Ok((_config, _store)) => {
-            eprintln!("mintswarm-runner: running in {}", dir.display());
-            // The job loop attaches here. Until then the store, and with it the lock, is held
-            // until SIGINT or SIGTERM ends the process and the kernel drops the lock.
-            loop {
-                std::thread::park();
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => return Unusable::new(format!("cannot start the tokio runtime: {err}")),
+    };
+    runtime.block_on(async {
+        match daemon::start(dir, io::stderr()) {
+            Ok(_daemon) => {
+                // The job loop attaches here. Until then the store, and with it the lock, is
+                // held until SIGINT or SIGTERM ends the process by its default disposition and
+                // the kernel drops the lock.
+                std::future::pending::<Unusable>().await
             }
+            Err(err) => Unusable::new(chain(&err)),
         }
-        Err(err) => Unusable::new(chain(&err)),
-    }
+    })
 }
 
 /// `mintswarm-runner add-service`.

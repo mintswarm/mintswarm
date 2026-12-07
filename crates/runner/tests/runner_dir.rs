@@ -32,6 +32,21 @@ const READY_BOUND: Duration = Duration::from_secs(30);
 /// The line `run` writes to standard error once it holds the store.
 const READY_LINE: &str = "mintswarm-runner: running in ";
 
+/// The plane address the tests that start or serve a runner write: loopback, with nothing
+/// listening, so a started daemon keeps retrying in the background.
+const PLANE_ADDRESS: &str = "plane_address: http://127.0.0.1:9\n";
+
+/// Give the joined `dir`'s `runner.yaml` a plane address, as `run` and `add-service` need.
+fn set_plane_address(dir: &Path) {
+    std::fs::write(dir.join(runner_dir::RUNNER_YAML), PLANE_ADDRESS).unwrap();
+}
+
+/// `join` `dir` and give it a plane address.
+fn join(dir: &Path) {
+    claim(dir).unwrap();
+    set_plane_address(dir);
+}
+
 /// A temporary directory and, inside it, a fresh directory `runner` of `mode`, both canonical.
 fn runner_dir_with_mode(mode: u32) -> (TempDir, PathBuf) {
     let tmp = TempDir::new().unwrap();
@@ -163,6 +178,7 @@ fn join_and_run_leave_home_untouched() {
         .output()
         .unwrap();
     assert!(output.status.success(), "join: {output:?}");
+    set_plane_address(&dir);
 
     let (running, lines) = spawn_run(&dir, &home);
     wait_ready(&lines, &dir);
@@ -178,6 +194,7 @@ fn join_and_run_leave_home_untouched() {
         "snapshots",
         "worktrees",
         "tmp",
+        "run",
     ] {
         assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
     }
@@ -205,6 +222,7 @@ fn join_run_and_add_service_use_the_work_dir_from_another_cwd() {
     assert!(output.status.success(), "join: {output:?}");
     assert!(dir.join("runner.yaml").is_file());
     assert!(!root.join("runner.yaml").exists());
+    set_plane_address(&dir);
 
     let work_dir = dir.to_str().unwrap();
     let (running, lines) = spawn_run_with(&home, &["--work-dir", work_dir], &home);
@@ -369,7 +387,7 @@ fn run_refuses_an_unjoined_directory() {
 #[test]
 fn run_refuses_a_directory_with_another_mode() {
     let (_tmp, dir) = runner_dir_with_mode(0o700);
-    claim(&dir).unwrap();
+    join(&dir);
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     let err = runner_dir::open(&dir).unwrap_err();
     assert!(
@@ -386,7 +404,7 @@ fn run_holds_the_lock_until_sigterm() {
     let (tmp, dir) = runner_dir_with_mode(0o700);
     let home = tmp.path().canonicalize().unwrap().join("home");
     std::fs::create_dir(&home).unwrap();
-    claim(&dir).unwrap();
+    join(&dir);
 
     let (first, lines) = spawn_run(&dir, &home);
     wait_ready(&lines, &dir);
@@ -653,7 +671,7 @@ fn add_service_from_a_relative_path_writes_an_absolute_directory() {
     let root = tmp.path().canonicalize().unwrap();
     let dir = root.join("rel");
     std::fs::create_dir(&dir).unwrap();
-    claim(&dir).unwrap();
+    join(&dir);
     // A relative link to the binary, run by a relative path from a relative directory.
     let binary = Path::new(BIN).canonicalize().unwrap();
     std::os::unix::fs::symlink(&binary, root.join("link")).unwrap();
@@ -699,7 +717,7 @@ fn add_service_refuses_an_unjoined_directory() {
 #[test]
 fn add_service_refuses_to_overwrite() {
     let (_tmp, dir) = runner_dir_with_mode(0o700);
-    claim(&dir).unwrap();
+    join(&dir);
     for kind in [ServiceKind::Systemd, ServiceKind::Launchd] {
         let (path, _) = add_service(&dir, Path::new(BIN), kind).unwrap();
         assert_eq!(path.parent(), Some(dir.as_path()));
@@ -759,4 +777,181 @@ fn instructions_copy_before_bootstrap_and_mention_lingering() {
     );
     assert!(text.contains("lingering"), "{text}");
     assert!(text.contains("loginctl enable-linger"), "{text}");
+}
+
+#[test]
+fn run_is_an_owned_entry() {
+    assert!(runner_dir::is_owned(std::ffi::OsStr::new("run")));
+    assert!(!runner_dir::is_owned(std::ffi::OsStr::new("run.d")));
+}
+
+#[test]
+fn join_accepts_a_directory_holding_run() {
+    let (_tmp, dir) = runner_dir_with_mode(0o700);
+    std::fs::create_dir(dir.join("run")).unwrap();
+    claim(&dir).unwrap();
+    assert!(dir.join(runner_dir::RUNNER_YAML).is_file());
+}
+
+#[test]
+fn open_creates_run_with_mode_0700() {
+    let (_tmp, dir) = runner_dir_with_mode(0o700);
+    join(&dir);
+    let (_config, store) = runner_dir::open(&dir).unwrap();
+    assert!(dir.join("run").is_dir());
+    assert_eq!(mode_of(&dir.join("run")), 0o700);
+    drop(store);
+
+    // an existing run/ of another mode is set to 0700
+    std::fs::set_permissions(dir.join("run"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(runner_dir::open(&dir).unwrap());
+    assert_eq!(mode_of(&dir.join("run")), 0o700);
+}
+
+#[test]
+fn open_refuses_a_symbolic_link_named_run() {
+    let (tmp, dir) = runner_dir_with_mode(0o700);
+    join(&dir);
+    let target = tmp.path().canonicalize().unwrap().join("elsewhere");
+    std::fs::DirBuilder::new()
+        .mode(0o755)
+        .create(&target)
+        .unwrap();
+    std::os::unix::fs::symlink(&target, dir.join("run")).unwrap();
+
+    let err = runner_dir::open(&dir).unwrap_err();
+    assert!(
+        matches!(&err, RunnerDirError::RunNotDirectory(path) if *path == dir.join("run")),
+        "{err:?}"
+    );
+    assert_eq!(mode_of(&target), 0o755);
+    assert_eq!(names_in(&target), Vec::<String>::new());
+    assert!(
+        std::fs::symlink_metadata(dir.join("run"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[test]
+fn open_and_add_service_refuse_a_missing_plane_address() {
+    let (_tmp, dir) = runner_dir_with_mode(0o700);
+    claim(&dir).unwrap();
+    let before = snapshot(&dir);
+
+    let err = runner_dir::open(&dir).unwrap_err();
+    assert!(matches!(err, RunnerDirError::NoPlaneAddress), "{err:?}");
+    let text = err.to_string();
+    assert!(
+        text.contains("plane_address") && text.contains("runner.yaml"),
+        "{text}"
+    );
+    for kind in [ServiceKind::Systemd, ServiceKind::Launchd] {
+        let err = add_service(&dir, Path::new(BIN), kind).unwrap_err();
+        assert!(matches!(err, RunnerDirError::NoPlaneAddress), "{err:?}");
+    }
+    assert_eq!(snapshot(&dir), before);
+}
+
+#[test]
+fn open_refuses_https_and_plain_http_to_a_host_off_loopback() {
+    let (_tmp, dir) = runner_dir_with_mode(0o700);
+    claim(&dir).unwrap();
+    for address in [
+        "https://127.0.0.1:9",
+        "https://plane.example.com",
+        "http://plane.example.com:9",
+        "http://10.0.0.1:9",
+        "http://[::2]:9",
+    ] {
+        std::fs::write(
+            dir.join(runner_dir::RUNNER_YAML),
+            format!("plane_address: '{address}'\n"),
+        )
+        .unwrap();
+        let before = snapshot(&dir);
+        let err = runner_dir::open(&dir).unwrap_err();
+        assert!(
+            matches!(&err, RunnerDirError::PlaneAddress { address: given, .. } if given == address),
+            "{address}: {err:?}"
+        );
+        let text = err.to_string();
+        assert!(
+            text.contains("plane_address") && text.contains("runner.yaml"),
+            "{text}"
+        );
+        assert_eq!(snapshot(&dir), before, "{address}");
+    }
+    for address in ["http://127.0.0.1:9", "http://localhost:9", "http://[::1]:9"] {
+        std::fs::write(
+            dir.join(runner_dir::RUNNER_YAML),
+            format!("plane_address: '{address}'\n"),
+        )
+        .unwrap();
+        drop(runner_dir::open(&dir).expect(address));
+    }
+}
+
+/// A joined runner directory with a plane address whose job tools socket path is `length`
+/// bytes, inside a temporary directory.
+fn runner_dir_with_socket_path(length: usize) -> (TempDir, PathBuf) {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    // `<root>/<name>/run/tools.sock`
+    let fixed = root.as_os_str().len() + 1 + "/".len() + runner_dir::TOOLS_SOCKET.len();
+    let name = "d".repeat(
+        length
+            .checked_sub(fixed)
+            .expect("the temporary root is short"),
+    );
+    let dir = root.join(name);
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    join(&dir);
+    assert_eq!(dir.join(runner_dir::TOOLS_SOCKET).as_os_str().len(), length);
+    (tmp, dir)
+}
+
+#[test]
+fn the_socket_path_may_be_103_bytes_and_no_more() {
+    let (_tmp, dir) = runner_dir_with_socket_path(runner_dir::MAX_SOCKET_PATH);
+    drop(runner_dir::open(&dir).unwrap());
+
+    let (_tmp, dir) = runner_dir_with_socket_path(runner_dir::MAX_SOCKET_PATH + 1);
+    let socket = dir.join(runner_dir::TOOLS_SOCKET);
+    let before = snapshot(&dir);
+    let err = runner_dir::open(&dir).unwrap_err();
+    assert!(
+        matches!(&err, RunnerDirError::SocketPathTooLong(path) if *path == socket),
+        "{err:?}"
+    );
+    let text = err.to_string();
+    assert!(text.contains(socket.to_str().unwrap()), "{text}");
+    assert!(text.contains("104 bytes"), "{text}");
+    for kind in [ServiceKind::Systemd, ServiceKind::Launchd] {
+        let err = add_service(&dir, Path::new(BIN), kind).unwrap_err();
+        assert!(
+            matches!(err, RunnerDirError::SocketPathTooLong(_)),
+            "{err:?}"
+        );
+    }
+    assert_eq!(snapshot(&dir), before);
+}
+
+#[test]
+fn run_in_a_deep_directory_exits_2_naming_the_socket_path() {
+    let (_tmp, dir) = runner_dir_with_socket_path(runner_dir::MAX_SOCKET_PATH + 20);
+    let socket = dir.join(runner_dir::TOOLS_SOCKET);
+    let output = Command::new(BIN)
+        .arg("run")
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(socket.to_str().unwrap()), "{stderr}");
+    assert!(!dir.join("run").exists());
+    // no runner holds the lock: the store opens at once
+    drop(Store::open(&dir, SystemClock, OutboxMode::Suppressed).unwrap());
 }
