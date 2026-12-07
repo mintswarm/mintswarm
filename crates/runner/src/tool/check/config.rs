@@ -1,7 +1,8 @@
 //! `mintswarm-runner tool check config --config FILE --setup FILE`: checks a repository config
-//! and a project setup file, and prints what it resolved from them. It reads only the two files
-//! it is given and holds no project's own values: a gate compares its output with the values the
-//! repository expects.
+//! and a project setup file, and prints what it resolved from them. It reads the two files it is
+//! given and, when the config sets `contributions.cla`, the document that key names, resolved
+//! against the working directory. It holds no project's own values: a gate compares its output
+//! with the values the repository expects.
 //!
 //! # Output
 //!
@@ -15,6 +16,9 @@
 //!   give back the option `queued` from the label it makes of it;
 //! - `activity:` `pipeline.gates.run` holds no gates, or the runner's default activity rules
 //!   give a gate's command no base activity other than `other`; the finding names the gate;
+//! - `cla:` the document `contributions.cla` names cannot be read, is not UTF-8, or does not
+//!   hold the newest version's sign-off line as a line of its own; the finding names the
+//!   document;
 //! - `setup:` the setup is not UTF-8, not valid YAML, or does not load.
 //!
 //! Then come the resolved lines, those of the config when it loads and then those of the setup
@@ -22,20 +26,24 @@
 //!
 //! - `action <action> people <rule> apps <slug>,<slug>…`, one per action of `tracker.actions`
 //!   in the table's order, with `-` for no Apps;
+//! - `cla <document> <newest version> logins <login>,<login>… trailers <e-mail>,<e-mail>…`,
+//!   when the config sets `contributions.cla`, with `-` for an empty list;
 //! - `work_branch <repo_key> <branch>`, one per repository in the file's order;
 //! - `definitions_in_tree yes`, or `no`;
 //! - `decision_tracker <tracker_key>`;
 //! - `memories_branch <branch>`.
 //!
 //! It exits 1 with any finding and 0 with none. A missing, repeated or unknown argument, or a
-//! file it cannot read, is one `check config: ` line on stderr, exit 2 and nothing on stdout.
+//! `--config` or `--setup` file it cannot read, is one `check config: ` line on stderr, exit 2
+//! and nothing on stdout.
 
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 
 use mintswarm_config::{
-    Action, Error as ConfigError, People, load_project_setup, load_repo_config, parse_yaml,
+    Action, Cla, Error as ConfigError, People, document_holds_line, load_project_setup,
+    load_repo_config, parse_yaml,
 };
 use mintswarm_domain::facts::catalogue::{ActivitySource, Harness};
 use mintswarm_domain::field::LabelPattern;
@@ -99,14 +107,15 @@ fn check(argv: &[OsString], cwd: &Path) -> Result<Report, Unusable> {
     let rules = Rules::new(&rules, &[]);
 
     let mut report = Report::default();
-    check_config(&config, &config_path, &rules, &mut report);
+    check_config(&config, &config_path, cwd, &rules, &mut report);
     check_setup(&setup, &setup_path, &mut report);
     Ok(report)
 }
 
-/// The `config:`, `labels:` and `activity:` findings of the config `bytes` read from `path`,
-/// and its trust rows when it loads.
-fn check_config(bytes: &[u8], path: &Path, rules: &Rules, report: &mut Report) {
+/// The `config:`, `labels:`, `activity:` and `cla:` findings of the config `bytes` read from
+/// `path`, and its trust rows and `cla` line when it loads; the `cla` document is read from
+/// `cwd`.
+fn check_config(bytes: &[u8], path: &Path, cwd: &Path, rules: &Rules, report: &mut Report) {
     let Ok(text) = std::str::from_utf8(bytes) else {
         report
             .findings
@@ -139,6 +148,47 @@ fn check_config(bytes: &[u8], path: &Path, rules: &Rules, report: &mut Report) {
                 people_name(row.people)
             ));
         }
+        if let Some(cla) = config.cla() {
+            check_cla(cla, cwd, report);
+        }
+    }
+}
+
+/// The `cla:` finding of the document `cla` names, read from `cwd`, and the `cla` line.
+fn check_cla(cla: &Cla, cwd: &Path, report: &mut Report) {
+    let document = cla.document();
+    let newest = cla.newest();
+    match std::fs::read(cwd.join(document)) {
+        Err(_) => report
+            .findings
+            .push(format!("cla: {document} cannot be read")),
+        Ok(bytes) => match std::str::from_utf8(&bytes) {
+            Err(_) => report
+                .findings
+                .push(format!("cla: {document} is not UTF-8")),
+            Ok(text) if !document_holds_line(text, newest.line()) => {
+                report.findings.push(format!(
+                    "cla: {document} does not hold the sign-off line of version {}",
+                    newest.version()
+                ));
+            }
+            Ok(_) => {}
+        },
+    }
+    report.resolved.push(format!(
+        "cla {document} {} logins {} trailers {}",
+        newest.version(),
+        listed(cla.exempt_logins()),
+        listed(cla.exempt_trailers())
+    ));
+}
+
+/// `items` joined by `,`, or `-` when there are none.
+fn listed(items: &[String]) -> String {
+    if items.is_empty() {
+        "-".to_owned()
+    } else {
+        items.join(",")
     }
 }
 

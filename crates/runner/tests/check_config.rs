@@ -258,6 +258,68 @@ fn a_changed_memories_branch_changes_its_line() {
     );
 }
 
+/// The sign-off line of the `contributions.cla` block [`with_cla`] appends.
+const CLA_LINE: &str = "I have read the Acme CLA 2.0 and agree to its terms.";
+
+/// The `cla` resolved line of the block [`with_cla`] appends.
+const CLA_RESOLVED: &str = "cla CLA.md 2.0 logins octocat trailers -\n";
+
+/// The fixture config with a `contributions.cla` block whose newest line is `line`.
+fn with_cla(line: &str) -> String {
+    format!(
+        "{CONFIG}contributions:\n  cla:\n    document: CLA.md\n    versions:\n      \
+         - {{ version: \"1.0\", line: \"I agree to Acme CLA 1.0.\", \
+         published_at: \"2026-01-01T00:00:00Z\" }}\n      \
+         - {{ version: \"2.0\", line: {line:?}, published_at: \"2026-06-01T00:00:00Z\" }}\n    \
+         exempt: {{ logins: [octocat] }}\n"
+    )
+}
+
+#[test]
+fn a_document_holding_the_newest_line_resolves_the_cla() {
+    let pair = Pair::new(&with_cla(CLA_LINE), SETUP);
+    fs::write(pair.path("CLA.md"), format!("# CLA\n\n  {CLA_LINE}\r\n")).expect("written");
+    let output = pair.check();
+    let merge = "action merge people none apps acme-merger\n";
+    assert_resolved(&output, merge, &format!("{merge}{CLA_RESOLVED}"));
+}
+
+#[test]
+fn a_document_without_the_newest_line_is_a_cla_finding() {
+    let pair = Pair::new(&with_cla(CLA_LINE), SETUP);
+    fs::write(pair.path("CLA.md"), "# CLA\n\nI agree to Acme CLA 1.0.\n").expect("written");
+    let output = pair.check();
+    assert_finding(&output, "cla");
+    assert!(stdout(&output).contains(CLA_RESOLVED), "the cla line");
+}
+
+#[test]
+fn a_missing_document_is_a_cla_finding() {
+    let output = Pair::new(&with_cla(CLA_LINE), SETUP).check();
+    assert_finding(&output, "cla");
+}
+
+#[test]
+fn a_cla_line_without_its_version_is_a_config_finding() {
+    let pair = Pair::new(&with_cla("I have read the Acme CLA."), SETUP);
+    fs::write(pair.path("CLA.md"), "I have read the Acme CLA.\n").expect("written");
+    let output = pair.check();
+    assert_finding(&output, "config");
+    assert!(
+        !stdout(&output).lines().any(|line| line.starts_with("cla ")),
+        "no cla line"
+    );
+}
+
+#[test]
+fn a_config_without_contributions_resolves_no_cla_line() {
+    let output = Pair::new(CONFIG, SETUP).check();
+    assert!(
+        !stdout(&output).lines().any(|line| line.starts_with("cla")),
+        "no cla line"
+    );
+}
+
 #[test]
 fn argument_refusals_are_unusable() {
     let pair = Pair::new(CONFIG, SETUP);

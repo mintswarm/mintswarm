@@ -19,8 +19,9 @@
 //! mapping section or a `tracker` key set at the wrong level, and the home check names its home.
 //! The keys above the home leaves are of two sorts:
 //!
-//! - the fixed-name levels `pipeline`, `pipeline.<stage>`, `tracker` and `metrics`, which hold
-//!   keys of several documents; a null or empty block there holds no key and passes anywhere;
+//! - the fixed-name levels `pipeline`, `pipeline.<stage>`, `tracker`, `metrics` and
+//!   `contributions`, which hold keys of several documents; a null or empty block there holds no
+//!   key and passes anywhere;
 //! - `components` and each `components.<name>` entry, which are declarations homed in the
 //!   repository file. In a repository file an entry is kept as written, empty, null or not a
 //!   mapping, for the loader to judge; elsewhere an empty `components` passes, and an empty,
@@ -251,6 +252,7 @@ pub const HOMES: &[Home] = &[
     row("actions", S),
     row("tracker.actions", RS),
     row("metrics.activity", S),
+    row("contributions.cla", S),
     row("tracker.kinds", M),
     row("tracker.components", M),
     row("tracker.state", M),
@@ -438,7 +440,8 @@ enum Level {
     Record,
     /// A key with no home of its own that has one under `tracker`.
     Shifted(Shifted),
-    /// A fixed-name level: `pipeline`, `pipeline.<stage>`, `tracker` or `metrics`.
+    /// A fixed-name level: `pipeline`, `pipeline.<stage>`, `tracker`, `metrics` or
+    /// `contributions`.
     Fixed,
     /// `components`.
     Components,
@@ -701,8 +704,8 @@ fn insert_at(target: &mut Map<String, Value>, keys: &[&str], value: Value) {
 }
 
 /// Drops the null or empty blocks at the fixed-name levels `pipeline`, `pipeline.<stage>`,
-/// `tracker` and `metrics`, recursively, and leaves everything else, `components` and its
-/// entries included, as it is.
+/// `tracker`, `metrics` and `contributions`, recursively, and leaves everything else,
+/// `components` and its entries included, as it is.
 pub fn normalise(value: &Value) -> Value {
     let Value::Object(root) = value else {
         return value.clone();
@@ -712,7 +715,10 @@ pub fn normalise(value: &Value) -> Value {
         pipeline.retain(|key, block| Stage::from_name(key).is_none() || !is_empty_block(block));
     }
     out.retain(|key, block| {
-        !matches!(key.as_str(), "pipeline" | "tracker" | "metrics") || !is_empty_block(block)
+        !matches!(
+            key.as_str(),
+            "pipeline" | "tracker" | "metrics" | "contributions"
+        ) || !is_empty_block(block)
     });
     Value::Object(out)
 }

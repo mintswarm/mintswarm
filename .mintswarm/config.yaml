@@ -394,6 +394,7 @@ pipeline:
           'action approve_decomposition people issue_owner apps -'
           'action approve_pr people codeowners apps -'
           'action merge people none apps mintswarm-dev-keeper'
+          'cla CLA.md 1.0 logins - trailers noreply@anthropic.com'
           'work_branch mintswarm--mintswarm master'
           'definitions_in_tree yes'
           'decision_tracker mintswarm--mintswarm'
@@ -403,7 +404,7 @@ pipeline:
           build/target/debug/mintswarm-runner tool check config --config .mintswarm/config.yaml --setup .mintswarm/dogfood/project-setup.yaml
           | diff -u build/config-check.expected -
         crates: [mintswarm-runner]
-        paths: [".mintswarm/config.yaml", ".mintswarm/dogfood/project-setup.yaml"]
+        paths: [".mintswarm/config.yaml", ".mintswarm/dogfood/project-setup.yaml", "CLA.md"]
       - name: otlp-boundary
         command: "make -f Makefile cargo-build -- -p mintswarm-runner && build/target/debug/mintswarm-runner tool check otlp-boundary --manifests Cargo.toml --manifests crates --manifests xtask --sources crates --sources xtask --sources tests --except crates/proto --except crates/runner/src/tool/check/otlp_boundary.rs --except crates/runner/tests/fixtures/otlp-boundary"
         crates: [mintswarm-runner]
@@ -474,6 +475,20 @@ pipeline:
     footprint: { lines_factor: 1.5 } # rounded down: the diff's production lines (paths matching no pipeline.non_production glob,
                                      # leaving out comment-only lines) up to production_lines × lines_factor, which
                                      # plan.approval.limits.lines counts, and all its lines up to estimated_lines × lines_factor
+
+# The contributor licence agreement contributors sign (CONTRIBUTING.md): its document, its
+# versions oldest first, each with the sign-off line that signs it, and the identities never asked
+# to sign. tool check config checks that the document holds the newest line.
+contributions:
+  cla:
+    document: CLA.md
+    versions:
+      - version: "1.0"
+        line: "I have read the mintswarm CLA 1.0 and agree to its terms."
+        published_at: "2026-12-07T00:00:00Z"
+    exempt:
+      logins: []
+      trailers: ["noreply@anthropic.com"]
 
 # Tenet packs this repository imports (#705): statements, facts and checks that steer the stages
 # producing an artefact and are the lenses of the stages reviewing it. Not read by any stage yet.

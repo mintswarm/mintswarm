@@ -97,6 +97,10 @@
 //! `activity` module checks with the same schema as the runner's default activity rules,
 //! described on [`ActivityRule`].
 //!
+//! The `contributions` check is the loader's own too: `contributions` holds only `cla`, which the
+//! `cla` module checks as described on [`Cla`]; whether its document holds the newest sign-off
+//! line is left to `mintswarm-runner tool check config`, which reads the file.
+//!
 //! Five section checks are public on their own, [`check_ingest`], [`check_plan_approval`],
 //! [`check_landing`], [`check_review`] and [`check_report`]. Each takes the whole config value
 //! and checks only its own section and, for `pipeline.plan`, `pipeline.landing` and
@@ -124,6 +128,7 @@ use mintswarm_domain::tracker::{IssueType, Kinds, Login};
 use serde_json::{Map, Value};
 
 use crate::activity::check_activity;
+use crate::cla::{Cla, check_contributions};
 use crate::homes::{DocumentKind, HomeError};
 use crate::state::{check_options, check_state_section};
 use crate::{
@@ -305,6 +310,7 @@ pub struct RepoConfig {
     short_title: Option<FieldSource>,
     actions: ActionTable,
     activity_rules: Vec<ActivityRule>,
+    cla: Option<Cla>,
     tenets: Settings,
     components: BTreeMap<String, Component>,
 }
@@ -341,12 +347,13 @@ const DEFAULT_GATE_TIMEOUT_S: u64 = 1800;
 /// The report formats with a built-in converter, besides `ctrf`.
 const BUILT_IN_FORMATS: [&str; 1] = ["junit"];
 /// The top-level keys of the config.
-pub(crate) const TOP_KEYS: [&str; 6] = [
+pub(crate) const TOP_KEYS: [&str; 7] = [
     "tracker",
     "components",
     "shared",
     "pipeline",
     "metrics",
+    "contributions",
     "tenets",
 ];
 /// The keys of a `components.<name>` entry.
@@ -508,6 +515,7 @@ impl RepoConfig {
             toolchain,
         } = check_gates(block(Stage::Gates), &block_path(Stage::Gates))?;
         let activity_rules = check_metrics(top.get("metrics"), &root.key("metrics"))?;
+        let cla = check_contributions(top.get("contributions"), &root.key("contributions"))?;
         let tenets = check_tenets(top.get("tenets"), &root.key("tenets"))?;
 
         Ok(RepoConfig {
@@ -532,6 +540,7 @@ impl RepoConfig {
             short_title,
             actions,
             activity_rules,
+            cla,
             tenets,
             components: parsed_components,
         })
@@ -665,6 +674,11 @@ impl RepoConfig {
     /// `metrics.activity.rules`, the project's activity rules in file order, empty when absent.
     pub fn activity_rules(&self) -> &[ActivityRule] {
         &self.activity_rules
+    }
+
+    /// `contributions.cla`, the contributor licence agreement; `None` when it is absent.
+    pub fn cla(&self) -> Option<&Cla> {
+        self.cla.as_ref()
     }
 
     /// The `tenets` section, the import configuration of tenet packs; empty when absent.
