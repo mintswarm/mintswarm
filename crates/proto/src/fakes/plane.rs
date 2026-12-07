@@ -110,6 +110,8 @@
 //! the grant for the attempt's current lease, if it has one. Revoking or
 //! re-granting a lease denies its held requests and discards its armed grant
 //! at once. The target's repo key and the `PushBinding` are not checked.
+//! [`RunningFakePlane::fault_credentials`] makes every minted credential
+//! carry a [`CredentialFault`], for tests of a runner's answer to it.
 //!
 //! A stream ends with OK after a rejected `HelloAck`, `GoAway{superseded}`,
 //! `GoAway{token_expired}` or the runner's `Goodbye`; with `GoAway{shutdown}`
@@ -185,6 +187,7 @@ mod credentials;
 mod ledger;
 mod stream;
 
+pub use credentials::CredentialFault;
 pub use ledger::{AttemptRecord, AttemptState, Counters, StoredEvent};
 use ledger::{EndReason, Ledger};
 use stream::Command;
@@ -660,6 +663,12 @@ impl RunningFakePlane {
     /// push request at the current lease.
     pub fn grant_push_credential(&self, attempt_id: &str, expires_in: Duration) {
         Plane::grant_push(&mut self.plane.lock(), attempt_id, expires_in);
+    }
+
+    /// Puts `fault` in every credential minted from now on, or none again with `None`; the
+    /// faulty answers are sent without the fake's own receive check.
+    pub fn fault_credentials(&self, fault: Option<CredentialFault>) {
+        self.plane.lock().ledger.credentials.fault = fault;
     }
 
     /// Revokes the attempt's lease: its heartbeats are answered `revoked`,

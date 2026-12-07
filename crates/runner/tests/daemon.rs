@@ -1,7 +1,10 @@
 //! The runner daemon against a seeded `FakePlane` in development mode: the handshake and the
 //! facts it keeps, the binary's `run`, reconnecting after the plane restarts on the same address,
 //! credential answers matched by `request_id`, and no credential token in the log, in a returned
-//! value's or error's `Debug`, or in any file under the runner directory.
+//! value's or error's `Debug`, or in any file under the runner directory. A credential answer
+//! that fails its receive check fails its request as malformed, and while no stream is open, as
+//! against a plane that accepts connections but never answers, a credential request fails at
+//! once and a hung call is retried after its timeout.
 //!
 //! Every wait is bounded by [`BOUND`], which only stops a hung test; the backoff is tens of
 //! milliseconds.
@@ -19,9 +22,13 @@ use mintswarm_domain::ids::{AttemptId, JobId, LeaseEpoch, RevId};
 use mintswarm_domain::plane::{
     CredentialBinding, CredentialFence, CredentialRequest, CredentialTarget, Fence,
 };
-use mintswarm_proto::fakes::plane::{DEV_RUNNER_ID, FakePlane, RunningFakePlane, SeededLease};
+use mintswarm_proto::fakes::plane::{
+    CredentialFault, DEV_RUNNER_ID, FakePlane, RunningFakePlane, SeededLease,
+};
 use mintswarm_proto::runner::v1::{MemoryStoreLocation, PlaneAttemptState, ProjectRepository};
-use mintswarm_runner::daemon::session::{Backoff, SessionState, Status};
+use mintswarm_runner::daemon::session::{
+    Backoff, CredentialError, Session, SessionConfig, SessionState, Status,
+};
 use mintswarm_runner::daemon::{self, Daemon};
 use mintswarm_runner::runner_dir::{self, claim};
 use tempfile::TempDir;
@@ -404,4 +411,102 @@ async fn no_credential_token_reaches_the_log_a_debug_or_a_file() {
             .any(|window| window == TOKEN_TEXT.as_bytes());
         assert!(!found, "{}", file.display());
     }
+}
+
+#[tokio::test]
+async fn a_credential_answer_failing_its_receive_check_fails_its_request_as_malformed() {
+    let (plane, _tmp, _dir, daemon, log) = connected().await;
+    let session = daemon.session();
+
+    for (fault, field) in [
+        (CredentialFault::EmptyToken, "token"),
+        (CredentialFault::NoExpiry, "expires_at"),
+    ] {
+        plane.fault_credentials(Some(fault));
+        let answer = tokio::time::timeout(BOUND, session.credential(&fetch()))
+            .await
+            .expect("the malformed answer fails the request within the bound");
+        match &answer {
+            Err(CredentialError::Malformed(error)) => {
+                assert!(
+                    error.field.contains(&format!("credential.{field}")),
+                    "{fault:?}: {error:?}"
+                );
+            }
+            other => panic!("{fault:?}: {other:?}"),
+        }
+        assert!(!format!("{answer:?}").contains(TOKEN_TEXT), "{answer:?}");
+    }
+
+    // the stream stays up and answers the next request
+    plane.fault_credentials(None);
+    let answer = tokio::time::timeout(BOUND, session.credential(&fetch()))
+        .await
+        .expect("the request is answered within the bound")
+        .unwrap();
+    assert_eq!(answer.permissions, ["contents: read"]);
+    assert_eq!(session.connections(), 1);
+    let text = log.text();
+    assert!(text.contains("malformed"), "{text}");
+    assert!(!text.contains(TOKEN_TEXT), "{text}");
+}
+
+/// A plane that accepts connections and never answers on them; returns its URL.
+async fn hung_plane() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    url
+}
+
+/// A session config for `url` with the fast backoff and `call_timeout`.
+fn session_config(url: String, call_timeout: Duration) -> SessionConfig {
+    let mut config = SessionConfig::new(url);
+    config.backoff = fast();
+    config.call_timeout = call_timeout;
+    config
+}
+
+#[tokio::test]
+async fn a_credential_request_while_no_stream_is_open_fails_at_once() {
+    let url = hung_plane().await;
+    let log = Log::default();
+    let session = Session::spawn(session_config(url, Duration::from_secs(3600)), log.clone());
+    let deadline = Instant::now() + BOUND;
+    while !log.text().contains("connecting to") {
+        assert!(Instant::now() < deadline, "the session did not start");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let answer = tokio::time::timeout(Duration::from_secs(2), session.credential(&fetch()))
+        .await
+        .expect("the request fails at once, not after the call timeout");
+    assert!(
+        matches!(answer, Err(CredentialError::Disconnected)),
+        "{answer:?}"
+    );
+    assert_eq!(session.state(), SessionState::Connecting);
+}
+
+#[tokio::test]
+async fn a_hung_call_runs_out_its_timeout_and_is_retried() {
+    let url = hung_plane().await;
+    let log = Log::default();
+    let session = Session::spawn(session_config(url, Duration::from_millis(100)), log.clone());
+    let deadline = Instant::now() + BOUND;
+    while log.text().matches("Register timed out").count() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "Register was not retried: {}",
+            log.text()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(session.state(), SessionState::Connecting);
+    assert_eq!(session.connections(), 0);
 }

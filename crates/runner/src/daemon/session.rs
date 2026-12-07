@@ -1,7 +1,7 @@
 //! The daemon's session with the plane: one supervisor task that owns the `Connect` stream.
 //!
-//! [`Session::spawn`] starts the task, which opens a lazy channel to the plane's address and
-//! then:
+//! [`Session::spawn`] starts the task, which opens a lazy channel to the plane's address, with
+//! HTTP/2 keep-alive pings so that a dead connection ends its stream, and then:
 //!
 //! 1. sends `Register`, once per process, with only `runner_version` set, retrying with backoff
 //!    until the call succeeds; its repositories and memory store become the facts when the
@@ -13,11 +13,17 @@
 //!    replaces the facts with the ones it carries and counts the connection;
 //! 4. sends a `Heartbeat` every `heartbeat_seconds` the `HelloAccepted` names;
 //! 5. sends each [`Session::credential`] request numbered by a fresh `request_id`, and hands each
-//!    `CredentialResponse` to the request with that id;
+//!    `CredentialResponse` to the request with that id, an answer that fails its receive check
+//!    as [`CredentialError::Malformed`];
 //! 6. when the stream ends, fails every request still waiting with
 //!    [`CredentialError::Disconnected`], and reconnects after the backoff, or after the
 //!    `GoAway`'s `reconnect_after` when it names one; a `HelloRejected{upgrade_required}` ends
 //!    the task in [`SessionState::UpgradeRequired`].
+//!
+//! `Register`, `Authenticate` and opening `Connect` are each bounded by
+//! [`SessionConfig::call_timeout`]; a call that runs out is retried after the backoff. While no
+//! stream is open, during those calls and the backoff alike, every credential request fails at
+//! once with [`CredentialError::Disconnected`].
 //!
 //! While authentication is relaxed the plane ignores `Register` and `Authenticate` and returns
 //! defaults, and nothing here changes when they become real. The log names only states, the
@@ -54,6 +60,17 @@ const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(10);
 /// How long opening a connection to the plane may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long `Register`, `Authenticate` or opening `Connect` may take unless the config says
+/// otherwise.
+pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often an HTTP/2 keep-alive ping goes to the plane unless the config says otherwise.
+pub const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
+
+/// How long a keep-alive ping may go unanswered before the connection is dropped unless the
+/// config says otherwise.
+pub const DEFAULT_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// What the session needs to know.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -65,17 +82,26 @@ pub struct SessionConfig {
     pub workers_total: u32,
     /// The reconnect backoff.
     pub backoff: Backoff,
+    /// How long `Register`, `Authenticate` or opening `Connect` may take.
+    pub call_timeout: Duration,
+    /// How often an HTTP/2 keep-alive ping goes to the plane, idle or not.
+    pub keep_alive_interval: Duration,
+    /// How long a keep-alive ping may go unanswered before the connection is dropped.
+    pub keep_alive_timeout: Duration,
 }
 
 impl SessionConfig {
-    /// A config for the plane at `plane_address`, with this build's version, one worker and the
-    /// default backoff.
+    /// A config for the plane at `plane_address`, with this build's version, one worker, and the
+    /// default backoff, call timeout and keep-alive.
     pub fn new(plane_address: impl Into<String>) -> Self {
         SessionConfig {
             plane_address: plane_address.into(),
             runner_version: env!("CARGO_PKG_VERSION").to_owned(),
             workers_total: 1,
             backoff: Backoff::new(DEFAULT_BACKOFF_BASE, DEFAULT_BACKOFF_CAP),
+            call_timeout: DEFAULT_CALL_TIMEOUT,
+            keep_alive_interval: DEFAULT_KEEP_ALIVE_INTERVAL,
+            keep_alive_timeout: DEFAULT_KEEP_ALIVE_TIMEOUT,
         }
     }
 }
@@ -164,8 +190,9 @@ pub enum CredentialError {
         /// The plane's explanation.
         detail: String,
     },
-    /// The granted credential has no domain value.
-    #[error("the granted credential is malformed: {0}")]
+    /// The plane's answer fails its receive check, or the granted credential has no domain
+    /// value; the error names the field and the rule, never a value.
+    #[error("the plane's credential answer is malformed: {0}")]
     Malformed(FromWireError),
 }
 
@@ -269,9 +296,12 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// [`CredentialError::Disconnected`] when no stream is open or it ends first, which the
-    /// caller may answer by asking again; [`CredentialError::Denied`] with the plane's refusal;
-    /// [`CredentialError::Malformed`] for a granted credential without its token or expiry.
+    /// [`CredentialError::Disconnected`] at once when no stream is open, while the session
+    /// registers, authenticates, opens `Connect` or waits to retry, or when the stream ends
+    /// before the answer; the caller may answer it by asking again.
+    /// [`CredentialError::Denied`] with the plane's refusal. [`CredentialError::Malformed`] for
+    /// an answer that fails its receive check, such as a credential without its token or
+    /// expiry.
     pub fn credential(
         &self,
         request: &CredentialRequest,
@@ -296,6 +326,26 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+/// How a call bounded by [`Supervisor::guarded`] ended.
+enum Guarded<T> {
+    /// The call finished.
+    Done(T),
+    /// It ran past the call timeout.
+    TimedOut,
+    /// The handle is gone.
+    Closed,
+}
+
+/// Why a cycle opened no stream.
+enum NoStream {
+    /// A call failed with this code.
+    Failed(tonic::Code),
+    /// A call ran past the call timeout.
+    TimedOut,
+    /// The handle is gone.
+    Closed,
 }
 
 /// How a stream ended.
@@ -335,7 +385,11 @@ impl Supervisor {
     async fn run(mut self) {
         let url = self.config.plane_address.clone();
         let endpoint = match Endpoint::from_shared(url.clone()) {
-            Ok(endpoint) => endpoint.connect_timeout(CONNECT_TIMEOUT),
+            Ok(endpoint) => endpoint
+                .connect_timeout(CONNECT_TIMEOUT)
+                .http2_keep_alive_interval(self.config.keep_alive_interval)
+                .keep_alive_timeout(self.config.keep_alive_timeout)
+                .keep_alive_while_idle(true),
             Err(_) => {
                 self.log(format_args!("the plane address {url} is not a valid URL"));
                 self.set_state(SessionState::Stopped);
@@ -349,8 +403,9 @@ impl Supervisor {
             if !registered {
                 match self.register(&mut client).await {
                     Ok(()) => registered = true,
-                    Err(code) => {
-                        self.log(format_args!("Register failed: {code:?}"));
+                    Err(NoStream::Closed) => return,
+                    Err(failure) => {
+                        self.log(format_args!("Register {}", failure_text(&failure)));
                         if self.pause(None).await.is_err() {
                             return;
                         }
@@ -360,9 +415,13 @@ impl Supervisor {
             }
             let ended = match self.cycle(&mut client).await {
                 Ok(ended) => ended,
-                Err(code) => {
+                Err(NoStream::Closed) => Ended::Closed,
+                Err(failure) => {
                     self.set_state(SessionState::Connecting);
-                    self.log(format_args!("cannot open a session: {code:?}"));
+                    self.log(format_args!(
+                        "cannot open a session: {}",
+                        failure_text(&failure)
+                    ));
                     Ended::Lost
                 }
             };
@@ -391,16 +450,12 @@ impl Supervisor {
     async fn register(
         &mut self,
         client: &mut RunnerServiceClient<Channel>,
-    ) -> Result<(), tonic::Code> {
+    ) -> Result<(), NoStream> {
         let request = wire::RegisterRequest {
             runner_version: self.config.runner_version.clone(),
             ..wire::RegisterRequest::default()
         };
-        let response = client
-            .register(request)
-            .await
-            .map_err(|status| status.code())?
-            .into_inner();
+        let response = self.guarded(client.register(request)).await?.into_inner();
         match response.receive() {
             Ok(response) => {
                 self.status.send_modify(|status| {
@@ -426,11 +481,10 @@ impl Supervisor {
     async fn cycle(
         &mut self,
         client: &mut RunnerServiceClient<Channel>,
-    ) -> Result<Ended, tonic::Code> {
-        let bearer = client
-            .authenticate(wire::AuthenticateRequest::default())
-            .await
-            .map_err(|status| status.code())?
+    ) -> Result<Ended, NoStream> {
+        let bearer = self
+            .guarded(client.authenticate(wire::AuthenticateRequest::default()))
+            .await?
             .into_inner()
             .receive()
             .ok()
@@ -452,12 +506,41 @@ impl Supervisor {
                 )),
             }
         }
-        let inbound = client
-            .connect(request)
-            .await
-            .map_err(|status| status.code())?
-            .into_inner();
+        let inbound = self.guarded(client.connect(request)).await?.into_inner();
         Ok(self.stream(inbound, outbound).await)
+    }
+
+    /// Awaits `call` for at most the call timeout, failing every credential request meanwhile
+    /// with [`CredentialError::Disconnected`], as no stream is open.
+    async fn guarded<T>(
+        &mut self,
+        call: impl Future<Output = Result<T, tonic::Status>>,
+    ) -> Result<T, NoStream> {
+        let outcome = {
+            let bounded = tokio::time::timeout(self.config.call_timeout, call);
+            tokio::pin!(bounded);
+            loop {
+                tokio::select! {
+                    result = &mut bounded => break match result {
+                        Ok(result) => Guarded::Done(result),
+                        Err(_) => Guarded::TimedOut,
+                    },
+                    command = self.commands.recv() => match command {
+                        Some(Command::Credential { reply, .. }) => {
+                            // The waiting caller may be gone, which leaves nothing to tell.
+                            let _ = reply.send(Err(CredentialError::Disconnected));
+                        }
+                        None => break Guarded::Closed,
+                    },
+                }
+            }
+        };
+        match outcome {
+            Guarded::Done(Ok(response)) => Ok(response),
+            Guarded::Done(Err(status)) => Err(NoStream::Failed(status.code())),
+            Guarded::TimedOut => Err(NoStream::TimedOut),
+            Guarded::Closed => Err(NoStream::Closed),
+        }
     }
 
     /// The observer `Hello` this runner opens every stream with.
@@ -567,6 +650,24 @@ impl Supervisor {
         heartbeat: &mut Option<tokio::time::Interval>,
     ) -> Option<Ended> {
         use connect_response::Body;
+        // An answer to a waiting request that fails its receive check still answers it.
+        if let Some(Body::CredentialResponse(answer)) = &response.body
+            && pending.contains_key(&answer.request_id)
+            && let Err(error) = response.clone().receive()
+        {
+            let request_id = answer.request_id.clone();
+            self.log(format_args!(
+                "credential request {request_id} answered: malformed ({error})"
+            ));
+            if let Some(reply) = pending.remove(&request_id) {
+                // The waiting caller may be gone, which leaves nothing to tell.
+                let _ = reply.send(Err(CredentialError::Malformed(FromWireError {
+                    field: error.field,
+                    rule: error.rule,
+                })));
+            }
+            return None;
+        }
         let response = match response.receive() {
             Ok(response) => response,
             Err(error) => {
@@ -686,6 +787,15 @@ impl Supervisor {
             // The waiting caller may be gone, which leaves nothing to tell.
             let _ = reply.send(Err(CredentialError::Disconnected));
         }
+    }
+}
+
+/// A failed call's error class, for the log.
+fn failure_text(failure: &NoStream) -> String {
+    match failure {
+        NoStream::Failed(code) => format!("failed: {code:?}"),
+        NoStream::TimedOut => "timed out".to_owned(),
+        NoStream::Closed => "ended: the session closed".to_owned(),
     }
 }
 
