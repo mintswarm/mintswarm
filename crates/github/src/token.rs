@@ -524,11 +524,11 @@ impl TokenClient {
     /// [`REFRESH_MARGIN_SECS`] remain, otherwise a new one, minted with no repository lookup.
     ///
     /// The installation fixes the account, so only `repo` goes into the request; GitHub's reply
-    /// must then name exactly one repository, whose `full_name` is exactly `owner/repo`, or the
-    /// token is refused as [`TokenError::Response`] and neither logged as minted nor cached. A
-    /// token cached here is never returned by [`TokenClient::token`], nor for another
-    /// installation. An id that is not positive is refused as [`TokenError::InvalidName`] before
-    /// any request.
+    /// must then name exactly one repository, whose `full_name` is `owner/repo` up to ASCII case
+    /// (GitHub's names are case-insensitive), or the token is refused as
+    /// [`TokenError::Response`] and neither logged as minted nor cached. A token cached here is
+    /// never returned by [`TokenClient::token`], nor for another installation. An id that is not
+    /// positive is refused as [`TokenError::InvalidName`] before any request.
     pub async fn token_for_installation(
         &self,
         installation: &InstallationId,
@@ -650,7 +650,7 @@ impl TokenClient {
         })?;
         if let Some(expected) = expected_full_name {
             let named = match response.repositories.as_deref() {
-                Some([only]) => only.full_name == expected,
+                Some([only]) => only.full_name.eq_ignore_ascii_case(expected),
                 _ => false,
             };
             if !named {

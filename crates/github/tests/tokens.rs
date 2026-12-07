@@ -662,6 +662,27 @@ async fn an_installation_reply_for_another_repository_is_refused() {
 }
 
 #[tokio::test]
+async fn an_installation_reply_naming_the_repository_in_another_case_is_accepted() {
+    let setup = setup().await;
+    script_installation_mint(&setup.server, TOKEN, Some(&["mintswarm/mintswarm"]));
+    let token = setup
+        .client
+        .token_for_installation(
+            &installation(4242),
+            "MintSwarm",
+            "MintSwarm",
+            &contents_read(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(token.expose(), TOKEN);
+    let requests = setup.server.requests();
+    assert_eq!(requests.len(), 1);
+    let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(body["repositories"], serde_json::json!(["MintSwarm"]));
+}
+
+#[tokio::test]
 async fn an_installation_token_is_cached_per_installation() {
     let setup = setup().await;
     script_installation_mint(&setup.server, TOKEN, Some(OURS));
