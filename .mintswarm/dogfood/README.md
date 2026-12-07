@@ -228,3 +228,14 @@ bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head
 - The dogfood scripts that record facts (`github/land.py`, `github/watch-plan-approvals.py`, `.claude/skills/msw-judged-decomposition/file-children.py`) reach `tool fact` through one seam: `$MSW_RUST_BIN tool fact ...` when `MSW_RUST_BIN` is set, else `runner-at-base.sh fact ...`, with the same arguments. Their self-tests set `MSW_RUST_BIN` to a fake runner, or, with `MSW_IMPL=rust`, pass the journal-only calls on to a real binary. A script that acted but could not record its fact exits 3, after its last tracker write, with each failure on one stderr line; the session skills call `msw_fact` in `common.sh`, which reports a failure and lets the later calls run, and refuse `fact-not-recorded` at the end.
 - `gate-select.sh` is a caller of the helper: it keeps its `--protocol` handshake, which speaks `1 2`. Protocol 1 runs `runner-at-base.sh --base B --head H gate-select --worktree "$PWD" ARGS`, and protocol 2 the same with `--checkout`, so the tool reads the merge base's crate graph there; `--cache DIR` and `--no-cache` reach the tool unchanged. `gate-select-selftest` covers both.
 - `tool gate-launch` is the local entry to gate selection: it copies the merge base's `gate-select.sh` with its siblings `runner-at-base.sh`, `project-setup.py` and `project-setup.yaml` into `build/runner-at-base/launch/<merge-base>/` and calls it there, at the highest protocol both speak, or selects every gate when the merge base has no compatible `gate-select.sh`. `run-gates.py`, whose local round carries no trust, calls the job worktree's own copy of `runner-at-base.sh` with `--checkout` to run it: `runner-at-base.sh --base B --head HEAD --checkout gate-launch --worktree . --base B --head HEAD`, so `src` is clean before a protocol-2 `gate-select.sh` nested under it needs it. The copies under `launch/` are never pruned. The gates stage runs `tool run-gates`, which selects in-process with the gate selection rule on the job's base and `HEAD` and runs no script; `run-gates.py` keeps its own `gate-launch` call.
+
+## Session plugin
+
+The `mintswarm-session` plugin lives in `mcp/packages/session-plugin/`. Its session listener, the Node process that subscribes to the plane's watch feed and writes each message as one JSON line, runs from a bundle. Build it from the repository root:
+
+```sh
+bash .mintswarm/dogfood/web-install.sh
+pnpm --dir mcp build
+```
+
+The build writes `build/mcp/session-plugin/listener.mjs`, beside the console MCP's bundle. The gate `rust-test-listener-interop` builds the same bundle and runs it against the watch service, so it needs `node` and `pnpm` on `PATH`.

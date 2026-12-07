@@ -321,6 +321,11 @@ pipeline:
         command: "make -f Makefile cargo-nextest -- -p mintswarm-core -p mintswarm-server --features mintswarm-core/pg-tests,mintswarm-server/pg-tests"
         crates: [mintswarm-core, mintswarm-server]
         cache: false
+      # The session listener's interop test: builds the bundle, then runs it against the watch service.
+      - name: rust-test-listener-interop
+        command: "bash .mintswarm/dogfood/web-install.sh && node mcp/scripts/generate.mjs && node mcp/packages/session-plugin/build.mjs && make -f Makefile cargo-nextest -- -p mintswarm-server --features mintswarm-server/listener-interop"
+        crates: [mintswarm-server]
+        paths: ["mcp/**", "api/proto/**", ".mintswarm/dogfood/web-install.sh", "web/package.json", "web/pnpm-lock.yaml"]
       - name: schemas-drift
         command: "make -f Makefile cargo-xtask -- schemas --check --api api --attributes .gitattributes --vendor-script api/proto/opentelemetry/vendor.py"
         crates: [mintswarm-xtask]
