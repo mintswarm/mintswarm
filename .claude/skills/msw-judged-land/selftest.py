@@ -44,8 +44,12 @@ It checks, with no network and no credential:
   with their headings shifted up two levels; the package bodies of `plan-package.sh` and
   `judged-decomposition.sh` hold the related list `tool frontmatter render --key related` prints,
   which the stubbed `msw_tool` answers with the real binary when it has one, else with a fixed
-  table; and `judged-decomposition.sh` on a decomposition with a duplicate row refuses
-  `related-stop`, posting nothing and recording no fact;
+  table; those package bodies also open with the digest line and, from the third line, the
+  binding list built from the stubbed publish helper's binding lines (plan, analysis and
+  decision; decomposition and analysis); `judged-decomposition.sh` on a decomposition with a
+  duplicate row refuses `related-stop`, posting nothing and recording no fact; and both scripts
+  fail on a job without `inputs/artefacts/analysis.result.json`, publishing, posting and
+  recording nothing;
 - `.claude/settings.json`: its top-level keys are only `permissions`, holding only the allow list,
   and `extraKnownMarketplaces`, with no `enabledPlugins`; and its allow list;
 - a scan of every tracked file under `.claude/` but this one for home and scratch paths, personal
@@ -962,9 +966,13 @@ msw_setup() { MSW_WORK_BRANCH=feat/1-x MSW_REPO=example/repo; export MSW_WORK_BR
 msw_fetch() { msw_setup; }
 msw_stub_log() { printf '%s\n' "$*" >>"$MSW_STUB/log"; }
 # The publish helpers: publish ISSUE RECORD logs the record's file name, publish-kind ISSUE KIND
-# FILE the kind and the file name; each prints a binding line whose URL is the artefact's.
-msw_publish() { msw_stub_log "publish $1 $(basename "$2")"; echo "plan 0123 9 https://example.invalid/artefact/$1"; }
-msw_publish_kind() { msw_stub_log "publish-kind $1 $2 $(basename "$3")"; echo "$2 0123 9 https://example.invalid/artefact/$1"; }
+# FILE the kind and the file name; each prints a binding line, the kind named by the record, the
+# stub digest $MSW_STUB_SHA and artefact number 9, whose URL is the artefact's.
+msw_publish() {
+    msw_stub_log "publish $1 $(basename "$2")"
+    echo "$(basename "$2" .result.json) $MSW_STUB_SHA 9 https://example.invalid/artefact/$1"
+}
+msw_publish_kind() { msw_stub_log "publish-kind $1 $2 $(basename "$3")"; echo "$2 $MSW_STUB_SHA 9 https://example.invalid/artefact/$1"; }
 msw_publish_state() { msw_stub_log "publish-state $1"; echo "https://example.invalid/state/$1"; }
 msw_short_title() { msw_stub_log "short-title $1 [$2]"; }
 msw_pipeline_state() { msw_stub_log "pipeline-state $1 $2"; }
@@ -1114,6 +1122,9 @@ msw_gh() {
 # What the stubbed `msw_tool frontmatter render --key related` prints without a real binary.
 STUB_RELATED = "## Related\n\n| Item | Relation | Evidence |\n| --- | --- | --- |\n| #3 | overlaps | Stub evidence. |"
 STUBS += f"STUB_RELATED='{STUB_RELATED}'\n"
+# The digest the stubbed publish helpers print in every binding line.
+STUB_SHA = "ab" * 32
+STUBS += f"MSW_STUB_SHA={STUB_SHA}\n"
 FAKE_GITHUB = {
     "assign-approvers.py": "import sys\n\n\ndef bee_login():\n    return 'bee'\n\n\n"
     "if __name__ == '__main__':\n    print('owner' if sys.argv[1] == 'assign' else 'released')\n",
@@ -1867,7 +1878,9 @@ plan_publish() {
     PLAN_URL=https://example.invalid/plan ASSESSMENT_URL=https://example.invalid/assessment
     DECISION_URL=https://example.invalid/decision SHADOW_URL=https://example.invalid/shadow
     TLDR_URL=https://example.invalid/tldr
-    export PLAN_URL ASSESSMENT_URL DECISION_URL SHADOW_URL TLDR_URL
+    PLAN_BINDING="plan $MSW_STUB_SHA 9 https://example.invalid/plan"
+    DECISION_BINDING="decision $MSW_STUB_SHA 9 https://example.invalid/decision"
+    export PLAN_URL ASSESSMENT_URL DECISION_URL SHADOW_URL TLDR_URL PLAN_BINDING DECISION_BINDING
     msw_stub_log "plan-publish $1"
 }
 """
@@ -1885,6 +1898,7 @@ def plan_job(tmp: Path) -> tuple:
     text = plan_text()
     (job / "inputs" / "artefacts" / "plan.md").write_text(text)
     (job / "inputs" / "artefacts" / "analysis.md").write_text("# Analysis\n")
+    write(job / "inputs" / "artefacts", "analysis.result.json", {"status": "complete"})
     (job / "outputs" / "assessment.md").write_text(ASSESSMENT)
     rec = {
         "tool": P.PLAN_TOOL,
@@ -1914,6 +1928,31 @@ def test_plan_package_facts(tmp: Path):
     package = (stub / "comments.md").read_text()
     check("plan-package's package lists the related rows after its list items", f").\n\n{STUB_RELATED}\n" in package,
           package[-400:])  # fmt: skip
+    head = package_head("plan", ("plan", "analysis", "decision"))
+    check("plan-package's package binds the plan, the analysis and the decision from its third line",
+          package.startswith(head), package[:400])  # fmt: skip
+    check("plan-package republishes the analysis from its result record", "publish 1 analysis.result.json\n" in log,
+          log[-400:])  # fmt: skip
+
+
+def package_head(kind: str, kinds: tuple) -> str:
+    """The first lines of a package of `kind` whose binding list holds `kinds`, each from a stub binding line."""
+    entries = "".join(f"{k} {STUB_SHA} 9\n" for k in kinds)
+    label = kind.capitalize()
+    return f"<!-- mintswarm: {kind} approval package -->\n{label} sha256: {STUB_SHA}\n<!-- mintswarm: bindings\n{entries}-->\n\n## "
+
+
+def test_plan_package_needs_the_analysis_record(tmp: Path):
+    """plan-package.sh fails on a job without the analysis record, before it publishes or posts anything."""
+    repo, job, stub, assessment = plan_job(tmp)
+    (job / "inputs" / "artefacts" / "analysis.result.json").unlink()
+    note = write(tmp, "note.md", "- **Size:** S.\n")
+    script = repo / ".claude" / "skills" / "msw-plan-package" / "plan-package.sh"
+    done, log = stub_run(f'bash "{script}" 1 x "{assessment}" "{note}"', stub, tmp)
+    ok = done.returncode == 2 and facts(stub) == [] and (stub / "comments.md").read_text() == ""
+    ok = ok and not any(line.startswith(("publish", "comment", "record", "plan-publish")) for line in log.splitlines())
+    check("plan-package without the analysis record fails before any publish or comment", ok,
+          f"exit {done.returncode}, calls {facts(stub)}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
 
 def test_judged_plan_facts(tmp: Path):
@@ -1942,6 +1981,7 @@ def test_judged_decomposition_facts(tmp: Path):
         repo, job, stub = stubbed(sub)
         (job / "inputs" / "artefacts").mkdir()
         (job / "inputs" / "artefacts" / "decomposition.md").write_text(decomposition_text(related=[]))
+        write(job / "inputs" / "artefacts", "analysis.result.json", {"status": "complete"})
         (job / "inputs" / "issue.md").write_text("# x\n")
         children = repo / ".claude" / "skills" / "msw-judged-decomposition" / "file-children.py"
         children.write_text("import os\nimport sys\n\nprint('filed', os.environ.get('MSW_TOKEN'))\n"
@@ -1962,7 +2002,10 @@ def test_judged_decomposition_facts(tmp: Path):
              "--outcome", "decomposed", "--end", "2026-12-03T11:00:00Z"],
         ]  # fmt: skip
         ok = calls == want and "filed stub-token" in done.stdout and log.endswith("state 1 implementing\n")
-        ok = ok and f"confidence of at least 80.\n\n{STUB_RELATED}\n\n## Commands" in (stub / "comments.md").read_text()
+        posted = (stub / "comments.md").read_text()
+        ok = ok and f"confidence of at least 80.\n\n{STUB_RELATED}\n\n## Commands" in posted
+        ok = ok and posted.startswith(package_head("decomposition", ("decomposition", "analysis")))
+        ok = ok and f"- Decomposition sha256: {STUB_SHA}\n" in log
         if filed == "0":
             ok = ok and done.returncode == 0
         else:
@@ -1977,6 +2020,7 @@ def test_judged_decomposition_related_stop(tmp: Path):
     (job / "inputs" / "artefacts").mkdir()
     text = decomposition_text(related=related_rows(("#12", "duplicate")))
     (job / "inputs" / "artefacts" / "decomposition.md").write_text(text)
+    write(job / "inputs" / "artefacts", "analysis.result.json", {"status": "complete"})
     (job / "inputs" / "issue.md").write_text("# x\n")
     assessment = write(tmp, "assessment.md", ASSESSMENT)
     script = repo / ".claude" / "skills" / "msw-judged-decomposition" / "judged-decomposition.sh"
@@ -1984,6 +2028,21 @@ def test_judged_decomposition_related_stop(tmp: Path):
     ok = done.returncode == 1 and refused(done) == "related-stop" and facts(stub) == []
     ok = ok and not any(line.startswith(("comment", "publish", "record", "state")) for line in log.splitlines())
     check("judged-decomposition on a duplicate row refuses related-stop, posting nothing", ok,
+          f"exit {done.returncode}, calls {facts(stub)}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+
+
+def test_judged_decomposition_needs_the_analysis_record(tmp: Path):
+    """judged-decomposition.sh fails on a job without the analysis record, before the floor or any publish."""
+    repo, job, stub = stubbed(tmp)
+    (job / "inputs" / "artefacts").mkdir()
+    (job / "inputs" / "artefacts" / "decomposition.md").write_text(decomposition_text(related=[]))
+    (job / "inputs" / "issue.md").write_text("# x\n")
+    assessment = write(tmp, "assessment.md", ASSESSMENT)
+    script = repo / ".claude" / "skills" / "msw-judged-decomposition" / "judged-decomposition.sh"
+    done, log = stub_run(f'bash "{script}" 1 x "{assessment}"', stub, tmp, MSW_RUST_BIN=show_binary(tmp))
+    ok = done.returncode == 2 and facts(stub) == [] and (stub / "comments.md").read_text() == ""
+    ok = ok and not any(line.startswith(("comment", "publish", "record", "state")) for line in log.splitlines())
+    check("judged-decomposition without the analysis record fails before any publish or comment", ok,
           f"exit {done.returncode}, calls {facts(stub)}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
 
@@ -2143,9 +2202,11 @@ def main() -> int:
             test_land_review_pages,
             test_file_children,
             test_plan_package_facts,
+            test_plan_package_needs_the_analysis_record,
             test_judged_plan_facts,
             test_judged_decomposition_facts,
             test_judged_decomposition_related_stop,
+            test_judged_decomposition_needs_the_analysis_record,
             test_judged_land_facts,
             test_judged_land_needs_the_landing_record_binding,
         ):

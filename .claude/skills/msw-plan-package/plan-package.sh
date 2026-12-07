@@ -7,6 +7,10 @@
 #   state and `awaiting approval`.
 #   --widened publishes the edited plan as the next plan round and refreshes the held copy landing
 #   reads.
+#   The package's second line takes the plan's sha256 from the plan's binding line, and its
+#   binding list, from the third line, holds the plan's, the analysis's and the decision's binding
+#   lines; the analysis is published again from inputs/artefacts/analysis.result.json, which
+#   reuses its round. A job without that record fails before anything is published or posted.
 #   Last, it records the package's decision_requested (plan_approval) with msw_fact, and exits 1
 #   (fact-not-recorded) after every tracker write when it was not recorded.
 # Refuses document-invalid, no-job-dir.
@@ -24,6 +28,7 @@ if [ "$#" -eq 5 ]; then
     widened=1
 fi
 job="$(msw_job_dir "$issue" "$slug")"
+[ -f "$job/inputs/artefacts/analysis.result.json" ] || msw_fail "no inputs/artefacts/analysis.result.json in the job"
 base="$(msw_job_base "$job")"
 plan_decide "$issue" "$slug" "$assessment"
 if [ -n "${widened:-}" ] && [ -d "$job/held/artefacts" ]; then
@@ -35,12 +40,16 @@ IFS='|' read -r confidence _ why < <(python3 -I "$package" band "$job/outputs/as
 hits="$(python3 -I "$package" hits "$job/outputs/floor-run1.json")"
 read -r mode decision < <(python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["mode"], d["decision"])' \
     "$job/outputs/decision.json")
-sha="$(shasum -a 256 "$job/inputs/artefacts/plan.md" | cut -c1-64)"
+analysis="$(msw_publish "$issue" "$job/inputs/artefacts/analysis.result.json")" ||
+    msw_fail "the analysis artefact was not published"
+sha="$(printf '%s\n' "$PLAN_BINDING" | awk '{ print $2 }')"
 related="$(cd "$MSW_ROOT" && msw_tool frontmatter render "$job/inputs/artefacts/plan.md" --key related)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 {
-    printf '<!-- mintswarm: plan approval package -->\nPlan sha256: %s\n\n' "$sha"
+    printf '<!-- mintswarm: plan approval package -->\nPlan sha256: %s\n' "$sha"
+    msw_binding_list "$PLAN_BINDING" "$analysis" "$DECISION_BINDING" || msw_fail "a binding line has no four fields"
+    printf '\n'
     printf '## Approval package: plan\n\n- **[TL;DR](%s)** · **[Plan](%s)**\n' "$TLDR_URL" "$PLAN_URL"
     cat "$note"
     printf -- '- **Floor:** %s.\n- **Confidence: %s** ([Plan assessment](%s)): %s\n' "$hits" "$confidence" "$ASSESSMENT_URL" "$why"

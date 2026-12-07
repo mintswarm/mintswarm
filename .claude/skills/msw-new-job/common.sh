@@ -248,6 +248,21 @@ msw_binding_url() {
     esac
 }
 
+# msw_binding_list LINE...: the binding list an approval package holds from its third line: the
+# opener, the kind, sha256 and artefact number of each binding line, and the closer; fails on a
+# line that does not have four fields.
+msw_binding_list() {
+    local line
+    for line in "$@"; do
+        [ "$(printf '%s\n' "$line" | awk '{ print NF }')" = 4 ] || return 1
+    done
+    printf '<!-- mintswarm: bindings\n'
+    for line in "$@"; do
+        printf '%s\n' "$line" | awk '{ print $1, $2, $3 }'
+    done
+    printf -- '-->\n'
+}
+
 # msw_artefact_name KIND ISSUE ROUND: the name a KIND artefact of ISSUE carries at ROUND, from tool
 # artefact-name built at the work branch.
 msw_artefact_name() {

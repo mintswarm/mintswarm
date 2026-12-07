@@ -16,7 +16,8 @@
 # The assess harness and model are what the session ran assess on: MSW_ASSESS_HARNESS and
 # MSW_ASSESS_MODEL, or the configured ones at the job base. Both functions set the URLs they
 # learn: PLAN_URL, ASSESSMENT_URL, DECISION_URL, SHADOW_URL and TLDR_URL, each from the binding
-# line the publish helper prints.
+# line the publish helper prints, and keep the plan's and the decision's binding lines whole as
+# PLAN_BINDING and DECISION_BINDING, for the package's binding list.
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
 
@@ -30,8 +31,8 @@ plan_decide() {
     [ -n "$components" ] || msw_fail "inputs/issue.md names no components"
     msw_save_document "$assessment" "$job/outputs/assessment.md"
     msw_fetch
-    binding="$(msw_publish "$issue" "$job/inputs/artefacts/plan.result.json")" || msw_fail "the plan artefact was not published"
-    PLAN_URL="$(msw_binding_url "$binding")" || msw_fail "the publish helper printed no binding: $binding"
+    PLAN_BINDING="$(msw_publish "$issue" "$job/inputs/artefacts/plan.result.json")" || msw_fail "the plan artefact was not published"
+    PLAN_URL="$(msw_binding_url "$PLAN_BINDING")" || msw_fail "the publish helper printed no binding: $PLAN_BINDING"
     binding="$(msw_publish "$issue" "$job/outputs/assessment.result.json")" ||
         msw_fail "the assessment artefact was not published"
     ASSESSMENT_URL="$(msw_binding_url "$binding")" || msw_fail "the publish helper printed no binding: $binding"
@@ -50,13 +51,13 @@ plan_decide() {
 }
 
 plan_publish() {
-    local issue="$1" slug="$2" job base band tmp binding
+    local issue="$1" slug="$2" job base band tmp
     job="$(msw_job_dir "$issue" "$slug")"
     base="$(msw_job_base "$job")"
     tmp="$(mktemp -d)"
-    binding="$(msw_publish_kind "$issue" decision "$job/outputs/decision.json")" ||
+    DECISION_BINDING="$(msw_publish_kind "$issue" decision "$job/outputs/decision.json")" ||
         msw_fail "the decision artefact was not published"
-    DECISION_URL="$(msw_binding_url "$binding")" || msw_fail "the publish helper printed no binding: $binding"
+    DECISION_URL="$(msw_binding_url "$DECISION_BINDING")" || msw_fail "the publish helper printed no binding: $DECISION_BINDING"
     {
         cat "$job/outputs/decision.out"
         printf '\nArtifacts: [Plan](%s), [Plan assessment](%s), [Plan approval decision](%s).\n' \
