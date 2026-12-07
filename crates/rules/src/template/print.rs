@@ -18,13 +18,17 @@ fn write_failed(_: std::fmt::Error) -> Error {
 }
 
 /// The formatter: the safe mark is ignored, an undefined value prints `[undefined]` under
-/// `Show` and is refused under `Fail`, an array, dictionary or artefact prints as its escaped
+/// `Show` and empty text under `Fail`, an array, dictionary or artefact prints as its escaped
 /// compact JSON, and any other value prints as the engine displays it.
 pub(crate) fn format(missing: Missing, out: &mut Output<'_>, value: &Value) -> Result<(), Error> {
     if value.is_undefined() {
         return match missing {
             Missing::Show => out.write_str(UNDEFINED).map_err(write_failed),
-            Missing::Fail => Err(undefined_error()),
+            // Under `Strict` the engine refuses every missing value printed directly before
+            // the formatter runs, and lets through only its silent undefined: the value of an
+            // inline `if` with no `else` whose test is false. Jinja prints that as empty text,
+            // and no data is missing, so it prints nothing here.
+            Missing::Fail => Ok(()),
         };
     }
     if is_structure(value) {

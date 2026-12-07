@@ -427,3 +427,28 @@ fn a_null_language_writes_no_info_string() {
         );
     }
 }
+
+// An inline `if` with no `else`.
+
+const INLINE_IF: &str = r#"{% for i in [1, 2] %}{{ i }}{{ "," if not loop.last }}{% endfor %}"#;
+
+#[test]
+fn an_inline_if_without_else_prints_nothing_under_fail() {
+    let data = with("x", json!({"a": 1}));
+    assert_eq!(render(INLINE_IF, &data, Missing::Fail), "1,2");
+    for source in ["{{ m }}", "{{ m.x }}", "{{ x.b }}", "{{ [m, 1] }}"] {
+        assert_eq!(
+            class(source, &data, Missing::Fail),
+            FaultClass::MissingValue,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn an_inline_if_without_else_prints_undefined_under_show() {
+    let none = BTreeMap::new();
+    assert_eq!(render(INLINE_IF, &none, Missing::Show), "1,2[undefined]");
+    let with_else = r#"{% for i in [1, 2] %}{{ i }}{{ "," if not loop.last else "" }}{% endfor %}"#;
+    assert_eq!(render(with_else, &none, Missing::Show), "1,2");
+}

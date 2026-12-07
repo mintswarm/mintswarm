@@ -10,7 +10,9 @@
 //! - the `raw`, `prose` and `code` filters decode a value, give an artefact's body, and
 //!   write a value in a fenced block;
 //! - a missing value prints `[undefined]` under [`Missing::Show`] and fails under
-//!   [`Missing::Fail`];
+//!   [`Missing::Fail`]. The engine does not tell a missing value apart from the value of an
+//!   inline `if` with no `else` whose test is false, so under `Show` that prints `[undefined]`
+//!   too; templates write `{{ x if c else "" }}`. Under `Fail` it prints empty text;
 //! - faults are classed by the innermost engine error and never quote the data.
 //!
 //! Includes, imports and `extends` resolve inside the set: a name starting with `@` is a full
@@ -34,7 +36,8 @@ pub use path::ValuePath;
 /// What a missing value does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Missing {
-    /// It prints `[undefined]`.
+    /// It prints `[undefined]`. So does an inline `if` with no `else` whose test is false,
+    /// which the engine cannot tell apart from a missing value; templates write `else ""`.
     #[default]
     Show,
     /// The render fails with `missing_value`.
