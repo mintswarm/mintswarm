@@ -92,6 +92,7 @@ mod key_store;
 mod labels;
 mod limit;
 mod merges;
+mod pull_commits;
 mod pull_state;
 mod pull_writes;
 mod pulls;
@@ -127,6 +128,9 @@ pub use limit::{CONTENT_PER_HOUR, CONTENT_PER_MINUTE, ContentLimiter};
 pub use merges::{MergeClient, MergeError};
 pub use mintswarm_domain::retry::{Exhausted, Failure, RetryPolicy};
 pub use mintswarm_domain::tracker::{KindSource, Kinds};
+pub use pull_commits::{
+    Account, CommitIdentity, MAX_PR_COMMITS, PullCommit, PullCommitReads, PullCommits,
+};
 pub use pull_state::{PullStateWrites, ReopenOutcome};
 pub use pull_writes::{OpenedPull, PullWriteError, PullWrites};
 pub use pulls::{PullState, PullSummary};

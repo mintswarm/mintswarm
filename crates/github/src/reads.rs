@@ -285,6 +285,20 @@ impl GitHubReads {
         })
     }
 
+    /// Reads of `owner/repo` for a client of one call family, which maps no issue and marks no
+    /// comment: no kind names, no trusted logins and an empty bot login. It shares the paging,
+    /// the ETag cache and the retry layer of [`GitHubReads::new`].
+    pub(crate) fn plain(api_base: &str, owner: &str, repo: &str) -> Result<Self, ClientError> {
+        Self::new(
+            api_base,
+            owner,
+            repo,
+            Kinds::issue_types([]),
+            Vec::new(),
+            Login(String::new()),
+        )
+    }
+
     /// The reads retrying with `policy` in place of the default.
     #[must_use]
     pub fn with_retry(mut self, policy: RetryPolicy) -> Self {
