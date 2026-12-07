@@ -1,0 +1,723 @@
+//! The relaxed development `RunnerService` on a loopback port, driven through a tonic client as
+//! the runner daemon drives it: the empty `Register`, the default `Authenticate` and the
+//! headerless `Connect`, each answer passing the runner's receive check; and the credential
+//! handler's grants and refusals, minted through a real `TokenClient` against a scripted
+//! GitHub on loopback, with no token in any captured span or event.
+// Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
+#![cfg(test)]
+
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use mintswarm_core::mint::MintError;
+use mintswarm_core::runner_service::{
+    BeeTokens, DEVELOPMENT_AUDIENCE, DevelopmentRunnerService, serve_grpc,
+};
+use mintswarm_core::testing::project::{parts, repo_key};
+use mintswarm_domain::hosting::Host;
+use mintswarm_domain::ids::{InstallationId, RepoKey};
+use mintswarm_domain::project::{AppRole, Installation, ProjectParts, ProjectRecord};
+use mintswarm_domain::tracker::Login;
+use mintswarm_github::test_fixtures::responder::Responder;
+use mintswarm_github::{Clock, KeyStoreError, RetryPolicy, SecretBytes, TokenClient};
+use mintswarm_proto::check::Receive;
+use mintswarm_proto::runner::v1::runner_service_client::RunnerServiceClient;
+use mintswarm_proto::runner::v1::{
+    AuthenticateRequest, AuthenticateResponse, Claim, ConnectRequest, ConnectResponse,
+    CredentialDenialReason, CredentialRequest, CredentialTarget, FetchBinding, Goodbye,
+    GoodbyeReason, Heartbeat, Hello, LoadSummary, MemoryStoreTarget, OpenPullRequestBinding,
+    PushBinding, RegisterRequest, RunnerMode, RunnerState, StatBlobsRequest, claim_result,
+    connect_request, connect_response, credential_request, credential_response, credential_target,
+    hello_ack,
+};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot};
+use tonic::Code;
+use tonic::codegen::tokio_stream::wrappers::UnboundedReceiverStream;
+use tonic::transport::{Channel, Endpoint};
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Metadata, Subscriber};
+
+const PROJECT: &str = "widgets";
+const CODE: &str = "acme/widgets";
+const STORE: &str = "acme/memories";
+const BEE: i64 = 4242;
+const KEEPER: i64 = 4343;
+const UNROLED: i64 = 4444;
+const EXPIRES_AT: &str = "2027-01-15T09:00:00Z";
+const NOW: u64 = 1_800_000_000;
+const WAIT: Duration = Duration::from_secs(10);
+
+// ---------------------------------------------------------------------------------------------
+// A capturing subscriber.
+
+/// Every span and event, at every level: one line each, and each span's fields by its name.
+#[derive(Clone, Default)]
+struct Capture {
+    lines: Arc<Mutex<Vec<String>>>,
+    /// Each span's name and the names of the fields it recorded, by its id.
+    spans: Arc<Mutex<Vec<SpanFields>>>,
+}
+
+/// A span's name and the names of the fields it recorded.
+type SpanFields = (String, Vec<String>);
+
+impl Capture {
+    fn lines(&self) -> Vec<String> {
+        self.lines.lock().unwrap().clone()
+    }
+
+    /// The field names each span named `name` recorded, one list per span.
+    fn span_fields(&self, name: &str) -> Vec<Vec<String>> {
+        self.spans
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(span, _)| span == name)
+            .map(|(_, fields)| fields.clone())
+            .collect()
+    }
+}
+
+/// A line of `name=value` pairs, and the names of its non-empty fields.
+#[derive(Default)]
+struct Line {
+    text: String,
+    names: Vec<String>,
+}
+
+impl Visit for Line {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        self.text.push_str(&format!(" {}={value:?}", field.name()));
+        self.names.push(field.name().to_owned());
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.text.push_str(&format!(" {}={value}", field.name()));
+        self.names.push(field.name().to_owned());
+    }
+}
+
+impl Subscriber for Capture {
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        true
+    }
+
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::TRACE)
+    }
+
+    fn new_span(&self, span: &Attributes<'_>) -> Id {
+        let mut line = Line::default();
+        span.record(&mut line);
+        let name = span.metadata().name().to_owned();
+        self.lines
+            .lock()
+            .unwrap()
+            .push(format!("span {name}{}", line.text));
+        let mut spans = self.spans.lock().unwrap();
+        spans.push((name, line.names));
+        Id::from_u64(spans.len() as u64)
+    }
+
+    fn record(&self, id: &Id, values: &Record<'_>) {
+        let mut line = Line::default();
+        values.record(&mut line);
+        self.lines
+            .lock()
+            .unwrap()
+            .push(format!("record{}", line.text));
+        let index = usize::try_from(id.into_u64()).unwrap() - 1;
+        if let Some((_, fields)) = self.spans.lock().unwrap().get_mut(index) {
+            fields.extend(line.names);
+        }
+    }
+
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        let mut line = Line::default();
+        event.record(&mut line);
+        self.lines.lock().unwrap().push(format!(
+            "event {} {}{}",
+            event.metadata().level(),
+            event.metadata().target(),
+            line.text
+        ));
+    }
+
+    fn enter(&self, _: &Id) {}
+
+    fn exit(&self, _: &Id) {}
+}
+
+/// The capturing subscriber, installed as the global default before any test here logs.
+fn capture() -> &'static Capture {
+    static CAPTURE: OnceLock<Capture> = OnceLock::new();
+    CAPTURE.get_or_init(|| {
+        let capture = Capture::default();
+        tracing::subscriber::set_global_default(capture.clone())
+            .expect("no other subscriber is installed in this test binary");
+        capture
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// The record, the scripted GitHub and the running service.
+
+/// A throwaway 2048-bit RSA private key in PEM, generated with `openssl` once per test binary.
+fn private_key() -> &'static [u8] {
+    static KEY: OnceLock<Vec<u8>> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join("development-runner")
+            .join(std::process::id().to_string());
+        std::fs::create_dir_all(&dir).expect("the key directory is created");
+        let path = dir.join("private.pem");
+        let status = Command::new("openssl")
+            .args(["genrsa", "-out"])
+            .arg(&path)
+            .arg("2048")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("openssl is needed on PATH to generate the test key, and is missing");
+        assert!(status.success(), "openssl genrsa failed");
+        let key = std::fs::read(&path).expect("the private key reads");
+        let _ = std::fs::remove_dir_all(&dir);
+        key
+    })
+}
+
+fn installation(id: i64, role: Option<AppRole>) -> Installation {
+    Installation {
+        host: Host::Github,
+        id: InstallationId(id),
+        account: Login("acme".to_owned()),
+        role,
+    }
+}
+
+/// The project's parts: one code repository, a memory store on its own repository whose
+/// installation is `store_installation`, and a bee, a keeper and an unroled installation.
+fn project_parts(store_installation: Option<i64>) -> ProjectParts {
+    let mut parts = parts(PROJECT, &[(CODE, "main")], CODE);
+    parts.installations = vec![
+        installation(BEE, Some(AppRole::Bee)),
+        installation(KEEPER, Some(AppRole::Keeper)),
+        installation(UNROLED, None),
+    ];
+    parts.memories.repository = STORE.to_owned();
+    parts.memories.installation_id = store_installation.map(InstallationId);
+    parts
+}
+
+fn project(store_installation: Option<i64>) -> ProjectRecord {
+    ProjectRecord::new(project_parts(store_installation)).expect("a valid project record")
+}
+
+/// A bee token client on the scripted GitHub `github`, one attempt per request.
+fn bee_client(github: &Responder) -> TokenClient {
+    TokenClient::with_app_key(
+        github.base.clone(),
+        1,
+        SecretBytes::new(private_key().to_vec()),
+        Clock::from_fn(|| NOW),
+    )
+    .unwrap()
+    .with_retry(RetryPolicy {
+        attempts: 1,
+        ..RetryPolicy::default()
+    })
+}
+
+/// The bee tokens of [`bee_client`].
+fn ready(github: &Responder) -> BeeTokens {
+    BeeTokens::Ready(Box::new(bee_client(github)))
+}
+
+/// Scripts one access_tokens reply for `token` on the memory store's repository, granting
+/// `permission` and `metadata: read`.
+fn script_grant(github: &Responder, token: &str, permission: (&str, &str)) {
+    let (name, level) = permission;
+    github.reply(
+        201,
+        format!(
+            r#"{{"token": "{token}", "expires_at": "{EXPIRES_AT}",
+                "repositories": [{{"full_name": "{STORE}"}}],
+                "permissions": {{"{name}": "{level}", "metadata": "read"}}}}"#
+        ),
+    );
+}
+
+/// A running service and its client; the service stops when this is dropped.
+struct Running {
+    client: RunnerServiceClient<Channel>,
+    _stop: oneshot::Sender<()>,
+}
+
+async fn start(record: ProjectRecord, tokens: BeeTokens) -> Running {
+    capture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let service = DevelopmentRunnerService::new(record, tokens);
+    tokio::spawn(serve_grpc(listener, service, async {
+        let _ = stopped.await;
+    }));
+    let channel = Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    Running {
+        client: RunnerServiceClient::new(channel),
+        _stop: stop,
+    }
+}
+
+/// A headerless `Connect` stream: its sender and its responses.
+struct Stream {
+    out: mpsc::UnboundedSender<ConnectRequest>,
+    inbound: tonic::Streaming<ConnectResponse>,
+}
+
+impl Stream {
+    async fn open(running: &mut Running) -> Self {
+        let (out, requests) = mpsc::unbounded_channel();
+        let inbound = running
+            .client
+            .connect(UnboundedReceiverStream::new(requests))
+            .await
+            .expect("a headerless Connect is accepted")
+            .into_inner();
+        Self { out, inbound }
+    }
+
+    fn send(&self, body: connect_request::Body) {
+        self.out
+            .send(ConnectRequest { body: Some(body) })
+            .expect("the stream is open");
+    }
+
+    /// The next response, checked as the runner checks it.
+    async fn next(&mut self) -> connect_response::Body {
+        let response = tokio::time::timeout(WAIT, self.inbound.message())
+            .await
+            .expect("the plane answers in time")
+            .expect("the stream does not fail")
+            .expect("the stream does not end");
+        response
+            .receive()
+            .expect("the answer passes the runner's receive check")
+            .body
+            .expect("the answer has a body")
+    }
+
+    /// Opens a stream and sends the daemon's observer `Hello`, which is accepted.
+    async fn accepted(running: &mut Running) -> Self {
+        let mut stream = Self::open(running).await;
+        stream.send(connect_request::Body::Hello(hello()));
+        match stream.next().await {
+            connect_response::Body::HelloAck(ack) => {
+                assert!(matches!(ack.result, Some(hello_ack::Result::Accepted(_))));
+            }
+            other => panic!("not a HelloAck: {other:?}"),
+        }
+        stream
+    }
+}
+
+/// The observer `Hello` the runner daemon opens every stream with.
+fn hello() -> Hello {
+    Hello {
+        runner_version: "0.1.0".to_owned(),
+        protocol_minor: 0,
+        outbox_epoch: "epoch-1".to_owned(),
+        mode: RunnerMode::Observer.into(),
+        workers_total: 1,
+        host: "localhost".to_owned(),
+        os: "macos".to_owned(),
+        arch: "aarch64".to_owned(),
+        ..Hello::default()
+    }
+}
+
+/// The periodic `Heartbeat` the runner daemon sends: online, its one worker free.
+fn heartbeat() -> Heartbeat {
+    Heartbeat {
+        state: RunnerState::Online.into(),
+        workers_free: 1,
+        workers_total: 1,
+        load: Some(LoadSummary::default()),
+        capabilities_digest: "0".repeat(64),
+        ..Heartbeat::default()
+    }
+}
+
+fn memory_store() -> CredentialTarget {
+    CredentialTarget {
+        place: Some(credential_target::Place::MemoryStore(MemoryStoreTarget {})),
+    }
+}
+
+fn repo_target(key: &str) -> CredentialTarget {
+    CredentialTarget {
+        place: Some(credential_target::Place::RepoKey(key.to_owned())),
+    }
+}
+
+const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn fetch() -> credential_request::Binding {
+    credential_request::Binding::Fetch(FetchBinding {})
+}
+
+fn push() -> credential_request::Binding {
+    credential_request::Binding::Push(PushBinding {
+        branch: "mintswarm-memories".to_owned(),
+        commit: COMMIT.to_owned(),
+        expected_remote_head: None,
+        changes_bundle_sha256: "ab".repeat(32),
+    })
+}
+
+fn open_pull_request() -> credential_request::Binding {
+    credential_request::Binding::OpenPullRequest(OpenPullRequestBinding {
+        head_branch: "memory-change".to_owned(),
+        base_branch: "mintswarm-memories".to_owned(),
+        head_commit: COMMIT.to_owned(),
+    })
+}
+
+/// Asks for a credential on `stream` and returns its answer's result.
+async fn request(
+    stream: &mut Stream,
+    request_id: &str,
+    target: CredentialTarget,
+    binding: credential_request::Binding,
+) -> credential_response::Result {
+    stream.send(connect_request::Body::CredentialRequest(
+        CredentialRequest {
+            request_id: request_id.to_owned(),
+            target: Some(target),
+            fence: None,
+            binding: Some(binding),
+        },
+    ));
+    match stream.next().await {
+        connect_response::Body::CredentialResponse(response) => {
+            assert_eq!(response.request_id, request_id);
+            response.result.expect("a result")
+        }
+        other => panic!("not a CredentialResponse: {other:?}"),
+    }
+}
+
+/// The reason of a refusal, or a panic on a grant.
+fn denied(result: credential_response::Result) -> CredentialDenialReason {
+    match result {
+        credential_response::Result::Denied(denied) => {
+            CredentialDenialReason::try_from(denied.reason).expect("a known reason")
+        }
+        credential_response::Result::Credential(_) => panic!("granted, not refused"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The handshake.
+
+#[tokio::test]
+async fn an_empty_register_answers_the_projects_repositories_and_memory_store() {
+    let mut running = start(
+        project(Some(BEE)),
+        BeeTokens::Unavailable(MintError::KeyEnv(KeyStoreError::NoHome)),
+    )
+    .await;
+    let first = running
+        .client
+        .register(RegisterRequest::default())
+        .await
+        .expect("an empty Register is accepted")
+        .into_inner()
+        .receive()
+        .expect("the answer passes the runner's receive check");
+    assert!(first.runner_id.starts_with("dev-"), "{}", first.runner_id);
+    assert_eq!(first.project, PROJECT);
+    assert_eq!(first.audience, DEVELOPMENT_AUDIENCE);
+    assert!(first.default_tags.is_empty());
+    assert_eq!(first.repositories.len(), 1);
+    assert_eq!(first.repositories[0].repo_key, repo_key(CODE));
+    assert_eq!(
+        first.repositories[0].remote,
+        "https://github.com/acme/widgets.git"
+    );
+    assert_eq!(first.repositories[0].work_branch, "main");
+    let store = first.memory_store.expect("the memory store");
+    assert_eq!(store.remote, "https://github.com/acme/memories.git");
+    assert_eq!(store.branch, "mintswarm-memories");
+
+    let second = running
+        .client
+        .register(RegisterRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(second.runner_id, first.runner_id, "each id is fresh");
+}
+
+#[tokio::test]
+async fn a_default_authenticate_is_answered_by_default() {
+    let mut running = start(
+        project(Some(BEE)),
+        BeeTokens::Unavailable(MintError::KeyEnv(KeyStoreError::NoHome)),
+    )
+    .await;
+    let answer = running
+        .client
+        .authenticate(AuthenticateRequest::default())
+        .await
+        .expect("a default Authenticate is accepted")
+        .into_inner();
+    assert_eq!(answer, AuthenticateResponse::default());
+}
+
+#[tokio::test]
+async fn a_headerless_connect_hello_is_accepted_with_the_repositories_and_memory_store() {
+    let mut running = start(
+        project(Some(BEE)),
+        BeeTokens::Unavailable(MintError::KeyEnv(KeyStoreError::NoHome)),
+    )
+    .await;
+    let mut stream = Stream::open(&mut running).await;
+    stream.send(connect_request::Body::Hello(hello()));
+    let accepted = match stream.next().await {
+        connect_response::Body::HelloAck(ack) => match ack.result {
+            Some(hello_ack::Result::Accepted(accepted)) => accepted,
+            other => panic!("not accepted: {other:?}"),
+        },
+        other => panic!("not a HelloAck: {other:?}"),
+    };
+    assert_eq!(accepted.acked_seq, 0);
+    assert_eq!(accepted.repositories.len(), 1);
+    assert_eq!(accepted.repositories[0].repo_key, repo_key(CODE));
+    assert_eq!(
+        accepted.memory_store.expect("the memory store").remote,
+        "https://github.com/acme/memories.git"
+    );
+
+    stream.send(connect_request::Body::Heartbeat(heartbeat()));
+    match stream.next().await {
+        connect_response::Body::HeartbeatAck(ack) => assert!(ack.leases.is_empty()),
+        other => panic!("not a HeartbeatAck: {other:?}"),
+    }
+    stream.send(connect_request::Body::Claim(Claim {
+        request_id: "c1".to_owned(),
+        slots: 1,
+    }));
+    match stream.next().await {
+        connect_response::Body::ClaimResult(result) => {
+            assert_eq!(result.request_id, "c1");
+            assert!(matches!(
+                result.result,
+                Some(claim_result::Result::NoWork(_))
+            ));
+        }
+        other => panic!("not a ClaimResult: {other:?}"),
+    }
+    stream.send(connect_request::Body::Goodbye(Goodbye {
+        reason: GoodbyeReason::Drained.into(),
+    }));
+    let end = tokio::time::timeout(WAIT, stream.inbound.message())
+        .await
+        .expect("the stream ends in time");
+    assert!(matches!(end, Ok(None)), "{end:?}");
+}
+
+#[tokio::test]
+async fn a_first_message_that_is_not_hello_ends_the_stream() {
+    let mut running = start(
+        project(Some(BEE)),
+        BeeTokens::Unavailable(MintError::KeyEnv(KeyStoreError::NoHome)),
+    )
+    .await;
+    let mut stream = Stream::open(&mut running).await;
+    stream.send(connect_request::Body::Heartbeat(heartbeat()));
+    let status = tokio::time::timeout(WAIT, stream.inbound.message())
+        .await
+        .expect("the plane answers in time")
+        .expect_err("the stream fails");
+    assert_eq!(status.code(), Code::FailedPrecondition);
+}
+
+#[tokio::test]
+async fn the_blob_calls_are_unimplemented() {
+    let mut running = start(
+        project(Some(BEE)),
+        BeeTokens::Unavailable(MintError::KeyEnv(KeyStoreError::NoHome)),
+    )
+    .await;
+    let status = running
+        .client
+        .stat_blobs(StatBlobsRequest::default())
+        .await
+        .expect_err("StatBlobs is refused");
+    assert_eq!(status.code(), Code::Unimplemented);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Credentials.
+
+#[tokio::test]
+async fn a_memory_store_request_is_granted_narrowed_to_each_intention() {
+    let github = Responder::start().await;
+    let mut running = start(project(Some(BEE)), ready(&github)).await;
+    let mut stream = Stream::accepted(&mut running).await;
+    let cases = [
+        ("fetch", fetch(), ("contents", "read")),
+        ("push", push(), ("contents", "write")),
+        ("open", open_pull_request(), ("pull_requests", "write")),
+    ];
+    for (index, (id, binding, permission)) in cases.into_iter().enumerate() {
+        let token = format!("ghs_Grant{index}Value0123456789abcdef");
+        script_grant(&github, &token, permission);
+        let credential = match request(&mut stream, id, memory_store(), binding).await {
+            credential_response::Result::Credential(credential) => credential,
+            credential_response::Result::Denied(denied) => panic!("{id} refused: {denied:?}"),
+        };
+        assert_eq!(credential.token.expect("a token").value, token);
+        assert!(credential.expires_at.is_some());
+        let (name, level) = permission;
+        assert_eq!(
+            credential.permissions,
+            [format!("{name}: {level}"), "metadata: read".to_owned()]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+
+        let requests = github.requests();
+        let asked = requests.last().expect("GitHub was asked");
+        assert_eq!(asked.method, "POST");
+        assert_eq!(
+            asked.path,
+            format!("/app/installations/{BEE}/access_tokens")
+        );
+        let body: serde_json::Value = serde_json::from_str(&asked.body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"repositories": ["memories"], "permissions": {name: level}}),
+            "{id}"
+        );
+    }
+    assert_eq!(github.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn keeper_or_no_role_installation_is_refused_with_policy() {
+    for store_installation in [KEEPER, UNROLED] {
+        let github = Responder::start().await;
+        let mut running = start(project(Some(store_installation)), ready(&github)).await;
+        let mut stream = Stream::accepted(&mut running).await;
+        let result = request(&mut stream, "r1", memory_store(), fetch()).await;
+        assert_eq!(
+            denied(result),
+            CredentialDenialReason::Policy,
+            "{store_installation}"
+        );
+        assert!(github.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_known_repo_key_is_refused_with_policy() {
+    let github = Responder::start().await;
+    let mut running = start(project(Some(BEE)), ready(&github)).await;
+    let mut stream = Stream::accepted(&mut running).await;
+    let key = RepoKey::new(repo_key(CODE)).unwrap();
+    let result = request(&mut stream, "r1", repo_target(key.as_str()), fetch()).await;
+    assert_eq!(denied(result), CredentialDenialReason::Policy);
+    assert!(github.requests().is_empty());
+}
+
+#[tokio::test]
+async fn an_unknown_repo_key_gives_unknown_target() {
+    let github = Responder::start().await;
+    let mut running = start(project(Some(BEE)), ready(&github)).await;
+    let mut stream = Stream::accepted(&mut running).await;
+    let result = request(&mut stream, "r1", repo_target("acme--gadgets"), fetch()).await;
+    assert_eq!(denied(result), CredentialDenialReason::UnknownTarget);
+    assert!(github.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_memory_store_without_an_installation_gives_no_installation() {
+    let github = Responder::start().await;
+    let mut running = start(project(None), ready(&github)).await;
+    let mut stream = Stream::accepted(&mut running).await;
+    let result = request(&mut stream, "r1", memory_store(), push()).await;
+    assert_eq!(denied(result), CredentialDenialReason::NoInstallation);
+    assert!(github.requests().is_empty());
+}
+
+#[tokio::test]
+async fn without_a_token_client_the_answer_is_unavailable() {
+    let mut running = start(
+        project(Some(BEE)),
+        BeeTokens::from(Err(MintError::KeyEnv(KeyStoreError::NoHome))),
+    )
+    .await;
+    let mut stream = Stream::accepted(&mut running).await;
+    let result = request(&mut stream, "r1", memory_store(), fetch()).await;
+    assert_eq!(denied(result), CredentialDenialReason::Unavailable);
+}
+
+#[tokio::test]
+async fn a_host_rejection_gives_host_refused() {
+    let github = Responder::start().await;
+    github.reply(422, r#"{"message": "Validation Failed"}"#);
+    let mut running = start(project(Some(BEE)), ready(&github)).await;
+    let mut stream = Stream::accepted(&mut running).await;
+    let result = request(&mut stream, "r1", memory_store(), open_pull_request()).await;
+    assert_eq!(denied(result), CredentialDenialReason::HostRefused);
+    assert_eq!(github.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_granted_request_logs_no_token() {
+    const TOKEN: &str = "ghs_L0ggedNeverSecret0123456789abcdef";
+    let github = Responder::start().await;
+    script_grant(&github, TOKEN, ("contents", "write"));
+    let mut running = start(project(Some(BEE)), ready(&github)).await;
+    let mut stream = Stream::accepted(&mut running).await;
+    let result = request(&mut stream, "r1", memory_store(), push()).await;
+    assert!(matches!(result, credential_response::Result::Credential(_)));
+
+    let capture = capture();
+    let lines = capture.lines();
+    assert!(
+        lines.iter().any(|line| line.starts_with("span credential")),
+        "{lines:#?}"
+    );
+    for line in &lines {
+        assert!(!line.contains(TOKEN), "{line}");
+        assert!(!line.contains("L0ggedNeverSecret"), "{line}");
+    }
+    for fields in capture.span_fields("credential") {
+        let mut fields = fields;
+        fields.sort();
+        assert_eq!(fields, ["intention", "outcome", "target"]);
+    }
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("outcome=\"granted\"") || line.contains("outcome=granted")),
+        "{lines:#?}"
+    );
+}

@@ -1,0 +1,92 @@
+//! The plane's `RunnerService`: the record-to-wire mapping of a project's repositories and
+//! memory store, the credential handler, and the relaxed development service that `serve` hosts
+//! behind the loopback `development_runner` setting.
+//!
+//! # The development service
+//!
+//! [`DevelopmentRunnerService`] serves one project and writes nothing anywhere. It relaxes
+//! runner authentication as the plane's development flag does, so a runner sends its
+//! authentication messages and the plane ignores them:
+//!
+//! - `Register` skips its receive check and answers, whatever the request, with a fresh
+//!   unrecorded `dev-` runner id, the project's id, the audience [`DEVELOPMENT_AUDIENCE`], no
+//!   default tags, and the project's repositories and memory store;
+//! - `Authenticate` skips its receive check and answers a default `AuthenticateResponse`;
+//! - `Connect` reads no `authorization` header. Every message still goes through its receive
+//!   check, and one that fails it, or a first message that is not `Hello`, ends the stream with
+//!   `FAILED_PRECONDITION`. `HelloAccepted` carries the repositories and the memory store, a
+//!   heartbeat is acknowledged with no lease states, a `Claim` gets `NoWork`, a `Reauthenticate`
+//!   gets a far expiry, `Goodbye` ends the stream, and events, capabilities, telemetry and claim
+//!   cancels are ignored;
+//! - `StatBlobs`, `PutBlob` and `GetBlob` answer `UNIMPLEMENTED`.
+//!
+//! # The credential handler
+//!
+//! [`credential::answer`] is permanent: a later authenticated server calls it unchanged. It
+//! resolves the target in the project record, then the target's installation, which must have
+//! the bee role, and mints a token from that installation for the target's repository only,
+//! narrowed to the intention's permissions; see its doc for the order of its refusals.
+
+use std::future::Future;
+
+use mintswarm_domain::hosting::Host;
+use mintswarm_domain::project::ProjectRecord;
+use mintswarm_proto::runner::v1::runner_service_server::{RunnerService, RunnerServiceServer};
+use mintswarm_proto::runner::v1::{MemoryStoreLocation, ProjectRepository};
+use tokio::net::TcpListener;
+use tonic::transport::Server;
+use tonic::transport::server::TcpIncoming;
+
+use crate::watch::GRPC_KEEPALIVE;
+
+pub mod credential;
+pub mod development;
+
+pub use credential::{BeeTokens, answer};
+pub use development::{DEVELOPMENT_AUDIENCE, DevelopmentRunnerService};
+
+/// The remote of the repository `repository` (`owner/name`) on `host`, as the runner clones it:
+/// `https://github.com/<owner/name>.git` on GitHub.
+pub fn remote(host: Host, repository: &str) -> String {
+    match host {
+        Host::Github => format!("https://github.com/{repository}.git"),
+    }
+}
+
+/// The project's code repositories as the runner is told them: one entry per repository, with
+/// its repo key, its remote and its work branch, in the record's order.
+pub fn project_repositories(record: &ProjectRecord) -> Vec<ProjectRepository> {
+    record
+        .repositories()
+        .iter()
+        .map(|repository| ProjectRepository {
+            repo_key: repository.repo_key.as_str().to_owned(),
+            remote: remote(repository.host, &repository.repository),
+            work_branch: repository.setup.work_branch.0.clone(),
+        })
+        .collect()
+}
+
+/// The project's memory store as the runner is told it: its remote and its branch.
+pub fn memory_store_location(record: &ProjectRecord) -> MemoryStoreLocation {
+    let store = record.memories();
+    MemoryStoreLocation {
+        remote: remote(store.host, &store.repository),
+        branch: store.branch.0.clone(),
+    }
+}
+
+/// Serves `service` as gRPC over h2c on `listener`, with an HTTP/2 keepalive of
+/// [`GRPC_KEEPALIVE`], until `shutdown` resolves, and then until the open calls have ended.
+pub async fn serve_grpc<S: RunnerService>(
+    listener: TcpListener,
+    service: S,
+    shutdown: impl Future<Output = ()> + Send,
+) -> Result<(), tonic::transport::Error> {
+    Server::builder()
+        .http2_keepalive_interval(Some(GRPC_KEEPALIVE))
+        .http2_keepalive_timeout(Some(GRPC_KEEPALIVE))
+        .add_service(RunnerServiceServer::new(service))
+        .serve_with_incoming_shutdown(TcpIncoming::from(listener), shutdown)
+        .await
+}
