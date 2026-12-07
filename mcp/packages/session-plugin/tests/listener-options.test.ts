@@ -9,9 +9,11 @@ describe("parseOptions", () => {
   });
 
   it("takes --after and --heartbeat-seconds, in either form", () => {
-    expect(
-      parseOptions(["--plane", plane, "--after", "e.1", "--heartbeat-seconds", "5"]),
-    ).toEqual({ plane, after: "e.1", heartbeatSeconds: 5 });
+    expect(parseOptions(["--plane", plane, "--after", "e.1", "--heartbeat-seconds", "5"])).toEqual({
+      plane,
+      after: "e.1",
+      heartbeatSeconds: 5,
+    });
     expect(parseOptions([`--plane=${plane}`, "--after=e.2", "--heartbeat-seconds=30"])).toEqual({
       plane,
       after: "e.2",
