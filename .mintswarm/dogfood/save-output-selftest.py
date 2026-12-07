@@ -924,7 +924,6 @@ class ReviewLoop(Harness):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(self.saved(), reply[len("````markdown\n") : -len("````\n")])
 
-
     def external_triage(self, verdict):
         """An external triage reply with `verdict` and no point."""
         data = f"verdict: {verdict}\npoints: []\n"
