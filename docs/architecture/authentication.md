@@ -1,6 +1,6 @@
 # Authentication
 
-Logging in to the control plane, its sessions and the GitHub link are defined as contracts in two proto packages. This document describes those contracts as the protos define them; nothing behind them is implemented yet. The reasoning is in the [authentication design on #634](https://github.com/mintswarm/mintswarm/issues/634/artifacts/3), whose sections the proto comments cite as "§n". Enum values are written in lowercase without their prefix: `open_on_github` stands for `AVAILABILITY_STATE_OPEN_ON_GITHUB`.
+Logging in to the control plane, its sessions and the GitHub link are defined as contracts in two proto packages. This document describes those contracts as the protos define them, and the GitHub write calls in `crates/github` that a person's actions use. Planned: the plane side behind the contracts, and the path that makes those calls as a person (`act-write-path`). The reasoning is in the [authentication design on #634](https://github.com/mintswarm/mintswarm/issues/634/artifacts/3), whose sections the proto comments cite as "§n". Enum values are written in lowercase without their prefix: `open_on_github` stands for `AVAILABILITY_STATE_OPEN_ON_GITHUB`.
 
 ## Packages
 
@@ -83,3 +83,20 @@ The CLI and the console MCP link through the `device` case of `BeginLink` (B4). 
 - `SessionGrant { session_id, token, expires_at, idle_limit }`: the session token as a `Secret`, returned once, with its absolute expiry and idle limit. `PollDeviceLogin` and `CompleteLogin` return it.
 - `Session { id, provider, client_kind, host, created_at, last_seen_at, expires_at, idle_limit, interactive, current }`: `host` is the requesting host that the login named, recorded for every login kind, `interactive` is false for token-provider sessions, and `current` marks the caller's own session.
 - `Link { state, login, github_user_id }`: a GitHub link's state and login, never its tokens.
+
+## GitHub writes for a person
+
+These calls in `crates/github` make the label, field and review writes a person's action needs. Each takes its token per call. The permission column is the fine-grained permission a token for the call holds (R12), besides metadata read; the last column says whether GitHub returns an id for the event the write makes (R16).
+
+| Client and call | Endpoint | Permission (R12) | GitHub returns | Event id (R16) |
+| --- | --- | --- | --- | --- |
+| `LabelWrites::add` | `POST /repos/{owner}/{repo}/issues/{number}/labels` | issues write | the item's labels | none |
+| `LabelWrites::remove` | `DELETE /repos/{owner}/{repo}/issues/{number}/labels/{name}` | issues write | the remaining labels | none |
+| `FieldPass::set_field`, field mode, setting a value | `POST /repos/{owner}/{repo}/issues/{number}/issue-field-values` | issues write, as `FieldClient::permissions()` holds | the issue's field values | none |
+| `FieldPass::set_field`, field mode, clearing | `DELETE /repos/{owner}/{repo}/issues/{number}/issue-field-values/{id}` | issues write, as `FieldClient::permissions()` holds | a reply the call does not read | none |
+| `FieldPass::set_field`, labels mode | the label `POST` and `DELETE` above | issues write, as `FieldClient::permissions()` holds | the item's labels | none |
+| `ReviewWrites::submit` | `POST /repos/{owner}/{repo}/pulls/{number}/reviews` | pull requests write | the review | its `id` |
+
+Labels are an issue resource, and a pull request's number is its issue number, so the label calls serve both. GitHub's [labels endpoints](https://docs.github.com/en/rest/issues/labels) accept either issues write or pull requests write, on issues and pull requests alike, so the labels permissions hold issues write. The [reviews endpoints](https://docs.github.com/en/rest/pulls/reviews) take pull requests write.
+
+Label and field writes return no event id in any case, so echo linking matches their events by repository, item, kind, value, user and time window. A review returns its `id`, which links its event directly.
