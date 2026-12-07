@@ -164,12 +164,10 @@ async fn comment_history_by_node_id() {
     );
     assert_eq!(history.created_at, "2026-12-02T09:00:00Z");
     let sent = body(&responder.requests()[0]);
-    assert!(
-        sent["query"]
-            .as_str()
-            .unwrap()
-            .contains("... on IssueComment")
-    );
+    let query = sent["query"].as_str().unwrap();
+    assert!(query.contains("... on IssueComment"));
+    assert!(query.contains("repository { name owner { login } }"));
+    assert!(query.contains("pullRequest { number }"));
     assert_eq!(sent["variables"]["id"], COMMENT_NODE);
 }
 
