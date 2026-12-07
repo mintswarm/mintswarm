@@ -95,16 +95,14 @@ impl CredentialAnswer {
     /// The answer `response` carries; `None` for one with no result.
     fn of(response: &CredentialResponse) -> Option<CredentialAnswer> {
         match response.result.as_ref()? {
-            credential_response::Result::Credential(credential) => {
-                Some(CredentialAnswer::Minted {
-                    token: credential
-                        .token
-                        .as_ref()
-                        .map(|secret| secret.value.clone())
-                        .unwrap_or_default(),
-                    permissions: credential.permissions.clone(),
-                })
-            }
+            credential_response::Result::Credential(credential) => Some(CredentialAnswer::Minted {
+                token: credential
+                    .token
+                    .as_ref()
+                    .map(|secret| secret.value.clone())
+                    .unwrap_or_default(),
+                permissions: credential.permissions.clone(),
+            }),
             credential_response::Result::Denied(denied) => Some(CredentialAnswer::Denied {
                 reason: CredentialDenialReason::try_from(denied.reason)
                     .unwrap_or(CredentialDenialReason::Unspecified),
