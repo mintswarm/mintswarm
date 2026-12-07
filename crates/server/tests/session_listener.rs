@@ -12,7 +12,7 @@
 #![cfg(feature = "listener-interop")]
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -47,14 +47,11 @@ fn loopback() -> SocketAddr {
 /// The bundled listener, which the gate builds before it runs this test.
 fn bundle() -> PathBuf {
     // gate-inputs: none
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let bundle = root
-        .join("..")
-        .join("..")
-        .join("build")
-        .join("mcp")
-        .join("session-plugin")
-        .join("listener.mjs");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("the crate sits two levels below the repository root");
+    let bundle = root.join("build/mcp/session-plugin/listener.mjs");
     assert!(
         bundle.is_file(),
         "the listener bundle {} is missing: build it with `pnpm --dir mcp build`",
