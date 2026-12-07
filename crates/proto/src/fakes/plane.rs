@@ -2,15 +2,15 @@
 //! without TLS, against which runner-side code is tested without the real
 //! plane (design §13, D14).
 //!
-//! [`FakePlane`] seeds the registration tokens, the project, its
-//! repositories and its memory store, and starts the server; [`RunningFakePlane`] gives its URL and
-//! audience, offers the fault hooks and read accessors, and stops it on drop.
-//! All state lives in memory: the registry (registration tokens, runner keys
-//! and the `jti`s seen), the access tokens, a content-addressed blob store
+//! [`FakePlane`] seeds the registration tokens, the project, its repositories
+//! and its memory store, and starts the server; [`RunningFakePlane`] gives its
+//! URL and audience, offers the fault hooks and read accessors, and stops it on
+//! drop. All state lives in memory: the registry (registration tokens, runner
+//! keys and the `jti`s seen), the access tokens, a content-addressed blob store
 //! bounded by `max_blob_bytes`, and the `Connect` side's lease table, outbox
 //! cursors, event log, directive store, assignment queues with the stored
-//! assignments and step-kinds bypasses, and held push requests with armed
-//! push grants.
+//! assignments and step-kinds bypasses, and held push requests with armed push
+//! grants.
 //!
 //! All plane time comes from one clock: a base, wall time or, with
 //! [`FakePlane::frozen_clock`], the time of `start`, plus an offset that
@@ -102,14 +102,14 @@
 //! `Denied{stale_fence}`. A fenced fetch or open pull request at the current
 //! lease is minted at once in the same way. A push at the current lease
 //! takes a grant armed for that very lease, a `contents: write` credential
-//! expiring its `expires_in` after plane now; otherwise it is held, and a grant armed for
-//! another lease is discarded. [`RunningFakePlane::grant_push_credential`]
-//! answers the attempt's oldest held request that still passes the lease
-//! test, denies the stale ones before it and drops those whose stream ended;
-//! with none answered, it arms the grant for the attempt's current lease, if
-//! it has one. Revoking or re-granting a lease denies its held requests and
-//! discards its armed grant at once. The target's repo key and the
-//! `PushBinding` are not checked.
+//! expiring its `expires_in` after plane now; otherwise it is held, and a
+//! grant armed for another lease is discarded.
+//! [`RunningFakePlane::grant_push_credential`] answers the attempt's oldest
+//! held request that still passes the lease test, denies the stale ones
+//! before it and drops those whose stream ended; with none answered, it arms
+//! the grant for the attempt's current lease, if it has one. Revoking or
+//! re-granting a lease denies its held requests and discards its armed grant
+//! at once. The target's repo key and the `PushBinding` are not checked.
 //!
 //! A stream ends with OK after a rejected `HelloAck`, `GoAway{superseded}`,
 //! `GoAway{token_expired}` or the runner's `Goodbye`; with `GoAway{shutdown}`
