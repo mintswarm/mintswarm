@@ -199,8 +199,8 @@ The built-in catalogue is closed in code. The table lists the built-ins added to
 | `record_cla_signatures` | | `pr: pull_request` | `signatures: cla_signatures` | `recorded`, `none` | keeper (reads), plane (record) | persistent |
 | `mark_cla_evidence` | | `signatures: cla_signatures`, `comment: comment_ref` | | `done` | plane | persistent |
 | `check_cla` | | `pr: pull_request` | `status: cla_status` | `signed`, `pending` | keeper (reads), plane | persistent (the commit rows) |
-| `post_review` | | `pr: pull_request`, `findings: review_data`, `report: text`, `lines` (the texts of a `format_template` with `each`) | | `comment`, `request_changes` | keeper | persistent |
-| `format_template` | `template` (a file position), `each` (optional, a path) | the names the call site binds under `with`, each of kind `any`; they are not checked against the template | `text: text`; with `each`, a list of texts, each tagged with its element's index | `done` | plane | none |
+| `post_review` | | `pr: pull_request`, `findings: review_data`, `report: text`, `lines: texts` (optional) | | `comment`, `request_changes` | keeper | persistent |
+| `format_template` | `template` (a file position), `each` (optional, a path) | the names the call site binds under `with`, each of kind `any`; they are not checked against the template | `text: text`; with `each`, `texts: texts` instead, a list of texts, each tagged with its element's index | `done` | plane | none |
 | `post_comment` (extended) | `key` (optional) | `body` (kind `any`, as today) | `comment: comment_ref` | `done` | bee; the keeper on a PR from a fork | persistent |
 
 - **Label built-ins.**
@@ -216,9 +216,13 @@ The built-in catalogue is closed in code. The table lists the built-ins added to
   - `mark_cla_evidence` sets `evidence_url` from the posted comment on each listed row whose `evidence_url` is still null. A post that fails leaves the rows unmarked, so the next run lists them again.
   - `check_cla` computes `cla_status` from the PR's author, its commits, the exempt lists, the versions and the records. On the way it inserts the first-seen row of every commit it has not seen before.
   - Rows are insert-only apart from `evidence_url`, and a rewind never deletes them.
-- **`format_template` with `each`.** `each` names a list in the bound data, in [#1419](https://github.com/mintswarm/mintswarm/issues/1419)'s path form, starting at a binding's name. The built-in renders the template once per element, with the element bound as `item` and its index as `index` beside the call's own bindings, and outputs the texts in element order, each tagged with its element's index. It is a format-time loop only: the pipeline language gains no fan-out and no collections.
+- **`format_template` with `each`.** `each` names a list in the bound data, in [#1419](https://github.com/mintswarm/mintswarm/issues/1419)'s path form, starting at a binding's name. The built-in renders the template once per element, with the element bound as `item` and its index as `index` beside the call's own bindings, and outputs the texts in element order, each tagged with its element's index, as its output `texts` of kind `texts`.
+  - `item` and `index` are reserved under `with` on a call with `each`: binding either is a load error.
+  - An `each` path that is missing, or that does not name a list, makes the call `failed`. An empty list gives an empty `texts`.
+  - It is a format-time loop only: the pipeline language gains no fan-out and no collections.
 - **`post_review`** posts one review at `pr.head.sha`, with the `report` text as its body. The report template lists every finding.
-  - Each text in `lines` becomes a line comment. Its position (`path`, `line`, `side`) is read in data from the finding at the text's index in the `findings` artefact (`findings[i]`), never from the text.
+  - `lines`, when bound, is rendered with `each` over the `findings` artefact's `findings` list. Without it the review has no line comments.
+  - Each text in `lines` becomes a line comment. Its position (`path`, `line`, `side`) is read in data from the finding at the text's index in the `findings` artefact (`findings[i]`), never from the text. An index with no finding makes `post_review` `failed`.
   - It posts a line comment only where that position is in the PR's diff at `pr.head.sha`. A finding outside the diff appears only in the report.
   - The event is `REQUEST_CHANGES` when an open finding's severity is at or above `pipeline.clear`, read at the base, and `COMMENT` otherwise, also with no findings; the outcome names the event. `APPROVE` cannot be expressed. Before a `COMMENT` review, the keeper dismisses its own earlier `REQUEST_CHANGES` reviews on the PR. `post_review` renders nothing.
 - **`post_comment`** keeps its `body` and template bindings, and outputs the `comment_ref` it wrote.
@@ -230,7 +234,7 @@ The built-in catalogue is closed in code. The table lists the built-ins added to
   - **Where it does not apply.** Records, packages and steers that the factory posts on its own subjects carry their own marker lines and are not formatted from untrusted data, so `post_comment` posts them as today.
   - It is the backstop behind escaping on entry, below.
 
-**Formatting and composition.**
+**Formatting and composition** (planned, [#1418](https://github.com/mintswarm/mintswarm/issues/1418)).
 
 - **Rendering.** `format_template` renders under [#1419](https://github.com/mintswarm/mintswarm/issues/1419)'s template rules, which fix how values are read by path, the `raw` and `code` filters, and missing values. A render fault makes the call `failed`.
 - **Escaping on entry.** Every value is escaped as it enters the render, and template text is never changed. `&`, `<`, `>`, and `@` before a login or team character, are among the characters escaped, so no value opens markup, a marker comment or a mention. #1419 holds the full table and the entities.
@@ -240,6 +244,7 @@ The built-in catalogue is closed in code. The table lists the built-ins added to
 - **Composition.** A format-then-post pair is composed as a `sequence` action: `format_template`, then the posting built-in that takes `format_template:text`. A sequence's inputs are declared, so there is one sequence per reply, and the template is a load-time string param where one sequence serves two templates. Pipelines stay uncallable: a pipeline is a top-level sequence with a trigger, and no call site calls it.
 
 ```yaml
+# planned (#1418)
 post_cla_state:
   params: { template: { type: string }, check: { type: string } }
   inputs: { pr: pull_request, status: cla_status }
@@ -260,6 +265,7 @@ post_cla_state:
 A review is a report `format_template`, a line `format_template` with `each`, and `post_review`:
 
 ```yaml
+# planned (#1418)
 - call: format_template
   as: review_report
   params: { template: "@mintswarm/pipeline/templates/external-review.md" }
@@ -269,7 +275,7 @@ A review is a report `format_template`, a line `format_template` with `each`, an
   params: { template: "@mintswarm/pipeline/templates/review-finding.md", each: review.findings }
   with: { pr: { provided: pr }, review: review_external:findings }
 - call: post_review
-  with: { pr: { provided: pr }, findings: review_external:findings, report: review_report:text, lines: review_lines:text }
+  with: { pr: { provided: pr }, findings: review_external:findings, report: review_report:text, lines: review_lines:texts }
   outcome: { comment: [], request_changes: [] }
 ```
 
@@ -769,7 +775,7 @@ external_pr:                           # planned (#1418)
   | `events` | a list from `created` and `edited` | Absent means `[created]`. |
   | `author` | `{ action: <tracker action> }`, `any`, `pr_author`, or a list of these | `any` is any account that is not a bot. `pr_author` is the PR's author. |
 
-  A comment trigger never matches a comment by the factory's own Apps (the bee and the keeper), so the keeper's keyed comment edits cannot start a run. `{ provided: comment }` is unchanged.
+  A comment trigger never matches a comment by the factory's own Apps (the bee and the keeper), so the keeper's keyed comment edits cannot start a run. `{ provided: comment }` is unchanged. A trigger with a `pr` subject also binds `{ provided: pr }`, the PR's snapshot read at admission ([6.5](#65-binding-and-definite-assignment)).
 - **`pr`** with refusal events (`checks_failed`, `conflict` or `changes_requested`) matches a PR whose head is a mintswarm branch. Each refusal kind has its own pipeline.
   - With refusal events, `{ provided: refusal }` is the event's artefact.
   - With refusal events, `{ provided: origin_run, ref: … }` reads an artefact of the opening run ([6.5](#65-binding-and-definite-assignment)).
@@ -801,6 +807,7 @@ external_pr:                           # planned (#1418)
 
   - **`per: pr`** scopes ownership to the PR. It is legal only with a PR-subject trigger: `pr`, or `comment` with a `pr` subject.
   - **`group`.** Runs of pipelines in the same group on the same subject share ownership under the rules above: pending events oldest first, coalesced by head. Runs in different groups do not contend. An absent group is the subject's single default group, which keeps the meaning of `per: work_item`.
+  - **Pending comment events on a PR.** On release, a pending comment event on a PR subject is checked again against the trigger's `pr` subject (`state`, `labels`, `source` and `base`), and dropped and logged when the PR no longer matches it, when the comment was deleted, or when its author no longer qualifies. A `/reopen` queued on a PR that is still closed therefore still matches a `state: closed` trigger.
   - **`cancel_on`** is legal only with `per: pr`.
     - **`head_moved`.** When the PR's head moves past a run's head, every run of the group on the older head is abandoned.
     - **`closed`.** When the PR closes, every run of the group is abandoned, except the run whose own `close_pr` closed it, as the effect journal records. That run goes on to its root exit ([6.7](#67-effects-scopes-and-rewind)).
@@ -871,6 +878,8 @@ The checker is planned, with the language:
   4. type check bindings against declared kinds, including the frontmatter-typed inputs of built-ins; providers against the closed list; cross-run refs against their candidate origins; calls against the built-in signatures; outcome keys against known outcomes; and a human action's `who` against the pinned `tracker.actions` names. Planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), it also checks:
      - the file position of `format_template`, resolved after parameter substitution ([References](#references)), with each template parsed;
      - `set_check_run` names starting `mintswarm/`;
+     - `post_review`'s `lines` bound only to the `texts` output of a `format_template` call rendered with `each`;
+     - `item` and `index` refused under `with` on a `format_template` call with `each`;
      - `{ provided: pr }` only in pipelines with a PR-subject trigger;
      - `{ provided: origin_run }` refused there ([6.5](#65-binding-and-definite-assignment));
   5. check routing: exhaustive sequence outcomes, positions only on call sites, the legality of `do_step` and `reset`, and no control expression in a trigger's `exceeded` chain;
