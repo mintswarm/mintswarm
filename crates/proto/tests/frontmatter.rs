@@ -15,7 +15,10 @@
 //! address round's responses and a handoff's verification rows read the same way in both, every
 //! severity and response included; the domain alone refuses such a list absent or `null` on a
 //! reply that is not failed, a finding id given twice, a blank `detail` on a `disputed` or `left`
-//! response and a blank verification criterion.
+//! response and a blank verification criterion. A merge triage's verdict and points read the same
+//! way in both, both verdicts included; the domain alone refuses an absent `verdict` or `points`
+//! on a reply that is not failed, a `clean` verdict with points, an `investigate` verdict without
+//! one, and a blank or repeated point id.
 
 #![cfg(test)]
 
@@ -142,8 +145,8 @@ fn loop_list(kind: ArtefactKind) -> Option<&'static str> {
 
 /// The minimal sample for `kind`: no `questions` key, `commit` null, one child for a
 /// decomposition, an envelope for an assessment or a landing document, a split, a size and a
-/// short title for an analysis, a footprint and a size for a plan, and an empty list for a
-/// review, an address round and a handoff.
+/// short title for an analysis, a footprint and a size for a plan, an empty list for a review, an
+/// address round and a handoff, and a `clean` verdict with no point for a merge triage.
 fn minimal(kind: ArtefactKind) -> String {
     let sample = format!(
         "status: complete\nartefact: {}\nreason: \"\"\npr_title: \"feat(api): a title\"\ncommit: null\n",
@@ -162,14 +165,17 @@ fn minimal(kind: ArtefactKind) -> String {
         sample + PLAN
     } else if let Some(key) = loop_list(kind) {
         format!("{sample}{key}: []\n")
+    } else if kind == ArtefactKind::MergeTriage {
+        sample + "verdict: clean\npoints: []\n"
     } else {
         sample
     }
 }
 
 /// The minimal sample for `kind`, failed and without an envelope, for an analysis without a
-/// split, a size or a short title, for a plan without a footprint or a size, or for a review, an
-/// address round or a handoff without its list.
+/// split, a size or a short title, for a plan without a footprint or a size, for a review, an
+/// address round or a handoff without its list, or for a merge triage without its verdict and
+/// points.
 fn failed_without_envelope(kind: ArtefactKind) -> String {
     format!(
         "status: failed\nartefact: {}\nreason: An input is missing.\n",
@@ -330,7 +336,10 @@ fn both_readers_accept_the_samples() {
         }
         if judged(kind)
             || loop_list(kind).is_some()
-            || matches!(kind, ArtefactKind::Analysis | ArtefactKind::Plan)
+            || matches!(
+                kind,
+                ArtefactKind::Analysis | ArtefactKind::Plan | ArtefactKind::MergeTriage
+            )
         {
             let sample = failed_without_envelope(kind);
             let value = yaml(&sample);
@@ -1273,6 +1282,123 @@ fn only_the_domain_refuses_the_loop_divergences() {
         assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{name}");
         assert!(
             matches!(domain(kind, &value), Err(FrontmatterError::Data(_))),
+            "{name}"
+        );
+    }
+}
+
+/// A merge triage sample to investigate, with two points, and the kind's parsed schema.
+fn triage() -> (Value, Value) {
+    let (_, schema) = kinds()
+        .into_iter()
+        .find(|(kind, _)| *kind == ArtefactKind::MergeTriage)
+        .expect("the merge triage has a schema");
+    let sample = minimal(ArtefactKind::MergeTriage).replace(
+        "verdict: clean\npoints: []\n",
+        "verdict: investigate\n\
+         points:\n\
+         \x20 - { id: P1, location: \"crates/domain/src/review.rs:10\", concern: A check is lost. }\n\
+         \x20 - { id: P2, location: AGENTS.md, concern: A convention changed. }\n",
+    );
+    (yaml(&sample), schema)
+}
+
+#[test]
+fn both_readers_accept_both_verdicts() {
+    let (value, schema) = triage();
+    assert_eq!(problems(&value, &schema), Vec::<String>::new());
+    let read = domain(ArtefactKind::MergeTriage, &value).expect("the merge triage reads");
+    let data = read.merge_triage().expect("merge triage data");
+    assert_eq!(
+        data.verdict.map(|verdict| verdict.as_str()),
+        Some("investigate")
+    );
+    assert_eq!(data.points.as_deref().map(<[_]>::len), Some(2));
+    let clean = yaml(&minimal(ArtefactKind::MergeTriage));
+    assert_eq!(problems(&clean, &schema), Vec::<String>::new());
+    let read = domain(ArtefactKind::MergeTriage, &clean).expect("the clean triage reads");
+    let data = read.merge_triage().expect("merge triage data");
+    assert_eq!(data.verdict.map(|verdict| verdict.as_str()), Some("clean"));
+}
+
+/// A named change to the merge triage sample.
+type TriageMutation = (&'static str, fn(&mut Value));
+
+#[test]
+fn both_readers_refuse_the_merge_triage_mutations() {
+    let mutations: [TriageMutation; 4] = [
+        ("an unknown verdict", |value| {
+            value["verdict"] = Value::from("maybe");
+        }),
+        ("a point without concern", |value| {
+            value["points"][0]
+                .as_object_mut()
+                .expect("a point")
+                .remove("concern");
+        }),
+        ("an unknown key in a point", |value| {
+            value["points"][0]["extra"] = Value::Bool(true);
+        }),
+        ("a line break in a point", |value| {
+            value["points"][0]["concern"] = Value::from("one\ntwo");
+        }),
+    ];
+    for (name, mutate) in mutations {
+        let (mut value, schema) = triage();
+        mutate(&mut value);
+        assert!(
+            !problems(&value, &schema).is_empty(),
+            "the schema accepts {name}"
+        );
+        let error = domain(ArtefactKind::MergeTriage, &value).expect_err(name);
+        let expected = if name.contains("line break") {
+            matches!(error, FrontmatterError::LineBreak { .. })
+        } else {
+            matches!(error, FrontmatterError::Data(_))
+        };
+        assert!(expected, "{name} gave {error:?}");
+    }
+}
+
+/// The divergences of the merge triage: the generated schema cannot require an `optional` or a
+/// repeated field, tie the points to the verdict or keep ids unique, so the domain alone refuses
+/// an absent `verdict` or `points` on a reply that is not failed, a `clean` verdict with points,
+/// an `investigate` verdict without one, and a blank or repeated point id.
+#[test]
+fn only_the_domain_refuses_the_merge_triage_divergences() {
+    let mutations: [TriageMutation; 7] = [
+        ("a complete triage without a verdict", |value| {
+            value.as_object_mut().expect("a mapping").remove("verdict");
+        }),
+        ("a needs_input triage with null points", |value| {
+            value["status"] = Value::from("needs_input");
+            value["points"] = Value::Null;
+        }),
+        ("a complete triage without points", |value| {
+            value.as_object_mut().expect("a mapping").remove("points");
+        }),
+        ("a clean triage with points", |value| {
+            value["verdict"] = Value::from("clean");
+        }),
+        ("an investigate triage without a point", |value| {
+            value["points"] = Value::Array(Vec::new());
+        }),
+        ("a blank point id", |value| {
+            value["points"][0]["id"] = Value::from(" ");
+        }),
+        ("a repeated point id", |value| {
+            value["points"][1]["id"] = Value::from("P1");
+        }),
+    ];
+    for (name, mutate) in mutations {
+        let (mut value, schema) = triage();
+        mutate(&mut value);
+        assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{name}");
+        assert!(
+            matches!(
+                domain(ArtefactKind::MergeTriage, &value),
+                Err(FrontmatterError::Data(_))
+            ),
             "{name}"
         );
     }

@@ -1,16 +1,19 @@
-//! The data keys of the review loop's frontmatter: a review round's findings and an address
-//! round's responses to them. The proto `ReviewData` and `AddressData` are the source of the
-//! generated schemas; these types read the same keys, and `crates/proto/tests/frontmatter.rs`
-//! keeps the two in agreement.
+//! The data keys of the review loop's frontmatter: a review round's findings, an address round's
+//! responses to them, and a merge triage's verdict and points. The proto `ReviewData`,
+//! `AddressData` and `MergeTriageData` are the source of the generated schemas; these types read
+//! the same keys, and `crates/proto/tests/frontmatter.rs` keeps the two in agreement.
 //!
-//! The domain refuses what the schema cannot express, in [`ReviewData::problem`] and
-//! [`AddressData::problem`], which `read_kind` calls:
+//! The domain refuses what the schema cannot express, in [`ReviewData::problem`],
+//! [`AddressData::problem`] and [`MergeTriageData::problem`], which `read_kind` calls:
 //!
 //! - on a reply that is not `failed`, an absent or `null` list (`findings` or `responses`); an
 //!   empty list is read;
 //! - a finding whose `id` is blank, and two findings with one `id`;
 //! - a response whose `finding` is blank, and two responses to one finding;
-//! - a `disputed` or `left` response whose `detail` is blank.
+//! - a `disputed` or `left` response whose `detail` is blank;
+//! - on a merge triage that is not `failed`, an absent `verdict` or an absent or `null` `points`;
+//! - a `clean` merge triage with any point, and an `investigate` one with none;
+//! - a point whose `id` is blank, and two points with one `id`.
 //!
 //! `commit` names the commit that fixes a `fixed` response. It stays optional to readers only, so
 //! that a document is not refused for leaving it out.
@@ -181,11 +184,94 @@ impl Response {
     }
 }
 
+/// A merge triage's data keys.
+///
+/// `verdict` and `points` read as `None` when absent or `null`; [`MergeTriageData::problem`]
+/// refuses either on a reply that is not `failed`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeTriageData {
+    /// The verdict.
+    #[serde(default)]
+    pub verdict: Option<MergeTriageVerdict>,
+    /// The points worth a closer look, in the order the triage lists them.
+    #[serde(default)]
+    pub points: Option<Vec<MergeTriagePoint>>,
+}
+
+impl MergeTriageData {
+    /// Why the data is unusable for a reply that is `failed` when `failed` is true, or that is not
+    /// otherwise; `None` when it is usable.
+    pub fn problem(&self, failed: bool) -> Option<String> {
+        if !failed {
+            if self.verdict.is_none() {
+                return Some("a merge triage that is not failed needs a verdict".to_owned());
+            }
+            if self.points.is_none() {
+                return Some("a merge triage that is not failed needs points".to_owned());
+            }
+        }
+        if let Some(points) = &self.points {
+            if points.iter().any(|point| point.id.trim().is_empty()) {
+                return Some("a point has a blank id".to_owned());
+            }
+            if let Some(id) = repeated(points.iter().map(|point| point.id.as_str())).first() {
+                return Some(format!("the point id {id:?} is given twice"));
+            }
+        }
+        let points = self.points.as_deref().unwrap_or_default();
+        match self.verdict {
+            Some(MergeTriageVerdict::Clean) if !points.is_empty() => {
+                Some("a clean merge triage lists points".to_owned())
+            }
+            Some(MergeTriageVerdict::Investigate) if points.is_empty() && !failed => {
+                Some("a merge triage to investigate lists no point".to_owned())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// One place a merge triage flags for a closer look; every field is required and on one line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeTriagePoint {
+    /// The point's id, unique in the triage.
+    pub id: String,
+    /// Where to look.
+    pub location: String,
+    /// What may be wrong there.
+    pub concern: String,
+}
+
+/// What a merge triage concludes about a conflict-resolving merge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeTriageVerdict {
+    /// Nothing is worth a closer look; the re-review passes.
+    Clean,
+    /// The points are worth a closer look; a review judges them.
+    Investigate,
+}
+
+impl MergeTriageVerdict {
+    /// Every verdict, in the proto's order.
+    pub const ALL: [Self; 2] = [Self::Clean, Self::Investigate];
+
+    /// The serde name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Investigate => "investigate",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
-    use super::{AddressData, Response, ReviewData, Severity};
+    use super::{AddressData, MergeTriageData, MergeTriageVerdict, Response, ReviewData, Severity};
 
     fn finding(id: &str, severity: &str) -> serde_json::Value {
         json!({
@@ -306,5 +392,75 @@ mod tests {
         for case in cases {
             assert!(address(case.clone()).problem(false).is_some(), "{case}");
         }
+    }
+
+    fn point(id: &str) -> serde_json::Value {
+        json!({ "id": id, "location": "crates/domain/src/review.rs", "concern": "A concern." })
+    }
+
+    fn triage(verdict: &str, points: serde_json::Value) -> MergeTriageData {
+        serde_json::from_value(json!({ "verdict": verdict, "points": points }))
+            .expect("the merge triage data reads")
+    }
+
+    #[test]
+    fn verdicts_write_their_serde_names() {
+        for verdict in MergeTriageVerdict::ALL {
+            assert_eq!(
+                serde_json::to_value(verdict).expect("a verdict writes"),
+                json!(verdict.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn a_clean_triage_without_points_and_an_investigate_one_with_points_are_usable() {
+        assert_eq!(triage("clean", json!([])).problem(false), None);
+        assert_eq!(
+            triage("investigate", json!([point("P1"), point("P2")])).problem(false),
+            None
+        );
+    }
+
+    #[test]
+    fn an_absent_verdict_or_points_list_is_refused_unless_failed() {
+        let cases = [
+            MergeTriageData::default(),
+            serde_json::from_value(json!({ "points": [] })).expect("reads"),
+            serde_json::from_value(json!({ "verdict": "clean" })).expect("reads"),
+            serde_json::from_value(json!({ "verdict": "clean", "points": null })).expect("reads"),
+        ];
+        for data in cases {
+            assert!(data.problem(false).is_some(), "{data:?}");
+            assert_eq!(data.problem(true), None, "{data:?}");
+        }
+    }
+
+    #[test]
+    fn a_clean_triage_with_a_point_is_refused() {
+        assert!(
+            triage("clean", json!([point("P1")]))
+                .problem(false)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn an_investigate_triage_without_a_point_is_refused() {
+        assert!(triage("investigate", json!([])).problem(false).is_some());
+    }
+
+    #[test]
+    fn a_blank_or_repeated_point_id_is_refused() {
+        assert!(
+            triage("investigate", json!([point(" ")]))
+                .problem(false)
+                .is_some()
+        );
+        assert!(
+            triage("investigate", json!([point("P1"), point("P1")]))
+                .problem(true)
+                .is_some()
+        );
     }
 }

@@ -59,7 +59,10 @@ pub use question::{
     Reference, ReferenceKind,
 };
 pub use related::{RelatedData, RelatedItem, Relation};
-pub use review::{AddressData, Finding, FindingResponse, Response, ReviewData, Severity};
+pub use review::{
+    AddressData, Finding, FindingResponse, MergeTriageData, MergeTriagePoint, MergeTriageVerdict,
+    Response, ReviewData, Severity,
+};
 pub use scale::SizeJudgement;
 
 /// Test fixtures exported to other crates' tests, behind the `test-fixtures` feature.

@@ -447,6 +447,8 @@ pipeline:
       formats: [ctrf]                # ctrf is always written; add a converter's format, e.g. junit (built in)
       # converters:                  # repository converters, contract in .mintswarm/dogfood/report-gates.py
       #   sarif: { command: [python3, .mintswarm/reporters/ctrf-to-sarif.py], extension: sarif }
+  merge-triage:
+    agent: { model: haiku }          # the light triage of a conflict-resolving merge, before any re-review
   # Read from the base ref, never the worktree, by the session, through mintswarm-runner tool new-packages
   # (dependencies); dependencies/new-packages.py is the switch-back.
   review:

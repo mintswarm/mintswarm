@@ -164,6 +164,13 @@ pub struct SettingsPipeline {
     /// The gates stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gates: Option<GatesSettings>,
+    /// The merge triage stage.
+    #[serde(
+        default,
+        rename = "merge-triage",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub merge_triage: Option<AgentBlock>,
     /// The review stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<ReviewSettings>,

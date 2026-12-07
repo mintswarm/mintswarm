@@ -400,6 +400,7 @@ pub(crate) fn block_keys(stage: Stage) -> &'static [&'static str] {
             "report",
             "format",
         ],
+        Stage::MergeTriage => &["agent"],
         Stage::Review => &["agent", "max_rounds", "dependencies"],
         Stage::Landing => &[
             "agent",
