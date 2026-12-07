@@ -61,6 +61,19 @@
 //! a message. An approval or a dismissal whose repeat GitHub refuses after an attempt that may
 //! have landed reads the run or the review once to tell whether it is done.
 //!
+//! For a pull request's licence check, five clients each declare their own `permissions()`.
+//! [`PullCommitReads`] reads a pull request's commits, up to GitHub's [`MAX_PR_COMMITS`], with
+//! each author's and committer's account, name and e-mail, the whole message and the
+//! verification flag, and says when GitHub's list was cut. [`LabelEventReads`] reads its
+//! timeline's `labeled` and `unlabeled` events in order, with their actor and App.
+//! [`EditHistoryReads`] reads the edit history of its body or of a comment on it through
+//! read-only GraphQL queries, as [`EditHistory`]: each edit's editor and time, whether the
+//! history is complete, and the last editor, last edit time and creation time.
+//! [`MembershipReads`] tells a member of the repository's owner from an external login, never
+//! external for a bot, with the permissions its owner's kind needs. [`CheckRunWrites`] creates a
+//! check run by name on a head commit, or updates the one the same App made, writing nothing
+//! when it already holds the state, title and summary.
+//!
 //! [`GitHubReads::read_assignees`] and [`GitHubReads::read_assigned_events`] read an issue's
 //! assignees and its [`AssignedEvent`]s, and [`releasable`] names the assignments the plane's own
 //! logins, or the App one of them acts as, made, keeping those a person made.

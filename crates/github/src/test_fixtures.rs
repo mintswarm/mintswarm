@@ -64,3 +64,50 @@ pub mod pulls {
     /// Pull request 400, every reply under its own key.
     pub const PR_400: &str = include_str!("../tests/fixtures/pulls/pr-400.json");
 }
+
+/// Replies to the licence check's calls, under `tests/fixtures/cla/`.
+pub mod cla {
+    /// A pull request's commits: a resolved author, an unresolved one and a verified bot commit.
+    pub const PULL_COMMITS: &str = include_str!("../tests/fixtures/cla/pull-commits.json");
+    /// The pull request those commits belong to, with its `commits` count.
+    pub const PULL_COMMITS_PULL: &str =
+        include_str!("../tests/fixtures/cla/pull-commits-pull.json");
+    /// A pull request's timeline, mixing label events with other entries.
+    pub const TIMELINE: &str = include_str!("../tests/fixtures/cla/timeline.json");
+    /// The first page of a pull request body's edits, with a next page.
+    pub const PULL_BODY_EDITS_1: &str =
+        include_str!("../tests/fixtures/cla/pull-body-edits-1.json");
+    /// The last page of a pull request body's edits.
+    pub const PULL_BODY_EDITS_2: &str =
+        include_str!("../tests/fixtures/cla/pull-body-edits-2.json");
+    /// A comment's edits, one of them deleted.
+    pub const COMMENT_EDITS: &str = include_str!("../tests/fixtures/cla/comment-edits.json");
+    /// A GraphQL reply with a `null` node.
+    pub const NODE_NULL: &str = include_str!("../tests/fixtures/cla/node-null.json");
+    /// A GraphQL reply whose node is not an issue comment.
+    pub const NODE_OTHER_TYPE: &str = include_str!("../tests/fixtures/cla/node-other-type.json");
+    /// A GraphQL reply with a `null` pull request and a `NOT_FOUND` error.
+    pub const PULL_NULL: &str = include_str!("../tests/fixtures/cla/pull-null.json");
+    /// A repository an organisation owns.
+    pub const REPOSITORY_ORG: &str = include_str!("../tests/fixtures/cla/repository-org.json");
+    /// A repository a person owns.
+    pub const REPOSITORY_USER: &str = include_str!("../tests/fixtures/cla/repository-user.json");
+    /// An active organisation membership.
+    pub const ORG_MEMBERSHIP_ACTIVE: &str =
+        include_str!("../tests/fixtures/cla/org-membership-active.json");
+    /// A pending organisation membership.
+    pub const ORG_MEMBERSHIP_PENDING: &str =
+        include_str!("../tests/fixtures/cla/org-membership-pending.json");
+    /// A login's write permission on the repository.
+    pub const PERMISSION_WRITE: &str = include_str!("../tests/fixtures/cla/permission-write.json");
+    /// A check-run lookup that finds none.
+    pub const CHECK_RUNS_NONE: &str = include_str!("../tests/fixtures/cla/check-runs-none.json");
+    /// A check-run lookup that finds the App's own run.
+    pub const CHECK_RUNS_OWN: &str = include_str!("../tests/fixtures/cla/check-runs-own.json");
+    /// A check run as created.
+    pub const CHECK_RUN_CREATED: &str =
+        include_str!("../tests/fixtures/cla/check-run-created.json");
+    /// A check run after an update.
+    pub const CHECK_RUN_UPDATED: &str =
+        include_str!("../tests/fixtures/cla/check-run-updated.json");
+}
