@@ -12,21 +12,26 @@
 //! it, Cargo's next read moves the time to now. It then records the stamp with
 //! `cargo sweep --stamp STAMPDIR`, STAMPDIR a fresh temporary directory outside the repository.
 //!
-//! **After the last gate**, [`sweep`] runs `cargo sweep --recursive --file STAMPDIR PROJECTDIR`,
-//! PROJECTDIR the member directory, other than the workspace root, with the fewest files: the
-//! walk only has to find one manifest whose metadata names the workspace's target.
+//! **After the last gate**, [`sweep`] takes every profile directory's `.cargo-lock` (`flock`, each
+//! retried until [`LOCK_WAIT`] from the first try, then the sweep skipped with a reason), so no
+//! cargo build in the same target loses files mid-build, and while it holds them all runs
+//! `cargo sweep --recursive --file STAMPDIR PROJECTDIR`, PROJECTDIR the member directory, other
+//! than the workspace root, with the fewest files: the walk only has to find one manifest whose
+//! metadata names the workspace's target.
 //!
 //! The round prints one line, [`line`]: `cargo sweep: <target>`, `cargo sweep: skipped
 //! (<reason>)` or `cargo sweep: failed (<reason>)`. Its exit code never depends on the sweep.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, Metadata};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use rustix::fs::{AtFlags, CWD, Timespec, Timestamps};
+use rustix::fs::{AtFlags, CWD, FlockOperation, Timespec, Timestamps};
+use rustix::io::Errno;
 use tempfile::TempDir;
 
 /// How far below its modification time the reset puts an access time, in nanoseconds.
@@ -34,6 +39,12 @@ pub(super) const RESET_MARGIN_NS: i128 = 2_000_000_000;
 
 /// One second in nanoseconds.
 const NS: i128 = 1_000_000_000;
+
+/// How long the sweep waits for the profiles' `.cargo-lock`s before it is skipped.
+pub(super) const LOCK_WAIT: Duration = Duration::from_secs(60);
+
+/// The pause between two tries of a held `.cargo-lock`.
+const LOCK_PAUSE: Duration = Duration::from_millis(100);
 
 /// Why the round does not sweep: skipped before the gates, or failed at either end.
 #[derive(Debug, PartialEq, Eq)]
@@ -107,9 +118,28 @@ pub(super) fn prepare(cwd: &Path, cargo: &OsStr) -> Result<Prepared, NoSweep> {
     })
 }
 
-/// Runs cargo-sweep on `prepared`'s target, in `cwd`, against its stamp.
-pub(super) fn sweep(prepared: &Prepared, cwd: &Path) -> Result<(), NoSweep> {
-    sweep_command(
+/// Runs cargo-sweep on `prepared`'s target, in `cwd`, against its stamp, while it holds every
+/// profile's `.cargo-lock`, each tried until `lock_wait` from the first try.
+pub(super) fn sweep(prepared: &Prepared, cwd: &Path, lock_wait: Duration) -> Result<(), NoSweep> {
+    let target = &prepared.target;
+    let profiles = profile_dirs(target)
+        .map_err(|e| NoSweep::Failed(format!("cannot list {}: {e}", target.display())))?;
+    let deadline = Instant::now() + lock_wait;
+    let mut locks = Vec::with_capacity(profiles.len());
+    for profile in &profiles {
+        let name = profile.strip_prefix(target).unwrap_or(profile).display();
+        match lock_profile(profile, deadline) {
+            Ok(Some(lock)) => locks.push(lock),
+            Ok(None) => {
+                return Err(NoSweep::Skipped(format!(
+                    "{name} .cargo-lock held for {} s",
+                    lock_wait.as_secs_f64()
+                )));
+            }
+            Err(e) => return Err(NoSweep::Failed(format!("cannot lock {name}: {e}"))),
+        }
+    }
+    let swept = sweep_command(
         &prepared.cargo,
         cwd,
         &[
@@ -119,7 +149,28 @@ pub(super) fn sweep(prepared: &Prepared, cwd: &Path) -> Result<(), NoSweep> {
             prepared.project.as_os_str(),
         ],
     )
-    .map_err(NoSweep::Failed)
+    .map_err(NoSweep::Failed);
+    drop(locks);
+    swept
+}
+
+/// The profile's `.cargo-lock`, held exclusively; `None` when it stayed held until `deadline`.
+fn lock_profile(profile: &Path, deadline: Instant) -> io::Result<Option<File>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o644)
+        .open(profile.join(".cargo-lock"))?;
+    loop {
+        match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(Some(file)),
+            Err(Errno::WOULDBLOCK) if Instant::now() >= deadline => return Ok(None),
+            Err(Errno::WOULDBLOCK | Errno::INTR) => std::thread::sleep(LOCK_PAUSE),
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 /// The round's `cargo sweep: ` line.

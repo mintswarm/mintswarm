@@ -139,8 +139,8 @@ const INPUT_ADDRESS: &str = ".mintswarm/job/inputs/address.md";
 
 /// Runs `tool address` with the arguments after it, in the working directory `cwd`, reading the
 /// environment through `env` and sending to the API at `api_base`: gate slots under
-/// [`SLOT_ROOT`], the build swept with cargo-sweep, converter output on stderr, GitHub as the remote and the
-/// system clock.
+/// [`SLOT_ROOT`], the build swept with cargo-sweep, converter output on stderr, GitHub as the
+/// remote and the system clock.
 pub fn run(
     argv: &[OsString],
     cwd: &Path,

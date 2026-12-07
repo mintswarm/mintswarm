@@ -431,3 +431,31 @@ fn a_reaped_leader_is_not_waitable() {
         Leader::NotWaitable(_)
     ));
 }
+
+#[test]
+fn a_held_cargo_lock_skips_the_sweep_and_a_free_one_is_taken() {
+    let stub = Stub::new(0, 0, 0);
+    let prepared = cargo_sweep::prepare(&stub.root(), stub.cargo().as_os_str()).expect("prepared");
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(stub.target().join("debug/.cargo-lock"))
+        .expect("the lock file");
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).expect("the lock");
+    assert_eq!(
+        cargo_sweep::sweep(&prepared, &stub.root(), Duration::from_millis(200)),
+        Err(NoSweep::Skipped(
+            "debug .cargo-lock held for 0.2 s".to_owned()
+        ))
+    );
+    let log = fs::read_to_string(stub.log_path()).expect("the log");
+    assert!(!log.contains("--recursive"), "{log}");
+    drop(lock);
+    assert_eq!(
+        cargo_sweep::sweep(&prepared, &stub.root(), Duration::from_millis(200)),
+        Ok(())
+    );
+    let log = fs::read_to_string(stub.log_path()).expect("the log");
+    assert!(log.contains("cargo sweep --recursive --file "), "{log}");
+}

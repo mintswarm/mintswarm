@@ -37,7 +37,8 @@
 //!
 //! **The round.** It deletes the stale report, reads the input and selects. It then takes the
 //! round's start and prepares the cargo sweep (`cargo_sweep`: the access-time reset and the
-//! stamp), and only then, when at least one gate runs, waits for one gate slot ([`GateSlots`]), which it holds while the gates run and no longer.
+//! stamp), and only then, when at least one gate runs, waits for one gate slot ([`GateSlots`]),
+//! which it holds while the gates run and no longer.
 //! Each gate runs with `bash -c` in its own process group, with stdin closed and
 //! `CARGO_INCREMENTAL=0`, its stdout and stderr on one pipe of which the last [`TAIL_LINES`] lines
 //! are kept. Its timeout counts from its own spawn: at that deadline its group is killed and it
@@ -48,9 +49,9 @@
 //!
 //! After the gates, the round writes [`REPORT_PATH`], one [`Test`] per input gate in order, prints
 //! one line per gate (`pass`, `cached`, `FAIL`, `timeout` or `skip`), runs cargo-sweep outside
-//! the slot and prints its `cargo sweep: ` line, then the `gate cache: ` line when `--cache` is given, then prints the
-//! tracked files that differ from `HEAD` after a `modified tracked files:` line, or `modified
-//! tracked files: unknown (<reason>)`.
+//! the slot under the profiles' `.cargo-lock`s and prints its `cargo sweep: ` line, then the
+//! `gate cache: ` line when `--cache` is given, then prints the tracked files that differ from
+//! `HEAD` after a `modified tracked files:` line, or `modified tracked files: unknown (<reason>)`.
 //!
 //! **Exits.** 0 when every gate that ran passed and at least one ran, 1 otherwise, 2 when the
 //! arguments, the input or the slot settings are unusable or the slot wait reached its deadline:
@@ -427,7 +428,7 @@ fn round(
         let _ = writeln!(stdout, "{state:7} {} ({seconds:.1}s)", test.name);
     }
     let line = match &prepared {
-        Ok(prepared) => match cargo_sweep::sweep(prepared, cwd) {
+        Ok(prepared) => match cargo_sweep::sweep(prepared, cwd, cargo_sweep::LOCK_WAIT) {
             Ok(()) => cargo_sweep::line(Ok(&prepared.target)),
             Err(why) => cargo_sweep::line(Err(&why)),
         },
