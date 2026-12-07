@@ -1,38 +1,111 @@
-//! The runner daemon, `mintswarm-runner run`: it holds the runner directory and keeps a session
-//! with the plane.
+//! The runner daemon, `mintswarm-runner run`: it holds the runner directory, keeps a session
+//! with the plane and serves the job tools service on the directory's socket.
 //!
 //! [`start`] opens the runner directory with [`runner_dir::open`], which checks the plane
-//! address and the job tools socket's path, takes the directory's lock and makes `run/`. It
-//! writes the ready line `mintswarm-runner: running in <dir>` and spawns the
-//! [`session::Session`], which registers once, then authenticates and opens a `Connect` stream
-//! with an observer `Hello` on every cycle, heartbeats, answers credential requests by their
-//! `request_id` and reconnects with backoff.
+//! address and the job tools socket's path, takes the directory's lock and makes `run/` with mode
+//! 0700. It then opens the memory store's clone ([`StoreClone`]) at `memory/store.git` and the
+//! job records ([`JobRecords`]) in `run/jobs/`, and binds the job tools socket `run/tools.sock`
+//! with [`ToolsServer::bind`]: a socket already there was left by a killed daemon, since the lock
+//! is held, and is removed; any other entry there stops the start and is left in place. The
+//! socket gets mode 0600, and only then does the daemon write the ready line
+//! `mintswarm-runner: running in <dir>`. It spawns the [`session::Session`], which registers
+//! once, then authenticates and opens a `Connect` stream with an observer `Hello` on every cycle,
+//! heartbeats, answers credential requests by their `request_id` and reconnects with backoff, and
+//! last serves [`JobTools`] on the socket.
 //!
 //! While the plane's authentication is relaxed behind its loopback development flag, the
 //! handshake is sent with empty values: `Register` and `Authenticate` at their defaults, and
 //! `Connect` without a bearer unless `Authenticate` returns an access token. The plane ignores
 //! them, and the runner needs no change when authentication becomes real.
 //!
+//! The daemon's [`Store`], whose lock owns the runner directory, is shared: the daemon, the
+//! service, the job records and every blocking task they start hold a clone, so the lock
+//! outlives every handler and every blocking task except a memory store fetch, which runs in the
+//! clone's own blocking task; the clone's fetch lock and git's own lock files guard that fetch.
+//!
+//! [`Daemon::shutdown`] stops the server: it signals a graceful shutdown, waits at most
+//! [`SHUTDOWN_GRACE`] for the serve task, aborts it after that, and removes the socket. Dropping
+//! the daemon aborts the server and removes the socket as well.
+//!
 //! The daemon writes no journal and no step records, and its log names no token.
 
+pub mod job_records;
+pub mod job_tools;
 pub mod session;
 
 use std::io::Write;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use mintswarm_config::RunnerConfig;
 
+use crate::exec::git::unknown_git_probe;
 use crate::exec::store::Store;
-use crate::runner_dir::{self, RunnerDirError};
+use crate::memory::store::{StoreClone, StoreCloneError};
+use crate::runner_dir::{self, RunnerDirError, TOOLS_SOCKET};
+use job_records::{JobRecords, RecordError};
+use job_tools::{JobTools, SocketError, ToolsServer};
 use session::{Backoff, DEFAULT_BACKOFF_BASE, DEFAULT_BACKOFF_CAP, Session, SessionConfig};
 
-/// A running daemon: the store, and with it the runner directory's lock, and the session.
+/// The longest [`Daemon::shutdown`] waits for the job tools server to stop gracefully.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// Why the daemon did not start.
+#[derive(Debug, thiserror::Error)]
+pub enum DaemonError {
+    /// The runner directory cannot be opened.
+    #[error(transparent)]
+    RunnerDir(#[from] RunnerDirError),
+    /// The memory store's clone cannot be opened.
+    #[error("cannot open the memory store's clone")]
+    MemoryStore(#[source] StoreCloneError),
+    /// The job records' directory cannot be opened.
+    #[error("cannot open the job records")]
+    Records(#[source] RecordError),
+    /// The job tools socket cannot be bound.
+    #[error("cannot serve the job tools socket")]
+    Socket(#[source] SocketError),
+}
+
+/// A log shared by the daemon's parts: every clone writes to the same destination, one write at
+/// a time.
+#[derive(Clone)]
+pub struct SharedLog(Arc<Mutex<Box<dyn Write + Send>>>);
+
+impl SharedLog {
+    /// A shared log over `log`.
+    pub fn new(log: impl Write + Send + 'static) -> SharedLog {
+        SharedLog(Arc::new(Mutex::new(Box::new(log))))
+    }
+}
+
+impl Write for SharedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .flush()
+    }
+}
+
+/// A running daemon: the job tools server, the session, and the store, with it the runner
+/// directory's lock.
 #[derive(Debug)]
 pub struct Daemon {
     config: RunnerConfig,
-    session: Session,
-    // Dropped last, so the lock outlives the session.
-    _store: Store,
+    // Dropped first, so the socket goes before the session and the lock.
+    tools: ToolsServer,
+    session: Arc<Session>,
+    // Dropped last, so the lock outlives the server and the session.
+    _held: Arc<Mutex<Store>>,
 }
 
 impl Daemon {
@@ -45,15 +118,28 @@ impl Daemon {
     pub fn session(&self) -> &Session {
         &self.session
     }
+
+    /// The job tools socket's path.
+    pub fn socket(&self) -> &Path {
+        self.tools.path()
+    }
+
+    /// Stops the job tools server: signals a graceful shutdown, waits at most
+    /// [`SHUTDOWN_GRACE`] for its serve task to end and aborts it after that, which stops
+    /// accepting, and removes the socket in both cases. Handlers still running on their
+    /// connections' tasks end with the runtime.
+    pub async fn shutdown(&mut self) {
+        self.tools.shutdown(SHUTDOWN_GRACE).await;
+    }
 }
 
-/// Opens the runner directory `dir` and starts the session with the plane on the current tokio
-/// runtime, logging to `log`, with the default reconnect backoff.
+/// Opens the runner directory `dir`, starts the session with the plane and serves the job tools
+/// socket on the current tokio runtime, logging to `log`, with the default reconnect backoff.
 ///
 /// # Errors
 ///
-/// The errors of [`runner_dir::open`], before the session starts.
-pub fn start(dir: &Path, log: impl Write + Send + 'static) -> Result<Daemon, RunnerDirError> {
+/// As [`start_with`].
+pub fn start(dir: &Path, log: impl Write + Send + 'static) -> Result<Daemon, DaemonError> {
     start_with(
         dir,
         Backoff::new(DEFAULT_BACKOFF_BASE, DEFAULT_BACKOFF_CAP),
@@ -65,13 +151,23 @@ pub fn start(dir: &Path, log: impl Write + Send + 'static) -> Result<Daemon, Run
 ///
 /// # Errors
 ///
-/// The errors of [`runner_dir::open`], before the session starts.
+/// [`DaemonError::RunnerDir`] with the errors of [`runner_dir::open`],
+/// [`DaemonError::MemoryStore`] when the memory store's clone cannot be opened,
+/// [`DaemonError::Records`] when `run/jobs` cannot be made a directory, and
+/// [`DaemonError::Socket`] when the socket cannot be bound; all before the session starts.
 pub fn start_with(
     dir: &Path,
     backoff: Backoff,
-    mut log: impl Write + Send + 'static,
-) -> Result<Daemon, RunnerDirError> {
+    log: impl Write + Send + 'static,
+) -> Result<Daemon, DaemonError> {
     let (config, store) = runner_dir::open(dir)?;
+    let held = Arc::new(Mutex::new(store));
+    let mut log = SharedLog::new(log);
+    let clone = StoreClone::open(dir, &unknown_git_probe(), log.clone())
+        .map_err(DaemonError::MemoryStore)?;
+    let records = JobRecords::open(dir, Arc::clone(&held)).map_err(DaemonError::Records)?;
+    let socket = dir.join(TOOLS_SOCKET);
+    let listener = ToolsServer::bind(&socket).map_err(DaemonError::Socket)?;
     // `open` refuses a config without a plane address.
     let mut session_config = SessionConfig::new(config.plane_address().unwrap_or_default());
     session_config.workers_total = u32::try_from(config.workers()).unwrap_or(u32::MAX);
@@ -79,10 +175,18 @@ pub fn start_with(
     // A log that cannot be written leaves the daemon running.
     let _ = writeln!(log, "mintswarm-runner: running in {}", dir.display());
     let _ = log.flush();
-    let session = Session::spawn(session_config, log);
+    let session = Arc::new(Session::spawn(session_config, log));
+    let service = JobTools::new(
+        Arc::clone(&session),
+        Arc::new(clone),
+        records,
+        Arc::clone(&held),
+    );
+    let tools = ToolsServer::serve(&socket, listener, service);
     Ok(Daemon {
         config,
+        tools,
         session,
-        _store: store,
+        _held: held,
     })
 }
