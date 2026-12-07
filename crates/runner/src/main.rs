@@ -542,12 +542,13 @@ enum Tool {
         operands: Vec<OsString>,
     },
     /// Render a template of a definitions directory and pack directories over example data and
-    /// print the text, an authoring aid
+    /// print the text, or with `--each` the `texts` kind as JSON, an authoring aid
     #[command(
         name = "template",
         disable_help_flag = true,
         override_usage = "mintswarm-runner tool template render --definitions DIR [--packs DIR]... \
-                          --template REF --with NAME=FILE... [--path NAME=PATH]... [--strict]"
+                          --template REF --with NAME=FILE... [--path NAME=PATH]... [--each PATH] \
+                          [--strict]"
     )]
     Template {
         /// `render ...`, checked by the tool itself
