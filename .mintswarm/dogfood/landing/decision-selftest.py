@@ -1362,7 +1362,7 @@ def check_checkout(real: dict) -> None:
         and "landing-judgement-selftest" in gates
         and gates.index("landing-decision-selftest") == gates.index("landing-judgement-selftest") + 1
         and commands["landing-decision-selftest"]
-        == "cargo build --locked -p mintswarm-runner && MSW_RUST_BIN=build/target/debug/mintswarm-runner "
+        == "make -f Makefile cargo-build -- -p mintswarm-runner && MSW_RUST_BIN=build/target/debug/mintswarm-runner "
         "python3 .mintswarm/dogfood/landing/decision-selftest.py"
     )
     T.check("checkout: pipeline.gates.run runs this self-test after landing-judgement-selftest", ok, json.dumps(gates))

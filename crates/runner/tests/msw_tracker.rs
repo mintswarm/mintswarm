@@ -1,7 +1,9 @@
 //! `msw-tracker` over fixture corpora written in each test with `CorpusWriter::apply` and
 //! `finish_pass`, from items whose documents and chunks the domain model builds. The CLI,
-//! `msw_tracker::run`, runs in-process in a throwaway worktree whose `.mintswarm/job/corpus.json`
-//! names the corpus, with a fake embedder, so no model plays any part. Failures are checked by
+//! `msw_tracker::run`, runs in-process over the corpus of a throwaway work directory, for a
+//! throwaway job worktree whose `.mintswarm/job/inputs/attempt.json` names the stage and round,
+//! or for no job, with a fake embedder, so no model plays any part. The built binary serves
+//! views, which need no embedder, from another working directory. Failures are checked by
 //! exit class and by the one `msw-tracker: ` line, never by wording. The served-results log is
 //! read back line by line, and a view's `served` is decompressed and compared with the stdout.
 //!
@@ -16,7 +18,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -46,7 +48,8 @@ use tempfile::TempDir;
 
 const TRACKER: &str = "widgets";
 const LOCATOR: &str = "acme/widgets";
-const CORPUS_JSON: &str = ".mintswarm/job/corpus.json";
+const ATTEMPT_JSON: &str = ".mintswarm/job/inputs/attempt.json";
+const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-runner");
 const LOG: &str = ".mintswarm/job/records/tracker-plan-r2.jsonl";
 const CLIENT: &str = env!("CARGO_BIN_EXE_msw-tracker");
 
@@ -321,7 +324,8 @@ fn delete(dir: &Path, number: u64) {
 
 // --- the world ----------------------------------------------------------------------------------
 
-/// A runner directory with `runner.yaml`, and a job worktree whose `corpus.json` names it.
+/// A work directory with `runner.yaml`, and a job worktree whose `attempt.json` names the stage
+/// `plan` and round 2.
 struct World {
     runner: TempDir,
     worktree: TempDir,
@@ -355,16 +359,15 @@ impl World {
             runner,
             worktree: TempDir::new().unwrap(),
         };
-        let json = serde_json::json!({
-            "corpus_dir": world.dir().to_str().unwrap(),
-            "runner": "/opt/mintswarm/bin/mintswarm-runner",
-            "stage": "plan",
-            "round": 2,
-        });
-        let path = world.worktree.path().join(CORPUS_JSON);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+        world.attempt(&serde_json::json!({"stage": "plan", "round": 2}).to_string());
         world
+    }
+
+    /// Writes `text` as the worktree's `attempt.json`.
+    fn attempt(&self, text: &str) {
+        let path = self.worktree.path().join(ATTEMPT_JSON);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
     }
 
     fn with(items: &[Item]) -> World {
@@ -377,11 +380,14 @@ impl World {
         self.runner.path()
     }
 
-    /// Run `msw-tracker` with `args` from a directory under the worktree.
+    /// Run `tool tracker` with `args` for the job, logging under its stage and round.
     fn run(&self, args: &[&str]) -> Ran {
-        let cwd = self.worktree.path().join("sub/dir");
-        fs::create_dir_all(&cwd).unwrap();
-        run_in(&cwd, args)
+        run_in(self.dir(), Some(self.worktree.path()), args)
+    }
+
+    /// Run `tool tracker` with `args` for no job.
+    fn run_unlogged(&self, args: &[&str]) -> Ran {
+        run_in(self.dir(), None, args)
     }
 
     /// The served-results log's lines, as written.
@@ -401,10 +407,13 @@ impl World {
     }
 }
 
-fn run_in(cwd: &Path, args: &[&str]) -> Ran {
+/// `tool tracker` with `args` over the corpus of `work_dir`, for the job whose worktree is
+/// `worktree`, or for no job.
+fn run_in(work_dir: &Path, worktree: Option<&Path>, args: &[&str]) -> Ran {
     let argv: Vec<OsString> = args.iter().map(OsString::from).collect();
     let context = msw_tracker::Context {
-        cwd: cwd.to_owned(),
+        work_dir: work_dir.to_owned(),
+        worktree: worktree.map(Path::to_owned),
         embedder: &fake,
         clock,
     };
@@ -589,26 +598,17 @@ fn the_type_cell_matches_the_seed() {
     ]);
     let context = corpus::Context {
         cwd: world.worktree.path().to_owned(),
-        runner_binary: PathBuf::from("/opt/mintswarm/bin/mintswarm-runner"),
+        work_dir: world.dir().to_owned(),
+        worktree: Some(world.worktree.path().to_owned()),
         env: &|_| None,
         api_base: "http://127.0.0.1:9",
         embedder: &fake,
         now: 0,
     };
-    let argv: Vec<OsString> = [
-        "seed",
-        "--issue",
-        "1",
-        "--runner-dir",
-        world.dir().to_str().unwrap(),
-        "--stage",
-        "plan",
-        "--round",
-        "2",
-    ]
-    .iter()
-    .map(OsString::from)
-    .collect();
+    let argv: Vec<OsString> = ["seed", "--issue", "1", "--stage", "plan", "--round", "2"]
+        .iter()
+        .map(OsString::from)
+        .collect();
     let (mut out, mut err) = (Vec::new(), Vec::new());
     assert_eq!(corpus::dispatch(&argv, &context, &mut out, &mut err), 0);
     let seed = fs::read_to_string(
@@ -751,29 +751,120 @@ fn usage_errors_exit_2() {
 
 #[test]
 fn a_missing_corpus_exits_4() {
-    // corpus.json names a directory that holds no corpus
+    // the work directory holds no corpus
     let world = World::new();
     for args in [&["search", "apples"][..], &["view", "1"]] {
         let ran = world.run(args);
         assert_eq!(ran.code, 4, "{args:?}");
         assert!(ran.one_error_line(), "{:?}", ran.stderr);
+        let unlogged = world.run_unlogged(args);
+        assert_eq!(unlogged.code, 4, "{args:?}");
+        assert!(unlogged.one_error_line(), "{:?}", unlogged.stderr);
     }
     assert_eq!(world.log().len(), 2);
+}
 
-    // no corpus.json at all: exit 4, or 2 for a usage error, and nothing written
+#[test]
+fn a_worktree_without_a_valid_attempt_exits_4_and_writes_nothing() {
+    let world = World::with(&fixture());
+    // no attempt.json at all: exit 4, or 2 for a usage error
     let bare = TempDir::new().unwrap();
-    let ran = run_in(bare.path(), &["view", "1"]);
+    let ran = run_in(world.dir(), Some(bare.path()), &["view", "1"]);
     assert_eq!(ran.code, 4);
+    assert!(ran.stdout.is_empty());
     assert!(ran.one_error_line(), "{:?}", ran.stderr);
-    assert_eq!(run_in(bare.path(), &["view"]).code, 2);
+    assert_eq!(run_in(world.dir(), Some(bare.path()), &["view"]).code, 2);
     assert_eq!(fs::read_dir(bare.path()).unwrap().count(), 0);
+    // an attempt.json that does not name a stage and a positive round
+    for text in [
+        "not json",
+        r#"{"stage": "plan"}"#,
+        r#"{"stage": "Plan", "round": 2}"#,
+        r#"{"stage": "plan", "round": 0}"#,
+    ] {
+        world.attempt(text);
+        let ran = world.run(&["view", "1"]);
+        assert_eq!(ran.code, 4, "{text}");
+        assert!(ran.one_error_line(), "{:?}", ran.stderr);
+    }
+    assert!(world.raw_log().is_empty());
+}
+
+#[test]
+fn a_call_for_no_job_is_served_the_same_and_writes_nothing() {
+    let world = World::with(&fixture());
+    let calls: [&[&str]; 4] = [
+        &["search", "apples", "--limit", "2"],
+        &["search"],
+        &["view", "99"],
+        &["view", "1"],
+    ];
+    for args in calls {
+        let unlogged = world.run_unlogged(args);
+        let logged = world.run(args);
+        assert_eq!(unlogged.code, logged.code, "{args:?}");
+        assert_eq!(unlogged.stdout, logged.stdout, "{args:?}");
+        assert_eq!(unlogged.stderr, logged.stderr, "{args:?}");
+    }
+    // only the logged calls wrote, and nothing was written for a job in the work directory
+    assert_eq!(world.log().len(), calls.len());
+    assert!(!world.dir().join(".mintswarm").exists());
+}
+
+#[test]
+fn the_binary_serves_the_work_directory_from_any_working_directory() {
+    let world = World::with(&fixture());
+    let elsewhere = TempDir::new().unwrap();
+    let expected = world.run_unlogged(&["view", "1"]);
+    assert_eq!(expected.code, 0);
+    let work_dir = world.dir().to_str().unwrap();
+    let joined = format!("--work-dir={work_dir}");
+    for global in [vec!["--work-dir", work_dir], vec![joined.as_str()]] {
+        let out = Command::new(BIN)
+            .current_dir(elsewhere.path())
+            .args(&global)
+            .args(["tool", "tracker", "view", "1"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected.stdout);
+    }
+    assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+    // the work directory is the current directory when --work-dir is not given
+    let out = Command::new(BIN)
+        .current_dir(world.dir())
+        .args(["tool", "tracker", "view", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), expected.stdout);
+    // with --worktree, the call is logged in that job's served-results log
+    let out = Command::new(BIN)
+        .current_dir(elsewhere.path())
+        .args(["--work-dir", work_dir, "tool", "tracker", "--worktree"])
+        .arg(world.worktree.path())
+        .args(["view", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), expected.stdout);
+    assert_eq!(world.log().len(), 1);
+    assert_eq!(world.log()[0]["stage"], "plan");
+    // the tool is `tracker`; the old name is no tool
+    let out = Command::new(BIN)
+        .current_dir(world.dir())
+        .args(["tool", "msw-tracker", "view", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
 }
 
 #[test]
 fn an_embedder_that_does_not_open_exits_4() {
     let world = World::with(&fixture());
     let context = msw_tracker::Context {
-        cwd: world.worktree.path().to_owned(),
+        work_dir: world.dir().to_owned(),
+        worktree: Some(world.worktree.path().to_owned()),
         embedder: &|_| Err("no model".to_owned()),
         clock,
     };

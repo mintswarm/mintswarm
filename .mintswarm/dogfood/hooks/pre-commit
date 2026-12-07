@@ -2,20 +2,34 @@
 """The pre-commit hook: format the staged files before git commits them.
 
 Install it with `git config core.hooksPath .mintswarm/dogfood/hooks`. It runs
-`mintswarm-runner tool commit --hook` through .mintswarm/dogfood/runner-at-base.sh,
-found from its own resolved location, so the tool is the one built at the
-merge base with the work branch, never at HEAD. The tool refuses partially
-staged and unmerged paths, runs the formatters of `pipeline.gates.format`
-whose paths match a staged path, re-stages the staged paths and puts back any
-other file a formatter changed. It refuses `git commit <paths>`: stage the
-paths and run plain `git commit`. Its exit status is the tool's, or 2 when
-runner-at-base.sh fails: 0 lets git commit, anything else stops the commit.
+`mintswarm-runner tool commit --worktree . --hook` through
+.mintswarm/dogfood/runner-at-base.sh, found from its own resolved location, in
+the directory git runs it in, the commit's worktree. It passes
+`--head origin/<work branch>`, the work branch read by project-setup.py beside
+the helper, so the tool is the one built at the work branch's tip, never at
+HEAD and never at a job's older fork point: the hook and the tool come from
+the same reviewed commit. The tool refuses partially staged and unmerged
+paths, runs the formatters of `pipeline.gates.format` whose paths match a
+staged path, re-stages the staged paths and puts back any other file a
+formatter changed. It refuses `git commit <paths>`: stage the paths and run
+plain `git commit`. Its exit status is the tool's, or 2 when the work branch
+cannot be read or runner-at-base.sh fails: 0 lets git commit, anything else
+stops the commit.
 """
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 
-HELPER = Path(__file__).resolve().parent.parent / "runner-at-base.sh"
+DOGFOOD = Path(__file__).resolve().parent.parent
+HELPER = DOGFOOD / "runner-at-base.sh"
+SETUP = DOGFOOD / "project-setup.py"
 
 if __name__ == "__main__":
-    os.execvp("bash", ["bash", str(HELPER), "commit", "--hook"])
+    done = subprocess.run([sys.executable, "-I", str(SETUP), "work-branch"], capture_output=True, text=True)
+    branch = done.stdout.strip()
+    if done.returncode != 0 or not branch:
+        print(f"pre-commit: cannot read the work branch: {done.stderr.strip()}", file=sys.stderr)
+        sys.exit(2)
+    os.execvp("bash", ["bash", str(HELPER), "--head", f"origin/{branch}", "commit", "--worktree", ".", "--hook"])

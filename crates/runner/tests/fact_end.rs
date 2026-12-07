@@ -191,8 +191,12 @@ impl Setup {
 
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(BINARY);
+        command.args(["tool", "fact"]);
+        // end works on the job's checkout; the journal-only subcommands refuse a worktree
+        if args.first() == Some(&"end") {
+            command.args(["--worktree", "."]);
+        }
         command
-            .args(["tool", "fact"])
             .args(args)
             .env(JOURNAL_ENV, &self.journal)
             .env("HOME", &self.home)

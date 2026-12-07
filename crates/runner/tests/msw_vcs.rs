@@ -196,6 +196,7 @@ impl Worktree {
             .current_dir(self.dir.path())
             .arg("tool")
             .arg("msw-vcs")
+            .args(["--worktree", "."])
             .args(argv)
             .output()
             .expect("the tool runs");

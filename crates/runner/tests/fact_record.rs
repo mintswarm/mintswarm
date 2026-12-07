@@ -147,6 +147,9 @@ impl Setup {
     /// Runs `tool fact` with `argv` and `stdin`, the journal at `journal`, on a blocking thread so
     /// the tool's runtime does not nest in the test's.
     async fn run_with(&self, journal: &Path, argv: &[&str], stdin: &str) -> Ran {
+        // the binary's --worktree: root and append --repo work on the checkout, the rest refuse it
+        let checkout = argv.first() == Some(&"root")
+            || (argv.first() == Some(&"append") && argv.contains(&"--repo"));
         let argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
         let (journal, repo, api, stdin) = (
             journal.to_owned(),
@@ -165,8 +168,8 @@ impl Setup {
                         journal: Ok(journal),
                         home: None,
                         claude_config_dir: None,
-                        cwd: repo,
                     },
+                    worktree: checkout.then_some(repo),
                     env: &env,
                     api_base: &api,
                 },

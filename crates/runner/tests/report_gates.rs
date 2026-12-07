@@ -116,9 +116,10 @@ impl Job {
         let code = run_gates::run(
             &argv,
             self.path(),
+            self.path(),
             &|_| None,
             self.path(),
-            false,
+            None,
             &mut stdout,
             &mut stderr,
         );
@@ -221,7 +222,7 @@ fn gone(file: &Path) -> bool {
 /// The binary's exit code and stderr for `args` in `dir`.
 fn binary(dir: &Path, args: &[&str]) -> (Option<i32>, String) {
     let output = Command::new(BIN)
-        .args(["tool", "report-gates"])
+        .args(["tool", "report-gates", "--worktree", "."])
         .args(args)
         .current_dir(dir)
         .output()
@@ -331,7 +332,14 @@ fn the_built_in_junit_runs_with_no_path() {
     );
     assert!(!job.path().join(".mintswarm/dogfood").exists());
     let output = Command::new(BIN)
-        .args(["tool", "report-gates", "--config", "config.yaml"])
+        .args([
+            "tool",
+            "report-gates",
+            "--worktree",
+            ".",
+            "--config",
+            "config.yaml",
+        ])
         .env("PATH", "")
         .current_dir(job.path())
         .output()

@@ -33,7 +33,7 @@ jobs:
       - name: Rust toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - name: Validate the pinned tenet imports
-        run: cargo xtask tenet-imports --config .mintswarm/config.yaml --clones build/tenet-imports
+        run: make -f Makefile cargo-xtask -- tenet-imports --config .mintswarm/config.yaml --clones build/tenet-imports
       - name: Report the failure
         if: failure() && github.event_name == 'schedule'
         env:

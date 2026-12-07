@@ -536,7 +536,7 @@ impl Fixture {
     fn run_with(&self, args: &[&str], env: &[(&str, OsString)]) -> Ran {
         let mut command = Command::new(BIN);
         command
-            .args(["tool", "ancestor-decisions"])
+            .args(["tool", "ancestor-decisions", "--worktree", "."])
             .args(args)
             .current_dir(self.repo())
             .env_clear()
@@ -1479,7 +1479,7 @@ fn base_must_be_full_commit_id() {
     // outside a repository
     let outside = TempDir::new().unwrap();
     let output = Command::new(BIN)
-        .args(["tool", "ancestor-decisions"])
+        .args(["tool", "ancestor-decisions", "--worktree", "."])
         .args(fixture.args_at(&responses, &fixture.base))
         .current_dir(outside.path())
         .env_clear()
@@ -1606,7 +1606,7 @@ fn runs_no_dogfood_script() {
     }
     let responses = fixture.responses().display().to_string();
     let output = Command::new(BIN)
-        .args(["tool", "ancestor-decisions"])
+        .args(["tool", "ancestor-decisions", "--worktree", "."])
         .args(fixture.args_at(&responses, &base))
         .current_dir(fixture.repo())
         .env_clear()

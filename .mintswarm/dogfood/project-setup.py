@@ -3,7 +3,7 @@
 
     project-setup.py work-branch    print the work branch
     project-setup.py diff-check     git diff --check origin/<work branch>...HEAD
-    project-setup.py packs-check    mintswarm-runner tool guideline-pack check --base origin/<work branch>
+    project-setup.py packs-check    mintswarm-runner tool guideline-pack --worktree . check --base origin/<work branch>
 
 The setup is project-setup.yaml beside this script, read from the checkout
 and never at a ref, with `yq -o=json . FILE`. It stands in for the project
@@ -359,7 +359,16 @@ def check_command(action: str, name: str) -> list:
     """The argv of the check ACTION names, against origin/NAME."""
     if action == "diff-check":
         return ["git", "diff", "--check", f"origin/{name}...HEAD"]
-    return ["build/target/debug/mintswarm-runner", "tool", "guideline-pack", "check", "--base", f"origin/{name}"]
+    return [
+        "build/target/debug/mintswarm-runner",
+        "tool",
+        "guideline-pack",
+        "--worktree",
+        ".",
+        "check",
+        "--base",
+        f"origin/{name}",
+    ]
 
 
 def main(argv: list) -> int:

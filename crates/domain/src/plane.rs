@@ -10,8 +10,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{AttemptId, DirectiveId, JobId, LeaseEpoch, RevId, RunnerId, Seq};
+use crate::ids::{AttemptId, DirectiveId, JobId, LeaseEpoch, RepoKey, RevId, RunnerId, Seq};
 use crate::records::Bound;
+use crate::vcs::BranchName;
 use crate::work::{Limit, StageJob, StageOutcome, StepJob, StepKind, Usage};
 
 /// A harness a runner can drive.
@@ -141,6 +142,18 @@ pub struct HelloAck {
     pub runner: RunnerId,
     /// The last event and record the other side accepted, so the outbox replays the rest.
     pub acked: Seq,
+    /// Where the project's memory store lives; `None` when the project has none.
+    #[serde(default)]
+    pub memory_store: Option<MemoryStoreLocation>,
+}
+
+/// Where the project's memory store lives. The runner is told it and never discovers it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryStoreLocation {
+    /// The memory store's remote URL.
+    pub remote: String,
+    /// The branch the memory store keeps its records on.
+    pub branch: BranchName,
 }
 
 /// What an assignment asks the runner to execute.
@@ -364,20 +377,29 @@ pub struct Record {
     pub bound: Vec<Bound>,
 }
 
-/// What a credential is for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The place a credential is for, named from the project record and never by URL.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CredentialPurpose {
-    Fetch,
-    Push,
+pub enum CredentialTarget {
+    /// A code repository, by its repo key.
+    Repo(RepoKey),
+    /// The project's memory store.
+    MemoryStore,
 }
 
-/// A credential request's purpose with what it binds the credential to.
+/// The job and the attempt's fence a credential request is made under.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "purpose", rename_all = "snake_case")]
+pub struct CredentialFence {
+    pub job: JobId,
+    pub fence: Fence,
+}
+
+/// A credential request's intention: what the runner means to do with the credential.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "intention", rename_all = "snake_case")]
 pub enum CredentialBinding {
-    /// Read access to a remote.
-    Fetch { remote: String },
+    /// Read access to the target.
+    Fetch,
     /// Write access to push one branch to one commit.
     Push {
         branch: String,
@@ -387,26 +409,22 @@ pub enum CredentialBinding {
         /// The sha256 of the bundle of changes the push sends.
         changes_bundle_sha256: String,
     },
+    /// Opening a pull request from a head branch into a base branch at a commit.
+    OpenPullRequest {
+        head_branch: String,
+        base_branch: String,
+        head_commit: RevId,
+    },
 }
 
-/// A request for a credential, fenced by the attempt's lease.
+/// A request for a credential for a target and an intention, fenced by the attempt's lease
+/// when a plane job is served.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CredentialRequest {
-    pub job: JobId,
-    pub attempt: AttemptId,
-    pub lease_epoch: LeaseEpoch,
+    pub target: CredentialTarget,
+    /// The attempt's fence; `None` when no plane job is served.
+    pub fence: Option<CredentialFence>,
     pub binding: CredentialBinding,
-}
-
-impl CredentialRequest {
-    /// The purpose the binding states.
-    #[must_use]
-    pub fn purpose(&self) -> CredentialPurpose {
-        match self.binding {
-            CredentialBinding::Fetch { .. } => CredentialPurpose::Fetch,
-            CredentialBinding::Push { .. } => CredentialPurpose::Push,
-        }
-    }
 }
 
 /// A short-lived credential. Its `Debug` output never shows the token.
@@ -475,7 +493,7 @@ pub trait PlaneLink: Send + Sync {
         Arc::new(tokio::sync::Notify::new())
     }
 
-    /// Get a credential to fetch from a remote or to push the job's branch to a commit.
+    /// Get a credential for a target and an intention.
     fn credential(
         &self,
         req: CredentialRequest,

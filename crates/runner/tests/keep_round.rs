@@ -473,13 +473,14 @@ fn other_forms_exit_2() {
 fn binary_without_operands_exits_2() {
     let dir = TempDir::new().expect("a directory");
     let output = Command::new(BIN)
-        .args(["tool", "keep-round"])
+        .args(["tool", "keep-round", "--worktree", "."])
         .current_dir(dir.path())
         .output()
         .expect("the binary runs");
     assert_eq!(output.status.code(), Some(2));
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("usage: mintswarm-runner tool keep-round")
+        String::from_utf8_lossy(&output.stderr)
+            .contains("usage: mintswarm-runner tool keep-round --worktree DIR")
     );
 }
 
@@ -1334,6 +1335,7 @@ fn no_dogfood_script_runs() {
         let output = Command::new(BIN)
             .arg("tool")
             .arg("keep-round")
+            .args(["--worktree", "."])
             .args(fixture.args(kind, "1", &extra))
             .current_dir(fixture.path())
             .env("PATH", &path)

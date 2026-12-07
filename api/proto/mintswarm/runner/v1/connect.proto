@@ -29,7 +29,7 @@ message ConnectRequest {
     // Outbox items, in contiguous `seq` order.
     EventBatch events = 5;
 
-    // Asks for a credential for an attempt (design §9.5).
+    // Asks for a credential for a target and an intention (design §9.5).
     CredentialRequest credential_request = 6;
 
     // Presents a refreshed access token.
@@ -201,6 +201,15 @@ message ProjectRepository {
   string work_branch = 3;
 }
 
+// Where the project's memory store lives, as the plane tells a runner. The
+// runner is told it and never discovers it.
+message MemoryStoreLocation {
+  // The memory store's remote URL.
+  string remote = 1;
+  // The branch the memory store keeps its records on.
+  string branch = 2;
+}
+
 // An attempt as the runner sees it (design §6.1, §7.3).
 message HeldAttempt {
   // The attempt's id.
@@ -281,6 +290,8 @@ message HelloAccepted {
   // The project's current repositories, each with its work branch; never
   // empty.
   repeated ProjectRepository repositories = 9;
+  // Where the project's memory store lives; unset when the project has none.
+  MemoryStoreLocation memory_store = 10;
 }
 
 // What a runner must stay within on a stream (design §6.2, §8.3).
@@ -462,9 +473,8 @@ message StepJob {
 
 // What a `push` step pushes, and where (design §7.2, B16).
 //
-// Whether the push may change `.github/workflows/` is not a parameter: it
-// follows from the granted `Credential.permissions` holding
-// `workflows: write` (design §9.5).
+// No credential intention is ever granted `workflows`, so a push cannot
+// change `.github/workflows/` (design §9.5).
 message PushParameters {
   // The repository's remote URL.
   string remote = 1;
@@ -758,49 +768,60 @@ message Reauthenticated {
   google.protobuf.Timestamp expires_at = 1;
 }
 
-// Asks the plane for a credential for an attempt, fenced by its lease
-// (design §9.5).
+// Asks the plane for a credential for a target and an intention (design
+// §9.5). The plane issues a credential narrowed to that intention on that
+// target.
 message CredentialRequest {
   // The runner's id for this request, unique within the stream; the
   // response echoes it.
   string request_id = 1;
-  // What the credential is for; the binding's case matches it.
-  CredentialPurpose purpose = 2;
-  // The job's id.
-  string job_id = 3;
-  // The attempt's id.
-  string attempt_id = 4;
-  // The attempt's lease epoch.
-  uint64 lease_epoch = 5;
+  // The place the credential is for.
+  CredentialTarget target = 2;
+  // The attempt's fence; unset when no plane job is served.
+  CredentialFence fence = 3;
 
-  // What the credential is bound to.
+  // What the runner means to do with the credential: its intention.
   oneof binding {
-    // A fetch from one repository.
+    // A fetch from the target.
     FetchBinding fetch = 6;
     // A push of one branch to one commit.
     PushBinding push = 7;
+    // Opening a pull request from a head branch into a base branch.
+    OpenPullRequestBinding open_pull_request = 8;
   }
 }
 
-// What a credential is for (design §9.5). An open enum; there is no tracker
-// purpose in `v1` (contract C2).
-enum CredentialPurpose {
-  // Not set; never sent.
-  CREDENTIAL_PURPOSE_UNSPECIFIED = 0;
-  // Read access to a repository.
-  CREDENTIAL_PURPOSE_FETCH = 1;
-  // Write access to push one branch.
-  CREDENTIAL_PURPOSE_PUSH = 2;
+// The place a credential is for, named from the project record and never by
+// URL (design §9.5). The plane resolves the repository, the installation and
+// the App from the record.
+message CredentialTarget {
+  // Which place.
+  oneof place {
+    // A code repository, by its repo key.
+    string repo_key = 1;
+    // The project's memory store.
+    MemoryStoreTarget memory_store = 2;
+  }
 }
 
-// Binds a fetch credential to one repository (design §9.5).
-message FetchBinding {
-  // The repository's remote URL.
-  string remote = 1;
+// The project's memory store as a credential target; it has no fields.
+message MemoryStoreTarget {}
+
+// The fence of the attempt a credential is for (design §7.4).
+message CredentialFence {
+  // The job's id.
+  string job_id = 1;
+  // The attempt's id.
+  string attempt_id = 2;
+  // The attempt's lease epoch.
+  uint64 lease_epoch = 3;
 }
 
-// Binds a push credential to one branch, one commit and the changes bundle
-// the runner put (design §9.5).
+// The fetch intention: read access to the target (design §9.5).
+message FetchBinding {}
+
+// The push intention: one branch, one commit and the changes bundle the
+// runner put (design §9.5).
 message PushBinding {
   // The job branch to push.
   string branch = 1;
@@ -812,6 +833,17 @@ message PushBinding {
   // The lowercase hex sha256 of the `bundle` record of `base..commit`,
   // already acknowledged by the plane.
   string changes_bundle_sha256 = 4;
+}
+
+// The open-pull-request intention: a pull request from a head branch into a
+// base branch at a commit (design §9.5).
+message OpenPullRequestBinding {
+  // The branch the pull request merges from.
+  string head_branch = 1;
+  // The branch the pull request merges into.
+  string base_branch = 2;
+  // The full commit id the head branch is at.
+  string head_commit = 3;
 }
 
 // Answers a credential request (design §9.5).
@@ -835,7 +867,7 @@ message Credential {
   // When the token expires.
   google.protobuf.Timestamp expires_at = 2;
   // The permissions the token grants, as the hosting service names them,
-  // for example `contents: write` or `workflows: write`.
+  // for example `contents: write`.
   repeated string permissions = 3;
 }
 
@@ -859,6 +891,14 @@ enum CredentialDenialReason {
   CREDENTIAL_DENIAL_REASON_POLICY = 3;
   // The plane cannot mint a credential now.
   CREDENTIAL_DENIAL_REASON_UNAVAILABLE = 4;
+  // The target is not in the project record.
+  CREDENTIAL_DENIAL_REASON_UNKNOWN_TARGET = 5;
+  // The intention is not allowed on the target.
+  CREDENTIAL_DENIAL_REASON_INTENTION_NOT_ALLOWED = 6;
+  // The target has no installation to mint a credential from.
+  CREDENTIAL_DENIAL_REASON_NO_INSTALLATION = 7;
+  // The hosting service refuses to mint the credential.
+  CREDENTIAL_DENIAL_REASON_HOST_REFUSED = 8;
 }
 
 // The runner's full set of probe results, sent whenever they change (design
