@@ -69,7 +69,8 @@ yaml-rust2 = { workspace = true }
 # The runtime of the fake plane's tests in `tests/fake_plane.rs`, whose stream tests
 # guard each read with a timeout, of the conformance suite's tests in
 # `tests/conformance.rs`, of `examples/watch_test_server.rs`, which binds its loopback
-# listener, and of `tests/watch_example.rs`, whose stream reads run under a timeout.
+# listener, of `examples/job_tools_stub.rs`, which binds its Unix socket, and of
+# `tests/watch_example.rs`, whose stream reads run under a timeout.
 tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
 
 [build-dependencies]
