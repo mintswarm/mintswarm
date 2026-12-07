@@ -274,7 +274,7 @@ The CLI appends the line before it writes any output, and a call whose line cann
 
 ## Stage contract
 
-The planning stages, analyse, design, plan and decompose, use the corpus through the `tracker` fragment, [`.mintswarm/stages/fragments/tracker.md`](../../.mintswarm/stages/fragments/tracker.md), which each splices in at its `<!-- fragment: tracker -->` marker. The assessments, `assess` and `assess-decomposition`, include it too, as judges: its seed, commands, data, source and decision rules govern them, while its `related` key and its stop are for the stage they judge, so they write no `related` and never stop for input. Implement, gates, review and landing do not include it: code stages do not look for overlapping work. The fragment tells a stage to:
+The planning stages, analyse, design, plan and decompose, use the corpus through the `tracker` fragment, [`.mintswarm/stages/fragments/tracker.md`](../../.mintswarm/stages/fragments/tracker.md), which each splices in at its `<!-- fragment: tracker -->` marker. The assessments, `assess` and `assess-decomposition`, include it too, as judges: its seed, commands, data, source and decision rules govern them, while its `related` key and its stop are for the stage they judge, so they write no `related` and never stop for input. Implement, gates, merge-triage, review and landing do not include it: code stages do not look for overlapping work. The fragment tells a stage to:
 
 - read the seed, `.mintswarm/job/inputs/tracker.md`, first;
 - search with `tool tracker` before writing `related`, at least on the item's own subject and on each distinct part of its scope, even when the seed looks complete;
