@@ -424,14 +424,19 @@ fn components_in_the_tracker_mapping_give_the_same_labels() {
 
 /// `tool glossary propose` reaches GitHub through `mintswarm-github`, and the dependency tools'
 /// transport is built on `reqwest`, so the manifest has both; `tool pr-labels` itself uses no
-/// network client, and the manifest names no other.
+/// network client, and the manifest's dependencies name no other. Its dev-dependencies, which
+/// only tests build, may: `tests/daemon.rs` connects to the job tools socket with `hyper-util`.
 #[test]
 fn pr_labels_uses_no_network_dependency() {
     // gate-inputs: none
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let manifest = fs::read_to_string(dir.join("Cargo.toml")).expect("the manifest is read");
+    let dependencies = manifest
+        .split("[dev-dependencies]")
+        .next()
+        .expect("split yields at least one part");
     for name in ["hyper", "ureq", "octocrab"] {
-        assert!(!manifest.contains(name), "{name}");
+        assert!(!dependencies.contains(name), "{name}");
     }
     let source =
         fs::read_to_string(dir.join("src/tool/pr_labels.rs")).expect("the tool's source is read");

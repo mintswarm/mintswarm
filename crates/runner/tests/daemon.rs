@@ -89,8 +89,24 @@ fn fast() -> Backoff {
     Backoff::new(Duration::from_millis(20), Duration::from_millis(100))
 }
 
+/// Held while a test opens a runner directory's store, in `claim` or in a daemon's start.
+///
+/// The daemon's start runs git, which the runner starts with fork and exec, and a child between
+/// the two holds a copy of every descriptor of this process, the store locks of the other tests
+/// included. A test that closed its directory's lock in `claim` and takes it again in `start`
+/// would find it held by such a child; one start or claim at a time keeps the tests apart.
+static OPENING: Mutex<()> = Mutex::new(());
+
+/// Holds [`OPENING`].
+fn opening() -> std::sync::MutexGuard<'static, ()> {
+    OPENING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// A joined runner directory whose `runner.yaml` names the plane at `url`.
 fn runner_dir(url: &str) -> (TempDir, PathBuf) {
+    let _opening = opening();
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path().canonicalize().unwrap().join("runner");
     std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
@@ -128,7 +144,10 @@ impl Write for Log {
 /// Starts the daemon in `dir` with the fast backoff, logging to a fresh [`Log`].
 fn start(dir: &Path) -> (Daemon, Log) {
     let log = Log::default();
-    let daemon = daemon::start_with(dir, fast(), log.clone()).unwrap();
+    let daemon = {
+        let _opening = opening();
+        daemon::start_with(dir, fast(), log.clone()).unwrap()
+    };
     (daemon, log)
 }
 
@@ -670,7 +689,10 @@ async fn a_directory_at_the_socket_path_stops_the_start_and_is_left_in_place() {
         .unwrap();
 
     let log = Log::default();
-    let error = daemon::start_with(&dir, fast(), log.clone()).unwrap_err();
+    let error = {
+        let _opening = opening();
+        daemon::start_with(&dir, fast(), log.clone()).unwrap_err()
+    };
     assert!(matches!(error, DaemonError::Socket(_)), "{error:?}");
     assert!(socket.is_dir());
     assert!(!log.text().contains("running in"), "{}", log.text());
