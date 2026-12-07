@@ -2,12 +2,13 @@
 # plan-record.sh: sourced by plan-package.sh and judged-plan.sh through msw_helper; the
 # msw-plan-package skill owns it.
 #
-#   plan_decide ISSUE SLUG ASSESSMENT  saves the assessment, publishes the plan artefact and the
-#                                      plan's assessment artefact from their result records
-#                                      through the publish helper (identical bytes are never
-#                                      published twice, so both are idempotent; a widened plan is
-#                                      the next plan round) and runs the plan decision once, into
-#                                      outputs/decision.json and outputs/decision.out
+#   plan_decide ISSUE SLUG ASSESSMENT  saves the assessment, publishes the plan artefact, the
+#                                      plan's assessment artefact and, again, the analysis from
+#                                      their result records through the publish helper (identical
+#                                      bytes are never published twice, so all three are
+#                                      idempotent; a widened plan is the next plan round) and runs
+#                                      the plan decision once, into outputs/decision.json and
+#                                      outputs/decision.out
 #   plan_publish ISSUE SLUG            publishes exactly that decision.json as the plan's
 #                                      `decision` artefact, with its kind given, posts the shadow
 #                                      record and the TL;DR comment as the bee, and records the
@@ -16,8 +17,9 @@
 # The assess harness and model are what the session ran assess on: MSW_ASSESS_HARNESS and
 # MSW_ASSESS_MODEL, or the configured ones at the job base. Both functions set the URLs they
 # learn: PLAN_URL, ASSESSMENT_URL, DECISION_URL, SHADOW_URL and TLDR_URL, each from the binding
-# line the publish helper prints, and keep the plan's and the decision's binding lines whole as
-# PLAN_BINDING and DECISION_BINDING, for the package's binding list.
+# line the publish helper prints, and keep the plan's, the analysis's and the decision's binding
+# lines whole as PLAN_BINDING, ANALYSIS_BINDING and DECISION_BINDING, for the package's binding
+# list. Every artefact is published before any comment is posted.
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
 
@@ -36,6 +38,9 @@ plan_decide() {
     binding="$(msw_publish "$issue" "$job/outputs/assessment.result.json")" ||
         msw_fail "the assessment artefact was not published"
     ASSESSMENT_URL="$(msw_binding_url "$binding")" || msw_fail "the publish helper printed no binding: $binding"
+    # shellcheck disable=SC2034 # read by the sourcing script
+    ANALYSIS_BINDING="$(msw_publish "$issue" "$job/inputs/artefacts/analysis.result.json")" ||
+        msw_fail "the analysis artefact was not published"
     config="$(git -C "$worktree" show "$base:.mintswarm/config.yaml")" || msw_fail "no config at the job base"
     harness="${MSW_ASSESS_HARNESS:-$(yq '.pipeline.assess.agent.harness // .pipeline.agent.harness // ""' <<<"$config")}"
     model="${MSW_ASSESS_MODEL:-$(yq '.pipeline.assess.agent.model // .pipeline.agent.model // ""' <<<"$config")}"

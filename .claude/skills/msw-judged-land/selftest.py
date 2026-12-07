@@ -1906,17 +1906,22 @@ def test_real_facts(tmp: Path):
           f"exit {done.returncode}, gaps {gaps}, {done.stderr[-300:]}")  # fmt: skip
 
 
-# A stand-in for plan-record.sh: the decision record and the URLs plan_decide and plan_publish
-# would set, so the package and judged-plan scripts run their own steps and fact calls only.
+# A stand-in for plan-record.sh: the decision record, the binding lines and the URLs plan_decide
+# and plan_publish would set, so the package and judged-plan scripts run their own steps and fact
+# calls only.
 PLAN_RECORD = r"""
-plan_decide() { cp "$MSW_STUB/decision.json" "$(msw_job_dir "$1" "$2")/outputs/decision.json"; }
+plan_decide() {
+    cp "$MSW_STUB/decision.json" "$(msw_job_dir "$1" "$2")/outputs/decision.json"
+    PLAN_BINDING="plan $MSW_STUB_SHA 9 https://example.invalid/plan"
+    ANALYSIS_BINDING="analysis $MSW_STUB_SHA 9 https://example.invalid/analysis"
+    export PLAN_BINDING ANALYSIS_BINDING
+}
 plan_publish() {
     PLAN_URL=https://example.invalid/plan ASSESSMENT_URL=https://example.invalid/assessment
     DECISION_URL=https://example.invalid/decision SHADOW_URL=https://example.invalid/shadow
     TLDR_URL=https://example.invalid/tldr
-    PLAN_BINDING="plan $MSW_STUB_SHA 9 https://example.invalid/plan"
     DECISION_BINDING="decision $MSW_STUB_SHA 9 https://example.invalid/decision"
-    export PLAN_URL ASSESSMENT_URL DECISION_URL SHADOW_URL TLDR_URL PLAN_BINDING DECISION_BINDING
+    export PLAN_URL ASSESSMENT_URL DECISION_URL SHADOW_URL TLDR_URL DECISION_BINDING
     msw_stub_log "plan-publish $1"
 }
 """
@@ -1967,8 +1972,11 @@ def test_plan_package_facts(tmp: Path):
     head = package_head("plan", ("plan", "analysis", "decision"))
     check("plan-package's package binds the plan, the analysis and the decision from its third line",
           package.startswith(head), package[:400])  # fmt: skip
-    check("plan-package republishes the analysis from its result record", "publish 1 analysis.result.json\n" in log,
-          log[-400:])  # fmt: skip
+    record = (ROOT / ".claude" / "skills" / "msw-plan-package" / "plan-record.sh").read_text()
+    decide = record[record.index("plan_decide() {") : record.index("plan_publish() {")]
+    publish = 'ANALYSIS_BINDING="$(msw_publish "$issue" "$job/inputs/artefacts/analysis.result.json")"'
+    check("plan_decide republishes the analysis before plan_publish posts any comment", publish in decide,
+          decide[-400:])  # fmt: skip
 
 
 def package_head(kind: str, kinds: tuple) -> str:
