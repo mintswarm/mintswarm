@@ -14,7 +14,9 @@
 //!   source, name, app and conclusion;
 //! - the kept rounds are checked and judged by [`rounds`]: gate rounds by
 //!   [`mintswarm_domain::ctrf::kept_verdict`], review rounds by their verdict and the `findings`
-//!   of their frontmatter, with a kept address document read through its frontmatter;
+//!   of their frontmatter, with a kept address document read through its frontmatter, and a
+//!   merge triage kept as a review round by its `verdict`, `clean` as `pass` and `investigate` as
+//!   `changes_required`, with no findings counted;
 //! - the steers are the comments and reviews after the approval, or edited after it, by a person
 //!   or by the keeper with the steer marker on a line of its own, sorted by time, kind and URL;
 //! - the review requests are the requested reviewers who already gave an approving or
@@ -487,11 +489,8 @@ pub fn assemble(inputs: &Inputs<'_>) -> Result<FactsRecord, Refusal> {
         .review
         .iter()
         .map(|(number, round)| {
-            let place = join(
-                &join(&inputs.rounds.dir, &format!("review-{number}")),
-                "review.md",
-            );
-            rounds::review_round(*number, round, &place, inputs.head)
+            let dir = join(&inputs.rounds.dir, &format!("review-{number}"));
+            rounds::review_round(*number, round, &dir, inputs.head)
         })
         .collect::<Result<Vec<_>, Unusable>>()?;
     let steers = collect_steers(responses, args, inputs.keeper)?;

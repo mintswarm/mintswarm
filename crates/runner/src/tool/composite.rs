@@ -755,6 +755,7 @@ pub(crate) fn keep_gates(core: &mut Composite<'_>) -> StepResult {
         head: head.0.clone(),
         rounds: rounds.clone(),
         no_address: false,
+        merge_triage: false,
     };
     match keep_round::keep_round(&request, &core.top, (core.settings.clock)()) {
         Ok(kept) => {

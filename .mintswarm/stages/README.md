@@ -4,7 +4,7 @@ The harness-neutral source of every mintswarm stage agent: capabilities, model t
 
 ## What is here
 
-- `<stage>.md` is the definition of one stage, the source of truth for its agent: `analyse`, `design`, `decompose`, `plan`, `assess`, `assess-decomposition`, `implement`, `gates`, `review` and `landing`.
+- `<stage>.md` is the definition of one stage, the source of truth for its agent: `analyse`, `design`, `decompose`, `plan`, `assess`, `assess-decomposition`, `implement`, `gates`, `merge-triage`, `review` and `landing`.
 - `fragments/<name>.md` is a fragment: a section several stages share, written once and spliced into each stage that includes it.
 - `fragments/outputs.md` states the reply contract; every stage includes it.
 - `.mintswarm/stages.md`, next to this directory, is different: it holds the rules every stage follows, and the definitions refer to it.
