@@ -910,3 +910,97 @@ async fn no_log_line_or_debug_of_an_installation_mint_holds_the_token() {
         assert!(!text.contains("1nstallationSecret"), "{text}");
     }
 }
+
+/// Scripts one access_tokens reply for `token` on our repository, granting `permissions`, a JSON
+/// object, or with no `permissions` field when it is `None`.
+fn script_granted_mint(server: &Responder, token: &str, permissions: Option<&str>) {
+    let permissions = permissions.map_or_else(String::new, |object| {
+        format!(r#", "permissions": {object}"#)
+    });
+    server.reply(
+        201,
+        format!(
+            r#"{{"token": "{token}", "expires_at": "{EXPIRES_AT}",
+                "repositories": [{{"full_name": "mintswarm/mintswarm"}}]{permissions}}}"#
+        ),
+    );
+}
+
+#[tokio::test]
+async fn a_token_lists_the_permissions_github_granted_fresh_and_cached() {
+    let setup = setup().await;
+    script_granted_mint(
+        &setup.server,
+        TOKEN,
+        Some(r#"{"contents": "write", "metadata": "read"}"#),
+    );
+    let fresh = setup
+        .client
+        .token_for_installation(
+            &installation(4242),
+            "mintswarm",
+            "mintswarm",
+            &contents_write(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fresh.permissions(), ["contents: write", "metadata: read"]);
+    let cached = setup
+        .client
+        .token_for_installation(
+            &installation(4242),
+            "mintswarm",
+            "mintswarm",
+            &contents_write(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(setup.server.requests().len(), 1);
+    assert_eq!(cached.permissions(), ["contents: write", "metadata: read"]);
+}
+
+#[tokio::test]
+async fn granted_permissions_keep_any_level_sorted_by_name() {
+    let setup = setup().await;
+    script_granted_mint(
+        &setup.server,
+        TOKEN,
+        Some(r#"{"metadata": "read", "administration": "admin"}"#),
+    );
+    let token = setup
+        .client
+        .token_for_installation(
+            &installation(4242),
+            "mintswarm",
+            "mintswarm",
+            &contents_read(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        token.permissions(),
+        ["administration: admin", "metadata: read"]
+    );
+}
+
+#[tokio::test]
+async fn a_reply_without_permissions_lists_none() {
+    let setup = setup().await;
+    script_granted_mint(&setup.server, TOKEN, None);
+    let token = setup
+        .client
+        .token_for_installation(
+            &installation(4242),
+            "mintswarm",
+            "mintswarm",
+            &contents_read(),
+        )
+        .await
+        .unwrap();
+    assert!(token.permissions().is_empty(), "{:?}", token.permissions());
+    assert!(
+        mintswarm_github::Token::new(String::from("ghs_x"), 0)
+            .permissions()
+            .is_empty()
+    );
+}
