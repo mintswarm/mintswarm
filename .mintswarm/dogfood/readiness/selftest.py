@@ -54,6 +54,13 @@ Checks:
   holding only git, yq, bash, python3 and a stub pnpm, exit 0; without
   the stub pnpm they exit 1 failing only gate-tools, naming pnpm, which
   web-install.sh needs though no gate names it;
+- make: `make -f Makefile GOAL -- WORDS` with a tracked Makefile, -f, -C
+  and -e after the `--` included, run with PATH holding git, yq, bash,
+  python3, make and stub cargo, cargo-nextest and cargo-sweep, exits 0;
+  without the stub cargo-sweep it exits 1 failing only gate-tools, naming
+  cargo-sweep; an untracked -f file, a second -f, -C or -e between the file
+  and the `--`, and a VAR=value word before or after the `--` each fail
+  gate-scripts-named;
 - no config: exit 1, every config signal fails naming its absence and the
   others pass;
 - unusable input: no --ref, --ref twice, an unknown argument, --ref -x, a
@@ -597,6 +604,25 @@ TYPESCRIPT_GATES = {
 }
 
 
+# The tools the Makefile's recipes run, which gate-tools checks for a make -f Makefile gate.
+MAKEFILE_NEEDS = ("make", "cargo", "cargo-sweep", "cargo-nextest")
+
+
+def m_makefile(config, files):
+    """Track a root Makefile, in component code and in pipeline.plan.approval.require_human."""
+    config["components"]["code"]["paths"].append("Makefile")
+    config["pipeline"]["plan"]["approval"]["require_human"]["paths"].append("Makefile")
+    files["Makefile"] = b"x:\n\ttrue\n"
+
+
+def m_make_gates(config, files):
+    """Gates running make -f on the tracked Makefile, with -f, -C and -e as inert words after the --."""
+    m_all(m_web("web/index.ts"), m_makefile)(config, files)
+    m_gate("make -f Makefile cargo-build -- -p x && make -f Makefile cargo-nextest -- -f x -C web -e", "shell")(
+        config, files
+    )
+
+
 def m_typescript_gates(config, files):
     m_web("web/pnpm-lock.yaml", "web/apps/ui/index.ts")(config, files)
     files[".mintswarm/dogfood/web-install.sh"] = b"exit 0\n"
@@ -1126,6 +1152,32 @@ GAP_CASES = [
         "it runs pnpm, which runs what an untracked recipe says",
         "web/pnpm-lock.yaml",
         needs=("pnpm",),
+    ),
+    script_gap(
+        "make -f an untracked file",
+        "make -f Other.mk cargo-build -- -p x",
+        "make runs Other.mk, which is not a tracked file",
+        needs=("make",),
+    ),
+    *(
+        (
+            f"make with {what}",
+            m_all(m_makefile, m_gate(command, name="shell")),
+            {"gate-scripts-named"},
+            {
+                "gate-scripts-named": "gate shell: it runs make other than as make -f FILE GOAL [-- WORD...] "
+                "with no word holding ="
+            },
+            MAKEFILE_NEEDS,
+        )
+        for what, command in (
+            ("a second -f before the --", "make -f Makefile -f Other.mk cargo-build -- -p x"),
+            ("-C before the --", "make -f Makefile -C web cargo-build -- -p x"),
+            ("-e before the goal", "make -f Makefile -e cargo-build -- -p x"),
+            ("-e after the goal and no --", "make -f Makefile cargo-build -e"),
+            ("a variable before the goal", "make -f Makefile SHELL=/bin/echo cargo-build"),
+            ("a variable after the --", "make -f Makefile cargo-build -- SHELL=/bin/echo"),
+        )
     ),
     (
         "timeout",
@@ -1901,6 +1953,43 @@ def check_script_tools_case(sb: Sandbox, how: str, mutation) -> None:
         )
 
 
+def check_make_tools(sb: Sandbox) -> None:
+    """make -f on a tracked Makefile is ready with the Makefile's tools on PATH, and fails gate-tools naming
+    cargo-sweep without it, though no gate names cargo-sweep."""
+    if shutil.which("make") is None:
+        return
+    commit = sb.fixture(m_make_gates)
+    for with_sweep in (True, False):
+        bin_dir = sb.tmp / ("bin-make-with-sweep" if with_sweep else "bin-make-without-sweep")
+        bin_dir.mkdir()
+        for tool in ("git", "yq", "bash", "make"):
+            os.symlink(shutil.which(tool), bin_dir / tool)
+        os.symlink(shutil.which("python3") or sys.executable, bin_dir / "python3")
+        for tool in ("cargo", "cargo-nextest") + (("cargo-sweep",) if with_sweep else ()):
+            (bin_dir / tool).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (bin_dir / tool).chmod(0o755)
+        proc, data = sb.run(["--ref", commit], env=dict(sb.env, PATH=str(bin_dir)))
+        problems = shape_problems(sb, proc, data, commit, commit)
+        found = failing(data)
+        if with_sweep:
+            if proc.returncode != 0 or found:
+                problems.append(f"exit {proc.returncode}, failing {sorted(found)}")
+            T.check(
+                "ready: make -f a tracked Makefile with its tools on PATH: exit 0", not problems, "; ".join(problems)
+            )
+            continue
+        if set(found) != {"gate-tools"}:
+            problems.append(f"failing {sorted(found)}, expected ['gate-tools']")
+        fragment = "cargo-sweep is not on PATH, so the gates that call it cannot run here"
+        if fragment not in line_of(proc, "gate-tools"):
+            problems.append(f"line {line_of(proc, 'gate-tools')!r} lacks {fragment!r}")
+        T.check(
+            "gaps: make -f a tracked Makefile without cargo-sweep on PATH: exit 1, fails gate-tools",
+            not problems,
+            "; ".join(problems),
+        )
+
+
 def check_no_config(sb: Sandbox) -> str:
     commit = sb.commit({path: data for path, data in ready_files().items()})
     proc, data = sb.run(["--ref", commit])
@@ -2235,6 +2324,7 @@ def main() -> int:
         check_gaps(sb)
         check_ready_variants(sb)
         check_script_tools(sb)
+        check_make_tools(sb)
         no_config = check_no_config(sb)
         check_unusable(sb, ready)
         check_worktree(sb, ready, first)

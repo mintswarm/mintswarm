@@ -728,7 +728,7 @@ fn main() -> ExitCode {
                 &cwd,
                 &|name| std::env::var_os(name),
                 std::path::Path::new(SLOT_ROOT),
-                true,
+                Some(std::ffi::OsStr::new("cargo")),
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             );

@@ -16,10 +16,11 @@
 # `--checkout <merge-base>/src`, a clean worktree of the merge base, after ARGS; `--cache DIR` and
 # `--no-cache` reach the tool unchanged among ARGS. Any other protocol exits 3.
 #
-# The layout, locks, caps and pruning are runner-at-base.sh's: build/runner-at-base/ at
-# `git rev-parse --show-toplevel` of the working directory, with <merge-base>/src,
-# <merge-base>/mintswarm-runner, <merge-base>/last-used, target/ and locks/, and the variables
-# MSW_RUNNER_AT_BASE_BACKSTOP, MSW_RUNNER_AT_BASE_RUSTUP_CAP and MSW_RUNNER_AT_BASE_BUILD_CAP.
+# The layout, locks, caps, cargo sweep and pruning are runner-at-base.sh's: build/runner-at-base/
+# of the main checkout, the parent of git's common directory, with <merge-base>/src,
+# <merge-base>/mintswarm-runner, <merge-base>/last-used, target/, cargo-sweep/ and locks/, the most
+# recent merge base alone kept, and the variables MSW_RUNNER_AT_BASE_BACKSTOP,
+# MSW_RUNNER_AT_BASE_RUSTUP_CAP and MSW_RUNNER_AT_BASE_BUILD_CAP.
 #
 # Exits with the tool's code, 3 for an unknown protocol, and 2 with one line on stderr for any
 # failure: prefixed `gate-select.sh: ` for this script's own refusals, and `runner-at-base.sh: `

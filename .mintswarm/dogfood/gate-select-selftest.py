@@ -31,6 +31,14 @@ environment. When the run's environment sets GATE_SELECT_STUB_TOOL_BLOCK=1, the 
 path, the stub tool, after its own lines, runs `bash <helper> --protocol 2` with its own `--base`
 and `--head`, with MSW_RUNNER_AT_BASE_BACKSTOP=5 and without GATE_SELECT_STUB_TOOL_NEST, so the
 nested call does not nest again, and prints `nested_exit=<code>` and `nested=<its stdout as JSON>`.
+Stub `cargo` answers `sweep ...` without counting it as a build: it logs the call to
+`cargo-sweep.count`; at `--stamp DIR` it appends to `order.log` whether the fixture file
+`target/debug/.fingerprint/u-1/lib-u` beside DIR has its access time below its modification time
+(`reset`, `not-reset` or `no-target`) and whether DIR exists, and writes DIR/sweep.timestamp; at
+`--recursive --file DIR PROJECT` it appends its arguments and $CARGO_TARGET_DIR to `order.log` and
+removes the stamp. Each build appends `build` to `order.log`. The case environment's PATH holds no
+real cargo-sweep; the sweep cases put a stub `cargo-sweep`, written once per run under <run>/sweep,
+first on PATH.
 
 The prune-in-gap cases also put a `python3` shim first on PATH, written once per run under
 <run>/shim. It passes every call to the real interpreter, but before a call that takes a merge
@@ -56,7 +64,12 @@ one build each, MSW_TOKEN reaching the server alone, `--server --checkout` refus
 --head origin/<work branch>` building at the work branch's tip, not at HEAD's older fork point.
 The onnxruntime case covers a merge base whose `.cargo/config.toml` names ORT_LIB_LOCATION: the
 helper copies the repository's `build/ort` into `src/build/`, runs `cargo xtask ort-fetch` there
-before the build, and leaves `src` clean.
+before the build, and leaves `src` clean. Pruning keeps only the most recent merge base, and one
+whose lock is held, exclusive or shared. A run from a linked worktree builds under the main
+checkout's build/runner-at-base/ and creates no build/ in the linked worktree. The sweep cases
+cover the order reset, stamp, build, then cargo sweep with `--recursive --file <root>/cargo-sweep
+<src>/xtask` and the shared target, with `src` clean and no stamp in it; a first build with no
+target yet; and no cargo sweep without cargo-sweep on PATH or at a merge base without `xtask/`.
 After each case the scratch repository shows nothing outside
 build/ in `git status --porcelain --untracked-files=all`; every process a case started is reaped or
 killed by process group. Prints one line per case; exits 0 only when every case passes, the whole
@@ -114,6 +127,34 @@ def write(leaf, text):
         handle.write(text)
 
 
+def order(line):
+    with open(path("order.log"), "a") as handle:
+        handle.write(line + "\\n")
+
+
+if name == "cargo" and sys.argv[1:2] == ["sweep"]:
+    with open(path("cargo-sweep.count"), "a") as count:
+        count.write(" ".join(sys.argv[1:]) + "\\n")
+    if sys.argv[2:3] == ["--stamp"] and len(sys.argv) == 4:
+        stamp = sys.argv[3]
+        unit = os.path.join(os.path.dirname(stamp), "target", "debug", ".fingerprint", "u-1", "lib-u")
+        try:
+            st = os.stat(unit)
+            reset = "reset" if st.st_atime < st.st_mtime else "not-reset"
+        except FileNotFoundError:
+            reset = "no-target"
+        order("stamp " + reset + (" dir" if os.path.isdir(stamp) else " no-dir"))
+        with open(os.path.join(stamp, "sweep.timestamp"), "w") as handle:
+            handle.write("{{}}")
+        sys.exit(0)
+    if sys.argv[2:4] == ["--recursive", "--file"] and len(sys.argv) == 6:
+        order("sweep " + " ".join(sys.argv[2:]) + " target=" + os.environ.get("CARGO_TARGET_DIR", ""))
+        try:
+            os.remove(os.path.join(sys.argv[4], "sweep.timestamp"))
+        except FileNotFoundError:
+            sys.exit(1)
+        sys.exit(0)
+    sys.exit(9)
 with open(path(name + ".count"), "a+") as count:
     fcntl.flock(count, fcntl.LOCK_EX)
     count.seek(0)
@@ -151,6 +192,7 @@ if sys.argv[1:] == ["xtask", "ort-fetch", "--cargo-config", ".cargo/config.toml"
     sys.exit(0)
 if sys.argv[1:4] != ["build", "--locked", "-p"] or sys.argv[4:] not in (["mintswarm-runner"], ["mintswarm-server"]):
     sys.exit(9)
+order("build")
 commit = subprocess.run(["git", "rev-parse", "HEAD"], stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
 with open("file.txt") as handle:
     source = handle.read().strip()
@@ -321,8 +363,14 @@ class Case:
             for k, v in os.environ.items()
             if not k.startswith(("GIT_", "MSW_GATE_SELECT_", "MSW_RUNNER_AT_BASE_", "CARGO_", "MSW_TOKEN"))
         }
+        # No real cargo-sweep: the cargo sweep cases put the stub's directory on PATH themselves.
+        path = [
+            entry
+            for entry in os.environ.get("PATH", "").split(os.pathsep)
+            if not os.access(os.path.join(entry or ".", "cargo-sweep"), os.X_OK)
+        ]
         env.update(
-            PATH=f"{self.stubs}{os.pathsep}{os.environ.get('PATH', '')}",
+            PATH=os.pathsep.join([str(self.stubs), *path]),
             HOME=str(home),
             TMPDIR=str(tmp),
             XDG_CONFIG_HOME=str(home / ".config"),
@@ -430,6 +478,21 @@ class Case:
         if proc.returncode != 0:
             raise Failed(f"project-setup.py work-branch failed: {proc.stderr.strip()}")
         return proc.stdout.strip()
+
+    def sweeping(self) -> dict:
+        """The extra environment that puts a cargo-sweep on PATH, so the helper sweeps each build."""
+        return {"PATH": f"{self.stubs.parent / 'sweep'}{os.pathsep}{self.env['PATH']}"}
+
+    def with_xtask(self) -> str:
+        """A new commit on HEAD that adds an xtask/ member; its id."""
+        self.write("xtask/Cargo.toml", '[package]\nname = "xtask"\n')
+        self.git("add", "xtask/Cargo.toml")
+        self.git("commit", "-q", "-m", "adds xtask")
+        return self.head()
+
+    def order(self) -> list:
+        path = self.ctl / "order.log"
+        return path.read_text().splitlines() if path.exists() else []
 
     def mb(self, commit: str) -> Path:
         return self.root / commit
@@ -680,7 +743,7 @@ def case_backstop(f: Case) -> None:
 
 
 def prune_layout(f: Case) -> None:
-    """Merge bases c1 to c4 installed by hand, last-used newest first: c1, c3, c2, c4 (none)."""
+    """Merge bases c1 to c4 installed by hand, with last-used times or none (c4)."""
     now = time.time()
     for commit, age in ((f.c[1], 100), (f.c[2], 400), (f.c[3], 300), (f.c[4], None)):
         directory = f.mb(commit)
@@ -707,11 +770,11 @@ def expect_kept(f: Case, kept, removed) -> None:
     expect(str(f.mb(f.c[2]) / "src") not in f.worktrees(), "a pruned worktree is still registered")
 
 
-def case_prune_keeps_three(f: Case) -> None:
+def case_prune_keeps_one(f: Case) -> None:
     prune_layout(f)
     code, _, err = f.select(f.c[5]).finish()
     expect(code == 0, f"the helper exited {code}: {err!r}")
-    expect_kept(f, [f.c[5], f.c[1], f.c[3]], [f.c[2], f.c[4]])
+    expect_kept(f, [f.c[5]], [f.c[1], f.c[2], f.c[3], f.c[4]])
 
 
 def case_prune_skips_held(f: Case) -> None:
@@ -719,7 +782,7 @@ def case_prune_skips_held(f: Case) -> None:
     f.hold(f.c[4])
     code, _, err = f.select(f.c[5]).finish()
     expect(code == 0, f"the helper exited {code}: {err!r}")
-    expect_kept(f, [f.c[5], f.c[1], f.c[3], f.c[4]], [f.c[2]])
+    expect_kept(f, [f.c[5], f.c[4]], [f.c[1], f.c[2], f.c[3]])
 
 
 def capped(f: Case, stub: str, variable: str) -> tuple:
@@ -997,7 +1060,7 @@ def case_prune_skips_shared(f: Case) -> None:
     f.hold(f.c[4], "sh")
     code, _, err = f.select(f.c[5]).finish()
     expect(code == 0, f"the helper exited {code}: {err!r}")
-    expect_kept(f, [f.c[5], f.c[1], f.c[3], f.c[4]], [f.c[2]])
+    expect_kept(f, [f.c[5], f.c[4]], [f.c[1], f.c[2], f.c[3]])
 
 
 def pruned_in_gap(f: Case, limit: int) -> tuple:
@@ -1063,10 +1126,75 @@ def case_git_local_env(f: Case) -> None:
         expect(seen == local, f"the tool saw {seen}, expected {local}")
         expect(not os.path.exists(index), "the helper's own commands wrote the hook's index")
     expect(f.calls("cargo") == 1, f"{f.calls('cargo')} builds for one merge base")
-    src = linked / "build" / "runner-at-base" / commit / "src"
+    src = f.mb(commit) / "src"
     expect(f.git("rev-parse", "HEAD", cwd=src).strip() == commit, "src is not at the merge base")
-    f.git("worktree", "remove", "--force", str(src))
+    expect(not (linked / "build").exists(), "the helper wrote under the linked worktree's build/")
     f.git("worktree", "remove", "--force", str(linked))
+
+
+def case_linked_worktree_uses_main_checkout(f: Case) -> None:
+    linked = f.base / "job-worktree"
+    f.git("worktree", "add", "-q", "--detach", str(linked), f.c[5])
+    commit = f.c[3]
+    code, out, err = f.runner("--base", commit, "--head", commit, "some-tool", cwd=linked).finish()
+    expect(code == 0, f"the helper exited {code}: {err!r}")
+    expect_tool(f, out, commit, [], cwd=linked, tool="some-tool")
+    expect((f.mb(commit) / "mintswarm-runner").is_file(), "no binary under the main checkout's build/runner-at-base")
+    expect((f.root / "target").is_dir(), "no shared target under the main checkout")
+    expect(not (linked / "build").exists(), "the helper created build/ under the linked worktree")
+    f.git("worktree", "remove", "--force", str(linked))
+
+
+def expect_no_stamp(src: Path) -> None:
+    stamps = [str(p) for p in src.rglob("sweep.timestamp")]
+    expect(not stamps, f"a cargo-sweep stamp in src: {stamps}")
+
+
+def case_sweep_around_the_build(f: Case) -> None:
+    commit = f.with_xtask()
+    unit = f.root / "target" / "debug" / ".fingerprint" / "u-1" / "lib-u"
+    unit.parent.mkdir(parents=True)
+    unit.write_text("fingerprint\n")
+    old = time.time() - 100
+    os.utime(unit, (old, old))
+    code, out, err = f.runner("--base", commit, "--head", commit, "some-tool", extra_env=f.sweeping()).finish()
+    expect(code == 0, f"the helper exited {code}: {err!r}")
+    expect_tool(f, out, commit, [], tool="some-tool")
+    src = f.mb(commit) / "src"
+    expected = [
+        "stamp reset dir",
+        "build",
+        f"sweep --recursive --file {f.root}/cargo-sweep {src}/xtask target={f.root}/target",
+    ]
+    expect(f.order() == expected, f"order {f.order()}, expected {expected}")
+    expect(f.calls("cargo") == 1, f"{f.calls('cargo')} builds, the sweeps counted among them")
+    status = f.git("status", "--porcelain", "--untracked-files=normal", cwd=src)
+    expect(status == "", f"src is not clean: {status!r}")
+    expect_no_stamp(src)
+
+
+def case_sweep_first_build(f: Case) -> None:
+    commit = f.with_xtask()
+    code, _, err = f.runner("--base", commit, "--head", commit, "some-tool", extra_env=f.sweeping()).finish()
+    expect(code == 0, f"the helper exited {code}: {err!r}")
+    src = f.mb(commit) / "src"
+    expected = [
+        "stamp no-target dir",
+        "build",
+        f"sweep --recursive --file {f.root}/cargo-sweep {src}/xtask target={f.root}/target",
+    ]
+    expect(f.order() == expected, f"order {f.order()}, expected {expected}")
+    expect((f.mb(commit) / "mintswarm-runner").is_file(), "no binary installed")
+
+
+def case_sweep_needs_cargo_sweep_and_xtask(f: Case) -> None:
+    commit = f.with_xtask()
+    code, _, err = f.runner("--base", commit, "--head", commit, "some-tool").finish()
+    expect(code == 0, f"the helper without cargo-sweep exited {code}: {err!r}")
+    code, _, err = f.runner("--base", f.c[3], "--head", f.c[3], "some-tool", extra_env=f.sweeping()).finish()
+    expect(code == 0, f"the helper at a merge base without xtask/ exited {code}: {err!r}")
+    expect(not (f.ctl / "cargo-sweep.count").exists(), "cargo sweep ran")
+    expect(f.order() == ["build", "build"], f"order {f.order()}")
 
 
 def case_token_reaches_only_the_tool(f: Case) -> None:
@@ -1182,7 +1310,7 @@ CASES = [
     ("take-turns", case_take_turns),
     ("two-merge-bases", case_two_merge_bases),
     ("backstop", case_backstop),
-    ("prune-keeps-three", case_prune_keeps_three),
+    ("prune-keeps-one", case_prune_keeps_one),
     ("prune-skips-held", case_prune_skips_held),
     ("rustup-cap", case_rustup_cap),
     ("cargo-cap", case_cargo_cap),
@@ -1214,6 +1342,10 @@ CASES = [
     ("server-checkout-refused", case_server_checkout_refused),
     ("server-at-work-branch-tip", case_server_at_work_branch_tip),
     ("onnxruntime", case_onnxruntime),
+    ("linked-worktree-uses-main-checkout", case_linked_worktree_uses_main_checkout),
+    ("sweep-around-the-build", case_sweep_around_the_build),
+    ("sweep-first-build", case_sweep_first_build),
+    ("sweep-needs-cargo-sweep-and-xtask", case_sweep_needs_cargo_sweep_and_xtask),
 ]
 
 
@@ -1236,6 +1368,10 @@ def write_stubs(stubs: Path) -> None:
         stub = stubs / name
         stub.write_text(text)
         stub.chmod(0o755)
+    sweep = stubs.parent / "sweep" / "cargo-sweep"
+    sweep.parent.mkdir(parents=True)
+    sweep.write_text("#!/bin/sh\nexit 9\n")
+    sweep.chmod(0o755)
     shim = stubs.parent / "shim" / "python3"
     shim.parent.mkdir(parents=True)
     shim.write_text(PRUNE_SHIM.format(python=python))

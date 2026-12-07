@@ -56,7 +56,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked -p mintswarm-xtask
+          make -f Makefile cargo-build -- -p mintswarm-xtask
       - name: Verify cross-references on the scratch pair
         env:
           XREF_VERIFY_TOKEN: ${{ secrets.XREF_VERIFY_TOKEN }}
