@@ -3,9 +3,9 @@
 //! from those saved pages, the kept rounds and the session's arguments.
 //!
 //! ```text
-//! mintswarm-runner tool landing-facts fetch --repo OWNER/NAME --pr N --issue N --head SHA
+//! mintswarm-runner tool landing-facts --worktree DIR fetch --repo OWNER/NAME --pr N --issue N --head SHA
 //!     [--out DIR]
-//! mintswarm-runner tool landing-facts assemble --responses DIR --pr N --issue N --head REF
+//! mintswarm-runner tool landing-facts --worktree DIR assemble --responses DIR --pr N --issue N --head REF
 //!     --base REF --approver LOGIN --approved-at TIME [--approval-url URL] [--approval-id ID]
 //!     [--decision PATH] [--kickoff-floor PATH] [--assessment PATH] --rounds DIR
 //! ```
@@ -16,14 +16,14 @@
 //! subcommand is refused with both usage lines.
 //!
 //! For `assemble`, the rules are [`mintswarm_rules::landing_facts`]'s; this tool does the file
-//! and git work. Paths are relative to the working directory, the worktree root. It first deletes
-//! a stale facts file, then checks the arguments, which must be UTF-8, with
+//! and git work. Paths are relative to the job's worktree, the root `--worktree` names. It first
+//! deletes a stale facts file, then checks the arguments, which must be UTF-8, with
 //! [`Args::parse`](mintswarm_rules::landing_facts::Args::parse). It reads the
 //! `--decision`, `--kickoff-floor` and `--assessment` files without following a symbolic link,
 //! and resolves `--head` and `--base` with
 //! `git rev-parse --verify --quiet --end-of-options REF^{commit}`. It reads the responses
 //! directory's `*.json` entries. `--rounds DIR` is checked by `keep-round`'s own check, with its
-//! wording: absolute, not a symbolic link, and inside neither the working directory, the worktree
+//! wording: absolute, not a symbolic link, and inside neither the job's worktree, the worktree
 //! nor the main checkout by identity. DIR must be a directory, and each round's entries are read.
 //!
 //! The keeper's config is read only when [`assemble`] meets a counted bot item with the steer
@@ -65,11 +65,11 @@ pub use fetch::{FETCH_USAGE, RESPONSES};
 pub const KEEPER_CONFIG_VAR: &str = "MSW_KEEPER_CONFIG";
 
 /// Runs the tool on `argv`, the arguments after `tool landing-facts` exactly as given, in the
-/// working directory `cwd`, with the environment `env` and, for `fetch`, GitHub at `api_base`.
+/// job's worktree `worktree`, with the environment `env` and, for `fetch`, GitHub at `api_base`.
 /// Failures to write stdout or stderr are ignored.
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     env: Lookup<'_>,
     api_base: &str,
     stdout: &mut impl Write,
@@ -78,9 +78,9 @@ pub fn run(
     if let Some((command, rest)) = argv.split_first()
         && command == "fetch"
     {
-        return fetch::fetch(rest, cwd, env, api_base, stdout, stderr);
+        return fetch::fetch(rest, worktree, env, api_base, stdout, stderr);
     }
-    match facts(argv, cwd, env) {
+    match facts(argv, worktree, env) {
         Ok(line) => {
             let _ = writeln!(stdout, "{line}");
             let _ = stdout.flush();

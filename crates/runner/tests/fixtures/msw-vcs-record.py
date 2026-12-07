@@ -49,7 +49,14 @@ def main(argv: list) -> int:
                 shim = fixture.tool(case["argv"], vcs_json)
                 # fixture.tool left vcs.json as the case needs it
                 proc = subprocess.run(
-                    [binary, "tool", "msw-vcs", *[os.fsencode(fixture.fill(arg)) for arg in case["argv"]]],
+                    [
+                        binary,
+                        "tool",
+                        "msw-vcs",
+                        "--worktree",
+                        fixture.repo,
+                        *[os.fsencode(fixture.fill(arg)) for arg in case["argv"]],
+                    ],
                     cwd=fixture.repo,
                     env=dict(fixture.env, PYTHONDONTWRITEBYTECODE="1"),
                     stdin=subprocess.DEVNULL,

@@ -3,7 +3,7 @@
 //! `glossary_part`.
 //!
 //! The plan's `## Glossary` section is read by [`section_changes`] and [`parse_changes`], the
-//! reader `tool glossary propose --changes-from` commits from, and is listed against the glossary
+//! reader `tool glossary --worktree DIR propose --changes-from` commits from, and is listed against the glossary
 //! at the base commit: [`FILE`], or the `*.yaml` files right under [`DIR`].
 
 use mintswarm_domain::glossary::{DIR, Entry, FILE, TermKind, key};

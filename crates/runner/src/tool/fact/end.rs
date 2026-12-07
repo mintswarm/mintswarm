@@ -1,5 +1,5 @@
-//! `mintswarm-runner tool fact end --run ID --outcome PATH`: the writer of a stage run's
-//! stage-run, phase, turn and tool-call spans, harvested from its Claude Code subagent
+//! `mintswarm-runner tool fact --worktree DIR end --run ID --outcome PATH`: the writer of a stage
+//! run's stage-run, phase, turn and tool-call spans, harvested from its Claude Code subagent
 //! transcript, `docs/architecture/metrics.md` "Run harvest".
 //!
 //! `--run` is the subagent's agent id (ASCII letters, digits, `-` and `_`), and `--outcome` the
@@ -13,12 +13,13 @@
 //!    file's last match. Each skipped part it meets is one `fact end: <path>: skipped <reason>`
 //!    line on stderr;
 //! 3. deserialises the outcome as a [`StageOutcome`];
-//! 4. reads `metrics.activity` from `.mintswarm/config.yaml` in the working directory, through
+//! 4. reads `metrics.activity` from `.mintswarm/config.yaml` in the job's worktree, the
+//!    `--worktree` the tool requires and PATH resolves against, through
 //!    [`load_repo_config`], as the project rules above the defaults of
 //!    [`default_activity_rules`]; without that file there are no project rules;
 //! 5. without a started record, takes the item from `<outcome dir>/../inputs/issue.md`, its
 //!    `- **Issue:** #N`, `- **Kind:** K` and `- **Components:** A, B` lines, and the tracker
-//!    host and repository from `git -C <cwd> remote get-url origin`, in https or ssh form;
+//!    host and repository from `git -C <worktree> remote get-url origin`, in https or ssh form;
 //! 6. builds the spans with [`run_facts::build`], by the rules its docs give, and encodes every
 //!    one with [`otlp::encode_line`] before writing any;
 //! 7. appends each line through [`journal::append`], prints the run span's id with a newline and
@@ -53,9 +54,10 @@ use crate::activity::default_activity_rules;
 use crate::journal::{self, JournalError};
 
 /// The usage line.
-pub const USAGE: &str = "usage: mintswarm-runner tool fact end --run ID --outcome PATH";
+pub const USAGE: &str =
+    "usage: mintswarm-runner tool fact --worktree DIR end --run ID --outcome PATH";
 
-/// The repository config, relative to the working directory.
+/// The repository config, relative to the job's worktree.
 pub const CONFIG: &str = ".mintswarm/config.yaml";
 
 /// What `tool fact end` reads from its environment.
@@ -67,22 +69,21 @@ pub struct Context {
     pub home: Option<OsString>,
     /// `CLAUDE_CONFIG_DIR`.
     pub claude_config_dir: Option<OsString>,
-    /// The working directory.
-    pub cwd: PathBuf,
 }
 
-/// Runs the tool on `argv`, the arguments after `tool fact end`. `origin` writes the lines and
-/// `clock` is read under the journal's lock for each. Failures to write either stream are
-/// ignored.
+/// Runs the tool on `argv`, the arguments after `tool fact end`, for the job whose checkout is
+/// `worktree`. `origin` writes the lines and `clock` is read under the journal's lock for each.
+/// Failures to write either stream are ignored.
 pub fn run(
     argv: &[OsString],
     context: &Context,
+    worktree: &Path,
     origin: &Origin,
     clock: impl Fn() -> SystemTime,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
-    match end(argv, context, origin, clock, stderr) {
+    match end(argv, context, worktree, origin, clock, stderr) {
         Ok(id) => {
             let _ = writeln!(stdout, "{id}");
             let _ = stdout.flush();
@@ -140,11 +141,13 @@ fn parse_args(argv: &[OsString]) -> Result<Args, Unusable> {
 fn end(
     argv: &[OsString],
     context: &Context,
+    worktree: &Path,
     origin: &Origin,
     clock: impl Fn() -> SystemTime,
     stderr: &mut impl Write,
 ) -> Result<String, Unusable> {
-    let args = parse_args(argv)?;
+    let mut args = parse_args(argv)?;
+    args.outcome = worktree.join(&args.outcome);
     let dir = match &context.journal {
         Ok(dir) => dir.clone(),
         Err(e) => return Err(Unusable::new(e.to_string())),
@@ -162,10 +165,10 @@ fn end(
             args.outcome.display()
         ))
     })?;
-    let rules = activity_rules(&context.cwd)?;
+    let rules = activity_rules(worktree)?;
     let fallback_item = match started {
         Some(_) => None,
-        None => Some(fallback_item(&args.outcome, &context.cwd)?),
+        None => Some(fallback_item(&args.outcome, worktree)?),
     };
     let inputs = RunInputs {
         run_id: args.run,

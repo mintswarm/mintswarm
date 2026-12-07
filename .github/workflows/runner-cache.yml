@@ -1,7 +1,7 @@
 # Keeps a mintswarm-runner built at the latest master commit in the Actions cache (a run queued
 # behind a newer push is dropped, so a commit merged in a burst may never be warmed), for the gates
 # workflow's gates-matrix job to restore on a PR whose merge base's pipeline.gates declares crates
-# or crate_inputs: there it runs tool gate-select, the Rust selection rule, built from the merge
+# or crate_inputs: there it runs `tool gate-select`, the Rust selection rule, built from the merge
 # base's sources. The key and the binary's path come from the runner-key action, which the gates
 # workflow uses too, so both compute the same key for a commit. On a push to master and on the
 # daily schedule the job looks the key up for the pushed commit and, on a miss, builds the runner
@@ -69,7 +69,7 @@ jobs:
         run: |
           set -euo pipefail
           export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/build/runner-at-base/target"
-          cargo build --locked -p mintswarm-runner
+          make -f Makefile cargo-build -- -p mintswarm-runner
           install -D -m 0755 "$CARGO_TARGET_DIR/debug/mintswarm-runner" "$GITHUB_WORKSPACE/$RUNNER_PATH"
       - name: Save the runner to the cache
         if: ${{ steps.lookup.outputs.cache-hit != 'true' }}

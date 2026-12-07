@@ -32,12 +32,12 @@ use super::save_output::write_both;
 use crate::exec::git::{Documents, FreshStore, glossary_files, plan_floor_bundle};
 
 /// The usage line, appended to the argument refusals.
-pub const USAGE: &str = "usage: mintswarm-runner tool plan-decision --issue N --components NAMES \
+pub const USAGE: &str = "usage: mintswarm-runner tool plan-decision --worktree DIR --issue N --components NAMES \
                          --plan PATH --issue-document PATH --analysis PATH [--assessment PATH \
                          --assessment-artifact REF --harness NAME --model NAME] --base REF \
                          [--screen PATH]";
 
-/// The record, relative to the working directory.
+/// The record, relative to the job's worktree.
 pub const RECORD: &str = ".mintswarm/job/outputs/decision.json";
 
 /// The arguments, `decision.py`'s `REQUIRED` and `OPTIONAL`.
@@ -70,15 +70,15 @@ const ASSESSMENT: [&str; 4] = [
 ];
 
 /// Runs the tool on `argv`, the arguments after `tool plan-decision` exactly as given, in the
-/// working directory `cwd`, writing what it reports to `stdout` and `stderr`. Failures to write
+/// job's worktree `worktree`, writing what it reports to `stdout` and `stderr`. Failures to write
 /// either are ignored.
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
-    match decision(argv, cwd) {
+    match decision(argv, worktree) {
         Ok((warnings, line, comment, outcome)) => {
             for warning in warnings {
                 let _ = writeln!(stderr, "warning: {warning}");

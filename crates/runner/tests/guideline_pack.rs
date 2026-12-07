@@ -117,7 +117,7 @@ impl Fixture {
     fn run_with_path(&self, args: &[&str], path: Option<&Path>) -> Output {
         let mut command = Command::new(BIN);
         command
-            .args(["tool", "guideline-pack"])
+            .args(["tool", "guideline-pack", "--worktree", "."])
             .args(args)
             .current_dir(self.path())
             .env_remove("GIT_DIR")
@@ -448,6 +448,8 @@ fn version_bump_from_inside_the_pack_root() {
         .args([
             "tool",
             "guideline-pack",
+            "--worktree",
+            ".",
             "check",
             "--root",
             ".",

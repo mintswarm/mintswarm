@@ -27,8 +27,8 @@ use tonic::codegen::tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{Code, Status, Streaming};
 
 use super::{
-    Client, RunningFakePlane, authenticate, bearer, claims, plane, put, register, repository,
-    sha256_hex, sign,
+    Client, RunningFakePlane, authenticate, bearer, claims, memory_store, plane, put, register,
+    repository, sha256_hex, sign,
 };
 
 use connect_response::Body as Down;
@@ -451,6 +451,16 @@ async fn hello_accepted_carries_the_session_terms() {
     assert_eq!(accepted.timings.unwrap().lease_seconds, 60);
     assert_eq!(accepted.repositories, vec![repository()]);
     assert_eq!(accepted.acked_seq, 0);
+    assert_eq!(accepted.memory_store, None);
+}
+
+#[tokio::test]
+async fn hello_accepted_carries_the_seeded_memory_store() {
+    let mut fake = fixture(plane().memory_store(memory_store())).await;
+
+    let (_stream, accepted) = fake.accepted_with(hello(EPOCH, 0, 0)).await;
+
+    assert_eq!(accepted.memory_store, Some(memory_store()));
 }
 
 #[tokio::test]

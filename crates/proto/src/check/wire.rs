@@ -10,15 +10,15 @@ use super::{At, Receive, ReceiveError, Rule, full_name, stage};
 use crate::runner::v1::{
     ArtefactKind, Assignment, AttemptStartFailedReason, AuthenticateRequest, AuthenticateResponse,
     BlobPurpose, Checkpoint, ClaimRefusalReason, ClaimResult, ConnectRequest, ConnectResponse,
-    Credential, CredentialDenialReason, CredentialPurpose, CredentialRequest, CredentialResponse,
-    Directive, DirectiveDisposition, GateResult, GetBlobRequest, GetBlobResponse, GoAwayReason,
-    GoodbyeReason, Harness, HeldAttempt, Hello, HelloAccepted, HelloAck, HelloRejected,
-    HelloRejectionStatus, InputRef, KeepRoundKind, PlaneAttemptState, ProbeResult,
+    Credential, CredentialDenialReason, CredentialRequest, CredentialResponse, Directive,
+    DirectiveDisposition, GateResult, GetBlobRequest, GetBlobResponse, GoAwayReason, GoodbyeReason,
+    Harness, HeldAttempt, Hello, HelloAccepted, HelloAck, HelloRejected, HelloRejectionStatus,
+    InputRef, KeepRoundKind, MemoryStoreLocation, PlaneAttemptState, ProbeResult,
     ProjectRepository, PutBlobRequest, PutBlobResponse, RegisterRequest, RegisterResponse,
     RunnerEvent, RunnerMode, RunnerState, StageJob, StatBlobsRequest, StatBlobsResponse, StepJob,
     StepKind, SuspendReason, assignment, claim_result, connect_request, connect_response,
-    credential_request, credential_response, directive, get_blob_response, hello_ack, lease_state,
-    probe_result, progress, put_blob_request, runner_event, step_job,
+    credential_request, credential_response, credential_target, directive, get_blob_response,
+    hello_ack, lease_state, probe_result, progress, put_blob_request, runner_event, step_job,
 };
 
 /// Implements [`Receive`] for `$message` through `$check`, which checks a
@@ -335,30 +335,29 @@ fn runner_event(at: &At<'_>, m: &RunnerEvent) -> Checked {
     }
 }
 
-/// A fenced credential request whose binding matches its purpose.
+/// A credential request: a target place, a whole fence when one is present,
+/// and an intention.
 fn credential_request(at: &At<'_>, m: &CredentialRequest) -> Checked {
     use credential_request::Binding;
     at.id("request_id", &m.request_id)?;
-    let purpose = at.required::<CredentialPurpose>("purpose", m.purpose)?;
-    at.id("job_id", &m.job_id)?;
-    at.id("attempt_id", &m.attempt_id)?;
-    at.non_zero("lease_epoch", m.lease_epoch)?;
-    let binding = at.present("binding", &m.binding)?;
-    let case = match binding {
-        Binding::Fetch(_) => "fetch",
-        Binding::Push(_) => "push",
-    };
-    let matches = matches!(
-        (purpose, binding),
-        (CredentialPurpose::Fetch, Binding::Fetch(_)) | (CredentialPurpose::Push, Binding::Push(_))
-    );
-    if !matches {
-        return Err(at.child("binding").fail(case, Rule::CaseMismatch));
+    let target = at.present("target", &m.target)?;
+    let target_at = at.child("target");
+    match target_at.present("place", &target.place)? {
+        credential_target::Place::RepoKey(key) => {
+            target_at.child("place").repo_key("repo_key", key)?;
+        }
+        credential_target::Place::MemoryStore(_) => {}
     }
-    let at = at.child("binding").child(case);
-    match binding {
-        Binding::Fetch(fetch) => at.text("remote", &fetch.remote),
+    if let Some(fence) = &m.fence {
+        let at = at.child("fence");
+        at.id("job_id", &fence.job_id)?;
+        at.id("attempt_id", &fence.attempt_id)?;
+        at.non_zero("lease_epoch", fence.lease_epoch)?;
+    }
+    match at.present("binding", &m.binding)? {
+        Binding::Fetch(_) => Ok(()),
         Binding::Push(push) => {
+            let at = at.child("binding.push");
             at.branch("branch", &push.branch)?;
             at.commit("commit", &push.commit)?;
             if let Some(head) = &push.expected_remote_head {
@@ -366,7 +365,23 @@ fn credential_request(at: &At<'_>, m: &CredentialRequest) -> Checked {
             }
             at.sha256("changes_bundle_sha256", &push.changes_bundle_sha256)
         }
+        Binding::OpenPullRequest(open) => {
+            let at = at.child("binding.open_pull_request");
+            at.branch("head_branch", &open.head_branch)?;
+            at.branch("base_branch", &open.base_branch)?;
+            at.commit("head_commit", &open.head_commit)
+        }
     }
+}
+
+/// A memory store location the plane sends, when it sends one.
+fn memory_store(at: &At<'_>, m: Option<&MemoryStoreLocation>) -> Checked {
+    let Some(location) = m else {
+        return Ok(());
+    };
+    let at = at.child("memory_store");
+    at.text("remote", &location.remote)?;
+    at.branch("branch", &location.branch)
 }
 
 /// A body that may be runner-level carries the whole fence or none of it.
@@ -394,7 +409,8 @@ fn register_response(at: &At<'_>, m: &RegisterResponse) -> Checked {
     at.id("runner_id", &m.runner_id)?;
     at.text("project", &m.project)?;
     at.text("audience", &m.audience)?;
-    project_repositories(at, &m.repositories)
+    project_repositories(at, &m.repositories)?;
+    memory_store(at, m.memory_store.as_ref())
 }
 
 fn authenticate_response(at: &At<'_>, m: &AuthenticateResponse) -> Checked {
@@ -713,6 +729,7 @@ fn hello_accepted(at: &At<'_>, m: &HelloAccepted) -> Checked {
     at.present("limits", &m.limits)?;
     at.present("timings", &m.timings)?;
     project_repositories(at, &m.repositories)?;
+    memory_store(at, m.memory_store.as_ref())?;
     for (index, attempt) in m.held_attempts.iter().enumerate() {
         let at = at.item("held_attempts", index);
         at.id("attempt_id", &attempt.attempt_id)?;
