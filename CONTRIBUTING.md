@@ -10,7 +10,14 @@ Every contribution needs a signed [contributor licence agreement](CLA.md), so it
 I have read the mintswarm CLA 1.0 and agree to its terms.
 ```
 
-Every author and co-author of a commit in the pull request signs for themself under their own GitHub account. Exempt, and never asked to sign: bot accounts (logins ending in `[bot]`, the mintswarm Apps among them) and the co-author trailers of automated tools such as AI assistants (for example `Co-authored-by: Claude <noreply@anthropic.com>`). A signature covers your later pull requests until the CLA's version changes. Nothing else runs on an external pull request (no triage, review or CI) until everyone has signed.
+This project's rule for who signs on a pull request:
+
+- The person who opens the pull request always signs, unless their account is a bot (a login ending in `[bot]`, the mintswarm Apps among them) or a login listed as exempt.
+- Every author and co-author of a commit in the pull request signs too, each under their own GitHub account.
+- A commit authored by a bot or an exempt account is exempt only when GitHub verified it and that same account committed it; `web-flow` never counts as that committer. Any other such commit counts as its verified committer's, when that committer is neither a bot nor `web-flow`, and otherwise as the pull request author's, who signs for it.
+- Of the co-author trailers, only those whose e-mail is listed as exempt are exempt, such as those of AI assistants (for example `Co-authored-by: Claude <noreply@anthropic.com>`).
+
+The CLA's versions, their sign-off lines and the exempt logins and trailers are configured under `contributions.cla` in `.mintswarm/config.yaml`. A signature covers your later pull requests until the CLA's version changes. Nothing else runs on an external pull request (no triage, review or CI) until everyone has signed.
 
 ## Branching model
 
