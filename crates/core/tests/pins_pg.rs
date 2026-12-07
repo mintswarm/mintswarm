@@ -12,10 +12,6 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::STAGE_FILES;
-
-/// The rows a pinned item stores: the definitions and settings rows the fixture
-/// serves (4 + 2 + 3) plus one per stage file, so a new stage needs no edit here.
-const PINNED_ROWS: i64 = (4 + 2 + 3 + STAGE_FILES.len()) as i64;
 use mintswarm_core::blob::{BlobStore, PgBlobs};
 use mintswarm_core::executor::pin::{PIN_FAILED, PinHandler};
 use mintswarm_core::executor::{Done, PlaneJobHandler};
@@ -45,6 +41,10 @@ use mintswarm_proto::job::v1::{BlockReason, Executor, JobKind, JobStatus, WorkIt
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
+
+/// The rows a pinned item stores: the definitions and settings rows the fixture
+/// serves (4 + 2 + 3) plus one per stage file, so a new stage needs no edit here.
+const PINNED_ROWS: i64 = (4 + 2 + 3 + STAGE_FILES.len()) as i64;
 
 const PROJECT: &str = "p";
 const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
