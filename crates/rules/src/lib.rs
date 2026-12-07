@@ -49,6 +49,9 @@
 //! - [`render`]: the plan-approval comment bodies, the Commands section, the decision records,
 //!   answers, set-backs, merge records and the shadow decision line, and the confinement of model,
 //!   session and user text in them.
+//! - [`template`]: Jinja templates from in-memory pack and project files, rendered over data
+//!   escaped on entry, with the `raw`, `prose` and `code` filters and faults that never quote
+//!   the data.
 //! - [`command`]: the approve, reject and help commands a comment gives, the hints for near
 //!   misses, and the digest an approval package binds.
 //! - [`approver`]: the tracker issue's owner up its parent chain, whether a sender is its
@@ -92,5 +95,6 @@ pub mod related;
 pub mod render;
 pub mod run_facts;
 pub mod size;
+pub mod template;
 #[cfg(feature = "test-fixtures")]
 pub mod test_fixtures;

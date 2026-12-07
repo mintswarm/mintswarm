@@ -16,6 +16,7 @@ test-fixtures = []
 mintswarm-config = { path = "../config" }
 mintswarm-domain = { path = "../domain" }
 mintswarm-glossary = { path = "../glossary" }
+minijinja = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

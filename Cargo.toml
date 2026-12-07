@@ -41,6 +41,7 @@ hmac = "0.13.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
 jsonwebtoken = "9.3.1" # first user: hold simple_asn1 0.6.3 and time 0.3.41 in Cargo.lock, or move the toolchain to 1.88
+minijinja = { version = "3.1", features = ["fuel", "loop_controls"] }
 lzma-rust2 = { version = "0.15.8", default-features = false, features = ["std"] }
 prost = "0.14.6"
 prost-reflect = "0.16.5"
