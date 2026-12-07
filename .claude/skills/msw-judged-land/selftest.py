@@ -46,7 +46,8 @@ It checks, with no network and no credential:
   which the stubbed `msw_tool` answers with the real binary when it has one, else with a fixed
   table; and `judged-decomposition.sh` on a decomposition with a duplicate row refuses
   `related-stop`, posting nothing and recording no fact;
-- `.claude/settings.json`'s allow list;
+- `.claude/settings.json`: its top-level keys are only `permissions`, holding only the allow list,
+  and `extraKnownMarketplaces`, with no `enabledPlugins`; and its allow list;
 - a scan of every tracked file under `.claude/` but this one for home and scratch paths, personal
   tokens, digit runs, GitHub node ids and CODEOWNERS logins.
 
@@ -2055,9 +2056,10 @@ def test_settings():
     settings = json.loads((ROOT / ".claude" / "settings.json").read_text())
     allow = settings.get("permissions", {}).get("allow", [])
     check(
-        "settings.json holds only permissions.allow",
-        list(settings) == ["permissions"] and list(settings["permissions"]) == ["allow"],
+        "settings.json holds only permissions.allow and extraKnownMarketplaces",
+        sorted(settings) == ["extraKnownMarketplaces", "permissions"] and list(settings["permissions"]) == ["allow"],
     )
+    check("settings.json enables no plugin", "enabledPlugins" not in settings)
     rules = {f"Skill({s})" for s in MERGING + NON_MERGING} | {f"Skill({s} *)" for s in MERGING + NON_MERGING}
     check("settings.json allows every skill", rules <= set(allow), str(sorted(rules - set(allow))))
     bash_ok = {f"Bash(bash .claude/skills/{s}/{e} *)" for s in NON_MERGING for e in entry_scripts(s)}
