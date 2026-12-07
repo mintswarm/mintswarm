@@ -2,6 +2,16 @@
 
 mintswarm is fair source under FSL-1.1-ALv2. Contributions need a signed CLA so they can also flow into the commercial edition.
 
+## Contributor licence agreement
+
+Every contribution needs a signed [contributor licence agreement](CLA.md), so it can also flow into the commercial edition. You keep the copyright in your work. To sign, post this line, exactly as written, in your pull request's description or in a comment on it:
+
+```
+I have read the mintswarm CLA 1.0 and agree to its terms.
+```
+
+Every author and co-author of a commit in the pull request signs for themself under their own GitHub account; bots and the accounts the project lists as exempt do not. A signature covers your later pull requests until the CLA's version changes. Nothing else runs on an external pull request (no triage, review or CI) until everyone has signed.
+
 ## Branching model
 
 Trunk-based: `master` is the only long-lived branch, always builds, always passes the gates, and is releasable at any commit. It is also this repository's work branch, the branch the factory integrates into, named in `.mintswarm/dogfood/project-setup.yaml`.
@@ -61,7 +71,7 @@ Inside a topic branch commits can be as small as you like; the PR title is what 
 - Every change reaches `master` through a PR; no direct pushes, including from maintainers.
 - **Squash merge only.** The PR title becomes the commit subject, so it must be a valid Conventional Commit; no check verifies the title yet. The changelog is generated from these subjects.
 - One logical change per PR. A refactor that a feature needs goes in its own PR first.
-- Link the issue (`Closes #12`). Describe what changed, why, and how it was verified.
+- Link the issue (`Closes #12`). Describe what changed, why, and how it was verified; the pull request template (`.github/pull_request_template.md`) lays this out.
 - Required before merge: one approving review from a Code Owner (`.github/CODEOWNERS`), and all conversations resolved. The gate checks run on every PR, and keeping them green with the branch up to date with `master` is expected but not yet enforced.
 - A change to a contract (anything under `api/`, `crates/core/migrations/`, or the job MCP tool list) states its compatibility impact in the description.
 - The repository holds the current and approved target state, never history. A change that alters how the system works updates `docs/architecture/` in the same PR; the reasoning goes in the PR description or the issue, never in a file of its own.

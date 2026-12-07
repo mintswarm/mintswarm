@@ -14,6 +14,7 @@ mintswarm/
 ├── .dockerignore           # Docker build context filter
 ├── AGENTS.md               # conventions for any coding agent
 ├── CLAUDE.md               # Claude Code entry point
+├── CLA.md                  # contributor licence agreement
 ├── CONTRIBUTING.md
 ├── LICENSE.md              # FSL-1.1-ALv2
 ├── Makefile                # cargo targets, tool versions
