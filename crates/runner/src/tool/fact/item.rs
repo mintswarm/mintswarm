@@ -155,7 +155,8 @@ pub async fn read(
     resolve(&reply, config, owner, repo, number)
 }
 
-/// The repository config at `base`, a full commit id of the repository at `cwd`, read through
+/// The repository config at `base`, a full commit id of the repository of the job's worktree
+/// `cwd`, the checkout `--worktree` names, read through
 /// the setup file's definitions location; blocks on a runtime of its own, so never call it
 /// where a runtime is running.
 pub fn base_config(cwd: &Path, base: &str) -> Result<RepoConfig, String> {

@@ -2,7 +2,7 @@
 //! merge base's own `gate-select.sh`, or prints every gate when the merge base has none it can
 //! run.
 //!
-//! It opens the working directory's repository and resolves `--base`, `--head` (default `HEAD`)
+//! It opens the worktree's repository and resolves `--base`, `--head` (default `HEAD`)
 //! and `--tree` (default the head) as [`super::gate_select`] does, and takes their merge base.
 //! The merge base's `.mintswarm/dogfood/gate-select.sh`, `runner-at-base.sh`, `project-setup.py`
 //! and `project-setup.yaml`, read from git objects, are copied into
@@ -12,7 +12,7 @@
 //!
 //! `bash <copy>/gate-select.sh --protocol` then lists the protocols the helper speaks. At the
 //! highest of 1 and 2 it lists, the tool runs `bash <copy>/gate-select.sh --protocol N --base B
-//! --head H [--tree T] [--all]` in the working directory, with the full commit ids, adding
+//! --head H [--tree T] [--all]` in the job's worktree, with the full commit ids, adding
 //! `--cache DIR` or `--no-cache` only on protocol 2. The helper's stdout is captured and written
 //! on, its stderr reaches the caller as it comes, and its exit code is the tool's, 2 included,
 //! with no fallback after it. Both helper runs have stdin closed and the runner's neutral git
@@ -52,7 +52,7 @@ use super::plan_args::{self, Spec};
 use crate::exec::git::{GitError, GitStore, remove_dropped_env};
 
 /// The usage line, appended to the argument refusals.
-pub const USAGE: &str = "usage: mintswarm-runner tool gate-launch --base COMMIT [--head COMMIT] [--tree COMMIT] [--all] [--checkout DIR] [--cache DIR] [--no-cache]";
+pub const USAGE: &str = "usage: mintswarm-runner tool gate-launch --worktree DIR --base COMMIT [--head COMMIT] [--tree COMMIT] [--all] [--checkout DIR] [--cache DIR] [--no-cache]";
 
 /// Where the merge base's helper files are, in its tree.
 const HELPERS_DIR: &str = ".mintswarm/dogfood";
@@ -105,10 +105,15 @@ enum Launch {
 }
 
 /// Runs the tool on `argv`, the arguments after `tool gate-launch` exactly as given, in the
-/// working directory `cwd`, writing the document to `stdout` or the one error line to `stderr`,
+/// job's worktree `worktree`, writing the document to `stdout` or the one error line to `stderr`,
 /// and returns the exit code. Failures to write either are ignored.
-pub fn run(argv: &[OsString], cwd: &Path, stdout: &mut impl Write, stderr: &mut impl Write) -> u8 {
-    let outcome = launch(argv, cwd).and_then(|launch| match launch {
+pub fn run(
+    argv: &[OsString],
+    worktree: &Path,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> u8 {
+    let outcome = launch(argv, worktree).and_then(|launch| match launch {
         Launch::Fallback(text) => Ok((text.into_bytes(), 0)),
         Launch::Helper(command) => run_helper(command),
     });

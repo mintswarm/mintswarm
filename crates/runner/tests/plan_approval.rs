@@ -174,6 +174,7 @@ impl Sandbox {
             .env("TMPDIR", &self.tmp)
             .arg("tool")
             .arg(tool)
+            .args(["--worktree", "."])
             .args(args)
             .output()
             .expect("the tool runs")

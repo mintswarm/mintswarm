@@ -1,7 +1,7 @@
 //! `mintswarm-runner tool gate-select`: the gates [`mintswarm_rules::gate_select`] selects for a
 //! change, from git alone, printed as the gates.json document.
 //!
-//! It opens the working directory's repository as [`super::pr_labels`] does. The base is a full
+//! It opens the worktree's repository as [`super::pr_labels`] does. The base is a full
 //! commit id; the head is `HEAD`, the default, or a full commit id; the tree, the commit the
 //! project config is read at, is a full commit id and defaults to the head. Nothing
 //! else, such as a branch name or a short id, is resolved, and the tree need not relate to the
@@ -23,7 +23,7 @@
 //! `--cache DIR` and `--no-cache` exclude each other. Without `--cache`, no key is computed and
 //! nothing is looked up: every unit has no key and is not cached, and the `selection` block's
 //! `cache` is `off: no --cache given`, or `off: --no-cache`. With `--cache DIR`, resolved against
-//! the working directory, the first of these run-wide conditions that holds sets `cache` to its
+//! the job's worktree, the first of these run-wide conditions that holds sets `cache` to its
 //! reason and leaves every key null:
 //!
 //! - `--all`: `off: full run requested`;
@@ -69,7 +69,7 @@ pub(super) mod checkout;
 mod probe;
 
 /// The usage line, appended to the argument refusals.
-pub const USAGE: &str = "usage: mintswarm-runner tool gate-select --base COMMIT [--head COMMIT] [--tree COMMIT] [--all] [--checkout DIR] [--cache DIR] [--no-cache]";
+pub const USAGE: &str = "usage: mintswarm-runner tool gate-select --worktree DIR --base COMMIT [--head COMMIT] [--tree COMMIT] [--all] [--checkout DIR] [--cache DIR] [--no-cache]";
 
 /// The switch that selects every gate.
 const ALL: &str = "--all";
@@ -87,15 +87,15 @@ const SPEC: Spec = Spec {
 };
 
 /// Runs the tool on `argv`, the arguments after `tool gate-select` exactly as given, in the
-/// working directory `cwd`, writing the document to `stdout` or the one error line to `stderr`.
+/// job's worktree `worktree`, writing the document to `stdout` or the one error line to `stderr`.
 /// Failures to write either are ignored.
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
-    match decide(argv, cwd) {
+    match decide(argv, worktree) {
         Ok(text) => {
             let _ = stdout.write_all(text.as_bytes());
             let _ = stdout.flush();
@@ -229,7 +229,7 @@ pub(super) struct Local {
 /// `cwd`, in diff mode: the config read at `HEAD`, the declarations at the merge base, and, when
 /// they need it, the member graph `cargo metadata` gives at the top of the worktree, as it stands.
 /// With `cache`, the gate result cache directory, the passes recorded there are looked up and
-/// marked as `tool gate-select --cache` does; without it, nothing is. This is
+/// marked as `tool gate-select --worktree DIR --cache` does; without it, nothing is. This is
 /// [`super::run_gates`]' local selection.
 pub(super) fn local(cwd: &Path, base: &str, cache: Option<&Path>) -> Result<Local, Unusable> {
     let repo = open(cwd)?;

@@ -9,14 +9,15 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use mintswarm_domain::ids::{
-    AttemptId, DirectiveId, IssueNumber, JobId, LeaseEpoch, PrNumber, RevId, RunnerId, Seq,
+    AttemptId, DirectiveId, IssueNumber, JobId, LeaseEpoch, PrNumber, RepoKey, RevId, RunnerId, Seq,
 };
 use mintswarm_domain::plane::{
     Assignment, AttemptPhase, AttemptSuspended, Checkpoint, CheckpointFile, Credential,
-    CredentialBinding, CredentialPurpose, CredentialRequest, Directive, DirectiveDisposition,
-    DirectiveKind, DirectiveReceipt, Fence, HarnessInfo, Heartbeat, HeldAttempt, HelloAck,
-    JobEvent, JobOutcome, Lease, PlaneLink, ProbeSummary, Record, RecordKind, RunnerInfo,
-    RunnerMode, RunnerState, StepStatus, SuspendReason, Work,
+    CredentialBinding, CredentialFence, CredentialRequest, CredentialTarget, Directive,
+    DirectiveDisposition, DirectiveKind, DirectiveReceipt, Fence, HarnessInfo, Heartbeat,
+    HeldAttempt, HelloAck, JobEvent, JobOutcome, Lease, MemoryStoreLocation, PlaneLink,
+    ProbeSummary, Record, RecordKind, RunnerInfo, RunnerMode, RunnerState, StepStatus,
+    SuspendReason, Work,
 };
 use mintswarm_domain::records::{
     AgentEntry, ApprovalInputs, ApprovalRef, BaseRef, Bound, ConfigRef, Decision, DecisionRecord,
@@ -24,6 +25,7 @@ use mintswarm_domain::records::{
     LandingDecisionRecord, LandingFloorLayer, LandingFloorRecord, LandingInputs,
     LandingJudgementLayer, LandingLayers, LandingSubject, LayerStatus, Mode, RoundRecord, Ruling,
 };
+use mintswarm_domain::vcs::BranchName;
 use mintswarm_domain::work::{
     Cost, InputFile, Limit, OutcomeStatus, StageJob, StageOutcome, StageOutput, StepJob, StepKind,
     Usage,
@@ -459,7 +461,14 @@ fn plane_types_round_trip() {
     round_trip(HelloAck {
         runner: RunnerId("r1".into()),
         acked: Seq(7),
+        memory_store: None,
     });
+    round_trip(HelloAck {
+        runner: RunnerId("r1".into()),
+        acked: Seq(7),
+        memory_store: Some(memory_store()),
+    });
+    round_trip(memory_store());
     let lease = Lease {
         epoch: LeaseEpoch(3),
         expires_at: "2026-11-23T12:00:00Z".into(),
@@ -613,9 +622,9 @@ fn plane_types_round_trip() {
     for request in credential_requests() {
         round_trip(request);
     }
-    for purpose in [CredentialPurpose::Fetch, CredentialPurpose::Push] {
-        round_trip(purpose);
-    }
+    round_trip(CredentialTarget::MemoryStore);
+    round_trip(CredentialTarget::Repo(repo_key()));
+    round_trip(credential_fence());
     round_trip(Credential {
         token: "secret".into(),
         expires_at: "2026-11-23T13:00:00Z".into(),
@@ -690,27 +699,81 @@ fn held_attempt(phase: AttemptPhase) -> HeldAttempt {
     }
 }
 
-/// A fetch request, then a push to an existing branch, then a push that creates the branch.
-fn credential_requests() -> [CredentialRequest; 3] {
-    let request = |binding| CredentialRequest {
+fn repo_key() -> RepoKey {
+    RepoKey::new("app").expect("a repo key")
+}
+
+fn memory_store() -> MemoryStoreLocation {
+    MemoryStoreLocation {
+        remote: "https://github.com/acme/memory.git".into(),
+        branch: BranchName("memory".into()),
+    }
+}
+
+fn credential_fence() -> CredentialFence {
+    CredentialFence {
         job: JobId("job-164".into()),
-        attempt: AttemptId("att-1".into()),
-        lease_epoch: LeaseEpoch(3),
-        binding,
-    };
+        fence: Fence {
+            attempt: AttemptId("att-1".into()),
+            lease_epoch: LeaseEpoch(3),
+        },
+    }
+}
+
+/// Every intention on a repository with a fence, pushes to an existing branch and to a new one,
+/// and every intention on the memory store without a fence.
+fn credential_requests() -> Vec<CredentialRequest> {
     let push = |expected_remote_head| CredentialBinding::Push {
         branch: "mintswarm/164-types".into(),
         commit: rev('e'),
         expected_remote_head,
         changes_bundle_sha256: "3".repeat(64),
     };
-    [
-        request(CredentialBinding::Fetch {
-            remote: "origin".into(),
-        }),
-        request(push(Some(rev('f')))),
-        request(push(None)),
-    ]
+    let open_pull_request = CredentialBinding::OpenPullRequest {
+        head_branch: "mintswarm/164-types".into(),
+        base_branch: "master".into(),
+        head_commit: rev('e'),
+    };
+    let bindings = [
+        CredentialBinding::Fetch,
+        push(Some(rev('f'))),
+        push(None),
+        open_pull_request,
+    ];
+    let fenced = bindings.clone().map(|binding| CredentialRequest {
+        target: CredentialTarget::Repo(repo_key()),
+        fence: Some(credential_fence()),
+        binding,
+    });
+    let unfenced = bindings.map(|binding| CredentialRequest {
+        target: CredentialTarget::MemoryStore,
+        fence: None,
+        binding,
+    });
+    fenced.into_iter().chain(unfenced).collect()
+}
+
+#[test]
+fn credential_shapes_serialise_by_target_and_intention() {
+    assert_eq!(
+        serde_json::to_value(CredentialTarget::Repo(repo_key())).expect("serialises"),
+        serde_json::json!({"repo": "app"})
+    );
+    assert_eq!(
+        serde_json::to_value(CredentialTarget::MemoryStore).expect("serialises"),
+        serde_json::json!("memory_store")
+    );
+    assert_eq!(
+        serde_json::to_value(CredentialBinding::Fetch).expect("serialises"),
+        serde_json::json!({"intention": "fetch"})
+    );
+    let open = serde_json::to_value(CredentialBinding::OpenPullRequest {
+        head_branch: "h".into(),
+        base_branch: "b".into(),
+        head_commit: rev('e'),
+    })
+    .expect("serialises");
+    assert_eq!(open["intention"], "open_pull_request");
 }
 
 #[test]
@@ -760,19 +823,6 @@ fn missing_fence_is_rejected() {
     assert!(serde_json::from_str::<Record>(&record).is_ok());
 }
 
-#[test]
-fn credential_request_purpose() {
-    let purposes = credential_requests().map(|r| r.purpose());
-    assert_eq!(
-        purposes,
-        [
-            CredentialPurpose::Fetch,
-            CredentialPurpose::Push,
-            CredentialPurpose::Push
-        ]
-    );
-}
-
 /// A `PlaneLink` that implements only the required methods, so the defaults are what is tested.
 struct Stub;
 
@@ -783,6 +833,7 @@ impl PlaneLink for Stub {
         Ok(HelloAck {
             runner: info.runner,
             acked: Seq(0),
+            memory_store: Some(memory_store()),
         })
     }
 

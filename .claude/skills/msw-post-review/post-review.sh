@@ -32,7 +32,7 @@ esac
 pr="$(msw_pr "$issue" "$slug")"
 [ -n "$pr" ] || msw_refuse pr-not-found "no PR has the head branch mintswarm/$issue-$slug"
 msw_fetch
-(cd "$(msw_worktree "$issue" "$slug")" && msw_tool --head "origin/$(msw_work_branch)" job-inputs "$job/outputs/review.result.json") ||
+(cd "$(msw_worktree "$issue" "$slug")" && msw_tool --head "origin/$(msw_work_branch)" job-inputs --worktree . "$job/outputs/review.result.json") ||
     msw_fail "tool job-inputs could not lay out $review and its record in inputs/artefacts"
 binding="$(msw_publish "$issue" "$job/outputs/review.result.json")" ||
     msw_fail "the review artefact was not published"

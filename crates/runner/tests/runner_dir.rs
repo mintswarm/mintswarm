@@ -1,4 +1,5 @@
-//! The runner directory: `join`, `run` and `add-service` in the current directory, and the
+//! The runner directory: `join`, `run` and `add-service` in the work directory, the current
+//! directory unless `--work-dir` names another, and the
 //! service files they render.
 
 #![cfg(test)]
@@ -90,9 +91,15 @@ impl Drop for Running {
 /// Start `mintswarm-runner run` in `dir`, with `home` as `HOME` and the XDG state home, and
 /// a receiver of its standard error lines.
 fn spawn_run(dir: &Path, home: &Path) -> (Running, Receiver<String>) {
+    spawn_run_with(dir, &[], home)
+}
+
+/// Start `mintswarm-runner <global> run` from `cwd`, as [`spawn_run`] does.
+fn spawn_run_with(cwd: &Path, global: &[&str], home: &Path) -> (Running, Receiver<String>) {
     let mut child = Command::new(BIN)
+        .args(global)
         .arg("run")
-        .current_dir(dir)
+        .current_dir(cwd)
         .env("HOME", home)
         .env(XDG_VAR, home)
         .stdin(Stdio::null())
@@ -175,6 +182,54 @@ fn join_and_run_leave_home_untouched() {
         assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
     }
     assert!(dir.join("blobs/sha256").is_dir());
+    assert_eq!(names_in(&home), Vec::<String>::new());
+}
+
+#[test]
+fn join_run_and_add_service_use_the_work_dir_from_another_cwd() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let dir = root.join("runner");
+    let home = root.join("home");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::create_dir(&home).unwrap();
+
+    // a relative --work-dir resolves against the current directory
+    let output = Command::new(BIN)
+        .args(["--work-dir", "runner", "join"])
+        .current_dir(&root)
+        .env("HOME", &home)
+        .env(XDG_VAR, &home)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "join: {output:?}");
+    assert!(dir.join("runner.yaml").is_file());
+    assert!(!root.join("runner.yaml").exists());
+
+    let work_dir = dir.to_str().unwrap();
+    let (running, lines) = spawn_run_with(&home, &["--work-dir", work_dir], &home);
+    wait_ready(&lines, &dir);
+    terminate(running);
+
+    let joined = format!("--work-dir={work_dir}");
+    let output = Command::new(BIN)
+        .args([joined.as_str(), "add-service"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "add-service: {output:?}");
+    let name = service_name(&dir);
+    let working_directory = match ServiceKind::host() {
+        ServiceKind::Systemd => unit_working_directory(
+            &std::fs::read_to_string(dir.join(format!("{name}.service"))).unwrap(),
+        ),
+        ServiceKind::Launchd => plist_strings(
+            &std::fs::read_to_string(dir.join(format!("{name}.plist"))).unwrap(),
+            "WorkingDirectory",
+        )
+        .remove(0),
+    };
+    assert_eq!(Path::new(&working_directory), dir);
     assert_eq!(names_in(&home), Vec::<String>::new());
 }
 

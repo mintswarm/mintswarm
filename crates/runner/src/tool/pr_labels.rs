@@ -1,7 +1,7 @@
 //! `mintswarm-runner tool pr-labels`: the label changes [`mintswarm_rules::pr_labels`] decides
 //! for a PR, from git alone.
 //!
-//! It opens the working directory's repository as [`super::msw_vcs`] does, and reads the project
+//! It opens the worktree's repository as [`super::msw_vcs`] does, and reads the project
 //! config at the base commit, never from the worktree, through the project setup helpers: the rule
 //! takes the checkout repository's view, whose `tracker` holds its tracker's mapping. When the
 //! project config does not load, the definitions location's config file at the base is worded as
@@ -32,7 +32,7 @@ use super::project_setup::{ConfigAt, checkout_view, config_at};
 use crate::exec::git::{GitError, GitStore};
 
 /// The usage line, appended to the argument refusals.
-pub const USAGE: &str = "usage: mintswarm-runner tool pr-labels --base COMMIT --pr-labels PATH \
+pub const USAGE: &str = "usage: mintswarm-runner tool pr-labels --worktree DIR --base COMMIT --pr-labels PATH \
                          --repo-labels PATH [--head COMMIT] [--band BAND]";
 
 /// The arguments.
@@ -44,15 +44,15 @@ const SPEC: Spec = Spec {
 };
 
 /// Runs the tool on `argv`, the arguments after `tool pr-labels` exactly as given, in the
-/// working directory `cwd`, writing the changes to `stdout` or the one error line to `stderr`.
+/// job's worktree `worktree`, writing the changes to `stdout` or the one error line to `stderr`.
 /// Failures to write either are ignored.
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
-    match decide(argv, cwd) {
+    match decide(argv, worktree) {
         Ok(text) => {
             let _ = stdout.write_all(text.as_bytes());
             let _ = stdout.flush();

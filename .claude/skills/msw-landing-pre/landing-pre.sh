@@ -48,7 +48,7 @@ for pair in decision:decision.json kickoff-floor:floor.json assessment:assessmen
         extra+=("--${pair%%:*}" ".mintswarm/job/outputs/${pair#*:}")
     fi
 done
-msw_tool --head "origin/$MSW_WORK_BRANCH" landing-facts assemble --responses "$responses" --pr "$pr" --issue "$issue" \
+msw_tool --head "origin/$MSW_WORK_BRANCH" landing-facts --worktree . assemble --responses "$responses" --pr "$pr" --issue "$issue" \
     --head "$head" --base "$base" --approver "$approver" --approved-at "$approved_at" \
     ${extra[@]+"${extra[@]}"} --rounds "$rounds"
 msw_ancestors "$issue" "$worktree"
@@ -56,7 +56,7 @@ msw_ancestors "$issue" "$worktree"
 plan=.mintswarm/job/held/artefacts/plan.md
 [ -f "$plan" ] || plan=.mintswarm/job/inputs/artefacts/plan.md
 floor=0
-msw_tool --head "origin/$MSW_WORK_BRANCH" landing-floor --plan "$plan" --components "$components" --base "$base" \
+msw_tool --head "origin/$MSW_WORK_BRANCH" landing-floor --worktree . --plan "$plan" --components "$components" --base "$base" \
     --head "$head" --facts .mintswarm/job/inputs/landing/facts.json || floor=$?
 echo "landing floor exit $floor"
 if [ -d .mintswarm/job/inputs/rounds ]; then

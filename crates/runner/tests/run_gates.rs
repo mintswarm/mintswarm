@@ -1,13 +1,18 @@
 //! `mintswarm-runner tool run-gates`, called in-process with a temporary worktree, a temporary
-//! slot root, its own environment and the prune off, so that no test touches the live slots, the
-//! process environment or a Cargo target; the binary itself only for a mode that exits before the
-//! slot. Failures are checked by exit class and the tool's own wording only.
+//! slot root, its own environment and the cargo sweep off, so that no test touches the live slots,
+//! the process environment or a Cargo target; the binary itself only for a mode that exits before
+//! the slot. Failures are checked by exit class and the tool's own wording only.
+//!
+//! The cargo sweep cases need the real cargo-sweep on `PATH` and fail with one message without it;
+//! they build a scratch dependency-free workspace in its own target under a temporary directory,
+//! through a cargo wrapper that drops any inherited target directory setting.
 //!
 //! The selection cases write small git repositories, which git-ignore `.mintswarm/job/` and
 //! `ignored/`; the crate cases write a tiny Cargo workspace and run the real `cargo metadata`
 //! from `PATH` there. The cache cases give `--cache` a temporary directory.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Barrier};
@@ -32,9 +37,10 @@ struct Ran {
     stderr: String,
 }
 
-/// A job worktree and its slot root.
+/// A job worktree, the runner's work directory and its slot root.
 struct Job {
     dir: TempDir,
+    work_dir: TempDir,
     slots: Arc<TempDir>,
 }
 
@@ -48,6 +54,7 @@ impl Job {
     fn sharing(slots: Arc<TempDir>) -> Job {
         Job {
             dir: TempDir::new().expect("a worktree"),
+            work_dir: TempDir::new().expect("a work directory"),
             slots,
         }
     }
@@ -83,19 +90,24 @@ impl Job {
 
     /// The tool with `args`, one slot and a wait of `wait` seconds.
     fn run_with(&self, args: &[&str], wait: &str) -> Ran {
-        let argv: Vec<_> = args.iter().map(Into::into).collect();
-        let env = |name: &str| match name {
+        self.run_env(args, &|name: &str| match name {
             "MSW_GATE_SLOTS" => Some("1".into()),
             "MSW_GATE_WAIT_SECS" => Some(wait.into()),
             _ => None,
-        };
+        })
+    }
+
+    /// The tool with `args` and the environment `env`.
+    fn run_env(&self, args: &[&str], env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Ran {
+        let argv: Vec<_> = args.iter().map(Into::into).collect();
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let code = run_gates::run(
             &argv,
             self.path(),
-            &env,
+            self.work_dir.path(),
+            env,
             self.slots.path(),
-            false,
+            None,
             &mut stdout,
             &mut stderr,
         );
@@ -169,7 +181,7 @@ fn passing_gates_exit_0() {
     );
     assert!(lines[1].starts_with("pass    a ("), "{}", ran.stdout);
     assert!(lines[2].starts_with("pass    b ("), "{}", ran.stdout);
-    assert_eq!(lines[3], "build prune: skipped (off)");
+    assert_eq!(lines[3], "cargo sweep: skipped (off)");
     assert!(
         lines[4].starts_with("modified tracked files: unknown ("),
         "{}",
@@ -239,7 +251,7 @@ fn unusable_arguments_and_input_exit_2_without_a_report() {
 fn the_binary_refuses_unknown_arguments() {
     let dir = TempDir::new().expect("a directory");
     let output = Command::new(BIN)
-        .args(["tool", "run-gates", "--bogus"])
+        .args(["tool", "run-gates", "--worktree", ".", "--bogus"])
         .current_dir(dir.path())
         .output()
         .expect("the binary runs");
@@ -264,6 +276,27 @@ fn a_slot_wait_that_reaches_its_deadline_exits_2() {
         ran.stderr
     );
     assert!(!job.report_path().exists());
+}
+
+#[test]
+fn the_work_directory_runner_yaml_sets_the_slots_and_the_worktree_one_is_not_read() {
+    let job = Job::new();
+    job.gates(&[("a", "true", 60)]);
+    fs::write(
+        job.work_dir.path().join("runner.yaml"),
+        "gate_slots: 1\ngate_wait: 1\n",
+    )
+    .expect("the work directory's runner.yaml");
+    // read, this one would refuse the run as an invalid runner config
+    job.write("runner.yaml", "gate_wait: never\n");
+    let _slot = job.hold_slot();
+    let ran = job.run_env(&[], &|_| None);
+    assert_eq!(ran.code, 2);
+    assert!(
+        ran.stderr.contains("run-gates: gate slot wait reached"),
+        "{}",
+        ran.stderr
+    );
 }
 
 #[test]
@@ -874,7 +907,7 @@ fn a_round_of_cached_and_skipped_gates_takes_no_slot() {
     let _slot = job.repo.job.hold_slot();
     let ran = job.run_with("1");
     assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
-    assert!(ran.stdout.contains("\nbuild prune: "), "{}", ran.stdout);
+    assert!(ran.stdout.contains("\ncargo sweep: "), "{}", ran.stdout);
     assert!(job.repo.job.report_path().exists());
 }
 
@@ -1012,4 +1045,191 @@ fn a_crate_gate_runs_only_its_uncached_crates() {
             (&Value::from("beta"), &Value::from(false))
         ]
     );
+}
+
+/// The message the cargo sweep cases fail with when cargo-sweep is not installed.
+const NEEDS_CARGO_SWEEP: &str = "this test needs cargo-sweep on PATH: install the version \
+    .github/actions/cargo-sweep/action.yml pins with cargo install --locked --version <pin> cargo-sweep";
+
+/// A scratch workspace with one dependency-free member, and a cargo wrapper that builds it in its
+/// own `target` whatever target directory the test's environment names.
+struct Scratch {
+    dir: TempDir,
+    slots: TempDir,
+}
+
+impl Scratch {
+    fn new() -> Scratch {
+        let found = Command::new("cargo")
+            .args(["sweep", "--version"])
+            .output()
+            .is_ok_and(|output| output.status.success());
+        assert!(found, "{NEEDS_CARGO_SWEEP}");
+        let scratch = Scratch {
+            dir: TempDir::new().expect("a scratch directory"),
+            slots: TempDir::new().expect("a slot root"),
+        };
+        let wrapper = scratch.cargo();
+        fs::write(
+            &wrapper,
+            "#!/bin/sh\nunset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR\nexec cargo \"$@\"\n",
+        )
+        .expect("the wrapper");
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("executable");
+        let work = scratch.work();
+        for (path, text) in [
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"tiny\"]\nresolver = \"2\"\n",
+            ),
+            (
+                "tiny/Cargo.toml",
+                "[package]\nname = \"tiny\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("tiny/src/main.rs", "fn main() {}\n"),
+        ] {
+            let path = work.join(path);
+            fs::create_dir_all(path.parent().expect("a parent")).expect("the parent");
+            fs::write(path, text).expect("the file");
+        }
+        let build = format!("{} build --offline", wrapper.display());
+        let gates =
+            serde_json::json!({"gates": [{"name": "build", "command": build, "timeout": 600}]});
+        let inputs = work.join(".mintswarm/job/inputs");
+        fs::create_dir_all(&inputs).expect("the inputs");
+        fs::write(inputs.join("gates.json"), gates.to_string()).expect("the gates");
+        let built = Command::new(&wrapper)
+            .args(["build", "--offline"])
+            .current_dir(&work)
+            // As the round runs its gates, so that the gate's build finds this one fresh.
+            .env("CARGO_INCREMENTAL", "0")
+            .output()
+            .expect("cargo runs");
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        scratch
+    }
+
+    fn cargo(&self) -> PathBuf {
+        self.dir.path().join("cargo")
+    }
+
+    fn work(&self) -> PathBuf {
+        self.dir.path().join("work")
+    }
+
+    /// A round with the cargo sweep on.
+    fn round(&self) -> Ran {
+        let env = |name: &str| match name {
+            "MSW_GATE_SLOTS" => Some("1".into()),
+            _ => None,
+        };
+        let cargo = self.cargo();
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let code = run_gates::run(
+            &[],
+            &self.work(),
+            &self.work(),
+            &env,
+            self.slots.path(),
+            Some(cargo.as_os_str()),
+            &mut stdout,
+            &mut stderr,
+        );
+        Ran {
+            code,
+            stdout: String::from_utf8(stdout).expect("UTF-8"),
+            stderr: String::from_utf8(stderr).expect("UTF-8"),
+        }
+    }
+
+    /// The `.fingerprint` unit directories of `tiny` in the debug profile.
+    fn units(&self) -> Vec<PathBuf> {
+        fs::read_dir(self.work().join("target/debug/.fingerprint"))
+            .expect("the fingerprints")
+            .map(|entry| entry.expect("an entry").path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("tiny-"))
+            })
+            .collect()
+    }
+
+    /// The gate's output lines in the round's report.
+    fn gate_output(&self) -> String {
+        let report: Value = serde_json::from_slice(
+            &fs::read(self.work().join(".mintswarm/job/outputs/gates.ctrf.json"))
+                .expect("a report"),
+        )
+        .expect("JSON");
+        report["results"]["tests"][0]["stdout"].to_string()
+    }
+}
+
+/// Every `sweep.timestamp` under `dir`.
+fn stamps(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).expect("a listing") {
+        let path = entry.expect("an entry").path();
+        if path.is_dir() {
+            found.extend(stamps(&path));
+        } else if path
+            .file_name()
+            .is_some_and(|name| name == "sweep.timestamp")
+        {
+            found.push(path);
+        }
+    }
+    found
+}
+
+#[test]
+fn three_no_op_rounds_keep_what_they_only_read() {
+    let scratch = Scratch::new();
+    let units = scratch.units();
+    assert!(!units.is_empty());
+    let binary = scratch.work().join("target/debug/tiny");
+    assert!(binary.exists());
+    for round in 1..=3 {
+        let ran = scratch.round();
+        assert_eq!(ran.code, 0, "round {round}: {}\n{}", ran.stdout, ran.stderr);
+        let target = scratch.work().join("target");
+        assert!(
+            ran.stdout
+                .contains(&format!("\ncargo sweep: {}\n", target.display())),
+            "round {round}: {}",
+            ran.stdout
+        );
+        assert!(
+            !scratch.gate_output().contains("Compiling"),
+            "round {round} compiled: {}",
+            scratch.gate_output()
+        );
+        for unit in &units {
+            assert!(unit.is_dir(), "round {round} swept {}", unit.display());
+        }
+        assert!(binary.exists(), "round {round} swept the binary");
+    }
+}
+
+#[test]
+fn a_round_leaves_no_stamp_in_the_worktree() {
+    let scratch = Scratch::new();
+    let ran = scratch.round();
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    assert!(ran.stdout.contains("\ncargo sweep: "), "{}", ran.stdout);
+    assert!(
+        !ran.stdout.contains("cargo sweep: skipped"),
+        "{}",
+        ran.stdout
+    );
+    assert!(
+        !ran.stdout.contains("cargo sweep: failed"),
+        "{}",
+        ran.stdout
+    );
+    assert_eq!(stamps(&scratch.work()), Vec::<PathBuf>::new());
 }
