@@ -122,8 +122,7 @@ pub enum Rule {
         raw: i32,
     },
     /// A `oneof` case does not match the field that selects it, such as a
-    /// `StepJob.parameters` case for another kind, or a `CredentialRequest`
-    /// binding for another purpose.
+    /// `StepJob.parameters` case for another kind.
     CaseMismatch,
     /// A commit id, such as `PushBinding.commit`, is not a full commit id of
     /// 40 or 64 lowercase hex characters, or is the all-zero id.

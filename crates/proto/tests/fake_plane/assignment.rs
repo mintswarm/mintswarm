@@ -14,11 +14,13 @@ use mintswarm_proto::fakes::plane::{AttemptState, SeededLease};
 use mintswarm_proto::prost_types::Timestamp;
 use mintswarm_proto::runner::v1::{
     Assignment, AttemptStarted, Claim, ClaimResult, CommitParameters, CredentialDenialReason,
-    CredentialPurpose, CredentialRequest, CredentialResponse, FetchBinding, GateCommand,
-    GatesParameters, Hello, PlaneAttemptState, PushBinding, StepJob, StepKind, assignment,
-    claim_result, connect_request, credential_request, credential_response, runner_event, step_job,
+    CredentialFence, CredentialRequest, CredentialResponse, CredentialTarget, FetchBinding,
+    GateCommand, GatesParameters, Hello, MemoryStoreTarget, OpenPullRequestBinding,
+    PlaneAttemptState, PushBinding, StepJob, StepKind, assignment, claim_result, connect_request,
+    credential_request, credential_response, credential_target, runner_event, step_job,
 };
 
+use super::super::memory_store;
 use super::{Down, EPOCH, Fixture, RunningFakePlane, Stream, fixture, hello, job_event, plane};
 
 /// The job most tests assign.
@@ -126,40 +128,73 @@ async fn start(stream: &mut Stream, seq: u64, attempt_id: &str) {
     assert_eq!(stream.ack().await, seq);
 }
 
+/// The repository the fake's project holds.
+fn repo() -> CredentialTarget {
+    CredentialTarget {
+        place: Some(credential_target::Place::RepoKey("app".to_owned())),
+    }
+}
+
+/// The project's memory store.
+fn memory() -> CredentialTarget {
+    CredentialTarget {
+        place: Some(credential_target::Place::MemoryStore(MemoryStoreTarget {})),
+    }
+}
+
+/// A request on `target`, fenced by `fence` when there is one.
+fn unfenced_or(
+    request_id: &str,
+    target: CredentialTarget,
+    fence: Option<CredentialFence>,
+    binding: credential_request::Binding,
+) -> connect_request::Body {
+    connect_request::Body::CredentialRequest(CredentialRequest {
+        request_id: request_id.to_owned(),
+        target: Some(target),
+        fence,
+        binding: Some(binding),
+    })
+}
+
+/// A request on the repository, fenced by `job_id`, [`ATTEMPT`] and `lease_epoch`.
 fn request(
     request_id: &str,
     job_id: &str,
     lease_epoch: u64,
     binding: credential_request::Binding,
 ) -> connect_request::Body {
-    let purpose = match binding {
-        credential_request::Binding::Fetch(_) => CredentialPurpose::Fetch,
-        credential_request::Binding::Push(_) => CredentialPurpose::Push,
-    };
-    connect_request::Body::CredentialRequest(CredentialRequest {
-        request_id: request_id.to_owned(),
-        purpose: purpose.into(),
+    let fence = CredentialFence {
         job_id: job_id.to_owned(),
         attempt_id: ATTEMPT.to_owned(),
         lease_epoch,
-        binding: Some(binding),
-    })
+    };
+    unfenced_or(request_id, repo(), Some(fence), binding)
 }
 
-fn push(request_id: &str, lease_epoch: u64) -> connect_request::Body {
-    let binding = credential_request::Binding::Push(PushBinding {
+fn push_binding() -> credential_request::Binding {
+    credential_request::Binding::Push(PushBinding {
         branch: "mintswarm/1-change".to_owned(),
         commit: COMMIT.to_owned(),
         expected_remote_head: None,
         changes_bundle_sha256: super::DIGEST.to_owned(),
-    });
-    request(request_id, JOB, lease_epoch, binding)
+    })
+}
+
+fn open_pull_request_binding() -> credential_request::Binding {
+    credential_request::Binding::OpenPullRequest(OpenPullRequestBinding {
+        head_branch: "mintswarm/1-change".to_owned(),
+        base_branch: "main".to_owned(),
+        head_commit: COMMIT.to_owned(),
+    })
+}
+
+fn push(request_id: &str, lease_epoch: u64) -> connect_request::Body {
+    request(request_id, JOB, lease_epoch, push_binding())
 }
 
 fn fetch(request_id: &str, job_id: &str, lease_epoch: u64) -> connect_request::Body {
-    let binding = credential_request::Binding::Fetch(FetchBinding {
-        remote: "git@github.com:o/app.git".to_owned(),
-    });
+    let binding = credential_request::Binding::Fetch(FetchBinding {});
     request(request_id, job_id, lease_epoch, binding)
 }
 
@@ -189,14 +224,19 @@ async fn granted(stream: &mut Stream, request_id: &str, expires_at: Timestamp, p
     }
 }
 
-/// Asserts that the next message denies `request_id` for a stale fence.
-async fn stale(stream: &mut Stream, request_id: &str) {
+/// Asserts that the next message denies `request_id` for `reason`.
+async fn denied(stream: &mut Stream, request_id: &str, reason: CredentialDenialReason) {
     match credential(stream, request_id).await {
         credential_response::Result::Denied(denied) => {
-            assert_eq!(denied.reason(), CredentialDenialReason::StaleFence);
+            assert_eq!(denied.reason(), reason);
         }
         other => panic!("expected a denial, got {other:?}"),
     }
+}
+
+/// Asserts that the next message denies `request_id` for a stale fence.
+async fn stale(stream: &mut Stream, request_id: &str) {
+    denied(stream, request_id, CredentialDenialReason::StaleFence).await;
 }
 
 fn in_300s(running: &RunningFakePlane) -> Timestamp {
@@ -483,6 +523,54 @@ async fn fetch_at_the_current_lease_is_granted() {
 
     let hour = Timestamp::from(fake.running.now() + Duration::from_secs(60 * 60));
     granted(&mut stream, "fetch-1", hour, "contents: read").await;
+}
+
+#[tokio::test]
+async fn fenced_open_pull_request_is_granted_at_once() {
+    let (fake, mut stream) = declaring(&[]).await;
+    fake.running.assign(&fake.runner_id, JOB, ATTEMPT, 1);
+
+    stream.send(request("pr-1", JOB, 1, open_pull_request_binding()));
+
+    let hour = Timestamp::from(fake.running.now() + Duration::from_secs(60 * 60));
+    granted(&mut stream, "pr-1", hour, "pull_requests: write").await;
+}
+
+#[tokio::test]
+async fn unfenced_request_is_minted_at_once_by_intention() {
+    let mut fake = fixture(plane().memory_store(memory_store()).frozen_clock()).await;
+    let mut stream = fake.accepted().await;
+    let hour = Timestamp::from(fake.running.now() + Duration::from_secs(60 * 60));
+
+    for (id, binding, permission) in [
+        (
+            "fetch-1",
+            credential_request::Binding::Fetch(FetchBinding {}),
+            "contents: read",
+        ),
+        ("push-1", push_binding(), "contents: write"),
+        ("pr-1", open_pull_request_binding(), "pull_requests: write"),
+    ] {
+        for target in [repo(), memory()] {
+            stream.send(unfenced_or(id, target, None, binding.clone()));
+            granted(&mut stream, id, hour, permission).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn memory_store_target_without_a_seeded_store_is_unknown() {
+    let (_fake, mut stream) = declaring(&[]).await;
+
+    let binding = credential_request::Binding::Fetch(FetchBinding {});
+    stream.send(unfenced_or("fetch-1", memory(), None, binding));
+
+    denied(
+        &mut stream,
+        "fetch-1",
+        CredentialDenialReason::UnknownTarget,
+    )
+    .await;
 }
 
 #[tokio::test]

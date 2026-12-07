@@ -20,7 +20,7 @@
 //! [`script_problem`] then says why a readable simple command runs code that no tracked regular
 //! file it names holds: a wrapper, `find -exec`, a task runner, an interpreter the reader does not
 //! model, an untracked script or command path, with the `node_modules/.bin` relaxation of
-//! [`locked_binary`].
+//! [`locked_binary`]. make runs tracked code only in the form [`make_problem`] reads.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -55,6 +55,9 @@ pub const WRAPPERS: &str = concat!(
 
 /// The `find` actions that run another command.
 pub const FIND_EXEC: [&str; 4] = ["-exec", "-execdir", "-ok", "-okdir"];
+
+/// The makes, task runners that run tracked code only in the form [`make_problem`] reads.
+pub const MAKES: [&str; 2] = ["make", "gmake"];
 
 /// The task runners, which run what an untracked recipe says.
 pub const TASK_RUNNERS: [&str; 9] = [
@@ -103,7 +106,10 @@ pub const LOCKFILES: [&str; 2] = ["pnpm-lock.yaml", "package-lock.json"];
 
 /// Tools a tracked script run by a gate needs that no gate names as a command word, so
 /// gate-tools checks them too.
-pub const SCRIPT_TOOLS: [(&str, &[&str]); 1] = [(".mintswarm/dogfood/web-install.sh", &["pnpm"])];
+pub const SCRIPT_TOOLS: [(&str, &[&str]); 2] = [
+    (".mintswarm/dogfood/web-install.sh", &["pnpm"]),
+    ("Makefile", &["cargo", "cargo-sweep", "cargo-nextest"]),
+];
 
 /// Every bash builtin and keyword; outside [`ALLOWED_BUILTINS`], and apart from the prefixes,
 /// `source` and `.`, unreadable.
@@ -623,6 +629,9 @@ pub fn script_problem(
             "it runs {first}, which runs another command the check does not follow"
         ));
     }
+    if MAKES.contains(&first) {
+        return make_problem(words, regular, blobs, cwd);
+    }
     let subcommand = SUBCOMMAND_RUNNERS
         .iter()
         .find(|(name, _)| *name == first)
@@ -647,6 +656,59 @@ pub fn script_problem(
             .map(|problem| format!("it runs {problem}"));
     }
     None
+}
+
+/// Why a make command runs code that no tracked regular file it names holds, or `None`.
+///
+/// make runs tracked code only as `make -f FILE GOAL [-- WORD...]`: FILE a tracked regular file,
+/// GOAL not starting with `-`, nothing but `--` after GOAL before the words, and no word holding
+/// `=`, which make would read as a variable. Words after the `--`, even `-f`, `-C` or `-e`, are
+/// goals make never reads as options; what the recipes do with them is the tracked file's.
+pub fn make_problem(
+    words: &[String],
+    regular: &BTreeSet<String>,
+    blobs: &BTreeSet<String>,
+    cwd: &str,
+) -> Option<String> {
+    let first = words.first()?.as_str();
+    if words.get(1).map(String::as_str) != Some("-f") {
+        return Some(format!(
+            "it runs {first}, which runs what an untracked recipe says"
+        ));
+    }
+    let form = || {
+        Some(format!(
+            "it runs {first} other than as {first} -f FILE GOAL [-- WORD...] with no word holding =, \
+             so it may run what an untracked recipe says"
+        ))
+    };
+    if words.iter().any(|word| word.contains('=')) {
+        return form();
+    }
+    let Some(file) = words.get(2) else {
+        return form();
+    };
+    if let Some(problem) = tracked_problem(file, regular, blobs, cwd) {
+        return Some(format!("{first} runs {problem}"));
+    }
+    match words.get(3) {
+        Some(goal) if !goal.starts_with('-') => {}
+        _ => return form(),
+    }
+    match words.get(4).map(String::as_str) {
+        None | Some("--") => None,
+        Some(_) => form(),
+    }
+}
+
+/// The file a make command reads its recipes from, `FILE` of `make -f FILE ...`, or `None`.
+pub fn make_file(words: &[String]) -> Option<&str> {
+    let first = words.first()?.as_str();
+    if MAKES.contains(&first) && words.get(1).map(String::as_str) == Some("-f") {
+        words.get(2).map(String::as_str)
+    } else {
+        None
+    }
 }
 
 /// The tools a script the gates run is known to need.

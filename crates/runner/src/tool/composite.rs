@@ -7,7 +7,7 @@
 //! and [`git`] only turns a [`GitError`] into a [`Stop`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -64,10 +64,12 @@ const MESSAGE_CHARS: usize = 2000;
 pub(crate) struct Settings<'a> {
     /// The API the GitHub steps send to.
     pub api_base: &'a str,
+    /// The runner's work directory, whose `runner.yaml` sets the gate slots.
+    pub work_dir: &'a Path,
     /// Where the gate slots live.
     pub slot_root: &'a Path,
-    /// Whether `run-gates` prunes the build.
-    pub prune: bool,
+    /// The cargo program `run-gates` runs cargo-sweep with; `None` turns the cargo sweep off.
+    pub cargo_sweep: Option<&'a OsStr>,
     /// Where a configured report converter's output goes.
     pub converter_output: ConverterOutput<'a>,
     /// The remote fetched from and pushed to in place of GitHub: the tests' `file://` remote.
@@ -691,13 +693,14 @@ pub(crate) fn gates(core: &mut Composite<'_>) -> StepResult {
     );
     tool_code("report-gates --clean", clean)?;
     let slots = core.settings.slot_root;
-    let prune = core.settings.prune;
+    let cargo_sweep = core.settings.cargo_sweep;
     let ran = run_gates::run(
         &[],
         &core.top,
+        core.settings.work_dir,
         core.env,
         slots,
-        prune,
+        cargo_sweep,
         &mut core.out,
         &mut core.err,
     );
@@ -707,9 +710,10 @@ pub(crate) fn gates(core: &mut Composite<'_>) -> StepResult {
     let verdict = run_gates::run(
         &["--verdict".into()],
         &core.top,
+        core.settings.work_dir,
         core.env,
         slots,
-        prune,
+        cargo_sweep,
         &mut core.out,
         &mut core.err,
     );

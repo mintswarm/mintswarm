@@ -176,7 +176,7 @@ impl Fixture {
     /// The tool run in the repository with `args`.
     fn run(&self, args: &[&str]) -> Output {
         Command::new(BIN)
-            .args(["tool", "gate-select"])
+            .args(["tool", "gate-select", "--worktree", "."])
             .args(args)
             .current_dir(self.dir())
             .env_remove("GIT_DIR")
@@ -906,7 +906,16 @@ fn a_probe_output_change_changes_the_key() {
     let (_cache, cache) = cache_dir();
     let run = |value: &str| {
         let output = Command::new(BIN)
-            .args(["tool", "gate-select", "--base", &base, "--head", &head])
+            .args([
+                "tool",
+                "gate-select",
+                "--worktree",
+                ".",
+                "--base",
+                &base,
+                "--head",
+                &head,
+            ])
             .args(["--cache", &cache])
             .current_dir(fixture.dir())
             .env_remove("GIT_DIR")

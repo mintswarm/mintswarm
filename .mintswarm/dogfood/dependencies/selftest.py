@@ -81,7 +81,7 @@ def resolve_command() -> list:
     path = Path(binary).resolve()
     if not path.is_file() or not os.access(path, os.X_OK):
         usage_error(f"MSW_RUST_BIN is not an executable file: {path}")
-    return [str(path), "tool", "new-packages"]
+    return [str(path), "tool", "new-packages", "--worktree", "."]
 
 
 RUST = os.environ.get("MSW_IMPL", "") == "rust"

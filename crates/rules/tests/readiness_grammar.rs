@@ -28,9 +28,11 @@ fn refused(command: &str) -> String {
     }
 }
 
-/// The problem a single readable simple command has, over a small tree.
+/// The problem a single readable simple command has, over a small tree holding a tracked
+/// `Makefile`.
 fn problem(command: &str) -> Option<String> {
     let regular = set(&[
+        "Makefile",
         "scripts/check.sh",
         "tests/run.sh",
         "web/pnpm-lock.yaml",
@@ -196,6 +198,57 @@ fn refuses_task_and_subcommand_runners() {
         assert!(found.contains("untracked recipe"), "{found}");
     }
     assert_eq!(problem("npm ci"), None);
+}
+
+#[test]
+fn accepts_make_with_a_tracked_file_goal_and_words_after_a_double_dash() {
+    for command in [
+        "make -f Makefile cargo-build",
+        "make -f Makefile cargo-build -- -p x",
+        "gmake -f Makefile cargo-build -- -p x",
+        "make -f ./Makefile cargo-nextest -- --no-tests pass --workspace",
+        "make -f Makefile cargo-build -- -f x -C dir -e",
+    ] {
+        assert_eq!(problem(command), None, "{command}");
+    }
+}
+
+#[test]
+fn refuses_make_with_an_untracked_file() {
+    let found = problem("make -f Other.mk cargo-build -- -p x").unwrap();
+    assert!(found.contains("make runs Other.mk"), "{found}");
+    assert!(found.contains("not a tracked file"), "{found}");
+}
+
+#[test]
+fn refuses_make_options_between_the_file_and_the_double_dash() {
+    for command in [
+        "make -f Makefile -f Other.mk cargo-build -- -p x",
+        "make -f Makefile -C dir cargo-build -- -p x",
+        "make -f Makefile -e cargo-build -- -p x",
+        "make -f Makefile cargo-build -f Other.mk",
+        "make -f Makefile cargo-build -C dir",
+        "make -f Makefile cargo-build -e",
+        "make -f Makefile cargo-build test",
+        "make -f Makefile",
+        "make -C dir -f Makefile cargo-build",
+    ] {
+        let found = problem(command).unwrap();
+        assert!(found.contains("untracked recipe"), "{command}: {found}");
+    }
+}
+
+#[test]
+fn refuses_make_with_a_variable_before_or_after_the_double_dash() {
+    for command in [
+        "make -f Makefile SHELL=/bin/echo cargo-build",
+        "make -f Makefile cargo-build SHELL=/bin/echo",
+        "make -f Makefile cargo-build -- SHELL=/bin/echo",
+        "make -f Makefile cargo-build -- --features x=y",
+    ] {
+        let found = problem(command).unwrap();
+        assert!(found.contains("holding ="), "{command}: {found}");
+    }
 }
 
 #[test]

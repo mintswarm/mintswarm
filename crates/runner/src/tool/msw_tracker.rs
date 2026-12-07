@@ -1,6 +1,6 @@
 //! `msw-tracker`, the read tool through which stages search and view the tracker corpus, design
-//! #848 §11, and `mintswarm-runner tool msw-tracker`, the same CLI over the corpus a job's
-//! `.mintswarm/job/corpus.json` names.
+//! #848 §11, and `mintswarm-runner [--work-dir DIR] tool tracker [--worktree W]`, the same CLI
+//! over the corpus of the runner's work directory DIR, from any session or worker.
 //!
 //! One pipeline serves both the tool mode and the per-attempt server of [`crate::exec::tools`]:
 //! [`args::parse`], then the corpus opened read-only with one read snapshot held for every read,
@@ -16,15 +16,17 @@
 //! | 0 | success |
 //! | 2 | a usage error; a search `--tracker` that `meta.trackers` does not list; a view with no `--tracker` when `meta.trackers` lists more than one tracking tracker |
 //! | 3 | a view of an item the corpus does not hold, holds deleted, or holds on no such tracker |
-//! | 4 | a set-up error: no corpus, another schema version, an unreadable stored value, no tracking tracker, an embedder that does not open or whose model is not the corpus's, a missing or invalid `corpus.json` |
+//! | 4 | a set-up error: no corpus, another schema version, an unreadable stored value, no tracking tracker, an embedder that does not open or whose model is not the corpus's; with `--worktree`, a missing or invalid `attempt.json` |
 //! | 5 | an unexpected failure: the query embedding, or the served-results log write |
 //!
 //! Every failure is one `msw-tracker: <message>` line on stderr.
 //!
-//! [`run`] is the CLI: it walks up from the working directory to the first
-//! `.mintswarm/job/corpus.json`, reads `corpus_dir`, `stage` and `round` from it, makes the call,
-//! appends the log line through [`log::TrackerLog`] and only then writes stdout and stderr. A call
-//! that finds no readable `corpus.json` has no stage or round to name the log, and is not logged.
+//! [`run`] is the CLI. It serves the call from the work directory's corpus. A call made for a job
+//! names the job's worktree with `--worktree`: it reads `stage` and `round` from the worktree's
+//! `.mintswarm/job/inputs/attempt.json`, which `tool corpus seed` writes, makes the call, appends
+//! the log line to the worktree's served-results log through [`log::TrackerLog`] and only then
+//! writes stdout and stderr. A call without `--worktree` is made for no job: it is served the same
+//! way and nothing is written.
 
 pub mod args;
 pub mod format;
@@ -49,7 +51,7 @@ use crate::corpus::store::{CorpusError, CorpusReader};
 use crate::corpus::stored::StoredItem;
 use crate::corpus::trackers::SyncedTracker;
 use crate::tool::corpus::OpenEmbedder;
-use crate::tool::corpus::seed::{CORPUS_JSON, marks, stage_name};
+use crate::tool::corpus::seed::{ATTEMPT_JSON, marks, stage_name};
 use args::Request;
 use format::{SearchRow, ViewComment, ViewItem};
 use log::TrackerLog;
@@ -429,10 +431,13 @@ fn view(
     Ok(format::view(&item).into_bytes())
 }
 
-/// What `mintswarm-runner tool msw-tracker` reads from its environment.
+/// What `mintswarm-runner tool tracker` reads from its environment.
 pub struct Context<'a> {
-    /// The working directory, inside the job's worktree.
-    pub cwd: PathBuf,
+    /// The work directory, the runner directory whose corpus the call reads.
+    pub work_dir: PathBuf,
+    /// The job's worktree `--worktree` names, whose served-results log records the call; `None`
+    /// for a call made for no job, which is not logged.
+    pub worktree: Option<PathBuf>,
     /// Opens the embedder of the corpus directory: `corpus::embed::model_dir::open` in the
     /// binary.
     pub embedder: OpenEmbedder<'a>,
@@ -440,31 +445,23 @@ pub struct Context<'a> {
     pub clock: fn() -> SystemTime,
 }
 
-/// The job a CLI call serves: the worktree's top, the corpus directory, the stage and the round.
-struct Job {
-    top: PathBuf,
-    corpus_dir: PathBuf,
+/// The attempt a logged call serves: its stage and round.
+struct Attempt {
     stage: String,
     round: u32,
 }
 
-/// The job of the first `.mintswarm/job/corpus.json` at or above `cwd`.
-fn job(cwd: &Path) -> Result<Job, Fail> {
-    let Some(top) = cwd.ancestors().find(|dir| dir.join(CORPUS_JSON).is_file()) else {
-        return Err(Fail::setup(format!(
-            "no {CORPUS_JSON} at or above {}; run tool corpus seed",
-            cwd.display()
-        )));
+/// The attempt `worktree`'s `.mintswarm/job/inputs/attempt.json` names.
+fn attempt(worktree: &Path) -> Result<Attempt, Fail> {
+    let path = worktree.join(ATTEMPT_JSON);
+    let invalid = || {
+        Fail::setup(format!(
+            "{} is not a readable attempt identity; run tool corpus seed",
+            path.display()
+        ))
     };
-    let path = top.join(CORPUS_JSON);
-    let invalid = || Fail::setup(format!("{} is not a valid corpus handover", path.display()));
     let text = std::fs::read_to_string(&path).map_err(|_| invalid())?;
     let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| invalid())?;
-    let corpus_dir = value
-        .get("corpus_dir")
-        .and_then(serde_json::Value::as_str)
-        .filter(|dir| !dir.is_empty())
-        .ok_or_else(invalid)?;
     let stage = value
         .get("stage")
         .and_then(serde_json::Value::as_str)
@@ -476,16 +473,15 @@ fn job(cwd: &Path) -> Result<Job, Fail> {
         .and_then(|round| u32::try_from(round).ok())
         .filter(|round| *round > 0)
         .ok_or_else(invalid)?;
-    Ok(Job {
-        top: top.to_owned(),
-        corpus_dir: top.join(corpus_dir),
+    Ok(Attempt {
         stage: stage.to_owned(),
         round,
     })
 }
 
-/// `mintswarm-runner tool msw-tracker`: the call over the corpus the job's `corpus.json` names,
-/// logged before its output is written. Returns the exit code.
+/// `mintswarm-runner tool tracker`: the call over the work directory's corpus, logged in the
+/// served-results log of the job `--worktree` names before its output is written, or not logged
+/// without one. Returns the exit code.
 pub fn run(
     argv: &[OsString],
     context: &Context<'_>,
@@ -493,22 +489,27 @@ pub fn run(
     stderr: &mut dyn Write,
 ) -> u8 {
     let argv: Vec<Vec<u8>> = argv.iter().cloned().map(OsString::into_vec).collect();
-    let job = match job(&context.cwd) {
-        Ok(job) => job,
-        Err(fail) => {
-            // a usage error is reported as one, logged or not
-            let fail = args::parse(&argv).err().unwrap_or(fail);
+    let job = match &context.worktree {
+        Some(worktree) => match attempt(worktree) {
+            Ok(attempt) => Some((worktree, attempt)),
+            Err(fail) => {
+                // a usage error is reported as one, logged or not
+                let fail = args::parse(&argv).err().unwrap_or(fail);
+                let _ = stderr.write_all(&fail.line());
+                return fail.exit;
+            }
+        },
+        None => None,
+    };
+    let mut embedder = LazyEmbedder::new(context.embedder);
+    let call = call(&argv, &context.work_dir, &mut embedder);
+    if let Some((worktree, attempt)) = job {
+        let log = TrackerLog::new(worktree, &attempt.stage, attempt.round, context.clock);
+        if let Err(error) = log.append(None, &argv, &call) {
+            let fail = Fail::unrecorded(&log.unwritten(&error));
             let _ = stderr.write_all(&fail.line());
             return fail.exit;
         }
-    };
-    let mut embedder = LazyEmbedder::new(context.embedder);
-    let call = call(&argv, &job.corpus_dir, &mut embedder);
-    let log = TrackerLog::new(&job.top, &job.stage, job.round, context.clock);
-    if let Err(error) = log.append(None, &argv, &call) {
-        let fail = Fail::unrecorded(&log.unwritten(&error));
-        let _ = stderr.write_all(&fail.line());
-        return fail.exit;
     }
     let written = stdout
         .write_all(&call.stdout)

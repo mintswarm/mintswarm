@@ -14,17 +14,18 @@ use mintswarm_proto::opentelemetry::proto::collector::metrics::v1::ExportMetrics
 use mintswarm_proto::runner::v1::{
     Ack, ArtefactKind, Assignment, BlobPurpose, CancelClaim, CapabilitiesUpdate, Checkpoint,
     CheckpointFile, Claim, ClaimRefusalReason, ClaimRefused, ClaimResult, CommitParameters,
-    ConnectRequest, ConnectResponse, Credential, CredentialDenialReason, CredentialPurpose,
-    CredentialRequest, CredentialResponse, Denied, Directive, EventBatch, FetchBinding,
-    GateCommand, GatesParameters, GoAway, GoAwayReason, Goodbye, GoodbyeReason, Harness, Heartbeat,
-    HeartbeatAck, HeldAttempt, Hello, HelloAccepted, HelloAck, HelloRejected, HelloRejectionStatus,
-    HelloRepository, InputRef, KeepRoundKind, KeepRoundParameters, LandingFactsParameters, Lease,
-    LeaseState, LoadSummary, NeedBlobs, NoWork, PlaneAttemptState, PlaneHeldAttempt, ProbeResult,
+    ConnectRequest, ConnectResponse, Credential, CredentialDenialReason, CredentialFence,
+    CredentialRequest, CredentialResponse, CredentialTarget, Denied, Directive, EventBatch,
+    FetchBinding, GateCommand, GatesParameters, GoAway, GoAwayReason, Goodbye, GoodbyeReason,
+    Harness, Heartbeat, HeartbeatAck, HeldAttempt, Hello, HelloAccepted, HelloAck, HelloRejected,
+    HelloRejectionStatus, HelloRepository, InputRef, KeepRoundKind, KeepRoundParameters,
+    LandingFactsParameters, Lease, LeaseState, LoadSummary, MemoryStoreLocation, MemoryStoreTarget,
+    NeedBlobs, NoWork, OpenPullRequestBinding, PlaneAttemptState, PlaneHeldAttempt, ProbeResult,
     ProjectRepository, PushBinding, PushParameters, Reauthenticate, Reauthenticated, Resend,
     RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob, StepJob, StepKind,
     SuspendReason, Telemetry, assignment, claim_result, connect_request, connect_response,
-    credential_request, credential_response, directive, hello_ack, lease_state, probe_result,
-    step_job, usage,
+    credential_request, credential_response, credential_target, directive, hello_ack, lease_state,
+    probe_result, step_job, usage,
 };
 use prost::Message;
 use std::collections::BTreeMap;
@@ -270,33 +271,48 @@ fn step_jobs() -> Vec<StepJob> {
     ]
 }
 
-/// A credential request of each binding, fetch first.
+/// A credential request of each intention on a repository with a fence, in
+/// field order (fetch, push, open pull request), then each on the memory
+/// store without one.
 fn credential_requests() -> Vec<CredentialRequest> {
-    let request = |purpose: CredentialPurpose, binding| CredentialRequest {
-        request_id: "cred-1".to_owned(),
-        purpose: purpose.into(),
+    let bindings = [
+        credential_request::Binding::Fetch(FetchBinding {}),
+        credential_request::Binding::Push(PushBinding {
+            branch: "mintswarm/467-runner-protos".to_owned(),
+            commit: "9a".repeat(20),
+            expected_remote_head: None,
+            changes_bundle_sha256: "bc".repeat(32),
+        }),
+        credential_request::Binding::OpenPullRequest(OpenPullRequestBinding {
+            head_branch: "mintswarm/467-runner-protos".to_owned(),
+            base_branch: "master".to_owned(),
+            head_commit: "9a".repeat(20),
+        }),
+    ];
+    let repo = CredentialTarget {
+        place: Some(credential_target::Place::RepoKey("mintswarm".to_owned())),
+    };
+    let memory_store = CredentialTarget {
+        place: Some(credential_target::Place::MemoryStore(MemoryStoreTarget {})),
+    };
+    let fence = CredentialFence {
         job_id: "job-8".to_owned(),
         attempt_id: "attempt-3".to_owned(),
         lease_epoch: 1,
-        binding: Some(binding),
     };
-    vec![
-        request(
-            CredentialPurpose::Fetch,
-            credential_request::Binding::Fetch(FetchBinding {
-                remote: "https://github.com/mintswarm/mintswarm.git".to_owned(),
-            }),
-        ),
-        request(
-            CredentialPurpose::Push,
-            credential_request::Binding::Push(PushBinding {
-                branch: "mintswarm/467-runner-protos".to_owned(),
-                commit: "9a".repeat(20),
-                expected_remote_head: None,
-                changes_bundle_sha256: "bc".repeat(32),
-            }),
-        ),
-    ]
+    let fenced = bindings.iter().map(|binding| CredentialRequest {
+        request_id: "cred-1".to_owned(),
+        target: Some(repo.clone()),
+        fence: Some(fence.clone()),
+        binding: Some(binding.clone()),
+    });
+    let unfenced = bindings.iter().map(|binding| CredentialRequest {
+        request_id: "cred-2".to_owned(),
+        target: Some(memory_store.clone()),
+        fence: None,
+        binding: Some(binding.clone()),
+    });
+    fenced.chain(unfenced).collect()
 }
 
 /// A credential response of each result, the credential first.
@@ -384,6 +400,10 @@ fn hello_accepted() -> HelloAccepted {
             remote: "https://github.com/mintswarm/mintswarm.git".to_owned(),
             work_branch: "develop".to_owned(),
         }],
+        memory_store: Some(MemoryStoreLocation {
+            remote: "https://github.com/mintswarm/memory.git".to_owned(),
+            branch: "memory".to_owned(),
+        }),
     }
 }
 
@@ -680,6 +700,7 @@ fn hello_ack_is_a_rejection_or_an_acceptance() {
         held_attempts,
         pending_directives,
         repositories,
+        memory_store,
     } = hello_accepted();
     assert_eq!(session_id, "session-1");
     assert_eq!(protocol_minor, 0);
@@ -721,6 +742,9 @@ fn hello_ack_is_a_rejection_or_an_acceptance() {
     assert_eq!(repo_key, "mintswarm");
     assert!(remote.ends_with(".git"));
     assert_eq!(work_branch, "develop");
+    let MemoryStoreLocation { remote, branch } = memory_store.expect("the memory store is set");
+    assert!(remote.ends_with("memory.git"));
+    assert_eq!(branch, "memory");
 
     for ack in [rejected, accepted] {
         let decoded = HelloAck::decode(ack.encode_to_vec().as_slice()).expect("decodes");
@@ -866,6 +890,55 @@ fn message(name: &str) -> prost_reflect::MessageDescriptor {
     pool()
         .get_message_by_name(&format!("mintswarm.runner.v1.{name}"))
         .unwrap_or_else(|| panic!("{name} is defined"))
+}
+
+#[test]
+fn credential_request_shape_in_the_descriptor() {
+    assert!(
+        pool()
+            .get_enum_by_name("mintswarm.runner.v1.CredentialPurpose")
+            .is_none()
+    );
+    assert_eq!(message("FetchBinding").fields().count(), 0);
+    let request = message("CredentialRequest");
+    let fields: Vec<(u32, String)> = request
+        .fields()
+        .map(|field| (field.number(), field.name().to_owned()))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            (1, "request_id".to_owned()),
+            (2, "target".to_owned()),
+            (3, "fence".to_owned()),
+            (6, "fetch".to_owned()),
+            (7, "push".to_owned()),
+            (8, "open_pull_request".to_owned()),
+        ]
+    );
+    let oneofs: Vec<String> = request
+        .oneofs()
+        .map(|oneof| oneof.name().to_owned())
+        .collect();
+    assert_eq!(oneofs, ["binding"]);
+    let target = message("CredentialTarget");
+    let places: Vec<(u32, String)> = target
+        .fields()
+        .map(|field| (field.number(), field.name().to_owned()))
+        .collect();
+    assert_eq!(
+        places,
+        [(1, "repo_key".to_owned()), (2, "memory_store".to_owned())]
+    );
+    for name in ["HelloAccepted", "RegisterResponse"] {
+        let field = message(name)
+            .get_field_by_name("memory_store")
+            .unwrap_or_else(|| panic!("{name} has memory_store"));
+        let prost_reflect::Kind::Message(kind) = field.kind() else {
+            panic!("memory_store is a message");
+        };
+        assert_eq!(kind.full_name(), "mintswarm.runner.v1.MemoryStoreLocation");
+    }
 }
 
 #[test]
@@ -1435,23 +1508,31 @@ fn credential_messages_carry_the_design_fields() {
     let mut requests = credential_requests().into_iter();
     let CredentialRequest {
         request_id,
-        purpose,
-        job_id,
-        attempt_id,
-        lease_epoch,
+        target,
+        fence,
         binding,
     } = requests.next().expect("a fetch request");
     assert_eq!(request_id, "cred-1");
-    assert_eq!(purpose, i32::from(CredentialPurpose::Fetch));
+    let Some(CredentialTarget {
+        place: Some(credential_target::Place::RepoKey(repo_key)),
+    }) = target
+    else {
+        panic!("the first request targets a repository");
+    };
+    assert_eq!(repo_key, "mintswarm");
+    let CredentialFence {
+        job_id,
+        attempt_id,
+        lease_epoch,
+    } = fence.expect("the first request is fenced");
     assert_eq!(
         (job_id.as_str(), attempt_id.as_str()),
         ("job-8", "attempt-3")
     );
     assert_eq!(lease_epoch, 1);
-    let Some(credential_request::Binding::Fetch(FetchBinding { remote })) = binding else {
+    let Some(credential_request::Binding::Fetch(FetchBinding {})) = binding else {
         panic!("the first request fetches");
     };
-    assert!(remote.ends_with(".git"));
     let Some(credential_request::Binding::Push(PushBinding {
         branch,
         commit,
@@ -1465,6 +1546,28 @@ fn credential_messages_carry_the_design_fields() {
     assert_eq!(commit.len(), 40);
     assert!(expected_remote_head.is_none());
     assert_eq!(changes_bundle_sha256.len(), 64);
+    let Some(credential_request::Binding::OpenPullRequest(OpenPullRequestBinding {
+        head_branch,
+        base_branch,
+        head_commit,
+    })) = requests
+        .next()
+        .expect("an open pull request request")
+        .binding
+    else {
+        panic!("the third request opens a pull request");
+    };
+    assert_eq!(
+        (head_branch.as_str(), base_branch.as_str()),
+        ("mintswarm/467-runner-protos", "master")
+    );
+    assert_eq!(head_commit.len(), 40);
+    let unfenced = requests.next().expect("an unfenced request");
+    assert!(unfenced.fence.is_none());
+    assert!(matches!(
+        unfenced.target.and_then(|target| target.place),
+        Some(credential_target::Place::MemoryStore(MemoryStoreTarget {}))
+    ));
 
     let mut responses = credential_responses().into_iter();
     let CredentialResponse { request_id, result } = responses.next().expect("a credential");
@@ -1597,23 +1700,16 @@ fn stage_job_covers_the_domain_stage_job() {
 
 #[test]
 fn credential_and_parameter_enums() {
-    for purpose in [
-        CredentialPurpose::Unspecified,
-        CredentialPurpose::Fetch,
-        CredentialPurpose::Push,
-    ] {
-        // Wildcard-free: a value added to the enum fails compilation here.
-        match purpose {
-            CredentialPurpose::Unspecified | CredentialPurpose::Fetch | CredentialPurpose::Push => {
-            }
-        }
-    }
     let reasons = [
         CredentialDenialReason::Unspecified,
         CredentialDenialReason::StaleFence,
         CredentialDenialReason::NotBound,
         CredentialDenialReason::Policy,
         CredentialDenialReason::Unavailable,
+        CredentialDenialReason::UnknownTarget,
+        CredentialDenialReason::IntentionNotAllowed,
+        CredentialDenialReason::NoInstallation,
+        CredentialDenialReason::HostRefused,
     ];
     for reason in reasons {
         // Wildcard-free: a value added to the enum fails compilation here.
@@ -1622,7 +1718,11 @@ fn credential_and_parameter_enums() {
             | CredentialDenialReason::StaleFence
             | CredentialDenialReason::NotBound
             | CredentialDenialReason::Policy
-            | CredentialDenialReason::Unavailable => {}
+            | CredentialDenialReason::Unavailable
+            | CredentialDenialReason::UnknownTarget
+            | CredentialDenialReason::IntentionNotAllowed
+            | CredentialDenialReason::NoInstallation
+            | CredentialDenialReason::HostRefused => {}
         }
     }
     let names: Vec<&str> = reasons.iter().map(|reason| reason.as_str_name()).collect();
@@ -1634,6 +1734,10 @@ fn credential_and_parameter_enums() {
             "CREDENTIAL_DENIAL_REASON_NOT_BOUND",
             "CREDENTIAL_DENIAL_REASON_POLICY",
             "CREDENTIAL_DENIAL_REASON_UNAVAILABLE",
+            "CREDENTIAL_DENIAL_REASON_UNKNOWN_TARGET",
+            "CREDENTIAL_DENIAL_REASON_INTENTION_NOT_ALLOWED",
+            "CREDENTIAL_DENIAL_REASON_NO_INSTALLATION",
+            "CREDENTIAL_DENIAL_REASON_HOST_REFUSED",
         ]
     );
     for kind in [
@@ -1646,10 +1750,26 @@ fn credential_and_parameter_enums() {
             KeepRoundKind::Unspecified | KeepRoundKind::Gates | KeepRoundKind::Review => {}
         }
     }
-    assert_eq!(
-        CredentialPurpose::from_str_name("CREDENTIAL_PURPOSE_PUSH"),
-        Some(CredentialPurpose::Push)
-    );
+    for (name, reason) in [
+        (
+            "CREDENTIAL_DENIAL_REASON_UNKNOWN_TARGET",
+            CredentialDenialReason::UnknownTarget,
+        ),
+        (
+            "CREDENTIAL_DENIAL_REASON_INTENTION_NOT_ALLOWED",
+            CredentialDenialReason::IntentionNotAllowed,
+        ),
+        (
+            "CREDENTIAL_DENIAL_REASON_NO_INSTALLATION",
+            CredentialDenialReason::NoInstallation,
+        ),
+        (
+            "CREDENTIAL_DENIAL_REASON_HOST_REFUSED",
+            CredentialDenialReason::HostRefused,
+        ),
+    ] {
+        assert_eq!(CredentialDenialReason::from_str_name(name), Some(reason));
+    }
     assert_eq!(
         KeepRoundKind::from_str_name("KEEP_ROUND_KIND_REVIEW"),
         Some(KeepRoundKind::Review)

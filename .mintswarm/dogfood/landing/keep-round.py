@@ -120,7 +120,7 @@ again fails.
 
 Session sequence. report-gates.py's docstring numbers the runner's steps in
 every gates round (1 --check, 2 --clean, 3 write inputs/gates.json, 4
-dispatch gates and save gates.md, 5 tool run-gates --verdict, 6 tool
+dispatch gates and save gates.md, 5 tool run-gates --worktree . --verdict, 6 tool
 report-gates). The dogfooding session adds:
 
 - Gates round N is kept with `keep-round.py gates N --head SHA --rounds
@@ -133,7 +133,7 @@ report-gates). The dogfooding session adds:
   before the next review round overwrites review.md. SHA is the head of the
   diff.patch the session gave review round N.
 - The last review round is kept before `mintswarm-runner tool
-  landing-facts assemble` (run as `runner-at-base.sh landing-facts
+  landing-facts assemble` (run as `runner-at-base.sh landing-facts --worktree .
   assemble`) runs, with --no-address, and must be at the final head, or
   the landing floor hits. A gates round, when one is run locally, is kept
   the same way; it is reported, never required: gates run in CI, and the
@@ -144,9 +144,9 @@ report-gates). The dogfooding session adds:
   never read that copy.
 
 run-gates.py and report-gates.py are unchanged by this: the verdict of a
-round is still tool run-gates --verdict while the round runs, and the kept
+round is still tool run-gates --worktree . --verdict while the round runs, and the kept
 copies are read later by `mintswarm-runner tool landing-facts assemble`,
-run as `runner-at-base.sh landing-facts assemble`.
+run as `runner-at-base.sh landing-facts --worktree . assemble`.
 
 Exits 0 when the round is kept; 1 when DIR/<kind>-<N> already exists,
 changing nothing; 2 on unusable input (bad arguments, a DIR in the wrong

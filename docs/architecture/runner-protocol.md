@@ -15,7 +15,7 @@ A runner talks to the control plane through one gRPC service in the package `min
 | `PutBlob` | client stream: `PutBlobRequest` → `PutBlobResponse` | access token | `DATA_LOSS` when the bytes do not hash to the header's sha256; `RESOURCE_EXHAUSTED` when the blob is over `max_blob_bytes` | uploads one blob, whose `BlobPurpose` is `outbox` or `checkpoint` (design §8.2, #753 design §10.1) |
 | `GetBlob` | server stream: `GetBlobRequest` → `GetBlobResponse` | access token | none stated | downloads one blob that belongs to the fenced attempt's job, whose `BlobPurpose` is `outbox` or `checkpoint`; a checkpoint blob is served only under the job's current fence (design §8.2, #753 design §10.1) |
 
-`RegisterResponse` gives the runner its `runner_id`, its `project`, the `default_tags` the plane applied, the `audience` its client assertions use and the project's `repositories`, never empty: each a `ProjectRepository` (`repo_key`, `remote`, `work_branch`) whose work branch, the branch the factory integrates into, is chosen at setup, so the runner is told it and never discovers it. `AuthenticateResponse` carries the opaque `access_token` and its `expires_at`. The registration token, the client assertion and the access token are all `mintswarm.common.v1.Secret` messages, from `api/proto/mintswarm/common/v1/secret.proto`.
+`RegisterResponse` gives the runner its `runner_id`, its `project`, the `default_tags` the plane applied, the `audience` its client assertions use and the project's `repositories`, never empty: each a `ProjectRepository` (`repo_key`, `remote`, `work_branch`) whose work branch, the branch the factory integrates into, is chosen at setup, so the runner is told it and never discovers it. It also carries `memory_store`, a `MemoryStoreLocation` of the memory store's `remote` and `branch`, unset when the project has none: the runner is told where its project's memory store lives and never discovers it. `AuthenticateResponse` carries the opaque `access_token` and its `expires_at`. The registration token, the client assertion and the access token are all `mintswarm.common.v1.Secret` messages, from `api/proto/mintswarm/common/v1/secret.proto`.
 
 ## Envelope
 
@@ -39,7 +39,7 @@ The envelope rules, as the proto comments state them (design §5.3):
 | runner | `cancel_claim` | `CancelClaim` | withdraws a claim |
 | runner | `heartbeat` | `Heartbeat` | the runner's periodic state; renews its leases |
 | runner | `events` | `EventBatch` | outbox items, in contiguous `seq` order |
-| runner | `credential_request` | `CredentialRequest` | asks for a credential for an attempt |
+| runner | `credential_request` | `CredentialRequest` | asks for a credential for a target and an intention |
 | runner | `reauthenticate` | `Reauthenticate` | presents a refreshed access token |
 | runner | `capabilities` | `CapabilitiesUpdate` | the runner's full set of probe results, sent when they change |
 | runner | `goodbye` | `Goodbye` | the runner's last message before it closes the stream |
@@ -76,7 +76,8 @@ The envelope rules, as the proto comments state them (design §5.3):
   - `SessionTimings`: `heartbeat_seconds`, `lease_seconds` and `metrics_seconds`, the `Telemetry` interval, so a plane tunes them without a runner release;
   - every attempt the plane believes the runner holds, as `PlaneHeldAttempt` with a `PlaneAttemptState` of `assigned` (sent in an `Assignment`, see [Work](#work)) or `started` (design §6.3);
   - the `pending_directives` sent before and not yet receipted;
-  - the project's current `repositories`, never empty, as `ProjectRepository` entries, so a repository added to the project reaches the runner on its next stream.
+  - the project's current `repositories`, never empty, as `ProjectRepository` entries, so a repository added to the project reaches the runner on its next stream;
+  - `memory_store`, the `MemoryStoreLocation` (`remote` and `branch`) of the project's memory store, unset when the project has none; the runner is told it and never discovers it.
 
 On the plane, `RunnerLink::hello(info, remotes, outbox_epoch)` in `crates/core/src/runner_link.rs` answers a `Hello`. It refuses a runner that is not registered, answers `HelloOutcome::Revoked` with nothing written for a revoked one ([runner-registry.md](runner-registry.md#revocation)) and `HelloOutcome::RepositoryMismatch` for a foreign remote. Otherwise it answers `HelloOutcome::Accepted` with the `acked_seq` of the runner's `outbox_epoch`, 0 when nothing is acknowledged, and the `SessionLimits`: 4 MiB messages, 1024 items and 4 MiB in flight, the blob store's size limit (64 MiB by default) and the link's claim wait.
 
@@ -103,7 +104,7 @@ Claims (design §7.1, #753 design §8.3, §14):
   - `api_key`, a `Secret`, only for a harness account that uses one. The runner sets it in the harness process's environment, never on disk or in the outbox;
   - for a suspended job, the `Checkpoint` to resume from (see [Events and acknowledgement](#events-and-acknowledgement)); absent for a fresh start.
 - `StepJob.parameters` (design §7.2, B16) is a oneof of one typed message per kind that takes parameters from the plane; the other kinds (`prepare`, `bundle`, `dependency_inputs`, `tracker_effects`, `file_children`) take none:
-  - `push`: `PushParameters`, the `remote`, the job `branch`, the `work_branch` and an optional `expected_remote_head`, the full commit id the branch is expected at on the remote. Whether the push may change `.github/workflows/` is not a parameter: it follows from the granted `Credential.permissions` holding `workflows: write`;
+  - `push`: `PushParameters`, the `remote`, the job `branch`, the `work_branch` and an optional `expected_remote_head`, the full commit id the branch is expected at on the remote. No credential intention is ever granted `workflows`, so a push cannot change `.github/workflows/`;
   - `gates`: `GatesParameters`, the `gates` in the order they run, each a `GateCommand` of `name`, `command` and an optional `timeout_seconds` in whole seconds;
   - `commit`: `CommitParameters`, the whole commit `message`;
   - `keep_round`: `KeepRoundParameters`, a `KeepRoundKind` of `gates` or `review`, the `round` and `no_address`, for a review round without an address document;
@@ -111,12 +112,14 @@ Claims (design §7.1, #753 design §8.3, §14):
 
 Credentials (design §9.5):
 
-- The runner asks with `CredentialRequest`: a `request_id` unique within the stream, a `CredentialPurpose` of `fetch` or `push`, the fence (`job_id`, `attempt_id`, `lease_epoch`) and a `binding` whose case matches the purpose. There is no tracker purpose in `v1` (contract C2).
-  - `FetchBinding` names the repository by its `remote`.
-  - `PushBinding` names the job `branch`, the full `commit` to push it to, an optional `expected_remote_head` (unset when the branch does not exist on the remote yet) and the `changes_bundle_sha256` of the `bundle` record of `base..commit`, which the runner puts first and the plane has acknowledged.
+- The runner asks with `CredentialRequest` for a credential for a target and an intention: a `request_id` unique within the stream, a `target`, an optional `fence` and the intention in `binding`. No target or intention reaches the tracker in `v1` (contract C2).
+  - The `CredentialTarget` names the place from the project record, never by URL, in its `place`: a `repo_key` for a code repository, or `memory_store` (an empty `MemoryStoreTarget`) for the project's memory store. The plane resolves the repository, the installation and the App from the record.
+  - The `CredentialFence` holds the attempt's `job_id`, `attempt_id` and `lease_epoch`. It is absent when no plane job is served, and complete when present.
+  - The intention is one of `fetch` (an empty `FetchBinding`); `push`, a `PushBinding` naming the job `branch`, the full `commit` to push it to, an optional `expected_remote_head` (unset when the branch does not exist on the remote yet) and the `changes_bundle_sha256` of the `bundle` record of `base..commit`, which the runner puts first and the plane has acknowledged; or `open_pull_request`, an `OpenPullRequestBinding` naming the `head_branch`, the `base_branch` and the full `head_commit`.
+  - The plane issues a credential narrowed to the intention on the target. On GitHub, a fetch gets `contents: read`, a push `contents: write` and an open pull request `pull_requests: write`, with the `metadata: read` GitHub adds; `workflows` is never granted.
 - The plane answers with `CredentialResponse`, echoing the `request_id`, with one `result`:
-  - `Credential`: the `token`, a `Secret`, its `expires_at` and the `permissions` it grants, as the hosting service names them (`contents: write`, and `workflows: write` only when the bundle changes `.github/workflows/` and policy allows);
-  - `Denied`: a `CredentialDenialReason` of `stale_fence`, `not_bound` (the binding does not match the job's branch, commit or bundle), `policy` or `unavailable`, with a `detail`.
+  - `Credential`: the `token`, a `Secret`, its `expires_at` and the `permissions` it grants, as the hosting service names them (for example `contents: write`);
+  - `Denied`: a `CredentialDenialReason` of `stale_fence`, `not_bound` (the binding does not match the job's branch, commit or bundle), `policy`, `unavailable`, `unknown_target` (the target is not in the project record), `intention_not_allowed` (the intention is not allowed on the target), `no_installation` (the target has no installation to mint from) or `host_refused` (the hosting service refuses to mint), with a `detail`.
 
 Heartbeats and leases (design §7.3, #753 design §8.1, §10):
 
@@ -213,7 +216,7 @@ The plane drops a fenced event whose fence is stale in serve mode. In observe mo
   - `InvalidRepoKey`: a repo key, such as `Hello.repositories[].repo_key`, is not one path component;
   - `Question`: a `StageResult` question, or its status, breaks the stage contract;
   - `Unsupported`: a `StepJob`'s `StepKind` is one this build does not know;
-  - `CaseMismatch`: a `oneof` case does not match the field that selects it, such as a `StepJob.parameters` case for another kind or a `CredentialRequest` binding for another purpose;
+  - `CaseMismatch`: a `oneof` case does not match the field that selects it, such as a `StepJob.parameters` case for another kind;
   - `MalformedCommit`: a commit id is not a full commit id of 40 or 64 lowercase hex characters, or is the all-zero id.
 - The wire checks return the first violation; a receiver closes the stream on a refused message (design §5.3 rule 6) when `Rule::closes_stream` says so, which it does for every rule but `NoBody` and `Unsupported`. The `StageResult` check returns every violation at once, in this order: `status` `Unspecified` or `UnknownValue`; `artefact` `Unspecified` or `UnknownValue`; `round` `Zero`; for each output, its `kind` `Unspecified` or `UnknownValue` and its `sha256` `MalformedSha256`; then the question and status rules.
 - `NoBody` is the exception: prost decodes a body case added by a newer peer as no body, so a receiver ignores and counts such an envelope rather than closing the stream (design §5.3 rule 5).
@@ -227,12 +230,12 @@ The plane drops a fenced event whose fence is stale in serve mode. In observe mo
   - keep round: a known `kind` and a non-zero `round`; `no_address` on a `gates` round is `Exclusive`. The `StepJob` needs a `head` that is a full, non-zero commit id (`Missing` when absent, `MalformedCommit` otherwise);
   - landing facts: a `remote`, a non-zero `pull_request` and `issue`, an `approver` and `approved_at`, and an `approval_url` and `approval_id` that are not empty when set. The `StepJob` needs a `head` that is a full, non-zero commit id, as for keep round.
 - The envelope and `ClaimResult` checks let a `StepKind` this build does not know pass, skipping its parameter checks, so the message comes back whole with every assignment in it. `Assignment::receive`, which the runner calls on each assignment it takes, applies the same rules and then refuses an unknown kind as `Unsupported` on `work.step.step`. That does not close the stream: the runner answers `AttemptStartFailed` with reason `unsupported` for that attempt alone (design §10).
-- A `CredentialRequest` needs its `request_id`, a known `purpose`, the full fence and a `binding` whose case matches the purpose (`CaseMismatch` on `binding.<case>` otherwise). A fetch binding needs its `remote`. A push binding needs a valid `branch`, a `commit` and any set `expected_remote_head` that are full, non-zero commit ids, and a well-formed `changes_bundle_sha256`.
+- A `CredentialRequest` needs its `request_id`, a `target` with a `place` (a `repo_key` place needs a valid repo key) and a `binding`. A `fence` may be absent; a present one needs its `job_id` and `attempt_id` and a non-zero `lease_epoch`. A fetch binding has nothing to check. An open-pull-request binding needs a valid `head_branch` and `base_branch` and a `head_commit` that is a full, non-zero commit id. A push binding needs a valid `branch`, a `commit` and any set `expected_remote_head` that are full, non-zero commit ids, and a well-formed `changes_bundle_sha256`.
 - A `CredentialResponse` needs its `request_id` and a `result`: a `Credential` with a `token` that holds a value, an `expires_at` and no empty `permissions` entry, or a `Denied` with a known `reason`.
 - A `Checkpoint`, in an `Assignment` or an `AttemptSuspended`, needs its `attempt_id`, `wip_ref` and `wip_commit`, and each file a path and a well-formed sha256. An `AttemptSuspended` needs its fence, a `SuspendReason` and its checkpoint, whose `attempt_id` must equal the event's `attempt_id` (`Mismatch` otherwise).
 - A `Facts` needs its fence and `spans` or `logs` (`Missing` on `spans` otherwise), and a `Telemetry` needs `metrics`. The OTLP content of either is left to the receiver.
 - Every `suspended_kept` entry of a `Heartbeat` is an id, and every `budget` entry has a `name`. Both blob calls need a `BlobPurpose`.
-- A runner-sent repository list (`RegisterRequest.repositories`, `Hello.repositories`) may be empty; a plane-sent one (`RegisterResponse.repositories`, `HelloAccepted.repositories`) is refused when empty. Each entry needs a valid `repo_key` and a `remote`, and a plane-sent entry a valid `work_branch`.
+- A runner-sent repository list (`RegisterRequest.repositories`, `Hello.repositories`) may be empty; a plane-sent one (`RegisterResponse.repositories`, `HelloAccepted.repositories`) is refused when empty. Each entry needs a valid `repo_key` and a `remote`, and a plane-sent entry a valid `work_branch`. A plane-sent `memory_store` (`RegisterResponse`, `HelloAccepted`) may be absent; a present one needs its `remote` and a valid `branch`.
 - The default instance of every checked message is refused, except `StatBlobsResponse`: an empty list means the plane holds every blob.
 
 ## Versioning and features

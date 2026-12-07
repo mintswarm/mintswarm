@@ -1113,6 +1113,8 @@ async fn without_msw_token_the_tool_exits_2_before_any_request() {
         .args([
             "tool",
             "field",
+            "--worktree",
+            ".",
             "state",
             "set",
             "implementing",

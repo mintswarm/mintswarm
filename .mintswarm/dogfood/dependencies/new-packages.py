@@ -94,7 +94,7 @@ class LockError(Exception):
 
 CARGO_LOCK_KEYS = {"version", "package", "metadata", "patch"}
 CARGO_PACKAGE_KEYS = {"name", "version", "source", "checksum", "dependencies", "replace"}
-USAGE = "usage: mintswarm-runner tool new-packages --base REF --head REV --out DIR"
+USAGE = "usage: mintswarm-runner tool new-packages --worktree DIR --base REF --head REV --out DIR"
 FLAGS = ("--base", "--head", "--out")
 
 

@@ -174,7 +174,7 @@ def parity_case(runner: Path, configs: dict, case: dict, scratch: Path, index: i
     repo, base, head = scratch_repo(scratch, f"case{index}", block, case)
     extra = ["--all"] if case.get("all") else []
     flags = ["--base", base, "--head", head, *extra]
-    rust = run([str(runner), "tool", "gate-select", *flags], repo)
+    rust = run([str(runner), "tool", "gate-select", "--worktree", ".", *flags], repo)
     gates = gates_json(repo, scratch / f"case{index}-gates.json")
     python = run([sys.executable, "-I", str(SCRIPT), "--gates", str(gates), *flags], repo)
     expect(

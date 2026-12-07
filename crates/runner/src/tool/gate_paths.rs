@@ -1,10 +1,10 @@
-//! `mintswarm-runner tool gate-paths --setup FILE --location DIR`: the findings of
+//! `mintswarm-runner tool gate-paths --worktree DIR --setup FILE --location DIR`: the findings of
 //! [`mintswarm_rules::gate_paths`], the paths each gate's command loads that its `paths` do not
 //! cover, the unknown package names and the crate reads that leave their crate, from the
 //! project config of the setup file `FILE`, the tree at `HEAD` and the workspace members.
 //!
-//! `FILE` and `DIR` are each given once, relative to the working directory or absolute. It opens
-//! the working directory's repository as [`super::gate_select`] does and reads the project record
+//! `FILE` and `DIR` are each given once, relative to the job's worktree or absolute. It opens
+//! the worktree's repository as [`super::gate_select`] does and reads the project record
 //! from `FILE` on the filesystem. `DIR` is the in-tree location directory, inside the top of the
 //! worktree; each of the record's definitions and settings locations that is in the tree of the
 //! checkout's repository must be at `DIR`, or the tool refuses. It loads the project config
@@ -42,21 +42,22 @@ use super::project_setup::{
 use crate::exec::git::{GitError, GitStore};
 
 /// The usage line, appended to the argument refusals.
-pub const USAGE: &str = "usage: mintswarm-runner tool gate-paths --setup FILE --location DIR";
+pub const USAGE: &str =
+    "usage: mintswarm-runner tool gate-paths --worktree DIR --setup FILE --location DIR";
 
 /// The git mode of a gitlink, which has no bytes to read.
 const GITLINK: u32 = 0o160000;
 
 /// Runs the tool on `argv`, the arguments after `tool gate-paths` exactly as given, in the
-/// working directory `cwd`, writing the findings to `stdout` or the one error line to `stderr`.
+/// job's worktree `worktree`, writing the findings to `stdout` or the one error line to `stderr`.
 /// Failures to write either are ignored.
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
-    match report(argv, cwd) {
+    match report(argv, worktree) {
         Ok(text) => {
             let _ = stdout.write_all(text.as_bytes());
             let _ = stdout.flush();

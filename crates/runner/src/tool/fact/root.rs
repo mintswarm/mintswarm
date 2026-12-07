@@ -1,5 +1,5 @@
-//! `mintswarm-runner tool fact root`: the writer of an item's root span, from the issue's
-//! creation to its landing, and `tool fact append --repo --issue --base`, which fills a fact's
+//! `mintswarm-runner tool fact --worktree DIR root`: the writer of an item's root span, from the issue's
+//! creation to its landing, and `tool fact --worktree DIR append --repo --issue --base`, which fills a fact's
 //! `item` from the issue. Both read the issue through GitHub with the token in `MSW_TOKEN`, and
 //! the config at `--base`, through [`item`].
 //!
@@ -45,19 +45,20 @@ use crate::tool::run_gates::Env;
 use crate::tool::tracker::{read_token, reads, runtime, split_repo};
 
 /// The usage line of `root`.
-pub const ROOT_USAGE: &str = "usage: mintswarm-runner tool fact root --repo OWNER/NAME --issue N \
+pub const ROOT_USAGE: &str = "usage: mintswarm-runner tool fact --worktree DIR root --repo OWNER/NAME --issue N \
      --base COMMIT --outcome merged|decomposed|closed --end RFC3339 [--landed-by PR] \
      [--require-kind KIND]";
 
 /// The usage line of `append` with the issue.
-pub const APPEND_ISSUE_USAGE: &str = "usage: mintswarm-runner tool fact append --repo OWNER/NAME \
+pub const APPEND_ISSUE_USAGE: &str = "usage: mintswarm-runner tool fact --worktree DIR append --repo OWNER/NAME \
      --issue N --base COMMIT [--json TEXT]";
 
-/// Where the tracker tools read from: the working directory, the environment and the API.
+/// Where the tracker tools read from: the job's worktree, the environment and the API.
 #[derive(Clone, Copy)]
 pub struct Tracker<'a> {
-    /// The working directory, whose repository holds the base commit.
-    pub cwd: &'a Path,
+    /// The job's worktree, the checkout `--worktree` names, whose repository holds the base
+    /// commit.
+    pub worktree: &'a Path,
     /// The environment, read for `MSW_TOKEN` only.
     pub env: Env<'a>,
     /// The API the reads go to.
@@ -74,7 +75,8 @@ fn read_item(
     let (owner, repo) =
         split_repo(flags.required("--repo")).map_err(|e| Unusable::new(format!("{e}; {usage}")))?;
     let issue = issue_number(flags.required("--issue"))?;
-    let config = item::base_config(tracker.cwd, flags.required("--base")).map_err(Unusable::new)?;
+    let config =
+        item::base_config(tracker.worktree, flags.required("--base")).map_err(Unusable::new)?;
     let reads = reads(tracker.api_base, owner, repo).map_err(Unusable::new)?;
     let token = read_token(tracker.env).map_err(Unusable::new)?;
     runtime()
@@ -180,7 +182,7 @@ fn write_root(
     write_all(&[fact], dir, origin, clock)
 }
 
-/// Runs `tool fact append --repo ...` on `argv`, the arguments after `append`.
+/// Runs `tool fact --worktree DIR append --repo ...` on `argv`, the arguments after `append`.
 #[allow(
     clippy::too_many_arguments,
     reason = "plain append's inputs and the tracker it reads"

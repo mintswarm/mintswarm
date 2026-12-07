@@ -2,8 +2,8 @@
 //! round number, the port of `landing/keep-round.py`.
 //!
 //! ```text
-//! mintswarm-runner tool keep-round gates N --head SHA --rounds DIR
-//! mintswarm-runner tool keep-round review N --head SHA --rounds DIR [--no-address]
+//! mintswarm-runner tool keep-round --worktree DIR gates N --head SHA --rounds DIR
+//! mintswarm-runner tool keep-round --worktree DIR review N --head SHA --rounds DIR [--no-address]
 //! ```
 //!
 //! The gates and review stages overwrite their documents each round, so each round is copied
@@ -11,7 +11,8 @@
 //! `u32`, the round of a [`RoundRecord`]; an N above `u32::MAX` is refused, where
 //! `keep-round.py` accepts any size. The options come after `kind N`, in any order, each once;
 //! `--no-address` is accepted for `review` only. The arguments are matched as bytes, and DIR
-//! keeps any bytes. The job's files are relative to the working directory, the worktree root.
+//! keeps any bytes. The job's files are relative to the job's worktree, the root `--worktree`
+//! names.
 //!
 //! A gates round copies `.mintswarm/job/inputs/gates.json`, which is required, as
 //! `gates.input.json`, and whichever of `.mintswarm/job/outputs/gates.ctrf.json` and
@@ -28,7 +29,7 @@
 //!
 //! Where rounds are kept. DIR must be absolute and not a symbolic link (a trailing `/` does not
 //! hide one). DIR is resolved as `os.path.realpath` resolves it, and neither the result nor any
-//! of its existing ancestors may be, by `(st_dev, st_ino)`, the working directory, the worktree
+//! of its existing ancestors may be, by `(st_dev, st_ino)`, the job's worktree, the worktree
 //! root or the main checkout (the parent of the common git directory), so a case variant, a
 //! `..` spelling or a symbolic link above DIR is refused too. DIR is created, with mode 0700,
 //! only when the round is kept.
@@ -92,11 +93,11 @@ use sha2::{Digest, Sha256};
 use crate::exec::git::{Checkout, GitError, GitStore};
 
 /// The usage line, given with every form refusal.
-pub const USAGE: &str = "usage: mintswarm-runner tool keep-round gates N --head SHA --rounds DIR \
-                         | mintswarm-runner tool keep-round review N --head SHA --rounds DIR \
+pub const USAGE: &str = "usage: mintswarm-runner tool keep-round --worktree DIR gates N --head SHA --rounds DIR \
+                         | mintswarm-runner tool keep-round --worktree DIR review N --head SHA --rounds DIR \
                          [--no-address]";
 
-/// The job directory, relative to the working directory, as a path prefix of git's output.
+/// The job directory, relative to the job's worktree, as a path prefix of git's output.
 const JOB_PREFIX: &[u8] = b".mintswarm/job/";
 /// A gates round's input.
 const GATES_INPUT: &str = ".mintswarm/job/inputs/gates.json";
@@ -254,21 +255,21 @@ fn full_hash(text: &str) -> bool {
 }
 
 /// Runs the tool on `argv`, the arguments after `tool keep-round` exactly as given, in the
-/// working directory `cwd`, with the time of the system clock.
+/// job's worktree `worktree`, with the time of the system clock.
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
-    run_at(argv, cwd, SystemTime::now(), stdout, stderr)
+    run_at(argv, worktree, SystemTime::now(), stdout, stderr)
 }
 
 /// [`run`] with `now` as the time the round is kept at. Failures to write stdout or stderr are
 /// ignored.
 pub fn run_at(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     now: SystemTime,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
@@ -276,7 +277,7 @@ pub fn run_at(
     let result = Request::parse(argv)
         .map_err(Refusal::from)
         .and_then(|request| {
-            keep_round(&request, cwd, now).map(|kept| (request.head.clone(), kept))
+            keep_round(&request, worktree, now).map(|kept| (request.head.clone(), kept))
         });
     match result {
         Ok((head, kept)) => {
@@ -357,7 +358,7 @@ fn exists(path: &Path) -> bool {
 }
 
 /// `--rounds DIR`, rebuilt from its components, once it is checked to be absolute, not a
-/// symbolic link, and inside neither the working directory, the worktree nor the main checkout.
+/// symbolic link, and inside neither the job's worktree, the worktree nor the main checkout.
 /// `landing-facts assemble` checks its `--rounds` with it too, word for word.
 pub(crate) fn check_rounds_location(
     value: &Path,
