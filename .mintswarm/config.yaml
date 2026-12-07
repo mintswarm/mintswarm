@@ -143,7 +143,7 @@ components:                          # system and domain: the profile tenets' ap
     system: { lang: ["rust"] }
   docs:
     description: "architecture documents, guides and the repository's top-level documents"
-    paths: ["docs/**", "README.md", "CONTRIBUTING.md", "AGENTS.md", "CLAUDE.md", "LICENSE.md"]
+    paths: ["docs/**", "README.md", "CONTRIBUTING.md", "CLA.md", "AGENTS.md", "CLAUDE.md", "LICENSE.md"]
 
 shared:                              # any component may touch these
   - Cargo.toml
