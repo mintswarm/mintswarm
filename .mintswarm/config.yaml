@@ -235,7 +235,7 @@ pipeline:
         paths: [".mintswarm/dogfood/packs/**", "defaults/packs/README.md"]
       - name: python-format
         command: "black --check . .mintswarm/dogfood/github/linux/yq .mintswarm/dogfood/msw-vcs .mintswarm/dogfood/hooks/pre-commit"
-        paths: ["**/*.py", "pyproject.toml", ".gitignore", ".mintswarm/dogfood/github/linux/yq", ".mintswarm/dogfood/msw-vcs", ".mintswarm/dogfood/hooks/pre-commit", ".mintswarm/dogfood/runner-at-base.sh"]
+        paths: ["**/*.py", "pyproject.toml", ".gitignore", ".mintswarm/dogfood/github/linux/yq", ".mintswarm/dogfood/msw-vcs", ".mintswarm/dogfood/hooks/pre-commit", ".mintswarm/dogfood/runner-at-base.sh", ".mintswarm/dogfood/project-setup.yaml"]
       - name: shell-lint
         command: "bash .mintswarm/dogfood/shell-lint.sh"
         paths: ["**/*.sh", ".shellcheckrc", ".mintswarm/dogfood/**"]
