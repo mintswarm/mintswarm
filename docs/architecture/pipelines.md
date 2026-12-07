@@ -92,11 +92,11 @@ No string reads as two forms:
 - an artefact reference holds exactly one `:` and no `@` or `/`, because names hold neither;
 - a call path with an output appears only under `ref`, where `/` separates segments and the one `:` precedes the output;
 - `$in.` and `$param.` are prefixes no name can take, because a name never holds `$` or `.`;
-- a local reference never starts with `@` and appears only in file positions (`fragments`, `template`, `instructions`, and, planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), `format_template`'s `params.template` and `format_findings`' `params.finding_template`).
+- a local reference never starts with `@` and appears only in file positions (`fragments`, `template`, `instructions`, and, planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), `format_template`'s `params.template`).
 
 **Parameters in file positions** (planned). A string parameter substituted into a file position, such as a sequence's `params: { template: $param.template }` on a `format_template` call, resolves as a file reference after parameter substitution, and the checker resolves it per call site.
 
-**Which syntax a file uses** (planned). The files at `format_template`'s `params.template` and `format_findings`' `params.finding_template` are templates rendered under [#1419](https://github.com/mintswarm/mintswarm/issues/1419)'s template rules, and are not read for `{ref}` placeholders ([Interpolation](#interpolation)). The `template`, `fragments` and `instructions` positions of agents and artefacts keep the placeholders. #1419 fixes the template syntax.
+**Which syntax a file uses** (planned). The files at `format_template`'s `params.template` are templates rendered under [#1419](https://github.com/mintswarm/mintswarm/issues/1419)'s template rules, and are not read for `{ref}` placeholders ([Interpolation](#interpolation)). The `template`, `fragments` and `instructions` positions of agents and artefacts keep the placeholders. #1419 fixes the template syntax.
 
 ## Reserved words
 
@@ -185,7 +185,7 @@ A pipeline is a top-level sequence with a trigger: an entry under `pipelines` ha
 
 ### Built-in actions
 
-The built-in catalogue is closed in code. The table lists the built-ins added to it, all planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418): the GitHub label, check-run, PR, review and comment actions, the formatting built-ins and the CLA record built-ins. Each is usable by any pipeline; the external-contribution pipelines are the first that use them. The other built-ins (`merge`, `publish`, `open_draft_pr`, `assign`, `escalate`, `check_verdict`, `check_review`, `file_tickets`, `await_children` and `land_glossary`) are described where this document uses them. A built-in acts on the run's subject, the work item's issue or the PR of a PR-subject run, unless an input names the PR. Every one returns [6.1](#61-actions-and-results)'s result.
+The built-in catalogue is closed in code. The table lists the built-ins added to it, all planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418): the GitHub label, check-run, PR, review and comment actions, the formatting built-in and the CLA record built-ins. Each is usable by any pipeline; the external-contribution pipelines are the first that use them. The other built-ins (`merge`, `publish`, `open_draft_pr`, `assign`, `escalate`, `check_verdict`, `check_review`, `file_tickets`, `await_children` and `land_glossary`) are described where this document uses them. A built-in acts on the run's subject, the work item's issue or the PR of a PR-subject run, unless an input names the PR. Every one returns [6.1](#61-actions-and-results)'s result.
 
 | Built-in | Params | Inputs | Outputs | Outcomes | Identity | Lifetime |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -199,10 +199,9 @@ The built-in catalogue is closed in code. The table lists the built-ins added to
 | `record_cla_signatures` | | `pr: pull_request` | `signatures: cla_signatures` | `recorded`, `none` | keeper (reads), plane (record) | persistent |
 | `mark_cla_evidence` | | `signatures: cla_signatures`, `comment: comment_ref` | | `done` | plane | persistent |
 | `check_cla` | | `pr: pull_request` | `status: cla_status` | `signed`, `pending` | keeper (reads), plane | persistent (the commit rows) |
-| `format_findings` | `finding_template` (a file position) | `pr: pull_request`, `review: review_data`, `diff: pr_diff` | `placement: review_placement` | `done` | plane | none |
-| `post_review` | | `pr: pull_request`, `review: review_data`, `placement: review_placement`, `body: text` | | `comment`, `request_changes` | keeper | persistent |
-| `format_template` | `template` (a file position) | the names the call site binds under `with`, each of kind `any`; they are not checked against the template | `text: text` | `done` | plane | none |
-| `post_comment` (extended) | `key` (optional) | `body` (kind `any`, as today) | `comment: comment_ref` | `done` | bee; the keeper on an external PR | persistent |
+| `post_review` | | `pr: pull_request`, `findings: review_data`, `report: text`, `lines` (the texts of a `format_template` with `each`) | | `comment`, `request_changes` | keeper | persistent |
+| `format_template` | `template` (a file position), `each` (optional, a path) | the names the call site binds under `with`, each of kind `any`; they are not checked against the template | `text: text`; with `each`, a list of texts, each tagged with its element's index | `done` | plane | none |
+| `post_comment` (extended) | `key` (optional) | `body` (kind `any`, as today) | `comment: comment_ref` | `done` | bee; the keeper on a PR from a fork | persistent |
 
 - **Label built-ins.**
   - Removing a label that is absent writes nothing and raises no event.
@@ -217,26 +216,27 @@ The built-in catalogue is closed in code. The table lists the built-ins added to
   - `mark_cla_evidence` sets `evidence_url` from the posted comment on each listed row whose `evidence_url` is still null. A post that fails leaves the rows unmarked, so the next run lists them again.
   - `check_cla` computes `cla_status` from the PR's author, its commits, the exempt lists, the versions and the records. On the way it inserts the first-seen row of every commit it has not seen before.
   - Rows are insert-only apart from `evidence_url`, and a rewind never deletes them.
-- **`format_findings`** is the formatting side of the review.
-  - A finding whose `location` is `path:line`, with the path in the diff and the line an added or context line of a hunk, is placed inline. The built-in renders `finding_template` for each placed finding, with the variables `finding` and `pr`, and stores the text as that entry's `body`.
-  - Every other finding goes to `outside`, and the summary template renders it.
-- **`post_review`** posts one review at `pr.head.sha`: its body is the `body` text, and each `placement.inline` entry is a line comment with its already rendered `body`. The event is `REQUEST_CHANGES` when an open finding's severity is at or above `pipeline.clear`, read at the base, and `COMMENT` otherwise, also with no findings; the outcome names the event. `APPROVE` cannot be expressed. Before a `COMMENT` review, the keeper dismisses its own earlier `REQUEST_CHANGES` reviews on the PR. `post_review` renders nothing.
+- **`format_template` with `each`.** `each` names a list in the bound data, in [#1419](https://github.com/mintswarm/mintswarm/issues/1419)'s path form, starting at a binding's name. The built-in renders the template once per element, with the element bound as `item` and its index as `index` beside the call's own bindings, and outputs the texts in element order, each tagged with its element's index. It is a format-time loop only: the pipeline language gains no fan-out and no collections.
+- **`post_review`** posts one review at `pr.head.sha`, with the `report` text as its body. The report template lists every finding.
+  - Each text in `lines` becomes a line comment. Its position (`path`, `line`, `side`) is read in data from the finding at the text's index in the `findings` artefact (`findings[i]`), never from the text.
+  - It posts a line comment only where that position is in the PR's diff at `pr.head.sha`. A finding outside the diff appears only in the report.
+  - The event is `REQUEST_CHANGES` when an open finding's severity is at or above `pipeline.clear`, read at the base, and `COMMENT` otherwise, also with no findings; the outcome names the event. `APPROVE` cannot be expressed. Before a `COMMENT` review, the keeper dismisses its own earlier `REQUEST_CHANGES` reviews on the PR. `post_review` renders nothing.
 - **`post_comment`** keeps its `body` and template bindings, and outputs the `comment_ref` it wrote.
   - Its `key` param adds the marker line `<!-- mintswarm: <key> -->` in code, never in a template. With a key, it edits the identity's existing comment that carries the marker on the subject, or posts one when there is none. An equal body writes nothing. Without a key, it posts as today.
-  - Its identity is fixed in code: the bee on the factory's own subjects, and the keeper on an external PR.
+  - Its identity is fixed in code: the bee on the factory's own subjects, and the keeper on a PR from a fork.
 - **The marker guard.**
-  - **Where it applies.** Only where untrusted text can reach a body: any text a formatting built-in produced (`format_template:text`, `review_placement.inline[].body`), and every keeper post on an external PR.
-  - **What it refuses.** There, a posting built-in (`post_comment`, `post_review` or `set_check_run`) refuses, as `failed`, a body or summary text holding a line that opens `<!-- mintswarm:`, other than the marker the built-in adds itself. Fenced blocks are no exception.
+  - **Where it applies.** Only where untrusted text can reach a body: any text `format_template` produced, each text of an `each` list included, and every keeper post on a PR from a fork.
+  - **What it refuses.** There, a posting built-in (`post_comment`, `post_review` or `set_check_run`) refuses, as `failed`, a body, line comment or summary text holding a line that opens `<!-- mintswarm:`, other than the marker the built-in adds itself. Fenced blocks are no exception.
   - **Where it does not apply.** Records, packages and steers that the factory posts on its own subjects carry their own marker lines and are not formatted from untrusted data, so `post_comment` posts them as today.
   - It is the backstop behind escaping on entry, below.
 
 **Formatting and composition.**
 
-- **Rendering.** `format_template` and `format_findings` render under [#1419](https://github.com/mintswarm/mintswarm/issues/1419)'s template rules, which fix how values are read by path, the `raw` and `code` filters, and missing values. A render fault makes the call `failed`.
+- **Rendering.** `format_template` renders under [#1419](https://github.com/mintswarm/mintswarm/issues/1419)'s template rules, which fix how values are read by path, the `raw` and `code` filters, and missing values. A render fault makes the call `failed`.
 - **Escaping on entry.** Every value is escaped as it enters the render, and template text is never changed. `&`, `<`, `>`, and `@` before a login or team character, are among the characters escaped, so no value opens markup, a marker comment or a mention. #1419 holds the full table and the entities.
 - **Untrusted code** is shown only through #1419's `| code` filter.
 - **Rendering is pure.** It reads no clock and no network.
-- **Iteration.** Iterating over findings happens in code, inside `format_findings`. No posting built-in renders anything.
+- **Iteration.** A template may loop over its data, and `each` renders one text per element. No posting built-in renders anything.
 - **Composition.** A format-then-post pair is composed as a `sequence` action: `format_template`, then the posting built-in that takes `format_template:text`. A sequence's inputs are declared, so there is one sequence per reply, and the template is a load-time string param where one sequence serves two templates. Pipelines stay uncallable: a pipeline is a top-level sequence with a trigger, and no call site calls it.
 
 ```yaml
@@ -255,6 +255,22 @@ post_cla_state:
       - call: set_check_run
         params: { name: mintswarm/cla, state: $param.check }
         with: { pr: $in.pr, summary: format_template:text }
+```
+
+A review is a report `format_template`, a line `format_template` with `each`, and `post_review`:
+
+```yaml
+- call: format_template
+  as: review_report
+  params: { template: "@mintswarm/pipeline/templates/external-review.md" }
+  with: { pr: { provided: pr }, review: review_external:findings }
+- call: format_template
+  as: review_lines
+  params: { template: "@mintswarm/pipeline/templates/review-finding.md", each: review.findings }
+  with: { pr: { provided: pr }, review: review_external:findings }
+- call: post_review
+  with: { pr: { provided: pr }, findings: review_external:findings, report: review_report:text, lines: review_lines:text }
+  outcome: { comment: [], request_changes: [] }
 ```
 
 ## Load-time parameters
@@ -322,10 +338,10 @@ gated_plan:
   - a human action's `prompt`, where `$in.<name>` names the action's own inputs;
   - a **template binding**, `{ template: "<text>" }`, in an input-binding position under `with`.
 
-  The template files of the formatting built-ins are not among them: they are rendered under #1419's rules, as [References](#references) says (planned).
+  The template files of `format_template` are not among them: they are rendered under #1419's rules, as [References](#references) says (planned).
 - **Template bindings.** A template binding gives the input a composed text. Only an input of kind `any` accepts one, such as the `body` of `post_comment` and of `open_draft_pr`. Each placeholder in it counts as a binding for definite assignment. A plain artefact binding such as `with: { body: write_code:handoff }` stays the way to pass one artefact whole.
 - **Quoting.** A template value is quoted or written as a block scalar, because YAML reads a plain `{` as a flow mapping.
-- **Rendering** substitutes an artefact's rendered prose body, never its frontmatter: interpolation renders the prose, and frontmatter stays data. A data-only built-in kind renders as its canonical human form, which code fixes per kind. Template bindings render prose and never frontmatter, and the formatting built-ins (`format_template`, `format_findings`; [Built-in actions](#built-in-actions)) are the one place that reads artefact data by path, in Jinja's path form ([#1419](https://github.com/mintswarm/mintswarm/issues/1419); planned).
+- **Rendering** substitutes an artefact's rendered prose body, never its frontmatter: interpolation renders the prose, and frontmatter stays data. A data-only built-in kind renders as its canonical human form, which code fixes per kind. Template bindings render prose and never frontmatter, and the formatting built-in `format_template` ([Built-in actions](#built-in-actions)) is the one place that reads artefact data by path, in Jinja's path form ([#1419](https://github.com/mintswarm/mintswarm/issues/1419); planned).
 
 ```yaml
 - call: post_comment
@@ -719,11 +735,11 @@ external_review:
     concurrency: { per: work_item }
 cla:                                   # planned (#1418)
   trigger:
-    pr: { events: [opened, reopened, synchronize], author: { membership: external } }
+    pr: { events: [opened, reopened, synchronize], source: fork }
     concurrency: { per: pr, group: cla }
 external_pr:                           # planned (#1418)
   trigger:
-    pr: { events: [labeled], label: cla-signed, sender: [keeper], author: { membership: external } }
+    pr: { events: [labeled], label: cla-signed, sender: [keeper], source: fork }
     concurrency: { per: pr, group: external_pr, cancel_on: [head_moved, closed] }
 ```
 
@@ -748,7 +764,7 @@ external_pr:                           # planned (#1418)
 
   | Key | Forms | Rule |
   | --- | --- | --- |
-  | subject | exactly one of `issue: { type, labels }` and `pr: { author: { membership }, state: open \| closed, labels }` | `labels` must all be present on the subject; `author` is read as for the `pr` trigger below. |
+  | subject | exactly one of `issue: { type, labels }` and `pr: { source, base, state: open \| closed, labels }` | `labels` must all be present on the subject; `source` and `base` are read as for the `pr` trigger below. |
   | `kind` | `review`, `any` or `{ command: <word> }` | `any` matches every comment. `{ command: reopen }` matches a comment holding a line that is exactly `/reopen` after trimming, compared ignoring case. |
   | `events` | a list from `created` and `edited` | Absent means `[created]`. |
   | `author` | `{ action: <tracker action> }`, `any`, `pr_author`, or a list of these | `any` is any account that is not a bot. `pr_author` is the PR's author. |
@@ -765,7 +781,8 @@ external_pr:                           # planned (#1418)
   | --- | --- | --- |
   | `events` | a list from `checks_failed`, `conflict` and `changes_requested` (refusal), or from `opened`, `reopened`, `synchronize`, `edited` and `labeled` (lifecycle) | One trigger takes refusal events or lifecycle events, never both. `edited` matches only an edit that changed the body; title and base edits match nothing. |
   | `head` | a glob | Required with refusal events (`mintswarm/*`); optional with lifecycle events, where absent means any head, forks included. |
-  | `author` | `{ membership: external }` or `{ membership: member }` | `external`: the PR's author is not a member of the organisation that owns the repository, or, on a repository a person owns, neither the owner nor a collaborator with write permission. A bot account is never external. The keeper reads membership when the event is admitted. |
+  | `source` | `fork` or `repository` | `fork`: the PR's head is in a fork; `repository`: it is in the repository itself. Absent means either. The PR's author and their membership are not read, so a member's PR from a fork matches `fork`. |
+  | `base` | a branch name or a glob | The PR's target branch. Absent means the project's work branch. |
   | `label` | a label string | Required with `labeled`, and refused otherwise: the label the event added. |
   | `sender` | a list of `keeper` and `{ action: <tracker action> }` | Required with `labeled`: who may have added the label. A `labeled` event from any other sender matches nothing. |
 - **`limit: { per: pr, group: <name>, max: <n>, exceeded: [<chain>] }`** applies per subject.
@@ -820,7 +837,7 @@ external_pr:                           # planned (#1418)
   - human prompts, such as `{$in.subject}`;
   - the `body` of `post_comment`, `open_draft_pr` and approval packages, through template bindings.
 
-  Interpolating a data-only built-in kind renders its canonical human form, which code fixes per kind. Template bindings render prose and never frontmatter, and the formatting built-ins (`format_template`, `format_findings`; [Built-in actions](#built-in-actions)) are the one place that reads artefact data by path, in Jinja's path form ([#1419](https://github.com/mintswarm/mintswarm/issues/1419); planned).
+  Interpolating a data-only built-in kind renders its canonical human form, which code fixes per kind. Template bindings render prose and never frontmatter, and the formatting built-in `format_template` ([Built-in actions](#built-in-actions)) is the one place that reads artefact data by path, in Jinja's path form ([#1419](https://github.com/mintswarm/mintswarm/issues/1419); planned).
 
 ### 6.10 Room for forks and joins
 
@@ -852,7 +869,7 @@ The checker is planned, with the language:
   2. resolve imports and names, and refuse a missing file or name;
   3. substitute load-time parameters and expand includes, refusing a cycle in the include graph;
   4. type check bindings against declared kinds, including the frontmatter-typed inputs of built-ins; providers against the closed list; cross-run refs against their candidate origins; calls against the built-in signatures; outcome keys against known outcomes; and a human action's `who` against the pinned `tracker.actions` names. Planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), it also checks:
-     - the file positions of `format_template` and `format_findings`, resolved after parameter substitution ([References](#references)), with each template parsed;
+     - the file position of `format_template`, resolved after parameter substitution ([References](#references)), with each template parsed;
      - `set_check_run` names starting `mintswarm/`;
      - `{ provided: pr }` only in pipelines with a PR-subject trigger;
      - `{ provided: origin_run }` refused there ([6.5](#65-binding-and-definite-assignment));
