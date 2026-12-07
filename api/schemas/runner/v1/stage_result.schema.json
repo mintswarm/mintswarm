@@ -14,7 +14,8 @@
         "ARTEFACT_KIND_REVIEW",
         "ARTEFACT_KIND_LANDING",
         "ARTEFACT_KIND_DECISION",
-        "ARTEFACT_KIND_MERGE_TRIAGE"
+        "ARTEFACT_KIND_MERGE_TRIAGE",
+        "ARTEFACT_KIND_EXTERNAL_TRIAGE"
       ],
       "type": "string"
     },
@@ -38,7 +39,8 @@
               "ARTEFACT_KIND_REVIEW",
               "ARTEFACT_KIND_LANDING",
               "ARTEFACT_KIND_DECISION",
-              "ARTEFACT_KIND_MERGE_TRIAGE"
+              "ARTEFACT_KIND_MERGE_TRIAGE",
+              "ARTEFACT_KIND_EXTERNAL_TRIAGE"
             ],
             "type": "string"
           },

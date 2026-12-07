@@ -1,0 +1,64 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "signatures": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "edited_at": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "login": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "recorded_at": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "sha256": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "source": {
+            "enum": [
+              "pr_body",
+              "comment"
+            ],
+            "type": "string"
+          },
+          "url": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "user_id": {
+            "maximum": 18446744073709551615,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "version": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "edited_at",
+          "login",
+          "recorded_at",
+          "sha256",
+          "source",
+          "url",
+          "user_id",
+          "version"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "signatures"
+  ],
+  "type": "object"
+}

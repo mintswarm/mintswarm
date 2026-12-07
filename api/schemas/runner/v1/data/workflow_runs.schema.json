@@ -1,0 +1,36 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "approved": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "maximum": 18446744073709551615,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "name": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "url": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "url"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "approved"
+  ],
+  "type": "object"
+}

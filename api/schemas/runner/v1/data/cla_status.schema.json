@@ -1,0 +1,136 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "complete": {
+      "type": "boolean"
+    },
+    "head": {
+      "pattern": "^[^\r\n]*$",
+      "type": "string"
+    },
+    "signers": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "identity": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "line": {
+            "pattern": "^[^\r\n]*$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "login": {
+            "pattern": "^[^\r\n]*$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "pattern": "^[^\r\n]*$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "required_version": {
+            "pattern": "^[^\r\n]*$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "roles": {
+            "items": {
+              "enum": [
+                "pr_author",
+                "author",
+                "co_author"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "signature": {
+            "additionalProperties": false,
+            "properties": {
+              "edited_at": {
+                "pattern": "^[^\r\n]*$",
+                "type": "string"
+              },
+              "sha256": {
+                "pattern": "^[^\r\n]*$",
+                "type": "string"
+              },
+              "source": {
+                "enum": [
+                  "pr_body",
+                  "comment"
+                ],
+                "type": "string"
+              },
+              "url": {
+                "pattern": "^[^\r\n]*$",
+                "type": "string"
+              },
+              "version": {
+                "pattern": "^[^\r\n]*$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "edited_at",
+              "sha256",
+              "source",
+              "url",
+              "version"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "state": {
+            "enum": [
+              "signed",
+              "pending",
+              "exempt",
+              "unresolved"
+            ],
+            "type": "string"
+          },
+          "user_id": {
+            "maximum": 18446744073709551615,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "identity",
+          "roles",
+          "state"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "version": {
+      "pattern": "^[^\r\n]*$",
+      "type": "string"
+    }
+  },
+  "required": [
+    "complete",
+    "head",
+    "signers",
+    "version"
+  ],
+  "type": "object"
+}
