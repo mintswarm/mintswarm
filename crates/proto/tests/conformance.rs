@@ -247,8 +247,9 @@ impl Plane {
         &mut self,
         request: &wire::CredentialRequest,
     ) -> Result<wire::Credential, LinkError> {
+        // The in-memory link serves fenced push grants only.
         let Some(fence) = &request.fence else {
-            return Err(LinkError::Denied(wire::CredentialDenialReason::NotBound));
+            return Err(LinkError::Denied(wire::CredentialDenialReason::Policy));
         };
         let Some(expires_in) = self.push_grants.remove(&fence.attempt_id) else {
             return Err(LinkError::Denied(wire::CredentialDenialReason::Unavailable));
