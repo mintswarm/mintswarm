@@ -360,7 +360,7 @@ gated_plan:
 
 ## Templates
 
-**Status** (planned). The rendering rules are implemented in `mintswarm_rules::template` (`crates/rules/src/template.rs`), and [the render tool](#the-render-tool) is built on them. Their users are planned: the formatting built-in `format_template` ([#1436](https://github.com/mintswarm/mintswarm/issues/1436)), and the checker's template parsing, overrides and document-set rule ([#1448](https://github.com/mintswarm/mintswarm/issues/1448)). The design is in [#1419](https://github.com/mintswarm/mintswarm/issues/1419).
+**Status** (planned). The rendering rules are implemented in `mintswarm_rules::template` (`crates/rules/src/template.rs`), `each` rendering included, and [the render tool](#the-render-tool) is built on them. Their users are planned: the formatting built-in `format_template` ([#1441](https://github.com/mintswarm/mintswarm/issues/1441)), and the checker's template parsing, overrides and document-set rule ([#1448](https://github.com/mintswarm/mintswarm/issues/1448)). The design is in [#1419](https://github.com/mintswarm/mintswarm/issues/1419).
 
 A template turns a data artefact into text a person reads: the agents fill in the data, and the template writes the prose. The first users are the replies of [#1418](https://github.com/mintswarm/mintswarm/issues/1418); findings, doubts and other reports follow.
 
@@ -464,8 +464,8 @@ The marker guard of [Built-in actions](#built-in-actions) is the backstop when a
 
 - **Fuel.** A render may spend 1,000,000 units of the engine's fuel, and running out is `budget`.
 - **Recursion.** The engine's recursion limit is 500 levels, through includes, macros and recursive loops, and exceeding it is `engine`.
-- **Length.** A rendered text holds at most 65,279 characters, GitHub's comment limit of 65,535 less 256 kept for the marker line, and a longer one is `too_long`.
-- **Render faults** are classed by the innermost engine error, as `missing_value`, `template_not_found`, `budget`, `too_long` or `engine`. A fault names its class, the innermost template and its line, and, for a binding path, the input and its path. Its text never quotes the data. A render fault makes the `format_template` call `failed`.
+- **Length.** A rendered text holds at most 65,279 characters, GitHub's comment limit of 65,535 less 256 kept for the marker line, and a longer one is `too_long`. Each text of an `each` list is limited on its own, and a list whose index passes `u32::MAX` is `too_long`.
+- **Render faults** are classed by the innermost engine error, as `missing_value`, `template_not_found`, `budget`, `too_long` or `engine`. A fault names its class, the innermost template and its line, and, for a binding path, the input and its path. An `each` path that misses or names no list is `missing_value` in both missing modes, naming the `each` path, and an input named `item` or `index` beside `each` is `engine`, naming the input. Its text never quotes the data. A render fault makes the `format_template` call `failed`.
 - **Load faults** are a file or an override that does not parse, named with its line, and an override of an unknown target ([Location, includes and overrides](#location-includes-and-overrides)). A load reports every fault it finds, and each is a load error.
 
 ### Location, includes and overrides
@@ -483,18 +483,20 @@ The marker guard of [Built-in actions](#built-in-actions) is the backstop when a
 
 ### The render tool
 
-`tool template render` renders one template over example data and prints the text. It is an authoring aid, not a gate:
+`tool template render` renders one template over example data and prints the text, or with `--each` the `texts` kind. It is an authoring aid, not a gate:
 
 ```text
-mintswarm-runner tool template render --definitions <dir> [--packs <dir>]… --template <ref> --with <name>=<file>… [--path <name>=<path>]… [--strict]
+mintswarm-runner tool template render --definitions <dir> [--packs <dir>]… --template <ref> --with <name>=<file>… [--path <name>=<path>]… [--each <path>] [--strict]
 ```
 
 - **The set.** The tool reads `pipelines/templates/` and `pipelines/overrides/` of the definitions directory, and each pipeline pack directory `--packs` names. In a pipeline pack, and in an override, only files under a `templates` directory are templates. Example data and hidden files are left out.
 - **The inputs.** `--template` is a full reference. Each `--with` binds the file it names: a `.md` file binds as an artefact, its frontmatter the data and its body the prose, and a `.yaml`, `.yml` or `.json` file as plain data. Each `--path` narrows the input of its name, as a binding's `path:` does.
 - **Missing values.** `--strict` renders with `missing: fail`.
+- **Each.** `--each` renders as `format_template`'s `each` does, and prints the `texts` kind as compact JSON and one line break. `item` and `index` cannot be `--with` names beside it (exit 2), and an `--each` path that misses or names no list is a render fault (exit 1) in both missing modes.
 - **The output.** The rendered text goes to stdout with exit 0. A load or render fault is written to stderr with exit 1, followed by the engine's own message for a load fault, and for a render fault under `--strict`. These are written to stderr with exit 2, and nothing goes to stdout:
   - a missing, repeated or unknown argument;
   - a `--path` that does not parse, or that names no `--with` input;
+  - an `--each` that does not parse, or a `--with` named `item` or `index` beside it;
   - a `--template` the set does not hold;
   - an input of another extension, an input whose frontmatter, YAML or JSON does not parse, and an input or template file that cannot be read or is not UTF-8;
   - a definitions or pipeline pack directory that is missing or cannot be read;
