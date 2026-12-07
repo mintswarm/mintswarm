@@ -12,6 +12,10 @@ workspace = true
 # Tests against short-lived Postgres instances, through `mintswarm_core::testing::pg`; enabled
 # only explicitly, as in mintswarm-core.
 pg-tests = ["mintswarm-core/pg-tests"]
+# The session listener's interop test, which runs `node` on the bundled
+# build/mcp/session-plugin/listener.mjs; enabled only by the rust-test-listener-interop gate, after
+# it builds the bundle.
+listener-interop = []
 
 [lib]
 path = "src/lib.rs"
@@ -39,7 +43,7 @@ mintswarm-config = { path = "../config", features = ["test-fixtures"] }
 mintswarm-github = { path = "../github", features = ["test-fixtures"] }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["rt", "macros", "io-util", "test-util"] }
+tokio = { workspace = true, features = ["rt", "macros", "io-util", "process", "test-util"] }
 tokio-postgres = { workspace = true }
 tokio-stream = { workspace = true }
 tonic = { workspace = true }
