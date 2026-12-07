@@ -2,7 +2,8 @@
 //!
 //! - [`read`]: the command a comment gives, with its note, or a partial reading, or a hint for a
 //!   near miss;
-//! - [`package`]: the kind and bound digest of an approval package.
+//! - [`package`]: the kind and bound digest of an approval package;
+//! - [`bindings`]: the binding list of an approval package, which [`binding_list`] renders.
 //!
 //! [`Command`] and [`PackageKind`] are the only copy of the command words and package markers:
 //! the readers here and [`crate::render::commands`] take them from these enums. [`TARGETS`] is
@@ -15,8 +16,15 @@
 use std::fmt;
 
 use mintswarm_config::Stage;
+use mintswarm_domain::artefact::ArtefactKind;
 
 use crate::markdown::{is_py_space, py_strip, scan_fences};
+
+mod bindings;
+
+pub use bindings::{
+    BINDINGS_CLOSE, BINDINGS_OPEN, BindingEntry, BindingsError, binding_list, bindings,
+};
 
 /// A command a comment may give, standing alone on its own line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -101,6 +109,15 @@ impl PackageKind {
             PackageKind::Plan => "<!-- mintswarm: plan approval package -->",
             PackageKind::Design => "<!-- mintswarm: design approval package -->",
             PackageKind::Decomposition => "<!-- mintswarm: decomposition approval package -->",
+        }
+    }
+
+    /// The artefact kind of what a package of this kind asks to approve, its main artefact.
+    pub const fn artefact_kind(self) -> ArtefactKind {
+        match self {
+            PackageKind::Plan => ArtefactKind::Plan,
+            PackageKind::Design => ArtefactKind::Design,
+            PackageKind::Decomposition => ArtefactKind::Decomposition,
         }
     }
 
