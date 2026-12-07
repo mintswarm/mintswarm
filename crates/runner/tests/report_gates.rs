@@ -118,7 +118,7 @@ impl Job {
             self.path(),
             &|_| None,
             self.path(),
-            false,
+            None,
             &mut stdout,
             &mut stderr,
         );

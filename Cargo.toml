@@ -22,7 +22,7 @@ edition = "2024"
 rust-version = "1.89"
 license = "FSL-1.1-ALv2"
 
-# Gate and implement builds share one set of outputs; the gate prune would delete implement's incremental copies.
+# Gate and implement builds share one set of outputs; the gate round's cargo sweep would delete implement's incremental copies.
 [profile.dev]
 incremental = false
 

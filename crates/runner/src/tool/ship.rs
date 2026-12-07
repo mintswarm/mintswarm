@@ -85,7 +85,7 @@
 //! configuration, not its own logic. The module starts no process of its own: git runs through
 //! [`GitStore`](crate::exec::git::GitStore) and the composed tools.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -154,8 +154,8 @@ const STATUS: &str = "**Status:** ";
 
 /// Runs `tool ship` with the arguments after it, in the working directory `cwd`, reading the
 /// environment through `env` and sending to the API at `api_base`: gate slots under
-/// [`SLOT_ROOT`], the build pruned, converter output on stderr, GitHub as the remote and the
-/// system clock.
+/// [`SLOT_ROOT`], the build swept with cargo-sweep, converter output on stderr, GitHub as the
+/// remote and the system clock.
 pub fn run(
     argv: &[OsString],
     cwd: &Path,
@@ -168,7 +168,7 @@ pub fn run(
     let settings = Settings {
         api_base,
         slot_root: Path::new(SLOT_ROOT),
-        prune: true,
+        cargo_sweep: Some(OsStr::new("cargo")),
         converter_output: &converter_output,
         remote_url: None,
         clock: &SystemTime::now,

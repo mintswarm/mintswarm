@@ -86,7 +86,7 @@
 //! `keep-round`, report-gates' own work, `tool push`, `tool field`, the artefact publish and every
 //! GitHub request, runs in the process. The module starts no process of its own.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
 use std::num::NonZeroU32;
@@ -139,8 +139,8 @@ const INPUT_ADDRESS: &str = ".mintswarm/job/inputs/address.md";
 
 /// Runs `tool address` with the arguments after it, in the working directory `cwd`, reading the
 /// environment through `env` and sending to the API at `api_base`: gate slots under
-/// [`SLOT_ROOT`], the build pruned, converter output on stderr, GitHub as the remote and the
-/// system clock.
+/// [`SLOT_ROOT`], the build swept with cargo-sweep, converter output on stderr, GitHub as the
+/// remote and the system clock.
 pub fn run(
     argv: &[OsString],
     cwd: &Path,
@@ -153,7 +153,7 @@ pub fn run(
     let settings = Settings {
         api_base,
         slot_root: Path::new(SLOT_ROOT),
-        prune: true,
+        cargo_sweep: Some(OsStr::new("cargo")),
         converter_output: &converter_output,
         remote_url: None,
         clock: &SystemTime::now,

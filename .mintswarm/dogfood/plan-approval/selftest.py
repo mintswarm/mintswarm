@@ -463,6 +463,7 @@ EXPECTED_APPROVAL = {
             "AGENTS.md",
             "CLAUDE.md",
             ".github/workflows/**",
+            "Makefile",
         ],
     },
     "limits": {"files": 10, "lines": 500, "new_files": 3},

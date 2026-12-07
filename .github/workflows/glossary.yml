@@ -64,7 +64,7 @@ jobs:
           cargo --version
       - name: Build mintswarm-glossary
         if: steps.branch.outputs.run == 'true'
-        run: cargo build --locked -p mintswarm-glossary
+        run: make -f Makefile cargo-build -- -p mintswarm-glossary
       - name: Check the glossary
         if: steps.branch.outputs.run == 'true'
         run: build/target/debug/mintswarm-glossary check --glossary .mintswarm/glossary.yaml --glossary .mintswarm/glossary --root .
