@@ -32,11 +32,12 @@ path, the stub tool, after its own lines, runs `bash <helper> --protocol 2` with
 and `--head`, with MSW_RUNNER_AT_BASE_BACKSTOP=5 and without GATE_SELECT_STUB_TOOL_NEST, so the
 nested call does not nest again, and prints `nested_exit=<code>` and `nested=<its stdout as JSON>`.
 Stub `cargo` answers `sweep ...` without counting it as a build: it logs the call to
-`cargo-sweep.count`; at `--stamp DIR` it appends to `order.log` whether the fixture file
-`target/debug/.fingerprint/u-1/lib-u` beside DIR has its access time below its modification time
-(`reset`, `not-reset` or `no-target`) and whether DIR exists, and writes DIR/sweep.timestamp; at
-`--recursive --file DIR PROJECT` it appends its arguments and $CARGO_TARGET_DIR to `order.log` and
-removes the stamp. Each build appends `build` to `order.log`. The case environment's PATH holds no
+`cargo-sweep.count`; at `--stamp cargo-sweep/PACKAGE` it appends to `order.log` whether the unit
+file `target/PACKAGE/debug/.fingerprint/u-1/lib-u` beside it has its access time below its
+modification time (`reset`, `not-reset` or `no-target`) and whether the stamp directory exists, and
+writes its sweep.timestamp; at `--recursive --file DIR PROJECT` it appends its arguments and
+$CARGO_TARGET_DIR to `order.log` and removes the stamp. Each build appends `build PACKAGE
+target=$CARGO_TARGET_DIR` to `order.log` and writes that unit file under $CARGO_TARGET_DIR. The case environment's PATH holds no
 real cargo-sweep; the sweep cases put a stub `cargo-sweep`, written once per run under <run>/sweep,
 first on PATH.
 
@@ -67,9 +68,12 @@ helper copies the repository's `build/ort` into `src/build/`, runs `cargo xtask 
 before the build, and leaves `src` clean. Pruning keeps only the most recent merge base, and one
 whose lock is held, exclusive or shared. A run from a linked worktree builds under the main
 checkout's build/runner-at-base/ and creates no build/ in the linked worktree. The sweep cases
-cover the order reset, stamp, build, then cargo sweep with `--recursive --file <root>/cargo-sweep
-<src>/xtask` and the shared target, with `src` clean and no stamp in it; a first build with no
-target yet; and no cargo sweep without cargo-sweep on PATH or at a merge base without `xtask/`.
+cover the order reset, stamp, build, then cargo sweep with `--recursive --file
+<root>/cargo-sweep/<package> <src>/xtask` and the package's own target `<root>/target/<package>`,
+with `src` clean and no stamp in it; a first build with no target yet; a runner build, a server
+build and a runner build at a later merge base, each stamping, building and sweeping only its own
+package's target; and no cargo sweep without cargo-sweep on PATH or at a merge base without
+`xtask/`.
 After each case the scratch repository shows nothing outside
 build/ in `git status --porcelain --untracked-files=all`; every process a case started is reaped or
 killed by process group. Prints one line per case; exits 0 only when every case passes, the whole
@@ -137,7 +141,9 @@ if name == "cargo" and sys.argv[1:2] == ["sweep"]:
         count.write(" ".join(sys.argv[1:]) + "\\n")
     if sys.argv[2:3] == ["--stamp"] and len(sys.argv) == 4:
         stamp = sys.argv[3]
-        unit = os.path.join(os.path.dirname(stamp), "target", "debug", ".fingerprint", "u-1", "lib-u")
+        unit = os.path.join(
+            os.path.dirname(os.path.dirname(stamp)), "target", os.path.basename(stamp), "debug", ".fingerprint", "u-1", "lib-u"
+        )
         try:
             st = os.stat(unit)
             reset = "reset" if st.st_atime < st.st_mtime else "not-reset"
@@ -192,7 +198,7 @@ if sys.argv[1:] == ["xtask", "ort-fetch", "--cargo-config", ".cargo/config.toml"
     sys.exit(0)
 if sys.argv[1:4] != ["build", "--locked", "-p"] or sys.argv[4:] not in (["mintswarm-runner"], ["mintswarm-server"]):
     sys.exit(9)
-order("build")
+order("build " + sys.argv[4] + " target=" + os.environ["CARGO_TARGET_DIR"])
 commit = subprocess.run(["git", "rev-parse", "HEAD"], stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
 with open("file.txt") as handle:
     source = handle.read().strip()
@@ -203,6 +209,10 @@ with open(binary + ".new", "w") as handle:
     handle.write(TOOL.replace("@COMMIT@", commit).replace("@SOURCE@", source))
 os.chmod(binary + ".new", 0o755)
 os.replace(binary + ".new", binary)
+unit = os.path.join(debug, ".fingerprint", "u-1", "lib-u")
+os.makedirs(os.path.dirname(unit), exist_ok=True)
+with open(unit, "w") as handle:
+    handle.write(commit)
 """
 
 TOOL_STUB = """#!{python}
@@ -950,7 +960,10 @@ def case_writes_under_build(f: Case) -> None:
     expect(str(f.base.resolve()).startswith(str((SOURCE / "build").resolve())), "the case is outside build/")
     code, _, err = f.select(f.c[3]).finish()
     expect(code == 0, f"the helper exited {code}: {err!r}")
-    expect((f.root / "locks" / f.c[3]).is_file() and (f.root / "target").is_dir(), "the layout is not under build/")
+    expect(
+        (f.root / "locks" / f.c[3]).is_file() and (f.root / "target" / "mintswarm-runner").is_dir(),
+        "the layout is not under build/",
+    )
 
 
 def case_any_tool(f: Case) -> None:
@@ -1104,7 +1117,7 @@ def case_runner_writes_under_build(f: Case) -> None:
     )
     for path in (f.root / "locks" / f.c[3], f.mb(f.c[3]) / "mintswarm-runner", f.mb(f.c[3]) / "last-used"):
         expect(path.is_file(), f"no {path.relative_to(f.repo)}")
-    expect((f.root / "target").is_dir(), "no shared target under build/runner-at-base")
+    expect((f.root / "target" / "mintswarm-runner").is_dir(), "no runner target under build/runner-at-base")
 
 
 def case_git_local_env(f: Case) -> None:
@@ -1140,7 +1153,7 @@ def case_linked_worktree_uses_main_checkout(f: Case) -> None:
     expect(code == 0, f"the helper exited {code}: {err!r}")
     expect_tool(f, out, commit, [], cwd=linked, tool="some-tool")
     expect((f.mb(commit) / "mintswarm-runner").is_file(), "no binary under the main checkout's build/runner-at-base")
-    expect((f.root / "target").is_dir(), "no shared target under the main checkout")
+    expect((f.root / "target" / "mintswarm-runner").is_dir(), "no runner target under the main checkout")
     expect(not (linked / "build").exists(), "the helper created build/ under the linked worktree")
     f.git("worktree", "remove", "--force", str(linked))
 
@@ -1152,7 +1165,7 @@ def expect_no_stamp(src: Path) -> None:
 
 def case_sweep_around_the_build(f: Case) -> None:
     commit = f.with_xtask()
-    unit = f.root / "target" / "debug" / ".fingerprint" / "u-1" / "lib-u"
+    unit = f.root / "target" / "mintswarm-runner" / "debug" / ".fingerprint" / "u-1" / "lib-u"
     unit.parent.mkdir(parents=True)
     unit.write_text("fingerprint\n")
     old = time.time() - 100
@@ -1163,8 +1176,9 @@ def case_sweep_around_the_build(f: Case) -> None:
     src = f.mb(commit) / "src"
     expected = [
         "stamp reset dir",
-        "build",
-        f"sweep --recursive --file {f.root}/cargo-sweep {src}/xtask target={f.root}/target",
+        f"build mintswarm-runner target={f.root}/target/mintswarm-runner",
+        f"sweep --recursive --file {f.root}/cargo-sweep/mintswarm-runner {src}/xtask "
+        f"target={f.root}/target/mintswarm-runner",
     ]
     expect(f.order() == expected, f"order {f.order()}, expected {expected}")
     expect(f.calls("cargo") == 1, f"{f.calls('cargo')} builds, the sweeps counted among them")
@@ -1180,8 +1194,9 @@ def case_sweep_first_build(f: Case) -> None:
     src = f.mb(commit) / "src"
     expected = [
         "stamp no-target dir",
-        "build",
-        f"sweep --recursive --file {f.root}/cargo-sweep {src}/xtask target={f.root}/target",
+        f"build mintswarm-runner target={f.root}/target/mintswarm-runner",
+        f"sweep --recursive --file {f.root}/cargo-sweep/mintswarm-runner {src}/xtask "
+        f"target={f.root}/target/mintswarm-runner",
     ]
     expect(f.order() == expected, f"order {f.order()}, expected {expected}")
     expect((f.mb(commit) / "mintswarm-runner").is_file(), "no binary installed")
@@ -1194,7 +1209,39 @@ def case_sweep_needs_cargo_sweep_and_xtask(f: Case) -> None:
     code, _, err = f.runner("--base", f.c[3], "--head", f.c[3], "some-tool", extra_env=f.sweeping()).finish()
     expect(code == 0, f"the helper at a merge base without xtask/ exited {code}: {err!r}")
     expect(not (f.ctl / "cargo-sweep.count").exists(), "cargo sweep ran")
-    expect(f.order() == ["build", "build"], f"order {f.order()}")
+    build = f"build mintswarm-runner target={f.root}/target/mintswarm-runner"
+    expect(f.order() == [build, build], f"order {f.order()}")
+
+
+def case_sweep_keeps_packages_apart(f: Case) -> None:
+    first = f.with_xtask()
+    sweep = f.sweeping()
+    for args in (("some-tool",), ("--server", *SERVER_ARGS)):
+        server = args[:1] == ("--server",)
+        run = f.runner(*args[:1] if server else (), "--base", first, "--head", first, *args[server:], extra_env=sweep)
+        code, _, err = run.finish()
+        expect(code == 0, f"the helper exited {code}: {err!r}")
+    f.write("file.txt", "later\n")
+    f.git("add", "file.txt")
+    f.git("commit", "-q", "-m", "later")
+    second = f.head()
+    code, _, err = f.runner("--base", second, "--head", second, "some-tool", extra_env=sweep).finish()
+    expect(code == 0, f"the helper exited {code}: {err!r}")
+
+    def round_of(package: str, commit: str, unit: str) -> list:
+        target = f"{f.root}/target/{package}"
+        return [
+            f"stamp {unit} dir",
+            f"build {package} target={target}",
+            f"sweep --recursive --file {f.root}/cargo-sweep/{package} {f.mb(commit)}/src/xtask target={target}",
+        ]
+
+    expected = [
+        *round_of("mintswarm-runner", first, "no-target"),
+        *round_of("mintswarm-server", first, "no-target"),
+        *round_of("mintswarm-runner", second, "reset"),
+    ]
+    expect(f.order() == expected, f"order {f.order()}, expected {expected}")
 
 
 def case_token_reaches_only_the_tool(f: Case) -> None:
@@ -1346,6 +1393,7 @@ CASES = [
     ("sweep-around-the-build", case_sweep_around_the_build),
     ("sweep-first-build", case_sweep_first_build),
     ("sweep-needs-cargo-sweep-and-xtask", case_sweep_needs_cargo_sweep_and_xtask),
+    ("sweep-keeps-packages-apart", case_sweep_keeps_packages_apart),
 ]
 
 

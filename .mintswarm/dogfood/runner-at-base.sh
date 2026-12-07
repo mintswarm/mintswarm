@@ -29,8 +29,8 @@
 #   <merge-base>/mintswarm-runner  the installed binary
 #   <merge-base>/mintswarm-server  the installed server binary, with --server
 #   <merge-base>/last-used         touched on each run and on each creation
-#   target/                        the shared cargo target
-#   cargo-sweep/                   where cargo-sweep keeps its stamp
+#   target/<package>/              the cargo target each package builds in, shared by merge bases
+#   cargo-sweep/<package>/         where cargo-sweep keeps that target's stamp
 #   locks/<merge-base>, locks/target
 #
 # Locks are flock(2) locks taken by inline python3 on descriptors this shell opened (9 for the
@@ -47,18 +47,20 @@
 # the process group and exits 2, and a watchdog kills that group when the helper dies first, by
 # any signal.
 #
-# Each build is swept, when cargo-sweep is on PATH and the merge base has an `xtask/` member: under
-# the target lock and before `cargo xtask ort-fetch`, the helper sets the access time of every file
-# under the shared target's `.fingerprint/<unit>/` directories below its modification time (so
-# Cargo's next read moves it), then records a stamp with `cargo sweep --stamp cargo-sweep`; after a
-# successful build and install, it runs `cargo sweep --recursive --file cargo-sweep src/xtask` with
-# the shared target, which removes what the build did not read. Both cargo-sweep steps run under
-# the build cap; all of it is silent and best-effort, and never fails the run.
+# Each package builds in its own target, `target/<package>`, so a runner build never sweeps away
+# what only the server build reads, nor the reverse. Each build is swept, when cargo-sweep is on
+# PATH and the merge base has an `xtask/` member: under the target lock and before `cargo xtask
+# ort-fetch`, the helper sets the access time of every file under the package's target's
+# `.fingerprint/<unit>/` directories below its modification time (so Cargo's next read moves it),
+# then records a stamp with `cargo sweep --stamp cargo-sweep/<package>`; after a successful build
+# and install, it runs `cargo sweep --recursive --file cargo-sweep/<package> src/xtask` with that
+# target, which removes what the build did not read. Both cargo-sweep steps run under the build
+# cap; all of it is silent and best-effort, and never fails the run.
 #
 # A runner build links onnxruntime statically from `src/build/ort`, where `src/.cargo/config.toml`
 # names an ORT_LIB_LOCATION: before `cargo build` the helper copies `$top/build/ort` into
 # `src/build/` when `src` has none, and runs `cargo xtask ort-fetch --cargo-config
-# .cargo/config.toml` in `src`, under the build cap and the target lock, with the shared target.
+# .cargo/config.toml` in `src`, under the build cap and the target lock, with the package's target.
 # The task does nothing when the copy holds the pinned archive, and fetches it otherwise. A merge
 # base whose config names no ORT_LIB_LOCATION skips both, as does --server.
 #
@@ -185,6 +187,8 @@ else
     package="mintswarm-runner"
 fi
 bin="$mbdir/$package"
+target="$root/target/$package"
+stamp="$root/cargo-sweep/$package"
 
 # lock FD NAME MODE: a flock on the inherited descriptor FD, exclusive for `ex` and shared for
 # `sh`, waiting up to the backstop. MODE stays on the lock process's command line.
@@ -427,13 +431,13 @@ while ! ready; do
         if command -v cargo-sweep >/dev/null 2>&1 && [ -d "$src/xtask" ]; then
             sweep=1
             {
-                if [ -d "$root/target" ]; then
-                    find "$root/target" -path '*/.fingerprint/*/*' -type f -exec touch -a -t 197001020000 {} + || true
+                if [ -d "$target" ]; then
+                    find "$target" -path '*/.fingerprint/*/*' -type f -exec touch -a -t 197001020000 {} + || true
                 fi
-                mkdir -p "$root/cargo-sweep" || sweep=0
+                mkdir -p "$stamp" || sweep=0
             } >/dev/null 2>&1 9>&- 8>&- 7>&-
             if [ "$sweep" = 1 ]; then
-                bounded "$build_cap" "$src" cargo sweep --stamp "$root/cargo-sweep" >/dev/null 2>&1 || sweep=0
+                bounded "$build_cap" "$src" cargo sweep --stamp "$stamp" >/dev/null 2>&1 || sweep=0
             fi
         fi
         if [ "$package" = mintswarm-runner ] && grep -q '^ORT_LIB_LOCATION' "$src/.cargo/config.toml" 2>/dev/null; then
@@ -443,18 +447,18 @@ while ! ready; do
                     fail "cannot copy build/ort into the worktree of $mb"
                 fi
             fi
-            if ! CARGO_TARGET_DIR="$root/target" bounded "$build_cap" "$src" cargo xtask ort-fetch --cargo-config .cargo/config.toml >&2; then
+            if ! CARGO_TARGET_DIR="$target" bounded "$build_cap" "$src" cargo xtask ort-fetch --cargo-config .cargo/config.toml >&2; then
                 remove_src 9>&- 8>&-
                 fail "cargo xtask ort-fetch failed at $mb"
             fi
         fi
-        if ! CARGO_TARGET_DIR="$root/target" bounded "$build_cap" "$src" cargo build --locked -p "$package" >&2; then
+        if ! CARGO_TARGET_DIR="$target" bounded "$build_cap" "$src" cargo build --locked -p "$package" >&2; then
             remove_src 9>&- 8>&-
             fail "the build of $mb failed"
         fi
         rm -f "$bin".tmp.* 9>&- 8>&- 7>&- || fail "cannot remove the leftover copies of $bin"
         tmp="$bin.tmp.$$"
-        if ! cp "$root/target/debug/$package" "$tmp" 9>&- 8>&- 7>&-; then
+        if ! cp "$target/debug/$package" "$tmp" 9>&- 8>&- 7>&-; then
             rm -f "$tmp" 9>&- 8>&- 7>&-
             fail "cannot copy the built binary"
         fi
@@ -463,7 +467,7 @@ while ! ready; do
             fail "cannot install $bin"
         fi
         if [ "$sweep" = 1 ]; then
-            CARGO_TARGET_DIR="$root/target" bounded "$build_cap" "$src" cargo sweep --recursive --file "$root/cargo-sweep" "$src/xtask" >/dev/null 2>&1 || true
+            CARGO_TARGET_DIR="$target" bounded "$build_cap" "$src" cargo sweep --recursive --file "$stamp" "$src/xtask" >/dev/null 2>&1 || true
         fi
         exec 8>&-
     fi
