@@ -93,6 +93,7 @@ mod key_store;
 mod label_events;
 mod labels;
 mod limit;
+mod membership;
 mod merges;
 mod pull_commits;
 mod pull_state;
@@ -129,6 +130,7 @@ pub use key_store::{DEFAULT_TIMEOUT, KeyStoreEnv, KeyStoreError, Tools, read_key
 pub use label_events::{LabelEvent, LabelEventKind, LabelEventReads};
 pub use labels::LabelWrites;
 pub use limit::{CONTENT_PER_HOUR, CONTENT_PER_MINUTE, ContentLimiter};
+pub use membership::{Membership, MembershipReads};
 pub use merges::{MergeClient, MergeError};
 pub use mintswarm_domain::retry::{Exhausted, Failure, RetryPolicy};
 pub use mintswarm_domain::tracker::{KindSource, Kinds};

@@ -1,0 +1,15 @@
+{
+  "url": "https://api.github.com/orgs/acme/memberships/grace",
+  "state": "pending",
+  "role": "member",
+  "organization_url": "https://api.github.com/orgs/acme",
+  "organization": {
+    "login": "acme",
+    "id": 1001
+  },
+  "user": {
+    "login": "grace",
+    "id": 2003,
+    "type": "User"
+  }
+}

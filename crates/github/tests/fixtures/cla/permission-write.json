@@ -1,0 +1,7 @@
+{
+  "permission": "write",
+  "role_name": "write",
+  "user": {
+    "login": "charles"
+  }
+}
