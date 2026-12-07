@@ -82,6 +82,14 @@ pub mod cla {
         include_str!("../tests/fixtures/cla/pull-body-edits-2.json");
     /// A comment's edits, one of them deleted.
     pub const COMMENT_EDITS: &str = include_str!("../tests/fixtures/cla/comment-edits.json");
+    /// A comment's edits on a pull request of another repository.
+    pub const COMMENT_OTHER_REPO: &str =
+        include_str!("../tests/fixtures/cla/comment-other-repo.json");
+    /// A comment's edits on a plain issue.
+    pub const COMMENT_ON_ISSUE: &str = include_str!("../tests/fixtures/cla/comment-on-issue.json");
+    /// A comment's edits on another pull request of the repository.
+    pub const COMMENT_OTHER_PULL: &str =
+        include_str!("../tests/fixtures/cla/comment-other-pull.json");
     /// A GraphQL reply with a `null` node.
     pub const NODE_NULL: &str = include_str!("../tests/fixtures/cla/node-null.json");
     /// A GraphQL reply whose node is not an issue comment.

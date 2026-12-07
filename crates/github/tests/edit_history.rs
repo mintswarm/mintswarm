@@ -24,6 +24,9 @@ const COMMENT_EDITS: &str = include_str!("fixtures/cla/comment-edits.json");
 const NODE_NULL: &str = include_str!("fixtures/cla/node-null.json");
 const NODE_OTHER_TYPE: &str = include_str!("fixtures/cla/node-other-type.json");
 const PULL_NULL: &str = include_str!("fixtures/cla/pull-null.json");
+const COMMENT_OTHER_REPO: &str = include_str!("fixtures/cla/comment-other-repo.json");
+const COMMENT_ON_ISSUE: &str = include_str!("fixtures/cla/comment-on-issue.json");
+const COMMENT_OTHER_PULL: &str = include_str!("fixtures/cla/comment-other-pull.json");
 const COMMENT_NODE: &str = "IC_kwDOExample1";
 
 fn token() -> Token {
@@ -134,7 +137,7 @@ async fn comment_history_by_node_id() {
     let responder = Responder::start().await;
     responder.reply(200, COMMENT_EDITS);
     let history = client(&responder)
-        .read_comment(&token(), COMMENT_NODE)
+        .read_comment(&token(), PrNumber(7), COMMENT_NODE)
         .await
         .unwrap();
     assert_eq!(
@@ -214,7 +217,7 @@ async fn missing_or_wrong_node_is_not_found() {
         let responder = Responder::start().await;
         responder.reply(200, reply);
         let history = client(&responder)
-            .read_comment(&token(), COMMENT_NODE)
+            .read_comment(&token(), PrNumber(7), COMMENT_NODE)
             .await;
         assert!(
             matches!(history, Err(ReadError::NotFound { .. })),
@@ -249,6 +252,53 @@ async fn other_graphql_errors_are_graphql_errors() {
         Err(ReadError::GraphQl {
             endpoint: "POST /graphql".to_owned(),
             types: vec!["FORBIDDEN".to_owned()],
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_comment_off_this_pull_request_is_not_found() {
+    for reply in [COMMENT_OTHER_REPO, COMMENT_ON_ISSUE, COMMENT_OTHER_PULL] {
+        let responder = Responder::start().await;
+        responder.reply(200, reply);
+        let history = client(&responder)
+            .read_comment(&token(), PrNumber(7), COMMENT_NODE)
+            .await;
+        assert!(
+            matches!(history, Err(ReadError::NotFound { .. })),
+            "{history:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_comment_repository_is_compared_ignoring_case() {
+    let responder = Responder::start().await;
+    let mut reply: Value = serde_json::from_str(COMMENT_EDITS).unwrap();
+    reply["data"]["node"]["repository"]["owner"]["login"] = "ACME".into();
+    reply["data"]["node"]["repository"]["name"] = "Widgets".into();
+    responder.reply(200, reply.to_string());
+    let history = client(&responder)
+        .read_comment(&token(), PrNumber(7), COMMENT_NODE)
+        .await;
+    assert!(history.is_ok(), "{history:?}");
+}
+
+#[tokio::test]
+async fn mixed_not_found_errors_stay_graphql_errors() {
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        r#"{"data":null,"errors":[{"type":"NOT_FOUND"},{"type":"FORBIDDEN"}]}"#,
+    );
+    let history = client(&responder)
+        .read_pull_body(&token(), PrNumber(7))
+        .await;
+    assert_eq!(
+        history,
+        Err(ReadError::GraphQl {
+            endpoint: "POST /graphql".to_owned(),
+            types: vec!["NOT_FOUND".to_owned(), "FORBIDDEN".to_owned()],
         })
     );
 }

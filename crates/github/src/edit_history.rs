@@ -13,9 +13,14 @@
 //! suffix its REST login carries, and logins from this read compare with those of the REST
 //! reads.
 //!
+//! A comment is read by its node id, so the read also asks for the comment's repository and pull
+//! request and answers only for a comment on the pull request asked for in this client's
+//! repository.
+//!
 //! A subject GitHub does not show is [`ReadError::NotFound`], never an empty history: a `null`
-//! pull request or node, a node that is not an issue comment, or a reply whose errors are all of
-//! type `NOT_FOUND`.
+//! pull request or node, a node that is not an issue comment, a comment on another repository,
+//! on a plain issue or on another pull request, or a reply whose errors are all of type
+//! `NOT_FOUND`.
 
 use mintswarm_domain::ids::PrNumber;
 use mintswarm_domain::retry::RetryPolicy;
@@ -78,8 +83,13 @@ pub struct EditHistory {
 enum Subject<'a> {
     /// A pull request's body, by its number.
     PullBody(u64),
-    /// An issue comment, by its GraphQL node id.
-    Comment(&'a str),
+    /// An issue comment, by its GraphQL node id, on the pull request numbered `pr`.
+    Comment {
+        /// The comment's node id.
+        node_id: &'a str,
+        /// The number of the pull request it must be on.
+        pr: u64,
+    },
 }
 
 /// Reads the edit history of one repository's pull request bodies and comments.
@@ -121,13 +131,17 @@ impl EditHistoryReads {
     }
 
     /// The edit history of the issue comment whose GraphQL node id is `node_id`, the `node_id`
-    /// REST gives it.
+    /// REST gives it, on pull request `pr`. A comment on another repository (its owner and name
+    /// compared ASCII case-insensitively), on a plain issue or on another pull request is
+    /// [`ReadError::NotFound`].
     pub async fn read_comment(
         &self,
         token: &Token,
+        pr: PrNumber,
         node_id: &str,
     ) -> Result<EditHistory, ReadError> {
-        self.read(token, Subject::Comment(node_id)).await
+        self.read(token, Subject::Comment { node_id, pr: pr.0 })
+            .await
     }
 
     async fn read(&self, token: &Token, subject: Subject<'_>) -> Result<EditHistory, ReadError> {
@@ -145,7 +159,7 @@ impl EditHistoryReads {
                 .await?;
             let endpoint = &reply.endpoint;
             let data = graphql_data(&reply).map_err(not_found_errors)?;
-            let node = subject_node(subject, &data, endpoint)?;
+            let node = self.subject_node(subject, &data, endpoint)?;
             if head.is_none() {
                 head = Some(Head::of(node, endpoint)?);
             }
@@ -192,6 +206,45 @@ impl EditHistoryReads {
         })
     }
 
+    /// The subject's object in a reply's `data`: the pull request, or the node when it is an
+    /// issue comment on pull request `pr` of this client's repository. Anything else is
+    /// [`ReadError::NotFound`].
+    fn subject_node<'a>(
+        &self,
+        subject: Subject<'_>,
+        data: &'a Value,
+        endpoint: &str,
+    ) -> Result<&'a Value, ReadError> {
+        let not_found = || ReadError::NotFound {
+            endpoint: endpoint.to_owned(),
+        };
+        let node = match subject {
+            Subject::PullBody(_) => data.pointer("/repository/pullRequest"),
+            Subject::Comment { .. } => data.get("node"),
+        };
+        let node = match node {
+            None | Some(Value::Null) => return Err(not_found()),
+            Some(node @ Value::Object(_)) => node,
+            Some(_) => return Err(unexpected(endpoint)),
+        };
+        let Subject::Comment { pr, .. } = subject else {
+            return Ok(node);
+        };
+        let text = |pointer: &str| node.pointer(pointer).and_then(Value::as_str);
+        let same = |pointer: &str, expected: &str| {
+            text(pointer).is_some_and(|value| value.eq_ignore_ascii_case(expected))
+        };
+        let on_this_pull = text("/__typename") == Some("IssueComment")
+            && same("/repository/owner/login", self.reads.owner())
+            && same("/repository/name", self.reads.repo())
+            && node.pointer("/pullRequest/number").and_then(Value::as_u64) == Some(pr);
+        if on_this_pull {
+            Ok(node)
+        } else {
+            Err(not_found())
+        }
+    }
+
     /// The GraphQL request for one page of `subject`'s edits after the cursor `after`.
     fn request(&self, subject: Subject<'_>, after: Option<&str>) -> Value {
         match subject {
@@ -209,10 +262,11 @@ impl EditHistoryReads {
                     "after": after,
                 },
             }),
-            Subject::Comment(node_id) => serde_json::json!({
+            Subject::Comment { node_id, .. } => serde_json::json!({
                 "query": format!(
                     "query($id: ID!, $after: String) \
-                     {{ node(id: $id) {{ __typename ... on IssueComment {{ {} }} }} }}",
+                     {{ node(id: $id) {{ __typename ... on IssueComment \
+                     {{ repository {{ name owner {{ login }} }} pullRequest {{ number }} {} }} }} }}",
                     subject_fields()
                 ),
                 "variables": { "id": node_id, "after": after },
@@ -240,34 +294,6 @@ impl Head {
                 .and_then(Value::as_bool)
                 .ok_or_else(|| unexpected(endpoint))?,
         })
-    }
-}
-
-/// The subject's object in a reply's `data`: the pull request, or the node when it is an issue
-/// comment. Anything else is [`ReadError::NotFound`].
-fn subject_node<'a>(
-    subject: Subject<'_>,
-    data: &'a Value,
-    endpoint: &str,
-) -> Result<&'a Value, ReadError> {
-    let not_found = || ReadError::NotFound {
-        endpoint: endpoint.to_owned(),
-    };
-    let node = match subject {
-        Subject::PullBody(_) => data.pointer("/repository/pullRequest"),
-        Subject::Comment(_) => data.get("node"),
-    };
-    match node {
-        None | Some(Value::Null) => Err(not_found()),
-        Some(node @ Value::Object(_)) => match subject {
-            Subject::Comment(_)
-                if node.get("__typename").and_then(Value::as_str) != Some("IssueComment") =>
-            {
-                Err(not_found())
-            }
-            _ => Ok(node),
-        },
-        Some(_) => Err(unexpected(endpoint)),
     }
 }
 
