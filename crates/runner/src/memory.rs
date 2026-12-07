@@ -2,7 +2,9 @@
 //! [`Memory`] type, the path a memory of each [`Scope`] has in the memory store ([`path_for`]),
 //! and the file's reader ([`parse`]) and writer ([`write()`]). The output check that runs before a
 //! memory is written is [`check`]. The runner's clone of the memory store, which fetches it and
-//! reads the memories at a revision, is [`store`], and recall's ranking of them is [`recall`].
+//! reads the memories at a revision, is [`store`], recall's ranking of them is [`recall`], and
+//! the save path, which writes one memory on its own branch, pushes it and opens its pull
+//! request, is [`save`].
 //!
 //! A memory file is a front matter between two `---` lines, then the body verbatim:
 //!
@@ -31,6 +33,7 @@
 
 pub mod check;
 pub mod recall;
+pub mod save;
 pub mod store;
 #[cfg(test)]
 pub(crate) mod tests;

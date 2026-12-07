@@ -11,7 +11,9 @@
 //! `mintswarm-runner: running in <dir>`. It spawns the [`session::Session`], which registers
 //! once, then authenticates and opens a `Connect` stream with an observer `Hello` on every cycle,
 //! heartbeats, answers credential requests by their `request_id` and reconnects with backoff, and
-//! last serves [`JobTools`] on the socket.
+//! last serves [`JobTools`] on the socket. The service's saves open their pull requests on
+//! GitHub's API ([`mintswarm_github::GITHUB_API`]) for the repository the memory store's remote
+//! names ([`PullRequestHost::github`]).
 //!
 //! While the plane's authentication is relaxed behind its loopback development flag, the
 //! handshake is sent with empty values: `Register` and `Authenticate` at their defaults, and
@@ -19,9 +21,10 @@
 //! them, and the runner needs no change when authentication becomes real.
 //!
 //! The daemon's [`Store`], whose lock owns the runner directory, is shared: the daemon, the
-//! service, the job records and every blocking task they start hold a clone, so the lock
-//! outlives every handler and every blocking task except a memory store fetch, which runs in the
-//! clone's own blocking task; the clone's fetch lock and git's own lock files guard that fetch.
+//! service, the job records and every blocking task they start, a save's commit and bundle task
+//! and its push task included, hold a clone, so the lock outlives every handler and every
+//! blocking task except a memory store fetch, which runs in the clone's own blocking task; the
+//! clone's fetch lock and git's own lock files guard that fetch.
 //!
 //! [`Daemon::shutdown`] stops the server: it signals a graceful shutdown, waits at most
 //! [`SHUTDOWN_GRACE`] for the serve task, aborts it after that, and removes the socket. Dropping
@@ -42,6 +45,7 @@ use mintswarm_config::RunnerConfig;
 
 use crate::exec::git::unknown_git_probe;
 use crate::exec::store::Store;
+use crate::memory::save::PullRequestHost;
 use crate::memory::store::{StoreClone, StoreCloneError};
 use crate::runner_dir::{self, RunnerDirError, TOOLS_SOCKET};
 use job_records::{JobRecords, RecordError};
@@ -181,6 +185,7 @@ pub fn start_with(
         Arc::new(clone),
         records,
         Arc::clone(&held),
+        PullRequestHost::github(),
     );
     let tools = ToolsServer::serve(&socket, listener, service);
     Ok(Daemon {
