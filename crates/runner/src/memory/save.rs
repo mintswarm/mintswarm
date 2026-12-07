@@ -268,10 +268,6 @@ fn pr_body(memory: &Memory, path: &str) -> String {
 /// [`SaveError::Commit`] when the commit or the bundle fails, [`SaveError::PushCredential`] and
 /// [`SaveError::Push`] when the push cannot be made, [`SaveError::PullRequest`] for every failure
 /// after it, and [`SaveError::Join`] when a blocking task before the push does not finish.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "each argument is one input of the save"
-)]
 pub async fn save(
     clone: &StoreClone,
     session: &Session,
@@ -440,7 +436,7 @@ async fn push(
 
 /// Opens the pull request from `branch` at `commit` into the store's branch with an
 /// `open_pull_request` credential; its number, or what went wrong.
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "each argument is one input of the pull request"
 )]
