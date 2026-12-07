@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use mintswarm_config::{
     DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_ASSIGNMENT_TIMEOUT,
-    DEFAULT_GITHUB_STATUS_ENDPOINT, DEFAULT_GITHUB_STATUS_INTERVAL, DEFAULT_MEMORY_BRANCH, Error,
-    GithubStatusSettings, Host, LISTEN_ENV, MAX_ASSIGNMENT_TIMEOUT, MAX_GITHUB_STATUS_INTERVAL,
-    PlaneConfig, QueueSettings, load_plane_config,
+    DEFAULT_GITHUB_STATUS_ENDPOINT, DEFAULT_GITHUB_STATUS_INTERVAL, DEFAULT_MEMORY_BRANCH,
+    DevelopmentRunner, Error, GithubStatusSettings, Host, LISTEN_ENV, MAX_ASSIGNMENT_TIMEOUT,
+    MAX_GITHUB_STATUS_INTERVAL, PlaneConfig, QueueSettings, load_plane_config,
 };
 use mintswarm_domain::ids::{
     GitHubUserId, InstallationId, MappingName, ProjectId, RepoKey, TrackerKey,
@@ -974,5 +974,86 @@ fn a_mapping_that_is_not_a_mapping_name_is_refused() {
     assert!(
         error.message().starts_with("is not a mapping name"),
         "{error}"
+    );
+}
+
+#[test]
+fn development_runner_is_none_when_absent() {
+    assert_eq!(load(MINIMAL).expect("loads").development_runner, None);
+    assert_eq!(load(&entry("")).expect("loads").development_runner, None);
+    let empty = load(&format!("{MINIMAL}development_runner:\n")).expect("loads");
+    assert_eq!(empty.development_runner, None);
+}
+
+#[test]
+fn development_runner_takes_a_listen_address_and_a_project() {
+    let config = load(&format!(
+        "{}development_runner:\n  listen: 127.0.0.1:7443\n  project_id: a\n",
+        entry("")
+    ))
+    .expect("loads");
+    assert_eq!(
+        config.development_runner,
+        Some(DevelopmentRunner {
+            listen: "127.0.0.1:7443".parse::<SocketAddr>().expect("an address"),
+            project_id: ProjectId("a".to_owned()),
+        })
+    );
+}
+
+#[test]
+fn development_runner_refuses_an_unknown_key() {
+    schema_error_at(
+        load(&format!(
+            "{}development_runner:\n  listen: 127.0.0.1:7443\n  project_id: a\n  token: x\n",
+            entry("")
+        )),
+        "development_runner.token",
+    );
+    schema_error_at(
+        load(&format!("{}development_runner: 7443\n", entry(""))),
+        "development_runner",
+    );
+}
+
+#[test]
+fn development_runner_refuses_a_project_that_is_not_listed() {
+    schema_error_at(
+        load(&format!(
+            "{}development_runner:\n  listen: 127.0.0.1:7443\n  project_id: b\n",
+            entry("")
+        )),
+        "development_runner.project_id",
+    );
+    schema_error_at(
+        load(&format!(
+            "{MINIMAL}development_runner:\n  listen: 127.0.0.1:7443\n  project_id: a\n"
+        )),
+        "development_runner.project_id",
+    );
+}
+
+#[test]
+fn development_runner_requires_listen_and_project_id() {
+    schema_error_at(
+        load(&format!(
+            "{}development_runner:\n  project_id: a\n",
+            entry("")
+        )),
+        "development_runner.listen",
+    );
+    schema_error_at(
+        load(&format!(
+            "{}development_runner:\n  listen: 127.0.0.1:7443\n",
+            entry("")
+        )),
+        "development_runner.project_id",
+    );
+    schema_error_at(
+        load(&format!(
+            "{}development_runner:\n  listen: loopback\n  project_id: a\n",
+            entry("")
+        )),
+        "development_runner.listen",
     );
 }
