@@ -242,9 +242,9 @@ fn bind(
         Ok(bytes) if bytes == text.as_bytes() => true,
         Ok(_) => {
             return Err(Unusable::new(format!(
-                "{} exists and differs from the rendered agent; remove the job with --remove \
-                 first",
-                path.display()
+                "{path} exists and differs from the rendered agent; delete {path} and bind \
+                 again, which keeps the job and its pin",
+                path = path.display()
             )));
         }
         Err(error) if error.kind() == ErrorKind::NotFound => false,

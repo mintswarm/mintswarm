@@ -255,7 +255,7 @@ A stage agent reaches the memory tools of its own job and step through a per-job
 
    Job ids and stages must match `[a-z0-9]+(-[a-z0-9]+)*`. The tool prints the job's memory pin and the file it wrote.
 4. Launch the `msw-job-<job id>--<stage>` subagent in place of `msw-<stage>`. It has the stage's tools and instructions, plus `save_memory` and `recall` bound to the job and stage; the `memories` fragment tells it when to use them.
-5. A later round of the same stage binds the stage again with the same command: an identical file is kept, and the job keeps its pin.
+5. A later round of the same stage binds the stage again with the same command: an identical file is kept, and the job keeps its pin. When the file differs, because the stage's sources changed since the last round, the tool refuses: delete that one file, as the refusal names it, and bind again, which keeps the job and its pin, never `--remove`.
 6. When the job ends, remove it, which ends the job on the daemon and deletes its per-job agents:
 
    ```sh

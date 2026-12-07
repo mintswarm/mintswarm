@@ -276,6 +276,12 @@ fn rebinding_keeps_an_identical_file_and_refuses_a_different_one() {
     fs::write(fixture.agent("msw-job-j--plan.md"), "edited\n").unwrap();
     let output = fixture.run(&["--job", "j", "--stage", "plan"]);
     assert_refused(&output);
+    assert_eq!(
+        stderr(&output),
+        "job-agent: .claude/agents/msw-job-j--plan.md exists and differs from the rendered \
+         agent; delete .claude/agents/msw-job-j--plan.md and bind again, which keeps the job and \
+         its pin\n"
+    );
     assert_eq!(fixture.calls(), ["BindStage j plan", "BindStage j plan"]);
     assert_eq!(
         fs::read_to_string(fixture.agent("msw-job-j--plan.md")).unwrap(),
