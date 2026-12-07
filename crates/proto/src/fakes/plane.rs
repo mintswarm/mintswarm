@@ -112,6 +112,14 @@
 //! at once. The target's repo key and the `PushBinding` are not checked.
 //! [`RunningFakePlane::fault_credentials`] makes every minted credential
 //! carry a [`CredentialFault`], for tests of a runner's answer to it.
+//! [`RunningFakePlane::deny_intention`] makes every later unfenced request of
+//! one [`Intention`] `Denied{intention_not_allowed}`, until it is reset.
+//!
+//! Every credential request received, fenced or not, is logged under the
+//! plane's mutex with its answer once given: the minted token's value and
+//! permissions, or the denial's reason and detail; a held push has none until
+//! it is answered. [`RunningFakePlane::credential_requests`] returns a copy of
+//! the log in arrival order. A restart without state keeps it.
 //!
 //! A stream ends with OK after a rejected `HelloAck`, `GoAway{superseded}`,
 //! `GoAway{token_expired}` or the runner's `Goodbye`; with `GoAway{shutdown}`
@@ -187,7 +195,7 @@ mod credentials;
 mod ledger;
 mod stream;
 
-pub use credentials::CredentialFault;
+pub use credentials::{CredentialAnswer, CredentialFault, CredentialLogEntry, Intention};
 pub use ledger::{AttemptRecord, AttemptState, Counters, StoredEvent};
 use ledger::{EndReason, Ledger};
 use stream::Command;
@@ -669,6 +677,18 @@ impl RunningFakePlane {
     /// faulty answers are sent without the fake's own receive check.
     pub fn fault_credentials(&self, fault: Option<CredentialFault>) {
         self.plane.lock().ledger.credentials.fault = fault;
+    }
+
+    /// Denies every later unfenced credential request of `intention` with
+    /// `Denied{intention_not_allowed}`, or none again with `None`.
+    pub fn deny_intention(&self, intention: Option<Intention>) {
+        self.plane.lock().ledger.credentials.denied = intention;
+    }
+
+    /// Every credential request received so far, in arrival order, each with
+    /// its answer once given.
+    pub fn credential_requests(&self) -> Vec<CredentialLogEntry> {
+        self.plane.lock().ledger.credentials.log.clone()
     }
 
     /// Revokes the attempt's lease: its heartbeats are answered `revoked`,

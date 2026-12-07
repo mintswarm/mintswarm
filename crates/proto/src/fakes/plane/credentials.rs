@@ -1,6 +1,8 @@
 //! The fake plane's credential answers: held push requests, grants armed for
 //! one lease, and the fence check every fenced answer goes through (design
-//! §9.5). An unfenced request is minted at once, by its intention.
+//! §9.5). An unfenced request is minted at once, by its intention, unless a
+//! test denies that intention. Every request received is logged with its
+//! answer once given.
 //!
 //! Every rule runs with the plane's mutex held, as the ledger's do.
 
@@ -16,6 +18,10 @@ use crate::runner::v1::{
     credential_request, credential_response, credential_target,
 };
 
+/// The detail of a request denied by
+/// [`RunningFakePlane::deny_intention`](super::RunningFakePlane::deny_intention).
+const DENIED_INTENTION: &str = "the test denies this intention";
+
 /// The credential side of the plane's state.
 #[derive(Debug, Default)]
 pub(super) struct Credentials {
@@ -27,6 +33,85 @@ pub(super) struct Credentials {
     token_count: u64,
     /// The fault every minted credential carries, when a test sets one.
     pub(super) fault: Option<CredentialFault>,
+    /// Every request received, in arrival order, with its answer once given; never cleared.
+    pub(super) log: Vec<CredentialLogEntry>,
+    /// The intention every later unfenced request of is denied, when a test sets one.
+    pub(super) denied: Option<Intention>,
+}
+
+/// What a credential request means to do, as
+/// [`RunningFakePlane::deny_intention`](super::RunningFakePlane::deny_intention) names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Intention {
+    /// Read access.
+    Fetch,
+    /// A push of one branch to one commit.
+    Push,
+    /// Opening a pull request.
+    OpenPullRequest,
+}
+
+impl Intention {
+    /// The intention `binding` names; a request without one counts as a fetch, as its
+    /// permission does.
+    fn of(binding: Option<&credential_request::Binding>) -> Intention {
+        match binding {
+            Some(credential_request::Binding::Push(_)) => Intention::Push,
+            Some(credential_request::Binding::OpenPullRequest(_)) => Intention::OpenPullRequest,
+            Some(credential_request::Binding::Fetch(_)) | None => Intention::Fetch,
+        }
+    }
+}
+
+/// One credential request the fake received, with its answer once given.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CredentialLogEntry {
+    /// The request as it arrived.
+    pub request: CredentialRequest,
+    /// The answer, or `None` while a push is held or when the request ended its stream.
+    pub answer: Option<CredentialAnswer>,
+}
+
+/// The answer the fake gave a logged credential request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialAnswer {
+    /// A credential was minted.
+    Minted {
+        /// The token's value, as sent.
+        token: String,
+        /// The permissions it grants.
+        permissions: Vec<String>,
+    },
+    /// The request was refused.
+    Denied {
+        /// The refusal's reason.
+        reason: CredentialDenialReason,
+        /// Its explanation.
+        detail: String,
+    },
+}
+
+impl CredentialAnswer {
+    /// The answer `response` carries; `None` for one with no result.
+    fn of(response: &CredentialResponse) -> Option<CredentialAnswer> {
+        match response.result.as_ref()? {
+            credential_response::Result::Credential(credential) => {
+                Some(CredentialAnswer::Minted {
+                    token: credential
+                        .token
+                        .as_ref()
+                        .map(|secret| secret.value.clone())
+                        .unwrap_or_default(),
+                    permissions: credential.permissions.clone(),
+                })
+            }
+            credential_response::Result::Denied(denied) => Some(CredentialAnswer::Denied {
+                reason: CredentialDenialReason::try_from(denied.reason)
+                    .unwrap_or(CredentialDenialReason::Unspecified),
+                detail: denied.detail.clone(),
+            }),
+        }
+    }
 }
 
 /// A fault [`RunningFakePlane::fault_credentials`](super::RunningFakePlane::fault_credentials)
@@ -44,6 +129,8 @@ pub enum CredentialFault {
 struct HeldRequest {
     /// The session it arrived on, which gets the answer.
     key: SessionKey,
+    /// Its entry in the request log.
+    logged: usize,
     runner_id: String,
     job_id: String,
     request_id: String,
@@ -68,10 +155,17 @@ impl Credentials {
         self.held.retain(|_, requests| !requests.is_empty());
     }
 
-    /// Forgets every held request and armed grant.
+    /// Forgets every held request and armed grant; the request log is kept.
     pub(super) fn clear(&mut self) {
         self.held.clear();
         self.armed.clear();
+    }
+
+    /// Records `response` as the answer of the log entry `logged`.
+    fn record(&mut self, logged: usize, response: &CredentialResponse) {
+        if let Some(entry) = self.log.get_mut(logged) {
+            entry.answer = CredentialAnswer::of(response);
+        }
     }
 
     /// Mints a credential granting `permission`, expiring at `expires_at`.
@@ -158,15 +252,40 @@ fn answer(state: &State, key: &SessionKey, response: CredentialResponse) {
 }
 
 impl Plane {
-    /// Answers a credential request at once, or holds a fenced push request
-    /// until a grant (`Ok(None)`). A memory store target is unknown to a
-    /// fake seeded without one; an unfenced request is minted at once.
+    /// Logs a credential request, then answers it at once, or holds a fenced
+    /// push request until a grant (`Ok(None)`), and logs the answer given.
     pub(super) fn credential(
         &self,
         state: &mut State,
         runner_id: &str,
         key: &SessionKey,
         request: &CredentialRequest,
+    ) -> Result<Option<CredentialResponse>, EndReason> {
+        let credentials = &mut state.ledger.credentials;
+        let logged = credentials.log.len();
+        credentials.log.push(CredentialLogEntry {
+            request: request.clone(),
+            answer: None,
+        });
+        let answer = self.answer_credential(state, runner_id, key, request, logged);
+        if let Ok(Some(response)) = &answer {
+            state.ledger.credentials.record(logged, response);
+        }
+        answer
+    }
+
+    /// Answers a credential request at once, or holds a fenced push request
+    /// until a grant (`Ok(None)`). A memory store target is unknown to a
+    /// fake seeded without one; an unfenced request is denied when its
+    /// intention is, and minted at once otherwise. `logged` is the request's
+    /// entry in the log.
+    fn answer_credential(
+        &self,
+        state: &mut State,
+        runner_id: &str,
+        key: &SessionKey,
+        request: &CredentialRequest,
+        logged: usize,
     ) -> Result<Option<CredentialResponse>, EndReason> {
         state.ledger.check(runner_id, key)?;
         let memory_store = matches!(
@@ -183,6 +302,13 @@ impl Plane {
         let now = state.clock.now();
         let permission = permission(request.binding.as_ref());
         let Some(fence) = &request.fence else {
+            if state.ledger.credentials.denied == Some(Intention::of(request.binding.as_ref())) {
+                return Ok(Some(denied(
+                    &request.request_id,
+                    CredentialDenialReason::IntentionNotAllowed,
+                    DENIED_INTENTION,
+                )));
+            }
             let expires_at = now + self.access_token_lifetime;
             let credentials = &mut state.ledger.credentials;
             return Ok(Some(credentials.mint(
@@ -225,6 +351,7 @@ impl Plane {
                     .or_default()
                     .push(HeldRequest {
                         key: key.clone(),
+                        logged,
                         runner_id: runner_id.to_owned(),
                         job_id: job_id.clone(),
                         request_id: request.request_id.clone(),
@@ -277,6 +404,7 @@ impl Plane {
             } else {
                 stale_fence(&request.request_id)
             };
+            state.ledger.credentials.record(request.logged, &response);
             answer(state, &request.key, response);
         }
         let credentials = &mut state.ledger.credentials;
@@ -322,7 +450,9 @@ impl Plane {
             ) {
                 current.push(request);
             } else {
-                answer(state, &request.key, stale_fence(&request.request_id));
+                let response = stale_fence(&request.request_id);
+                state.ledger.credentials.record(request.logged, &response);
+                answer(state, &request.key, response);
             }
         }
         if !current.is_empty() {
