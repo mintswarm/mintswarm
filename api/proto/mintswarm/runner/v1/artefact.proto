@@ -36,10 +36,22 @@ extend google.protobuf.EnumValueOptions {
 }
 
 extend google.protobuf.FieldOptions {
-  // Set on a `uint32` or `fixed32` field, singular or repeated, whose values
-  // are positive: `crates/proto/src/schema.rs` gives it `minimum: 1`, and
-  // generation fails when it is set on a field of any other kind.
+  // Set on a `uint32`, `fixed32`, `uint64` or `fixed64` field, singular or
+  // repeated, whose values are positive: `crates/proto/src/schema.rs` gives it
+  // `minimum: 1`, and generation fails when it is set on a field of any other
+  // kind.
   bool positive = 50110;
+  // Set on a `string` field, singular or repeated, whose values may span
+  // lines: `crates/proto/src/schema.rs` leaves out the single-line pattern
+  // every other string carries in serde naming, and generation fails when it
+  // is set on a field of any other kind. It is meant for the data shapes; the
+  // frontmatter reader refuses a line break in any field.
+  bool multiline = 50111;
+  // Set on a repeated field or a singular message field that must be present:
+  // in serde naming `crates/proto/src/schema.rs` lists it in `required` and
+  // refuses `null` for it, and generation fails when it is set on a scalar
+  // field.
+  bool present = 50112;
 }
 
 extend google.protobuf.MessageOptions {
@@ -51,6 +63,11 @@ extend google.protobuf.MessageOptions {
   // of a repeated field of that message, and fails generation for a singular
   // field of it, for such a message with fields, and for an empty value.
   string external_schema = 50120;
+  // The name of the data shape a message is, for example `pull_request`:
+  // `crates/proto/src/schema.rs` generates its schema in serde naming as
+  // `api/schemas/runner/v1/data/<name>.schema.json`, and generation fails for
+  // an empty name and for a name two messages carry.
+  string data_kind = 50121;
 }
 
 // The closed set of documents the pipeline writes for a work item.

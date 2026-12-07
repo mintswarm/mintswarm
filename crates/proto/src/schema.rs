@@ -1,22 +1,32 @@
 //! JSON Schemas generated from the compiled descriptors (design §12.4,
 //! "Generated, never maintained by hand"): the stage result's (the frontmatter
 //! header plus the outputs and round the saver fills),
-//! [`stage_result_schema`], committed at [`STAGE_RESULT_SCHEMA`], and each
+//! [`stage_result_schema`], committed at [`STAGE_RESULT_SCHEMA`], each
 //! artefact kind's frontmatter schema, [`frontmatter_schemas`], committed under
-//! [`FRONTMATTER_SCHEMAS`].
+//! [`FRONTMATTER_SCHEMAS`], and each data shape's schema, [`data_schemas`],
+//! committed under [`DATA_SCHEMAS`].
 //!
 //! The walker reads every property and enum value from the descriptors, so
 //! nothing here names a field but the two saver-filled [`SAVER_FIELDS`]. It
 //! writes only a small keyword subset: `type`, `enum`, `properties`,
 //! `additionalProperties` (always `false`), `items`, `minimum` and `maximum`,
 //! and in the [`Naming::Serde`] mode also `required` and `pattern`. A
-//! `uint32` or `fixed32` is an integer from 0 to `u32::MAX`, or from 1 when
-//! the field is marked with the [`POSITIVE`] option, and enums list their
-//! value names without the zero value. Field kinds the subset cannot
-//! say exactly, such as maps, real oneofs, well-known types, signed and 64-bit
-//! integers, floats and bytes, enums with negative values, and recursive
-//! messages are refused with an [`Error`], so a proto change that needs more
-//! keywords fails generation instead of drifting.
+//! `uint32` or `fixed32` is an integer from 0 to `u32::MAX`, and in
+//! [`Naming::Serde`] only a `uint64` or `fixed64` is one from 0 to
+//! `u64::MAX`; either starts from 1 when the field is marked with the
+//! [`POSITIVE`] option. Enums list their value names without the zero value.
+//! Field kinds the subset cannot say exactly, such as maps, real oneofs,
+//! well-known types, signed integers, 64-bit integers in
+//! [`Naming::ProtoJson`] (which writes them as strings), floats and bytes,
+//! enums with negative values, and recursive messages are refused with an
+//! [`Error`], so a proto change that needs more keywords fails generation
+//! instead of drifting.
+//!
+//! Two more field options shape the [`Naming::Serde`] output: a string marked
+//! [`MULTILINE`] has no [`SINGLE_LINE`] pattern, and a repeated or message
+//! field marked [`PRESENT`] is required and refuses `null`. Generation fails
+//! for [`MULTILINE`] on a field that is not a string and for [`PRESENT`] on a
+//! scalar field.
 //!
 //! One case leaves the subset: a repeated field whose message carries the
 //! [`EXTERNAL_SCHEMA`] option gets `{"$ref": <the option's value>}` as its item
@@ -34,15 +44,20 @@
 //! - [`Naming::Serde`], the frontmatter's, as the domain types serialise: keys
 //!   are the proto field names (snake_case), an enum value is its name after
 //!   the `<ENUM_NAME>_` prefix in lower case, and a string field carries the
-//!   [`SINGLE_LINE`] pattern. A singular field that is neither a message nor
-//!   proto3 `optional` is `required`; a repeated, message or proto3 `optional`
-//!   field may be absent or `null`.
+//!   [`SINGLE_LINE`] pattern unless it is [`MULTILINE`]. A singular field
+//!   that is neither a message nor proto3 `optional` is `required`, and so is
+//!   a [`PRESENT`] one; any other repeated, message or proto3 `optional` field
+//!   may be absent or `null`.
 //!
 //! A kind's frontmatter schema holds the header, every `StageResult` field but
 //! the [`SAVER_FIELDS`], and the fields of the message its `artefact_data`
 //! option names, all at the top level, with any other key refused and the
 //! header's `artefact` field accepting only the kind's own name. A kind with
 //! `artefact_without_frontmatter` gets no schema.
+//!
+//! A data shape is a message carrying the [`DATA_KIND`] option: its schema is
+//! the message alone, a closed object in [`Naming::Serde`], committed as
+//! `<data_kind>.schema.json` under [`DATA_SCHEMAS`].
 
 use std::collections::BTreeMap;
 
@@ -62,6 +77,11 @@ pub const STAGE_RESULT_SCHEMA: &str = "api/schemas/runner/v1/stage_result.schema
 /// workspace root: one `<kind>.schema.json` per kind with frontmatter.
 pub const FRONTMATTER_SCHEMAS: &str = "api/schemas/runner/v1/frontmatter";
 
+/// The directory the data-shape schemas are committed in, relative to the
+/// workspace root: one `<data_kind>.schema.json` per message carrying the
+/// [`DATA_KIND`] option.
+pub const DATA_SCHEMAS: &str = "api/schemas/runner/v1/data";
+
 /// The `StageResult` fields the saver fills, which the frontmatter header
 /// leaves out. Generation fails when one is not a `StageResult` field.
 pub const SAVER_FIELDS: [&str; 2] = ["outputs", "round"];
@@ -78,9 +98,20 @@ const ARTEFACT_DATA: &str = "mintswarm.runner.v1.artefact_data";
 /// The full name of the option marking a kind without frontmatter.
 const WITHOUT_FRONTMATTER: &str = "mintswarm.runner.v1.artefact_without_frontmatter";
 
-/// The full name of the option marking a `uint32` or `fixed32` field whose
-/// values are positive.
+/// The full name of the option marking an unsigned integer field whose values
+/// are positive.
 const POSITIVE: &str = "mintswarm.runner.v1.positive";
+
+/// The full name of the option marking a string field whose values may span
+/// lines.
+const MULTILINE: &str = "mintswarm.runner.v1.multiline";
+
+/// The full name of the option marking a repeated or message field that must
+/// be present.
+const PRESENT: &str = "mintswarm.runner.v1.present";
+
+/// The full name of the option naming the data shape a message is.
+const DATA_KIND: &str = "mintswarm.runner.v1.data_kind";
 
 /// The full name of the option pointing a placeholder message to a schema
 /// defined outside the proto files.
@@ -140,11 +171,29 @@ pub enum Error {
         /// The kind's value name.
         kind: String,
     },
-    /// A field that is not a `uint32` or `fixed32` carries the [`POSITIVE`]
-    /// option.
+    /// A field that is not a `uint32`, `fixed32`, `uint64` or `fixed64`
+    /// carries the [`POSITIVE`] option.
     PositiveKind {
         /// The field's full name.
         field: String,
+    },
+    /// A field that is not a string carries the [`MULTILINE`] option.
+    MultilineKind {
+        /// The field's full name.
+        field: String,
+    },
+    /// A scalar field carries the [`PRESENT`] option.
+    PresentKind {
+        /// The field's full name.
+        field: String,
+    },
+    /// A message's [`DATA_KIND`] option is empty, or another message carries
+    /// the same name.
+    DataKind {
+        /// The message's full name.
+        message: String,
+        /// The option's value.
+        kind: String,
     },
     /// A message carrying the [`EXTERNAL_SCHEMA`] option is used in a way
     /// the generator cannot reference.
@@ -215,8 +264,21 @@ impl std::fmt::Display for Error {
             ),
             Self::PositiveKind { field } => write!(
                 f,
-                "{field} is marked positive but is not a uint32 or fixed32"
+                "{field} is marked positive but is not a uint32, fixed32, uint64 or fixed64"
             ),
+            Self::MultilineKind { field } => {
+                write!(f, "{field} is marked multiline but is not a string")
+            }
+            Self::PresentKind { field } => write!(
+                f,
+                "{field} is marked present but is neither repeated nor a message"
+            ),
+            Self::DataKind { message, kind } if kind.is_empty() => {
+                write!(f, "{message} has an empty data kind")
+            }
+            Self::DataKind { message, kind } => {
+                write!(f, "{message} repeats the data kind {kind}")
+            }
             Self::ExternalSchema { at, problem } => write!(f, "{at} {problem}"),
         }
     }
@@ -235,12 +297,15 @@ pub fn stage_result_schema() -> Result<String, Error> {
     pretty(&message_schema(&message)?)
 }
 
-/// One kind's generated frontmatter schema.
+/// One generated schema file of a directory: a kind's frontmatter schema, or a
+/// data shape's schema.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FrontmatterSchema {
-    /// The kind's serde name, for example `plan`.
+pub struct SchemaFile {
+    /// The kind's serde name, for example `plan`, or the data shape's
+    /// [`DATA_KIND`], for example `pull_request`.
     pub kind: String,
-    /// The schema's file name in [`FRONTMATTER_SCHEMAS`], `<kind>.schema.json`.
+    /// The schema's file name in [`FRONTMATTER_SCHEMAS`] or [`DATA_SCHEMAS`],
+    /// `<kind>.schema.json`.
     pub file_name: String,
     /// The schema, pretty-printed with sorted keys and a trailing newline.
     pub text: String,
@@ -249,13 +314,13 @@ pub struct FrontmatterSchema {
 /// The frontmatter schema of every `ArtefactKind` value with frontmatter, in
 /// the order of the values: the header from `StageResult` and the fields of
 /// the message the value's `artefact_data` names.
-pub fn frontmatter_schemas() -> Result<Vec<FrontmatterSchema>, Error> {
+pub fn frontmatter_schemas() -> Result<Vec<SchemaFile>, Error> {
     let pool = crate::json::pool().map_err(Error::DescriptorsMissing)?;
     frontmatter_schemas_in(pool)
 }
 
 /// [`frontmatter_schemas`] over `pool`.
-fn frontmatter_schemas_in(pool: &DescriptorPool) -> Result<Vec<FrontmatterSchema>, Error> {
+fn frontmatter_schemas_in(pool: &DescriptorPool) -> Result<Vec<SchemaFile>, Error> {
     let missing = |name: &str| Error::DescriptorsMissing(format!("no descriptor for {name}"));
     let name = StageResult::full_name();
     let header = pool
@@ -303,13 +368,63 @@ fn frontmatter_schemas_in(pool: &DescriptorPool) -> Result<Vec<FrontmatterSchema
             }
         };
         let serde = serde_name(&kind)?;
-        schemas.push(FrontmatterSchema {
+        schemas.push(SchemaFile {
             file_name: format!("{serde}.schema.json"),
             text: frontmatter_schema(&header, &kind, data.as_ref())?,
             kind: serde,
         });
     }
     Ok(schemas)
+}
+
+/// The schema of every message carrying the [`DATA_KIND`] option, sorted by
+/// the option's value.
+pub fn data_schemas() -> Result<Vec<SchemaFile>, Error> {
+    let pool = crate::json::pool().map_err(Error::DescriptorsMissing)?;
+    data_schemas_in(pool)
+}
+
+/// [`data_schemas`] over `pool`: one closed object schema in
+/// [`Naming::Serde`] per message carrying the [`DATA_KIND`] option, sorted by
+/// the option's value. A pool that does not define the option has none.
+///
+/// # Errors
+///
+/// [`Error::DataKind`] for an empty value and for a value two messages carry,
+/// and the walker's errors for the fields.
+pub fn data_schemas_in(pool: &DescriptorPool) -> Result<Vec<SchemaFile>, Error> {
+    let Some(option) = pool.get_extension_by_name(DATA_KIND) else {
+        return Ok(Vec::new());
+    };
+    let mut shapes: BTreeMap<String, MessageDescriptor> = BTreeMap::new();
+    for message in pool.all_messages() {
+        let options = message.options();
+        if !options.has_extension(&option) {
+            continue;
+        }
+        let kind = options
+            .get_extension(&option)
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        if kind.is_empty() || shapes.contains_key(&kind) {
+            return Err(Error::DataKind {
+                message: message.full_name().to_owned(),
+                kind,
+            });
+        }
+        shapes.insert(kind, message);
+    }
+    shapes
+        .into_iter()
+        .map(|(kind, message)| {
+            Ok(SchemaFile {
+                file_name: format!("{kind}.schema.json"),
+                text: pretty(&walk_message(&message, Naming::Serde, &mut Vec::new())?)?,
+                kind,
+            })
+        })
+        .collect()
 }
 
 /// The frontmatter schema of `kind`, pretty-printed with sorted keys and a
@@ -389,7 +504,8 @@ pub enum Naming {
     /// The proto3 JSON mapping: lowerCamel keys and full enum value names.
     ProtoJson,
     /// The domain's serde names: snake_case keys and lower-case enum values
-    /// after their prefix, with `required`, `null` and [`SINGLE_LINE`].
+    /// after their prefix, with `required`, `null`, [`SINGLE_LINE`] and 64-bit
+    /// integers.
     Serde,
 }
 
@@ -499,19 +615,20 @@ fn object_schema(
 }
 
 /// Whether `field` may be absent or `null` in [`Naming::Serde`]: a repeated,
-/// message or proto3 `optional` field.
+/// message or proto3 `optional` field that is not [`PRESENT`].
 fn nullable(field: &FieldDescriptor) -> bool {
-    field.is_list()
-        || matches!(field.kind(), Kind::Message(_))
-        || field
-            .containing_oneof()
-            .is_some_and(|oneof| oneof.is_synthetic())
+    !flag(field, PRESENT)
+        && (field.is_list()
+            || matches!(field.kind(), Kind::Message(_))
+            || field
+                .containing_oneof()
+                .is_some_and(|oneof| oneof.is_synthetic()))
 }
 
-/// Whether `field` carries the [`POSITIVE`] option set to true. A pool that
-/// does not define the option has no positive fields.
-fn positive(field: &FieldDescriptor) -> bool {
-    let Some(option) = field.parent_pool().get_extension_by_name(POSITIVE) else {
+/// Whether `field` carries the bool field option `name` set to true. A pool
+/// that does not define the option has no such fields.
+fn flag(field: &FieldDescriptor, name: &str) -> bool {
+    let Some(option) = field.parent_pool().get_extension_by_name(name) else {
         return false;
     };
     let options = field.options();
@@ -579,16 +696,27 @@ fn field_schema(
     {
         return Err(unsupported("oneof"));
     }
-    let positive = positive(field);
-    if positive && !matches!(field.kind(), Kind::Uint32 | Kind::Fixed32) {
-        return Err(Error::PositiveKind {
-            field: field.full_name().to_owned(),
-        });
+    let name = || field.full_name().to_owned();
+    let positive = flag(field, POSITIVE);
+    if positive
+        && !matches!(
+            field.kind(),
+            Kind::Uint32 | Kind::Fixed32 | Kind::Uint64 | Kind::Fixed64
+        )
+    {
+        return Err(Error::PositiveKind { field: name() });
+    }
+    let multiline = flag(field, MULTILINE);
+    if multiline && field.kind() != Kind::String {
+        return Err(Error::MultilineKind { field: name() });
+    }
+    if flag(field, PRESENT) && !field.is_list() && !matches!(field.kind(), Kind::Message(_)) {
+        return Err(Error::PresentKind { field: name() });
     }
     let single = match field.kind() {
         Kind::String => match naming {
-            Naming::ProtoJson => json!({ "type": "string" }),
-            Naming::Serde => json!({ "type": "string", "pattern": SINGLE_LINE }),
+            Naming::Serde if !multiline => json!({ "type": "string", "pattern": SINGLE_LINE }),
+            Naming::ProtoJson | Naming::Serde => json!({ "type": "string" }),
         },
         Kind::Bool => json!({ "type": "boolean" }),
         Kind::Enum(descriptor) => {
@@ -620,7 +748,13 @@ fn field_schema(
             json!({ "type": "integer", "minimum": minimum, "maximum": u32::MAX })
         }
         Kind::Int64 | Kind::Sint64 | Kind::Sfixed64 => return Err(unsupported("int64")),
-        Kind::Uint64 | Kind::Fixed64 => return Err(unsupported("uint64")),
+        Kind::Uint64 | Kind::Fixed64 => match naming {
+            Naming::ProtoJson => return Err(unsupported("uint64")),
+            Naming::Serde => {
+                let minimum = u64::from(positive);
+                json!({ "type": "integer", "minimum": minimum, "maximum": u64::MAX })
+            }
+        },
         Kind::Float => return Err(unsupported("float")),
         Kind::Double => return Err(unsupported("double")),
         Kind::Bytes => return Err(unsupported("bytes")),

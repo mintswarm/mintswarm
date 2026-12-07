@@ -1,7 +1,10 @@
 //! The generated `StageResult` schema: it uses only the keyword subset, a
 //! fully populated message and the stage-result fixtures fit it exactly, and
 //! the walker refuses the field kinds the subset cannot describe, and a
-//! repeated field of a message with an external schema is a `$ref`.
+//! repeated field of a message with an external schema is a `$ref`. The data
+//! shapes' generator honours the `multiline`, `present` and `positive` options
+//! and 64-bit integers in serde naming, refuses each option on the wrong field
+//! kind, and refuses an empty or repeated `data_kind`.
 
 #![cfg(test)]
 
@@ -643,4 +646,233 @@ fn an_external_message_used_otherwise_is_refused() {
             other => panic!("{name}: {other:?}"),
         }
     }
+}
+
+/// The numbers of the `mintswarm.runner.v1.multiline` and `present` field
+/// options and of the `data_kind` message option.
+const MULTILINE_OPTION: u32 = 50111;
+const PRESENT_OPTION: u32 = 50112;
+const DATA_KIND_OPTION: u32 = 50121;
+
+/// `field` encoded with the bool options `flags` set to true, appended by
+/// hand because `prost_types` options drop extensions.
+fn flagged_field(field: &FieldDescriptorProto, flags: &[u32]) -> Vec<u8> {
+    use prost::encoding::{WireType, encode_key, encode_varint};
+    let mut options = Vec::new();
+    for flag in flags {
+        encode_key(*flag, WireType::Varint, &mut options);
+        encode_varint(1, &mut options);
+    }
+    let mut bytes = prost::Message::encode_to_vec(field);
+    if !options.is_empty() {
+        append_message(&mut bytes, 8, &options);
+    }
+    bytes
+}
+
+/// A message named `name` whose fields are `fields`, each already encoded,
+/// with the `data_kind` option set to `kind` when it is given.
+fn data_message(name: &str, fields: &[Vec<u8>], kind: Option<&str>) -> Vec<u8> {
+    use prost::encoding::{WireType, encode_key, encode_varint};
+    let mut bytes = prost::Message::encode_to_vec(&message(name, vec![], &[]));
+    for field in fields {
+        append_message(&mut bytes, 2, field);
+    }
+    if let Some(kind) = kind {
+        let mut options = Vec::new();
+        encode_key(DATA_KIND_OPTION, WireType::LengthDelimited, &mut options);
+        encode_varint(kind.len() as u64, &mut options);
+        options.extend_from_slice(kind.as_bytes());
+        append_message(&mut bytes, 7, &options);
+    }
+    bytes
+}
+
+/// The crate's own pool with a test file holding `messages`, each already
+/// encoded, added to it.
+fn data_pool(messages: &[Vec<u8>]) -> DescriptorPool {
+    let file = FileDescriptorProto {
+        name: Some("test/v1/data.proto".to_owned()),
+        package: Some("test.v1".to_owned()),
+        syntax: Some("proto3".to_owned()),
+        dependency: vec!["mintswarm/runner/v1/artefact.proto".to_owned()],
+        ..FileDescriptorProto::default()
+    };
+    let mut bytes = prost::Message::encode_to_vec(&file);
+    for encoded in messages {
+        append_message(&mut bytes, 4, encoded);
+    }
+    let mut pool = mintswarm_proto::descriptor_pool()
+        .expect("the crate's pool decodes")
+        .clone();
+    pool.decode_file_descriptor_proto(bytes.as_slice())
+        .expect("the test file builds");
+    pool
+}
+
+/// A singular field `name` numbered `number` of `kind`.
+fn numbered(name: &str, number: i32, kind: Type, type_name: Option<&str>) -> FieldDescriptorProto {
+    let mut built = field(name, kind, type_name, None);
+    built.number = Some(number);
+    built
+}
+
+/// The data schema of kind `kind` among those `pool` generates.
+fn data_schema(pool: &DescriptorPool, kind: &str) -> Value {
+    let files = schema::data_schemas_in(pool).expect("the data schemas generate");
+    let file = files
+        .iter()
+        .find(|file| file.kind == kind)
+        .unwrap_or_else(|| panic!("no {kind} schema"));
+    assert_eq!(file.file_name, format!("{kind}.schema.json"));
+    serde_json::from_str(&file.text).expect("the schema is JSON")
+}
+
+#[test]
+fn the_data_options_shape_the_serde_schema() {
+    let mut list = numbered("list", 3, Type::String, None);
+    list.label = Some(Label::Repeated.into());
+    let mut absent_list = numbered("absent_list", 8, Type::String, None);
+    absent_list.label = Some(Label::Repeated.into());
+    let fields = [
+        flagged_field(
+            &numbered("text", 1, Type::String, None),
+            &[MULTILINE_OPTION],
+        ),
+        flagged_field(&numbered("line", 2, Type::String, None), &[]),
+        flagged_field(&list, &[PRESENT_OPTION]),
+        flagged_field(
+            &numbered("inner", 4, Type::Message, Some(".test.v1.Inner")),
+            &[PRESENT_OPTION],
+        ),
+        flagged_field(
+            &numbered("loose", 5, Type::Message, Some(".test.v1.Inner")),
+            &[],
+        ),
+        flagged_field(&numbered("big", 6, Type::Uint64, None), &[]),
+        flagged_field(&numbered("id", 7, Type::Fixed64, None), &[POSITIVE_OPTION]),
+        flagged_field(&absent_list, &[]),
+    ];
+    let inner = [flagged_field(&numbered("a", 1, Type::String, None), &[])];
+    let pool = data_pool(&[
+        data_message("Shape", &fields, Some("shape")),
+        data_message("Inner", &inner, None),
+    ]);
+    let shape = data_schema(&pool, "shape");
+    let properties = &shape["properties"];
+    assert_eq!(properties["text"], serde_json::json!({ "type": "string" }));
+    assert_eq!(
+        properties["line"],
+        serde_json::json!({ "type": "string", "pattern": schema::SINGLE_LINE })
+    );
+    assert_eq!(properties["list"]["type"], "array");
+    assert_eq!(properties["inner"]["type"], "object");
+    assert_eq!(
+        properties["loose"]["type"],
+        serde_json::json!(["object", "null"])
+    );
+    assert_eq!(
+        properties["absent_list"]["type"],
+        serde_json::json!(["array", "null"])
+    );
+    assert_eq!(
+        properties["big"],
+        serde_json::json!({ "type": "integer", "minimum": 0, "maximum": u64::MAX })
+    );
+    assert_eq!(
+        properties["id"],
+        serde_json::json!({ "type": "integer", "minimum": 1, "maximum": u64::MAX })
+    );
+    assert_eq!(
+        shape["required"],
+        serde_json::json!(["big", "id", "inner", "line", "list", "text"])
+    );
+    assert_eq!(shape["additionalProperties"], false);
+    assert_eq!(properties["inner"]["additionalProperties"], false);
+}
+
+#[test]
+fn the_data_schemas_are_sorted_by_kind() {
+    let text = [flagged_field(&numbered("a", 1, Type::String, None), &[])];
+    let pool = data_pool(&[
+        data_message("Zebra", &text, Some("zz_last")),
+        data_message("Aardvark", &text, Some("aa_first")),
+    ]);
+    let kinds: Vec<String> = schema::data_schemas_in(&pool)
+        .expect("the data schemas generate")
+        .into_iter()
+        .map(|file| file.kind)
+        .collect();
+    let mut sorted = kinds.clone();
+    sorted.sort();
+    assert_eq!(kinds, sorted);
+    assert_eq!(kinds.first().map(String::as_str), Some("aa_first"));
+    assert_eq!(kinds.last().map(String::as_str), Some("zz_last"));
+}
+
+#[test]
+fn an_empty_or_repeated_data_kind_is_refused() {
+    let text = [flagged_field(&numbered("a", 1, Type::String, None), &[])];
+    let empty = data_pool(&[data_message("Empty", &text, Some(""))]);
+    match schema::data_schemas_in(&empty) {
+        Err(Error::DataKind { message, kind }) => {
+            assert_eq!((message.as_str(), kind.as_str()), ("test.v1.Empty", ""));
+        }
+        other => panic!("an empty data kind: {other:?}"),
+    }
+    let twice = data_pool(&[
+        data_message("First", &text, Some("twice")),
+        data_message("Second", &text, Some("twice")),
+    ]);
+    match schema::data_schemas_in(&twice) {
+        Err(Error::DataKind { kind, .. }) => assert_eq!(kind, "twice"),
+        other => panic!("a repeated data kind: {other:?}"),
+    }
+}
+
+#[test]
+fn a_multiline_or_present_option_on_the_wrong_kind_is_refused() {
+    let multiline = [flagged_field(
+        &numbered("a", 1, Type::Uint32, None),
+        &[MULTILINE_OPTION],
+    )];
+    let pool = data_pool(&[data_message("Multi", &multiline, Some("multi"))]);
+    assert!(matches!(
+        schema::data_schemas_in(&pool),
+        Err(Error::MultilineKind { field }) if field == "test.v1.Multi.a"
+    ));
+    let present = [flagged_field(
+        &numbered("a", 1, Type::String, None),
+        &[PRESENT_OPTION],
+    )];
+    let pool = data_pool(&[data_message("Present", &present, Some("present"))]);
+    assert!(matches!(
+        schema::data_schemas_in(&pool),
+        Err(Error::PresentKind { field }) if field == "test.v1.Present.a"
+    ));
+    let positive = [flagged_field(
+        &numbered("a", 1, Type::Bool, None),
+        &[POSITIVE_OPTION],
+    )];
+    let pool = data_pool(&[data_message("Positive", &positive, Some("positive"))]);
+    assert!(matches!(
+        schema::data_schemas_in(&pool),
+        Err(Error::PositiveKind { .. })
+    ));
+}
+
+#[test]
+fn a_uint64_field_is_refused_in_proto_json() {
+    let big = [flagged_field(
+        &numbered("a", 1, Type::Uint64, None),
+        &[POSITIVE_OPTION],
+    )];
+    let pool = data_pool(&[data_message("Big", &big, None)]);
+    let descriptor = pool
+        .get_message_by_name("test.v1.Big")
+        .expect("the message exists");
+    assert!(matches!(
+        schema::message_schema(&descriptor),
+        Err(Error::UnsupportedKind { kind: "uint64", .. })
+    ));
 }

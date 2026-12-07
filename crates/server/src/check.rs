@@ -552,10 +552,7 @@ fn schema_files(dir: &Path) -> Result<Vec<String>, Error> {
 
 /// Each generated frontmatter schema is in `dir` with exactly its bytes, and `dir` holds no
 /// other `*.schema.json`.
-fn check_frontmatter(
-    dir: &Path,
-    generated: &[schema::FrontmatterSchema],
-) -> Result<Vec<Finding>, Error> {
+fn check_frontmatter(dir: &Path, generated: &[schema::SchemaFile]) -> Result<Vec<Finding>, Error> {
     let rewrite = format!(
         "rewrite them with `mintswarm-server check --frontmatter-schemas {} --write`",
         dir.display()
@@ -592,7 +589,7 @@ fn check_frontmatter(
 
 /// Writes every generated frontmatter schema into `dir`, creating it, and removes every other
 /// `*.schema.json` there.
-fn write_frontmatter(dir: &Path, generated: &[schema::FrontmatterSchema]) -> Result<(), Error> {
+fn write_frontmatter(dir: &Path, generated: &[schema::SchemaFile]) -> Result<(), Error> {
     std::fs::create_dir_all(dir).map_err(|source| Error::Write {
         path: dir.to_path_buf(),
         source,

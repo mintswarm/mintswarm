@@ -33,7 +33,7 @@ use std::collections::BTreeSet;
 use mintswarm_domain::{ArtefactKind, FrontmatterError, Header, KindFrontmatter, read_kind};
 use mintswarm_proto::prost_types::field_descriptor_proto::{Label, Type};
 use mintswarm_proto::prost_types::{DescriptorProto, FieldDescriptorProto, FileDescriptorProto};
-use mintswarm_proto::schema::{self, Error, FrontmatterSchema, SAVER_FIELDS, SINGLE_LINE};
+use mintswarm_proto::schema::{self, Error, SAVER_FIELDS, SINGLE_LINE, SchemaFile};
 use prost_reflect::DescriptorPool;
 use serde_json::{Map, Number, Value};
 use subset::{problems, resolve};
@@ -53,7 +53,7 @@ fn pool() -> &'static DescriptorPool {
     mintswarm_proto::descriptor_pool().expect("the embedded descriptor set decodes")
 }
 
-fn schemas() -> Vec<FrontmatterSchema> {
+fn schemas() -> Vec<SchemaFile> {
     schema::frontmatter_schemas().expect("the frontmatter schemas generate")
 }
 
