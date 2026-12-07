@@ -25,7 +25,7 @@ use crate::daemon::session::{Backoff, Session, SessionConfig};
 use crate::exec::git::tests::{fixture_command, git_probe, run_fixture, text};
 
 /// The longest any wait lasts before the test fails as hung.
-pub(super) const BOUND: Duration = Duration::from_secs(20);
+pub(crate) const BOUND: Duration = Duration::from_secs(20);
 
 /// The text every fake credential token starts with.
 pub(super) const TOKEN_TEXT: &str = "fake-credential-";
@@ -35,7 +35,7 @@ const BRANCH: &str = "memory";
 
 /// A log the test reads back.
 #[derive(Clone, Default)]
-pub(super) struct Log(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct Log(Arc<Mutex<Vec<u8>>>);
 
 impl Log {
     pub(super) fn text(&self) -> String {
@@ -55,7 +55,7 @@ impl Write for Log {
 }
 
 /// A memory of `scope` titled `title` with the body `body`, and no optional field.
-pub(super) fn memory(title: &str, scope: Scope, body: &str) -> Memory {
+pub(crate) fn memory(title: &str, scope: Scope, body: &str) -> Memory {
     Memory {
         title: title.to_owned(),
         applies_when: None,
@@ -81,7 +81,7 @@ pub(super) fn stored(path: &str, memory: Memory) -> StoredMemory {
 
 /// The fixture store repository: a bare repository whose `memory` branch is built commit by
 /// commit from a temporary index.
-pub(super) struct Source {
+pub(crate) struct Source {
     /// Kept so the repository lives as long as the fixture.
     _dir: TempDir,
     git_dir: PathBuf,
@@ -91,7 +91,7 @@ pub(super) struct Source {
 }
 
 impl Source {
-    pub(super) fn new() -> Source {
+    pub(crate) fn new() -> Source {
         let dir = TempDir::new().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let git_dir = root.join("source.git");
@@ -115,7 +115,7 @@ impl Source {
     }
 
     /// The source as a `file://` URL.
-    pub(super) fn url(&self) -> String {
+    pub(crate) fn url(&self) -> String {
         format!("file://{}", self.git_dir.display())
     }
 
@@ -135,7 +135,7 @@ impl Source {
 
     /// Stages `memory` at its scope's path, named by its title's slug; returns the path and the
     /// file's text.
-    pub(super) fn add_memory(&self, memory: &Memory) -> (String, String) {
+    pub(crate) fn add_memory(&self, memory: &Memory) -> (String, String) {
         let path = path_for(&memory.scope, &slug_from_title(&memory.title));
         let text = write(memory);
         self.add(&path, "100644", text.as_bytes());
@@ -143,7 +143,7 @@ impl Source {
     }
 
     /// Commits the staged tree on `memory` and returns the commit.
-    pub(super) fn commit(&mut self) -> RevId {
+    pub(crate) fn commit(&mut self) -> RevId {
         let tree = self.git(&["write-tree"], b"");
         self.time += 60;
         let date = format!("{} +0000", self.time);
@@ -166,7 +166,7 @@ impl Source {
 }
 
 /// A started `FakePlane` in development mode, whose memory store is `memory_store` when given.
-pub(super) async fn plane(memory_store: Option<String>) -> RunningFakePlane {
+pub(crate) async fn plane(memory_store: Option<String>) -> RunningFakePlane {
     let mut plane = FakePlane::new(
         "acme",
         [ProjectRepository {
@@ -193,7 +193,7 @@ pub(super) fn session(url: &str, log: &Log) -> Session {
 }
 
 /// A session with `plane`, connected within the bound.
-pub(super) async fn connected(plane: &RunningFakePlane, log: &Log) -> Session {
+pub(crate) async fn connected(plane: &RunningFakePlane, log: &Log) -> Session {
     let session = session(plane.url(), log);
     tokio::time::timeout(BOUND, session.wait_connected())
         .await
@@ -204,7 +204,7 @@ pub(super) async fn connected(plane: &RunningFakePlane, log: &Log) -> Session {
 
 /// A clone under a fresh runner directory, allowed the test-only `file://` remote, logging to
 /// `log`; the runner directory is the returned path.
-pub(super) fn clone_in(log: &Log) -> (TempDir, PathBuf, StoreClone) {
+pub(crate) fn clone_in(log: &Log) -> (TempDir, PathBuf, StoreClone) {
     let tmp = TempDir::new().unwrap();
     let runner = tmp.path().canonicalize().unwrap().join("runner");
     let mut clone = StoreClone::open(&runner, &git_probe(Some("2.45.0")), log.clone()).unwrap();
