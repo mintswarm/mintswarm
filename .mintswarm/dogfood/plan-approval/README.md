@@ -125,12 +125,25 @@ For every plan that goes to the maintainer, the session posts the approval packa
 
 Under `human` no floor, assessment or decision ran, so the package holds only the plan artifact with its approach and footprint in brief, the glossary changes, the size, the `Package` rows read from `screen.json`, the open questions and the related list, rendered as above, and the Mode line `- **Mode `human`:** a person decides; no floor, assessment or decision ran.`: no Floor or Confidence row, and no assessment, decision or shadow-record link. Under `dangerously-auto` its Confidence row says `- **Confidence: not run** (mode `dangerously-auto`)`, with no assessment link.
 
-The comment's first two lines are exactly these, the second naming the sha256 of the `plan.md` published as the plan artifact, so that an approval from the tracker can be bound to this package (see "Approval from the tracker"):
+The comment's first two lines are exactly these, the second naming the sha256 of the `plan.md` published as the plan artifact, as the plan's binding line gives it, so that an approval from the tracker can be bound to this package (see "Approval from the tracker"). The binding list follows from the third line, directly after the digest line with no blank line before it, and a blank line follows the list:
 
 ```
 <!-- mintswarm: plan approval package -->
-Plan sha256: <sha256 of the published plan.md>
+Plan sha256: <sha256 from the plan's binding line>
+<!-- mintswarm: bindings
+plan <sha256> <artefact number>
+analysis <sha256> <artefact number>
+decision <sha256> <artefact number>
+-->
 ```
+
+The binding list names every artefact the approval binds, one entry per artefact: its kind, sha256 and artefact number, each the first three fields of the binding line the publish helper (`.mintswarm/dogfood/github/publish.sh`) prints for it, without the URL. Every package holds:
+
+- the `plan` artefact, approved; its sha256 is the one on the second line;
+- the `analysis` artefact the plan rests on, approved, its binding line got by publishing its result record again, which reuses its round when the bytes are the same;
+- the current round's `decision` artefact, evidence, when a decision ran; under `human` none ran and the list has no `decision` entry.
+
+`plan-package.sh` writes the list. The package reader, `command::bindings` in `crates/rules`, reads a package without a list as an empty list, and refuses a list with an unknown kind, a malformed sha256, a non-numeric artefact number, a missing or repeated entry, or a `plan` entry whose sha256 differs from the second line, and an opener (`<!-- mintswarm: bindings`) anywhere but the third line outside a code fence.
 
 The comment ends with the output of `.mintswarm/dogfood/github/watch-plan-approvals.py --commands plan`, the Commands section that lists the commands valid on the issue while the plan waits, each in a code span.
 
