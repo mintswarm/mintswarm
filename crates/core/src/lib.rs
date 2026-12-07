@@ -10,7 +10,10 @@
 //! runner's outbox position, notified on `msw_job_log` and folded into summaries after 90 days.
 //! [`assigner`] runs the assigner pass on every instance, and [`runner_link`] answers a runner's
 //! `Hello`, `Claim` and `Heartbeat` from the job queue and stores an observer's events and blobs
-//! through the job log and the blob store. [`registry`] keeps the registered runners, their
+//! through the job log and the blob store. [`runner_service`] holds the plane's
+//! `RunnerService`: the relaxed development service `serve` hosts behind its loopback
+//! `development_runner` setting, and the credential handler that mints bee tokens narrowed to an
+//! intention. [`registry`] keeps the registered runners, their
 //! registration tokens, their revocation and their capability history. [`pins`] pins a work
 //! item's commits and reads its definitions and settings at them through the hosting
 //! integration. [`field_maps`] keeps each field role's drift state, reads a role at its read
@@ -35,6 +38,7 @@ pub mod queue;
 pub mod reclassify;
 pub mod registry;
 pub mod runner_link;
+pub mod runner_service;
 pub mod state_sync;
 pub mod store;
 pub mod testing;

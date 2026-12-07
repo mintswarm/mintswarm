@@ -1,6 +1,7 @@
 //! The control plane's settings, `mintswarm.yaml`: the address `mintswarm-server serve` listens
 //! on, the database it keeps its state in, the projects it serves, how it polls GitHub's
-//! status page, and the job queue's assignment timeout.
+//! status page, the job queue's assignment timeout, and the development runner setting, which
+//! names the loopback address and the project of the relaxed development `RunnerService`.
 //!
 //! A fixed set of environment variables overrides keys of the file, each also in a `_FILE` form
 //! that names a file holding the value. The database URL and password are secrets: neither the
@@ -85,6 +86,19 @@ pub struct PlaneConfig {
     pub github_status: GithubStatusSettings,
     /// `queue`: the job queue's settings, the defaults when absent.
     pub queue: QueueSettings,
+    /// `development_runner`: where and for which project `serve` hosts the relaxed development
+    /// `RunnerService`; `None` when absent, and the plane then serves no `RunnerService`.
+    pub development_runner: Option<DevelopmentRunner>,
+}
+
+/// `development_runner`: the relaxed development `RunnerService`'s address and project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevelopmentRunner {
+    /// `listen`: the address the service listens on. `serve` refuses one that is not loopback.
+    pub listen: SocketAddr,
+    /// `project_id`: the project whose repositories and memory store the service answers with,
+    /// one of `projects`.
+    pub project_id: ProjectId,
 }
 
 /// `queue`: the job queue's settings.
@@ -149,7 +163,9 @@ struct Override {
 /// [`MAX_GITHUB_STATUS_INTERVAL`], default [`DEFAULT_GITHUB_STATUS_INTERVAL`]) and `endpoint` (an
 /// absolute `http` or `https` URL, default [`DEFAULT_GITHUB_STATUS_ENDPOINT`]), and `queue`, a
 /// mapping of `assignment_timeout` (whole seconds from 1 to [`MAX_ASSIGNMENT_TIMEOUT`], default
-/// [`DEFAULT_ASSIGNMENT_TIMEOUT`]). Any other key is rejected. An empty text holds no keys.
+/// [`DEFAULT_ASSIGNMENT_TIMEOUT`]), and `development_runner`, a mapping of `listen` (an address
+/// and port, required) and `project_id` (the `project_id` of one of `projects`, required), absent
+/// by default. Any other key is rejected. An empty text holds no keys.
 ///
 /// A project entry is a mapping of `project_id` (required), `name`, `owner`, `weight`,
 /// `installations`, `repositories` (each with its `work_branch`), `trackers`, `locations`
@@ -190,7 +206,15 @@ pub fn load_plane_config(
         _ => return Err(Error::schema(&root, "mintswarm.yaml must be a mapping")),
     };
     if let Some(key) = map.keys().find(|key| {
-        !["listen", "database", "projects", "github_status", "queue"].contains(&key.as_str())
+        ![
+            "listen",
+            "database",
+            "projects",
+            "github_status",
+            "queue",
+            "development_runner",
+        ]
+        .contains(&key.as_str())
     }) {
         return Err(Error::schema(&root.key(key), "unknown key"));
     }
@@ -256,13 +280,42 @@ pub fn load_plane_config(
         None | Some(Value::Null) => QueueSettings::default(),
         Some(value) => queue(value, &root.key("queue"))?,
     };
+    let development_runner = match map.get("development_runner") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(development_runner(
+            value,
+            &root.key("development_runner"),
+            &projects,
+        )?),
+    };
     Ok(PlaneConfig {
         listen,
         database: DatabaseSettings { url, password },
         projects,
         github_status,
         queue,
+        development_runner,
     })
+}
+
+/// The `development_runner` mapping at `path`, whose `project_id` must name one of `projects`.
+fn development_runner(
+    value: &Value,
+    path: &Path,
+    projects: &[ProjectRecord],
+) -> Result<DevelopmentRunner, Error> {
+    let map = mapping(value, path)?;
+    only_keys(map, path, &["listen", "project_id"])?;
+    let listen = listen(map.get("listen"), &path.key("listen"))?;
+    let id_path = path.key("project_id");
+    let project_id = match field(map, path, "project_id")? {
+        Value::String(id) if !id.is_empty() => ProjectId(id.clone()),
+        _ => return Err(Error::schema(&id_path, "must be a non-empty string")),
+    };
+    if !projects.iter().any(|record| record.id() == &project_id) {
+        return Err(Error::schema(&id_path, "names none of projects"));
+    }
+    Ok(DevelopmentRunner { listen, project_id })
 }
 
 /// The `queue` mapping at `path`.

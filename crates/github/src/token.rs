@@ -408,6 +408,10 @@ struct AccessToken {
     /// The repositories the token is for; GitHub lists them when the request names them.
     #[serde(default)]
     repositories: Option<Vec<GrantedRepository>>,
+    /// The permissions the token grants, each name with its level as GitHub gives it; any
+    /// level is kept, `admin` among them.
+    #[serde(default)]
+    permissions: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -620,8 +624,9 @@ impl TokenClient {
 
     /// A token from the installation `installation` for `repo` with `permissions`, asked for
     /// with `jwt`. When `expected_full_name` is given, the reply must name exactly that one
-    /// repository, checked before the token is logged as minted or returned. No error or log
-    /// line echoes the token or the reply's names.
+    /// repository, checked before the token is logged as minted or returned. The token lists the
+    /// permissions the reply grants, none when it names none. No error or log line echoes the
+    /// token or the reply's names.
     async fn access_token(
         &self,
         jwt: &Token,
@@ -667,7 +672,12 @@ impl TokenClient {
             expires_at,
             "minted an installation token"
         );
-        Ok(Token::new(response.token, expires_at))
+        let granted = response
+            .permissions
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, level)| format!("{name}: {level}"));
+        Ok(Token::new(response.token, expires_at).with_permissions(granted))
     }
 
     /// A GET of `path`, or a POST of `body` to it, with `jwt`, answered as JSON.

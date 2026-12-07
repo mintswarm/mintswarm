@@ -4,7 +4,7 @@
 use std::fmt;
 
 /// A bearer credential, such as an installation token or an App JWT, with the Unix time at
-/// which it expires.
+/// which it expires and, for an installation token, the permissions the host granted it.
 ///
 /// It has no `Display`, so it cannot be formatted by accident:
 ///
@@ -16,12 +16,32 @@ use std::fmt;
 pub struct Token {
     value: String,
     expires_at: u64,
+    permissions: Vec<String>,
 }
 
 impl Token {
-    /// Wraps `value`, which expires at the Unix time `expires_at`.
+    /// Wraps `value`, which expires at the Unix time `expires_at`, with no permissions listed.
     pub fn new(value: String, expires_at: u64) -> Self {
-        Self { value, expires_at }
+        Self {
+            value,
+            expires_at,
+            permissions: Vec::new(),
+        }
+    }
+
+    /// The token listing `permissions`, the permissions the host granted it, each as
+    /// `name: level` (such as `contents: write`), kept sorted by name. They are not secret.
+    #[must_use]
+    pub fn with_permissions(mut self, permissions: impl IntoIterator<Item = String>) -> Self {
+        self.permissions = permissions.into_iter().collect();
+        self.permissions.sort();
+        self
+    }
+
+    /// The permissions the host granted, each as `name: level`, sorted by name; empty when the
+    /// host listed none, and for a token made by [`Token::new`] alone.
+    pub fn permissions(&self) -> &[String] {
+        &self.permissions
     }
 
     /// The secret value. Pass it straight to the code that needs it; never log or print it.
@@ -40,6 +60,7 @@ impl fmt::Debug for Token {
         f.debug_struct("Token")
             .field("value", &Redacted)
             .field("expires_at", &self.expires_at)
+            .field("permissions", &self.permissions)
             .finish()
     }
 }
