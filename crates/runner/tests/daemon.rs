@@ -6,18 +6,24 @@
 //! against a plane that accepts connections but never answers, a credential request fails at
 //! once and a hung call is retried after its timeout.
 //!
+//! The job tools socket is served while the daemon runs, with mode 0600 in a 0700 `run/`; the
+//! binary removes it and exits cleanly on SIGINT and SIGTERM; a stale socket does not stop the
+//! next start, and a directory in its place does. `ProjectFacts` and `Status` are called over the
+//! socket.
+//!
 //! Every wait is bounded by [`BOUND`], which only stops a hung test; the backoff is tens of
 //! milliseconds.
 
 #![cfg(test)]
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use hyper_util::rt::TokioIo;
 use mintswarm_domain::ids::{AttemptId, JobId, LeaseEpoch, RevId};
 use mintswarm_domain::plane::{
     CredentialBinding, CredentialFence, CredentialRequest, CredentialTarget, Fence,
@@ -25,13 +31,19 @@ use mintswarm_domain::plane::{
 use mintswarm_proto::fakes::plane::{
     CredentialFault, DEV_RUNNER_ID, FakePlane, RunningFakePlane, SeededLease,
 };
+use mintswarm_proto::runner::local::v1::job_tools_service_client::JobToolsServiceClient;
+use mintswarm_proto::runner::local::v1::{
+    PlaneConnectionState, ProjectFactsRequest, ProjectRepository as LocalRepository, StatusRequest,
+};
 use mintswarm_proto::runner::v1::{MemoryStoreLocation, PlaneAttemptState, ProjectRepository};
 use mintswarm_runner::daemon::session::{
     Backoff, CredentialError, Session, SessionConfig, SessionState, Status,
 };
-use mintswarm_runner::daemon::{self, Daemon};
+use mintswarm_runner::daemon::{self, Daemon, DaemonError};
 use mintswarm_runner::runner_dir::{self, claim};
+use rustix::process::{Pid, Signal};
 use tempfile::TempDir;
+use tonic::transport::{Channel, Endpoint, Uri};
 
 /// The binary under test.
 const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-runner");
@@ -170,13 +182,22 @@ async fn run_connects_and_holds_the_facts_hello_accepted_carries() {
     );
 }
 
-/// A child process that is killed and reaped when dropped.
-struct Running(Child);
+/// A child process that is killed and reaped when dropped, unless it was taken.
+struct Running(Option<Child>);
+
+impl Running {
+    /// The child, which is then no longer killed on drop.
+    fn take(&mut self) -> Child {
+        self.0.take().expect("the child is still held")
+    }
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -193,7 +214,7 @@ async fn the_binary_run_connects_to_the_plane_in_runner_yaml() {
         .spawn()
         .unwrap();
     let stderr = child.stderr.take().unwrap();
-    let _running = Running(child);
+    let _running = Running(Some(child));
     let expected = format!("mintswarm-runner: connected to {}", plane.url());
     let found = tokio::task::spawn_blocking(move || {
         let deadline = Instant::now() + BOUND;
@@ -509,4 +530,206 @@ async fn a_hung_call_runs_out_its_timeout_and_is_retried() {
     }
     assert_eq!(session.state(), SessionState::Connecting);
     assert_eq!(session.connections(), 0);
+}
+
+/// A job tools client connected over the Unix socket at `path`.
+async fn tools_client(path: &Path) -> JobToolsServiceClient<Channel> {
+    let path = path.to_owned();
+    let channel = Endpoint::from_static("http://tools.sock")
+        .connect_with_connector(tower::service_fn(move |_: Uri| {
+            let path = path.clone();
+            async move {
+                tokio::net::UnixStream::connect(path)
+                    .await
+                    .map(TokioIo::new)
+            }
+        }))
+        .await
+        .expect("the job tools socket accepts a connection");
+    JobToolsServiceClient::new(channel)
+}
+
+/// The mode bits of `path`, not following a symbolic link.
+fn mode_of(path: &Path) -> u32 {
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777
+}
+
+/// Whether a socket is at `path`.
+fn is_socket(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
+}
+
+#[tokio::test]
+async fn the_tools_socket_is_0600_in_a_0700_run_dir_while_the_daemon_runs() {
+    let (_plane, _tmp, dir, daemon, _log) = connected().await;
+    let socket = dir.join(runner_dir::TOOLS_SOCKET);
+    assert_eq!(daemon.socket(), socket);
+
+    assert!(is_socket(&socket));
+    assert_eq!(mode_of(&socket), 0o600);
+    assert_eq!(mode_of(&dir.join(runner_dir::RUN_DIR)), 0o700);
+    let mut client = tools_client(&socket).await;
+    let status = tokio::time::timeout(BOUND, client.status(StatusRequest {}))
+        .await
+        .expect("Status answers within the bound")
+        .unwrap();
+    assert_eq!(
+        status.into_inner().runner_version,
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_binary_removes_the_socket_on_sigint_and_sigterm_and_exits_cleanly() {
+    let plane = seeded().start().await.unwrap();
+    for signal in [Signal::INT, Signal::TERM] {
+        let (_tmp, dir) = runner_dir(plane.url());
+        let socket = dir.join(runner_dir::TOOLS_SOCKET);
+        let mut child = Command::new(BIN)
+            .arg("run")
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let mut running = Running(Some(child));
+        let ready = format!("mintswarm-runner: running in {}", dir.display());
+        // The reader is kept until the child has exited, so its writes never fail.
+        let reader = tokio::task::spawn_blocking(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => return (reader, false),
+                    Ok(_) if line.trim_end() == ready => return (reader, true),
+                    Ok(_) => {}
+                }
+            }
+        });
+        let (reader, found) = tokio::time::timeout(BOUND, reader)
+            .await
+            .expect("run writes its ready line within the bound")
+            .unwrap();
+        assert!(found, "{signal:?}: run did not write its ready line");
+        assert!(is_socket(&socket), "{signal:?}");
+        assert_eq!(mode_of(&socket), 0o600, "{signal:?}");
+
+        let mut child = running.take();
+        rustix::process::kill_process(Pid::from_child(&child), signal).unwrap();
+        let waited = tokio::task::spawn_blocking(move || {
+            let status = child.wait();
+            (child, status)
+        });
+        let (child, status) = tokio::time::timeout(BOUND, waited)
+            .await
+            .expect("run exits within the bound")
+            .unwrap();
+        drop(Running(Some(child)));
+        drop(reader);
+        let status = status.unwrap();
+        assert!(status.success(), "{signal:?}: {status:?}");
+        assert!(!socket.exists() && !is_socket(&socket), "{signal:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_stale_socket_from_a_killed_daemon_does_not_stop_the_next_start() {
+    let plane = seeded().start().await.unwrap();
+    let (_tmp, dir) = runner_dir(plane.url());
+    let run = dir.join(runner_dir::RUN_DIR);
+    std::fs::DirBuilder::new().mode(0o700).create(&run).unwrap();
+    let socket = dir.join(runner_dir::TOOLS_SOCKET);
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    assert!(is_socket(&socket));
+
+    let (_daemon, _log) = start(&dir);
+    assert_eq!(mode_of(&socket), 0o600);
+    let mut client = tools_client(&socket).await;
+    tokio::time::timeout(BOUND, client.status(StatusRequest {}))
+        .await
+        .expect("Status answers within the bound")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_directory_at_the_socket_path_stops_the_start_and_is_left_in_place() {
+    let plane = seeded().start().await.unwrap();
+    let (_tmp, dir) = runner_dir(plane.url());
+    let socket = dir.join(runner_dir::TOOLS_SOCKET);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&socket)
+        .unwrap();
+
+    let log = Log::default();
+    let error = daemon::start_with(&dir, fast(), log.clone()).unwrap_err();
+    assert!(matches!(error, DaemonError::Socket(_)), "{error:?}");
+    assert!(socket.is_dir());
+    assert!(!log.text().contains("running in"), "{}", log.text());
+}
+
+#[tokio::test]
+async fn project_facts_is_unavailable_before_hello_accepted_and_lists_the_repositories_after() {
+    let url = hung_plane().await;
+    let (_hung_tmp, hung_dir) = runner_dir(&url);
+    let (_hung, _hung_log) = start(&hung_dir);
+    let mut client = tools_client(&hung_dir.join(runner_dir::TOOLS_SOCKET)).await;
+    let error = tokio::time::timeout(BOUND, client.project_facts(ProjectFactsRequest {}))
+        .await
+        .expect("ProjectFacts answers within the bound")
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+
+    let (_plane, _tmp, dir, _daemon, _log) = connected().await;
+    let mut client = tools_client(&dir.join(runner_dir::TOOLS_SOCKET)).await;
+    let facts = tokio::time::timeout(BOUND, client.project_facts(ProjectFactsRequest {}))
+        .await
+        .expect("ProjectFacts answers within the bound")
+        .unwrap()
+        .into_inner();
+    let expected: Vec<LocalRepository> = ["app", "docs"]
+        .into_iter()
+        .map(|key| LocalRepository {
+            repo_key: key.to_owned(),
+            owner_name: format!("o/{key}"),
+            work_branch: "main".to_owned(),
+        })
+        .collect();
+    assert_eq!(facts.repositories, expected);
+}
+
+#[tokio::test]
+async fn status_answers_the_runner_version_and_the_plane_connection() {
+    let url = hung_plane().await;
+    let (_hung_tmp, hung_dir) = runner_dir(&url);
+    let (_hung, _hung_log) = start(&hung_dir);
+    let mut client = tools_client(&hung_dir.join(runner_dir::TOOLS_SOCKET)).await;
+    let status = tokio::time::timeout(BOUND, client.status(StatusRequest {}))
+        .await
+        .expect("Status answers within the bound")
+        .unwrap()
+        .into_inner();
+    assert_eq!(status.runner_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        status.plane_connection(),
+        PlaneConnectionState::Disconnected
+    );
+
+    let (_plane, _tmp, dir, _daemon, _log) = connected().await;
+    let mut client = tools_client(&dir.join(runner_dir::TOOLS_SOCKET)).await;
+    let status = tokio::time::timeout(BOUND, client.status(StatusRequest {}))
+        .await
+        .expect("Status answers within the bound")
+        .unwrap()
+        .into_inner();
+    assert_eq!(status.runner_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(status.plane_connection(), PlaneConnectionState::Connected);
 }
