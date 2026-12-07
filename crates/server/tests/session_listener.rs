@@ -317,11 +317,19 @@ impl Listener {
             .current_dir(dir.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            // Piped, not inherited, so a child outliving its test holds no handle of the runner's.
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .expect("node starts");
         let stdin = child.stdin.take();
+        let stderr = child.stderr.take().expect("a piped stderr");
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr).lines();
+            while let Ok(Some(text)) = reader.next_line().await {
+                eprintln!("listener: {text}");
+            }
+        });
         let stdout = child.stdout.take().expect("a piped stdout");
         let (tx, lines) = mpsc::unbounded_channel();
         tokio::spawn(async move {
