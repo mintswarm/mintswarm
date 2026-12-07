@@ -16,6 +16,7 @@ use mintswarm_domain::ids::PrNumber;
 use mintswarm_domain::retry::{Exhausted, Failure, RetryPolicy};
 use mintswarm_domain::vcs::BranchName;
 
+use crate::labels::{labels_path, post_labels};
 use crate::limit::ContentLimiter;
 use crate::rest::{ClientError, Reply, Rest, check_names, path_segment};
 use crate::retry::{Gate, Landing, Probe};
@@ -147,15 +148,10 @@ impl PullWrites {
         pr: PrNumber,
         labels: &[&str],
     ) -> Result<(), PullWriteError> {
-        let path = format!("/repos/{}/{}/issues/{}/labels", self.owner, self.repo, pr.0);
-        let body = serde_json::json!({ "labels": labels });
+        let path = labels_path(&self.owner, &self.repo, pr.0);
         self.grant().await;
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
-        // Idempotent: adding a label the item already carries leaves it carrying it once.
-        let sent = self
-            .rest
-            .post_idempotent_gated(&path, token, &body, gate)
-            .await;
+        let sent = post_labels(&self.rest, &path, token, labels, gate).await;
         self.success(sent).map(|_| ())
     }
 
@@ -199,34 +195,46 @@ impl PullWrites {
     }
 
     fn success(&self, sent: Result<Reply, Exhausted>) -> Result<Reply, PullWriteError> {
-        let reply = match sent {
-            Ok(reply) => reply,
-            Err(exhausted) => {
-                if let Failure::RateLimited { wait: Some(wait) } = exhausted.last {
-                    self.limiter.pause(wait);
-                }
-                return Err(exhausted.into());
-            }
-        };
-        if reply.status.is_success() {
-            return Ok(reply);
-        }
-        Err(match reply.status {
-            StatusCode::NOT_FOUND => PullWriteError::NotFound {
-                endpoint: reply.endpoint,
-            },
-            StatusCode::FORBIDDEN if !reply.rate_limited => PullWriteError::Refused {
-                endpoint: reply.endpoint,
-            },
-            StatusCode::UNPROCESSABLE_ENTITY => PullWriteError::Unprocessable {
-                endpoint: reply.endpoint,
-            },
-            status => PullWriteError::Status {
-                endpoint: reply.endpoint,
-                status: status.as_u16(),
-            },
-        })
+        pull_write_success(&self.limiter, sent)
     }
+}
+
+/// The reply when it is a success, or a pull request write's error, told by its status alone:
+/// a 404 is [`PullWriteError::NotFound`], a 403 that is not a rate limit
+/// [`PullWriteError::Refused`], a 422 [`PullWriteError::Unprocessable`], and any other failure
+/// [`PullWriteError::Status`]. A rate limit that ended the call with a named wait pauses
+/// `limiter` for that long.
+pub(crate) fn pull_write_success(
+    limiter: &ContentLimiter,
+    sent: Result<Reply, Exhausted>,
+) -> Result<Reply, PullWriteError> {
+    let reply = match sent {
+        Ok(reply) => reply,
+        Err(exhausted) => {
+            if let Failure::RateLimited { wait: Some(wait) } = exhausted.last {
+                limiter.pause(wait);
+            }
+            return Err(exhausted.into());
+        }
+    };
+    if reply.status.is_success() {
+        return Ok(reply);
+    }
+    Err(match reply.status {
+        StatusCode::NOT_FOUND => PullWriteError::NotFound {
+            endpoint: reply.endpoint,
+        },
+        StatusCode::FORBIDDEN if !reply.rate_limited => PullWriteError::Refused {
+            endpoint: reply.endpoint,
+        },
+        StatusCode::UNPROCESSABLE_ENTITY => PullWriteError::Unprocessable {
+            endpoint: reply.endpoint,
+        },
+        status => PullWriteError::Status {
+            endpoint: reply.endpoint,
+            status: status.as_u16(),
+        },
+    })
 }
 
 /// The pull request a create's (or a probe's) reply describes.

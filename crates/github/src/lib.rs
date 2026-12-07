@@ -49,6 +49,12 @@
 //! any request, two artifacts with one name are [`WriteError::DuplicateName`] with nothing
 //! written, and a 403 that is not a rate limit is [`WriteError::Refused`].
 //!
+//! [`LabelWrites`] adds labels to an issue or a pull request and removes one, with a token its
+//! caller passes per call, and returns the item's label names as GitHub answers, with no event
+//! id. [`ReviewWrites`] submits a review pinned to a commit, with a token its caller passes per
+//! call, once: an attempt that may have landed is answered by a probe of the pull request's
+//! reviews, and the review GitHub made is returned with its id.
+//!
 //! [`GitHubReads::read_assignees`] and [`GitHubReads::read_assigned_events`] read an issue's
 //! assignees and its [`AssignedEvent`]s, and [`releasable`] names the assignments the plane's own
 //! logins, or the App one of them acts as, made, keeping those a person made.
@@ -77,6 +83,7 @@ mod fields;
 mod identity;
 mod jwt;
 mod key_store;
+mod labels;
 mod limit;
 mod merges;
 mod pull_writes;
@@ -85,6 +92,7 @@ mod reads;
 mod repo;
 mod rest;
 mod retry;
+mod reviews;
 mod secret;
 mod signature;
 mod status;
@@ -106,6 +114,7 @@ pub use fields::{FieldClient, FieldPass};
 pub use identity::{BEE_CONFIG_VAR, BotIdentity, BotIdentityError, valid_slug};
 pub use jwt::{JWT_BACKDATE_SECS, JWT_LIFETIME_SECS, JwtError, app_jwt};
 pub use key_store::{DEFAULT_TIMEOUT, KeyStoreEnv, KeyStoreError, Tools, read_key};
+pub use labels::LabelWrites;
 pub use limit::{CONTENT_PER_HOUR, CONTENT_PER_MINUTE, ContentLimiter};
 pub use merges::{MergeClient, MergeError};
 pub use mintswarm_domain::retry::{Exhausted, Failure, RetryPolicy};
@@ -119,6 +128,7 @@ pub use reads::{
 pub use repo::{GitHubRepoReads, is_commit_id, is_readable_path};
 pub use rest::ClientError;
 pub use retry::SECONDARY_LIMIT_WAIT;
+pub use reviews::{ReviewEvent, ReviewWrites};
 pub use secret::{SecretBytes, Token};
 pub use signature::{Verdict, WebhookSecret, parse_signature, verify};
 pub use status::{StatusClient, StatusError, StatusPass};
