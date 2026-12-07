@@ -1,0 +1,7 @@
+{
+  "data": {
+    "node": {
+      "__typename": "PullRequestReviewComment"
+    }
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "createdAt": "2026-12-01T10:00:00Z",
+        "lastEditedAt": "2026-12-01T12:00:00Z",
+        "includesCreatedEdit": true,
+        "editor": {
+          "__typename": "User",
+          "login": "ada"
+        },
+        "userContentEdits": {
+          "pageInfo": {
+            "hasNextPage": true,
+            "endCursor": "Y3Vyc29yOnYyOpK5MjAyNi0xMi0wMVQxMTowMDowMFo="
+          },
+          "nodes": [
+            {
+              "editedAt": "2026-12-01T12:00:00Z",
+              "deletedAt": null,
+              "diff": "Adds the gear.\n\nI have read the CLA and I sign it.",
+              "editor": {
+                "__typename": "User",
+                "login": "ada"
+              }
+            },
+            {
+              "editedAt": "2026-12-01T11:00:00Z",
+              "deletedAt": null,
+              "diff": "Adds the gear.\n\n<!-- mintswarm: cla -->",
+              "editor": {
+                "__typename": "Bot",
+                "login": "mintswarm-dev-keeper"
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "total_count": 1,
+  "check_runs": [
+    {
+      "id": 5001,
+      "head_sha": "3333333333333333333333333333333333333333",
+      "node_id": "CR_kwDOExample1",
+      "external_id": "",
+      "url": "https://api.github.com/repos/acme/widgets/check-runs/5001",
+      "html_url": "https://github.com/acme/widgets/runs/5001",
+      "details_url": "https://github.com/apps/mintswarm-dev-keeper",
+      "status": "in_progress",
+      "conclusion": null,
+      "started_at": "2026-12-01T10:05:00Z",
+      "completed_at": null,
+      "output": {
+        "title": "Waiting for signatures",
+        "summary": "@ada has not signed the CLA yet.",
+        "text": null,
+        "annotations_count": 0,
+        "annotations_url": "https://api.github.com/repos/acme/widgets/check-runs/5001/annotations"
+      },
+      "name": "mintswarm/cla",
+      "check_suite": {
+        "id": 6001
+      },
+      "app": {
+        "id": 4001,
+        "slug": "mintswarm-dev-keeper",
+        "name": "mintswarm-dev-keeper"
+      },
+      "pull_requests": [
+        {
+          "number": 7,
+          "head": {
+            "ref": "gear",
+            "sha": "3333333333333333333333333333333333333333"
+          },
+          "base": {
+            "ref": "master",
+            "sha": "0000000000000000000000000000000000000000"
+          }
+        }
+      ]
+    }
+  ]
+}
