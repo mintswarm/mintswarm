@@ -995,3 +995,31 @@ terms:
     kind: "project"
     see: ["memory", "memory pin", "job MCP"]
     refs: ["crates/runner/src/memory/recall.rs"]
+
+  - term: "memory output check"
+    definition: >-
+      The runner's check of a memory before it is written to the memory store: its format, the
+      shape and path of its scope, and a scan for secrets. A memory that fails it is refused
+      with the reason format, scope or secret.
+    kind: "project"
+    see: ["memory", "memory store"]
+    refs: ["crates/runner/src/memory/check.rs"]
+
+  - term: "credential target"
+    definition: >-
+      The place a runner asks a credential for. It is named from the project record and never by
+      URL: a code repository by its repo key, or a single-role place such as the memory store.
+    kind: "project"
+    see: ["repo key", "memory store", "credential intention"]
+    refs: ["docs/architecture/runner-protocol.md"]
+    symbols: ["CredentialTarget"]
+
+  - term: "credential intention"
+    definition: >-
+      What a runner means to do with a requested credential. It fixes the permissions the
+      control plane grants on the credential target: fetch, push one branch to one commit, or
+      open a pull request.
+    kind: "project"
+    see: ["credential target", "fence"]
+    refs: ["docs/architecture/runner-protocol.md"]
+    symbols: ["CredentialBinding"]
