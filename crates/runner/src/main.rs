@@ -36,7 +36,7 @@ use mintswarm_runner::tool::{
     address, artefact, artefact_name, check, commit, corpus, decomposition_floor, fact,
     frontmatter, gate_launch, gate_paths, gate_select, glossary, guideline_pack, job_inputs,
     msw_tracker, msw_vcs, plan_decision, plan_floor, pr, pr_labels, push, readiness, related,
-    render_agents, run_gates, save_output, ship, size,
+    render_agents, run_gates, save_output, ship, size, template,
 };
 
 /// The mintswarm runner
@@ -538,6 +538,19 @@ enum Tool {
     )]
     Check {
         /// The check's name and its arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Render a template of a definitions directory and pack directories over example data and
+    /// print the text, an authoring aid
+    #[command(
+        name = "template",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool template render --definitions DIR [--packs DIR]... \
+                          --template REF --with NAME=FILE... [--path NAME=PATH]... [--strict]"
+    )]
+    Template {
+        /// `render ...`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -1132,6 +1145,15 @@ fn main() -> ExitCode {
         Command::Tool(Tool::Check { .. }) => {
             let (argv, cwd) = or_exit!(path_only("check"));
             check::run(
+                &argv,
+                &cwd,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::Template { .. }) => {
+            let (argv, cwd) = or_exit!(path_only("template"));
+            template::run(
                 &argv,
                 &cwd,
                 &mut io::stdout().lock(),
