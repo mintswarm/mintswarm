@@ -1,9 +1,12 @@
 //! The runner directory, design §12: the binary's work directory, `--work-dir` or else the
 //! directory it is started in, which holds its `runner.yaml`, its store, the service file that
-//! starts it and its project's tracker corpus
+//! starts it, its project's tracker corpus
 //! ([`crate::corpus::OWNED_ENTRIES`]: `corpus.sqlite` with its `-wal` and `-shm` files,
-//! `corpus.lock` and `models`), and nothing else. `runner.yaml`'s `embedding_model_dir` names
-//! the directory holding the embedding model files ([`crate::corpus::embed::model_dir`]).
+//! `corpus.lock` and `models`) and the daemon's run directory `run/` (mode 0700), which holds
+//! the job tools socket `run/tools.sock` and the job records `run/jobs/`, and nothing else.
+//! `runner.yaml`'s `embedding_model_dir` names the directory holding the embedding model files
+//! ([`crate::corpus::embed::model_dir`]), and its `plane_address` the plane the daemon connects
+//! to.
 //!
 //! A runner serves exactly one project, the one its registration ties it to, so its directory
 //! holds one corpus and names no project in its files. To serve several projects from one
@@ -17,8 +20,9 @@
 use std::ffi::OsStr;
 use std::fs::{OpenOptions, Permissions};
 use std::io::Write;
+use std::net::IpAddr;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use mintswarm_config::{RunnerConfig, load_runner_config};
@@ -33,9 +37,21 @@ pub const RUNNER_YAML: &str = "runner.yaml";
 /// What [`claim`] writes to a new `runner.yaml`: every key at its default.
 const RUNNER_YAML_TEXT: &str = "\
 # The mintswarm runner config of this runner directory.
-# Every key is optional; a key that is absent takes its default.
+# Every key is optional; a key that is absent takes its default. `run` and
+# `add-service` need plane_address, the URL of the plane the runner connects to.
 {}
 ";
+
+/// The daemon's run directory, at the top of the runner directory: mode 0700, holding the job
+/// tools socket [`TOOLS_SOCKET`] and the job records `run/jobs/`.
+pub const RUN_DIR: &str = "run";
+
+/// The job tools socket, relative to the runner directory.
+pub const TOOLS_SOCKET: &str = "run/tools.sock";
+
+/// The longest path, in bytes, a Unix socket can be bound at on every supported host: macOS's
+/// `sun_path` holds 104 bytes with the terminating NUL.
+pub const MAX_SOCKET_PATH: usize = 103;
 
 /// The start of a service file name and of a launchd `Label`.
 const SERVICE_PREFIX: &str = "mintswarm-runner-";
@@ -66,6 +82,31 @@ pub enum RunnerDirError {
     /// `runner.yaml` is not a valid runner config.
     #[error("{RUNNER_YAML}: {0}")]
     Config(mintswarm_config::Error),
+    /// `run` or `add-service` in a directory whose `runner.yaml` has no `plane_address`.
+    #[error(
+        "{RUNNER_YAML} has no {key}: the runner needs the URL of the plane it connects to",
+        key = RunnerConfig::PLANE_ADDRESS
+    )]
+    NoPlaneAddress,
+    /// `runner.yaml`'s `plane_address` is one this build cannot connect to.
+    #[error("{RUNNER_YAML}: {key} {address}: {reason}", key = RunnerConfig::PLANE_ADDRESS)]
+    PlaneAddress {
+        /// The address as written.
+        address: String,
+        /// Why the runner cannot connect to it.
+        reason: &'static str,
+    },
+    /// The job tools socket's path is longer than [`MAX_SOCKET_PATH`] bytes.
+    #[error(
+        "the job tools socket path {} is {} bytes, over the {MAX_SOCKET_PATH} a Unix socket can \
+         be bound at; move the runner directory to a shorter path",
+        .0.display(),
+        .0.as_os_str().len()
+    )]
+    SocketPathTooLong(PathBuf),
+    /// `run` is not a directory: a symbolic link or another kind of file.
+    #[error("{} is not a directory; remove it and start the runner again", .0.display())]
+    RunNotDirectory(PathBuf),
     /// The store refused the directory, for example for its mode or its lock.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -133,13 +174,15 @@ impl ServiceKind {
 }
 
 /// Whether a runner owns the top-level entry `name`: one of the store's entries, one of the
-/// corpus's, `runner.yaml`, or a service file `mintswarm-runner-<12 hex digits>.service` or
-/// `.plist`.
+/// corpus's, `runner.yaml`, the run directory `run/` (with the job tools socket `run/tools.sock`
+/// and the job records `run/jobs/`), or a service file `mintswarm-runner-<12 hex
+/// digits>.service` or `.plist`.
 pub fn is_owned(name: &OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
     name == RUNNER_YAML
+        || name == RUN_DIR
         || store::owned_entries().any(|owned| owned == name)
         || corpus::OWNED_ENTRIES.contains(&name)
         || is_service(name)
@@ -211,23 +254,99 @@ pub fn read_config(dir: &Path) -> Result<RunnerConfig, RunnerDirError> {
     load_runner_config(&text).map_err(RunnerDirError::Config)
 }
 
+/// Check that the runner in `dir` can start with `config`, without touching anything:
+///
+/// 1. `plane_address` is set, or [`RunnerDirError::NoPlaneAddress`];
+/// 2. it is not an `https` address, as this build has no TLS, or [`RunnerDirError::PlaneAddress`];
+/// 3. a plain `http` address names a loopback host, so that no token crosses the network
+///    unencrypted, or [`RunnerDirError::PlaneAddress`];
+/// 4. the job tools socket's absolute path, [`TOOLS_SOCKET`] under `dir`, is at most
+///    [`MAX_SOCKET_PATH`] bytes, or [`RunnerDirError::SocketPathTooLong`].
+pub fn check_start(dir: &Path, config: &RunnerConfig) -> Result<(), RunnerDirError> {
+    let address = config
+        .plane_address()
+        .ok_or(RunnerDirError::NoPlaneAddress)?;
+    let refused = |reason| RunnerDirError::PlaneAddress {
+        address: address.to_owned(),
+        reason,
+    };
+    if address.starts_with("https://") {
+        return Err(refused(
+            "this build has no TLS, so it connects only over plain http",
+        ));
+    }
+    let uri: tonic::codegen::http::Uri =
+        address.parse().map_err(|_| refused("is not a valid URL"))?;
+    if !uri.host().is_some_and(is_loopback) {
+        return Err(refused(
+            "plain http is allowed only to a loopback host, so tokens never cross the network \
+             unencrypted",
+        ));
+    }
+    let dir = std::path::absolute(dir).map_err(io(dir, "cannot resolve"))?;
+    let socket = dir.join(TOOLS_SOCKET);
+    if socket.as_os_str().len() > MAX_SOCKET_PATH {
+        return Err(RunnerDirError::SocketPathTooLong(socket));
+    }
+    Ok(())
+}
+
+/// Whether the URL host `host` is a loopback host: `localhost`, or a loopback IP address, an
+/// IPv6 one in brackets.
+fn is_loopback(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Open the runner directory `dir` to run in it: `mintswarm-runner run`.
 ///
 /// It fails with [`RunnerDirError::NotJoined`] before touching anything when `dir` has no
-/// `runner.yaml`, and with [`RunnerDirError::Config`] when that is not a valid runner config.
-/// It then opens the store, which refuses a directory of another mode than 0700 and one whose
-/// lock another runner holds; the lock is held while the returned [`Store`] lives. The outbox is
-/// suppressed, as there is no connection to the plane yet.
+/// `runner.yaml`, with [`RunnerDirError::Config`] when that is not a valid runner config, and
+/// with the errors of [`check_start`] when the runner cannot start with it. It then opens the
+/// store, which refuses a directory of another mode than 0700 and one whose lock another runner
+/// holds; the lock is held while the returned [`Store`] lives. Last, it makes the run directory
+/// [`RUN_DIR`] a directory of mode 0700, refusing a symbolic link or another kind of file there
+/// with [`RunnerDirError::RunNotDirectory`]. The outbox stays suppressed, as the daemon uploads
+/// no events yet.
 pub fn open(dir: &Path) -> Result<(RunnerConfig, Store), RunnerDirError> {
     let config = read_config(dir)?;
+    check_start(dir, &config)?;
     let store = Store::open(dir, SystemClock, OutboxMode::Suppressed)?;
+    make_run_dir(dir)?;
     Ok((config, store))
+}
+
+/// Make `dir`'s run directory a directory of mode 0700: create it when it is missing and set the
+/// mode of one that exists. A symbolic link or another kind of file there is refused, and left
+/// as it is.
+fn make_run_dir(dir: &Path) -> Result<(), RunnerDirError> {
+    let run = dir.join(RUN_DIR);
+    match std::fs::symlink_metadata(&run) {
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(_) => return Err(RunnerDirError::RunNotDirectory(run)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&run)
+                .map_err(io(&run, "cannot create"))?;
+        }
+        Err(err) => return Err(io(&run, "cannot read")(err)),
+    }
+    std::fs::set_permissions(&run, Permissions::from_mode(0o700))
+        .map_err(io(&run, "cannot set the mode of"))
 }
 
 /// Check that `dir` is a runner directory that [`open`] would open, without taking its lock or
 /// changing anything: a runner may be running in it.
 pub fn check_service_dir(dir: &Path) -> Result<RunnerConfig, RunnerDirError> {
     let config = read_config(dir)?;
+    check_start(dir, &config)?;
     store::check_root(dir)?;
     Ok(config)
 }

@@ -199,7 +199,7 @@ fn a_dangling_key_leaves_the_runner_directory_usable() {
     runner_dir::claim(dir.path()).unwrap();
     fs::write(
         dir.path().join("runner.yaml"),
-        "embedding_model_dir: models/no-such-model\n",
+        "embedding_model_dir: models/no-such-model\nplane_address: http://127.0.0.1:9\n",
     )
     .unwrap();
     let config = runner_dir::check_service_dir(dir.path()).unwrap();
