@@ -31,8 +31,9 @@ tar = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 # `sync` and `macros` for the daemon's session client in `src/daemon`: its supervisor task's
-# `select!` loop, its `watch` facts and its `oneshot` credential answers.
-tokio = { workspace = true, features = ["rt", "time", "net", "sync", "macros"] }
+# `select!` loop, its `watch` facts and its `oneshot` credential answers. `signal` for
+# `main.rs::run`, which stops the daemon on SIGINT and SIGTERM and removes its socket.
+tokio = { workspace = true, features = ["rt", "time", "net", "sync", "macros", "signal"] }
 # The `Connect` stream of the daemon's session client in `src/daemon`: tonic's channel, and
 # `tokio-stream` for the outbound request stream.
 tokio-stream = { workspace = true }
@@ -57,6 +58,10 @@ mintswarm-github = { path = "../github", features = ["test-fixtures"] }
 # The saved landing pages, for `tests/landing_facts.rs`.
 mintswarm-rules = { path = "../rules", features = ["test-fixtures"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
+# The Unix socket client of the job tools service in `tests/daemon.rs`: tonic's connector over a
+# `tokio::net::UnixStream`.
+hyper-util = { workspace = true }
+tower = { workspace = true }
 
 [lints]
 workspace = true
