@@ -462,7 +462,8 @@ fn map_pull(body: &Value, endpoint: &str) -> Result<PullDetail, ReadError> {
     })
 }
 
-fn map_review(body: &Value, endpoint: &str) -> Result<Review, ReadError> {
+/// The review a list entry or a submission's reply describes.
+pub(crate) fn map_review(body: &Value, endpoint: &str) -> Result<Review, ReadError> {
     Ok(Review {
         id: u64_at(body, "id", endpoint)?,
         author: login_at(body, "user", endpoint)?,

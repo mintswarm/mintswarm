@@ -311,7 +311,10 @@ impl IssueWrites {
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
         // Idempotent: removing a login no longer assigned leaves the assignees as they are, so a
         // retried attempt removes nothing a landed one did not.
-        let sent = self.rest.delete_gated(&path, token, &body, gate).await;
+        let sent = self
+            .rest
+            .delete_gated(&path, token, Some(&body), gate)
+            .await;
         assignees_of(&self.success(sent)?)
     }
 
@@ -543,33 +546,9 @@ impl IssueWrites {
         }
     }
 
-    /// The reply when it is a success, or the write's error. A rate limit that ended the call
-    /// with a named wait pauses the limiter for that long.
+    /// The reply when it is a success, or the write's error, as [`write_success`] reads it.
     fn success(&self, sent: Result<Reply, Exhausted>) -> Result<Reply, WriteError> {
-        let reply = match sent {
-            Ok(reply) => reply,
-            Err(exhausted) => {
-                if let Failure::RateLimited { wait: Some(wait) } = exhausted.last {
-                    self.limiter.pause(wait);
-                }
-                return Err(exhausted.into());
-            }
-        };
-        if reply.status.is_success() {
-            return Ok(reply);
-        }
-        Err(match reply.status {
-            StatusCode::NOT_FOUND => WriteError::NotFound {
-                endpoint: reply.endpoint,
-            },
-            StatusCode::FORBIDDEN if !reply.rate_limited => WriteError::Refused {
-                endpoint: reply.endpoint,
-            },
-            status => WriteError::Status {
-                endpoint: reply.endpoint,
-                status: status.as_u16(),
-            },
-        })
+        write_success(&self.limiter, sent)
     }
 
     /// Waits until the limiter grants one request.
@@ -594,6 +573,40 @@ impl IssueWrites {
     fn assignees_path(&self, issue: IssueNumber) -> String {
         format!("{}/issues/{}/assignees", self.repo_path(), issue.0)
     }
+}
+
+/// The reply when it is a success, or an issue write's error, told by its status alone: a 404
+/// is [`WriteError::NotFound`], a 403 that is not a rate limit [`WriteError::Refused`], and any
+/// other failure [`WriteError::Status`]. A rate limit that ended the call with a named wait
+/// pauses `limiter` for that long.
+pub(crate) fn write_success(
+    limiter: &ContentLimiter,
+    sent: Result<Reply, Exhausted>,
+) -> Result<Reply, WriteError> {
+    let reply = match sent {
+        Ok(reply) => reply,
+        Err(exhausted) => {
+            if let Failure::RateLimited { wait: Some(wait) } = exhausted.last {
+                limiter.pause(wait);
+            }
+            return Err(exhausted.into());
+        }
+    };
+    if reply.status.is_success() {
+        return Ok(reply);
+    }
+    Err(match reply.status {
+        StatusCode::NOT_FOUND => WriteError::NotFound {
+            endpoint: reply.endpoint,
+        },
+        StatusCode::FORBIDDEN if !reply.rate_limited => WriteError::Refused {
+            endpoint: reply.endpoint,
+        },
+        status => WriteError::Status {
+            endpoint: reply.endpoint,
+            status: status.as_u16(),
+        },
+    })
 }
 
 /// Refuses an artifact name that is empty or blank, or holds a colon or a comma.

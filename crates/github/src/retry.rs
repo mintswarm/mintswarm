@@ -226,22 +226,22 @@ impl<T: Transport> Retrying<T> {
         self.run(&request, Class::Idempotent).await
     }
 
-    /// A DELETE with a JSON body that changes content and leaves GitHub as one success would
-    /// however often it is repeated, such as removing assignees. `gate` is awaited before every
-    /// attempt after the first, as a create's is. Each caller says next to the call why
-    /// repeating is safe.
+    /// A DELETE that changes content and leaves GitHub as one success would however often it
+    /// is repeated, with an optional JSON body: removing assignees sends one, removing a label
+    /// sends none. `gate` is awaited before every attempt after the first, as a create's is.
+    /// Each caller says next to the call why repeating is safe.
     pub async fn delete_gated<'a>(
         &self,
         path: &str,
         token: &Token,
-        body: &Value,
+        body: Option<&Value>,
         gate: Gate<'a>,
     ) -> Result<Reply, Exhausted> {
         let request = Request {
             method: Method::DELETE,
             path,
             token,
-            body: Some(body),
+            body,
             if_none_match: None,
         };
         self.run(&request, Class::Gated(gate)).await
@@ -1078,7 +1078,7 @@ mod tests {
                     .post_idempotent_gated("/x", &token(), &body, gate)
                     .await
             } else if method == Method::DELETE {
-                layer.delete_gated("/x", &token(), &body, gate).await
+                layer.delete_gated("/x", &token(), Some(&body), gate).await
             } else {
                 layer.patch("/x", &token(), &body, gate).await
             }
