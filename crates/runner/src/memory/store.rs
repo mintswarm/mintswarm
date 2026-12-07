@@ -7,9 +7,14 @@
 //! job is pinned to comes from a finished fetch. Reads and recall work on a full revision, which
 //! never changes, and take no lock.
 //!
+//! The clone also holds the save lock, which serialises the saves' commit and bundle step
+//! ([`super::save`]), and lends the save its git store and log.
+//!
 //! The clone writes one line to its log for each recall, with the query and the sha256 of every
-//! memory returned, and one for each file under `memories/` it skips, with the path and a fixed
-//! class. No line names a token or a memory's content.
+//! memory returned, one for each file under `memories/` it skips, with the path and a fixed
+//! class, and one for each save that pushed its branch, with the path, the file's sha256, the
+//! branch and the pull request's number, or the failure that left no pull request open. No line
+//! names a token or a memory's content.
 
 use std::io::Write;
 use std::path::Path;
@@ -22,6 +27,8 @@ use mintswarm_domain::plane::{
 use mintswarm_domain::probe::ProbeResult;
 use mintswarm_domain::vcs::{RefOrId, Remote, Vcs};
 
+#[cfg(test)]
+use super::save::SaveHook;
 use super::{MEMORIES_ROOT, Memory, MemoryParseError, Scope, parse, recall, scope_path_matches};
 use crate::corpus::stored::sha256_hex;
 use crate::daemon::session::{CredentialError, Session};
@@ -75,6 +82,9 @@ pub struct StoreClone {
     git: Arc<GitStore>,
     log: Mutex<Box<dyn Write + Send>>,
     fetching: Arc<tokio::sync::Mutex<()>>,
+    saving: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    save_hook: Mutex<Option<SaveHook>>,
 }
 
 impl std::fmt::Debug for StoreClone {
@@ -108,7 +118,65 @@ impl StoreClone {
             git: Arc::new(store),
             log: Mutex::new(Box::new(log)),
             fetching: Arc::new(tokio::sync::Mutex::new(())),
+            saving: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            save_hook: Mutex::new(None),
         })
+    }
+
+    /// The clone's git store, shared with the save's blocking tasks.
+    pub(crate) fn git(&self) -> Arc<GitStore> {
+        Arc::clone(&self.git)
+    }
+
+    /// The save lock, held over a save's commit and bundle step until its git ends.
+    pub(crate) async fn save_lock(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.saving).lock_owned().await
+    }
+
+    /// Pauses the next save's commit and bundle task as `hook` says.
+    #[cfg(test)]
+    pub(crate) fn set_save_hook(&self, hook: SaveHook) {
+        *self
+            .save_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+    }
+
+    /// The save hook set for the next save, taken.
+    #[cfg(test)]
+    pub(crate) fn take_save_hook(&self) -> Option<SaveHook> {
+        self.save_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// The memory store's location the session's facts name.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreCloneError::NotConnected`] before the session has facts, and
+    /// [`StoreCloneError::NoMemoryStore`] when they name no memory store.
+    pub(crate) fn location(
+        &self,
+        session: &Session,
+    ) -> Result<MemoryStoreLocation, StoreCloneError> {
+        let facts = session.facts().ok_or(StoreCloneError::NotConnected)?;
+        Ok(MemoryStoreLocation::from(
+            facts
+                .memory_store
+                .as_ref()
+                .ok_or(StoreCloneError::NoMemoryStore)?,
+        ))
+    }
+
+    /// The remote the clone fetches from and the save pushes to, at `location`.
+    pub(crate) fn remote(location: &MemoryStoreLocation) -> Remote {
+        Remote {
+            name: REMOTE_NAME.to_owned(),
+            url: location.remote.clone(),
+        }
     }
 
     /// The clone's git store, while no fetch has shared it.
@@ -130,13 +198,7 @@ impl StoreClone {
     /// [`StoreCloneError::Git`] or [`StoreCloneError::Join`] when the fetch fails.
     pub async fn fetch(&self, session: &Session) -> Result<RevId, StoreCloneError> {
         let guard = Arc::clone(&self.fetching).lock_owned().await;
-        let facts = session.facts().ok_or(StoreCloneError::NotConnected)?;
-        let location = MemoryStoreLocation::from(
-            facts
-                .memory_store
-                .as_ref()
-                .ok_or(StoreCloneError::NoMemoryStore)?,
-        );
+        let location = self.location(session)?;
         let credential = session
             .credential(&CredentialRequest {
                 target: CredentialTarget::MemoryStore,
@@ -146,10 +208,7 @@ impl StoreClone {
             .await
             .map_err(StoreCloneError::Credential)?;
         let git = Arc::clone(&self.git);
-        let remote = Remote {
-            name: REMOTE_NAME.to_owned(),
-            url: location.remote,
-        };
+        let remote = Self::remote(&location);
         let wants = [RefOrId::Ref(format!("refs/heads/{}", location.branch))];
         let fetched = tokio::task::spawn_blocking(move || {
             let report = git.fetch(&remote, &wants, Some(&credential));
@@ -276,7 +335,7 @@ impl StoreClone {
     }
 
     /// Writes one log line.
-    fn log(&self, line: std::fmt::Arguments<'_>) {
+    pub(crate) fn log(&self, line: std::fmt::Arguments<'_>) {
         let mut log = self
             .log
             .lock()
