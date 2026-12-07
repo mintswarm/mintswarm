@@ -1,5 +1,5 @@
 //! `msw-vcs`, the read tool through which stages read the job's history, and
-//! `mintswarm-runner tool msw-vcs`, the same CLI over the working directory's repository.
+//! `mintswarm-runner tool msw-vcs`, the same CLI over the worktree's repository.
 //!
 //! One request pipeline serves both the tool mode and the per-attempt server of
 //! [`crate::exec::tools`]: [`args::parse`], then the job's set-up ([`JobScope`]), then
@@ -32,7 +32,7 @@ pub const VCS_JSON: &str = ".mintswarm/job/inputs/vcs.json";
 /// A job set-up error: exit code 4, or 5 when the VCS failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Setup {
-    /// The working directory is not in a repository.
+    /// The worktree is not in a repository.
     NotInRepository,
     /// The shim's job input is missing.
     MissingInput,
@@ -222,13 +222,13 @@ where
     Ok(format::tree(under))
 }
 
-/// `mintswarm-runner tool msw-vcs`: the CLI over the repository whose working tree holds `cwd`,
-/// with the job's base from its `.mintswarm/job/inputs/vcs.json` and its head at `HEAD`, set up
+/// `mintswarm-runner tool msw-vcs`: the CLI over the repository whose working tree holds the
+/// job's worktree `worktree`, with the job's base from its `.mintswarm/job/inputs/vcs.json` and its head at `HEAD`, set up
 /// in the shim's order. Writes the output or the one error line and returns the exit code.
-pub fn run(argv: &[OsString], cwd: &Path, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+pub fn run(argv: &[OsString], worktree: &Path, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     let argv: Vec<Vec<u8>> = argv.iter().cloned().map(OsString::into_vec).collect();
     let result = args::parse(&argv).and_then(|request| {
-        let checkout = match GitStore::open_checkout(cwd) {
+        let checkout = match GitStore::open_checkout(worktree) {
             Ok(checkout) => checkout,
             Err(GitError::NotInRepository(_)) => return Err(Setup::NotInRepository.fail()),
             Err(error) => return Err(failure(&error)),

@@ -400,6 +400,7 @@ pub(crate) fn block_keys(stage: Stage) -> &'static [&'static str] {
             "report",
             "format",
         ],
+        Stage::MergeTriage => &["agent"],
         Stage::Review => &["agent", "max_rounds", "dependencies"],
         Stage::Landing => &[
             "agent",
@@ -1017,7 +1018,7 @@ pub(crate) fn check_tracker(
 
 /// `tracker.kinds`, built into a [`Kinds`]. A missing `source` reads as `issue_types`; a missing
 /// kind entry leaves that kind unmapped.
-fn check_kinds(value: &Value, path: &Path) -> Result<Kinds, Error> {
+pub(crate) fn check_kinds(value: &Value, path: &Path) -> Result<Kinds, Error> {
     let map = mapping(value, path)?;
     known(map, path, &["source", "design", "plan", "implementation"])?;
     let labels = match map.get("source") {

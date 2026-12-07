@@ -103,8 +103,11 @@ Globs match as in the plan floor; tracked paths are every ls-tree entry.
                                             a path or a shell builtin, or a
                                             tool a script the gates run is
                                             known to need (pnpm for
-                                            .mintswarm/dogfood/web-install.sh),
-                                            is not found on PATH (only the
+                                            .mintswarm/dogfood/web-install.sh;
+                                            cargo, cargo-sweep and
+                                            cargo-nextest for the Makefile a
+                                            make -f reads), is not found on
+                                            PATH (only the
                                             name is printed)
   gates               tests-gated *         a test file is not a word of any
                                             gate command (shlex words, a
@@ -206,7 +209,8 @@ A readable simple command fails gate-scripts-named when:
   stdbuf, xargs, sudo, doas, su, setsid, flock, watch, parallel, chroot,
   ionice, taskset, caffeinate, unbuffer, script, nsenter, unshare, npx,
   bunx), find with -exec, -execdir, -ok or -okdir, a task runner (make,
-  gmake, just, yarn, pnpm, rake, tox, nox, invoke), or npm run, run-script,
+  gmake, just, yarn, pnpm, rake, tox, nox, invoke, make and gmake other
+  than in the form below), or npm run, run-script,
   exec, x, test, t, start, restart or stop, bun run or x, uv, poetry, pdm,
   hatch or pipenv run, or bundle exec;
 - it runs an interpreter the reader does not model: a versioned name such
@@ -233,6 +237,14 @@ A readable simple command fails gate-scripts-named when:
   web/Node_modules) is not seen; and files tracked inside DIR/node_modules
   (added with `git add -f`, say) are not rejected, although whether pnpm
   replaces them before the binary runs depends on its up-to-date check.
+
+make or gmake runs tracked code only as `make -f FILE GOAL [-- WORD...]`:
+FILE is a tracked regular file (else make runs an untracked file), GOAL
+does not start with `-`, the word after GOAL, if any, is exactly `--`, and
+no word, before or after the `--`, holds `=`, which make would read as a
+variable. Words after the `--`, such as `-f`, `-C` or `-e`, are goals make
+never reads as options. Any other make, bare make included, runs what an
+untracked recipe says.
 
 `pnpm install` stays unreadable as a task runner: it runs a .pnpmfile.cjs,
 lifecycle scripts of package.json files the floors do not protect and
@@ -362,6 +374,8 @@ WRAPPERS = frozenset(
 )
 FIND_EXEC = ("-exec", "-execdir", "-ok", "-okdir")
 TASK_RUNNERS = frozenset("make gmake just yarn pnpm rake tox nox invoke".split())
+# The task runners that run tracked code in the one form make_problem reads.
+MAKES = ("make", "gmake")
 SUBCOMMAND_RUNNERS = {
     "npm": ("run", "run-script", "exec", "x", "test", "t", "start", "restart", "stop"),
     "bun": ("run", "x"),
@@ -381,7 +395,10 @@ RESERVED = frozenset("if then else elif fi do done while until".split())
 CD = "cd"
 LOCKFILES = ("pnpm-lock.yaml", "package-lock.json")
 # Tools a tracked script run by a gate needs that no gate names as a command word, so gate-tools checks them too.
-SCRIPT_TOOLS = {".mintswarm/dogfood/web-install.sh": ("pnpm",)}
+SCRIPT_TOOLS = {
+    ".mintswarm/dogfood/web-install.sh": ("pnpm",),
+    "Makefile": ("cargo", "cargo-sweep", "cargo-nextest"),
+}
 # Every bash builtin and keyword; outside ALLOWED_BUILTINS, and apart from the prefixes, source and `.`, unreadable.
 BUILTINS = frozenset(
     """
@@ -929,6 +946,35 @@ def locked_binary_problem(path: str, blobs: set, directories: set) -> str:
     return ""
 
 
+def make_problem(words: list, regular: set, blobs: set, cwd: str = "") -> str:
+    """Why a make command runs code that no tracked regular file it names holds, or empty: make runs tracked code
+    only as `make -f FILE GOAL [-- WORD...]` with no word holding `=`."""
+    first = words[0]
+    if len(words) < 2 or words[1] != "-f":
+        return f"it runs {first}, which runs what an untracked recipe says"
+    form = (
+        f"it runs {first} other than as {first} -f FILE GOAL [-- WORD...] with no word holding =, "
+        "so it may run what an untracked recipe says"
+    )
+    if any("=" in word for word in words) or len(words) < 3:
+        return form
+    problem = tracked_problem(words[2], regular, blobs, cwd)
+    if problem:
+        return f"{first} runs {problem}"
+    if len(words) < 4 or words[3].startswith("-"):
+        return form
+    if len(words) > 4 and words[4] != "--":
+        return form
+    return ""
+
+
+def make_file(words: list) -> str:
+    """The file a make command reads its recipes from, FILE of `make -f FILE ...`, or empty."""
+    if len(words) > 2 and words[0] in MAKES and words[1] == "-f":
+        return words[2]
+    return ""
+
+
 def script_problem(words: list, regular: set, blobs: set, cwd: str = "", directories: set = frozenset({""})) -> str:
     """Why a readable simple command, run in the directory cwd, runs code that no tracked regular file it names
     holds, or empty."""
@@ -944,6 +990,8 @@ def script_problem(words: list, regular: set, blobs: set, cwd: str = "", directo
         return ""
     if first in WRAPPERS or (first == "find" and any(w in FIND_EXEC for w in words[1:])):
         return f"it runs {first}, which runs another command the check does not follow"
+    if first in MAKES:
+        return make_problem(words, regular, blobs, cwd)
     if first in TASK_RUNNERS or (len(words) > 1 and words[1] in SUBCOMMAND_RUNNERS.get(first, ())):
         return f"it runs {first}, which runs what an untracked recipe says"
     if first in UNMODELLED or VERSIONED.fullmatch(first):
@@ -1290,6 +1338,8 @@ def gate_tools(ref: Ref) -> tuple:
             first = words[0]
             if first in INTERPRETERS:
                 tools += [tool for tool in SCRIPT_TOOLS.get(resolved(words[1], cwd), ()) if tool not in tools]
+            if make_file(words):
+                tools += [tool for tool in SCRIPT_TOOLS.get(resolved(make_file(words), cwd), ()) if tool not in tools]
             if "/" in first:
                 tools += [tool for tool in SCRIPT_TOOLS.get(resolved(first, cwd), ()) if tool not in tools]
             if "/" in first or first in ALLOWED_BUILTINS or first in ("source", ".", CD) or first in tools:

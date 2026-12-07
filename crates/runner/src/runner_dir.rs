@@ -1,5 +1,6 @@
-//! The runner directory, design §12: the directory a runner is started in, which holds its
-//! `runner.yaml`, its store, the service file that starts it and its project's tracker corpus
+//! The runner directory, design §12: the binary's work directory, `--work-dir` or else the
+//! directory it is started in, which holds its `runner.yaml`, its store, the service file that
+//! starts it and its project's tracker corpus
 //! ([`crate::corpus::OWNED_ENTRIES`]: `corpus.sqlite` with its `-wal` and `-shm` files,
 //! `corpus.lock` and `models`), and nothing else. `runner.yaml`'s `embedding_model_dir` names
 //! the directory holding the embedding model files ([`crate::corpus::embed::model_dir`]).
@@ -11,7 +12,7 @@
 //! [`claim`] makes a directory a runner directory (`mintswarm-runner join`), [`open`] opens one
 //! to run in it (`mintswarm-runner run`), and [`add_service`] writes the systemd unit or launchd
 //! plist that runs it (`mintswarm-runner add-service`). None of them reads the environment: the
-//! caller passes the directory, which the binary takes from its working directory.
+//! caller passes the directory, which the binary takes from its work directory.
 
 use std::ffi::OsStr;
 use std::fs::{OpenOptions, Permissions};

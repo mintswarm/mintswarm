@@ -145,14 +145,15 @@ Facts: after the merge, its last tracker write, and only outside --dry-run and
 --glossary, it records the merge in the fact journal
 (docs/architecture/metrics.md, "Who records what") through the seam: the
 command is $MSW_RUST_BIN tool fact ... when MSW_RUST_BIN is set, and bash
-../runner-at-base.sh fact ... otherwise, run in the current directory with the
-keeper's token as MSW_TOKEN in its environment only. It runs, in order:
+../runner-at-base.sh fact ... otherwise, run in the current directory, the
+checkout both calls name with --worktree ., with the keeper's token as
+MSW_TOKEN in its environment only. It runs, in order:
 
-- fact append --repo mintswarm/mintswarm --issue N --base COMMIT, COMMIT the
+- fact --worktree . append --repo mintswarm/mintswarm --issue N --base COMMIT, COMMIT the
   commit --base names, with a pr_merged fact at the PR's merged_at:
   mintswarm.pr.number the PR and mintswarm.pr.authored_by factory, the head
   being a mintswarm/* branch;
-- when a line of the PR body is exactly Closes #N, fact root --repo
+- when a line of the PR body is exactly Closes #N, fact --worktree . root --repo
   mintswarm/mintswarm --issue N --base COMMIT --outcome merged --landed-by PR
   --end MERGED_AT --require-kind implementation, the item root of an
   implementation issue; a Refs #N PR leaves its issue open and records none.
@@ -752,7 +753,7 @@ def merge(keeper: Keeper, pr: int, sha: str, title: str) -> dict:
 
 
 def fact_command(args: list) -> list:
-    """The seam: $MSW_RUST_BIN tool fact ARGS when MSW_RUST_BIN is set, else runner-at-base.sh fact ARGS."""
+    """The seam: `$MSW_RUST_BIN tool fact ...` with ARGS when MSW_RUST_BIN is set, else `runner-at-base.sh fact ...`."""
     rust = os.environ.get("MSW_RUST_BIN")
     if rust:
         return [rust, "tool", "fact"] + args
@@ -806,7 +807,10 @@ def record_merge(keeper: Keeper, issue: int, base: str, merged: dict) -> bool:
     recorded = True
     for args in calls:
         try:
-            done = subprocess.run(fact_command(args), env=keeper.env, capture_output=True, text=True)
+            # both read the issue at a commit of this checkout, the job's worktree of the call
+            done = subprocess.run(
+                fact_command(["--worktree", "."] + args), env=keeper.env, capture_output=True, text=True
+            )
         except OSError as err:
             print(f"land.py: fact not recorded: {args[0]}: {err}", file=sys.stderr)
             recorded = False

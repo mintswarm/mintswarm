@@ -503,8 +503,7 @@ fn search_overflow_is_not_counted() {
 
 // Rendering.
 
-const CLOSING_0: &str =
-    "Rows left out: 0; run msw-tracker search or msw-tracker view N to see them.\n";
+const CLOSING_0: &str = "Rows left out: 0; search or view the tracker corpus to see them.\n";
 
 fn corpus_row(tracker: &str, number: u64, row_facts: RowFacts) -> Row {
     Row {
@@ -559,7 +558,7 @@ fn single_tracker_table() {
         render_seed(&single(rows, 3)),
         "| # | Type | State | Title |\n| --- | --- | --- | --- |\n\
          | 7 | implementation | open | First |\n\
-         \nRows left out: 3; run msw-tracker search or msw-tracker view N to see them.\n"
+         \nRows left out: 3; search or view the tracker corpus to see them.\n"
     );
 }
 
@@ -692,7 +691,8 @@ fn rendered_count_matches_the_seed() {
     let mut case = Case::new(issue());
     case.sub_issues = (1..=27).map(main).collect();
     let seed = case.seed(&Corpus::default().open(1..=27));
-    assert!(render_seed(&seed).ends_with(
-        "\nRows left out: 7; run msw-tracker search or msw-tracker view N to see them.\n"
-    ));
+    assert!(
+        render_seed(&seed)
+            .ends_with("\nRows left out: 7; search or view the tracker corpus to see them.\n")
+    );
 }

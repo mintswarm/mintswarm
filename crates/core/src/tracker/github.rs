@@ -23,8 +23,12 @@
 //! written. An error for which [`FieldError::should_resolve_again`] holds makes the tracker forget
 //! the id it used, so the next call resolves it again.
 //!
-//! Filing sub-issues, typing issues, linking dependencies and listing ready issues are not
-//! supported yet: they return [`GitHubTrackerError::Unsupported`] and send nothing.
+//! An issue is typed by [`write_issue_type`]: the kind's issue type, from the reads' [`Kinds`],
+//! set with one PATCH and checked against GitHub's answer. A kind the mapping does not name, and
+//! kinds read from labels, are refused before any request.
+//!
+//! Filing sub-issues, linking dependencies and listing ready issues are not supported yet: they
+//! return [`GitHubTrackerError::Unsupported`] and send nothing.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -37,8 +41,8 @@ use mintswarm_domain::retry::{Exhausted, Failure};
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CheckRun, CheckSuite,
     CodeOwners, Collaborators, CombinedStatus, Comment, CommentEdits, Comments, Cursor, Dependency,
-    Direction, Fields, Issue, IssueRead, IssueType, Issues, Link, Links, Login, MergeOutcome,
-    Merges, ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers, Review,
+    Direction, Fields, Issue, IssueRead, IssueType, Issues, KindSource, Kinds, Link, Links, Login,
+    MergeOutcome, Merges, ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers, Review,
     ReviewComment, ReviewThread, Reviews, Statuses, SubItem, TrackerBase,
 };
 use mintswarm_github::{
@@ -132,6 +136,27 @@ pub enum GitHubTrackerError {
         /// The logins GitHub did not add or remove.
         logins: Vec<Login>,
     },
+    /// GitHub's answer to a type change names another type, or none: the type did not take.
+    #[error(
+        "GitHub did not set the issue's type to {expected}: it reports {}",
+        found.as_deref().unwrap_or("none")
+    )]
+    TypeNotSet {
+        /// The type sent.
+        expected: String,
+        /// The type GitHub's answer names, `None` when it names none.
+        found: Option<String>,
+    },
+    /// The tracker's kinds name no type for the kind; nothing was sent.
+    #[error("the tracker's kinds name no type for the {kind:?} kind")]
+    KindNotMapped {
+        /// The kind asked for.
+        kind: IssueType,
+    },
+    /// The tracker's kinds are read from labels, and only issue types are written; nothing was
+    /// sent.
+    #[error("the tracker's kinds are read from labels, and only issue types are written")]
+    KindLabels,
     /// The tracker does not support the operation yet; nothing was sent.
     #[error("the GitHub tracker does not support {operation}")]
     Unsupported {
@@ -333,14 +358,12 @@ impl<T: InstallationTokens> Issues for GitHubTracker<T> {
         })
     }
 
-    async fn set_issue_type(
-        &self,
-        _issue: IssueNumber,
-        _kind: IssueType,
-    ) -> Result<(), Self::Error> {
-        Err(GitHubTrackerError::Unsupported {
-            operation: "set_issue_type",
-        })
+    /// Sets `issue`'s type to the one the reads' kinds name for `kind`, and checks GitHub's
+    /// answer names it. A kind with no type, or kinds read from labels, send nothing.
+    async fn set_issue_type(&self, issue: IssueNumber, kind: IssueType) -> Result<(), Self::Error> {
+        let name = issue_type_name(self.clients.reads.kinds(), kind)?;
+        let token = self.token().await?;
+        write_issue_type(&self.clients.writes, &token, issue, name).await
     }
 }
 
@@ -470,6 +493,36 @@ pub(crate) async fn assign_missing(
         .filter(|login| !contains(&answer, login))
         .collect();
     unchanged(missing)
+}
+
+/// The issue type `kinds` names for `kind`: [`GitHubTrackerError::KindLabels`] when kinds are
+/// read from labels, and [`GitHubTrackerError::KindNotMapped`] when they name none.
+pub(crate) fn issue_type_name(kinds: &Kinds, kind: IssueType) -> Result<&str, GitHubTrackerError> {
+    if kinds.source() == KindSource::Labels {
+        return Err(GitHubTrackerError::KindLabels);
+    }
+    kinds
+        .name_of(kind)
+        .ok_or(GitHubTrackerError::KindNotMapped { kind })
+}
+
+/// Sets `issue`'s GitHub type to the type named `name`, with `token`, and checks GitHub's
+/// answer: one naming another type, or none, byte for byte, is
+/// [`GitHubTrackerError::TypeNotSet`].
+pub(crate) async fn write_issue_type(
+    writes: &IssueWrites,
+    token: &Token,
+    issue: IssueNumber,
+    name: &str,
+) -> Result<(), GitHubTrackerError> {
+    let found = writes.set_issue_type(token, issue, name).await?;
+    if found.as_deref() == Some(name) {
+        return Ok(());
+    }
+    Err(GitHubTrackerError::TypeNotSet {
+        expected: name.to_owned(),
+        found,
+    })
 }
 
 /// Removes the assignees [`releasable`] names from `issue`'s assignees and `assigned` events
@@ -730,8 +783,29 @@ mod tests {
     use mintswarm_github::ReadError;
     use mintswarm_rules::render::decision::refusal;
 
-    use super::{GitHubTrackerError, NOTE_MARKER, STEER_MARKER, comment_key, note_key};
+    use mintswarm_domain::tracker::{IssueType, Kinds};
+
+    use super::{
+        GitHubTrackerError, NOTE_MARKER, STEER_MARKER, comment_key, issue_type_name, note_key,
+    };
     use crate::tracker::{ReadFailure, ReadFailureKind};
+
+    #[test]
+    fn a_kind_names_its_issue_type_and_labels_mode_is_refused() {
+        let names = || [(IssueType::Plan, "Epic".to_owned())];
+        let types = Kinds::issue_types(names());
+        assert_eq!(issue_type_name(&types, IssueType::Plan).ok(), Some("Epic"));
+        assert!(matches!(
+            issue_type_name(&types, IssueType::Design),
+            Err(GitHubTrackerError::KindNotMapped {
+                kind: IssueType::Design
+            })
+        ));
+        assert!(matches!(
+            issue_type_name(&Kinds::labels(names()), IssueType::Plan),
+            Err(GitHubTrackerError::KindLabels)
+        ));
+    }
 
     fn exhausted(last: Failure) -> GitHubTrackerError {
         GitHubTrackerError::Read(ReadError::Exhausted(Exhausted {

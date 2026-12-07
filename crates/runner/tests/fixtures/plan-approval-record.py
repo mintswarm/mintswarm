@@ -6,8 +6,8 @@
 Loads SELFTEST, .mintswarm/dogfood/plan-approval/selftest.py, without running
 its main, and replaces the module's `subprocess` with a shim. Every call whose
 argv is `[sys.executable, FLOOR or DECISION, ...]` runs twice from the same
-starting state: first the Python, then `BIN tool plan-floor` or
-`BIN tool plan-decision` with the same arguments, working directory and
+starting state: first the Python, then `BIN tool plan-floor --worktree .` or
+`BIN tool plan-decision --worktree .` with the same arguments, working directory and
 environment. Between the two, and after the second, the recorder puts back
 the state it captured, so the self-test goes on from the state the Python
 left. The state is:
@@ -288,7 +288,7 @@ class Recorder:
         python_state = snapshot(cwd, tmpdir)
         python_changed = repository_state(dirs) != repository
         restore(cwd, tmpdir, before)
-        rust = self.side([self.binary, "tool", SUBCOMMANDS[tool], *args], cwd, env)
+        rust = self.side([self.binary, "tool", SUBCOMMANDS[tool], "--worktree", ".", *args], cwd, env)
         rust_state = snapshot(cwd, tmpdir)
         rust_changed = repository_state(dirs) != repository
         restore(cwd, tmpdir, python_state)

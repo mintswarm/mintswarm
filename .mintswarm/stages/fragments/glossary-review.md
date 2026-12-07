@@ -1,6 +1,6 @@
 ## Glossary review
 
-The `glossary` key in the frontmatter of a design document or a plan is what the artefact's approval commits to the glossary, through `mintswarm-runner tool glossary propose --changes-from`, with no further approval. Judge it as "Glossary changes" describes it, against the glossary as it stands at the job's base:
+The `glossary` key in the frontmatter of a design document or a plan is what the artefact's approval commits to the glossary, through `mintswarm-runner tool glossary --worktree . propose --changes-from`, with no further approval. Judge it as "Glossary changes" describes it, against the glossary as it stands at the job's base:
 
 - **Form:** the key holds `terms` and `remove`, each a list, `[]` when empty; each entry has its `term`, `definition` and `kind` and no field the glossary does not have, and every string is on one line. A missing key, or a key in another shape, is malformed.
 - **Consistency:** with the changes applied, each name, term or alias, belongs to one entry, matching ignoring case; each `see` and `not` names a term or alias of an entry the glossary or the changes have, never a retired name; a retired name stands only in the `replaces` of the entry that takes its place, and no entry keeps it as its term or an alias; each `remove` names a term the glossary has. A `refs` path is checked only when you may read the repository; otherwise it is an unverified part.

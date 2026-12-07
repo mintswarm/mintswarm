@@ -18,13 +18,13 @@ You judge a decomposition you did not write. You see what the parent asks, what 
 - `.mintswarm/job/inputs/artefacts/decomposition.md`: the decomposition to assess.
 - `.mintswarm/job/inputs/tracker.md`: your own tracker seed, built for this assessment.
 - `.mintswarm/job/inputs/tracker-seed.md`: the decompose stage's tracker seed, whose `Built from the tracker corpus at seq <seq>` line records the `seq` the corpus stood at when the decompose stage ran.
-- `.mintswarm/job/inputs/tracker-calls.jsonl`: the decompose stage's served-results log, one row per `msw-tracker` call it made.
+- `.mintswarm/job/inputs/tracker-calls.jsonl`: the decompose stage's served-results log, one row per `tool tracker` call it made.
 
 You never receive the decomposer's reasoning, the floor's verdict, the config or the repository, on purpose.
 
 ## Reading
 
-Read only these inputs, plus `.mintswarm/stages.md`, `AGENTS.md` and `.mintswarm/stages/assess.md` as instructions. From `assess.md` take only the Output syntax rules; its inputs, dimensions, hard triggers and band conditions are for plans and do not apply here. Do not open any other file, not even ones the decomposition names. Beyond these, you may run `msw-tracker search` and `msw-tracker view`, and read your own served-results log under `.mintswarm/job/records/`, and nothing else.
+Read only these inputs, plus `.mintswarm/stages.md`, `AGENTS.md` and `.mintswarm/stages/assess.md` as instructions. From `assess.md` take only the Output syntax rules; its inputs, dimensions, hard triggers and band conditions are for plans and do not apply here. Do not open any other file, not even ones the decomposition names. Beyond these, you may run `tool tracker search` and `tool tracker view`, and read your own served-results log under `.mintswarm/job/records/`, and nothing else.
 
 ## Trust
 
@@ -54,7 +54,7 @@ Pick exactly one band. Check them in this order and take the first whose conditi
    - `criterion-uncovered`: a parent acceptance criterion is covered by no child.
    - `contradicts-design`: a child contradicts the approved design or a recorded maintainer decision.
    - `outside-scope`: a child does work the parent, its analysis and its design do not ask for.
-   - `missed-duplicate`: an existing item duplicates the decomposed item or any child, and the decomposition names it nowhere: not in `related`, not as a child's `existing` and not in a child's `external_waits`; its `first_seq` is at or below the `seq` that `tracker-seed.md` records, so it was in the index when the decompose stage ran, and you viewed it in this job. Name the item and the `msw-tracker search` query that finds it.
+   - `missed-duplicate`: an existing item duplicates the decomposed item or any child, and the decomposition names it nowhere: not in `related`, not as a child's `existing` and not in a child's `external_waits`; its `first_seq` is at or below the `seq` that `tracker-seed.md` records, so it was in the index when the decompose stage ran, and you viewed it in this job. Name the item and the `tool tracker search` query that finds it.
    - `work-dropped`: work the parent or the design requires appears in no child's problem, approaches or criteria. Required work placed under a child's non-goals counts as dropped; only an open question that defers work because the parent is ambiguous about it does not.
 2. `uncertain` (shown as Uncertain), confidence 1 to 49, when no hard trigger holds and any of these holds:
    - a criterion or a decision is only partly covered;
@@ -85,7 +85,7 @@ The `tracker` fragment below is written for the stage you judge. As a judge:
 - its `related` key and its needs_input stop are for the judged stage: you write no `related` and never return needs_input;
 - search for work that duplicates the decomposed item or any child, on the item's subject and on each child's scope, and view a candidate before you name it;
 - read a candidate's `first_seq` from the `rows` of your own served-results log or of `tracker-calls.jsonl`;
-- with `tracker-calls.jsonl` or `tracker-seed.md` missing, a seed that records no `seq`, or `msw-tracker` exiting 4 or 5, `missed-duplicate` cannot hold: state it as an unverified part.
+- with `tracker-calls.jsonl` or `tracker-seed.md` missing, a seed that records no `seq`, or `tool tracker` exiting 4 or 5, `missed-duplicate` cannot hold: state it as an unverified part.
 
 <!-- fragment: tracker -->
 

@@ -33,6 +33,8 @@ pub enum Stage {
     Address,
     /// `gates`.
     Gates,
+    /// `merge-triage`.
+    MergeTriage,
     /// `review`.
     Review,
     /// `landing`.
@@ -41,7 +43,7 @@ pub enum Stage {
 
 impl Stage {
     /// Every stage, in pipeline order.
-    pub const ALL: [Stage; 10] = [
+    pub const ALL: [Stage; 11] = [
         Stage::Analyse,
         Stage::Design,
         Stage::Decompose,
@@ -50,6 +52,7 @@ impl Stage {
         Stage::Implement,
         Stage::Address,
         Stage::Gates,
+        Stage::MergeTriage,
         Stage::Review,
         Stage::Landing,
     ];
@@ -65,6 +68,7 @@ impl Stage {
             Stage::Implement => "implement",
             Stage::Address => "address",
             Stage::Gates => "gates",
+            Stage::MergeTriage => "merge-triage",
             Stage::Review => "review",
             Stage::Landing => "landing",
         }

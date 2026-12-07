@@ -249,7 +249,7 @@ fn the_binary_exits_non_zero_on_a_mismatch() {
     fs::write(plan.with_file_name("plan.md"), "# Plan: changed\n").expect("the document changes");
     let before = snapshot(&job);
     let output = Command::new(BIN)
-        .args(["tool", "job-inputs"])
+        .args(["tool", "job-inputs", "--worktree", "."])
         .arg(&plan)
         .current_dir(&job)
         .output()
@@ -455,7 +455,7 @@ fn usage_errors_exit_2() {
         );
     }
     let output = Command::new(BIN)
-        .args(["tool", "job-inputs"])
+        .args(["tool", "job-inputs", "--worktree", "."])
         .current_dir(&job)
         .output()
         .expect("the binary runs");

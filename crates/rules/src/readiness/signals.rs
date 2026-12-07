@@ -606,6 +606,11 @@ fn gate_tools(context: &Context<'_>) -> Vec<String> {
                     add(&mut tools, tool);
                 }
             }
+            if let Some(file) = grammar::make_file(&words) {
+                for tool in grammar::script_tools(&resolved(file, &cwd)) {
+                    add(&mut tools, tool);
+                }
+            }
             if first.contains('/') {
                 for tool in grammar::script_tools(&resolved(first, &cwd)) {
                     add(&mut tools, tool);

@@ -23,8 +23,8 @@ plan's Verification table quotes and whose comments hold a decoy criteria
 section, and an analysis with no questions, and no --screen.
 
 MSW_IMPL picks the implementation under test. Unset or empty, the checks run
-floor.py and decision.py; `rust`, they run `$MSW_RUST_BIN tool plan-floor` and
-`$MSW_RUST_BIN tool plan-decision`, the mintswarm-runner binary, whose path is
+floor.py and decision.py; `rust`, they run `$MSW_RUST_BIN tool plan-floor --worktree .` and
+`$MSW_RUST_BIN tool plan-decision --worktree .`, the mintswarm-runner binary, whose path is
 resolved against the starting directory. Any other value, or `rust` without an
 executable MSW_RUST_BIN, exits 2 before any check runs. MSW_RUST_BIN is
 required without MSW_IMPL too, because floor.py reads frontmatter through
@@ -36,7 +36,8 @@ unless that `#[test]` fn exists in the file it names: the two missing-`yq`
 checks, the git-logging object store check, the catch-all's `internal
 error` line (its exit 2 and one line still checked), the forged fetch's
 exact line (its exit 2 and `fetch` still checked), and the glob
-semantics, authority triggers and span checks, which load the scripts.
+semantics and span checks, which load the scripts. The authority triggers
+check loads `decision.py` under both.
 
 Checks:
 
@@ -234,8 +235,7 @@ Checks:
   or a missing verdict gives `human`, stderr holds the warning naming the
   key before the `decision:` line, which says `judgement not run`, and the
   assessment arguments, all four or only some, exit 2 with no record;
-  these floor-only runs do not go through `Decider.run`, so
-  `plan_decision.jsonl` records none of them;
+  these floor-only runs do not go through `Decider.run`;
 - old mode names: `always` and `never` are unusable input to the floor,
   each naming its replacement;
 - the comments: the auto-approval comment's heading, floor line,
@@ -399,7 +399,7 @@ EXCEPTION_TEXT = (r"\{exc\}", r"\{exc!", r"exc\.msg", r"str\(exc\)", r"\.stderr\
 def tool_argv(script: Path, args: list) -> list:
     """The argv that runs floor.py or decision.py, or under Rust its `tool` command."""
     if RUST:
-        return [RUST_BIN, "tool", RUST_TOOLS[script], *args]
+        return [RUST_BIN, "tool", RUST_TOOLS[script], "--worktree", ".", *args]
     return [sys.executable, str(script), *args]
 
 
@@ -463,6 +463,7 @@ EXPECTED_APPROVAL = {
             "AGENTS.md",
             "CLAUDE.md",
             ".github/workflows/**",
+            "Makefile",
         ],
     },
     "limits": {"files": 10, "lines": 500, "new_files": 3},
@@ -2940,9 +2941,7 @@ class Decider:
         return self.decide(name, config, plan, verdict, assessment, harness, model, artifact, screen, components)
 
     def run_floor_only(self, name: str, config: str = "dangerously-auto", plan: str = "clean", verdict="floor"):
-        """decision.py without the assessment arguments, as under dangerously-auto, with its record checked.
-
-        Not through run(), whose every call plan_decision_capture.py records with the assessment arguments."""
+        """decision.py without the assessment arguments, as under dangerously-auto, with its record checked."""
         return self.decide(name, config, plan, verdict, NO_ASSESSMENT, None, None, None, "ctx", None)
 
     def run_unusable(self, name: str, config: str, plan: str = "clean", extra: list = ()):
@@ -5102,12 +5101,11 @@ def main() -> int:
             ("every_pattern_and_path_pair_matches_as_floor_py_does", "pinned_cases_match_as_floor_py_does"),
             "crates/rules/tests/glob.rs",
         )
-        skip_under_rust("authority triggers", "check_authority_triggers", "crates/rules/tests/plan_decision.rs")
         skip_under_rust("span", "check_span", "crates/rules/tests/render.rs")
     else:
         check_globs()
-        check_authority_triggers()
         check_span()
+    check_authority_triggers()
     check_size_bands()
     check_stdlib()
     check_no_exception_text_in_source()

@@ -13,7 +13,7 @@ can replay them unchanged. One further check, which only the shim has,
 compares its diff options with the landing floor's DIFF_OPTIONS.
 
 MSW_IMPL picks the implementation under test. Unset or empty, the cases run
-the shim; `rust`, they run `$MSW_RUST_BIN tool msw-vcs`, the mintswarm-runner
+the shim; `rust`, they run `$MSW_RUST_BIN tool msw-vcs --worktree .`, the mintswarm-runner
 binary, whose path is resolved against the starting directory. Any other
 value, or `rust` without an executable MSW_RUST_BIN, exits 2 before any case
 runs. Under Rust the diff options check is skipped, because it compares two
@@ -75,7 +75,7 @@ def resolve_command():
     path = Path(binary).resolve()
     if not path.is_file() or not os.access(path, os.X_OK):
         usage_error(f"MSW_RUST_BIN is not an executable file: {path}")
-    return [str(path), "tool", "msw-vcs"]
+    return [str(path), "tool", "msw-vcs", "--worktree", "."]
 
 
 RUST = os.environ.get("MSW_IMPL", "") == "rust"

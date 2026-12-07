@@ -1,10 +1,11 @@
 //! Writes to issue content as an App's installation, design §6.3–§6.4: a `+1` reaction on a
 //! comment, a comment's edited body, an artifact created or its body updated, an issue's
-//! assignees added or removed, and an issue's links added: a blocker
+//! assignees added or removed, an issue's type set, and an issue's links added: a blocker
 //! ([`IssueWrites::add_blocked_by`]) and a sub-issue ([`IssueWrites::add_sub_issue`]).
 //!
 //! Every write but a create is safe to repeat: GitHub answers a repeated `+1` with the reaction
-//! it already holds, an edit or an update sets the body whatever it held, and adding a login
+//! it already holds, an edit or an update sets the body whatever it held, setting a type sets it
+//! whatever it was, and adding a login
 //! already assigned or removing one no longer assigned leaves the assignees as they are. So
 //! those writes are retried as idempotent requests. A create repeated after it landed would make
 //! a second artifact, so it is sent as a create with a probe: after an attempt that may have
@@ -314,6 +315,32 @@ impl IssueWrites {
         assignees_of(&self.success(sent)?)
     }
 
+    /// Sets `issue`'s GitHub type to the type named `name`, with one PATCH of `{"type": name}`
+    /// to the issue, and returns the type's name in GitHub's answer, `None` when the answer
+    /// holds no type. The caller compares it with `name`: GitHub may answer without the type it
+    /// was sent.
+    pub async fn set_issue_type(
+        &self,
+        token: &Token,
+        issue: IssueNumber,
+        name: &str,
+    ) -> Result<Option<String>, WriteError> {
+        let path = format!("{}/issues/{}", self.repo_path(), issue.0);
+        // Idempotent: the PATCH sets the type whatever it was, so a retried attempt sets it again.
+        let reply = self
+            .patch_json(token, &path, &serde_json::json!({ "type": name }))
+            .await?;
+        let value = json(&reply)?;
+        match value.get("type") {
+            None | Some(Value::Null) => Ok(None),
+            Some(kind) => kind
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|found| Some(found.to_owned()))
+                .ok_or_else(|| unexpected(&reply)),
+        }
+    }
+
     /// Adds the issue whose database id is `blocker_id` as a blocker of `issue`: a POST of
     /// `{"issue_id": blocker_id}` to `issues/{issue}/dependencies/blocked_by`, sent as a create
     /// whose probe lists `issue`'s blockers and looks for `blocker_id`.
@@ -435,12 +462,20 @@ impl IssueWrites {
 
     /// A PATCH of `{"body": body}` to `path`, each attempt behind a grant.
     async fn patch(&self, token: &Token, path: &str, body: &str) -> Result<Reply, WriteError> {
+        self.patch_json(token, path, &serde_json::json!({ "body": body }))
+            .await
+    }
+
+    /// A PATCH of `body` to `path`, each attempt behind a grant.
+    async fn patch_json(
+        &self,
+        token: &Token,
+        path: &str,
+        body: &Value,
+    ) -> Result<Reply, WriteError> {
         self.grant().await;
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
-        let sent = self
-            .rest
-            .patch(path, token, &serde_json::json!({ "body": body }), gate)
-            .await;
+        let sent = self.rest.patch(path, token, body, gate).await;
         self.success(sent)
     }
 

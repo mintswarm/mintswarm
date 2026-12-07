@@ -160,7 +160,7 @@ impl Setup {
                 _ => None,
             };
             let (mut out, mut err) = (Vec::new(), Vec::new());
-            let outcome = related::run(&argv, &repo, &env, &api, &mut out, &mut err);
+            let outcome = related::run(&argv, Some(&repo), &repo, &env, &api, &mut out, &mut err);
             Ran {
                 code: exit::code(&outcome),
                 stdout: String::from_utf8(out).unwrap(),

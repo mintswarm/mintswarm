@@ -204,6 +204,7 @@ impl Fixture {
         command
             .arg("tool")
             .arg("new-packages")
+            .args(["--worktree", "."])
             .args(args)
             .current_dir(self.repo())
             .output()

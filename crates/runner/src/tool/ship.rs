@@ -10,7 +10,7 @@
 //!
 //! Each flag is given at most once. `--round` (a positive integer, 1 when absent) is the round
 //! `save-output` reads a transcript at. `--rounds DIR` is required with `--local-gates` and
-//! refused without it. Paths are relative to the working directory. The closing line is
+//! refused without it. Paths are relative to the job's worktree. The closing line is
 //! `Closes #N`, or `Refs #N` with `--refs`; ship writes it after the body in the commit message
 //! and the PR body, so a body file holding a line matching `(?i)^(closes|fixes|resolves) #[0-9]+`
 //! is refused.
@@ -85,7 +85,7 @@
 //! configuration, not its own logic. The module starts no process of its own: git runs through
 //! [`GitStore`](crate::exec::git::GitStore) and the composed tools.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -111,7 +111,7 @@ use super::tracker::{TOKEN_VAR, reads, split_repo};
 use crate::exec::gate_slots::SLOT_ROOT;
 
 /// The usage line.
-pub const USAGE: &str = "usage: mintswarm-runner tool ship --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH --title TITLE --body-file PATH --handoff PATH [--round N] [--refs] [--local-gates --rounds DIR] [--workflows-write]";
+pub const USAGE: &str = "usage: mintswarm-runner tool ship --worktree DIR --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH --title TITLE --body-file PATH --handoff PATH [--round N] [--refs] [--local-gates --rounds DIR] [--workflows-write]";
 
 /// The flags that take a value.
 const VALUED: [&str; 9] = [
@@ -152,13 +152,14 @@ const STATE_ARTEFACT: &str = artefact::PIPELINE_STATE;
 /// The Status line's opening.
 const STATUS: &str = "**Status:** ";
 
-/// Runs `tool ship` with the arguments after it, in the working directory `cwd`, reading the
-/// environment through `env` and sending to the API at `api_base`: gate slots under
-/// [`SLOT_ROOT`], the build pruned, converter output on stderr, GitHub as the remote and the
-/// system clock.
+/// Runs `tool ship` with the arguments after it and its `--worktree`, in the job's worktree
+/// `worktree`, reading the environment through `env` and sending to the API at `api_base`: gate
+/// slots under [`SLOT_ROOT`] as the work directory `work_dir`'s `runner.yaml` sets them, the build
+/// swept with cargo-sweep, converter output on stderr, GitHub as the remote and the system clock.
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
+    work_dir: &Path,
     env: Env<'_>,
     api_base: &str,
     stdout: &mut impl Write,
@@ -167,25 +168,26 @@ pub fn run(
     let converter_output = || Stdio::from(std::io::stderr());
     let settings = Settings {
         api_base,
+        work_dir,
         slot_root: Path::new(SLOT_ROOT),
-        prune: true,
+        cargo_sweep: Some(OsStr::new("cargo")),
         converter_output: &converter_output,
         remote_url: None,
         clock: &SystemTime::now,
     };
-    run_with(argv, cwd, env, &settings, stdout, stderr)
+    run_with(argv, worktree, env, &settings, stdout, stderr)
 }
 
 /// [`run`] with `settings`.
 pub(crate) fn run_with(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     env: Env<'_>,
     settings: &Settings<'_>,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
-    let prepared = parse(argv, cwd).and_then(|args| prepare(args, cwd, env));
+    let prepared = parse(argv, worktree).and_then(|args| prepare(args, worktree, env));
     let (args, top, body) = match prepared {
         Ok(prepared) => prepared,
         Err(message) => return composite::refuse("ship", message, stderr),

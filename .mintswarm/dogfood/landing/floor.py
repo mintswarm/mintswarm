@@ -48,7 +48,7 @@ Inputs:
   `--no-relative` and `--no-color`, which override any `diff.*` config.
 - PATH after --facts, the landing facts: the facts.json that
   `mintswarm-runner tool landing-facts assemble` writes, run as
-  `runner-at-base.sh landing-facts assemble`. A
+  `runner-at-base.sh landing-facts --worktree . assemble`. A
   symbolic link as its final component, or anything but a regular file,
   is refused; symbolic links among the directories above it are followed. It is read after the merge base is found and
   before the plan, and must be strict UTF-8 JSON (no duplicate keys, no
@@ -246,7 +246,7 @@ rule that hits then also says why: a declared gate path without its entry
 adds `<path> is declared, but no gate_changes entry starts with '<path>:'`,
 and with no human approval the rule ends with `the plan was not approved
 by a human (<cause>), so the footprint covers none of these paths`. The
-approver is the one the session gave `runner-at-base.sh landing-facts
+approver is the one the session gave `runner-at-base.sh landing-facts --worktree .
 assemble`, trusted by convention like the rest of the facts, so under a
 `judged` mode the protected targets rest on that convention too.
 

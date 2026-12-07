@@ -23,10 +23,10 @@ use mintswarm_proto::fakes::runner::{
 use mintswarm_proto::runner::v1::runner_service_server::{RunnerService, RunnerServiceServer};
 use mintswarm_proto::runner::v1::{
     AuthenticateRequest, AuthenticateResponse, ConnectRequest, ConnectResponse, Directive,
-    GetBlobRequest, GetBlobResponse, HeartbeatAck, HelloAccepted, HelloAck, PlaneAttemptState,
-    ProjectRepository, PutBlobRequest, PutBlobResponse, RegisterRequest, RegisterResponse,
-    SessionLimits, SessionTimings, StatBlobsRequest, StatBlobsResponse, claim_result,
-    connect_request, connect_response, directive, hello_ack, runner_event,
+    GetBlobRequest, GetBlobResponse, HeartbeatAck, HelloAccepted, HelloAck, MemoryStoreLocation,
+    PlaneAttemptState, ProjectRepository, PutBlobRequest, PutBlobResponse, RegisterRequest,
+    RegisterResponse, SessionLimits, SessionTimings, StatBlobsRequest, StatBlobsResponse,
+    claim_result, connect_request, connect_response, directive, hello_ack, runner_event,
 };
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -331,6 +331,7 @@ fn accepted_ack() -> ConnectResponse {
                     metrics_seconds: 30,
                 }),
                 repositories: vec![repository()],
+                memory_store: Some(memory_store()),
                 ..HelloAccepted::default()
             })),
         })),
@@ -343,7 +344,15 @@ fn registered() -> RegisterResponse {
         project: "acme".to_owned(),
         audience: "stub".to_owned(),
         repositories: vec![repository()],
+        memory_store: Some(memory_store()),
         ..RegisterResponse::default()
+    }
+}
+
+fn memory_store() -> MemoryStoreLocation {
+    MemoryStoreLocation {
+        remote: "https://example.com/memory.git".to_owned(),
+        branch: "memory".to_owned(),
     }
 }
 

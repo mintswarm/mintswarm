@@ -24,7 +24,7 @@ use mintswarm_domain::records::{Decision, DecisionRecord, FloorRecord, LayerStat
 use super::comment::requires_maintainer;
 use super::{AUTHORITY_TRIGGERS, bounded, code_list};
 use crate::binding::digest;
-use crate::command::PackageKind;
+use crate::command::{BindingEntry, PackageKind, binding_list};
 use crate::markdown::py_strip;
 use crate::plan_decision::envelope::band_name;
 
@@ -231,6 +231,9 @@ pub struct Package<'a> {
     pub assessed: Option<Assessed<'a>>,
     /// The Commands section, when the session gives one: its lines, each ending in a newline.
     pub commands: Option<&'a str>,
+    /// The binding list: the plan, the analysis and, where one ran, the current round's decision
+    /// artefact, each from the publish helper's binding line; empty for none.
+    pub bindings: &'a [BindingEntry],
 }
 
 /// The Mode line of a package under plan mode `human`.
@@ -260,16 +263,18 @@ fn reason_text(reason: &str) -> String {
     }
 }
 
-/// The approval package: the marker and `Plan sha256:` lines, the heading, the TL;DR and plan
+/// The approval package: the marker and `Plan sha256:` lines, the binding list from the third
+/// line ([`binding_list`], nothing when it is empty), the heading, the TL;DR and plan
 /// links, the session's note, the size lines, the floor's hit rules, the Package rows, the band
 /// and confidence with the authority triggers listed and the assessment's reason, the mode and
 /// decision with their artifacts, and the Commands section. Under plan mode `human` the Floor and
 /// Confidence rows are left out and the Mode line is [`HUMAN_MODE_LINE`].
 pub fn approval_package(package: &Package<'_>) -> String {
     let mut out = format!(
-        "{}\n{}\n\n## Approval package: plan\n\n- **[TL;DR]({})** · **[Plan]({})**\n",
+        "{}\n{}\n{}\n## Approval package: plan\n\n- **[TL;DR]({})** · **[Plan]({})**\n",
         PackageKind::Plan.marker(),
         PackageKind::Plan.digest_line(&digest(package.plan)),
+        binding_list(package.bindings),
         package.tldr_url,
         package.plan_url
     );

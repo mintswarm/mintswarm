@@ -3117,7 +3117,7 @@ journal_keys() {
   cat "$fact_journal"/*.jsonl 2>/dev/null | jq -c '(.resourceLogs[]?.scopeLogs[].logRecords[] | [.eventName] + [.attributes[].key]),
     (.resourceSpans[]?.scopeSpans[].spans[] | [.name] + [.attributes[].key])'
 }
-# real_fact ARGS...: the real binary's tool fact ARGS on the sandbox journal (MSW_IMPL=rust only)
+# real_fact ARGS...: the real binary's `tool fact` with ARGS on the sandbox journal (MSW_IMPL=rust only)
 real_fact() { "$real_runner" tool fact "$@" >/dev/null; }
 # seed_started ISSUE RUN STAGE TIME_NS and seed_confidence ISSUE JUDGE TIME_NS: real lines for issue ISSUE
 fact_item() { jq -nc --argjson n "$1" '{"mintswarm.item.tracker": "github.com", "mintswarm.item.repository": "mintswarm/mintswarm",
@@ -3257,27 +3257,27 @@ land_fact_merged() {  # land_fact_merged N BODY [RC [FAIL]]: land.py N exits RC 
 land_fact_argv() { jq -c ".argv[${2:-0}:]" "$sandbox/land-facts.jsonl" | sed -n "${1}p"; }  # land_fact_argv LINE [FROM]
 check "land.py records pr_merged and the root of a Closes #391 PR" land_fact_merged 391 "$(printf 'Implements it.\n\nCloses #391')"
 check "with two calls through the seam, each with the keeper's token" \
-  eq "$(jq -c '[.argv[2], .token]' "$sandbox/land-facts.jsonl" | tr '\n' ' ')" '["append",true] ["root",true] '
+  eq "$(jq -c '[.argv[4], .token]' "$sandbox/land-facts.jsonl" | tr '\n' ' ')" '["append",true] ["root",true] '
 land_commit="$(git -C "$land_repo" rev-parse "$land_base")"
 check "the append names the issue and the commit of --base" \
-  eq "$(jq -c '.argv[0:9]' "$sandbox/land-facts.jsonl" | head -n 1)" \
-     "$(jq -nc --arg c "$land_commit" '["tool","fact","append","--repo","mintswarm/mintswarm","--issue","391","--base",$c]')"
+  eq "$(jq -c '.argv[0:11]' "$sandbox/land-facts.jsonl" | head -n 1)" \
+     "$(jq -nc --arg c "$land_commit" '["tool","fact","--worktree",".","append","--repo","mintswarm/mintswarm","--issue","391","--base",$c]')"
 check "and holds a pr_merged by the factory at merged_at" \
-  eq "$(jq -c '.argv[10] | fromjson' "$sandbox/land-facts.jsonl" | head -n 1 | jq -cS .)" \
+  eq "$(jq -c '.argv[12] | fromjson' "$sandbox/land-facts.jsonl" | head -n 1 | jq -cS .)" \
      "$(jq -ncS '{kind: "pr_merged", time: 1795437000000000000, attributes: {"mintswarm.provenance": "live",
         "mintswarm.provenance.source": "tool", "mintswarm.pr.number": 391, "mintswarm.pr.authored_by": "factory"}}')"
 check "the root is merged, landed by the PR, ending at merged_at, for an implementation issue" \
-  eq "$(jq -c '.argv[9:]' "$sandbox/land-facts.jsonl" | sed -n 2p)" \
+  eq "$(jq -c '.argv[11:]' "$sandbox/land-facts.jsonl" | sed -n 2p)" \
      '["--outcome","merged","--landed-by","391","--end","2026-11-23T12:30:00Z","--require-kind","implementation"]'
 check "a Refs #392 PR records pr_merged and no root" land_fact_merged 392 "$(printf 'Part of it.\n\nRefs #392')"
-check "one call only" eq "$(jq -c '.argv[2]' "$sandbox/land-facts.jsonl" | tr '\n' ' ')" '"append" '
+check "one call only" eq "$(jq -c '.argv[4]' "$sandbox/land-facts.jsonl" | tr '\n' ' ')" '"append" '
 fixture 393
 land_dry_before="$(fact_calls)"
 check "--dry-run records nothing" land 393 --sha "$(sha_of 393)" --dry-run
 check "no fact call in --dry-run" eq "$(fact_calls)" "$land_dry_before"
 check "a failing first call: land.py still makes the second and exits 3" \
   land_fact_merged 394 "$(printf 'x\n\nCloses #394')" 3 "$(( $(fact_calls) + 1 ))"
-check "both calls were made" eq "$(jq -c '.argv[2]' "$sandbox/land-facts.jsonl" | tr '\n' ' ')" '"append" "root" '
+check "both calls were made" eq "$(jq -c '.argv[4]' "$sandbox/land-facts.jsonl" | tr '\n' ' ')" '"append" "root" '
 check "the first failure is reported" grep -qF "land.py: fact not recorded: append" "$sandbox/land-fact.out"
 check "and the merge went through" eq "$(merge_calls 394)" 1
 fixture 395

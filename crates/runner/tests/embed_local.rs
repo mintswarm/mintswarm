@@ -331,24 +331,27 @@ fn msw_tracker_needs_no_network() {
 
     let worktree = tempfile::tempdir().unwrap();
     let job = worktree.path().join(".mintswarm/job");
-    fs::create_dir_all(&job).unwrap();
+    fs::create_dir_all(job.join("inputs")).unwrap();
     fs::write(
-        job.join("corpus.json"),
-        serde_json::json!({
-            "corpus_dir": runner.path().to_str().unwrap(),
-            "runner": env!("CARGO_BIN_EXE_mintswarm-runner"),
-            "stage": "plan",
-            "round": 1,
-        })
-        .to_string(),
+        job.join("inputs/attempt.json"),
+        serde_json::json!({"stage": "plan", "round": 1}).to_string(),
     )
     .unwrap();
 
+    // from neither the work directory nor the worktree
+    let elsewhere = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        let mut argv = vec!["tool", "msw-tracker"];
+        let mut argv = vec![
+            "--work-dir",
+            runner.path().to_str().unwrap(),
+            "tool",
+            "tracker",
+            "--worktree",
+            worktree.path().to_str().unwrap(),
+        ];
         argv.extend_from_slice(args);
         isolated(&wrapper, env!("CARGO_BIN_EXE_mintswarm-runner"), &argv)
-            .current_dir(worktree.path())
+            .current_dir(elsewhere.path())
             .output()
             .expect("the runner runs isolated")
     };

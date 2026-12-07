@@ -52,7 +52,7 @@ use super::tracker;
 use crate::exec::git::{FileChange, GitStore};
 
 /// The usage line.
-pub const USAGE: &str = "usage: mintswarm-runner tool glossary propose (--changes FILE | --changes-from ARTEFACT.md) --base COMMIT --into BRANCH --branch mintswarm-glossary/NAME --repo OWNER/NAME --source URL [--title TITLE]";
+pub const USAGE: &str = "usage: mintswarm-runner tool glossary --worktree DIR propose (--changes FILE | --changes-from ARTEFACT.md) --base COMMIT --into BRANCH --branch mintswarm-glossary/NAME --repo OWNER/NAME --source URL [--title TITLE]";
 
 /// The label a proposal's PR carries: decoration, so people can tell the workflow's PRs apart.
 /// Nothing relies on it; the branch, under [`BRANCH_PREFIX`], is what qualifies a PR.
@@ -65,7 +65,7 @@ pub const MARKER: &str = "<!-- mintswarm: glossary -->";
 /// Runs `tool glossary` with the arguments after it.
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
@@ -83,7 +83,7 @@ pub fn run(
     };
     match propose_args(rest) {
         None => usage(stderr, USAGE.to_owned()),
-        Some(request) => match propose(&request, cwd, stdout) {
+        Some(request) => match propose(&request, worktree, stdout) {
             Ok(verdict) => Ok(verdict),
             Err(message) => usage(stderr, message),
         },

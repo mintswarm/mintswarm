@@ -10,11 +10,11 @@ use mintswarm_proto::json;
 use mintswarm_proto::runner::v1::{
     Assignment, AuthenticateRequest, AuthenticateResponse, BlobPurpose, ClaimResult,
     ConnectRequest, ConnectResponse, Credential, CredentialResponse, GetBlobHeader, GetBlobRequest,
-    GetBlobResponse, Lease, ProjectRepository, PutBlobHeader, PutBlobRequest, PutBlobResponse,
-    Reauthenticate, RegisterRequest, RegisterResponse, Repository, StatBlobsRequest,
-    StatBlobsResponse, StepJob, StepKind, assignment, connect_request, connect_response,
-    credential_response, get_blob_response, put_blob_request, runner_service_client,
-    runner_service_server,
+    GetBlobResponse, Lease, MemoryStoreLocation, ProjectRepository, PutBlobHeader, PutBlobRequest,
+    PutBlobResponse, Reauthenticate, RegisterRequest, RegisterResponse, Repository,
+    StatBlobsRequest, StatBlobsResponse, StepJob, StepKind, assignment, connect_request,
+    connect_response, credential_response, get_blob_response, put_blob_request,
+    runner_service_client, runner_service_server,
 };
 
 /// A value no formatting should ever print.
@@ -306,8 +306,14 @@ fn messages_carry_the_design_fields() {
             remote: "https://github.com/mintswarm/mintswarm.git".to_owned(),
             work_branch: "develop".to_owned(),
         }],
+        memory_store: Some(MemoryStoreLocation {
+            remote: "https://github.com/mintswarm/memory.git".to_owned(),
+            branch: "memory".to_owned(),
+        }),
     };
     assert_eq!(registered.runner_id, "runner-1");
+    let memory_store = registered.memory_store.as_ref().expect("a memory store");
+    assert_eq!(memory_store.branch, "memory");
     let [
         ProjectRepository {
             repo_key,

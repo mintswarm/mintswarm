@@ -1,7 +1,7 @@
 //! `mintswarm-runner tool corpus seed` over fixture corpora written in each test with
 //! `CorpusWriter::apply` and `finish_pass`, from items whose documents and chunks the domain model
-//! builds. `corpus::dispatch` runs in a throwaway worktree with a fake embedder injected through
-//! the context, so no model plays any part. Failures are checked by exit class and by what was
+//! builds. `corpus::dispatch` runs over the corpus of a throwaway work directory, for a throwaway
+//! job worktree, with a fake embedder injected through the context, so no model plays any part. Failures are checked by exit class and by what was
 //! written, never by wording. The rebuild of an item's text from its chunks is checked on chunks
 //! the domain model cut.
 
@@ -34,8 +34,8 @@ use tempfile::TempDir;
 
 const TRACKER: &str = "widgets";
 const LOCATOR: &str = "acme/widgets";
-const RUNNER: &str = "/opt/mintswarm/bin/mintswarm-runner";
 const TRACKER_MD: &str = ".mintswarm/job/inputs/tracker.md";
+const ATTEMPT_JSON: &str = ".mintswarm/job/inputs/attempt.json";
 const CORPUS_JSON: &str = ".mintswarm/job/corpus.json";
 
 fn key(text: &str) -> TrackerKey {
@@ -335,9 +335,21 @@ impl World {
     }
 
     fn run_with(&self, argv: &[OsString], open: corpus::OpenEmbedder<'_>) -> Ran {
+        self.run_in(Some(self.worktree.path().to_owned()), argv, open)
+    }
+
+    /// The tool over the work directory's corpus, with `worktree` as the `--worktree` the
+    /// binary split off.
+    fn run_in(
+        &self,
+        worktree: Option<PathBuf>,
+        argv: &[OsString],
+        open: corpus::OpenEmbedder<'_>,
+    ) -> Ran {
         let context = corpus::Context {
             cwd: self.worktree.path().to_owned(),
-            runner_binary: PathBuf::from(RUNNER),
+            work_dir: self.dir().to_owned(),
+            worktree,
             env: &|_| None,
             api_base: "http://127.0.0.1:9",
             embedder: open,
@@ -357,8 +369,6 @@ impl World {
             "seed",
             "--issue",
             &issue.to_string(),
-            "--runner-dir",
-            self.dir().to_str().unwrap(),
             "--stage",
             "plan",
             "--round",
@@ -568,32 +578,29 @@ fn a_deleted_reference_is_not_in_the_corpus() {
 }
 
 #[test]
-fn corpus_json_names_the_directory_and_the_binary() {
-    let world = World::with(&[item(10, "Corpus handover")]);
+fn attempt_json_names_the_stage_and_round_and_no_corpus_json_is_written() {
+    let world = World::with(&[item(10, "Attempt identity")]);
     assert_eq!(world.seed(10).code, 0);
-    let text = fs::read_to_string(world.worktree.path().join(CORPUS_JSON)).unwrap();
+    let text = fs::read_to_string(world.worktree.path().join(ATTEMPT_JSON)).unwrap();
     assert!(text.ends_with('\n'));
     let json: Value = serde_json::from_str(&text).unwrap();
-    let canonical = fs::canonicalize(world.dir()).unwrap();
-    assert_eq!(json["corpus_dir"], canonical.to_str().unwrap());
-    assert_eq!(json["runner"], RUNNER);
-    assert_eq!(json["stage"], "plan");
-    assert_eq!(json["round"], 2);
+    assert_eq!(json, serde_json::json!({"stage": "plan", "round": 2}));
+    assert!(!world.worktree.path().join(CORPUS_JSON).exists());
+    assert!(!world.dir().join(".mintswarm").exists());
 }
 
 #[test]
-fn a_relative_runner_dir_resolves_against_the_worktree() {
-    let world = World::with(&[item(10, "Relative directory")]);
-    let link = world.worktree.path().join("runner-link");
-    std::os::unix::fs::symlink(world.dir(), &link).unwrap();
+fn seed_without_a_worktree_or_with_runner_dir_exits_2_and_writes_nothing() {
+    let world = World::with(&[item(10, "Worktree required")]);
+    let open: corpus::OpenEmbedder<'_> = &|_| Ok(Box::new(FakeEmbedder::new()));
+    let ran = world.run_in(None, &world.seed_args(10), open);
+    assert_eq!(ran.code, 2);
+    assert!(ran.stderr.starts_with("corpus seed: "), "{}", ran.stderr);
     let mut argv = world.seed_args(10);
-    argv[4] = OsString::from("runner-link");
-    let ran = world.run_with(&argv, &|_| Ok(Box::new(FakeEmbedder::new())));
-    assert_eq!(ran.code, 0, "{}", ran.stderr);
-    let text = fs::read_to_string(world.worktree.path().join(CORPUS_JSON)).unwrap();
-    let json: Value = serde_json::from_str(&text).unwrap();
-    let canonical = fs::canonicalize(world.dir()).unwrap();
-    assert_eq!(json["corpus_dir"], canonical.to_str().unwrap());
+    argv.extend(["--runner-dir".into(), world.dir().into()]);
+    let ran = world.run_with(&argv, open);
+    assert_eq!(ran.code, 2);
+    assert!(world.wrote_nothing());
 }
 
 #[test]
@@ -689,62 +696,13 @@ fn a_source_tracker_beside_the_tracking_one_adds_the_tracker_column() {
 #[test]
 fn bad_arguments_exit_2() {
     let world = World::with(&[item(10, "Arguments")]);
-    let dir = world.dir().to_str().unwrap().to_owned();
     let cases: Vec<Vec<&str>> = vec![
         vec!["seed"],
-        vec![
-            "seed",
-            "--issue",
-            "10",
-            "--runner-dir",
-            &dir,
-            "--stage",
-            "plan",
-        ],
-        vec![
-            "seed",
-            "--issue",
-            "0",
-            "--runner-dir",
-            &dir,
-            "--stage",
-            "plan",
-            "--round",
-            "1",
-        ],
-        vec![
-            "seed",
-            "--issue",
-            "x",
-            "--runner-dir",
-            &dir,
-            "--stage",
-            "plan",
-            "--round",
-            "1",
-        ],
-        vec![
-            "seed",
-            "--issue",
-            "10",
-            "--runner-dir",
-            &dir,
-            "--stage",
-            "Plan",
-            "--round",
-            "1",
-        ],
-        vec![
-            "seed",
-            "--issue",
-            "10",
-            "--runner-dir",
-            &dir,
-            "--stage",
-            "plan",
-            "--round",
-            "0",
-        ],
+        vec!["seed", "--issue", "10", "--stage", "plan"],
+        vec!["seed", "--issue", "0", "--stage", "plan", "--round", "1"],
+        vec!["seed", "--issue", "x", "--stage", "plan", "--round", "1"],
+        vec!["seed", "--issue", "10", "--stage", "Plan", "--round", "1"],
+        vec!["seed", "--issue", "10", "--stage", "plan", "--round", "0"],
         vec![
             "seed",
             "--issue",
@@ -757,29 +715,10 @@ fn bad_arguments_exit_2() {
             "1",
         ],
         vec![
-            "seed",
-            "--issue",
-            "10",
-            "--issue",
-            "10",
-            "--runner-dir",
-            &dir,
-            "--stage",
-            "plan",
-            "--round",
-            "1",
+            "seed", "--issue", "10", "--issue", "10", "--stage", "plan", "--round", "1",
         ],
         vec![
-            "seed",
-            "--issue",
-            "10",
-            "--runner-dir",
-            &dir,
-            "--stage",
-            "plan",
-            "--round",
-            "1",
-            "--extra",
+            "seed", "--issue", "10", "--stage", "plan", "--round", "1", "--extra",
         ],
         vec!["seeds"],
     ];
