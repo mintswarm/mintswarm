@@ -918,10 +918,13 @@ terms:
 
   - term: "session MCP"
     definition: >-
-      The dogfood session's MCP server: it starts, stops and restarts the session's runner
-      daemon, talks to it, and offers the runner's tools to the session itself.
+      The dogfood session's MCP server, shipped in the session plugin. It starts, stops and
+      restarts the session's runner daemon and stops it when it exits, serves the project's
+      facts, and offers the job tools service to the session with no job bound. It works only in
+      the main working tree of a mintswarm checkout.
     kind: "project"
-    see: ["dogfooding", "runner", "session plugin"]
+    see: ["dogfooding", "runner", "session plugin", "job tools service"]
+    not: ["job MCP"]
     refs: ["https://github.com/mintswarm/mintswarm/issues/1106"]
 
   - term: "session plugin"
