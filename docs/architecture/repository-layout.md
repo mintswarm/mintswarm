@@ -48,7 +48,8 @@ mintswarm/
 │   │       ├── auth/v1/    # login, sessions, availability
 │   │       ├── job/v1/     # job vocabulary enums
 │   │       ├── watch/v1/   # watch events gRPC stream
-│   │       └── runner/v1/  # runner ⇄ plane gRPC stream
+│   │       ├── runner/v1/  # runner ⇄ plane gRPC stream
+│   │       └── runner/local/v1/ # runner's local job tools
 │   ├── openapi/            # OpenAPI generated from proto
 │   └── schemas/            # generated JSON Schemas; tenets/, glossary/ in YAML
 │
