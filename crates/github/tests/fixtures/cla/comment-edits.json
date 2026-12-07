@@ -1,0 +1,37 @@
+{
+  "data": {
+    "node": {
+      "__typename": "IssueComment",
+      "createdAt": "2026-12-02T09:00:00Z",
+      "lastEditedAt": "2026-12-02T09:30:00Z",
+      "includesCreatedEdit": true,
+      "editor": {
+        "__typename": "User",
+        "login": "ada"
+      },
+      "userContentEdits": {
+        "pageInfo": {
+          "hasNextPage": false,
+          "endCursor": "Y3Vyc29yOnYyOpK5MjAyNi0xMi0wMlQwOTowMDowMFo="
+        },
+        "nodes": [
+          {
+            "editedAt": "2026-12-02T09:30:00Z",
+            "deletedAt": null,
+            "diff": "I have read the CLA and I sign it.",
+            "editor": {
+              "__typename": "User",
+              "login": "ada"
+            }
+          },
+          {
+            "editedAt": "2026-12-02T09:00:00Z",
+            "deletedAt": "2026-12-02T09:45:00Z",
+            "diff": null,
+            "editor": null
+          }
+        ]
+      }
+    }
+  }
+}

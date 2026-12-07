@@ -84,6 +84,7 @@ mod catalogue;
 mod comments;
 mod config;
 mod corpus_reads;
+mod edit_history;
 mod etag;
 mod fields;
 mod identity;
@@ -120,6 +121,7 @@ pub use corpus_reads::{
     CorpusComment, CorpusCommentList, CorpusItem, CorpusItemList, CorpusItemRead, CorpusPage,
     CorpusPull, corpus_comments_of,
 };
+pub use edit_history::{ContentEdit, EditHistory, EditHistoryReads};
 pub use fields::{FieldClient, FieldPass};
 pub use identity::{BEE_CONFIG_VAR, BotIdentity, BotIdentityError, valid_slug};
 pub use jwt::{JWT_BACKDATE_SECS, JWT_LIFETIME_SECS, JwtError, app_jwt};

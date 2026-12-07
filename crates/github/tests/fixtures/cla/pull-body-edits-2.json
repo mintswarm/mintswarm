@@ -1,0 +1,32 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "createdAt": "2026-12-01T10:00:00Z",
+        "lastEditedAt": "2026-12-01T12:00:00Z",
+        "includesCreatedEdit": true,
+        "editor": {
+          "__typename": "User",
+          "login": "ada"
+        },
+        "userContentEdits": {
+          "pageInfo": {
+            "hasNextPage": false,
+            "endCursor": "Y3Vyc29yOnYyOpK5MjAyNi0xMi0wMVQxMDowMDowMFo="
+          },
+          "nodes": [
+            {
+              "editedAt": "2026-12-01T10:00:00Z",
+              "deletedAt": null,
+              "diff": "Adds the gear.",
+              "editor": {
+                "__typename": "User",
+                "login": "ada"
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}
