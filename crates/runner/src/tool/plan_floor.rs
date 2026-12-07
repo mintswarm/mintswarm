@@ -14,7 +14,6 @@ use std::ffi::OsString;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 
-use mintswarm_domain::probe::{ProbeResult, ProbeValue};
 use mintswarm_domain::records::Verdict as RuleVerdict;
 use mintswarm_rules::exit::{Outcome, Unusable};
 use mintswarm_rules::plan_floor;
@@ -40,13 +39,7 @@ const SPEC: Spec = Spec {
 };
 
 /// The `tool.git` probe result the fresh store is opened with, until the runner probes git.
-pub(super) fn git_probe() -> ProbeResult {
-    ProbeResult {
-        namespace: "tool.git".parse().expect("tool.git is a probe namespace"),
-        value: ProbeValue::Unknown,
-        observed_at: String::new(),
-    }
-}
+pub(super) use crate::exec::git::unknown_git_probe as git_probe;
 
 /// The path of the config's source document at the base of `fresh`, from the project config of
 /// the checkout in `cwd` ([`project_setup::config_source`]); a refusal is unusable input.

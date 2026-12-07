@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::plane::Credential;
+use mintswarm_domain::probe::{ProbeResult, ProbeValue};
 use mintswarm_domain::retry::RetryPolicy;
 use mintswarm_domain::vcs::{
     BranchName, ChangeSet, CommitInfo, DiffOpts, FetchReport, Identity, MergeOutcome, PushOutcome,
@@ -184,6 +185,16 @@ pub struct GitStore {
     attributes: Option<PathBuf>,
     /// How `fetch` retries a transient failure.
     retry: RetryPolicy,
+}
+
+/// The `tool.git` probe result a store is opened with, until the runner probes git: its value is
+/// [`ProbeValue::Unknown`].
+pub(crate) fn unknown_git_probe() -> ProbeResult {
+    ProbeResult {
+        namespace: "tool.git".parse().expect("tool.git is a probe namespace"),
+        value: ProbeValue::Unknown,
+        observed_at: String::new(),
+    }
 }
 
 impl GitStore {
