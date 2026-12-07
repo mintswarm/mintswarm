@@ -427,9 +427,9 @@ pipeline:
         crates: [mintswarm-runner]
         paths: [".mintswarm/stages.md", ".mintswarm/stages/**", ".claude/agents/**", "crates/runner/**", ".dockerignore"]
       - name: plane-check
-        command: "make -f Makefile cargo-build -- -p mintswarm-server && build/target/debug/mintswarm-server check --config .mintswarm/config.yaml --keeper-manifest .mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json --authentication docs/architecture/authentication.md --metrics docs/architecture/metrics.md --stage-result-schema api/schemas/runner/v1/stage_result.schema.json --frontmatter-schemas api/schemas/runner/v1/frontmatter"
+        command: "make -f Makefile cargo-build -- -p mintswarm-server && build/target/debug/mintswarm-server check --config .mintswarm/config.yaml --keeper-manifest .mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json --authentication docs/architecture/authentication.md --metrics docs/architecture/metrics.md --stage-result-schema api/schemas/runner/v1/stage_result.schema.json --frontmatter-schemas api/schemas/runner/v1/frontmatter --data-schemas api/schemas/runner/v1/data"
         crates: [mintswarm-server]
-        paths: [".mintswarm/config.yaml", ".mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json", "docs/architecture/authentication.md", "docs/architecture/metrics.md", "api/schemas/runner/v1/stage_result.schema.json", "api/schemas/runner/v1/frontmatter/**"]
+        paths: [".mintswarm/config.yaml", ".mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json", "docs/architecture/authentication.md", "docs/architecture/metrics.md", "api/schemas/runner/v1/stage_result.schema.json", "api/schemas/runner/v1/frontmatter/**", "api/schemas/runner/v1/data/**"]
       - name: gate-paths
         command: "make -f Makefile cargo-build -- -p mintswarm-runner && build/target/debug/mintswarm-runner tool gate-paths --worktree . --setup .mintswarm/dogfood/project-setup.yaml --location .mintswarm"
         crates: [mintswarm-runner]

@@ -12,7 +12,9 @@
 //! [`ReviewData`], its findings, into [`KindFrontmatter::Review`]; an address document reads
 //! [`AddressData`], its responses, into [`KindFrontmatter::Address`]; a handoff reads
 //! [`HandoffData`], its verification rows, into [`KindFrontmatter::Handoff`]; a merge triage
-//! reads [`MergeTriageData`], its verdict and points, into [`KindFrontmatter::MergeTriage`];
+//! reads [`MergeTriageData`], its verdict and points, into [`KindFrontmatter::MergeTriage`]; an
+//! external triage reads [`ExternalTriageData`], its verdict and points, into
+//! [`KindFrontmatter::ExternalTriage`];
 //! [`KindFrontmatter::related`] gives the related list of those and of a decomposition, and
 //! [`KindFrontmatter::glossary`] the glossary changes of an analysis, a design or a plan. A kind
 //! whose [`ArtefactKind::has_frontmatter`] is false has no frontmatter.
@@ -43,7 +45,9 @@ use crate::handoff::{HandoffData, VerificationRow};
 use crate::plan::PlanData;
 use crate::question::{Question, QuestionOption, Recommendation, Reference, null_as_default};
 use crate::related::RelatedItem;
-use crate::review::{AddressData, Finding, FindingResponse, MergeTriageData, ReviewData};
+use crate::review::{
+    AddressData, ExternalTriageData, Finding, FindingResponse, MergeTriageData, ReviewData,
+};
 use crate::work::OutcomeStatus;
 
 /// The frontmatter header: the proto `StageResult`'s fields but `outputs` and `round`, with the
@@ -231,6 +235,8 @@ pub enum KindFrontmatter {
     Handoff(Frontmatter<HandoffData>),
     /// A merge triage, with its verdict and points.
     MergeTriage(Frontmatter<MergeTriageData>),
+    /// An external triage, with its verdict and points.
+    ExternalTriage(Frontmatter<ExternalTriageData>),
 }
 
 impl KindFrontmatter {
@@ -248,6 +254,7 @@ impl KindFrontmatter {
             Self::Address(frontmatter) => &frontmatter.header,
             Self::Handoff(frontmatter) => &frontmatter.header,
             Self::MergeTriage(frontmatter) => &frontmatter.header,
+            Self::ExternalTriage(frontmatter) => &frontmatter.header,
         }
     }
 
@@ -264,7 +271,8 @@ impl KindFrontmatter {
             | Self::Review(_)
             | Self::Address(_)
             | Self::Handoff(_)
-            | Self::MergeTriage(_) => None,
+            | Self::MergeTriage(_)
+            | Self::ExternalTriage(_) => None,
         }
     }
 
@@ -282,7 +290,8 @@ impl KindFrontmatter {
             | Self::Review(_)
             | Self::Address(_)
             | Self::Handoff(_)
-            | Self::MergeTriage(_) => None,
+            | Self::MergeTriage(_)
+            | Self::ExternalTriage(_) => None,
         }
     }
 
@@ -300,7 +309,8 @@ impl KindFrontmatter {
             | Self::Review(_)
             | Self::Address(_)
             | Self::Handoff(_)
-            | Self::MergeTriage(_) => None,
+            | Self::MergeTriage(_)
+            | Self::ExternalTriage(_) => None,
         }
     }
 
@@ -358,6 +368,14 @@ impl KindFrontmatter {
             _ => None,
         }
     }
+
+    /// The data of an external triage, its verdict and points; `None` for any other kind.
+    pub fn external_triage(&self) -> Option<&ExternalTriageData> {
+        match self {
+            Self::ExternalTriage(frontmatter) => Some(&frontmatter.data),
+            _ => None,
+        }
+    }
 }
 
 /// Reads `value` as the frontmatter of a `kind` document, with the data type the kind needs.
@@ -368,10 +386,9 @@ impl KindFrontmatter {
 /// that no arm here reads, [`FrontmatterError::Data`] for a `complete` assessment or landing
 /// document without an envelope, for analysis data that [`AnalysisData::problem`] refuses, for
 /// design data that [`DesignData::problem`] refuses, for plan data that [`PlanData::problem`]
-/// refuses, for review, address, handoff and merge triage data that [`ReviewData::problem`],
-/// [`AddressData::problem`], [`HandoffData::problem`] and [`MergeTriageData::problem`] refuse,
-/// and
-/// otherwise what [`Frontmatter::from_value`] refuses, such as
+/// refuses, for review, address, handoff, merge triage and external triage data that
+/// [`ReviewData::problem`], [`AddressData::problem`], [`HandoffData::problem`],
+/// [`MergeTriageData::problem`] and [`ExternalTriageData::problem`] refuse, and otherwise what [`Frontmatter::from_value`] refuses, such as
 /// [`FrontmatterError::NoFrontmatter`] for a kind without frontmatter.
 pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, FrontmatterError> {
     match kind {
@@ -406,6 +423,11 @@ pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, Fr
             let read: Frontmatter<MergeTriageData> = Frontmatter::from_value(kind, value)?;
             data_problem(&read.header, |failed| read.data.problem(failed))?;
             Ok(KindFrontmatter::MergeTriage(read))
+        }
+        ArtefactKind::ExternalTriage => {
+            let read: Frontmatter<ExternalTriageData> = Frontmatter::from_value(kind, value)?;
+            data_problem(&read.header, |failed| read.data.problem(failed))?;
+            Ok(KindFrontmatter::ExternalTriage(read))
         }
         ArtefactKind::Design => {
             let read: Frontmatter<DesignData> = Frontmatter::from_value(kind, value)?;
@@ -599,7 +621,10 @@ mod tests {
     use crate::glossary::{Changes, TermKind};
     use crate::records::{Band, Doubt};
     use crate::related::{RelatedItem, Relation};
-    use crate::review::{MergeTriageData, MergeTriageVerdict, Response, Severity};
+    use crate::review::{
+        ExternalTriageData, ExternalTriageVerdict, MergeTriageData, MergeTriageVerdict, Response,
+        Severity,
+    };
     use crate::scale::Size;
     use crate::work::OutcomeStatus;
 
@@ -872,7 +897,10 @@ mod tests {
         if let Some(key) = list_key(kind) {
             value[key] = json!([]);
         }
-        if kind == ArtefactKind::MergeTriage {
+        if matches!(
+            kind,
+            ArtefactKind::MergeTriage | ArtefactKind::ExternalTriage
+        ) {
             value["verdict"] = json!("clean");
             value["points"] = json!([]);
         }
@@ -939,6 +967,15 @@ mod tests {
                         frontmatter.merge_triage(),
                         Some(&MergeTriageData {
                             verdict: Some(MergeTriageVerdict::Clean),
+                            points: Some(Vec::new()),
+                        }),
+                        "{kind:?}"
+                    );
+                } else if kind == ArtefactKind::ExternalTriage {
+                    assert_eq!(
+                        frontmatter.external_triage(),
+                        Some(&ExternalTriageData {
+                            verdict: Some(ExternalTriageVerdict::Clean),
                             points: Some(Vec::new()),
                         }),
                         "{kind:?}"
@@ -1914,6 +1951,108 @@ mod tests {
             object.remove("points");
         })
         .expect("a failed merge triage reads without its data");
+    }
+
+    #[test]
+    fn an_external_triage_reads_its_verdict_and_points() {
+        let read = judged(ArtefactKind::ExternalTriage, |value| {
+            value["verdict"] = json!("decline");
+            value["points"] = json!([{
+                "id": "P1",
+                "location": ".github/workflows/ci.yaml:12",
+                "concern": "The workflow sends a secret to a new host.",
+                "fix": "Drop the step that posts the token."
+            }]);
+        })
+        .expect("the external triage reads");
+        let data = read.external_triage().expect("external triage data");
+        assert_eq!(data.verdict, Some(ExternalTriageVerdict::Decline));
+        let points = data.points.as_deref().expect("points");
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].id, "P1");
+        assert_eq!(points[0].fix, "Drop the step that posts the token.");
+    }
+
+    #[test]
+    fn read_kind_refuses_a_clean_external_triage_with_a_point() {
+        let mut value = minimal_of(ArtefactKind::ExternalTriage);
+        value["points"] = json!([{
+            "id": "P1",
+            "location": "src/lib.rs",
+            "concern": "A concern.",
+            "fix": "A fix."
+        }]);
+        let read = read_kind(ArtefactKind::ExternalTriage, value);
+        assert!(matches!(read, Err(FrontmatterError::Data(_))), "{read:?}");
+    }
+
+    #[test]
+    fn malformed_external_triage_data_is_refused() {
+        let point = json!({
+            "id": "P1",
+            "location": "a.rs",
+            "concern": "A concern.",
+            "fix": "A fix."
+        });
+        let cases: [(&str, Value, Value); 6] = [
+            (
+                "a clean triage with a point",
+                json!("clean"),
+                json!([point.clone()]),
+            ),
+            (
+                "a declining triage with no point",
+                json!("decline"),
+                json!([]),
+            ),
+            ("an unknown verdict", json!("maybe"), json!([])),
+            (
+                "a repeated point",
+                json!("decline"),
+                json!([point.clone(), point]),
+            ),
+            (
+                "a point without a fix",
+                json!("decline"),
+                json!([{ "id": "P1", "location": "a.rs", "concern": "A concern." }]),
+            ),
+            (
+                "a point with an extra key",
+                json!("decline"),
+                json!([{
+                    "id": "P1",
+                    "location": "a.rs",
+                    "concern": "A concern.",
+                    "fix": "A fix.",
+                    "x": 1
+                }]),
+            ),
+        ];
+        for (name, verdict, points) in cases {
+            let read = judged(ArtefactKind::ExternalTriage, |value| {
+                value["verdict"] = verdict.clone();
+                value["points"] = points.clone();
+            });
+            assert!(
+                matches!(read, Err(FrontmatterError::Data(_))),
+                "{name}: {read:?}"
+            );
+        }
+        let absent = judged(ArtefactKind::ExternalTriage, |value| {
+            value.as_object_mut().expect("an object").remove("verdict");
+        });
+        assert!(
+            matches!(absent, Err(FrontmatterError::Data(_))),
+            "{absent:?}"
+        );
+        judged(ArtefactKind::ExternalTriage, |value| {
+            value["status"] = json!("failed");
+            value["reason"] = json!("An input is missing.");
+            let object = value.as_object_mut().expect("an object");
+            object.remove("verdict");
+            object.remove("points");
+        })
+        .expect("a failed external triage reads without its data");
     }
 
     #[test]

@@ -1,0 +1,264 @@
+syntax = "proto3";
+
+package mintswarm.runner.v1;
+
+import "mintswarm/runner/v1/artefact.proto";
+
+// The data shapes the runner tools, the keeper and the plane exchange: each
+// message carrying `data_kind` is one shape, and `crates/proto/src/schema.rs`
+// generates its schema in serde naming as
+// `api/schemas/runner/v1/data/<data_kind>.schema.json`. The domain reads them
+// as the types of `domain::data_kinds`, and `crates/proto/tests/data_shapes.rs`
+// keeps the two in agreement.
+//
+// Every string is one line unless it is `multiline`, and every repeated or
+// message field is `present` unless its comment says it may be absent.
+// Timestamps are RFC 3339 strings and digests lower-case hex SHA-256, as the
+// code host's own types carry them.
+
+// A pull request as the plane reads it when a run is admitted: the PR
+// snapshot, read in the same read as its diff.
+message PullRequestData {
+  option (data_kind) = "pull_request";
+
+  // The PR's number.
+  uint64 number = 1 [(positive) = true];
+  // The PR's web URL.
+  string url = 2;
+  // The title.
+  string title = 3;
+  // The description, as written.
+  string body = 4 [(multiline) = true];
+  // The SHA-256 of `body`.
+  string body_sha256 = 5;
+  // When the description was last edited; absent when it never was.
+  optional string body_edited_at = 6;
+  // Who opened the PR.
+  PullRequestAuthor author = 7 [(present) = true];
+  // The branch the PR merges from.
+  PullRequestHead head = 8 [(present) = true];
+  // The branch the PR merges into.
+  PullRequestBase base = 9 [(present) = true];
+  // Whether the PR is open.
+  PullRequestState state = 10;
+  // The label names, in the order the code host lists them.
+  repeated string labels = 11 [(present) = true];
+  // Where the head branch lives.
+  PullRequestSource source = 12;
+}
+
+// The account that opened a pull request.
+message PullRequestAuthor {
+  // The login.
+  string login = 1;
+  // The code host's numeric id of the account.
+  uint64 id = 2 [(positive) = true];
+  // The account type as the code host names it, for example `User` or `Bot`.
+  string type = 3;
+}
+
+// The branch a pull request merges from.
+message PullRequestHead {
+  // The head commit.
+  string sha = 1;
+  // The branch name.
+  string ref = 2;
+  // The full name of the repository holding the branch, `owner/name`; absent
+  // when the fork has been deleted.
+  optional string repository = 3;
+}
+
+// The branch a pull request merges into.
+message PullRequestBase {
+  // The branch name.
+  string ref = 1;
+}
+
+// Whether a pull request is open.
+enum PullRequestState {
+  // Not set; never written.
+  PULL_REQUEST_STATE_UNSPECIFIED = 0;
+  // Open.
+  PULL_REQUEST_STATE_OPEN = 1;
+  // Closed, merged or not.
+  PULL_REQUEST_STATE_CLOSED = 2;
+}
+
+// Where a pull request's head branch lives.
+enum PullRequestSource {
+  // Not set; never written.
+  PULL_REQUEST_SOURCE_UNSPECIFIED = 0;
+  // Any repository but the base one, a deleted fork included.
+  PULL_REQUEST_SOURCE_FORK = 1;
+  // The base repository itself.
+  PULL_REQUEST_SOURCE_REPOSITORY = 2;
+}
+
+// The CLA status of a pull request's head: who has to sign which version, and
+// who has.
+message ClaStatusData {
+  option (data_kind) = "cla_status";
+
+  // The CLA version the status is checked against.
+  string version = 1;
+  // The head commit the status is for.
+  string head = 2;
+  // Whether every signer is signed or exempt.
+  bool complete = 3;
+  // The people the head's commits and the PR name, in the order they are
+  // found.
+  repeated ClaSigner signers = 4 [(present) = true];
+}
+
+// One person who has to sign the CLA for a pull request.
+message ClaSigner {
+  // How the person is named in the commits or the PR, for example a login or
+  // a `Name <email>` trailer.
+  string identity = 1;
+  // The login, when the identity resolves to an account.
+  optional string login = 2;
+  // The code host's numeric id of the account, when it resolves to one.
+  optional uint64 user_id = 3 [(positive) = true];
+  // Why the person has to sign.
+  repeated ClaRole roles = 4 [(present) = true];
+  // Where the person stands.
+  ClaSignerState state = 5;
+  // The CLA version the person has to sign, when it is not the status's.
+  optional string required_version = 6;
+  // The commit trailer or PR line the person was found on.
+  optional string line = 7;
+  // Why the person is exempt or unresolved.
+  optional string reason = 8;
+  // The signature that counts; may be absent, as it is for anyone not signed.
+  ClaSignature signature = 9;
+}
+
+// Why a person has to sign the CLA for a pull request.
+enum ClaRole {
+  // Not set; never written.
+  CLA_ROLE_UNSPECIFIED = 0;
+  // The person opened the PR.
+  CLA_ROLE_PR_AUTHOR = 1;
+  // The person authored a commit.
+  CLA_ROLE_AUTHOR = 2;
+  // A commit names the person as a co-author.
+  CLA_ROLE_CO_AUTHOR = 3;
+}
+
+// Where a person stands with the CLA.
+enum ClaSignerState {
+  // Not set; never written.
+  CLA_SIGNER_STATE_UNSPECIFIED = 0;
+  // A signature of the required version counts.
+  CLA_SIGNER_STATE_SIGNED = 1;
+  // No signature counts yet.
+  CLA_SIGNER_STATE_PENDING = 2;
+  // The person need not sign.
+  CLA_SIGNER_STATE_EXEMPT = 3;
+  // The identity resolves to no account.
+  CLA_SIGNER_STATE_UNRESOLVED = 4;
+}
+
+// A signature that counts for a signer.
+message ClaSignature {
+  // The CLA version signed.
+  string version = 1;
+  // Where it was signed.
+  ClaSignatureSource source = 2;
+  // The web URL of the signing text.
+  string url = 3;
+  // The SHA-256 of the signing text.
+  string sha256 = 4;
+  // When the signing text was last edited.
+  string edited_at = 5;
+}
+
+// Where a CLA signature was given.
+enum ClaSignatureSource {
+  // Not set; never written.
+  CLA_SIGNATURE_SOURCE_UNSPECIFIED = 0;
+  // In a pull request's description.
+  CLA_SIGNATURE_SOURCE_PR_BODY = 1;
+  // In a comment.
+  CLA_SIGNATURE_SOURCE_COMMENT = 2;
+}
+
+// The recorded CLA signatures.
+message ClaSignaturesData {
+  option (data_kind) = "cla_signatures";
+
+  // The signatures, in the order they were recorded.
+  repeated ClaSignatureRecord signatures = 1 [(present) = true];
+}
+
+// One recorded CLA signature.
+message ClaSignatureRecord {
+  // The signer's login.
+  string login = 1;
+  // The code host's numeric id of the signer's account.
+  uint64 user_id = 2 [(positive) = true];
+  // The CLA version signed.
+  string version = 3;
+  // Where it was signed.
+  ClaSignatureSource source = 4;
+  // The web URL of the signing text.
+  string url = 5;
+  // The SHA-256 of the signing text.
+  string sha256 = 6;
+  // When the signing text was last edited.
+  string edited_at = 7;
+  // When the signature was recorded.
+  string recorded_at = 8;
+}
+
+// A comment the factory posted.
+message CommentRefData {
+  option (data_kind) = "comment_ref";
+
+  // The code host's numeric id of the comment.
+  uint64 id = 1 [(positive) = true];
+  // The comment's web URL.
+  string url = 2;
+}
+
+// The workflow runs approved for a pull request.
+message WorkflowRunsData {
+  option (data_kind) = "workflow_runs";
+
+  // The approved runs, in the order they were approved.
+  repeated WorkflowRun approved = 1 [(present) = true];
+}
+
+// One workflow run.
+message WorkflowRun {
+  // The code host's numeric id of the run.
+  uint64 id = 1 [(positive) = true];
+  // The workflow's name.
+  string name = 2;
+  // The run's web URL.
+  string url = 3;
+}
+
+// A formatted text, such as a rendered template.
+message TextData {
+  option (data_kind) = "text";
+
+  // The text.
+  string body = 1 [(multiline) = true];
+}
+
+// Formatted texts, each tied to the item of a list it was rendered for.
+message TextsData {
+  option (data_kind) = "texts";
+
+  // The texts, in the order they were rendered.
+  repeated IndexedText texts = 1 [(present) = true];
+}
+
+// One formatted text of a list.
+message IndexedText {
+  // The zero-based index of the item the text was rendered for.
+  uint32 index = 1;
+  // The text.
+  string body = 2 [(multiline) = true];
+}

@@ -272,7 +272,7 @@ struct WebhooksArgs {
 #[command(group(ArgGroup::new("files").required(true).multiple(true)))]
 #[command(group(
     ArgGroup::new("schemas")
-        .args(["stage_result_schema", "frontmatter_schemas"])
+        .args(["stage_result_schema", "frontmatter_schemas", "data_schemas"])
         .multiple(true)
 ))]
 struct CheckArgs {
@@ -295,9 +295,13 @@ struct CheckArgs {
     /// descriptors generate, and no others
     #[arg(long, value_name = "DIR", group = "files")]
     frontmatter_schemas: Option<PathBuf>,
-    /// Write the stage-result schema to its file and the frontmatter schemas into their
-    /// directory, creating directories and removing stray `*.schema.json`, instead of checking
-    /// them; checks nothing else
+    /// The data-shape schema directory, whose `<data_kind>.schema.json` files must be the ones
+    /// the descriptors generate, and no others
+    #[arg(long, value_name = "DIR", group = "files")]
+    data_schemas: Option<PathBuf>,
+    /// Write the stage-result schema to its file and the frontmatter and data-shape schemas into
+    /// their directories, creating directories and removing stray `*.schema.json`, instead of
+    /// checking them; checks nothing else
     #[arg(
         long,
         requires = "schemas",
@@ -664,6 +668,7 @@ fn run_check(args: CheckArgs) -> ExitCode {
         metrics: args.metrics,
         stage_result_schema: args.stage_result_schema,
         frontmatter_schemas: args.frontmatter_schemas,
+        data_schemas: args.data_schemas,
     };
     match check::run(&paths, args.write) {
         Ok(findings) if findings.is_empty() => ExitCode::SUCCESS,
