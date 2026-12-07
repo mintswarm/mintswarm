@@ -1,7 +1,9 @@
 //! Submitting reviews against a scripted local server answering with hand-written replies that
 //! hold only the fields the submission reads: the request GitHub documents for each event, the
 //! token in its header only, an ambiguous submission answered by the probe, probes that find
-//! another author's or another body's review, and GitHub's refusals as error classes.
+//! another author's or another body's review, and GitHub's refusals as error classes; and
+//! dismissing reviews: the PUT GitHub documents with the given message, and an ambiguous
+//! dismissal settled by one read of the review.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -103,6 +105,7 @@ fn assert_token_only_in_authorization(requests: &[Request]) {
     }
 }
 
+/// Submitting and dismissing alike ask for writing pull requests.
 #[test]
 fn review_permissions_are_the_reviews_function() {
     assert_eq!(
@@ -235,4 +238,78 @@ async fn a_refusal_is_refused() {
         matches!(submitted, Err(PullWriteError::Refused { .. })),
         "{submitted:?}"
     );
+}
+
+const DISMISSAL_PATH: &str = "/repos/acme/widgets/pulls/42/reviews/77/dismissals";
+const REVIEW_PATH: &str = "/repos/acme/widgets/pulls/42/reviews/77";
+const MESSAGE: &str = "Superseded by the new head.";
+
+async fn dismiss(responder: &Responder) -> Result<Review, PullWriteError> {
+    client(responder)
+        .dismiss(&token(), PrNumber(42), 77, MESSAGE)
+        .await
+}
+
+#[tokio::test]
+async fn a_dismissal_sends_the_message_for_the_review() {
+    let responder = Responder::start().await;
+    responder.reply(200, review_json(77, AUTHOR, BODY, "DISMISSED").to_string());
+    let dismissed = dismiss(&responder).await;
+    assert_eq!(dismissed, Ok(review(77, "DISMISSED")));
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "PUT");
+    assert_eq!(requests[0].path, DISMISSAL_PATH);
+    let sent: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(
+        sent,
+        serde_json::json!({ "message": MESSAGE, "event": "DISMISS" })
+    );
+    assert_token_only_in_authorization(&requests);
+}
+
+#[tokio::test]
+async fn an_undismissable_review_is_unprocessable() {
+    let responder = Responder::start().await;
+    responder.reply(422, r#"{"message":"scripted"}"#);
+    let dismissed = dismiss(&responder).await;
+    assert!(
+        matches!(dismissed, Err(PullWriteError::Unprocessable { .. })),
+        "{dismissed:?}"
+    );
+    // A refusal after no ambiguous attempt reads nothing.
+    assert_eq!(responder.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn an_ambiguous_dismissal_of_a_dismissed_review_returns_it() {
+    let responder = Responder::start().await;
+    responder.reply(502, "");
+    responder.reply(422, r#"{"message":"scripted"}"#);
+    responder.reply(200, review_json(77, AUTHOR, BODY, "DISMISSED").to_string());
+    let dismissed = dismiss(&responder).await;
+    assert_eq!(dismissed, Ok(review(77, "DISMISSED")));
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].method, "PUT");
+    assert_eq!(requests[2].method, "GET");
+    assert_eq!(requests[2].path, REVIEW_PATH);
+    assert_token_only_in_authorization(&requests);
+}
+
+#[tokio::test]
+async fn an_ambiguous_dismissal_of_a_standing_review_keeps_its_error() {
+    let responder = Responder::start().await;
+    responder.reply(502, "");
+    responder.reply(422, r#"{"message":"scripted"}"#);
+    responder.reply(
+        200,
+        review_json(77, AUTHOR, BODY, "CHANGES_REQUESTED").to_string(),
+    );
+    let dismissed = dismiss(&responder).await;
+    assert!(
+        matches!(dismissed, Err(PullWriteError::Unprocessable { .. })),
+        "{dismissed:?}"
+    );
+    assert_eq!(responder.requests().len(), 3);
 }

@@ -3,6 +3,12 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "exports": {
+    "./daemon": "./src/daemon.ts",
+    "./errors": "./src/errors.ts",
+    "./tools": "./src/tools.ts",
+    "./server": "./src/server.ts"
+  },
   "scripts": {
     "build": "node ../../scripts/generate.mjs && node build.mjs",
     "test": "node ../../scripts/generate.mjs && node build.mjs && vitest run"

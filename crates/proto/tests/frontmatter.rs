@@ -22,7 +22,12 @@
 //! in a `term`, an alias or a `remove` item, which the glossary `Line` pattern allows. A merge
 //! triage's verdict and points read the same way in both, both verdicts included; the domain
 //! alone refuses an absent `verdict` or `points` on a reply that is not failed, a `clean` verdict
-//! with points, an `investigate` verdict without one, and a blank or repeated point id.
+//! with points, an `investigate` verdict without one, and a blank or repeated point id. An
+//! external triage's verdict and points read the same way in both, both verdicts included, and
+//! both refuse an unknown verdict, a point without `fix`, an unknown key in a point and a line
+//! break in a point; the domain alone refuses an absent `verdict` or `points` on a reply that is
+//! not failed, a `clean` verdict with points, a `decline` verdict without one, and a blank or
+//! repeated point id.
 
 #![cfg(test)]
 
@@ -33,7 +38,7 @@ use std::collections::BTreeSet;
 use mintswarm_domain::{ArtefactKind, FrontmatterError, Header, KindFrontmatter, read_kind};
 use mintswarm_proto::prost_types::field_descriptor_proto::{Label, Type};
 use mintswarm_proto::prost_types::{DescriptorProto, FieldDescriptorProto, FileDescriptorProto};
-use mintswarm_proto::schema::{self, Error, FrontmatterSchema, SAVER_FIELDS, SINGLE_LINE};
+use mintswarm_proto::schema::{self, Error, SAVER_FIELDS, SINGLE_LINE, SchemaFile};
 use prost_reflect::DescriptorPool;
 use serde_json::{Map, Number, Value};
 use subset::{problems, resolve};
@@ -53,7 +58,7 @@ fn pool() -> &'static DescriptorPool {
     mintswarm_proto::descriptor_pool().expect("the embedded descriptor set decodes")
 }
 
-fn schemas() -> Vec<FrontmatterSchema> {
+fn schemas() -> Vec<SchemaFile> {
     schema::frontmatter_schemas().expect("the frontmatter schemas generate")
 }
 
@@ -156,7 +161,7 @@ fn loop_list(kind: ArtefactKind) -> Option<&'static str> {
 /// decomposition, an envelope for an assessment or a landing document, a split, a size and a
 /// short title for an analysis, a footprint and a size for a plan, empty glossary changes for an
 /// analysis, a design and a plan, an empty list for a review, an address round and a handoff,
-/// and a `clean` verdict with no point for a merge triage.
+/// and a `clean` verdict with no point for a merge triage and an external triage.
 fn minimal(kind: ArtefactKind) -> String {
     let sample = format!(
         "status: complete\nartefact: {}\nreason: \"\"\npr_title: \"feat(api): a title\"\ncommit: null\n",
@@ -177,7 +182,10 @@ fn minimal(kind: ArtefactKind) -> String {
         sample + DESIGN
     } else if let Some(key) = loop_list(kind) {
         format!("{sample}{key}: []\n")
-    } else if kind == ArtefactKind::MergeTriage {
+    } else if matches!(
+        kind,
+        ArtefactKind::MergeTriage | ArtefactKind::ExternalTriage
+    ) {
         sample + "verdict: clean\npoints: []\n"
     } else {
         sample
@@ -187,7 +195,8 @@ fn minimal(kind: ArtefactKind) -> String {
 /// The minimal sample for `kind`, failed and without an envelope, for an analysis without a
 /// split, a size, a short title or glossary changes, for a design without glossary changes, for
 /// a plan without a footprint, a size or glossary changes, for a review, an address round or a
-/// handoff without its list, or for a merge triage without its verdict and points.
+/// handoff without its list, or for a merge triage or an external triage without its verdict and
+/// points.
 fn failed_without_envelope(kind: ArtefactKind) -> String {
     format!(
         "status: failed\nartefact: {}\nreason: An input is missing.\n",
@@ -352,7 +361,10 @@ fn both_readers_accept_the_samples() {
         if judged(kind)
             || loop_list(kind).is_some()
             || glossary(kind)
-            || kind == ArtefactKind::MergeTriage
+            || matches!(
+                kind,
+                ArtefactKind::MergeTriage | ArtefactKind::ExternalTriage
+            )
         {
             let sample = failed_without_envelope(kind);
             let value = yaml(&sample);
@@ -1644,6 +1656,122 @@ fn only_the_domain_refuses_the_merge_triage_divergences() {
         assert!(
             matches!(
                 domain(ArtefactKind::MergeTriage, &value),
+                Err(FrontmatterError::Data(_))
+            ),
+            "{name}"
+        );
+    }
+}
+
+/// An external triage sample that declines, with two points, and the kind's parsed schema.
+fn external_triage() -> (Value, Value) {
+    let (_, schema) = kinds()
+        .into_iter()
+        .find(|(kind, _)| *kind == ArtefactKind::ExternalTriage)
+        .expect("the external triage has a schema");
+    let sample = minimal(ArtefactKind::ExternalTriage).replace(
+        "verdict: clean\npoints: []\n",
+        "verdict: decline\n\
+         points:\n\
+         \x20 - { id: P1, location: \".github/workflows/ci.yaml:12\", concern: A token leaves., \
+         fix: Drop the step. }\n\
+         \x20 - { id: P2, location: build.rs, concern: The build fetches a script., \
+         fix: Vendor the script. }\n",
+    );
+    (yaml(&sample), schema)
+}
+
+#[test]
+fn both_readers_accept_both_external_triage_verdicts() {
+    let (value, schema) = external_triage();
+    assert_eq!(problems(&value, &schema), Vec::<String>::new());
+    let read = domain(ArtefactKind::ExternalTriage, &value).expect("the external triage reads");
+    let data = read.external_triage().expect("external triage data");
+    assert_eq!(
+        data.verdict.map(|verdict| verdict.as_str()),
+        Some("decline")
+    );
+    assert_eq!(data.points.as_deref().map(<[_]>::len), Some(2));
+    let clean = yaml(&minimal(ArtefactKind::ExternalTriage));
+    assert_eq!(problems(&clean, &schema), Vec::<String>::new());
+    let read = domain(ArtefactKind::ExternalTriage, &clean).expect("the clean triage reads");
+    let data = read.external_triage().expect("external triage data");
+    assert_eq!(data.verdict.map(|verdict| verdict.as_str()), Some("clean"));
+}
+
+#[test]
+fn both_readers_refuse_the_external_triage_mutations() {
+    let mutations: [TriageMutation; 4] = [
+        ("an unknown verdict", |value| {
+            value["verdict"] = Value::from("maybe");
+        }),
+        ("a point without fix", |value| {
+            value["points"][0]
+                .as_object_mut()
+                .expect("a point")
+                .remove("fix");
+        }),
+        ("an unknown key in a point", |value| {
+            value["points"][0]["extra"] = Value::Bool(true);
+        }),
+        ("a line break in a point", |value| {
+            value["points"][0]["fix"] = Value::from("one\ntwo");
+        }),
+    ];
+    for (name, mutate) in mutations {
+        let (mut value, schema) = external_triage();
+        mutate(&mut value);
+        assert!(
+            !problems(&value, &schema).is_empty(),
+            "the schema accepts {name}"
+        );
+        let error = domain(ArtefactKind::ExternalTriage, &value).expect_err(name);
+        let expected = if name.contains("line break") {
+            matches!(error, FrontmatterError::LineBreak { .. })
+        } else {
+            matches!(error, FrontmatterError::Data(_))
+        };
+        assert!(expected, "{name} gave {error:?}");
+    }
+}
+
+/// The divergences of the external triage: the generated schema cannot require an `optional` or
+/// a repeated field, tie the points to the verdict or keep ids unique, so the domain alone
+/// refuses an absent `verdict` or `points` on a reply that is not failed, a `clean` verdict with
+/// points, a `decline` verdict without one, and a blank or repeated point id.
+#[test]
+fn only_the_domain_refuses_the_external_triage_divergences() {
+    let mutations: [TriageMutation; 7] = [
+        ("a complete triage without a verdict", |value| {
+            value.as_object_mut().expect("a mapping").remove("verdict");
+        }),
+        ("a needs_input triage with null points", |value| {
+            value["status"] = Value::from("needs_input");
+            value["points"] = Value::Null;
+        }),
+        ("a complete triage without points", |value| {
+            value.as_object_mut().expect("a mapping").remove("points");
+        }),
+        ("a clean triage with points", |value| {
+            value["verdict"] = Value::from("clean");
+        }),
+        ("a declining triage without a point", |value| {
+            value["points"] = Value::Array(Vec::new());
+        }),
+        ("a blank point id", |value| {
+            value["points"][0]["id"] = Value::from(" ");
+        }),
+        ("a repeated point id", |value| {
+            value["points"][1]["id"] = Value::from("P1");
+        }),
+    ];
+    for (name, mutate) in mutations {
+        let (mut value, schema) = external_triage();
+        mutate(&mut value);
+        assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{name}");
+        assert!(
+            matches!(
+                domain(ArtefactKind::ExternalTriage, &value),
                 Err(FrontmatterError::Data(_))
             ),
             "{name}"

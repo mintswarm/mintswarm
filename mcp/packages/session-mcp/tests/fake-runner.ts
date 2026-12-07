@@ -1,0 +1,151 @@
+// A stand-in `mintswarm-runner` for the session MCP's tests, bundled by the harness and started
+// through a `#!/bin/sh` wrapper that `exec`s it, so its pid is the one the server spawned.
+//
+//   fake-runner.mjs --fake-state DIR --fake-version V [--fake-ready-delay-ms N]
+//                   [--fake-ignore-sigterm] [--fake-hang-status] --work-dir RUNNER_DIR run
+//
+// It takes an exclusive lock file in RUNNER_DIR, or prints the runner's lock line and exits 1;
+// serves `Status`, `ProjectFacts`, `SaveMemory` and `Recall` on RUNNER_DIR/run/tools.sock; and
+// prints the runner's ready line. It records each start (its argv after the fake's flags, its pid
+// and version) and each call's binding metadata under the state directory. `ProjectFacts` is
+// `UNAVAILABLE` until a `hello` file exists in the state directory. On SIGTERM it removes its
+// socket and lock and exits 0, unless told to ignore SIGTERM.
+import { appendFileSync, existsSync, mkdirSync, openSync, rmSync } from "node:fs";
+import { createServer } from "node:http2";
+import { join } from "node:path";
+import { parseArgs } from "node:util";
+import { Code, ConnectError, type HandlerContext } from "@connectrpc/connect";
+import { connectNodeAdapter } from "@connectrpc/connect-node";
+import { JobToolsService, PlaneConnectionState } from "@gen/mintswarm/runner/local/v1/job_tools_pb";
+
+const { values, positionals } = parseArgs({
+  args: process.argv.slice(2),
+  strict: true,
+  allowPositionals: true,
+  options: {
+    "fake-state": { type: "string" },
+    "fake-version": { type: "string" },
+    "fake-ready-delay-ms": { type: "string" },
+    "fake-ignore-sigterm": { type: "boolean" },
+    "fake-hang-status": { type: "boolean" },
+    "work-dir": { type: "string" },
+  },
+});
+
+if (
+  values["fake-state"] === undefined ||
+  values["work-dir"] === undefined ||
+  positionals.join(" ") !== "run"
+) {
+  process.stderr.write("fake-runner: usage: --fake-state DIR --work-dir DIR run\n");
+  process.exit(2);
+}
+const state: string = values["fake-state"];
+const runnerDir: string = values["work-dir"];
+const version = values["fake-version"] ?? "0.0.0";
+
+/** Never resolves until the call is aborted, then rejects. */
+function untilAborted(context: HandlerContext): Promise<never> {
+  return new Promise((_, reject) => {
+    context.signal.addEventListener("abort", () => {
+      reject(new ConnectError("the call was aborted"));
+    });
+  });
+}
+
+/** Records one call with its binding metadata. */
+function record(method: string, context: HandlerContext): void {
+  const call = {
+    method,
+    job: context.requestHeader.get("x-mintswarm-job"),
+    step: context.requestHeader.get("x-mintswarm-step"),
+  };
+  appendFileSync(join(state, "calls.jsonl"), `${JSON.stringify(call)}\n`);
+}
+
+const socket = join(runnerDir, "run", "tools.sock");
+const lock = join(runnerDir, "fake-runner.lock");
+
+/** Removes the socket and the lock, and exits 0. */
+function stop(): void {
+  rmSync(socket, { force: true });
+  rmSync(lock, { force: true });
+  process.exit(0);
+}
+
+process.on("SIGTERM", values["fake-ignore-sigterm"] === true ? () => undefined : stop);
+
+mkdirSync(join(runnerDir, "run"), { recursive: true });
+mkdirSync(state, { recursive: true });
+try {
+  openSync(lock, "wx");
+} catch {
+  process.stderr.write(
+    `mintswarm-runner: the runner directory ${runnerDir} is locked by another runner\n`,
+  );
+  process.exit(1);
+}
+// The runner's own arguments come after the fake's flags.
+const argv = process.argv.slice(process.argv.indexOf("--work-dir"));
+appendFileSync(
+  join(state, "starts.jsonl"),
+  `${JSON.stringify({ pid: process.pid, version, argv })}\n`,
+);
+
+rmSync(socket, { force: true });
+const server = createServer(
+  connectNodeAdapter({
+    routes: (router) => {
+      router.service(JobToolsService, {
+        status: async (_, context) => {
+          record("status", context);
+          if (values["fake-hang-status"] === true) {
+            await untilAborted(context);
+          }
+          return {
+            runnerVersion: version,
+            planeConnection: existsSync(join(state, "hello"))
+              ? PlaneConnectionState.CONNECTED
+              : PlaneConnectionState.DISCONNECTED,
+          };
+        },
+        projectFacts: (_, context) => {
+          record("projectFacts", context);
+          if (!existsSync(join(state, "hello"))) {
+            throw new ConnectError("no HelloAccepted yet", Code.Unavailable);
+          }
+          return {
+            repositories: [
+              { repoKey: "mintswarm", ownerName: "mintswarm/mintswarm", workBranch: "master" },
+            ],
+          };
+        },
+        saveMemory: (_, context) => {
+          record("saveMemory", context);
+          return { outcome: { case: "accepted", value: { path: "memories/project/a.md" } } };
+        },
+        recall: (_, context) => {
+          record("recall", context);
+          return {
+            matches: [
+              {
+                path: "memories/project/a.md",
+                title: "A lesson",
+                appliesWhen: "always",
+                scope: { scope: { case: "project", value: {} } },
+                text: "The body.\n",
+                sha256: "0".repeat(64),
+              },
+            ],
+          };
+        },
+      });
+    },
+  }),
+);
+server.listen(socket, () => {
+  const ready = () => {
+    process.stderr.write(`mintswarm-runner: running in ${runnerDir}\n`);
+  };
+  setTimeout(ready, Number(values["fake-ready-delay-ms"] ?? "0"));
+});

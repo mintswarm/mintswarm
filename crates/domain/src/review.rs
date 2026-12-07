@@ -1,10 +1,12 @@
 //! The data keys of the review loop's frontmatter: a review round's findings, an address round's
-//! responses to them, and a merge triage's verdict and points. The proto `ReviewData`,
-//! `AddressData` and `MergeTriageData` are the source of the generated schemas; these types read
-//! the same keys, and `crates/proto/tests/frontmatter.rs` keeps the two in agreement.
+//! responses to them, a merge triage's verdict and points, and an external triage's verdict and
+//! points. The proto `ReviewData`, `AddressData`, `MergeTriageData` and `ExternalTriageData` are
+//! the source of the generated schemas; these types read the same keys, and
+//! `crates/proto/tests/frontmatter.rs` keeps the two in agreement.
 //!
 //! The domain refuses what the schema cannot express, in [`ReviewData::problem`],
-//! [`AddressData::problem`] and [`MergeTriageData::problem`], which `read_kind` calls:
+//! [`AddressData::problem`], [`MergeTriageData::problem`] and [`ExternalTriageData::problem`],
+//! which `read_kind` calls:
 //!
 //! - on a reply that is not `failed`, an absent or `null` list (`findings` or `responses`); an
 //!   empty list is read;
@@ -13,7 +15,11 @@
 //! - a `disputed` or `left` response whose `detail` is blank;
 //! - on a merge triage that is not `failed`, an absent `verdict` or an absent or `null` `points`;
 //! - a `clean` merge triage with any point, and an `investigate` one with none;
-//! - a point whose `id` is blank, and two points with one `id`.
+//! - a point whose `id` is blank, and two points with one `id`;
+//! - on an external triage that is not `failed`, an absent `verdict` or an absent or `null`
+//!   `points`;
+//! - a `clean` external triage with any point, and a `decline` one with none;
+//! - an external triage point whose `id` is blank, and two such points with one `id`.
 //!
 //! `commit` names the commit that fixes a `fixed` response. It stays optional to readers only, so
 //! that a document is not refused for leaving it out.
@@ -211,13 +217,10 @@ impl MergeTriageData {
                 return Some("a merge triage that is not failed needs points".to_owned());
             }
         }
-        if let Some(points) = &self.points {
-            if points.iter().any(|point| point.id.trim().is_empty()) {
-                return Some("a point has a blank id".to_owned());
-            }
-            if let Some(id) = repeated(points.iter().map(|point| point.id.as_str())).first() {
-                return Some(format!("the point id {id:?} is given twice"));
-            }
+        if let Some(points) = &self.points
+            && let Some(problem) = point_ids_problem(points.iter().map(|point| point.id.as_str()))
+        {
+            return Some(problem);
         }
         let points = self.points.as_deref().unwrap_or_default();
         match self.verdict {
@@ -267,11 +270,108 @@ impl MergeTriageVerdict {
     }
 }
 
+/// Why `points`, by their ids, are unusable: a blank id or one given twice; `None` when they are
+/// usable.
+fn point_ids_problem<'a>(ids: impl Iterator<Item = &'a str> + Clone) -> Option<String> {
+    if ids.clone().any(|id| id.trim().is_empty()) {
+        return Some("a point has a blank id".to_owned());
+    }
+    repeated(ids)
+        .first()
+        .map(|id| format!("the point id {id:?} is given twice"))
+}
+
+/// An external triage's data keys.
+///
+/// `verdict` and `points` read as `None` when absent or `null`; [`ExternalTriageData::problem`]
+/// refuses either on a reply that is not `failed`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalTriageData {
+    /// The verdict.
+    #[serde(default)]
+    pub verdict: Option<ExternalTriageVerdict>,
+    /// The problems found, in the order the triage lists them.
+    #[serde(default)]
+    pub points: Option<Vec<ExternalTriagePoint>>,
+}
+
+impl ExternalTriageData {
+    /// Why the data is unusable for a reply that is `failed` when `failed` is true, or that is not
+    /// otherwise; `None` when it is usable.
+    pub fn problem(&self, failed: bool) -> Option<String> {
+        if !failed {
+            if self.verdict.is_none() {
+                return Some("an external triage that is not failed needs a verdict".to_owned());
+            }
+            if self.points.is_none() {
+                return Some("an external triage that is not failed needs points".to_owned());
+            }
+        }
+        if let Some(points) = &self.points
+            && let Some(problem) = point_ids_problem(points.iter().map(|point| point.id.as_str()))
+        {
+            return Some(problem);
+        }
+        let points = self.points.as_deref().unwrap_or_default();
+        match self.verdict {
+            Some(ExternalTriageVerdict::Clean) if !points.is_empty() => {
+                Some("a clean external triage lists points".to_owned())
+            }
+            Some(ExternalTriageVerdict::Decline) if points.is_empty() && !failed => {
+                Some("a declining external triage lists no point".to_owned())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// One problem an external triage finds in a contribution; every field is required and on one
+/// line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalTriagePoint {
+    /// The point's id, unique in the triage.
+    pub id: String,
+    /// Where it is.
+    pub location: String,
+    /// What is wrong there.
+    pub concern: String,
+    /// What the contributor would change to clear it.
+    pub fix: String,
+}
+
+/// What an external triage concludes about an external contribution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalTriageVerdict {
+    /// Nothing stands in the way; the contribution's workflow runs may be approved.
+    Clean,
+    /// The points stand in the way; the contribution is declined.
+    Decline,
+}
+
+impl ExternalTriageVerdict {
+    /// Every verdict, in the proto's order.
+    pub const ALL: [Self; 2] = [Self::Clean, Self::Decline];
+
+    /// The serde name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Decline => "decline",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
-    use super::{AddressData, MergeTriageData, MergeTriageVerdict, Response, ReviewData, Severity};
+    use super::{
+        AddressData, ExternalTriageData, ExternalTriageVerdict, MergeTriageData,
+        MergeTriageVerdict, Response, ReviewData, Severity,
+    };
 
     fn finding(id: &str, severity: &str) -> serde_json::Value {
         json!({
@@ -461,6 +561,100 @@ mod tests {
             triage("investigate", json!([point("P1"), point("P1")]))
                 .problem(true)
                 .is_some()
+        );
+    }
+
+    fn external_point(id: &str) -> serde_json::Value {
+        json!({
+            "id": id,
+            "location": "src/lib.rs:3",
+            "concern": "A concern.",
+            "fix": "A fix.",
+        })
+    }
+
+    fn external(verdict: &str, points: serde_json::Value) -> ExternalTriageData {
+        serde_json::from_value(json!({ "verdict": verdict, "points": points }))
+            .expect("the external triage data reads")
+    }
+
+    #[test]
+    fn external_verdicts_write_their_serde_names() {
+        for verdict in ExternalTriageVerdict::ALL {
+            assert_eq!(
+                serde_json::to_value(verdict).expect("a verdict writes"),
+                json!(verdict.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn a_clean_external_triage_without_points_and_a_declining_one_with_points_are_usable() {
+        assert_eq!(external("clean", json!([])).problem(false), None);
+        assert_eq!(
+            external(
+                "decline",
+                json!([external_point("P1"), external_point("P2")])
+            )
+            .problem(false),
+            None
+        );
+    }
+
+    #[test]
+    fn an_absent_external_verdict_or_points_list_is_refused_unless_failed() {
+        let cases = [
+            ExternalTriageData::default(),
+            serde_json::from_value(json!({ "points": [] })).expect("reads"),
+            serde_json::from_value(json!({ "verdict": "clean" })).expect("reads"),
+            serde_json::from_value(json!({ "verdict": "clean", "points": null })).expect("reads"),
+        ];
+        for data in cases {
+            assert!(data.problem(false).is_some(), "{data:?}");
+            assert_eq!(data.problem(true), None, "{data:?}");
+        }
+    }
+
+    #[test]
+    fn a_clean_external_triage_with_a_point_is_refused() {
+        assert!(
+            external("clean", json!([external_point("P1")]))
+                .problem(false)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_declining_external_triage_without_a_point_is_refused_unless_failed() {
+        assert!(external("decline", json!([])).problem(false).is_some());
+        assert_eq!(external("decline", json!([])).problem(true), None);
+    }
+
+    #[test]
+    fn a_blank_or_repeated_external_point_id_is_refused() {
+        assert!(
+            external("decline", json!([external_point(" ")]))
+                .problem(false)
+                .is_some()
+        );
+        assert!(
+            external(
+                "decline",
+                json!([external_point("P1"), external_point("P1")])
+            )
+            .problem(true)
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn an_external_point_without_a_fix_does_not_read() {
+        let point = json!({ "id": "P1", "location": "a.rs", "concern": "A concern." });
+        assert!(
+            serde_json::from_value::<ExternalTriageData>(
+                json!({ "verdict": "decline", "points": [point] })
+            )
+            .is_err()
         );
     }
 }

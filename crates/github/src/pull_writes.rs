@@ -23,9 +23,14 @@ use crate::retry::{Gate, Landing, Probe};
 use crate::secret::Token;
 use crate::token::Permissions;
 
-/// Why opening or labelling a pull request failed. No variant carries a token or a body.
+/// Why a pull request or workflow-run call failed: opening, labelling, closing or reopening a
+/// pull request, submitting or dismissing a review, or listing or approving workflow runs. No
+/// variant carries a token or a body.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum PullWriteError {
+    /// A revision that is not a full commit id, refused before any request.
+    #[error("not a full commit id")]
+    InvalidRev,
     /// GitHub has no such repository or item, or does not show it to the token.
     #[error("{endpoint}: not found")]
     NotFound {

@@ -3,8 +3,9 @@
 //! [`Retrying`] owns a single-attempt [`Transport`] and offers only calls typed by whether they
 //! are safe to repeat: [`get`](Retrying::get), [`delete`](Retrying::delete) and
 //! [`post_idempotent`](Retrying::post_idempotent) are retried as they are;
-//! [`patch`](Retrying::patch) and [`post_idempotent_gated`](Retrying::post_idempotent_gated) are
-//! retried as they are behind a gate, as a create is; [`put`](Retrying::put) is never sent again
+//! [`patch`](Retrying::patch), [`post_idempotent_gated`](Retrying::post_idempotent_gated),
+//! [`delete_gated`](Retrying::delete_gated) and [`put_gated`](Retrying::put_gated) are retried as
+//! they are behind a gate, as a create is; [`put`](Retrying::put) is never sent again
 //! after an attempt that may have been carried out; [`create`](Retrying::create) cannot be called
 //! without a probe that tells whether an earlier attempt landed. The transport trait is sealed and
 //! its only real implementation cannot be built outside `rest.rs`, so no request reaches GitHub
@@ -13,8 +14,8 @@
 //! A success, a 304 or a 4xx that is not a rate limit is returned at once, and a request that
 //! could not be built ([`Failure::Request`]) ends the call after its one attempt. A 5xx, a
 //! timeout, a broken connection or an unreadable body may have been carried out, so an
-//! idempotent call waits and tries again, a create first asks its probe, and a PUT ends in
-//! [`Exhausted`] with that failure as its last. A refused
+//! idempotent call waits and tries again, a create first asks its probe, and only the ungated
+//! [`put`](Retrying::put) ends in [`Exhausted`] with that failure as its last. A refused
 //! connection and a rate-limited reply were not carried out, so they are retried without a
 //! probe. Each wait is [`RetryPolicy::jittered`], raised to the wait a rate-limited reply names
 //! in `retry-after` or `x-ratelimit-reset`, or to [`SECONDARY_LIMIT_WAIT`], doubled for each
@@ -211,6 +212,26 @@ impl<T: Transport> Retrying<T> {
             if_none_match: None,
         };
         self.run(&request, Class::Once).await
+    }
+
+    /// A PUT that leaves GitHub as one success would however often it is repeated, such as a
+    /// review's dismissal. `gate` is awaited before every attempt after the first, as a create's
+    /// is. Each caller says next to the call why repeating is safe.
+    pub async fn put_gated<'a>(
+        &self,
+        path: &str,
+        token: &Token,
+        body: &Value,
+        gate: Gate<'a>,
+    ) -> Result<Reply, Exhausted> {
+        let request = Request {
+            method: Method::PUT,
+            path,
+            token,
+            body: Some(body),
+            if_none_match: None,
+        };
+        self.run(&request, Class::Gated(gate)).await
     }
 
     /// A DELETE. A 404 after an attempt that may have landed is the resource that attempt
@@ -1066,7 +1087,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn patch_and_gated_posts_are_retried_behind_their_gate() {
         let body = serde_json::json!({"body": "edited"});
-        for method in [Method::PATCH, Method::POST, Method::DELETE] {
+        for method in [Method::PATCH, Method::POST, Method::DELETE, Method::PUT] {
             let layer = scripted([Ok(reply(502)), Ok(reply(200))]);
             let gated = AtomicUsize::new(0);
             let gate: Gate<'_> = Box::new(|| {
@@ -1079,6 +1100,8 @@ mod tests {
                     .await
             } else if method == Method::DELETE {
                 layer.delete_gated("/x", &token(), Some(&body), gate).await
+            } else if method == Method::PUT {
+                layer.put_gated("/x", &token(), &body, gate).await
             } else {
                 layer.patch("/x", &token(), &body, gate).await
             }

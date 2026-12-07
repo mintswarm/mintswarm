@@ -1,0 +1,129 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "author": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maximum": 18446744073709551615,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "login": {
+          "pattern": "^[^\r\n]*$",
+          "type": "string"
+        },
+        "type": {
+          "pattern": "^[^\r\n]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "login",
+        "type"
+      ],
+      "type": "object"
+    },
+    "base": {
+      "additionalProperties": false,
+      "properties": {
+        "ref": {
+          "pattern": "^[^\r\n]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ref"
+      ],
+      "type": "object"
+    },
+    "body": {
+      "type": "string"
+    },
+    "body_edited_at": {
+      "pattern": "^[^\r\n]*$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "body_sha256": {
+      "pattern": "^[^\r\n]*$",
+      "type": "string"
+    },
+    "head": {
+      "additionalProperties": false,
+      "properties": {
+        "ref": {
+          "pattern": "^[^\r\n]*$",
+          "type": "string"
+        },
+        "repository": {
+          "pattern": "^[^\r\n]*$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha": {
+          "pattern": "^[^\r\n]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ref",
+        "sha"
+      ],
+      "type": "object"
+    },
+    "labels": {
+      "items": {
+        "pattern": "^[^\r\n]*$",
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "number": {
+      "maximum": 18446744073709551615,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "source": {
+      "enum": [
+        "fork",
+        "repository"
+      ],
+      "type": "string"
+    },
+    "state": {
+      "enum": [
+        "open",
+        "closed"
+      ],
+      "type": "string"
+    },
+    "title": {
+      "pattern": "^[^\r\n]*$",
+      "type": "string"
+    },
+    "url": {
+      "pattern": "^[^\r\n]*$",
+      "type": "string"
+    }
+  },
+  "required": [
+    "author",
+    "base",
+    "body",
+    "body_sha256",
+    "head",
+    "labels",
+    "number",
+    "source",
+    "state",
+    "title",
+    "url"
+  ],
+  "type": "object"
+}
