@@ -1,0 +1,286 @@
+//! The runner's clone of the memory store: a trusted bare store at `<runner>/memory/store.git`,
+//! fetched with a `fetch` credential on `memory_store` that the daemon's session requests, and
+//! read at a revision through the memory module.
+//!
+//! One fetch runs at a time. The lock is taken before the credential request and released only
+//! when git has returned, even when the caller drops the fetch while git runs, so every head a
+//! job is pinned to comes from a finished fetch. Reads and recall work on a full revision, which
+//! never changes, and take no lock.
+//!
+//! The clone writes one line to its log for each recall, with the query and the sha256 of every
+//! memory returned, and one for each file under `memories/` it skips, with the path and a fixed
+//! class. No line names a token or a memory's content.
+
+use std::io::Write;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use mintswarm_domain::ids::RevId;
+use mintswarm_domain::plane::{
+    CredentialBinding, CredentialRequest, CredentialTarget, MemoryStoreLocation,
+};
+use mintswarm_domain::probe::ProbeResult;
+use mintswarm_domain::vcs::{RefOrId, Remote, Vcs};
+
+use super::{MEMORIES_ROOT, Memory, MemoryParseError, Scope, parse, recall, scope_path_matches};
+use crate::corpus::stored::sha256_hex;
+use crate::daemon::session::{CredentialError, Session};
+use crate::exec::git::{GitError, GitStore};
+use crate::exec::store::MEMORY_DIR;
+
+/// The clone's directory under [`MEMORY_DIR`].
+const CLONE_DIR: &str = "store.git";
+
+/// The remote name the fetched branch is kept under.
+const REMOTE_NAME: &str = "memory";
+
+/// The git modes of the regular files a memory is read from.
+const FILE_MODES: [u32; 2] = [0o100_644, 0o100_755];
+
+/// One memory read at a revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredMemory {
+    /// Its path in the memory store.
+    pub path: String,
+    /// The sha256 of the file's bytes, in lower-case hexadecimal.
+    pub sha256: String,
+    /// The file's full text.
+    pub text: String,
+    /// The memory the file holds.
+    pub memory: Memory,
+}
+
+/// What went wrong in the memory store's clone.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreCloneError {
+    /// The session has no facts from the plane yet.
+    #[error("the session with the plane has no facts yet")]
+    NotConnected,
+    /// The plane's facts name no memory store.
+    #[error("the project has no memory store")]
+    NoMemoryStore,
+    /// The fetch credential was not given.
+    #[error("no fetch credential for the memory store")]
+    Credential(#[source] CredentialError),
+    /// A git operation on the clone failed.
+    #[error("the memory store's clone failed")]
+    Git(#[source] GitError),
+    /// The task that ran git did not finish.
+    #[error("the memory store's fetch task did not finish: {0}")]
+    Join(String),
+}
+
+/// The runner's clone of the memory store.
+pub struct StoreClone {
+    git: Arc<GitStore>,
+    log: Mutex<Box<dyn Write + Send>>,
+    fetching: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl std::fmt::Debug for StoreClone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreClone")
+            .field("git", &self.git)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StoreClone {
+    /// The clone at `<runner_dir>/memory/store.git`, created empty when it is absent, logging
+    /// to `log`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreCloneError::Git`] when the store cannot be created or is not fit to be trusted.
+    pub fn open(
+        runner_dir: &Path,
+        git: &ProbeResult,
+        log: impl Write + Send + 'static,
+    ) -> Result<StoreClone, StoreCloneError> {
+        let path = runner_dir.join(MEMORY_DIR).join(CLONE_DIR);
+        let store = if path.exists() {
+            GitStore::open(&path, git)
+        } else {
+            GitStore::create(&path, git)
+        }
+        .map_err(StoreCloneError::Git)?;
+        Ok(StoreClone {
+            git: Arc::new(store),
+            log: Mutex::new(Box::new(log)),
+            fetching: Arc::new(tokio::sync::Mutex::new(())),
+        })
+    }
+
+    /// The clone's git store, while no fetch has shared it.
+    #[cfg(test)]
+    pub(crate) fn git_mut(&mut self) -> &mut GitStore {
+        Arc::get_mut(&mut self.git).expect("no fetch shares the store yet")
+    }
+
+    /// Fetches the memory store's branch, at the location the session's facts name, with a
+    /// fetch credential the session requests; returns the commit the branch is at.
+    ///
+    /// One fetch runs at a time: a dropped fetch keeps the next one waiting until its git ends.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreCloneError::NotConnected`] before the session has facts,
+    /// [`StoreCloneError::NoMemoryStore`] when they name no memory store,
+    /// [`StoreCloneError::Credential`] when the plane gives no credential, and
+    /// [`StoreCloneError::Git`] or [`StoreCloneError::Join`] when the fetch fails.
+    pub async fn fetch(&self, session: &Session) -> Result<RevId, StoreCloneError> {
+        let guard = Arc::clone(&self.fetching).lock_owned().await;
+        let facts = session.facts().ok_or(StoreCloneError::NotConnected)?;
+        let location = MemoryStoreLocation::from(
+            facts
+                .memory_store
+                .as_ref()
+                .ok_or(StoreCloneError::NoMemoryStore)?,
+        );
+        let credential = session
+            .credential(&CredentialRequest {
+                target: CredentialTarget::MemoryStore,
+                fence: None,
+                binding: CredentialBinding::Fetch,
+            })
+            .await
+            .map_err(StoreCloneError::Credential)?;
+        let git = Arc::clone(&self.git);
+        let remote = Remote {
+            name: REMOTE_NAME.to_owned(),
+            url: location.remote,
+        };
+        let wants = [RefOrId::Ref(format!("refs/heads/{}", location.branch))];
+        let fetched = tokio::task::spawn_blocking(move || {
+            let report = git.fetch(&remote, &wants, Some(&credential));
+            // Released only once git has returned, whether or not the caller still waits.
+            drop(guard);
+            report
+        })
+        .await
+        .map_err(|error| StoreCloneError::Join(error.to_string()))?
+        .map_err(StoreCloneError::Git)?;
+        fetched
+            .refs
+            .into_iter()
+            .next()
+            .map(|fetched| fetched.id)
+            .ok_or_else(|| {
+                StoreCloneError::Git(GitError::Parse {
+                    command: "fetch".to_owned(),
+                    detail: "no fetched ref".to_owned(),
+                })
+            })
+    }
+
+    /// The memory store branch's head as a revision, after a [`StoreClone::fetch`]: the
+    /// revision a job is pinned to.
+    ///
+    /// # Errors
+    ///
+    /// As [`StoreClone::fetch`].
+    pub async fn head(&self, session: &Session) -> Result<RevId, StoreCloneError> {
+        self.fetch(session).await
+    }
+
+    /// The memories at the full revision `rev`: every regular file under `memories/` that
+    /// parses as a memory and lies at its scope's path. Every other file there is skipped and
+    /// logged with its path and a fixed class.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreCloneError::Git`] when `rev` is not a commit in the clone or git fails.
+    pub fn read_at(&self, rev: &RevId) -> Result<Vec<StoredMemory>, StoreCloneError> {
+        let entries = self.git.list_tree(rev).map_err(StoreCloneError::Git)?;
+        let mut memories = Vec::new();
+        for entry in entries {
+            if !FILE_MODES.contains(&entry.mode)
+                || !entry.path.0.starts_with(MEMORIES_ROOT.as_bytes())
+            {
+                continue;
+            }
+            let Ok(path) = String::from_utf8(entry.path.0.clone()) else {
+                self.skipped(&String::from_utf8_lossy(&entry.path.0), "path is not UTF-8");
+                continue;
+            };
+            let Some(bytes) = self
+                .git
+                .read_blob(rev, &entry.path)
+                .map_err(StoreCloneError::Git)?
+            else {
+                continue;
+            };
+            let Ok(text) = String::from_utf8(bytes) else {
+                self.skipped(&path, "not UTF-8");
+                continue;
+            };
+            let memory = match parse(&text) {
+                Ok(memory) => memory,
+                Err(MemoryParseError::Yaml(_)) => {
+                    self.skipped(&path, "front matter is not valid YAML");
+                    continue;
+                }
+                Err(error) => {
+                    self.skipped(&path, &error.to_string());
+                    continue;
+                }
+            };
+            if !scope_path_matches(&memory.scope, &path) {
+                self.skipped(&path, "path is not its scope's path");
+                continue;
+            }
+            memories.push(StoredMemory {
+                sha256: sha256_hex(&text),
+                path,
+                text,
+                memory,
+            });
+        }
+        Ok(memories)
+    }
+
+    /// The memories at `rev` in `scopes`, or in every scope when `scopes` is empty, that match
+    /// `query`, ranked as [`recall::rank`] ranks them, at most `limit`. The recall is logged with
+    /// its query and the sha256 of every memory returned.
+    ///
+    /// # Errors
+    ///
+    /// As [`StoreClone::read_at`].
+    pub fn recall(
+        &self,
+        rev: &RevId,
+        query: &str,
+        scopes: &[Scope],
+        limit: usize,
+    ) -> Result<Vec<StoredMemory>, StoreCloneError> {
+        let memories = self.read_at(rev)?;
+        let found: Vec<StoredMemory> = recall::rank(&memories, query, scopes, limit)
+            .into_iter()
+            .cloned()
+            .collect();
+        let hashes: Vec<&str> = found.iter().map(|stored| stored.sha256.as_str()).collect();
+        self.log(format_args!(
+            "recall at {} query {query:?} returned {}: {}",
+            rev.0,
+            found.len(),
+            hashes.join(",")
+        ));
+        Ok(found)
+    }
+
+    /// Logs a skipped file.
+    fn skipped(&self, path: &str, class: &str) {
+        self.log(format_args!("skipped memory {path:?}: {class}"));
+    }
+
+    /// Writes one log line.
+    fn log(&self, line: std::fmt::Arguments<'_>) {
+        let mut log = self
+            .log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A log that cannot be written leaves the clone working.
+        let _ = writeln!(log, "mintswarm-runner: {line}");
+        let _ = log.flush();
+    }
+}

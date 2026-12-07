@@ -1,7 +1,8 @@
 //! A memory's layout, the one definition that `store-recall` reads and `save-memory` writes: the
 //! [`Memory`] type, the path a memory of each [`Scope`] has in the memory store ([`path_for`]),
 //! and the file's reader ([`parse`]) and writer ([`write()`]). The output check that runs before a
-//! memory is written is [`check`].
+//! memory is written is [`check`]. The runner's clone of the memory store, which fetches it and
+//! reads the memories at a revision, is [`store`], and recall's ranking of them is [`recall`].
 //!
 //! A memory file is a front matter between two `---` lines, then the body verbatim:
 //!
@@ -29,6 +30,10 @@
 //! parse error names the key, never its value.
 
 pub mod check;
+pub mod recall;
+pub mod store;
+#[cfg(test)]
+mod tests;
 
 use std::fmt;
 
@@ -37,8 +42,19 @@ use mintswarm_domain::ids::RepoKey;
 use mintswarm_domain::time::{format_utc_seconds, parse_utc_seconds};
 use serde_json::{Map, Value};
 
+/// The name of the memory store's directory that holds every memory, as a literal both
+/// constants below are built from.
+macro_rules! memories_dir {
+    () => {
+        "memories"
+    };
+}
+
 /// The directory of the memory store that holds every memory.
-const MEMORIES_DIR: &str = "memories";
+const MEMORIES_DIR: &str = memories_dir!();
+
+/// The prefix of the path of every memory in the memory store: [`MEMORIES_DIR`] and a `/`.
+pub(crate) const MEMORIES_ROOT: &str = concat!(memories_dir!(), "/");
 
 /// The line that opens and closes a memory's front matter.
 const FENCE: &str = "---";
