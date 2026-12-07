@@ -12,6 +12,10 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::STAGE_FILES;
+
+/// The rows a pinned item stores: the definitions and settings rows the fixture
+/// serves (4 + 2 + 3) plus one per stage file, so a new stage needs no edit here.
+const PINNED_ROWS: i64 = (4 + 2 + 3 + STAGE_FILES.len()) as i64;
 use mintswarm_core::blob::{BlobStore, PgBlobs};
 use mintswarm_core::executor::pin::{PIN_FAILED, PinHandler};
 use mintswarm_core::executor::{Done, PlaneJobHandler};
@@ -381,8 +385,8 @@ async fn the_pin_handler_writes_pins_and_rows_and_unblocks_prepare() {
     assert_eq!(pins.pins.definitions, RevId(BASE.to_owned()));
     assert_eq!(pins.pins.settings, RevId(SETTINGS_HEAD.to_owned()));
     assert_eq!(pins.bases.len(), 1);
-    assert_eq!(pins.rows.len(), 4 + 2 + 3 + STAGE_FILES.len());
-    assert_eq!(setup.stored(&item).await, (1, 1, 19));
+    assert_eq!(pins.rows.len() as i64, PINNED_ROWS);
+    assert_eq!(setup.stored(&item).await, (1, 1, PINNED_ROWS));
 
     // The pin is gone and prepare has no blocker left: it is the fresh frontier.
     let blockers: i64 = setup
@@ -649,7 +653,7 @@ async fn config_pushed_after_pinning_changes_no_pins_or_rows() {
             row.commit == stored.pins.settings
         }
     }));
-    assert_eq!(setup.stored(&item).await, (1, 1, 19));
+    assert_eq!(setup.stored(&item).await, (1, 1, PINNED_ROWS));
     let again = first.run(job).await.expect("a pinned item completes");
     assert_eq!(again.usage, json!({ "written": false }));
     assert_eq!(
@@ -814,7 +818,7 @@ async fn pins_go_with_their_work_item() {
     let item = setup.item_of(&jobs[0]).await;
     let handler = setup.handler(serve());
     setup.run_pin(&handler).await.1.expect("the pin succeeds");
-    assert_eq!(setup.stored(&item).await, (1, 1, 19));
+    assert_eq!(setup.stored(&item).await, (1, 1, PINNED_ROWS));
     setup
         .queue
         .delete(jobs[1..].to_vec())
