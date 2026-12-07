@@ -72,7 +72,8 @@ cover the order reset, stamp, build, then cargo sweep with `--recursive --file
 <root>/cargo-sweep/<package> <src>/xtask` and the package's own target `<root>/target/<package>`,
 with `src` clean and no stamp in it; a first build with no target yet; a runner build, a server
 build and a runner build at a later merge base, each stamping, building and sweeping only its own
-package's target; and no cargo sweep without cargo-sweep on PATH or at a merge base without
+package's target; a build that leaves in `target/` only the packages' own targets, removing an older
+layout's `debug/`, `CACHEDIR.TAG` and hidden files; and no cargo sweep without cargo-sweep on PATH or at a merge base without
 `xtask/`.
 After each case the scratch repository shows nothing outside
 build/ in `git status --porcelain --untracked-files=all`; every process a case started is reaped or
@@ -1213,6 +1214,19 @@ def case_sweep_needs_cargo_sweep_and_xtask(f: Case) -> None:
     expect(f.order() == [build, build], f"order {f.order()}")
 
 
+def case_target_keeps_only_package_targets(f: Case) -> None:
+    target = f.root / "target"
+    kept = target / "mintswarm-server" / "debug" / "kept"
+    for path in (target / "debug" / "deps" / "old.rlib", target / "CACHEDIR.TAG", target / ".rustc_info.json", kept):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("old\n")
+    code, _, err = f.runner("--base", f.c[3], "--head", f.c[3], "some-tool").finish()
+    expect(code == 0, f"the helper exited {code}: {err!r}")
+    left = sorted(p.name for p in target.iterdir())
+    expect(left == ["mintswarm-runner", "mintswarm-server"], f"target/ holds {left}")
+    expect(kept.is_file(), "the server's target lost a file to the runner's build")
+
+
 def case_sweep_keeps_packages_apart(f: Case) -> None:
     first = f.with_xtask()
     sweep = f.sweeping()
@@ -1394,6 +1408,7 @@ CASES = [
     ("sweep-first-build", case_sweep_first_build),
     ("sweep-needs-cargo-sweep-and-xtask", case_sweep_needs_cargo_sweep_and_xtask),
     ("sweep-keeps-packages-apart", case_sweep_keeps_packages_apart),
+    ("target-keeps-only-package-targets", case_target_keeps_only_package_targets),
 ]
 
 

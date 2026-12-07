@@ -48,7 +48,8 @@
 # any signal.
 #
 # Each package builds in its own target, `target/<package>`, so a runner build never sweeps away
-# what only the server build reads, nor the reverse. Each build is swept, when cargo-sweep is on
+# what only the server build reads, nor the reverse; under the target lock and before each build,
+# the helper removes every other entry of `target/`, silently and best-effort. Each build is swept, when cargo-sweep is on
 # PATH and the merge base has an `xtask/` member: under the target lock and before `cargo xtask
 # ort-fetch`, the helper sets the access time of every file under the package's target's
 # `.fingerprint/<unit>/` directories below its modification time (so Cargo's next read moves it),
@@ -426,6 +427,16 @@ while ! ready; do
 
         exec 8>>"$root/locks/target" || fail "cannot open the lock target"
         lock 8 target ex || exit 2
+        # Anything in target/ other than a package's own target (an older layout's debug/, its
+        # CACHEDIR.TAG) is never swept, so it goes, silent and best-effort.
+        if [ -d "$root/target" ]; then
+            for entry in "$root/target"/* "$root/target"/.[!.]* "$root/target"/..?*; do
+                case "${entry##*/}" in
+                    mintswarm-runner | mintswarm-server) ;;
+                    *) if [ -e "$entry" ] || [ -L "$entry" ]; then rm -rf -- "$entry"; fi ;;
+                esac
+            done
+        fi >/dev/null 2>&1 9>&- 8>&- 7>&- || true
         # The cargo sweep's reset and stamp, silent and best-effort.
         sweep=0
         if command -v cargo-sweep >/dev/null 2>&1 && [ -d "$src/xtask" ]; then
