@@ -496,7 +496,7 @@ mintswarm-runner tool template render --definitions <dir> [--packs <dir>]… --t
   - a missing, repeated or unknown argument;
   - a `--path` that does not parse, or that names no `--with` input;
   - a `--template` the set does not hold;
-  - an input of another extension, or an input or template file that cannot be read or is not UTF-8;
+  - an input of another extension, an input whose frontmatter, YAML or JSON does not parse, and an input or template file that cannot be read or is not UTF-8;
   - a definitions or pipeline pack directory that is missing or cannot be read;
   - a template that two pipeline pack directories both give.
 
