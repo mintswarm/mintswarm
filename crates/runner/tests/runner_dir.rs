@@ -152,13 +152,16 @@ fn wait_ready(lines: &Receiver<String>, dir: &Path) {
     }
 }
 
-/// Send SIGTERM to `running` and wait for it to exit.
+/// Send SIGTERM to `running` and wait for it to exit cleanly, as `run` does on SIGTERM.
 fn terminate(mut running: Running) {
     let pid = running.0.id().to_string();
     let status = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
     assert!(status.success(), "kill: {status}");
     let status = running.0.wait().unwrap();
-    assert!(!status.success(), "run ended by itself: {status}");
+    assert!(
+        status.success(),
+        "run did not exit cleanly on SIGTERM: {status}"
+    );
 }
 
 #[test]

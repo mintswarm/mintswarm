@@ -1,0 +1,83 @@
+# Job tools service
+
+The job tools service is the runner's local gRPC service, `JobToolsService` in [`api/proto/mintswarm/runner/local/v1/job_tools.proto`](../../api/proto/mintswarm/runner/local/v1/job_tools.proto). The runner daemon, `mintswarm-runner run`, serves it on a Unix socket in its runner directory. The job MCP calls it to save and recall memories for one job's stage, the session MCP calls it for the dogfood session, and `tool job-agent` binds and ends each job's stages through it. The design is §6 of [#1106](https://github.com/mintswarm/mintswarm/issues/1106).
+
+## Where it lives
+
+- [`crates/runner/src/daemon.rs`](../../crates/runner/src/daemon.rs): `start`, which opens the runner directory, the memory store's clone and the job records, binds the socket and serves the service, `Daemon::shutdown`, `SHUTDOWN_GRACE` and `DaemonError`.
+- [`crates/runner/src/daemon/job_tools.rs`](../../crates/runner/src/daemon/job_tools.rs): `JobTools`, the six methods, the binding metadata, and `ToolsServer`, which binds, serves and removes the socket.
+- [`crates/runner/src/daemon/job_records.rs`](../../crates/runner/src/daemon/job_records.rs): `JobRecords`, the job records and their lock.
+- [`crates/runner/src/main.rs`](../../crates/runner/src/main.rs): `run`, which stops the daemon on SIGINT and SIGTERM.
+- [`crates/runner/src/daemon/job_tools/tests/mod.rs`](../../crates/runner/src/daemon/job_tools/tests/mod.rs) and [`crates/runner/tests/daemon.rs`](../../crates/runner/tests/daemon.rs): the tests, in-crate against a fixture memory store, and over the socket and through the binary.
+
+## The socket
+
+The socket is `run/tools.sock` in the runner directory. `run/` has mode 0700 and the socket mode 0600, so only the runner's user can connect. The service speaks gRPC over h2c on it.
+
+At start the daemon takes the runner directory's lock first, so an entry already at the socket's path cannot belong to a running daemon:
+
+- a socket there was left by a killed daemon, and is removed;
+- a directory, a symbolic link or any other entry stops the start, and is left in place.
+
+The daemon then binds the socket, sets its mode, and only after that writes its ready line, `mintswarm-runner: running in <dir>`. A client that has read the ready line can connect.
+
+On SIGINT or SIGTERM, `run` stops the server. It signals a graceful shutdown and waits at most `SHUTDOWN_GRACE`, 5 seconds, for the server to end, aborting it after that, and removes the socket in both cases. It then shuts the runtime down, giving running handlers and their blocking work the same grace, releases the runner directory's lock, and exits with 0. A daemon killed by SIGKILL leaves its socket, and the next start removes it.
+
+## The binding metadata
+
+A bound call carries the gRPC metadata `x-mintswarm-job: <job id>` and `x-mintswarm-step: <step>`. The binding applies to `SaveMemory` and `Recall` only; `BindStage`, `EndJob`, `ProjectFacts` and `Status` ignore it, and `BindStage` and `EndJob` take the job in their requests.
+
+- Each value must be visible ASCII and one path component under the `RepoKey` rules: not empty, not starting with `.`, and with no `/` or NUL.
+- A call carries both keys or neither. A call with neither is unbound.
+- A malformed value, a job without a step, or a step without a job is refused with `INVALID_ARGUMENT`.
+- A bound call whose job has no record, an [unreadable record](#the-job-records), or no record of that step is refused with `FAILED_PRECONDITION`.
+- A bound call whose record file cannot be read because of a file error, such as a denied permission, is answered `INTERNAL`.
+
+## The job records
+
+A job record is the file `run/jobs/<job id>.json`, held from the job's first `BindStage` until its `EndJob`:
+
+```json
+{
+  "job_id": "j-1",
+  "pin": "<the memory pin, a full commit id>",
+  "steps": ["implement", "review"]
+}
+```
+
+- `run/jobs/` is created at start with mode 0700, and a symbolic link or another kind of file there stops the start.
+- Its steps are sorted and without repeats, so a record is always the same bytes.
+- It is written atomically: to a temporary file beside it, with mode 0600, which is synced and renamed onto the record.
+- Binding a step that is already listed returns the same pin and leaves the record as it is.
+
+**The records lock.** One lock serialises every read, write and removal of a record. It is taken as an owned guard, and the guard moves into the blocking task that does the file work. A call whose caller goes away keeps the lock until its file work ends, so a cancelled `BindStage` never lets another binding reorder around its write, and two first bindings of one job record one pin. On a first binding the lock is held across the memory store's fetch, then moved into the write. A bound `Recall` holds it only while it reads the record, not while it reads the memory store.
+
+**Unreadable records.** A record is unreadable when it is not a regular file, does not parse as the shape above, has a `job_id` that is not its file's name, or has a pin that is not 40 or 64 lower-case hexadecimal digits. `BindStage`, a bound `Recall` and a bound `SaveMemory` answer `FAILED_PRECONDITION` and leave the file as it is. `EndJob` removes it and answers OK, except where a file error stops the removal, such as a directory at the record's path, which it leaves in place and answers `INTERNAL`, as **File errors** below says. Record text never reaches git as an option.
+
+**File errors.** A record file that cannot be read, written or removed because of a file error, such as a denied permission or a directory at the record's path that cannot be removed, is answered `INTERNAL` by every method that touches it. Such an error is not a property of the record, so it is never `FAILED_PRECONDITION`.
+
+**`EndJob`** removes the job's record, and answers OK for a job with no record. A record that cannot be removed is answered `INTERNAL`.
+
+## The directory lock
+
+The daemon's local store holds the runner directory's lock. The daemon, the service, the job records and every blocking task they start hold a share of it, so the lock outlives every handler and every blocking task except a memory store fetch. That fetch runs in the memory store clone's own blocking task, which holds no share; the clone's own fetch lock and git's lock files guard it. When a blocking task outlives the shutdown grace, the lock is released at process exit.
+
+## The memory layout
+
+A memory's file, its scope's path under `memories/` and its reader and writer are defined in [`crates/runner/src/memory.rs`](../../crates/runner/src/memory.rs). The runner's clone of the memory store, at `memory/store.git` in the runner directory, its fetch with a credential from the plane, and its reads at a revision are in [`crates/runner/src/memory/store.rs`](../../crates/runner/src/memory/store.rs), and the ranking of a recall in [`crates/runner/src/memory/recall.rs`](../../crates/runner/src/memory/recall.rs). The daemon opens the clone at start; a clone that cannot be opened, for example because git is missing, stops the start.
+
+Every memory store error, whether the session has no facts, the project has no memory store, no credential is given, or git fails, is answered `UNAVAILABLE` with the error's own message, which never holds a token.
+
+## The methods
+
+**`SaveMemory`** saves one memory as one pull request on the memory store, used by both MCPs. The memory output check runs first, and a memory that fails it is answered `refused` with its reason. A bound call records the job, its step and its memory pin as the memory's provenance, and an unbound call records `session`. Errors: `INVALID_ARGUMENT`, `FAILED_PRECONDITION` and `INTERNAL` for the binding metadata and the job's record; `UNAVAILABLE` when the memory store cannot be reached or no credential can be had. The save path is planned ([#1395](https://github.com/mintswarm/mintswarm/issues/1395)); until then `SaveMemory` checks the binding as above and then answers `UNIMPLEMENTED`.
+
+**`Recall`** searches the saved memories, used by both MCPs. A bound call reads at the job's memory pin, so it never returns a memory committed after the job's first binding. An unbound call fetches the memory store and reads at its head. The scopes narrow the search, and no scopes means every scope. A limit of 0 means 5. Each match carries the memory's path, title, `applies_when` (empty when the memory has none), scope, the file's full text and its sha256. Errors: `INVALID_ARGUMENT` for a limit above 20 or a scope with none of its fields set; `INVALID_ARGUMENT`, `FAILED_PRECONDITION` and `INTERNAL` for the binding metadata and the job's record; `UNAVAILABLE` when the memory store cannot be fetched or read.
+
+**`BindStage`** binds a stage of a job, used by `tool job-agent`. The first call for a job fetches the memory store and records its head as the job's memory pin; every call adds its step to the job's record and returns the pin. Errors: `INVALID_ARGUMENT` for a job id or step that is not one path component under the `RepoKey` rules; `FAILED_PRECONDITION` when the job's record is unreadable; `INTERNAL` when the record file cannot be read or written because of a file error; `UNAVAILABLE` when the memory store cannot be read.
+
+**`EndJob`** ends a job, used by `tool job-agent --remove`: it removes the job's record. Errors: `INVALID_ARGUMENT` for a job id that is not one path component under the `RepoKey` rules; `INTERNAL` when the record file cannot be removed because of a file error.
+
+**`ProjectFacts`** returns the project's repositories from the latest `HelloAccepted`, used by the session MCP: each repository's key, its `owner/name` read from its remote, and its work branch. The `owner/name` is empty for a remote that does not name a repository on a known host. Errors: `UNAVAILABLE` until the daemon has a `HelloAccepted`; facts from `Register` alone are not served.
+
+**`Status`** returns the runner's version and whether its `Connect` stream with the plane is open, used by the session MCP. Errors: none of its own.

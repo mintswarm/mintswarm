@@ -422,17 +422,110 @@ fn components_in_the_tracker_mapping_give_the_same_labels() {
     assert_eq!(names(&outputs[1], "add"), ["area/runner"]);
 }
 
+/// The network clients nothing that links into the binary may name. Each is matched as a part of
+/// a name, so `hyper-util` and `tokio-hyper` count as `hyper`.
+const NETWORK_CLIENTS: [&str; 3] = ["hyper", "ureq", "octocrab"];
+
+/// Every network client `manifest` lets link into the binary, one line each naming where:
+///
+/// - the name or the `package` name of a dependency in a [`linked_dependency_tables`] table;
+/// - a feature a linked dependency turns on in its `features`;
+/// - a string in a value of the top-level `[features]` table.
+///
+/// Features count because they turn on optional crates, which then link into the binary as any
+/// dependency does: `foo = { features = ["ureq"] }` or `default = ["sentry/ureq"]` brings in
+/// `ureq` without naming it as a dependency.
+fn network_clients(manifest: &toml::Table) -> Vec<String> {
+    let named = |text: &str| {
+        NETWORK_CLIENTS
+            .into_iter()
+            .find(|client| text.contains(client))
+    };
+    let strings = |value: Option<&toml::Value>| -> Vec<String> {
+        value
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    };
+    let mut found = Vec::new();
+    for (path, table) in linked_dependency_tables(manifest) {
+        for (name, spec) in table {
+            let package = spec.get("package").and_then(toml::Value::as_str);
+            for text in std::iter::once(name.as_str()).chain(package) {
+                if let Some(client) = named(text) {
+                    found.push(format!("[{path}] {name}: {text} names {client}"));
+                }
+            }
+            for feature in strings(spec.get("features")) {
+                if let Some(client) = named(&feature) {
+                    found.push(format!("[{path}] {name}: feature {feature} names {client}"));
+                }
+            }
+        }
+    }
+    if let Some(features) = manifest.get("features") {
+        let features = features.as_table().expect("`features` is a table");
+        for (feature, enables) in features {
+            for enabled in strings(Some(enables)) {
+                if let Some(client) = named(&enabled) {
+                    found.push(format!("[features] {feature}: {enabled} names {client}"));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The dependency tables of `manifest` that link into the binary, each with its path in the
+/// manifest: `dependencies` and `build-dependencies`, at the top and under every
+/// `target.<cfg>`. `dev-dependencies`, which only tests and examples build, are left out.
+fn linked_dependency_tables(manifest: &toml::Table) -> Vec<(String, &toml::Table)> {
+    const LINKED: [&str; 2] = ["dependencies", "build-dependencies"];
+    let mut tables = Vec::new();
+    for key in LINKED {
+        if let Some(table) = manifest.get(key) {
+            let table = table.as_table().expect("a dependency table is a table");
+            tables.push((key.to_owned(), table));
+        }
+    }
+    if let Some(targets) = manifest.get("target") {
+        let targets = targets.as_table().expect("`target` is a table");
+        for (cfg, target) in targets {
+            let target = target.as_table().expect("a target is a table");
+            for key in LINKED {
+                if let Some(table) = target.get(key) {
+                    let table = table.as_table().expect("a dependency table is a table");
+                    tables.push((format!("target.{cfg}.{key}"), table));
+                }
+            }
+        }
+    }
+    tables
+}
+
 /// `tool glossary propose` reaches GitHub through `mintswarm-github`, and the dependency tools'
 /// transport is built on `reqwest`, so the manifest has both; `tool pr-labels` itself uses no
-/// network client, and the manifest names no other.
+/// network client. The manifest, parsed as TOML, lets no other link into the binary, as
+/// [`network_clients`] reads it: by a dependency's name, its `package` or the features it turns
+/// on, in `dependencies` and `build-dependencies` at the top and under every `target.<cfg>`, or by
+/// the `[features]` table. Only `dev-dependencies` may name one, since only tests build them:
+/// `tests/daemon.rs` connects to the job tools socket with `hyper-util`.
 #[test]
 fn pr_labels_uses_no_network_dependency() {
     // gate-inputs: none
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let manifest = fs::read_to_string(dir.join("Cargo.toml")).expect("the manifest is read");
-    for name in ["hyper", "ureq", "octocrab"] {
-        assert!(!manifest.contains(name), "{name}");
-    }
+    let text = fs::read_to_string(dir.join("Cargo.toml")).expect("the manifest is read");
+    let manifest: toml::Table = toml::from_str(&text).expect("the manifest is TOML");
+    let tables = linked_dependency_tables(&manifest);
+    assert!(
+        tables.iter().any(|(path, _)| path == "dependencies"),
+        "the manifest has no [dependencies]"
+    );
+    let found = network_clients(&manifest);
+    assert!(found.is_empty(), "{found:#?}");
     let source =
         fs::read_to_string(dir.join("src/tool/pr_labels.rs")).expect("the tool's source is read");
     for name in ["mintswarm_github", "reqwest", "hyper", "ureq", "octocrab"] {

@@ -647,27 +647,38 @@ fn join(dir: &Path) -> Result<Verdict, Unusable> {
     Ok(Verdict::Clean)
 }
 
-/// `mintswarm-runner run`: hold the runner directory and keep a session with the plane, on a
-/// current-thread tokio runtime, until a signal ends the process.
-fn run(dir: &Path) -> Unusable {
-    let runtime = match tokio::runtime::Builder::new_current_thread()
+/// `mintswarm-runner run`: hold the runner directory, keep a session with the plane and serve
+/// the job tools socket, on a current-thread tokio runtime, until SIGINT or SIGTERM.
+///
+/// On either signal it stops the job tools server and removes its socket, then shuts the runtime
+/// down, giving handlers and blocking work [`daemon::SHUTDOWN_GRACE`] to end, drops the daemon,
+/// which releases the runner directory's lock, and exits cleanly.
+fn run(dir: &Path) -> Result<Verdict, Unusable> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-    {
-        Ok(runtime) => runtime,
-        Err(err) => return Unusable::new(format!("cannot start the tokio runtime: {err}")),
-    };
-    runtime.block_on(async {
-        match daemon::start(dir, io::stderr()) {
-            Ok(_daemon) => {
-                // The job loop attaches here. Until then the store, and with it the lock, is
-                // held until SIGINT or SIGTERM ends the process by its default disposition and
-                // the kernel drops the lock.
-                std::future::pending::<Unusable>().await
-            }
-            Err(err) => Unusable::new(chain(&err)),
+        .map_err(|err| Unusable::new(format!("cannot start the tokio runtime: {err}")))?;
+    let daemon = runtime.block_on(async {
+        let listen = |kind| {
+            signal(kind).map_err(|err| Unusable::new(format!("cannot listen for signals: {err}")))
+        };
+        let mut interrupt = listen(SignalKind::interrupt())?;
+        let mut terminate = listen(SignalKind::terminate())?;
+        let mut daemon =
+            daemon::start(dir, io::stderr()).map_err(|err| Unusable::new(chain(&err)))?;
+        // The job loop attaches here.
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
         }
-    })
+        daemon.shutdown().await;
+        Ok::<_, Unusable>(daemon)
+    })?;
+    runtime.shutdown_timeout(daemon::SHUTDOWN_GRACE);
+    drop(daemon);
+    Ok(Verdict::Clean)
 }
 
 /// `mintswarm-runner add-service`.
@@ -697,7 +708,7 @@ fn main() -> ExitCode {
     };
     let outcome = match cli.command {
         Command::Join => report(join(&work_dir)),
-        Command::Run => report(Err(run(&work_dir))),
+        Command::Run => report(run(&work_dir)),
         Command::AddService => report(add_service(&work_dir)),
         Command::Tool(Tool::SaveOutput { .. }) => {
             // clap drops a `--` separator, which save-output.py rejects; the tool checks the
