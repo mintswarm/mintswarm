@@ -317,6 +317,22 @@ MSW_TOKEN="$(<work-branch checkout>/.mintswarm/dogfood/github/mint-token.sh toke
 
 After a rebase round, fetch the branch's old tip and add `--force-with-lease=<sha the branch has on GitHub>`; without it address never forces (`.mintswarm/dogfood/README.md`, "Address", **Force**). When the change touches `.github/workflows/`, add `"workflows":"write"` to the token and `--workflows-write`. Then run the dependency-inputs step, which address neither produces nor reads. An address round that fails on authentication is rerun with a freshly minted token and resumes at the failed step.
 
+**Merge triage:** after a merge or rebase round that resolved conflicts with the work branch (step 15), the re-review starts with a merge triage on the cheap model, never with a full review. Gates still run on the merge as on any push. With the job worktree as the working directory:
+
+1. Write the inputs under `.mintswarm/job/inputs/`: `merge.patch`, the merge's `git show --cc <merge commit>` or, for a rebase round, the range-diff of the old and new branch; `resolutions.md`, one entry per conflicted path and how it was resolved; `work-branch.patch`, `git diff <old merge base> <new merge base>` limited to the paths the change touches and to `AGENTS.md`, `CONTRIBUTING.md`, `docs/conventions/` and `.mintswarm/config.yaml`; with `issue.md` and `vcs.json` as for review.
+2. Dispatch `msw-merge-triage`.
+3. Save its reply with `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh save-output --round N <transcript> .mintswarm/job/outputs/merge-triage.md`, N being the next review round.
+4. Publish it with `publish.sh --issue <issue> --result .mintswarm/job/outputs/merge-triage.result.json` (step 5).
+5. Keep it as review round N: `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> keep-round --worktree . review N --head SHA --rounds DIR --merge-triage`, SHA being the merge head.
+
+Then route on its frontmatter's `verdict`:
+
+- `clean`: the re-review has passed; the kept round reads as a passed review round on the merge head (`.mintswarm/dogfood/landing/README.md`, "Collect the facts").
+- `investigate`: copy the triage to `.mintswarm/job/inputs/merge-triage.md`, beside `merge.patch`, and dispatch `msw-review` as review round N+1. It judges only the triage's points, never the whole change, and its findings go through the usual post-review and address loop.
+- `failed`: re-run the triage once with the failure named. When it fails again, dispatch `msw-review` with `resolutions.md` in place of the triage, each listed resolution a point, and keep no triage round.
+
+How merge rounds count against `pipeline.review.max_rounds` is not settled here; a kept triage round takes a review round number.
+
 **Job inputs:** a job receives the documents earlier stages saved from their result records, through `tool job-inputs` (`.mintswarm/dogfood/README.md`, "Ported tools"); no step copies an artefact file by hand. Every skill save writes a result record beside the document it saves, and `msw-save-output` runs the tool on the record it saves. After `git fetch origin <work branch>`, with the receiving job's worktree as the working directory, run it through the work-branch checkout's runner-at-base.sh on the result record of each upstream document the stage reads, for a new job and again on a refresh, after an upstream document is saved again:
 
 ```

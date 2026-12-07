@@ -538,9 +538,39 @@ If every job's executor returns, every automatic execution reaches completion, f
 - **Evidence binds the revision it judged**, by subject kind:
   - an artefact by its content digest, which a moving head never touches;
   - code (`pr_diff`) by a range-diff equivalent patch at the head, which a moving head makes stale.
-- **`check_review`** takes its subject explicitly and returns `current` only when the last review of that revision ended `no_findings`, or its findings were accepted at the review cap.
+- **`check_review`** takes its subject explicitly and returns `current` only when the last review of that revision ended `no_findings`, its findings were accepted at the review cap, or it was a merge triage that ended `clean`.
   - Equivalence alone never skips a review.
   - Gates and landing always run again on a new head.
+- **The re-review after a conflict resolution.** When `resolve_conflict` has merged the work branch, resolved the conflicts and run its gate round, the pipeline pack judges the new head with a merge triage on a light model before any review:
+
+  ```yaml
+  agents:
+    merge_triager: { model: haiku, fragments: ["@mintswarm/pipeline/agents/merge-triage.md"] }
+  actions:
+    merge_triage:
+      impl: { kind: agent, agent: merge_triager }
+      inputs: { issue: issue, delta: pr_delta, resolutions: resolutions, rounds: kept_rounds }
+      outputs: { triage: merge_triage }
+      outcomes: [clean, investigate]
+  ```
+
+  - The action reads the PR delta of the merge (`{ provided: pr_delta }`), the resolutions the conflict resolution produced and the kept rounds (`{ provided: kept_rounds }`), and returns its `triage`, an artefact of kind `merge_triage` holding a `verdict` and the `points` worth a closer look.
+  - Any doubt is `investigate`, and every point gets one.
+  - Its call site in `resolve_conflict`, after the gate round, routes the two outcomes:
+
+    ```yaml
+    - call: merge_triage
+      with: { issue: { provided: issue }, delta: { provided: pr_delta }, resolutions: resolve:resolutions, rounds: { provided: kept_rounds } }
+      outcome:
+        clean: [{ exit: done }]
+        investigate:
+          - call: review
+            as: review_merge
+            with: { subject: { provided: pr_diff }, points: merge_triage:triage }
+    ```
+
+  - `clean` passes the re-review: the triage is the review evidence of the merge head, so `check_review` returns `current` for it.
+  - `investigate` calls `review` with `points` bound, which scopes it to the points: it judges each point against the delta and the head, and never the whole change. Its findings route as any review's.
 - **The candidate** is `landing_floor`'s output: the PR, its head and base, the diff and its digest, and the plan revision.
   - The assessment, the approval and `merge` bind it explicitly.
   - A changed head makes it stale; a moved base does not.
