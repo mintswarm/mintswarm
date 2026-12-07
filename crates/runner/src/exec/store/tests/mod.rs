@@ -89,6 +89,7 @@ fn open_creates_the_layout_with_mode_0700() {
         "blobs",
         "blobs/sha256",
         "repos",
+        "memory",
         "snapshots",
         "worktrees",
         "tmp",
@@ -147,7 +148,7 @@ fn open_creates_the_layout_inside_the_runner_directory_only() {
     for runner_dir in [&existing, &missing] {
         let store = open_once(runner_dir, OutboxMode::Suppressed).unwrap();
         assert_eq!(mode_of(runner_dir), 0o700, "{}", runner_dir.display());
-        for dir in ["blobs", "repos", "snapshots", "worktrees", "tmp"] {
+        for dir in ["blobs", "repos", "memory", "snapshots", "worktrees", "tmp"] {
             let path = runner_dir.join(dir);
             assert!(path.is_dir(), "{}", path.display());
             assert_eq!(mode_of(&path), 0o700, "{}", path.display());

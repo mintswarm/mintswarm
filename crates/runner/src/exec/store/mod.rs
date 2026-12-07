@@ -56,6 +56,9 @@ pub(crate) const SHA256_DIR: &str = "sha256";
 /// The bare repositories.
 pub(crate) const REPOS_DIR: &str = "repos";
 
+/// The memory store's clone.
+pub(crate) const MEMORY_DIR: &str = "memory";
+
 /// The repository snapshots.
 pub(crate) const SNAPSHOTS_DIR: &str = "snapshots";
 
@@ -71,6 +74,7 @@ const SUBDIRS: &[&[&str]] = &[
     &[BLOBS_DIR],
     &[BLOBS_DIR, SHA256_DIR],
     &[REPOS_DIR],
+    &[MEMORY_DIR],
     &[SNAPSHOTS_DIR],
     &[WORKTREES_DIR],
     &[TMP_DIR],

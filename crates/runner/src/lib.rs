@@ -17,8 +17,9 @@
 //! pr open` (and `tool ship` through it) write through, and its reader, which `tool fact end`,
 //! `request` and `decision` read with, are [`journal`]. The runner's tracker corpus, its one
 //! project's issues and pull requests indexed for search, is [`corpus`],
-//! with its embedding facade [`corpus::embed`]. A memory's layout, its reader and writer, and
-//! the output check that passes or refuses it before it is written are [`memory`]. The daemon
+//! with its embedding facade [`corpus::embed`]. A memory's layout, its reader and writer, the
+//! output check that passes or refuses it before it is written, the runner's clone of the memory
+//! store and recall at a revision are [`memory`]. The daemon
 //! `mintswarm-runner run` starts, with its session with the plane, is [`daemon`].
 
 /// What stays on the runner whoever owns the job loop.

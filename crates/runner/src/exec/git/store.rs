@@ -385,7 +385,7 @@ impl GitStore {
 
     /// Run `program` in place of git.
     #[cfg(test)]
-    pub(super) fn set_program(&mut self, program: &Path) {
+    pub(crate) fn set_program(&mut self, program: &Path) {
         self.program = program.to_owned();
     }
 }
