@@ -1,0 +1,8 @@
+packages:
+  - "packages/*"
+catalog:
+  # The same version as @bufbuild/protoc-gen-es in web/package.json, which generates the code
+  # that imports it.
+  "@bufbuild/protobuf": 2.17.0
+ignoredBuiltDependencies:
+  - esbuild
