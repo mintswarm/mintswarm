@@ -25,11 +25,12 @@ function bindingHeaders(binding: Binding): Interceptor {
 
 /**
  * Calls the daemon at `socket` over a connection of its own, which is closed when the call ends.
- * A failure is mapped to its line with the error recorded on the socket, which tells a daemon that
- * is not running from one that answered.
+ * A bound call carries `binding` as metadata; a null binding makes an unbound call, which carries
+ * none. A failure is mapped to its line with the error recorded on the socket, which tells a
+ * daemon that is not running from one that answered.
  */
 export async function callDaemon<T>(
-  binding: Binding,
+  binding: Binding | null,
   socket: string,
   call: (client: Client<typeof JobToolsService>) => Promise<T>,
 ): Promise<DaemonOutcome<T>> {
@@ -50,7 +51,7 @@ export async function callDaemon<T>(
       createGrpcTransport({
         baseUrl: "http://localhost",
         sessionManager: session,
-        interceptors: [bindingHeaders(binding)],
+        interceptors: binding === null ? [] : [bindingHeaders(binding)],
       }),
     );
     return { ok: true, value: await call(client) };
