@@ -92,7 +92,11 @@ No string reads as two forms:
 - an artefact reference holds exactly one `:` and no `@` or `/`, because names hold neither;
 - a call path with an output appears only under `ref`, where `/` separates segments and the one `:` precedes the output;
 - `$in.` and `$param.` are prefixes no name can take, because a name never holds `$` or `.`;
-- a local reference never starts with `@` and appears only in file positions (`fragments`, `template`, `instructions`).
+- a local reference never starts with `@` and appears only in file positions (`fragments`, `template`, `instructions`, and, planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), `format_template`'s `params.template`).
+
+**Parameters in file positions** (planned). A string parameter substituted into a file position, such as a sequence's `params: { template: $param.template }` on a `format_template` call, resolves as a file reference after parameter substitution, and the checker resolves it per call site.
+
+**Which syntax a file uses** (planned). The files at `format_template`'s `params.template` are templates rendered under [#1419](https://github.com/mintswarm/mintswarm/issues/1419)'s template rules, and are not read for `{ref}` placeholders ([Interpolation](#interpolation)). The `template`, `fragments` and `instructions` positions of agents and artefacts keep the placeholders. #1419 fixes the template syntax.
 
 ## Reserved words
 
@@ -122,7 +126,10 @@ Every position that takes more than one form names what tells its forms apart, s
 | Input declaration | A string is a kind, and a list is a kind list. A mapping has `kind` (a kind or a kind list) and optional `optional`. |
 | Output declaration | A string is a kind. A mapping has `kind` and at most one of `optional` and `required_when`, plus `from` (an artefact reference) on a sequence's outputs. |
 | Call arguments, built-ins included | `params` holds only load-time values (strings and action names), and `with` holds only input bindings. The one-key shorthand `{ <action>: { … } }` is refused. |
-| Trigger | Exactly one of `issue`, `comment` and `pr`, beside optional `limit` and `concurrency`. |
+| Trigger | Exactly one of `issue`, `comment` and `pr`, beside optional `limit` and `concurrency`. A `comment` trigger's subject is exactly one of the keys `issue` and `pr` (planned, [#1418](https://github.com/mintswarm/mintswarm/issues/1418); [6.8](#68-triggers)). |
+| `comment.kind` (planned) | The bare string `review` or `any` is that kind. A mapping has exactly the key `command`, whose value is the command word. |
+| `comment.author` (planned) | A mapping with the key `action` names a `tracker.actions` entry. The bare string `any` or `pr_author` is that author. A list holds any of these forms, and is told apart from them by being a sequence. |
+| `pr.sender` (planned) | A list whose entries are the bare string `keeper` or a mapping with the key `action`, naming a `tracker.actions` entry. |
 
 ```yaml
 before:
@@ -175,6 +182,102 @@ run_gates:
 ```
 
 A pipeline is a top-level sequence with a trigger: an entry under `pipelines` has `trigger` and `calls`, and may declare `state` as a sequence does.
+
+### Built-in actions
+
+The built-in catalogue is closed in code. The table lists the built-ins added to it, all planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418): the GitHub label, check-run, PR, review and comment actions, the formatting built-in and the CLA record built-ins. Each is usable by any pipeline; the external-contribution pipelines are the first that use them. The other built-ins (`merge`, `publish`, `open_draft_pr`, `assign`, `escalate`, `check_verdict`, `check_review`, `file_tickets`, `await_children` and `land_glossary`) are described where this document uses them. A built-in acts on the run's subject, the work item's issue or the PR of a PR-subject run, unless an input names the PR. Every one returns [6.1](#61-actions-and-results)'s result.
+
+| Built-in | Params | Inputs | Outputs | Outcomes | Identity | Lifetime |
+| --- | --- | --- | --- | --- | --- | --- |
+| `add_label` | `label` | | | `done` | keeper | persistent |
+| `remove_label` | `label` | | | `done` | keeper | persistent |
+| `check_label` | `label` | | | `present`, `absent` | keeper (read) | none |
+| `set_check_run` | `name` (starts `mintswarm/`), `state` (`in_progress`, `success`, `failure`, `action_required`, `neutral` or `skipped`) | `pr: pull_request`, `summary: text` (optional) | | `done` | keeper | persistent |
+| `close_pr` | | | | `done` | keeper | persistent |
+| `reopen_pr` | | | | `reopened`, `refused` | keeper | persistent |
+| `approve_workflow_runs` | | `pr: pull_request` | `runs: workflow_runs` | `approved`, `none` | keeper | persistent |
+| `record_cla_signatures` | | `pr: pull_request` | `signatures: cla_signatures` | `recorded`, `none` | keeper (reads), plane (record) | persistent |
+| `mark_cla_evidence` | | `signatures: cla_signatures`, `comment: comment_ref` | | `done` | plane | persistent |
+| `check_cla` | | `pr: pull_request` | `status: cla_status` | `signed`, `pending` | keeper (reads), plane | persistent (the commit rows) |
+| `post_review` | | `pr: pull_request`, `findings: review_data`, `report: text`, `lines: texts` (optional) | | `comment`, `request_changes` | keeper | persistent |
+| `format_template` | `template` (a file position), `each` (optional, a path) | the names the call site binds under `with`, each of kind `any`; they are not checked against the template | `text: text`; with `each`, `texts: texts` instead, a list of texts, each tagged with its element's index | `done` | plane | none |
+| `post_comment` (extended) | `key` (optional) | `body` (kind `any`, as today) | `comment: comment_ref` | `done` | bee; the keeper on a PR from a fork | persistent |
+
+- **Label built-ins.**
+  - Removing a label that is absent writes nothing and raises no event.
+  - Adding a label that is present writes nothing when the identity was its last adder, as the subject's timeline `labeled` events show. When another sender added it last, `add_label` removes it and adds it again, so the `labeled` event that a `sender: [keeper]` trigger trusts is raised ([6.8](#68-triggers)).
+  - Labels are the keeper's on every subject, because label triggers trust only the senders they name.
+  - `check_label` reads the subject's current labels, not the snapshot.
+- **`set_check_run`** creates or updates the check run named `name` on `pr.head.sha`. Its summary is the rendered text, and its title is a fixed line per state. A second call with the same name, head and state, and an equal summary, writes nothing.
+- **`reopen_pr`** returns `refused` when GitHub refuses the reopen: the branch was force-pushed or deleted while the PR was closed, or the fork is gone.
+- **`approve_workflow_runs`** lists the workflow runs of `pr.head.sha` that wait for approval (`action_required`) and approves each. It returns `none` when none waits.
+- **The CLA rows.**
+  - `record_cla_signatures` reads the PR's commits, body and comments, and inserts a signature row for each required signer whose sign-off is found and who has no row for their required version. Its output lists every row of this PR's signers whose `evidence_url` is still null, new or left over from an earlier run whose post failed, and it returns `recorded` when that list is not empty. The output is always present, `[]` with `none`.
+  - `mark_cla_evidence` sets `evidence_url` from the posted comment on each listed row whose `evidence_url` is still null. A post that fails leaves the rows unmarked, so the next run lists them again.
+  - `check_cla` computes `cla_status` from the PR's author, its commits, the exempt lists, the versions and the records. On the way it inserts the first-seen row of every commit it has not seen before.
+  - Rows are insert-only apart from `evidence_url`, and a rewind never deletes them.
+- **`format_template` with `each`.** `each` names a list in the bound data, in [#1419](https://github.com/mintswarm/mintswarm/issues/1419)'s path form, starting at a binding's name. The built-in renders the template once per element, with the element bound as `item` and its index as `index` beside the call's own bindings, and outputs the texts in element order, each tagged with its element's index, as its output `texts` of kind `texts`.
+  - `item` and `index` are reserved under `with` on a call with `each`: binding either is a load error.
+  - An `each` path that is missing, or that does not name a list, makes the call `failed`. An empty list gives an empty `texts`.
+  - It is a format-time loop only: the pipeline language gains no fan-out and no collections.
+- **`post_review`** posts one review at `pr.head.sha`, with the `report` text as its body. The report template lists every finding.
+  - `lines`, when bound, is rendered with `each` over the `findings` artefact's `findings` list. Without it the review has no line comments.
+  - Each text in `lines` becomes a line comment. Its position (`path`, `line`, `side`) is read in data from the finding at the text's index in the `findings` artefact (`findings[i]`), never from the text. An index with no finding makes `post_review` `failed`.
+  - It posts a line comment only where that position is in the PR's diff at `pr.head.sha`. A finding outside the diff appears only in the report.
+  - The event is `REQUEST_CHANGES` when an open finding's severity is at or above `pipeline.clear`, read at the base, and `COMMENT` otherwise, also with no findings; the outcome names the event. `APPROVE` cannot be expressed. Before a `COMMENT` review, the keeper dismisses its own earlier `REQUEST_CHANGES` reviews on the PR. `post_review` renders nothing.
+- **`post_comment`** keeps its `body` and template bindings, and outputs the `comment_ref` it wrote.
+  - Its `key` param adds the marker line `<!-- mintswarm: <key> -->` in code, never in a template. With a key, it edits the identity's existing comment that carries the marker on the subject, or posts one when there is none. An equal body writes nothing. Without a key, it posts as today.
+  - Its identity is fixed in code: the bee on the factory's own subjects, and the keeper on a PR from a fork.
+- **The marker guard.**
+  - **Where it applies.** Only where untrusted text can reach a body: any text `format_template` produced, each text of an `each` list included, and every keeper post on a PR from a fork.
+  - **What it refuses.** There, a posting built-in (`post_comment`, `post_review` or `set_check_run`) refuses, as `failed`, a body, line comment or summary text holding a line that opens `<!-- mintswarm:`, other than the marker the built-in adds itself. Fenced blocks are no exception.
+  - **Where it does not apply.** Records, packages and steers that the factory posts on its own subjects carry their own marker lines and are not formatted from untrusted data, so `post_comment` posts them as today.
+  - It is the backstop behind escaping on entry, below.
+
+**Formatting and composition** (planned, [#1418](https://github.com/mintswarm/mintswarm/issues/1418)).
+
+- **Rendering.** `format_template` renders under [#1419](https://github.com/mintswarm/mintswarm/issues/1419)'s template rules, which fix how values are read by path, the `raw` and `code` filters, and missing values. A render fault makes the call `failed`.
+- **Escaping on entry.** Every value is escaped as it enters the render, and template text is never changed. `&`, `<`, `>`, and `@` before a login or team character, are among the characters escaped, so no value opens markup, a marker comment or a mention. #1419 holds the full table and the entities.
+- **Untrusted code** is shown only through #1419's `| code` filter.
+- **Rendering is pure.** It reads no clock and no network.
+- **Iteration.** A template may loop over its data, and `each` renders one text per element. No posting built-in renders anything.
+- **Composition.** A format-then-post pair is composed as a `sequence` action: `format_template`, then the posting built-in that takes `format_template:text`. A sequence's inputs are declared, so there is one sequence per reply, and the template is a load-time string param where one sequence serves two templates. Pipelines stay uncallable: a pipeline is a top-level sequence with a trigger, and no call site calls it.
+
+```yaml
+# planned (#1418)
+post_cla_state:
+  params: { template: { type: string }, check: { type: string } }
+  inputs: { pr: pull_request, status: cla_status }
+  impl:
+    kind: sequence
+    calls:
+      - call: format_template
+        params: { template: $param.template }
+        with: { pr: $in.pr, status: $in.status }
+      - call: post_comment
+        params: { key: cla }
+        with: { body: format_template:text }
+      - call: set_check_run
+        params: { name: mintswarm/cla, state: $param.check }
+        with: { pr: $in.pr, summary: format_template:text }
+```
+
+A review is a report `format_template`, a line `format_template` with `each`, and `post_review`:
+
+```yaml
+# planned (#1418)
+- call: format_template
+  as: review_report
+  params: { template: "@mintswarm/pipeline/templates/external-review.md" }
+  with: { pr: { provided: pr }, review: review_external:findings }
+- call: format_template
+  as: review_lines
+  params: { template: "@mintswarm/pipeline/templates/review-finding.md", each: review.findings }
+  with: { pr: { provided: pr }, review: review_external:findings }
+- call: post_review
+  with: { pr: { provided: pr }, findings: review_external:findings, report: review_report:text, lines: review_lines:texts }
+  outcome: { comment: [], request_changes: [] }
+```
 
 ## Load-time parameters
 
@@ -240,9 +343,11 @@ gated_plan:
   - agent instructions and artefact templates;
   - a human action's `prompt`, where `$in.<name>` names the action's own inputs;
   - a **template binding**, `{ template: "<text>" }`, in an input-binding position under `with`.
+
+  The template files of `format_template` are not among them: they are rendered under #1419's rules, as [References](#references) says (planned).
 - **Template bindings.** A template binding gives the input a composed text. Only an input of kind `any` accepts one, such as the `body` of `post_comment` and of `open_draft_pr`. Each placeholder in it counts as a binding for definite assignment. A plain artefact binding such as `with: { body: write_code:handoff }` stays the way to pass one artefact whole.
 - **Quoting.** A template value is quoted or written as a block scalar, because YAML reads a plain `{` as a flow mapping.
-- **Rendering** substitutes an artefact's rendered prose body, never its frontmatter: interpolation renders the prose, and frontmatter stays data. A data-only built-in kind renders as its canonical human form, which code fixes per kind.
+- **Rendering** substitutes an artefact's rendered prose body, never its frontmatter: interpolation renders the prose, and frontmatter stays data. A data-only built-in kind renders as its canonical human form, which code fixes per kind. Template bindings render prose and never frontmatter, and the formatting built-in `format_template` ([Built-in actions](#built-in-actions)) is the one place that reads artefact data by path, in Jinja's path form ([#1419](https://github.com/mintswarm/mintswarm/issues/1419); planned).
 
 ```yaml
 - call: post_comment
@@ -478,14 +583,16 @@ If every job's executor returns, every automatic execution reaches completion, f
 ### 6.5 Binding and definite assignment
 
 - **Every input is bound by name at every call site**, under `with`, by one of the binding forms of [Discriminated positions](#discriminated-positions): an artefact reference `<call>:<output>` naming a call site in the same sequence, `$in.<name>` naming a sequence input, `{ provided: <name> }` naming a provider, or a template binding. Omitting an optional input is fine.
-- **Providers** are a closed list in code: `issue`, `glossary`, `ancestor_decisions`, `tenets`, `memories`, `corpus_seed`, `memory_index`, `pr_diff`, `pr_delta`, `kept_rounds`, `comment`, `refusal`, `previous_run` and `origin_run`.
+- **Providers** are a closed list in code: `issue`, `glossary`, `ancestor_decisions`, `tenets`, `memories`, `corpus_seed`, `memory_index`, `pr_diff`, `pr_delta`, `kept_rounds`, `comment`, `refusal`, `pr` (planned), `previous_run` and `origin_run`.
+- **`pr`** (planned, [#1418](https://github.com/mintswarm/mintswarm/issues/1418)) is the PR's snapshot, of kind `pull_request`, read when the run is admitted, not when the event arrived: a pending event is admitted later and coalesced ([6.8](#68-triggers)), and the run acts on the head as it is then. `pr_diff` is read in the same read, so `pr` and `pr_diff` always describe the same head, and every built-in that binds `pr.head.sha` acts on that head.
+- **No opening run** (planned). A pipeline with a lifecycle `pr` trigger or a PR-subject `comment` trigger ([6.8](#68-triggers)) has no opening run, so `{ provided: origin_run }` in it is a load error.
 - **Cross-run references.** `previous_run` and `origin_run` take `ref: <call path>:<output>`. The call path is relative and is read from the origin pipeline's root: `plan:plan` names the output `plan` of the call site `plan` at the root of the pipeline whose run is the origin.
   - **The origin, at run time.**
     - For `origin_run`, the origin is the **opening run**: the run whose `open_draft_pr` created the PR, recorded with the PR's `pr_ref`.
     - A recovery run only re-finds the PR ([6.7](#67-effects-scopes-and-rewind)), so it is never an opening run. A recovery of a recovery follows the lineage back to the opening run.
     - For `previous_run`, the origin is the run that the rematch ended.
   - **Candidate origins, at load time.**
-    - For `origin_run`, the candidates are the pipelines without a `pr` trigger whose program reaches an `open_draft_pr` call. Only such a pipeline can open a PR rather than re-find one. In the pipeline pack this is `implementation`.
+    - For `origin_run`, the candidates are the pipelines without a `pr` trigger or a PR-subject `comment` trigger whose program reaches an `open_draft_pr` call. Only such a pipeline can open a PR rather than re-find one. In the pipeline pack this is `implementation`.
     - For `previous_run`, the candidates are the pipelines that reach a `rematch`.
   - **The load-time check.** In each candidate, the ref's relative call path must exist and produce the referenced kind, and it must be definitely assigned on every path that reaches the `open_draft_pr` or the `rematch`. A candidate that fails is a load error naming both pipelines. In the pipeline pack, `implementation` has the root call site `plan` (`plan_stage`, output `plan`). It precedes `implement`, which reaches `open_draft_pr`, so `fix_checks`, `resolve_conflict` and `address_changes` pass.
   - **The run-time check.** The origin run was pinned to its own definitions digest, which may differ. A ref whose revision is absent in the origin run makes the call site `failed`, with the cause `provided_absent`, naming the run and the ref.
@@ -584,8 +691,10 @@ If every job's executor returns, every automatic execution reaches completion, f
   | --- | --- | --- |
   | resource | draft PR (`open_draft_pr`), child tickets (`file_tickets`), assignments (`assign`) | by its rewind, only when its owner is abandoned (below) |
   | revision | published artefact (`publish`) | never rewound; it is superseded, or invalidated when abandoned without a successor |
-  | persistent | landed glossary change (`land_glossary`) | kept across replanning |
+  | persistent | landed glossary change (`land_glossary`); planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418): labels, check runs, reviews, comments, close and reopen, approved workflow runs, signature records and commit rows ([Built-in actions](#built-in-actions)) | kept across replanning |
   | irreversible | a committed merge | never; a restart that would cross it is refused ([6.3](#63-control-expressions)). A refused merge commits nothing and sets no barrier |
+
+  Persistent effects are kept across replanning and never rewound. A later call supersedes one where its built-in says so, as a keyed `post_comment` edits its comment in place.
 
 - **Owners at creation:**
   - `open_draft_pr` and `file_tickets` belong to the enclosing frame;
@@ -630,6 +739,14 @@ external_review:
   trigger:
     comment: { issue: { type: Design, labels: [mintswarm] }, kind: review, author: { action: approve_design } }
     concurrency: { per: work_item }
+cla:                                   # planned (#1418)
+  trigger:
+    pr: { events: [opened, reopened, synchronize], source: fork }
+    concurrency: { per: pr, group: cla }
+external_pr:                           # planned (#1418)
+  trigger:
+    pr: { events: [labeled], label: cla-signed, sender: [keeper], source: fork }
+    concurrency: { per: pr, group: external_pr, cancel_on: [head_moved, closed] }
 ```
 
 - **`issue`** matches on:
@@ -648,20 +765,53 @@ external_review:
   - an author allowed the named `tracker.actions` entry.
 
   `{ provided: comment }` is the comment's body.
-- **`pr`** matches a refusal event (`checks_failed`, `conflict` or `changes_requested`) on a PR whose head is a mintswarm branch. Each refusal kind has its own pipeline.
-  - `{ provided: refusal }` is the event's artefact.
-  - `{ provided: origin_run, ref: … }` reads an artefact of the opening run ([6.5](#65-binding-and-definite-assignment)).
+
+  Planned ([#1418](https://github.com/mintswarm/mintswarm/issues/1418)), the `comment` trigger gains a PR subject, comment kinds, events and authors:
+
+  | Key | Forms | Rule |
+  | --- | --- | --- |
+  | subject | exactly one of `issue: { type, labels }` and `pr: { source, base, state: open \| closed, labels }` | `labels` must all be present on the subject; `source` and `base` are read as for the `pr` trigger below. |
+  | `kind` | `review`, `any` or `{ command: <word> }` | `any` matches every comment. `{ command: reopen }` matches a comment holding a line that is exactly `/reopen` after trimming, compared ignoring case. |
+  | `events` | a list from `created` and `edited` | Absent means `[created]`. |
+  | `author` | `{ action: <tracker action> }`, `any`, `pr_author`, or a list of these | `any` is any account that is not a bot. `pr_author` is the PR's author. |
+
+  A comment trigger never matches a comment by the factory's own Apps (the bee and the keeper), so the keeper's keyed comment edits cannot start a run. `{ provided: comment }` is unchanged. A trigger with a `pr` subject also binds `{ provided: pr }`, the PR's snapshot read at admission ([6.5](#65-binding-and-definite-assignment)).
+- **`pr`** with refusal events (`checks_failed`, `conflict` or `changes_requested`) matches a PR whose head is a mintswarm branch. Each refusal kind has its own pipeline.
+  - With refusal events, `{ provided: refusal }` is the event's artefact.
+  - With refusal events, `{ provided: origin_run, ref: … }` reads an artefact of the opening run ([6.5](#65-binding-and-definite-assignment)).
+  - For every `pr` trigger, refusal or lifecycle, `{ provided: pr }` is the PR's snapshot ([6.5](#65-binding-and-definite-assignment); planned).
+
+  Planned ([#1418](https://github.com/mintswarm/mintswarm/issues/1418)), `pr` gains lifecycle events beside the refusal events:
+
+  | Key | Forms | Rule |
+  | --- | --- | --- |
+  | `events` | a list from `checks_failed`, `conflict` and `changes_requested` (refusal), or from `opened`, `reopened`, `synchronize`, `edited` and `labeled` (lifecycle) | One trigger takes refusal events or lifecycle events, never both. `edited` matches only an edit that changed the body; title and base edits match nothing. |
+  | `head` | a glob | Required with refusal events (`mintswarm/*`); optional with lifecycle events, where absent means any head, forks included. |
+  | `source` | `fork` or `repository` | `fork`: the PR's head is in a fork; `repository`: it is in the repository itself. Absent means either. The PR's author and their membership are not read, so a member's PR from a fork matches `fork`. |
+  | `base` | a branch name or a glob | The PR's target branch. Absent means the project's work branch. |
+  | `label` | a label string | Required with `labeled`, and refused otherwise: the label the event added. |
+  | `sender` | a list of `keeper` and `{ action: <tracker action> }` | Required with `labeled`: who may have added the label. A `labeled` event from any other sender matches nothing. |
 - **`limit: { per: pr, group: <name>, max: <n>, exceeded: [<chain>] }`** applies per subject.
   - The engine counts it across the pipelines that share a `group`.
   - It counts admitted runs, never webhook deliveries or retries.
   - An event that finds the limit reached admits no run. The `exceeded` chain then runs as a plane job outside any run and any frame.
   - That chain may only call actions, such as `escalate` or `post_comment`. The loader refuses a control expression in it.
-- **`concurrency: { per: work_item }`** scopes ownership to the work item, which is the issue that opened the PR. The engine is planned to apply these rules:
+- **`concurrency: { per: work_item | pr, group: <name>, cancel_on: [head_moved, closed] }`.** `per: work_item` scopes ownership to the work item, which is the issue that opened the PR. The engine is planned to apply these rules:
   - The work item's implementation run, its recovery runs and its comment-triggered runs share ownership. A run takes it when admitted and releases it when it ends, and the lease epoch fences every write of the run.
   - A run suspended at a human call or at `await_children` yields ownership to comment-triggered runs only. PR-triggered runs still wait, so a recovery run never moves a head under a pending PR approval.
   - While it has yielded, the run plans no jobs. Its suspended job stays blocked, and any write under its old epoch is refused. An answer or a completion of the children that arrives meanwhile is recorded against the suspended invocation.
   - When the comment-triggered run ends, the yielding run takes ownership back under a new lease epoch, and only then resumes from the recorded answer or completion.
   - An event that arrives while another run owns the work item is recorded as pending, oldest first. On release each is checked again against the subject's current state, and duplicates are coalesced: a PR event is dropped and logged when the PR has merged or closed or its head has moved past the event's head, and a comment event when the comment was deleted, the issue was closed, the issue no longer matches the trigger's type and labels, or the author no longer holds the named action.
+
+  Planned ([#1418](https://github.com/mintswarm/mintswarm/issues/1418)), per-PR concurrency:
+
+  - **`per: pr`** scopes ownership to the PR. It is legal only with a PR-subject trigger: `pr`, or `comment` with a `pr` subject.
+  - **`group`.** Runs of pipelines in the same group on the same subject share ownership under the rules above: pending events oldest first, coalesced by head. Runs in different groups do not contend. An absent group is the subject's single default group, which keeps the meaning of `per: work_item`.
+  - **Pending comment events on a PR.** On release, a pending comment event on a PR subject is checked again against the trigger's `pr` subject (`state`, `labels`, `source` and `base`), and dropped and logged when the PR no longer matches it, when the comment was deleted, or when its author no longer qualifies. A `/reopen` queued on a PR that is still closed therefore still matches a `state: closed` trigger.
+  - **`cancel_on`** is legal only with `per: pr`.
+    - **`head_moved`.** When the PR's head moves past a run's head, every run of the group on the older head is abandoned.
+    - **`closed`.** When the PR closes, every run of the group is abandoned, except the run whose own `close_pr` closed it, as the effect journal records. That run goes on to its root exit ([6.7](#67-effects-scopes-and-rewind)).
+  - An abandoned run runs its rewinds ([6.7](#67-effects-scopes-and-rewind)), and its stale writes are fenced. The persistent effects of the [built-ins](#built-in-actions) are not undone.
 
 ### 6.9 Timeouts and interpolation
 
@@ -694,7 +844,7 @@ external_review:
   - human prompts, such as `{$in.subject}`;
   - the `body` of `post_comment`, `open_draft_pr` and approval packages, through template bindings.
 
-  Interpolating a data-only built-in kind renders its canonical human form, which code fixes per kind.
+  Interpolating a data-only built-in kind renders its canonical human form, which code fixes per kind. Template bindings render prose and never frontmatter, and the formatting built-in `format_template` ([Built-in actions](#built-in-actions)) is the one place that reads artefact data by path, in Jinja's path form ([#1419](https://github.com/mintswarm/mintswarm/issues/1419); planned).
 
 ### 6.10 Room for forks and joins
 
@@ -725,11 +875,20 @@ The checker is planned, with the language:
   1. parse every document against the schema, refusing unknown keys;
   2. resolve imports and names, and refuse a missing file or name;
   3. substitute load-time parameters and expand includes, refusing a cycle in the include graph;
-  4. type check bindings against declared kinds, including the frontmatter-typed inputs of built-ins; providers against the closed list; cross-run refs against their candidate origins; calls against the built-in signatures; outcome keys against known outcomes; and a human action's `who` against the pinned `tracker.actions` names;
+  4. type check bindings against declared kinds, including the frontmatter-typed inputs of built-ins; providers against the closed list; cross-run refs against their candidate origins; calls against the built-in signatures; outcome keys against known outcomes; and a human action's `who` against the pinned `tracker.actions` names. Planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), it also checks:
+     - the file position of `format_template`, resolved after parameter substitution ([References](#references)), with each template parsed;
+     - `set_check_run` names starting `mintswarm/`;
+     - `post_review`'s `lines` bound only to the `texts` output of a `format_template` call rendered with `each`;
+     - `item` and `index` refused under `with` on a `format_template` call with `each`;
+     - `{ provided: pr }` only in pipelines with a PR-subject trigger;
+     - `{ provided: origin_run }` refused there ([6.5](#65-binding-and-definite-assignment));
   5. check routing: exhaustive sequence outcomes, positions only on call sites, the legality of `do_step` and `reset`, and no control expression in a trigger's `exceeded` chain;
   6. check termination: guards on backward transfers, counter rank and the reset graph, the shape of `exceeded` chains, and the acyclic invocation graph;
   7. check definite assignment and revision position, including cross-run refs in each candidate origin;
-  8. check well-formedness: every node is reachable; every human action has a way out, at least one known outcome whose routing leaves the wait other than by a backward transfer to the same call (falling through, `skip`, `skip_to`, `exit` or `stop`), and timeouts are optional; every required sequence output is produced; and triggers are unambiguous;
+  8. check well-formedness: every node is reachable; every human action has a way out, at least one known outcome whose routing leaves the wait other than by a backward transfer to the same call (falling through, `skip`, `skip_to`, `exit` or `stop`), and timeouts are optional; every required sequence output is produced; and triggers are unambiguous. Planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), it also checks:
+     - **lifecycle pairs:** no `pr` trigger mixes lifecycle and refusal events, and `per: pr` and `cancel_on` appear only where they are legal ([6.8](#68-triggers));
+     - **unambiguous groups:** no two pipelines in one concurrency group can match the same event;
+     - **no label cycle:** the label graph has an edge from pipeline P to pipeline Q when P's program reaches `add_label` or `remove_label` with a label that Q's trigger fires on, and a cycle is a load error. Labels are load-time strings, so the graph is static;
   9. check security: capabilities within the ceiling and the permission grants, no credential-bearing provider bound to a `command` action, and merges only through the `merge` built-in;
   10. report the safeguards each pipeline leaves out and the lifecycle state of every action.
 
