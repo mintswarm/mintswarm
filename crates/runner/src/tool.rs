@@ -120,6 +120,10 @@
 //! both over [`mintswarm_rules::frontmatter`], whose renderer table it passes the key to. It is
 //! checked by `rust-test` rather than a self-test.
 //!
+//! [`template`] has no Python counterpart: `template render` renders one template of a
+//! definitions directory and pack directories over example data files and prints the text, an
+//! authoring aid that is never a gate. It is checked by `rust-test` rather than a self-test.
+//!
 //! [`related`] has no Python counterpart: `check --artefact` applies the relation stop rule of
 //! [`mintswarm_rules::related`], the one the plan and decomposition floors apply, to a design
 //! before its approval package is posted, exiting 1 on each `duplicate` or `contradicts` row that
@@ -144,7 +148,7 @@
 //! landing-floor, pr, push, field, ship, address, ancestor-decisions, render-agents, readiness and
 //! guideline-pack. The path-only tools, which open no checkout and resolve their path operands
 //! against the current directory, refuse it: save-output, artefact, artefact-name, size,
-//! frontmatter, check, prefetch and screen. corpus, fact and related decide per subcommand:
+//! frontmatter, check, template, prefetch and screen. corpus, fact and related decide per subcommand:
 //! corpus seed, fact end, fact root, fact append with `--repo` and related write require it, and
 //! corpus sync, fact request, fact decision, plain fact append and related check refuse it.
 //! tracker takes it optionally, to name the job whose served-results log records the call. The
@@ -193,5 +197,6 @@ pub mod save_output;
 pub mod ship;
 pub mod size;
 pub mod step_record;
+pub mod template;
 pub mod tracker;
 pub mod worktree;
