@@ -15,7 +15,7 @@ fn tool_push(args: &[&str], envs: &[(&str, &str)]) -> (Output, TempDir) {
     let dir = TempDir::new().expect("a temporary directory");
     let mut command = Command::new(BIN);
     command
-        .args(["tool", "push"])
+        .args(["tool", "push", "--worktree", "."])
         .args(args)
         .current_dir(dir.path())
         .env_clear()

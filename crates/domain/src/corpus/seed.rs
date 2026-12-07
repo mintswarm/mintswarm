@@ -316,7 +316,7 @@ pub fn render_seed(seed: &Seed) -> String {
         out.push_str(&format!("| {number} | {item_type} | {state} | {title} |\n"));
     }
     out.push_str(&format!(
-        "\nRows left out: {}; run msw-tracker search or msw-tracker view N to see them.\n",
+        "\nRows left out: {}; search or view the tracker corpus to see them.\n",
         seed.left_out
     ));
     out

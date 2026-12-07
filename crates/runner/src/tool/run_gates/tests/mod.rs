@@ -218,6 +218,7 @@ impl Stub {
         let code = run(
             &[],
             &self.root(),
+            &self.root(),
             &env,
             slots.path(),
             sweep.then_some(cargo.as_os_str()),

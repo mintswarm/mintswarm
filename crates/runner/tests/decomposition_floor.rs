@@ -178,7 +178,7 @@ impl Sandbox {
             .env("PATH", path)
             .env("HOME", self.dir.path())
             .env("TMPDIR", &self.tmp)
-            .args(["tool", "decomposition-floor"])
+            .args(["tool", "decomposition-floor", "--worktree", "."])
             .args(args)
             .output()
             .expect("the tool runs")

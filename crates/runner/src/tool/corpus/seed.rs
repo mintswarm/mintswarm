@@ -1,7 +1,7 @@
-//! `mintswarm-runner tool corpus seed --issue N --runner-dir DIR --stage S --round R`: the
-//! tracker seed of issue N, built from the corpus of the runner directory DIR alone and written
-//! into the job's inputs, design #848 §10. It runs in the job's worktree, the working directory,
-//! which DIR resolves against.
+//! `mintswarm-runner [--work-dir DIR] tool corpus --worktree W seed --issue N --stage S --round R`:
+//! the tracker seed of issue N, built from the corpus of the work directory DIR alone and written
+//! into the inputs of the job whose worktree is W, design #848 §10, with the attempt's identity
+//! under which the job's tracker calls are logged.
 //!
 //! It opens the corpus read-only and holds one read snapshot for every read and the search, so
 //! the `meta.seq` it records describes exactly the rows it lists. In this order it checks or
@@ -19,19 +19,20 @@
 //! 7. the embedder `runner.yaml` in DIR configures;
 //! 8. the search, on the title and the body's first paragraph, open items only;
 //! 9. the selection (`select_seed`) and the rendering;
-//! 10. the writes: `.mintswarm/job/inputs/tracker.md` and `.mintswarm/job/corpus.json`, both
-//!     staged before either is persisted, and the first removed when the second fails.
+//! 10. the writes, under W: `.mintswarm/job/inputs/tracker.md` and
+//!     `.mintswarm/job/inputs/attempt.json` (`{"stage": S, "round": R}`), both staged before
+//!     either is persisted, and the first removed when the second fails.
 //!
 //! Nothing is written before step 10. Exit 0 prints one line with the rows, the left-out count
-//! and the seq. Every failure is one `corpus seed: ` line on stderr: exit 2 for the arguments or
-//! more than one tracking tracker, 3 for an issue the corpus does not hold (or holds deleted), 4
-//! for a set-up error (no corpus or an unreadable one, no tracking tracker, the model, a stored
+//! and the seq. Every failure is one `corpus seed: ` line on stderr: exit 2 for the arguments, no
+//! `--worktree` or more than one tracking tracker, 3 for an issue the corpus does not hold (or
+//! holds deleted), 4 for a set-up error (no corpus or an unreadable one, no tracking tracker, the model, a stored
 //! value it cannot use), and 5 for a query embedding or write failure.
 
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use mintswarm_domain::corpus::{
     CommentFacts, FactoryLogins, ItemFacts, ItemKey, ItemType, Marks, RowFacts, SeedInput, Status,
@@ -53,14 +54,14 @@ use crate::corpus::stored::StoredItem;
 use crate::tool::atomic_write;
 
 /// The usage line.
-pub const USAGE: &str =
-    "usage: mintswarm-runner tool corpus seed --issue N --runner-dir DIR --stage S --round R";
+pub const USAGE: &str = "usage: mintswarm-runner [--work-dir DIR] tool corpus --worktree W seed --issue N --stage S --round R";
 
-/// The seed file, relative to the working directory.
+/// The seed file, relative to the job's worktree.
 pub const TRACKER_MD: &str = ".mintswarm/job/inputs/tracker.md";
 
-/// The corpus handover for the job's tracker tools, relative to the working directory.
-pub const CORPUS_JSON: &str = ".mintswarm/job/corpus.json";
+/// The attempt's identity, `{"stage": S, "round": R}`, relative to the job's worktree: the stage
+/// and round `tool tracker --worktree` logs the job's calls under.
+pub const ATTEMPT_JSON: &str = ".mintswarm/job/inputs/attempt.json";
 
 /// The mapping the trackers of `meta.trackers` are read under.
 const MAPPING: &str = "github";
@@ -125,7 +126,6 @@ fn read<T>(result: Result<T, CorpusError>) -> Result<T, Fail> {
 /// The arguments.
 struct Args {
     issue: IssueNumber,
-    runner_dir: PathBuf,
     stage: String,
     round: u32,
 }
@@ -146,9 +146,9 @@ fn positive<T: std::str::FromStr + PartialEq + From<u8>>(text: &str) -> Option<T
 }
 
 /// The arguments, or the usage.
-fn parse(argv: &[OsString], cwd: &Path) -> Result<Args, Fail> {
+fn parse(argv: &[OsString]) -> Result<Args, Fail> {
     let usage = || Fail::Usage(USAGE.to_owned());
-    let (mut issue, mut runner_dir, mut stage, mut round) = (None, None, None, None);
+    let (mut issue, mut stage, mut round) = (None, None, None);
     let mut rest = argv.iter();
     while let Some(arg) = rest.next() {
         let value = rest.next().ok_or_else(usage)?;
@@ -156,9 +156,6 @@ fn parse(argv: &[OsString], cwd: &Path) -> Result<Args, Fail> {
             Some("--issue") if issue.is_none() => {
                 let number: u64 = value.to_str().and_then(positive).ok_or_else(usage)?;
                 issue = Some(IssueNumber(number));
-            }
-            Some("--runner-dir") if runner_dir.is_none() && !value.is_empty() => {
-                runner_dir = Some(cwd.join(value));
             }
             Some("--stage") if stage.is_none() => {
                 let name = value.to_str().filter(|name| stage_name(name));
@@ -170,10 +167,9 @@ fn parse(argv: &[OsString], cwd: &Path) -> Result<Args, Fail> {
             _ => return Err(usage()),
         }
     }
-    match (issue, runner_dir, stage, round) {
-        (Some(issue), Some(runner_dir), Some(stage), Some(round)) => Ok(Args {
+    match (issue, stage, round) {
+        (Some(issue), Some(stage), Some(round)) => Ok(Args {
             issue,
-            runner_dir,
             stage,
             round,
         }),
@@ -326,21 +322,26 @@ fn keys(tracker: &TrackerKey, numbers: Vec<IssueNumber>) -> Vec<ItemKey> {
 /// What the seed writes: the two files' contents and the summary line.
 struct Output {
     tracker_md: String,
-    corpus_json: String,
+    attempt_json: String,
     line: String,
 }
 
 /// The seed, returning the line to print.
 fn seed(argv: &[OsString], context: &Context<'_>) -> Result<String, Fail> {
-    let args = parse(argv, &context.cwd)?;
+    let args = parse(argv)?;
+    let Some(worktree) = &context.worktree else {
+        return Err(Fail::Usage(format!(
+            "--worktree names the job's checkout and is required; {USAGE}"
+        )));
+    };
     let output = build(&args, context)?;
-    write(&context.cwd, &output)?;
+    write(worktree, &output)?;
     Ok(output.line)
 }
 
 /// Every read, the search, the selection and the rendering, in one snapshot of the corpus.
 fn build(args: &Args, context: &Context<'_>) -> Result<Output, Fail> {
-    let dir = &args.runner_dir;
+    let dir = &context.work_dir;
     let reader = CorpusReader::open(dir).map_err(|error| corpus(&error))?;
     let _snapshot = reader.snapshot().map_err(|error| corpus(&error))?;
     let seq = reader.seq().map_err(|error| corpus(&error))?;
@@ -440,32 +441,18 @@ fn build(args: &Args, context: &Context<'_>) -> Result<Output, Fail> {
         render_seed(&seed)
     );
 
-    let corpus_dir = std::fs::canonicalize(dir)
-        .map_err(|error| Fail::Unexpected(format!("cannot resolve {}: {error}", dir.display())))?;
-    let path = |path: &Path, what: &str| -> Result<String, Fail> {
-        path.to_str().map(str::to_owned).ok_or_else(|| {
-            Fail::Unexpected(format!("the {what} path {} is not UTF-8", path.display()))
-        })
-    };
-    if context.runner_binary.as_os_str().is_empty() {
-        return Err(Fail::Unexpected(
-            "the runner binary's path is unknown".to_owned(),
-        ));
-    }
     let json = serde_json::json!({
-        "corpus_dir": path(&corpus_dir, "corpus directory")?,
-        "runner": path(&context.runner_binary, "runner binary")?,
         "stage": args.stage,
         "round": args.round,
     });
-    let mut corpus_json = serde_json::to_string_pretty(&json)
-        .map_err(|error| Fail::Unexpected(format!("cannot write {CORPUS_JSON}: {error}")))?;
-    corpus_json.push('\n');
+    let mut attempt_json = serde_json::to_string_pretty(&json)
+        .map_err(|error| Fail::Unexpected(format!("cannot write {ATTEMPT_JSON}: {error}")))?;
+    attempt_json.push('\n');
     let row_count = seed.rows.len();
     let left_out = seed.left_out;
     Ok(Output {
         tracker_md,
-        corpus_json,
+        attempt_json,
         line: format!(
             "seeded issue {home}#{}: {row_count} rows, {left_out} left out, corpus seq {seq}",
             number.0
@@ -474,22 +461,22 @@ fn build(args: &Args, context: &Context<'_>) -> Result<Output, Fail> {
 }
 
 /// Stage both files, then persist them in turn; when the second fails the first is removed.
-fn write(cwd: &Path, output: &Output) -> Result<(), Fail> {
+fn write(worktree: &Path, output: &Output) -> Result<(), Fail> {
     let failed = |what: &str, error: std::io::Error| {
         Fail::Unexpected(format!("cannot write {what}: {error}"))
     };
-    let tracker_path = cwd.join(TRACKER_MD);
-    let corpus_path = cwd.join(CORPUS_JSON);
+    let tracker_path = worktree.join(TRACKER_MD);
+    let attempt_path = worktree.join(ATTEMPT_JSON);
     let tracker = atomic_write::stage(&tracker_path, output.tracker_md.as_bytes())
         .map_err(|error| failed(TRACKER_MD, error))?;
-    let corpus = atomic_write::stage(&corpus_path, output.corpus_json.as_bytes())
-        .map_err(|error| failed(CORPUS_JSON, error))?;
+    let attempt = atomic_write::stage(&attempt_path, output.attempt_json.as_bytes())
+        .map_err(|error| failed(ATTEMPT_JSON, error))?;
     tracker
         .persist()
         .map_err(|error| failed(TRACKER_MD, error))?;
-    if let Err(error) = corpus.persist() {
+    if let Err(error) = attempt.persist() {
         let _ = std::fs::remove_file(&tracker_path);
-        return Err(failed(CORPUS_JSON, error));
+        return Err(failed(ATTEMPT_JSON, error));
     }
     Ok(())
 }

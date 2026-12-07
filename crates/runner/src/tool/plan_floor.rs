@@ -1,7 +1,7 @@
 //! `mintswarm-runner tool plan-floor`, the Rust port of `.mintswarm/dogfood/plan-approval/floor.py`.
 //!
 //! It deletes a stale `.mintswarm/job/outputs/floor.json` first, checks its arguments with
-//! [`super::plan_args`], reads the base from a [`FreshStore`] of the working directory's
+//! [`super::plan_args`], reads the base from a [`FreshStore`] of the job's worktree's
 //! repository, takes the config's source path from the project config at the base
 //! ([`config_source`]), builds the bundle with [`plan_floor_bundle`], applies
 //! [`mintswarm_rules::plan_floor::floor`], writes `floor.json` atomically, and prints one line
@@ -25,10 +25,10 @@ use super::save_output::write_both;
 use crate::exec::git::{Documents, FreshStore, GitStore, plan_floor_bundle};
 
 /// The usage line, appended to the argument refusals.
-pub const USAGE: &str = "usage: mintswarm-runner tool plan-floor --plan PATH --components NAMES \
+pub const USAGE: &str = "usage: mintswarm-runner tool plan-floor --worktree DIR --plan PATH --components NAMES \
                          --base REF [--issue-document PATH] [--analysis PATH] [--screen PATH]";
 
-/// The verdict, relative to the working directory.
+/// The verdict, relative to the job's worktree.
 pub const VERDICT: &str = ".mintswarm/job/outputs/floor.json";
 
 /// The arguments, `floor.py`'s `REQUIRED` and `OPTIONAL`.
@@ -67,15 +67,15 @@ pub(super) fn remove_stale(cwd: &Path, path: &str) -> bool {
 }
 
 /// Runs the tool on `argv`, the arguments after `tool plan-floor` exactly as given, in the
-/// working directory `cwd`, writing what it reports to `stdout` and `stderr`. Failures to write
+/// job's worktree `worktree`, writing what it reports to `stdout` and `stderr`. Failures to write
 /// either are ignored.
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
-    match floor(argv, cwd) {
+    match floor(argv, worktree) {
         Ok((lines, warnings, outcome)) => {
             for warning in warnings {
                 let _ = writeln!(stderr, "warning: {warning}");

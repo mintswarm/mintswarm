@@ -64,6 +64,8 @@ const MESSAGE_CHARS: usize = 2000;
 pub(crate) struct Settings<'a> {
     /// The API the GitHub steps send to.
     pub api_base: &'a str,
+    /// The runner's work directory, whose `runner.yaml` sets the gate slots.
+    pub work_dir: &'a Path,
     /// Where the gate slots live.
     pub slot_root: &'a Path,
     /// The cargo program `run-gates` runs cargo-sweep with; `None` turns the cargo sweep off.
@@ -695,6 +697,7 @@ pub(crate) fn gates(core: &mut Composite<'_>) -> StepResult {
     let ran = run_gates::run(
         &[],
         &core.top,
+        core.settings.work_dir,
         core.env,
         slots,
         cargo_sweep,
@@ -707,6 +710,7 @@ pub(crate) fn gates(core: &mut Composite<'_>) -> StepResult {
     let verdict = run_gates::run(
         &["--verdict".into()],
         &core.top,
+        core.settings.work_dir,
         core.env,
         slots,
         cargo_sweep,

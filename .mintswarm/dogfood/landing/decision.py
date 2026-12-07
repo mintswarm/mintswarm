@@ -31,19 +31,19 @@ The session runs it on a PR once review passes, and again, with a new
 comment, each time review passes on a new head; earlier comments are left
 as they are:
 
-1. keep the round with `runner-at-base.sh keep-round review N --head SHA
+1. keep the round with `runner-at-base.sh keep-round --worktree . review N --head SHA
    --rounds DIR --no-address`;
 2. collect the facts: after `git fetch origin <work branch>`,
    `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh
    --head origin/<work branch> landing-facts fetch --repo <repo> --pr N
    --issue N --head SHA` with a bee token in MSW_TOKEN, which saves the PR's
-   pages, then `runner-at-base.sh landing-facts assemble`, which writes
+   pages, then `runner-at-base.sh landing-facts --worktree . assemble`, which writes
    .mintswarm/job/inputs/landing/facts.json; right after it,
    `tool ancestor-decisions fetch`, then `assemble`, through
    `runner-at-base.sh --head origin/<work branch>`, which writes
    .mintswarm/job/inputs/ancestors.md;
 3. run the landing floor as `bash <work-branch checkout>/.mintswarm/dogfood/
-   runner-at-base.sh --head origin/<work branch> landing-floor`, in the
+   runner-at-base.sh --head origin/<work branch> landing-floor --worktree .`, in the
    worktree, with the same --plan, --components, --base, --head and --facts
    as below;
 4. delete any earlier landing.md, then run the landing stage
@@ -97,7 +97,7 @@ Inputs
   floor's read_plan; an unreadable one is unusable input.
 - PATH given to --facts, the landing facts, which
   `mintswarm-runner tool landing-facts assemble` writes, run as
-  `runner-at-base.sh landing-facts assemble`.
+  `runner-at-base.sh landing-facts --worktree . assemble`.
 - The landing floor's verdict, .mintswarm/job/outputs/landing-floor.json.
 - PATH given to --landing, the landing stage's landing.md.
 

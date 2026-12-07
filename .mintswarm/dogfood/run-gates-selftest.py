@@ -27,7 +27,7 @@ otherwise no case runs and the self-test fails. The cases:
        a stub that records its arguments and prints a document whose command
        for an `echo {packages} > selected.txt` gate is
        `echo -p fixture > selected.txt`: the stub gets exactly
-       `--base B --head HEAD --checkout gate-launch --base B --head HEAD`,
+       `--base B --head HEAD --checkout gate-launch --worktree . --base B --head HEAD`,
        with no `--cache`, selected.txt reads `-p fixture` and the report
        names the expanded command
     6  in-process, with no vcs.json, an `echo {packages} {lib_packages} >
@@ -279,7 +279,7 @@ def case_selected_command(fixture: Fixture) -> None:
         expect(code == 0, f"the round exited {code}:\n{output}")
         commits = ["--base", base, "--head", "HEAD"]
         args = recorded.read_text(encoding="utf-8").splitlines()
-        expect(args == [*commits, "--checkout", "gate-launch", *commits], args)
+        expect(args == [*commits, "--checkout", "gate-launch", "--worktree", ".", *commits], args)
         expect(selected.read_text(encoding="utf-8") == "-p fixture\n", selected.read_text(encoding="utf-8"))
         gate = report_of(fixture)["results"]["tests"][0]["extra"]["mintswarm.gate"]
         expect(gate["command"] == "echo -p fixture > selected.txt", gate)

@@ -11,7 +11,7 @@
 //!
 //! N, the round, is a positive integer. Each flag is given at most once. `--rounds DIR` is
 //! required with `--local-gates` and refused without it. `--force-with-lease` takes its commit
-//! only in the `=` form, which is not empty. Paths are relative to the working directory. The
+//! only in the `=` form, which is not empty. Paths are relative to the job's worktree. The
 //! commit message is the title, a blank line and `Refs #<issue>`.
 //!
 //! **Before any step**, each of these exits 2 with one `address: ` line on stderr: a usage error,
@@ -103,7 +103,7 @@ use super::step_record::StepKey;
 use crate::exec::gate_slots::SLOT_ROOT;
 
 /// The usage line.
-pub const USAGE: &str = "usage: mintswarm-runner tool address N --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH --title TITLE --address PATH [--local-gates --rounds DIR] [--force-with-lease=SHA] [--workflows-write]";
+pub const USAGE: &str = "usage: mintswarm-runner tool address --worktree DIR N --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH --title TITLE --address PATH [--local-gates --rounds DIR] [--force-with-lease=SHA] [--workflows-write]";
 
 /// The flags that take a value.
 const VALUED: [&str; 7] = [
@@ -137,13 +137,14 @@ const ADDRESS: &str = ".mintswarm/job/outputs/address.md";
 /// Its copy among the next review's inputs.
 const INPUT_ADDRESS: &str = ".mintswarm/job/inputs/address.md";
 
-/// Runs `tool address` with the arguments after it, in the working directory `cwd`, reading the
-/// environment through `env` and sending to the API at `api_base`: gate slots under
-/// [`SLOT_ROOT`], the build swept with cargo-sweep, converter output on stderr, GitHub as the
-/// remote and the system clock.
+/// Runs `tool address` with the arguments after it and its `--worktree`, in the job's worktree
+/// `worktree`, reading the environment through `env` and sending to the API at `api_base`: gate
+/// slots under [`SLOT_ROOT`] as the work directory `work_dir`'s `runner.yaml` sets them, the build
+/// swept with cargo-sweep, converter output on stderr, GitHub as the remote and the system clock.
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
+    work_dir: &Path,
     env: Env<'_>,
     api_base: &str,
     stdout: &mut impl Write,
@@ -152,25 +153,26 @@ pub fn run(
     let converter_output = || Stdio::from(std::io::stderr());
     let settings = Settings {
         api_base,
+        work_dir,
         slot_root: Path::new(SLOT_ROOT),
         cargo_sweep: Some(OsStr::new("cargo")),
         converter_output: &converter_output,
         remote_url: None,
         clock: &SystemTime::now,
     };
-    run_with(argv, cwd, env, &settings, stdout, stderr)
+    run_with(argv, worktree, env, &settings, stdout, stderr)
 }
 
 /// [`run`] with `settings`.
 pub(crate) fn run_with(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     env: Env<'_>,
     settings: &Settings<'_>,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
-    let prepared = parse(argv, cwd).and_then(|args| prepare(args, cwd, env));
+    let prepared = parse(argv, worktree).and_then(|args| prepare(args, worktree, env));
     let (args, top) = match prepared {
         Ok(prepared) => prepared,
         Err(message) => return composite::refuse("address", message, stderr),

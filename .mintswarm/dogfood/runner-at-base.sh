@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # Run any `mintswarm-runner tool` built from the merge base with the work branch, never from HEAD.
 #
-#   runner-at-base.sh [--base REF] [--head REF] [--checkout] TOOL [ARGS...]
+#   runner-at-base.sh [--base REF] [--head REF] [--work-dir DIR] [--checkout] TOOL [ARGS...]
 #   runner-at-base.sh --server [--base REF] [--head REF] SUBCOMMAND [ARGS...]
 #
 # Finds the one merge base of --base and --head (default HEAD) with `git merge-base --all`, makes
 # sure build/runner-at-base/<merge-base>/mintswarm-runner exists, and runs `<merge-base>/
-# mintswarm-runner tool TOOL ARGS` in the caller's working directory, passing ARGS, stdout, stderr
-# and the exit code through unchanged. The helper's flags come first; the first word that does not
-# start with `--` is the tool name, and everything after it goes to the tool. Without --base, the
+# mintswarm-runner [--work-dir DIR] tool TOOL ARGS` in the caller's working directory, passing ARGS,
+# stdout, stderr and the exit code through unchanged. --work-dir DIR names the runner's work
+# directory, which the runner resolves against the caller's working directory; without it the
+# helper passes none, and the runner's work directory is the caller's working directory. A worker
+# tool takes the job's checkout as `--worktree DIR`, the first of ARGS. The helper's flags come
+# first; the first word that does not start with `--` is the tool name, and everything after it goes
+# to the tool. Without --base, the
 # base is origin/<work branch>, the work branch read by project-setup.py beside this script; the
 # helper never fetches, so callers fetch first, and it never falls back to HEAD. With --checkout,
 # which takes no value, the helper also makes sure <merge-base>/src is clean, and passes
@@ -19,8 +23,8 @@
 # the runner's binary, and runs `<merge-base>/mintswarm-server SUBCOMMAND ARGS`, without the `tool`
 # word; everything else, locks, caps, MSW_TOKEN, the cargo sweep and pruning, is the same. The
 # session's mints pass `--head origin/<work branch>`, so the server is built at the work branch's
-# tip whatever HEAD's fork point. --server with --checkout is refused, since no server subcommand
-# takes --checkout.
+# tip whatever HEAD's fork point. --server with --checkout or --work-dir is refused, since no server
+# subcommand takes either.
 #
 # Layout, under build/runner-at-base/ of the main checkout, the parent of `git rev-parse
 # --path-format=absolute --git-common-dir`, whichever worktree of it the working directory is in,
@@ -110,11 +114,12 @@ seconds() {
     esac
 }
 
-usage="usage: runner-at-base.sh [--server] [--base REF] [--head REF] [--checkout] TOOL [ARGS...]"
+usage="usage: runner-at-base.sh [--server] [--base REF] [--head REF] [--work-dir DIR] [--checkout] TOOL [ARGS...]"
 base=""
 head="HEAD"
 checkout=0
 server=0
+work_dir=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
     --checkout)
@@ -131,6 +136,13 @@ while [ "$#" -gt 0 ]; do
         if [ "$1" = "--base" ]; then base="$2"; else head="$2"; fi
         shift 2
         ;;
+    --work-dir)
+        [ "$#" -ge 2 ] || fail "$1 needs a value"
+        [ -n "$2" ] || fail "$1 is empty"
+        [ "${#work_dir[@]}" = 0 ] || fail "$1 is given more than once"
+        work_dir=(--work-dir "$2")
+        shift 2
+        ;;
     --*) fail "unknown flag $1; $usage" ;;
     *) break ;;
     esac
@@ -139,6 +151,9 @@ done
 [ -n "$1" ] || fail "the tool name is empty"
 if [ "$server" = 1 ] && [ "$checkout" = 1 ]; then
     fail "--server cannot be given with --checkout"
+fi
+if [ "$server" = 1 ] && [ "${#work_dir[@]}" != 0 ]; then
+    fail "--server cannot be given with --work-dir"
 fi
 tool="$1"
 shift
@@ -504,7 +519,7 @@ fi
     if [ "$server" = 1 ]; then
         exec "$bin" "$tool" "$@"
     fi
-    exec "$bin" tool "$tool" "$@"
+    exec "$bin" ${work_dir[@]+"${work_dir[@]}"} tool "$tool" "$@"
 ) 9>&- 8>&- 7>&-
 code=$?
 

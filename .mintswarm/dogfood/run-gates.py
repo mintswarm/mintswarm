@@ -18,7 +18,7 @@ Running the gates first deletes any stale report, then selects the gates the
 job's change can affect through `mintswarm-runner tool gate-launch`, built at
 the merge base: it reads `base` from .mintswarm/job/inputs/vcs.json and runs
 `bash .mintswarm/dogfood/runner-at-base.sh --base BASE --head HEAD --checkout
-gate-launch --base BASE --head HEAD`, never with `--cache`. The tool runs the
+gate-launch --worktree . --base BASE --head HEAD`, never with `--cache`. The tool runs the
 merge base's own gate selection helper, or selects every gate when the merge base has
 none it can run, and prints each gate with `run`, `reason` and `command`, its
 `{packages}` and `{lib_packages}` expanded (see crates/rules/src/gate_select.rs
@@ -213,7 +213,7 @@ def select() -> tuple:
     except (OSError, ValueError, KeyError, TypeError):
         return None, f"unusable {VCS}"
     commits = ["--base", base, "--head", "HEAD"]
-    argv = ["bash", str(RUNNER_AT_BASE), *commits, "--checkout", "gate-launch", *commits]
+    argv = ["bash", str(RUNNER_AT_BASE), *commits, "--checkout", "gate-launch", "--worktree", ".", *commits]
     try:
         code, out, timed_out = run_in_session(
             argv, SELECT_TIMEOUT_S, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE

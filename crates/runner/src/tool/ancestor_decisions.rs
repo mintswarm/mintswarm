@@ -6,7 +6,7 @@
 //! `fetch --repo OWNER/NAME --issue N [--out DIR]` reads GitHub through
 //! [`mintswarm_github::GitHubReads`] and only reads: GETs, and one read-only GraphQL query per
 //! ancestor for the time of the body's last edit. DIR defaults to
-//! `.mintswarm/job/ancestors/responses` under the working directory, the directory assemble is
+//! `.mintswarm/job/ancestors/responses` under the job's worktree, the directory assemble is
 //! given as `--responses`, and one whose last component is empty, `.` or `..` is refused. The
 //! arguments are checked first, then the token is read from `MSW_TOKEN`; an empty one is no
 //! token, and the tool never mints one. Nothing is created and nothing is sent before all of
@@ -106,13 +106,13 @@ use crate::exec::git::{GitError, GitStore};
 
 /// The usage lines, one per subcommand.
 pub const USAGE: &str =
-    "usage: mintswarm-runner tool ancestor-decisions fetch --repo OWNER/NAME --issue N [--out DIR]
-       mintswarm-runner tool ancestor-decisions assemble --responses DIR --issue N --base COMMIT";
+    "usage: mintswarm-runner tool ancestor-decisions --worktree DIR fetch --repo OWNER/NAME --issue N [--out DIR]
+       mintswarm-runner tool ancestor-decisions --worktree DIR assemble --responses DIR --issue N --base COMMIT";
 
-/// Where fetch saves the responses without `--out`, relative to the working directory.
+/// Where fetch saves the responses without `--out`, relative to the job's worktree.
 pub const RESPONSES: &str = ".mintswarm/job/ancestors/responses";
 
-/// The output, relative to the working directory.
+/// The output, relative to the job's worktree.
 pub const OUTPUT: &str = ".mintswarm/job/inputs/ancestors.md";
 
 /// The comments on one full page.
@@ -151,11 +151,11 @@ fn unusable(message: impl Into<String>) -> Unusable {
     Unusable::new(message)
 }
 
-/// Runs `tool ancestor-decisions` with the arguments after it, in the working directory `cwd`,
+/// Runs `tool ancestor-decisions` with the arguments after it, in the job's worktree `worktree`,
 /// reading the environment through `env` and, for `fetch`, GitHub at `api_base`.
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     env: Env<'_>,
     api_base: &str,
     stdout: &mut impl Write,
@@ -164,7 +164,7 @@ pub fn run(
     if let Some((command, rest)) = argv.split_first()
         && command == "fetch"
     {
-        return match fetch(rest, cwd, env, api_base) {
+        return match fetch(rest, worktree, env, api_base) {
             Ok((issue, shown)) => {
                 let _ = writeln!(stdout, "fetched the ancestors of #{issue} into {shown}");
                 Ok(Verdict::Clean)
@@ -175,8 +175,8 @@ pub fn run(
             }
         };
     }
-    let output = cwd.join(OUTPUT);
-    match remove(&output).and_then(|()| assemble(argv, cwd, env, &output)) {
+    let output = worktree.join(OUTPUT);
+    match remove(&output).and_then(|()| assemble(argv, worktree, env, &output)) {
         Ok((issue, count)) => {
             let _ = writeln!(
                 stdout,

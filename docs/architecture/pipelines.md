@@ -169,7 +169,7 @@ An action's other keys are `inputs`, `outputs`, `outcomes`, `params`, `outcome`,
 run_gates:
   impl:
     kind: command
-    argv: ["mintswarm-runner", "tool", "run-gates", "--cache", "build/gate-cache"]
+    argv: ["mintswarm-runner", "tool", "run-gates", "--worktree", ".", "--cache", "build/gate-cache"]
     exit_codes: { 0: pass, 1: fail }
   outputs: { report: gate_report }
 ```

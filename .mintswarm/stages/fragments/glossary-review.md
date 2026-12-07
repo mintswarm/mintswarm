@@ -1,6 +1,6 @@
 ## Glossary review
 
-The `## Glossary` section of a design document or a plan is what the artefact's approval commits to the glossary, through `mintswarm-runner tool glossary propose --changes-from`, with no further approval. Judge it as "Glossary section" describes it, against the glossary as it stands at the job's base:
+The `## Glossary` section of a design document or a plan is what the artefact's approval commits to the glossary, through `mintswarm-runner tool glossary --worktree . propose --changes-from`, with no further approval. Judge it as "Glossary section" describes it, against the glossary as it stands at the job's base:
 
 - **Form:** the section is the line `None.`, or exactly one ` ```yaml ` block in the changes format, `terms` and `remove`, each entry with its `term`, `definition` and `kind` and no field the glossary does not have. A missing section, text besides the block, a second block, or a block in another shape is malformed.
 - **Consistency:** with the block applied, each name, term or alias, belongs to one entry, matching ignoring case; each `see` and `not` names a term or alias of an entry the glossary or the block has, never a retired name; a retired name stands only in the `replaces` of the entry that takes its place, and no entry keeps it as its term or an alias; each `remove` names a term the glossary has. A `refs` path is checked only when you may read the repository; otherwise it is an unverified part.
