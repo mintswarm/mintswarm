@@ -1,6 +1,7 @@
 //! The runner config: how many jobs a runner runs at once, how often it polls, the wall-clock
-//! limit of each stage, how GitHub calls are retried, the machine's gate slots, and
-//! `embedding_model_dir`, the directory holding the embedding model files.
+//! limit of each stage, how GitHub calls are retried, the machine's gate slots,
+//! `embedding_model_dir`, the directory holding the embedding model files, and `plane_address`,
+//! the URL of the plane the runner connects to.
 //!
 //! The caller finds and reads the file; this module parses its text.
 
@@ -98,6 +99,7 @@ pub struct RunnerConfig {
     gate_slots: Option<NonZeroU32>,
     gate_wait: Option<Duration>,
     embedding_model_dir: Option<PathBuf>,
+    plane_address: Option<String>,
 }
 
 impl RunnerConfig {
@@ -106,6 +108,9 @@ impl RunnerConfig {
 
     /// The key naming the directory that holds the embedding model files.
     pub const EMBEDDING_MODEL_DIR: &str = "embedding_model_dir";
+
+    /// The key naming the URL of the plane the runner connects to.
+    pub const PLANE_ADDRESS: &str = "plane_address";
 
     /// `workers`: how many jobs run at once, 1 when absent.
     pub fn workers(&self) -> u64 {
@@ -149,6 +154,12 @@ impl RunnerConfig {
     pub fn embedding_model_dir(&self) -> Option<&std::path::Path> {
         self.embedding_model_dir.as_deref()
     }
+
+    /// `plane_address`: the URL of the plane the runner connects to, exactly as written, `None`
+    /// when absent. It is an `http://` or `https://` URL with a non-empty host.
+    pub fn plane_address(&self) -> Option<&str> {
+        self.plane_address.as_deref()
+    }
 }
 
 /// Parse and validate a runner config.
@@ -166,8 +177,9 @@ impl RunnerConfig {
 /// the runner resolves them when absent. `embedding_model_dir` (a non-empty path) is optional
 /// and has no default: it names the directory holding the embedding model files, is kept
 /// exactly as written and is not checked against the file system; the runner resolves a
-/// relative path against the runner directory. Any other key is rejected, under
-/// `github_retry` too.
+/// relative path against the runner directory. `plane_address` is optional and has no default:
+/// it is the URL of the plane the runner connects to, an `http://` or `https://` URL with a
+/// non-empty host, kept exactly as written. Any other key is rejected, under `github_retry` too.
 pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
     let value = parse_yaml(text)?;
     let root = Path::root();
@@ -183,6 +195,7 @@ pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
             "gate_slots",
             "gate_wait",
             RunnerConfig::EMBEDDING_MODEL_DIR,
+            RunnerConfig::PLANE_ADDRESS,
         ]
         .contains(&key.as_str())
     }) {
@@ -279,6 +292,22 @@ pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
         ),
     };
 
+    let plane_address = match map.get(RunnerConfig::PLANE_ADDRESS) {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .filter(|text| is_plane_url(text))
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    Error::schema(
+                        &root.key(RunnerConfig::PLANE_ADDRESS),
+                        "must be an http:// or https:// URL with a host",
+                    )
+                })?,
+        ),
+    };
+
     Ok(RunnerConfig {
         workers,
         poll_interval: Duration::from_secs(poll_interval),
@@ -287,7 +316,29 @@ pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
         gate_slots,
         gate_wait,
         embedding_model_dir,
+        plane_address,
     })
+}
+
+/// Whether `text` is an `http://` or `https://` URL with a non-empty host and no whitespace.
+fn is_plane_url(text: &str) -> bool {
+    if text.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some(rest) = text
+        .strip_prefix("http://")
+        .or_else(|| text.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or_default()
+    };
+    !host.is_empty()
 }
 
 /// A positive number of seconds.
