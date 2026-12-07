@@ -6,12 +6,12 @@
 //! ASCII and one path component under the [`RepoKey`] rules, and a call carries both keys or
 //! neither; anything else is `INVALID_ARGUMENT`. A bound call whose job has no record, an
 //! unreadable one, or no such step bound is `FAILED_PRECONDITION`. A record file that cannot be
-//! read, written or removed because of a file error is `INTERNAL` in every method. A bound `Recall` reads the
-//! memory store at the job's memory pin, an unbound one at the store's head after a fetch.
-//! `SaveMemory` checks the binding, then answers `UNIMPLEMENTED` until the save path lands.
-//! `BindStage` pins a job's first binding to the store's head through [`JobRecords::bind`], and
-//! `EndJob` removes the job's record. Every memory store error is `UNAVAILABLE` with the error's
-//! own message, which never holds a token.
+//! read, written or removed because of a file error is `INTERNAL` in every method. A bound
+//! `Recall` reads the memory store at the job's memory pin, an unbound one at the store's head
+//! after a fetch. `SaveMemory` checks the binding, then answers `UNIMPLEMENTED` until the save
+//! path lands. `BindStage` pins a job's first binding to the store's head through
+//! [`JobRecords::bind`], and `EndJob` removes the job's record. Every memory store error is
+//! `UNAVAILABLE` with the error's own message, which never holds a token.
 //!
 //! [`ToolsServer`] binds the socket, removing a stale socket left by a killed daemon, sets its
 //! mode to 0600, serves the service until it is shut down, and removes the socket when it stops.

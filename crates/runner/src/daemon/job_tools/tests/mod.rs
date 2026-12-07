@@ -465,7 +465,9 @@ async fn a_bind_dropped_mid_write_keeps_the_lock_until_its_write_ends() {
         tokio::pin!(bind_a);
         let started = tokio::task::spawn_blocking(move || started_rx.recv_timeout(BOUND));
         tokio::select! {
-            answer = &mut bind_a => panic!("the bind for a ended while its write was held: {answer:?}"),
+            answer = &mut bind_a => {
+                panic!("the bind for a ended while its write was held: {answer:?}")
+            }
             started = started => started.unwrap().expect("the write starts within the bound"),
         }
     }
