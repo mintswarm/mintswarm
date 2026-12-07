@@ -109,3 +109,24 @@ fn rank_keeps_at_most_limit() {
     assert!(rank(&memories, "word", &[], 0).is_empty());
     assert_eq!(rank(&memories, "word", &[], 100).len(), 3);
 }
+
+#[test]
+fn nfd_and_nfc_forms_of_a_word_match() {
+    // `й` and `ё` as one code point each, and as a base letter and a combining mark.
+    let nfc = "Чайник ёлки";
+    let nfd = "Чаи\u{306}ник е\u{308}лки";
+    assert_ne!(nfc, nfd);
+    assert_eq!(words(nfd), words(nfc));
+    let expected: Vec<&str> = vec!["чайник", "ёлки"];
+    assert_eq!(
+        words(nfd).iter().map(String::as_str).collect::<Vec<_>>(),
+        expected
+    );
+    let memories = vec![stored(
+        "memories/project/kettle.md",
+        memory("Kettle", Scope::Project, nfd),
+    )];
+    assert_eq!(rank(&memories, nfc, &[], 10).len(), 1);
+    let ranked = rank(&memories, "ЧАЙНИК ЁЛКИ", &[], 10);
+    assert_eq!(paths(&ranked), ["memories/project/kettle.md"]);
+}
