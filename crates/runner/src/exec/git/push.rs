@@ -12,14 +12,22 @@
 //! [`GitStore::push_branch`] either uses a `--force-with-lease` at a given commit or never
 //! forces, and tells a stale lease or a non-fast-forward apart from an update the remote itself
 //! refused.
+//!
+//! [`GitStore::changes_bundle_sha256`] gives the sha256 a push credential request carries: it
+//! points `refs/heads/<branch>` at the commit, writes `git bundle create` of that ref less the
+//! base into a temporary directory outside the store, hashes the file, and deletes the ref
+//! again, whether or not the bundle was written. The bundle runs with `-c pack.threads=1`
+//! through the store's command builder, so neither a thread race in the delta search nor any
+//! user or system git config changes its bytes: the same store gives the same hash.
 
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::plane::Credential;
 use mintswarm_domain::vcs::{BranchName, Identity, PushOutcome, Remote, RemoteHead};
+use sha2::{Digest as _, Sha256};
 
 use super::env::{failure, stderr_start, success};
 use super::fetch::{check_remote_name, check_url, credential_command};
-use super::read::{commit, id_text};
+use super::read::{self, commit, id_text};
 use super::{GitError, GitStore};
 
 /// What [`GitStore::push_branch`] came to.
@@ -121,7 +129,64 @@ pub(super) fn push(
     }
 }
 
+/// The `-c` setting that makes a bundle's pack single-threaded, so its bytes are reproducible.
+const BUNDLE_CONFIG: &str = "pack.threads=1";
+
+/// The bundle file's name in its temporary directory.
+const BUNDLE_FILE: &str = "changes.bundle";
+
 impl GitStore {
+    /// The lowercase sha256 of the bundle of `base..commit` under `refs/heads/<branch>`: the
+    /// ref is pointed at `commit`, overwriting any ref left there, `git -c pack.threads=1 bundle
+    /// create` writes the bundle of the ref less `base` into a temporary directory outside the
+    /// store, and the ref is deleted again whether or not the bundle was written.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::RevisionSyntax`] or [`GitError::NotFound`] for an id that is not a full id of
+    /// a commit in the store, [`GitError::RefName`] for an invalid branch name, and
+    /// [`GitError::Git`] or [`GitError::Io`] when git or the file fails.
+    pub fn changes_bundle_sha256(
+        &self,
+        base: &RevId,
+        commit: &RevId,
+        branch: &BranchName,
+    ) -> Result<String, GitError> {
+        if !BranchName::is_valid(&branch.0) {
+            return Err(GitError::RefName(branch.0.clone()));
+        }
+        let base = read::commit(self, base)?;
+        let commit = read::commit(self, commit)?;
+        let refname = target(branch);
+        self.git(["update-ref", "--no-deref", refname.as_str(), commit])?;
+        let hashed = self.bundle_sha256(&refname, base);
+        let deleted = self.git(["update-ref", "--no-deref", "-d", refname.as_str()]);
+        let hash = hashed?;
+        deleted?;
+        Ok(hash)
+    }
+
+    /// The sha256 of the bundle of `refname` less `base`, written into a temporary directory.
+    fn bundle_sha256(&self, refname: &str, base: &str) -> Result<String, GitError> {
+        let dir = tempfile::tempdir().map_err(|source| GitError::Io {
+            context: "cannot create a temporary directory for the bundle".to_owned(),
+            source,
+        })?;
+        let file = dir.path().join(BUNDLE_FILE);
+        let exclude = format!("^{base}");
+        let mut command = self.command_with(&[BUNDLE_CONFIG], ["bundle", "create", "--quiet"]);
+        command.arg(&file).args([refname, exclude.as_str()]);
+        success("bundle", self.output(command, "bundle")?)?;
+        let bytes = std::fs::read(&file).map_err(|source| GitError::Io {
+            context: "cannot read the bundle".to_owned(),
+            source,
+        })?;
+        Ok(Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect())
+    }
+
     /// Push the commit `rev` to `refs/heads/<branch>` at `to`: with `--force-with-lease` at the
     /// commit `lease` when given, and otherwise with no lease and no force, so only a
     /// fast-forward goes through.

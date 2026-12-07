@@ -161,6 +161,17 @@ impl GitStore {
         command
     }
 
+    /// Runs git with the raw `args` through the command builder, so a test outside this module
+    /// gets the neutral environment; its output, whatever its exit status.
+    #[cfg(test)]
+    pub(crate) fn raw_git<I, S>(&self, args: I) -> Output
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.output(self.command(args), "raw").expect("git runs")
+    }
+
     /// Run a command and return its output, whatever its exit status.
     pub(super) fn output(&self, mut command: Command, name: &str) -> Result<Output, GitError> {
         command.output().map_err(|source| GitError::Io {
