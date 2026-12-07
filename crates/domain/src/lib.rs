@@ -62,8 +62,9 @@ pub use question::{
 };
 pub use related::{RelatedItem, Relation};
 pub use review::{
-    AddressData, Finding, FindingResponse, MergeTriageData, MergeTriagePoint, MergeTriageVerdict,
-    Response, ReviewData, Severity,
+    AddressData, ExternalTriageData, ExternalTriagePoint, ExternalTriageVerdict, Finding,
+    FindingResponse, MergeTriageData, MergeTriagePoint, MergeTriageVerdict, Response, ReviewData,
+    Severity,
 };
 pub use scale::SizeJudgement;
 

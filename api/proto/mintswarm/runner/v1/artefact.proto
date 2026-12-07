@@ -136,6 +136,13 @@ enum ArtefactKind {
     (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
     (artefact_data) = "mintswarm.runner.v1.MergeTriageData"
   ];
+  // An external triage: the light-tier judgement of an external
+  // contribution's diff and description before its workflow runs are
+  // approved.
+  ARTEFACT_KIND_EXTERNAL_TRIAGE = 13 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.ExternalTriageData"
+  ];
 }
 
 // What a decomposition child becomes when it is filed.
@@ -527,4 +534,41 @@ message MergeTriageData {
   // The points worth a closer look, in the order the triage lists them;
   // empty when the verdict is `clean`.
   repeated MergeTriagePoint points = 2;
+}
+
+// What an external triage concludes about an external contribution.
+enum ExternalTriageVerdict {
+  // Not set; never written.
+  EXTERNAL_TRIAGE_VERDICT_UNSPECIFIED = 0;
+  // Nothing stands in the way; the contribution's workflow runs may be
+  // approved.
+  EXTERNAL_TRIAGE_VERDICT_CLEAN = 1;
+  // The points stand in the way; the contribution is declined.
+  EXTERNAL_TRIAGE_VERDICT_DECLINE = 2;
+}
+
+// One problem an external triage finds in a contribution. Every field is one
+// line.
+message ExternalTriagePoint {
+  // The point's id, unique in the triage. The domain reader alone refuses a
+  // blank id and one given twice.
+  string id = 1;
+  // Where it is: a path, with a line or a symbol when it has one.
+  string location = 2;
+  // What is wrong there.
+  string concern = 3;
+  // What the contributor would change to clear it.
+  string fix = 4;
+}
+
+// The data keys of an external triage's frontmatter. The schema cannot
+// require `verdict` or `points`; the domain reader refuses a reply that is not
+// `failed` without either, a `clean` verdict with any point, and a `decline`
+// verdict with none.
+message ExternalTriageData {
+  // The verdict.
+  optional ExternalTriageVerdict verdict = 1;
+  // The problems found, in the order the triage lists them; empty when the
+  // verdict is `clean`.
+  repeated ExternalTriagePoint points = 2;
 }
