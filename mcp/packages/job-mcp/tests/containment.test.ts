@@ -10,6 +10,13 @@ import { BINDING, BUNDLE, ROOT } from "./fake-daemon.js";
 
 const SRC = fileURLToPath(new URL("../src/", import.meta.url));
 
+/**
+ * What no source may hold: the process and file modules as specifiers, with or without `node:`,
+ * a call starting with spawn, exec or fork, and any read of `process.env`.
+ */
+const FORBIDDEN =
+  /["'](?:node:)?(?:child_process|fs)(?:\/promises)?["']|\b(?:spawn|exec|fork)\w*|process\s*(?:\.\s*env|\[)|readFile|createReadStream/;
+
 /** A JSON-RPC response, as the server writes one per line. */
 interface Response {
   id: number;
@@ -91,13 +98,27 @@ describe("the job MCP's containment", () => {
     expect(existsSync(marker)).toBe(false);
   });
 
+  it("catches every sample of a process start, an environment read or a file read", () => {
+    for (const sample of [
+      'import { spawnSync } from "child_process";',
+      'import { execFileSync } from "node:child_process";',
+      "import { fork } from 'child_process';",
+      'import { openSync, readSync } from "fs";',
+      'import { open } from "node:fs/promises";',
+      'import { readFile } from "fs/promises";',
+      "const e = process.env;",
+      'const e = process["env"];',
+      "const e = process . env;",
+    ]) {
+      expect(sample).toMatch(FORBIDDEN);
+    }
+  });
+
   it("has no source that starts a process, reads the environment or reads a file", () => {
-    const forbidden =
-      /node:child_process|\bspawn\b|\bexec(?:Sync|File)?\b|\bfork\b|process\.env|node:fs|readFile|createReadStream/;
     const sources = readdirSync(SRC).filter((name) => name.endsWith(".ts"));
     expect(sources.length).toBeGreaterThan(0);
     for (const name of sources) {
-      expect(readFileSync(join(SRC, name), "utf8"), name).not.toMatch(forbidden);
+      expect(readFileSync(join(SRC, name), "utf8"), name).not.toMatch(FORBIDDEN);
     }
   });
 });
