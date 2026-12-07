@@ -81,3 +81,49 @@ Every memory store error, whether the session has no facts, the project has no m
 **`ProjectFacts`** returns the project's repositories from the latest `HelloAccepted`, used by the session MCP: each repository's key, its `owner/name` read from its remote, and its work branch. The `owner/name` is empty for a remote that does not name a repository on a known host. Errors: `UNAVAILABLE` until the daemon has a `HelloAccepted`; facts from `Register` alone are not served.
 
 **`Status`** returns the runner's version and whether its `Connect` stream with the plane is open, used by the session MCP. Errors: none of its own.
+
+## The job MCP
+
+The job MCP, `mintswarm-job`, gives one stage of one job the memory tools `save_memory` and `recall`. It is a stdio MCP server in `mcp/packages/job-mcp/`, bundled by its `build.mjs` to `build/mcp/job-mcp/index.mjs`. The design is §8 of [#1106](https://github.com/mintswarm/mintswarm/issues/1106).
+
+- [`src/main.ts`](../../mcp/packages/job-mcp/src/main.ts): the launch flags, and the server on stdio.
+- [`src/server.ts`](../../mcp/packages/job-mcp/src/server.ts): the server and its `tools/list` and `tools/call` handlers.
+- [`src/tools.ts`](../../mcp/packages/job-mcp/src/tools.ts): the two tools' descriptions and argument schemas, and their scopes and results.
+- [`src/daemon.ts`](../../mcp/packages/job-mcp/src/daemon.ts): one call to the daemon, over a connection of its own.
+- [`src/errors.ts`](../../mcp/packages/job-mcp/src/errors.ts): the error lines.
+- [`tests/`](../../mcp/packages/job-mcp/tests/): the server's tests against a scripted `JobToolsService`, and the interop test against the Rust stub. Both run in the `job-mcp-interop` gate.
+
+**Launch.** The per-job agent file that `tool job-agent` renders, which is planned ([#1399](https://github.com/mintswarm/mintswarm/issues/1399)), starts it as:
+
+```sh
+node <main checkout>/build/mcp/job-mcp/index.mjs --job <job id> --step <step> --socket <runner dir>/run/tools.sock
+```
+
+Each of `--job`, `--step` and `--socket` is required and must not be empty. A missing or empty flag, an unknown flag or a positional argument stops the start: the server writes one line to stderr, exits with 2 and serves no tool. It does not check the job and the step itself; the daemon refuses a malformed value with `INVALID_ARGUMENT` on the first call.
+
+**Binding.** Every call it makes carries `x-mintswarm-job` and `x-mintswarm-step` from its flags, so the job is bound by the launch, never by the agent: no tool argument names a job.
+
+**The tools.** The tools' descriptions and arguments are those of the design. The server checks the arguments itself, and an argument the schema does not name is refused.
+
+- **`save_memory`:** "Save a lesson as soon as you learn it, one lesson per call, for later stages to recall." It takes `title`, `applies_when`, `body`, `scope`, an optional list of `paths` and an optional `evidence`, and calls `SaveMemory`. It answers with the memory's path.
+- **`recall`:** "Search the saved memories before you act on something past jobs may have learned." It takes `query`, an optional list of `scopes` and an optional `limit`, an integer from 1 to 20 with a default of 5, and calls `Recall`. It answers with one JSON array of the matches, each with its `path`, `title`, `applies_when`, `scope`, `text` and `sha256`, and `[]` when nothing matches.
+- **A scope** is `{"kind": "project"}`, `{"kind": "stage", "step": <step>}` or `{"kind": "component", "name": <name>}`, in the arguments and in the matches.
+
+**The connection.** Each tool call opens its own HTTP/2 connection to the socket with Connect for Node and closes it when the call ends. A restarted daemon is reached on the next call, and no connection is held between calls. The call sets no deadline.
+
+**Errors.** Every failure is a tool result with `isError` and one line, with any line break in a message turned into a space. The server keeps serving after each.
+
+| Failure | Line |
+| --- | --- |
+| The arguments fail the tool's schema | `invalid argument: <field>: <issue>`, every issue on the one line |
+| An unknown tool | `unknown tool: <name>` |
+| A save refused by the memory output check | `refused: <format, scope or secret>: <detail>` |
+| `INVALID_ARGUMENT` from the daemon | `invalid argument: <the daemon's message>` |
+| `FAILED_PRECONDITION` from the daemon | `this job or step is not bound; the session must run tool job-agent: <the daemon's message>` |
+| `UNAVAILABLE` from the daemon | `the runner is not connected to the plane: <the daemon's message>` |
+| Nothing listens at the socket: no file, a socket left by a killed daemon, or not a socket | `the runner is not running: <the socket's error>` |
+| Anything else, such as another status from the daemon or a dropped connection | `the runner failed: <code>: <message>` |
+
+Only a status the daemon sent gives the daemon's lines: Connect for Node marks such an error as a wire error. A connection that fails is told apart by the error on the call's own socket, `ENOENT`, `ECONNREFUSED` or `ENOTSOCK` meaning the runner is not running, so a connection failure never gives the plane line.
+
+**Containment.** The job MCP only connects to a running daemon: it never starts `mintswarm-runner` or any other process. It reads no environment variable and no file, and holds no credential; its only inputs are its three flags and the daemon's answers, and its only connection is the socket.

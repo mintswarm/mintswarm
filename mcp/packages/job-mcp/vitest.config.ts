@@ -9,6 +9,7 @@ export default defineConfig({
     alias: { "@gen": fileURLToPath(new URL("../../../build/gen/es", import.meta.url)) },
   },
   // The interop test's beforeAll waits up to 30 s for the stub's ready line, longer than
-  // vitest's default hook timeout of 10 s.
-  test: { hookTimeout: 40_000 },
+  // vitest's default hook timeout of 10 s. The server tests start the bundle and a daemon's
+  // socket several times in one test, so each test gets 20 s.
+  test: { hookTimeout: 40_000, testTimeout: 20_000 },
 });
