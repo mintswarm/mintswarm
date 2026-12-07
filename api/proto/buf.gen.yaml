@@ -7,4 +7,4 @@ clean: true
 plugins:
   - local: protoc-gen-es
     out: build/gen/es
-    opt: target=ts
+    opt: [target=ts, json_types=true]
