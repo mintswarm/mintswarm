@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# Install the web/ workspace's dependencies from its lockfile. Run by the proto-lint and typescript-* gates.
+# Install the web/ and mcp/ workspaces' dependencies from their lockfiles. Run by the proto-lint and typescript-* gates.
 #
 #   web-install.sh
 #
 # Changes to the top of the git work tree and runs
 # pnpm --dir web install --frozen-lockfile --ignore-scripts --ignore-pnpmfile,
-# so the install runs no repository code: no .pnpmfile.cjs, no lifecycle
-# script of any package.json and no dependency build script. The readiness
-# check keeps `pnpm install` unreadable, so the gates install through this
-# tracked script, which the floors protect. It writes only node_modules
-# under web/ (the workspace root's and each workspace package's, all
-# git-ignored) and pnpm's own store, never next to sources.
+# then the same for mcp/, so the install runs no repository code: no
+# .pnpmfile.cjs, no lifecycle script of any package.json and no dependency
+# build script. The readiness check keeps `pnpm install` unreadable, so the
+# gates install through this tracked script, which the floors protect. It
+# writes only node_modules under web/ and under mcp/ (each workspace root's
+# and each workspace package's, all git-ignored) and pnpm's own store, never
+# next to sources.
 #
 # The readiness check's gate-tools signal checks that pnpm is on PATH for
 # the gates that run this script.
@@ -27,4 +28,5 @@ if ! command -v pnpm >/dev/null 2>&1; then
     exit 2
 fi
 
-exec pnpm --dir web install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+pnpm --dir web install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+exec pnpm --dir mcp install --frozen-lockfile --ignore-scripts --ignore-pnpmfile

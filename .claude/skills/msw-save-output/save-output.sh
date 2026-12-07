@@ -3,7 +3,8 @@
 #   document and its result record into the job and lays both out for the next stage with tool
 #   job-inputs. DOCUMENT is a saved stage document (first bytes `---` and LF) or a harness
 #   transcript, saved with tool save-output --round N.
-#   analysis: publishes `Analysis`, writes the short title, sets the Pipeline state to Planning.
+#   analysis: publishes the analysis artefact from its result record through the publish helper,
+#   writes the short title, sets the pipeline state to Planning.
 #   plan: runs the dependency screen and the plan floor once (kept as floor-run1.json), sets planning.
 # Refuses document-invalid, no-job-dir.
 set -euo pipefail
@@ -29,7 +30,7 @@ msw_fetch
 
 case "$kind" in
 analysis)
-    msw_publish "$issue" "Analysis" "$job/outputs/analysis.md"
+    msw_publish "$issue" "$job/outputs/analysis.result.json"
     # short-title read prints `short title: NAME`; the field takes the bare NAME.
     if name="$(python3 -I "$MSW_GITHUB/msw-state.py" short-title read "$job/outputs/analysis.md")" &&
         name="${name#short title: }" && [ -n "$name" ]; then

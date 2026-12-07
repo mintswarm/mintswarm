@@ -3,7 +3,8 @@
 #   standing judged-80 policy, only when the decomposition floor exits 0 and preconditions.py
 #   decomposition passes on the decomposition and the assessment (no duplicate or contradicts row
 #   in the related list, confidence of at least 80, no unwaived hard trigger).
-#   Then the Decomposition and assessment artefacts, the verdict, the package with the related
+#   Then the decomposition artefact and its assessment artefact, published from their result
+#   records through the publish helper, the verdict, the package with the related
 #   list rendered by `tool frontmatter render --key related`, the keeper's
 #   `decomposition approved` record, the release, the children (check-parent before each) and
 #   `implementing` (Session procedure, step 11). file-children.py gets a bee token with issues read
@@ -38,8 +39,12 @@ related="$(msw_tool frontmatter render "$decomposition" --key related)"
 work="$(git rev-parse "origin/$MSW_WORK_BRANCH")"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-link="$(msw_publish "$issue" "Decomposition" "$decomposition")"
-assessed="$(msw_publish "$issue" "Decomposition assessment" "$job/outputs/assessment.md")"
+binding="$(msw_publish "$issue" "$job/inputs/artefacts/decomposition.result.json")" ||
+    msw_fail "the decomposition artefact was not published"
+link="$(msw_binding_url "$binding")" || msw_fail "the publish helper printed no binding: $binding"
+binding="$(msw_publish "$issue" "$job/outputs/assessment.result.json")" ||
+    msw_fail "the assessment artefact was not published"
+assessed="$(msw_binding_url "$binding")" || msw_fail "the publish helper printed no binding: $binding"
 # The helper path is read first: an older bash passes IFS='|' into the process substitution.
 package_py="$(msw_helper package.py)"
 IFS='|' read -r confidence band _ < <(python3 -I "$package_py" band "$job/outputs/assessment.md")

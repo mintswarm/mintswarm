@@ -47,7 +47,18 @@
 # assign-approvers.py run from a copy of this directory whose work branch is
 # develop; and a grep that no tool, gate or product source names master or
 # main as the factory's branch (skip without a git repository or crates/, as in
-# the Linux check, and the shared cases skip without crates/). Secrets and the
+# the Linux check, and the shared cases skip without crates/); publish.sh, the one
+# artefact publisher, against a fake runner given as MSW_RUST_BIN that logs its
+# argv and whether MSW_TOKEN is set (each form passed through, the binding line
+# and a read-back mismatch's exit 1 passed through, bad arguments refused with
+# exit 2 before the runner or a mint) and, without MSW_RUST_BIN, a stub
+# runner-at-base.sh run from the repository root of a copied tree for the
+# mint and the tool, README.md's requirement that every
+# artefact goes through it, and a scoped check that no publish call in the
+# skills or this directory, no jq artefact selector (but new-job.sh's pipeline
+# state) and no runner source outside tests names an artefact by a retired
+# literal or writes one outside tool/artefact.rs (skipped without crates/runner
+# or .claude/skills). Secrets and the
 # manifest code must appear in no recorded argv, nothing may be left in TMPDIR, each create
 # adds only its own App's config to HOME, and .git/config stays byte-identical
 # across pushes. Every background process runs in its own process group, every
@@ -4809,6 +4820,159 @@ wpa_seed 87 "awaiting approval" \
 check "watch-plan-approvals.py takes the renamed bot's package as current only with the renamed config" \
   eq "$(wpa_lines 87 --base "$real_base" | tail -n 1)|$(renamed wpa_lines 87 --base "$real_base" | tail -n 1)" \
      "refuse #87 comment 11 by zmij: #87 has no current approval package|approve #87 comment 11 by zmij package $(wpa_url 87 10) sha256 $wpa_sha"
+
+# --- publish.sh: the one artefact publisher ----------------------------------
+
+# A fake runner that logs its argv and whether MSW_TOKEN is set, one JSON line per call, and
+# answers as MSW_FAKE_PUBLISH says: a binding line (bind), a read-back mismatch (mismatch: exit 1,
+# nothing on stdout) or the pipeline state's URL (url).
+pub="$sandbox/publish"
+mkdir -p "$pub/rel"
+cat > "$pub/fake-runner" <<'FAKE'
+#!/usr/bin/env bash
+token=false
+[ -z "${MSW_TOKEN:-}" ] || token=true
+printf '%s\n' "$@" | jq -R . | jq -cs --argjson token "$token" '{argv: ., token: $token}' >> "$MSW_FAKE_PUBLISH_LOG"
+case "${MSW_FAKE_PUBLISH:-bind}" in
+  bind) printf '%s\n' "plan 0123abcd 3 https://github.com/acme/widgets/issues/7/artifacts/3" ;;
+  url) printf '%s\n' "https://github.com/acme/widgets/issues/7/artifacts/1" ;;
+  mismatch) printf '%s\n' "artefact: artefact 3 reads back with another canonical sha256" >&2; exit 1 ;;
+esac
+FAKE
+chmod +x "$pub/fake-runner"
+printf 'x\n' > "$pub/plan.md"
+printf '{}\n' > "$pub/plan.result.json"
+export MSW_FAKE_PUBLISH_LOG="$pub/argv.log"
+: > "$MSW_FAKE_PUBLISH_LOG"
+publish() { env MSW_RUST_BIN="$pub/fake-runner" MSW_REPO=acme/widgets "$here/publish.sh" "$@"; }
+pub_calls() { wc -l < "$MSW_FAKE_PUBLISH_LOG" | tr -d ' '; }
+pub_last() { tail -n 1 "$MSW_FAKE_PUBLISH_LOG" | jq -c "$1"; }
+
+check "publish.sh passes --result through and prints the runner's binding line unchanged" \
+  eq "$(MSW_TOKEN="$DUMMY" publish --issue 7 --result "$pub/plan.result.json")" \
+     "plan 0123abcd 3 https://github.com/acme/widgets/issues/7/artifacts/3"
+check "with the runner's tool artefact publish arguments and the token in its environment" \
+  eq "$(pub_last .)" \
+     "$(jq -cn --arg r "$pub/plan.result.json" '{argv: ["tool", "artefact", "publish", "--repo", "acme/widgets", "--issue", "7", "--result", $r], token: true}')"
+check "publish.sh makes a relative path absolute" \
+  eq "$(cd "$pub" && MSW_TOKEN="$DUMMY" publish --issue 7 --kind decision --file plan.md >/dev/null && pub_last '.argv[5:]')" \
+     "$(jq -cn --arg f "$pub/plan.md" '["--issue", "7", "--kind", "decision", "--file", $f]')"
+check "publish.sh --state runs tool artefact state and prints its URL" \
+  eq "$(MSW_FAKE_PUBLISH=url MSW_TOKEN="$DUMMY" publish --issue 7 --state "$pub/plan.md")|$(pub_last '.argv[2]')" \
+     "https://github.com/acme/widgets/issues/7/artifacts/1|\"state\""
+pub_mismatch() {
+  local out rc=0
+  out="$(MSW_FAKE_PUBLISH=mismatch MSW_TOKEN="$DUMMY" publish --issue 7 --result "$pub/plan.result.json" 2>/dev/null)" || rc=$?
+  [ "$rc" = 1 ] && [ -z "$out" ]
+}
+check "publish.sh passes a read-back mismatch through: exit 1 and nothing on stdout" pub_mismatch
+pub_refused() {  # every bad command line exits 2 without starting the runner or minting a token
+  local before gh_before curl_before args rc
+  before="$(pub_calls)" gh_before="$(gh_calls)" curl_before="$(curl_calls)"
+  for args in "" "--issue 7" "--issue 0 --result $pub/plan.result.json" "--issue 7a --result $pub/plan.result.json" \
+    "--issue 7 --file $pub/plan.md" "--issue 7 --kind plan" "--issue 7 --result $pub/plan.result.json --kind plan" \
+    "--issue 7 --result $pub/plan.result.json --state $pub/plan.md" "--issue 7 --name Plan --file $pub/plan.md" \
+    "--issue 7 --issue 8 --result $pub/plan.result.json" "--issue 7 --result"; do
+    rc=0
+    # shellcheck disable=SC2086  # the cases are word lists
+    publish $args >/dev/null 2>&1 || rc=$?
+    [ "$rc" = 2 ] || { printf '      %s exited %s\n' "$args" "$rc"; return 1; }
+  done
+  [ "$(pub_calls)" = "$before" ] && [ "$(gh_calls)" = "$gh_before" ] && [ "$(curl_calls)" = "$curl_before" ]
+}
+check "publish.sh refuses bad arguments with exit 2 before the runner or a mint" pub_refused
+
+# Without MSW_RUST_BIN, publish.sh runs runner-at-base.sh from the repository root: a copy of
+# this directory in a tree whose runner-at-base.sh is a stub that logs its directory and argv,
+# mints a token for `--server ... token` and prints a binding line for the tool.
+pub_tree="$pub/tree"
+mkdir -p "$pub_tree/.mintswarm/dogfood/github"
+cp "$here/publish.sh" "$here/common.sh" "$pub_tree/.mintswarm/dogfood/github/"
+printf '%s\n' 'print("develop")' > "$pub_tree/.mintswarm/dogfood/project-setup.py"
+cat > "$pub_tree/.mintswarm/dogfood/runner-at-base.sh" <<'FAKE'
+#!/usr/bin/env bash
+token=false
+[ -z "${MSW_TOKEN:-}" ] || token=true
+printf '%s\n' "$@" | jq -R . | jq -cs --arg pwd "$PWD" --argjson token "$token" \
+  '{pwd: $pwd, argv: ., token: $token}' >> "$MSW_FAKE_PUBLISH_LOG"
+case " $* " in
+  *" --server "*) printf '%s\n' ghs_MintedByTheStub ;;
+  *) printf '%s\n' "plan 0123abcd 3 https://github.com/acme/widgets/issues/7/artifacts/3" ;;
+esac
+FAKE
+pub_at_base() {
+  local out before
+  before="$(pub_calls)"
+  out="$(cd "$pub" && env -u MSW_RUST_BIN -u MSW_TOKEN MSW_REPO=acme/widgets \
+    "$pub_tree/.mintswarm/dogfood/github/publish.sh" --issue 7 --result plan.result.json)" || return 1
+  eq "$out" "plan 0123abcd 3 https://github.com/acme/widgets/issues/7/artifacts/3" || return 1
+  eq "$(($(pub_calls) - before))" 2 || return 1
+  eq "$(tail -n 2 "$MSW_FAKE_PUBLISH_LOG" | jq -cs --arg top "$pub_tree" 'map(.pwd == $top) | all')" true || return 1
+  eq "$(tail -n 2 "$MSW_FAKE_PUBLISH_LOG" | head -n 1 | jq -c '[.argv[0:4], .token]')" \
+     '[["--server","--head","origin/develop","token"],false]' || return 1
+  eq "$(tail -n 1 "$MSW_FAKE_PUBLISH_LOG" | jq -c '.argv[0:4] + [.argv[-1], .token]')" \
+     "$(jq -cn --arg r "$pub/plan.result.json" '["--head","origin/develop","artefact","publish",$r,true]')"
+}
+check "without MSW_RUST_BIN publish.sh mints and runs runner-at-base.sh from the repository root" pub_at_base
+
+# The session procedure requires the helper for every artefact.
+check "README.md requires every artefact the session publishes to go through publish.sh" \
+  present "Every artefact the session publishes goes through \`.mintswarm/dogfood/github/publish.sh\`; nothing else creates or updates an artefact" \
+  "$here/README.md"
+
+# No publisher names an artefact by a retired literal. The names are built from parts, so this
+# file never matches its own check.
+retired=("Hand""off" "Pipe""line state" "Address"" round" "Review"" round" "Plan"" assessment" \
+  "Plan"" approval decision" "Plan"" widened" "Landing"" assessment" "Landing"" record" \
+  "Decomposition"" assessment")
+retired_alt="$(IFS='|'; printf '%s' "${retired[*]}")"
+repo_top="$(cd "$here/../../.." && pwd)"
+publish_calls_name_nothing() {  # (a): no publish call passes --name or a quoted retired name
+  local f hits=0
+  for f in "$repo_top"/.claude/skills/*/*.sh "$here"/*.sh; do
+    [ -f "$f" ] && [ "$f" != "$here/selftest.sh" ] || continue
+    if grep -nE 'msw_publish|publish\.sh|artefact publish' "$f" | grep -vE '^[0-9]+:[[:space:]]*#' \
+      | grep -E -e '--name' -e "[\"'](${retired_alt})"; then
+      printf '      in %s\n' "$f"; hits=1
+    fi
+  done
+  [ "$hits" = 0 ]
+}
+selectors_compare_no_literal() {  # (b): no jq artefact selector compares a name with a literal
+  local f hits=0 found
+  for f in "$repo_top"/.claude/skills/*/*.sh "$here"/*.sh; do
+    [ -f "$f" ] && [ "$f" != "$here/selftest.sh" ] || continue
+    found="$(grep -nE '\.name (==|!=) *\\?"|\.name \| test\( *\\?"' "$f" || true)"
+    if [ "$f" = "$repo_top/.claude/skills/msw-new-job/new-job.sh" ]; then
+      found="$(printf '%s\n' "$found" | grep -vF ".name != \"$(printf '%s' "${retired[1]}")\"" || true)"
+    fi
+    if [ -n "$found" ]; then printf '%s\n      in %s\n' "$found" "$f"; hits=1; fi
+  done
+  [ "$hits" = 0 ]
+}
+runner_writes_artefacts_once() {  # (c): crates/runner/src, outside tests
+  local f hits=0 found
+  while IFS= read -r f; do
+    found="$(awk '/^[[:space:]]*#\[cfg\(test\)\]/ { exit } { print FILENAME ":" FNR ": " $0 }' "$f")"
+    if [ "${f#"$repo_top"/}" != crates/runner/src/tool/artefact.rs ] \
+      && printf '%s\n' "$found" | grep -E '\b(create_artifact|create_or_update_artifact|update_artifact)\b'; then
+      hits=1
+    fi
+    if printf '%s\n' "$found" | grep -E "\"(${retired_alt})" \
+      | grep -vE '^[^:]*/tool/artefact\.rs:[0-9]+: pub const PIPELINE_STATE: &str = '; then
+      hits=1
+    fi
+  done < <(find "$repo_top/crates/runner/src" -name '*.rs' -not -path '*/tests/*' | LC_ALL=C sort)
+  [ "$hits" = 0 ]
+}
+if [ -d "$repo_top/crates/runner/src" ] && [ -d "$repo_top/.claude/skills" ]; then
+  check "no publish call in the skills or this directory passes --name or a retired artefact name" publish_calls_name_nothing
+  check "no jq artefact selector compares a name with a literal, but new-job.sh's pipeline state" selectors_compare_no_literal
+  check "only tool/artefact.rs writes artefacts in crates/runner, and only PIPELINE_STATE names one literally" \
+    runner_writes_artefacts_once
+else
+  skip "the literal-name checks need crates/runner/src and .claude/skills"
+fi
 
 # --- summary -----------------------------------------------------------------
 

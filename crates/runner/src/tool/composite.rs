@@ -568,10 +568,11 @@ pub(crate) fn is_saved_document(bytes: &[u8]) -> bool {
 /// nothing at the destination.
 ///
 /// A saved document ([`is_saved_document`]) is read with [`frontmatter::read`] and copied when it
-/// is a `kind` document. Anything else is a transcript: its reply is captured in process through
-/// [`capture_transcript`] with `destination` as the output path, so the result record names it,
-/// checked with [`check_expected`] against `kind`, and only then written with its record, all or
-/// none.
+/// is a `kind` document, and a result record an earlier save left beside the destination is
+/// removed, so the publish step never reads a record of other bytes. Anything else is a transcript:
+/// its reply is captured in process through [`capture_transcript`] with `destination` as the output
+/// path, so the result record names it, checked with [`check_expected`] against `kind`, and only
+/// then written with its record, all or none.
 pub(crate) fn save_document(
     core: &mut Composite<'_>,
     source: &Path,
@@ -596,6 +597,7 @@ pub(crate) fn save_document(
             ));
         }
         core.write(destination, text.as_bytes())?;
+        remove_stale_record(core, destination)?;
         return Ok(format!("copied {shown}"));
     }
     let found = capture_transcript(&text, round, destination);
@@ -619,6 +621,20 @@ pub(crate) fn save_document(
     save_output::write_both(&[(path, &captured.document), (record, &captured.record)])
         .map_err(|error| Stop::Failed(format!("cannot write {destination}: {error}")))?;
     Ok(format!("saved from {shown}"))
+}
+
+/// Removes the result record beside `destination`, if any: a document copied as given has no
+/// record, and one left from an earlier save would name other bytes, which the publish step would
+/// then refuse.
+fn remove_stale_record(core: &Composite<'_>, destination: &str) -> Result<(), Stop> {
+    let Some(record) = save_output::record_path(&core.path(destination)) else {
+        return Ok(());
+    };
+    match fs::remove_file(&record) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => failed(format!("cannot remove {}: {error}", record.display())),
+    }
 }
 
 /// The base-config step: copies the project config's source document at the work branch head,
@@ -830,23 +846,33 @@ pub(crate) fn push(core: &mut Composite<'_>, lease: Option<&str>) -> StepResult 
     Ok(format!("pushed {}", core.common.branch))
 }
 
-/// The publish step: publishes the file at `relative` as the issue's artefact `name`; its URL.
-pub(crate) fn publish(core: &mut Composite<'_>, name: &str, relative: &str) -> StepResult {
-    let body = fs::read_to_string(core.path(relative))
-        .map_err(|error| Stop::Failed(format!("cannot read {relative}: {error}")))?;
+/// The publish step: publishes the saved output at `relative` through
+/// [`artefact::publish_saved`], under its rendered name; its binding line.
+///
+/// The source is the output's result record beside it when there is one. A document the
+/// document step copied as given has no record, so it is published with `kind` given and its
+/// canonical form sent.
+pub(crate) fn publish(core: &mut Composite<'_>, kind: ArtefactKind, relative: &str) -> StepResult {
+    let path = core.path(relative);
+    let record = save_output::record_path(&path)
+        .ok_or_else(|| Stop::Failed(format!("cannot publish {relative}: it names no file")))?;
+    let source = if exists(&record) {
+        artefact::Source::Record(record)
+    } else {
+        artefact::Source::Kind(kind, path)
+    };
     let token = core.token()?;
-    let url = core
+    let binding = core
         .runtime
-        .block_on(artefact::publish(
+        .block_on(artefact::publish_saved(
             &core.common.repo,
             IssueNumber(core.common.issue),
-            name,
-            &body,
+            &source,
             token,
             core.settings.api_base,
         ))
         .map_err(|error| Stop::Failed(format!("artefact: {error}")))?;
-    Ok(url)
+    Ok(binding.to_string())
 }
 
 /// Writes the job's patch for review, from `msw-vcs diff --job`.

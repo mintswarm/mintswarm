@@ -113,6 +113,10 @@ fn a_path_only_tool_with_a_worktree_exits_2() {
         ("prefetch", &["--dir", "deps"]),
         ("screen", &["review", "--dir", "deps"]),
         ("artefact", &["publish"]),
+        (
+            "artefact-name",
+            &["--kind", "plan", "--issue", "1", "--round", "1"],
+        ),
     ] {
         let mut args = vec!["tool", name, "--worktree", "."];
         args.extend(rest);
