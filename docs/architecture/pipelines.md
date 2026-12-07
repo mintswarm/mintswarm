@@ -549,18 +549,19 @@ If every job's executor returns, every automatic execution reaches completion, f
   actions:
     merge_triage:
       impl: { kind: agent, agent: merge_triager }
-      inputs: { issue: issue, delta: pr_delta, resolutions: resolutions, rounds: kept_rounds }
+      inputs: { issue: issue, delta: pr_delta, resolutions: conflict_resolutions, work_branch: work_branch_delta }
       outputs: { triage: merge_triage }
       outcomes: [clean, investigate]
   ```
 
-  - The action reads the PR delta of the merge (`{ provided: pr_delta }`), the resolutions the conflict resolution produced and the kept rounds (`{ provided: kept_rounds }`), and returns its `triage`, an artefact of kind `merge_triage` holding a `verdict` and the `points` worth a closer look.
+  - The action reads what the stage spec reads: the issue, the merge's own changes (`{ provided: pr_delta }`), the conflict resolutions and the work branch's change between the old and the new merge base, limited to the paths the change touches and to the repository's conventions. It returns its `triage`, an artefact of kind `merge_triage` holding a `verdict` and the `points` worth a closer look.
+  - The resolutions and the work-branch delta are the outputs `resolutions` (kind `conflict_resolutions`) and `work_branch` (kind `work_branch_delta`) of `resolve_conflict`'s merge call site `merge_work_branch`. That call site and both kinds are planned: the pipeline pack does not define them yet, and until it does the session writes the two inputs (`.mintswarm/dogfood/github/README.md`, "Merge triage").
   - Any doubt is `investigate`, and every point gets one.
   - Its call site in `resolve_conflict`, after the gate round, routes the two outcomes:
 
     ```yaml
     - call: merge_triage
-      with: { issue: { provided: issue }, delta: { provided: pr_delta }, resolutions: resolve:resolutions, rounds: { provided: kept_rounds } }
+      with: { issue: { provided: issue }, delta: { provided: pr_delta }, resolutions: merge_work_branch:resolutions, work_branch: merge_work_branch:work_branch }
       outcome:
         clean: [{ exit: done }]
         investigate:
