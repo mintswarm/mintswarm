@@ -10,6 +10,7 @@ pub mod codeowners;
 pub mod corpus;
 pub mod cost;
 pub mod ctrf;
+pub mod data_kinds;
 pub mod decomposition;
 pub mod design;
 pub mod digest;
