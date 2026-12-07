@@ -13,6 +13,7 @@ The document has these parts:
 - [Action kinds](#action-kinds)
 - [Load-time parameters](#load-time-parameters)
 - [Interpolation](#interpolation)
+- [Templates](#templates)
 - [Durations](#durations)
 - [Exit codes](#exit-codes)
 - [Lifecycle state](#lifecycle-state)
@@ -21,7 +22,7 @@ The document has these parts:
 
 ## Documents and names
 
-- **Documents.** A document's top-level keys are `version`, `agents`, `artefacts`, `actions`, `pipelines` and `imports`. The document set is the union of every file under `pipelines/`. Names are unique across it, and a duplicate is a load error; a project entry that replaces a pipeline pack's entry is not a duplicate (see One namespace below). File order never matters, because names resolve late. Built-in kinds, providers and actions are only named in a document, never defined.
+- **Documents.** A document's top-level keys are `version`, `agents`, `artefacts`, `actions`, `pipelines` and `imports`. The document set is every `.yaml` file under `pipelines/` outside any `templates/` directory and outside `pipelines/overrides/`: the files there are templates and overrides ([Templates](#templates)), not pipeline documents. Names are unique across it, and a duplicate is a load error; a project entry that replaces a pipeline pack's entry is not a duplicate (see One namespace below). File order never matters, because names resolve late. Built-in kinds, providers and actions are only named in a document, never defined.
 
   ```yaml
   version: 1
@@ -72,6 +73,12 @@ Each reference form is spelled once:
   with: { plan: { provided: origin_run, ref: plan:plan } }
   ```
 
+- **Binding with a path** (planned, under `format_template`'s `with` only): `{ ref: <artefact reference or $in.<name>>, path: <value path> }`, and `{ provided: <name>, path: <value path> }`, with `ref` beside `provided` for `previous_run` and `origin_run`. In the first form, `ref:` takes an artefact reference or `$in.<name>`, read in the current sequence, never `$param.`; beside `provided`, it takes a call path, as in Provider with ref. The value path is spelled in [Values and paths](#values-and-paths).
+
+  ```yaml
+  with: { findings: { ref: review_external:findings, path: findings } }
+  ```
+
 - **Call path:** call-site names joined by `/`. In a cross-run ref it is relative, read from the origin pipeline's root: `plan:plan` names the output `plan` of the root call site `plan`, and `implement/write_code:handoff` names the output `handoff` of `write_code` inside the root call site `implement`. The absolute form starts with the pipeline name, as in `implementation/implement/write_code`. `/` separates segments, and only the last `:` comes before the output name.
 
 - **Pack reference:** `"@<owner>/<pack>/<path>"`, always quoted, because YAML reserves a leading `@`. A pipeline pack name is always exactly two segments, so the third segment starts the path inside the pipeline pack.
@@ -90,13 +97,13 @@ No string reads as two forms:
 
 - a pack reference starts with `@`, which no other form can hold, because names never hold `@` and a local reference never starts with it;
 - an artefact reference holds exactly one `:` and no `@` or `/`, because names hold neither;
-- a call path with an output appears only under `ref`, where `/` separates segments and the one `:` precedes the output;
+- a call path with an output appears only under a `ref` beside `provided`, read in the origin run, where `/` separates segments and the one `:` precedes the output. Under a `ref` with no `provided` (planned, `format_template` only), the value is an artefact reference or `$in.<name>`, read in the current sequence. So `plan:plan` reads by whether `provided` stands beside it;
 - `$in.` and `$param.` are prefixes no name can take, because a name never holds `$` or `.`;
 - a local reference never starts with `@` and appears only in file positions (`fragments`, `template`, `instructions`, and, planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), `format_template`'s `params.template`).
 
 **Parameters in file positions** (planned). A string parameter substituted into a file position, such as a sequence's `params: { template: $param.template }` on a `format_template` call, resolves as a file reference after parameter substitution, and the checker resolves it per call site.
 
-**Which syntax a file uses** (planned). The files at `format_template`'s `params.template` are templates rendered under [#1419](https://github.com/mintswarm/mintswarm/issues/1419)'s template rules, and are not read for `{ref}` placeholders ([Interpolation](#interpolation)). The `template`, `fragments` and `instructions` positions of agents and artefacts keep the placeholders. #1419 fixes the template syntax.
+**Which syntax a file uses** (planned). The files at `format_template`'s `params.template` are templates, rendered under the rules of [Templates](#templates), and are not read for `{ref}` placeholders ([Interpolation](#interpolation)). The `template`, `fragments` and `instructions` positions of agents and artefacts keep the placeholders.
 
 ## Reserved words
 
@@ -122,7 +129,7 @@ Every position that takes more than one form names what tells its forms apart, s
 | --- | --- |
 | Call-list entry | A mapping with the key `call` is a call site. A mapping with the key `parallel` is the reserved fork entry of [6.10](#610-room-for-forks-and-joins), which the first loader refuses. Anything else is refused. |
 | Chain entry | A bare string that is `do_step`, `skip`, `stop` or `rematch` is that control expression; any other bare string is a call of that action with no arguments. A mapping with `call` is a call site. A one-key mapping whose key is `restart`, `skip_to`, `exit` or `reset` is that control expression or state action. No other mapping is a chain entry. |
-| Input binding | A string starting `$in.` is a sequence input, one starting `$param.` is a load-time parameter, and any other string is an artefact reference. A mapping holds exactly one of `provided` (a provider, with optional `ref`) and `template` (a composed text, see [Interpolation](#interpolation)). |
+| Input binding | A string starting `$in.` is a sequence input, one starting `$param.` is a load-time parameter, and any other string is an artefact reference. A mapping's form is told by its keys, in this order ([References](#references)): a mapping with `provided` is a provider binding, with optional `ref` and, under `format_template`'s `with`, optional `path`; without `provided`, a mapping with `ref` is a ref binding and needs `path` (planned, `format_template` only); any other mapping is a template binding, holding only `template` (a composed text, see [Interpolation](#interpolation)). |
 | Input declaration | A string is a kind, and a list is a kind list. A mapping has `kind` (a kind or a kind list) and optional `optional`. |
 | Output declaration | A string is a kind. A mapping has `kind` and at most one of `optional` and `required_when`, plus `from` (an artefact reference) on a sequence's outputs. |
 | Call arguments, built-ins included | `params` holds only load-time values (strings and action names), and `with` holds only input bindings. The one-key shorthand `{ <action>: { … } }` is refused. |
@@ -200,7 +207,7 @@ The built-in catalogue is closed in code. The table lists the built-ins added to
 | `mark_cla_evidence` | | `signatures: cla_signatures`, `comment: comment_ref` | | `done` | plane | persistent |
 | `check_cla` | | `pr: pull_request` | `status: cla_status` | `signed`, `pending` | keeper (reads), plane | persistent (the commit rows) |
 | `post_review` | | `pr: pull_request`, `findings: review_data`, `report: text`, `lines: texts` (optional) | | `comment`, `request_changes` | keeper | persistent |
-| `format_template` | `template` (a file position), `each` (optional, a path) | the names the call site binds under `with`, each of kind `any`; they are not checked against the template | `text: text`; with `each`, `texts: texts` instead, a list of texts, each tagged with its element's index | `done` | plane | none |
+| `format_template` | `template` (a file position), `each` (optional, a path), `missing` (optional, `show` or `fail`, default `show`; [Missing values](#missing-values)) | the names the call site binds under `with`, each of kind `any` and each optionally narrowed by `path:`; they are not checked against the template | `text: text`; with `each`, `texts: texts` instead, a list of texts, each tagged with its element's index | `done` | plane | none |
 | `post_comment` (extended) | `key` (optional) | `body` (kind `any`, as today) | `comment: comment_ref` | `done` | bee; the keeper on a PR from a fork | persistent |
 
 - **Label built-ins.**
@@ -216,7 +223,7 @@ The built-in catalogue is closed in code. The table lists the built-ins added to
   - `mark_cla_evidence` sets `evidence_url` from the posted comment on each listed row whose `evidence_url` is still null. A post that fails leaves the rows unmarked, so the next run lists them again.
   - `check_cla` computes `cla_status` from the PR's author, its commits, the exempt lists, the versions and the records. On the way it inserts the first-seen row of every commit it has not seen before.
   - Rows are insert-only apart from `evidence_url`, and a rewind never deletes them.
-- **`format_template` with `each`.** `each` names a list in the bound data, in [#1419](https://github.com/mintswarm/mintswarm/issues/1419)'s path form, starting at a binding's name. The built-in renders the template once per element, with the element bound as `item` and its index as `index` beside the call's own bindings, and outputs the texts in element order, each tagged with its element's index, as its output `texts` of kind `texts`.
+- **`format_template` with `each`.** `each` names a list in the bound data, as a value path ([Values and paths](#values-and-paths)) starting at a binding's name. The built-in renders the template once per element, with the element bound as `item` and its index as `index` beside the call's own bindings, and outputs the texts in element order, each tagged with its element's index, as its output `texts` of kind `texts`.
   - `item` and `index` are reserved under `with` on a call with `each`: binding either is a load error.
   - An `each` path that is missing, or that does not name a list, makes the call `failed`. An empty list gives an empty `texts`.
   - It is a format-time loop only: the pipeline language gains no fan-out and no collections.
@@ -232,14 +239,11 @@ The built-in catalogue is closed in code. The table lists the built-ins added to
   - **Where it applies.** Only where untrusted text can reach a body: any text `format_template` produced, each text of an `each` list included, and every keeper post on a PR from a fork.
   - **What it refuses.** There, a posting built-in (`post_comment`, `post_review` or `set_check_run`) refuses, as `failed`, a body, line comment or summary text holding a line that opens `<!-- mintswarm:`, other than the marker the built-in adds itself. Fenced blocks are no exception.
   - **Where it does not apply.** Records, packages and steers that the factory posts on its own subjects carry their own marker lines and are not formatted from untrusted data, so `post_comment` posts them as today.
-  - It is the backstop behind escaping on entry, below.
+  - It is the backstop behind [escaping on entry](#escaping-and-printing).
 
 **Formatting and composition** (planned, [#1418](https://github.com/mintswarm/mintswarm/issues/1418)).
 
-- **Rendering.** `format_template` renders under [#1419](https://github.com/mintswarm/mintswarm/issues/1419)'s template rules, which fix how values are read by path, the `raw` and `code` filters, and missing values. A render fault makes the call `failed`.
-- **Escaping on entry.** Every value is escaped as it enters the render, and template text is never changed. `&`, `<`, `>`, and `@` before a login or team character, are among the characters escaped, so no value opens markup, a marker comment or a mention. #1419 holds the full table and the entities.
-- **Untrusted code** is shown only through #1419's `| code` filter.
-- **Rendering is pure.** It reads no clock and no network.
+- **Rendering.** `format_template` renders under the rules of [Templates](#templates), which fix how values are read by path, escaping on entry, the `raw`, `prose` and `code` filters, missing values and purity. A render fault makes the call `failed`.
 - **Iteration.** A template may loop over its data, and `each` renders one text per element. No posting built-in renders anything.
 - **Composition.** A format-then-post pair is composed as a `sequence` action: `format_template`, then the posting built-in that takes `format_template:text`. A sequence's inputs are declared, so there is one sequence per reply, and the template is a load-time string param where one sequence serves two templates. Pipelines stay uncallable: a pipeline is a top-level sequence with a trigger, and no call site calls it.
 
@@ -344,15 +348,157 @@ gated_plan:
   - a human action's `prompt`, where `$in.<name>` names the action's own inputs;
   - a **template binding**, `{ template: "<text>" }`, in an input-binding position under `with`.
 
-  The template files of `format_template` are not among them: they are rendered under #1419's rules, as [References](#references) says (planned).
+  The template files of `format_template` are not among them: they are rendered under the rules of [Templates](#templates), as [References](#references) says (planned).
 - **Template bindings.** A template binding gives the input a composed text. Only an input of kind `any` accepts one, such as the `body` of `post_comment` and of `open_draft_pr`. Each placeholder in it counts as a binding for definite assignment. A plain artefact binding such as `with: { body: write_code:handoff }` stays the way to pass one artefact whole.
 - **Quoting.** A template value is quoted or written as a block scalar, because YAML reads a plain `{` as a flow mapping.
-- **Rendering** substitutes an artefact's rendered prose body, never its frontmatter: interpolation renders the prose, and frontmatter stays data. A data-only built-in kind renders as its canonical human form, which code fixes per kind. Template bindings render prose and never frontmatter, and the formatting built-in `format_template` ([Built-in actions](#built-in-actions)) is the one place that reads artefact data by path, in Jinja's path form ([#1419](https://github.com/mintswarm/mintswarm/issues/1419); planned).
+- **Rendering** substitutes an artefact's rendered prose body, never its frontmatter: interpolation renders the prose, and frontmatter stays data. A data-only built-in kind renders as its canonical human form, which code fixes per kind. Template bindings render prose and never frontmatter, and the formatting built-in `format_template` ([Built-in actions](#built-in-actions)) is the one place that reads artefact data by path, in Jinja's path form ([Templates](#templates); planned).
 
 ```yaml
 - call: post_comment
   with: { body: { template: "Ready for approval: {$in.package}" } }
 ```
+
+## Templates
+
+**Status** (planned). The rendering rules are implemented in `mintswarm_rules::template` (`crates/rules/src/template.rs`), and [the render tool](#the-render-tool) is built on them. Their users are planned: the formatting built-in `format_template` ([#1436](https://github.com/mintswarm/mintswarm/issues/1436)), and the checker's template parsing, overrides and document-set rule ([#1448](https://github.com/mintswarm/mintswarm/issues/1448)). The design is in [#1419](https://github.com/mintswarm/mintswarm/issues/1419).
+
+A template turns a data artefact into text a person reads: the agents fill in the data, and the template writes the prose. The first users are the replies of [#1418](https://github.com/mintswarm/mintswarm/issues/1418); findings, doubts and other reports follow.
+
+### Engine and syntax
+
+- **Engine.** Templates are rendered by `minijinja` 3.1, the workspace dependency `minijinja = { version = "3.1", features = ["fuel", "loop_controls"] }`, with its default features on. Its dependency judgement is in [the review of PR #1455](https://github.com/mintswarm/mintswarm/pull/1455#pullrequestreview-6227739691).
+- **Syntax.** Any template `minijinja` accepts is valid, `set`, macros, recursive loops, keyword arguments, includes, imports and `extends` included. Nothing is analysed at load beyond parsing.
+- **Whitespace.** `trim_blocks`, `lstrip_blocks` and `keep_trailing_newline` are on: a block tag on its own line leaves no line behind, and a template's final line break is kept. CRLF line endings are normalised to LF at load.
+- **Purity.** Rendering reads no file, environment, clock or network, and the same set and inputs give the same bytes.
+
+### Values and paths
+
+- **Named inputs.** Each name a `format_template` call binds under `with` is a top-level variable of the template. With `each`, the element is bound as `item` and its index as `index` beside them ([Built-in actions](#built-in-actions)). A provided value, such as `{ provided: pr }`, is bound and converted like any other input.
+- **Artefacts.** An artefact input reads as its frontmatter fields, and its prose body only through the `prose` filter ([Filters](#filters)).
+- **Template paths.** A template reads inside a value in the engine's own forms: `x.field`, `x[0]` and `x["key"]`.
+- **Binding paths.** A binding may narrow its input with `path:`, spelled as [References](#references) gives it. A value path is a head, which is an identifier, `[n]`, `["key"]` or `['key']`, followed by `.identifier`, `[n]` or quoted-key steps. Inside a quoted key, `\` stands only before the enclosing quote or before `\`. The path:
+  - is parsed at load for its form only, and a path that does not parse is a load error naming the binding;
+  - resolves on the raw data, before escaping, and a null at its end is present;
+  - narrows an artefact to plain data inside its fields, without its prose body.
+
+  ```yaml
+  - call: format_template
+    params: { template: "@mintswarm/pipeline/templates/findings-summary.md" }
+    with:
+      findings: { ref: review_external:findings, path: findings }
+      login: { provided: pr, path: author.login }
+  ```
+
+- **Escaped keys.** Map keys are escaped on entry, and binding paths resolve before escaping, so a key holding an escaped character is written raw in a binding, `["a@b"]`, and escaped in a template, `x["a&#64;b"]`. A template can also reach it through `x | items`, with `k | raw` for the key itself.
+- **A binding path that misses** follows [Missing values](#missing-values).
+
+### Escaping and printing
+
+Every data string and map key is escaped once, as it enters the render, with a fixed table of numeric entities:
+
+| Character | Entity | Why |
+| --- | --- | --- |
+| `&` | `&#38;` | It opens an entity. |
+| `<` | `&#60;` | It opens markup, a comment and a marker line `<!-- mintswarm:`. |
+| `>` | `&#62;` | It closes markup, and opens a blockquote at the start of a line. |
+| `"` | `&#34;` | It ends a double-quoted attribute. |
+| `'` | `&#39;` | It ends a single-quoted attribute. |
+| `` ` `` | `&#96;` | It opens a code span or a fence. |
+| `@` | `&#64;` | It opens a mention. Every `@` is escaped. |
+| `\|` | `&#124;` | It splits a table cell. |
+
+- **What is escaped.** Strings and map keys at every depth. Numbers, booleans and null are kept. Maps are rebuilt sorted by key, and template text is never changed.
+- **How entities show.** Markdown and HTML show an entity as its character outside code, and as the entity itself inside a code span or a fenced block, so values are shown as code through `code` ([Filters](#filters)).
+- **Mentions.** A login holds no character of the table, so `@{{ pr.author.login }}` writes a mention from the template's own `@`, and no value's `@` ever does.
+- **Computed values** keep the entities: a filter, `~` or `set` works on the escaped text.
+- **Printing.** The formatter prints values as they are, and ignores the engine's safe mark.
+  - A string prints as it is. Any other scalar prints as the engine displays it, so null prints `None`, and booleans `True` and `False`.
+  - An array, a dictionary or an artefact printed whole prints as compact JSON with sorted keys, written from the decoded strings and escaped once, with `null`, `true` and `false` inside it. An undefined element of it follows [Missing values](#missing-values).
+  - An artefact prints its fields only, never its prose body.
+
+### Filters
+
+- **`raw`** undoes the escaping. Of a string, it decodes exactly the table's entities, and keeps every other entity as it is. Of an array, a dictionary or an artefact, it gives the compact JSON unescaped. Any other scalar passes through unchanged.
+- **`prose`** gives an artefact's prose body, escaped. Any other defined value is an `engine` fault.
+- **`code`** and **`code(lang)`** write a value in a fenced block, its text as `raw` gives it:
+  - a line break, then a fence one backtick longer than the longest backtick run in the text and at least three long, followed by the language as the info string;
+  - the text, with one trailing line break dropped;
+  - the closing fence and a line break.
+
+  The language is used as it reaches the filter. A language from data stays escaped, so it holds no backtick that could stop the line from opening a fence, and its line breaks become spaces. A null language writes no info string. A missing language writes none under `show`, and is `missing_value` under `fail`. More than one argument is an `engine` fault.
+- **Everything else** of `minijinja`, its other filters, tests and statements, is available unchanged.
+
+### Authoring rules
+
+A template is valid target-format text, and keeping it so is its author's concern:
+
+- write valid target-format text, Markdown or HTML;
+- quote attributes;
+- write no `<`, `&` or `@` directly before a value that is not a login;
+- use `raw` only where the value stays literal;
+- show untrusted code only through `| code`, at the start of a line outside list items, blockquotes and the open HTML blocks `<pre>`, `<script>`, `<style>`, `<textarea>` and comments;
+- never put a raw untrusted value in an inline code span;
+- write an inline `if` with its `else`, as `{{ x if c else "" }}` ([Missing values](#missing-values));
+- map null and booleans to target text explicitly, because they print as `None`, `True` and `False`;
+- under `fail`, handle an optional value with `is defined` or `default`.
+
+The marker guard of [Built-in actions](#built-in-actions) is the backstop when a template breaks them.
+
+### Missing values
+
+`format_template` takes the optional load-time param `missing`, `show` or `fail`, and `show` by default. [The render tool](#the-render-tool)'s `--strict` renders with `fail`.
+
+- **Under `show`:**
+  - a missing value printed directly, or through `raw`, `prose` or `code`, prints `[undefined]`, and `code` then writes no fence;
+  - `minijinja`'s own filters, `~` and loops take it as empty: they give empty text, a false test or an empty loop;
+  - an undefined element of an array or a dictionary printed whole is `null`;
+  - a binding path that misses binds its name as undefined.
+- **Under `fail`:**
+  - printing a missing value, iterating it, reading an attribute of it, testing it in an `if`, or passing it to a filter that coerces it, `raw`, `prose` and `code` included, is `missing_value`;
+  - so is an undefined element of an array or a dictionary printed whole;
+  - `is defined`, `is undefined` and `default` still work, so a template can handle an optional value;
+  - a binding path that misses fails with `missing_value` before the template runs, naming the input and its path.
+- **An inline `if` with no `else`** whose test is false gives a value the engine cannot tell from a missing one. It prints `[undefined]` under `show` and nothing under `fail`.
+
+### Limits and faults
+
+- **Fuel.** A render may spend 1,000,000 units of the engine's fuel, and running out is `budget`.
+- **Recursion.** The engine's recursion limit is 500 levels, through includes, macros and recursive loops, and exceeding it is `engine`.
+- **Length.** A rendered text holds at most 65,279 characters, GitHub's comment limit of 65,535 less 256 kept for the marker line, and a longer one is `too_long`.
+- **Render faults** are classed by the innermost engine error, as `missing_value`, `template_not_found`, `budget`, `too_long` or `engine`. A fault names its class, the innermost template and its line, and, for a binding path, the input and its path. Its text never quotes the data. A render fault makes the `format_template` call `failed`.
+- **Load faults** are a file or an override that does not parse, named with its line, and an override of an unknown target ([Location, includes and overrides](#location-includes-and-overrides)). A load reports every fault it finds, and each is a load error.
+
+### Location, includes and overrides
+
+- **The pipeline pack directory.** A pipeline pack directory holds each file of a pipeline pack at `<dir>/<owner>/<pack>/<path>`, and that file is referenced as `@<owner>/<pack>/<path>` ([References](#references)).
+- **Where templates live.** A pipeline pack's templates live under its `templates/`, and a project's own under `pipelines/templates/` of its definitions location, which is `.mintswarm/pipelines/templates/` in this repository. Partials and macro libraries share the tree, and example data may sit beside a template as `templates/<name>.example.<ext>`.
+- **File positions.** A template is named in `format_template`'s `params.template`, a file position, and its syntax follows [References](#references), in its paragraph "Which syntax a file uses".
+- **Includes.** The set is keyed by full reference: a pipeline pack file by its pack reference, and a project file by its local reference. A name that an include, an import or `extends` writes resolves this way:
+  - a name starting with `@` is a full reference;
+  - any other name is the path inside the pipeline pack, for a pipeline pack file or an override of one;
+  - in a project file, it is the local reference;
+  - a name the set does not hold is `template_not_found`.
+- **Overrides.** A project file at `pipelines/overrides/<owner>/<pack>/<path>` replaces `@<owner>/<pack>/<path>` everywhere: in renders, includes, imports and `extends`. An override whose target no imported pipeline pack holds is a load error. An override is only parsed, like any template.
+- **Pins.** Pipeline pack templates are pinned with their pipeline pack. Overrides and local templates are read at the work item's definitions pin ([Pins](projects.md#pins)).
+
+### The render tool
+
+`tool template render` renders one template over example data and prints the text. It is an authoring aid, not a gate:
+
+```text
+mintswarm-runner tool template render --definitions <dir> [--packs <dir>]… --template <ref> --with <name>=<file>… [--path <name>=<path>]… [--strict]
+```
+
+- **The set.** The tool reads `pipelines/templates/` and `pipelines/overrides/` of the definitions directory, and each pipeline pack directory `--packs` names. In a pipeline pack, and in an override, only files under a `templates` directory are templates. Example data and hidden files are left out.
+- **The inputs.** `--template` is a full reference. Each `--with` binds the file it names: a `.md` file binds as an artefact, its frontmatter the data and its body the prose, and a `.yaml`, `.yml` or `.json` file as plain data. Each `--path` narrows the input of its name, as a binding's `path:` does.
+- **Missing values.** `--strict` renders with `missing: fail`.
+- **The output.** The rendered text goes to stdout with exit 0. A load or render fault is written to stderr with exit 1, followed by the engine's own message for a load fault, and for a render fault under `--strict`. These are written to stderr with exit 2, and nothing goes to stdout:
+  - a missing, repeated or unknown argument;
+  - a `--path` that does not parse, or that names no `--with` input;
+  - a `--template` the set does not hold;
+  - an input of another extension, an input whose frontmatter, YAML or JSON does not parse, and an input or template file that cannot be read or is not UTF-8;
+  - a definitions or pipeline pack directory that is missing or cannot be read;
+  - a template that two pipeline pack directories both give.
 
 ## Durations
 
@@ -582,7 +728,7 @@ If every job's executor returns, every automatic execution reaches completion, f
 
 ### 6.5 Binding and definite assignment
 
-- **Every input is bound by name at every call site**, under `with`, by one of the binding forms of [Discriminated positions](#discriminated-positions): an artefact reference `<call>:<output>` naming a call site in the same sequence, `$in.<name>` naming a sequence input, `{ provided: <name> }` naming a provider, or a template binding. Omitting an optional input is fine.
+- **Every input is bound by name at every call site**, under `with`, by one of the binding forms of [Discriminated positions](#discriminated-positions): an artefact reference `<call>:<output>` naming a call site in the same sequence, `$in.<name>` naming a sequence input, `{ provided: <name> }` naming a provider, a binding with a path ([References](#references); planned, `format_template` only), or a template binding. Omitting an optional input is fine.
 - **Providers** are a closed list in code: `issue`, `glossary`, `ancestor_decisions`, `tenets`, `memories`, `corpus_seed`, `memory_index`, `pr_diff`, `pr_delta`, `kept_rounds`, `comment`, `refusal`, `pr` (planned), `previous_run` and `origin_run`.
 - **`pr`** (planned, [#1418](https://github.com/mintswarm/mintswarm/issues/1418)) is the PR's snapshot, of kind `pull_request`, read when the run is admitted, not when the event arrived: a pending event is admitted later and coalesced ([6.8](#68-triggers)), and the run acts on the head as it is then. `pr_diff` is read in the same read, so `pr` and `pr_diff` always describe the same head, and every built-in that binds `pr.head.sha` acts on that head.
 - **No opening run** (planned). A pipeline with a lifecycle `pr` trigger or a PR-subject `comment` trigger ([6.8](#68-triggers)) has no opening run, so `{ provided: origin_run }` in it is a load error.
@@ -844,7 +990,7 @@ external_pr:                           # planned (#1418)
   - human prompts, such as `{$in.subject}`;
   - the `body` of `post_comment`, `open_draft_pr` and approval packages, through template bindings.
 
-  Interpolating a data-only built-in kind renders its canonical human form, which code fixes per kind. Template bindings render prose and never frontmatter, and the formatting built-in `format_template` ([Built-in actions](#built-in-actions)) is the one place that reads artefact data by path, in Jinja's path form ([#1419](https://github.com/mintswarm/mintswarm/issues/1419); planned).
+  Interpolating a data-only built-in kind renders its canonical human form, which code fixes per kind. Template bindings render prose and never frontmatter, and the formatting built-in `format_template` ([Built-in actions](#built-in-actions)) is the one place that reads artefact data by path, in Jinja's path form ([Templates](#templates); planned).
 
 ### 6.10 Room for forks and joins
 
@@ -869,14 +1015,15 @@ The checker is planned, with the language:
   mintswarm-runner tool check pipelines --definitions <dir> --packs <dir>…
   ```
 
-  It runs on a definitions directory and the imported pipeline pack directories, with `--packs` repeatable.
+  It runs on a definitions directory and the imported pipeline pack directories, with `--packs` repeatable. Each pipeline pack directory is laid out as [Location, includes and overrides](#location-includes-and-overrides) states.
 - **The gate.** It backs the `pipelines-check` gate, which builds `mintswarm-runner` and runs the tool on this repository's `.mintswarm/` definitions.
 - **The phases.** Each phase stops with every error it found, and each error names the file, the entry and the call path:
   1. parse every document against the schema, refusing unknown keys;
   2. resolve imports and names, and refuse a missing file or name;
   3. substitute load-time parameters and expand includes, refusing a cycle in the include graph;
   4. type check bindings against declared kinds, including the frontmatter-typed inputs of built-ins; providers against the closed list; cross-run refs against their candidate origins; calls against the built-in signatures; outcome keys against known outcomes; and a human action's `who` against the pinned `tracker.actions` names. Planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), it also checks:
-     - the file position of `format_template`, resolved after parameter substitution ([References](#references)), with each template parsed;
+     - the file position of `format_template`, resolved after parameter substitution ([References](#references)), with each template parsed ([Templates](#templates));
+     - each `format_template` binding's `path:` parsed, for its form only ([Values and paths](#values-and-paths));
      - `set_check_run` names starting `mintswarm/`;
      - `post_review`'s `lines` bound only to the `texts` output of a `format_template` call rendered with `each`;
      - `item` and `index` refused under `with` on a `format_template` call with `each`;
