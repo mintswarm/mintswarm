@@ -25,7 +25,7 @@ export interface RunnerPaths {
 export interface RunnerTimeouts {
   /** For the ready line after a spawn. */
   readonly startTimeoutMs: number;
-  /** For the exit after SIGTERM, and again after SIGKILL. */
+  /** For the exit after SIGTERM, before SIGKILL is sent; the exit after SIGKILL is awaited. */
   readonly stopTimeoutMs: number;
   /** For each lifecycle `Status` call and `runner_status`. */
   readonly statusTimeoutMs: number;
@@ -142,6 +142,10 @@ export class RunnerProcess {
       } else {
         await this.terminate(own);
       }
+      // A shutdown that began while the old daemon stopped or the socket was probed wins.
+      if (this.closing) {
+        return shuttingDown("the runner did not restart");
+      }
       return this.startNow();
     });
   }
@@ -187,6 +191,14 @@ export class RunnerProcess {
     }
   }
 
+  /**
+   * Whether a shutdown has begun. A method, so a check after an `await` reads the flag afresh
+   * rather than a value narrowed before it.
+   */
+  private isClosing(): boolean {
+    return this.closing;
+  }
+
   /** Runs `step` after every lifecycle call before it, refusing it once shutting down. */
   private serialise<T>(
     what: string,
@@ -220,6 +232,10 @@ export class RunnerProcess {
   }
 
   private async startNow(): Promise<DaemonOutcome<StatusAnswer>> {
+    // Checked right before the spawn, so no daemon is spawned once a shutdown has begun.
+    if (this.closing) {
+      return shuttingDown("the runner did not start");
+    }
     if (this.child !== undefined) {
       return this.status();
     }
@@ -257,7 +273,7 @@ export class RunnerProcess {
       }
     }
     const confirmed = await this.callStatus();
-    if (this.closing) {
+    if (this.isClosing()) {
       return shuttingDown("the runner did not start");
     }
     if (!confirmed.ok) {

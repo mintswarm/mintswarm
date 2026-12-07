@@ -6,6 +6,7 @@ import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   alive,
   buildFake,
+  calls,
   FAKE,
   killFakes,
   makeTree,
@@ -108,7 +109,7 @@ describe("the session MCP's daemon lifecycle", () => {
 
   describe("with a daemon this session did not start", () => {
     /** Starts the fake directly in `on`'s runner directory and waits for its ready line. */
-    async function foreignDaemon(on: Tree): Promise<number> {
+    async function foreignDaemon(on: Tree, flags: string[] = []): Promise<number> {
       const child = spawn(
         process.execPath,
         [
@@ -117,6 +118,7 @@ describe("the session MCP's daemon lifecycle", () => {
           join(on.root, "foreign-state"),
           "--fake-version",
           "foreign",
+          ...flags,
           "--work-dir",
           on.runnerDir,
           "run",
@@ -150,6 +152,27 @@ describe("the session MCP's daemon lifecycle", () => {
         expect(mcp.server.runner.pid).toBeUndefined();
         const exited = starts(main);
         expect(exited).toEqual([]);
+      } finally {
+        process.kill(foreign, "SIGKILL");
+      }
+    });
+
+    it("spawns no daemon when a shutdown begins while a restart probes the socket", async () => {
+      const main = await tree();
+      // The foreign daemon never answers Status, so the restart's probe waits for its deadline.
+      const foreign = await foreignDaemon(main, ["--fake-hang-status"]);
+      try {
+        const mcp = await session(main, { statusTimeoutMs: 2_000 });
+        const restarted = mcp.server.runner.restart();
+        const foreignCalls = () =>
+          calls({ ...main, state: join(main.root, "foreign-state") }).length;
+        await until(() => foreignCalls() === 1, 5_000, "the restart's probe");
+        await mcp.server.runner.shutdown();
+        expect(await restarted).toEqual({
+          ok: false,
+          line: "the runner did not restart: the session MCP is shutting down",
+        });
+        expect(mcp.server.runner.pid).toBeUndefined();
       } finally {
         process.kill(foreign, "SIGKILL");
       }
@@ -229,6 +252,25 @@ describe("the session MCP's daemon lifecycle", () => {
     const started = await mcp.call("runner_start");
     expect(started.isError).toBe(true);
     expect(started.text).toMatch(/^the runner did not start: /);
+  });
+
+  it("spawns no daemon when a shutdown begins while a restart stops the old one", async () => {
+    const main = await tree();
+    const mcp = await session(main);
+    expect((await mcp.call("runner_start")).isError).toBe(false);
+    const firstPid = starts(main)[0]?.pid ?? 0;
+
+    const restarted = mcp.server.runner.restart();
+    // The restart has sent SIGTERM to the old daemon and waits for its exit.
+    await Promise.resolve();
+    await mcp.server.runner.shutdown();
+    expect(await restarted).toEqual({
+      ok: false,
+      line: "the runner did not restart: the session MCP is shutting down",
+    });
+    expect(starts(main)).toHaveLength(1);
+    expect(alive(firstPid)).toBe(false);
+    expect(mcp.server.runner.pid).toBeUndefined();
   });
 
   it("refuses lifecycle calls once shut down", async () => {
