@@ -87,6 +87,9 @@ async fn bind(tools: &JobTools, job: &str, step: &str) -> Result<String, Code> {
         .map_err(|status| status.code())
 }
 
+/// The binding metadata of a call: the job's and the step's bytes, each when given.
+type Metadata<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
+
 /// `message` with the metadata `job` and `step` set to the given bytes, each when given.
 fn with_binding<T>(message: T, job: Option<&[u8]>, step: Option<&[u8]>) -> Request<T> {
     let mut request = Request::new(message);
@@ -169,7 +172,7 @@ async fn malformed_or_half_binding_metadata_is_invalid_argument() {
     let tools = &fixture.tools;
     fixture.bind("j-1", "implement").await;
 
-    let cases: [(Option<&[u8]>, Option<&[u8]>); 10] = [
+    let cases: [Metadata<'_>; 10] = [
         (Some(b""), Some(b"implement")),
         (Some(b".x"), Some(b"implement")),
         (Some(b"a/b"), Some(b"implement")),
@@ -423,7 +426,7 @@ async fn bound_recall_reads_at_the_pin_and_unbound_recall_at_the_head() {
     let bound = recalled(tools, "shared", Some("j-1"), Some("implement"))
         .await
         .unwrap();
-    assert_eq!(bound, [first_path.clone()]);
+    assert_eq!(bound, std::slice::from_ref(&first_path));
     let unbound = recalled(tools, "shared", None, None).await.unwrap();
     let unbound: BTreeSet<_> = unbound.into_iter().collect();
     assert_eq!(unbound, BTreeSet::from([first_path, later_path]));
