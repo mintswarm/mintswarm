@@ -140,6 +140,7 @@ fn open_command(
         &labels,
         token.clone(),
         api_base,
+        true,
     ))?;
     runtime
         .block_on(record_opened(
@@ -230,9 +231,9 @@ fn labels(names: Option<&str>) -> Result<Vec<String>, String> {
     Ok(labels)
 }
 
-/// Opens a draft pull request from `head` into `base` of `repo` (`OWNER/NAME`) on the API at
-/// `api_base`, or finds the head's open one, adds `labels` when there are any, and returns its
-/// number.
+/// Opens a pull request from `head` into `base` of `repo` (`OWNER/NAME`) on the API at
+/// `api_base`, as a draft when `draft` is true, or finds the head's open one, adds `labels` when
+/// there are any, and returns its number.
 #[allow(
     clippy::too_many_arguments,
     reason = "each argument is one of the command's flags"
@@ -246,6 +247,7 @@ pub async fn open(
     labels: &[String],
     token: Token,
     api_base: &str,
+    draft: bool,
 ) -> Result<u64, String> {
     let (owner, name) = split_repo(repo)?;
     let limiter = Arc::new(ContentLimiter::new(Clock::system()));
@@ -258,7 +260,7 @@ pub async fn open(
         Some(pull) => pull.number.0,
         None => {
             writes
-                .open(&token, head, base, title, body, true)
+                .open(&token, head, base, title, body, draft)
                 .await
                 .map_err(|e| e.to_string())?
                 .number

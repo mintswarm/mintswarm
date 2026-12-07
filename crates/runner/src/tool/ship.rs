@@ -341,6 +341,7 @@ impl Ship<'_> {
                 &[],
                 token,
                 core.settings.api_base,
+                true,
             ))
             .map_err(|error| Stop::Failed(format!("pr: {error}")))
     }
