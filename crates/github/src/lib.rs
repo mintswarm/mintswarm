@@ -55,6 +55,12 @@
 //! call, once: an attempt that may have landed is answered by a probe of the pull request's
 //! reviews, and the review GitHub made is returned with its id.
 //!
+//! [`PullStateWrites`] closes and reopens a pull request, a reopen GitHub refuses coming back as
+//! [`ReopenOutcome::Refused`]. [`WorkflowRuns`] lists a head commit's workflow runs that wait for
+//! approval as [`WaitingRun`]s and approves one. [`ReviewWrites::dismiss`] dismisses a review with
+//! a message. An approval or a dismissal whose repeat GitHub refuses after an attempt that may
+//! have landed reads the run or the review once to tell whether it is done.
+//!
 //! [`GitHubReads::read_assignees`] and [`GitHubReads::read_assigned_events`] read an issue's
 //! assignees and its [`AssignedEvent`]s, and [`releasable`] names the assignments the plane's own
 //! logins, or the App one of them acts as, made, keeping those a person made.
@@ -86,6 +92,7 @@ mod key_store;
 mod labels;
 mod limit;
 mod merges;
+mod pull_state;
 mod pull_writes;
 mod pulls;
 mod reads;
@@ -100,6 +107,7 @@ pub mod status_page;
 #[cfg(feature = "test-fixtures")]
 pub mod test_fixtures;
 mod token;
+mod workflow_runs;
 mod writes;
 
 pub use assignees::{AssignedEvent, releasable};
@@ -119,6 +127,7 @@ pub use limit::{CONTENT_PER_HOUR, CONTENT_PER_MINUTE, ContentLimiter};
 pub use merges::{MergeClient, MergeError};
 pub use mintswarm_domain::retry::{Exhausted, Failure, RetryPolicy};
 pub use mintswarm_domain::tracker::{KindSource, Kinds};
+pub use pull_state::{PullStateWrites, ReopenOutcome};
 pub use pull_writes::{OpenedPull, PullWriteError, PullWrites};
 pub use pulls::{PullState, PullSummary};
 pub use reads::{
@@ -136,4 +145,5 @@ pub use token::{
     Access, CONNECT_TIMEOUT, Clock, GITHUB_API, Permissions, PermissionsError, REFRESH_MARGIN_SECS,
     REQUEST_TIMEOUT, TokenClient, TokenError,
 };
+pub use workflow_runs::{WaitingRun, WorkflowRuns};
 pub use writes::{IssueWrites, LinkWrite, WriteError};
