@@ -73,7 +73,9 @@ Checks:
   and a row with an unknown key, each refused by rule 5; address replies
   without `responses`, with response `maybe` and `disputed` with a blank
   `detail`, each refused by rule 5; address replies with `responses: []`
-  and a `fixed` response with and without a commit, saved;
+  and a `fixed` response with and without a commit, saved; an external
+  triage reply with `verdict: clean` and `points: []`, saved, and one with
+  `verdict: maybe`, refused by rule 5 with nothing written;
 - every stage definition in .mintswarm/stages/ (README.md excepted) lists
   the `outputs` fragment in its includes and ends with a worked example,
   its last `markdown` fence; the saver accepts every top-level `markdown`
@@ -847,6 +849,8 @@ REVIEW_FINDING = (
 HANDOFF_ROW = 'verification:\n  - {criterion: "<criterion>", evidence: "<test or check>"}\n'
 ADDRESS_FRONTMATTER = '---\nstatus: complete\nartefact: address\nquestions: []\nreason: ""\n'
 ADDRESS_BODY = "---\n# Address round 1: Export reports\n\n1 fixed, 0 disputed, 0 left.\n"
+EXTERNAL_TRIAGE_FRONTMATTER = '---\nstatus: complete\nartefact: external_triage\nquestions: []\nreason: ""\n'
+EXTERNAL_TRIAGE_BODY = "---\n# External triage: Export reports\n\nNothing stands in the way.\n"
 
 
 class ReviewLoop(Harness):
@@ -919,6 +923,23 @@ class ReviewLoop(Harness):
                 proc = self.run_script("--text", str(path), str(self.out))
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(self.saved(), reply[len("````markdown\n") : -len("````\n")])
+
+
+    def external_triage(self, verdict):
+        """An external triage reply with `verdict` and no point."""
+        data = f"verdict: {verdict}\npoints: []\n"
+        return "````markdown\n" + EXTERNAL_TRIAGE_FRONTMATTER + data + EXTERNAL_TRIAGE_BODY + "````\n"
+
+    def test_a_clean_external_triage_is_saved(self):
+        reply = self.external_triage("clean")
+        path = self.reply_file(reply, "external-triage.txt")
+        proc = self.run_script("--text", str(path), str(self.out))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.saved(), reply[len("````markdown\n") : -len("````\n")])
+
+    def test_an_unknown_external_triage_verdict_is_refused(self):
+        path = self.reply_file(self.external_triage("maybe"), "external-triage.txt")
+        self.assert_rejected(self.run_script("--text", str(path), str(self.out)), "rule 5")
 
 
 @unittest.skipIf(RUST, "runs save-output.py itself")
