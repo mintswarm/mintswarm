@@ -1,7 +1,7 @@
 //! Tests of the memory store's clone and of recall: a fixture store repository built with git
-//! plumbing on a `memory` branch, which moves and merges pushed branches, a seeded `FakePlane` in development mode that names it as the
-//! project's memory store through a test-only `file://` remote, a session with it, and a clone
-//! under a temporary runner directory.
+//! plumbing on a `memory` branch, which moves and merges pushed branches, a seeded `FakePlane` in
+//! development mode that names it as the project's memory store through a test-only `file://`
+//! remote, a session with it, and a clone under a temporary runner directory.
 //!
 //! Every wait is bounded by [`BOUND`], which only stops a hung test.
 

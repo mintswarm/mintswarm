@@ -13,9 +13,10 @@
 //! [`save`](crate::memory::save::save): a memory the output check refuses is answered `refused`
 //! with its reason and the failed rule, a saved one `accepted` with its path, and every save
 //! error, a store not on GitHub and a failed push or pull request included, is `UNAVAILABLE`
-//! with the error's own message. A save with no scope is `INVALID_ARGUMENT`. `BindStage` pins a job's first binding to the store's head through
-//! [`JobRecords::bind`], and `EndJob` removes the job's record. Every memory store error is
-//! `UNAVAILABLE` with the error's own message, which never holds a token.
+//! with the error's own message. A save with no scope is `INVALID_ARGUMENT`. `BindStage` pins a
+//! job's first binding to the store's head through [`JobRecords::bind`], and `EndJob` removes the
+//! job's record. Every memory store error is `UNAVAILABLE` with the error's own message, which
+//! never holds a token.
 //!
 //! [`ToolsServer`] binds the socket, removing a stale socket left by a killed daemon, sets its
 //! mode to 0600, serves the service until it is shut down, and removes the socket when it stops.
