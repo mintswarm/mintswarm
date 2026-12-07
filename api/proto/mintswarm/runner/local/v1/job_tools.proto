@@ -56,11 +56,13 @@ service JobToolsService {
   // memory store cannot be read.
   rpc BindStage(BindStageRequest) returns (BindStageResponse);
 
-  // Ends a job, used by `tool job-agent --remove`: deletes its record.
+  // Ends a job, used by `tool job-agent --remove`: deletes its record, an
+  // unreadable one included, and answers OK for a job with no record.
   //
   // Errors: `INVALID_ARGUMENT` for a job id that is not one path component
   // under the `RepoKey` rules; `INTERNAL` when the record file cannot be
-  // removed because of a file error.
+  // removed because of a file error, such as a directory at the record's
+  // path, which is left in place.
   rpc EndJob(EndJobRequest) returns (EndJobResponse);
 
   // Returns the project's repositories from the latest `HelloAccepted`, used
