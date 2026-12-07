@@ -191,6 +191,7 @@ fn join_and_run_leave_home_untouched() {
         "runner.sqlite",
         "blobs",
         "repos",
+        "memory",
         "snapshots",
         "worktrees",
         "tmp",
