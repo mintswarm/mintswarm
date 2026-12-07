@@ -1026,3 +1026,12 @@ terms:
     see: ["credential target", "fence"]
     refs: ["docs/architecture/runner-protocol.md"]
     symbols: ["CredentialBinding"]
+
+  - term: "per-job agent"
+    definition: >-
+      The git-ignored stage agent file .claude/agents/msw-job-<job id>--<step>.md in the main
+      checkout that tool job-agent renders for one job and step, whose inline mcpServers entry
+      launches the job MCP bound to them.
+    kind: "project"
+    see: ["job MCP", "job tools service", "job"]
+    refs: ["docs/architecture/job-tools.md", "https://github.com/mintswarm/mintswarm/issues/1106"]
