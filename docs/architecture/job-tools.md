@@ -7,8 +7,9 @@ The job tools service is the runner's local gRPC service, `JobToolsService` in [
 - [`crates/runner/src/daemon.rs`](../../crates/runner/src/daemon.rs): `start`, which opens the runner directory, the memory store's clone and the job records, binds the socket and serves the service, `Daemon::shutdown`, `SHUTDOWN_GRACE` and `DaemonError`.
 - [`crates/runner/src/daemon/job_tools.rs`](../../crates/runner/src/daemon/job_tools.rs): `JobTools`, the six methods, the binding metadata, and `ToolsServer`, which binds, serves and removes the socket.
 - [`crates/runner/src/daemon/job_records.rs`](../../crates/runner/src/daemon/job_records.rs): `JobRecords`, the job records and their lock.
+- [`crates/runner/src/memory/save.rs`](../../crates/runner/src/memory/save.rs): `save`, the save path, and `PullRequestHost`, where its pull requests are opened.
 - [`crates/runner/src/main.rs`](../../crates/runner/src/main.rs): `run`, which stops the daemon on SIGINT and SIGTERM.
-- [`crates/runner/src/daemon/job_tools/tests/mod.rs`](../../crates/runner/src/daemon/job_tools/tests/mod.rs) and [`crates/runner/tests/daemon.rs`](../../crates/runner/tests/daemon.rs): the tests, in-crate against a fixture memory store, and over the socket and through the binary.
+- [`crates/runner/src/daemon/job_tools/tests/mod.rs`](../../crates/runner/src/daemon/job_tools/tests/mod.rs), [`crates/runner/src/daemon/job_tools/tests/save.rs`](../../crates/runner/src/daemon/job_tools/tests/save.rs) and [`crates/runner/tests/daemon.rs`](../../crates/runner/tests/daemon.rs): the tests, in-crate against a fixture memory store, a fake plane and a scripted GitHub responder, and over the socket and through the binary.
 
 ## The socket
 
@@ -60,7 +61,7 @@ A job record is the file `run/jobs/<job id>.json`, held from the job's first `Bi
 
 ## The directory lock
 
-The daemon's local store holds the runner directory's lock. The daemon, the service, the job records and every blocking task they start hold a share of it, so the lock outlives every handler and every blocking task except a memory store fetch. That fetch runs in the memory store clone's own blocking task, which holds no share; the clone's own fetch lock and git's lock files guard it. When a blocking task outlives the shutdown grace, the lock is released at process exit.
+The daemon's local store holds the runner directory's lock. The daemon, the service, the job records and every blocking task they start hold a share of it, a save's commit and bundle task and its push task included, so the lock outlives every handler and every blocking task except a memory store fetch. That fetch runs in the memory store clone's own blocking task, which holds no share; the clone's own fetch lock and git's lock files guard it. When a blocking task outlives the shutdown grace, the lock is released at process exit.
 
 ## The memory layout
 
@@ -68,9 +69,26 @@ A memory's file, its scope's path under `memories/` and its reader and writer ar
 
 Every memory store error, whether the session has no facts, the project has no memory store, no credential is given, or git fails, is answered `UNAVAILABLE` with the error's own message, which never holds a token.
 
+## The save path
+
+`SaveMemory` saves one memory as one pull request on the memory store, in [`crates/runner/src/memory/save.rs`](../../crates/runner/src/memory/save.rs):
+
+1. **Build.** The memory is built with its provenance (the job, the step and the job's memory pin for a bound call, `session` for an unbound one) and `created`, the save time in whole seconds as RFC 3339 UTC, such as `2026-12-07T10:00:00Z`. The file's text is the memory layout's writer's. Its path is the scope's directory and `<title slug>-<12 hex>.md`, where the 12 hex are the first 12 of the text's sha256, so two saves of one title never share a path.
+2. **Check.** The memory output check runs on the memory at that path. A refused memory is answered `refused` with its reason and the failed rule, such as `format: title-empty`, before any credential request or git command, so no branch, push or pull request is made.
+3. **Host.** The pull request is opened on GitHub's API for the repository the memory store's remote names. A store whose remote is not on GitHub is answered `UNAVAILABLE` before any credential request.
+4. **Base.** The clone fetches the store's branch with a `fetch` credential on `memory_store`. The branch's head at that moment is the commit's base, never a job's memory pin.
+5. **Commit and bundle.** Under the clone's save lock, one blocking task commits the one file on that head, as the fixed author and committer `mintswarm-runner <mintswarm-runner@noreply.invalid>` with the message `Add memory <path>`. It then points `refs/heads/mintswarm/memory-<12 hex>`, with the same 12 hex as the path, at the commit, writes `git -c pack.threads=1 bundle create` of that ref less the base into a temporary directory outside the store, takes the file's sha256, and deletes the ref again, also when the bundle fails. A ref a killed daemon left there is overwritten. The single-threaded pack and the neutral git environment, with no user or system config, make the bundle's bytes the same for the same store, and the lock keeps two saves from sharing the ref.
+6. **Push.** The branch is pushed with no lease and no force, with a `push` credential on `memory_store` whose binding carries the branch, the commit, no expected remote head (the branch is new) and the bundle's lowercase sha256.
+7. **Pull request.** With an `open_pull_request` credential on `memory_store` for the branch, the store's branch and the commit, one ready pull request (not a draft) is opened from the branch into the store's branch. Its title is the memory's title, and its body names the path, `applies_when`, the provenance and `created`. It has no labels. A pull request already open from the branch is found and not opened again.
+8. **Answer.** The clone's log gets one line with the path, the file's sha256, the branch and the pull request's number, and the call is answered `accepted` with the path.
+
+Every failure after a successful push, a denied or malformed `open_pull_request` credential, a lost session and a failed GitHub call included, is answered `UNAVAILABLE` with a message that names the pushed branch and says no pull request is open, and is logged with the branch. The branch is left on the remote; merging, judging and cleaning up memory branches are the memory store's own work ([#694](https://github.com/mintswarm/mintswarm/issues/694)). A failure before the push, at the fetch, the commit, the bundle, the push credential or the push itself, is `UNAVAILABLE` too, and leaves nothing on the remote.
+
+**Where tokens go.** Each token comes from the plane for one intention and lives only as long as its step. The fetch and push tokens reach git only through `MSW_TOKEN` in its environment, read by the inline credential helper; they are never on argv, in a URL or in git config. The pull request token reaches GitHub only in the authorisation header. No error, log line or `Debug` output holds a credential or a token.
+
 ## The methods
 
-**`SaveMemory`** saves one memory as one pull request on the memory store, used by both MCPs. The memory output check runs first, and a memory that fails it is answered `refused` with its reason. A bound call records the job, its step and its memory pin as the memory's provenance, and an unbound call records `session`. Errors: `INVALID_ARGUMENT`, `FAILED_PRECONDITION` and `INTERNAL` for the binding metadata and the job's record; `UNAVAILABLE` when the memory store cannot be reached or no credential can be had. The save path is planned ([#1395](https://github.com/mintswarm/mintswarm/issues/1395)); until then `SaveMemory` checks the binding as above and then answers `UNIMPLEMENTED`.
+**`SaveMemory`** saves one memory as one pull request on the memory store, used by both MCPs, as [the save path](#the-save-path) says. The memory output check runs first, and a memory that fails it is answered `refused` with its reason. A bound call records the job, its step and its memory pin as the memory's provenance, and an unbound call records `session`. An accepted save is answered with the memory's path. Errors: `INVALID_ARGUMENT` for a save without a scope or with a scope that has none of its fields set; `INVALID_ARGUMENT`, `FAILED_PRECONDITION` and `INTERNAL` for the binding metadata and the job's record; `UNAVAILABLE` when the memory store cannot be reached or is not on GitHub, no credential can be had, or the push or the pull request fails.
 
 **`Recall`** searches the saved memories, used by both MCPs. A bound call reads at the job's memory pin, so it never returns a memory committed after the job's first binding. An unbound call fetches the memory store and reads at its head. The scopes narrow the search, and no scopes means every scope. A limit of 0 means 5. Each match carries the memory's path, title, `applies_when` (empty when the memory has none), scope, the file's full text and its sha256. Errors: `INVALID_ARGUMENT` for a limit above 20 or a scope with none of its fields set; `INVALID_ARGUMENT`, `FAILED_PRECONDITION` and `INTERNAL` for the binding metadata and the job's record; `UNAVAILABLE` when the memory store cannot be fetched or read.
 

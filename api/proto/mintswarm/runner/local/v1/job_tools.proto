@@ -31,9 +31,13 @@ service JobToolsService {
   // a memory that fails it is answered `refused` with its reason, not with an
   // error status.
   //
-  // Errors: `INVALID_ARGUMENT`, `FAILED_PRECONDITION` and `INTERNAL` for the
-  // binding metadata and the job's record, as the service says; `UNAVAILABLE`
-  // when the memory store cannot be reached or no credential can be had.
+  // Errors: `INVALID_ARGUMENT` for a save without a scope or with a scope
+  // that has none of its fields set; `INVALID_ARGUMENT`,
+  // `FAILED_PRECONDITION` and `INTERNAL` for the binding metadata and the
+  // job's record, as the service says; `UNAVAILABLE` when the memory store
+  // cannot be reached, is not on GitHub, or no credential can be had, and
+  // when the push or the pull request fails. A failure after the push names
+  // the pushed branch, which no pull request proposes.
   rpc SaveMemory(SaveMemoryRequest) returns (SaveMemoryResponse);
 
   // Searches the saved memories, used by both MCPs: at the job's memory pin
