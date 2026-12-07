@@ -89,12 +89,14 @@ fn fast() -> Backoff {
     Backoff::new(Duration::from_millis(20), Duration::from_millis(100))
 }
 
-/// Held while a test opens a runner directory's store, in `claim` or in a daemon's start.
+/// Held while a test opens a runner directory's store, in `claim` or in a daemon's start, and
+/// while it spawns the binary.
 ///
-/// The daemon's start runs git, which the runner starts with fork and exec, and a child between
-/// the two holds a copy of every descriptor of this process, the store locks of the other tests
-/// included. A test that closed its directory's lock in `claim` and takes it again in `start`
-/// would find it held by such a child; one start or claim at a time keeps the tests apart.
+/// The daemon's start runs git, which the runner starts with fork and exec, and the tests spawn
+/// the binary. A child between fork and exec holds a copy of every descriptor of this process,
+/// the store locks of the other tests included. A test that closed its directory's lock in
+/// `claim` and takes it again in `start` would find it held by such a child; one claim, start or
+/// spawn at a time keeps the tests apart.
 static OPENING: Mutex<()> = Mutex::new(());
 
 /// Holds [`OPENING`].
@@ -224,14 +226,17 @@ impl Drop for Running {
 async fn the_binary_run_connects_to_the_plane_in_runner_yaml() {
     let plane = seeded().start().await.unwrap();
     let (_tmp, dir) = runner_dir(plane.url());
-    let mut child = Command::new(BIN)
-        .arg("run")
-        .current_dir(&dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = {
+        let _opening = opening();
+        Command::new(BIN)
+            .arg("run")
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
     let stderr = child.stderr.take().unwrap();
     let _running = Running(Some(child));
     let expected = format!("mintswarm-runner: connected to {}", plane.url());
@@ -608,14 +613,17 @@ async fn the_binary_removes_the_socket_on_sigint_and_sigterm_and_exits_cleanly()
     for signal in [Signal::INT, Signal::TERM] {
         let (_tmp, dir) = runner_dir(plane.url());
         let socket = dir.join(runner_dir::TOOLS_SOCKET);
-        let mut child = Command::new(BIN)
-            .arg("run")
-            .current_dir(&dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = {
+            let _opening = opening();
+            Command::new(BIN)
+                .arg("run")
+                .current_dir(&dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
         let stderr = child.stderr.take().unwrap();
         let mut running = Running(Some(child));
         let ready = format!("mintswarm-runner: running in {}", dir.display());
