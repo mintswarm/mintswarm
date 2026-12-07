@@ -107,9 +107,11 @@ The job MCP, `mintswarm-job`, gives one stage of one job the memory tools `save_
 - [`src/main.ts`](../../mcp/packages/job-mcp/src/main.ts): the launch flags, and the server on stdio.
 - [`src/server.ts`](../../mcp/packages/job-mcp/src/server.ts): the server and its `tools/list` and `tools/call` handlers.
 - [`src/tools.ts`](../../mcp/packages/job-mcp/src/tools.ts): the two tools' descriptions and argument schemas, and their scopes and results.
-- [`src/daemon.ts`](../../mcp/packages/job-mcp/src/daemon.ts): one call to the daemon, over a connection of its own.
+- [`src/daemon.ts`](../../mcp/packages/job-mcp/src/daemon.ts): one call to the daemon, over a connection of its own, bound to a job or, for the session MCP, unbound.
 - [`src/errors.ts`](../../mcp/packages/job-mcp/src/errors.ts): the error lines.
 - [`tests/`](../../mcp/packages/job-mcp/tests/): the server's tests against a scripted `JobToolsService`, and the interop test against the Rust stub. Both run in the `job-mcp-interop` gate.
+
+The package exports `./daemon`, `./errors`, `./tools` and `./server` to the session MCP, which imports its daemon call, its error lines, its tool schemas and its `save_memory` and `recall` handlers.
 
 **Launch.** The per-job agent file that `tool job-agent` renders, which is planned ([#1399](https://github.com/mintswarm/mintswarm/issues/1399)), starts it as:
 
@@ -145,3 +147,37 @@ Each of `--job`, `--step` and `--socket` is required and must not be empty. A mi
 Only a status the daemon sent gives the daemon's lines: Connect for Node marks such an error as a wire error. A connection that fails is told apart by the error on the call's own socket, `ENOENT`, `ECONNREFUSED` or `ENOTSOCK` meaning the runner is not running, so a connection failure never gives the plane line.
 
 **Containment.** The job MCP only connects to a running daemon: it never starts `mintswarm-runner` or any other process. It reads no environment variable and no file, and holds no credential; its only inputs are its three flags and the daemon's answers, and its only connection is the socket.
+
+## The session MCP
+
+The session MCP gives the dogfood session the runner daemon it owns: it starts, stops and restarts it, reports its status, serves the project's facts, and makes the job MCP's `save_memory` and `recall` calls with no job bound. It is a stdio MCP server in `mcp/packages/session-mcp/`, bundled by its `build.mjs` to `build/mcp/session-mcp/index.mjs`. The session plugin declares it as `mintswarm-session`, which is planned ([#1368](https://github.com/mintswarm/mintswarm/issues/1368)). The design is [#1106](https://github.com/mintswarm/mintswarm/issues/1106).
+
+- [`src/main.ts`](../../mcp/packages/session-mcp/src/main.ts): the paths from the working directory, the guard, the server on stdio, and the shutdown on stdin close, signals and exit.
+- [`src/guard.ts`](../../mcp/packages/session-mcp/src/guard.ts): the main working tree check.
+- [`src/runner.ts`](../../mcp/packages/session-mcp/src/runner.ts): the daemon's lifecycle.
+- [`src/server.ts`](../../mcp/packages/session-mcp/src/server.ts): the server and its `tools/list` and `tools/call` handlers.
+- [`src/tools.ts`](../../mcp/packages/session-mcp/src/tools.ts): the seven tools' descriptions and argument schemas.
+- [`tests/`](../../mcp/packages/session-mcp/tests/): the tests against a fake `mintswarm-runner` that serves a scripted `JobToolsService`. They run in the `typescript-test` gate.
+
+**Launch.** It takes no flags. It is started in the session's project directory, and reads everything from that working directory: the binary `build/target/debug/mintswarm-runner`, resolved again on every start, the runner directory `build/runner/`, and the socket `build/runner/run/tools.sock`.
+
+**The guard.** It works only in the main working tree of a mintswarm checkout: `.git` must be a directory and `.mintswarm/dogfood/project-setup.yaml` a regular file, each checked with `lstat`, so a link to either fails. A job worktree fails, its `.git` being a file. Where the guard fails, the server starts no daemon, still lists its seven tools, and answers every call with `isError` and `the session MCP works only in the main working tree of a mintswarm checkout: <what failed>`.
+
+**The tools.** The lifecycle tools and `project_facts` take no arguments, and an argument is refused. `runner_start`, `runner_restart` and `runner_status` answer one JSON object: `runner_version`, `plane_connection` (`connected`, `disconnected` or `unspecified`) and `started_by_this_session`.
+
+- **`runner_start`:** spawns `mintswarm-runner --work-dir build/runner run` in the checkout's root and answers its status. When this session's daemon already runs, it answers its status without a spawn.
+- **`runner_stop`:** stops this session's daemon and answers `stopped`.
+- **`runner_restart`:** stops this session's daemon, if one runs, and starts the binary again, so a rebuilt runner runs.
+- **`runner_status`:** the status of whatever daemon answers on the socket.
+- **`project_facts`:** one unbound `ProjectFacts` call, answered as one JSON object that mirrors `ProjectFactsResponse`: `{"repositories": [{"repo_key", "owner_name", "work_branch"}, …]}`, with `[]` when there are none. Until the daemon has a `HelloAccepted` it is the error `the runner is not connected to the plane: …`.
+- **`save_memory`** and **`recall`:** the job MCP's tools, with its descriptions, schemas and answers, called unbound: no `x-mintswarm-job` or `x-mintswarm-step` is sent, so a saved memory records `session` as its provenance and a recall reads the store's head.
+
+**The daemon's lifecycle.** The daemon is a child of the server, which acts only on its own child: the runner records no pid. `runner_start`, `runner_stop` and `runner_restart` run one at a time.
+
+- **Start.** The child's stdin and stdout are ignored, and each line of its stderr is forwarded to the server's stderr. The start waits up to 30 s for the daemon's `mintswarm-runner: running in <dir>` line, then confirms with one `Status` call. A child that exits first answers `the runner did not start: <its last stderr line>`: for a runner directory another runner holds, the runner's lock line, and for a directory not joined yet, the runner's own refusal. No ready line within 30 s stops the child and answers `the runner did not start: no ready line within 30 s`; a failed confirm stops it and answers its line.
+- **Stop.** SIGTERM, then SIGKILL when the child is still alive after 15 s, which covers the daemon's own 5 s of grace and its runtime's 5 s shutdown timeout. A `Status` call that still answers afterwards is the error `the runner did not stop: another daemon answers on the socket`.
+- **A daemon this session did not start.** `runner_stop` and `runner_restart` refuse it with `the running daemon was not started by this session`; `runner_start` spawns anyway, and the other daemon's lock makes the child exit with the lock line, which is the refusal.
+- **Status calls.** Every `Status` call the lifecycle and `runner_status` make has a 2 s deadline; one that runs out answers `the runner failed: DEADLINE_EXCEEDED: …`.
+- **Shutdown.** When stdin closes, on SIGTERM, SIGINT or SIGHUP, the server stops its child, even one still waiting for its ready line, with SIGTERM and then SIGKILL after 15 s, and exits: with 0 for stdin, and with 128 plus the signal's number for a signal. The shutdown runs once, whichever comes first; it refuses every pending and later lifecycle call, which answers `<what failed>: the session MCP is shutting down`, and makes no `Status` call. On any other exit, the child gets SIGTERM. A server killed with SIGKILL leaves its daemon running, holding the runner directory's lock, until it is stopped by hand.
+
+**Errors.** The session MCP answers with the job MCP's error lines, from the same mapping, plus the guard, start and stop lines above. Its wording is shared: `UNAVAILABLE` from any call reads `the runner is not connected to the plane`, and the `FAILED_PRECONDITION` line names `tool job-agent`, which an unbound call does not meet.

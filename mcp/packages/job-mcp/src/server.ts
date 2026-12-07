@@ -18,30 +18,35 @@ import {
   type ToolName,
 } from "./tools.js";
 
-/** The binding of a job MCP and the daemon's socket it calls. */
-export interface ServerOptions {
-  readonly binding: Binding;
+/** The daemon's socket a call goes to, with its binding, or null for an unbound call. */
+export interface DaemonTarget {
+  readonly binding: Binding | null;
   readonly socket: string;
 }
 
+/** The binding of a job MCP and the daemon's socket it calls. */
+export interface ServerOptions extends DaemonTarget {
+  readonly binding: Binding;
+}
+
 /** A successful result of one text block. */
-function textResult(text: string): CallToolResult {
+export function textResult(text: string): CallToolResult {
   return { content: [{ type: "text", text }] };
 }
 
 /** A failed result: one `isError` line. */
-function failedResult(line: string): CallToolResult {
+export function failedResult(line: string): CallToolResult {
   return { content: [{ type: "text", text: line }], isError: true };
 }
 
-/** Runs `save_memory` with arguments not yet checked. */
-async function saveMemory(options: ServerOptions, raw: unknown): Promise<CallToolResult> {
+/** Runs `save_memory` against `target` with arguments not yet checked. */
+export async function saveMemory(target: DaemonTarget, raw: unknown): Promise<CallToolResult> {
   const parsed = saveMemoryArgs.safeParse(raw);
   if (!parsed.success) {
     return failedResult(errorLine({ kind: "arguments", issues: parsed.error.issues }));
   }
   const args = parsed.data;
-  const outcome = await callDaemon(options.binding, options.socket, (client) =>
+  const outcome = await callDaemon(target.binding, target.socket, (client) =>
     client.saveMemory({
       title: args.title,
       appliesWhen: args.applies_when,
@@ -77,14 +82,14 @@ async function saveMemory(options: ServerOptions, raw: unknown): Promise<CallToo
   }
 }
 
-/** Runs `recall` with arguments not yet checked. */
-async function recall(options: ServerOptions, raw: unknown): Promise<CallToolResult> {
+/** Runs `recall` against `target` with arguments not yet checked. */
+export async function recall(target: DaemonTarget, raw: unknown): Promise<CallToolResult> {
   const parsed = recallArgs.safeParse(raw);
   if (!parsed.success) {
     return failedResult(errorLine({ kind: "arguments", issues: parsed.error.issues }));
   }
   const args = parsed.data;
-  const outcome = await callDaemon(options.binding, options.socket, (client) =>
+  const outcome = await callDaemon(target.binding, target.socket, (client) =>
     client.recall({
       query: args.query,
       scopes: (args.scopes ?? []).map(toMemoryScope),
