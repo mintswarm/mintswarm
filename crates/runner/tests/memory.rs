@@ -448,6 +448,9 @@ fn absolute_path() {
         "//home/x",
         "\\\\Users\\\\x",
         "file:///Users/x",
+        "file://localhost/Users/x",
+        "FILE://host/x",
+        "\\\\server\\share",
         "/usr/bin/env python3",
         "/bin/sh -c",
         "see (/docs/a)",
@@ -480,6 +483,11 @@ fn absolute_path() {
         "/dev/null; then",
         "/dev/null: the sink!",
         "./relative/x and ../up/x",
+        "crates/**/tests and src/**/mod.rs",
+        "<details>x</details> and <my-tag>y</my-tag>",
+        "café/menu",
+        "the regex `\\\\d+` and `\\\\n`",
+        "profile://host/x",
     ] {
         let mut memory = clean_memory(Scope::Project);
         memory.body = format!("{text}\n");

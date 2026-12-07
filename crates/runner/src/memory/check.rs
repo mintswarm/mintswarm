@@ -277,9 +277,10 @@ fn is_drive_path(bytes: &[u8]) -> bool {
 }
 
 /// Whether `text` holds an absolute path in free text, starting where [`path_may_start`]
-/// holds: `~/`, a run of `/` or a run of at least two `\`, each followed by a name, or a drive
-/// letter path. `//` right after `:` opens a URL's host and is not a path. Only [`NULL_DEVICE`],
-/// as a whole path, is exempt: a memory may end up on a public branch.
+/// holds: `~/` or a run of `/`, each followed by a name, a UNC path, a drive letter path, or a
+/// `file:` URL whatever its host. Any other `//` right after `:` opens a URL's host and is not a
+/// path, and neither is the `/` of a closing tag such as `</details>`. Only [`NULL_DEVICE`], as
+/// a whole path, is exempt: a memory may end up on a public branch.
 fn has_absolute_path(text: &str) -> bool {
     let bytes = text.as_bytes();
     (0..bytes.len()).any(|at| {
@@ -289,29 +290,63 @@ fn has_absolute_path(text: &str) -> bool {
         let rest = &bytes[at..];
         match rest {
             [b'~', b'/', next, ..] => is_name_byte(*next),
-            [b'/', b'/', next, ..] if at > 0 && bytes[at - 1] == b':' && *next != b'/' => false,
+            [b'/', b'/', next, ..] if at > 0 && bytes[at - 1] == b':' && *next != b'/' => {
+                is_file_scheme(bytes, at - 1)
+            }
+            [b'/', ..] if at > 0 && bytes[at - 1] == b'<' && is_closing_tag(&rest[1..]) => false,
             [b'/', ..] => {
                 let root = run_len(rest, 0, |byte| byte == b'/');
                 rest.get(root).is_some_and(|&next| is_name_byte(next)) && !is_null_device(rest)
             }
-            [b'\\', b'\\', ..] => {
-                let root = run_len(rest, 0, |byte| byte == b'\\');
-                rest.get(root).is_some_and(|&next| is_name_byte(next))
-            }
+            [b'\\', b'\\', ..] => is_unc_path(rest),
             _ => is_drive_path(rest),
         }
     })
 }
 
 /// Whether a path may start at `at` in `bytes`: at the start, or after a byte that cannot be part
-/// of a name or a relative path, that is anything but an ASCII letter, digit, `_`, `.`, `-` or
-/// `/`. So `and/or`, `2026/12/07` and `./x` hold no absolute path, while `HOME:/Users`,
-/// `2>/home` and `x;/home` do.
+/// of a name, a glob or a relative path, that is anything but an ASCII letter, digit, `_`, `.`,
+/// `-`, `/`, `*` or a byte of a non-ASCII character. So `and/or`, `2026/12/07`, `./x`,
+/// `crates/**/tests` and `café/menu` hold no absolute path, while `HOME:/Users`, `2>/home` and
+/// `x;/home` do.
 fn path_may_start(bytes: &[u8], at: usize) -> bool {
     at == 0 || {
         let before = bytes[at - 1];
-        !(before.is_ascii_alphanumeric() || matches!(before, b'_' | b'.' | b'-' | b'/'))
+        !(is_name_byte(before) || matches!(before, b'/' | b'*'))
     }
+}
+
+/// Whether the `:` at `colon` in `bytes` ends the scheme `file`, in any case, which itself starts
+/// where a path may start.
+fn is_file_scheme(bytes: &[u8], colon: usize) -> bool {
+    const FILE: &[u8] = b"file";
+    colon >= FILE.len()
+        && bytes[colon - FILE.len()..colon].eq_ignore_ascii_case(FILE)
+        && path_may_start(bytes, colon - FILE.len())
+}
+
+/// Whether `after_slash`, the bytes after the `/` of a `</`, goes on with a tag name of ASCII
+/// letters, digits, `-`, `.` and `:` that starts with a letter, then `>`.
+fn is_closing_tag(after_slash: &[u8]) -> bool {
+    let name = run_len(after_slash, 0, |byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b':')
+    });
+    after_slash.first().is_some_and(u8::is_ascii_alphabetic) && after_slash.get(name) == Some(&b'>')
+}
+
+/// Whether `rest` starts with a UNC path: two `\`, a name, one or more `\`, then a name, as in
+/// `\\server\share`. An escape written in code, such as `\\d+` or `\\n`, is not one.
+fn is_unc_path(rest: &[u8]) -> bool {
+    let Some(after_root) = rest.strip_prefix(b"\\\\") else {
+        return false;
+    };
+    let server = run_len(after_root, 0, is_name_byte);
+    let gap = run_len(after_root, server, |byte| byte == b'\\');
+    server > 0
+        && gap > 0
+        && after_root
+            .get(server + gap)
+            .is_some_and(|&byte| is_name_byte(byte))
 }
 
 /// Whether `byte` can be part of a file name: an ASCII letter, digit, `_`, `-`, `.`, or a byte of
