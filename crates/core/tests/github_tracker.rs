@@ -209,7 +209,10 @@ fn tracker_with(
             base,
             "acme",
             "widgets",
-            Kinds::issue_types([(IssueType::Implementation, "Task".to_owned())]),
+            Kinds::issue_types([
+                (IssueType::Implementation, "Task".to_owned()),
+                (IssueType::Plan, "Epic".to_owned()),
+            ]),
             vec![Login("maintainer".into())],
             Login(BOT.into()),
         )
@@ -481,10 +484,6 @@ async fn unsupported_operations_send_nothing() {
             .map(|_| ())
             .unwrap_err(),
         tracker
-            .set_issue_type(ISSUE, IssueType::Plan)
-            .await
-            .unwrap_err(),
-        tracker
             .link_dependency(ISSUE, IssueNumber(8))
             .await
             .unwrap_err(),
@@ -498,12 +497,82 @@ async fn unsupported_operations_send_nothing() {
         .collect();
     assert_eq!(
         operations,
-        [
-            "fetch_ready",
-            "create_sub_item",
-            "set_issue_type",
-            "link_dependency"
-        ]
+        ["fetch_ready", "create_sub_item", "link_dependency"]
+    );
+    assert!(responder.requests().is_empty());
+}
+
+/// Issue 7 as GitHub answers a type change, typed `name`, or untyped for `None`.
+fn retyped(name: Option<&str>) -> String {
+    let mut issue: Value = serde_json::from_str(ISSUE_JSON).unwrap();
+    issue["type"] = name.map_or(
+        Value::Null,
+        |name| serde_json::json!({ "id": 22, "name": name }),
+    );
+    issue.to_string()
+}
+
+#[tokio::test]
+async fn set_issue_type_patches_the_mapped_type_name_and_checks_it() {
+    let responder = Responder::start().await;
+    responder.reply(200, retyped(Some("Epic")));
+    let (tracker, asked) = recording_tracker(&responder);
+    tracker
+        .set_issue_type(ISSUE, IssueType::Plan)
+        .await
+        .unwrap();
+    let requests = responder.requests();
+    assert_eq!(summary(&requests), ["PATCH /repos/acme/widgets/issues/7"]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&requests[0].body).unwrap(),
+        serde_json::json!({ "type": "Epic" })
+    );
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [GitHubTracker::<FixedTokens>::permissions()]
+    );
+}
+
+#[tokio::test]
+async fn a_mismatched_type_reply_is_type_not_set() {
+    let responder = Responder::start().await;
+    responder.reply(200, retyped(Some("Task")));
+    responder.reply(200, retyped(None));
+    let tracker = tracker(&responder);
+    for found in [Some("Task"), None] {
+        let error = tracker
+            .set_issue_type(ISSUE, IssueType::Plan)
+            .await
+            .unwrap_err();
+        match error {
+            GitHubTrackerError::TypeNotSet {
+                expected,
+                found: reported,
+            } => {
+                assert_eq!(expected, "Epic");
+                assert_eq!(reported.as_deref(), found);
+            }
+            other => panic!("not a type left unset: {other:?}"),
+        }
+    }
+    assert_eq!(responder.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn an_unmapped_kind_sends_nothing() {
+    let responder = Responder::start().await;
+    let error = tracker(&responder)
+        .set_issue_type(ISSUE, IssueType::Design)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            GitHubTrackerError::KindNotMapped {
+                kind: IssueType::Design
+            }
+        ),
+        "{error:?}"
     );
     assert!(responder.requests().is_empty());
 }

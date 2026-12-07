@@ -11,6 +11,14 @@
 //! wrote it. [`KeeperClient::read_file_at`] is the shared base-ref reader: a file's text at a
 //! commit, read through the tracker and never from a worktree.
 //!
+//! [`KeeperLocations`] serves the client's repository to the config loaders as a
+//! [`LocationReader`] over [`KeeperClient::read_file_at`], one load at a time, so a tracker's
+//! mapping is read at a base commit through the same reader.
+//!
+//! For a re-classification, [`KeeperClient::read_issue_type`] reads an issue's GitHub type,
+//! [`KeeperClient::set_issue_type`] sets it and checks GitHub's answer, and
+//! [`KeeperClient::find_marked_comment`] finds a comment holding a marker.
+//!
 //! For the waits on an issue's owner, [`KeeperClient::read_issue`] reads an issue, and the client
 //! is a tracker: [`Collaborators`] for the owner walk and [`Assignments`] for the assignment and
 //! its release, through the same GitHub helpers as the plane's tracker. Its own logins, whose
@@ -18,10 +26,12 @@
 //! config that loads.
 
 use std::ffi::OsString;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use mintswarm_config::LocationReader;
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{IssueNumber, RevId};
+use mintswarm_domain::project::Location;
 use mintswarm_domain::tracker::{
     AssignmentReason, Assignments, Collaborators, Comment, Issue, Login, ParentIssue, RepoRole,
     TrackerBase,
@@ -34,7 +44,9 @@ use mintswarm_github::{
 };
 
 use crate::mint::{MintError, MintSource, keeper_token_client};
-use crate::tracker::github::{GitHubTrackerError, assign_missing, comment_key, release_own};
+use crate::tracker::github::{
+    GitHubTrackerError, assign_missing, comment_key, release_own, write_issue_type,
+};
 use crate::watch::bee_configs;
 
 /// Why the keeper could not post or read. No variant carries a token.
@@ -263,6 +275,50 @@ impl KeeperClient {
         Ok(read.issue)
     }
 
+    /// The name of `issue`'s GitHub type as GitHub gives it, read as the keeper with a token for
+    /// [`write_permissions`](Self::write_permissions); `None` when the issue has no type.
+    pub async fn read_issue_type(&self, issue: IssueNumber) -> Result<Option<String>, KeeperError> {
+        let token = self.write_token().await?;
+        let reply = self
+            .reads
+            .read_issue_reply(&token, issue)
+            .await
+            .map_err(GitHubTrackerError::from)?;
+        Ok(reply
+            .get("type")
+            .and_then(|kind| kind.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned))
+    }
+
+    /// Sets `issue`'s GitHub type to the type named `name` as the keeper, and checks GitHub's
+    /// answer names it: one that names another type, or none, is
+    /// [`GitHubTrackerError::TypeNotSet`].
+    pub async fn set_issue_type(&self, issue: IssueNumber, name: &str) -> Result<(), KeeperError> {
+        let token = self.write_token().await?;
+        Ok(write_issue_type(&self.writes, &token, issue, name).await?)
+    }
+
+    /// The first of `issue`'s comments, by any author, whose body holds `marker`; `None` when
+    /// none does. Every comment is read, as the issue read pages them; a list longer than the
+    /// read's page limit is a [`KeeperError::Tracker`].
+    pub async fn find_marked_comment(
+        &self,
+        issue: IssueNumber,
+        marker: &str,
+    ) -> Result<Option<Comment>, KeeperError> {
+        let token = self.write_token().await?;
+        let read = self
+            .reads
+            .read_issue(&token, issue, None)
+            .await
+            .map_err(GitHubTrackerError::from)?;
+        Ok(read
+            .comments
+            .into_iter()
+            .find(|comment| comment.body.contains(marker)))
+    }
+
     /// A keeper token for [`write_permissions`](Self::write_permissions).
     async fn write_token(&self) -> Result<Token, KeeperError> {
         self.token(&Self::write_permissions()).await
@@ -274,6 +330,79 @@ impl KeeperClient {
             .token(&self.owner, &self.repo, permissions)
             .await
             .map_err(|error| KeeperError::Mint(error.into()))
+    }
+}
+
+/// The keeper's repository as a [`LocationReader`], built for one load: each read goes through
+/// [`KeeperClient::read_file_at`].
+///
+/// A location in another repository is [`RepoReadError::OutOfRepository`], and nothing is sent.
+/// A [`KeeperError::Read`] is passed through as the read's error. Any other [`KeeperError`], such
+/// as a refused mint or a commit GitHub does not show, cannot be told as a read error: the first
+/// is kept, the read fails with [`RepoReadError::Unexpected`], and
+/// [`into_error`](Self::into_error) gives it after the load.
+#[derive(Debug)]
+pub struct KeeperLocations<'a> {
+    keeper: &'a KeeperClient,
+    error: FirstError,
+}
+
+impl<'a> KeeperLocations<'a> {
+    /// A reader over `keeper`'s repository, holding no error.
+    pub fn new(keeper: &'a KeeperClient) -> Self {
+        Self {
+            keeper,
+            error: FirstError::default(),
+        }
+    }
+
+    /// The first keeper error a read kept, if any.
+    pub fn into_error(self) -> Option<KeeperError> {
+        self.error.into_inner()
+    }
+}
+
+impl LocationReader for KeeperLocations<'_> {
+    async fn read(
+        &self,
+        location: &Location,
+        commit: &RevId,
+        path: &RepoPath,
+    ) -> Result<Option<Vec<u8>>, RepoReadError> {
+        if !in_repository(location, &self.keeper.owner, &self.keeper.repo) {
+            return Err(RepoReadError::OutOfRepository);
+        }
+        match self.keeper.read_file_at(commit, path).await {
+            Ok(text) => Ok(text.map(String::into_bytes)),
+            Err(KeeperError::Read(error)) => Err(error),
+            Err(error) => Err(self.error.keep(error)),
+        }
+    }
+}
+
+/// Whether `location` is in the repository `owner/repo`, compared ASCII case-insensitively.
+fn in_repository(location: &Location, owner: &str, repo: &str) -> bool {
+    location
+        .repository
+        .eq_ignore_ascii_case(&format!("{owner}/{repo}"))
+}
+
+/// The first [`KeeperError`] a load's reads kept.
+#[derive(Debug, Default)]
+struct FirstError(Mutex<Option<KeeperError>>);
+
+impl FirstError {
+    /// Keeps `error` unless an earlier one is kept, and gives the read error to fail with,
+    /// [`RepoReadError::Unexpected`].
+    fn keep(&self, error: KeeperError) -> RepoReadError {
+        // The slot holds a plain value, so a panic elsewhere leaves nothing half-written.
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.get_or_insert(error);
+        RepoReadError::Unexpected
+    }
+
+    fn into_inner(self) -> Option<KeeperError> {
+        self.0.into_inner().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -332,10 +461,44 @@ mod tests {
     use mintswarm_domain::tracker::Login;
     use mintswarm_github::{ClientError, CommentError, Permissions, TokenError};
 
-    use super::{KeeperClient, KeeperError};
+    use super::{FirstError, KeeperClient, KeeperError, in_repository};
     use crate::mint::MintError;
     use crate::tracker::github::GitHubTrackerError;
     use crate::watch::KeeperConfigError;
+
+    fn location(repository: &str) -> mintswarm_domain::project::Location {
+        mintswarm_domain::project::Location {
+            host: mintswarm_domain::hosting::Host::Github,
+            repository: repository.to_owned(),
+            git_ref: mintswarm_domain::vcs::BranchName("main".to_owned()),
+            path: ".mintswarm".to_owned(),
+            installation_id: None,
+        }
+    }
+
+    #[test]
+    fn only_the_clients_repository_is_served() {
+        assert!(in_repository(&location("octo/widgets"), "octo", "widgets"));
+        assert!(in_repository(&location("Octo/Widgets"), "octo", "widgets"));
+        assert!(!in_repository(&location("octo/gadgets"), "octo", "widgets"));
+        assert!(!in_repository(&location("acme/widgets"), "octo", "widgets"));
+    }
+
+    #[test]
+    fn the_first_keeper_error_is_kept_and_the_read_fails_as_unexpected() {
+        let slot = FirstError::default();
+        let first = KeeperError::UnknownCommit {
+            rev: RevId("a".repeat(40)),
+        };
+        let second = KeeperError::Client(ClientError::Client);
+        assert_eq!(slot.keep(first), RepoReadError::Unexpected);
+        assert_eq!(slot.keep(second), RepoReadError::Unexpected);
+        assert!(matches!(
+            slot.into_inner(),
+            Some(KeeperError::UnknownCommit { .. })
+        ));
+        assert!(FirstError::default().into_inner().is_none());
+    }
 
     #[test]
     fn writes_mint_issues_and_pull_requests_write_with_metadata_read() {

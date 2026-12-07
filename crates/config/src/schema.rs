@@ -1018,7 +1018,7 @@ pub(crate) fn check_tracker(
 
 /// `tracker.kinds`, built into a [`Kinds`]. A missing `source` reads as `issue_types`; a missing
 /// kind entry leaves that kind unmapped.
-fn check_kinds(value: &Value, path: &Path) -> Result<Kinds, Error> {
+pub(crate) fn check_kinds(value: &Value, path: &Path) -> Result<Kinds, Error> {
     let map = mapping(value, path)?;
     known(map, path, &["source", "design", "plan", "implementation"])?;
     let labels = match map.get("source") {

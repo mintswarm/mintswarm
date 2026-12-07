@@ -71,6 +71,14 @@ impl Kinds {
             .map(|(kind, _)| *kind)
     }
 
+    /// The type's or label's name that `kind` maps to, `None` when the mapping names none.
+    pub fn name_of(&self, kind: IssueType) -> Option<&str> {
+        self.names
+            .iter()
+            .find(|(known, _)| *known == kind)
+            .map(|(_, name)| name.as_str())
+    }
+
     /// The kind of an issue with GitHub type `type_name` and `labels`: the type's in issue-types
     /// mode, the first matching label's in labels mode, and `None` without a match.
     pub fn resolve(&self, type_name: Option<&str>, labels: &[String]) -> Option<IssueType> {
@@ -840,7 +848,24 @@ pub trait CodeHost: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use super::RepoRole;
+    use super::{IssueType, KindSource, Kinds, RepoRole};
+
+    #[test]
+    fn name_of_gives_the_mapped_name_in_either_mode() {
+        let names = [
+            (IssueType::Plan, "Epic".to_owned()),
+            (IssueType::Implementation, "Task".to_owned()),
+        ];
+        let types = Kinds::issue_types(names.clone());
+        let labels = Kinds::labels(names);
+        assert_eq!(types.source(), KindSource::IssueTypes);
+        assert_eq!(labels.source(), KindSource::Labels);
+        for kinds in [types, labels] {
+            assert_eq!(kinds.name_of(IssueType::Plan), Some("Epic"));
+            assert_eq!(kinds.name_of(IssueType::Implementation), Some("Task"));
+            assert_eq!(kinds.name_of(IssueType::Design), None);
+        }
+    }
 
     #[test]
     fn only_admin_maintain_and_write_can_write() {
