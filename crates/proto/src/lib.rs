@@ -1,6 +1,6 @@
 //! Rust code generated from the protos under `api/proto/`: the shared
-//! `Secret`, the runner protocol, the job vocabulary, the watch protocol and
-//! the authentication contract; and the hand-written job rules in [`job`]: the
+//! `Secret`, the runner protocol, the runner's local job tools service, the job
+//! vocabulary, the watch protocol and the authentication contract; and the hand-written job rules in [`job`]: the
 //! pipeline table, its planner and its counters, the queue model, the assigner
 //! pass's rules and the kind projection.
 //!
@@ -45,7 +45,8 @@ mod mintswarm {
         }
     }
 
-    /// The `mintswarm.runner.v1` package.
+    /// The `mintswarm.runner.v1` package, and the runner's local
+    /// `mintswarm.runner.local.v1` package at `runner::local`.
     pub mod runner {
         /// Version 1 of the runner protocol: `RunnerService` and its messages
         /// (`runner.proto`), with the generated tonic client and server; the
@@ -62,6 +63,23 @@ mod mintswarm {
         /// `RunnerServiceClient::new(channel)`.
         pub mod v1 {
             tonic::include_proto!("mintswarm.runner.v1");
+        }
+
+        /// The `mintswarm.runner.local.v1` package.
+        pub mod local {
+            /// Version 1 of the runner's local service: `JobToolsService` and
+            /// its messages (`job_tools.proto`), with the generated tonic
+            /// client and server, served on the runner directory's
+            /// `run/tools.sock`. The package is self-contained: it imports no
+            /// other package.
+            ///
+            /// Like every client in this crate, the client has no
+            /// `connect(dst)` constructor: build one with
+            /// `JobToolsServiceClient::new(channel)`, which suits a channel over
+            /// a Unix socket.
+            pub mod v1 {
+                tonic::include_proto!("mintswarm.runner.local.v1");
+            }
         }
     }
 
