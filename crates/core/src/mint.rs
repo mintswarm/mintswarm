@@ -84,19 +84,31 @@ pub async fn mint_token(
     lookup: impl Fn(&str) -> Option<OsString>,
     key_env: Result<KeyStoreEnv, KeyStoreError>,
 ) -> Result<Token, MintError> {
-    let env = key_env?;
     let client = match role {
-        Role::Bee => TokenClient::new(
-            source.api_base.clone(),
-            BotIdentity::config_path(&lookup, &env.home),
-            source.tools.clone(),
-            env,
-            Clock::system(),
-        )?
-        .with_retry(source.retry),
-        Role::Keeper => keeper_token_client(source, &lookup, Ok(env))?.0,
+        Role::Bee => bee_token_client(source, &lookup, key_env)?,
+        Role::Keeper => keeper_token_client(source, &lookup, key_env)?.0,
     };
     Ok(client.token(owner, repo, permissions).await?)
+}
+
+/// The bee's token client, with the source's retry: the App whose config
+/// [`BotIdentity::config_path`] names, with `lookup` reading the environment and `key_env`'s home
+/// directory the default path is below, its key read from the key store at each mint. Every bee
+/// mint goes through here.
+pub fn bee_token_client(
+    source: &MintSource,
+    lookup: impl Fn(&str) -> Option<OsString>,
+    key_env: Result<KeyStoreEnv, KeyStoreError>,
+) -> Result<TokenClient, MintError> {
+    let env = key_env?;
+    Ok(TokenClient::new(
+        source.api_base.clone(),
+        BotIdentity::config_path(&lookup, &env.home),
+        source.tools.clone(),
+        env,
+        Clock::system(),
+    )?
+    .with_retry(source.retry))
 }
 
 /// The keeper's token client, with the source's retry, and the App config it was built from.
