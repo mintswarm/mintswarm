@@ -326,6 +326,11 @@ pipeline:
         command: "bash .mintswarm/dogfood/web-install.sh && node mcp/scripts/generate.mjs && node mcp/packages/session-plugin/build.mjs && make -f Makefile cargo-nextest -- -p mintswarm-server --features mintswarm-server/listener-interop"
         crates: [mintswarm-server]
         paths: ["mcp/**", "api/proto/**", ".mintswarm/dogfood/web-install.sh", "web/package.json", "web/pnpm-lock.yaml"]
+      # The generated Connect for Node client of the runner's local proto against job_tools_stub over a Unix socket.
+      - name: job-mcp-interop
+        command: "bash .mintswarm/dogfood/web-install.sh && make -f Makefile cargo-build -- -p mintswarm-proto --example job_tools_stub && pnpm --dir mcp/packages/job-mcp test"
+        crates: [mintswarm-proto]
+        paths: ["mcp/packages/job-mcp/**", "api/proto/**", "crates/proto/**", "mcp/scripts/**", "mcp/package.json", "mcp/pnpm-lock.yaml", "mcp/pnpm-workspace.yaml", "mcp/tsconfig.json", ".mintswarm/dogfood/web-install.sh", "web/package.json", "web/pnpm-lock.yaml"]
       - name: schemas-drift
         command: "make -f Makefile cargo-xtask -- schemas --check --api api --attributes .gitattributes --vendor-script api/proto/opentelemetry/vendor.py"
         crates: [mintswarm-xtask]
