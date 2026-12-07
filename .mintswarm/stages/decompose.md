@@ -3,7 +3,7 @@ name: decompose
 description: mintswarm decompose stage. Splits a design or plan issue into child issues — plan issues for groups of work, implementation issues for atomic chunks — with dependencies. Read-only.
 capabilities: [read, search, shell]
 tier: strong
-includes: [tracker, outputs]
+includes: [tracker, memories, outputs]
 ---
 
 # Decompose stage
@@ -38,6 +38,8 @@ You split one design or plan issue into child issues the tracker will hold. Foll
 10. Search the tracker corpus for work that already exists or relates to the decomposed issue and to each child, and fill `related` in the frontmatter for the decomposed issue, as "Tracker corpus" below describes.
 
 <!-- fragment: tracker -->
+
+<!-- fragment: memories -->
 
 <!-- fragment: outputs -->
 

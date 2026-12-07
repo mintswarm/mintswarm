@@ -1,5 +1,5 @@
 ---
-# Generated from .mintswarm/stages/review.md and .mintswarm/stages/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
+# Generated from .mintswarm/stages/review.md and .mintswarm/stages/fragments/memories.md and .mintswarm/stages/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
 name: msw-review
 description: "mintswarm review stage. Independently reviews one implementation issue's change from the issue, its acceptance criteria and the diff — never the implementer's reasoning — and returns structured findings. Read-only."
 tools: Read, Grep, Glob, Bash
@@ -73,6 +73,15 @@ Severities rank blocker, major, minor, nit.
 - The base config's `pipeline.clear` (`blocker`, `major`, `minor` or `nit`; `major` when absent) names the lowest severity that must be cleared. Any other value is read as `nit`, the strictest, and the summary line says so.
 - Each round's `findings`, in the frontmatter, list exactly the findings still open: findings re-raised because their fix is missing or does not hold, disputes whose reasoning does not hold, and new ones. Fixed findings and accepted disputes are dropped.
 - The verdict is `changes_required` while the list holds a finding at or above the setting, and `pass` otherwise.
+
+## Memories
+
+This section applies only when your tools include `mcp__mintswarm-job__save_memory` and `mcp__mintswarm-job__recall`, the job tools of a per-job agent; without them, skip it.
+
+- **Recall** with `recall` at the start of the stage, with a query naming the work in hand, and again before you act on something past jobs may have learnt about: a component's conventions, a tool's behaviour, a check that failed before. It searches the memories saved up to the job's pin; narrow it with `scopes` when you know where a lesson would live.
+- **Save** with `save_memory` as soon as you learn a lesson a later job would need, one lesson per call. A lesson is what holds beyond this job: how a component, a tool or the project behaves, not what this job did. Give it a one-line `title` and `applies_when`, a short `body`, and the narrowest `scope` that fits: the `project`, one `stage` by its step, or one `component` by its name. Add `paths` and `evidence` when they help.
+- Never save a secret, a token or anything personal, and never save what the repository or the tracker already says.
+- Saving goes through the runner, which opens the memory store's pull request, so a stage that does not edit files may save too.
 
 ## Returning your document
 

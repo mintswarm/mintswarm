@@ -3,7 +3,7 @@ name: design
 description: mintswarm design stage. Writes the design document for one design issue from the issue and its analysis, and revises it when the maintainer asks for changes. Read-only.
 capabilities: [read, search, shell]
 tier: strong
-includes: [glossary, tracker, outputs]
+includes: [glossary, tracker, memories, outputs]
 ---
 
 # Design stage
@@ -36,6 +36,8 @@ You write the design document for one design issue, so that a human can approve 
 <!-- fragment: glossary -->
 
 <!-- fragment: tracker -->
+
+<!-- fragment: memories -->
 
 <!-- fragment: outputs -->
 

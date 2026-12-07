@@ -3,7 +3,7 @@ name: review
 description: mintswarm review stage. Independently reviews one implementation issue's change from the issue, its acceptance criteria and the diff — never the implementer's reasoning — and returns structured findings. Read-only.
 capabilities: [read, search, shell]
 tier: strong
-includes: [outputs]
+includes: [memories, outputs]
 ---
 
 # Review stage
@@ -73,6 +73,8 @@ Severities rank blocker, major, minor, nit.
 - The base config's `pipeline.clear` (`blocker`, `major`, `minor` or `nit`; `major` when absent) names the lowest severity that must be cleared. Any other value is read as `nit`, the strictest, and the summary line says so.
 - Each round's `findings`, in the frontmatter, list exactly the findings still open: findings re-raised because their fix is missing or does not hold, disputes whose reasoning does not hold, and new ones. Fixed findings and accepted disputes are dropped.
 - The verdict is `changes_required` while the list holds a finding at or above the setting, and `pass` otherwise.
+
+<!-- fragment: memories -->
 
 <!-- fragment: outputs -->
 

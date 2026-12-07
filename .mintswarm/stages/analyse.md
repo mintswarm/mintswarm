@@ -3,7 +3,7 @@ name: analyse
 description: mintswarm analyse stage. Studies one issue (design, plan or implementation) against the repository and its parent artefacts and returns an analysis. Read-only.
 capabilities: [read, search, shell]
 tier: strong
-includes: [glossary, tracker, outputs]
+includes: [glossary, tracker, memories, outputs]
 ---
 
 # Analyse stage
@@ -36,6 +36,8 @@ You analyse one issue so that the next stage (design, decompose or plan) can wor
 <!-- fragment: glossary -->
 
 <!-- fragment: tracker -->
+
+<!-- fragment: memories -->
 
 <!-- fragment: outputs -->
 

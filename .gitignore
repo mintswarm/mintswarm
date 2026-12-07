@@ -9,6 +9,7 @@ __pycache__/
 
 # Agent worktrees and job scratch
 .claude/worktrees/
+.claude/agents/msw-job-*.md
 .claude/settings.local.json
 .mintswarm/job/
 .mintswarm/worktrees/
