@@ -2,8 +2,8 @@
 //! without TLS, against which runner-side code is tested without the real
 //! plane (design §13, D14).
 //!
-//! [`FakePlane`] seeds the registration tokens, the project and its
-//! repositories, and starts the server; [`RunningFakePlane`] gives its URL and
+//! [`FakePlane`] seeds the registration tokens, the project, its
+//! repositories and its memory store, and starts the server; [`RunningFakePlane`] gives its URL and
 //! audience, offers the fault hooks and read accessors, and stops it on drop.
 //! All state lives in memory: the registry (registration tokens, runner keys
 //! and the `jti`s seen), the access tokens, a content-addressed blob store
@@ -94,9 +94,13 @@
 //!
 //! # Credentials
 //!
-//! A `CredentialRequest` that fails the lease test is `Denied{stale_fence}`.
-//! A fetch at the current lease gets a `contents: read` credential that lives
-//! as long as an access token. A push at the current lease takes a grant
+//! A `CredentialRequest` whose target is the memory store, on a fake seeded
+//! without one, is `Denied{unknown_target}`. A request without a fence is
+//! minted at once, living as long as an access token: a fetch gets
+//! `contents: read`, a push `contents: write` and an open pull request
+//! `pull_requests: write`. A fenced request that fails the lease test is
+//! `Denied{stale_fence}`. A fenced fetch or open pull request at the current
+//! lease is minted at once in the same way. A push at the current lease takes a grant
 //! armed for that very lease, a `contents: write` credential expiring its
 //! `expires_in` after plane now; otherwise it is held, and a grant armed for
 //! another lease is discarded. [`RunningFakePlane::grant_push_credential`]
@@ -104,7 +108,8 @@
 //! test, denies the stale ones before it and drops those whose stream ended;
 //! with none answered, it arms the grant for the attempt's current lease, if
 //! it has one. Revoking or re-granting a lease denies its held requests and
-//! discards its armed grant at once. The `PushBinding` is not checked.
+//! discards its armed grant at once. The target's repo key and the
+//! `PushBinding` are not checked.
 //!
 //! A stream ends with OK after a rejected `HelloAck`, `GoAway{superseded}`,
 //! `GoAway{token_expired}` or the runner's `Goodbye`; with `GoAway{shutdown}`
@@ -151,9 +156,9 @@ use crate::common::v1::Secret;
 use crate::runner::v1::runner_service_server::{RunnerService, RunnerServiceServer};
 use crate::runner::v1::{
     AuthenticateRequest, AuthenticateResponse, ConnectRequest, Directive, GetBlobHeader,
-    GetBlobRequest, GetBlobResponse, PlaneAttemptState, ProjectRepository, PutBlobRequest,
-    PutBlobResponse, RegisterRequest, RegisterResponse, StatBlobsRequest, StatBlobsResponse,
-    StepJob, assignment, directive, get_blob_response, put_blob_request,
+    GetBlobRequest, GetBlobResponse, MemoryStoreLocation, PlaneAttemptState, ProjectRepository,
+    PutBlobRequest, PutBlobResponse, RegisterRequest, RegisterResponse, StatBlobsRequest,
+    StatBlobsResponse, StepJob, assignment, directive, get_blob_response, put_blob_request,
 };
 
 mod assign;
@@ -222,6 +227,7 @@ pub const RESTART_GRACE: Duration = Duration::from_secs(120);
 pub struct FakePlane {
     project: String,
     repositories: Vec<ProjectRepository>,
+    memory_store: Option<MemoryStoreLocation>,
     registration_tokens: HashMap<String, SystemTime>,
     audience: Option<String>,
     max_blob_bytes: u64,
@@ -248,6 +254,7 @@ impl FakePlane {
         Self {
             project: project.into(),
             repositories: repositories.into_iter().collect(),
+            memory_store: None,
             registration_tokens: HashMap::new(),
             audience: None,
             max_blob_bytes: DEFAULT_MAX_BLOB_BYTES,
@@ -291,6 +298,15 @@ impl FakePlane {
     #[must_use]
     pub fn access_token_lifetime(mut self, lifetime: Duration) -> Self {
         self.access_token_lifetime = lifetime;
+        self
+    }
+
+    /// Seeds the project's memory store at `location`, which `Register` and
+    /// `HelloAccepted` send. Without it they send none, and a credential
+    /// request for the memory store is denied `UNKNOWN_TARGET`.
+    #[must_use]
+    pub fn memory_store(mut self, location: MemoryStoreLocation) -> Self {
+        self.memory_store = Some(location);
         self
     }
 
@@ -390,6 +406,7 @@ impl FakePlane {
         Plane {
             project: self.project,
             repositories: self.repositories,
+            memory_store: self.memory_store,
             audience,
             max_blob_bytes: self.max_blob_bytes,
             access_token_lifetime: self.access_token_lifetime,
@@ -693,6 +710,8 @@ impl Clock {
 struct Plane {
     project: String,
     repositories: Vec<ProjectRepository>,
+    /// The project's memory store, when the fake is seeded with one.
+    memory_store: Option<MemoryStoreLocation>,
     audience: String,
     max_blob_bytes: u64,
     access_token_lifetime: Duration,
@@ -866,6 +885,7 @@ impl RunnerService for Service {
             default_tags: Vec::new(),
             audience: self.audience.clone(),
             repositories: self.repositories.clone(),
+            memory_store: self.memory_store.clone(),
         }))
     }
 

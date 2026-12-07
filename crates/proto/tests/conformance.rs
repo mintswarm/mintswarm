@@ -174,6 +174,10 @@ impl Plane {
                 remote: "https://example.com/app.git".to_owned(),
                 work_branch: "main".to_owned(),
             }],
+            memory_store: Some(wire::MemoryStoreLocation {
+                remote: "https://example.com/memory.git".to_owned(),
+                branch: "memory".to_owned(),
+            }),
         })
     }
 
@@ -243,10 +247,13 @@ impl Plane {
         &mut self,
         request: &wire::CredentialRequest,
     ) -> Result<wire::Credential, LinkError> {
-        let Some(expires_in) = self.push_grants.remove(&request.attempt_id) else {
+        let Some(fence) = &request.fence else {
+            return Err(LinkError::Denied(wire::CredentialDenialReason::NotBound));
+        };
+        let Some(expires_in) = self.push_grants.remove(&fence.attempt_id) else {
             return Err(LinkError::Denied(wire::CredentialDenialReason::Unavailable));
         };
-        if !self.holds(&request.attempt_id, request.lease_epoch) {
+        if !self.holds(&fence.attempt_id, fence.lease_epoch) {
             return Err(LinkError::Denied(wire::CredentialDenialReason::StaleFence));
         }
         Ok(wire::Credential {

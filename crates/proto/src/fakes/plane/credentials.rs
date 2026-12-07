@@ -1,5 +1,6 @@
 //! The fake plane's credential answers: held push requests, grants armed for
-//! one lease, and the fence check every answer goes through (design §9.5).
+//! one lease, and the fence check every fenced answer goes through (design
+//! §9.5). An unfenced request is minted at once, by its intention.
 //!
 //! Every rule runs with the plane's mutex held, as the ledger's do.
 
@@ -12,7 +13,7 @@ use super::{Plane, State};
 use crate::common::v1::Secret;
 use crate::runner::v1::{
     Credential, CredentialDenialReason, CredentialRequest, CredentialResponse, Denied,
-    credential_request, credential_response,
+    credential_request, credential_response, credential_target,
 };
 
 /// The credential side of the plane's state.
@@ -82,14 +83,32 @@ impl Credentials {
     }
 }
 
-/// A refusal of `request_id` for a stale fence.
-fn stale_fence(request_id: &str) -> CredentialResponse {
+/// A refusal of `request_id` for `reason`, explained by `detail`.
+fn denied(request_id: &str, reason: CredentialDenialReason, detail: &str) -> CredentialResponse {
     CredentialResponse {
         request_id: request_id.to_owned(),
         result: Some(credential_response::Result::Denied(Denied {
-            reason: CredentialDenialReason::StaleFence.into(),
-            detail: "the request's fence is not the attempt's current lease".to_owned(),
+            reason: reason.into(),
+            detail: detail.to_owned(),
         })),
+    }
+}
+
+/// A refusal of `request_id` for a stale fence.
+fn stale_fence(request_id: &str) -> CredentialResponse {
+    denied(
+        request_id,
+        CredentialDenialReason::StaleFence,
+        "the request's fence is not the attempt's current lease",
+    )
+}
+
+/// The permission the intention `binding` is granted, as GitHub names it.
+fn permission(binding: Option<&credential_request::Binding>) -> &'static str {
+    match binding {
+        Some(credential_request::Binding::Push(_)) => "contents: write",
+        Some(credential_request::Binding::OpenPullRequest(_)) => "pull_requests: write",
+        Some(credential_request::Binding::Fetch(_)) | None => "contents: read",
     }
 }
 
@@ -121,8 +140,9 @@ fn answer(state: &State, key: &SessionKey, response: CredentialResponse) {
 }
 
 impl Plane {
-    /// Answers a credential request at once, or holds a push request until
-    /// a grant (`Ok(None)`).
+    /// Answers a credential request at once, or holds a fenced push request
+    /// until a grant (`Ok(None)`). A memory store target is unknown to a
+    /// fake seeded without one; an unfenced request is minted at once.
     pub(super) fn credential(
         &self,
         state: &mut State,
@@ -131,19 +151,39 @@ impl Plane {
         request: &CredentialRequest,
     ) -> Result<Option<CredentialResponse>, EndReason> {
         state.ledger.check(runner_id, key)?;
-        let (job_id, attempt_id, epoch) =
-            (&request.job_id, &request.attempt_id, request.lease_epoch);
+        let memory_store = matches!(
+            request.target.as_ref().and_then(|t| t.place.as_ref()),
+            Some(credential_target::Place::MemoryStore(_))
+        );
+        if memory_store && self.memory_store.is_none() {
+            return Ok(Some(denied(
+                &request.request_id,
+                CredentialDenialReason::UnknownTarget,
+                "the project has no memory store",
+            )));
+        }
+        let now = state.clock.now();
+        let permission = permission(request.binding.as_ref());
+        let Some(fence) = &request.fence else {
+            let expires_at = now + self.access_token_lifetime;
+            let credentials = &mut state.ledger.credentials;
+            return Ok(Some(credentials.mint(
+                &request.request_id,
+                expires_at,
+                permission,
+            )));
+        };
+        let (job_id, attempt_id, epoch) = (&fence.job_id, &fence.attempt_id, fence.lease_epoch);
         if !current_lease(state, runner_id, job_id, attempt_id, epoch) {
             return Ok(Some(stale_fence(&request.request_id)));
         }
-        let now = state.clock.now();
         let credentials = &mut state.ledger.credentials;
         if !matches!(request.binding, Some(credential_request::Binding::Push(_))) {
             let expires_at = now + self.access_token_lifetime;
             return Ok(Some(credentials.mint(
                 &request.request_id,
                 expires_at,
-                "contents: read",
+                permission,
             )));
         }
         match credentials.armed.remove(attempt_id.as_str()) {

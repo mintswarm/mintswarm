@@ -1083,10 +1083,14 @@ impl<'t, T: ConformanceTarget> Runner<'t, T> {
         self.requests += 1;
         let request = wire::CredentialRequest {
             request_id: format!("conformance-credential-{}", self.requests),
-            purpose: wire::CredentialPurpose::Push.into(),
-            job_id: binding.job_id.clone(),
-            attempt_id: binding.attempt_id.clone(),
-            lease_epoch: binding.epoch,
+            target: Some(wire::CredentialTarget {
+                place: Some(wire::credential_target::Place::RepoKey("app".to_owned())),
+            }),
+            fence: Some(wire::CredentialFence {
+                job_id: binding.job_id.clone(),
+                attempt_id: binding.attempt_id.clone(),
+                lease_epoch: binding.epoch,
+            }),
             binding: Some(wire::credential_request::Binding::Push(wire::PushBinding {
                 branch: "mintswarm/conformance".to_owned(),
                 commit: PUSH_COMMIT.to_owned(),
