@@ -81,6 +81,7 @@
 
 mod assignees;
 mod catalogue;
+mod check_runs;
 mod comments;
 mod config;
 mod corpus_reads;
@@ -116,6 +117,9 @@ mod writes;
 
 pub use assignees::{AssignedEvent, releasable};
 pub use catalogue::GitHubFieldCatalogue;
+pub use check_runs::{
+    CheckRunError, CheckRunOutcome, CheckRunState, CheckRunWrite, CheckRunWrites, MAX_SUMMARY_CHARS,
+};
 pub use comments::{CommentClient, CommentError, PROBE_MARGIN};
 pub use config::{AppConfig, ConfigError, KeyStore};
 pub use corpus_reads::{
