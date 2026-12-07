@@ -77,7 +77,8 @@ fn design(questions: &[(&str, &str)], related: &str) -> String {
         "needs_input"
     };
     format!(
-        "---\nstatus: {status}\nartefact: design\n{header}reason: ''\nrelated: {related}\n---\n\
+        "---\nstatus: {status}\nartefact: design\n{header}reason: ''\nrelated: {related}\n\
+         glossary: {{terms: [], remove: []}}\n---\n\
          # Design: an example\n"
     )
 }

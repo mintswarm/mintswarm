@@ -6,6 +6,10 @@
 //! material an entry's `refs` point to. The rules that span entries (a name belongs to one
 //! entry, `see`, `not` and `replaces` resolve, repository `refs` exist) are checked by [`check`];
 //! the types check each entry's own shape.
+//!
+//! [`Changes`] are the glossary changes a stage proposes or commits: the `glossary` key of an
+//! analysis, a design or a plan, and the changes file `mintswarm-runner tool glossary propose
+//! --changes` reads.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -13,6 +17,7 @@ use std::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::question::null_as_default;
 use crate::tenets::Line;
 
 /// The glossary of a project that keeps one file, relative to the repository root.
@@ -71,6 +76,40 @@ pub struct Entry {
 pub struct Glossary {
     /// The entries, in any order.
     pub terms: Vec<Entry>,
+}
+
+/// Glossary changes: entries to add or replace and terms to remove. Each list may be absent or
+/// `null`, which reads as empty, as the frontmatter schema allows.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Changes {
+    /// Entries to add, or to replace the entry with the same term.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub terms: Vec<Entry>,
+    /// Terms to delete.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub remove: Vec<Line>,
+}
+
+impl Changes {
+    /// Whether the changes add, replace and remove nothing.
+    pub fn is_empty(&self) -> bool {
+        self.terms.is_empty() && self.remove.is_empty()
+    }
+
+    /// Why the changes are unusable where the glossary schema's `minLength` refuses them: an
+    /// entry with an empty definition; `None` when they are usable.
+    pub fn problem(&self) -> Option<String> {
+        self.terms
+            .iter()
+            .find(|entry| entry.definition.is_empty())
+            .map(|entry| {
+                format!(
+                    "the glossary entry {:?} has an empty definition",
+                    entry.term.as_str()
+                )
+            })
+    }
 }
 
 /// A glossary problem: the file, the entry's term when it concerns one, and what is wrong.
@@ -263,6 +302,34 @@ mod tests {
         .iter()
         .map(ToString::to_string)
         .collect()
+    }
+
+    #[test]
+    fn absent_or_null_change_lists_read_as_empty() {
+        for value in [
+            serde_json::json!({}),
+            serde_json::json!({ "terms": null, "remove": null }),
+        ] {
+            let changes: Changes = serde_json::from_value(value).expect("the changes read");
+            assert!(changes.is_empty());
+            assert_eq!(changes.problem(), None);
+        }
+    }
+
+    #[test]
+    fn changes_refuse_an_unknown_key_and_an_empty_definition() {
+        assert!(serde_json::from_value::<Changes>(serde_json::json!({ "add": [] })).is_err());
+        let mut empty = entry("bee");
+        empty.definition = String::new();
+        let changes = Changes {
+            terms: vec![entry("keeper"), empty],
+            remove: vec![line("steward")],
+        };
+        assert!(!changes.is_empty());
+        assert_eq!(
+            changes.problem().as_deref(),
+            Some("the glossary entry \"bee\" has an empty definition")
+        );
     }
 
     #[test]

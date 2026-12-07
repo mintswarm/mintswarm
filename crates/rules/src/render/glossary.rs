@@ -2,24 +2,23 @@
 //! "Glossary changes in a package" in `plan-approval/README.md`, and `decision.py`'s
 //! `glossary_part`.
 //!
-//! The plan's `## Glossary` section is read by [`section_changes`] and [`parse_changes`], the
-//! reader `tool glossary --worktree DIR propose --changes-from` commits from, and is listed against the glossary
-//! at the base commit: [`FILE`], or the `*.yaml` files right under [`DIR`].
+//! The plan's `glossary` frontmatter key is read through [`crate::frontmatter::read`], the
+//! reader `tool glossary --worktree DIR propose --changes-from` commits from, and is listed
+//! against the glossary at the base commit: [`FILE`], or the `*.yaml` files right under [`DIR`].
 
 use mintswarm_domain::glossary::{DIR, Entry, FILE, TermKind, key};
 use mintswarm_domain::tenets::Line;
-use mintswarm_glossary::changes::{parse_changes, section_changes};
 
 use super::span;
 use crate::plan_floor::Item;
 
-/// The part when the plan proposes no change: its section is `None.`, empty or missing, or its
-/// block lists nothing.
+/// The part when the plan proposes no change: its `glossary` key lists nothing, or is absent on
+/// a failed plan.
 pub const NO_CHANGES: &str = "No glossary changes.";
 
-/// The part when the plan's section is neither `None.` nor one usable `yaml` block.
-pub const UNUSABLE_SECTION: &str = "The plan's `## Glossary` section is unusable, so `propose` \
-                                    would refuse it; none of it is listed here.";
+/// The part when the plan's frontmatter does not read.
+pub const UNUSABLE_PLAN: &str = "The plan's frontmatter does not read, so `propose` would refuse \
+                                 it; none of its glossary changes are listed here.";
 
 /// The part when the glossary at the base commit cannot be read.
 pub const UNUSABLE_GLOSSARY: &str = "The glossary at the base commit is unusable, so the plan's \
@@ -115,25 +114,24 @@ fn change_row(entry: &Entry, old: &Entry) -> String {
 
 /// The glossary part of the auto-approval comment for the plan `plan`, against the glossary
 /// files at the base commit, `None` when they could not be read: [`NO_CHANGES`],
-/// [`UNUSABLE_SECTION`], [`UNUSABLE_GLOSSARY`], or [`HEADING`], a blank line and one row per
+/// [`UNUSABLE_PLAN`], [`UNUSABLE_GLOSSARY`], or [`HEADING`], a blank line and one row per
 /// change. The rows are the Adds in the order of `terms`, then the Changes, then the Removes in
 /// the order of `remove`; model text in them is in code spans.
 pub fn glossary_part(plan: &[u8], base: Option<&[Item]>) -> Vec<String> {
     let one = |line: &str| vec![line.to_owned()];
-    let Ok(text) = std::str::from_utf8(plan) else {
-        return one(UNUSABLE_SECTION);
+    let Some(document) = std::str::from_utf8(plan)
+        .ok()
+        .and_then(|text| crate::frontmatter::read(text).ok())
+    else {
+        return one(UNUSABLE_PLAN);
     };
-    let block = match section_changes(text) {
-        Err(_) => return one(UNUSABLE_SECTION),
-        Ok(None) => return one(NO_CHANGES),
-        Ok(Some(block)) => block,
-    };
-    let Ok(changes) = parse_changes(&block, "the block") else {
-        return one(UNUSABLE_SECTION);
-    };
-    if changes.terms.is_empty() && changes.remove.is_empty() {
+    let Some(changes) = document
+        .frontmatter
+        .glossary()
+        .filter(|changes| !changes.is_empty())
+    else {
         return one(NO_CHANGES);
-    }
+    };
     let Some(entries) = base.and_then(base_entries) else {
         return one(UNUSABLE_GLOSSARY);
     };
@@ -198,7 +196,81 @@ mod tests {
         let other = Item::new(format!("{DIR}/a.yaml"), b"terms: []\n".to_vec());
         assert_eq!(base_entries(std::slice::from_ref(&file)), Some(Vec::new()));
         assert_eq!(base_entries(&[file, other]), None);
-        let plan = b"# Plan\n\n## Glossary\n\n```yaml\nremove: [\"x\"]\n```\n";
-        assert_eq!(glossary_part(plan, None), [UNUSABLE_GLOSSARY]);
+        assert_eq!(
+            glossary_part(plan_with("{terms: [], remove: [x]}").as_bytes(), None),
+            [UNUSABLE_GLOSSARY]
+        );
+    }
+
+    /// A plan whose `glossary` key is `glossary`.
+    fn plan_with(glossary: &str) -> String {
+        format!(
+            "---\nstatus: complete\nartefact: plan\nquestions: []\nreason: \"\"\n\
+             footprint: {{files: [a.md], estimated_lines: 1, production_lines: 1}}\n\
+             size: {{value: XS, reasons: [One line.]}}\nglossary: {glossary}\n---\n# Plan: x\n"
+        )
+    }
+
+    /// The base glossary: `bee` and `keeper`.
+    fn base() -> Vec<Item> {
+        vec![Item::new(
+            FILE,
+            b"terms:\n  - {term: bee, definition: Pushes., kind: project}\n  - {term: keeper, definition: Merges., kind: project}\n"
+                .to_vec(),
+        )]
+    }
+
+    #[test]
+    fn empty_changes_are_no_changes() {
+        for glossary in ["{terms: [], remove: []}", "{}", "{terms: null}"] {
+            assert_eq!(
+                glossary_part(plan_with(glossary).as_bytes(), Some(&base())),
+                [NO_CHANGES],
+                "{glossary}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_plan_without_the_key_has_no_changes() {
+        let plan = "---\nstatus: failed\nartefact: plan\nreason: An input is missing.\n---\n";
+        assert_eq!(glossary_part(plan.as_bytes(), Some(&base())), [NO_CHANGES]);
+    }
+
+    #[test]
+    fn a_plan_whose_frontmatter_does_not_read_is_unusable() {
+        for plan in [
+            "# Plan: x\n\n## Glossary\n\nNone.\n".to_owned(),
+            plan_with("{terms: [{term: x}]}"),
+            plan_with("{add: []}"),
+            plan_with("{terms: [], remove: []}").replace("glossary: {terms: [], remove: []}\n", ""),
+        ] {
+            assert_eq!(
+                glossary_part(plan.as_bytes(), Some(&base())),
+                [UNUSABLE_PLAN],
+                "{plan}"
+            );
+        }
+        assert_eq!(glossary_part(&[0xff, 0xfe], Some(&base())), [UNUSABLE_PLAN]);
+    }
+
+    #[test]
+    fn the_changes_are_listed_as_adds_changes_and_removes() {
+        let plan = plan_with(
+            "{terms: [{term: floor, definition: The rules., kind: domain}, \
+             {term: Bee, definition: Pushes branches., kind: project, aliases: [the bee]}], \
+             remove: [keeper, steward]}",
+        );
+        assert_eq!(
+            glossary_part(plan.as_bytes(), Some(&base())),
+            [
+                HEADING,
+                "",
+                "- **Adds:** `floor` (domain): `The rules.`",
+                "- **Changes:** `Bee` (project): `Pushes branches.`; was `Pushes.`; gains aliases `the bee`",
+                "- **Removes:** `keeper`: `Merges.`",
+                "- **Removes:** `steward`: not in the glossary at the base commit",
+            ]
+        );
     }
 }

@@ -11,6 +11,7 @@ pub mod corpus;
 pub mod cost;
 pub mod ctrf;
 pub mod decomposition;
+pub mod design;
 pub mod digest;
 pub mod facts;
 pub mod field;
@@ -51,6 +52,7 @@ pub use analysis::{AnalysisData, AnalysisSplit, SplitReason};
 pub use artefact::ArtefactKind;
 pub use assessment::{AssessmentData, AssessmentEnvelope, LandingData};
 pub use decomposition::{ChildKind, DecompositionChild, DecompositionData};
+pub use design::DesignData;
 pub use frontmatter::{Frontmatter, FrontmatterError, Header, KindFrontmatter, NoData, read_kind};
 pub use handoff::{HandoffData, VerificationRow};
 pub use plan::{Assumption, Dependency, Footprint, PlanData};
@@ -58,7 +60,7 @@ pub use question::{
     Question, QuestionKind, QuestionOption, QuestionShape, QuestionViolation, Recommendation,
     Reference, ReferenceKind,
 };
-pub use related::{RelatedData, RelatedItem, Relation};
+pub use related::{RelatedItem, Relation};
 pub use review::{
     AddressData, Finding, FindingResponse, MergeTriageData, MergeTriagePoint, MergeTriageVerdict,
     Response, ReviewData, Severity,

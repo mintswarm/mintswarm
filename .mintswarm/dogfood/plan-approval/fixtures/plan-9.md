@@ -34,6 +34,9 @@ size:
   value: "L"
   reasons:
     - "Historic plan, sized at its lines floor."
+glossary:
+  terms: []
+  remove: []
 ---
 # Plan: Stage agents return their output documents as text
 

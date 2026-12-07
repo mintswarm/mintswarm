@@ -21,6 +21,7 @@ reason: ''\n\
 pr_title: 'feat(rules): a reader'\n\
 footprint: { files: [crates/rules/src/frontmatter.rs], estimated_lines: 40, production_lines: 30 }\n\
 size: { value: S, reasons: [One reader.] }\n\
+glossary: { terms: [], remove: [] }\n\
 ---\n\
 # Plan\n\
 \n\
@@ -42,6 +43,7 @@ fn a_valid_document_gives_its_frontmatter_and_body() {
                 "production_lines": 30,
             },
             "size": { "value": "S", "reasons": ["One reader."] },
+            "glossary": { "terms": [], "remove": [] },
         })
     );
     assert_eq!(document.body, "# Plan\n\nBody text.\n");
@@ -129,6 +131,17 @@ fn each_refusal_has_its_class() {
         refused("---\nstatus: complete\nartefact: design\nreason: |\n  one\n  two\n---\n"),
         ReadError::Schema(FrontmatterError::LineBreak { .. })
     ));
+    assert!(matches!(
+        refused("---\nstatus: complete\nartefact: design\nreason: ''\n---\n"),
+        ReadError::Schema(FrontmatterError::Data(_))
+    ));
+    assert!(matches!(
+        refused(
+            "---\nstatus: complete\nartefact: design\nreason: ''\n\
+             glossary: { terms: [{ term: bee, definition: Pushes. }] }\n---\n"
+        ),
+        ReadError::Schema(FrontmatterError::Data(_))
+    ));
 }
 
 /// A fixture renderer: the document's `reason`.
@@ -175,6 +188,7 @@ fn with_questions(questions: &Value) -> Document {
         "artefact": "design",
         "reason": "",
         "questions": questions,
+        "glossary": { "terms": [], "remove": [] },
     });
     read(&format!("---\n{frontmatter}\n---\n# Design\n")).expect("the document reads")
 }
@@ -747,7 +761,8 @@ const RELATED_ROWS: &str = "related:\n\
 /// A plan's footprint and size, as YAML lines.
 const PLAN_DATA: &str = "footprint: { files: [crates/rules/src/lib.rs], estimated_lines: 10, \
     production_lines: 10 }\n\
-    size: { value: XS, reasons: [One file.] }\n";
+    size: { value: XS, reasons: [One file.] }\n\
+    glossary: { terms: [], remove: [] }\n";
 
 #[test]
 fn the_related_list_of_a_plan_renders_as_a_table() {
@@ -778,7 +793,7 @@ fn an_empty_or_absent_related_list_renders_as_none() {
             "---\nstatus: complete\nartefact: analysis\nreason: ''\n\
              split: {{ proposed: false, reason: none, finding: '' }}\n\
              size: {{ value: M, reasons: [One reason.] }}\n\
-             short_title: Related list\n{related}---\n"
+             short_title: Related list\nglossary: {{ terms: [], remove: [] }}\n{related}---\n"
         ))
         .expect("the analysis reads");
         assert_eq!(

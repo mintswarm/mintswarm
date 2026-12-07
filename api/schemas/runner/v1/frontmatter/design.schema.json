@@ -14,6 +14,33 @@
         "null"
       ]
     },
+    "glossary": {
+      "additionalProperties": false,
+      "properties": {
+        "remove": {
+          "items": {
+            "$ref": "../../../glossary/v1/glossary.schema.yaml#/$defs/Line"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "terms": {
+          "items": {
+            "$ref": "../../../glossary/v1/glossary.schema.yaml#/$defs/Entry"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "pr_title": {
       "pattern": "^[^\r\n]*$",
       "type": [

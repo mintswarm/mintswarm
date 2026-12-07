@@ -17,6 +17,9 @@ size:
   value: "XS"
   reasons:
     - "Historic plan, sized at its lines floor."
+glossary:
+  terms: []
+  remove: []
 ---
 # Plan: Say who writes mintswarm/* branches
 

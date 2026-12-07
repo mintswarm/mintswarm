@@ -29,6 +29,9 @@ size:
   value: "XL"
   reasons:
     - "Historic plan, sized at its lines floor."
+glossary:
+  terms: []
+  remove: []
 ---
 # Plan: Gate results in CTRF, with pluggable report converters
 

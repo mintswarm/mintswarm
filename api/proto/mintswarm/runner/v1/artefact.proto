@@ -42,6 +42,17 @@ extend google.protobuf.FieldOptions {
   bool positive = 50110;
 }
 
+extend google.protobuf.MessageOptions {
+  // A reference to a schema defined outside the proto files, relative to the
+  // frontmatter schema directory, for example
+  // `../../../glossary/v1/glossary.schema.yaml#/$defs/Entry`. It is set on an
+  // empty placeholder message whose shape another source defines:
+  // `crates/proto/src/schema.rs` writes `{"$ref": <value>}` as the item schema
+  // of a repeated field of that message, and fails generation for a singular
+  // field of it, for such a message with fields, and for an empty value.
+  string external_schema = 50120;
+}
+
 // The closed set of documents the pipeline writes for a work item.
 //
 // This enum is the one source of the kinds: `crates/domain/build.rs`
@@ -59,7 +70,7 @@ enum ArtefactKind {
   // A design.
   ARTEFACT_KIND_DESIGN = 2 [
     (artefact_class) = ARTEFACT_CLASS_APPROVABLE,
-    (artefact_data) = "mintswarm.runner.v1.RelatedData"
+    (artefact_data) = "mintswarm.runner.v1.DesignData"
   ];
   // An implementation plan.
   ARTEFACT_KIND_PLAN = 3 [
@@ -146,7 +157,7 @@ message DecompositionChild {
 message DecompositionData {
   // The children, in the order the decomposition lists them.
   repeated DecompositionChild children = 1;
-  // The decomposition's relations to existing tracker items: `RelatedData`'s field,
+  // The decomposition's relations to existing tracker items: `DesignData`'s field,
   // embedded beside the children.
   repeated RelatedItem related = 2;
 }
@@ -179,11 +190,38 @@ message RelatedItem {
   string evidence = 3;
 }
 
-// The data keys of a design's frontmatter: the related list. The analysis,
-// the plan and the decomposition embed the same field beside their own keys.
-message RelatedData {
+// One glossary entry to add or replace, written out in full. Its shape is the
+// glossary schema's `Entry`, which `mintswarm-tenets schema` renders from the
+// Rust glossary types; this placeholder only points to it.
+message GlossaryEntry {
+  option (external_schema) = "../../../glossary/v1/glossary.schema.yaml#/$defs/Entry";
+}
+
+// One term to remove from the glossary: the glossary schema's `Line`, which
+// this placeholder only points to.
+message GlossaryLine {
+  option (external_schema) = "../../../glossary/v1/glossary.schema.yaml#/$defs/Line";
+}
+
+// The glossary changes an analysis proposes, or a design or a plan commits on
+// approval. The schema cannot require the key; the domain reader refuses an
+// analysis, a design or a plan that is not `failed` without it. An absent or
+// `null` list reads as empty.
+message GlossaryChanges {
+  // The entries to add or replace.
+  repeated GlossaryEntry terms = 1;
+  // The terms to remove.
+  repeated GlossaryLine remove = 2;
+}
+
+// The data keys of a design's frontmatter. The analysis, the plan and the
+// decomposition embed the same `related` field beside their own keys, and the
+// analysis and the plan the same `glossary` field.
+message DesignData {
   // The tracker items the work relates to, in the order it lists them.
   repeated RelatedItem related = 1;
+  // The glossary changes the design commits on approval.
+  GlossaryChanges glossary = 2;
 }
 
 // Why an analysis proposes to split its issue into children.
@@ -225,10 +263,11 @@ message SizeJudgement {
 }
 
 // The data keys of an analysis's frontmatter. The schema cannot require
-// `split`, `size` or `short_title`; the domain reader refuses a reply that is
-// not `failed` without any of them, and a `failed` reply may leave them out.
+// `split`, `size`, `short_title` or `glossary`; the domain reader refuses a
+// reply that is not `failed` without any of them, and a `failed` reply may
+// leave them out.
 message AnalysisData {
-  // The tracker items the work relates to: `RelatedData`'s field, embedded
+  // The tracker items the work relates to: `DesignData`'s field, embedded
   // beside the analysis's own keys.
   repeated RelatedItem related = 1;
   // Whether the issue should be split into children.
@@ -239,6 +278,8 @@ message AnalysisData {
   // separated by single spaces, at most 24 characters. The domain reader alone
   // checks this shape.
   optional string short_title = 4;
+  // The glossary changes the analysis proposes: `DesignData`'s field.
+  GlossaryChanges glossary = 5;
 }
 
 // One doubt an assessment envelope raises: something the judge could not
@@ -329,16 +370,18 @@ message PlanFootprint {
 }
 
 // The data keys of a plan's frontmatter. The schema cannot require
-// `footprint` or `size`; the domain reader refuses a reply that is not
-// `failed` without either, and checks each whenever it is present.
+// `footprint`, `size` or `glossary`; the domain reader refuses a reply that is
+// not `failed` without any of them, and checks each whenever it is present.
 message PlanData {
-  // The tracker items the work relates to: `RelatedData`'s field, embedded
+  // The tracker items the work relates to: `DesignData`'s field, embedded
   // beside the plan's own keys.
   repeated RelatedItem related = 1;
   // What the change will touch.
   PlanFootprint footprint = 2;
   // The judged size of the change.
   SizeJudgement size = 3;
+  // The glossary changes the plan commits on approval: `DesignData`'s field.
+  GlossaryChanges glossary = 4;
 }
 
 // How much a review finding weighs, from the heaviest down.

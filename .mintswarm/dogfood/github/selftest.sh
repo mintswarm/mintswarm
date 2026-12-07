@@ -2939,7 +2939,7 @@ comments() { jq -r --arg n "$1" '.[$n].comments // [] | length' "$MSW_STUB_STATE
 comment_body() { jq -r --arg n "$1" '.[$n].comments[0].body' "$MSW_STUB_STATE/issues.json"; }
 if [ -n "$frontmatter_runner" ]; then
   analysis() {  # analysis FILE SPLIT [STATUS]: an analysis whose frontmatter's split is SPLIT, a YAML flow mapping, with no data section in the prose
-    printf -- '---\nstatus: %s\nartefact: analysis\nreason: ""\nsplit: %s\nsize: {value: M, reasons: [One reason.]}\nshort_title: Split change\n---\n# Analysis: x\n\n## Components\n\nagents, docs\n\n## Approaches\n\n```json\n{"not": "this"}\n```\n' \
+    printf -- '---\nstatus: %s\nartefact: analysis\nreason: ""\nsplit: %s\nsize: {value: M, reasons: [One reason.]}\nshort_title: Split change\nglossary: {terms: [], remove: []}\n---\n# Analysis: x\n\n## Components\n\nagents, docs\n\n## Approaches\n\n```json\n{"not": "this"}\n```\n' \
       "${3:-complete}" "$2" > "$1"
   }
   URL=https://github.com/mintswarm/mintswarm/issues/21#artifact-1
@@ -2948,7 +2948,7 @@ if [ -n "$frontmatter_runner" ]; then
   analysis "$sandbox/nosplit.md" '{proposed: false, reason: none, components: [agents], finding: ""}'
   analysis "$sandbox/refused.md" '{proposed: true, reason: none, components: [agents], finding: "A finding."}'
   printf -- '---\nstatus: failed\nartefact: analysis\nreason: An input is missing.\n---\n# Analysis: x\n' > "$sandbox/missing.md"
-  printf -- '---\nstatus: complete\nartefact: design\nreason: ""\n---\n# Design: x\n' > "$sandbox/design.md"
+  printf -- '---\nstatus: complete\nartefact: design\nreason: ""\nglossary: {terms: [], remove: []}\n---\n# Design: x\n' > "$sandbox/design.md"
   cat > "$sandbox/prose.md" <<'MD'
 # Analysis: x
 
@@ -4062,7 +4062,7 @@ short_of() { jq -r --arg n "$1" '[.[$n].fields // [] | .[] | select(.issue_field
 cp "$MSW_FIELD_CACHE" "$sandbox/st-cache.json"
 if [ -n "$frontmatter_runner" ]; then
   st_analysis() {  # st_analysis NAME LINE [STATUS]: an analysis whose frontmatter ends with LINE, its short_title or nothing, with no data section in the prose, written to $sandbox/NAME
-    printf -- '---\nstatus: %s\nartefact: analysis\nreason: %s\nsplit: {proposed: false, reason: none, components: [], finding: ""}\nsize: {value: M, reasons: [a reason]}\n%s---\n# Analysis: x\n\n## Approaches\nnone\n' \
+    printf -- '---\nstatus: %s\nartefact: analysis\nreason: %s\nsplit: {proposed: false, reason: none, components: [], finding: ""}\nsize: {value: M, reasons: [a reason]}\nglossary: {terms: [], remove: []}\n%s---\n# Analysis: x\n\n## Approaches\nnone\n' \
       "${3:-complete}" "$( [ "${3:-complete}" = failed ] && echo 'An input is missing.' || echo '""')" "$2" > "$sandbox/$1"
   }
   st_read() {  # st_read RC NAME LINE [STATUS]: short-title read exits RC on that analysis
@@ -4087,7 +4087,7 @@ if [ -n "$frontmatter_runner" ]; then
   check "a double space in the name exits 1" st_read 1 st-space.md $'short_title: "Factory  metrics"\n'
   printf '# Analysis: x\n\n## Short title\nshort title: Factory metrics\n' > "$sandbox/st-prose.md"
   check "a prose ## Short title without frontmatter exits 1" ms_rc 1 short-title read "$sandbox/st-prose.md"
-  printf -- '---\nstatus: complete\nartefact: design\nreason: ""\n---\n# Design: x\n' > "$sandbox/st-design.md"
+  printf -- '---\nstatus: complete\nartefact: design\nreason: ""\nglossary: {terms: [], remove: []}\n---\n# Design: x\n' > "$sandbox/st-design.md"
   check "a design's frontmatter exits 1" ms_rc 1 short-title read "$sandbox/st-design.md"
   check "an unreadable analysis exits 2" ms_rc 2 short-title read "$sandbox/st-nonexistent.md"
 

@@ -47,12 +47,12 @@ You plan one implementation issue so that the implement stage can carry it out w
 12. Give the size under `size` in the frontmatter, as "Frontmatter data" below describes. It refines the `size` in the analysis's frontmatter and gives the expected cost of the issue's phase 2: implement, the gates, review and address rounds, and landing; it states no wall-clock time.
     - **Lines floor:** the footprint's `production_lines` gives the smallest size the plan can have: `XS` up to 25 lines, `S` up to 75, `M` up to 200, `L` up to 500, `XL` up to 1200, `2XL` up to 3000, `3XL` up to 7000 and `4XL` above. A judged size below that floor is raised to it in the approval package, which says so.
     - **Savers:** both savers refuse a plan that is not `failed` and has no `size`.
-13. Add a `## Glossary` section as the plan's last section, as "Glossary section" below describes. It carries forward the changes the analysis's `## Glossary` proposes, refined against the plan and the glossary, plus any term the plan itself coins; a proposed change the plan drops is left out, and `## Risks` says why. It is the issue's final word on its terms: the plan approval approves it, the session then proposes it as a glossary PR, and implement changes no term.
+13. Give the glossary changes under `glossary` in the frontmatter, as "Glossary changes" below describes. It carries forward the changes the analysis's `glossary` key proposes, refined against the plan and the glossary, plus any term the plan itself coins; a proposed change the plan drops is left out, and `## Risks` says why. It is the issue's final word on its terms: the plan approval approves it, the session then proposes it as a glossary PR, and implement changes no term.
 14. Search the tracker corpus for work that already exists or relates to the plan, and fill `related` in the frontmatter, as "Tracker corpus" below describes.
 
 ## Frontmatter data
 
-The frontmatter carries two data keys beside the header, as the worked example below shows. The plan-approval floor and the conformance check read them without a model. The prose holds no footprint or size section.
+The frontmatter carries three data keys beside the header, as the worked example below shows. The plan-approval floor and the conformance check read the first two without a model. The prose holds no footprint, size or glossary section.
 
 - `footprint` declares what the change will touch: an object with the eight keys in the table below and no others.
   - **Structure:** each object in `new_dependencies` and `overridden_assumptions` has exactly the two keys shown in the table, with string values, and no others. No list holds the same value twice, and every path in `new_files` is also in `files`, which is never empty.
@@ -62,8 +62,9 @@ The frontmatter carries two data keys beside the header, as the worked example b
     - No leading `./`, no globs, no directories.
     - Generated files count. Nothing under `.mintswarm/job/` is ever listed.
 - `size`: `value` is one of `XS`, `S`, `M`, `L`, `XL`, `2XL`, `3XL` or `4XL`, as written (no other case), and `reasons` lists one to three reasons, each one non-blank line.
+- `glossary`: the glossary changes the plan's approval commits, as "Glossary changes" below describes.
 
-Both savers refuse a plan that is not `failed` and lacks either key. A `failed` plan may leave them out, but either key it holds is checked by these rules, as in any other plan.
+Both savers refuse a plan that is not `failed` and lacks any of the three keys. A `failed` plan may leave them out, but any key it holds is checked by these rules, as in any other plan.
 
 | Key | Type | Holds |
 | --- | --- | --- |
@@ -78,25 +79,27 @@ Both savers refuse a plan that is not `failed` and lacks either key. A `failed` 
 
 The frontmatter also carries `related`, as "Tracker corpus" below describes; the savers do not require it.
 
-## Glossary section
+## Glossary changes
 
 The project's vocabulary is `.mintswarm/glossary.yaml` (or the `*.yaml` files under `.mintswarm/glossary/`, which together form one glossary); its format is `mintswarm_domain::glossary`, and its schema `api/schemas/glossary/v1/glossary.schema.yaml`. Glossary changes go only through the glossary pipeline, never into a code change: they are committed after the first approval in an issue's pipeline, the design approval for a design issue and the plan approval for an implementation issue. Analyse proposes them, and the design document or the plan carries and finalises them; `mintswarm-runner tool glossary --worktree . propose --changes-from` reads them from the approved artefact. A plan issue's decomposition coins no terms, and implement, gates, review and landing never coin or refine terms.
 
-A stage whose document has a `## Glossary` section (analyse, design, plan) writes it in one of two forms, and nothing else:
+A stage whose document carries glossary changes (analyse, design, plan) writes them under the `glossary` key of its frontmatter, which is always there, and nowhere in the prose:
 
-- the single line `None.`, when there is nothing to change;
-- exactly one fenced block whose opening line is exactly ` ```yaml ` and whose closing line is exactly ` ``` `, in the changes format `propose` reads: `terms:`, a list of full entries to add, or to replace the entry with the same term (matched ignoring case), and `remove:`, a list of terms to delete. Either key may be left out. An entry has the glossary's fields: `term`, `definition` and `kind`, and optionally `aliases`, `see`, `not`, `refs`, `symbols` and `replaces`.
+- `terms`: a list of full entries to add, or to replace the entry with the same term (matched ignoring case);
+- `remove`: a list of terms to delete.
 
-The entries follow the glossary's rules, which `mintswarm-glossary check` applies to the glossary with the block applied:
+Both are written, each `[]` when it is empty, so a stage that changes nothing writes `glossary: {terms: [], remove: []}`. An entry has the glossary's fields: `term`, `definition` and `kind`, and optionally `aliases`, `see`, `not`, `refs`, `symbols` and `replaces`, and no other. Every string is on one line: a long definition is a quoted string or folded with `>-`, never a `|` block, whose line breaks both savers refuse under rule 5. Both savers also refuse an analysis, a design or a plan that is not `failed` and has no `glossary`, and a `glossary` whose shape breaks the glossary schema.
+
+The entries follow the glossary's rules, which `mintswarm-glossary check` applies to the glossary with the changes applied:
 
 - a name, term or alias, belongs to one entry; matching ignores case;
-- `see` and `not` name another entry's term or alias, of an entry the glossary has or one in the same block, never a retired name;
+- `see` and `not` name another entry's term or alias, of an entry the glossary has or one in the same changes, never a retired name;
 - a retired name goes in the `replaces` of the entry that takes its place, and no entry keeps it as its term or an alias;
 - an entry in `terms` replaces the whole entry with its term, so a refined entry is written out in full, keeping the fields that stay;
 - a definition defines the term in a sentence or a short paragraph and does not explain it; longer material stays where it is, and `refs` points to it: a repository path that exists at the base, optionally with a `#section`, or an `https://` URL;
 - mintswarm's own words, those this project coined or uses in its own sense, are `kind: project`; the problem's words, which the domain uses whatever the system, are `kind: domain`.
 
-No other line of the section opens a fence, and the block is not quoted anywhere else in the document.
+The prose does not repeat the changes; it may name a term it adds or changes where it uses it.
 
 ## Tracker corpus
 
@@ -170,6 +173,7 @@ size:
   value: S
   reasons: [One command line flag and its tests.]
 related: []
+glossary: {terms: [], remove: []}
 ---
 # Plan: <issue title>
 
@@ -191,6 +195,4 @@ related: []
 <only under rule 10: the tool and version, its configuration file and change, the check, what it proves, the pass condition, the coverage>
 ## Gates
 ## Risks
-## Glossary
-None.
 ````

@@ -1,21 +1,25 @@
 //! The data keys of an analysis's frontmatter: its related list, whether its issue should be
-//! split, its judged size and its short title. The proto `AnalysisData` is the source of the
-//! generated schema; these types read the same keys, and `crates/proto/tests/frontmatter.rs`
-//! keeps the two in agreement.
+//! split, its judged size, its short title and the glossary changes it proposes. The proto
+//! `AnalysisData` is the source of the generated schema; these types read the same keys, and
+//! `crates/proto/tests/frontmatter.rs` keeps the two in agreement.
 //!
 //! The domain refuses what the schema cannot express, in [`AnalysisData::problem`], which
 //! `read_kind` calls:
 //!
-//! - on a reply that is not `failed`, a missing or `null` `split`, `size` or `short_title`;
+//! - on a reply that is not `failed`, a missing or `null` `split`, `size`, `short_title` or
+//!   `glossary`;
 //! - a proposed split whose reason is `none` or whose finding is blank;
 //! - a size value that is no [`Size`](crate::scale::Size) name as written, which the schema reads
 //!   as a string;
 //! - fewer than one or more than three size reasons, absent and empty lists included, or a blank
 //!   one;
-//! - a short title that fails [`short_title::is_name`].
+//! - a short title that fails [`short_title::is_name`];
+//! - a glossary entry with an empty definition.
 
 use serde::{Deserialize, Serialize};
 
+use crate::design::glossary_problem;
+use crate::glossary::Changes;
 use crate::question::null_as_default;
 use crate::related::RelatedItem;
 use crate::scale::SizeJudgement;
@@ -23,9 +27,9 @@ use crate::short_title;
 
 /// An analysis's data keys.
 ///
-/// `related` may be absent or `null`, which reads as an empty list. `split`, `size` and
-/// `short_title` read as `None` when absent or `null`; [`AnalysisData::problem`] refuses that on a
-/// reply that is not `failed`.
+/// `related` may be absent or `null`, which reads as an empty list. `split`, `size`,
+/// `short_title` and `glossary` read as `None` when absent or `null`; [`AnalysisData::problem`]
+/// refuses that on a reply that is not `failed`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AnalysisData {
@@ -41,6 +45,9 @@ pub struct AnalysisData {
     /// The item's short name, for displays with little room.
     #[serde(default)]
     pub short_title: Option<String>,
+    /// The glossary changes the analysis proposes.
+    #[serde(default)]
+    pub glossary: Option<Changes>,
 }
 
 impl AnalysisData {
@@ -65,14 +72,16 @@ impl AnalysisData {
         if let Some(problem) = self.size.as_ref().and_then(SizeJudgement::problem) {
             return Some(problem);
         }
-        match &self.short_title {
-            Some(name) if !short_title::is_name(name) => Some(format!(
+        if let Some(name) = &self.short_title
+            && !short_title::is_name(name)
+        {
+            return Some(format!(
                 "the short title {name:?} is not two or three words of ASCII letters and digits \
                  of at most {} characters",
                 short_title::WIDTH
-            )),
-            _ => None,
+            ));
         }
+        glossary_problem("an analysis", self.glossary.as_ref(), failed)
     }
 }
 
@@ -146,7 +155,8 @@ mod tests {
         json!({
             "split": { "proposed": false, "reason": "none", "components": [], "finding": "" },
             "size": { "value": "M", "reasons": ["One reader moves."] },
-            "short_title": "Command line"
+            "short_title": "Command line",
+            "glossary": { "terms": [], "remove": [] }
         })
     }
 
@@ -161,7 +171,7 @@ mod tests {
 
     #[test]
     fn each_key_is_needed_unless_failed() {
-        for key in ["split", "size", "short_title"] {
+        for key in ["split", "size", "short_title", "glossary"] {
             for null in [false, true] {
                 let mut value = full();
                 if null {
@@ -200,6 +210,15 @@ mod tests {
         assert!(split("components", " ").problem().is_some());
         assert_eq!(split("components", "Two changes.").problem(), None);
         assert_eq!(split("other", "Two changes.").problem(), None);
+    }
+
+    #[test]
+    fn an_empty_definition_is_refused_whatever_the_status() {
+        let mut value = full();
+        value["glossary"]["terms"] = json!([{ "term": "bee", "definition": "", "kind": "domain" }]);
+        let read = data(value);
+        assert!(read.problem(false).is_some());
+        assert!(read.problem(true).is_some());
     }
 
     #[test]

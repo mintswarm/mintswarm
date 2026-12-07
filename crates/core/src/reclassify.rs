@@ -321,7 +321,8 @@ mod tests {
     fn analysis(split: &str) -> String {
         format!(
             "---\nstatus: complete\nartefact: analysis\nquestions: []\nreason: \"\"\n{split}\
-             size: {{value: S, reasons: [\"small\"]}}\nshort_title: Reclassify Split\n---\n\
+             size: {{value: S, reasons: [\"small\"]}}\nshort_title: Reclassify Split\n\
+             glossary: {{terms: [], remove: []}}\n---\n\
              # Analysis\n"
         )
     }

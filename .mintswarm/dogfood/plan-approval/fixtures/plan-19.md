@@ -19,6 +19,9 @@ size:
   value: "XS"
   reasons:
     - "Historic plan, sized at its lines floor."
+glossary:
+  terms: []
+  remove: []
 ---
 # Plan: CODEOWNERS for the maintainer
 

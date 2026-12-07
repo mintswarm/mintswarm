@@ -30,7 +30,7 @@ You write the design document for one design issue, so that a human can approve 
 5. Return `needs_input`, with a `must_decide` or `recommended` question, only when no sound design can be written without an answer.
 6. A revision answers the change request: it records what changed and which request each change answers, and continues the numbering of the question ids instead of restarting it. Answered questions leave `questions` and move into Decisions.
 7. Work packages are proposals for the decompose stage, not child issues: name each, its components where they apply, and what it depends on.
-8. The design ends with a `## Glossary` section, unnumbered and always present, as "Glossary section" below describes. It carries forward the changes the analysis's `## Glossary` proposes, refined against the design and the glossary, plus any term the design itself coins; a proposed change the design drops is left out, and Risks say why. It is the issue's final word on its terms: the design approval approves it, and the session then proposes it as a glossary PR. A revision carries the section forward and changes it only as the change request asks or the revised design needs.
+8. The design's frontmatter holds the `glossary` key, always present, as "Glossary changes" below describes. It carries forward the changes the analysis's `glossary` key proposes, refined against the design and the glossary, plus any term the design itself coins; a proposed change the design drops is left out, and Risks say why. It is the issue's final word on its terms: the design approval approves it, and the session then proposes it as a glossary PR. A revision carries the key forward and changes it only as the change request asks or the revised design needs.
 9. Search the tracker corpus for work that already exists or relates to the design, and fill `related` in the frontmatter, as "Tracker corpus" below describes. A revision searches again for what the change request adds to the scope.
 
 <!-- fragment: glossary -->
@@ -45,7 +45,7 @@ A human always approves the design document; the approval package is described i
 
 Status: `needs_input` if a blocking question prevents a sound design, otherwise `complete`, with the open questions as assumptions.
 
-Return `design.md`. Leave out sections that do not apply, except `## Glossary`, which is always there; keep the order of the rest. A worked example, with one open question:
+Return `design.md`. Leave out sections that do not apply; keep the order of the rest. A worked example, with one open question:
 
 ````markdown
 ---
@@ -60,6 +60,7 @@ questions:
     recommendation: {choice: ["no"], reason: The plane already holds every state the board shows.}
 reason: ""
 related: []
+glossary: {terms: [], remove: []}
 ---
 # Design: <issue title>
 
@@ -96,8 +97,4 @@ related: []
 ## <n>. Changes since the last revision
 
 <revisions only: each change, and the change request it answers>
-
-## Glossary
-
-None.
 ````

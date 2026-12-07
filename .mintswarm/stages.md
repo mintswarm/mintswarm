@@ -28,7 +28,7 @@ Rules every mintswarm stage agent follows, whatever its harness. Each stage's ow
 
 - British spelling. Plain, specific words: paths, names, numbers. No filler, no restating the inputs.
 - Every output document opens with its frontmatter ("Returning the output"); the line right after the frontmatter is its `#` title, and then a single line that summarises it; trackers use that line as the document's description.
-- Stages that write a `## Glossary` section (analyse, design and plan) include the `glossary` fragment, `.mintswarm/stages/fragments/glossary.md`; no other stage coins or refines terms.
+- Stages that write glossary changes under the frontmatter's `glossary` key (analyse, design and plan) include the `glossary` fragment, `.mintswarm/stages/fragments/glossary.md`; no other stage coins or refines terms.
 - The stages that fill `related` (analyse, design, plan and decompose) include the `tracker` fragment, `.mintswarm/stages/fragments/tracker.md`, and the assessments (`assess` and `assess-decomposition`) include both the `tracker` fragment, as judges, and the `tracker-review` fragment, `.mintswarm/stages/fragments/tracker-review.md`.
 
 ## Fact markers
