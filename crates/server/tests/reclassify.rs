@@ -150,7 +150,8 @@ fn analysis(proposed: bool) -> String {
     };
     format!(
         "---\nstatus: complete\nartefact: analysis\nquestions: []\nreason: \"\"\nsplit: {split}\n\
-         size: {{value: L, reasons: [\"two components\"]}}\nshort_title: Two Changes\n---\n\
+         size: {{value: L, reasons: [\"two components\"]}}\nshort_title: Two Changes\n\
+         glossary: {{terms: [], remove: []}}\n---\n\
          # Analysis\n"
     )
 }
