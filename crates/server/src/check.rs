@@ -2,8 +2,8 @@
 //! file it is given. [`run`] checks a repository config's state names against the state rule, a
 //! keeper App manifest's subscriptions against [`KEEPER_SUBSCRIBED`], the authentication doc
 //! against the `mintswarm.auth.v1` contract, the metrics doc's journal line against the OTLP
-//! codec, a stage-result schema file and a directory of frontmatter schemas against the
-//! descriptors, or writes those schemas.
+//! codec, a stage-result schema file, a directory of frontmatter schemas and a directory of
+//! data-shape schemas against the descriptors, or writes those schemas.
 //!
 //! A rule a file breaks is a [`Finding`]; a file that cannot be read or written, a text input
 //! that is not UTF-8 or a schema that does not generate is an [`Error`].
@@ -32,8 +32,10 @@ pub const METRICS: &str = "metrics";
 pub const STAGE_RESULT_SCHEMA: &str = "stage-result-schema";
 /// The flag of the frontmatter schemas check.
 pub const FRONTMATTER_SCHEMAS: &str = "frontmatter-schemas";
+/// The flag of the data-shape schemas check.
+pub const DATA_SCHEMAS: &str = "data-schemas";
 
-/// The suffix of every file in the frontmatter schema directory.
+/// The suffix of every file in a schema directory.
 const SCHEMA_SUFFIX: &str = ".schema.json";
 
 /// The service whose every method the authentication doc names.
@@ -118,6 +120,9 @@ pub struct Paths {
     /// The directory of the committed frontmatter schemas, one `<kind>.schema.json` per kind
     /// with frontmatter.
     pub frontmatter_schemas: Option<PathBuf>,
+    /// The directory of the committed data-shape schemas, one `<data_kind>.schema.json` per
+    /// data shape.
+    pub data_schemas: Option<PathBuf>,
 }
 
 /// A rule a checked file breaks.
@@ -169,9 +174,9 @@ pub enum Error {
 }
 
 /// Runs the check of every path given, in the flags' order, and gives their findings. With
-/// `write`, the stage-result schema is written to its path and the frontmatter schemas into
-/// their directory instead of compared, creating any missing directories and removing any
-/// `*.schema.json` in the frontmatter directory that no kind generates.
+/// `write`, the stage-result schema is written to its path, and the frontmatter and data-shape
+/// schemas into their directories, instead of compared, creating any missing directories and
+/// removing any `*.schema.json` in either directory that nothing generates.
 ///
 /// # Errors
 ///
@@ -198,12 +203,28 @@ pub fn run(paths: &Paths, write: bool) -> Result<Vec<Finding>, Error> {
             findings.extend(check_schema(path, &read(path)?, &generated));
         }
     }
-    if let Some(dir) = &paths.frontmatter_schemas {
-        let generated = schema::frontmatter_schemas()?;
-        if write {
-            write_frontmatter(dir, &generated)?;
-        } else {
-            findings.extend(check_frontmatter(dir, &generated)?);
+    let directories = [
+        (
+            FRONTMATTER_SCHEMAS,
+            "kind's frontmatter schema",
+            &paths.frontmatter_schemas,
+            schema::frontmatter_schemas as fn() -> Result<Vec<schema::SchemaFile>, schema::Error>,
+        ),
+        (
+            DATA_SCHEMAS,
+            "data shape's schema",
+            &paths.data_schemas,
+            schema::data_schemas,
+        ),
+    ];
+    for (flag, owner, dir, generate) in directories {
+        if let Some(dir) = dir {
+            let generated = generate()?;
+            if write {
+                write_directory(dir, &generated)?;
+            } else {
+                findings.extend(check_directory(flag, owner, dir, &generated)?);
+            }
         }
     }
     Ok(findings)
@@ -550,11 +571,17 @@ fn schema_files(dir: &Path) -> Result<Vec<String>, Error> {
     Ok(names)
 }
 
-/// Each generated frontmatter schema is in `dir` with exactly its bytes, and `dir` holds no
-/// other `*.schema.json`.
-fn check_frontmatter(dir: &Path, generated: &[schema::SchemaFile]) -> Result<Vec<Finding>, Error> {
+/// Each generated schema is in `dir` with exactly its bytes, and `dir` holds no other
+/// `*.schema.json`; the findings carry `flag`, and a stray file is named as no `owner`'s, for
+/// example no "data shape's schema".
+fn check_directory(
+    flag: &'static str,
+    owner: &str,
+    dir: &Path,
+    generated: &[schema::SchemaFile],
+) -> Result<Vec<Finding>, Error> {
     let rewrite = format!(
-        "rewrite them with `mintswarm-server check --frontmatter-schemas {} --write`",
+        "rewrite them with `mintswarm-server check --{flag} {} --write`",
         dir.display()
     );
     let mut findings = Vec::new();
@@ -563,11 +590,11 @@ fn check_frontmatter(dir: &Path, generated: &[schema::SchemaFile]) -> Result<Vec
         match std::fs::read(&path) {
             Ok(bytes) if bytes == schema.text.as_bytes() => {}
             Ok(_) => findings.push(finding(
-                FRONTMATTER_SCHEMAS,
+                flag,
                 format!("{} differs from the descriptors; {rewrite}", path.display()),
             )),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => findings.push(finding(
-                FRONTMATTER_SCHEMAS,
+                flag,
                 format!("{} is missing; {rewrite}", path.display()),
             )),
             Err(source) => return Err(Error::Read { path, source }),
@@ -576,20 +603,17 @@ fn check_frontmatter(dir: &Path, generated: &[schema::SchemaFile]) -> Result<Vec
     for name in schema_files(dir)? {
         if !generated.iter().any(|schema| schema.file_name == name) {
             findings.push(finding(
-                FRONTMATTER_SCHEMAS,
-                format!(
-                    "{} is no kind's frontmatter schema; {rewrite}",
-                    dir.join(name).display()
-                ),
+                flag,
+                format!("{} is no {owner}; {rewrite}", dir.join(name).display()),
             ));
         }
     }
     Ok(findings)
 }
 
-/// Writes every generated frontmatter schema into `dir`, creating it, and removes every other
+/// Writes every generated schema into `dir`, creating it, and removes every other
 /// `*.schema.json` there.
-fn write_frontmatter(dir: &Path, generated: &[schema::SchemaFile]) -> Result<(), Error> {
+fn write_directory(dir: &Path, generated: &[schema::SchemaFile]) -> Result<(), Error> {
     std::fs::create_dir_all(dir).map_err(|source| Error::Write {
         path: dir.to_path_buf(),
         source,

@@ -1,12 +1,12 @@
 //! Runs `mintswarm-server check` on fixtures written into a temporary directory: each of the
-//! six checks passing, each broken in turn, `--write`, and the inputs it cannot use.
+//! seven checks passing, each broken in turn, `--write`, and the inputs it cannot use.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use mintswarm_config::test_fixtures::REPO_CONFIG;
-use mintswarm_proto::schema::{frontmatter_schemas, stage_result_schema};
+use mintswarm_proto::schema::{data_schemas, frontmatter_schemas, stage_result_schema};
 use mintswarm_server::check::{
     ACTION_KIND_HEADER, CODEC_LINK, CONTRACT_NAMES, JOURNAL_HEADING, SECTION_12, auth_methods,
 };
@@ -24,7 +24,7 @@ const UNUSABLE: i32 = 2;
 /// The golden journal line of the `pr_merged` example.
 const PR_MERGED: &str = r#"{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"mintswarm-session"}},{"key":"service.version","value":{"stringValue":"0.1.0"}},{"key":"service.instance.id","value":{"stringValue":"00000000-0000-4000-8000-000000000001"}},{"key":"host.name","value":{"stringValue":"host.example"}}]},"scopeLogs":[{"logRecords":[{"attributes":[{"key":"mintswarm.item.tracker","value":{"stringValue":"github.com"}},{"key":"mintswarm.item.repository","value":{"stringValue":"mintswarm/mintswarm"}},{"key":"mintswarm.item.number","value":{"intValue":"412"}},{"key":"mintswarm.item.kind","value":{"stringValue":"implementation"}},{"key":"mintswarm.item.components","value":{"arrayValue":{"values":[{"stringValue":"domain"},{"stringValue":"api"}]}}},{"key":"mintswarm.fact.id","value":{"stringValue":"db63123d3cce46e88f34b2ad5b9da373"}},{"key":"mintswarm.provenance","value":{"stringValue":"live"}},{"key":"mintswarm.provenance.source","value":{"stringValue":"session"}},{"key":"mintswarm.pr.number","value":{"intValue":"531"}},{"key":"mintswarm.pr.authored_by","value":{"stringValue":"factory"}}],"eventName":"mintswarm.pr.merged","spanId":"37918123b9c931f3","timeUnixNano":"1764151200000000000","traceId":"fb343d9dee5c0c0dde897ba9e839efff"}],"schemaUrl":"https://opentelemetry.io/schemas/1.40.0","scope":{"name":"mintswarm.facts","version":"1"}}]}]}"#;
 
-/// The six inputs, each passing unless a test replaces it.
+/// The seven inputs, each passing unless a test replaces it.
 struct Fixtures {
     dir: TempDir,
 }
@@ -46,6 +46,10 @@ impl Fixtures {
         for schema in frontmatter_schemas().expect("the frontmatter schemas generate") {
             fixtures.put(&format!("frontmatter/{}", schema.file_name), schema.text);
         }
+        std::fs::create_dir(fixtures.path("data")).expect("the directory is created");
+        for schema in data_schemas().expect("the data schemas generate") {
+            fixtures.put(&format!("data/{}", schema.file_name), schema.text);
+        }
         fixtures
     }
 
@@ -57,7 +61,7 @@ impl Fixtures {
         std::fs::write(self.path(name), content).expect("the fixture writes");
     }
 
-    /// Runs the check with all six flags.
+    /// Runs the check with all seven flags.
     fn run_all(&self) -> Output {
         let args = [
             ("--config", "config.yaml"),
@@ -66,6 +70,7 @@ impl Fixtures {
             ("--metrics", "metrics.md"),
             ("--stage-result-schema", "schema.json"),
             ("--frontmatter-schemas", "frontmatter"),
+            ("--data-schemas", "data"),
         ];
         let mut command = Command::new(BIN);
         command.arg("check");
@@ -299,6 +304,66 @@ fn write_creates_the_frontmatter_schemas_which_then_pass() {
         assert_eq!(written, schema.text);
     }
     let output = check(&["--frontmatter-schemas".as_ref(), schemas.as_os_str()]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+}
+
+/// The file names of the generated data-shape schemas, sorted.
+fn data_names() -> Vec<String> {
+    let mut names: Vec<String> = data_schemas()
+        .expect("the data schemas generate")
+        .into_iter()
+        .map(|schema| schema.file_name)
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_changed_data_schema_byte_is_a_finding() {
+    let fixtures = Fixtures::new();
+    let name = format!("data/{}", data_names()[0]);
+    let mut schema = std::fs::read(fixtures.path(&name)).expect("the schema reads");
+    let at = schema.len() / 2;
+    schema[at] = schema[at].wrapping_add(1);
+    fixtures.put(&name, schema);
+    assert_finding(&fixtures.run_all(), "data-schemas");
+}
+
+#[test]
+fn a_missing_data_schema_is_a_finding() {
+    let fixtures = Fixtures::new();
+    let name = format!("data/{}", data_names()[0]);
+    std::fs::remove_file(fixtures.path(&name)).expect("the schema is removed");
+    assert_finding(&fixtures.run_all(), "data-schemas");
+}
+
+#[test]
+fn a_stray_data_schema_is_a_finding() {
+    let fixtures = Fixtures::new();
+    fixtures.put("data/review_placement.schema.json", "{}\n");
+    assert_finding(&fixtures.run_all(), "data-schemas");
+}
+
+#[test]
+fn write_creates_the_data_schemas_which_then_pass() {
+    let dir = TempDir::new().expect("a temporary directory");
+    let schemas = dir.path().join("a/data");
+    std::fs::create_dir_all(&schemas).expect("the directory is created");
+    std::fs::write(schemas.join("stray.schema.json"), "{}\n").expect("the stray file writes");
+    let output = check(&[
+        "--data-schemas".as_ref(),
+        schemas.as_os_str(),
+        "--write".as_ref(),
+    ]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(listed(&schemas), data_names());
+    for schema in data_schemas().expect("the data schemas generate") {
+        let written =
+            std::fs::read_to_string(schemas.join(&schema.file_name)).expect("the schema reads");
+        assert_eq!(written, schema.text);
+    }
+    let output = check(&["--data-schemas".as_ref(), schemas.as_os_str()]);
     assert_eq!(output.status.code(), Some(0));
     assert!(output.stdout.is_empty());
 }
