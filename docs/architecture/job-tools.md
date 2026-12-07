@@ -30,7 +30,8 @@ A bound call carries the gRPC metadata `x-mintswarm-job: <job id>` and `x-mintsw
 - Each value must be visible ASCII and one path component under the `RepoKey` rules: not empty, not starting with `.`, and with no `/` or NUL.
 - A call carries both keys or neither. A call with neither is unbound.
 - A malformed value, a job without a step, or a step without a job is refused with `INVALID_ARGUMENT`.
-- A bound call whose job has no record, an unreadable record, or no record of that step is refused with `FAILED_PRECONDITION`.
+- A bound call whose job has no record, an [unreadable record](#the-job-records), or no record of that step is refused with `FAILED_PRECONDITION`.
+- A bound call whose record file cannot be read because of a file error, such as a denied permission, is answered `INTERNAL`.
 
 ## The job records
 
@@ -53,7 +54,9 @@ A job record is the file `run/jobs/<job id>.json`, held from the job's first `Bi
 
 **Unreadable records.** A record is unreadable when it is not a regular file, does not parse as the shape above, has a `job_id` that is not its file's name, or has a pin that is not 40 or 64 lower-case hexadecimal digits. `BindStage`, a bound `Recall` and a bound `SaveMemory` answer `FAILED_PRECONDITION` and leave the file as it is. `EndJob` removes it and answers OK. Record text never reaches git as an option.
 
-**`EndJob`** removes the job's record, and answers OK for a job with no record.
+**File errors.** A record file that cannot be read, written or removed because of a file error, such as a denied permission or a directory at the record's path that cannot be removed, is answered `INTERNAL` by every method that touches it. Such an error is not a property of the record, so it is never `FAILED_PRECONDITION`.
+
+**`EndJob`** removes the job's record, and answers OK for a job with no record. A record that cannot be removed is answered `INTERNAL`.
 
 ## The directory lock
 
@@ -67,13 +70,13 @@ Every memory store error, whether the session has no facts, the project has no m
 
 ## The methods
 
-**`SaveMemory`** saves one memory as one pull request on the memory store, used by both MCPs. The memory output check runs first, and a memory that fails it is answered `refused` with its reason. A bound call records the job, its step and its memory pin as the memory's provenance, and an unbound call records `session`. Errors: `INVALID_ARGUMENT` and `FAILED_PRECONDITION` for the binding metadata; `UNAVAILABLE` when the memory store cannot be reached or no credential can be had. The save path is planned ([#1395](https://github.com/mintswarm/mintswarm/issues/1395)); until then `SaveMemory` checks the binding as above and then answers `UNIMPLEMENTED`.
+**`SaveMemory`** saves one memory as one pull request on the memory store, used by both MCPs. The memory output check runs first, and a memory that fails it is answered `refused` with its reason. A bound call records the job, its step and its memory pin as the memory's provenance, and an unbound call records `session`. Errors: `INVALID_ARGUMENT`, `FAILED_PRECONDITION` and `INTERNAL` for the binding metadata and the job's record; `UNAVAILABLE` when the memory store cannot be reached or no credential can be had. The save path is planned ([#1395](https://github.com/mintswarm/mintswarm/issues/1395)); until then `SaveMemory` checks the binding as above and then answers `UNIMPLEMENTED`.
 
-**`Recall`** searches the saved memories, used by both MCPs. A bound call reads at the job's memory pin, so it never returns a memory committed after the job's first binding. An unbound call fetches the memory store and reads at its head. The scopes narrow the search, and no scopes means every scope. A limit of 0 means 5. Each match carries the memory's path, title, `applies_when` (empty when the memory has none), scope, the file's full text and its sha256. Errors: `INVALID_ARGUMENT` for a limit above 20 or a scope with none of its fields set; `INVALID_ARGUMENT` and `FAILED_PRECONDITION` for the binding metadata; `UNAVAILABLE` when the memory store cannot be fetched or read.
+**`Recall`** searches the saved memories, used by both MCPs. A bound call reads at the job's memory pin, so it never returns a memory committed after the job's first binding. An unbound call fetches the memory store and reads at its head. The scopes narrow the search, and no scopes means every scope. A limit of 0 means 5. Each match carries the memory's path, title, `applies_when` (empty when the memory has none), scope, the file's full text and its sha256. Errors: `INVALID_ARGUMENT` for a limit above 20 or a scope with none of its fields set; `INVALID_ARGUMENT`, `FAILED_PRECONDITION` and `INTERNAL` for the binding metadata and the job's record; `UNAVAILABLE` when the memory store cannot be fetched or read.
 
-**`BindStage`** binds a stage of a job, used by `tool job-agent`. The first call for a job fetches the memory store and records its head as the job's memory pin; every call adds its step to the job's record and returns the pin. Errors: `INVALID_ARGUMENT` for a job id or step that is not one path component under the `RepoKey` rules; `FAILED_PRECONDITION` when the job's record cannot be read; `UNAVAILABLE` when the memory store cannot be read.
+**`BindStage`** binds a stage of a job, used by `tool job-agent`. The first call for a job fetches the memory store and records its head as the job's memory pin; every call adds its step to the job's record and returns the pin. Errors: `INVALID_ARGUMENT` for a job id or step that is not one path component under the `RepoKey` rules; `FAILED_PRECONDITION` when the job's record is unreadable; `INTERNAL` when the record file cannot be read or written because of a file error; `UNAVAILABLE` when the memory store cannot be read.
 
-**`EndJob`** ends a job, used by `tool job-agent --remove`: it removes the job's record. Errors: `INVALID_ARGUMENT` for a job id that is not one path component under the `RepoKey` rules.
+**`EndJob`** ends a job, used by `tool job-agent --remove`: it removes the job's record. Errors: `INVALID_ARGUMENT` for a job id that is not one path component under the `RepoKey` rules; `INTERNAL` when the record file cannot be removed because of a file error.
 
 **`ProjectFacts`** returns the project's repositories from the latest `HelloAccepted`, used by the session MCP: each repository's key, its `owner/name` read from its remote, and its work branch. The `owner/name` is empty for a remote that does not name a repository on a known host. Errors: `UNAVAILABLE` until the daemon has a `HelloAccepted`; facts from `Register` alone are not served.
 

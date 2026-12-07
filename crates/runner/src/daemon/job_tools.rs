@@ -5,7 +5,8 @@
 //! metadata `x-mintswarm-job` and `x-mintswarm-step` ([`binding`]): each value must be visible
 //! ASCII and one path component under the [`RepoKey`] rules, and a call carries both keys or
 //! neither; anything else is `INVALID_ARGUMENT`. A bound call whose job has no record, an
-//! unreadable one, or no such step bound is `FAILED_PRECONDITION`. A bound `Recall` reads the
+//! unreadable one, or no such step bound is `FAILED_PRECONDITION`. A record file that cannot be
+//! read, written or removed because of a file error is `INTERNAL` in every method. A bound `Recall` reads the
 //! memory store at the job's memory pin, an unbound one at the store's head after a fetch.
 //! `SaveMemory` checks the binding, then answers `UNIMPLEMENTED` until the save path lands.
 //! `BindStage` pins a job's first binding to the store's head through [`JobRecords::bind`], and
@@ -185,12 +186,14 @@ fn store_unavailable(error: &StoreCloneError) -> Status {
     Status::unavailable(error.to_string())
 }
 
-/// A job record error as a status: `FAILED_PRECONDITION` for an unreadable record, `INTERNAL`
-/// for a file operation that failed.
+/// A job record error as a status: `FAILED_PRECONDITION` for an unreadable record, and
+/// `INTERNAL` for a record file that cannot be read, written or removed because of a file error.
 fn record_status(error: &RecordError) -> Status {
     match error {
         RecordError::Unreadable { .. } => Status::failed_precondition(error.to_string()),
-        _ => Status::internal(error.to_string()),
+        RecordError::Io { .. } | RecordError::Join(_) | RecordError::NotDirectory(_) => {
+            Status::internal(error.to_string())
+        }
     }
 }
 

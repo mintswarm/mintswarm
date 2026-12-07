@@ -19,27 +19,30 @@ package mintswarm.runner.local.v1;
 // `BindStage` and `EndJob` take the job in their requests.
 //
 // A malformed value, a job without a step, or a step without a job is
-// refused with `INVALID_ARGUMENT`. A job with no record, or a step the job has
-// not bound, is refused with `FAILED_PRECONDITION`. A call with neither key is
-// unbound: `Recall` reads the store's head, and `SaveMemory` records `session`
-// as its provenance.
+// refused with `INVALID_ARGUMENT`. A job with no record, an unreadable record,
+// or a step the job has not bound, is refused with `FAILED_PRECONDITION`. A
+// record is unreadable when it is not a regular file, not a job record, names
+// another job than its file's, or has a pin that is not a full commit id. A
+// record file that cannot be read because of a file error is `INTERNAL`. A
+// call with neither key is unbound: `Recall` reads the store's head, and
+// `SaveMemory` records `session` as its provenance.
 service JobToolsService {
   // Saves one memory, used by both MCPs. The memory output check runs first;
   // a memory that fails it is answered `refused` with its reason, not with an
   // error status.
   //
-  // Errors: `INVALID_ARGUMENT` and `FAILED_PRECONDITION` for the binding
-  // metadata, as the service says; `UNAVAILABLE` when the memory store cannot
-  // be reached or no credential can be had.
+  // Errors: `INVALID_ARGUMENT`, `FAILED_PRECONDITION` and `INTERNAL` for the
+  // binding metadata and the job's record, as the service says; `UNAVAILABLE`
+  // when the memory store cannot be reached or no credential can be had.
   rpc SaveMemory(SaveMemoryRequest) returns (SaveMemoryResponse);
 
   // Searches the saved memories, used by both MCPs: at the job's memory pin
   // when the call is bound, at the store's head when it is not.
   //
   // Errors: `INVALID_ARGUMENT` for a limit above 20 or a scope with none of
-  // its fields set; `INVALID_ARGUMENT` and `FAILED_PRECONDITION` for the
-  // binding metadata, as the service says; `UNAVAILABLE` when the memory store
-  // cannot be fetched or read.
+  // its fields set; `INVALID_ARGUMENT`, `FAILED_PRECONDITION` and `INTERNAL`
+  // for the binding metadata and the job's record, as the service says;
+  // `UNAVAILABLE` when the memory store cannot be fetched or read.
   rpc Recall(RecallRequest) returns (RecallResponse);
 
   // Binds a stage of a job, used by `tool job-agent`. The first call for a
@@ -48,13 +51,16 @@ service JobToolsService {
   //
   // Errors: `INVALID_ARGUMENT` for a job id or step that is not one path
   // component under the `RepoKey` rules; `FAILED_PRECONDITION` when the job's
-  // record cannot be read; `UNAVAILABLE` when the memory store cannot be read.
+  // record is unreadable, as the service says; `INTERNAL` when the record file
+  // cannot be read or written because of a file error; `UNAVAILABLE` when the
+  // memory store cannot be read.
   rpc BindStage(BindStageRequest) returns (BindStageResponse);
 
   // Ends a job, used by `tool job-agent --remove`: deletes its record.
   //
   // Errors: `INVALID_ARGUMENT` for a job id that is not one path component
-  // under the `RepoKey` rules.
+  // under the `RepoKey` rules; `INTERNAL` when the record file cannot be
+  // removed because of a file error.
   rpc EndJob(EndJobRequest) returns (EndJobResponse);
 
   // Returns the project's repositories from the latest `HelloAccepted`, used

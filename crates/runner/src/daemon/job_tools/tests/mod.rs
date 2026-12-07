@@ -291,6 +291,85 @@ async fn an_unreadable_record_fails_bind_and_bound_calls_and_end_job_removes_it(
     }
 }
 
+/// Whether this process can write in `dir` whatever its mode says, as root can; a test of a
+/// denied permission has nothing to check then.
+fn permissions_bind(dir: &Path) -> bool {
+    let probe = dir.join(".probe");
+    match std::fs::write(&probe, b"") {
+        Ok(()) => {
+            std::fs::remove_file(&probe).unwrap();
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+/// Ends `job` on `tools`; the status code when it fails.
+async fn end(tools: &JobTools, job: &str) -> Result<(), Code> {
+    tools
+        .end_job(Request::new(EndJobRequest {
+            job_id: job.to_owned(),
+        }))
+        .await
+        .map(drop)
+        .map_err(|status| status.code())
+}
+
+#[tokio::test]
+async fn record_file_errors_are_internal_and_a_directory_record_is_unreadable() {
+    let source = one_memory();
+    let fixture = Fixture::new(Some(&source)).await;
+    let tools = &fixture.tools;
+    let jobs = fixture.runner.join("run/jobs");
+
+    // A directory at the record's path is unreadable, and it cannot be removed.
+    let directory = fixture.record_path("j-dir");
+    std::fs::create_dir(&directory).unwrap();
+    assert_eq!(
+        bind(tools, "j-dir", "implement").await,
+        Err(Code::FailedPrecondition)
+    );
+    assert_eq!(
+        recalled(tools, "alpha", Some("j-dir"), Some("implement")).await,
+        Err(Code::FailedPrecondition)
+    );
+    assert_eq!(end(tools, "j-dir").await, Err(Code::Internal));
+    assert!(directory.is_dir());
+
+    // A record whose file cannot be read.
+    fixture.bind("j-read", "implement").await;
+    let record = fixture.record_path("j-read");
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&record).is_err() {
+        assert_eq!(bind(tools, "j-read", "review").await, Err(Code::Internal));
+        assert_eq!(
+            recalled(tools, "alpha", Some("j-read"), Some("implement")).await,
+            Err(Code::Internal)
+        );
+        let save = tools
+            .save_memory(with_binding(
+                save_request(),
+                Some(b"j-read"),
+                Some(b"implement"),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(save.code(), Code::Internal);
+    }
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // A record that cannot be written.
+    std::fs::set_permissions(&jobs, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if permissions_bind(&jobs) {
+        assert_eq!(
+            bind(tools, "j-write", "implement").await,
+            Err(Code::Internal)
+        );
+        assert!(!fixture.record_path("j-write").exists());
+    }
+    std::fs::set_permissions(&jobs, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 #[tokio::test]
 async fn the_first_bind_pins_the_head_and_a_later_bind_keeps_it_and_adds_its_step() {
     let mut source = Source::new();
