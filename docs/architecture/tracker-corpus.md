@@ -178,7 +178,7 @@ A full pass compares only against live rows, so no tombstone is issued twice: a 
 `mintswarm-runner [--work-dir DIR] tool corpus sync --project-setup FILE [--rebuild] [--full]` runs one incremental or full pass into the corpus of the work directory DIR, the runner directory, which is the current directory without `--work-dir`. DIR and FILE resolve against the current directory. Sync works on no job's checkout, so it refuses `--worktree`. Before anything is written it checks, in this order:
 
 1. the arguments;
-2. that DIR is a directory whose every entry `runner_dir::is_owned` accepts: `runner.yaml`, which the dogfood session's runner directory holds, and the store's and the corpus's entries are accepted, and anything else is refused;
+2. that DIR is a directory whose every entry `runner_dir::is_owned` accepts: `runner.yaml`, which the dogfood session's runner directory holds, the store's and the corpus's entries, and the daemon's run directory `run/`, which holds the job tools socket `run/tools.sock` and the job records `run/jobs/`, are accepted, and anything else is refused;
 3. that the corpus there was not filled from the plane: a corpus whose `meta.source` is `plane` is refused, with `--rebuild` too, so a GitHub sync never replaces a daemon's corpus;
 4. that the embedder that `runner.yaml`'s `embedding_model_dir` names opens;
 5. `MSW_TOKEN`;
