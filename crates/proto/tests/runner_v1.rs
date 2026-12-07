@@ -232,6 +232,7 @@ fn secret_is_never_read_from_json() {
 fn secret_lives_in_common_v1() {
     let files = [
         "mintswarm/runner/v1/artefact.proto",
+        "mintswarm/runner/v1/data.proto",
         "mintswarm/runner/v1/runner.proto",
         "mintswarm/runner/v1/connect.proto",
         "mintswarm/runner/v1/events.proto",
