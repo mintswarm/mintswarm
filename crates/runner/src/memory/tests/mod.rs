@@ -1,7 +1,7 @@
 //! Tests of the memory store's clone and of recall: a fixture store repository built with git
-//! plumbing on a `memory` branch, a seeded `FakePlane` in development mode that names it as the
-//! project's memory store through a test-only `file://` remote, a session with it, and a clone
-//! under a temporary runner directory.
+//! plumbing on a `memory` branch, which moves and merges pushed branches, a seeded `FakePlane` in
+//! development mode that names it as the project's memory store through a test-only `file://`
+//! remote, a session with it, and a clone under a temporary runner directory.
 //!
 //! Every wait is bounded by [`BOUND`], which only stops a hung test.
 
@@ -28,17 +28,17 @@ use crate::exec::git::tests::{fixture_command, git_probe, run_fixture, text};
 pub(crate) const BOUND: Duration = Duration::from_secs(20);
 
 /// The text every fake credential token starts with.
-pub(super) const TOKEN_TEXT: &str = "fake-credential-";
+pub(crate) const TOKEN_TEXT: &str = "fake-credential-";
 
 /// The memory store's branch.
-const BRANCH: &str = "memory";
+pub(crate) const BRANCH: &str = "memory";
 
 /// A log the test reads back.
 #[derive(Clone, Default)]
 pub(crate) struct Log(Arc<Mutex<Vec<u8>>>);
 
 impl Log {
-    pub(super) fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
     }
 }
@@ -119,8 +119,8 @@ impl Source {
         format!("file://{}", self.git_dir.display())
     }
 
-    /// Fixture git on the source, with the fixture's index.
-    fn git(&self, args: &[&str], stdin: &[u8]) -> String {
+    /// Fixture git on the source, with the fixture's index; its trimmed output.
+    pub(crate) fn git(&self, args: &[&str], stdin: &[u8]) -> String {
         let mut command = fixture_command(Some(&self.git_dir));
         command.env("GIT_INDEX_FILE", &self.index);
         text(&run_fixture(command, args, stdin))
@@ -162,6 +162,54 @@ impl Source {
         );
         self.head = Some(RevId(commit.clone()));
         RevId(commit)
+    }
+
+    /// Merges the pushed branch `branch` into `memory` with a merge commit at the fixture's next
+    /// date, makes the merged tree the staged one, and returns the merge.
+    pub(crate) fn merge(&mut self, branch: &str) -> RevId {
+        let head = self.head().expect("the store branch has a commit");
+        let theirs = self.git(&["rev-parse", &format!("refs/heads/{branch}")], b"");
+        let tree = self.git(&["merge-tree", "--write-tree", &head.0, &theirs], b"");
+        let tree = tree.lines().next().unwrap_or_default().to_owned();
+        self.git(&["read-tree", &tree], b"");
+        self.time += 60;
+        let date = format!("{} +0000", self.time);
+        let mut command = fixture_command(Some(&self.git_dir));
+        command
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date);
+        let args = ["commit-tree", &tree, "-p", &head.0, "-p", &theirs];
+        let commit = text(&run_fixture(
+            command,
+            &args,
+            format!("Merge {branch}\n").as_bytes(),
+        ));
+        self.git(
+            &["update-ref", &format!("refs/heads/{BRANCH}"), &commit],
+            b"",
+        );
+        self.head = Some(RevId(commit.clone()));
+        RevId(commit)
+    }
+
+    /// The source's branches, by their names under `refs/heads/`, sorted.
+    pub(crate) fn branches(&self) -> Vec<String> {
+        let out = self.git(
+            &[
+                "for-each-ref",
+                "--format=%(refname:lstrip=2)",
+                "refs/heads/",
+            ],
+            b"",
+        );
+        let mut branches: Vec<String> = out.lines().map(str::to_owned).collect();
+        branches.sort();
+        branches
+    }
+
+    /// The commit the store branch `memory` is at, if it has one.
+    pub(crate) fn head(&self) -> Option<RevId> {
+        self.head.clone()
     }
 }
 
@@ -213,7 +261,7 @@ pub(crate) fn clone_in(log: &Log) -> (TempDir, PathBuf, StoreClone) {
 }
 
 /// Writes an executable shell script at `path`.
-pub(super) fn script(path: &Path, body: &str) {
+pub(crate) fn script(path: &Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();

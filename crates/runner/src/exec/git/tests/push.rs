@@ -377,3 +377,110 @@ fn range_identities_read_author_and_committer_raw() {
             .is_empty()
     );
 }
+
+/// Whether `refs/heads/<branch>` exists in `store`.
+fn has_branch(store: &crate::exec::git::GitStore, branch: &str) -> bool {
+    store
+        .branch_commit(&format!("refs/heads/{branch}"))
+        .unwrap()
+        .is_some()
+}
+
+/// The lowercase sha256 of `bytes`.
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[test]
+fn the_changes_bundle_sha256_is_the_hash_of_a_raw_single_threaded_bundle() {
+    let fixture = Fixture::new();
+    let store = fixture.fetched_store("bundle-hash");
+    let name = "mintswarm/memory-0123456789ab";
+    let refname = format!("refs/heads/{name}");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("own.bundle");
+
+    for commit in [&fixture.side, &fixture.merged] {
+        let hash = store
+            .changes_bundle_sha256(&fixture.base, commit, &branch(name))
+            .unwrap();
+        assert_eq!(hash.len(), 64, "{hash}");
+        assert!(
+            hash.bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            "{hash}"
+        );
+        assert!(!has_branch(&store, name), "the ref is deleted");
+
+        // The test's own bundle of the same range under the same ref, with raw arguments.
+        let raw = |args: &[&str]| {
+            let output = store.raw_git(args);
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            output.stdout
+        };
+        raw(&["update-ref", &refname, &commit.0]);
+        let exclude = format!("^{}", fixture.base.0);
+        raw(&[
+            "-c",
+            "pack.threads=1",
+            "bundle",
+            "create",
+            "--quiet",
+            file.to_str().unwrap(),
+            &refname,
+            &exclude,
+        ]);
+        raw(&["update-ref", "-d", &refname]);
+        assert_eq!(hash, sha256(&std::fs::read(&file).unwrap()));
+
+        // The bundle verifies, names the commit under the ref and needs the base.
+        raw(&["bundle", "verify", "--quiet", file.to_str().unwrap()]);
+        let heads = text(&raw(&["bundle", "list-heads", file.to_str().unwrap()]));
+        assert_eq!(heads, format!("{} {refname}", commit.0));
+        let bundle = std::fs::read(&file).unwrap();
+        let header = String::from_utf8_lossy(&bundle[..bundle.len().min(400)]).into_owned();
+        assert!(
+            header.contains(&format!("-{}", fixture.base.0)),
+            "the base is a prerequisite: {header}"
+        );
+
+        // A second call gives the same hash.
+        let again = store
+            .changes_bundle_sha256(&fixture.base, commit, &branch(name))
+            .unwrap();
+        assert_eq!(again, hash);
+    }
+}
+
+#[test]
+fn a_failed_changes_bundle_leaves_no_ref_and_bad_input_is_refused() {
+    let fixture = Fixture::new();
+    let store = fixture.fetched_store("bundle-failed");
+    let name = "mintswarm/memory-failed";
+    // A leftover ref is overwritten.
+    let leftover = store.raw_git(["update-ref", &format!("refs/heads/{name}"), &fixture.main.0]);
+    assert!(leftover.status.success());
+    // An empty range is a bundle git refuses to write.
+    let empty = store.changes_bundle_sha256(&fixture.side, &fixture.side, &branch(name));
+    assert!(matches!(empty, Err(GitError::Git { .. })), "{empty:?}");
+    assert!(
+        !has_branch(&store, name),
+        "the ref is deleted after a failure"
+    );
+
+    let bad_branch = store.changes_bundle_sha256(&fixture.base, &fixture.side, &branch("a..b"));
+    assert!(
+        matches!(bad_branch, Err(GitError::RefName(_))),
+        "{bad_branch:?}"
+    );
+    let short = RevId("abc".to_owned());
+    let bad_id = store.changes_bundle_sha256(&short, &fixture.side, &branch(name));
+    assert!(
+        matches!(bad_id, Err(GitError::RevisionSyntax(_))),
+        "{bad_id:?}"
+    );
+}

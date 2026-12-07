@@ -8,27 +8,34 @@
 //! unreadable one, or no such step bound is `FAILED_PRECONDITION`. A record file that cannot be
 //! read, written or removed because of a file error is `INTERNAL` in every method. A bound
 //! `Recall` reads the memory store at the job's memory pin, an unbound one at the store's head
-//! after a fetch. `SaveMemory` checks the binding, then answers `UNIMPLEMENTED` until the save
-//! path lands. `BindStage` pins a job's first binding to the store's head through
-//! [`JobRecords::bind`], and `EndJob` removes the job's record. Every memory store error is
-//! `UNAVAILABLE` with the error's own message, which never holds a token.
+//! after a fetch. `SaveMemory` checks the binding, takes the provenance (the job, the step and
+//! the job's pin for a bound call, `session` for an unbound one) and saves the memory through
+//! [`save`](crate::memory::save::save): a memory the output check refuses is answered `refused`
+//! with its reason and the failed rule, a saved one `accepted` with its path, and every save
+//! error, a store not on GitHub and a failed push or pull request included, is `UNAVAILABLE`
+//! with the error's own message. A save with no scope is `INVALID_ARGUMENT`. `BindStage` pins a
+//! job's first binding to the store's head through [`JobRecords::bind`], and `EndJob` removes the
+//! job's record. Every memory store error is `UNAVAILABLE` with the error's own message, which
+//! never holds a token.
 //!
 //! [`ToolsServer`] binds the socket, removing a stale socket left by a killed daemon, sets its
 //! mode to 0600, serves the service until it is shut down, and removes the socket when it stops.
 //!
 //! Every blocking task the service starts holds a clone of the daemon's store, whose lock owns
-//! the runner directory, so the lock outlives the handlers' file and git work.
+//! the runner directory, so the lock outlives the handlers' file and git work; the save's
+//! commit and bundle task and its push task each hold one too.
 
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use local::memory_scope::Scope as WireScope;
 use local::{
-    BindStageRequest, BindStageResponse, EndJobRequest, EndJobResponse, MemoryScope,
-    PlaneConnectionState, ProjectFactsRequest, ProjectFactsResponse, RecallMatch, RecallRequest,
-    RecallResponse, SaveMemoryRequest, SaveMemoryResponse, StatusRequest, StatusResponse,
+    BindStageRequest, BindStageResponse, EndJobRequest, EndJobResponse, MemoryAccepted,
+    MemoryRefusalReason, MemoryRefused, MemoryScope, PlaneConnectionState, ProjectFactsRequest,
+    ProjectFactsResponse, RecallMatch, RecallRequest, RecallResponse, SaveMemoryRequest,
+    SaveMemoryResponse, StatusRequest, StatusResponse, save_memory_response,
 };
 use mintswarm_domain::hosting::RemoteRepository;
 use mintswarm_domain::ids::{RepoKey, RevId};
@@ -46,8 +53,10 @@ use tonic::{Request, Response, Status};
 use super::job_records::{BindError, JobRecord, JobRecords, RecordError};
 use super::session::{Facts, Session, SessionState};
 use crate::exec::store::Store;
-use crate::memory::Scope;
+use crate::memory::check::Reason;
+use crate::memory::save::{self, NewMemory, PullRequestHost, Saved};
 use crate::memory::store::{StoreClone, StoreCloneError, StoredMemory};
+use crate::memory::{Provenance, Scope};
 
 /// The metadata key of a bound call's job.
 pub const JOB_KEY: &str = "x-mintswarm-job";
@@ -60,9 +69,6 @@ pub const DEFAULT_LIMIT: u32 = 5;
 
 /// The most matches a `Recall` may ask for.
 pub const MAX_LIMIT: u32 = 20;
-
-/// What `SaveMemory` answers after its binding check until the save path lands.
-const SAVE_UNIMPLEMENTED: &str = "SaveMemory is not served yet: the save path is not built";
 
 /// A call's binding, from its metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,6 +187,50 @@ fn recall_match(stored: StoredMemory) -> RecallMatch {
     }
 }
 
+/// The memory a `SaveMemory` request asks to save.
+///
+/// # Errors
+///
+/// `INVALID_ARGUMENT` for a request with no scope, or a scope with none of its fields set.
+fn new_memory(request: SaveMemoryRequest) -> Result<NewMemory, Status> {
+    let scope = request
+        .scope
+        .as_ref()
+        .ok_or_else(|| Status::invalid_argument("a save has no scope"))
+        .and_then(scope_from_wire)?;
+    Ok(NewMemory {
+        title: request.title,
+        applies_when: Some(request.applies_when),
+        scope,
+        paths: request.paths,
+        evidence: request.evidence,
+        body: request.body,
+    })
+}
+
+/// A save's outcome as the answer to `SaveMemory`.
+fn save_response(saved: Saved) -> SaveMemoryResponse {
+    let outcome = match saved {
+        Saved::Accepted { path } => {
+            save_memory_response::Outcome::Accepted(MemoryAccepted { path })
+        }
+        Saved::Refused(refusal) => {
+            let reason = match refusal.reason {
+                Reason::Format => MemoryRefusalReason::Format,
+                Reason::Scope => MemoryRefusalReason::Scope,
+                Reason::Secret => MemoryRefusalReason::Secret,
+            };
+            save_memory_response::Outcome::Refused(MemoryRefused {
+                reason: reason.into(),
+                detail: refusal.to_string(),
+            })
+        }
+    };
+    SaveMemoryResponse {
+        outcome: Some(outcome),
+    }
+}
+
 /// A memory store error as a status: `UNAVAILABLE` with the error's own message.
 fn store_unavailable(error: &StoreCloneError) -> Status {
     Status::unavailable(error.to_string())
@@ -204,30 +254,35 @@ pub struct JobTools {
     clone: Arc<StoreClone>,
     records: JobRecords,
     held: Arc<Mutex<Store>>,
+    host: PullRequestHost,
 }
 
 impl std::fmt::Debug for JobTools {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JobTools")
             .field("records", &self.records)
+            .field("host", &self.host)
             .finish_non_exhaustive()
     }
 }
 
 impl JobTools {
     /// The service over `session`, the memory store's `clone` and the job `records`; `held` is
-    /// the daemon's store, a clone of which every blocking task holds.
+    /// the daemon's store, a clone of which every blocking task holds, and `host` is where the
+    /// saves open their pull requests.
     pub fn new(
         session: Arc<Session>,
         clone: Arc<StoreClone>,
         records: JobRecords,
         held: Arc<Mutex<Store>>,
+        host: PullRequestHost,
     ) -> JobTools {
         JobTools {
             session,
             clone,
             records,
             held,
+            host,
         }
     }
 
@@ -270,10 +325,30 @@ impl JobToolsService for JobTools {
         &self,
         request: Request<SaveMemoryRequest>,
     ) -> Result<Response<SaveMemoryResponse>, Status> {
-        if let Binding::Bound { job, step } = binding(&request)? {
-            self.bound_record(&job, &step).await?;
-        }
-        Err(Status::unimplemented(SAVE_UNIMPLEMENTED))
+        let provenance = match binding(&request)? {
+            Binding::Bound { job, step } => {
+                let record = self.bound_record(&job, &step).await?;
+                Provenance::Job {
+                    job: job.to_string(),
+                    step: step.to_string(),
+                    pin: record.pin().0,
+                }
+            }
+            Binding::Unbound => Provenance::Session,
+        };
+        let memory = new_memory(request.into_inner())?;
+        let saved = save::save(
+            &self.clone,
+            &self.session,
+            &self.host,
+            &self.held,
+            memory,
+            provenance,
+            SystemTime::now(),
+        )
+        .await
+        .map_err(|error| Status::unavailable(error.to_string()))?;
+        Ok(Response::new(save_response(saved)))
     }
 
     async fn recall(

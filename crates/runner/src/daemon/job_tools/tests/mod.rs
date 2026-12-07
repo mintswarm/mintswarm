@@ -1,16 +1,20 @@
-//! The job tools service against a fixture memory store and a seeded `FakePlane`: the binding
-//! metadata, the job records with their pin, their lock and their unreadable forms, recall at the
-//! pin and at the head, and the facts and errors the service answers. Each test calls the
-//! service's methods directly, with the metadata set by hand.
+//! The job tools service against a fixture memory store, a seeded `FakePlane` and a scripted
+//! GitHub responder: the binding metadata, the job records with their pin, their lock and their
+//! unreadable forms, recall at the pin and at the head, the save path ([`save`]), and the facts
+//! and errors the service answers. Each test calls the service's methods directly, with the
+//! metadata set by hand.
 //!
 //! Every wait is bounded by [`BOUND`], which only stops a hung test, and the fixture commits
 //! carry fixed dates.
+
+mod save;
 
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_proto::fakes::plane::RunningFakePlane;
 use mintswarm_proto::runner::local::v1::job_tools_service_server::JobToolsService;
 use mintswarm_proto::runner::local::v1::{
@@ -27,34 +31,79 @@ use crate::daemon::job_records::{JobRecord, JobRecords, WriteHook};
 use crate::daemon::session::Facts;
 use crate::exec::store::{OutboxMode, Store, SystemClock};
 use crate::memory::Scope;
+use crate::memory::save::PullRequestHost;
+use crate::memory::store::StoreClone;
 use crate::memory::tests::{BOUND, Log, Source, clone_in, connected, memory, plane};
 
-/// A service over a connected session, a clone of the fixture store and fresh job records.
+/// The repository the test host opens pull requests on.
+const PR_REPOSITORY: &str = "o/memory";
+
+/// A service over a connected session, a clone of the fixture store, fresh job records and a
+/// scripted GitHub responder.
 struct Fixture {
     tools: Arc<JobTools>,
     records: JobRecords,
     runner: PathBuf,
-    _plane: RunningFakePlane,
+    clone: Arc<StoreClone>,
+    held: Arc<Mutex<Store>>,
+    plane: RunningFakePlane,
+    github: Responder,
+    log: Log,
     _tmp: TempDir,
+}
+
+/// How a fixture is built beyond its source.
+#[derive(Default)]
+struct Setup<'a> {
+    /// The program the clone runs in place of git.
+    program: Option<&'a Path>,
+    /// Whether the saves open their pull requests on GitHub's own API, for the repository the
+    /// store's remote names, rather than on the responder.
+    github_api: bool,
 }
 
 impl Fixture {
     /// A fixture whose plane names `source` as the memory store, or no memory store.
     async fn new(source: Option<&Source>) -> Fixture {
+        Fixture::with(source, Setup::default()).await
+    }
+
+    /// A fixture as `setup` says.
+    async fn with(source: Option<&Source>, setup: Setup<'_>) -> Fixture {
         let log = Log::default();
         let plane = plane(source.map(Source::url)).await;
         let session = connected(&plane, &log).await;
-        let (tmp, runner, clone) = clone_in(&log);
+        let (tmp, runner, mut clone) = clone_in(&log);
+        if let Some(program) = setup.program {
+            clone.git_mut().set_program(program);
+        }
+        let clone = Arc::new(clone);
         std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o700)).unwrap();
         let store = Store::open(&runner, SystemClock, OutboxMode::Suppressed).unwrap();
         let held = Arc::new(Mutex::new(store));
         let records = JobRecords::open(&runner, Arc::clone(&held)).unwrap();
-        let tools = JobTools::new(Arc::new(session), Arc::new(clone), records.clone(), held);
+        let github = Responder::start().await;
+        let host = if setup.github_api {
+            PullRequestHost::github()
+        } else {
+            PullRequestHost::fixed(&github.base, PR_REPOSITORY)
+        };
+        let tools = JobTools::new(
+            Arc::new(session),
+            Arc::clone(&clone),
+            records.clone(),
+            Arc::clone(&held),
+            host,
+        );
         Fixture {
             tools: Arc::new(tools),
             records,
             runner,
-            _plane: plane,
+            clone,
+            held,
+            plane,
+            github,
+            log,
             _tmp: tmp,
         }
     }
@@ -598,38 +647,6 @@ async fn recall_limit_zero_means_five_and_above_twenty_is_invalid_argument() {
     };
     let error = tools.recall(Request::new(unset)).await.unwrap_err();
     assert_eq!(error.code(), Code::InvalidArgument);
-}
-
-#[tokio::test]
-async fn save_memory_checks_the_binding_then_answers_unimplemented() {
-    let source = one_memory();
-    let fixture = Fixture::new(Some(&source)).await;
-    let tools = &fixture.tools;
-    fixture.bind("j-1", "implement").await;
-
-    let bound = tools
-        .save_memory(with_binding(
-            save_request(),
-            Some(b"j-1"),
-            Some(b"implement"),
-        ))
-        .await
-        .unwrap_err();
-    assert_eq!(bound.code(), Code::Unimplemented);
-    let unbound = tools
-        .save_memory(Request::new(save_request()))
-        .await
-        .unwrap_err();
-    assert_eq!(unbound.code(), Code::Unimplemented);
-    let unknown = tools
-        .save_memory(with_binding(
-            save_request(),
-            Some(b"j-2"),
-            Some(b"implement"),
-        ))
-        .await
-        .unwrap_err();
-    assert_eq!(unknown.code(), Code::FailedPrecondition);
 }
 
 /// Facts with `session_id` and one repository whose remote is `remote`.
