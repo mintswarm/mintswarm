@@ -20,6 +20,9 @@
 //!   cancels are ignored;
 //! - `StatBlobs`, `PutBlob` and `GetBlob` answer `UNIMPLEMENTED`.
 //!
+//! When its stop signal fires, every open `Connect` stream ends with `UNAVAILABLE`, and the
+//! credential mints still running are dropped unanswered.
+//!
 //! # The credential handler
 //!
 //! [`credential::answer`] is permanent: a later authenticated server calls it unchanged. It
@@ -43,7 +46,7 @@ pub mod credential;
 pub mod development;
 
 pub use credential::{BeeTokens, answer};
-pub use development::{DEVELOPMENT_AUDIENCE, DevelopmentRunnerService};
+pub use development::{DEVELOPMENT_AUDIENCE, DevelopmentRunnerService, stopped};
 
 /// The remote of the repository `repository` (`owner/name`) on `host`, as the runner clones it:
 /// `https://github.com/<owner/name>.git` on GitHub.

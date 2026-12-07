@@ -649,12 +649,36 @@ pub fn check_development_runner(config: &PlaneConfig) -> Result<(), ServeError> 
     Ok(())
 }
 
-/// The development `RunnerService`'s task, aborted when dropped, which closes its listener.
-struct DevelopmentTask(JoinHandle<()>);
+/// How long [`run`] gives the development `RunnerService` to stop once its stop signal fires,
+/// after the rest of the plane has stopped; it is aborted then.
+const RUNNER_STOP: Duration = Duration::from_secs(2);
+
+/// The development `RunnerService`'s task and its stop signal. [`DevelopmentTask::stop`] ends it
+/// in time; dropping it without that aborts the task.
+struct DevelopmentTask {
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl DevelopmentTask {
+    /// Fires the stop signal, which ends every open `Connect` stream with `UNAVAILABLE` and
+    /// stops the server once its connections close, and waits for that within [`RUNNER_STOP`],
+    /// aborting whatever still runs then.
+    async fn stop(mut self) {
+        self.stop.send_replace(true);
+        if tokio::time::timeout(RUNNER_STOP, &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+        }
+    }
+}
 
 impl Drop for DevelopmentTask {
     fn drop(&mut self) {
-        self.0.abort();
+        self.stop.send_replace(true);
+        self.task.abort();
     }
 }
 
@@ -1117,10 +1141,11 @@ pub fn spawn_executor<R: ReconcileReads + 'static, H: PinHost + 'static>(
 /// `config.projects`, refusing a repository two projects name, builds the client of GitHub's
 /// status page from `config.github_status`, loads the webhook secret, binds both addresses and,
 /// when [`development_listen`] gives one, the development runner's, printing one line on stderr
-/// for each address bound, serves the development `RunnerService` there, serves [`routes`] on the listen address, spawns
-/// the host task, which waits for the watch log and then runs [`host`], and only then starts
-/// the plane as [`plane::start`] does: while it waits for the leader lock it is a standby,
-/// whose `/readyz` answers `503`, but it receives and serves the watch all the same.
+/// for each address bound, serves the development `RunnerService` there, serves [`routes`] on
+/// the listen address, spawns the host task, which waits for the watch log and then runs
+/// [`host`], and only then starts the plane as [`plane::start`] does: while it waits for the
+/// leader lock it is a standby, whose `/readyz` answers `503`, but it receives and serves the
+/// watch all the same.
 ///
 /// Beside the host task it starts the trust loops with [`spawn_trust`], as the keeper App on
 /// [`GITHUB_API`], and the plane executor with [`spawn_executor`] once the job queue opens, which
@@ -1129,12 +1154,30 @@ pub fn spawn_executor<R: ReconcileReads + 'static, H: PinHost + 'static>(
 /// them until it returns.
 ///
 /// A stop at any point returns `Ok` once the servers and the host task have stopped, within
-/// twice [`Limits::stop_deadline`] plus [`STOP_MARGIN`]. An error from the start, the server or
-/// the host task, or a lost lock once leader, stops them the same way and returns the error.
+/// twice [`Limits::stop_deadline`] plus [`STOP_MARGIN`], and then the development
+/// `RunnerService`, whose open `Connect` streams end with `UNAVAILABLE`, within [`RUNNER_STOP`]
+/// more. An error from the start, the server or the host task, or a lost lock once leader, stops
+/// them the same way and returns the error.
 pub async fn run(
     config: PlaneConfig,
     settings: ServeSettings,
     stop: impl Future<Output = ()> + Send,
+) -> Result<(), ServeError> {
+    let mut development = None;
+    let result = serve_plane(config, settings, stop, &mut development).await;
+    if let Some(development) = development {
+        development.stop().await;
+    }
+    result
+}
+
+/// [`run`] up to the development `RunnerService`'s stop: the service it starts, if any, is left
+/// in `development` for [`run`] to stop.
+async fn serve_plane(
+    config: PlaneConfig,
+    settings: ServeSettings,
+    stop: impl Future<Output = ()> + Send,
+    development: &mut Option<DevelopmentTask>,
 ) -> Result<(), ServeError> {
     check_listen(config.listen)?;
     check_watch_listen(settings.watch_listen)?;
@@ -1166,8 +1209,8 @@ pub async fn run(
     let watch_addr = watch_listener.local_addr().unwrap_or(settings.watch_listen);
     eprintln!("mintswarm-server serve: listening on http://{addr}");
     eprintln!("mintswarm-server serve: serving the watch on http://{watch_addr}");
-    // Held until `run` returns, which stops the development `RunnerService`.
-    let _development = match (development_listener, development_project(&config)) {
+    // Stopped by `run` once the rest of the plane has stopped, on every exit below.
+    *development = match (development_listener, development_project(&config)) {
         (Some(listener), Some(project)) => {
             Some(spawn_development_runner(project?.clone(), listener))
         }
@@ -1319,16 +1362,19 @@ fn spawn_development_runner(project: ProjectRecord, listener: TcpListener) -> De
     if let Err(error) = &built {
         write_report(&Report::RunnerTokensUnavailable(chain(error)));
     }
-    let service = DevelopmentRunnerService::new(project, BeeTokens::from(built));
-    DevelopmentTask(tokio::spawn(async move {
-        let served = runner_service::serve_grpc(listener, service, std::future::pending()).await;
+    let (stop, stop_rx) = watch::channel(false);
+    let service = DevelopmentRunnerService::new(project, BeeTokens::from(built), stop_rx.clone());
+    let task = tokio::spawn(async move {
+        let served =
+            runner_service::serve_grpc(listener, service, runner_service::stopped(stop_rx)).await;
         if let Err(error) = served {
             eprintln!(
                 "mintswarm-server serve: the development RunnerService stopped: {}",
                 chain(&error)
             );
         }
-    }))
+    });
+    DevelopmentTask { stop, task }
 }
 
 /// A spawned task, still running or already joined; a joined one is never awaited again.

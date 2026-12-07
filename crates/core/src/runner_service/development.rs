@@ -17,6 +17,7 @@ use mintswarm_proto::runner::v1::{
     hello_ack,
 };
 use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::watch;
 use tonic::codegen::tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::codegen::tokio_stream::{self, StreamExt as _};
 use tonic::{Request, Response, Status, Streaming};
@@ -52,6 +53,11 @@ pub const REAUTHENTICATED_LIFETIME: Duration = Duration::from_secs(10 * 365 * 24
 
 /// The relaxed development `RunnerService` of one project; see the parent module's "The
 /// development service". It holds no database handle, so it writes no runner row.
+///
+/// Its stop signal is a `watch` of `bool`: once it holds `true`, or its sender is dropped, every
+/// open `Connect` stream ends with `UNAVAILABLE` and every credential mint still running is
+/// dropped unanswered. [`super::serve_grpc`] takes [`stopped`] of the same signal as its
+/// shutdown, so the server then stops once its connections have closed.
 #[derive(Clone, Debug)]
 pub struct DevelopmentRunnerService(Arc<Inner>);
 
@@ -61,11 +67,13 @@ struct Inner {
     tokens: BeeTokens,
     repositories: Vec<ProjectRepository>,
     memory_store: MemoryStoreLocation,
+    stop: watch::Receiver<bool>,
 }
 
 impl DevelopmentRunnerService {
-    /// The service of the project `record`, minting credentials with `tokens`.
-    pub fn new(record: ProjectRecord, tokens: BeeTokens) -> Self {
+    /// The service of the project `record`, minting credentials with `tokens`, which stops its
+    /// streams when `stop` holds `true` or its sender is dropped.
+    pub fn new(record: ProjectRecord, tokens: BeeTokens, stop: watch::Receiver<bool>) -> Self {
         let repositories = project_repositories(&record);
         let memory_store = memory_store_location(&record);
         Self(Arc::new(Inner {
@@ -73,8 +81,15 @@ impl DevelopmentRunnerService {
             tokens,
             repositories,
             memory_store,
+            stop,
         }))
     }
+}
+
+/// Resolves once `stop` holds `true` or its sender is dropped: the development service's stop.
+pub async fn stopped(mut stop: watch::Receiver<bool>) {
+    // A dropped sender stops the service too.
+    let _ = stop.wait_for(|stopping| *stopping).await;
 }
 
 /// The response stream of a development `Connect`.
@@ -156,15 +171,28 @@ struct Session {
 
 impl Session {
     /// Answers each received message until the runner closes the stream, sends `Goodbye` or
-    /// sends a message the plane refuses.
+    /// sends a message the plane refuses, or until the service stops, which ends the stream
+    /// with `UNAVAILABLE`.
     async fn run(mut self, mut inbound: Streaming<ConnectRequest>) {
-        while let Some(message) = inbound.next().await {
-            let Ok(message) = message else {
-                // The runner closed the stream or the connection broke.
-                break;
-            };
-            if !self.on_message(message) {
-                break;
+        let stop = stopped(self.inner.stop.clone());
+        tokio::pin!(stop);
+        loop {
+            tokio::select! {
+                () = &mut stop => {
+                    let _ = self
+                        .out
+                        .send(Err(Status::unavailable("the plane is shutting down")));
+                    break;
+                }
+                message = inbound.next() => match message {
+                    Some(Ok(message)) => {
+                        if !self.on_message(message) {
+                            break;
+                        }
+                    }
+                    // The runner closed the stream or the connection broke.
+                    Some(Err(_)) | None => break,
+                },
             }
         }
     }
@@ -234,7 +262,8 @@ impl Session {
         }
     }
 
-    /// Answers `request` from its own task, so a slow mint holds up no other message.
+    /// Answers `request` from its own task, so a slow mint holds up no other message; a stop
+    /// drops the mint unanswered.
     fn on_credential(&self, request: &CredentialRequest) -> bool {
         let checked = match DomainCredentialRequest::try_from(request) {
             Ok(checked) => checked,
@@ -243,8 +272,12 @@ impl Session {
         let inner = Arc::clone(&self.inner);
         let out = self.out.clone();
         let request_id = request.request_id.clone();
+        let stop = stopped(inner.stop.clone());
         tokio::spawn(async move {
-            let response = answer(&inner.record, &request_id, &checked, &inner.tokens).await;
+            let response = tokio::select! {
+                response = answer(&inner.record, &request_id, &checked, &inner.tokens) => response,
+                () = stop => return,
+            };
             let body = connect_response::Body::CredentialResponse(response);
             // A stream that ended has nothing left to answer.
             let _ = out.send(Ok(ConnectResponse { body: Some(body) }));

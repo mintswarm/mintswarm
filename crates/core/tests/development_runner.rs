@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use mintswarm_core::mint::MintError;
 use mintswarm_core::runner_service::{
-    BeeTokens, DEVELOPMENT_AUDIENCE, DevelopmentRunnerService, serve_grpc,
+    BeeTokens, DEVELOPMENT_AUDIENCE, DevelopmentRunnerService, serve_grpc, stopped,
 };
 use mintswarm_core::testing::project::{parts, repo_key};
 use mintswarm_domain::hosting::Host;
@@ -35,7 +35,8 @@ use mintswarm_proto::runner::v1::{
     hello_ack,
 };
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use tonic::Code;
 use tonic::codegen::tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::transport::{Channel, Endpoint};
@@ -258,18 +259,19 @@ fn script_grant(github: &Responder, token: &str, permission: (&str, &str)) {
 /// A running service and its client; the service stops when this is dropped.
 struct Running {
     client: RunnerServiceClient<Channel>,
-    _stop: oneshot::Sender<()>,
+    /// The service's stop signal.
+    stop: watch::Sender<bool>,
+    /// The server's task.
+    served: JoinHandle<Result<(), tonic::transport::Error>>,
 }
 
 async fn start(record: ProjectRecord, tokens: BeeTokens) -> Running {
     capture();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
-    let (stop, stopped) = oneshot::channel::<()>();
-    let service = DevelopmentRunnerService::new(record, tokens);
-    tokio::spawn(serve_grpc(listener, service, async {
-        let _ = stopped.await;
-    }));
+    let (stop, stop_rx) = watch::channel(false);
+    let service = DevelopmentRunnerService::new(record, tokens, stop_rx.clone());
+    let served = tokio::spawn(serve_grpc(listener, service, stopped(stop_rx)));
     let channel = Endpoint::from_shared(format!("http://{addr}"))
         .unwrap()
         .connect()
@@ -277,7 +279,8 @@ async fn start(record: ProjectRecord, tokens: BeeTokens) -> Running {
         .unwrap();
     Running {
         client: RunnerServiceClient::new(channel),
-        _stop: stop,
+        stop,
+        served,
     }
 }
 
@@ -553,6 +556,28 @@ async fn a_first_message_that_is_not_hello_ends_the_stream() {
         .expect("the plane answers in time")
         .expect_err("the stream fails");
     assert_eq!(status.code(), Code::FailedPrecondition);
+}
+
+#[tokio::test]
+async fn a_stop_ends_an_open_connect_stream_with_unavailable_and_the_server() {
+    let mut running = start(
+        project(Some(BEE)),
+        BeeTokens::Unavailable(MintError::KeyEnv(KeyStoreError::NoHome)),
+    )
+    .await;
+    let mut stream = Stream::accepted(&mut running).await;
+    running.stop.send_replace(true);
+    let status = tokio::time::timeout(WAIT, stream.inbound.message())
+        .await
+        .expect("the stream ends in time")
+        .expect_err("the stream fails");
+    assert_eq!(status.code(), Code::Unavailable);
+    drop(stream);
+    let served = tokio::time::timeout(Duration::from_secs(2), running.served)
+        .await
+        .expect("the server stops within two seconds")
+        .expect("the server's task does not panic");
+    assert!(served.is_ok(), "{served:?}");
 }
 
 #[tokio::test]
