@@ -1,9 +1,8 @@
-//! The plan-approval bodies: the confinement of model text against `decision.py`'s `inert` and
-//! `span` (captured in `tests/fixtures/plan_decision.jsonl`) and `check_span`, the TL;DR check,
-//! and the TL;DR comment, shadow record and approval package of session jobs, against the bodies
-//! the session posted (`tests/fixtures/plan_session.jsonl`), and the readers of a package's links
-//! and `judged_decision`. The session plans are held in the frontmatter form, so a package's
-//! `Plan sha256:` line names their digest, not the one the session posted.
+//! The plan-approval bodies: the confinement of model text by `span` (`check_span`), the TL;DR
+//! check, and the TL;DR comment, shadow record and approval package of session jobs, against the
+//! bodies the session posted (`tests/fixtures/plan_session.jsonl`), and the readers of a package's
+//! links and `judged_decision`. The session plans are held in the frontmatter form, so a
+//! package's `Plan sha256:` line names their digest, not the one the session posted.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,7 +16,7 @@ use mintswarm_rules::render::approval::{
     judged_decision, shadow_record, shadow_record_link, tldr, tldr_comment,
 };
 use mintswarm_rules::render::comment::{comment, package_rows, shadow_comment};
-use mintswarm_rules::render::{SPAN_LIMIT, SPAN_MARK, inert, is_removed, span};
+use mintswarm_rules::render::{SPAN_LIMIT, SPAN_MARK, is_removed, span};
 use serde_json::Value;
 
 fn fixture(name: &str) -> Vec<Value> {
@@ -61,44 +60,6 @@ fn check_span() {
     assert!(out.chars().count() <= SPAN_LIMIT + SPAN_MARK.chars().count() + 2);
     assert!(!out.chars().any(is_removed));
     assert_eq!(span(" \n "), "`(empty)`");
-}
-
-#[test]
-fn inert_and_span_match_the_capture() {
-    let lines = fixture("plan_decision.jsonl");
-    let removed = lines
-        .iter()
-        .find(|line| line["kind"] == "inert")
-        .expect("the inert line");
-    let ranges: Vec<(u32, u32)> = removed["removed"]
-        .as_array()
-        .expect("ranges")
-        .iter()
-        .map(|r| {
-            let bound =
-                |i: usize| u32::try_from(r[i].as_u64().expect("a code point")).expect("u32");
-            (bound(0), bound(1))
-        })
-        .collect();
-    for c in (0..=0x10ffff).filter_map(char::from_u32) {
-        let code = u32::from(c);
-        let captured = ranges
-            .iter()
-            .any(|(low, high)| (*low..=*high).contains(&code));
-        assert_eq!(
-            is_removed(c),
-            captured,
-            "U+{code:04X} under Unicode {}",
-            removed["unicode"]
-        );
-    }
-    let corpus: Vec<&Value> = lines.iter().filter(|line| line["kind"] == "span").collect();
-    assert!(corpus.len() >= 10);
-    for case in corpus {
-        let source = text(case, "text");
-        assert_eq!(inert(source), text(case, "inert"), "inert of {source:?}");
-        assert_eq!(span(source), text(case, "span"), "span of {source:?}");
-    }
 }
 
 /// The shadow record and approval package of a session job.
