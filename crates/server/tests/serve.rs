@@ -31,8 +31,8 @@ use mintswarm_proto::watch::v1::{
     subscribe_request, subscribe_response,
 };
 use mintswarm_server::serve::{
-    Lost, Report, ServeError, ServeSettings, check_listen, host, host_when_open, router, routes,
-    run, spawn_trust,
+    Lost, Report, ServeError, ServeSettings, check_development_runner, check_listen,
+    development_listen, host, host_when_open, router, routes, run, spawn_trust,
 };
 use mintswarm_server::webhooks::{Limits, Receiver, Secret, SecretSource, bind};
 use sha2::Sha256;
@@ -146,6 +146,105 @@ async fn run_refuses_a_non_loopback_address_before_connecting() {
     assert!(
         matches!(result, Err(ServeError::NoAuthProvider)),
         "{result:?}"
+    );
+}
+
+/// A minimal project entry `widgets` with one code repository, under `projects:`.
+const WIDGETS: &str = "projects:
+  - project_id: widgets
+    repositories:
+      - repo_key: acme--widgets
+        repo: acme/widgets
+        work_branch: main
+    trackers:
+      - tracker_key: acme--widgets
+        repo: acme/widgets
+        mapping: default
+    locations:
+      definitions:
+        repo: acme/widgets
+        ref: main
+        path: .mintswarm
+      settings:
+        repo: acme/settings
+        ref: mintswarm-settings
+        path: ''
+    decision_tracker: acme--widgets
+";
+
+/// Settings listening on loopback with an unreachable database, the project [`WIDGETS`] and
+/// `extra` appended.
+fn widgets_config(extra: &str) -> mintswarm_config::PlaneConfig {
+    load_plane_config(
+        &format!(
+            "listen: 127.0.0.1:0\ndatabase:\n  url: postgres://127.0.0.1:1/mintswarm\n{WIDGETS}{extra}"
+        ),
+        |_| None,
+    )
+    .expect("the settings load")
+}
+
+#[test]
+fn no_development_listener_when_the_setting_is_unset() {
+    let unset = widgets_config("");
+    assert_eq!(development_listen(&unset), None);
+    assert!(check_development_runner(&unset).is_ok());
+    let set =
+        widgets_config("development_runner:\n  listen: 127.0.0.1:7443\n  project_id: widgets\n");
+    assert_eq!(
+        development_listen(&set),
+        Some("127.0.0.1:7443".parse().expect("an address"))
+    );
+    assert!(check_development_runner(&set).is_ok());
+}
+
+#[tokio::test]
+async fn run_refuses_a_non_loopback_development_runner_before_connecting() {
+    for addr in ["0.0.0.0:7443", "[::]:7443", "203.0.113.1:7443"] {
+        let config = widgets_config(&format!(
+            "development_runner:\n  listen: \"{addr}\"\n  project_id: widgets\n"
+        ));
+        let settings = ServeSettings {
+            watch_listen: "127.0.0.1:0".parse().expect("an address"),
+            retention: retention(),
+            secret: SecretSource::Env {
+                var: "MSW_TEST_UNSET_SECRET".to_owned(),
+            },
+            limits: Limits::default(),
+            self_logins: Vec::new(),
+        };
+        let result = timeout(
+            Duration::from_secs(5),
+            run(config, settings, std::future::pending()),
+        )
+        .await
+        .expect("serve refuses at once");
+        let error = result.expect_err("serve refuses to start");
+        let expected: SocketAddr = addr.parse().expect("an address");
+        assert!(
+            matches!(error, ServeError::RunnerNotLoopback(given) if given == expected),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains(&expected.to_string()), "{error}");
+    }
+}
+
+#[test]
+fn the_unavailable_development_runner_tokens_are_reported_in_one_json_line() {
+    let line = Report::RunnerTokensUnavailable("no home directory".to_owned()).line();
+    assert!(!line.contains('\n'), "{line}");
+    let mut value: serde_json::Value = serde_json::from_str(&line).expect("JSON");
+    let at = value
+        .as_object_mut()
+        .and_then(|object| object.remove("at"))
+        .expect("an at key");
+    assert!(at.is_string(), "{line}");
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "development_runner": "tokens_unavailable",
+            "error": "no home directory",
+        })
     );
 }
 
@@ -1044,5 +1143,132 @@ projects:
                 ("project_trackers", 1)
             ]
         );
+    }
+
+    /// Writes a `mintswarm.yaml` for the test database `db` listening on `listen`, with the
+    /// project `widgets` and `extra` appended, and spawns `serve` on it in `dir`.
+    fn spawn_serve(
+        db: &pg::TestDatabase,
+        dir: &tempfile::TempDir,
+        listen: SocketAddr,
+        extra: &str,
+    ) -> Serving {
+        let text = format!(
+            "listen: {listen}
+database:
+  url: \"{url}\"
+github_status:
+  endpoint: http://127.0.0.1:{closed}/components.json
+{projects}{extra}",
+            url = connection_string(db.config()).replace('"', "\\\""),
+            closed = free_port(),
+            projects = super::WIDGETS,
+        );
+        let config = dir.path().join("mintswarm.yaml");
+        std::fs::write(&config, text).expect("the settings are written");
+        let mut command = Command::new(BIN);
+        command
+            .current_dir(dir.path())
+            .args(["serve", "--watch-listen", "127.0.0.1:0", "--config"])
+            .arg(&config)
+            .env("HOME", dir.path())
+            .env("MSW_KEEPER_CONFIG", dir.path().join("absent-keeper.json"))
+            .env("MSW_APP_CONFIG", dir.path().join("absent-bee.json"))
+            .env("MSW_WEBHOOK_SECRET", "it's a secret to everybody")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        for name in [
+            "MINTSWARM_LISTEN",
+            "MINTSWARM_LISTEN_FILE",
+            "MINTSWARM_DATABASE_URL",
+            "MINTSWARM_DATABASE_URL_FILE",
+            "MINTSWARM_DATABASE_PASSWORD",
+            "MINTSWARM_DATABASE_PASSWORD_FILE",
+        ] {
+            command.env_remove(name);
+        }
+        Serving::spawn(&mut command)
+    }
+
+    /// Waits until `serve` on `listen` answers `/readyz` with `200`.
+    async fn wait_ready(serving: &mut Serving, listen: SocketAddr) {
+        let started = Instant::now();
+        loop {
+            if status(listen, "/readyz").await == Some(200) {
+                return;
+            }
+            if let Some((status, stderr)) = serving.exited() {
+                panic!("serve exited with {status} before it was ready; stderr:\n{stderr}");
+            }
+            if started.elapsed() >= READY_WITHIN {
+                let stderr = serving.kill();
+                panic!("serve is not ready within {READY_WITHIN:?}; stderr:\n{stderr}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The lines of `stderr` that name an address `serve` bound.
+    fn bound_lines(stderr: &str) -> Vec<&str> {
+        stderr
+            .lines()
+            .filter(|line| line.contains(" on http://"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn serve_without_development_runner_binds_no_runner_listener() {
+        let db = pg::database().await.expect("a test database");
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let mut serving = spawn_serve(&db, &dir, listen, "");
+        wait_ready(&mut serving, listen).await;
+        let stderr = serving.kill();
+        assert!(!stderr.contains("development RunnerService"), "{stderr}");
+        let bound = bound_lines(&stderr);
+        assert_eq!(bound.len(), 2, "{stderr}");
+        assert!(bound[0].contains("listening on http://"), "{stderr}");
+        assert!(
+            bound[1].contains("serving the watch on http://"),
+            "{stderr}"
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_with_development_runner_answers_register_on_its_port() {
+        use mintswarm_proto::runner::v1::RegisterRequest;
+        use mintswarm_proto::runner::v1::runner_service_client::RunnerServiceClient;
+        use tonic::transport::Endpoint;
+
+        let db = pg::database().await.expect("a test database");
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let runner = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let mut serving = spawn_serve(
+            &db,
+            &dir,
+            listen,
+            &format!("development_runner:\n  listen: {runner}\n  project_id: widgets\n"),
+        );
+        wait_ready(&mut serving, listen).await;
+        let channel = Endpoint::from_shared(format!("http://{runner}"))
+            .expect("a URL")
+            .connect()
+            .await
+            .expect("the development RunnerService accepts connections");
+        let answer = RunnerServiceClient::new(channel)
+            .register(RegisterRequest::default())
+            .await
+            .expect("an empty Register is answered")
+            .into_inner();
+        assert_eq!(answer.project, "widgets");
+        let stderr = serving.kill();
+        assert!(
+            stderr.contains(&format!(
+                "serving the development RunnerService on http://{runner}"
+            )),
+            "{stderr}"
+        );
+        assert_eq!(bound_lines(&stderr).len(), 3, "{stderr}");
     }
 }

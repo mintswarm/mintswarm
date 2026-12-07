@@ -19,6 +19,15 @@
 //! runs `reconcile` jobs through a second keeper token client ([`keeper_tokens`]) and completes
 //! `replan` jobs, and the instance's assigner loop, which assigns runner jobs to runners.
 //!
+//! When the settings hold `development_runner`, [`run`] also serves the relaxed development
+//! `RunnerService` of [`mintswarm_core::runner_service`] for its project, on its own loopback
+//! listener, on every instance from the start; it reads no database and writes nothing. It is
+//! refused at start, before anything connects or binds, when its address is not loopback
+//! ([`ServeError::RunnerNotLoopback`]) or its project has no code repository
+//! ([`ServeError::RunnerProject`]). The bee's token client is built once; when it cannot be,
+//! [`Report::RunnerTokensUnavailable`] says why and every credential request is refused with
+//! `UNAVAILABLE`.
+//!
 //! A stop shuts the health and webhook server down within [`Limits::stop_deadline`], closes
 //! the receiver's queue, and gives the host task one more [`Limits::stop_deadline`], plus
 //! [`STOP_MARGIN`], to drain the queue into the store, report what is left and stop the watch
@@ -51,12 +60,14 @@ use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, Repeatin
 use mintswarm_core::github_status::PgGithubStatus;
 use mintswarm_core::item_dag::PgItemDag;
 use mintswarm_core::job_log::PgJobLog;
+use mintswarm_core::mint::{MintSource, bee_token_client};
 use mintswarm_core::pins::github::GitHubPinHost;
 use mintswarm_core::pins::{PgPins, PinHost};
 use mintswarm_core::plane::{self, DatabaseConfigError, Intervals, Leader, Readiness, StartError};
 use mintswarm_core::projects::{ProjectRoutes, SharedRepository};
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::registry::PgRegistry;
+use mintswarm_core::runner_service::{self, BeeTokens, DevelopmentRunnerService};
 use mintswarm_core::watch::{
     GitHubTrustSource, Ingest, IngestError, ProjectAdmission, ProjectSenders, Retention, Senders,
     TrustReport, WatchLog, WatchService, follow_head, keeper_config, prune_periodically,
@@ -68,7 +79,7 @@ use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::status_page::StatusPageClient;
 use mintswarm_github::{
-    ClientError, Clock, GITHUB_API, KeyStoreEnv, KeyStoreError, TokenClient, Tools,
+    ClientError, Clock, GITHUB_API, KeyStoreEnv, KeyStoreError, RetryPolicy, TokenClient, Tools,
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{AssignSettings, RetrySettings};
@@ -106,6 +117,15 @@ pub enum ServeError {
     /// The watch address is not loopback.
     #[error("the watch listener {0} is not a loopback address; it listens only on loopback")]
     WatchNotLoopback(SocketAddr),
+    /// The development runner's address is not loopback.
+    #[error(
+        "the development runner listener {0} is not a loopback address; it listens only on loopback"
+    )]
+    RunnerNotLoopback(SocketAddr),
+    /// The development runner's project is not among the projects, or has no code repository
+    /// to tell a runner.
+    #[error("the development runner's project {} has no code repository", .0.0)]
+    RunnerProject(ProjectId),
     /// The database settings do not give a connection.
     #[error(transparent)]
     Database(#[from] DatabaseConfigError),
@@ -249,6 +269,9 @@ pub enum Report {
         /// The error, or what a pass changed.
         detail: String,
     },
+    /// The development runner has no bee token client, for this reason, so it refuses every
+    /// credential request with `UNAVAILABLE`.
+    RunnerTokensUnavailable(String),
 }
 
 impl Report {
@@ -377,6 +400,14 @@ struct AssignerLine<'a> {
     detail: &'a str,
 }
 
+/// A development runner line.
+#[derive(Serialize)]
+struct RunnerLine<'a> {
+    at: String,
+    development_runner: &'static str,
+    error: &'a str,
+}
+
 /// A job queue line.
 #[derive(Serialize)]
 struct QueueLine<'a> {
@@ -494,6 +525,11 @@ impl Report {
                 assigner: event,
                 detail,
             }),
+            Self::RunnerTokensUnavailable(error) => serde_json::to_string(&RunnerLine {
+                at: format_rfc3339_utc(SystemTime::now()),
+                development_runner: "tokens_unavailable",
+                error,
+            }),
         };
         line.expect("a struct of strings always serialises")
     }
@@ -575,6 +611,50 @@ pub fn check_watch_listen(addr: SocketAddr) -> Result<(), ServeError> {
         Ok(())
     } else {
         Err(ServeError::WatchNotLoopback(addr))
+    }
+}
+
+/// The address of the development `RunnerService`: `development_runner.listen` when the
+/// setting is present, `None` when it is absent and no `RunnerService` is served. [`run`] decides
+/// here alone whether to serve it.
+pub fn development_listen(config: &PlaneConfig) -> Option<SocketAddr> {
+    config
+        .development_runner
+        .as_ref()
+        .map(|runner| runner.listen)
+}
+
+/// The development runner's project, or `None` when the setting is absent.
+fn development_project(config: &PlaneConfig) -> Option<Result<&ProjectRecord, ServeError>> {
+    let runner = config.development_runner.as_ref()?;
+    Some(
+        config
+            .projects
+            .iter()
+            .find(|project| project.id() == &runner.project_id)
+            .filter(|project| !project.repositories().is_empty())
+            .ok_or_else(|| ServeError::RunnerProject(runner.project_id.clone())),
+    )
+}
+
+/// Refuses a development runner setting whose address is not loopback, with no override, or
+/// whose project is not among the projects or has no code repository. An absent setting passes.
+pub fn check_development_runner(config: &PlaneConfig) -> Result<(), ServeError> {
+    if let Some(addr) = development_listen(config)
+        && !addr.ip().is_loopback()
+    {
+        return Err(ServeError::RunnerNotLoopback(addr));
+    }
+    development_project(config).transpose()?;
+    Ok(())
+}
+
+/// The development `RunnerService`'s task, aborted when dropped, which closes its listener.
+struct DevelopmentTask(JoinHandle<()>);
+
+impl Drop for DevelopmentTask {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -1032,10 +1112,12 @@ pub fn spawn_executor<R: ReconcileReads + 'static, H: PinHost + 'static>(
 
 /// Runs the plane of `config` with the watch of `settings` until `stop` resolves.
 ///
-/// In order, it checks the listen and watch addresses before anything connects, builds the
-/// [`ProjectRoutes`] of `config.projects`, refusing a repository two projects name, builds the
-/// client of GitHub's status page from `config.github_status`, loads the webhook secret, binds
-/// both addresses and prints them on stderr, serves [`routes`] on the listen address, spawns
+/// In order, it checks the listen and watch addresses and the development runner setting with
+/// [`check_development_runner`] before anything connects, builds the [`ProjectRoutes`] of
+/// `config.projects`, refusing a repository two projects name, builds the client of GitHub's
+/// status page from `config.github_status`, loads the webhook secret, binds both addresses and,
+/// when [`development_listen`] gives one, the development runner's, printing one line on stderr
+/// for each address bound, serves the development `RunnerService` there, serves [`routes`] on the listen address, spawns
 /// the host task, which waits for the watch log and then runs [`host`], and only then starts
 /// the plane as [`plane::start`] does: while it waits for the leader lock it is a standby,
 /// whose `/readyz` answers `503`, but it receives and serves the watch all the same.
@@ -1056,6 +1138,7 @@ pub async fn run(
 ) -> Result<(), ServeError> {
     check_listen(config.listen)?;
     check_watch_listen(settings.watch_listen)?;
+    check_development_runner(&config)?;
     let project_routes = ProjectRoutes::new(&config.projects).map_err(ServeError::Projects)?;
     let status_page = StatusPageClient::new(config.github_status.endpoint.clone())
         .map_err(ServeError::StatusPage)?;
@@ -1075,10 +1158,21 @@ pub async fn run(
     let watch_listener = webhooks::bind(settings.watch_listen)
         .await
         .map_err(ServeError::Listen)?;
+    let development_listener = match development_listen(&config) {
+        Some(addr) => Some(webhooks::bind(addr).await.map_err(ServeError::Listen)?),
+        None => None,
+    };
     let addr = listener.local_addr().unwrap_or(config.listen);
     let watch_addr = watch_listener.local_addr().unwrap_or(settings.watch_listen);
     eprintln!("mintswarm-server serve: listening on http://{addr}");
     eprintln!("mintswarm-server serve: serving the watch on http://{watch_addr}");
+    // Held until `run` returns, which stops the development `RunnerService`.
+    let _development = match (development_listener, development_project(&config)) {
+        (Some(listener), Some(project)) => {
+            Some(spawn_development_runner(project?.clone(), listener))
+        }
+        _ => None,
+    };
 
     let (receiver, deliveries) = Receiver::channel(secret, settings.limits);
     let (readiness_tx, readiness) = watch::channel(Readiness::default());
@@ -1203,6 +1297,38 @@ pub async fn run(
         hosted = &mut host => (Task::Running(server), Task::Finished(hosted), Ok(())),
     };
     finish(server, shutdown, &receiver, host, Some(leader), result).await
+}
+
+/// Serves the development `RunnerService` of `project` on `listener`, after printing its
+/// address, with the bee's token client built once, or reported unavailable. A server that
+/// stops with an error says so on stderr.
+fn spawn_development_runner(project: ProjectRecord, listener: TcpListener) -> DevelopmentTask {
+    if let Ok(addr) = listener.local_addr() {
+        eprintln!("mintswarm-server serve: serving the development RunnerService on http://{addr}");
+    }
+    let source = MintSource {
+        api_base: GITHUB_API.to_owned(),
+        retry: RetryPolicy::default(),
+        tools: Tools::default(),
+    };
+    let built = bee_token_client(
+        &source,
+        |var| std::env::var_os(var),
+        KeyStoreEnv::from_process(),
+    );
+    if let Err(error) = &built {
+        write_report(&Report::RunnerTokensUnavailable(chain(error)));
+    }
+    let service = DevelopmentRunnerService::new(project, BeeTokens::from(built));
+    DevelopmentTask(tokio::spawn(async move {
+        let served = runner_service::serve_grpc(listener, service, std::future::pending()).await;
+        if let Err(error) = served {
+            eprintln!(
+                "mintswarm-server serve: the development RunnerService stopped: {}",
+                chain(&error)
+            );
+        }
+    }))
 }
 
 /// A spawned task, still running or already joined; a joined one is never awaited again.
