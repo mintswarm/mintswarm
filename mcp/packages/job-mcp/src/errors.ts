@@ -80,5 +80,9 @@ export function errorLine(failure: Failure): string {
       return oneLine(`unknown tool: ${failure.name}`);
     case "thrown":
       return oneLine(thrownLine(failure.error, failure.socketError));
+    default: {
+      const unreachable: never = failure;
+      throw new Error(`Unhandled: ${String(unreachable)}`);
+    }
   }
 }

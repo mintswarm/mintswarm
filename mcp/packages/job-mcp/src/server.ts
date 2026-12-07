@@ -70,6 +70,10 @@ async function saveMemory(options: ServerOptions, raw: unknown): Promise<CallToo
           socketError: undefined,
         }),
       );
+    default: {
+      const unreachable: never = answer;
+      throw new Error(`Unhandled: ${String(unreachable)}`);
+    }
   }
 }
 

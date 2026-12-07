@@ -80,20 +80,32 @@ export function toMemoryScope(value: Scope): MessageInitShape<typeof MemoryScope
       return { scope: { case: "stage", value: { step: value.step } } };
     case "component":
       return { scope: { case: "component", value: { name: value.name } } };
+    default: {
+      const unreachable: never = value;
+      throw new Error(`Unhandled: ${String(unreachable)}`);
+    }
   }
 }
 
 /** The service's `MemoryScope` as a tool's scope, or null when it has none. */
 export function fromMemoryScope(value: MemoryScope | undefined): Scope | null {
-  switch (value?.scope.case) {
+  if (value === undefined) {
+    return null;
+  }
+  const scope = value.scope;
+  switch (scope.case) {
     case "project":
       return { kind: "project" };
     case "stage":
-      return { kind: "stage", step: value.scope.value.step };
+      return { kind: "stage", step: scope.value.step };
     case "component":
-      return { kind: "component", name: value.scope.value.name };
+      return { kind: "component", name: scope.value.name };
     case undefined:
       return null;
+    default: {
+      const unreachable: never = scope;
+      throw new Error(`Unhandled: ${String(unreachable)}`);
+    }
   }
 }
 
