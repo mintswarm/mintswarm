@@ -721,17 +721,25 @@ def case_take_turns(f: Case) -> None:
 
 
 def case_two_merge_bases(f: Case) -> None:
-    f.control("cargo.block", "1")
-    first = f.select(f.c[1])
+    # The second build waits until the first run's tool is running, and that tool stays blocked,
+    # holding its merge base's lock shared, until the second run has finished: pruning keeps one
+    # merge base, so a run that pruned the other while that one sat between its exclusive and
+    # shared locks would make it build a third time.
+    f.control("cargo.block", "1 2")
+    first = f.select(f.c[1], extra_env={"GATE_SELECT_STUB_TOOL_BLOCK": "1"})
     f.wait_for("cargo.started.1", first)
     second = f.select(f.c[2])
     f.wait_for("rustup.started.2", second)
     f.release("cargo", 1)
-    for run, commit in ((first, f.c[1]), (second, f.c[2])):
+    f.wait_for("tool.started", first)
+    f.wait_for("cargo.started.2", second)
+    f.release("cargo", 2)
+    for run, commit in ((second, f.c[2]), (first, f.c[1])):
         code, out, err = run.finish()
         expect(code == 0, f"the build of {commit} exited {code}: {err!r}")
         expect_tool(f, out, commit, ["--base", commit, "--head", commit])
         expect((f.mb(commit) / "mintswarm-runner").is_file(), f"no binary installed for {commit}")
+        f.control("tool.release", "")
     expect(f.calls("cargo") == 2, f"{f.calls('cargo')} builds for two merge bases")
     prior = (f.ctl / "cargo.prior.2").read_text()
     expect(prior == "released", "the second build started before the first released the target lock")
