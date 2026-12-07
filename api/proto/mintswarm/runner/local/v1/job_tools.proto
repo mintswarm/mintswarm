@@ -36,7 +36,7 @@ service JobToolsService {
   // Searches the saved memories, used by both MCPs: at the job's memory pin
   // when the call is bound, at the store's head when it is not.
   //
-  // Errors: `INVALID_ARGUMENT` for a limit above 20, and with
+  // Errors: `INVALID_ARGUMENT` for a limit above 20; `INVALID_ARGUMENT` and
   // `FAILED_PRECONDITION` for the binding metadata, as the service says.
   rpc Recall(RecallRequest) returns (RecallResponse);
 

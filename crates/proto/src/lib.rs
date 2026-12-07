@@ -1,8 +1,8 @@
 //! Rust code generated from the protos under `api/proto/`: the shared
 //! `Secret`, the runner protocol, the runner's local job tools service, the job
-//! vocabulary, the watch protocol and the authentication contract; and the hand-written job rules in [`job`]: the
-//! pipeline table, its planner and its counters, the queue model, the assigner
-//! pass's rules and the kind projection.
+//! vocabulary, the watch protocol and the authentication contract; and the
+//! hand-written job rules in [`job`]: the pipeline table, its planner and its
+//! counters, the queue model, the assigner pass's rules and the kind projection.
 //!
 //! It also generates the eight vendored OTLP packages under `api/proto/opentelemetry/`:
 //! `opentelemetry.proto.{common,resource,trace,logs,metrics}.v1` and
