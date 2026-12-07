@@ -6,9 +6,13 @@ use std::fs;
 use std::path::Path;
 
 use mintswarm_config::Stage;
+use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::records::{DecisionRecord, FloorRecord};
 use mintswarm_rules::binding::digest;
-use mintswarm_rules::command::{Command, Hint, PackageKind, PackageRead, Reading, package, read};
+use mintswarm_rules::command::{
+    BINDINGS_CLOSE, BINDINGS_OPEN, BindingEntry, BindingsError, Command, Hint, PackageKind,
+    PackageRead, Reading, binding_list, bindings, package, read,
+};
 use mintswarm_rules::render::approval::{Assessed, Package, approval_package};
 use mintswarm_rules::render::commands;
 use serde_json::Value;
@@ -423,6 +427,7 @@ fn approval_package_round_trips() {
             shadow_url: None,
         }),
         commands: Some(&section),
+        bindings: &[],
     });
     assert_eq!(
         package(&body),
@@ -432,4 +437,250 @@ fn approval_package_round_trips() {
         })
     );
     assert_eq!(read(&body), None, "a package gives no command");
+}
+
+/// A sha256 made of `c` repeated.
+fn sha_of(c: char) -> String {
+    c.to_string().repeat(64)
+}
+
+fn entry(kind: ArtefactKind, sha256: &str, number: u64) -> BindingEntry {
+    BindingEntry {
+        kind,
+        sha256: sha256.to_owned(),
+        number,
+    }
+}
+
+/// The plan session fixture's first job.
+fn session_job() -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plan_session.jsonl");
+    let fixture = fs::read_to_string(path).expect("the fixture");
+    serde_json::from_str(fixture.lines().next().expect("a job")).expect("a JSON job")
+}
+
+#[test]
+fn a_plan_package_round_trips_its_binding_list() {
+    let job = session_job();
+    let text = |key: &str| job[key].as_str().expect("a string");
+    let record: DecisionRecord = serde_json::from_str(text("decision")).expect("a decision");
+    let floor: FloorRecord = serde_json::from_str(text("floor")).expect("a floor record");
+    let plan = text("plan");
+    let entries = [
+        entry(ArtefactKind::Plan, &digest(plan.as_bytes()), 12),
+        entry(ArtefactKind::Analysis, &sha_of('a'), 3),
+        entry(ArtefactKind::Decision, &sha_of('d'), 14),
+    ];
+    let section = commands(PackageKind::Plan);
+    let body = approval_package(&Package {
+        plan: plan.as_bytes(),
+        tldr_url: "https://example.invalid/tldr",
+        plan_url: "https://example.invalid/plan",
+        note: "",
+        size: &[],
+        packages: &[],
+        assessed: Some(Assessed {
+            floor: &floor,
+            decision: &record,
+            assessment_url: Some("https://example.invalid/assessment"),
+            decision_url: "https://example.invalid/decision",
+            shadow_url: None,
+        }),
+        commands: Some(&section),
+        bindings: &entries,
+    });
+    let third = body.split('\n').nth(2).expect("a third line");
+    assert_eq!(third, BINDINGS_OPEN);
+    assert_eq!(bindings(&body), Ok(entries.to_vec()));
+    assert_eq!(
+        package(&body),
+        Some(PackageRead::Current {
+            kind: PackageKind::Plan,
+            sha256: digest(plan.as_bytes())
+        })
+    );
+    assert_eq!(read(&body), None, "a package gives no command");
+    let approved: Vec<bool> = entries.iter().map(BindingEntry::is_approved).collect();
+    assert_eq!(approved, [true, true, false]);
+}
+
+/// A package of `kind` binding `sha256`, with `rest` from its third line.
+fn body_of(kind: PackageKind, sha256: &str, rest: &str) -> String {
+    format!("{}\n{}\n{rest}", kind.marker(), kind.digest_line(sha256))
+}
+
+#[test]
+fn design_and_decomposition_packages_round_trip_their_binding_lists() {
+    for kind in [PackageKind::Design, PackageKind::Decomposition] {
+        let main = sha_of('b');
+        let entries = [
+            entry(kind.artefact_kind(), &main, 7),
+            entry(ArtefactKind::Analysis, &sha_of('c'), 2),
+        ];
+        let body = body_of(
+            kind,
+            &main,
+            &format!("{}\n## Approval package\n", binding_list(&entries)),
+        );
+        assert_eq!(bindings(&body), Ok(entries.to_vec()), "{kind:?}");
+        assert_eq!(
+            package(&body),
+            Some(PackageRead::Current {
+                kind,
+                sha256: main.clone()
+            }),
+            "{kind:?}"
+        );
+        let crlf = body.replace('\n', "\r\n");
+        assert_eq!(bindings(&crlf), Ok(entries.to_vec()), "{kind:?} with CRLF");
+    }
+}
+
+#[test]
+fn an_empty_list_renders_nothing_and_an_empty_block_reads_empty() {
+    assert_eq!(binding_list(&[]), "");
+    let body = body_of(
+        PackageKind::Plan,
+        &sha_of('e'),
+        &format!("{BINDINGS_OPEN}\n{BINDINGS_CLOSE}\n\n## Approval package\n"),
+    );
+    assert_eq!(bindings(&body), Ok(vec![]));
+}
+
+#[test]
+fn packages_without_a_binding_list_read_an_empty_list() {
+    for kind in PackageKind::ALL {
+        let current = body_of(kind, &sha_of('f'), "\n## Approval package\n");
+        assert_eq!(bindings(&current), Ok(vec![]), "{kind:?} current");
+        assert_eq!(
+            bindings(&format!(
+                "{}\nno digest\n\n## Approval package\n",
+                kind.marker()
+            )),
+            Ok(vec![]),
+            "{kind:?} not current"
+        );
+        assert_eq!(bindings(kind.marker()), Ok(vec![]), "{kind:?} marker only");
+        let fenced = body_of(
+            kind,
+            &sha_of('f'),
+            &format!(
+                "\n## Approval package\n\n```\n{BINDINGS_OPEN}\nplan {} 1\n{BINDINGS_CLOSE}\n```\n",
+                sha_of('f')
+            ),
+        );
+        assert_eq!(
+            bindings(&fenced),
+            Ok(vec![]),
+            "{kind:?} with a fenced example"
+        );
+    }
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plan_session.jsonl");
+    let fixture = fs::read_to_string(path).expect("the fixture");
+    for line in fixture.lines() {
+        let job: Value = serde_json::from_str(line).expect("a JSON job");
+        let posted = job["approval_package"].as_str().expect("a posted package");
+        assert_eq!(bindings(posted), Ok(vec![]), "#{}", job["issue"]);
+    }
+}
+
+/// What `bindings` gives for a plan package binding the digest of all `1`s, with `rest` from its
+/// third line.
+fn refusal(rest: &str) -> Result<Vec<BindingEntry>, BindingsError> {
+    bindings(&body_of(PackageKind::Plan, &sha_of('1'), rest))
+}
+
+/// A block of `lines` under a plan package binding the digest of all `1`s.
+fn block(lines: &[String]) -> Result<Vec<BindingEntry>, BindingsError> {
+    refusal(&format!(
+        "{BINDINGS_OPEN}\n{}\n{BINDINGS_CLOSE}\n\n## Approval package\n",
+        lines.join("\n")
+    ))
+}
+
+#[test]
+fn a_binding_list_is_refused_by_error_class() {
+    let main = format!("plan {} 4", sha_of('1'));
+    let with = |line: String| block(&[main.clone(), line]);
+    assert!(matches!(
+        with(format!("verdict {} 5", sha_of('2'))),
+        Err(BindingsError::UnknownKind { .. })
+    ));
+    for sha in [
+        "2".repeat(63),
+        "2".repeat(65),
+        "A".repeat(64),
+        "g".repeat(64),
+    ] {
+        assert!(
+            matches!(
+                with(format!("analysis {sha} 5")),
+                Err(BindingsError::MalformedSha256 { .. })
+            ),
+            "{sha}"
+        );
+    }
+    for number in ["five", "-5", "5a", "99999999999999999999"] {
+        assert!(
+            matches!(
+                with(format!("analysis {} {number}", sha_of('2'))),
+                Err(BindingsError::BadNumber { .. })
+            ),
+            "{number}"
+        );
+    }
+    assert!(matches!(
+        block(&[format!("plan {} 4", sha_of('9'))]),
+        Err(BindingsError::MainDigestMismatch)
+    ));
+    assert!(matches!(
+        block(&[format!("analysis {} 4", sha_of('2'))]),
+        Err(BindingsError::NoMainEntry(ArtefactKind::Plan))
+    ));
+    assert!(matches!(
+        with(format!("plan {} 6", sha_of('1'))),
+        Err(BindingsError::DuplicateKind(ArtefactKind::Plan))
+    ));
+    for line in [
+        format!("analysis {}", sha_of('2')),
+        format!("analysis {} 5 x", sha_of('2')),
+    ] {
+        assert!(
+            matches!(
+                with(line.clone()),
+                Err(BindingsError::MalformedEntry { .. })
+            ),
+            "{line}"
+        );
+    }
+    assert!(matches!(
+        refusal(&format!("{BINDINGS_OPEN}\n{main}\n\n## Approval package\n")),
+        Err(BindingsError::Unclosed)
+    ));
+    assert!(matches!(
+        bindings(&format!(
+            "Hello\n{BINDINGS_OPEN}\n{main}\n{BINDINGS_CLOSE}\n"
+        )),
+        Err(BindingsError::NotAPackage)
+    ));
+    assert!(matches!(
+        bindings(&format!(
+            "{}\nPlan sha256: short\n{BINDINGS_OPEN}\n{main}\n{BINDINGS_CLOSE}\n",
+            PackageKind::Plan.marker()
+        )),
+        Err(BindingsError::NoDigestLine)
+    ));
+    let listed = format!("{BINDINGS_OPEN}\n{main}\n{BINDINGS_CLOSE}\n");
+    assert!(matches!(
+        refusal(&format!("\n{listed}")),
+        Err(BindingsError::MisplacedBlock { line: 4 })
+    ));
+    assert!(matches!(
+        refusal(&format!("\n## Approval package\n\n{listed}")),
+        Err(BindingsError::MisplacedBlock { .. })
+    ));
+    assert!(matches!(
+        refusal(&format!("{listed}\n## Approval package\n\n{listed}")),
+        Err(BindingsError::MisplacedBlock { .. })
+    ));
 }

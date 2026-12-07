@@ -135,6 +135,7 @@ fn session_bodies(job: &Value) -> (String, String) {
             shadow_url: Some(url("shadow")),
         }),
         commands: None,
+        bindings: &[],
     });
     (shadow, package)
 }
@@ -196,6 +197,7 @@ fn the_package_lists_the_authority_triggers() {
                 shadow_url: Some(url("shadow")),
             }),
             commands: None,
+            bindings: &[],
         });
         package
             .lines()
@@ -427,6 +429,7 @@ fn package_in(mode: Mode, decision: Decision, judged: Decision) -> String {
             shadow_url: None,
         }),
         commands: None,
+        bindings: &[],
     })
 }
 
@@ -504,6 +507,7 @@ fn a_human_package_has_no_floor_confidence_or_decision() {
         packages: &rows,
         assessed: None,
         commands: None,
+        bindings: &[],
     });
     let lines: Vec<&str> = body.lines().collect();
     assert!(lines.contains(&HUMAN_MODE_LINE), "{body}");
@@ -536,6 +540,7 @@ fn a_dangerously_auto_package_states_the_mode_and_the_judgement_not_run() {
             shadow_url: None,
         }),
         commands: None,
+        bindings: &[],
     });
     let lines: Vec<&str> = body.lines().collect();
     assert!(
