@@ -1,6 +1,6 @@
 # mintswarm Individual Contributor Licence Agreement, version 1.0
 
-This agreement is between you and the Licensor of mintswarm. It covers every Contribution you submit to a project of the Licensor. Read it before you sign. You keep the copyright in your Contributions. This agreement only grants the Licensor the rights it needs to distribute them, under the project's fair source licence and under other licences, including the commercial edition's.
+This agreement is between you and the Licensor of mintswarm. It covers every Contribution you submit to the Project. Read it before you sign. You keep the copyright in your Contributions. This agreement only grants the Licensor the rights it needs to distribute them, under the project's fair source licence and under other licences, including the commercial edition's.
 
 ## 1. Definitions
 
@@ -17,7 +17,7 @@ This includes the right to license your Contributions, and works that include th
 
 ## 3. Patent licence
 
-You grant the Licensor, and recipients of software the Licensor distributes, a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable (except as stated in this section) patent licence. It covers making, having made, using, offering to sell, selling, importing and otherwise transferring the Project. It applies only to the patent claims you can license that your Contribution, alone or combined with the Project to which you submitted it, would necessarily infringe.
+You grant the Licensor, and recipients of software the Licensor distributes, a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable (except as stated in this section) patent licence. It covers making, having made, using, offering to sell, selling, importing and otherwise transferring the Project. It also covers any work that includes a Contribution or is derived from the Project, under any licence the Licensor chooses, the commercial edition included. It applies only to the patent claims you can license that your Contribution, alone or combined with the Project to which you submitted it, would necessarily infringe.
 
 If any entity starts patent litigation against you or any other entity, including a cross-claim or counterclaim, alleging that your Contribution or the Project infringes a patent, every patent licence you granted to that entity under this agreement ends on the date the litigation is filed.
 
@@ -25,12 +25,12 @@ If any entity starts patent litigation against you or any other entity, includin
 
 - You are legally entitled to grant the licences above.
 - Each Contribution is your original work, except for any third-party work you identify under section 5.
-- If your employer, or anyone else, has rights in what you create, including your Contributions, you have their permission to make your Contributions on their behalf, or they have waived those rights in your Contributions. If you cannot give this representation, do not sign. Ask for the corporate agreement instead.
+- If your employer, or anyone else, has rights in what you create, including your Contributions, you have their permission to make your Contributions on their behalf, or they have waived those rights in your Contributions. If you cannot give this representation, do not sign. Open an issue in the Project asking for a corporate agreement; none is available yet.
 - To the extent the law allows, you waive, and agree not to assert, any moral rights in your Contributions against the Licensor or the recipients of software the Licensor distributes.
 
 ## 5. Third-party work
 
-If you submit work that is not your original creation, submit it separately from any Contribution. Identify its source and any licence or other restriction you know of, for example in the pull request's description, and mark it as third-party work.
+If you submit work that is not your original creation, submit it separately from your own work. Identify its source and any licence or other restriction you know of, for example in the pull request's description, and mark it as third-party work. Section 4's original-work representation does not cover third-party work you identify this way.
 
 ## 6. No warranty and no obligation
 
@@ -44,13 +44,13 @@ You will tell the Licensor if any fact or circumstance changes that would make a
 
 ## 8. Signing and versions
 
-You sign this agreement by posting the following line, exactly as written, on its own line in a pull request's description that you authored, or in a comment you post on the pull request, under your own GitHub account:
+You sign this agreement by posting the following line, exactly as written, on its own line in a pull request's description that you authored, or in a comment you post on the pull request, under your own GitHub account. The line must show when the page is rendered: a line inside an HTML comment (`<!-- … -->`), such as the one in the pull request template, is not a signature.
 
 ```
 I have read the mintswarm CLA 1.0 and agree to its terms.
 ```
 
-- Each person signs for themself. Every author and co-author of a commit in a pull request signs, except bots and accounts the Project lists as exempt.
-- Your signature covers every Contribution you submit while this version is in force, including those in later pull requests.
-- A new version of this agreement applies only to Contributions you submit after you sign that version.
+- Each person signs for themself. Every author and co-author of a commit in a pull request signs, except the accounts and commit-trailer identities the Project lists as exempt in `CONTRIBUTING.md`: bots, and the co-author trailers of automated tools such as AI assistants.
+- Your signature covers every Contribution you submitted before it, including the commits of the pull request you sign in, and every Contribution you submit after it, until you sign a newer version.
+- When the Licensor publishes a newer version, Contributions you submit after its publication are accepted only once you have signed it. A newer version applies only to Contributions you submit after you sign it.
 - The Project records each signature: the signer's login, this version, where the line was posted and when, and the sha256 of the text that held it.

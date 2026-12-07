@@ -1,16 +1,16 @@
 # Contributing to mintswarm
 
-mintswarm is fair source under FSL-1.1-ALv2. Contributions need a signed CLA so they can also flow into the commercial edition.
+mintswarm is fair source under FSL-1.1-ALv2. Every contribution needs a signed CLA; see below.
 
 ## Contributor licence agreement
 
-Every contribution needs a signed [contributor licence agreement](CLA.md), so it can also flow into the commercial edition. You keep the copyright in your work. To sign, post this line, exactly as written, in your pull request's description or in a comment on it:
+Every contribution needs a signed [contributor licence agreement](CLA.md), so it can also flow into the commercial edition. You keep the copyright in your work. To sign, post this line, exactly as written, on its own line in your pull request's description or in a comment on it, where it shows when the page is rendered (a line inside an HTML comment, as in the pull request template, does not count):
 
 ```
 I have read the mintswarm CLA 1.0 and agree to its terms.
 ```
 
-Every author and co-author of a commit in the pull request signs for themself under their own GitHub account; bots and the accounts the project lists as exempt do not. A signature covers your later pull requests until the CLA's version changes. Nothing else runs on an external pull request (no triage, review or CI) until everyone has signed.
+Every author and co-author of a commit in the pull request signs for themself under their own GitHub account. Exempt, and never asked to sign: bot accounts (logins ending in `[bot]`, the mintswarm Apps among them) and the co-author trailers of automated tools such as AI assistants (for example `Co-authored-by: Claude <noreply@anthropic.com>`). A signature covers your later pull requests until the CLA's version changes. Nothing else runs on an external pull request (no triage, review or CI) until everyone has signed.
 
 ## Branching model
 
