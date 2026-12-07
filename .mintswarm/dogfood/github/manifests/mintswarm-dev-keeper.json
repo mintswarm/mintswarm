@@ -10,9 +10,9 @@
     "issues": "write",
     "issue_types": "write",
     "issue_fields": "write",
-    "checks": "read",
+    "checks": "write",
     "statuses": "read",
-    "actions": "read",
+    "actions": "write",
     "metadata": "read",
     "members": "read"
   },
