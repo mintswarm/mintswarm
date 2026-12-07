@@ -5,18 +5,19 @@
 //! `review-<n>`, each kind numbered 1 to k without gaps. Each round's `round.json` is
 //! `keep-round`'s version 2 record of that kind and round, with its keys in order and `head` a
 //! full commit hash, and lists exactly the files present apart from itself, sorted and each once,
-//! each with a matching sha256. A gates round holds `gates.input.json` and a review round
-//! `review.md`, with the round's `address.md` when it was answered; both are read through their
-//! frontmatter.
+//! each with a matching sha256. A gates round holds `gates.input.json`. A review round holds
+//! exactly one of `review.md`, with the round's `address.md` when it was answered, and
+//! `merge-triage.md`, the merge triage `keep-round --merge-triage` kept as the round, with no
+//! address beside it; each document is read through its frontmatter.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mintswarm_domain::Severity;
 use mintswarm_domain::ctrf::{Verdict, kept_verdict};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::records::{
     FindingCounts, GateRound, Json, ReviewRound, ReviewVerdict, RoundFile, RoundRecord,
 };
+use mintswarm_domain::{MergeTriageVerdict, Severity};
 use serde_json::Value;
 
 use super::{Entry, as_str, entry_bytes, join, strict_json};
@@ -39,6 +40,8 @@ const GATES_REPORT: &str = "gates.ctrf.json";
 const REVIEW: &str = "review.md";
 /// The answer to the review, kept beside it.
 const ADDRESS: &str = "address.md";
+/// The merge triage, kept as a review round in place of the review.
+const MERGE_TRIAGE: &str = "merge-triage.md";
 
 /// An entry of the rounds directory as the caller read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,15 +82,23 @@ impl Kind {
     fn files(self) -> &'static [&'static str] {
         match self {
             Kind::Gates => &[GATES_REPORT, GATES_INPUT, "gates.md"],
-            Kind::Review => &[ADDRESS, REVIEW],
+            Kind::Review => &[ADDRESS, MERGE_TRIAGE, REVIEW],
         }
     }
 
-    /// The file a round of this kind must hold.
-    fn required(self) -> &'static str {
+    /// Why a round of this kind holding `names` lacks the document it must hold, or holds two
+    /// that cannot go together; `None` when it holds what it must.
+    fn problem(self, names: &[&str]) -> Option<String> {
         match self {
-            Kind::Gates => GATES_INPUT,
-            Kind::Review => REVIEW,
+            Kind::Gates => (!names.contains(&GATES_INPUT)).then(|| format!("has no {GATES_INPUT}")),
+            Kind::Review => match (names.contains(&REVIEW), names.contains(&MERGE_TRIAGE)) {
+                (false, false) => Some(format!("has no {REVIEW} or {MERGE_TRIAGE}")),
+                (true, true) => Some(format!("holds both {REVIEW} and {MERGE_TRIAGE}")),
+                (false, true) if names.contains(&ADDRESS) => {
+                    Some(format!("holds {ADDRESS} beside {MERGE_TRIAGE}"))
+                }
+                _ => None,
+            },
         }
     }
 }
@@ -249,8 +260,8 @@ fn load_round<'a>(
             "{record_path}: the files are repeated or not sorted"
         )));
     }
-    if !names.contains(&kind.required()) {
-        return Err(Unusable::new(format!("{path} has no {}", kind.required())));
+    if let Some(problem) = kind.problem(&names) {
+        return Err(Unusable::new(format!("{path} {problem}")));
     }
     let present: BTreeSet<&str> = entries.keys().map(String::as_str).collect();
     let expected: BTreeSet<&str> = names.iter().copied().chain([ROUND_JSON]).collect();
@@ -333,10 +344,11 @@ fn failed_tests(report: &[u8]) -> Vec<Option<String>> {
         .collect()
 }
 
-/// The facts' review round `number` of a checked round, `place` naming its review document and
+/// The facts' review round `number` of a checked round, `dir` naming the round's directory and
 /// `head` being the facts' head.
 ///
-/// The review document is read through [`crate::frontmatter::read`] and must be a review: its
+/// A round that holds `merge-triage.md` is read by [`triage_round`]. Otherwise the review
+/// document is read through [`crate::frontmatter::read`] and must be a review: its
 /// title is the first line after the frontmatter, its finding counts come from the frontmatter's
 /// `findings`, and its verdict is the first non-blank line after the one `## Verdict` heading
 /// outside code fences. A fenced list in the prose is not data and is not counted. A kept
@@ -344,9 +356,13 @@ fn failed_tests(report: &[u8]) -> Vec<Option<String>> {
 pub(crate) fn review_round(
     number: u32,
     kept: &Kept<'_>,
-    place: &str,
+    dir: &str,
     head: &str,
 ) -> Result<ReviewRound, Unusable> {
+    if let Some(bytes) = kept.data.get(MERGE_TRIAGE).copied() {
+        return triage_round(number, kept, bytes, &join(dir, MERGE_TRIAGE), head);
+    }
+    let place = &join(dir, REVIEW);
     let text = utf8(kept.data.get(REVIEW).copied().unwrap_or_default(), place)?;
     let document = crate::frontmatter::read(&text)
         .map_err(|error| Unusable::new(format!("{place}: {error}")))?;
@@ -386,7 +402,7 @@ pub(crate) fn review_round(
         }
     };
     if let Some(bytes) = kept.data.get(ADDRESS).copied() {
-        let address = format!("{}{ADDRESS}", place.strip_suffix(REVIEW).unwrap_or(place));
+        let address = join(dir, ADDRESS);
         let document = crate::frontmatter::read(&utf8(bytes, &address)?)
             .map_err(|error| Unusable::new(format!("{address}: {error}")))?;
         if document.frontmatter.responses().is_none() {
@@ -412,6 +428,54 @@ pub(crate) fn review_round(
             major: count(Severity::Major),
             minor: count(Severity::Minor),
             nit: count(Severity::Nit),
+        },
+        files: kept.files.clone(),
+    })
+}
+
+/// The facts' review round `number` of a kept merge triage, `bytes` being its document at
+/// `place` and `head` the facts' head.
+///
+/// The document is read through [`crate::frontmatter::read`] and must be a merge triage, its
+/// title the first line after the frontmatter. Its verdict is `pass` for `clean` and
+/// `changes_required` for `investigate`, and it counts no findings: its points are for the
+/// review that follows.
+fn triage_round(
+    number: u32,
+    kept: &Kept<'_>,
+    bytes: &[u8],
+    place: &str,
+    head: &str,
+) -> Result<ReviewRound, Unusable> {
+    let text = utf8(bytes, place)?;
+    let document = crate::frontmatter::read(&text)
+        .map_err(|error| Unusable::new(format!("{place}: {error}")))?;
+    let Some(triage) = document.frontmatter.merge_triage() else {
+        return Err(Unusable::new(format!(
+            "{place} is not a merge triage document"
+        )));
+    };
+    let title = format!("# Merge triage round {number}:");
+    if !document.body.starts_with(&title) {
+        return Err(Unusable::new(format!("{place} is not titled '{title}'")));
+    }
+    let verdict = match triage.verdict {
+        Some(MergeTriageVerdict::Clean) => ReviewVerdict::Pass,
+        Some(MergeTriageVerdict::Investigate) => ReviewVerdict::ChangesRequired,
+        None => {
+            return Err(Unusable::new(format!("{place} has no verdict")));
+        }
+    };
+    Ok(ReviewRound {
+        round: number,
+        commit: RevId(kept.head.clone()),
+        current: kept.head == head,
+        verdict,
+        findings: FindingCounts {
+            blocker: 0,
+            major: 0,
+            minor: 0,
+            nit: 0,
         },
         files: kept.files.clone(),
     })

@@ -40,6 +40,11 @@ const OUT_CTRF: &str = ".mintswarm/job/outputs/gates.ctrf.json";
 const OUT_MD: &str = ".mintswarm/job/outputs/gates.md";
 const OUT_REVIEW: &str = ".mintswarm/job/outputs/review.md";
 const OUT_ADDRESS: &str = ".mintswarm/job/outputs/address.md";
+const OUT_TRIAGE: &str = ".mintswarm/job/outputs/merge-triage.md";
+/// A clean merge triage of round 3, its title after its frontmatter.
+const TRIAGE: &str = "---\nstatus: complete\nartefact: merge_triage\nquestions: []\nreason: \"\"\n\
+                      verdict: clean\npoints: []\n---\n\
+                      # Merge triage round 3: clean\n";
 
 /// What a run gave.
 #[derive(Debug)]
@@ -599,6 +604,52 @@ fn no_address_ignores_a_symlinked_address() {
         1,
         &[("review.md", REVIEW, REVIEW_SHA256)],
     );
+}
+
+#[test]
+fn merge_triage_round_keeps_only_the_triage() {
+    for extra in [&["--merge-triage"][..], &["--merge-triage", "--no-address"]] {
+        let fixture = Fixture::new();
+        fixture.write(OUT_TRIAGE, TRIAGE);
+        // a review and an address document left from an earlier round are not kept
+        fixture.review_job(true);
+        let ran = fixture.keep("review", "3", extra);
+        assert_eq!(ran.code, 0, "{extra:?}: {ran:?}");
+        let sha = mintswarm_rules::binding::digest(TRIAGE.as_bytes());
+        assert_kept(&fixture, "review", 3, &[("merge-triage.md", TRIAGE, &sha)]);
+    }
+}
+
+#[test]
+fn merge_triage_round_with_a_wrong_title_or_no_document_exits_2() {
+    let fixture = Fixture::new();
+    fixture.review_job(true);
+    let ran = fixture.keep("review", "1", &["--merge-triage"]);
+    assert_eq!(ran.code, 2, "{ran:?}");
+    assert!(ran.stderr.contains("merge-triage.md is missing"), "{ran:?}");
+    fixture.write(OUT_TRIAGE, TRIAGE);
+    let ran = fixture.keep("review", "1", &["--merge-triage"]);
+    assert_eq!(ran.code, 2, "{ran:?}");
+    assert!(ran.stderr.contains("# Merge triage round 1:"), "{ran:?}");
+    fixture.write(OUT_TRIAGE, "# Review round 1: clean\n");
+    assert_eq!(fixture.keep("review", "1", &["--merge-triage"]).code, 2);
+    assert!(!fixture.rounds().exists());
+}
+
+#[test]
+fn merge_triage_is_refused_for_a_gates_round_or_twice() {
+    let fixture = Fixture::new();
+    fixture.gates_job();
+    fixture.write(OUT_TRIAGE, TRIAGE);
+    for (kind, extra) in [
+        ("gates", &["--merge-triage"][..]),
+        ("review", &["--merge-triage", "--merge-triage"]),
+    ] {
+        let ran = fixture.keep(kind, "3", extra);
+        assert_eq!(ran.code, 2, "{kind} {extra:?}: {ran:?}");
+        assert!(ran.stderr.contains("usage:"), "{ran:?}");
+    }
+    assert!(!fixture.rounds().exists());
 }
 
 // ----- staleness and job files -----
