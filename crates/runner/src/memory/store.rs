@@ -184,8 +184,9 @@ impl StoreClone {
     }
 
     /// The memories at the full revision `rev`: every regular file under `memories/` that
-    /// parses as a memory and lies at its scope's path. Every other file there is skipped and
-    /// logged with its path and a fixed class.
+    /// parses as a memory and lies at its scope's path. Every other entry there, a symlink or a
+    /// submodule included, is skipped and logged with its path and a fixed class, never with
+    /// text from the file.
     ///
     /// # Errors
     ///
@@ -194,9 +195,14 @@ impl StoreClone {
         let entries = self.git.list_tree(rev).map_err(StoreCloneError::Git)?;
         let mut memories = Vec::new();
         for entry in entries {
-            if !FILE_MODES.contains(&entry.mode)
-                || !entry.path.0.starts_with(MEMORIES_ROOT.as_bytes())
-            {
+            if !entry.path.0.starts_with(MEMORIES_ROOT.as_bytes()) {
+                continue;
+            }
+            if !FILE_MODES.contains(&entry.mode) {
+                self.skipped(
+                    &String::from_utf8_lossy(&entry.path.0),
+                    "not a regular file",
+                );
                 continue;
             }
             let Ok(path) = String::from_utf8(entry.path.0.clone()) else {
@@ -216,12 +222,8 @@ impl StoreClone {
             };
             let memory = match parse(&text) {
                 Ok(memory) => memory,
-                Err(MemoryParseError::Yaml(_)) => {
-                    self.skipped(&path, "front matter is not valid YAML");
-                    continue;
-                }
                 Err(error) => {
-                    self.skipped(&path, &error.to_string());
+                    self.skipped(&path, &parse_class(&error));
                     continue;
                 }
             };
@@ -282,5 +284,19 @@ impl StoreClone {
         // A log that cannot be written leaves the clone working.
         let _ = writeln!(log, "mintswarm-runner: {line}");
         let _ = log.flush();
+    }
+}
+
+/// The class a skip line gives a file that does not parse: fixed words, with at most a key name
+/// of the memory layout's own, and never text from the file.
+fn parse_class(error: &MemoryParseError) -> String {
+    match error {
+        MemoryParseError::NoOpening => "does not open with a `---` line".to_owned(),
+        MemoryParseError::NoClosing => "front matter has no closing `---` line".to_owned(),
+        MemoryParseError::Yaml(_) => "front matter is not valid YAML".to_owned(),
+        MemoryParseError::NotMapping => "front matter is not a mapping".to_owned(),
+        MemoryParseError::UnknownKey(_) => "front matter has an unknown key".to_owned(),
+        MemoryParseError::Missing(key) => format!("front matter has no `{key}`"),
+        MemoryParseError::Invalid { key, .. } => format!("`{key}` has the wrong shape"),
     }
 }

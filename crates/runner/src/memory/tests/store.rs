@@ -147,7 +147,10 @@ async fn read_at_parses_memories_and_skips_bad_files() {
         "100644",
         misplaced.as_bytes(),
     );
+    let unknown = text.replacen("title:", "secret_marker_key: \"x\"\ntitle:", 1);
+    source.add("memories/project/unknown.md", "100644", unknown.as_bytes());
     source.add("memories/project/link.md", "120000", path.as_bytes());
+    source.add("memories/project/module", "160000", b"a submodule");
     source.add("README.md", "100644", b"not a memory\n");
     let head = source.commit();
     let plane = plane(Some(source.url())).await;
@@ -174,7 +177,7 @@ async fn read_at_parses_memories_and_skips_bad_files() {
         .lines()
         .filter(|line| line.starts_with("mintswarm-runner: skipped memory "))
         .collect();
-    assert_eq!(skips.len(), 2, "{logged}");
+    assert_eq!(skips.len(), 5, "{logged}");
     assert!(
         skips
             .iter()
@@ -186,7 +189,21 @@ async fn read_at_parses_memories_and_skips_bad_files() {
             .any(|line| line.contains("memories/project/misplaced.md")
                 && line.ends_with("path is not its scope's path"))
     );
-    assert!(!logged.contains("link.md"));
+    assert!(
+        skips
+            .iter()
+            .any(|line| line.contains("memories/project/unknown.md")
+                && line.ends_with("front matter has an unknown key"))
+    );
+    assert!(!logged.contains("secret_marker_key"), "{logged}");
+    for other in ["memories/project/link.md", "memories/project/module"] {
+        assert!(
+            skips
+                .iter()
+                .any(|line| line.contains(other) && line.ends_with("not a regular file")),
+            "{logged}"
+        );
+    }
 }
 
 #[tokio::test]
