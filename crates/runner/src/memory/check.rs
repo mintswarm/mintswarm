@@ -174,13 +174,6 @@ const AWS_KEY_REST: usize = 16;
 /// file and leaks no local layout.
 const NULL_DEVICE: &str = "/dev/null";
 
-/// The characters other than whitespace a path may start after in free text, which also end a
-/// path's segment.
-const PATH_DELIMITERS: &[u8] = b"`'\"([<=,";
-
-/// The characters that end a path's segment besides whitespace, `/` and [`PATH_DELIMITERS`].
-const SEGMENT_ENDS: &[u8] = b")]>";
-
 /// The name of a stage or component scope.
 fn scope_name(scope: &Scope) -> Option<&str> {
     match scope {
@@ -283,44 +276,61 @@ fn is_drive_path(bytes: &[u8]) -> bool {
     matches!(bytes, [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic())
 }
 
-/// Whether `text` holds an absolute path in free text, at its start or after whitespace or one
-/// of [`PATH_DELIMITERS`]: `~/` followed by more, `/` followed by a path segment, or a drive
-/// letter path. Only [`NULL_DEVICE`], as a whole path, is exempt: a memory may end up on a public
-/// branch.
+/// Whether `text` holds an absolute path in free text, starting where [`path_may_start`]
+/// holds: `~/`, a run of `/` or a run of at least two `\`, each followed by a name, or a drive
+/// letter path. `//` right after `:` opens a URL's host and is not a path. Only [`NULL_DEVICE`],
+/// as a whole path, is exempt: a memory may end up on a public branch.
 fn has_absolute_path(text: &str) -> bool {
     let bytes = text.as_bytes();
     (0..bytes.len()).any(|at| {
-        let starts = at == 0
-            || bytes[at - 1].is_ascii_whitespace()
-            || PATH_DELIMITERS.contains(&bytes[at - 1]);
-        if !starts {
+        if !path_may_start(bytes, at) {
             return false;
         }
         let rest = &bytes[at..];
         match rest {
-            [b'~', b'/', next, ..] => !is_segment_end(*next),
-            [b'/', next, ..] => !is_segment_end(*next) && !is_null_device(rest),
+            [b'~', b'/', next, ..] => is_name_byte(*next),
+            [b'/', b'/', next, ..] if at > 0 && bytes[at - 1] == b':' && *next != b'/' => false,
+            [b'/', ..] => {
+                let root = run_len(rest, 0, |byte| byte == b'/');
+                rest.get(root).is_some_and(|&next| is_name_byte(next)) && !is_null_device(rest)
+            }
+            [b'\\', b'\\', ..] => {
+                let root = run_len(rest, 0, |byte| byte == b'\\');
+                rest.get(root).is_some_and(|&next| is_name_byte(next))
+            }
             _ => is_drive_path(rest),
         }
     })
 }
 
-/// Whether `rest`, which starts with `/`, starts with [`NULL_DEVICE`] as a whole path: followed
-/// by the end of the text or a byte that ends a segment other than `/`.
-fn is_null_device(rest: &[u8]) -> bool {
-    rest.strip_prefix(NULL_DEVICE.as_bytes())
-        .is_some_and(|after| {
-            after
-                .first()
-                .is_none_or(|&byte| byte != b'/' && is_segment_end(byte))
-        })
+/// Whether a path may start at `at` in `bytes`: at the start, or after a byte that cannot be part
+/// of a name or a relative path, that is anything but an ASCII letter, digit, `_`, `.`, `-` or
+/// `/`. So `and/or`, `2026/12/07` and `./x` hold no absolute path, while `HOME:/Users`,
+/// `2>/home` and `x;/home` do.
+fn path_may_start(bytes: &[u8], at: usize) -> bool {
+    at == 0 || {
+        let before = bytes[at - 1];
+        !(before.is_ascii_alphanumeric() || matches!(before, b'_' | b'.' | b'-' | b'/'))
+    }
 }
 
-/// Whether `byte` ends a path segment: whitespace, `/`, or one of [`PATH_DELIMITERS`] or
-/// [`SEGMENT_ENDS`].
-fn is_segment_end(byte: u8) -> bool {
-    byte.is_ascii_whitespace()
-        || byte == b'/'
-        || PATH_DELIMITERS.contains(&byte)
-        || SEGMENT_ENDS.contains(&byte)
+/// Whether `byte` can be part of a file name: an ASCII letter, digit, `_`, `-`, `.`, or a byte of
+/// a non-ASCII character.
+fn is_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.') || !byte.is_ascii()
+}
+
+/// Whether `rest`, which starts with `/`, starts with [`NULL_DEVICE`] as a whole path: followed
+/// by the end of the text or a byte that cannot continue a file name. A `/`, a name byte, or a
+/// `.` followed by a name byte continues it, so `/dev/null/x` and `/dev/nullx` are other paths,
+/// while `/dev/null.` and `/dev/null;` end a sentence.
+fn is_null_device(rest: &[u8]) -> bool {
+    rest.strip_prefix(NULL_DEVICE.as_bytes())
+        .is_some_and(|after| match after {
+            [] => true,
+            [b'/', ..] => false,
+            [b'.', next, ..] => !is_name_byte(*next),
+            [b'.'] => true,
+            [next, ..] => !is_name_byte(*next),
+        })
 }
