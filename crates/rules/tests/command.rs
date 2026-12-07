@@ -670,6 +670,15 @@ fn a_binding_list_is_refused_by_error_class() {
         )),
         Err(BindingsError::NoDigestLine)
     ));
+    for opener in [format!("{BINDINGS_OPEN} -->"), format!("{BINDINGS_OPEN}:")] {
+        assert!(
+            matches!(
+                refusal(&format!("{opener}\n{main}\n{BINDINGS_CLOSE}\n")),
+                Err(BindingsError::MalformedOpener)
+            ),
+            "{opener}"
+        );
+    }
     let listed = format!("{BINDINGS_OPEN}\n{main}\n{BINDINGS_CLOSE}\n");
     assert!(matches!(
         refusal(&format!("\n{listed}")),

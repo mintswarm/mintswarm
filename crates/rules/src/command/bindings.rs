@@ -58,6 +58,9 @@ pub enum BindingsError {
         /// The opener's line, counted from 1.
         line: usize,
     },
+    /// The package's third line starts with the opener but holds more than the opener, such as
+    /// `<!-- mintswarm: bindings -->`.
+    MalformedOpener,
     /// The block stands under a second line that is no well-formed digest line.
     NoDigestLine,
     /// The block has no closing line.
@@ -97,6 +100,9 @@ impl fmt::Display for BindingsError {
             BindingsError::MisplacedBlock { line } => write!(
                 f,
                 "line {line} opens a binding list that does not start on the package's third line"
+            ),
+            BindingsError::MalformedOpener => f.write_str(
+                "the package's third line opens a binding list but holds more than its opener",
             ),
             BindingsError::NoDigestLine => {
                 f.write_str("the binding list stands under no well-formed digest line")
@@ -160,7 +166,8 @@ pub fn binding_list(entries: &[BindingEntry]) -> String {
 ///
 /// CRLF becomes LF and each line is stripped, as [`package`] reads the package. A package with no
 /// opener on its third line has an empty list, whether or not its digest line is well formed, but
-/// an opener anywhere else outside fenced code is refused. A block holds entries up to its
+/// an opener anywhere else outside fenced code is refused, and so is a third line that starts with
+/// the opener and holds more. A block holds entries up to its
 /// closer; each entry is a kind of [`ArtefactKind::ALL`], 64 lowercase hexadecimal characters and
 /// an artefact number. A non-empty list holds at most one entry per kind, exactly one of the
 /// package's own kind, and that entry's sha256 is the one the second line binds.
@@ -172,6 +179,9 @@ pub fn bindings(body: &str) -> Result<Vec<BindingEntry>, BindingsError> {
     let at_line_three = lines
         .get(BLOCK_LINE)
         .is_some_and(|line| py_strip(line) == BINDINGS_OPEN);
+    if !at_line_three && lines.get(BLOCK_LINE).is_some_and(|line| opens(line)) {
+        return Err(BindingsError::MalformedOpener);
+    }
     if !at_line_three {
         let misplaced = openers(&lines, BLOCK_LINE, &opens);
         return match misplaced {
