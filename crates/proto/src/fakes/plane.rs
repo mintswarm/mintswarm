@@ -100,9 +100,9 @@
 //! `contents: read`, a push `contents: write` and an open pull request
 //! `pull_requests: write`. A fenced request that fails the lease test is
 //! `Denied{stale_fence}`. A fenced fetch or open pull request at the current
-//! lease is minted at once in the same way. A push at the current lease takes a grant
-//! armed for that very lease, a `contents: write` credential expiring its
-//! `expires_in` after plane now; otherwise it is held, and a grant armed for
+//! lease is minted at once in the same way. A push at the current lease
+//! takes a grant armed for that very lease, a `contents: write` credential
+//! expiring its `expires_in` after plane now; otherwise it is held, and a grant armed for
 //! another lease is discarded. [`RunningFakePlane::grant_push_credential`]
 //! answers the attempt's oldest held request that still passes the lease
 //! test, denies the stale ones before it and drops those whose stream ended;
