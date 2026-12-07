@@ -4,7 +4,7 @@
 //
 // Runs, from the repository root, the buf pinned in web/package.json with
 // api/proto/buf.gen.yaml, whose protoc-gen-es plugin, pinned in web/package.json too, writes
-// mintswarm.watch.v1 into build/gen/es/. web/node_modules/.bin is put first on PATH, so no
+// mintswarm.watch.v1 and the runner's local mintswarm.runner.local.v1 into build/gen/es/. web/node_modules/.bin is put first on PATH, so no
 // global buf or protoc-gen-es is used. It then links build/gen/node_modules to
 // mcp/node_modules, so the generated code resolves @bufbuild/protobuf by plain node resolution.
 //
@@ -36,6 +36,8 @@ const result = spawnSync(
     "api/proto/buf.gen.yaml",
     "--path",
     "api/proto/mintswarm/watch/v1",
+    "--path",
+    "api/proto/mintswarm/runner/local/v1",
   ],
   {
     cwd: root,
