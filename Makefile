@@ -3,8 +3,9 @@
 
 # The cargo targets the gates call, as `make -f Makefile cargo-SUB -- ARGS`. Each runs one cargo
 # command with ARGS, the goals after the first, and runs no cargo-sweep: the gate round sweeps once.
-# When the first goal is one of them, only that target is defined, with a catch-all that makes every
-# later goal a no-op, so no word of ARGS runs a recipe of its own.
+# When the first goal is one of them, only that target is defined, with no built-in suffix rules
+# and a terminal catch-all that makes every later goal a no-op, so no word of ARGS, `x.o` included,
+# runs a recipe of its own.
 CARGO_GOALS := cargo-build cargo-clippy cargo-nextest cargo-test cargo-xtask
 FIRST_GOAL := $(firstword $(MAKECMDGOALS))
 ARGS := $(wordlist 2,$(words $(MAKECMDGOALS)),$(MAKECMDGOALS))
@@ -34,8 +35,9 @@ cargo-xtask:
 	cargo xtask $(ARGS)
 endif
 
+.SUFFIXES:
 Makefile: ;
-%: ; @:
+%:: ; @:
 
 else
 

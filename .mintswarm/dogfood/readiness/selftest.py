@@ -60,7 +60,10 @@ Checks:
   without the stub cargo-sweep it exits 1 failing only gate-tools, naming
   cargo-sweep; an untracked -f file, a second -f, -C or -e between the file
   and the `--`, and a VAR=value word before or after the `--` each fail
-  gate-scripts-named;
+  gate-scripts-named; the repository's own Makefile, with a stub cargo,
+  runs one cargo command for `cargo-build -- x.o y x z.dvi` beside an x.c
+  and for `cargo-nextest -- test build cargo-build -f x -C y -e`, and no
+  recipe and no file for any word after the `--`;
 - no config: exit 1, every config signal fails naming its absence and the
   others pass;
 - unusable input: no --ref, --ref twice, an unknown argument, --ref -x, a
@@ -1953,6 +1956,42 @@ def check_script_tools_case(sb: Sandbox, how: str, mutation) -> None:
         )
 
 
+def check_repository_makefile(sb: Sandbox) -> None:
+    """The repository's own Makefile, which readiness accepts in the make -f form, runs one cargo command for a
+    cargo target and no recipe for any word after the --, a word with a built-in suffix rule included."""
+    if shutil.which("make") is None:
+        return
+    work = sb.tmp / "makefile"
+    (work / "bin").mkdir(parents=True)
+    shutil.copy(HERE.parent.parent.parent / "Makefile", work / "Makefile")
+    log = work / "cargo.log"
+    cargo = work / "bin" / "cargo"
+    cargo.write_text(f'#!/bin/sh\necho "cargo $*" >>"{log}"\n', encoding="utf-8")
+    cargo.chmod(0o755)
+    (work / "x.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
+    env = dict(sb.env, PATH=f"{work / 'bin'}{os.pathsep}{sb.env.get('PATH', '')}")
+    cases = (
+        (["cargo-build", "--", "x.o", "y", "x", "z.dvi"], "cargo build --locked x.o y x z.dvi"),
+        (
+            ["cargo-nextest", "--", "test", "build", "cargo-build", "-f", "x", "-C", "y", "-e"],
+            "cargo nextest run test build cargo-build -f x -C y -e",
+        ),
+    )
+    for goals, expected in cases:
+        log.unlink(missing_ok=True)
+        proc = subprocess.run(
+            ["make", "-f", "Makefile", *goals], cwd=work, env=env, capture_output=True, stdin=subprocess.DEVNULL
+        )
+        calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+        left = sorted(p.name for p in work.iterdir()) != ["Makefile", "bin", "cargo.log", "x.c"]
+        T.check(
+            f"repository Makefile: make -f Makefile {goals[0]} runs only {expected!r}",
+            proc.returncode == 0 and calls == [expected] and not left,
+            f"exit {proc.returncode}, calls {calls}, files {sorted(p.name for p in work.iterdir())}: "
+            f"{text(proc.stdout)}{text(proc.stderr)}",
+        )
+
+
 def check_make_tools(sb: Sandbox) -> None:
     """make -f on a tracked Makefile is ready with the Makefile's tools on PATH, and fails gate-tools naming
     cargo-sweep without it, though no gate names cargo-sweep."""
@@ -2325,6 +2364,7 @@ def main() -> int:
         check_ready_variants(sb)
         check_script_tools(sb)
         check_make_tools(sb)
+        check_repository_makefile(sb)
         no_config = check_no_config(sb)
         check_unusable(sb, ready)
         check_worktree(sb, ready, first)
