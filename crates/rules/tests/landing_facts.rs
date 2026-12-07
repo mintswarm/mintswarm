@@ -1,7 +1,7 @@
 //! The landing facts on in-memory pages and rounds: one or more tests per `assemble` case class of
 //! `facts-selftest.py` (`assemble_tests`, `runner_state_tests`, `review_requests_tests` and the
-//! short rounds), the edge cases of the review frontmatter's `findings` and of a kept address
-//! document, the argument rules and the
+//! short rounds), the edge cases of the review frontmatter's `findings`, of a kept address
+//! document and of a merge triage kept as a review round, the argument rules and the
 //! listing rule. The pages are the saved fixtures under `tests/fixtures/landing_facts/responses/`,
 //! which `test_fixtures::LANDING_PAGES` exports to other crates; the rounds are built here.
 
@@ -1383,6 +1383,119 @@ fn verdict_lines_inside_fences_do_not_count_and_crlf_is_read() {
     let mut case = Case::new();
     case.rounds = only(vec![review(1, HEAD, &two)]);
     case.refused("has 2 '## Verdict' lines outside code fences, not one");
+}
+
+// --- merge triage rounds ---------------------------------------------------------------------------
+
+/// A merge triage of round `number` with `verdict` and `points`, the YAML list of its points.
+fn triage_text(number: u32, verdict: &str, points: &str) -> String {
+    format!(
+        "---\nstatus: complete\nartefact: merge_triage\nreason: \"\"\nverdict: {verdict}\n\
+         points: {points}\n---\n# Merge triage round {number}: Keep rounds\n\nThe merge is {verdict}.\n"
+    )
+}
+
+/// One investigate point.
+const POINT: &str = "[{ id: P1, location: \"a.py:1\", concern: A side is lost. }]";
+
+/// The baseline with a merge triage kept as review round 3 at `head`.
+fn with_triage(head: &str, files: &[(&str, Vec<u8>)]) -> Case {
+    let mut case = Case::new();
+    case.rounds.entries.extend([kept("review", 3, head, files)]);
+    case
+}
+
+#[test]
+fn a_clean_triage_as_the_last_round_is_a_current_pass() {
+    let text = triage_text(3, "clean", "[]");
+    let facts = with_triage(HEAD, &[("merge-triage.md", text.into_bytes())]).facts();
+    let last = facts.review_rounds.last().expect("a review round");
+    let f = last.findings;
+    assert_eq!(
+        (last.round, last.current, last.verdict),
+        (3, true, ReviewVerdict::Pass)
+    );
+    assert_eq!([f.blocker, f.major, f.minor, f.nit], [0, 0, 0, 0]);
+    let names: Vec<&str> = last.files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["merge-triage.md"]);
+}
+
+#[test]
+fn an_investigate_triage_requires_changes() {
+    let text = triage_text(3, "investigate", POINT);
+    let facts = with_triage(BASE, &[("merge-triage.md", text.into_bytes())]).facts();
+    let last = facts.review_rounds.last().expect("a review round");
+    assert_eq!(
+        (last.round, last.current, last.verdict),
+        (3, false, ReviewVerdict::ChangesRequired)
+    );
+}
+
+#[test]
+fn a_round_holding_both_documents_is_refused() {
+    with_triage(
+        HEAD,
+        &[
+            (
+                "merge-triage.md",
+                triage_text(3, "clean", "[]").into_bytes(),
+            ),
+            (
+                "review.md",
+                REVIEW_2.replace("round 2", "round 3").into_bytes(),
+            ),
+        ],
+    )
+    .refused("/state/rounds/review-3 holds both review.md and merge-triage.md");
+}
+
+#[test]
+fn an_address_beside_a_triage_is_refused() {
+    with_triage(
+        HEAD,
+        &[
+            ("address.md", ADDRESS_1.as_bytes().to_vec()),
+            (
+                "merge-triage.md",
+                triage_text(3, "clean", "[]").into_bytes(),
+            ),
+        ],
+    )
+    .refused("/state/rounds/review-3 holds address.md beside merge-triage.md");
+}
+
+#[test]
+fn a_round_without_either_document_is_refused() {
+    with_triage(HEAD, &[("address.md", ADDRESS_1.as_bytes().to_vec())])
+        .refused("/state/rounds/review-3 has no review.md or merge-triage.md");
+}
+
+#[test]
+fn a_wrong_triage_title_or_kind_is_refused_naming_the_triage() {
+    with_triage(
+        HEAD,
+        &[(
+            "merge-triage.md",
+            triage_text(2, "clean", "[]").into_bytes(),
+        )],
+    )
+    .refused("review-3/merge-triage.md is not titled '# Merge triage round 3:'");
+    with_triage(
+        HEAD,
+        &[(
+            "merge-triage.md",
+            REVIEW_2.replace("round 2", "round 3").into_bytes(),
+        )],
+    )
+    .refused("review-3/merge-triage.md is not a merge triage document");
+    with_triage(
+        HEAD,
+        &[(
+            "merge-triage.md",
+            triage_text(3, "clean", POINT).into_bytes(),
+        )],
+    )
+    .refused("review-3/merge-triage.md: the frontmatter does not read");
 }
 
 // --- the arguments -------------------------------------------------------------------------------

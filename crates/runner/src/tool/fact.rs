@@ -1,6 +1,6 @@
-//! `mintswarm-runner tool fact append [--json TEXT] | mintswarm-runner tool fact end --run ID
-//! --outcome PATH`: `append` appends one fact to the fact journal and prints its id; `end`, in
-//! [`end`], writes a stage run's spans from its transcript.
+//! `mintswarm-runner tool fact append [--json TEXT] | mintswarm-runner tool fact --worktree DIR end
+//! --run ID --outcome PATH`: `append` appends one fact to the fact journal and prints its id;
+//! `end`, in [`end`], writes a stage run's spans from its transcript.
 //!
 //! The rest of this page describes `append`.
 //!
@@ -25,6 +25,10 @@
 //! append --repo --issue --base` through [`root`], which read the issue from GitHub; and every
 //! other command line through [`run`]. Every writer appends through [`write`], so through
 //! [`journal::append`]. Only `root` and `append --repo` read `MSW_TOKEN`.
+//!
+//! `end`, `root` and `append --repo` work on a job's checkout: they require `--worktree DIR`
+//! before the subcommand, whose repository holds the base commit and whose config `end` reads.
+//! `request`, `decision` and plain `append` only write the journal, and refuse it.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -50,11 +54,11 @@ pub mod root;
 /// The usage line, printed for wrong arguments to `append` and for an unknown subcommand; it
 /// lists every subcommand, as `main.rs` does.
 pub const USAGE: &str = "usage: mintswarm-runner tool fact append [--json TEXT] | \
-                         mintswarm-runner tool fact append --repo OWNER/NAME --issue N --base COMMIT [--json TEXT] | \
-                         mintswarm-runner tool fact end --run ID --outcome PATH | \
+                         mintswarm-runner tool fact --worktree DIR append --repo OWNER/NAME --issue N --base COMMIT [--json TEXT] | \
+                         mintswarm-runner tool fact --worktree DIR end --run ID --outcome PATH | \
                          mintswarm-runner tool fact request ... | \
                          mintswarm-runner tool fact decision ... | \
-                         mintswarm-runner tool fact root ...";
+                         mintswarm-runner tool fact --worktree DIR root ...";
 
 /// The `service.name` of the facts the runner writes.
 pub const SERVICE_NAME: &str = "mintswarm-runner";
@@ -73,11 +77,14 @@ pub fn origin() -> Origin {
     }
 }
 
-/// What `tool fact` reads from its environment: what `end` reads, and the environment and API
-/// the tracker-reading subcommands use.
+/// What `tool fact` reads from its environment: what `end` reads, the job's checkout, and the
+/// environment and API the tracker-reading subcommands use.
 pub struct Context<'a> {
     /// What `tool fact end` reads; its journal serves every subcommand.
     pub end: end::Context,
+    /// The job's checkout `--worktree` names: required by `end`, `root` and `append --repo`,
+    /// refused by the others.
+    pub worktree: Option<PathBuf>,
     /// The environment, read for `MSW_TOKEN` by `root` and `append --repo` only.
     pub env: Env<'a>,
     /// The GitHub API `root` and `append --repo` read from.
@@ -96,28 +103,69 @@ pub fn dispatch(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
-    let tracker = root::Tracker {
-        cwd: &context.end.cwd,
+    let journal = &context.end.journal;
+    let worktree = context.worktree.as_deref();
+    let subcommand = match argv.split_first() {
+        Some((command, rest)) if command == "append" && rest.iter().any(|a| a == "--repo") => {
+            "append --repo"
+        }
+        Some((command, _)) => command.to_str().unwrap_or_default(),
+        None => "",
+    };
+    let checkout = matches!(subcommand, "end" | "root" | "append --repo");
+    let refusal = match (worktree, checkout) {
+        (None, true) => Some(format!(
+            "fact {subcommand} works on the job's checkout and needs --worktree DIR"
+        )),
+        (Some(_), false) => Some(format!(
+            "fact {} opens no checkout and takes no --worktree",
+            if subcommand.is_empty() {
+                "append"
+            } else {
+                subcommand
+            }
+        )),
+        _ => None,
+    };
+    if let Some(message) = refusal {
+        let message = format!("{message}; {USAGE}");
+        let _ = writeln!(stderr, "fact: {message}");
+        return Err(Unusable::new(message));
+    }
+    let tracker = |worktree| root::Tracker {
+        worktree,
         env: context.env,
         api_base: context.api_base,
     };
-    let journal = &context.end.journal;
-    match argv.split_first() {
-        Some((command, rest)) if command == "end" => {
-            end::run(rest, &context.end, origin, clock, stdout, stderr)
+    match (argv.split_first(), worktree) {
+        (Some((command, rest)), Some(worktree)) if command == "end" => {
+            end::run(rest, &context.end, worktree, origin, clock, stdout, stderr)
         }
-        Some((command, rest)) if command == "request" => {
+        (Some((command, rest)), _) if command == "request" => {
             decision::request(rest, journal, origin, clock, stdout, stderr)
         }
-        Some((command, rest)) if command == "decision" => {
+        (Some((command, rest)), _) if command == "decision" => {
             decision::decision(rest, journal, origin, clock, stdout, stderr)
         }
-        Some((command, rest)) if command == "root" => {
-            root::root(rest, journal, tracker, origin, clock, stdout, stderr)
-        }
-        Some((command, rest)) if command == "append" && rest.iter().any(|a| a == "--repo") => {
-            root::append_issue(rest, stdin, journal, tracker, origin, clock, stdout, stderr)
-        }
+        (Some((command, rest)), Some(worktree)) if command == "root" => root::root(
+            rest,
+            journal,
+            tracker(worktree),
+            origin,
+            clock,
+            stdout,
+            stderr,
+        ),
+        (Some((command, rest)), Some(worktree)) if command == "append" => root::append_issue(
+            rest,
+            stdin,
+            journal,
+            tracker(worktree),
+            origin,
+            clock,
+            stdout,
+            stderr,
+        ),
         _ => {
             let journal = match journal {
                 Ok(dir) => Ok(dir.clone()),

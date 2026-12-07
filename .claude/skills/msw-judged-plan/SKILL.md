@@ -16,7 +16,7 @@ Runs the plan decision once, then `preconditions.py plan` on the record it wrote
 
 **Facts:** last, the keeper's record is the plan's `decision_taken` (`tool fact decision --kind plan_approval --actor-kind delegated`, the record's URL and `created_at`). Every fact call runs; when one fails, the script prints `fact not recorded: …` and, after its last tracker write, refuses `fact-not-recorded`: the tracker writes stand, and only the fact is missing.
 
-On a refusal only the plan artefact and the plan's assessment artefact are published, which the publish helper never publishes twice with identical bytes: send the plan to the maintainer with msw-plan-package.
+On a refusal only the plan artefact, the plan's assessment artefact and the analysis, published again from its result record, are published, which the publish helper never publishes twice with identical bytes: send the plan to the maintainer with msw-plan-package.
 
 **Refusals:** `factory-branch`, `no-job-dir`, `document-invalid`, and the codes of `preconditions.py plan`: `record-tool`, `digest-mismatch`, `base-mismatch`, `related-stop`, `floor-hit`, `unanswered-question`, `low-confidence`, `hard-trigger`, `protected-path`, `unreadable-input`; and `fact-not-recorded`, last. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
 

@@ -145,7 +145,7 @@ impl StateSection {
     }
 }
 
-/// A tracker role a field name stands for, as `tool field <name>` names it: each name maps to
+/// A tracker role a field name stands for, as `tool field --worktree DIR <name>` names it: each name maps to
 /// one block of `tracker`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackerField {

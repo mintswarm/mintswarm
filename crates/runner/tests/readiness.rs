@@ -250,7 +250,7 @@ impl Fixture {
             repo.put(".mintswarm/config.yaml", Some(&File::Text(text)));
         }
         let rendered = Command::new(BIN)
-            .args(["tool", "render-agents"])
+            .args(["tool", "render-agents", "--worktree", "."])
             .current_dir(repo.path())
             .output()
             .expect("render-agents runs");
@@ -351,7 +351,7 @@ impl Repo {
     fn command(&self, args: &[&str], env: &[(&str, &OsStr)]) -> Command {
         let mut command = Command::new(BIN);
         command
-            .args(["tool", "readiness"])
+            .args(["tool", "readiness", "--worktree", "."])
             .args(args)
             .current_dir(self.path())
             .env_remove("GIT_DIR")
@@ -592,7 +592,7 @@ fn unusable_input_exits_2() {
         let mut argv = vec!["--json", stale_text];
         argv.extend(args);
         let output = Command::new(BIN)
-            .args(["tool", "readiness"])
+            .args(["tool", "readiness", "--worktree", "."])
             .args(&argv)
             .current_dir(dir)
             .env_remove("GIT_DIR")
@@ -751,6 +751,72 @@ fn signal_gate_tools() {
             "pipeline/gates/run",
             json!([{"name": "tests", "command": "bash tests/run.sh\nmsw-no-such-tool-here"}]),
         )),
+    );
+}
+
+/// A directory for PATH holding `bash`, `git` and `make` from this PATH, and an executable stub of
+/// each of `stubs`.
+fn tool_dir(stubs: &[&str]) -> TempDir {
+    let dir = TempDir::new().expect("a temporary directory");
+    for tool in ["bash", "git", "make"] {
+        let found = std::env::split_paths(&std::env::var_os("PATH").expect("PATH is set"))
+            .map(|path| path.join(tool))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| panic!("{tool} is on PATH"));
+        std::os::unix::fs::symlink(found, dir.path().join(tool)).expect("the fixture is as built");
+    }
+    for stub in stubs {
+        let path = dir.path().join(stub);
+        fs::write(&path, "#!/bin/sh\nexit 0\n").expect("the fixture is as built");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+            .expect("the fixture is as built");
+    }
+    dir
+}
+
+#[test]
+fn make_with_a_tracked_makefile_needs_its_tools_on_path() {
+    let repo = Fixture::new()
+        .text("Makefile", "x:\n\ttrue\n")
+        .config(|config| {
+            for pointer in [
+                "/components/code/paths",
+                "/pipeline/plan/approval/require_human/paths",
+                "/pipeline/landing/require_human/paths",
+            ] {
+                config
+                    .pointer_mut(pointer)
+                    .and_then(Value::as_array_mut)
+                    .expect("the fixture is as built")
+                    .push(json!("Makefile"));
+            }
+            *config
+                .pointer_mut("/pipeline/gates/run")
+                .expect("the fixture is as built") = json!([{
+                    "name": "tests",
+                    "command": "bash tests/run.sh && make -f Makefile cargo-nextest -- -p x -f y -C tests -e"
+                }]);
+        })
+        .build();
+    let with = tool_dir(&["cargo", "cargo-nextest", "cargo-sweep"]);
+    let (verdict, _) = repo.verdict_with(&[], &[("PATH", with.path().as_os_str())]);
+    assert_eq!(
+        signal(&verdict, "gate-scripts-named")["result"],
+        "pass",
+        "{verdict:#}"
+    );
+    assert_eq!(
+        signal(&verdict, "gate-tools")["result"],
+        "pass",
+        "{verdict:#}"
+    );
+    let without = tool_dir(&["cargo", "cargo-nextest"]);
+    let (verdict, _) = repo.verdict_with(&[], &[("PATH", without.path().as_os_str())]);
+    let found = signal(&verdict, "gate-tools");
+    assert_eq!(found["result"], "fail", "{verdict:#}");
+    assert_eq!(
+        reasons(found),
+        ["cargo-sweep is not on PATH, so the gates that call it cannot run here"]
     );
 }
 
@@ -1222,7 +1288,7 @@ fn agents_drift_matches_render_agents_check() {
         .after_render(".claude/agents/msw-gone.md", Some("old\n"))
         .build();
     let check = Command::new(BIN)
-        .args(["tool", "render-agents", "--check"])
+        .args(["tool", "render-agents", "--worktree", ".", "--check"])
         .current_dir(repo.path())
         .output()
         .unwrap();

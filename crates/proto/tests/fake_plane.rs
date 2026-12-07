@@ -24,8 +24,8 @@ use mintswarm_proto::fakes::plane::{
 use mintswarm_proto::runner::v1::runner_service_client::RunnerServiceClient;
 use mintswarm_proto::runner::v1::{
     AuthenticateRequest, AuthenticateResponse, BlobPurpose, ConnectRequest, GetBlobRequest,
-    ProjectRepository, PutBlobHeader, PutBlobRequest, PutBlobResponse, RegisterRequest,
-    RegisterResponse, StatBlobsRequest, get_blob_response, put_blob_request,
+    MemoryStoreLocation, ProjectRepository, PutBlobHeader, PutBlobRequest, PutBlobResponse,
+    RegisterRequest, RegisterResponse, StatBlobsRequest, get_blob_response, put_blob_request,
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -81,6 +81,13 @@ fn repository() -> ProjectRepository {
         repo_key: "app".to_owned(),
         remote: "git@github.com:o/app.git".to_owned(),
         work_branch: "main".to_owned(),
+    }
+}
+
+fn memory_store() -> MemoryStoreLocation {
+    MemoryStoreLocation {
+        remote: "git@github.com:o/memory.git".to_owned(),
+        branch: "memory".to_owned(),
     }
 }
 
@@ -243,6 +250,18 @@ async fn register_with_a_valid_token_answers_runner_id_and_audience() {
     assert_eq!(response.audience, running.audience());
     assert_eq!(response.project, "acme");
     assert_eq!(response.repositories, vec![repository()]);
+}
+
+#[tokio::test]
+async fn register_answers_the_seeded_memory_store() {
+    let (_running, mut client) = start(plane().memory_store(memory_store())).await;
+    assert_eq!(
+        register(&mut client).await.memory_store,
+        Some(memory_store())
+    );
+
+    let (_running, mut client) = start(plane()).await;
+    assert_eq!(register(&mut client).await.memory_store, None);
 }
 
 #[tokio::test]

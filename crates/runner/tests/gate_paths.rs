@@ -1,4 +1,4 @@
-//! `mintswarm-runner tool gate-paths --setup FILE --location DIR` in temporary git repositories,
+//! `mintswarm-runner tool gate-paths --worktree DIR --setup FILE --location DIR` in temporary git repositories,
 //! with an untracked setup file whose locations are at `.mintswarm`: findings from the config in
 //! the working tree and the scripts at `HEAD` on stdout with exit 1, exit 0 with an empty stdout
 //! when there are none, uncommitted config edits seen and uncommitted script edits unseen, the
@@ -154,7 +154,7 @@ impl Fixture {
 /// The tool run in `dir` with `args`.
 fn run_in(dir: &Path, args: &[&str]) -> Output {
     Command::new(BIN)
-        .args(["tool", "gate-paths"])
+        .args(["tool", "gate-paths", "--worktree", "."])
         .args(args)
         .current_dir(dir)
         .env_remove("GIT_DIR")
@@ -341,7 +341,8 @@ fn a_schema_failure_is_unusable() {
 #[test]
 fn argument_refusals_are_unusable() {
     let fixture = Fixture::new(&config(""));
-    let usage = "usage: mintswarm-runner tool gate-paths --setup FILE --location DIR";
+    let usage =
+        "usage: mintswarm-runner tool gate-paths --worktree DIR --setup FILE --location DIR";
     assert_unusable(
         &fixture.run(&[]),
         &format!("missing --setup, --location; {usage}"),
@@ -371,7 +372,8 @@ fn argument_refusals_are_unusable() {
 #[test]
 fn the_config_flag_is_refused() {
     let fixture = Fixture::new(&config(""));
-    let usage = "usage: mintswarm-runner tool gate-paths --setup FILE --location DIR";
+    let usage =
+        "usage: mintswarm-runner tool gate-paths --worktree DIR --setup FILE --location DIR";
     assert_unusable(
         &fixture.run(&["--config", ".mintswarm/config.yaml"]),
         &format!("unknown argument \"--config\"; {usage}"),

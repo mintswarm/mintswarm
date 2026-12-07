@@ -4,7 +4,8 @@
 //! **Settings.** [`resolve`] takes each setting from the first source that has it: the
 //! environment ([`SLOTS_ENV`], [`WAIT_ENV`]), then `runner.yaml` in the given directory, read
 //! only when some setting is not overridden, then the default: [`default_slots`] and
-//! [`DEFAULT_GATE_WAIT`]. [`resolve_here`] does so for this process.
+//! [`DEFAULT_GATE_WAIT`]. The given directory is the runner's work directory, never a job's
+//! worktree.
 //!
 //! **Slots.** A slot is an exclusive `flock` on `slot-<i>`, for `i` below the slot count, in
 //! `<root>/mintswarm-<uid>/gate-slots`, a per-user directory outside every clone, so that every
@@ -133,14 +134,6 @@ pub fn resolve(
         slots: slots.or(file_slots).unwrap_or_else(|| default_slots(cpus)),
         wait: wait.or(file_wait).unwrap_or(DEFAULT_GATE_WAIT),
     })
-}
-
-/// [`resolve`] with this process's environment, working directory and CPU count.
-pub fn resolve_here() -> Result<GateSlotSettings, Unusable> {
-    let dir = std::env::current_dir()
-        .map_err(|e| Unusable::new(format!("cannot read the working directory: {e}")))?;
-    let cpus = std::thread::available_parallelism().ok();
-    resolve(&|name| std::env::var_os(name), &dir, cpus)
 }
 
 /// The override `value` of `name` as an integer of 1 or more.

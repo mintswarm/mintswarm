@@ -1,0 +1,26 @@
+{
+  "name": "@mintswarm/console-mcp",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "mintswarm-console-mcp": "../../../build/mcp/console-mcp/console-mcp.mjs"
+  },
+  "scripts": {
+    "generate": "node ../../scripts/generate.mjs",
+    "build": "node ../../scripts/generate.mjs && node build.mjs",
+    "test": "node ../../scripts/generate.mjs && vitest run"
+  },
+  "dependencies": {
+    "@bufbuild/protobuf": "catalog:",
+    "@connectrpc/connect": "2.3.0",
+    "@connectrpc/connect-node": "2.3.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "vite": "7.3.8",
+    "vitest": "5.1.1"
+  }
+}

@@ -10,7 +10,8 @@
 //! related list beside its footprint and size, into [`KindFrontmatter::Plan`]; a review reads
 //! [`ReviewData`], its findings, into [`KindFrontmatter::Review`]; an address document reads
 //! [`AddressData`], its responses, into [`KindFrontmatter::Address`]; a handoff reads
-//! [`HandoffData`], its verification rows, into [`KindFrontmatter::Handoff`];
+//! [`HandoffData`], its verification rows, into [`KindFrontmatter::Handoff`]; a merge triage
+//! reads [`MergeTriageData`], its verdict and points, into [`KindFrontmatter::MergeTriage`];
 //! [`KindFrontmatter::related`] gives the related list of those and of a decomposition. A kind
 //! whose [`ArtefactKind::has_frontmatter`] is false has no frontmatter.
 //! `mintswarm-server check --frontmatter-schemas` keeps one generated JSON Schema per kind under
@@ -38,7 +39,7 @@ use crate::handoff::{HandoffData, VerificationRow};
 use crate::plan::PlanData;
 use crate::question::{Question, QuestionOption, Recommendation, Reference, null_as_default};
 use crate::related::{RelatedData, RelatedItem};
-use crate::review::{AddressData, Finding, FindingResponse, ReviewData};
+use crate::review::{AddressData, Finding, FindingResponse, MergeTriageData, ReviewData};
 use crate::work::OutcomeStatus;
 
 /// The frontmatter header: the proto `StageResult`'s fields but `outputs` and `round`, with the
@@ -224,6 +225,8 @@ pub enum KindFrontmatter {
     Address(Frontmatter<AddressData>),
     /// A handoff, with its verification rows.
     Handoff(Frontmatter<HandoffData>),
+    /// A merge triage, with its verdict and points.
+    MergeTriage(Frontmatter<MergeTriageData>),
 }
 
 impl KindFrontmatter {
@@ -240,6 +243,7 @@ impl KindFrontmatter {
             Self::Review(frontmatter) => &frontmatter.header,
             Self::Address(frontmatter) => &frontmatter.header,
             Self::Handoff(frontmatter) => &frontmatter.header,
+            Self::MergeTriage(frontmatter) => &frontmatter.header,
         }
     }
 
@@ -255,7 +259,8 @@ impl KindFrontmatter {
             | Self::Decomposition(_)
             | Self::Review(_)
             | Self::Address(_)
-            | Self::Handoff(_) => None,
+            | Self::Handoff(_)
+            | Self::MergeTriage(_) => None,
         }
     }
 
@@ -272,7 +277,8 @@ impl KindFrontmatter {
             | Self::Landing(_)
             | Self::Review(_)
             | Self::Address(_)
-            | Self::Handoff(_) => None,
+            | Self::Handoff(_)
+            | Self::MergeTriage(_) => None,
         }
     }
 
@@ -322,6 +328,14 @@ impl KindFrontmatter {
             _ => None,
         }
     }
+
+    /// The data of a merge triage, its verdict and points; `None` for any other kind.
+    pub fn merge_triage(&self) -> Option<&MergeTriageData> {
+        match self {
+            Self::MergeTriage(frontmatter) => Some(&frontmatter.data),
+            _ => None,
+        }
+    }
 }
 
 /// Reads `value` as the frontmatter of a `kind` document, with the data type the kind needs.
@@ -331,8 +345,9 @@ impl KindFrontmatter {
 /// [`FrontmatterError::NoDataType`] for a kind whose [`ArtefactKind::data_message`] is set but
 /// that no arm here reads, [`FrontmatterError::Data`] for a `complete` assessment or landing
 /// document without an envelope, for analysis data that [`AnalysisData::problem`] refuses, for
-/// plan data that [`PlanData::problem`] refuses, for review, address and handoff data that
-/// [`ReviewData::problem`], [`AddressData::problem`] and [`HandoffData::problem`] refuse, and
+/// plan data that [`PlanData::problem`] refuses, for review, address, handoff and merge triage
+/// data that [`ReviewData::problem`], [`AddressData::problem`], [`HandoffData::problem`] and
+/// [`MergeTriageData::problem`] refuse, and
 /// otherwise what [`Frontmatter::from_value`] refuses, such as
 /// [`FrontmatterError::NoFrontmatter`] for a kind without frontmatter.
 pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, FrontmatterError> {
@@ -363,6 +378,11 @@ pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, Fr
             let read: Frontmatter<HandoffData> = Frontmatter::from_value(kind, value)?;
             data_problem(&read.header, |failed| read.data.problem(failed))?;
             Ok(KindFrontmatter::Handoff(read))
+        }
+        ArtefactKind::MergeTriage => {
+            let read: Frontmatter<MergeTriageData> = Frontmatter::from_value(kind, value)?;
+            data_problem(&read.header, |failed| read.data.problem(failed))?;
+            Ok(KindFrontmatter::MergeTriage(read))
         }
         ArtefactKind::Design => Frontmatter::from_value(kind, value).map(KindFrontmatter::Related),
         ArtefactKind::Decomposition => {
@@ -551,7 +571,7 @@ mod tests {
     use crate::decomposition::ChildKind;
     use crate::records::{Band, Doubt};
     use crate::related::{RelatedItem, Relation};
-    use crate::review::{Response, Severity};
+    use crate::review::{MergeTriageData, MergeTriageVerdict, Response, Severity};
     use crate::scale::Size;
     use crate::work::OutcomeStatus;
 
@@ -786,8 +806,8 @@ mod tests {
 
     /// The minimal sample for `kind`, with one child for a decomposition, an envelope for an
     /// assessment or a landing document, a split, a size and a short title for an analysis, a
-    /// footprint and a size for a plan, and an empty list for a review, an address round and a
-    /// handoff.
+    /// footprint and a size for a plan, an empty list for a review, an address round and a
+    /// handoff, and a `clean` verdict with no point for a merge triage.
     fn minimal_of(kind: ArtefactKind) -> Value {
         let mut value = minimal();
         value["artefact"] = json!(kind.as_str());
@@ -819,6 +839,10 @@ mod tests {
         }
         if let Some(key) = list_key(kind) {
             value[key] = json!([]);
+        }
+        if kind == ArtefactKind::MergeTriage {
+            value["verdict"] = json!("clean");
+            value["points"] = json!([]);
         }
         if matches!(kind, ArtefactKind::Assessment | ArtefactKind::Landing) {
             value["envelope"] = json!({
@@ -878,6 +902,15 @@ mod tests {
                     assert_eq!(frontmatter.responses(), Some(&[][..]), "{kind:?}");
                 } else if kind == ArtefactKind::Handoff {
                     assert_eq!(frontmatter.verification(), Some(&[][..]), "{kind:?}");
+                } else if kind == ArtefactKind::MergeTriage {
+                    assert_eq!(
+                        frontmatter.merge_triage(),
+                        Some(&MergeTriageData {
+                            verdict: Some(MergeTriageVerdict::Clean),
+                            points: Some(Vec::new()),
+                        }),
+                        "{kind:?}"
+                    );
                 } else if kind == ArtefactKind::Design {
                     assert!(
                         matches!(&frontmatter, KindFrontmatter::Related(read)
@@ -1660,6 +1693,78 @@ mod tests {
                 "{kind:?} {list}: {read:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_merge_triage_reads_its_verdict_and_points() {
+        let read = judged(ArtefactKind::MergeTriage, |value| {
+            value["verdict"] = json!("investigate");
+            value["points"] = json!([{
+                "id": "P1",
+                "location": "crates/domain/src/review.rs:10",
+                "concern": "The resolution drops a check."
+            }]);
+        })
+        .expect("the merge triage reads");
+        let data = read.merge_triage().expect("merge triage data");
+        assert_eq!(data.verdict, Some(MergeTriageVerdict::Investigate));
+        let points = data.points.as_deref().expect("points");
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].id, "P1");
+        assert_eq!(points[0].concern, "The resolution drops a check.");
+    }
+
+    #[test]
+    fn malformed_merge_triage_data_is_refused() {
+        let point = json!({ "id": "P1", "location": "a.rs", "concern": "A concern." });
+        let cases: [(&str, Value, Value); 5] = [
+            (
+                "a clean triage with a point",
+                json!("clean"),
+                json!([point.clone()]),
+            ),
+            (
+                "an investigate triage with no point",
+                json!("investigate"),
+                json!([]),
+            ),
+            ("an unknown verdict", json!("maybe"), json!([])),
+            (
+                "a repeated point",
+                json!("investigate"),
+                json!([point.clone(), point]),
+            ),
+            (
+                "a point with an extra key",
+                json!("investigate"),
+                json!([{ "id": "P1", "location": "a.rs", "concern": "A concern.", "x": 1 }]),
+            ),
+        ];
+        for (name, verdict, points) in cases {
+            let read = judged(ArtefactKind::MergeTriage, |value| {
+                value["verdict"] = verdict.clone();
+                value["points"] = points.clone();
+            });
+            assert!(
+                matches!(read, Err(FrontmatterError::Data(_))),
+                "{name}: {read:?}"
+            );
+        }
+        let absent = judged(ArtefactKind::MergeTriage, |value| {
+            value.as_object_mut().expect("an object").remove("verdict");
+        });
+        assert!(
+            matches!(absent, Err(FrontmatterError::Data(_))),
+            "{absent:?}"
+        );
+        judged(ArtefactKind::MergeTriage, |value| {
+            value["status"] = json!("failed");
+            value["reason"] = json!("An input is missing.");
+            let object = value.as_object_mut().expect("an object");
+            object.remove("verdict");
+            object.remove("points");
+        })
+        .expect("a failed merge triage reads without its data");
     }
 
     #[test]

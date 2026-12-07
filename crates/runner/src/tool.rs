@@ -81,16 +81,16 @@
 //! responses on an issue's ancestors with `MSW_TOKEN`, and `assemble` writes the decisions they
 //! record. It is checked by `rust-test` rather than a self-test.
 //!
-//! [`corpus`] has no Python counterpart: `corpus sync` fills the runner directory's tracker corpus
-//! from the project's GitHub trackers with `MSW_TOKEN`, through the GitHub corpus source's
-//! incremental pass, or its full pass on `--full`, after 24 hours or when the synced tracker list
-//! changes, and
-//! `corpus seed` writes an issue's tracker seed, built from that corpus alone in one read
-//! snapshot, into the job's inputs with the `corpus.json` the job's tracker tools read. It is
-//! checked by `rust-test` rather than a self-test. [`msw_tracker`] has none either: `msw-tracker
-//! search` and `view` read that corpus, with no network, and append every call to the job's
-//! served-results log; the per-attempt server of [`crate::exec::tools`] runs the same pipeline.
-//! It is checked by `rust-test` too.
+//! [`corpus`] has no Python counterpart: `corpus sync` fills the tracker corpus of the work
+//! directory, the runner directory, from the project's GitHub trackers with `MSW_TOKEN`, through
+//! the GitHub corpus source's incremental pass, or its full pass on `--full`, after 24 hours or
+//! when the synced tracker list changes, and `corpus seed` writes an issue's tracker seed, built
+//! from that corpus alone in one read snapshot, into the inputs of the job `--worktree` names,
+//! with the `attempt.json` that names the attempt's stage and round. It is checked by `rust-test`
+//! rather than a self-test. [`msw_tracker`] has none either: `tool tracker search` and `view`
+//! read that corpus, with no network, from any session or worker, and with `--worktree` append
+//! every call to that job's served-results log; the per-attempt server of [`crate::exec::tools`],
+//! the `msw-tracker` stages run, runs the same pipeline. It is checked by `rust-test` too.
 //!
 //! [`render_agents`] is the port of `render-agents.py`: it writes the Claude agents from the
 //! stages, or reports their drift, in the format `check sync` checks. [`size`] is the port of
@@ -134,6 +134,22 @@
 //! [`render_agents`] and [`step_record`] write through. [`step_record`] is the composites' driver
 //! over an ordered list of named steps, whose record of completed steps lets a rerun resume after
 //! the last of them.
+//!
+//! [`worktree`] parses the `--worktree DIR` every worker tool takes as the first argument after
+//! its name: the job's checkout the tool works on, resolved against the current directory, and
+//! the directory its relative operands resolve against. A worker tool never takes the current
+//! directory as its checkout. The worker tools require it: msw-vcs, plan-floor,
+//! decomposition-floor, plan-decision, pr-labels, gate-select, gate-launch, glossary, gate-paths,
+//! run-gates, commit, report-gates, keep-round, job-inputs, new-packages, landing-facts,
+//! landing-floor, pr, push, field, ship, address, ancestor-decisions, render-agents, readiness and
+//! guideline-pack. The path-only tools, which open no checkout and resolve their path operands
+//! against the current directory, refuse it: save-output, artefact, artefact-name, size,
+//! frontmatter, check, prefetch and screen. corpus, fact and related decide per subcommand:
+//! corpus seed, fact end, fact root, fact append with `--repo` and related write require it, and
+//! corpus sync, fact request, fact decision, plain fact append and related check refuse it.
+//! tracker takes it optionally, to name the job whose served-results log records the call. The
+//! runner-wide inputs, `runner.yaml` and the tracker corpus, come from the work directory, the
+//! binary's `--work-dir`, never from a worktree.
 
 pub mod address;
 pub mod ancestor_decisions;
@@ -178,3 +194,4 @@ pub mod ship;
 pub mod size;
 pub mod step_record;
 pub mod tracker;
+pub mod worktree;

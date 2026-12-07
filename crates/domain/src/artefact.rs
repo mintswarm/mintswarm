@@ -19,7 +19,7 @@ mod tests {
     use super::ArtefactKind;
 
     /// The frontmatter's `artefact` values, and `decision`.
-    const NAMES: [&str; 11] = [
+    const NAMES: [&str; 12] = [
         "analysis",
         "design",
         "plan",
@@ -31,6 +31,7 @@ mod tests {
         "review",
         "landing",
         "decision",
+        "merge_triage",
     ];
 
     #[test]

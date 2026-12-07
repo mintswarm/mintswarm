@@ -295,7 +295,7 @@ impl Sandbox {
             .env("HOME", self.dir.path())
             .env("TMPDIR", &self.tmp)
             .envs(envs.iter().copied())
-            .args(["tool", "landing-floor"])
+            .args(["tool", "landing-floor", "--worktree", "."])
             .args(args)
             .output()
             .expect("the tool runs")

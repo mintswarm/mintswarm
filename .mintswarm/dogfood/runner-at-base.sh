@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # Run any `mintswarm-runner tool` built from the merge base with the work branch, never from HEAD.
 #
-#   runner-at-base.sh [--base REF] [--head REF] [--checkout] TOOL [ARGS...]
+#   runner-at-base.sh [--base REF] [--head REF] [--work-dir DIR] [--checkout] TOOL [ARGS...]
 #   runner-at-base.sh --server [--base REF] [--head REF] SUBCOMMAND [ARGS...]
 #
 # Finds the one merge base of --base and --head (default HEAD) with `git merge-base --all`, makes
 # sure build/runner-at-base/<merge-base>/mintswarm-runner exists, and runs `<merge-base>/
-# mintswarm-runner tool TOOL ARGS` in the caller's working directory, passing ARGS, stdout, stderr
-# and the exit code through unchanged. The helper's flags come first; the first word that does not
-# start with `--` is the tool name, and everything after it goes to the tool. Without --base, the
+# mintswarm-runner [--work-dir DIR] tool TOOL ARGS` in the caller's working directory, passing ARGS,
+# stdout, stderr and the exit code through unchanged. --work-dir DIR names the runner's work
+# directory, which the runner resolves against the caller's working directory; without it the
+# helper passes none, and the runner's work directory is the caller's working directory. A worker
+# tool takes the job's checkout as `--worktree DIR`, the first of ARGS. The helper's flags come
+# first; the first word that does not start with `--` is the tool name, and everything after it goes
+# to the tool. Without --base, the
 # base is origin/<work branch>, the work branch read by project-setup.py beside this script; the
 # helper never fetches, so callers fetch first, and it never falls back to HEAD. With --checkout,
 # which takes no value, the helper also makes sure <merge-base>/src is clean, and passes
@@ -17,16 +21,20 @@
 # With --server, which takes no value, the helper builds `mintswarm-server` in place of the runner
 # (`cargo build --locked -p mintswarm-server`), installs it as <merge-base>/mintswarm-server beside
 # the runner's binary, and runs `<merge-base>/mintswarm-server SUBCOMMAND ARGS`, without the `tool`
-# word; everything else, locks, caps, MSW_TOKEN and pruning, is the same. The session's mints pass
-# `--head origin/<work branch>`, so the server is built at the work branch's tip whatever HEAD's
-# fork point. --server with --checkout is refused, since no server subcommand takes --checkout.
+# word; everything else, locks, caps, MSW_TOKEN, the cargo sweep and pruning, is the same. The
+# session's mints pass `--head origin/<work branch>`, so the server is built at the work branch's
+# tip whatever HEAD's fork point. --server with --checkout or --work-dir is refused, since no server
+# subcommand takes either.
 #
-# Layout, under build/runner-at-base/ at `git rev-parse --show-toplevel` of the working directory:
+# Layout, under build/runner-at-base/ of the main checkout, the parent of `git rev-parse
+# --path-format=absolute --git-common-dir`, whichever worktree of it the working directory is in,
+# so a run from a job's linked worktree builds and reads nothing under that worktree:
 #   <merge-base>/src               a detached worktree of the merge base
 #   <merge-base>/mintswarm-runner  the installed binary
 #   <merge-base>/mintswarm-server  the installed server binary, with --server
-#   <merge-base>/last-used         touched on each run and on each creation; its mtime orders pruning
-#   target/                        the shared cargo target
+#   <merge-base>/last-used         touched on each run and on each creation
+#   target/<package>/              the cargo target each package builds in, shared by merge bases
+#   cargo-sweep/<package>/         where cargo-sweep keeps that target's stamp
 #   locks/<merge-base>, locks/target
 #
 # Locks are flock(2) locks taken by inline python3 on descriptors this shell opened (9 for the
@@ -43,10 +51,21 @@
 # the process group and exits 2, and a watchdog kills that group when the helper dies first, by
 # any signal.
 #
+# Each package builds in its own target, `target/<package>`, so a runner build never sweeps away
+# what only the server build reads, nor the reverse; under the target lock and before each build,
+# the helper removes every other entry of `target/`, silently and best-effort. Each build is swept, when cargo-sweep is on
+# PATH and the merge base has an `xtask/` member: under the target lock and before `cargo xtask
+# ort-fetch`, the helper sets the access time of every file under the package's target's
+# `.fingerprint/<unit>/` directories below its modification time (so Cargo's next read moves it),
+# then records a stamp with `cargo sweep --stamp cargo-sweep/<package>`; after a successful build
+# and install, it runs `cargo sweep --recursive --file cargo-sweep/<package> src/xtask` with that
+# target, which removes what the build did not read. Both cargo-sweep steps run under the build
+# cap; all of it is silent and best-effort, and never fails the run.
+#
 # A runner build links onnxruntime statically from `src/build/ort`, where `src/.cargo/config.toml`
 # names an ORT_LIB_LOCATION: before `cargo build` the helper copies `$top/build/ort` into
 # `src/build/` when `src` has none, and runs `cargo xtask ort-fetch --cargo-config
-# .cargo/config.toml` in `src`, under the build cap and the target lock, with the shared target.
+# .cargo/config.toml` in `src`, under the build cap and the target lock, with the package's target.
 # The task does nothing when the copy holds the pinned archive, and fetches it otherwise. A merge
 # base whose config names no ORT_LIB_LOCATION skips both, as does --server.
 #
@@ -57,8 +76,9 @@
 # that is not, without building again, and the check is repeated each time the shared lock is
 # retaken, as for the binary. The binary is installed
 # by a temporary copy and a rename, after removing the copies an interrupted install left. After
-# the tool, the three merge bases with the newest `last-used` are kept, and every other one whose
-# lock is free is removed; pruning is silent and never changes the exit code.
+# the tool, only the most recent merge base, this run's, is kept: every other one whose lock is
+# free is removed, and one whose lock is held stays; pruning is silent and never changes the exit
+# code.
 #
 # git's repository-local variables, those `git rev-parse --local-env-vars` lists (GIT_DIR,
 # GIT_WORK_TREE, GIT_INDEX_FILE, GIT_PREFIX, GIT_CONFIG_PARAMETERS and the rest), are kept away
@@ -94,11 +114,12 @@ seconds() {
     esac
 }
 
-usage="usage: runner-at-base.sh [--server] [--base REF] [--head REF] [--checkout] TOOL [ARGS...]"
+usage="usage: runner-at-base.sh [--server] [--base REF] [--head REF] [--work-dir DIR] [--checkout] TOOL [ARGS...]"
 base=""
 head="HEAD"
 checkout=0
 server=0
+work_dir=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
     --checkout)
@@ -115,6 +136,13 @@ while [ "$#" -gt 0 ]; do
         if [ "$1" = "--base" ]; then base="$2"; else head="$2"; fi
         shift 2
         ;;
+    --work-dir)
+        [ "$#" -ge 2 ] || fail "$1 needs a value"
+        [ -n "$2" ] || fail "$1 is empty"
+        [ "${#work_dir[@]}" = 0 ] || fail "$1 is given more than once"
+        work_dir=(--work-dir "$2")
+        shift 2
+        ;;
     --*) fail "unknown flag $1; $usage" ;;
     *) break ;;
     esac
@@ -123,6 +151,9 @@ done
 [ -n "$1" ] || fail "the tool name is empty"
 if [ "$server" = 1 ] && [ "$checkout" = 1 ]; then
     fail "--server cannot be given with --checkout"
+fi
+if [ "$server" = 1 ] && [ "${#work_dir[@]}" != 0 ]; then
+    fail "--server cannot be given with --work-dir"
 fi
 tool="$1"
 shift
@@ -151,7 +182,9 @@ if [ -z "$base" ]; then
     base="origin/$work"
 fi
 
-top="$(git rev-parse --show-toplevel 2>/dev/null)" || fail "not in a repository"
+# The main checkout: the parent of git's common directory, whichever worktree this is.
+common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || fail "not in a repository"
+top="$(dirname "$common")"
 bases="$(git merge-base --all "$base" "$head" 2>/dev/null)" || fail "--base and --head have no merge base"
 case "$bases" in
 *[!0-9a-f]*) fail "--base and --head have several merge bases" ;;
@@ -170,6 +203,8 @@ else
     package="mintswarm-runner"
 fi
 bin="$mbdir/$package"
+target="$root/target/$package"
+stamp="$root/cargo-sweep/$package"
 
 # lock FD NAME MODE: a flock on the inherited descriptor FD, exclusive for `ex` and shared for
 # `sh`, waiting up to the backstop. MODE stays on the lock process's command line.
@@ -407,6 +442,30 @@ while ! ready; do
 
         exec 8>>"$root/locks/target" || fail "cannot open the lock target"
         lock 8 target ex || exit 2
+        # Anything in target/ other than a package's own target (an older layout's debug/, its
+        # CACHEDIR.TAG) is never swept, so it goes, silent and best-effort.
+        if [ -d "$root/target" ]; then
+            for entry in "$root/target"/* "$root/target"/.[!.]* "$root/target"/..?*; do
+                case "${entry##*/}" in
+                    mintswarm-runner | mintswarm-server) ;;
+                    *) if [ -e "$entry" ] || [ -L "$entry" ]; then rm -rf -- "$entry"; fi ;;
+                esac
+            done
+        fi >/dev/null 2>&1 9>&- 8>&- 7>&- || true
+        # The cargo sweep's reset and stamp, silent and best-effort.
+        sweep=0
+        if command -v cargo-sweep >/dev/null 2>&1 && [ -d "$src/xtask" ]; then
+            sweep=1
+            {
+                if [ -d "$target" ]; then
+                    find "$target" -path '*/.fingerprint/*/*' -type f -exec touch -a -t 197001020000 {} + || true
+                fi
+                mkdir -p "$stamp" || sweep=0
+            } >/dev/null 2>&1 9>&- 8>&- 7>&-
+            if [ "$sweep" = 1 ]; then
+                bounded "$build_cap" "$src" cargo sweep --stamp "$stamp" >/dev/null 2>&1 || sweep=0
+            fi
+        fi
         if [ "$package" = mintswarm-runner ] && grep -q '^ORT_LIB_LOCATION' "$src/.cargo/config.toml" 2>/dev/null; then
             if [ -d "$top/build/ort" ] && [ ! -e "$src/build/ort" ]; then
                 if ! { mkdir -p "$src/build" && cp -R "$top/build/ort" "$src/build/"; } 9>&- 8>&- 7>&-; then
@@ -414,24 +473,27 @@ while ! ready; do
                     fail "cannot copy build/ort into the worktree of $mb"
                 fi
             fi
-            if ! CARGO_TARGET_DIR="$root/target" bounded "$build_cap" "$src" cargo xtask ort-fetch --cargo-config .cargo/config.toml >&2; then
+            if ! CARGO_TARGET_DIR="$target" bounded "$build_cap" "$src" cargo xtask ort-fetch --cargo-config .cargo/config.toml >&2; then
                 remove_src 9>&- 8>&-
                 fail "cargo xtask ort-fetch failed at $mb"
             fi
         fi
-        if ! CARGO_TARGET_DIR="$root/target" bounded "$build_cap" "$src" cargo build --locked -p "$package" >&2; then
+        if ! CARGO_TARGET_DIR="$target" bounded "$build_cap" "$src" cargo build --locked -p "$package" >&2; then
             remove_src 9>&- 8>&-
             fail "the build of $mb failed"
         fi
         rm -f "$bin".tmp.* 9>&- 8>&- 7>&- || fail "cannot remove the leftover copies of $bin"
         tmp="$bin.tmp.$$"
-        if ! cp "$root/target/debug/$package" "$tmp" 9>&- 8>&- 7>&-; then
+        if ! cp "$target/debug/$package" "$tmp" 9>&- 8>&- 7>&-; then
             rm -f "$tmp" 9>&- 8>&- 7>&-
             fail "cannot copy the built binary"
         fi
         if ! mv -f "$tmp" "$bin" 9>&- 8>&- 7>&-; then
             rm -f "$tmp" 9>&- 8>&- 7>&-
             fail "cannot install $bin"
+        fi
+        if [ "$sweep" = 1 ]; then
+            CARGO_TARGET_DIR="$target" bounded "$build_cap" "$src" cargo sweep --recursive --file "$stamp" "$src/xtask" >/dev/null 2>&1 || true
         fi
         exec 8>&-
     fi
@@ -457,7 +519,7 @@ fi
     if [ "$server" = 1 ]; then
         exec "$bin" "$tool" "$@"
     fi
-    exec "$bin" tool "$tool" "$@"
+    exec "$bin" ${work_dir[@]+"${work_dir[@]}"} tool "$tool" "$@"
 ) 9>&- 8>&- 7>&-
 code=$?
 
@@ -466,21 +528,14 @@ exec >/dev/null 2>&1
 stale="$(python3 -I -c '
 import os, re, sys
 
-root = sys.argv[1]
-found = []
-for name in os.listdir(root):
+root, current = sys.argv[1], sys.argv[2]
+for name in sorted(os.listdir(root)):
     path = os.path.join(root, name)
     if not re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", name) or os.path.islink(path) or not os.path.isdir(path):
         continue
-    try:
-        used = os.stat(os.path.join(path, "last-used")).st_mtime_ns
-    except OSError:
-        used = -1
-    found.append((used, name))
-found.sort(reverse=True)
-for _, name in found[3:]:
-    print(name)
-' "$root" 9>&- 8>&- 7>&-)" || exit "$code"
+    if name != current:
+        print(name)
+' "$root" "$mb" 9>&- 8>&- 7>&-)" || exit "$code"
 for other in $stale; do
     exec 7>>"$root/locks/$other" || continue
     if trylock 9>&- 8>&-; then

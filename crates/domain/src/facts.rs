@@ -1445,6 +1445,7 @@ mod tests {
                     "assess",
                     "implement",
                     "gates",
+                    "merge-triage",
                     "review",
                     "address",
                     "merge",

@@ -169,7 +169,7 @@ An action's other keys are `inputs`, `outputs`, `outcomes`, `params`, `outcome`,
 run_gates:
   impl:
     kind: command
-    argv: ["mintswarm-runner", "tool", "run-gates", "--cache", "build/gate-cache"]
+    argv: ["mintswarm-runner", "tool", "run-gates", "--worktree", ".", "--cache", "build/gate-cache"]
     exit_codes: { 0: pass, 1: fail }
   outputs: { report: gate_report }
 ```
@@ -538,9 +538,40 @@ If every job's executor returns, every automatic execution reaches completion, f
 - **Evidence binds the revision it judged**, by subject kind:
   - an artefact by its content digest, which a moving head never touches;
   - code (`pr_diff`) by a range-diff equivalent patch at the head, which a moving head makes stale.
-- **`check_review`** takes its subject explicitly and returns `current` only when the last review of that revision ended `no_findings`, or its findings were accepted at the review cap.
+- **`check_review`** takes its subject explicitly and returns `current` only when the last review of that revision ended `no_findings`, its findings were accepted at the review cap, or it was a merge triage that ended `clean`.
   - Equivalence alone never skips a review.
   - Gates and landing always run again on a new head.
+- **The re-review after a conflict resolution.** When `resolve_conflict` has merged the work branch, resolved the conflicts and run its gate round, the pipeline pack judges the new head with a merge triage on a light model before any review:
+
+  ```yaml
+  agents:
+    merge_triager: { model: haiku, fragments: ["@mintswarm/pipeline/agents/merge-triage.md"] }
+  actions:
+    merge_triage:
+      impl: { kind: agent, agent: merge_triager }
+      inputs: { issue: issue, delta: pr_delta, resolutions: conflict_resolutions, work_branch: work_branch_delta }
+      outputs: { triage: merge_triage }
+      outcomes: [clean, investigate]
+  ```
+
+  - The action reads what the stage spec reads: the issue, the merge's own changes (`{ provided: pr_delta }`), the conflict resolutions and the work branch's change between the old and the new merge base, limited to the paths the change touches and to the repository's conventions. It returns its `triage`, an artefact of kind `merge_triage` holding a `verdict` and the `points` worth a closer look.
+  - The resolutions and the work-branch delta are the outputs `resolutions` (kind `conflict_resolutions`) and `work_branch` (kind `work_branch_delta`) of `resolve_conflict`'s merge call site `merge_work_branch`. That call site and both kinds are planned: the pipeline pack does not define them yet, and until it does the session writes the two inputs (`.mintswarm/dogfood/github/README.md`, "Merge triage").
+  - Any doubt is `investigate`, and every point gets one.
+  - Its call site in `resolve_conflict`, after the gate round, routes the two outcomes:
+
+    ```yaml
+    - call: merge_triage
+      with: { issue: { provided: issue }, delta: { provided: pr_delta }, resolutions: merge_work_branch:resolutions, work_branch: merge_work_branch:work_branch }
+      outcome:
+        clean: [{ exit: done }]
+        investigate:
+          - call: review
+            as: review_merge
+            with: { subject: { provided: pr_diff }, points: merge_triage:triage }
+    ```
+
+  - `clean` passes the re-review: the triage is the review evidence of the merge head, so `check_review` returns `current` for it.
+  - `investigate` calls `review` with `points` bound, which scopes it to the points: it judges each point against the delta and the head, and never the whole change. Its findings route as any review's.
 - **The candidate** is `landing_floor`'s output: the PR, its head and base, the diff and its digest, and the plan revision.
   - The assessment, the approval and `merge` bind it explicitly.
   - A changed head makes it stale; a moved base does not.

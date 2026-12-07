@@ -79,6 +79,7 @@ value_enum!(
         Assess,
         Implement,
         Gates,
+        MergeTriage,
         Review,
         Address,
         Merge,

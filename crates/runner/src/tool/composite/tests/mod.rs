@@ -397,8 +397,10 @@ impl Job {
             let clock = || UNIX_EPOCH + Duration::from_secs(NOW);
             let settings = Settings {
                 api_base: &api,
+                // a work directory without a runner.yaml: the default slot settings
+                work_dir: &slots,
                 slot_root: &slots,
-                prune: false,
+                cargo_sweep: None,
                 converter_output: &converter,
                 remote_url: Some(&remote),
                 clock: &clock,

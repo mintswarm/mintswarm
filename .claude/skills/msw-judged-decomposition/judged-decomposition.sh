@@ -4,7 +4,9 @@
 #   decomposition passes on the decomposition and the assessment (no duplicate or contradicts row
 #   in the related list, confidence of at least 80, no unwaived hard trigger).
 #   Then the decomposition artefact and its assessment artefact, published from their result
-#   records through the publish helper, the verdict, the package with the related
+#   records through the publish helper, the analysis published again from its result record (which
+#   reuses its round), the verdict, the package with the decomposition's sha256 from its binding
+#   line, the binding list of the decomposition's and the analysis's binding lines and the related
 #   list rendered by `tool frontmatter render --key related`, the keeper's
 #   `decomposition approved` record, the release, the children (check-parent before each) and
 #   `implementing` (Session procedure, step 11). file-children.py gets a bee token with issues read
@@ -26,10 +28,11 @@ worktree="$(msw_worktree "$issue" "$slug")"
 base="$(msw_job_base "$job")"
 decomposition="$job/inputs/artefacts/decomposition.md"
 [ -f "$decomposition" ] || msw_fail "no inputs/artefacts/decomposition.md in the job"
+[ -f "$job/inputs/artefacts/analysis.result.json" ] || msw_fail "no inputs/artefacts/analysis.result.json in the job"
 msw_save_document "$assessment" "$job/outputs/assessment.md"
 msw_fetch
 floor_exit=0
-(cd "$worktree" && msw_tool decomposition-floor --decomposition .mintswarm/job/inputs/artefacts/decomposition.md \
+(cd "$worktree" && msw_tool --head "origin/$(msw_work_branch)" decomposition-floor --worktree . --decomposition .mintswarm/job/inputs/artefacts/decomposition.md \
     --issue-document .mintswarm/job/inputs/issue.md --base "$base") || floor_exit=$?
 msw_check python3 -I "$(msw_helper preconditions.py)" decomposition --decomposition "$decomposition" \
     --assessment "$job/outputs/assessment.md" --floor-exit "$floor_exit"
@@ -39,19 +42,23 @@ related="$(msw_tool frontmatter render "$decomposition" --key related)"
 work="$(git rev-parse "origin/$MSW_WORK_BRANCH")"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-binding="$(msw_publish "$issue" "$job/inputs/artefacts/decomposition.result.json")" ||
+decomposition_binding="$(msw_publish "$issue" "$job/inputs/artefacts/decomposition.result.json")" ||
     msw_fail "the decomposition artefact was not published"
-link="$(msw_binding_url "$binding")" || msw_fail "the publish helper printed no binding: $binding"
+link="$(msw_binding_url "$decomposition_binding")" || msw_fail "the publish helper printed no binding: $decomposition_binding"
 binding="$(msw_publish "$issue" "$job/outputs/assessment.result.json")" ||
     msw_fail "the assessment artefact was not published"
 assessed="$(msw_binding_url "$binding")" || msw_fail "the publish helper printed no binding: $binding"
+analysis="$(msw_publish "$issue" "$job/inputs/artefacts/analysis.result.json")" ||
+    msw_fail "the analysis artefact was not published"
 # The helper path is read first: an older bash passes IFS='|' into the process substitution.
 package_py="$(msw_helper package.py)"
 IFS='|' read -r confidence band _ < <(python3 -I "$package_py" band "$job/outputs/assessment.md")
 python3 -I "$MSW_GITHUB/msw-state.py" verdict set "$issue" decomp "$band" --base "$work" | tail -1
-sha="$(shasum -a 256 "$decomposition" | cut -c1-64)"
+sha="$(printf '%s\n' "$decomposition_binding" | awk '{ print $2 }')"
 {
-    printf '<!-- mintswarm: decomposition approval package -->\nDecomposition sha256: %s\n\n' "$sha"
+    printf '<!-- mintswarm: decomposition approval package -->\nDecomposition sha256: %s\n' "$sha"
+    msw_binding_list "$decomposition_binding" "$analysis" || msw_fail "a binding line has no four fields"
+    printf '\n'
     printf '## Approval package: decomposition\n\n- **[Decomposition](%s)**. **[Assessment](%s): %s**, no unwaived hard trigger; floor clean.\n' \
         "$link" "$assessed" "$confidence"
     printf "%s\n\n" "- **Judged-80:** approved by the session under the maintainer's standing policy at confidence of at least 80."

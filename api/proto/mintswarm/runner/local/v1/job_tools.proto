@@ -1,0 +1,246 @@
+syntax = "proto3";
+
+package mintswarm.runner.local.v1;
+
+// The runner's local service, served on `run/tools.sock` in the runner
+// directory, for the job MCP, the session MCP and `tool job-agent` (design
+// #1106, §6). It saves and recalls memories, binds a job's stages to the
+// memory store's revision, and reports the project's facts and the runner's
+// status.
+//
+// It is versioned like the runner protocol: methods, fields and enum values
+// are added, never renumbered, and a breaking change gets a `v2/` package
+// beside this one.
+//
+// Binding. A bound call carries the metadata `x-mintswarm-job: <job id>` and
+// `x-mintswarm-step: <step>`. Each value is one path component under the
+// `RepoKey` rules. The metadata applies to `SaveMemory` and `Recall` only;
+// `BindStage`, `EndJob`, `ProjectFacts` and `Status` ignore it, and
+// `BindStage` and `EndJob` take the job in their requests.
+//
+// A malformed value, a job without a step, or a step without a job is
+// refused with `INVALID_ARGUMENT`. A job with no record, or a step the job has
+// not bound, is refused with `FAILED_PRECONDITION`. A call with neither key is
+// unbound: `Recall` reads the store's head, and `SaveMemory` records `session`
+// as its provenance.
+service JobToolsService {
+  // Saves one memory, used by both MCPs. The memory output check runs first;
+  // a memory that fails it is answered `refused` with its reason, not with an
+  // error status.
+  //
+  // Errors: `INVALID_ARGUMENT` and `FAILED_PRECONDITION` for the binding
+  // metadata, as the service says; `UNAVAILABLE` when the memory store cannot
+  // be reached or no credential can be had.
+  rpc SaveMemory(SaveMemoryRequest) returns (SaveMemoryResponse);
+
+  // Searches the saved memories, used by both MCPs: at the job's memory pin
+  // when the call is bound, at the store's head when it is not.
+  //
+  // Errors: `INVALID_ARGUMENT` for a limit above 20; `INVALID_ARGUMENT` and
+  // `FAILED_PRECONDITION` for the binding metadata, as the service says.
+  rpc Recall(RecallRequest) returns (RecallResponse);
+
+  // Binds a stage of a job, used by `tool job-agent`. The first call for a
+  // job pins the store's head; every call adds its step to the job's bound
+  // steps.
+  //
+  // Errors: `INVALID_ARGUMENT` for a job id or step that is not one path
+  // component under the `RepoKey` rules; `UNAVAILABLE` when the memory store
+  // cannot be read.
+  rpc BindStage(BindStageRequest) returns (BindStageResponse);
+
+  // Ends a job, used by `tool job-agent --remove`: deletes its record.
+  //
+  // Errors: `INVALID_ARGUMENT` for a job id that is not one path component
+  // under the `RepoKey` rules.
+  rpc EndJob(EndJobRequest) returns (EndJobResponse);
+
+  // Returns the project's repositories from the latest `HelloAccepted`, used
+  // by the session MCP.
+  //
+  // Errors: `UNAVAILABLE` until the daemon has a `HelloAccepted`.
+  rpc ProjectFacts(ProjectFactsRequest) returns (ProjectFactsResponse);
+
+  // Returns the runner's version and its connection to the plane, used by the
+  // session MCP.
+  //
+  // Errors: none of its own.
+  rpc Status(StatusRequest) returns (StatusResponse);
+}
+
+// The scope of a memory: the whole project, one stage, or one component.
+message MemoryScope {
+  // Exactly one scope.
+  oneof scope {
+    // The whole project.
+    ProjectScope project = 1;
+    // One stage, by its step.
+    StageScope stage = 2;
+    // One component, by its name.
+    ComponentScope component = 3;
+  }
+}
+
+// The whole project's scope; it has no fields.
+message ProjectScope {}
+
+// A stage's scope.
+message StageScope {
+  // The stage's step, such as `implement`.
+  string step = 1;
+}
+
+// A component's scope.
+message ComponentScope {
+  // The component's name, as the project's configuration names it.
+  string name = 1;
+}
+
+// A memory to save.
+message SaveMemoryRequest {
+  // The memory's title, one line.
+  string title = 1;
+  // When the memory applies, one line.
+  string applies_when = 2;
+  // The memory's body.
+  string body = 3;
+  // The memory's scope.
+  MemoryScope scope = 4;
+  // The paths the memory is about, if any.
+  repeated string paths = 5;
+  // The evidence for the memory, if any.
+  optional string evidence = 6;
+}
+
+// The answer to a save: accepted with a path, or refused with a reason.
+message SaveMemoryResponse {
+  // Exactly one outcome.
+  oneof outcome {
+    // The memory was accepted.
+    MemoryAccepted accepted = 1;
+    // The memory was refused.
+    MemoryRefused refused = 2;
+  }
+}
+
+// An accepted memory.
+message MemoryAccepted {
+  // The memory's path, relative to the memory store's root.
+  string path = 1;
+}
+
+// A refused memory.
+message MemoryRefused {
+  // Why the memory was refused.
+  MemoryRefusalReason reason = 1;
+  // One line on what failed the check.
+  string detail = 2;
+}
+
+// Why a memory was refused by the memory output check.
+enum MemoryRefusalReason {
+  // Unset; never sent.
+  MEMORY_REFUSAL_REASON_UNSPECIFIED = 0;
+  // The memory's format is wrong.
+  MEMORY_REFUSAL_REASON_FORMAT = 1;
+  // The memory's scope is wrong.
+  MEMORY_REFUSAL_REASON_SCOPE = 2;
+  // The memory holds a secret.
+  MEMORY_REFUSAL_REASON_SECRET = 3;
+}
+
+// A search of the saved memories.
+message RecallRequest {
+  // The text to search for.
+  string query = 1;
+  // The scopes to search; no scopes means every scope.
+  repeated MemoryScope scopes = 2;
+  // The most matches to return: 0 means the default of 5. The bounds are 1
+  // to 20, and a limit above 20 is refused with `INVALID_ARGUMENT`.
+  uint32 limit = 3;
+}
+
+// The memories a search matched.
+message RecallResponse {
+  // The matches, best first.
+  repeated RecallMatch matches = 1;
+}
+
+// One memory a search matched.
+message RecallMatch {
+  // The memory's path, relative to the memory store's root.
+  string path = 1;
+  // The memory's title.
+  string title = 2;
+  // When the memory applies.
+  string applies_when = 3;
+  // The memory's scope.
+  MemoryScope scope = 4;
+  // The memory file's full text.
+  string text = 5;
+  // The lowercase hex sha256 of the memory file's bytes.
+  string sha256 = 6;
+}
+
+// A stage of a job to bind.
+message BindStageRequest {
+  // The job's id, one path component under the `RepoKey` rules.
+  string job_id = 1;
+  // The stage's step, one path component under the `RepoKey` rules.
+  string step = 2;
+}
+
+// The answer to a binding.
+message BindStageResponse {
+  // The memory pin: the memory store commit the job is pinned to.
+  string pin = 1;
+}
+
+// A job to end.
+message EndJobRequest {
+  // The job's id, one path component under the `RepoKey` rules.
+  string job_id = 1;
+}
+
+// The answer to ending a job; it has no fields.
+message EndJobResponse {}
+
+// A request for the project's facts; it has no fields.
+message ProjectFactsRequest {}
+
+// The project's facts, from the latest `HelloAccepted`.
+message ProjectFactsResponse {
+  // The project's repositories.
+  repeated ProjectRepository repositories = 1;
+}
+
+// One of the project's repositories.
+message ProjectRepository {
+  // The repository's key in the project.
+  string repo_key = 1;
+  // The repository on its host, written `owner/name`.
+  string owner_name = 2;
+  // The branch the factory integrates into.
+  string work_branch = 3;
+}
+
+// A request for the runner's status; it has no fields.
+message StatusRequest {}
+
+// The runner's status.
+message StatusResponse {
+  // The runner's version.
+  string runner_version = 1;
+  // The state of the runner's connection to the plane.
+  PlaneConnectionState plane_connection = 2;
+}
+
+// The state of the runner's connection to the plane.
+enum PlaneConnectionState {
+  // Unset; never sent.
+  PLANE_CONNECTION_STATE_UNSPECIFIED = 0;
+  // The `Connect` stream is open.
+  PLANE_CONNECTION_STATE_CONNECTED = 1;
+  // The `Connect` stream is not open.
+  PLANE_CONNECTION_STATE_DISCONNECTED = 2;
+}

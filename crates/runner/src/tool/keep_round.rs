@@ -2,16 +2,18 @@
 //! round number, the port of `landing/keep-round.py`.
 //!
 //! ```text
-//! mintswarm-runner tool keep-round gates N --head SHA --rounds DIR
-//! mintswarm-runner tool keep-round review N --head SHA --rounds DIR [--no-address]
+//! mintswarm-runner tool keep-round --worktree DIR gates N --head SHA --rounds DIR
+//! mintswarm-runner tool keep-round --worktree DIR review N --head SHA --rounds DIR [--no-address]
+//! mintswarm-runner tool keep-round --worktree DIR review N --head SHA --rounds DIR --merge-triage
 //! ```
 //!
 //! The gates and review stages overwrite their documents each round, so each round is copied
 //! into the job's runner state before the next one starts. N matches `[1-9][0-9]*` and fits a
 //! `u32`, the round of a [`RoundRecord`]; an N above `u32::MAX` is refused, where
 //! `keep-round.py` accepts any size. The options come after `kind N`, in any order, each once;
-//! `--no-address` is accepted for `review` only. The arguments are matched as bytes, and DIR
-//! keeps any bytes. The job's files are relative to the working directory, the worktree root.
+//! `--no-address` and `--merge-triage` are accepted for `review` only. The arguments are matched as bytes, and DIR
+//! keeps any bytes. The job's files are relative to the job's worktree, the root `--worktree`
+//! names.
 //!
 //! A gates round copies `.mintswarm/job/inputs/gates.json`, which is required, as
 //! `gates.input.json`, and whichever of `.mintswarm/job/outputs/gates.ctrf.json` and
@@ -23,12 +25,17 @@
 //! with a title starting `# Review round N:`, and `.mintswarm/job/outputs/address.md` when it
 //! exists, whose title must start `# Address round N:`. A document's title is its first line
 //! after a leading frontmatter block, or line 1 when it has none. With `--no-address` the address
-//! document is ignored entirely. Each job file is read without following a symbolic link: a link
+//! document is ignored entirely.
+//!
+//! With `--merge-triage`, the review round is a merge triage's: it copies
+//! `.mintswarm/job/outputs/merge-triage.md`, which is required and must be UTF-8 with a title
+//! starting `# Merge triage round N:`, and no review or address document; `--no-address` beside
+//! it is redundant and accepted. Each job file is read without following a symbolic link: a link
 //! or a file that is not regular is refused.
 //!
 //! Where rounds are kept. DIR must be absolute and not a symbolic link (a trailing `/` does not
 //! hide one). DIR is resolved as `os.path.realpath` resolves it, and neither the result nor any
-//! of its existing ancestors may be, by `(st_dev, st_ino)`, the working directory, the worktree
+//! of its existing ancestors may be, by `(st_dev, st_ino)`, the job's worktree, the worktree
 //! root or the main checkout (the parent of the common git directory), so a case variant, a
 //! `..` spelling or a symbolic link above DIR is refused too. DIR is created, with mode 0700,
 //! only when the round is kept.
@@ -92,11 +99,13 @@ use sha2::{Digest, Sha256};
 use crate::exec::git::{Checkout, GitError, GitStore};
 
 /// The usage line, given with every form refusal.
-pub const USAGE: &str = "usage: mintswarm-runner tool keep-round gates N --head SHA --rounds DIR \
-                         | mintswarm-runner tool keep-round review N --head SHA --rounds DIR \
-                         [--no-address]";
+pub const USAGE: &str = "usage: mintswarm-runner tool keep-round --worktree DIR gates N --head SHA --rounds DIR \
+                         | mintswarm-runner tool keep-round --worktree DIR review N --head SHA --rounds DIR \
+                         [--no-address] \
+                         | mintswarm-runner tool keep-round --worktree DIR review N --head SHA --rounds DIR \
+                         --merge-triage";
 
-/// The job directory, relative to the working directory, as a path prefix of git's output.
+/// The job directory, relative to the job's worktree, as a path prefix of git's output.
 const JOB_PREFIX: &[u8] = b".mintswarm/job/";
 /// A gates round's input.
 const GATES_INPUT: &str = ".mintswarm/job/inputs/gates.json";
@@ -110,6 +119,8 @@ const GATES_FILES: [&str; 2] = ["gates.ctrf.json", "gates.md"];
 const REVIEW: &str = "review.md";
 /// The address document.
 const ADDRESS: &str = "address.md";
+/// The merge triage document.
+const MERGE_TRIAGE: &str = "merge-triage.md";
 /// The record of a kept round.
 const ROUND_JSON: &str = "round.json";
 /// Git's mode of a symbolic link.
@@ -132,6 +143,8 @@ pub struct Request {
     pub rounds: PathBuf,
     /// For a review round, whether the address document is ignored.
     pub no_address: bool,
+    /// For a review round, whether it keeps a merge triage instead of a review.
+    pub merge_triage: bool,
 }
 
 /// A round that was kept.
@@ -191,11 +204,14 @@ impl Request {
             .to_str()
             .and_then(|text| text.parse::<u32>().ok())
             .ok_or_else(|| Unusable::new(format!("N must be at most {}", u32::MAX)))?;
-        let (mut head, mut rounds, mut no_address) = (None, None, false);
+        let (mut head, mut rounds, mut no_address, mut merge_triage) = (None, None, false, false);
         let mut rest = argv[2..].iter();
         while let Some(name) = rest.next() {
             match name.as_bytes() {
                 b"--no-address" if kind == RoundKind::Review && !no_address => no_address = true,
+                b"--merge-triage" if kind == RoundKind::Review && !merge_triage => {
+                    merge_triage = true;
+                }
                 b"--head" if head.is_none() => {
                     head = Some(rest.next().ok_or_else(|| needs_value("--head"))?);
                 }
@@ -231,6 +247,7 @@ impl Request {
             head,
             rounds: PathBuf::from(rounds),
             no_address,
+            merge_triage,
         })
     }
 
@@ -254,21 +271,21 @@ fn full_hash(text: &str) -> bool {
 }
 
 /// Runs the tool on `argv`, the arguments after `tool keep-round` exactly as given, in the
-/// working directory `cwd`, with the time of the system clock.
+/// job's worktree `worktree`, with the time of the system clock.
 pub fn run(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
-    run_at(argv, cwd, SystemTime::now(), stdout, stderr)
+    run_at(argv, worktree, SystemTime::now(), stdout, stderr)
 }
 
 /// [`run`] with `now` as the time the round is kept at. Failures to write stdout or stderr are
 /// ignored.
 pub fn run_at(
     argv: &[OsString],
-    cwd: &Path,
+    worktree: &Path,
     now: SystemTime,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
@@ -276,7 +293,7 @@ pub fn run_at(
     let result = Request::parse(argv)
         .map_err(Refusal::from)
         .and_then(|request| {
-            keep_round(&request, cwd, now).map(|kept| (request.head.clone(), kept))
+            keep_round(&request, worktree, now).map(|kept| (request.head.clone(), kept))
         });
     match result {
         Ok((head, kept)) => {
@@ -331,6 +348,7 @@ pub fn keep_round(request: &Request, cwd: &Path, now: SystemTime) -> Result<Kept
     let mut warnings = Vec::new();
     let files = match request.kind {
         RoundKind::Gates => gates_files(cwd, &mut warnings)?,
+        RoundKind::Review if request.merge_triage => merge_triage_files(cwd, request.round)?,
         RoundKind::Review => review_files(cwd, request.round, request.no_address)?,
     };
     keep(&rounds, request, &files, now)?;
@@ -357,7 +375,7 @@ fn exists(path: &Path) -> bool {
 }
 
 /// `--rounds DIR`, rebuilt from its components, once it is checked to be absolute, not a
-/// symbolic link, and inside neither the working directory, the worktree nor the main checkout.
+/// symbolic link, and inside neither the job's worktree, the worktree nor the main checkout.
 /// `landing-facts assemble` checks its `--rounds` with it too, word for word.
 pub(crate) fn check_rounds_location(
     value: &Path,
@@ -843,6 +861,22 @@ fn review_files(
         files.push((ADDRESS, data));
     }
     Ok(files)
+}
+
+/// A merge triage round's file: the triage document, required, with its title checked.
+fn merge_triage_files(cwd: &Path, round: u32) -> Result<Vec<(&'static str, Vec<u8>)>, Unusable> {
+    let triage = format!("{OUTPUTS}/{MERGE_TRIAGE}");
+    if job_file(cwd, &triage)?.is_none() {
+        return Err(Unusable::new(format!("{triage} is missing")));
+    }
+    let data = read_job_file(cwd, &triage)?;
+    let expected = format!("# Merge triage round {round}:");
+    if !title(&data, &triage)?.starts_with(&expected) {
+        return Err(Unusable::new(format!(
+            "{triage} is not titled '{expected}'"
+        )));
+    }
+    Ok(vec![(MERGE_TRIAGE, data)])
 }
 
 /// Writes `data` to a new file at `path`, synced, and makes it read-only.

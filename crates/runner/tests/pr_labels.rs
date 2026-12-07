@@ -152,7 +152,15 @@ impl Fixture {
     /// The tool run in the repository with `--base base`, the given label files and `extra`.
     fn run_with(&self, base: &str, pr: &Path, repo: &Path, extra: &[&str]) -> Output {
         Command::new(BIN)
-            .args(["tool", "pr-labels", "--base", base, "--pr-labels"])
+            .args([
+                "tool",
+                "pr-labels",
+                "--worktree",
+                ".",
+                "--base",
+                base,
+                "--pr-labels",
+            ])
             .arg(pr)
             .arg("--repo-labels")
             .arg(repo)

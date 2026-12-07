@@ -103,6 +103,11 @@ enum ArtefactKind {
     (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
     (artefact_without_frontmatter) = true
   ];
+  // A merge triage: the light-tier judgement of a conflict-resolving merge.
+  ARTEFACT_KIND_MERGE_TRIAGE = 12 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.MergeTriageData"
+  ];
 }
 
 // What a decomposition child becomes when it is filed.
@@ -429,4 +434,37 @@ message VerificationRow {
 message HandoffData {
   // The rows, one per acceptance criterion.
   repeated VerificationRow verification = 1;
+}
+
+// What a merge triage concludes about a conflict-resolving merge.
+enum MergeTriageVerdict {
+  // Not set; never written.
+  MERGE_TRIAGE_VERDICT_UNSPECIFIED = 0;
+  // Nothing is worth a closer look; the re-review passes.
+  MERGE_TRIAGE_VERDICT_CLEAN = 1;
+  // The points are worth a closer look; a review judges them.
+  MERGE_TRIAGE_VERDICT_INVESTIGATE = 2;
+}
+
+// One place a merge triage flags for a closer look. Every field is one line.
+message MergeTriagePoint {
+  // The point's id, unique in the triage. The domain reader alone refuses a
+  // blank id and one given twice.
+  string id = 1;
+  // Where to look: a path, with a line or a symbol when it has one.
+  string location = 2;
+  // What may be wrong there.
+  string concern = 3;
+}
+
+// The data keys of a merge triage's frontmatter. The schema cannot require
+// `verdict` or `points`; the domain reader refuses a reply that is not
+// `failed` without either, a `clean` verdict with any point, and an
+// `investigate` verdict with none.
+message MergeTriageData {
+  // The verdict.
+  optional MergeTriageVerdict verdict = 1;
+  // The points worth a closer look, in the order the triage lists them;
+  // empty when the verdict is `clean`.
+  repeated MergeTriagePoint points = 2;
 }
