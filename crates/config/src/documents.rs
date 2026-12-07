@@ -110,6 +110,9 @@ pub struct SettingsDocument {
     /// The metrics settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<SettingsMetrics>,
+    /// The settings for outside contributions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contributions: Option<SettingsContributions>,
 }
 
 /// A component's settings, keyed by the name its repository file declares.
@@ -270,6 +273,15 @@ pub struct SettingsMetrics {
     /// The activity rules.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<Value>,
+}
+
+/// `contributions` in `settings.yaml`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsContributions {
+    /// The contributor licence agreement: its document, versions and exempt identities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cla: Option<Value>,
 }
 
 /// `mappings/<mapping-name>.yaml`: one tracker mapping, a factory setting each tracker names by

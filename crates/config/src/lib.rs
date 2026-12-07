@@ -16,6 +16,7 @@
 //! it, and the repository config is then checked as the dogfood floors check it.
 
 mod activity;
+mod cla;
 mod documents;
 mod homes;
 mod mapping;
@@ -34,11 +35,12 @@ mod yaml;
 use std::fmt;
 
 pub use activity::{ActivityMatch, ActivityRule, load_activity_rules};
+pub use cla::{Cla, ClaVersion, document_holds_line};
 pub use documents::{
     AgentBlock, DefinitionsDocument, DesignSettings, GatesSettings, LandingSettings,
     MappingDocument, PlanSettings, RepositoryComponent, RepositoryDocument, RepositoryGates,
     RepositoryPipeline, RepositorySettingsDocument, ReviewSettings, SettingsComponent,
-    SettingsDocument, SettingsMetrics, SettingsPipeline, TrustDocument,
+    SettingsContributions, SettingsDocument, SettingsMetrics, SettingsPipeline, TrustDocument,
 };
 pub use homes::{
     CONFIG_FILE, DEFINITIONS_DIR, DocumentKind, GLOSSARY_FILE, HOMES, Home, HomeError,
