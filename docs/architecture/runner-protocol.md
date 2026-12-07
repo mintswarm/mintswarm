@@ -17,6 +17,24 @@ A runner talks to the control plane through one gRPC service in the package `min
 
 `RegisterResponse` gives the runner its `runner_id`, its `project`, the `default_tags` the plane applied, the `audience` its client assertions use and the project's `repositories`, never empty: each a `ProjectRepository` (`repo_key`, `remote`, `work_branch`) whose work branch, the branch the factory integrates into, is chosen at setup, so the runner is told it and never discovers it. It also carries `memory_store`, a `MemoryStoreLocation` of the memory store's `remote` and `branch`, unset when the project has none: the runner is told where its project's memory store lives and never discovers it. `AuthenticateResponse` carries the opaque `access_token` and its `expires_at`. The registration token, the client assertion and the access token are all `mintswarm.common.v1.Secret` messages, from `api/proto/mintswarm/common/v1/secret.proto`.
 
+### Development mode
+
+The plane serves `RunnerService` in a relaxed development mode when its settings hold `development_runner`, a loopback address and one project; it is absent by default, and the plane then serves no `RunnerService`. `mintswarm-server serve` refuses an address that is not loopback, and a project with no code repository, before it connects to anything. Runner authentication is relaxed: the runner still sends its authentication messages, and the plane ignores them, so nothing changes in the runner when authentication becomes real. The development service writes nothing: no runner row, no session and no event.
+
+- **`Register`** skips its receive check and answers any request, an empty one included, with a fresh `runner_id` of the form `dev-<id>` that is recorded nowhere, the project's id, the `audience` `mintswarm-development`, no default tags, and the project's `repositories` and `memory_store`. Each remote is `https://github.com/<owner/name>.git`.
+- **`Authenticate`** skips its receive check and answers a default `AuthenticateResponse`, with no access token.
+- **`Connect`** reads no `authorization` header. Every message still goes through its receive check, and one that fails it, a first message that is not `Hello` or a second `Hello` ends the stream with `FAILED_PRECONDITION`. `Hello` passes without the registry check, and `HelloAccepted` carries a fresh `session_id`, the default limits, fixed timings, `acked_seq` 0, the repositories and the memory store.
+- **The stream's answers are minimal.** A `Heartbeat` gets a `HeartbeatAck` with no lease states and the plane's clock as `plane_time`; a `Claim` gets `no_work` at once; a `Reauthenticate` gets `Reauthenticated` with a far expiry; `Goodbye` ends the stream; events, capabilities, telemetry and claim cancels are accepted and ignored.
+- **The blob RPCs.** `StatBlobs`, `PutBlob` and `GetBlob` answer `UNIMPLEMENTED`.
+- **Credentials.** The fence and the bundle of a request are trusted and not checked, and credentials are minted for the memory store only. The plane answers in this order:
+  1. a `repo_key` the project does not name gets `unknown_target`;
+  2. every `repo_key` the project names gets `policy`;
+  3. a memory store that names no installation, or one the project does not list, gets `no_installation`;
+  4. an installation whose role is not `bee`, a keeper's or one with no role, gets `policy`;
+  5. otherwise the plane mints a token from that installation for the memory store's repository only, narrowed to the intention. The answer's `permissions` are the ones GitHub granted. A plane with no bee token client, or a mint that failed before GitHub was reached, gets `unavailable`, and a mint GitHub refused or failed to answer gets `host_refused`.
+
+  The plane's span of a credential request records only its target, its intention and its outcome, and no token is logged. The handler of these rules is the plane's permanent one; an authenticated server lifts only the `policy` answer to a known `repo_key`.
+
 ## Envelope
 
 Everything on the `Connect` stream travels in one of two envelopes, each a message with a single `body` oneof:

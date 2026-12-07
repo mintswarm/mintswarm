@@ -10,9 +10,9 @@ mintswarm-server serve --config mintswarm.yaml
 
 `--config` defaults to `mintswarm.yaml` in the current directory; `mintswarm-server serve --help` lists the other options and their defaults. On start, `serve`:
 
-1. loads the settings and refuses a `listen` or `--watch-listen` address that is not loopback (see below), a zero retention bound, and two projects that name one repository, in any role, with an error naming both, then builds the client of GitHub's status page with the `github_status` settings;
+1. loads the settings and refuses a `listen`, `--watch-listen` or `development_runner.listen` address that is not loopback (see below), a `development_runner` project with no code repository, a zero retention bound, and two projects that name one repository, in any role, with an error naming both, then builds the client of GitHub's status page with the `github_status` settings;
 2. loads the webhook secret, as `webhooks` does (see [The webhook secret](#the-webhook-secret));
-3. binds `listen` and `--watch-listen`, and prints `mintswarm-server serve: listening on http://<addr>` and `mintswarm-server serve: serving the watch on http://<addr>` on stderr;
+3. binds `listen` and `--watch-listen`, and prints `mintswarm-server serve: listening on http://<addr>` and `mintswarm-server serve: serving the watch on http://<addr>` on stderr; with `development_runner` set, it also binds its `listen`, prints `mintswarm-server serve: serving the development RunnerService on http://<addr>` and serves it there (see [The development runner](#the-development-runner)), and without it binds nothing more;
 4. starts receiving webhooks on `listen`, and waits for the watch log's tables, trying every second, then ingests, prunes and serves the watch (see [Webhooks and the watch](#webhooks-and-the-watch));
 5. takes the leader lock, a Postgres session advisory lock held on a connection of its own;
 6. applies the database migrations, as `migrate` does;
@@ -27,7 +27,7 @@ The plane's database must be Postgres 16 or later: the assigner reads runner-sup
 
 Only one instance leads at a time. A second `serve` against the same database is a standby: it tries for the lock every second and answers `/readyz` with `503` until the leader's database session ends, then takes over and goes through steps 6 to 8. A standby still takes part in steps 3 and 4: it receives webhooks, and ingests and serves the watch once the leader's migrations have made the watch log's tables. Until they exist, verified deliveries wait in the receiver's queue and watch calls wait for the listener to start serving. While the database cannot be reached, `serve` keeps trying every second instead of exiting. A leader whose lock session ends or stops answering exits 1, so it must run under a supervisor that restarts it, such as compose with a restart policy; it comes back as a standby.
 
-It runs until Ctrl-C (SIGINT) or SIGTERM, standby or leader. It then stops serving HTTP, waiting for the requests in progress for at most twice `--read-timeout`; closes the receiver's queue and drains it into the watch log, for at most twice `--read-timeout` again, after which every delivery still queued is reported on stderr as not stored; stops the watch listener, ending open `Subscribe` streams with `UNAVAILABLE`, within 2 seconds more; releases the lock and exits 0. A stop therefore takes at most four times `--read-timeout` plus 2 seconds, 42 seconds by default. It exits 1 on a settings error, a status-page client that cannot be built, a missing or empty webhook secret, a refused address or watch address, projects that share a repository, a zero retention bound, a failed migration or reconciliation, a lost lock, a watch log recreated under it, or a watch listener that fails.
+It runs until Ctrl-C (SIGINT) or SIGTERM, standby or leader. It then stops serving HTTP, waiting for the requests in progress for at most twice `--read-timeout`; closes the receiver's queue and drains it into the watch log, for at most twice `--read-timeout` again, after which every delivery still queued is reported on stderr as not stored; stops the watch listener, ending open `Subscribe` streams with `UNAVAILABLE`, within 2 seconds more; releases the lock and exits 0. A stop therefore takes at most four times `--read-timeout` plus 2 seconds, 42 seconds by default. It exits 1 on a settings error, a status-page client that cannot be built, a missing or empty webhook secret, a refused address, watch address or development runner address or project, projects that share a repository, a zero retention bound, a failed migration or reconciliation, a lost lock, a watch log recreated under it, or a watch listener that fails.
 
 ### Health
 
@@ -36,7 +36,15 @@ It runs until Ctrl-C (SIGINT) or SIGTERM, standby or leader. It then stops servi
 
 ### Listening only on loopback
 
-No auth provider exists yet, so nothing could check who calls the plane. `serve` therefore refuses a `listen` address that is not loopback, such as `0.0.0.0:8080`, with `no auth provider is configured, so serve listens only on a loopback address`, and exits 1 before connecting to anything. It refuses a `--watch-listen` address that is not loopback the same way, with a message naming loopback, and there is no override.
+No auth provider exists yet, so nothing could check who calls the plane. `serve` therefore refuses a `listen` address that is not loopback, such as `0.0.0.0:8080`, with `no auth provider is configured, so serve listens only on a loopback address`, and exits 1 before connecting to anything. It refuses a `--watch-listen` address that is not loopback the same way, with a message naming loopback, and there is no override. A `development_runner.listen` address that is not loopback is refused the same way, with an error naming the address, and there is no override either.
+
+### The development runner
+
+`development_runner` in the settings serves the runner protocol's `RunnerService` for one project, relaxed for development as [the runner protocol](../../docs/architecture/runner-protocol.md#development-mode) describes: `Register` and `Authenticate` are answered without checks, `Connect` takes no access token, and nothing is written to the database. It is absent by default, and `serve` then serves no `RunnerService`. Every instance serves it from the start, standby or leader, without waiting for the database.
+
+- **Its project.** `Register` and `HelloAccepted` carry the project's code repositories, each with its remote `https://github.com/<owner/name>.git` and its work branch, and its memory store's remote and branch. A project with no code repository is refused at start, with an error naming it.
+- **Credentials.** A credential request for the memory store is answered with a bee installation token from the memory store's installation, for the store's repository only and narrowed to the request's intention; a request for a code repository is refused with `POLICY`. The bee's App config is the one `token` uses as the bee (`MSW_APP_CONFIG`, or else `~/.config/mintswarm/bee-app.json`), with its key in the key store it names. When its token client cannot be set up, one JSON line says why, such as `{"at":"…","development_runner":"tokens_unavailable","error":"…"}`, `serve` keeps running, and every credential request is refused with `UNAVAILABLE`.
+- **Exposure.** Any local process that reaches the address can mint the memory store's tokens, `contents: write` and `pull_requests: write` among them, so it is for a development machine only.
 
 ### Webhooks and the watch
 
@@ -116,6 +124,9 @@ github_status:                  # optional: how the plane polls GitHub's status 
   endpoint: https://www.githubstatus.com/api/v2/components.json   # optional: an absolute http or https URL, this one by default
 queue:                          # optional: the job queue's settings
   assignment_timeout: 120       # optional: whole seconds a runner has to claim an assigned job before it may move, from 1 to 86400 (one day), 120 by default
+development_runner:             # optional, absent by default: serve the relaxed development RunnerService
+  listen: 127.0.0.1:7443        # required: its address and port, loopback only
+  project_id: mintswarm         # required: one of projects, with at least one code repository
 ```
 
 Any other key is refused at every level, so an entry with a top-level `repo` or `work_branch`, the shape before projects had several repositories, is refused as an unknown key. An invalid `work_branch` is refused with its name, and an entry that breaks a rule of the project record, such as a decision tracker that is not one of its trackers, an installation id it does not list, a source tracker without a `target`, a target that is not one of its tracking trackers, or two installations on one account with the same `role`, with the rule. A project's mode is not a key. Installations need `role` added before [#911](https://github.com/mintswarm/mintswarm/issues/911) lands to stay trusted for App actions such as the keeper's merge, and a later change makes it required.
