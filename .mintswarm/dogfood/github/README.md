@@ -328,10 +328,12 @@ After a rebase round, fetch the branch's old tip and add `--force-with-lease=<sh
 Then route on its frontmatter's `verdict`:
 
 - `clean`: the re-review has passed; the kept round reads as a passed review round on the merge head (`.mintswarm/dogfood/landing/README.md`, "Collect the facts").
-- `investigate`: copy the triage to `.mintswarm/job/inputs/merge-triage.md`, beside `merge.patch`, and dispatch `msw-review` as review round N+1. It judges only the triage's points, never the whole change, and its findings go through the usual post-review and address loop.
-- `failed`: re-run the triage once with the failure named. When it fails again, dispatch `msw-review` with `resolutions.md` in place of the triage, each listed resolution a point, and keep no triage round.
+- `investigate`: lay the triage out with `tool job-inputs` (**Job inputs**) on `.mintswarm/job/outputs/merge-triage.result.json`, which puts it at `.mintswarm/job/inputs/artefacts/merge-triage.md`, write `.mintswarm/job/inputs/merge-review.md` holding the one line `Points: artefacts/merge-triage.md`, and dispatch `msw-review` as review round N+1. It judges only the triage's points, never the whole change, and its findings go through the usual post-review and address loop; each later review round of that loop gets the same `merge-review.md`.
+- `failed`: re-run the triage once with the failure named. When it fails again, write `merge-review.md` holding `Points: resolutions.md` and dispatch `msw-review` scoped to the resolutions, each listed resolution a point, and keep no triage round.
 
-How merge rounds count against `pipeline.review.max_rounds` is not settled here; a kept triage round takes a review round number.
+The scoped review is keyed on `merge-review.md` alone: a review round without it reviews the whole change. When the merge re-review ends, on a `clean` triage kept or on a scoped review round that passes and is kept, remove `merge.patch`, `resolutions.md`, `work-branch.patch` and `merge-review.md` from `.mintswarm/job/inputs/`, and `merge-triage.md` with its `merge-triage.result.json` from `.mintswarm/job/inputs/artefacts/`, so no leftover input reaches a later round.
+
+A kept merge triage round takes a review round number but does not count against `pipeline.review.max_rounds`: the cap counts the rounds of the review stage only, those whose kept directory holds `review.md`. The scoped review rounds after it count as any review round.
 
 **Job inputs:** a job receives the documents earlier stages saved from their result records, through `tool job-inputs` (`.mintswarm/dogfood/README.md`, "Ported tools"); no step copies an artefact file by hand. Every skill save writes a result record beside the document it saves, and `msw-save-output` runs the tool on the record it saves. After `git fetch origin <work branch>`, with the receiving job's worktree as the working directory, run it through the work-branch checkout's runner-at-base.sh on the result record of each upstream document the stage reads, for a new job and again on a refresh, after an upstream document is saved again:
 
