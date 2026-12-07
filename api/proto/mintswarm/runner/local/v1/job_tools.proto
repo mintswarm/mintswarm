@@ -36,8 +36,10 @@ service JobToolsService {
   // Searches the saved memories, used by both MCPs: at the job's memory pin
   // when the call is bound, at the store's head when it is not.
   //
-  // Errors: `INVALID_ARGUMENT` for a limit above 20; `INVALID_ARGUMENT` and
-  // `FAILED_PRECONDITION` for the binding metadata, as the service says.
+  // Errors: `INVALID_ARGUMENT` for a limit above 20 or a scope with none of
+  // its fields set; `INVALID_ARGUMENT` and `FAILED_PRECONDITION` for the
+  // binding metadata, as the service says; `UNAVAILABLE` when the memory store
+  // cannot be fetched or read.
   rpc Recall(RecallRequest) returns (RecallResponse);
 
   // Binds a stage of a job, used by `tool job-agent`. The first call for a
@@ -45,8 +47,8 @@ service JobToolsService {
   // steps.
   //
   // Errors: `INVALID_ARGUMENT` for a job id or step that is not one path
-  // component under the `RepoKey` rules; `UNAVAILABLE` when the memory store
-  // cannot be read.
+  // component under the `RepoKey` rules; `FAILED_PRECONDITION` when the job's
+  // record cannot be read; `UNAVAILABLE` when the memory store cannot be read.
   rpc BindStage(BindStageRequest) returns (BindStageResponse);
 
   // Ends a job, used by `tool job-agent --remove`: deletes its record.
