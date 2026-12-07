@@ -111,7 +111,7 @@ The job MCP, `mintswarm-job`, gives one stage of one job the memory tools `save_
 - [`src/errors.ts`](../../mcp/packages/job-mcp/src/errors.ts): the error lines.
 - [`tests/`](../../mcp/packages/job-mcp/tests/): the server's tests against a scripted `JobToolsService`, and the interop test against the Rust stub. Both run in the `job-mcp-interop` gate.
 
-**Launch.** The per-job agent file that `tool job-agent` renders, which is planned ([#1399](https://github.com/mintswarm/mintswarm/issues/1399)), starts it as:
+**Launch.** The per-job agent file that [`tool job-agent`](#tool-job-agent) renders starts it as:
 
 ```sh
 node <main checkout>/build/mcp/job-mcp/index.mjs --job <job id> --step <step> --socket <runner dir>/run/tools.sock
@@ -145,3 +145,14 @@ Each of `--job`, `--step` and `--socket` is required and must not be empty. A mi
 Only a status the daemon sent gives the daemon's lines: Connect for Node marks such an error as a wire error. A connection that fails is told apart by the error on the call's own socket, `ENOENT`, `ECONNREFUSED` or `ENOTSOCK` meaning the runner is not running, so a connection failure never gives the plane line.
 
 **Containment.** The job MCP only connects to a running daemon: it never starts `mintswarm-runner` or any other process. It reads no environment variable and no file, and holds no credential; its only inputs are its three flags and the daemon's answers, and its only connection is the socket.
+
+## tool job-agent
+
+`mintswarm-runner [--work-dir RUNNER_DIR] tool job-agent --worktree DIR --job JOB --stage STAGE`, in [`crates/runner/src/tool/job_agent.rs`](../../crates/runner/src/tool/job_agent.rs), binds one stage of one job and writes the per-job agent that launches the job MCP bound to them. The dogfood session runs it from the main checkout before each stage, and with `--remove` when the job ends.
+
+- **Guard.** `DIR` must be the main working tree of a mintswarm checkout, checked with `lstat`: `DIR/.git` a directory, never a linked worktree's `.git` file or a symbolic link, and `DIR/.mintswarm/dogfood/project-setup.yaml` a regular file. Anywhere else it refuses, calls nothing and writes nothing.
+- **Names.** `JOB` and `STAGE` must each match `[a-z0-9]+(-[a-z0-9]+)*` in full, so no name holds `--` or starts or ends with `-`, and `STAGE` must be a stage of `DIR/.mintswarm/stages/`; the step bound is `STAGE`.
+- **The file.** `DIR/.claude/agents/msw-job-<JOB>--<STAGE>.md`, git-ignored, is the stage's rendering as `tool render-agents` makes it, with its header naming `mintswarm-runner tool job-agent` as the generator and `name: msw-job-<JOB>--<STAGE>`. Its `tools` are the stage's followed by `mcp__mintswarm-job__save_memory` and `mcp__mintswarm-job__recall`, and its `mcpServers` list holds one inline `mintswarm-job` entry, `type: stdio`, that runs the launch line above with absolute paths: `DIR/build/mcp/job-mcp/index.mjs` and `RUNNER_DIR/run/tools.sock`. `tool render-agents`, its `--check` and `tool check sync` leave `msw-job-*.md` files alone, and render-agents refuses a stage named `job-*`.
+- **Order.** It checks the guard, the names and the stage, renders the file and refuses a rendering that would grant any `mcp__mintswarm-session` tool. An identical existing file is kept and a different one refused. Then it calls `BindStage`, writes the file atomically, and prints `pin <pin>` and `wrote <path>` or `kept <path>`. A failed call writes nothing.
+- **Removal.** `--job JOB --remove` calls `EndJob`, then deletes every `msw-job-<JOB>--<step>.md` whose step is a valid name, so another job's files are never matched, and prints `removed <path>` for each. When `EndJob` fails, the files are still deleted and the tool exits 2.
+- **Failures.** Every refusal and failure is one `job-agent: ` line on stderr and exit 2; an absent socket is `job-agent: the runner is not running: <socket>`.
