@@ -17,19 +17,20 @@ use mintswarm_proto::runner::v1::{
     AuthenticateRequest, AuthenticateResponse, BlobPurpose, CancelClaim, CapabilitiesUpdate,
     Checkpoint, CheckpointFile, Claim, ClaimRefusalReason, ClaimRefused, ClaimResult,
     CommitParameters, ConnectRequest, ConnectResponse, Credential, CredentialDenialReason,
-    CredentialPurpose, CredentialRequest, CredentialResponse, Denied, Directive,
+    CredentialFence, CredentialRequest, CredentialResponse, CredentialTarget, Denied, Directive,
     DirectiveDisposition, DirectiveReceipt, EventBatch, Facts, FetchBinding, GateCommand,
     GateResult, GatesParameters, GetBlobHeader, GetBlobRequest, GetBlobResponse, GoAway,
     GoAwayReason, Goodbye, GoodbyeReason, Harness, Heartbeat, HeartbeatAck, HeldAttempt, Hello,
     HelloAccepted, HelloAck, HelloRejected, HelloRejectionStatus, HelloRepository, InputRef,
     KeepRoundKind, KeepRoundParameters, LandingFactsParameters, Lease, LeaseState, LoadSummary,
-    NeedBlobs, NoWork, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, Progress,
-    ProjectRepository, PushBinding, PushParameters, PutBlobHeader, PutBlobRequest, PutBlobResponse,
-    Reauthenticate, Reauthenticated, RecordPut, RegisterRequest, RegisterResponse, Repository,
-    Resend, RunnerEvent, RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob,
-    StageResult, StageStatus, StatBlobsRequest, StatBlobsResponse, StepJob, StepKind,
-    SuspendReason, Telemetry, Usage, Warning, assignment, connect_request, connect_response,
-    credential_request, credential_response, directive, get_blob_response, hello_ack, lease_state,
+    MemoryStoreLocation, MemoryStoreTarget, NeedBlobs, NoWork, OpenPullRequestBinding,
+    PlaneAttemptState, PlaneHeldAttempt, ProbeResult, Progress, ProjectRepository, PushBinding,
+    PushParameters, PutBlobHeader, PutBlobRequest, PutBlobResponse, Reauthenticate,
+    Reauthenticated, RecordPut, RegisterRequest, RegisterResponse, Repository, Resend, RunnerEvent,
+    RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob, StageResult, StageStatus,
+    StatBlobsRequest, StatBlobsResponse, StepJob, StepKind, SuspendReason, Telemetry, Usage,
+    Warning, assignment, connect_request, connect_response, credential_request,
+    credential_response, credential_target, directive, get_blob_response, hello_ack, lease_state,
     probe_result, progress, put_blob_request, runner_event, step_job, usage,
 };
 
@@ -187,6 +188,14 @@ fn register_response() -> RegisterResponse {
         default_tags: Vec::new(),
         audience: "plane".to_owned(),
         repositories: vec![project_repository("app")],
+        memory_store: Some(memory_store()),
+    }
+}
+
+fn memory_store() -> MemoryStoreLocation {
+    MemoryStoreLocation {
+        remote: "git@github.com:o/memory.git".to_owned(),
+        branch: "memory".to_owned(),
     }
 }
 
@@ -494,16 +503,32 @@ fn parameters_path(case: &str) -> String {
     format!("{FIRST}.work.step.parameters.{case}")
 }
 
-fn fetch_request() -> CredentialRequest {
-    CredentialRequest {
-        request_id: "c1".to_owned(),
-        purpose: CredentialPurpose::Fetch.into(),
+fn repo_target(repo_key: &str) -> Option<CredentialTarget> {
+    Some(CredentialTarget {
+        place: Some(credential_target::Place::RepoKey(repo_key.to_owned())),
+    })
+}
+
+fn memory_store_target() -> Option<CredentialTarget> {
+    Some(CredentialTarget {
+        place: Some(credential_target::Place::MemoryStore(MemoryStoreTarget {})),
+    })
+}
+
+fn fence() -> CredentialFence {
+    CredentialFence {
         job_id: "j2".to_owned(),
         attempt_id: "a2".to_owned(),
         lease_epoch: 1,
-        binding: Some(credential_request::Binding::Fetch(FetchBinding {
-            remote: "https://github.com/mintswarm/mintswarm.git".to_owned(),
-        })),
+    }
+}
+
+fn fetch_request() -> CredentialRequest {
+    CredentialRequest {
+        request_id: "c1".to_owned(),
+        target: repo_target("app"),
+        fence: Some(fence()),
+        binding: Some(credential_request::Binding::Fetch(FetchBinding {})),
     }
 }
 
@@ -518,10 +543,31 @@ fn push_binding() -> PushBinding {
 
 fn push_request() -> CredentialRequest {
     CredentialRequest {
-        purpose: CredentialPurpose::Push.into(),
         binding: Some(credential_request::Binding::Push(push_binding())),
         ..fetch_request()
     }
+}
+
+fn open_pull_request_binding() -> OpenPullRequestBinding {
+    OpenPullRequestBinding {
+        head_branch: "mintswarm/467-runner-protos".to_owned(),
+        base_branch: "main".to_owned(),
+        head_commit: commit(),
+    }
+}
+
+fn open_pull_request_request() -> CredentialRequest {
+    CredentialRequest {
+        binding: Some(credential_request::Binding::OpenPullRequest(
+            open_pull_request_binding(),
+        )),
+        ..fetch_request()
+    }
+}
+
+/// A valid request of each intention, all fenced and on a repository.
+fn credential_requests() -> [CredentialRequest; 3] {
+    [fetch_request(), push_request(), open_pull_request_request()]
 }
 
 fn credential() -> CredentialResponse {
@@ -622,6 +668,16 @@ fn every_request() -> Vec<ConnectRequest> {
         request(connect_request::Body::CredentialRequest(fetch_request())),
         request(connect_request::Body::CredentialRequest(push_request())),
         request(connect_request::Body::CredentialRequest(
+            open_pull_request_request(),
+        )),
+        request(connect_request::Body::CredentialRequest(
+            CredentialRequest {
+                target: memory_store_target(),
+                fence: None,
+                ..push_request()
+            },
+        )),
+        request(connect_request::Body::CredentialRequest(
             CredentialRequest {
                 binding: Some(credential_request::Binding::Push(PushBinding {
                     expected_remote_head: None,
@@ -672,6 +728,7 @@ fn accepted_hello() -> HelloAccepted {
         }],
         pending_directives: vec![cancel()],
         repositories: vec![project_repository("app")],
+        memory_store: Some(memory_store()),
     }
 }
 
@@ -1335,6 +1392,14 @@ fn each_envelope_with_a_default_body_case_returns_without_a_panic() {
         }),
         Req::CredentialRequest(CredentialRequest {
             binding: Some(credential_request::Binding::Push(PushBinding::default())),
+            ..CredentialRequest::default()
+        }),
+        Req::CredentialRequest(CredentialRequest {
+            target: Some(CredentialTarget::default()),
+            fence: Some(CredentialFence::default()),
+            binding: Some(credential_request::Binding::OpenPullRequest(
+                OpenPullRequestBinding::default(),
+            )),
             ..CredentialRequest::default()
         }),
     ] {
@@ -2098,63 +2163,214 @@ fn push_with(change: impl FnOnce(&mut PushBinding)) -> CredentialRequest {
 }
 
 #[test]
-fn a_credential_request_is_fenced_and_bound_to_its_purpose() {
-    for valid in [fetch_request(), push_request()] {
+fn a_credential_request_needs_its_id_and_intention() {
+    for valid in credential_requests() {
         let m = CredentialRequest {
             request_id: String::new(),
             ..valid.clone()
         };
         refused_request(m, "request_id", Rule::EmptyId);
         let m = CredentialRequest {
-            purpose: 0,
-            ..valid.clone()
-        };
-        refused_request(m, "purpose", Rule::Unspecified);
-        let m = CredentialRequest {
-            purpose: 9,
-            ..valid.clone()
-        };
-        refused_request(m, "purpose", Rule::UnknownValue { raw: 9 });
-        let m = CredentialRequest {
-            job_id: String::new(),
-            ..valid.clone()
-        };
-        refused_request(m, "job_id", Rule::EmptyId);
-        let m = CredentialRequest {
-            attempt_id: String::new(),
-            ..valid.clone()
-        };
-        refused_request(m, "attempt_id", Rule::EmptyId);
-        let m = CredentialRequest {
-            lease_epoch: 0,
-            ..valid.clone()
-        };
-        refused_request(m, "lease_epoch", Rule::Zero);
-        let m = CredentialRequest {
             binding: None,
             ..valid
         };
         refused_request(m, "binding", Rule::Missing);
     }
-    let m = CredentialRequest {
-        binding: push_request().binding,
-        ..fetch_request()
+}
+
+#[test]
+fn credential_request_without_target_is_missing() {
+    for valid in credential_requests() {
+        let m = CredentialRequest {
+            target: None,
+            ..valid.clone()
+        };
+        refused_request(m, "target", Rule::Missing);
+        let m = CredentialRequest {
+            target: Some(CredentialTarget::default()),
+            ..valid.clone()
+        };
+        refused_request(m, "target.place", Rule::Missing);
+        let m = CredentialRequest {
+            target: repo_target(""),
+            ..valid.clone()
+        };
+        refused_request(m, "target.place.repo_key", Rule::Missing);
+        let m = CredentialRequest {
+            target: repo_target("a/b"),
+            ..valid.clone()
+        };
+        refused_request(m, "target.place.repo_key", Rule::InvalidRepoKey);
+        accepted(request(connect_request::Body::CredentialRequest(
+            CredentialRequest {
+                target: memory_store_target(),
+                ..valid
+            },
+        )));
+    }
+}
+
+#[test]
+fn credential_request_with_a_partial_fence_is_refused() {
+    for valid in credential_requests() {
+        let with_fence = |change: fn(&mut CredentialFence)| {
+            let mut fence = fence();
+            change(&mut fence);
+            CredentialRequest {
+                fence: Some(fence),
+                ..valid.clone()
+            }
+        };
+        refused_request(
+            with_fence(|f| f.job_id.clear()),
+            "fence.job_id",
+            Rule::EmptyId,
+        );
+        refused_request(
+            with_fence(|f| f.attempt_id.clear()),
+            "fence.attempt_id",
+            Rule::EmptyId,
+        );
+        refused_request(
+            with_fence(|f| f.lease_epoch = 0),
+            "fence.lease_epoch",
+            Rule::Zero,
+        );
+        refused_request(
+            CredentialRequest {
+                fence: Some(CredentialFence::default()),
+                ..valid
+            },
+            "fence.job_id",
+            Rule::EmptyId,
+        );
+    }
+}
+
+#[test]
+fn credential_request_without_a_fence_is_accepted() {
+    for valid in credential_requests() {
+        for target in [repo_target("app"), memory_store_target()] {
+            accepted(request(connect_request::Body::CredentialRequest(
+                CredentialRequest {
+                    target,
+                    fence: None,
+                    ..valid.clone()
+                },
+            )));
+        }
+    }
+}
+
+/// An open-pull-request request with its binding changed by `change`.
+fn open_pull_request_with(change: impl FnOnce(&mut OpenPullRequestBinding)) -> CredentialRequest {
+    let mut binding = open_pull_request_binding();
+    change(&mut binding);
+    CredentialRequest {
+        binding: Some(credential_request::Binding::OpenPullRequest(binding)),
+        ..open_pull_request_request()
+    }
+}
+
+#[test]
+fn open_pull_request_needs_branches_and_a_full_commit() {
+    let path = "binding.open_pull_request";
+    refused_request(
+        open_pull_request_with(|b| b.head_branch.clear()),
+        &format!("{path}.head_branch"),
+        Rule::Missing,
+    );
+    refused_request(
+        open_pull_request_with(|b| b.base_branch.clear()),
+        &format!("{path}.base_branch"),
+        Rule::Missing,
+    );
+    refused_request(
+        open_pull_request_with(|b| b.head_branch = "a..b".to_owned()),
+        &format!("{path}.head_branch"),
+        Rule::InvalidBranch,
+    );
+    refused_request(
+        open_pull_request_with(|b| b.base_branch = "a..b".to_owned()),
+        &format!("{path}.base_branch"),
+        Rule::InvalidBranch,
+    );
+    for bad in [
+        String::new(),
+        "9a9a9a9".to_owned(),
+        "0".repeat(40),
+        "9A".repeat(20),
+    ] {
+        refused_request(
+            open_pull_request_with(move |b| b.head_commit = bad),
+            &format!("{path}.head_commit"),
+            Rule::MalformedCommit,
+        );
+    }
+    for good in ["9a".repeat(20), "9a".repeat(32)] {
+        accepted(request(connect_request::Body::CredentialRequest(
+            open_pull_request_with(move |b| b.head_commit = good),
+        )));
+    }
+}
+
+#[test]
+fn memory_store_location_is_checked_when_present() {
+    let register = "mintswarm.runner.v1.RegisterResponse";
+    let ack = |accepted: HelloAccepted| {
+        response(connect_response::Body::HelloAck(HelloAck {
+            result: Some(hello_ack::Result::Accepted(accepted)),
+        }))
     };
-    refused_request(m, "binding.push", Rule::CaseMismatch);
-    let m = CredentialRequest {
-        binding: fetch_request().binding,
-        ..push_request()
-    };
-    refused_request(m, "binding.fetch", Rule::CaseMismatch);
+    let path = "body.hello_ack.result.accepted.memory_store";
+    for location in [Some(memory_store()), None] {
+        accepted(RegisterResponse {
+            memory_store: location.clone(),
+            ..register_response()
+        });
+        accepted(ack(HelloAccepted {
+            memory_store: location,
+            ..accepted_hello()
+        }));
+    }
+    type Case = (fn(&mut MemoryStoreLocation), &'static str, Rule);
+    let cases: [Case; 3] = [
+        (|m| m.remote.clear(), "remote", Rule::Missing),
+        (|m| m.branch.clear(), "branch", Rule::Missing),
+        (
+            |m| m.branch = "a..b".to_owned(),
+            "branch",
+            Rule::InvalidBranch,
+        ),
+    ];
+    for (change, field, rule) in cases {
+        let mut location = memory_store();
+        change(&mut location);
+        refused(
+            RegisterResponse {
+                memory_store: Some(location.clone()),
+                ..register_response()
+            }
+            .receive(),
+            register,
+            &format!("memory_store.{field}"),
+            rule.clone(),
+        );
+        refused(
+            ack(HelloAccepted {
+                memory_store: Some(location),
+                ..accepted_hello()
+            })
+            .receive(),
+            RESPONSE,
+            &format!("{path}.{field}"),
+            rule,
+        );
+    }
 }
 
 #[test]
 fn a_credential_binding_needs_its_fields() {
-    let m = CredentialRequest {
-        binding: Some(credential_request::Binding::Fetch(FetchBinding::default())),
-        ..fetch_request()
-    };
-    refused_request(m, "binding.fetch.remote", Rule::Missing);
     refused_request(
         push_with(|b| b.branch.clear()),
         "binding.push.branch",
@@ -2288,12 +2504,22 @@ fn the_default_instance_of_each_new_checked_case_is_refused() {
     for body in [
         CredentialRequest::default(),
         CredentialRequest {
-            binding: Some(credential_request::Binding::Fetch(FetchBinding::default())),
+            target: Some(CredentialTarget::default()),
+            ..fetch_request()
+        },
+        CredentialRequest {
+            fence: Some(CredentialFence::default()),
             ..fetch_request()
         },
         CredentialRequest {
             binding: Some(credential_request::Binding::Push(PushBinding::default())),
             ..push_request()
+        },
+        CredentialRequest {
+            binding: Some(credential_request::Binding::OpenPullRequest(
+                OpenPullRequestBinding::default(),
+            )),
+            ..open_pull_request_request()
         },
     ] {
         refused_field(

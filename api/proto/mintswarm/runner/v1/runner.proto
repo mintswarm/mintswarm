@@ -108,6 +108,8 @@ message RegisterResponse {
   string audience = 4;
   // Every repository of the project, each with its work branch; never empty.
   repeated ProjectRepository repositories = 5;
+  // Where the project's memory store lives; unset when the project has none.
+  MemoryStoreLocation memory_store = 6;
 }
 
 // The access-token exchange's request, with RFC 7523's names (design §9.2).
