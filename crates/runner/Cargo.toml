@@ -10,6 +10,9 @@ default-run = "mintswarm-runner"
 base64 = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 fastembed = { workspace = true }
+# The Unix socket client of the job tools service in `tool job-agent` and `tests/daemon.rs`:
+# tonic's connector over a `tokio::net::UnixStream`.
+hyper-util = { workspace = true }
 flate2 = { workspace = true }
 mintswarm-config = { path = "../config" }
 mintswarm-domain = { path = "../domain" }
@@ -39,6 +42,8 @@ tokio = { workspace = true, features = ["rt", "time", "net", "sync", "macros", "
 tokio-stream = { workspace = true }
 tonic = { workspace = true }
 toml = { workspace = true }
+# The connector of `tool job-agent`'s job tools socket client, as `hyper-util` above.
+tower = { workspace = true }
 tracing = { workspace = true }
 unicase = { workspace = true }
 unicode-normalization = { workspace = true }
@@ -58,10 +63,6 @@ mintswarm-github = { path = "../github", features = ["test-fixtures"] }
 # The saved landing pages, for `tests/landing_facts.rs`.
 mintswarm-rules = { path = "../rules", features = ["test-fixtures"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
-# The Unix socket client of the job tools service in `tests/daemon.rs`: tonic's connector over a
-# `tokio::net::UnixStream`.
-hyper-util = { workspace = true }
-tower = { workspace = true }
 
 [lints]
 workspace = true

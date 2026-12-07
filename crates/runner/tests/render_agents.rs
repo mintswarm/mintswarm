@@ -336,6 +336,38 @@ fn source_errors_exit_2_with_one_stderr_line() {
 }
 
 #[test]
+fn per_job_agents_are_neither_removed_nor_reported() {
+    const JOB_AGENT: &str = ".claude/agents/msw-job-x--plan.md";
+    let tree = Tree::new();
+    tree.write(JOB_AGENT, "a per-job agent\n");
+    let output = tree.written();
+    assert_eq!(
+        stdout(&output),
+        "wrote .claude/agents/msw-plan.md\n\
+         wrote .claude/agents/msw-review.md\n"
+    );
+    assert_eq!(tree.read(JOB_AGENT), "a per-job agent\n");
+    let output = tree.run(&["--check"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    assert_eq!(stdout(&output), "");
+    assert_eq!(stderr(&output), "");
+}
+
+#[test]
+fn a_stage_named_job_is_refused() {
+    for args in [&[][..], &["--check"]] {
+        let tree = Tree::new();
+        tree.write(
+            ".mintswarm/stages/job-x.md",
+            &REVIEW.replace("review", "job-x"),
+        );
+        let output = tree.run(args);
+        assert_unusable(&output, "render-agents: .mintswarm/stages/job-x.md: ");
+        assert!(!tree.exists(".claude"), "nothing is written");
+    }
+}
+
+#[test]
 fn bad_arguments_exit_2() {
     let tree = Tree::new();
     for args in [

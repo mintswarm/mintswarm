@@ -27,7 +27,8 @@
 //!   `<stage-dir>/fragments/<f>.md` joined with ` and `, and `<stage-dir>` is the argument as
 //!   given (the working directory stripped when it lies under it); an agent differs from the
 //!   rendering made with its generator, at the line the finding names; or the agents name
-//!   different generators;
+//!   different generators. The per-job `msw-job-*.md` agents of `tool job-agent` are not
+//!   checked;
 //! - `sources:` a file under `--runner-sources`, at any depth, holds the phrase that implements
 //!   one of the tracker traits `Reactions`, `Collaborators` or `Merges` (design §13 P4); the
 //!   finding gives the path relative to the directory and the trait. The directory holding no
@@ -43,7 +44,8 @@
 //!
 //! - `agents generator <generator>`, once, when every agent names the same one;
 //! - `data fence <path> <info string>`, one per fenced block whose info string's first word is
-//!   `json` or `yaml`, in a stage (`README.md` aside), then a fragment, then an `msw-*.md` agent,
+//!   `json` or `yaml`, in a stage (`README.md` aside), then a fragment, then an `msw-*.md` agent
+//!   (`msw-job-*.md` aside),
 //!   each tree in name order and each file in document order. A block inside a fence whose first
 //!   word is `markdown` counts too; a block inside any other fence does not. `<path>` is the
 //!   directory argument as given (the working directory stripped when it lies under it) joined
@@ -72,8 +74,8 @@ use mintswarm_rules::output::{CONTENT_RULE, EXPECTED_RULE, RULES};
 
 use super::{file_flags, read};
 use crate::harness::claude::{
-    AGENT_PREFIX, FRAGMENTS, HEADER_BY, HEADER_END, HEADER_START, STAGE_README, claude_agent,
-    first_difference, markdown_files, sources, spliced,
+    AGENT_PREFIX, FRAGMENTS, HEADER_BY, HEADER_END, HEADER_START, JOB_AGENT_PREFIX, STAGE_README,
+    claude_agent, first_difference, markdown_files, sources, spliced,
 };
 use crate::harness::render::{Frontmatter, parse};
 
@@ -210,7 +212,7 @@ fn check(argv: &[OsString], cwd: &Path) -> Result<Report, Unusable> {
     let agents: Vec<String> = markdown_files(&agents_dir, false)
         .map_err(|error| cannot_read(&agents_dir, &error))?
         .into_iter()
-        .filter(|file| file.starts_with(AGENT_PREFIX))
+        .filter(|file| stage_agent(file))
         .collect();
     let agents_given = agents_dir.strip_prefix(cwd).unwrap_or(&agents_dir);
     data_fences(&agents_dir, agents_given, &agents, &mut report)?;
@@ -246,6 +248,12 @@ fn quoted_rules(bytes: &[u8], path: &Path, report: &mut Report) {
             ));
         }
     }
+}
+
+/// Whether the agent file `file` is a stage's agent: an `msw-*.md` file that is not a per-job
+/// `msw-job-*.md` agent of `tool job-agent`.
+fn stage_agent(file: &str) -> bool {
+    file.starts_with(AGENT_PREFIX) && !file.starts_with(JOB_AGENT_PREFIX)
 }
 
 fn cannot_read(path: &Path, error: &std::io::Error) -> Unusable {
@@ -305,6 +313,7 @@ fn rendering(
         markdown_files(agents_dir, false).map_err(|error| cannot_read(agents_dir, &error))?;
     let agent_stages: BTreeSet<&str> = agent_files
         .iter()
+        .filter(|file| stage_agent(file))
         .filter_map(|file| file.strip_prefix(AGENT_PREFIX)?.strip_suffix(".md"))
         .collect();
     let mut generators: BTreeSet<String> = BTreeSet::new();
