@@ -809,11 +809,12 @@ terms:
 
   - term: "runner directory"
     definition: >-
-      The directory a runner is joined and run in, which holds its runner.yaml, its store, its
-      service file and its project's tracker corpus, and nothing else. A runner serves one
-      project, so runners for several projects are separate runner directories.
+      The directory a runner is joined and run in. It holds the runner's runner.yaml, its store,
+      its service file, its project's tracker corpus and its run/ directory, with the job tools
+      service's socket and the job records, and nothing else. A runner serves one project, so
+      runners for several projects are separate runner directories.
     kind: "project"
-    see: ["runner", "project", "tracker corpus"]
+    see: ["runner", "project", "tracker corpus", "job tools service", "job record"]
     refs: ["crates/runner/src/runner_dir.rs"]
 
   - term: "assessment envelope"
@@ -948,3 +949,49 @@ terms:
     kind: "domain"
     not: ["session plugin"]
     refs: ["https://github.com/mintswarm/mintswarm/issues/418"]
+
+  - term: "job MCP"
+    definition: >-
+      The MCP server that gives a stage agent the runner's stage-agent tools, such as
+      save_memory and recall, for one job. Its launch configuration binds it to that job and the
+      stage's step, and it calls the runner's job tools service without ever starting the
+      runner.
+    kind: "project"
+    see: ["job tools service", "runner", "job"]
+    not: ["session MCP"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/1106"]
+
+  - term: "job tools service"
+    definition: >-
+      The runner's local gRPC service on run/tools.sock in its runner directory, through which
+      the job MCP and the session MCP save and recall memories for the job and step named in
+      each call's metadata, or for no job, and tool job-agent binds and ends each job's stages.
+    kind: "project"
+    see: ["job MCP", "session MCP", "runner directory", "memory pin", "job record"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/1106", "api/proto/mintswarm/runner/local/v1/job_tools.proto"]
+    symbols: ["JobToolsService"]
+
+  - term: "job record"
+    definition: >-
+      The file run/jobs/<job id>.json in a runner directory, holding a job's memory pin and the
+      steps bound for it, from the job's first stage binding until the job ends.
+    kind: "project"
+    see: ["job tools service", "memory pin", "runner directory"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/1106"]
+
+  - term: "memory pin"
+    definition: >-
+      The memory store revision a job is pinned to by its first stage binding. Every memory the
+      job recalls is read at it.
+    kind: "project"
+    see: ["memory store", "memory", "recall", "job record"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/694"]
+
+  - term: "recall"
+    definition: >-
+      A search of the memory store at a job's memory pin, or at the store's head when no job is
+      bound. It returns each matching memory with its path, title, applies_when, scope, full
+      text and sha256.
+    kind: "project"
+    see: ["memory", "memory pin", "job MCP"]
+    refs: ["crates/runner/src/memory/recall.rs"]
