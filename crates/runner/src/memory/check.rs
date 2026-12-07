@@ -284,14 +284,15 @@ fn is_drive_path(bytes: &[u8]) -> bool {
 fn has_absolute_path(text: &str) -> bool {
     let bytes = text.as_bytes();
     (0..bytes.len()).any(|at| {
-        if !path_may_start(bytes, at) {
+        // Every path shape starts with an ASCII byte, which is always a character boundary.
+        if !bytes[at].is_ascii() || !path_may_start(text, at) {
             return false;
         }
         let rest = &bytes[at..];
         match rest {
             [b'~', b'/', next, ..] => is_name_byte(*next),
             [b'/', b'/', next, ..] if at > 0 && bytes[at - 1] == b':' && *next != b'/' => {
-                is_file_scheme(bytes, at - 1)
+                is_file_scheme(text, at - 1)
             }
             [b'/', ..] if at > 0 && bytes[at - 1] == b'<' && is_closing_tag(&rest[1..]) => false,
             [b'/', ..] => {
@@ -304,25 +305,32 @@ fn has_absolute_path(text: &str) -> bool {
     })
 }
 
-/// Whether a path may start at `at` in `bytes`: at the start, or after a byte that cannot be part
-/// of a name, a glob or a relative path, that is anything but an ASCII letter, digit, `_`, `.`,
-/// `-`, `/`, `*` or a byte of a non-ASCII character. So `and/or`, `2026/12/07`, `./x`,
-/// `crates/**/tests` and `café/menu` hold no absolute path, while `HOME:/Users`, `2>/home` and
-/// `x;/home` do.
-fn path_may_start(bytes: &[u8], at: usize) -> bool {
-    at == 0 || {
-        let before = bytes[at - 1];
-        !(is_name_byte(before) || matches!(before, b'/' | b'*'))
+/// Whether a path may start at `at`, a character boundary of `text`: at the start, or after a
+/// character that cannot be part of a name or a relative path. Part of one are an alphanumeric
+/// character (`char::is_alphanumeric`, so `é` but not `“`, `—` or a non-breaking space), `_`,
+/// `.`, `-`, `/`, and a run of `*` that follows `/`, as in a glob. So `and/or`, `2026/12/07`,
+/// `./x`, `crates/**/tests` and `café/menu` hold no absolute path, while `HOME:/Users`,
+/// `2>/home`, `“/Users`, `*/Users` and `**/tests` do.
+fn path_may_start(text: &str, at: usize) -> bool {
+    let before = &text[..at];
+    let Some(last) = before.chars().next_back() else {
+        return true;
+    };
+    if last == '*' {
+        let stars = before.trim_end_matches('*');
+        return !stars.ends_with('/');
     }
+    !(last.is_alphanumeric() || matches!(last, '_' | '.' | '-' | '/'))
 }
 
-/// Whether the `:` at `colon` in `bytes` ends the scheme `file`, in any case, which itself starts
+/// Whether the `:` at `colon` in `text` ends the scheme `file`, in any case, which itself starts
 /// where a path may start.
-fn is_file_scheme(bytes: &[u8], colon: usize) -> bool {
+fn is_file_scheme(text: &str, colon: usize) -> bool {
     const FILE: &[u8] = b"file";
+    let bytes = text.as_bytes();
     colon >= FILE.len()
         && bytes[colon - FILE.len()..colon].eq_ignore_ascii_case(FILE)
-        && path_may_start(bytes, colon - FILE.len())
+        && path_may_start(text, colon - FILE.len())
 }
 
 /// Whether `after_slash`, the bytes after the `/` of a `</`, goes on with a tag name of ASCII
