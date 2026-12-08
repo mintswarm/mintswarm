@@ -14,9 +14,9 @@ use std::time::Duration;
 
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::{
-    Clock, DeviceAuthorisation, DevicePoll, GitHubUser, GrantRevocation, NEVER_EXPIRES,
-    OwnMembership, PollSleep, REFRESH_TIMEOUT, RetryPolicy, SecretBytes, Token, UserTokenClient,
-    UserTokenError, UserTokens,
+    Clock, DeviceAuthorisation, DevicePoll, Exhausted, Failure, GitHubUser, GrantRevocation,
+    NEVER_EXPIRES, OwnMembership, PollSleep, REFRESH_TIMEOUT, RetryPolicy, SecretBytes, Token,
+    UserTokenClient, UserTokenError, UserTokens,
 };
 use support::{Capture, Request, Responder};
 use tokio::net::TcpListener;
@@ -557,15 +557,14 @@ async fn stalled_refresh_times_out() {
     assert!(matches!(error, UserTokenError::Timeout { .. }), "{error:?}");
 }
 
-#[tokio::test]
-async fn refresh_timeout_defaults_to_ten_seconds() {
+#[test]
+fn refresh_timeout_defaults_to_ten_seconds() {
     assert_eq!(REFRESH_TIMEOUT, Duration::from_secs(10));
     let client =
         UserTokenClient::new("http://127.0.0.1:9", "http://127.0.0.1:9", CLIENT_ID).unwrap();
-    assert!(
-        format!("{client:?}").contains("refresh_timeout: 10s"),
-        "{client:?}"
-    );
+    assert_eq!(client.refresh_timeout(), REFRESH_TIMEOUT);
+    let shorter = client.with_refresh_timeout(Duration::from_millis(200));
+    assert_eq!(shorter.refresh_timeout(), Duration::from_millis(200));
 }
 
 #[tokio::test]
@@ -663,6 +662,7 @@ async fn revoke_grant_uses_client_credentials() {
     responder.reply(204, "");
     responder.reply(404, r#"{"message":"Not Found"}"#);
     responder.reply(401, r#"{"message":"Bad credentials"}"#);
+    responder.reply(422, r#"{"message":"Validation Failed"}"#);
     assert_eq!(
         client.revoke_grant(&access).await.unwrap(),
         GrantRevocation::Revoked
@@ -676,8 +676,13 @@ async fn revoke_grant_uses_client_credentials() {
         matches!(error, UserTokenError::IncorrectClientCredentials),
         "{error:?}"
     );
+    let error = client.revoke_grant(&access).await.unwrap_err();
+    assert!(
+        matches!(error, UserTokenError::ValidationFailed { .. }),
+        "{error:?}"
+    );
     let requests = responder.requests();
-    assert_eq!(requests.len(), 3, "each revocation is sent once");
+    assert_eq!(requests.len(), 4, "each revocation is sent once");
     for request in &requests {
         assert_eq!(request.method, "DELETE");
         assert_eq!(request.path, format!("/applications/{CLIENT_ID}/grant"));
@@ -776,6 +781,14 @@ async fn no_output_shows_a_secret() {
             endpoint: endpoint(),
             status: 500,
         },
+        UserTokenError::ValidationFailed {
+            endpoint: endpoint(),
+        },
+        UserTokenError::Exhausted(Exhausted {
+            endpoint: "GET /user".to_owned(),
+            attempts: 2,
+            last: Failure::Timeout,
+        }),
     ];
     for error in &errors {
         assert_debug_hidden(error);

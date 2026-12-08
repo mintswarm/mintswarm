@@ -47,6 +47,8 @@ const DEVICE_CODE_PATH: &str = "/login/device/code";
 const ACCESS_TOKEN_PATH: &str = "/login/oauth/access_token";
 /// The `grant_type` of a device-flow poll.
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+/// The polling interval when GitHub names none: the device flow's documented minimum.
+const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
 /// What a `slow_down` adds to the polling interval when GitHub names none.
 const SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
 /// The longest OAuth error code kept in [`UserTokenError::Refused`].
@@ -218,6 +220,13 @@ pub enum UserTokenError {
         /// The method and path.
         endpoint: String,
     },
+    /// GitHub refused the request as invalid (422), as it documents for a grant revocation that
+    /// fails validation.
+    #[error("{endpoint}: validation failed")]
+    ValidationFailed {
+        /// The method and path.
+        endpoint: String,
+    },
     /// The code exchange or the grant revocation needs the client secret, and the client has
     /// none; nothing was sent.
     #[error("the client has no client secret")]
@@ -337,6 +346,11 @@ impl UserTokenClient {
         &self.client_id
     }
 
+    /// How long a refresh may take before it fails as [`UserTokenError::Timeout`].
+    pub fn refresh_timeout(&self) -> Duration {
+        self.refresh_timeout
+    }
+
     /// Starts a device flow with the client id alone.
     pub async fn start_device(&self) -> Result<DeviceAuthorisation, UserTokenError> {
         let endpoint = format!("POST {DEVICE_CODE_PATH}");
@@ -364,7 +378,7 @@ impl UserTokenClient {
             device_code: Token::new(device_code, expires_at),
             user_code,
             verification_uri,
-            interval: Duration::from_secs(number("interval").unwrap_or(SLOW_DOWN_STEP.as_secs())),
+            interval: number("interval").map_or(DEFAULT_INTERVAL, Duration::from_secs),
             expires_at,
         })
     }
@@ -554,6 +568,7 @@ impl UserTokenClient {
             StatusCode::NO_CONTENT => Ok(GrantRevocation::Revoked),
             StatusCode::NOT_FOUND => Ok(GrantRevocation::NotFound),
             StatusCode::UNAUTHORIZED => Err(UserTokenError::IncorrectClientCredentials),
+            StatusCode::UNPROCESSABLE_ENTITY => Err(UserTokenError::ValidationFailed { endpoint }),
             _ => Err(unexpected(&endpoint, status)),
         }
     }
