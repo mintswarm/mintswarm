@@ -10,5 +10,10 @@ Before anything else runs on it, everyone who opened it, authored its commits or
 {% endfor %}
 {% for s in status.signers if s.state == "unresolved" %}
 
+{% if s.roles %}
 {{ s.identity }} {{ ("is " ~ s.reason) if s.reason is defined else "resolves to no account" }}, so it cannot sign. Re-author the commit, or rewrite its Co-authored-by trailer, with the e-mail address of a GitHub account, such as its noreply address, or ask a maintainer for help.
+{% else %}
+{{ s.identity }}: {{ s.reason if s.reason is defined else "the check could not read this pull request in full" }}.
+A maintainer has to look at it.
+{% endif %}
 {% endfor %}

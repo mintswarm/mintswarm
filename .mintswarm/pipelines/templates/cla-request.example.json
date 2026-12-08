@@ -45,6 +45,12 @@
       "roles": ["co_author"],
       "state": "exempt",
       "reason": "a co-author trailer whose e-mail is under exempt.trailers"
+    },
+    {
+      "identity": "more than 250 commits",
+      "roles": [],
+      "state": "unresolved",
+      "reason": "the pull request has 300 commits and only the first 250 are listed"
     }
   ]
 }
