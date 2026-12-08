@@ -5,8 +5,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::pipeline::{
-    Action, ActionImpl, Agent, CustomKind, FileRef, InputDecl, KindFormat, Kinds, Name, ParamDecl,
-    ParamValue, WorkState,
+    Action, ActionImpl, Agent, CustomKind, FileRef, InputDecl, KindFormat, Kinds, Name, Outcome,
+    ParamDecl, ParamValue, WorkState,
 };
 use crate::projection::LifecycleState;
 
@@ -141,7 +141,10 @@ fn document_examples_deserialise() {
     }));
     assert_eq!(
         merge_triage.outcomes,
-        vec![name("clean"), name("investigate")]
+        vec![
+            Outcome::parse("clean").unwrap(),
+            Outcome::parse("investigate").unwrap()
+        ]
     );
 
     let implement_stage: Action = read(json!({
@@ -238,6 +241,21 @@ fn impl_kinds() {
         json!({ "kind": "command", "argv": [], "exit_codes": {} }),
     ));
     refused::<Action>(json!({}));
+}
+
+#[test]
+fn default_is_never_an_outcome() {
+    refused::<Outcome>(json!("default"));
+    refused::<Action>(json!({
+        "impl": { "kind": "agent", "agent": "a" },
+        "outcomes": ["pass", "default"],
+    }));
+    refused::<Action>(json!({
+        "impl": { "kind": "command", "argv": ["make"], "exit_codes": { "0": "default" } },
+    }));
+    let schema = schemars::schema_for!(Outcome).to_value();
+    let excluded = schema["not"]["enum"].as_array().unwrap();
+    assert!(excluded.contains(&json!("default")));
 }
 
 #[test]

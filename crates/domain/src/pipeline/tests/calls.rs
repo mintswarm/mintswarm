@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::pipeline::{
     Action, CallSite, Chain, ChainEntry, CustomKind, Duration, DurationUnit, InputBinding,
-    InputDecl, Name, OutputDecl, Reset, RoundsEntry, StatusKey, TimeoutStep,
+    InputDecl, Name, Outcome, OutputDecl, Reset, RoundsEntry, StatusKey, TimeoutStep,
 };
 
 fn read<T: DeserializeOwned>(value: Value) -> T {
@@ -150,7 +150,7 @@ fn control_expressions_are_not_calls() {
             ChainEntry::Rematch,
             ChainEntry::Restart(name("write_plan")),
             ChainEntry::SkipTo(name("publish")),
-            ChainEntry::Exit(name("cannot_plan")),
+            ChainEntry::Exit(Outcome::parse("cannot_plan").unwrap()),
             ChainEntry::Reset(Reset {
                 call: name("write_code"),
                 rounds: name("run_gates"),
@@ -186,6 +186,7 @@ fn malformed_positions_refused() {
     refused::<ChainEntry>(json!({}));
     refused::<ChainEntry>(json!("Bad"));
     refused::<ChainEntry>(json!({ "parallel": [] }));
+    refused::<ChainEntry>(json!({ "exit": "default" }));
 
     // A call site carrying both timeout forms, and a reserved `as:` name.
     refused::<CallSite>(json!({

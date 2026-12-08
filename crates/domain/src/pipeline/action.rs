@@ -13,7 +13,7 @@ use super::FormError;
 use super::call::{CallSite, Chain};
 use super::interpolation::Interpolated;
 use super::refs::{ArtefactRef, FileRef, ParamValue};
-use super::scalar::{ExitCodes, Name};
+use super::scalar::{ExitCodes, Name, Outcome};
 use crate::projection::LifecycleState;
 
 /// An outcome map: each outcome's chain; `default` routes every outcome not listed.
@@ -47,7 +47,7 @@ pub struct Action {
     pub outputs: BTreeMap<Name, OutputDecl>,
     /// The outcomes it returns.
     #[serde(default)]
-    pub outcomes: Vec<Name>,
+    pub outcomes: Vec<Outcome>,
     /// Its load-time parameters.
     #[serde(default)]
     pub params: BTreeMap<Name, ParamDecl>,

@@ -84,6 +84,65 @@ impl JsonSchema for Name {
     }
 }
 
+/// An outcome: a [`Name`] other than `default`, which is a routing key and never an outcome.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Outcome(Name);
+
+impl Outcome {
+    /// Parses an outcome, refusing what [`Name::parse`] refuses and `default`.
+    pub fn parse(text: &str) -> Result<Outcome, FormError> {
+        let name = Name::parse(text)?;
+        if name.as_str() == "default" {
+            return Err(FormError::new(
+                "outcome",
+                text,
+                "`default` is a routing key and never an outcome",
+            ));
+        }
+        Ok(Outcome(name))
+    }
+
+    /// The schema `pattern`.
+    pub fn pattern() -> String {
+        Name::pattern()
+    }
+
+    /// The outcome as written.
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// The outcome as a name.
+    pub fn name(&self) -> &Name {
+        &self.0
+    }
+}
+
+impl fmt::Display for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+string_form!(Outcome, custom_schema);
+
+impl JsonSchema for Outcome {
+    fn schema_name() -> Cow<'static, str> {
+        "Outcome".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let not_outcomes: Vec<&str> = NOT_NAMES.iter().copied().chain(["default"]).collect();
+        json_schema!({
+            "type": "string",
+            "pattern": Outcome::pattern(),
+            "not": { "enum": not_outcomes },
+            "description": "An outcome: a name other than `default`, which is a routing key.",
+        })
+    }
+}
+
 /// A duration's unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DurationUnit {
@@ -199,7 +258,7 @@ string_form!(
 /// listed gives the status `failed`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
-pub struct ExitCodes(pub BTreeMap<ExitCode, Name>);
+pub struct ExitCodes(pub BTreeMap<ExitCode, Outcome>);
 
 impl JsonSchema for ExitCodes {
     fn schema_name() -> Cow<'static, str> {
@@ -207,7 +266,7 @@ impl JsonSchema for ExitCodes {
     }
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let outcome = generator.subschema_for::<Name>();
+        let outcome = generator.subschema_for::<Outcome>();
         json_schema!({
             "type": "object",
             "propertyNames": { "pattern": ExitCode::pattern() },

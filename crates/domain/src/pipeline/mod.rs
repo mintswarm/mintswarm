@@ -115,7 +115,7 @@ pub use refs::{
     ArtefactRef, CallPath, CrossRunRef, FileRef, InputBinding, LocalRef, PackRef, ParamRef,
     ParamValue, Provider, SequenceInput,
 };
-pub use scalar::{Duration, DurationUnit, ExitCode, ExitCodes, Name, name_core};
+pub use scalar::{Duration, DurationUnit, ExitCode, ExitCodes, Name, Outcome, name_core};
 
 #[cfg(test)]
 mod tests;

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use crate::pipeline::{
     ArtefactRef, CallPath, CallSite, CrossRunRef, Duration, DurationUnit, ExitCode, ExitCodes,
-    FileRef, InputBinding, Interpolated, LocalRef, Name, PackRef, ParamRef, ParamValue,
+    FileRef, InputBinding, Interpolated, LocalRef, Name, Outcome, PackRef, ParamRef, ParamValue,
     PlaceholderRef, Provider, Segment, SequenceInput,
 };
 
@@ -209,7 +209,10 @@ fn exit_code_parses() {
     assert_eq!(read::<ExitCode>(json!("0")), ExitCode(0));
     assert_eq!(read::<ExitCode>(json!("255")), ExitCode(255));
     let codes: ExitCodes = read(json!({ "0": "pass", "1": "fail" }));
-    assert_eq!(codes.0.get(&ExitCode(1)), Some(&name("fail")));
+    assert_eq!(
+        codes.0.get(&ExitCode(1)),
+        Some(&Outcome::parse("fail").unwrap())
+    );
 }
 
 #[test]
@@ -218,6 +221,7 @@ fn exit_code_malformed_refused() {
         refused::<ExitCode>(json!(bad));
     }
     refused::<ExitCodes>(json!({ "01": "pass" }));
+    refused::<ExitCodes>(json!({ "0": "default" }));
 }
 
 #[test]

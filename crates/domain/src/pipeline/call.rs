@@ -11,7 +11,7 @@ use serde::{Deserialize, Deserializer};
 use super::FormError;
 use super::action::{OutcomeMap, StatusMap};
 use super::refs::{InputBinding, ParamValue};
-use super::scalar::{Duration, NOT_NAMES, Name};
+use super::scalar::{Duration, NOT_NAMES, Name, Outcome};
 
 /// The reserved words: never an action name or an `as:` name. `default` is a routing key.
 pub const RESERVED: [&str; 9] = [
@@ -109,7 +109,7 @@ struct EntryFields {
     #[serde(default)]
     skip_to: Option<Name>,
     #[serde(default)]
-    exit: Option<Name>,
+    exit: Option<Outcome>,
     #[serde(default)]
     reset: Option<Reset>,
     #[serde(default)]
@@ -250,7 +250,7 @@ pub enum ChainEntry {
     /// `{ skip_to: <call> }`.
     SkipTo(Name),
     /// `{ exit: <outcome> }`.
-    Exit(Name),
+    Exit(Outcome),
     /// `{ reset: { call, rounds } }`, a state action.
     Reset(Reset),
 }
@@ -335,6 +335,7 @@ impl JsonSchema for ChainEntry {
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let name = generator.subschema_for::<Name>();
         let call_site = generator.subschema_for::<CallSite>();
+        let outcome = generator.subschema_for::<Outcome>();
         let reset = generator.subschema_for::<Reset>();
         let not_calls: Vec<&str> = NOT_NAMES.iter().chain(RESERVED.iter()).copied().collect();
         let one_key = |key: &str, value: &Schema| {
@@ -353,7 +354,7 @@ impl JsonSchema for ChainEntry {
                 call_site,
                 one_key("restart", &name),
                 one_key("skip_to", &name),
-                one_key("exit", &name),
+                one_key("exit", &outcome),
                 one_key("reset", &reset),
             ],
         })
