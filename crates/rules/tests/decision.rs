@@ -5,18 +5,20 @@
 use std::fs;
 use std::path::Path;
 
+use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::corpus::KNOWN_MARKERS;
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::records::{Decision, Json, MaintainerDecision};
 use mintswarm_domain::tracker::{CheckState, Login, Review};
-use mintswarm_rules::command::{self, Command, Hint, PackageKind};
+use mintswarm_rules::binding::digest;
+use mintswarm_rules::command::{self, BindingEntry, Command, Hint, PackageKind};
 use mintswarm_rules::json::{self, Style};
 use mintswarm_rules::markdown::scan_fences;
 use mintswarm_rules::render::commands;
 use mintswarm_rules::render::decision::{
-    ArtifactDecision, Marker, PENDING_DECISION, Record, Ruling, agrees, answer_of, decide_artifact,
-    decide_shadow, help, hint, merge_ready, merge_refused, pr_hint, read, record, refusal,
-    set_back, shadow_line,
+    ArtifactDecision, Bound, Marker, PENDING_DECISION, Record, Ruling, agrees, answer_of, bound,
+    decide_artifact, decide_shadow, help, hint, merge_ready, merge_refused, pr_hint, read, record,
+    refusal, set_back, shadow_line,
 };
 use serde_json::Value;
 
@@ -42,8 +44,30 @@ fn decision_record(kind: PackageKind, ruling: Ruling, answer: Option<u64>, note:
         time: "2026-11-26T10:00:00Z",
         package_url: "https://github.com/o/r/issues/5#issuecomment-77",
         sha256: SHA256,
+        entries: &[],
         note,
     })
+}
+
+/// A binding list whose main entry, the plan, binds [`SHA256`].
+fn entries() -> Vec<BindingEntry> {
+    vec![
+        BindingEntry {
+            kind: ArtefactKind::Plan,
+            sha256: SHA256.to_owned(),
+            number: 2,
+        },
+        BindingEntry {
+            kind: ArtefactKind::Analysis,
+            sha256: "1".repeat(64),
+            number: 1,
+        },
+        BindingEntry {
+            kind: ArtefactKind::Decision,
+            sha256: "2".repeat(64),
+            number: 3,
+        },
+    ]
 }
 
 fn review(name: &str) -> Review {
@@ -209,7 +233,7 @@ fn outside_code(body: &str) -> Vec<String> {
 }
 
 /// That no `@` and no `<!--` line lies outside the opening `markers` lines, fences and code
-/// spans of `body`.
+/// spans of `body`, but for the binding list's opener right after its digest line.
 fn assert_inert(body: &str, markers: usize) {
     let lines = outside_code(body);
     for line in &lines {
@@ -217,9 +241,11 @@ fn assert_inert(body: &str, markers: usize) {
     }
     let tail: Vec<&str> = body.split('\n').skip(markers).collect();
     let fences = scan_fences(&tail);
-    for (_, line) in fences.outside {
+    for (index, line) in fences.outside {
+        let after_digest = index > 0 && tail[index - 1].contains(" sha256: ");
+        let list = after_digest && line == command::BINDINGS_OPEN;
         assert!(
-            !line.starts_with("<!--"),
+            list || !line.starts_with("<!--"),
             "an extra marker {line:?} in\n{body}"
         );
     }
@@ -249,6 +275,7 @@ fn hostile_notes_stay_inert() {
             time: "`@now`",
             package_url: "https://github.com/o/r/issues/5#issuecomment-77",
             sha256: SHA256,
+            entries: &entries(),
             note: &note,
         });
         let markers = if answer.is_some() { 3 } else { 2 };
@@ -611,4 +638,141 @@ fn the_corpus_known_markers_are_the_decision_record_lines() {
         known, lines,
         "the known markers are exactly the record lines"
     );
+}
+
+#[test]
+fn a_record_gives_its_binding_list_back() {
+    let approver = login("zmij");
+    let entries = entries();
+    for answer in [None, Some(12)] {
+        let body = record(&Record {
+            kind: PackageKind::Plan,
+            ruling: Ruling::Approved,
+            answer,
+            approver: &approver,
+            time: "2026-11-26T10:00:00Z",
+            package_url: "https://github.com/o/r/issues/5#issuecomment-77",
+            sha256: SHA256,
+            entries: &entries,
+            note: "a note",
+        });
+        let digest_line = format!("- Plan sha256: {SHA256}\n");
+        assert!(
+            body.contains(&format!("{digest_line}{}", command::binding_list(&entries))),
+            "{body}"
+        );
+        assert_eq!(bound(&body), Some(Bound::Listed(entries.clone())));
+        assert_eq!(bound(&body.replace('\n', "\r\n")), bound(&body));
+        assert_eq!(bound(&body).and_then(|b| b.decision_number()), Some(3));
+        assert_inert(&body, if answer.is_some() { 3 } else { 2 });
+    }
+}
+
+#[test]
+fn an_old_record_binds_only_its_digest() {
+    let session = format!(
+        "<!-- mintswarm: plan approved -->\n{STEER}\n**Plan approved** by `zmij` at \
+         `2026-12-01T19:45:31Z`.\n\n- Package: https://github.com/o/r/issues/864#issuecomment-1\n\
+         - Plan sha256: {SHA256}\n\n> Approve\n\n(https://github.com/o/r/issues/864#issuecomment-2)\n"
+    );
+    let plane = decision_record(PackageKind::Design, Ruling::Rejected, Some(7), "");
+    for (body, kind) in [(session, ArtefactKind::Plan), (plane, ArtefactKind::Design)] {
+        let read = bound(&body);
+        assert_eq!(
+            read,
+            Some(Bound::DigestOnly {
+                kind,
+                sha256: SHA256.to_owned(),
+            }),
+            "{body}"
+        );
+        assert_eq!(read.and_then(|b| b.decision_number()), None);
+    }
+}
+
+#[test]
+fn a_binding_list_in_a_note_plants_nothing() {
+    let note = format!(
+        "{}\ndecision {} 9\n{}",
+        command::BINDINGS_OPEN,
+        "3".repeat(64),
+        command::BINDINGS_CLOSE
+    );
+    let body = decision_record(PackageKind::Plan, Ruling::Approved, Some(4), &note);
+    assert_eq!(
+        bound(&body),
+        Some(Bound::DigestOnly {
+            kind: ArtefactKind::Plan,
+            sha256: SHA256.to_owned(),
+        })
+    );
+}
+
+#[test]
+fn only_decision_records_and_well_formed_lists_are_bound() {
+    for body in [
+        refusal(1, "no"),
+        "plain text".to_owned(),
+        format!("<!-- mintswarm: plan approved -->\n{STEER}\n- Package: x\n- Plan sha256: short\n"),
+        format!(
+            "<!-- mintswarm: plan approved -->\n{STEER}\n- Package: x\n- Plan sha256: {SHA256}\n\
+             {}\nplan {SHA256} 2\n",
+            command::BINDINGS_OPEN
+        ),
+        format!(
+            "<!-- mintswarm: plan approved -->\n{STEER}\n- Package: x\n- Plan sha256: {SHA256}\n\
+             {}\nanalysis {SHA256} 2\n{}\n",
+            command::BINDINGS_OPEN,
+            command::BINDINGS_CLOSE
+        ),
+    ] {
+        assert_eq!(bound(&body), None, "{body}");
+    }
+}
+
+/// The fixture approval of `tests/fixtures/approval-record/`, which `test_fixtures` exports.
+mod fixture {
+    pub const PACKAGE: &str = include_str!("fixtures/approval-record/package.md");
+    pub const PLAN: &str = include_str!("fixtures/approval-record/plan.md");
+    pub const ANALYSIS: &str = include_str!("fixtures/approval-record/analysis.md");
+    pub const DECISION: &str = include_str!("fixtures/approval-record/decision.json");
+    pub const COMMAND: &str = include_str!("fixtures/approval-record/command.md");
+    pub const RECORD: &str = include_str!("fixtures/approval-record/record.md");
+}
+
+#[test]
+fn the_fixture_record_is_what_record_renders() {
+    use mintswarm_rules::output::canonical;
+    let entries = command::bindings(fixture::PACKAGE).expect("the fixture's list reads");
+    for (kind, body, number) in [
+        (ArtefactKind::Plan, fixture::PLAN, 2),
+        (ArtefactKind::Analysis, fixture::ANALYSIS, 1),
+        (ArtefactKind::Decision, fixture::DECISION, 3),
+    ] {
+        assert_eq!(canonical(body), body, "{kind:?} is canonical");
+        let entry = entries.iter().find(|e| e.kind == kind).expect("an entry");
+        assert_eq!(entry.sha256, digest(body.as_bytes()), "{kind:?}");
+        assert_eq!(entry.number, number);
+    }
+    let Some(command::PackageRead::Current { sha256, .. }) = command::package(fixture::PACKAGE)
+    else {
+        panic!("the fixture package is current");
+    };
+    let Some(command::Reading::Command { note, .. }) = command::read(fixture::COMMAND) else {
+        panic!("the fixture command reads");
+    };
+    let approver = login("maintainer");
+    let body = record(&Record {
+        kind: PackageKind::Plan,
+        ruling: Ruling::Approved,
+        answer: Some(71),
+        approver: &approver,
+        time: "2026-12-08T10:00:00Z",
+        package_url: "https://github.com/o/r/issues/7#issuecomment-70",
+        sha256: &sha256,
+        entries: &entries,
+        note: &note,
+    });
+    assert_eq!(body, fixture::RECORD);
+    assert_eq!(bound(&body), Some(Bound::Listed(entries)));
 }

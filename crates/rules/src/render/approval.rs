@@ -18,6 +18,9 @@
 //!
 //! [`shadow_record_link`], [`decision_link`] and [`judged_decision`] read a package's Mode line
 //! back: the links it carries and the decision plan approval judged. A `human` package has none.
+//! [`decision_link`] is for display only: nothing locates the decision artefact by it, since the
+//! plane takes the artefact's number from the record's `decision` entry
+//! ([`bound`](super::decision::bound)).
 
 use mintswarm_domain::records::{Decision, DecisionRecord, FloorRecord, LayerStatus, Verdict};
 
@@ -437,7 +440,8 @@ pub fn shadow_record_link(body: &str) -> Option<&str> {
 }
 
 /// The `Plan approval decision` artifact's URL that the package `body`'s Mode line links;
-/// `None` when the body has no Mode line.
+/// `None` when the body has no Mode line. For display only: the decision artefact is located by
+/// the number in the record's `decision` entry, never by this link.
 pub fn decision_link(body: &str) -> Option<&str> {
     Some(package_mode(body)?.decision_url)
 }
