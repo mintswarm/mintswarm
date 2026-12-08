@@ -1,5 +1,6 @@
 //! The pull request reads against a scripted local server answering with replies recorded in
-//! the shape of GitHub's REST and GraphQL APIs, from `fixtures/pulls/pr-400.json`.
+//! the shape of GitHub's REST and GraphQL APIs, from `fixtures/pulls/pr-400.json`, and a
+//! hand-written comparison for the diff read.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -11,7 +12,9 @@ use mintswarm_domain::tracker::{
     ReviewThread,
 };
 use mintswarm_domain::vcs::BranchName;
-use mintswarm_github::{GitHubReads, Kinds, PullState, PullSummary, ReadError, RetryPolicy, Token};
+use mintswarm_github::{
+    FilePatch, GitHubReads, Kinds, PullState, PullSummary, ReadError, RetryPolicy, Token,
+};
 use serde_json::Value;
 use support::{Request, Responder};
 
@@ -739,4 +742,50 @@ async fn no_pull_summary_holds_a_title_body_or_login() {
     ] {
         assert!(!text.contains(marker), "{text} shows {marker}");
     }
+}
+
+#[tokio::test]
+async fn a_diff_reads_each_files_patch() {
+    let responder = Responder::start().await;
+    let patch = "@@ -1,2 +1,3 @@\n fn gear() {\n+    turn();\n }";
+    responder.reply(
+        200,
+        serde_json::json!({
+            "status": "ahead",
+            "files": [
+                { "filename": "src/gear.rs", "status": "modified", "patch": patch },
+                { "filename": "assets/gear.png", "status": "added" },
+            ],
+        })
+        .to_string(),
+    );
+    let files = client(&responder)
+        .read_diff(
+            &token(),
+            &BranchName("feature/gears".into()),
+            &RevId(HEAD.into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        files,
+        [
+            FilePatch {
+                path: "src/gear.rs".into(),
+                patch: Some(patch.into()),
+            },
+            FilePatch {
+                path: "assets/gear.png".into(),
+                patch: None,
+            },
+        ]
+    );
+    let requests = responder.requests();
+    assert_eq!(
+        paths(&requests),
+        [format!(
+            "/repos/acme/widgets/compare/feature%2Fgears...{HEAD}"
+        )]
+    );
+    assert_gets_with_the_token(&requests);
 }

@@ -6,7 +6,8 @@
 //! threads are read through GraphQL, since REST does not say whether a thread is resolved.
 //! [`GitHubReads::list_pulls`] lists open or closed pull requests as [`PullSummary`]s, most
 //! recently updated first, up to a number of pages, and [`GitHubReads::list_open_pulls_from`]
-//! the open ones from one head branch.
+//! the open ones from one head branch. [`GitHubReads::read_diff`] reads the files a comparison of
+//! a branch with a commit changes, each as a [`FilePatch`] with its patch.
 
 use serde_json::Value;
 
@@ -53,6 +54,16 @@ impl PullState {
             Self::Closed => "closed",
         }
     }
+}
+
+/// A file a comparison changes, with its patch: the unified diff's hunks, `None` when GitHub
+/// gives none, as for a binary file or one too large to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilePatch {
+    /// The file's path at the compared commit.
+    pub path: String,
+    /// The file's hunks; `None` when GitHub lists the file without a patch.
+    pub patch: Option<String>,
 }
 
 /// A pull request as a listing shows it, without its title, body or any login.
@@ -331,6 +342,36 @@ impl GitHubReads {
         files
             .iter()
             .map(|file| map_changed_file(file, &endpoint))
+            .collect()
+    }
+
+    /// The files that comparing branch `base` with commit `head` changes, each with its patch,
+    /// read with one `GET /repos/{owner}/{repo}/compare/{base}...{head}`: the diff from the two's
+    /// merge base to `head`, as a pull request of `head` into `base` shows it.
+    pub async fn read_diff(
+        &self,
+        token: &Token,
+        base: &BranchName,
+        head: &RevId,
+    ) -> Result<Vec<FilePatch>, ReadError> {
+        let path = format!(
+            "{}/compare/{}...{}",
+            self.repo_path(),
+            path_segment(&base.0),
+            path_segment(&head.0)
+        );
+        let endpoint = format!("GET {path}");
+        let body = self.get(token, &path).await?;
+        body.get("files")
+            .and_then(Value::as_array)
+            .ok_or_else(|| unexpected(&endpoint))?
+            .iter()
+            .map(|file| {
+                Ok(FilePatch {
+                    path: str_at(file, "filename", &endpoint)?,
+                    patch: opt_str_at(file, "patch", &endpoint)?,
+                })
+            })
             .collect()
     }
 
