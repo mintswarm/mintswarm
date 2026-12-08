@@ -1127,3 +1127,16 @@ terms:
     kind: "project"
     see: ["memory store", "bee"]
     refs: ["crates/runner/src/memory/save.rs"]
+
+  - term: "role config"
+    aliases: ["App config"]
+    definition: >-
+      The JSON file of one GitHub App role (bee, keeper or envoy) holding the App's public
+      identifiers, app_id, slug and client_id, plus, for a role with a private key, where that
+      key is kept. It holds no secret, and an environment variable per role can name it in place
+      of its default path under ~/.config/mintswarm/.
+    kind: "project"
+    see: ["bee", "keeper", "envoy"]
+    not: ["profile"]
+    refs: [".mintswarm/dogfood/github/README.md#roles"]
+    symbols: ["AppConfig"]
