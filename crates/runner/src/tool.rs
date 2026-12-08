@@ -7,7 +7,10 @@
 //! them.
 //! [`pr_labels`] and [`gate_select`] have no Python counterpart: they apply the PR labelling rule
 //! and the gate selection rule to git's history, and share [`changed`], the paths a change
-//! touches. [`gate_paths`] has none either: it enforces the gate paths rule, exiting 1 on the
+//! touches. [`cla`] has none either: `cla check` applies the CLA rule of
+//! [`mintswarm_rules::cla`] to a saved PR snapshot, the recorded signatures and the commits seen,
+//! with `contributions.cla` from the config at a base commit, and prints the status with the
+//! signatures and commits to record, making no GitHub call. [`gate_paths`] has none either: it enforces the gate paths rule, exiting 1 on the
 //! paths a gate's command loads that the gate's `paths` do not cover, the unknown package names
 //! and the crate reads that leave their crate, from the config given as `--config`, the tree at
 //! `HEAD` and the workspace members.
@@ -145,7 +148,7 @@
 //! its name: the job's checkout the tool works on, resolved against the current directory, and
 //! the directory its relative operands resolve against. A worker tool never takes the current
 //! directory as its checkout. The worker tools require it: msw-vcs, plan-floor,
-//! decomposition-floor, plan-decision, pr-labels, gate-select, gate-launch, glossary, gate-paths,
+//! decomposition-floor, plan-decision, pr-labels, cla, gate-select, gate-launch, glossary, gate-paths,
 //! run-gates, commit, report-gates, keep-round, job-inputs, new-packages, landing-facts,
 //! landing-floor, pr, push, field, ship, address, ancestor-decisions, render-agents, readiness and
 //! guideline-pack. The path-only tools, which open no checkout and resolve their path operands
@@ -165,6 +168,7 @@ pub mod artefact_name;
 pub mod atomic_write;
 pub mod changed;
 pub mod check;
+pub mod cla;
 pub mod commit;
 pub(crate) mod composite;
 pub mod corpus;
