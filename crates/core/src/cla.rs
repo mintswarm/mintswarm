@@ -1,0 +1,351 @@
+//! The plane's CLA records: the signatures found on a project's pull requests (`cla_signature`)
+//! and the time the plane first saw each commit of a pull request (`cla_commit`), over one
+//! connection to the plane's database.
+//!
+//! Both tables are insert-only, and the operations keep them so: an insert of a key that already
+//! has a row changes nothing, and a signature's `evidence_url` is set only while it is null.
+//! Signatures are on GitHub, the one host the keeper's subcommands serve. Times are stored as
+//! `timestamptz` and read back as UTC `YYYY-MM-DDTHH:MM:SSZ` text, whole seconds, in the shapes
+//! `tool cla check` reads.
+
+use std::num::NonZeroU64;
+
+use mintswarm_domain::cla::{ClaCommitSeen, ClaCommitsSeen, ClaNewSignatures};
+use mintswarm_domain::data_kinds::{ClaSignatureRecord, ClaSignatureSource, ClaSignaturesData};
+use mintswarm_domain::hosting::Host;
+use mintswarm_domain::tracker::Login;
+use tokio_postgres::{Client, Config, GenericClient, NoTls, Row};
+
+/// A time column as UTC `YYYY-MM-DDTHH:MM:SSZ` text.
+macro_rules! utc {
+    ($column:literal) => {
+        concat!(
+            "to_char(",
+            $column,
+            " AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"
+        )
+    };
+}
+
+/// The columns of a signature row, read by [`signature_of`].
+macro_rules! signature_columns {
+    () => {
+        concat!(
+            "login, user_id, cla_version, source, url, body_sha256, ",
+            utc!("edited_at"),
+            ", ",
+            utc!("recorded_at")
+        )
+    };
+}
+
+/// The order signature rows are listed in: the order recorded.
+macro_rules! signature_order {
+    () => {
+        " ORDER BY recorded_at, user_id, cla_version"
+    };
+}
+
+/// The project holding repository `$2` on host `$1`, compared in ASCII lower case, and the
+/// repository as the project spells it.
+const PROJECT_OF: &str = "SELECT project_id, repository FROM mintswarm.project_repositories \
+     WHERE host = $1::text AND lower(repository) = lower($2::text)";
+
+/// Inserts a signature recorded now, unless its key already has a row.
+const INSERT_SIGNATURE: &str = "INSERT INTO mintswarm.cla_signature \
+     (project_id, host, user_id, login, cla_version, source, repository, pr_number, comment_id, \
+      url, body_sha256, editor_login, edited_at, recorded_at) \
+     VALUES ($1::text, $2::text, $3::bigint, $4::text, $5::text, $6::text, $7::text, \
+             $8::bigint, $9::bigint, $10::text, $11::text, $12::text, $13::text::timestamptz, \
+             now()) \
+     ON CONFLICT (project_id, host, user_id, cla_version) DO NOTHING";
+
+/// Inserts a commit first seen now, unless it already has a row.
+const INSERT_COMMIT: &str = "INSERT INTO mintswarm.cla_commit \
+     (project_id, repository, pr_number, commit_sha, first_seen_at) \
+     VALUES ($1::text, $2::text, $3::bigint, $4::text, now()) \
+     ON CONFLICT (project_id, repository, pr_number, commit_sha) DO NOTHING";
+
+/// The signatures of pull request `$4` of repository `$3` whose `evidence_url` is still null.
+const UNMARKED: &str = concat!(
+    "SELECT ",
+    signature_columns!(),
+    " FROM mintswarm.cla_signature \
+     WHERE project_id = $1::text AND host = $2::text AND repository = $3::text \
+       AND pr_number = $4::bigint AND evidence_url IS NULL",
+    signature_order!()
+);
+
+/// Every signature of the project on the host.
+const SIGNATURES: &str = concat!(
+    "SELECT ",
+    signature_columns!(),
+    " FROM mintswarm.cla_signature WHERE project_id = $1::text AND host = $2::text",
+    signature_order!()
+);
+
+/// The commits of pull request `$3` of repository `$2`, in the order first seen.
+const COMMITS: &str = concat!(
+    "SELECT commit_sha, ",
+    utc!("first_seen_at"),
+    " FROM mintswarm.cla_commit \
+     WHERE project_id = $1::text AND repository = $2::text AND pr_number = $3::bigint \
+     ORDER BY first_seen_at, commit_sha"
+);
+
+/// Sets `evidence_url` to `$5` on a signature whose `evidence_url` is still null.
+const MARK_EVIDENCE: &str = "UPDATE mintswarm.cla_signature SET evidence_url = $5::text \
+     WHERE project_id = $1::text AND host = $2::text AND user_id = $3::bigint \
+       AND cla_version = $4::text AND evidence_url IS NULL";
+
+/// Why a CLA record operation failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ClaStoreError {
+    /// No connection to the plane's database could be made.
+    #[error("cannot connect to the plane's database")]
+    Connect(#[source] tokio_postgres::Error),
+    /// A statement failed.
+    #[error("the plane's database failed")]
+    Database(#[from] tokio_postgres::Error),
+    /// An id or a number does not fit a `bigint`.
+    #[error("{0} does not fit a bigint")]
+    OutOfRange(u64),
+    /// A stored row holds a value no record has.
+    #[error("a stored CLA row holds {0}")]
+    Stored(String),
+}
+
+/// A project's repository, as `project_repositories` spells it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaProject {
+    /// The project's id.
+    pub project_id: String,
+    /// The repository, `owner/name`, as the project spells it.
+    pub repository: String,
+}
+
+/// The CLA records over one connection to the plane's database.
+pub struct ClaStore {
+    client: Client,
+}
+
+impl ClaStore {
+    /// Connects to the database `config` names.
+    pub async fn connect(config: &Config) -> Result<Self, ClaStoreError> {
+        let (client, connection) = config
+            .connect(NoTls)
+            .await
+            .map_err(ClaStoreError::Connect)?;
+        // The connection's error reaches the caller through the client's next call.
+        tokio::spawn(connection);
+        Ok(Self { client })
+    }
+
+    /// The project holding `repository` on GitHub, compared in ASCII lower case, or `None` when
+    /// no project holds it.
+    pub async fn project_of(&self, repository: &str) -> Result<Option<ClaProject>, ClaStoreError> {
+        let row = self
+            .client
+            .query_opt(PROJECT_OF, &[&host(), &repository])
+            .await?;
+        Ok(row.map(|row| ClaProject {
+            project_id: row.get(0),
+            repository: row.get(1),
+        }))
+    }
+
+    /// In one transaction, records each of `signatures` found on pull request `pr` of
+    /// `project`'s repository and each of `commits` first seen in it, keeping any row already
+    /// there, and gives the pull request's signatures whose `evidence_url` is still null.
+    pub async fn record(
+        &mut self,
+        project: &ClaProject,
+        pr: u64,
+        signatures: &ClaNewSignatures,
+        commits: &ClaCommitsSeen,
+    ) -> Result<ClaSignaturesData, ClaStoreError> {
+        let pr = bigint(pr)?;
+        let transaction = self.client.transaction().await?;
+        for signature in &signatures.signatures {
+            let comment_id = signature.comment_id.map(id).transpose()?;
+            transaction
+                .execute(
+                    INSERT_SIGNATURE,
+                    &[
+                        &project.project_id,
+                        &host(),
+                        &id(signature.user_id)?,
+                        &signature.login.0,
+                        &signature.version,
+                        &source_name(signature.source),
+                        &project.repository,
+                        &pr,
+                        &comment_id,
+                        &signature.url,
+                        &signature.sha256,
+                        &signature.editor_login.0,
+                        &signature.edited_at,
+                    ],
+                )
+                .await?;
+        }
+        for commit in &commits.commits {
+            transaction
+                .execute(
+                    INSERT_COMMIT,
+                    &[&project.project_id, &project.repository, &pr, &commit.sha],
+                )
+                .await?;
+        }
+        let unmarked = signatures_of(
+            &transaction,
+            UNMARKED,
+            &[&project.project_id, &host(), &project.repository, &pr],
+        )
+        .await?;
+        transaction.commit().await?;
+        Ok(unmarked)
+    }
+
+    /// Every signature of `project` on GitHub, in the order recorded.
+    pub async fn signatures(
+        &self,
+        project: &ClaProject,
+    ) -> Result<ClaSignaturesData, ClaStoreError> {
+        signatures_of(&self.client, SIGNATURES, &[&project.project_id, &host()]).await
+    }
+
+    /// The commits of pull request `pr` of `project`'s repository, in the order first seen.
+    pub async fn commits(
+        &self,
+        project: &ClaProject,
+        pr: u64,
+    ) -> Result<ClaCommitsSeen, ClaStoreError> {
+        let rows = self
+            .client
+            .query(
+                COMMITS,
+                &[&project.project_id, &project.repository, &bigint(pr)?],
+            )
+            .await?;
+        let commits = rows
+            .iter()
+            .map(|row| ClaCommitSeen {
+                sha: row.get(0),
+                first_seen_at: row.get(1),
+            })
+            .collect();
+        Ok(ClaCommitsSeen { commits })
+    }
+
+    /// In one transaction, sets `evidence_url` to `url` on each of `rows`' signatures of
+    /// `project` on GitHub, by user id and version, where it is still null.
+    pub async fn mark_evidence(
+        &mut self,
+        project: &ClaProject,
+        rows: &ClaSignaturesData,
+        url: &str,
+    ) -> Result<(), ClaStoreError> {
+        let transaction = self.client.transaction().await?;
+        for row in &rows.signatures {
+            transaction
+                .execute(
+                    MARK_EVIDENCE,
+                    &[
+                        &project.project_id,
+                        &host(),
+                        &id(row.user_id)?,
+                        &row.version,
+                        &url,
+                    ],
+                )
+                .await?;
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+}
+
+/// The host every CLA record is on.
+fn host() -> &'static str {
+    Host::Github.name()
+}
+
+/// The signature rows `sql` selects with `params`.
+async fn signatures_of(
+    client: &impl GenericClient,
+    sql: &str,
+    params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+) -> Result<ClaSignaturesData, ClaStoreError> {
+    let rows = client.query(sql, params).await?;
+    let signatures = rows.iter().map(signature_of).collect::<Result<_, _>>()?;
+    Ok(ClaSignaturesData { signatures })
+}
+
+/// A signature row, read from the columns of `signature_columns!`.
+fn signature_of(row: &Row) -> Result<ClaSignatureRecord, ClaStoreError> {
+    let user_id: i64 = row.get(1);
+    let source: String = row.get(3);
+    Ok(ClaSignatureRecord {
+        login: Login(row.get(0)),
+        user_id: u64::try_from(user_id)
+            .ok()
+            .and_then(NonZeroU64::new)
+            .ok_or_else(|| ClaStoreError::Stored(format!("the user id {user_id}")))?,
+        version: row.get(2),
+        source: source_of(&source)
+            .ok_or_else(|| ClaStoreError::Stored(format!("the source '{source}'")))?,
+        url: row.get(4),
+        sha256: row.get(5),
+        edited_at: row.get(6),
+        recorded_at: row.get(7),
+    })
+}
+
+/// The stored name of `source`.
+fn source_name(source: ClaSignatureSource) -> &'static str {
+    match source {
+        ClaSignatureSource::PrBody => "pr_body",
+        ClaSignatureSource::Comment => "comment",
+    }
+}
+
+/// The source stored as `name`, or `None` for a name no source has.
+fn source_of(name: &str) -> Option<ClaSignatureSource> {
+    match name {
+        "pr_body" => Some(ClaSignatureSource::PrBody),
+        "comment" => Some(ClaSignatureSource::Comment),
+        _ => None,
+    }
+}
+
+/// An id as a `bigint`.
+fn id(id: NonZeroU64) -> Result<i64, ClaStoreError> {
+    bigint(id.get())
+}
+
+/// A number as a `bigint`.
+fn bigint(value: u64) -> Result<i64, ClaStoreError> {
+    i64::try_from(value).map_err(|_| ClaStoreError::OutOfRange(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use mintswarm_domain::data_kinds::ClaSignatureSource;
+
+    use super::{bigint, source_name, source_of};
+
+    #[test]
+    fn every_source_reads_back_from_its_name() {
+        for source in [ClaSignatureSource::PrBody, ClaSignatureSource::Comment] {
+            assert_eq!(source_of(source_name(source)), Some(source));
+        }
+        assert_eq!(source_of("elsewhere"), None);
+    }
+
+    #[test]
+    fn a_number_past_bigint_is_refused() {
+        assert_eq!(bigint(7).ok(), Some(7));
+        assert!(bigint(u64::MAX).is_err());
+    }
+}

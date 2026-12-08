@@ -8,6 +8,11 @@
 //! `mintswarm_proto::job::projection`. `docs/architecture/job-queue.md`, "Issue state", describes
 //! the rules as a whole.
 
+use std::borrow::Cow;
+
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+
 use crate::names::named_enum;
 
 named_enum! {
@@ -49,6 +54,37 @@ impl LifecycleState {
     }
 }
 
+impl Serialize for LifecycleState {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for LifecycleState {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        LifecycleState::from_name(&name).ok_or_else(|| {
+            de::Error::custom(format_args!(
+                "{name:?} is not a lifecycle state: it must be one of {VALUES:?}"
+            ))
+        })
+    }
+}
+
+impl JsonSchema for LifecycleState {
+    fn schema_name() -> Cow<'static, str> {
+        "LifecycleState".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "enum": VALUES,
+            "description": "A lifecycle state, one of the ten values from `none` to `done`.",
+        })
+    }
+}
+
 /// The value of an issue with no work at hand: not a mintswarm item, de-admitted, or with no
 /// own jobs.
 pub const NONE: &str = LifecycleState::None.as_str();
@@ -84,3 +120,23 @@ pub const VALUES: [&str; 10] = {
     }
     values
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_state_round_trips() {
+        for state in LifecycleState::ALL {
+            let value = serde_json::to_value(state).unwrap();
+            assert_eq!(value, serde_json::Value::from(state.as_str()));
+            let read: LifecycleState = serde_json::from_value(value).unwrap();
+            assert_eq!(read, *state);
+        }
+        assert!(serde_json::from_value::<LifecycleState>("unknown".into()).is_err());
+        assert!(serde_json::from_value::<LifecycleState>(serde_json::json!(3)).is_err());
+
+        let schema = schemars::schema_for!(LifecycleState).to_value();
+        assert_eq!(schema["enum"], serde_json::json!(VALUES));
+    }
+}

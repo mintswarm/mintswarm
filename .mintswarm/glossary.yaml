@@ -1140,3 +1140,91 @@ terms:
     not: ["profile"]
     refs: [".mintswarm/dogfood/github/README.md#roles"]
     symbols: ["AppConfig"]
+
+  - term: "contributor licence agreement"
+    aliases: ["CLA"]
+    definition: >-
+      The agreement a contributor signs, for a given version, before their contribution to the
+      project can be accepted.
+    kind: "domain"
+    refs: ["CLA.md"]
+
+  - term: "sign-off line"
+    definition: >-
+      The exact line, configured per CLA version under contributions.cla, that a person posts on
+      its own line in a pull request's description or in a comment on it to sign that version.
+    kind: "project"
+    refs: [".mintswarm/config.yaml", "CONTRIBUTING.md#contributor-licence-agreement"]
+
+  - term: "signature record"
+    definition: >-
+      The plane's record of one person's signature of one CLA version, keyed by their code host
+      user id: their login, where the sign-off line was posted, who added it, its edit time and
+      the sha256 of the text that held it.
+    kind: "project"
+    see: ["sign-off line", "contributor licence agreement"]
+    refs: ["CLA.md#8-signing-and-versions"]
+
+  - term: "exempt identity"
+    definition: >-
+      A person or account the CLA check never asks to sign: a pull request author that is a bot
+      account or a login under contributions.cla exempt.logins, the author of a verified commit
+      when that author is such an account and committed the commit itself, and a co-author
+      trailer whose e-mail exempt.trailers lists; no other trailer is exempt.
+    kind: "project"
+    see: ["commit attribution", "contributor licence agreement"]
+    refs: ["CONTRIBUTING.md#contributor-licence-agreement"]
+
+  - term: "commit attribution"
+    definition: >-
+      The identity a pull request's commit counts for in the CLA check: its author, except that
+      a commit whose author is a bot or an exempt login and fails the exempt test counts for its
+      verified committer when that committer is neither a bot nor web-flow, and otherwise for
+      the PR author.
+    kind: "project"
+    see: ["exempt identity", "required version"]
+    refs: ["CONTRIBUTING.md#contributor-licence-agreement"]
+
+  - term: "PR snapshot"
+    definition: >-
+      A pull request as the keeper reads it for a CLA check: its `pull_request` data, its
+      commits with their identities and verification, the edit history of its description, its
+      comments and its timeline label events.
+    kind: "project"
+    see: ["keeper"]
+    refs: ["crates/domain/src/cla.rs"]
+
+  - term: "required version"
+    definition: >-
+      The CLA version a signer must have signed, or a later one, for a pull request: the newest
+      version published at or before the latest first-seen time of the commits that count for
+      them in it, or of any of its commits for a PR author none counts for; the oldest version
+      when none was published by then.
+    kind: "project"
+    see: ["sign-off line", "signature record", "commit attribution"]
+    refs: ["CLA.md#8-signing-and-versions"]
+
+  - term: "evidence comment"
+    definition: >-
+      The keeper's comment on a pull request that records the CLA signatures found there; its
+      URL is stored as the signature rows' evidence_url once it is posted.
+    kind: "project"
+    see: ["contributor licence agreement", "keeper"]
+    refs: ["docs/architecture/pipelines.md"]
+
+  - term: "marker guard"
+    definition: >-
+      The refusal of a body or a check run summary that holds a line opening `<!-- mintswarm:`
+      other than the marker the posting operation adds itself. It applies only to text from
+      formatting built-ins and to keeper posts on an external pull request.
+    kind: "project"
+    see: ["keeper"]
+    refs: ["docs/architecture/pipelines.md#built-in-actions"]
+
+  - term: "external pull request"
+    aliases: ["external PR"]
+    definition: >-
+      A pull request whose head branch lives in a fork and which targets the configured work
+      branch, whoever opened it; the CLA check runs on it before anything else does.
+    kind: "project"
+    refs: ["docs/architecture/pipelines.md"]

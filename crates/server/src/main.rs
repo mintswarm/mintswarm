@@ -18,6 +18,7 @@ use mintswarm_github::{
 use mintswarm_server::assign::{self, ReasonArg};
 use mintswarm_server::check;
 use mintswarm_server::check_run;
+use mintswarm_server::cla;
 use mintswarm_server::comment;
 use mintswarm_server::label;
 use mintswarm_server::pr;
@@ -91,6 +92,100 @@ enum Command {
     /// Re-classify a split implementation issue as a plan, or check a parent's type, as the
     /// keeper, with the types from the kinds of the tracker mapping at --base
     Reclassify(ReclassifyArgs),
+    /// Move the plane's CLA records between its database and the files `tool cla check` reads
+    /// and prints
+    Cla(ClaArgs),
+}
+
+/// The `cla` options.
+#[derive(Debug, Args)]
+struct ClaArgs {
+    #[command(subcommand)]
+    action: ClaAction,
+}
+
+/// The `cla` subcommands.
+#[derive(Debug, Subcommand)]
+enum ClaAction {
+    /// Print the signatures of the repository's project, or the commits of pull request PR, as
+    /// JSON in the shapes `tool cla check` reads through --signatures and --commits: exit 0 with
+    /// them, 2 for a bad argument or settings that do not load, 1 for anything else
+    Rows(ClaRowsArgs),
+    /// Record the signatures and commits a `tool cla check` output lists for pull request PR,
+    /// keeping rows already there, and print the pull request's signatures with no evidence URL
+    /// yet: exit 0 with them, 2 for a bad argument, an unusable --from file or settings that do
+    /// not load, 1 for anything else
+    Record(ClaRecordArgs),
+    /// Set the evidence comment's URL on each signature of a `cla record` output that has none
+    /// yet: exit 0 when done, 2 for a bad argument, an unusable --from file or settings that do
+    /// not load, 1 for anything else
+    MarkEvidence(ClaMarkEvidenceArgs),
+}
+
+/// The options every `cla` subcommand takes.
+#[derive(Debug, Args)]
+struct ClaCommon {
+    /// The repository on GitHub, whose project the rows are of
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: String,
+    /// The plane's settings file, of which the database is used
+    #[arg(long, default_value = DEFAULT_CONFIG)]
+    config: PathBuf,
+}
+
+/// The `cla rows` options.
+#[derive(Debug, Args)]
+struct ClaRowsArgs {
+    #[command(flatten)]
+    common: ClaCommon,
+    /// The pull request number
+    #[arg(value_name = "PR", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    pr: u64,
+    /// The rows to print
+    #[arg(value_name = "ROWS", value_enum)]
+    rows: RowsArg,
+}
+
+/// The `cla record` options.
+#[derive(Debug, Args)]
+struct ClaRecordArgs {
+    #[command(flatten)]
+    common: ClaCommon,
+    /// The pull request number
+    #[arg(value_name = "PR", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    pr: u64,
+    /// The file holding what `tool cla check` printed
+    #[arg(long, value_name = "PATH")]
+    from: PathBuf,
+}
+
+/// The `cla mark-evidence` options.
+#[derive(Debug, Args)]
+struct ClaMarkEvidenceArgs {
+    #[command(flatten)]
+    common: ClaCommon,
+    /// The file holding the signatures to mark, as `cla record` printed them
+    #[arg(long, value_name = "PATH")]
+    from: PathBuf,
+    /// The evidence comment's URL
+    #[arg(long, value_name = "URL")]
+    url: String,
+}
+
+/// The rows `cla rows` prints.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum RowsArg {
+    Signatures,
+    Commits,
+}
+
+impl From<RowsArg> for cla::Rows {
+    fn from(rows: RowsArg) -> Self {
+        match rows {
+            RowsArg::Signatures => Self::Signatures,
+            RowsArg::Commits => Self::Commits,
+        }
+    }
 }
 
 /// The `reclassify` options.
@@ -679,7 +774,61 @@ fn main() -> ExitCode {
                 }),
         }) => run_project_setup_memories(args),
         Command::Reclassify(ReclassifyArgs { action }) => run_reclassify(action),
+        Command::Cla(ClaArgs { action }) => run_cla(action),
     }
+}
+
+/// Runs a `cla` subcommand on the database of the settings at `--config`: exit 0 when done, with
+/// its JSON on stdout for `rows` and `record`, or one line on stderr and exit 2 for a refusal
+/// before the database is reached, 1 for anything else.
+fn run_cla(action: ClaAction) -> ExitCode {
+    let (config, request) = match action {
+        ClaAction::Rows(args) => (
+            args.common.config,
+            cla::Request::Rows {
+                repo: args.common.repo,
+                pr: args.pr,
+                rows: args.rows.into(),
+            },
+        ),
+        ClaAction::Record(args) => (
+            args.common.config,
+            cla::Request::Record {
+                repo: args.common.repo,
+                pr: args.pr,
+                from: args.from,
+            },
+        ),
+        ClaAction::MarkEvidence(args) => (
+            args.common.config,
+            cla::Request::MarkEvidence {
+                repo: args.common.repo,
+                from: args.from,
+                url: args.url,
+            },
+        ),
+    };
+    let name = request.name();
+    let database = match load_config(&config)
+        .and_then(|config| Ok(plane::database_config(&config.database)?))
+    {
+        Ok(database) => database,
+        Err(error) => {
+            eprintln!("mintswarm-server {name}: {error}");
+            return ExitCode::from(cla::REFUSED);
+        }
+    };
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server {name}: cannot start the runtime");
+        return ExitCode::from(cla::REFUSED);
+    };
+    let code = runtime.block_on(cla::run(
+        &request,
+        &database,
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    ));
+    ExitCode::from(code)
 }
 
 /// Runs `reclassify split` or `reclassify check-parent` against GitHub's API with the

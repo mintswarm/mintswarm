@@ -1,0 +1,121 @@
+//! The pipeline definition language's action-level types: checked scalar forms, agents, custom
+//! kinds, actions, call sites, chains, `rounds` entries and timeouts.
+//!
+//! `docs/architecture/pipelines.md` fixes the spelling these types parse. Every scalar form is a
+//! checked newtype that refuses a malformed string, every structural type refuses unknown keys,
+//! and every position that takes more than one form reads its discriminant itself, with no
+//! untagged choice and no flattening. Kind, action and call names stay strings ([`Name`]): which
+//! kinds and actions exist is the loader's question, not the parser's.
+
+use std::fmt;
+
+/// A string a scalar form refused, or a mapping a discriminated position refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormError {
+    /// The form, such as `artefact reference`.
+    pub form: &'static str,
+    /// The refused value as written.
+    pub value: String,
+    /// Why it was refused.
+    pub reason: String,
+}
+
+impl FormError {
+    /// A refusal of `value` as a `form`, for `reason`.
+    pub fn new(form: &'static str, value: impl Into<String>, reason: impl Into<String>) -> Self {
+        FormError {
+            form,
+            value: value.into(),
+            reason: reason.into(),
+        }
+    }
+}
+
+impl fmt::Display for FormError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:?} is not a {}: {}",
+            self.value, self.form, self.reason
+        )
+    }
+}
+
+impl std::error::Error for FormError {}
+
+/// Implements the string conversions of a scalar form that has `parse` and `Display`, and, unless
+/// `custom_schema` is given, its schema: a string matching the type's `pattern()`. The type
+/// itself derives serde with `try_from = "String"` and `into = "String"`.
+macro_rules! string_form {
+    ($ty:ident, $description:literal) => {
+        string_form!($ty, custom_schema);
+
+        impl ::schemars::JsonSchema for $ty {
+            fn schema_name() -> ::std::borrow::Cow<'static, str> {
+                stringify!($ty).into()
+            }
+
+            fn json_schema(_: &mut ::schemars::SchemaGenerator) -> ::schemars::Schema {
+                ::schemars::json_schema!({
+                    "type": "string",
+                    "pattern": $ty::pattern(),
+                    "description": $description,
+                })
+            }
+        }
+    };
+    ($ty:ident, custom_schema) => {
+        impl TryFrom<String> for $ty {
+            type Error = $crate::pipeline::FormError;
+
+            fn try_from(value: String) -> Result<Self, Self::Error> {
+                $ty::parse(&value)
+            }
+        }
+
+        impl TryFrom<&str> for $ty {
+            type Error = $crate::pipeline::FormError;
+
+            fn try_from(value: &str) -> Result<Self, Self::Error> {
+                $ty::parse(value)
+            }
+        }
+
+        impl ::std::str::FromStr for $ty {
+            type Err = $crate::pipeline::FormError;
+
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                $ty::parse(value)
+            }
+        }
+
+        impl From<$ty> for String {
+            fn from(value: $ty) -> String {
+                value.to_string()
+            }
+        }
+    };
+}
+
+pub mod action;
+pub mod agent;
+pub mod call;
+pub mod interpolation;
+pub mod refs;
+pub mod scalar;
+
+pub use action::{
+    Action, ActionImpl, InputDecl, Kinds, OutcomeMap, OutputDecl, ParamDecl, StatusKey, StatusMap,
+    Who, WorkState,
+};
+pub use agent::{Agent, CustomKind, KindFormat};
+pub use call::{CallSite, Chain, ChainEntry, RESERVED, Reset, RoundsEntry, TimeoutStep};
+pub use interpolation::{Interpolated, PlaceholderRef, Segment};
+pub use refs::{
+    ArtefactRef, CallPath, CrossRunRef, FileRef, InputBinding, LocalRef, PackRef, ParamRef,
+    ParamValue, Provider, SequenceInput,
+};
+pub use scalar::{Duration, DurationUnit, ExitCode, ExitCodes, Name, Outcome, name_core};
+
+#[cfg(test)]
+mod tests;
