@@ -1,7 +1,7 @@
 //! The CLA exchange shapes of `domain::cla` round-trip a sample through serde JSON unchanged,
 //! with every optional field set and with all of them absent, and refuse an unknown key.
 
-use mintswarm_domain::cla::{ClaCommitsSeen, ClaNewSignatures, PrSnapshot};
+use mintswarm_domain::cla::{ClaCheckOutput, ClaCommitsSeen, ClaNewSignatures, PrSnapshot};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -194,6 +194,33 @@ fn commits_seen() -> Value {
     })
 }
 
+fn check_output() -> Value {
+    json!({
+        "cla_status": {
+            "version": "1.0",
+            "head": "c2",
+            "complete": true,
+            "signers": [{
+                "identity": "bob",
+                "login": "bob",
+                "user_id": 2,
+                "roles": ["pr_author", "author"],
+                "state": "signed",
+                "line": "I have read the CLA 1.0.",
+                "signature": {
+                    "version": "1.0",
+                    "source": "comment",
+                    "url": "https://github.com/o/r/pull/7#issuecomment-11",
+                    "sha256": "cd",
+                    "edited_at": "2026-12-07T11:30:00Z"
+                }
+            }]
+        },
+        "signatures": signatures_full(),
+        "commits": commits_seen()
+    })
+}
+
 #[test]
 fn the_pr_snapshot_round_trips() {
     round_trips::<PrSnapshot>(&snapshot_full());
@@ -211,6 +238,11 @@ fn the_new_signatures_round_trip() {
 fn the_commits_seen_round_trip() {
     round_trips::<ClaCommitsSeen>(&commits_seen());
     round_trips::<ClaCommitsSeen>(&json!({ "commits": [] }));
+}
+
+#[test]
+fn the_check_output_round_trips() {
+    round_trips::<ClaCheckOutput>(&check_output());
 }
 
 #[test]
@@ -234,6 +266,7 @@ fn an_unknown_key_is_refused() {
     refuses_unknown::<ClaNewSignatures>(&signatures_full(), "/signatures/0");
     refuses_unknown::<ClaCommitsSeen>(&commits_seen(), "");
     refuses_unknown::<ClaCommitsSeen>(&commits_seen(), "/commits/0");
+    refuses_unknown::<ClaCheckOutput>(&check_output(), "");
 }
 
 #[test]

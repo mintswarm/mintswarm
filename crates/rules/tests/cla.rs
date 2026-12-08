@@ -9,8 +9,8 @@ use std::num::NonZeroU64;
 
 use mintswarm_config::{Cla, load_repo_config};
 use mintswarm_domain::cla::{
-    Account, ClaCommitSeen, CommitIdentity, ContentEdit, EditHistory, PrComment, PrCommit,
-    PrSnapshot,
+    Account, ClaCheckOutput, ClaCommitSeen, CommitIdentity, ContentEdit, EditHistory, PrComment,
+    PrCommit, PrSnapshot,
 };
 use mintswarm_domain::data_kinds::{
     ClaRole, ClaSignatureRecord, ClaSignatureSource, ClaSigner, ClaSignerState, PullRequestAuthor,
@@ -20,7 +20,7 @@ use mintswarm_domain::tracker::Login;
 use mintswarm_rules::cla::attribution::{Attribution, Who, attribute};
 use mintswarm_rules::cla::sign_off::{HtmlTokenizer, added_by_owner, signed_versions};
 use mintswarm_rules::cla::trailers::{Resolution, Trailer, author_emails, co_authors, resolve};
-use mintswarm_rules::cla::{CAP_IDENTITY, ClaOutcome, HEAD_IDENTITY, check, covers, required};
+use mintswarm_rules::cla::{CAP_IDENTITY, HEAD_IDENTITY, check, covers, required};
 
 const V1: &str = "I have read the mintswarm CLA 1.0 and agree to its terms.";
 const V2: &str = "I have read the mintswarm CLA 2.0 and agree to its terms.";
@@ -266,22 +266,22 @@ fn seen_at(snapshot: &PrSnapshot, at: &str) -> Vec<ClaCommitSeen> {
         .collect()
 }
 
-fn run(snapshot: &PrSnapshot, cla: &Cla, rows: &[ClaSignatureRecord]) -> ClaOutcome {
+fn run(snapshot: &PrSnapshot, cla: &Cla, rows: &[ClaSignatureRecord]) -> ClaCheckOutput {
     check(snapshot, cla, rows, &seen_at(snapshot, EARLY), NOW)
 }
 
-fn signer<'o>(outcome: &'o ClaOutcome, identity: &str) -> &'o ClaSigner {
+fn signer<'o>(outcome: &'o ClaCheckOutput, identity: &str) -> &'o ClaSigner {
     outcome
-        .status
+        .cla_status
         .signers
         .iter()
         .find(|signer| signer.identity == identity)
-        .unwrap_or_else(|| panic!("no signer {identity}: {:?}", outcome.status.signers))
+        .unwrap_or_else(|| panic!("no signer {identity}: {:?}", outcome.cla_status.signers))
 }
 
-fn identities(outcome: &ClaOutcome) -> Vec<&str> {
+fn identities(outcome: &ClaCheckOutput) -> Vec<&str> {
     outcome
-        .status
+        .cla_status
         .signers
         .iter()
         .map(|signer| signer.identity.as_str())
@@ -451,7 +451,7 @@ fn a_bot_commit_it_verified_and_committed_is_exempt() {
     assert_eq!(renovate.state, ClaSignerState::Exempt);
     assert_eq!(renovate.roles, vec![ClaRole::Author]);
     assert!(renovate.reason.is_some());
-    assert!(outcome.status.complete);
+    assert!(outcome.cla_status.complete);
 }
 
 #[test]
@@ -472,7 +472,7 @@ fn a_verified_bot_commit_a_person_committed_is_theirs() {
         assert_eq!(signer.state, ClaSignerState::Pending);
         assert_eq!(signer.roles, vec![ClaRole::Author]);
         assert_eq!(signer.user_id, Some(committer.id));
-        assert!(!outcome.status.complete);
+        assert!(!outcome.cla_status.complete);
     }
 }
 
@@ -551,7 +551,7 @@ fn an_unverified_bot_commit_on_a_bots_pr_stays_pending() {
     let renovate = signer(&outcome, "renovate[bot]");
     assert_eq!(renovate.roles, vec![ClaRole::PrAuthor, ClaRole::Author]);
     assert_eq!(renovate.state, ClaSignerState::Pending);
-    assert!(!outcome.status.complete);
+    assert!(!outcome.cla_status.complete);
 }
 
 // ---- Acceptance criterion 2: the PR author ------------------------------------------------
@@ -568,7 +568,7 @@ fn the_pr_author_signs_when_others_wrote_every_commit() {
     assert_eq!(alice.line.as_deref(), Some(V1));
     assert_eq!(alice.user_id, Some(id(1)));
     assert_eq!(signer(&outcome, "bob").state, ClaSignerState::Signed);
-    assert!(!outcome.status.complete);
+    assert!(!outcome.cla_status.complete);
 }
 
 #[test]
@@ -590,7 +590,7 @@ fn a_bot_or_exempt_pr_author_is_exempt() {
         assert_eq!(signer.roles, vec![ClaRole::PrAuthor]);
         assert!(signer.reason.is_some());
         assert_eq!(signer.line, None);
-        assert!(outcome.status.complete);
+        assert!(outcome.cla_status.complete);
     }
 }
 
@@ -713,7 +713,7 @@ fn trailers_name_their_signers() {
     assert_eq!(dan.state, ClaSignerState::Unresolved);
     assert_eq!(dan.login, None);
     assert!(dan.reason.is_some());
-    assert!(!outcome.status.complete);
+    assert!(!outcome.cla_status.complete);
 }
 
 #[test]
@@ -730,7 +730,7 @@ fn a_login_only_trailer_matches_a_row_by_login() {
     let carol = signer(&outcome, "Carol");
     assert_eq!(carol.user_id, None);
     assert_eq!(carol.state, ClaSignerState::Signed);
-    assert!(outcome.status.complete);
+    assert!(outcome.cla_status.complete);
 }
 
 #[test]
@@ -771,7 +771,7 @@ fn an_exempt_trailer_never_absorbs_an_unresolved_author() {
     );
     let outcome = run(&pr, &cla, &[row(&alice(), "1.0")]);
     let states: Vec<(&str, ClaSignerState)> = outcome
-        .status
+        .cla_status
         .signers
         .iter()
         .map(|signer| (signer.identity.as_str(), signer.state))
@@ -784,7 +784,7 @@ fn an_exempt_trailer_never_absorbs_an_unresolved_author() {
             ("Claude <noreply@anthropic.com>", ClaSignerState::Exempt),
         ]
     );
-    assert!(!outcome.status.complete);
+    assert!(!outcome.cla_status.complete);
 }
 
 #[test]
@@ -1149,7 +1149,7 @@ fn a_comment_by_its_author_signs() {
     assert_eq!(record.sha256, "sha-12");
     assert_eq!(record.editor_login, login("bob"));
     assert_eq!(record.edited_at, "2026-12-11T02:00:00Z");
-    assert!(outcome.status.complete);
+    assert!(outcome.cla_status.complete);
 }
 
 #[test]
@@ -1456,8 +1456,8 @@ fn an_older_signature_covers_commits_before_the_newer_version() {
             .map(|signature| signature.version.as_str()),
         Some("1.0")
     );
-    assert_eq!(outcome.status.version, "2.0");
-    assert!(outcome.status.complete);
+    assert_eq!(outcome.cla_status.version, "2.0");
+    assert!(outcome.cla_status.complete);
 }
 
 #[test]
@@ -1479,7 +1479,7 @@ fn a_commit_after_the_newer_version_needs_it() {
     assert_eq!(pending.state, ClaSignerState::Pending);
     assert_eq!(pending.required_version, None);
     assert_eq!(pending.line.as_deref(), Some(V2));
-    assert!(!outcome.status.complete);
+    assert!(!outcome.cla_status.complete);
 
     let rows = [row(&bob(), "1.0"), row(&bob(), "2.0")];
     let outcome = check(&pr, &cla, &rows, &seen, NOW);
@@ -1568,7 +1568,7 @@ fn a_pr_author_without_commits_takes_the_latest_commit() {
 // ---- Acceptance criterion 7: the commit cap -----------------------------------------------
 
 /// A pull request by alice with `listed` commits by bob, everyone signed, and the given counts.
-fn long(listed: usize, total: u64, truncated: bool, head: &str) -> ClaOutcome {
+fn long(listed: usize, total: u64, truncated: bool, head: &str) -> ClaCheckOutput {
     let cla = one();
     let commits = (0..listed).map(|n| own(&format!("c{n}"), &bob())).collect();
     let mut pr = snapshot(&alice(), commits, "");
@@ -1586,7 +1586,7 @@ fn more_than_250_commits_leave_the_status_incomplete() {
     assert_eq!(cap.state, ClaSignerState::Unresolved);
     let reason = cap.reason.as_deref().expect("the cap's reason");
     assert!(reason.contains("250") && reason.contains("300"), "{reason}");
-    assert!(!outcome.status.complete);
+    assert!(!outcome.cla_status.complete);
 
     // The total alone over the cap gives the same entry.
     let outcome = long(250, 251, false, "c249");
@@ -1600,13 +1600,13 @@ fn a_list_that_does_not_reach_the_head_is_incomplete() {
         let entry = signer(&outcome, HEAD_IDENTITY);
         assert_eq!(entry.state, ClaSignerState::Unresolved);
         assert!(entry.reason.is_some());
-        assert!(!outcome.status.complete);
+        assert!(!outcome.cla_status.complete);
     }
     let outcome = long(0, 0, false, "c0");
     assert_eq!(identities(&outcome), vec!["alice", HEAD_IDENTITY]);
 
     let outcome = long(3, 3, false, "c2");
     assert_eq!(identities(&outcome), vec!["alice", "bob"]);
-    assert!(outcome.status.complete);
-    assert_eq!(outcome.status.head, "c2");
+    assert!(outcome.cla_status.complete);
+    assert_eq!(outcome.cla_status.head, "c2");
 }

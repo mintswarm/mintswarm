@@ -10,8 +10,8 @@
 //! - [`required`] and [`covers`]: the version an identity needs and whether a signed one covers
 //!   it.
 //!
-//! Its result is the `cla_status` data directly, with the signatures and commits the plane is
-//! to record.
+//! Its result is [`ClaCheckOutput`]: the `cla_status` data directly, with the signatures and
+//! commits the plane is to record.
 
 pub mod attribution;
 pub mod sign_off;
@@ -22,7 +22,8 @@ use std::num::NonZeroU64;
 
 use mintswarm_config::{Cla, ClaVersion};
 use mintswarm_domain::cla::{
-    ClaCommitSeen, ClaCommitsSeen, ClaNewSignature, ClaNewSignatures, EditHistory, PrSnapshot,
+    ClaCheckOutput, ClaCommitSeen, ClaCommitsSeen, ClaNewSignature, ClaNewSignatures, EditHistory,
+    PrSnapshot,
 };
 use mintswarm_domain::data_kinds::{
     ClaRole, ClaSignature, ClaSignatureRecord, ClaSignatureSource, ClaSigner, ClaSignerState,
@@ -41,17 +42,6 @@ pub const CAP_IDENTITY: &str = "more than 250 commits";
 
 /// The identity of the entry a commit list that does not reach the head gets.
 pub const HEAD_IDENTITY: &str = "commits not read to the head";
-
-/// What a CLA check gives.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClaOutcome {
-    /// The pull request's CLA status.
-    pub status: ClaStatusData,
-    /// The signatures found that no recorded one covered, to record.
-    pub signatures: ClaNewSignatures,
-    /// The commits seen for the first time, at the check's time, to record.
-    pub commits: ClaCommitsSeen,
-}
 
 /// The version an identity whose latest submission is at `time` needs: the newest version
 /// published at or before `time`, or the oldest when none was. Times are
@@ -89,7 +79,7 @@ pub fn check(
     signatures: &[ClaSignatureRecord],
     seen: &[ClaCommitSeen],
     now: &str,
-) -> ClaOutcome {
+) -> ClaCheckOutput {
     let mut commits = ClaCommitsSeen::default();
     let mut listed: HashSet<&str> = HashSet::new();
     let times: Vec<&str> = snapshot
@@ -223,8 +213,8 @@ pub fn check(
             ClaSignerState::Signed | ClaSignerState::Exempt
         )
     });
-    ClaOutcome {
-        status: ClaStatusData {
+    ClaCheckOutput {
+        cla_status: ClaStatusData {
             version: newest.version().to_owned(),
             head: head.clone(),
             complete,
