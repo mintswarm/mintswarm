@@ -214,7 +214,7 @@ The built-in catalogue is closed in code. The table lists the built-ins added to
   - Removing a label that is absent writes nothing and raises no event.
   - Adding a label that is present writes nothing when the identity was its last adder, as the subject's timeline `labeled` events show. When another sender added it last, `add_label` removes it and adds it again, so the `labeled` event that a `sender: [keeper]` trigger trusts is raised ([6.8](#68-triggers)).
   - Labels are the keeper's on every subject, because label triggers trust only the senders they name.
-  - `check_label` reads the subject's current labels, not the snapshot.
+  - `check_label` reads the subject's current labels, not the `pr` read at admission.
 - **`set_check_run`** creates or updates the check run named `name` on `pr.head.sha`. Its summary is the rendered text, and its title is a fixed line per state. A second call with the same name, head and state, and an equal summary, writes nothing.
 - **`reopen_pr`** returns `refused` when GitHub refuses the reopen: the branch was force-pushed or deleted while the PR was closed, or the fork is gone.
 - **`approve_workflow_runs`** lists the workflow runs of `pr.head.sha` that wait for approval (`action_required`) and approves each. It returns `none` when none waits.
