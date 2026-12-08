@@ -119,3 +119,20 @@ pub mod cla {
     pub const CHECK_RUN_UPDATED: &str =
         include_str!("../tests/fixtures/cla/check-run-updated.json");
 }
+
+/// The envoy's user-token replies, under `tests/fixtures/user-token/`.
+pub mod user_token {
+    /// A device flow as started: its device code, user code, verification URI, lifetime and
+    /// interval.
+    pub const DEVICE_CODE: &str = include_str!("../tests/fixtures/user-token/device-code.json");
+    /// An expiring token pair, as a granted poll or a code exchange returns it.
+    pub const ACCESS_TOKEN: &str = include_str!("../tests/fixtures/user-token/access-token.json");
+    /// An access token with no expiry and no refresh token.
+    pub const ACCESS_TOKEN_NO_EXPIRY: &str =
+        include_str!("../tests/fixtures/user-token/access-token-no-expiry.json");
+    /// The new pair a refresh returns.
+    pub const REFRESHED_TOKEN: &str =
+        include_str!("../tests/fixtures/user-token/refreshed-token.json");
+    /// The person behind a user token, from `GET /user`.
+    pub const USER: &str = include_str!("../tests/fixtures/user-token/user.json");
+}
