@@ -885,6 +885,16 @@ fn sign_off_lines_that_count() {
             format!("<script>x</script>\n\n{V1}"),
         ),
         ("after a lone $$", format!("$$\n{V1}")),
+        ("$$ lines after text", format!("Thanks\n$$\n{V1}\n$$")),
+        ("$$ lines before text", format!("$$\n{V1}\n$$\nmore")),
+        (
+            "a capitalised geojson fence",
+            format!("~~~ GeoJSON\n{V1}\n~~~"),
+        ),
+        (
+            "after plaintext",
+            format!("<plaintext>x</plaintext>\n\n{V1}"),
+        ),
         // A comment or link title that never closes is no comment or title: CommonMark prints
         // it as text, and the line after it shows.
         (
@@ -968,7 +978,7 @@ fn sign_off_lines_that_do_not_count() {
             format!("[x]: https://e \"\n{V1}\n\""),
         ),
         ("a mermaid fence", format!("```mermaid\n{V1}\n```")),
-        ("a geojson fence", format!("~~~ GeoJSON\n{V1}\n~~~")),
+        ("a geojson fence", format!("~~~ geojson\n{V1}\n~~~")),
         (
             "directly under details",
             format!("<details>\n{V1}\n</details>"),
@@ -987,10 +997,6 @@ fn sign_off_lines_that_do_not_count() {
         ("with inline HTML", format!("<b></b>{V1}")),
         ("a prefix", format!("{V1} and more")),
         ("after unclosed raw text", format!("<style>\n\n{V1}")),
-        (
-            "after plaintext",
-            format!("<plaintext>x</plaintext>\n\n{V1}"),
-        ),
         (
             "a script end inside its comment",
             format!("<script><!--\n\n</script>\n\n{V1}\n\n--></script>"),
@@ -1027,8 +1033,7 @@ fn sign_off_lines_that_do_not_count() {
         ),
         ("a math fence", format!("```math\n{V1}\n```")),
         ("display math", format!("$$\n{V1}\n$$")),
-        ("display math after text", format!("Thanks\n$$\n{V1}\n$$")),
-        ("display math before text", format!("$$\n{V1}\n$$\nmore")),
+        ("display math on one line", format!("$${V1}$$")),
         (
             "an open value inside a closed noscript",
             format!("<noscript>\n<div b=\">\n</noscript>\n\n{V1}"),
@@ -1080,6 +1085,12 @@ fn the_tokenizer_leaves_its_data_state_only_where_html_hides_text() {
         &["<div x\"y>"],
         &["<div =\"a\">"],
         &["<br/>"],
+        &["<noscript>"],
+        &["<noscript>x</noscrip>"],
+        &["<noscript>x</noscript>"],
+        &["<plaintext>"],
+        &["<plaintext>x</plaintext>"],
+        &["<noscript>", "x"],
     ];
     for pieces in data {
         assert!(in_data(pieces), "{pieces:?}");
@@ -1099,12 +1110,6 @@ fn the_tokenizer_leaves_its_data_state_only_where_html_hides_text() {
         &["<?x"],
         &["</b"],
         &["<script><!--</script>"],
-        &["<noscript>"],
-        &["<noscript>x</noscrip>"],
-        &["<noscript>x</noscript>"],
-        &["<plaintext>"],
-        &["<plaintext>x</plaintext>"],
-        &["<noscript>", "x"],
     ];
     for pieces in hidden {
         assert!(!in_data(pieces), "{pieces:?}");

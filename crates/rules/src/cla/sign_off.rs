@@ -6,10 +6,11 @@
 //! raw HTML. A candidate is one line:
 //!
 //! - a line of a paragraph's or tight list item's inline content, split at soft and hard breaks,
-//!   made of plain text alone, unless the content opens with `$$` and closes with `$$`, which
-//!   GitHub renders as display math;
+//!   made of plain text alone, unless the whole content opens with `$$` and closes with a second
+//!   `$$`, on one line or across several, which GitHub renders as display math; a `$$` elsewhere,
+//!   or content with text before the opener or after the closer, hides nothing;
 //! - a line of a fenced code block whose info word is not a diagram or math (`mermaid`,
-//!   `geojson`, `topojson`, `stl`, `math`).
+//!   `geojson`, `topojson`, `stl`, `math`), matched as written, in lowercase.
 //!
 //! Lines in a block quote, a heading, a table cell or indented code are never candidates, and
 //! neither is a line holding any other inline markup.
@@ -19,12 +20,12 @@
 //! GitHub renders between those pieces is not fed, and the markup it generates there (quoted
 //! `href`, `lang` and `type` attributes among it) would move a browser's state where the
 //! tokenizer's does not follow. So the scan fails closed: once a piece of raw HTML ends with the
-//! tokenizer outside its data state, inside a tag, an attribute value or a comment, or after a
-//! `noscript` or `plaintext` start tag, no later candidate of the text counts.
+//! tokenizer outside its data state, inside a tag, an attribute value or a comment, no later
+//! candidate of the text counts.
 //!
 //! GitHub's tag filter escapes `script`, `style`, `textarea`, `title`, `xmp`, `iframe`,
-//! `noembed` and `noframes`, so the tokenizer reads them as ordinary tags. A `noscript` or
-//! `plaintext` start tag leaves the tokenizer hidden for good, whether or not an end tag follows.
+//! `noembed`, `noframes` and `plaintext`, and its sanitiser drops a `noscript` tag but keeps its
+//! content, so the tokenizer reads all of them as ordinary tags.
 
 use mintswarm_config::{Cla, ClaVersion};
 use mintswarm_domain::cla::EditHistory;
@@ -32,7 +33,7 @@ use mintswarm_domain::tracker::Login;
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 /// The fence info words GitHub renders as diagrams, maps or math, whose lines never show as
-/// text.
+/// text. A fence's info word is matched as written: GitHub shows `GeoJSON` or `Mermaid` as code.
 const DIAGRAMS: [&str; 5] = ["mermaid", "geojson", "topojson", "stl", "math"];
 
 /// The display-math delimiter GitHub renders the content between as LaTeX.
@@ -237,9 +238,7 @@ impl<'c> Scan<'c> {
                 let fenced = match kind {
                     CodeBlockKind::Fenced(info) => {
                         let word = info.split_whitespace().next().unwrap_or("");
-                        !DIAGRAMS
-                            .iter()
-                            .any(|diagram| diagram.eq_ignore_ascii_case(word))
+                        !DIAGRAMS.contains(&word)
                     }
                     CodeBlockKind::Indented => false,
                 };
@@ -342,28 +341,19 @@ impl<'c> Scan<'c> {
         }
     }
 
-    /// End the current inline content, counting its candidate lines except those from a `$$`
-    /// opener to the next `$$` closer, which GitHub renders as display math. A `$$` with no closer
-    /// hides nothing.
+    /// End the current inline content, counting its candidate lines unless the whole content is
+    /// display math: its first line, trimmed at the start, opens with `$$` and its last line,
+    /// trimmed at the end, closes with a second `$$`. On one line the opener and the closer are
+    /// distinct marks, so a lone `$$` hides nothing, and neither does a `$$` with text before the
+    /// opener or after the closer.
     fn settle(&mut self) {
         self.flush();
         let lines = std::mem::take(&mut self.lines);
-        // The line of each `$$`, in order; consecutive pairs open and close display math.
-        let marks: Vec<usize> = lines
-            .iter()
-            .enumerate()
-            .flat_map(|(index, (line, _))| {
-                std::iter::repeat_n(index, line.text.matches(DISPLAY_MATH).count())
-            })
-            .collect();
-        let mut math = vec![false; lines.len()];
-        for pair in marks.chunks_exact(2) {
-            for hidden in &mut math[pair[0]..=pair[1]] {
-                *hidden = true;
-            }
+        if display_math(&lines) {
+            return;
         }
-        for ((line, candidate), math) in lines.into_iter().zip(math) {
-            if candidate && !math {
+        for (line, candidate) in lines {
+            if candidate {
                 self.matches(&line.text);
             }
         }
@@ -402,23 +392,33 @@ impl<'c> Scan<'c> {
     }
 }
 
+/// Whether `lines`, the lines of one inline content, are display math as a whole.
+fn display_math(lines: &[(Line, bool)]) -> bool {
+    let (Some((first, _)), Some((last, _))) = (lines.first(), lines.last()) else {
+        return false;
+    };
+    let opens = first.text.trim_start().starts_with(DISPLAY_MATH);
+    let closes = last.text.trim_end().ends_with(DISPLAY_MATH);
+    let apart = lines.len() > 1 || first.text.trim().len() >= 2 * DISPLAY_MATH.len();
+    opens && closes && apart
+}
+
 /// The state of an [`HtmlTokenizer`], named after the browser tokenizer's states it follows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum State {
     Data,
     TagOpen,
     EndTagOpen,
-    /// The tag name, lower-cased so far, and whether the tag is an end tag; the same pair rides
-    /// along the attribute states.
-    TagName(TagRead),
-    BeforeAttributeName(TagRead),
-    AttributeName(TagRead),
-    AfterAttributeName(TagRead),
-    BeforeAttributeValue(TagRead),
-    AttributeValueQuoted(TagRead, char),
-    AttributeValueUnquoted(TagRead),
-    AfterAttributeValueQuoted(TagRead),
-    SelfClosingStartTag(TagRead),
+    TagName,
+    BeforeAttributeName,
+    AttributeName,
+    AfterAttributeName,
+    BeforeAttributeValue,
+    /// Inside a value opened by the quote it holds.
+    AttributeValueQuoted(char),
+    AttributeValueUnquoted,
+    AfterAttributeValueQuoted,
+    SelfClosingStartTag,
     /// After `<!`, with the dashes read since (none or one).
     MarkupDeclarationOpen(u8),
     CommentStart,
@@ -428,26 +428,13 @@ enum State {
     CommentEnd,
     CommentEndBang,
     BogusComment,
-    /// After a `noscript` or `plaintext` start tag, which hides for good.
-    Hidden,
 }
-
-/// A tag being read: its name, lower-cased, and whether it is an end tag.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TagRead {
-    name: String,
-    end: bool,
-}
-
-/// The elements whose start tag hides everything after it, closed or not.
-const HIDING: [&str; 2] = ["noscript", "plaintext"];
 
 /// A small HTML tokenizer over the raw HTML of a text, fed piece by piece in document order. It
 /// follows the browser tokenizer's states for tags, attributes (a quote opens a value only after
 /// `=`), comments (`<!-->`, `<!--->` and `--!>` close one), bogus comments (`<!…>` other than
-/// `<!--`, `<?…>`, and `</` before a non-letter, up to `>`). A `noscript` or `plaintext` start
-/// tag leaves it hidden for good. The elements GitHub's tag filter escapes are ordinary
-/// tags here.
+/// `<!--`, `<?…>`, and `</` before a non-letter, up to `>`). The elements GitHub's tag filter
+/// escapes, and the `noscript` tag its sanitiser drops, are ordinary tags here.
 #[derive(Clone, Debug)]
 pub struct HtmlTokenizer {
     state: State,
@@ -499,78 +486,69 @@ fn step(state: State, c: char) -> Result<State, State> {
             _ => State::Data,
         },
         State::TagOpen => match c {
-            c if c.is_ascii_alphabetic() => State::TagName(TagRead {
-                name: c.to_ascii_lowercase().to_string(),
-                end: false,
-            }),
+            c if c.is_ascii_alphabetic() => State::TagName,
             '/' => State::EndTagOpen,
             '!' => State::MarkupDeclarationOpen(0),
             '?' => return Err(State::BogusComment),
             _ => return Err(State::Data),
         },
         State::EndTagOpen => match c {
-            c if c.is_ascii_alphabetic() => State::TagName(TagRead {
-                name: c.to_ascii_lowercase().to_string(),
-                end: true,
-            }),
+            c if c.is_ascii_alphabetic() => State::TagName,
             '>' => State::Data,
             _ => return Err(State::BogusComment),
         },
-        State::TagName(mut tag) => match c {
-            _ if space => State::BeforeAttributeName(tag),
-            '/' => State::SelfClosingStartTag(tag),
-            '>' => emit(tag),
-            c => {
-                tag.name.push(c.to_ascii_lowercase());
-                State::TagName(tag)
-            }
+        State::TagName => match c {
+            _ if space => State::BeforeAttributeName,
+            '/' => State::SelfClosingStartTag,
+            '>' => State::Data,
+            _ => State::TagName,
         },
-        State::BeforeAttributeName(tag) => match c {
-            _ if space => State::BeforeAttributeName(tag),
-            '/' | '>' => return Err(State::AfterAttributeName(tag)),
-            '=' => State::AttributeName(tag),
-            _ => return Err(State::AttributeName(tag)),
+        State::BeforeAttributeName => match c {
+            _ if space => State::BeforeAttributeName,
+            '/' | '>' => return Err(State::AfterAttributeName),
+            '=' => State::AttributeName,
+            _ => return Err(State::AttributeName),
         },
-        State::AttributeName(tag) => match c {
-            _ if space => return Err(State::AfterAttributeName(tag)),
-            '/' | '>' => return Err(State::AfterAttributeName(tag)),
-            '=' => State::BeforeAttributeValue(tag),
-            _ => State::AttributeName(tag),
+        State::AttributeName => match c {
+            _ if space => return Err(State::AfterAttributeName),
+            '/' | '>' => return Err(State::AfterAttributeName),
+            '=' => State::BeforeAttributeValue,
+            _ => State::AttributeName,
         },
-        State::AfterAttributeName(tag) => match c {
-            _ if space => State::AfterAttributeName(tag),
-            '/' => State::SelfClosingStartTag(tag),
-            '=' => State::BeforeAttributeValue(tag),
-            '>' => emit(tag),
-            _ => return Err(State::AttributeName(tag)),
+        State::AfterAttributeName => match c {
+            _ if space => State::AfterAttributeName,
+            '/' => State::SelfClosingStartTag,
+            '=' => State::BeforeAttributeValue,
+            '>' => State::Data,
+            _ => return Err(State::AttributeName),
         },
-        State::BeforeAttributeValue(tag) => match c {
-            _ if space => State::BeforeAttributeValue(tag),
-            '"' | '\'' => State::AttributeValueQuoted(tag, c),
-            '>' => emit(tag),
-            _ => return Err(State::AttributeValueUnquoted(tag)),
+        State::BeforeAttributeValue => match c {
+            _ if space => State::BeforeAttributeValue,
+            '"' | '\'' => State::AttributeValueQuoted(c),
+            '>' => State::Data,
+            _ => return Err(State::AttributeValueUnquoted),
         },
-        State::AttributeValueQuoted(tag, quote) => {
+        State::AttributeValueQuoted(quote) => {
             if c == quote {
-                State::AfterAttributeValueQuoted(tag)
+                State::AfterAttributeValueQuoted
             } else {
-                State::AttributeValueQuoted(tag, quote)
+                State::AttributeValueQuoted(quote)
             }
         }
-        State::AttributeValueUnquoted(tag) => match c {
-            _ if space => State::BeforeAttributeName(tag),
-            '>' => emit(tag),
-            _ => State::AttributeValueUnquoted(tag),
+        State::AttributeValueUnquoted => match c {
+            _ if space => State::BeforeAttributeName,
+            '>' => State::Data,
+            _ => State::AttributeValueUnquoted,
         },
-        State::AfterAttributeValueQuoted(tag) => match c {
-            _ if space => State::BeforeAttributeName(tag),
-            '/' => State::SelfClosingStartTag(tag),
-            '>' => emit(tag),
-            _ => return Err(State::BeforeAttributeName(tag)),
+        State::AfterAttributeValueQuoted => match c {
+            _ if space => State::BeforeAttributeName,
+            '/' => State::SelfClosingStartTag,
+            '>' => State::Data,
+            _ => return Err(State::BeforeAttributeName),
         },
-        State::SelfClosingStartTag(tag) => match c {
-            '>' => emit(tag),
-            _ => return Err(State::BeforeAttributeName(tag)),
+        State::SelfClosingStartTag => match c {
+            '>' => State::Data,
+            _ => return Err(State::BeforeAttributeName),
         },
         State::MarkupDeclarationOpen(dashes) => match (c, dashes) {
             ('-', 0) => State::MarkupDeclarationOpen(1),
@@ -610,16 +588,5 @@ fn step(state: State, c: char) -> Result<State, State> {
             '>' => State::Data,
             _ => State::BogusComment,
         },
-        State::Hidden => State::Hidden,
     })
-}
-
-/// The state after a tag's `>`: hidden for good after a `noscript` or `plaintext` start tag, and
-/// data otherwise.
-fn emit(tag: TagRead) -> State {
-    if !tag.end && HIDING.contains(&tag.name.as_str()) {
-        State::Hidden
-    } else {
-        State::Data
-    }
 }
