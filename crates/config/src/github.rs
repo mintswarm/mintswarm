@@ -1,6 +1,6 @@
 //! The GitHub host settings, the `github` mapping of `mintswarm.yaml` and of the runner config:
 //! `api`, the REST base, `web`, the sign-in pages, `git`, the host git remotes are on, and
-//! `ca_file`, a trusted root for that git host only. Each defaults to today's GitHub value, and
+//! `ca_file`, a trusted root for that git host only. Each defaults to GitHub's own value, and
 //! each file reads only the keys its process uses.
 
 use std::path::PathBuf;

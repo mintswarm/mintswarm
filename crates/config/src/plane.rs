@@ -92,7 +92,7 @@ pub struct PlaneConfig {
     /// `RunnerService`; `None` when absent, and the plane then serves no `RunnerService`.
     pub development_runner: Option<DevelopmentRunner>,
     /// `github`: the REST base, the sign-in pages and the git host the plane reaches GitHub
-    /// at, each today's GitHub value when absent.
+    /// at, each GitHub's own value when absent.
     pub github: GithubSettings,
 }
 

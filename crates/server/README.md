@@ -127,7 +127,7 @@ queue:                          # optional: the job queue's settings
 development_runner:             # optional, absent by default: serve the relaxed development RunnerService
   listen: 127.0.0.1:7443        # required: its address and port, loopback only
   project_id: mintswarm         # required: one of projects, with at least one code repository
-github:                         # optional: where the plane reaches GitHub, each key today's GitHub value by default
+github:                         # optional: where the plane reaches GitHub, each key GitHub's own value by default
   api: https://api.github.com   # optional: the REST base, an absolute http or https URL, any trailing / trimmed
   web: https://github.com       # optional: the base of the sign-in pages, an absolute http or https URL
   git: github.com               # optional: the git host remotes are on, hostname[:port]

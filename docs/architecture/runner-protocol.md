@@ -37,7 +37,7 @@ The plane serves `RunnerService` in a relaxed development mode when its settings
 
 ### GitHub host settings
 
-The plane and the runner each read a `github` mapping from their own settings, `mintswarm.yaml` and `runner.yaml`, with only the keys their process uses. Each key defaults to today's GitHub value, so a file with no `github` reaches github.com as before. The runner reads its host settings from its own config, never from the plane.
+The plane and the runner each read a `github` mapping from their own settings, `mintswarm.yaml` and `runner.yaml`, with only the keys their process uses. Each key defaults to GitHub's own value, so a file with no `github` reaches github.com. The runner reads its host settings from its own config, never from the plane.
 
 | Key | Read by | Default | What it is |
 | --- | --- | --- | --- |
@@ -48,7 +48,7 @@ The plane and the runner each read a `github` mapping from their own settings, `
 
 - **`api` and `web`** are absolute `http://` or `https://` URLs, any trailing `/` trimmed; a REST base takes the scheme it names.
 - **`git`** is checked against a strict grammar when the config loads: DNS labels of ASCII letters, digits and inner hyphens, 1 to 63 bytes each and at most 253 in all, separated by dots, with an optional decimal port from 1 to 65535 written without a leading zero. Anything else, such as a scheme, a path, user info, whitespace or shell metacharacters, is refused with an error at `github.git`. The host is kept in canonical form, ASCII lower case with a `:443` port dropped, and every comparison is made in that form: with a remote URL's authority, and with git's credential `host=` line.
-- **Remotes.** The plane derives every remote it tells a runner, of a code repository or of the memory store, as `https://<git>/<owner/name>.git`. An `https://` remote is read on the host when its whole authority matches `git`; an `ssh://` or scp-style remote when its hostname matches `git`'s hostname. Git remotes stay `https://`-only for the runner's fetches and pushes.
+- **Remotes.** The plane derives every remote it tells a runner, of a code repository or of the memory store, as `https://<git>/<owner/name>.git`. An `https://` remote is read on the host when its whole authority matches `git`; an `ssh://` or scp-style remote when its hostname matches `git`'s hostname. The runner fetches and pushes only `https://` remotes.
 - **`ca_file`** is a non-empty path, resolved against the runner directory when it is relative. It replaces git's default CA bundle for URLs on the `git` host only, passed as `-c http.https://<git>/.sslCAInfo=<file>` on each fetch, push and `ls-remote` command line; it is never written to any repository's config, and every other host keeps the default bundle. The plane refuses `ca_file`, and the runner refuses `web`.
 
 ## Envelope
