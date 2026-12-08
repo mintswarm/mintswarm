@@ -1055,3 +1055,24 @@ terms:
     see: ["envoy"]
     refs: ["docs/architecture/authentication.md"]
     symbols: ["LinkState"]
+
+  - term: "binding list"
+    definition: >-
+      The list of every artefact one approval binds, each by its artefact kind, the sha256 of
+      its canonical form and its artefact number. An approval package carries it from its third
+      line, and the approval record repeats it below its digest line.
+    kind: "project"
+    see: ["approval package", "approval record", "canonical form", "artefact kind"]
+    refs: ["crates/rules/src/command/bindings.rs", ".mintswarm/dogfood/plan-approval/README.md"]
+    symbols: ["BindingEntry"]
+
+  - term: "approval record"
+    definition: >-
+      The comment posted when a plan, a design or a decomposition is approved or rejected, by a
+      person or under a delegated policy: its decision marker and steer line, the answer marker
+      of the command it answers, who decided and when, the package's URL and digest line, the
+      binding list, and the note. It is the commit point of the decision.
+    kind: "project"
+    see: ["approval package", "binding list", "keeper"]
+    not: ["decision record"]
+    refs: ["crates/rules/src/render/decision.rs"]
