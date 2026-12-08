@@ -1144,10 +1144,9 @@ terms:
   - term: "contributor licence agreement"
     aliases: ["CLA"]
     definition: >-
-      The agreement under which a contributor licenses their contributions to a project's
-      licensor, including the right to relicense them; mintswarm's is CLA.md.
+      The agreement a contributor signs, for a given version, before their contribution to the
+      project can be accepted.
     kind: "domain"
-    see: ["sign-off line", "signature record"]
     refs: ["CLA.md"]
 
   - term: "sign-off line"
@@ -1207,3 +1206,11 @@ terms:
     kind: "project"
     see: ["sign-off line", "signature record", "commit attribution"]
     refs: ["CLA.md#8-signing-and-versions"]
+
+  - term: "evidence comment"
+    definition: >-
+      The keeper's comment on a pull request that records the CLA signatures found there; its
+      URL is stored as the signature rows' evidence_url once it is posted.
+    kind: "project"
+    see: ["contributor licence agreement", "keeper"]
+    refs: ["docs/architecture/pipelines.md"]
