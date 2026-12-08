@@ -26,6 +26,7 @@ pub mod comment;
 pub mod label;
 pub mod pr;
 pub mod reclassify;
+pub mod review;
 pub mod serve;
 pub mod setup;
 pub mod token;
