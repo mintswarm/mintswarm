@@ -1,0 +1,18 @@
+{
+  "number": 1276,
+  "url": "https://github.com/mintswarm/mintswarm/pull/1276",
+  "title": "fix(runner): read the work branch from the project setup",
+  "body": "Reads the work branch from the project setup.\n\nI have read the mintswarm CLA 1.0 and agree to its terms.",
+  "body_sha256": "3b6f0c1e9d2a4b7c8e5f1a0d9c3b2e4f6a7d8c9b0e1f2a3b4c5d6e7f8a9b0c1d",
+  "body_edited_at": "2026-12-07T09:12:44Z",
+  "author": { "login": "octo-contrib", "id": 4512873, "type": "User" },
+  "head": {
+    "sha": "9f2c4e6a8b0d1f3e5a7c9b1d3f5e7a9c0b2d4f6e",
+    "ref": "fix-work-branch",
+    "repository": "octo-contrib/mintswarm"
+  },
+  "base": { "ref": "master" },
+  "state": "open",
+  "labels": ["cla-pending"],
+  "source": "fork"
+}

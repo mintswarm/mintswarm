@@ -1,0 +1,24 @@
+{
+  "signatures": [
+    {
+      "login": "octo-contrib",
+      "user_id": 4512873,
+      "version": "1.0",
+      "source": "pr_body",
+      "url": "https://github.com/mintswarm/mintswarm/pull/1276",
+      "sha256": "3b6f0c1e9d2a4b7c8e5f1a0d9c3b2e4f6a7d8c9b0e1f2a3b4c5d6e7f8a9b0c1d",
+      "edited_at": "2026-12-07T09:12:44Z",
+      "recorded_at": "2026-12-07T09:13:02Z"
+    },
+    {
+      "login": "dana-r",
+      "user_id": 7730412,
+      "version": "1.0",
+      "source": "comment",
+      "url": "https://github.com/mintswarm/mintswarm/pull/1276#issuecomment-7490011223",
+      "sha256": "c0ffee00112233445566778899aabbccddeeff00112233445566778899aabbcc",
+      "edited_at": "2026-12-07T10:20:31Z",
+      "recorded_at": "2026-12-07T10:21:05Z"
+    }
+  ]
+}
