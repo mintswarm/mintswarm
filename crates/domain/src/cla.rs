@@ -1,6 +1,7 @@
 //! The CLA check's exchange shapes: the PR snapshot the keeper writes and the rule reads
 //! ([`PrSnapshot`]), and the records the rule asks the plane to store, the signatures found
-//! ([`ClaNewSignatures`]) and the commits first seen ([`ClaCommitsSeen`]).
+//! ([`ClaNewSignatures`]) and the commits first seen ([`ClaCommitsSeen`]), and the output of
+//! `tool cla check`, the status with those two records ([`ClaCheckOutput`]).
 //!
 //! These shapes are serde-only exchange files between the keeper, `tool cla check` and the
 //! plane's records; no proto message or generated schema describes them. Every struct refuses an
@@ -11,7 +12,7 @@ use std::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
 
-use crate::data_kinds::{ClaSignatureSource, PullRequestData};
+use crate::data_kinds::{ClaSignatureSource, ClaStatusData, PullRequestData};
 use crate::tracker::Login;
 
 /// A pull request as the keeper reads it for a CLA check: its `pull_request` data, its commits,
@@ -216,4 +217,17 @@ pub struct ClaCommitSeen {
     pub sha: String,
     /// When the plane first saw the commit in the pull request.
     pub first_seen_at: String,
+}
+
+/// What a CLA check gives, and what `tool cla check` prints: the pull request's CLA status, with
+/// the signatures and commits the plane is to record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaCheckOutput {
+    /// The pull request's CLA status.
+    pub cla_status: ClaStatusData,
+    /// The signatures found that no recorded one covered, to record.
+    pub signatures: ClaNewSignatures,
+    /// The commits seen for the first time, at the check's time, to record.
+    pub commits: ClaCommitsSeen,
 }

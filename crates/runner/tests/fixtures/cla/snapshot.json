@@ -1,0 +1,61 @@
+{
+  "pull_request": {
+    "number": 7,
+    "url": "https://github.com/acme/widgets/pull/7",
+    "title": "Fix the widget",
+    "body": "Fixes the widget.",
+    "body_sha256": "0b7c9a1d",
+    "author": { "login": "alice", "id": 1, "type": "User" },
+    "head": {
+      "sha": "1111111111111111111111111111111111111111",
+      "ref": "fix",
+      "repository": "alice/widgets"
+    },
+    "base": { "ref": "master" },
+    "state": "open",
+    "labels": [],
+    "source": "fork"
+  },
+  "commits": [
+    {
+      "sha": "1111111111111111111111111111111111111111",
+      "author": {
+        "name": "Alice",
+        "email": "alice@example.com",
+        "account": { "login": "alice", "id": 1, "user_type": "User" }
+      },
+      "committer": {
+        "name": "Alice",
+        "email": "alice@example.com",
+        "account": { "login": "alice", "id": 1, "user_type": "User" }
+      },
+      "message": "fix the widget",
+      "verified": false
+    }
+  ],
+  "commits_total": 1,
+  "commits_truncated": false,
+  "body_history": {
+    "edits": [],
+    "complete": true,
+    "includes_created_edit": false,
+    "created_at": "2026-12-07T09:00:00Z"
+  },
+  "comments": [
+    {
+      "id": 11,
+      "url": "https://github.com/acme/widgets/pull/7#issuecomment-11",
+      "author": { "login": "alice", "id": 1, "user_type": "User" },
+      "body": "I have read the mintswarm CLA 1.0 and agree to its terms.",
+      "sha256": "5a1e0c2f",
+      "created_at": "2026-12-07T10:00:00Z",
+      "history": {
+        "edits": [],
+        "complete": true,
+        "includes_created_edit": false,
+        "created_at": "2026-12-07T10:00:00Z"
+      }
+    }
+  ],
+  "label_events": []
+}

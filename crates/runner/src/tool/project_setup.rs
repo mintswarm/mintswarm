@@ -3,8 +3,9 @@
 //! plan-floor`, `tool plan-decision`, `tool decomposition-floor` and `tool landing-floor`), which
 //! take the path of the config's source document from it ([`config_source`]).
 //! The `base-config` step of ship and address takes its source document from [`single_source`].
-//! `tool pr-labels`, `tool ancestor-decisions` and `tool new-packages` take the loaded config, or
-//! the definitions location's config file when it does not load, from [`config_at`].
+//! `tool pr-labels`, `tool cla check`, `tool ancestor-decisions` and `tool new-packages` take the
+//! loaded config, or the definitions location's config file when it does not load, from
+//! [`config_at`].
 //!
 //! The record comes from the setup file ([`SETUP_FILE`]) in the checkout, through
 //! [`load_project_setup`] and
