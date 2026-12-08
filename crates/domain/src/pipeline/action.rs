@@ -162,7 +162,15 @@ impl<'de> Visitor<'de> for KindsVisitor {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Kinds, A::Error> {
-        Vec::deserialize(de::value::SeqAccessDeserializer::new(seq)).map(Kinds::Any)
+        let kinds = Vec::<Name>::deserialize(de::value::SeqAccessDeserializer::new(seq))?;
+        if kinds.is_empty() {
+            return Err(de::Error::custom(FormError::new(
+                "kind list",
+                "[]",
+                "a kind list names at least one kind",
+            )));
+        }
+        Ok(Kinds::Any(kinds))
     }
 }
 
@@ -181,7 +189,7 @@ impl JsonSchema for Kinds {
         let name = generator.subschema_for::<Name>();
         json_schema!({
             "description": "A kind, or a list of kinds.",
-            "oneOf": [name.clone(), { "type": "array", "items": name }],
+            "oneOf": [name.clone(), { "type": "array", "items": name, "minItems": 1 }],
         })
     }
 }
@@ -253,7 +261,7 @@ impl JsonSchema for InputDecl {
             "description": "An input declaration: a kind, a kind list, or `{ kind, optional }`.",
             "oneOf": [
                 name.clone(),
-                { "type": "array", "items": name },
+                { "type": "array", "items": name, "minItems": 1 },
                 {
                     "type": "object",
                     "properties": { "kind": kinds, "optional": { "type": "boolean" } },

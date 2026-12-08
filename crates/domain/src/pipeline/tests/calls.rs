@@ -210,6 +210,8 @@ fn malformed_positions_refused() {
     refused::<InputDecl>(json!(3));
     refused::<InputDecl>(json!({ "optional": true }));
     refused::<InputDecl>(json!({ "kind": "plan", "required_when": "x" }));
+    refused::<InputDecl>(json!([]));
+    refused::<InputDecl>(json!({ "kind": [] }));
 
     // Output declaration.
     refused::<OutputDecl>(json!(["plan"]));
