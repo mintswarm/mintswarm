@@ -1412,8 +1412,9 @@ pub async fn load_tracker_mapping<R: LocationReader>(
 /// The formatters of the document `name`, whose text is `bytes`: its `pipeline.gates.format`
 /// alone, checked as the full load checks each entry, except that an entry's `gate` is not
 /// matched against `pipeline.gates.run`. No key outside that subtree is read or checked. The
-/// text is parsed as the loader parses a document: text that holds no YAML document is refused,
-/// and a null document reads as an empty mapping, so as no formatters.
+/// text is parsed as the loader parses a document: an empty document, one with no YAML in it,
+/// is refused, and only a null document (`~` or `null`) reads as an empty mapping, so as no
+/// formatters.
 pub fn document_formatters(name: &str, bytes: &[u8]) -> Result<Vec<Formatter>, ProjectConfigError> {
     check_format_section(&parse_document(name, bytes)?).map_err(|error| {
         ProjectConfigError::Document {

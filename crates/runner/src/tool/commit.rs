@@ -33,8 +33,9 @@
 //!    definitions location: `repositories/<repo-key>.yaml` of the checkout's repository beside a
 //!    `definitions.yaml`, or else `config.yaml`; with `--config`, PATH itself is that document.
 //!    Without `HEAD`, without a setup file, or without a definitions document or the config file
-//!    that stands in for it, and for a null document, at `HEAD` or given by path, no formatter
-//!    runs. Every other failure exits 2 with `unusable config at HEAD: …`, or
+//!    that stands in for it, and for a null document (`~` or `null`), at `HEAD` or given by path,
+//!    no formatter runs. An empty document, one with no YAML in it, is refused, at `HEAD` and
+//!    given by path alike: only a null document reads as no formatters. Every other failure exits 2 with `unusable config at HEAD: …`, or
 //!    `unusable config: …` for PATH, so the hook refuses every commit while it lasts. Among them:
 //!    a setup file that cannot be read or is not a valid project record; a record whose
 //!    definitions location is not in the tree of a code repository's work branch; a
