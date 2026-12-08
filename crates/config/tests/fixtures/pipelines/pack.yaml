@@ -1,0 +1,17 @@
+# The pack.yaml of the pipeline pack the worked example imports as @mintswarm/pipeline.
+name: pipeline
+version: 0.1.0
+format: 1
+documents:
+  - definitions.yaml
+files:
+  - agents/analyse.md
+  - agents/design.md
+  - agents/plan.md
+  - agents/decompose.md
+  - agents/implement.md
+  - agents/review.md
+  - agents/assess.md
+  - agents/triage.md
+  - fragments/glossary.md
+  - templates/plan.md

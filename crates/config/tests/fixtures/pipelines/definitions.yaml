@@ -1,0 +1,599 @@
+# mintswarm's own pipelines, the worked example of the pipeline definition language, in the
+# spelling docs/architecture/pipelines.md fixes. Built-in kinds, providers and actions are only
+# named here, never defined.
+version: 1
+
+imports:
+  - { pack: "@mintswarm/pipeline", from: "git+https://github.com/mintswarm/pipelines", tag: "pipeline/v0.1.0" }
+
+# ── Agents ──────────────────────────────────────────────────────────────────────────────────
+agents:
+  analyst:
+    model: opus
+    fragments: ["@mintswarm/pipeline/agents/analyse.md"]
+  designer:
+    model: opus
+    fragments: ["@mintswarm/pipeline/agents/design.md", "@mintswarm/pipeline/fragments/glossary.md"]
+  planner:
+    model: opus
+    fragments: ["@mintswarm/pipeline/agents/plan.md", "@mintswarm/pipeline/fragments/glossary.md"]
+  decomposer:
+    model: opus
+    fragments: ["@mintswarm/pipeline/agents/decompose.md"]
+  coder:
+    model: opus
+    fragments: ["@mintswarm/pipeline/agents/implement.md"]
+  reviewer:
+    model: opus
+    fragments: ["@mintswarm/pipeline/agents/review.md", "@mintswarm/pipeline/fragments/glossary-review.md"]
+  assessor:
+    model: sonnet                      # differs from the producers' model
+    fragments: ["@mintswarm/pipeline/agents/assess.md"]
+
+# ── Artefact kinds ──────────────────────────────────────────────────────────────────────────
+artefacts:
+  analysis:
+    format: markdown
+    template: "@mintswarm/pipeline/templates/analysis.md"
+  design:
+    format: markdown
+    template: "@mintswarm/pipeline/templates/design.md"
+  plan:
+    format: markdown
+    template: "@mintswarm/pipeline/templates/plan.md"
+  decomposition:
+    format: markdown
+    template: "@mintswarm/pipeline/templates/decomposition.md"
+  handoff:
+    format: markdown
+    instructions: "@mintswarm/pipeline/fragments/handoff.md"
+  address:
+    format: markdown
+    instructions: "@mintswarm/pipeline/fragments/address.md"
+  triage:
+    format: markdown
+    template: "@mintswarm/pipeline/templates/triage.md"   # one resolution per finding
+
+# ── Actions ─────────────────────────────────────────────────────────────────────────────────
+actions:
+
+  # ── Agent actions ─────────────────────────────────────────────────────────────────────────
+  analyse:
+    impl: { kind: agent, agent: analyst }
+    inputs: { issue: issue, ancestors: decisions }
+    outputs: { analysis: analysis }
+    outcomes: [implementation, split]
+
+  triage_review:
+    impl: { kind: agent, agent: designer, fragments: ["@mintswarm/pipeline/agents/triage.md"] }
+    inputs:
+      issue: issue
+      review: steer
+      decisions: decisions
+      steer: { kind: steer, optional: true }
+    outputs: { triage: triage }
+
+  write_design:
+    impl: { kind: agent, agent: designer }
+    inputs:
+      issue: issue
+      analysis: analysis
+      steer: { kind: steer, optional: true }
+    outputs: { design: design }
+
+  decompose:
+    impl: { kind: agent, agent: decomposer }
+    inputs:
+      issue: issue
+      analysis: analysis
+      design: { kind: design, optional: true }
+      steer: { kind: steer, optional: true }
+    outputs: { decomposition: decomposition }
+
+  write_plan:
+    impl: { kind: agent, agent: planner }
+    inputs:
+      issue: issue
+      analysis: analysis
+      findings: { kind: review_result, optional: true }
+      steer: { kind: steer, optional: true }
+    outputs: { plan: plan }
+
+  write_code:
+    impl: { kind: agent, agent: coder }
+    inputs:
+      issue: issue
+      plan: plan
+      gates: { kind: gate_report, optional: true }
+      findings: { kind: review_result, optional: true }
+      refusal: { kind: refusal, optional: true }
+      steer: { kind: steer, optional: true }
+    outputs:
+      handoff: handoff                             # the PR body, refreshed every round
+      address: { kind: address, required_when: findings }
+    before: [index_corpus]
+    after: [commit]                                # footprint check, formatters, commit as the bee
+
+  review:
+    impl: { kind: agent, agent: reviewer }
+    inputs:
+      issue: issue
+      subject: { kind: [plan, pr_diff] }
+      plan: { kind: plan, optional: true }
+    outputs: { findings: review_result }
+    outcomes: [no_findings, change_request]
+
+  assess_plan:
+    impl: { kind: agent, agent: assessor }
+    inputs: { issue: issue, analysis: analysis, plan: plan, floor: floor_record }
+    outputs: { verdict: verdict }
+
+  assess_decomposition:
+    impl: { kind: agent, agent: assessor, fragments: ["@mintswarm/pipeline/agents/assess-decomposition.md"] }
+    inputs:
+      issue: issue
+      analysis: analysis
+      design: { kind: design, optional: true }
+      decomposition: decomposition
+      floor: floor_record
+    outputs: { verdict: verdict }
+
+  assess_landing:
+    impl: { kind: agent, agent: assessor, fragments: ["@mintswarm/pipeline/agents/landing.md"] }
+    inputs: { issue: issue, plan: plan, candidate: candidate, rounds: kept_rounds, floor: floor_record }
+    outputs: { verdict: verdict }
+
+  # ── Command actions ───────────────────────────────────────────────────────────────────────
+  run_gates:
+    impl:
+      kind: command
+      argv: ["mintswarm-runner", "tool", "gates", "--select", "changed"]
+      exit_codes: { 0: pass, 1: fail }
+    outputs: { report: gate_report }
+
+  # ── Human actions ─────────────────────────────────────────────────────────────────────────
+  approve:                                        # plans, designs and decompositions
+    params: { action: { type: string } }
+    impl:
+      kind: human
+      who: { action: $param.action }              # tracker.actions.<action>
+      prompt: |
+        This waits for your approval: {$in.subject}
+    inputs:
+      subject: { kind: [plan, design, decomposition, triage] }
+      package: approval_package
+    outputs:
+      steer: { kind: steer, optional: true }
+      record: approval_record
+    outcomes: [approve, change, reject]
+    before:
+      - call: post_comment
+        with: { body: $in.package }
+      - call: assign
+        params: { reason: $param.action }
+    after:
+      - call: release_assignments
+        params: { reason: $param.action }
+    outcome:
+      reject: [stop]
+
+  approve_pr:
+    impl:
+      kind: human
+      who: { action: approve_pr }                 # CODEOWNERS for the change
+      prompt: |
+        The PR is ready for your review.
+    inputs: { candidate: candidate }
+    outputs: { record: approval_record }
+    outcomes: [approve, change_request]
+    before: [mark_pr_ready, request_review, { call: assign, params: { reason: pr } }]
+    after: [{ call: release_assignments, params: { reason: pr } }]
+
+  review_cap:
+    impl:
+      kind: human
+      who: { action: approve_pr }
+      prompt: |
+        The review reached its round limit with open findings: {$in.findings}
+    inputs: { findings: review_result }
+    outcomes: [continue, accept, stop]            # called only from exceeded chains
+    before: [{ call: assign, params: { reason: escalation } }]
+    after: [{ call: release_assignments, params: { reason: escalation } }]
+    outcome:
+      continue: [do_step]
+      accept: [skip]                              # the open findings become documented limits
+      stop: [stop]
+
+  external_steps:
+    impl:
+      kind: human
+      who: { action: merge }
+      prompt: |
+        The change is merged. These steps remain outside the repository: {$in.plan}
+    inputs: { plan: plan }
+    outcomes: [done]
+    before: [{ call: assign, params: { reason: external_steps } }]
+    after: [{ call: release_assignments, params: { reason: external_steps } }, close_issue]
+
+  # ── Stages: sequences ─────────────────────────────────────────────────────────────────────
+  analyse_stage:
+    impl:
+      kind: sequence
+      calls:
+        - call: analyse
+          with: { issue: { provided: issue }, ancestors: { provided: ancestor_decisions } }
+          after: [{ call: publish, with: { artefact: analyse:analysis } }]
+          outcome:
+            split: [{ exit: split }]
+    outputs: { analysis: { kind: analysis, from: analyse:analysis } }
+
+  plan_stage:
+    impl:
+      kind: sequence
+      calls:
+        - call: write_plan
+          with:
+            issue: { provided: issue }
+            analysis: $in.analysis
+            findings: review_plan:findings
+            steer: approve_plan:steer
+          rounds:
+            - from: review_plan
+              max: 3
+              exceeded: [skip]                    # go on with the open findings
+            - from: approve_plan
+              max: 10
+              exceeded: [stop]
+          on_status:
+            cannot_proceed: [{ exit: cannot_plan }]
+          after: [{ call: publish, with: { artefact: write_plan:plan } }]
+        - call: review
+          as: review_plan
+          with: { issue: { provided: issue }, subject: write_plan:plan }
+          outcome:
+            change_request: [{ restart: write_plan }]
+        - call: plan_floor
+          with: { plan: write_plan:plan }
+          outcome:
+            hit: [{ skip_to: plan_package }]
+        - call: check_verdict
+          params: { assessment: assess_plan }
+          with:
+            issue: { provided: issue }
+            analysis: $in.analysis
+            plan: write_plan:plan
+            floor: plan_floor:record
+          outcome:
+            above_threshold: [{ skip_to: plan_glossary }]
+        - call: build_package
+          as: plan_package
+          with: { subject: write_plan:plan, floor: plan_floor:record, verdict: check_verdict:verdict }
+        - call: approve
+          as: approve_plan
+          params: { action: approve_plan }
+          with: { subject: write_plan:plan, package: plan_package:package }
+          timeouts:
+            - { after: 2d, then: [escalate] }
+            - { after: 5d, then: [{ call: post_comment, with: { body: { template: "Still waiting: {write_plan:plan}" } } }] }
+          outcome:
+            change:
+              - reset: { call: write_plan, rounds: review_plan }   # the steer gets fresh review rounds
+              - restart: write_plan
+        - call: propose_glossary
+          as: plan_glossary
+          with: { from: write_plan:plan }
+        - call: land_glossary
+          with: { pr: plan_glossary:pr }
+    inputs: { analysis: analysis }
+    outputs: { plan: { kind: plan, from: write_plan:plan } }
+
+  implement_stage:
+    impl:
+      kind: sequence
+      calls:
+        - call: write_code
+          with:
+            issue: { provided: issue }
+            plan: $in.plan
+            gates: run_gates:report
+            findings: review_code:findings
+            refusal: $in.refusal
+          timeout: 2h
+          rounds:
+            - from: run_gates
+              max: 3
+              exceeded: [{ exit: gates_exhausted }]
+            - from: review_code
+              max: 5
+              exceeded: [{ call: review_cap, with: { findings: review_code:findings } }]
+        - call: run_gates
+          timeout: 30m
+          outcome:
+            fail: [{ restart: write_code }]
+        - call: push
+          after:
+            - call: open_draft_pr                 # idempotent: later rounds find the PR
+              with: { body: write_code:handoff }
+              outcome: { branch_gone: [stop] }
+        - call: check_review                      # nothing reviewed yet -> stale
+          with: { subject: { provided: pr_diff } }
+          outcome:
+            current: [{ exit: done }]             # no new hunks since the last review
+        - call: review
+          as: review_code
+          with: { issue: { provided: issue }, subject: { provided: pr_delta }, plan: $in.plan }
+          after: [{ call: post_review, with: { findings: review_code:findings } }]
+          outcome:
+            change_request:
+              - reset: { call: write_code, rounds: run_gates }
+              - restart: write_code
+            no_findings: [resolve_threads]
+    inputs:
+      plan: plan
+      refusal: { kind: refusal, optional: true }
+
+  land_stage:
+    impl:
+      kind: sequence
+      calls:
+        - call: landing_floor                     # pins the candidate: PR, head, base, diff digest
+          with: { plan: $in.plan, diff: { provided: pr_diff } }
+          outcome:
+            hit: [{ skip_to: approve_pr }]
+        - call: check_verdict
+          params: { assessment: assess_landing }
+          with:
+            issue: { provided: issue }
+            plan: $in.plan
+            candidate: landing_floor:candidate
+            rounds: { provided: kept_rounds }
+            floor: landing_floor:record
+          outcome:
+            above_threshold: [{ skip_to: merge }]
+        - call: approve_pr
+          with: { candidate: landing_floor:candidate }
+          outcome:
+            change_request: [{ exit: changes_requested }]
+        - call: merge                             # the keeper; checks the evidence for the candidate
+          with: { candidate: landing_floor:candidate }
+          outcome:
+            conflict: [{ exit: conflict }]
+            checks_failed: [{ exit: checks_failed }]
+        - call: check_external_steps
+          with: { plan: $in.plan }
+          outcome:
+            some: [{ call: external_steps, with: { plan: $in.plan } }]
+            none: [close_issue]
+    inputs: { plan: plan }
+
+  design_stage:
+    impl:
+      kind: sequence
+      calls:
+        - call: write_design
+          with:
+            issue: { provided: issue }
+            analysis: $in.analysis
+            steer: approve_design:steer
+          rounds:
+            - from: approve_design
+              max: 10
+              exceeded: [stop]
+          after: [{ call: publish, with: { artefact: write_design:design } }]
+        - call: build_package
+          as: design_package
+          with: { subject: write_design:design }
+        - call: approve
+          as: approve_design
+          params: { action: approve_design }
+          with: { subject: write_design:design, package: design_package:package }
+          outcome:
+            change: [{ restart: write_design }]
+        - call: propose_glossary
+          as: design_glossary
+          with: { from: write_design:design }
+        - call: land_glossary
+          with: { pr: design_glossary:pr }
+    inputs: { analysis: analysis }
+    outputs: { design: { kind: design, from: write_design:design } }
+
+  decompose_stage:
+    impl:
+      kind: sequence
+      calls:
+        - call: decompose
+          with:
+            issue: { provided: issue }
+            analysis: $in.analysis
+            design: $in.design
+            steer: approve_decomposition:steer
+          rounds:
+            - from: approve_decomposition
+              max: 10
+              exceeded: [stop]
+          after: [{ call: publish, with: { artefact: decompose:decomposition } }]
+        - call: decomposition_floor
+          with: { decomposition: decompose:decomposition }
+          outcome:
+            hit: [{ skip_to: decomposition_package }]
+        - call: check_verdict
+          params: { assessment: assess_decomposition }
+          with:
+            issue: { provided: issue }
+            analysis: $in.analysis
+            design: $in.design
+            decomposition: decompose:decomposition
+            floor: decomposition_floor:record
+          outcome:
+            above_threshold: [{ skip_to: file_tickets }]
+        - call: build_package
+          as: decomposition_package
+          with: { subject: decompose:decomposition, floor: decomposition_floor:record, verdict: check_verdict:verdict }
+        - call: approve
+          as: approve_decomposition
+          params: { action: approve_decomposition }
+          with: { subject: decompose:decomposition, package: decomposition_package:package }
+          outcome:
+            change: [{ restart: decompose }]
+        - call: file_tickets
+          with: { decomposition: decompose:decomposition }
+          outcome:
+            partial: [{ restart: file_tickets }]  # idempotent: filed children are found, not refiled
+          rounds:
+            - from: file_tickets
+              max: 3
+              exceeded: [{ exit: filing_failed }]
+        - call: await_children                    # suspends until every child is done
+        - call: close_issue
+    inputs:
+      analysis: analysis
+      design: { kind: design, optional: true }
+
+# ── Pipelines: top-level sequences with a trigger ───────────────────────────────────────────
+pipelines:
+
+  implementation:
+    trigger: { issue: { type: Task, labels: [mintswarm], trust: trusted } }
+    calls:
+      - call: analyse_stage
+        as: analyse
+        outcome:
+          split: [{ call: set_issue_type, params: { type: Plan } }, rematch]
+      - call: plan_stage
+        as: plan
+        with: { analysis: analyse:analysis }
+        rounds:
+          - from: implement
+            max: 2
+            exceeded: [escalate, stop]
+        outcome:
+          cannot_plan: [escalate, stop]
+      - call: implement_stage
+        as: implement
+        with: { plan: plan:plan }
+        outcome:
+          gates_exhausted: [escalate, stop]
+        on_status:
+          cannot_proceed: [{ restart: plan }]     # the plan cannot be carried out: plan again
+      - call: land_stage
+        as: land
+        with: { plan: plan:plan }
+        outcome:
+          checks_failed: [{ exit: checks_failed }]    # the run ends; the PR stays open
+          conflict: [{ exit: conflict }]
+          changes_requested: [{ exit: changes_requested }]
+
+  design:
+    trigger: { issue: { type: Design, labels: [mintswarm], trust: trusted } }
+    calls:
+      - call: analyse_stage
+        as: analyse
+        outcome:
+          split: []                               # already decomposing
+      - call: design_stage
+        as: design
+        with: { analysis: analyse:analysis }
+      - call: decompose_stage
+        with: { analysis: analyse:analysis, design: design:design }
+        outcome:
+          filing_failed: [escalate, stop]
+
+  plan:
+    trigger: { issue: { type: Plan, labels: [mintswarm], trust: trusted } }
+    calls:
+      - call: analyse_stage
+        as: analyse
+        outcome:
+          split: []                               # already decomposing
+      - call: decompose_stage
+        with: { analysis: analyse:analysis }
+        outcome:
+          filing_failed: [escalate, stop]
+
+  # ── An external review of a design ────────────────────────────────────────────────────────
+  external_review:
+    trigger:
+      comment: { issue: { type: Design, labels: [mintswarm] }, kind: review, author: { action: approve_design } }
+      concurrency: { per: work_item }
+    calls:
+      - call: triage_review                       # per finding: adopt, already covered, defer, decline
+        with:
+          issue: { provided: issue }
+          review: { provided: comment }
+          decisions: { provided: ancestor_decisions }
+          steer: approve_triage:steer
+        rounds: [{ from: approve_triage, max: 10, exceeded: [stop] }]
+      - call: build_package
+        as: triage_package
+        with: { subject: triage_review:triage }
+      - call: approve
+        as: approve_triage
+        params: { action: approve_design }
+        with: { subject: triage_review:triage, package: triage_package:package }
+        outcome:
+          change: [{ restart: triage_review }]
+      - call: record_decisions                    # the keeper, with the steer marker
+        with: { record: approve_triage:record, triage: triage_review:triage }
+
+  # ── Landing recovery: one pipeline per refusal kind, bounded together per PR ──────────────
+  fix_checks:
+    trigger:
+      pr: { head: "mintswarm/*", events: [checks_failed] }
+      limit: { per: pr, group: land_recovery, max: 5, exceeded: [escalate] }
+      concurrency: { per: work_item }
+    calls:
+      - call: implement_stage                     # fresh frame: fresh gate and review rounds
+        as: implement
+        with:
+          plan: { provided: origin_run, ref: plan:plan }
+          refusal: { provided: refusal }
+        outcome:
+          gates_exhausted: [escalate, stop]
+      - call: land_stage
+        with: { plan: { provided: origin_run, ref: plan:plan } }
+        outcome:
+          checks_failed: [{ exit: checks_failed }]    # the run ends; the PR stays open
+          conflict: [{ exit: conflict }]
+          changes_requested: [{ exit: changes_requested }]
+
+  resolve_conflict:
+    trigger:
+      pr: { head: "mintswarm/*", events: [conflict] }
+      limit: { per: pr, group: land_recovery, max: 5, exceeded: [escalate] }
+      concurrency: { per: work_item }
+    calls:
+      - call: merge_work_branch                   # merges the work branch into the PR branch
+        outcome:
+          clean: [push, { skip_to: land }]        # resolved meanwhile: CI checks the merge
+      - call: implement_stage
+        with:
+          plan: { provided: origin_run, ref: plan:plan }
+          refusal: merge_work_branch:conflicts
+        outcome:
+          gates_exhausted: [escalate, stop]
+      - call: land_stage
+        as: land
+        with: { plan: { provided: origin_run, ref: plan:plan } }
+        outcome:
+          checks_failed: [{ exit: checks_failed }]    # the run ends; the PR stays open
+          conflict: [{ exit: conflict }]
+          changes_requested: [{ exit: changes_requested }]
+
+  address_changes:
+    trigger:
+      pr: { head: "mintswarm/*", events: [changes_requested] }
+      limit: { per: pr, group: land_recovery, max: 5, exceeded: [escalate] }
+      concurrency: { per: work_item }
+    calls:
+      - call: implement_stage                     # the reviewer still reviews the new hunks
+        with:
+          plan: { provided: origin_run, ref: plan:plan }
+          refusal: { provided: refusal }
+        outcome:
+          gates_exhausted: [escalate, stop]
+      - call: land_stage
+        with: { plan: { provided: origin_run, ref: plan:plan } }
+        outcome:
+          checks_failed: [{ exit: checks_failed }]    # the run ends; the PR stays open
+          conflict: [{ exit: conflict }]
+          changes_requested: [{ exit: changes_requested }]
