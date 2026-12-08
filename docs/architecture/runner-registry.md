@@ -44,13 +44,13 @@ Any refusal rolls the transaction back, so a refused registration uses up no tok
 
 ## The remote rule
 
-A runner lists the remotes of the stores it holds, possibly none, at registration and at every `Hello`. Every listed remote must name one of its project's repositories (`project_repositories`), or the registration fails and the `Hello` is rejected with nothing written. `RemoteRepository::parse` reads three forms, each optionally ending in `.git` and a `/`:
+A runner lists the remotes of the stores it holds, possibly none, at registration and at every `Hello`. Every listed remote must name one of its project's repositories (`project_repositories`), or the registration fails and the `Hello` is rejected with nothing written. The registry reads remotes on the plane's configured git host, `github.git` in `mintswarm.yaml` and `github.com` by default ([GitHub host settings](runner-protocol.md#github-host-settings)): `PgRegistry::with_git_host` and `RunnerLink::with_git_host` set it. `RemoteRepository::parse` reads three forms on that host `<git>`, each optionally ending in `.git` and a `/`:
 
-- `https://github.com/owner/name`
-- `ssh://git@github.com[:port]/owner/name`
-- `git@github.com:owner/name`
+- `https://<git>/owner/name`, whose whole authority, port included, is compared with the host in canonical form: ASCII lower case, with a `:443` port dropped;
+- `ssh://git@<hostname>[:port]/owner/name`, whose hostname alone is compared with the host's, in ASCII lower case;
+- `git@<hostname>:owner/name`, whose hostname alone is compared the same way.
 
-It requires exactly two non-empty path segments and refuses any other scheme, host or shape; the hostname is matched in any case. A remote matches a repository when the host is the same and the `owner/name` is equal in ASCII lower case. Only `github.com` maps to a host, so a remote on any other host is refused. `PgRegistry::check_remotes(runner, remotes)` applies the rule for a `Hello` and gives the runner's project, or `RegistryError::UnknownRunner` for a runner that is not registered.
+It requires exactly two non-empty path segments and refuses any other scheme, host or shape. A remote matches a repository when the host is the same and the `owner/name` is equal in ASCII lower case, so a remote on any other host is refused. `PgRegistry::check_remotes(runner, remotes)` applies the rule for a `Hello` and gives the runner's project, or `RegistryError::UnknownRunner` for a runner that is not registered.
 
 ## Capability history
 

@@ -1608,6 +1608,7 @@ dependencies = [
 name = "mintswarm-runner"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "base64 0.22.1",
  "clap",
  "fastembed",
@@ -1632,6 +1633,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "toml",
  "tonic",

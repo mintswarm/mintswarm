@@ -14,6 +14,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use mintswarm_config::load_runner_config;
+use mintswarm_domain::hosting::GitHost;
+use mintswarm_github::GITHUB_API;
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_proto::fakes::plane::RunningFakePlane;
 use mintswarm_proto::runner::local::v1::job_tools_service_server::JobToolsService;
@@ -29,6 +32,8 @@ use tonic::{Code, Request};
 use super::{JOB_KEY, JobTools, STEP_KEY, project_facts};
 use crate::daemon::job_records::{JobRecord, JobRecords, WriteHook};
 use crate::daemon::session::Facts;
+use crate::exec::git::GitHostSettings;
+use crate::exec::git::tests::tls::TlsGitServer;
 use crate::exec::store::{OutboxMode, Store, SystemClock};
 use crate::memory::Scope;
 use crate::memory::save::PullRequestHost;
@@ -50,6 +55,8 @@ struct Fixture {
     github: Responder,
     log: Log,
     _tmp: TempDir,
+    /// The TLS git server the source is served from, when the setup asks for one.
+    _tls: Option<TlsGitServer>,
 }
 
 /// How a fixture is built beyond its source.
@@ -60,6 +67,11 @@ struct Setup<'a> {
     /// Whether the saves open their pull requests on GitHub's own API, for the repository the
     /// store's remote names, rather than on the responder.
     github_api: bool,
+    /// Whether the source is served over HTTPS as `https://localhost:<port>/o/memory.git` by a
+    /// [`TlsGitServer`], with the clone's git host settings and the pull request host built from
+    /// a loaded `runner.yaml` that names that host, the server's root as `ca_file` and the
+    /// responder as `api`.
+    tls: bool,
 }
 
 impl Fixture {
@@ -71,20 +83,46 @@ impl Fixture {
     /// A fixture as `setup` says.
     async fn with(source: Option<&Source>, setup: Setup<'_>) -> Fixture {
         let log = Log::default();
-        let plane = plane(source.map(Source::url)).await;
+        let github = Responder::start().await;
+        let tls = setup.tls.then(|| {
+            let source = source.expect("a TLS fixture serves a source");
+            TlsGitServer::start(source.git_dir(), PR_REPOSITORY)
+        });
+        let store_url = match &tls {
+            Some(server) => Some(server.url(PR_REPOSITORY)),
+            None => source.map(Source::url),
+        };
+        let plane = plane(store_url).await;
         let session = connected(&plane, &log).await;
         let (tmp, runner, mut clone) = clone_in(&log);
         if let Some(program) = setup.program {
             clone.git_mut().set_program(program);
         }
+        let configured = tls.as_ref().map(|server| {
+            std::fs::copy(server.root(), runner.join("root.pem")).unwrap();
+            let text = format!(
+                "github:\n  api: {}\n  git: \"{}\"\n  ca_file: root.pem\n",
+                github.base,
+                server.host()
+            );
+            std::fs::write(runner.join("runner.yaml"), text).unwrap();
+            let config =
+                load_runner_config(&std::fs::read_to_string(runner.join("runner.yaml")).unwrap())
+                    .unwrap();
+            clone
+                .git_mut()
+                .set_git_host(GitHostSettings::from_config(&config, &runner));
+            PullRequestHost::from_config(&config)
+        });
         let clone = Arc::new(clone);
         std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o700)).unwrap();
         let store = Store::open(&runner, SystemClock, OutboxMode::Suppressed).unwrap();
         let held = Arc::new(Mutex::new(store));
         let records = JobRecords::open(&runner, Arc::clone(&held)).unwrap();
-        let github = Responder::start().await;
-        let host = if setup.github_api {
-            PullRequestHost::github()
+        let host = if let Some(configured) = configured {
+            configured
+        } else if setup.github_api {
+            PullRequestHost::new(GITHUB_API, GitHost::default())
         } else {
             PullRequestHost::fixed(&github.base, PR_REPOSITORY)
         };
@@ -105,6 +143,7 @@ impl Fixture {
             github,
             log,
             _tmp: tmp,
+            _tls: tls,
         }
     }
 
@@ -664,14 +703,19 @@ fn facts(session_id: Option<&str>, remote: &str) -> Facts {
 
 #[test]
 fn project_facts_without_a_hello_accepted_session_id_is_unavailable() {
-    assert_eq!(project_facts(None).unwrap_err().code(), Code::Unavailable);
+    assert_eq!(
+        project_facts(None, &GitHost::default()).unwrap_err().code(),
+        Code::Unavailable
+    );
     let registered = facts(None, "git@github.com:o/app.git");
     assert_eq!(
-        project_facts(Some(&registered)).unwrap_err().code(),
+        project_facts(Some(&registered), &GitHost::default())
+            .unwrap_err()
+            .code(),
         Code::Unavailable
     );
     let accepted = facts(Some("s-1"), "git@github.com:o/app.git");
-    let answer = project_facts(Some(&accepted)).unwrap();
+    let answer = project_facts(Some(&accepted), &GitHost::default()).unwrap();
     assert_eq!(answer.repositories.len(), 1);
     assert_eq!(answer.repositories[0].repo_key, "app");
     assert_eq!(answer.repositories[0].owner_name, "o/app");
@@ -685,10 +729,31 @@ fn owner_name_is_empty_for_a_remote_that_is_not_github() {
         "https://example.com/o/app.git",
         "git@github.com:o",
     ] {
-        let answer = project_facts(Some(&facts(Some("s-1"), remote))).unwrap();
+        let answer = project_facts(Some(&facts(Some("s-1"), remote)), &GitHost::default()).unwrap();
         assert_eq!(answer.repositories[0].repo_key, "app", "{remote}");
         assert_eq!(answer.repositories[0].owner_name, "", "{remote}");
         assert_eq!(answer.repositories[0].work_branch, "main", "{remote}");
+    }
+}
+
+#[test]
+fn owner_name_is_reported_for_a_remote_on_the_configured_host() {
+    let git = GitHost::parse("Git.Example.test:8443").unwrap();
+    for remote in [
+        "https://git.example.test:8443/o/app.git",
+        "https://GIT.Example.TEST:8443/o/app",
+        "git@git.example.test:o/app.git",
+    ] {
+        let answer = project_facts(Some(&facts(Some("s-1"), remote)), &git).unwrap();
+        assert_eq!(answer.repositories[0].owner_name, "o/app", "{remote}");
+    }
+    for remote in [
+        "https://github.com/o/app.git",
+        "https://git.example.test/o/app.git",
+        "https://other.example.test:8443/o/app.git",
+    ] {
+        let answer = project_facts(Some(&facts(Some("s-1"), remote)), &git).unwrap();
+        assert_eq!(answer.repositories[0].owner_name, "", "{remote}");
     }
 }
 

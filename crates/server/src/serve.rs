@@ -73,13 +73,13 @@ use mintswarm_core::watch::{
     TrustReport, WatchLog, WatchService, follow_head, keeper_config, prune_periodically,
     serve_grpc, trust_loop,
 };
-use mintswarm_domain::hosting::Host;
+use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::status_page::StatusPageClient;
 use mintswarm_github::{
-    ClientError, Clock, GITHUB_API, KeyStoreEnv, KeyStoreError, RetryPolicy, TokenClient, Tools,
+    ClientError, Clock, KeyStoreEnv, KeyStoreError, RetryPolicy, TokenClient, Tools,
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{AssignSettings, RetrySettings};
@@ -1028,7 +1028,7 @@ pub struct HandlerSetup<R, H> {
 /// `reconcile` handler over the queue's database, and, when `handlers.pins.host` is set, the `pin`
 /// handler, which reads through that host and keeps its pins, blobs and job-log events in the
 /// queue's database. It plans the four repeating jobs, and uses the default retry settings and the
-/// default timings, listening on `database`. Without reads `reconcile` is not registered, and
+/// default timings, listening on `database`. Its registry reads remotes on the git host `git`. Without reads `reconcile` is not registered, and
 /// without a host `pin` is not, so their jobs wait untaken and burn no attempt. Beside it, it runs
 /// the instance's [`Assigner`] every [`ASSIGN_TICK`] and on each notification, with
 /// `queue.assignment_timeout`, the default timings' lease as the liveness window and the default
@@ -1039,6 +1039,7 @@ pub fn spawn_executor<R: ReconcileReads + 'static, H: PinHost + 'static>(
     database: plane::Config,
     github_status: GithubStatusSettings,
     queue_settings: QueueSettings,
+    git: GitHost,
     handlers: HandlerSetup<R, H>,
     report: impl Fn(&Report) + Send + Sync + 'static,
 ) -> JoinSet<()> {
@@ -1105,7 +1106,9 @@ pub fn spawn_executor<R: ReconcileReads + 'static, H: PinHost + 'static>(
         );
         handlers.insert(
             Kind::Job(JobKind::PruneRunners),
-            Arc::new(PruneRunners::new(PgRegistry::new(queue.pool().clone()))),
+            Arc::new(PruneRunners::new(
+                PgRegistry::new(queue.pool().clone()).with_git_host(git),
+            )),
         );
         handlers.insert(
             Kind::Job(JobKind::GithubStatusPoll),
@@ -1148,10 +1151,12 @@ pub fn spawn_executor<R: ReconcileReads + 'static, H: PinHost + 'static>(
 /// watch all the same.
 ///
 /// Beside the host task it starts the trust loops with [`spawn_trust`], as the keeper App on
-/// [`GITHUB_API`], and the plane executor with [`spawn_executor`] once the job queue opens, which
-/// prunes the attempt log, folds the job log's old attempts, polls GitHub's status page and runs
-/// `reconcile`, `replan` and `pin` jobs, beside the assigner loop under `config.queue`, and holds
-/// them until it returns.
+/// `config.github.api` ([`GITHUB_API`](mintswarm_github::GITHUB_API) by default), and the plane
+/// executor with [`spawn_executor`] once the job queue opens, which prunes the attempt log, folds
+/// the job log's old attempts, polls GitHub's status page and runs `reconcile`, `replan` and
+/// `pin` jobs, beside the assigner loop under `config.queue`, and holds them until it returns.
+/// The development `RunnerService` mints on `config.github.api` too, and derives the remotes it
+/// tells runners on `config.github.git`, the host the registry reads runners' remotes on.
 ///
 /// A stop at any point returns `Ok` once the servers and the host task have stopped, within
 /// twice [`Limits::stop_deadline`] plus [`STOP_MARGIN`], and then the development
@@ -1211,9 +1216,12 @@ async fn serve_plane(
     eprintln!("mintswarm-server serve: serving the watch on http://{watch_addr}");
     // Stopped by `run` once the rest of the plane has stopped, on every exit below.
     *development = match (development_listener, development_project(&config)) {
-        (Some(listener), Some(project)) => {
-            Some(spawn_development_runner(project?.clone(), listener))
-        }
+        (Some(listener), Some(project)) => Some(spawn_development_runner(
+            project?.clone(),
+            mint_source(&config),
+            &config.github.git,
+            listener,
+        )),
         _ => None,
     };
 
@@ -1234,7 +1242,7 @@ async fn serve_plane(
     // Held until `run` returns, which aborts the loops still retrying.
     let admission = ProjectAdmission::default();
     let _trust = spawn_trust(
-        GITHUB_API,
+        &config.github.api,
         &config.projects,
         &senders,
         &admission,
@@ -1248,7 +1256,7 @@ async fn serve_plane(
         None
     } else {
         keeper_tokens(
-            GITHUB_API,
+            &config.github.api,
             |var| std::env::var_os(var),
             KeyStoreEnv::from_process(),
         )
@@ -1256,13 +1264,14 @@ async fn serve_plane(
     };
     let reads = keeper.as_ref().map(|(tokens, bot)| {
         Arc::new(GitHubReconcileReads::new(
-            GITHUB_API,
+            &config.github.api,
             Arc::clone(tokens),
             bot.clone(),
         ))
     });
     let pins = PinSetup {
-        host: keeper.map(|(tokens, bot)| Arc::new(GitHubPinHost::new(GITHUB_API, tokens, bot))),
+        host: keeper
+            .map(|(tokens, bot)| Arc::new(GitHubPinHost::new(&config.github.api, tokens, bot))),
         projects: config.projects.clone(),
     };
     let reconcile = ReconcileSetup {
@@ -1283,6 +1292,7 @@ async fn serve_plane(
         database.clone(),
         config.github_status.clone(),
         config.queue.clone(),
+        config.github.git.clone(),
         HandlerSetup {
             status_page,
             reconcile,
@@ -1342,18 +1352,28 @@ async fn serve_plane(
     finish(server, shutdown, &receiver, host, Some(leader), result).await
 }
 
-/// Serves the development `RunnerService` of `project` on `listener`, after printing its
-/// address, with the bee's token client built once, or reported unavailable. A server that
-/// stops with an error says so on stderr.
-fn spawn_development_runner(project: ProjectRecord, listener: TcpListener) -> DevelopmentTask {
+/// Where the plane's mints go: `config.github.api`, with the default retry and key-store
+/// backends.
+fn mint_source(config: &PlaneConfig) -> MintSource {
+    MintSource {
+        api_base: config.github.api.clone(),
+        retry: RetryPolicy::default(),
+        tools: Tools::default(),
+    }
+}
+
+/// Serves the development `RunnerService` of `project`, whose remotes are on the git host `git`,
+/// on `listener`, after printing its address, with the bee's token client built once from
+/// `source`, or reported unavailable. A server that stops with an error says so on stderr.
+fn spawn_development_runner(
+    project: ProjectRecord,
+    source: MintSource,
+    git: &GitHost,
+    listener: TcpListener,
+) -> DevelopmentTask {
     if let Ok(addr) = listener.local_addr() {
         eprintln!("mintswarm-server serve: serving the development RunnerService on http://{addr}");
     }
-    let source = MintSource {
-        api_base: GITHUB_API.to_owned(),
-        retry: RetryPolicy::default(),
-        tools: Tools::default(),
-    };
     let built = bee_token_client(
         &source,
         |var| std::env::var_os(var),
@@ -1363,7 +1383,8 @@ fn spawn_development_runner(project: ProjectRecord, listener: TcpListener) -> De
         write_report(&Report::RunnerTokensUnavailable(chain(error)));
     }
     let (stop, stop_rx) = watch::channel(false);
-    let service = DevelopmentRunnerService::new(project, BeeTokens::from(built), stop_rx.clone());
+    let service =
+        DevelopmentRunnerService::new(project, git, BeeTokens::from(built), stop_rx.clone());
     let task = tokio::spawn(async move {
         let served =
             runner_service::serve_grpc(listener, service, runner_service::stopped(stop_rx)).await;
@@ -1479,8 +1500,31 @@ mod tests {
     use tower::ServiceExt;
     use uuid::Uuid;
 
-    use super::{Lost, Report, STOP_MARGIN, ServeError, Task, finish, host, host_when_open};
+    use super::{
+        Lost, Report, STOP_MARGIN, ServeError, Task, finish, host, host_when_open, mint_source,
+    };
     use crate::webhooks::{Limits, Receiver, Secret};
+
+    /// A minimal `mintswarm.yaml` with `extra` appended.
+    fn plane_config(extra: &str) -> mintswarm_config::PlaneConfig {
+        mintswarm_config::load_plane_config(
+            &format!("listen: 127.0.0.1:8080\ndatabase:\n  url: postgres://db/m\n{extra}"),
+            |_| None,
+        )
+        .expect("the config loads")
+    }
+
+    #[test]
+    fn without_github_the_plane_mints_on_github_api() {
+        assert_eq!(
+            mint_source(&plane_config("")).api_base,
+            mintswarm_github::GITHUB_API
+        );
+        assert_eq!(
+            mint_source(&plane_config("github:\n  api: http://127.0.0.1:9/\n")).api_base,
+            "http://127.0.0.1:9"
+        );
+    }
 
     const LIMITS: Limits = Limits {
         in_flight: 4,

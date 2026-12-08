@@ -18,7 +18,7 @@ use mintswarm_core::runner_service::{
     BeeTokens, DEVELOPMENT_AUDIENCE, DevelopmentRunnerService, serve_grpc, stopped,
 };
 use mintswarm_core::testing::project::{parts, repo_key};
-use mintswarm_domain::hosting::Host;
+use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::{InstallationId, RepoKey};
 use mintswarm_domain::project::{AppRole, Installation, ProjectParts, ProjectRecord};
 use mintswarm_domain::tracker::Login;
@@ -266,11 +266,16 @@ struct Running {
 }
 
 async fn start(record: ProjectRecord, tokens: BeeTokens) -> Running {
+    start_on(record, &GitHost::default(), tokens).await
+}
+
+/// [`start`], with the remotes on the git host `git`.
+async fn start_on(record: ProjectRecord, git: &GitHost, tokens: BeeTokens) -> Running {
     capture();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
     let (stop, stop_rx) = watch::channel(false);
-    let service = DevelopmentRunnerService::new(record, tokens, stop_rx.clone());
+    let service = DevelopmentRunnerService::new(record, git, tokens, stop_rx.clone());
     let served = tokio::spawn(serve_grpc(listener, service, stopped(stop_rx)));
     let channel = Endpoint::from_shared(format!("http://{addr}"))
         .unwrap()
@@ -472,6 +477,33 @@ async fn an_empty_register_answers_the_projects_repositories_and_memory_store() 
         .unwrap()
         .into_inner();
     assert_ne!(second.runner_id, first.runner_id, "each id is fresh");
+}
+
+#[tokio::test]
+async fn a_configured_git_host_carries_the_remotes() {
+    let git = GitHost::parse("git.example.test:8443").unwrap();
+    let mut running = start_on(
+        project(Some(BEE)),
+        &git,
+        BeeTokens::Unavailable(MintError::KeyEnv(KeyStoreError::NoHome)),
+    )
+    .await;
+    let answer = running
+        .client
+        .register(RegisterRequest::default())
+        .await
+        .expect("an empty Register is accepted")
+        .into_inner()
+        .receive()
+        .expect("the answer passes the runner's receive check");
+    assert_eq!(
+        answer.repositories[0].remote,
+        "https://git.example.test:8443/acme/widgets.git"
+    );
+    assert_eq!(
+        answer.memory_store.expect("the memory store").remote,
+        "https://git.example.test:8443/acme/memories.git"
+    );
 }
 
 #[tokio::test]

@@ -28,6 +28,7 @@ use mintswarm_core::registry::{
 use mintswarm_core::runner_link::{HelloOutcome, LinkSettings, RunnerLink, RunnerLinkError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::digest::sha256_hex;
+use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{IssueNumber, ProjectId, RunnerId};
 use mintswarm_domain::plane::{
     AttemptPhase, HarnessInfo, Heartbeat, HeldAttempt, ProbeSummary, RunnerInfo, RunnerMode,
@@ -417,6 +418,59 @@ async fn a_hello_with_a_foreign_remote_is_rejected() {
         .hello(
             &info("a", "1"),
             &["https://github.com/owner/repo".to_owned()],
+            EPOCH,
+        )
+        .await
+        .expect("the hello is answered");
+    assert!(
+        matches!(accepted, HelloOutcome::Accepted { .. }),
+        "{accepted:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_configured_git_host_is_matched_at_register_and_hello_in_any_case() {
+    let (db, _registry, admin) = setup().await;
+    let git = GitHost::parse("git.example.test:8443").unwrap();
+    let registry = PgRegistry::new(pool_on(&db)).with_git_host(git.clone());
+    token(&registry, "t", 2).await;
+    let refused = registry
+        .register(registration("b", "t", &["https://github.com/Owner/Repo"]))
+        .await;
+    assert!(
+        matches!(&refused, Err(RegistryError::RepositoryMismatch { .. })),
+        "{refused:?}"
+    );
+    registry
+        .register(registration(
+            "a",
+            "t",
+            &["https://Git.Example.TEST:8443/Owner/Repo"],
+        ))
+        .await
+        .expect("a remote on the configured host names the project's repository");
+    assert_eq!(runners(&admin).await, ["a"]);
+
+    let link = link_on(&db).with_git_host(git);
+    for foreign in [
+        "https://github.com/owner/repo",
+        "https://other.example.test:8443/owner/repo",
+    ] {
+        let outcome = link
+            .hello(&info("a", "1"), &[foreign.to_owned()], EPOCH)
+            .await
+            .expect("the hello is answered");
+        assert_eq!(
+            outcome,
+            HelloOutcome::RepositoryMismatch {
+                remote: foreign.to_owned()
+            }
+        );
+    }
+    let accepted = link
+        .hello(
+            &info("a", "1"),
+            &["https://GIT.example.test:8443/owner/repo.git".to_owned()],
             EPOCH,
         )
         .await

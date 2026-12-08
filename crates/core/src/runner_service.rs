@@ -32,7 +32,7 @@
 
 use std::future::Future;
 
-use mintswarm_domain::hosting::Host;
+use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_proto::runner::v1::runner_service_server::{RunnerService, RunnerServiceServer};
 use mintswarm_proto::runner::v1::{MemoryStoreLocation, ProjectRepository};
@@ -49,32 +49,34 @@ pub use credential::{BeeTokens, answer};
 pub use development::{DEVELOPMENT_AUDIENCE, DevelopmentRunnerService, stopped};
 
 /// The remote of the repository `repository` (`owner/name`) on `host`, as the runner clones it:
-/// `https://github.com/<owner/name>.git` on GitHub.
-pub fn remote(host: Host, repository: &str) -> String {
+/// `https://<git>/<owner/name>.git` on GitHub, with `git` the configured git host,
+/// `github.com` by default.
+pub fn remote(host: Host, git: &GitHost, repository: &str) -> String {
     match host {
-        Host::Github => format!("https://github.com/{repository}.git"),
+        Host::Github => format!("https://{git}/{repository}.git"),
     }
 }
 
 /// The project's code repositories as the runner is told them: one entry per repository, with
-/// its repo key, its remote and its work branch, in the record's order.
-pub fn project_repositories(record: &ProjectRecord) -> Vec<ProjectRepository> {
+/// its repo key, its remote on the git host `git` and its work branch, in the record's order.
+pub fn project_repositories(record: &ProjectRecord, git: &GitHost) -> Vec<ProjectRepository> {
     record
         .repositories()
         .iter()
         .map(|repository| ProjectRepository {
             repo_key: repository.repo_key.as_str().to_owned(),
-            remote: remote(repository.host, &repository.repository),
+            remote: remote(repository.host, git, &repository.repository),
             work_branch: repository.setup.work_branch.0.clone(),
         })
         .collect()
 }
 
-/// The project's memory store as the runner is told it: its remote and its branch.
-pub fn memory_store_location(record: &ProjectRecord) -> MemoryStoreLocation {
+/// The project's memory store as the runner is told it: its remote on the git host `git` and its
+/// branch.
+pub fn memory_store_location(record: &ProjectRecord, git: &GitHost) -> MemoryStoreLocation {
     let store = record.memories();
     MemoryStoreLocation {
-        remote: remote(store.host, &store.repository),
+        remote: remote(store.host, git, &store.repository),
         branch: store.branch.0.clone(),
     }
 }

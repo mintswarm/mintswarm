@@ -1,7 +1,8 @@
 //! The runner config: how many jobs a runner runs at once, how often it polls, the wall-clock
 //! limit of each stage, how GitHub calls are retried, the machine's gate slots,
-//! `embedding_model_dir`, the directory holding the embedding model files, and `plane_address`,
-//! the URL of the plane the runner connects to.
+//! `embedding_model_dir`, the directory holding the embedding model files, `plane_address`,
+//! the URL of the plane the runner connects to, and `github`, the GitHub REST base, git host and
+//! trusted root the runner reaches GitHub with.
 //!
 //! The caller finds and reads the file; this module parses its text.
 
@@ -10,9 +11,11 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::retry::RetryPolicy;
 use serde_json::Value;
 
+use crate::github::{DEFAULT_GITHUB_API, GITHUB, base_url, ca_file, git_host, github_mapping};
 use crate::{Error, Path, parse_yaml};
 
 /// A stage, as named in `wall_clock`.
@@ -100,6 +103,9 @@ pub struct RunnerConfig {
     gate_wait: Option<Duration>,
     embedding_model_dir: Option<PathBuf>,
     plane_address: Option<String>,
+    github_api: String,
+    git_host: GitHost,
+    ca_file: Option<PathBuf>,
 }
 
 impl RunnerConfig {
@@ -160,6 +166,26 @@ impl RunnerConfig {
     pub fn plane_address(&self) -> Option<&str> {
         self.plane_address.as_deref()
     }
+
+    /// `github.api`: the GitHub REST base the runner opens pull requests on, an absolute
+    /// `http` or `https` URL with any trailing `/` trimmed, [`DEFAULT_GITHUB_API`] when absent.
+    pub fn github_api(&self) -> &str {
+        &self.github_api
+    }
+
+    /// `github.git`: the host git remotes are on, in canonical form, [`DEFAULT_GIT_HOST`]
+    /// (`github.com`) when absent.
+    ///
+    /// [`DEFAULT_GIT_HOST`]: crate::DEFAULT_GIT_HOST
+    pub fn git_host(&self) -> &GitHost {
+        &self.git_host
+    }
+
+    /// `github.ca_file`: a trusted root for the git host only, exactly as written, `None` when
+    /// absent. The runner resolves a relative path against the runner directory.
+    pub fn ca_file(&self) -> Option<&std::path::Path> {
+        self.ca_file.as_deref()
+    }
 }
 
 /// Parse and validate a runner config.
@@ -179,7 +205,11 @@ impl RunnerConfig {
 /// exactly as written and is not checked against the file system; the runner resolves a
 /// relative path against the runner directory. `plane_address` is optional and has no default:
 /// it is the URL of the plane the runner connects to, an `http://` or `https://` URL with a
-/// non-empty host, kept exactly as written. Any other key is rejected, under `github_retry` too.
+/// non-empty host, kept exactly as written. `github` is a mapping of `api` (an absolute `http` or
+/// `https` URL, any trailing `/` trimmed, default [`DEFAULT_GITHUB_API`]), `git`
+/// (`hostname[:port]` as [`GitHost::parse`] reads it, default `github.com`) and `ca_file` (a
+/// non-empty path with no newline and no NUL, kept as written, absent by default). Any other key
+/// is rejected, under `github_retry` and `github` too.
 pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
     let value = parse_yaml(text)?;
     let root = Path::root();
@@ -196,6 +226,7 @@ pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
             "gate_wait",
             RunnerConfig::EMBEDDING_MODEL_DIR,
             RunnerConfig::PLANE_ADDRESS,
+            GITHUB,
         ]
         .contains(&key.as_str())
     }) {
@@ -308,6 +339,24 @@ pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
         ),
     };
 
+    let mut github_api = DEFAULT_GITHUB_API.to_owned();
+    let mut git = GitHost::default();
+    let mut ca = None;
+    let github_path = root.key(GITHUB);
+    if let Some(github) = map.get(GITHUB)
+        && let Some(github) = github_mapping(github, &github_path, &["api", "git", "ca_file"])?
+    {
+        if let Some(value) = github.get("api") {
+            github_api = base_url(value, &github_path.key("api"))?;
+        }
+        if let Some(value) = github.get("git") {
+            git = git_host(value, &github_path.key("git"))?;
+        }
+        if let Some(value) = github.get("ca_file") {
+            ca = Some(ca_file(value, &github_path.key("ca_file"))?);
+        }
+    }
+
     Ok(RunnerConfig {
         workers,
         poll_interval: Duration::from_secs(poll_interval),
@@ -317,6 +366,9 @@ pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
         gate_wait,
         embedding_model_dir,
         plane_address,
+        github_api,
+        git_host: git,
+        ca_file: ca,
     })
 }
 

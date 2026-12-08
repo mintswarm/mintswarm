@@ -26,6 +26,8 @@ pub(crate) mod tests;
 
 use std::path::{Path, PathBuf};
 
+use mintswarm_config::RunnerConfig;
+use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::plane::Credential;
 use mintswarm_domain::probe::{ProbeResult, ProbeValue};
@@ -165,6 +167,31 @@ pub enum GitError {
     Unsupported(&'static str),
 }
 
+/// The git host a store's fetches and pushes reach, and the root trusted for it: the runner
+/// config's `github.git` and `github.ca_file`. The default is `github.com` with git's default
+/// CA bundle.
+///
+/// The credential helper answers only for `host`, and `ca_file`, when set, replaces git's
+/// default CA bundle for URLs on `host` only, through an `http.https://<host>/.sslCAInfo`
+/// option on each command line; it is never written to any repository's config.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GitHostSettings {
+    /// The git host, in canonical form.
+    pub host: GitHost,
+    /// The trusted root for `host`, absolute when built by [`GitHostSettings::from_config`].
+    pub ca_file: Option<PathBuf>,
+}
+
+impl GitHostSettings {
+    /// The settings `config` gives, with a relative `ca_file` resolved against `runner_dir`.
+    pub fn from_config(config: &RunnerConfig, runner_dir: &Path) -> Self {
+        Self {
+            host: config.git_host().clone(),
+            ca_file: config.ca_file().map(|file| runner_dir.join(file)),
+        }
+    }
+}
+
 /// The trusted bare store of one repository.
 #[derive(Debug)]
 pub struct GitStore {
@@ -185,6 +212,8 @@ pub struct GitStore {
     attributes: Option<PathBuf>,
     /// How `fetch` retries a transient failure.
     retry: RetryPolicy,
+    /// The git host fetches and pushes reach, and its trusted root.
+    host: GitHostSettings,
 }
 
 /// The `tool.git` probe result a store is opened with, until the runner probes git: its value is

@@ -15,7 +15,7 @@ use mintswarm_domain::retry::RetryPolicy;
 
 use super::env::success;
 use super::read::id_text;
-use super::{GitError, GitStore};
+use super::{GitError, GitHostSettings, GitStore};
 
 /// The git versions the store works with, checked against the `tool.git` probe result.
 pub const GIT_REQUIREMENT: &str = ">= 2.45";
@@ -326,6 +326,7 @@ impl GitStore {
             allow_file: false,
             attributes: None,
             retry: RetryPolicy::default(),
+            host: GitHostSettings::default(),
         }
     }
 
@@ -375,6 +376,17 @@ impl GitStore {
     /// runner's store.
     pub fn set_retry_policy(&mut self, policy: RetryPolicy) {
         self.retry = policy;
+    }
+
+    /// Set the git host the credential helper answers for and the root trusted for it;
+    /// [`GitHostSettings::default`], `github.com` with git's default CA bundle, until set.
+    pub fn set_git_host(&mut self, settings: GitHostSettings) {
+        self.host = settings;
+    }
+
+    /// The git host the credential helper answers for and the root trusted for it.
+    pub(crate) fn git_host(&self) -> &GitHostSettings {
+        &self.host
     }
 
     /// Allow `file://` remotes: the tests' remote, and the job repository a [`super::FreshStore`]
