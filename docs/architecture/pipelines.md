@@ -829,11 +829,11 @@ If every job's executor returns, every automatic execution reaches completion, f
   - A **backward reference** (the consumer comes before the producer) is loop-carried feedback. It reads the latest valid revision, whatever its pass, so feedback stays visible until it is replaced, whether it was addressed or not.
   - Call sites that a `skip_to` jumps over, or that an ordinary `skip` skips, produce no revision in the current pass. Forward references to them count as absent, for definite assignment and at run time.
 - **Evidence declarations.** An action's `evidence: { subject, pass }` makes its results review evidence. `subject` names one of the action's inputs, or a provider, and `pass` lists the outcomes that pass. The loader (planned, [#1495](https://github.com/mintswarm/mintswarm/issues/1495)) refuses a `subject` that names neither an input nor a provider, a subject of a kind none of the cases below binds, and a `pass` outcome the action does not declare.
-- **Evidence binds the revision it judged**, by the subject's kind:
+- **Evidence binds the revision it judged** (planned, [#1249](https://github.com/mintswarm/mintswarm/issues/1249)), by the subject's kind:
   - an artefact input by its content digest, which a moving head never touches;
   - code (`pr_diff`), bound or provided, by the range-diff equivalent patch at the head the job ran on, which a moving head makes stale;
   - an input of the built-in kind `review_result` by the revision that review judged, so a result on the findings is evidence for the reviewed revision.
-- **`check_review`** takes its subject explicitly and returns `current` for a revision when the latest result bound to that revision by an `evidence` declaration ended with an outcome in that action's `pass`. A later `change_request` therefore makes it not current again.
+- **`check_review`** takes its subject explicitly and (planned, [#1249](https://github.com/mintswarm/mintswarm/issues/1249)) returns `current` for a revision when the latest result bound to that revision by an `evidence` declaration ended with an outcome in that action's `pass`. A later `change_request` therefore makes it not current again.
   - Equivalence alone never skips a review.
   - Gates and landing always run again on a new head.
 - **The re-review after a conflict resolution.** When `resolve_conflict` has merged the work branch, resolved the conflicts and run its gate round, the pipeline pack judges the new head with a merge triage on a light model before any review:
@@ -865,7 +865,7 @@ If every job's executor returns, every automatic execution reaches completion, f
       evidence: { subject: findings, pass: [accept] }               # accepted findings
   ```
 
-  - The action reads what the stage spec reads: the issue, the merge's own changes (`{ provided: pr_delta }`), the conflict resolutions and the work branch's change between the old and the new merge base, limited to the paths the change touches and to the repository's conventions. It returns its `triage`, an artefact of the custom kind `merge_triage`: its frontmatter, checked by the kind's schema, holds a `verdict`, the kind's outcome field, and the `points` worth a closer look.
+  - The action reads what the stage spec reads: the issue, the merge's own changes (`{ provided: pr_delta }`), the conflict resolutions and the work branch's change between the old and the new merge base, limited to the paths the change touches and to the repository's conventions. It returns its `triage`, an artefact of the custom kind `merge_triage`: its frontmatter, checked by the kind's schema (planned, [#1495](https://github.com/mintswarm/mintswarm/issues/1495)), holds a `verdict`, the kind's outcome field, and the `points` worth a closer look.
   - `review` and `review_cap` are excerpts, showing only their `evidence` beside the keys it reads. `review` passes its subject with `no_findings`, and `review_cap` passes the reviewed revision with `accept`, because its `findings` input is a `review_result`.
   - The resolutions and the work-branch delta are the outputs `resolutions` (kind `conflict_resolutions`) and `work_branch` (kind `work_branch_delta`) of `resolve_conflict`'s merge call site `merge_work_branch`. That call site and both kinds are planned: the pipeline pack does not define them yet, and until it does the session writes the two inputs (`.mintswarm/dogfood/github/README.md`, "Merge triage").
   - Any doubt is `investigate`, and every point gets one.
