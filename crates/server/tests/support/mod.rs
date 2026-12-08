@@ -23,6 +23,9 @@ pub const BEE_APP_ID: u64 = 1;
 pub const KEEPER_SLUG: &str = "mintswarm-dev-keeper";
 pub const KEEPER_CLIENT: &str = "Iv23liKeeperTokenTest";
 pub const KEEPER_APP_ID: u64 = 2;
+pub const ENVOY_SLUG: &str = "mintswarm-dev-envoy";
+pub const ENVOY_CLIENT: &str = "Iv23liEnvoyTokenTest";
+pub const ENVOY_APP_ID: u64 = 3;
 
 /// A throwaway 2048-bit RSA private key in PEM, generated with `openssl` once per test binary.
 pub fn private_key() -> &'static [u8] {
@@ -105,6 +108,19 @@ impl Home {
     pub fn put_keeper(&self) -> PathBuf {
         self.put_key(KEEPER_SLUG, KEEPER_CLIENT, private_key());
         self.put_config("keeper-app.json", KEEPER_APP_ID, KEEPER_SLUG, KEEPER_CLIENT)
+    }
+
+    /// The envoy's key-less role config at the default path, with its own id, slug and client
+    /// id.
+    pub fn put_envoy(&self) -> PathBuf {
+        let path = self.config("envoy-app.json");
+        let config = serde_json::json!({
+            "app_id": ENVOY_APP_ID,
+            "slug": ENVOY_SLUG,
+            "client_id": ENVOY_CLIENT,
+        });
+        std::fs::write(&path, config.to_string()).expect("cannot write the envoy config");
+        path
     }
 
     /// Writes `value` to the file store as `service@account`, 0600 in a 0700 directory.
