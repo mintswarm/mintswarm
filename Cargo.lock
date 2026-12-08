@@ -1540,10 +1540,13 @@ dependencies = [
 name = "mintswarm-github"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "base64 0.22.1",
  "hmac",
  "jsonwebtoken",
  "mintswarm-config",
  "mintswarm-domain",
+ "mintswarm-github",
  "reqwest",
  "rustix",
  "serde",
@@ -1552,6 +1555,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 

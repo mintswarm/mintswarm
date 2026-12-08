@@ -113,8 +113,9 @@
 //! a single-use credential must not be sent again.
 //!
 //! `test_fixtures`, behind the `test-fixtures` feature: the recorded and hand-written GitHub
-//! replies under `tests/fixtures/` that other crates' tests replay, and the scripted responder
-//! that serves them.
+//! replies under `tests/fixtures/` that other crates' tests replay, the scripted responder
+//! that serves them, and a stateful fake GitHub over a local bare repository that serves the
+//! memory chain's REST calls, the device flow and git.
 
 mod assignees;
 mod catalogue;
