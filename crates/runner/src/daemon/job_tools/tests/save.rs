@@ -479,7 +479,7 @@ async fn a_store_not_on_github_is_unavailable_before_any_credential_request() {
     let error = save(&fixture, project("Nowhere"), None).await.unwrap_err();
     assert_eq!(error.code(), Code::Unavailable);
     assert!(
-        error.message().contains("not a GitHub repository"),
+        error.message().contains("not on the configured git host"),
         "{error:?}"
     );
     assert!(added(&fixture, before).is_empty());

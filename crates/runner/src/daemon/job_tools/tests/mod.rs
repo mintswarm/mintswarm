@@ -14,6 +14,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use mintswarm_domain::hosting::GitHost;
+use mintswarm_github::GITHUB_API;
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_proto::fakes::plane::RunningFakePlane;
 use mintswarm_proto::runner::local::v1::job_tools_service_server::JobToolsService;
@@ -84,7 +86,7 @@ impl Fixture {
         let records = JobRecords::open(&runner, Arc::clone(&held)).unwrap();
         let github = Responder::start().await;
         let host = if setup.github_api {
-            PullRequestHost::github()
+            PullRequestHost::new(GITHUB_API, GitHost::default())
         } else {
             PullRequestHost::fixed(&github.base, PR_REPOSITORY)
         };
@@ -664,14 +666,19 @@ fn facts(session_id: Option<&str>, remote: &str) -> Facts {
 
 #[test]
 fn project_facts_without_a_hello_accepted_session_id_is_unavailable() {
-    assert_eq!(project_facts(None).unwrap_err().code(), Code::Unavailable);
+    assert_eq!(
+        project_facts(None, &GitHost::default()).unwrap_err().code(),
+        Code::Unavailable
+    );
     let registered = facts(None, "git@github.com:o/app.git");
     assert_eq!(
-        project_facts(Some(&registered)).unwrap_err().code(),
+        project_facts(Some(&registered), &GitHost::default())
+            .unwrap_err()
+            .code(),
         Code::Unavailable
     );
     let accepted = facts(Some("s-1"), "git@github.com:o/app.git");
-    let answer = project_facts(Some(&accepted)).unwrap();
+    let answer = project_facts(Some(&accepted), &GitHost::default()).unwrap();
     assert_eq!(answer.repositories.len(), 1);
     assert_eq!(answer.repositories[0].repo_key, "app");
     assert_eq!(answer.repositories[0].owner_name, "o/app");
@@ -685,10 +692,31 @@ fn owner_name_is_empty_for_a_remote_that_is_not_github() {
         "https://example.com/o/app.git",
         "git@github.com:o",
     ] {
-        let answer = project_facts(Some(&facts(Some("s-1"), remote))).unwrap();
+        let answer = project_facts(Some(&facts(Some("s-1"), remote)), &GitHost::default()).unwrap();
         assert_eq!(answer.repositories[0].repo_key, "app", "{remote}");
         assert_eq!(answer.repositories[0].owner_name, "", "{remote}");
         assert_eq!(answer.repositories[0].work_branch, "main", "{remote}");
+    }
+}
+
+#[test]
+fn owner_name_is_reported_for_a_remote_on_the_configured_host() {
+    let git = GitHost::parse("Git.Example.test:8443").unwrap();
+    for remote in [
+        "https://git.example.test:8443/o/app.git",
+        "https://GIT.Example.TEST:8443/o/app",
+        "git@git.example.test:o/app.git",
+    ] {
+        let answer = project_facts(Some(&facts(Some("s-1"), remote)), &git).unwrap();
+        assert_eq!(answer.repositories[0].owner_name, "o/app", "{remote}");
+    }
+    for remote in [
+        "https://github.com/o/app.git",
+        "https://git.example.test/o/app.git",
+        "https://other.example.test:8443/o/app.git",
+    ] {
+        let answer = project_facts(Some(&facts(Some("s-1"), remote)), &git).unwrap();
+        assert_eq!(answer.repositories[0].owner_name, "", "{remote}");
     }
 }
 

@@ -32,7 +32,7 @@ use super::save::SaveHook;
 use super::{MEMORIES_ROOT, Memory, MemoryParseError, Scope, parse, recall, scope_path_matches};
 use crate::corpus::stored::sha256_hex;
 use crate::daemon::session::{CredentialError, Session};
-use crate::exec::git::{GitError, GitStore};
+use crate::exec::git::{GitError, GitHostSettings, GitStore};
 use crate::exec::store::MEMORY_DIR;
 
 /// The clone's directory under [`MEMORY_DIR`].
@@ -96,8 +96,8 @@ impl std::fmt::Debug for StoreClone {
 }
 
 impl StoreClone {
-    /// The clone at `<runner_dir>/memory/store.git`, created empty when it is absent, logging
-    /// to `log`.
+    /// The clone at `<runner_dir>/memory/store.git`, created empty when it is absent, fetching
+    /// from and pushing to the git host `host` names with its trusted root, logging to `log`.
     ///
     /// # Errors
     ///
@@ -105,15 +105,17 @@ impl StoreClone {
     pub fn open(
         runner_dir: &Path,
         git: &ProbeResult,
+        host: &GitHostSettings,
         log: impl Write + Send + 'static,
     ) -> Result<StoreClone, StoreCloneError> {
         let path = runner_dir.join(MEMORY_DIR).join(CLONE_DIR);
-        let store = if path.exists() {
+        let mut store = if path.exists() {
             GitStore::open(&path, git)
         } else {
             GitStore::create(&path, git)
         }
         .map_err(StoreCloneError::Git)?;
+        store.set_git_host(host.clone());
         Ok(StoreClone {
             git: Arc::new(store),
             log: Mutex::new(Box::new(log)),

@@ -11,9 +11,12 @@
 //! `mintswarm-runner: running in <dir>`. It spawns the [`session::Session`], which registers
 //! once, then authenticates and opens a `Connect` stream with an observer `Hello` on every cycle,
 //! heartbeats, answers credential requests by their `request_id` and reconnects with backoff, and
-//! last serves [`JobTools`] on the socket. The service's saves open their pull requests on
-//! GitHub's API ([`mintswarm_github::GITHUB_API`]) for the repository the memory store's remote
-//! names ([`PullRequestHost::github`]).
+//! last serves [`JobTools`] on the socket. The service's saves open their pull requests on the
+//! runner config's `github.api`, GitHub's API ([`mintswarm_github::GITHUB_API`]) by default, for
+//! the repository the memory store's remote names on its `github.git`
+//! ([`PullRequestHost::from_config`]). The clone fetches and pushes with the credential helper
+//! answering for that git host, trusting its `github.ca_file` for it when one is set
+//! ([`GitHostSettings::from_config`]).
 //!
 //! While the plane's authentication is relaxed behind its loopback development flag, the
 //! handshake is sent with empty values: `Register` and `Authenticate` at their defaults, and
@@ -43,7 +46,7 @@ use std::time::Duration;
 
 use mintswarm_config::RunnerConfig;
 
-use crate::exec::git::unknown_git_probe;
+use crate::exec::git::{GitHostSettings, unknown_git_probe};
 use crate::exec::store::Store;
 use crate::memory::save::PullRequestHost;
 use crate::memory::store::{StoreClone, StoreCloneError};
@@ -167,8 +170,13 @@ pub fn start_with(
     let (config, store) = runner_dir::open(dir)?;
     let held = Arc::new(Mutex::new(store));
     let mut log = SharedLog::new(log);
-    let clone = StoreClone::open(dir, &unknown_git_probe(), log.clone())
-        .map_err(DaemonError::MemoryStore)?;
+    let clone = StoreClone::open(
+        dir,
+        &unknown_git_probe(),
+        &GitHostSettings::from_config(&config, dir),
+        log.clone(),
+    )
+    .map_err(DaemonError::MemoryStore)?;
     let records = JobRecords::open(dir, Arc::clone(&held)).map_err(DaemonError::Records)?;
     let socket = dir.join(TOOLS_SOCKET);
     let listener = ToolsServer::bind(&socket).map_err(DaemonError::Socket)?;
@@ -185,7 +193,7 @@ pub fn start_with(
         Arc::new(clone),
         records,
         Arc::clone(&held),
-        PullRequestHost::github(),
+        PullRequestHost::from_config(&config),
     );
     let tools = ToolsServer::serve(&socket, listener, service);
     Ok(Daemon {

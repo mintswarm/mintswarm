@@ -12,8 +12,10 @@
 //! the job's pin for a bound call, `session` for an unbound one) and saves the memory through
 //! [`save`](crate::memory::save::save): a memory the output check refuses is answered `refused`
 //! with its reason and the failed rule, a saved one `accepted` with its path, and every save
-//! error, a store not on GitHub and a failed push or pull request included, is `UNAVAILABLE`
-//! with the error's own message. A save with no scope is `INVALID_ARGUMENT`. `BindStage` pins a
+//! error, a store not on the configured git host and a failed push or pull request included, is
+//! `UNAVAILABLE` with the error's own message. A save with no scope is `INVALID_ARGUMENT`.
+//! `ProjectFacts` reads each repository's `owner/name` from its remote on the git host of the
+//! service's [`PullRequestHost`]. `BindStage` pins a
 //! job's first binding to the store's head through [`JobRecords::bind`], and `EndJob` removes the
 //! job's record. Every memory store error is `UNAVAILABLE` with the error's own message, which
 //! never holds a token.
@@ -37,7 +39,7 @@ use local::{
     ProjectFactsResponse, RecallMatch, RecallRequest, RecallResponse, SaveMemoryRequest,
     SaveMemoryResponse, StatusRequest, StatusResponse, save_memory_response,
 };
-use mintswarm_domain::hosting::RemoteRepository;
+use mintswarm_domain::hosting::{GitHost, RemoteRepository};
 use mintswarm_domain::ids::{RepoKey, RevId};
 use mintswarm_proto::runner::local::v1 as local;
 use mintswarm_proto::runner::local::v1::job_tools_service_server::{
@@ -122,12 +124,12 @@ fn path_component(what: &str, text: &str) -> Result<RepoKey, Status> {
 }
 
 /// The answer to `ProjectFacts` from `facts`: each repository's key, `owner/name` and work
-/// branch. `owner_name` is empty for a remote that names no known host's `owner/name`.
+/// branch. `owner_name` is empty for a remote that names no `owner/name` on the git host `git`.
 ///
 /// # Errors
 ///
 /// `UNAVAILABLE` until the facts come from a `HelloAccepted`.
-pub fn project_facts(facts: Option<&Facts>) -> Result<ProjectFactsResponse, Status> {
+pub fn project_facts(facts: Option<&Facts>, git: &GitHost) -> Result<ProjectFactsResponse, Status> {
     let facts = facts
         .filter(|facts| facts.session_id.is_some())
         .ok_or_else(|| Status::unavailable("the runner has no HelloAccepted from the plane yet"))?;
@@ -137,7 +139,7 @@ pub fn project_facts(facts: Option<&Facts>) -> Result<ProjectFactsResponse, Stat
             .iter()
             .map(|repository| local::ProjectRepository {
                 repo_key: repository.repo_key.clone(),
-                owner_name: RemoteRepository::parse(&repository.remote)
+                owner_name: RemoteRepository::parse(&repository.remote, git)
                     .map(|remote| remote.repository)
                     .unwrap_or_default(),
                 work_branch: repository.work_branch.clone(),
@@ -421,7 +423,7 @@ impl JobToolsService for JobTools {
         &self,
         _request: Request<ProjectFactsRequest>,
     ) -> Result<Response<ProjectFactsResponse>, Status> {
-        project_facts(self.session.facts().as_ref()).map(Response::new)
+        project_facts(self.session.facts().as_ref(), self.host.git_host()).map(Response::new)
     }
 
     async fn status(

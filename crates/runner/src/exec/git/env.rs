@@ -53,8 +53,9 @@ pub(super) const DROPPED_ENV: &[&str] = &[
     "GIT_GLOB_PATHSPECS",
     "GIT_NOGLOB_PATHSPECS",
     "GIT_ICASE_PATHSPECS",
-    // The credential helper's input, set only on a fetch that has a credential.
+    // The credential helper's input, set only on a fetch or push that has a credential.
     "MSW_TOKEN",
+    "MSW_GIT_HOST",
 ];
 
 /// Prefixes of further variables removed from every git command's environment: configuration,
@@ -127,12 +128,13 @@ impl GitStore {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        self.command_with(&[], args)
+        self.command_with::<&str, _, _>(&[], args)
     }
 
     /// [`Self::command`] with further `-c` settings after the fixed ones.
-    pub(super) fn command_with<I, S>(&self, config: &[&str], args: I) -> Command
+    pub(super) fn command_with<C, I, S>(&self, config: &[C], args: I) -> Command
     where
+        C: AsRef<OsStr>,
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
@@ -150,7 +152,10 @@ impl GitStore {
         };
         command.env("GIT_ALLOW_PROTOCOL", protocols);
         command.args(["--literal-pathspecs", "--no-optional-locks"]);
-        for item in CONFIG.iter().chain([&file]).chain(config) {
+        for item in CONFIG.iter().chain([&file]) {
+            command.arg("-c").arg(item);
+        }
+        for item in config {
             command.arg("-c").arg(item);
         }
         command.args(args);

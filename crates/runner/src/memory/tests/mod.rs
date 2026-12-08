@@ -22,6 +22,7 @@ use tempfile::TempDir;
 use super::store::{StoreClone, StoredMemory};
 use super::{Created, Memory, Provenance, Scope, path_for, slug_from_title, write};
 use crate::daemon::session::{Backoff, Session, SessionConfig};
+use crate::exec::git::GitHostSettings;
 use crate::exec::git::tests::{fixture_command, git_probe, run_fixture, text};
 
 /// The longest any wait lasts before the test fails as hung.
@@ -255,7 +256,13 @@ pub(crate) async fn connected(plane: &RunningFakePlane, log: &Log) -> Session {
 pub(crate) fn clone_in(log: &Log) -> (TempDir, PathBuf, StoreClone) {
     let tmp = TempDir::new().unwrap();
     let runner = tmp.path().canonicalize().unwrap().join("runner");
-    let mut clone = StoreClone::open(&runner, &git_probe(Some("2.45.0")), log.clone()).unwrap();
+    let mut clone = StoreClone::open(
+        &runner,
+        &git_probe(Some("2.45.0")),
+        &GitHostSettings::default(),
+        log.clone(),
+    )
+    .unwrap();
     clone.git_mut().allow_file_remote();
     (tmp, runner, clone)
 }
