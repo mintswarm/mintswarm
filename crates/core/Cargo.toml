@@ -13,9 +13,6 @@ workspace = true
 # explicitly: no self dev-dependency turns it on, so workspace-wide test and lint runs need no
 # Postgres.
 pg-tests = ["dep:tempfile", "dep:rustix"]
-# `tests/approvals_live.rs`, the approval path against real GitHub, run only by
-# `.mintswarm/dogfood/github/approval-live-check.sh` together with `pg-tests`; no gate enables it.
-live-github = []
 
 [dependencies]
 chacha20poly1305 = { workspace = true }
