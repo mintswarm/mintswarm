@@ -9,11 +9,10 @@ mod support;
 
 use std::time::Duration;
 
+use mintswarm_domain::cla::ContentEdit;
 use mintswarm_domain::ids::PrNumber;
 use mintswarm_domain::tracker::Login;
-use mintswarm_github::{
-    ContentEdit, EditHistoryReads, MAX_PAGES, Permissions, ReadError, RetryPolicy, Token,
-};
+use mintswarm_github::{EditHistoryReads, MAX_PAGES, Permissions, ReadError, RetryPolicy, Token};
 use serde_json::Value;
 use support::{Request, Responder};
 

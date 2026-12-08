@@ -115,6 +115,19 @@ impl LabelWrites {
         }
     }
 
+    /// The names of the labels `item`, an issue or a pull request by its number, carries, read
+    /// [`PER_PAGE`] a page. A list longer than [`MAX_PAGES`] pages is
+    /// [`WriteError::Unexpected`], and an item GitHub does not show [`WriteError::NotFound`].
+    /// The read takes no grant of the limiter.
+    pub async fn labels(
+        &self,
+        token: &Token,
+        item: IssueNumber,
+    ) -> Result<Vec<String>, WriteError> {
+        self.read(token, &labels_path(&self.owner, &self.repo, item.0))
+            .await
+    }
+
     /// The names of the labels at `path`, read [`PER_PAGE`] a page. A list longer than
     /// [`MAX_PAGES`] pages is [`WriteError::Unexpected`]. Reads take no grant.
     async fn read(&self, token: &Token, path: &str) -> Result<Vec<String>, WriteError> {

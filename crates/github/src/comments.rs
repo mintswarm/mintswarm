@@ -188,10 +188,10 @@ impl CommentClient {
         if !is_key(key) || !has_line(body, key) {
             return Err(CommentError::Unmarked);
         }
-        let sent = normalised(body);
+        let sent = normalised_body(body);
         let sent = sent.as_str();
         self.post(token, issue, body, &|comment: &Comment| {
-            has_line(&comment.body, key) && normalised(&comment.body) == sent
+            has_line(&comment.body, key) && normalised_body(&comment.body) == sent
         })
         .await
     }
@@ -210,13 +210,13 @@ impl CommentClient {
         issue: IssueNumber,
         body: &str,
     ) -> Result<Comment, CommentError> {
-        let sent = normalised(body);
+        let sent = normalised_body(body);
         if sent.is_empty() {
             return Err(CommentError::Blank);
         }
         let sent = sent.as_str();
         self.post(token, issue, body, &|comment: &Comment| {
-            normalised(&comment.body) == sent
+            normalised_body(&comment.body) == sent
         })
         .await
     }
@@ -358,8 +358,7 @@ fn has_line(body: &str, line: &str) -> bool {
     body.split('\n').any(|candidate| candidate.trim() == line)
 }
 
-/// `body` with CRLF read as LF and trailing whitespace trimmed, as the unkeyed probe compares
-/// bodies.
-fn normalised(body: &str) -> String {
+/// `body` with CRLF read as LF and trailing whitespace trimmed, as the probes compare bodies.
+pub fn normalised_body(body: &str) -> String {
     body.replace("\r\n", "\n").trim_end().to_owned()
 }

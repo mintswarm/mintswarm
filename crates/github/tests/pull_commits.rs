@@ -9,11 +9,13 @@ mod support;
 
 use std::time::Duration;
 
+use std::num::NonZeroU64;
+
+use mintswarm_domain::cla::{Account, CommitIdentity};
 use mintswarm_domain::ids::PrNumber;
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::{
-    Account, CommitIdentity, MAX_PR_COMMITS, Permissions, PullCommitReads, ReadError, RetryPolicy,
-    Token,
+    MAX_PR_COMMITS, Permissions, PullCommitReads, ReadError, RetryPolicy, Token,
 };
 use serde_json::Value;
 use support::Responder;
@@ -97,7 +99,7 @@ async fn reads_identities_message_and_verification() {
             email: Some("ada@example.com".to_owned()),
             account: Some(Account {
                 login: Login("ada".to_owned()),
-                id: 2001,
+                id: NonZeroU64::new(2001).unwrap(),
                 user_type: Some("User".to_owned()),
             }),
         }
