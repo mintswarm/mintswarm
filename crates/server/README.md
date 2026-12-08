@@ -1,6 +1,6 @@
 # mintswarm-server
 
-The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log and serves that log to watch clients; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; and `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents.
+The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log and serves that log to watch clients; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; `cla rows`, `cla record` and `cla mark-evidence` move the plane's CLA records between its database and the files `tool cla check` reads and prints; and `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents.
 
 ## Running the control plane
 
@@ -304,6 +304,39 @@ On success `assign` prints the assigned owner's login and a newline on stdout, a
 - `0`: done; for `assign`, the owner's login is on stdout.
 - `2`: refused before GitHub is reached: a bad argument, `assign` with `pr` or `merge` (the line names `#358` and says nothing was sent), an unusable environment, a keeper config refused as above, a key that cannot be read, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server assign: ` or `mintswarm-server release: ` line on stderr says why.
 - `1`: anything else: a failure while reaching GitHub or answered by it; an issue with no person-filed ancestor, whose line names the issue and says no one was assigned; GitHub leaving an assignee unchanged, as it does for a login it cannot assign; or an owner's login that could not be written to stdout after the assignment. Nothing is on stdout, and one line on stderr says why.
+
+## Recording CLA signatures and commits
+
+```sh
+mintswarm-server cla rows --repo OWNER/NAME PR signatures|commits [--config PATH]
+mintswarm-server cla record --repo OWNER/NAME PR --from PATH [--config PATH]
+mintswarm-server cla mark-evidence --repo OWNER/NAME --from PATH --url URL [--config PATH]
+```
+
+The three subcommands move the plane's CLA records between its database and the files `mintswarm-runner tool cla check` reads and prints. They send nothing to GitHub.
+
+- `--repo OWNER/NAME`: a repository on GitHub. Its project is the one whose code repositories hold it, compared in ASCII lower case, and its rows carry the repository as the project spells it.
+- `PR`: the pull request number, 1 or more.
+- `--config PATH`: the plane's settings, `mintswarm.yaml` in the current directory by default. The whole file must load, as for [`migrate`](#applying-the-migrations), though only `database` is used.
+
+Two tables hold the records, and neither row is ever changed once written, except as `mark-evidence` says:
+
+- `cla_signature`: one row per signer and CLA version in a project on GitHub, with the pull request and text it was found in.
+- `cla_commit`: one row per commit of a pull request, with the time the plane first saw it there.
+
+The subcommands:
+
+- `rows ... signatures` prints every signature of the project, as the `cla_signatures` data shape `tool cla check --signatures` reads. `rows ... commits` prints pull request `PR`'s commits, as the `ClaCommitsSeen` shape `tool cla check --commits` reads. Signatures are listed in the order recorded, commits in the order first seen.
+- `record` reads the `--from` file as `tool cla check` printed it, unchanged. In one transaction it records each signature in its `signatures` against pull request `PR`, and each commit in its `commits`. A signature whose signer and version already have a row, and a commit the pull request already has a row for, leave that row as it is. Then it prints the pull request's signatures whose evidence URL is still unset, those of an earlier run included, as `cla_signatures`.
+- `mark-evidence` reads the `--from` file as `record` printed it, and sets the evidence URL to `--url` on each signature it lists, by signer id and version, where it is still unset. A URL already set is never overwritten. It prints nothing.
+
+Times are the plane's: a signature's recorded time and a commit's first-seen time are when `record` stored them, whatever time the tool output gives. They are printed as UTC `YYYY-MM-DDTHH:MM:SSZ`, in whole seconds.
+
+`rows` and `record` print their JSON and a newline on stdout; `mark-evidence` prints nothing. Exit codes:
+
+- `0`: done; for `rows` and `record`, the rows are on stdout.
+- `2`: refused before the database is reached: a bad argument, a `--from` file that cannot be read or does not parse as its shape, settings that do not load, or a runtime that cannot start. Nothing is on stdout, and one `mintswarm-server cla rows: `, `mintswarm-server cla record: ` or `mintswarm-server cla mark-evidence: ` line on stderr says why.
+- `1`: anything else: a database that cannot be reached or fails, a repository no project holds, or rows that could not be written to stdout. Nothing is on stdout, and one line on stderr says why.
 
 ## Re-classifying a split issue as the keeper
 

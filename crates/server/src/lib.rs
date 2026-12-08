@@ -14,11 +14,14 @@
 //! and checks that a parent is a plan or a design issue, as the keeper, which the `reclassify
 //! split` and `reclassify check-parent` subcommands do. [`setup`] fills in a project setup file's settings location
 //! and writes the default repository settings documents, offline, which the `project setup
-//! settings` subcommand does.
+//! settings` subcommand does. [`cla`] moves the plane's CLA records between its database and
+//! the files `tool cla check` reads and prints, which the `cla rows`, `cla record` and `cla
+//! mark-evidence` subcommands do.
 
 pub mod assign;
 pub mod check;
 pub mod check_run;
+pub mod cla;
 pub mod comment;
 pub mod label;
 pub mod pr;
