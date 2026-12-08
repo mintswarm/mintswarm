@@ -17,6 +17,8 @@ mintswarm-config = { path = "../config" }
 mintswarm-domain = { path = "../domain" }
 mintswarm-glossary = { path = "../glossary" }
 minijinja = { workspace = true }
+# The CommonMark parser of the CLA sign-off scan, `cla::sign_off`.
+pulldown-cmark = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
