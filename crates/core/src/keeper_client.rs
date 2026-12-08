@@ -42,8 +42,8 @@ use mintswarm_domain::tracker::{
 use mintswarm_domain::vcs::RepoPath;
 use mintswarm_github::{
     CheckRunError, ClientError, Clock, CommentClient, CommentError, ContentLimiter, GitHubReads,
-    GitHubRepoReads, IssueWrites, KeyStoreEnv, KeyStoreError, Kinds, Permissions, ReadError,
-    RetryPolicy, Token, TokenClient, WriteError, is_commit_id, is_readable_path,
+    GitHubRepoReads, IssueWrites, KeyStoreEnv, KeyStoreError, Kinds, Permissions, PullWriteError,
+    ReadError, RetryPolicy, Token, TokenClient, WriteError, is_commit_id, is_readable_path,
 };
 
 use crate::mint::{MintError, MintSource, keeper_token_client};
@@ -109,6 +109,23 @@ pub enum KeeperError {
     /// A pull request read failed.
     #[error(transparent)]
     PullRead(ReadError),
+    /// A pull request write failed: a close or reopen, a workflow run's listing or approval, or
+    /// a review's submission or dismissal.
+    #[error(transparent)]
+    PullWrite(PullWriteError),
+    /// A line text names a finding the review does not hold. Nothing was sent.
+    #[error("a line text is for finding {index}, which the review does not hold")]
+    NoFinding {
+        /// The text's zero-based finding index.
+        index: u32,
+    },
+    /// The findings document is not a review artefact, or the texts document does not parse.
+    /// Nothing was sent.
+    #[error("{reason}")]
+    ReviewInput {
+        /// Why the input is unusable.
+        reason: String,
+    },
     /// GitHub's answer is not of the expected shape, such as a comment with an id of zero.
     #[error("{endpoint}: not the expected answer")]
     Unexpected {
@@ -120,7 +137,8 @@ pub enum KeeperError {
 impl KeeperError {
     /// Whether the call failed before any request reached GitHub: a refused mint, a client that
     /// could not be built, a body with nothing to post, a revision or path no read can take, a
-    /// text the marker guard refuses, or a check run summary that is too long.
+    /// text the marker guard refuses, a check run summary that is too long, a line text for no
+    /// finding, or an unusable review input.
     /// A failure while reaching GitHub, one GitHub answered, and an attempt that may have
     /// landed are not.
     pub fn before_request(&self) -> bool {
@@ -130,7 +148,9 @@ impl KeeperError {
             | Self::Comment(CommentError::Unmarked | CommentError::Blank)
             | Self::Read(RepoReadError::InvalidRev | RepoReadError::InvalidPath)
             | Self::MarkerGuard { .. }
-            | Self::CheckRun(CheckRunError::SummaryTooLong { .. }) => true,
+            | Self::CheckRun(CheckRunError::SummaryTooLong { .. })
+            | Self::NoFinding { .. }
+            | Self::ReviewInput { .. } => true,
             Self::Comment(_)
             | Self::Read(_)
             | Self::Tracker(_)
@@ -139,6 +159,7 @@ impl KeeperError {
             | Self::CheckRun(_)
             | Self::Labels(_)
             | Self::PullRead(_)
+            | Self::PullWrite(_)
             | Self::Unexpected { .. } => false,
         }
     }
@@ -571,6 +592,10 @@ mod tests {
                 line: "<!-- mintswarm: steer -->".to_owned(),
             },
             KeeperError::CheckRun(CheckRunError::SummaryTooLong { chars: 70_000 }),
+            KeeperError::NoFinding { index: 3 },
+            KeeperError::ReviewInput {
+                reason: "the document is not a review".to_owned(),
+            },
         ];
         for error in &before {
             assert!(error.before_request(), "{error:?}");
@@ -610,6 +635,7 @@ mod tests {
             KeeperError::PullRead(ReadError::NotFound {
                 endpoint: endpoint(),
             }),
+            KeeperError::PullWrite(PullWriteError::InvalidRev),
             KeeperError::Unexpected {
                 endpoint: endpoint(),
             },
