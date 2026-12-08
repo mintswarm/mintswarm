@@ -1140,3 +1140,70 @@ terms:
     not: ["profile"]
     refs: [".mintswarm/dogfood/github/README.md#roles"]
     symbols: ["AppConfig"]
+
+  - term: "contributor licence agreement"
+    aliases: ["CLA"]
+    definition: >-
+      The agreement under which a contributor licenses their contributions to a project's
+      licensor, including the right to relicense them; mintswarm's is CLA.md.
+    kind: "domain"
+    see: ["sign-off line", "signature record"]
+    refs: ["CLA.md"]
+
+  - term: "sign-off line"
+    definition: >-
+      The exact line of one CLA version that a person posts on a line of its own, where it shows
+      when rendered, in a pull request description they authored or a comment they posted, to
+      sign that version.
+    kind: "project"
+    see: ["contributor licence agreement", "required version", "signature record"]
+    refs: ["CLA.md#8-signing-and-versions", "CONTRIBUTING.md#contributor-licence-agreement"]
+
+  - term: "signature record"
+    definition: >-
+      The plane's record of one person's signature of one CLA version, keyed by their code host
+      user id: their login, where the sign-off line was posted, who added it, its edit time and
+      the sha256 of the text that held it.
+    kind: "project"
+    see: ["sign-off line", "contributor licence agreement"]
+    refs: ["CLA.md#8-signing-and-versions"]
+
+  - term: "exempt identity"
+    definition: >-
+      A person or account the CLA check never asks to sign: a pull request author that is a bot
+      account or a login under contributions.cla exempt.logins, the author of a verified commit
+      when that author is such an account and committed the commit itself, and a co-author
+      trailer whose e-mail exempt.trailers lists; no other trailer is exempt.
+    kind: "project"
+    see: ["commit attribution", "contributor licence agreement"]
+    refs: ["CONTRIBUTING.md#contributor-licence-agreement"]
+
+  - term: "commit attribution"
+    definition: >-
+      The identity a pull request's commit counts for in the CLA check: its author, except that
+      a commit whose author is a bot or an exempt login and fails the exempt test counts for its
+      verified committer when that committer is neither a bot nor web-flow, and otherwise for
+      the PR author.
+    kind: "project"
+    see: ["exempt identity", "required version"]
+    refs: ["CONTRIBUTING.md#contributor-licence-agreement"]
+
+  - term: "PR snapshot"
+    definition: >-
+      A pull request as the keeper reads it for a CLA check: its pull_request data, its commits
+      with their messages, accounts and verification, its comments, the edit histories of its
+      body and comments, and its timeline label events.
+    kind: "project"
+    see: ["keeper", "signature record"]
+    refs: ["docs/architecture/runner-protocol.md"]
+    symbols: ["PrSnapshot"]
+
+  - term: "required version"
+    definition: >-
+      The CLA version a signer must have signed, or a later one, for a pull request: the newest
+      version published at or before the latest first-seen time of the commits that count for
+      them in it, or of any of its commits for a PR author none counts for; the oldest version
+      when none was published by then.
+    kind: "project"
+    see: ["sign-off line", "signature record", "commit attribution"]
+    refs: ["CLA.md#8-signing-and-versions"]
