@@ -16,7 +16,7 @@ Each of mintswarm's GitHub Apps plays one role, and a self-hosted setup chooses 
 | --- | --- | --- | --- | --- |
 | bee | the runner: pushes `mintswarm/*`, `mintswarm-glossary/*` and `mintswarm-memory-change/<12 hex>` branches, opens PRs, writes issues, the comments and artifacts that are not evidence (approval packages, pipeline state, TL;DRs, shadow records), mints with `mintswarm-server token` (the session's minter), and with `mint-token.sh` inside `bot-gh.sh` and `push.sh` | `~/.config/mintswarm/bee-app.json` | `MSW_APP_CONFIG` | `mintswarm-dev-bee`, id 5874301 |
 | keeper | the control plane: lands PRs (`land.py`), receives the webhook, and posts the approval records, steers and command answers (`mintswarm-server comment`; the +1 reaction with `keeper-gh.sh` until #570), and assigns and releases the owner for the needs_input and external-steps waits (`mintswarm-server assign\|release`) | `~/.config/mintswarm/keeper-app.json` | `MSW_KEEPER_CONFIG`, never derived from `MSW_APP_CONFIG` | `mintswarm-dev-keeper`, id 5934949 |
-| envoy | the user-facing sign-in App, acting on a user's behalf; the face name, without a suffix | `~/.config/mintswarm/envoy-app.json`, key-less | `MSW_ENVOY_CONFIG`, never derived from `MSW_APP_CONFIG` or `MSW_KEEPER_CONFIG` | `mintswarm-dev-envoy`, private, its id in `envoy-app.json` |
+| envoy | the user-facing sign-in App, acting on a user's behalf; the face name, without a suffix; installed with `administration` write, so that an admin signed in through it creates the memory store's rulesets (`mintswarm-server project setup memories`) | `~/.config/mintswarm/envoy-app.json`, key-less | `MSW_ENVOY_CONFIG`, never derived from `MSW_APP_CONFIG` or `MSW_KEEPER_CONFIG` | `mintswarm-dev-envoy`, private, its id in `envoy-app.json` |
 
 A role's config holds no secret:
 
@@ -204,6 +204,8 @@ MSW_APP_CONFIG=~/.config/mintswarm/keeper-app.json store-credentials.sh rotate ~
     "rules": [{"type": "creation"}, {"type": "update"}, {"type": "deletion"}, {"type": "non_fast_forward"}],
     "bypass_actors": [{"actor_type": "Integration", "actor_id": <bee app id>, "bypass_mode": "always"}]}
    ```
+
+5. **The memory store's ruleset `mintswarm-memory-store`** names the keeper as its only bypass actor, in pull-request mode, so that only the keeper merges into `mintswarm-memories`, through PRs. `mintswarm-server project setup memories` creates it, with `mintswarm-memory-change-branches` for the bee, while the maintainer signs in through the envoy (see `crates/server/README.md`).
 
 **Never add it to `mintswarm-factory-branches`**, the ruleset on `mintswarm/**`: the keeper lands pull requests and never writes factory branches. **Never add the keeper to `mintswarm-glossary-branches`** either: it lands glossary PRs and never writes their branches.
 
@@ -695,4 +697,4 @@ It prints one `ok`, `FAIL` or `skip` line per check and the totals, and exits wi
 ## Not covered
 
 - Verified (signed) commits: bot commits are unsigned; squash merges are signed by GitHub.
-- The rulesets on the work branch (`master` here), on `mintswarm/*` (#18) and on `mintswarm-glossary/*` (`mintswarm-glossary-branches`): all three exist on GitHub and are not managed by these scripts. Creating the keeper, installing it and adding it to the bypass list of the ruleset on the work branch are the maintainer's steps ([Keeper](#keeper)).
+- The rulesets on the work branch (`master` here), on `mintswarm/*` (#18) and on `mintswarm-glossary/*` (`mintswarm-glossary-branches`): all three exist on GitHub and are not managed by these scripts. The memory store's two rulesets, `mintswarm-memory-store` on `mintswarm-memories` and `mintswarm-memory-change-branches` on `mintswarm-memory-change/*`, are created by `mintswarm-server project setup memories`, not by these scripts. Creating the keeper, installing it and adding it to the bypass list of the ruleset on the work branch are the maintainer's steps ([Keeper](#keeper)).

@@ -21,13 +21,15 @@ The CLA's versions, their sign-off lines and the exempt logins and trailers are 
 
 ## Branching model
 
-Trunk-based: `master` is the only long-lived branch, always builds, always passes the gates, and is releasable at any commit. It is also this repository's work branch, the branch the factory integrates into, named in `.mintswarm/dogfood/project-setup.yaml`.
+Trunk-based: `master` is the only long-lived branch of the code, always builds, always passes the gates, and is releasable at any commit. It is also this repository's work branch, the branch the factory integrates into, named in `.mintswarm/dogfood/project-setup.yaml`.
 
 | Branch | Purpose | Lifetime |
 | --- | --- | --- |
 | `master` | trunk; every change lands here through a PR | permanent |
 | `<type>/<issue>-<slug>` | one change by a person | days, deleted on merge |
 | `mintswarm/<id>-<slug>` | **reserved** for the factory's own job branches | managed by mintswarm |
+| `mintswarm-memories` | **reserved**: the memory store, an orphan branch that never merges into `master`; only the keeper merges into it, through PRs | permanent, managed by mintswarm |
+| `mintswarm-memory-change/<hash>` | **reserved**: one memory change, the head of a PR into `mintswarm-memories`; only the bee writes it | managed by mintswarm |
 | `release/<major>.<minor>` | patch line for an already-released version, cut from its tag only when a fix must ship without what is on `master` | until that line is unsupported |
 
 ### Topic branches
@@ -53,6 +55,8 @@ exp/3-claude-headless-interrupt
 `mintswarm/*` belongs to the factory: see the Design issue [#3](https://github.com/mintswarm/mintswarm/issues/3) and its artifact "mintswarm design", and `.mintswarm/stages/implement.md`. Only mintswarm writes these branches: its runner creates and pushes them, and its implement stage commits on its own job's branch. People never create, push to or rebase them. The `mintswarm-factory-branches` ruleset enforces this: only the GitHub App that mintswarm pushes with, the bee App (see `.mintswarm/dogfood/github/README.md`, Roles), may create, update or delete them.
 
 `mintswarm-glossary/*` is mintswarm's too: the bee pushes glossary PRs there (`mintswarm-runner tool glossary propose`), and the `mintswarm-glossary-branches` ruleset lets only the bee create, update or delete them.
+
+`mintswarm-memories` and `mintswarm-memory-change/*` are mintswarm's too, and `mintswarm-server project setup memories` creates both rulesets that guard them (see `crates/server/README.md`). The memory store branch `mintswarm-memories` is an orphan branch, created by the bee; the `mintswarm-memory-store` ruleset refuses its deletion, force-pushes and direct updates and requires a PR for every change, with no review required, and only the keeper App bypasses it, by merging a PR. The bee pushes each memory change to a `mintswarm-memory-change/*` branch, and the `mintswarm-memory-change-branches` ruleset lets only the bee create, update or force-push them; it has no deletion rule, so the keeper can delete a merged change branch.
 
 ### Stacked changes
 
