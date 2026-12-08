@@ -33,8 +33,8 @@ use mintswarm_runner::tool::landing_floor;
 use mintswarm_runner::tool::report_gates;
 use mintswarm_runner::tool::worktree;
 use mintswarm_runner::tool::{
-    address, artefact, artefact_name, check, commit, corpus, decomposition_floor, fact,
-    frontmatter, gate_launch, gate_paths, gate_select, glossary, guideline_pack, job_inputs,
+    address, approval_record, artefact, artefact_name, check, commit, corpus, decomposition_floor,
+    fact, frontmatter, gate_launch, gate_paths, gate_select, glossary, guideline_pack, job_inputs,
     msw_tracker, msw_vcs, plan_decision, plan_floor, pr, pr_labels, push, readiness, related,
     render_agents, run_gates, save_output, ship, size, template,
 };
@@ -328,6 +328,18 @@ enum Tool {
         override_usage = "mintswarm-runner tool artefact publish --repo OWNER/NAME --issue N (--result PATH | --kind KIND --file PATH)\n       mintswarm-runner tool artefact state --repo OWNER/NAME --issue N --file PATH"
     )]
     Artefact {
+        /// The tool's arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Print the keeper's approval or rejection record of a package, as the plane posts it,
+    /// after checking each listed artefact for an approval
+    #[command(
+        name = "approval-record",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool approval-record --repo OWNER/NAME --issue N --package PATH --package-url URL --ruling approved|rejected --approver LOGIN --time TIME [--answer ID] [--command PATH | --note TEXT]"
+    )]
+    ApprovalRecord {
         /// The tool's arguments, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
@@ -949,6 +961,16 @@ fn main() -> ExitCode {
         Command::Tool(Tool::Artefact { .. }) => {
             let (argv, _) = or_exit!(path_only("artefact"));
             artefact::run(
+                &argv,
+                &|name| std::env::var_os(name),
+                GITHUB_API,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::ApprovalRecord { .. }) => {
+            let (argv, _) = or_exit!(path_only("approval-record"));
+            approval_record::run(
                 &argv,
                 &|name| std::env::var_os(name),
                 GITHUB_API,

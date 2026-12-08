@@ -53,7 +53,9 @@
 //! `mintswarm_github`: publishing a stage artefact on an issue under its rendered name and
 //! checking it reads back with the bound sha256, and opening a job's draft PR.
 //! [`artefact_name`] prints the name an artefact of a kind, issue and round carries, from the one
-//! renderer [`artefact`] names by.
+//! renderer [`artefact`] names by. [`approval_record`] prints the keeper's approval or rejection
+//! record from a package and the approval's facts, through the plane's own record renderer, after
+//! checking each listed artefact's canonical sha256 on the issue for an approval.
 //! [`tracker`] holds the helpers [`artefact`], [`pr`], [`field`] and [`glossary`] share: the token
 //! read, the repository split, the runtime and the reads client.
 //!
@@ -147,7 +149,7 @@
 //! run-gates, commit, report-gates, keep-round, job-inputs, new-packages, landing-facts,
 //! landing-floor, pr, push, field, ship, address, ancestor-decisions, render-agents, readiness and
 //! guideline-pack. The path-only tools, which open no checkout and resolve their path operands
-//! against the current directory, refuse it: save-output, artefact, artefact-name, size,
+//! against the current directory, refuse it: save-output, artefact, artefact-name, approval-record, size,
 //! frontmatter, check, template, prefetch and screen. corpus, fact and related decide per subcommand:
 //! corpus seed, fact end, fact root, fact append with `--repo` and related write require it, and
 //! corpus sync, fact request, fact decision, plain fact append and related check refuse it.
@@ -157,6 +159,7 @@
 
 pub mod address;
 pub mod ancestor_decisions;
+pub mod approval_record;
 pub mod artefact;
 pub mod artefact_name;
 pub mod atomic_write;
