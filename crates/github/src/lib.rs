@@ -61,7 +61,10 @@
 //! a message. An approval or a dismissal whose repeat GitHub refuses after an attempt that may
 //! have landed reads the run or the review once to tell whether it is done.
 //!
-//! For a pull request's licence check, five clients each declare their own `permissions()`.
+//! For a pull request's licence check, six clients each declare their own `permissions()`.
+//! [`PullRequestReads`] reads the pull request as
+//! [`PullRequestData`](mintswarm_domain::data_kinds::PullRequestData), and its comments, with
+//! their edit histories, as [`PrComment`](mintswarm_domain::cla::PrComment)s.
 //! [`PullCommitReads`] reads a pull request's commits, up to GitHub's [`MAX_PR_COMMITS`], with
 //! each author's and committer's account, name and e-mail, the whole message and the
 //! verification flag, and says when GitHub's list was cut. [`LabelEventReads`] reads its
@@ -119,6 +122,7 @@ mod limit;
 mod membership;
 mod merges;
 mod pull_commits;
+mod pull_request;
 mod pull_state;
 mod pull_writes;
 mod pulls;
@@ -143,7 +147,7 @@ pub use catalogue::GitHubFieldCatalogue;
 pub use check_runs::{
     CheckRunError, CheckRunOutcome, CheckRunState, CheckRunWrite, CheckRunWrites, MAX_SUMMARY_CHARS,
 };
-pub use comments::{CommentClient, CommentError, PROBE_MARGIN};
+pub use comments::{CommentClient, CommentError, PROBE_MARGIN, normalised_body};
 pub use config::{AppConfig, ConfigError, KeyStore};
 pub use corpus_reads::{
     CorpusComment, CorpusCommentList, CorpusItem, CorpusItemList, CorpusItemRead, CorpusPage,
@@ -162,6 +166,7 @@ pub use merges::{MergeClient, MergeError};
 pub use mintswarm_domain::retry::{Exhausted, Failure, RetryPolicy};
 pub use mintswarm_domain::tracker::{KindSource, Kinds};
 pub use pull_commits::{MAX_PR_COMMITS, PullCommitReads, PullCommits};
+pub use pull_request::PullRequestReads;
 pub use pull_state::{PullStateWrites, ReopenOutcome};
 pub use pull_writes::{OpenedPull, PullWriteError, PullWrites};
 pub use pulls::{PullState, PullSummary};
