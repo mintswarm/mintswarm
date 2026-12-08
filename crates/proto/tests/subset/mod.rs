@@ -1,7 +1,7 @@
 //! A validator for the keyword subset `mintswarm_proto::schema` writes, shared by the schema
 //! tests: `type` (one name, or a list with `"null"`), `enum`, `properties`,
-//! `additionalProperties`, `required`, `items`, `minimum`, `maximum` and `pattern`, and the
-//! keywords a `$ref` leads to.
+//! `additionalProperties`, `required`, `items`, `minimum`, `maximum`, `pattern` and
+//! `minLength`, and the keywords a `$ref` leads to.
 //!
 //! A `$ref` is resolved and its target applied beside the node's other keywords. A reference
 //! with a file part, relative to `schema::FRONTMATTER_SCHEMAS`, must name the glossary schema,
@@ -9,19 +9,18 @@
 //! outside the crate; a `#/...` reference is resolved inside the document the node belongs to,
 //! the loaded one once a reference has left the frontmatter schema. The glossary schema those
 //! references reach adds `oneOf` (exactly one subschema matches), `const`, `minLength` and a
-//! `type` left out beside a `$ref` or a `oneOf`; `description` is ignored. Of the patterns only
-//! `schema::SINGLE_LINE` and [`LINE`], the glossary's `Line`, are known. Any other pattern, type
-//! or keyword is a problem.
+//! `type` left out beside a `$ref` or a `oneOf`; `description` is ignored. The frontmatter and
+//! data schemas write `minLength` themselves for a `text` string, and the two patterns the
+//! validator knows, `schema::SINGLE_LINE` and `schema::LINE`: a default string's and a `line`
+//! string's, `LINE` also being the glossary's `Line`. Any other pattern, type or keyword is a
+//! problem.
 
 use std::path::{Component, Path, PathBuf};
 
-use mintswarm_proto::schema::{FRONTMATTER_SCHEMAS, SINGLE_LINE};
+use mintswarm_proto::schema::{FRONTMATTER_SCHEMAS, LINE, SINGLE_LINE};
 use mintswarm_proto::test_fixtures::{GLOSSARY_SCHEMA, GLOSSARY_SCHEMA_PATH};
 use serde_json::{Map, Number, Value};
 use yaml_rust2::{Yaml, YamlLoader};
-
-/// The glossary schema's `Line` pattern: not empty, and no line feed.
-pub const LINE: &str = r"^[^\n]+$";
 
 /// The keywords the validator reads.
 const KEYWORDS: [&str; 14] = [

@@ -10,7 +10,8 @@
 //! nothing here names a field but the two saver-filled [`SAVER_FIELDS`]. It
 //! writes only a small keyword subset: `type`, `enum`, `properties`,
 //! `additionalProperties` (always `false`), `items`, `minimum` and `maximum`,
-//! and in the [`Naming::Serde`] mode also `required` and `pattern`. A
+//! and in the [`Naming::Serde`] mode also `required`, `pattern` and
+//! `minLength`. A
 //! `uint32` or `fixed32` is an integer from 0 to `u32::MAX`, and in
 //! [`Naming::Serde`] only a `uint64` or `fixed64` is one from 0 to
 //! `u64::MAX`; either starts from 1 when the field is marked with the
@@ -28,6 +29,18 @@
 //! for [`MULTILINE`] on a field that is not a string and for [`PRESENT`] on a
 //! scalar field.
 //!
+//! The string and null rules of a data message are properties of the message,
+//! written the same by every [`Naming::Serde`] walk, whether its fields sit
+//! beside the header in [`frontmatter_schema`] or alone in [`data_schemas_in`].
+//! A string field's [`STRING_RULE`] option writes `line` as the [`LINE`]
+//! pattern and `text` as `minLength: 1` without a pattern; generation fails for
+//! the option on a field that is not a string ([`Error::StringRuleKind`]) and
+//! for a non-default rule beside [`MULTILINE`] ([`Error::StringRuleMultiline`]).
+//! A message marked [`NEVER_NULL`] gives each of its repeated fields an array
+//! type without `null`, still not required. The domain reader applies the same
+//! rules from the table `crates/domain/build.rs` generates from the same
+//! options.
+//!
 //! One case leaves the subset: a repeated field whose message carries the
 //! [`EXTERNAL_SCHEMA`] option gets `{"$ref": <the option's value>}` as its item
 //! schema, a reference relative to [`FRONTMATTER_SCHEMAS`] into a schema that
@@ -44,10 +57,11 @@
 //! - [`Naming::Serde`], the frontmatter's, as the domain types serialise: keys
 //!   are the proto field names (snake_case), an enum value is its name after
 //!   the `<ENUM_NAME>_` prefix in lower case, and a string field carries the
-//!   [`SINGLE_LINE`] pattern unless it is [`MULTILINE`]. A singular field
-//!   that is neither a message nor proto3 `optional` is `required`, and so is
-//!   a [`PRESENT`] one; any other repeated, message or proto3 `optional` field
-//!   may be absent or `null`.
+//!   [`SINGLE_LINE`] pattern unless it is [`MULTILINE`] or its
+//!   [`STRING_RULE`] says otherwise. A singular field that is neither a
+//!   message nor proto3 `optional` is `required`, and so is a [`PRESENT`] one;
+//!   any other repeated, message or proto3 `optional` field may be absent or
+//!   `null`, but a repeated field of a [`NEVER_NULL`] message never `null`.
 //!
 //! A kind's frontmatter schema holds the header, every `StageResult` field but
 //! the [`SAVER_FIELDS`], and the fields of the message its `artefact_data`
@@ -86,8 +100,13 @@ pub const DATA_SCHEMAS: &str = "api/schemas/runner/v1/data";
 /// leaves out. Generation fails when one is not a `StageResult` field.
 pub const SAVER_FIELDS: [&str; 2] = ["outputs", "round"];
 
-/// The pattern of every string in [`Naming::Serde`]: no line break.
+/// The pattern of a string in [`Naming::Serde`] with the default
+/// [`STRING_RULE`] and not [`MULTILINE`]: no line break.
 pub const SINGLE_LINE: &str = "^[^\r\n]*$";
+
+/// The pattern of a string whose [`STRING_RULE`] is `line`: not empty, and no
+/// line feed, the rule of the glossary's `Line`.
+pub const LINE: &str = r"^[^\n]+$";
 
 /// The full name of the enum of the artefact kinds.
 const ARTEFACT_KIND: &str = "mintswarm.runner.v1.ArtefactKind";
@@ -109,6 +128,20 @@ const MULTILINE: &str = "mintswarm.runner.v1.multiline";
 /// The full name of the option marking a repeated or message field that must
 /// be present.
 const PRESENT: &str = "mintswarm.runner.v1.present";
+
+/// The full name of the option setting a string field's rule: single line by
+/// default, `line` or `text`.
+const STRING_RULE: &str = "mintswarm.runner.v1.string_rule";
+
+/// The `StringRule` number of `line`: not empty, and no line feed.
+const STRING_RULE_LINE: i32 = 1;
+
+/// The `StringRule` number of `text`: not empty, and may span lines.
+const STRING_RULE_TEXT: i32 = 2;
+
+/// The full name of the option marking a message whose repeated fields may be
+/// absent but are never `null`.
+const NEVER_NULL: &str = "mintswarm.runner.v1.never_null";
 
 /// The full name of the option naming the data shape a message is.
 const DATA_KIND: &str = "mintswarm.runner.v1.data_kind";
@@ -184,6 +217,17 @@ pub enum Error {
     },
     /// A scalar field carries the [`PRESENT`] option.
     PresentKind {
+        /// The field's full name.
+        field: String,
+    },
+    /// A field that is not a string carries the [`STRING_RULE`] option.
+    StringRuleKind {
+        /// The field's full name.
+        field: String,
+    },
+    /// A field carries a non-default [`STRING_RULE`] and the [`MULTILINE`]
+    /// option.
+    StringRuleMultiline {
         /// The field's full name.
         field: String,
     },
@@ -273,6 +317,12 @@ impl std::fmt::Display for Error {
                 f,
                 "{field} is marked present but is neither repeated nor a message"
             ),
+            Self::StringRuleKind { field } => {
+                write!(f, "{field} has a string rule but is not a string")
+            }
+            Self::StringRuleMultiline { field } => {
+                write!(f, "{field} has a string rule and is marked multiline")
+            }
             Self::DataKind { message, kind } if kind.is_empty() => {
                 write!(f, "{message} has an empty data kind")
             }
@@ -597,7 +647,7 @@ fn object_schema(
             Naming::ProtoJson => field.json_name(),
             Naming::Serde => field.name(),
         };
-        if naming == Naming::Serde && !nullable(&field) {
+        if naming == Naming::Serde && is_required(&field) {
             required.push(key.to_owned());
         }
         properties.insert(key.to_owned(), field_schema(&field, naming, stack)?);
@@ -614,15 +664,52 @@ fn object_schema(
     Ok(schema)
 }
 
-/// Whether `field` may be absent or `null` in [`Naming::Serde`]: a repeated,
-/// message or proto3 `optional` field that is not [`PRESENT`].
+/// Whether `field` is `required` in [`Naming::Serde`]: a [`PRESENT`] field,
+/// or a singular field that is neither a message nor proto3 `optional`.
+fn is_required(field: &FieldDescriptor) -> bool {
+    flag(field, PRESENT) || !may_be_absent(field)
+}
+
+/// Whether `field` may be `null` in [`Naming::Serde`]: a repeated, message or
+/// proto3 `optional` field that is not [`PRESENT`], and not a repeated field of
+/// a [`NEVER_NULL`] message.
 fn nullable(field: &FieldDescriptor) -> bool {
     !flag(field, PRESENT)
-        && (field.is_list()
-            || matches!(field.kind(), Kind::Message(_))
-            || field
-                .containing_oneof()
-                .is_some_and(|oneof| oneof.is_synthetic()))
+        && !(field.is_list() && message_flag(&field.parent_message(), NEVER_NULL))
+        && may_be_absent(field)
+}
+
+/// Whether `field` is a repeated, message or proto3 `optional` field, which
+/// may be absent unless it is [`PRESENT`].
+fn may_be_absent(field: &FieldDescriptor) -> bool {
+    field.is_list()
+        || matches!(field.kind(), Kind::Message(_))
+        || field
+            .containing_oneof()
+            .is_some_and(|oneof| oneof.is_synthetic())
+}
+
+/// Whether `message` carries the bool message option `name` set to true. A
+/// pool that does not define the option has no such messages.
+fn message_flag(message: &MessageDescriptor, name: &str) -> bool {
+    let Some(option) = message.parent_pool().get_extension_by_name(name) else {
+        return false;
+    };
+    let options = message.options();
+    options.has_extension(&option) && options.get_extension(&option).as_bool() == Some(true)
+}
+
+/// The number of `field`'s [`STRING_RULE`] option, 0 when it is not set or
+/// the pool does not define the option.
+fn string_rule(field: &FieldDescriptor) -> i32 {
+    let Some(option) = field.parent_pool().get_extension_by_name(STRING_RULE) else {
+        return 0;
+    };
+    let options = field.options();
+    if !options.has_extension(&option) {
+        return 0;
+    }
+    options.get_extension(&option).as_enum_number().unwrap_or(0)
 }
 
 /// Whether `field` carries the bool field option `name` set to true. A pool
@@ -713,10 +800,22 @@ fn field_schema(
     if flag(field, PRESENT) && !field.is_list() && !matches!(field.kind(), Kind::Message(_)) {
         return Err(Error::PresentKind { field: name() });
     }
+    let rule = string_rule(field);
+    if rule != 0 && field.kind() != Kind::String {
+        return Err(Error::StringRuleKind { field: name() });
+    }
+    if rule != 0 && multiline {
+        return Err(Error::StringRuleMultiline { field: name() });
+    }
     let single = match field.kind() {
         Kind::String => match naming {
-            Naming::Serde if !multiline => json!({ "type": "string", "pattern": SINGLE_LINE }),
-            Naming::ProtoJson | Naming::Serde => json!({ "type": "string" }),
+            Naming::ProtoJson => json!({ "type": "string" }),
+            Naming::Serde if multiline => json!({ "type": "string" }),
+            Naming::Serde => match rule {
+                STRING_RULE_LINE => json!({ "type": "string", "pattern": LINE }),
+                STRING_RULE_TEXT => json!({ "type": "string", "minLength": 1 }),
+                _ => json!({ "type": "string", "pattern": SINGLE_LINE }),
+            },
         },
         Kind::Bool => json!({ "type": "boolean" }),
         Kind::Enum(descriptor) => {
