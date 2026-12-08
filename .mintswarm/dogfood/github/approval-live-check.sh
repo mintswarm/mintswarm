@@ -50,6 +50,7 @@ export MINTSWARM_JOURNAL="$journal"
 
 note() { summary+=("$1"); printf '%s\n' "$1" >&2; }
 fail() { note "FAIL $1"; failed=1; exit 1; }
+helper() { python3 -I "$here/approval-live-check.py" "$@"; }
 as_person() { GH_TOKEN="$person" GH_HOST=github.com GH_REPO="$MSW_REPO" gh "$@"; }
 
 finish() {
@@ -87,7 +88,8 @@ base="$(git rev-parse HEAD)"
 
 identities="$(python3 -I "$root/.claude/skills/msw-judged-land/preconditions.py" identities)" ||
     fail "preconditions.py identities"
-bee="$(sed -n 1p <<<"$identities")" keeper="$(sed -n 2p <<<"$identities")"
+bee="${identities%%$'\n'*}" rest="${identities#*$'\n'}"
+keeper="${rest%%$'\n'*}"
 bee_token="$(unset MSW_TOKEN; msw_token '{"issues":"write"}')" || fail "a bee token is minted"
 msw_app_profile keeper || fail "the keeper's config"
 keeper_token="$(unset MSW_TOKEN; export MSW_APP_CONFIG="$MSW_PROFILE_CONFIG"; msw_token '{"issues":"write","metadata":"read"}')" ||
@@ -103,34 +105,14 @@ MSW_TOKEN="$bee_token" "$bin" tool field --worktree "$root" state set "awaiting 
     --base "$base" --repo "$MSW_REPO" >/dev/null || fail "msw-state is set to awaiting approval"
 
 # 3. The artefacts, each a canonical body C with the run line, and their entries.
-python3 -I - "$fixtures" "$work" "$run" <<'EOF'
-import sys
-from pathlib import Path
-
-fixtures, work, run = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
-for name in ("plan", "analysis"):
-    text = (fixtures / f"{name}.md").read_text().rstrip("\r\n") + f"\n\nLive run {run}.\n"
-    (work / f"{name}.c").write_text(text)
-plan = (work / "plan.c").read_text()
-(work / "plan.upload").write_bytes(plan.replace("\n", "\r\n").encode())
-(work / "analysis.upload").write_bytes((work / "analysis.c").read_text().rstrip("\n").encode())
-EOF
+helper variants "$fixtures" "$work" "$run" || fail "the artefact bodies are written"
 upload() {  # upload KIND: the upload variant under a name unique to the run; prints its number
     local name="$1 $run"
-    python3 -I -c 'import json, sys; json.dump({"name": sys.argv[1], "body": open(sys.argv[2], "rb").read().decode()}, open(sys.argv[3], "w"))' \
-        "$name" "$work/$1.upload" "$work/$1.json"
+    helper upload-json "$name" "$work/$1.upload" "$work/$1.json" || return 1
     MSW_TOKEN="$bee_token" "$here/bot-gh.sh" api -X POST "repos/{owner}/{repo}/issues/$issue/artifacts" --input "$work/$1.json" >/dev/null ||
         return 1
     MSW_TOKEN="$bee_token" "$here/bot-gh.sh" api "repos/{owner}/{repo}/issues/$issue/artifacts" >"$work/list.json" || return 1
-    python3 -I -c '
-import json, sys
-items = json.load(open(sys.argv[1]))
-items = items.get("artifacts", items) if isinstance(items, dict) else items
-found = [a["number"] for a in items if a.get("name") == sys.argv[2]]
-if len(found) != 1:
-    sys.exit(f"{len(found)} artefacts are named {sys.argv[2]!r}")
-print(found[0])
-' "$work/list.json" "$name"
+    helper number "$work/list.json" "$name"
 }
 sha_of() { shasum -a 256 "$1" | cut -c1-64; }
 plan_number="$(upload plan)" || fail "the plan is uploaded with CRLF line endings"
@@ -138,8 +120,8 @@ analysis_number="$(upload analysis)" || fail "the analysis is uploaded without i
 plan_sha="$(sha_of "$work/plan.c")" analysis_sha="$(sha_of "$work/analysis.c")"
 decision_line="$(MSW_TOKEN="$bee_token" "$here/publish.sh" --issue "$issue" --kind decision --file "$fixtures/decision.json")" ||
     fail "the decision is published"
-decision_sha="$(cut -d' ' -f2 <<<"$decision_line")" decision_number="$(cut -d' ' -f3 <<<"$decision_line")"
-note "plan artefact $plan_number, analysis artefact $analysis_number, decision artefact $(cut -d' ' -f4 <<<"$decision_line")"
+read -r _ decision_sha decision_number decision_url _ < <(printf '%s\n' "$decision_line")
+note "plan artefact $plan_number, analysis artefact $analysis_number, decision artefact $decision_url"
 
 post() {  # post TOKEN FILE: posts FILE as a comment with TOKEN; prints its id and html_url
     MSW_TOKEN="$1" "$here/bot-gh.sh" api -X POST "repos/{owner}/{repo}/issues/$issue/comments" -F "body=@$2" \
@@ -147,27 +129,9 @@ post() {  # post TOKEN FILE: posts FILE as a comment with TOKEN; prints its id a
 }
 printf '## Shadow record\n\n- **Maintainer decision:** pending\n' >"$work/shadow.md"
 shadow="$(post "$bee_token" "$work/shadow.md")" || fail "the shadow record is posted"
-python3 -I - "$fixtures/package.md" "$work/package.md" "$MSW_REPO" "$issue" "${shadow#* }" \
-    "$plan_sha" "$plan_number" "$analysis_sha" "$analysis_number" "$decision_sha" "$decision_number" <<'EOF'
-import re
-import sys
-
-src, out, repo, issue, shadow, plan, pn, analysis, an, decision, dn = sys.argv[1:]
-text = open(src).read()
-lines = text.split("\n")
-lines[1] = f"Plan sha256: {plan}"
-text = "\n".join(lines)
-text = re.sub(
-    r"<!-- mintswarm: bindings\n.*?\n-->",
-    f"<!-- mintswarm: bindings\nplan {plan} {pn}\nanalysis {analysis} {an}\ndecision {decision} {dn}\n-->",
-    text,
-    flags=re.S,
-)
-text = text.replace("https://github.com/o/r/issues/7/artifacts/2", f"https://github.com/{repo}/issues/{issue}/artifacts/{pn}")
-text = text.replace("https://github.com/o/r/issues/7/artifacts/3", f"https://github.com/{repo}/issues/{issue}/artifacts/{dn}")
-text = text.replace("https://github.com/o/r/issues/7#issuecomment-69", shadow)
-open(out, "w").write(text)
-EOF
+helper package "$fixtures/package.md" "$work/package.md" "$MSW_REPO" "$issue" "${shadow#* }" \
+    "$plan_sha" "$plan_number" "$analysis_sha" "$analysis_number" "$decision_sha" "$decision_number" ||
+    fail "the package is written"
 package="$(post "$bee_token" "$work/package.md")" || fail "the package is posted"
 { cat "$fixtures/command.md"; printf '\nLive run %s.\n' "$run"; } >"$work/command.md"
 command="$(as_person api -X POST "repos/{owner}/{repo}/issues/$issue/comments" \
@@ -188,23 +152,7 @@ while IFS= read -r line; do note "ok ${line#live: }"; done < <(grep '^live: ' "$
 # 5. The tool's record, from the comments as GitHub serves them, against the plane's.
 MSW_TOKEN="$bee_token" "$here/bot-gh.sh" api --paginate --slurp "repos/{owner}/{repo}/issues/$issue/comments?per_page=100" \
     >"$work/comments.json" || fail "the issue's comments read"
-python3 -I - "$work/comments.json" "$work" "${package%% *}" "${command%% *}" "$keeper" <<'EOF'
-import json
-import sys
-from pathlib import Path
-
-pages, work, package, command, keeper = sys.argv[1], Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
-items = [c for page in json.load(open(pages)) for c in page]
-by_id = {c["id"]: c for c in items}
-(work / "package.served").write_bytes(by_id[package]["body"].encode())
-(work / "command.served").write_bytes(by_id[command]["body"].encode())
-(work / "command.time").write_text(by_id[command]["created_at"])
-records = [c for c in items if c["user"]["login"] == keeper and c["body"].startswith("<!-- mintswarm: plan approved -->")]
-if len(records) != 1:
-    sys.exit(f"{len(records)} keeper records on the issue")
-(work / "record.served").write_bytes(records[0]["body"].encode())
-(work / "record.url").write_text(records[0]["html_url"])
-EOF
+helper served "$work/comments.json" "$work" "${package%% *}" "${command%% *}" "$keeper" || true
 [ -f "$work/record.served" ] || fail "one keeper record is on the issue"
 note "record $(cat "$work/record.url")"
 MSW_TOKEN="$bee_token" "$bin" tool approval-record --repo "$MSW_REPO" --issue "$issue" --package "$work/package.served" \
@@ -219,7 +167,7 @@ note "ok tool approval-record prints the plane's record byte for byte"
 
 # 6. The watcher reads the plane's record as the keeper's plan approved record.
 watch="$(python3 -I "$here/watch-plan-approvals.py" "$issue" --base "$base")" || fail "watch-plan-approvals.py runs"
-if grep -Eq "^(set-back|hand-set) #$issue " <<<"$watch"; then
+if printf '%s\n' "$watch" | grep -Eq "^(set-back|hand-set) #$issue "; then
     printf '%s\n' "$watch" >&2
     fail "watch-plan-approvals.py lets plan approved stand on the plane's record"
 fi
