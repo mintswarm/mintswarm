@@ -46,6 +46,28 @@ pub fn private_key() -> &'static [u8] {
     })
 }
 
+/// The PEM public key of [`private_key`], derived with `openssl` once per test binary.
+pub fn public_key() -> &'static [u8] {
+    static KEY: OnceLock<Vec<u8>> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let dir = temp_dir();
+        let private = dir.path().join("private.pem");
+        let public = dir.path().join("public.pem");
+        std::fs::write(&private, private_key()).expect("cannot write the private key");
+        let status = Command::new("openssl")
+            .args(["rsa", "-pubout", "-in"])
+            .arg(&private)
+            .arg("-out")
+            .arg(&public)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("openssl is needed on PATH to derive the test public key, and is missing");
+        assert!(status.success(), "openssl rsa -pubout failed");
+        std::fs::read(&public).expect("cannot read the public key")
+    })
+}
+
 pub fn temp_dir() -> TempDir {
     tempfile::Builder::new()
         .prefix("mintswarm-server-test-")
