@@ -1151,12 +1151,10 @@ terms:
 
   - term: "sign-off line"
     definition: >-
-      The exact line of one CLA version that a person posts on a line of its own, where it shows
-      when rendered, in a pull request description they authored or a comment they posted, to
-      sign that version.
+      The exact line, configured per CLA version under contributions.cla, that a person posts on
+      its own line in a pull request's description or in a comment on it to sign that version.
     kind: "project"
-    see: ["contributor licence agreement", "required version", "signature record"]
-    refs: ["CLA.md#8-signing-and-versions", "CONTRIBUTING.md#contributor-licence-agreement"]
+    refs: [".mintswarm/config.yaml", "CONTRIBUTING.md#contributor-licence-agreement"]
 
   - term: "signature record"
     definition: >-
@@ -1222,3 +1220,11 @@ terms:
     kind: "project"
     see: ["keeper"]
     refs: ["docs/architecture/pipelines.md#built-in-actions"]
+
+  - term: "external pull request"
+    aliases: ["external PR"]
+    definition: >-
+      A pull request whose head branch lives in a fork and which targets the configured work
+      branch, whoever opened it; the CLA check runs on it before anything else does.
+    kind: "project"
+    refs: ["docs/architecture/pipelines.md"]
