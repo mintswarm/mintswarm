@@ -21,7 +21,7 @@ A runner talks to the control plane through one gRPC service in the package `min
 
 The plane serves `RunnerService` in a relaxed development mode when its settings hold `development_runner`, a loopback address and one project; it is absent by default, and the plane then serves no `RunnerService`. `mintswarm-server serve` refuses an address that is not loopback, and a project with no code repository, before it connects to anything. Runner authentication is relaxed: the runner still sends its authentication messages, and the plane ignores them, so nothing changes in the runner when authentication becomes real. The development service writes nothing: no runner row, no session and no event.
 
-- **`Register`** skips its receive check and answers any request, an empty one included, with a fresh `runner_id` of the form `dev-<id>` that is recorded nowhere, the project's id, the `audience` `mintswarm-development`, no default tags, and the project's `repositories` and `memory_store`. Each remote is `https://github.com/<owner/name>.git`.
+- **`Register`** skips its receive check and answers any request, an empty one included, with a fresh `runner_id` of the form `dev-<id>` that is recorded nowhere, the project's id, the `audience` `mintswarm-development`, no default tags, and the project's `repositories` and `memory_store`. Each remote is `https://<git>/<owner/name>.git`, on the plane's configured git host ([GitHub host settings](#github-host-settings)).
 - **`Authenticate`** skips its receive check and answers a default `AuthenticateResponse`, with no access token.
 - **`Connect`** reads no `authorization` header. Every message still goes through its receive check, and one that fails it, a first message that is not `Hello` or a second `Hello` ends the stream with `FAILED_PRECONDITION`. `Hello` passes without the registry check, and `HelloAccepted` carries a fresh `session_id`, the default limits, fixed timings, `acked_seq` 0, the repositories and the memory store.
 - **The stream's answers are minimal.** A `Heartbeat` gets a `HeartbeatAck` with no lease states and the plane's clock as `plane_time`; a `Claim` gets `no_work` at once; a `Reauthenticate` gets `Reauthenticated` with a far expiry; `Goodbye` ends the stream; events, capabilities, telemetry and claim cancels are accepted and ignored.
@@ -34,6 +34,22 @@ The plane serves `RunnerService` in a relaxed development mode when its settings
   5. otherwise the plane mints a token from that installation for the memory store's repository only, narrowed to the intention. The answer's `permissions` are the ones GitHub granted. A plane with no bee token client, or a mint that failed before GitHub was reached, gets `unavailable`, and a mint GitHub refused or failed to answer gets `host_refused`.
 
   The plane's span of a credential request records only its target, its intention and its outcome, and no token is logged. The handler of these rules is the plane's permanent one; an authenticated server lifts only the `policy` answer to a known `repo_key`.
+
+### GitHub host settings
+
+The plane and the runner each read a `github` mapping from their own settings, `mintswarm.yaml` and `runner.yaml`, with only the keys their process uses. Each key defaults to today's GitHub value, so a file with no `github` reaches github.com as before. The runner reads its host settings from its own config, never from the plane.
+
+| Key | Read by | Default | What it is |
+| --- | --- | --- | --- |
+| `api` | plane, runner | `https://api.github.com` | the REST base: the plane's token clients and REST reads, and the runner's memory pull requests |
+| `web` | plane | `https://github.com` | the base of the sign-in pages |
+| `git` | plane, runner | `github.com` | the git host remotes are on, `hostname[:port]` |
+| `ca_file` | runner | none | a trusted root for the `git` host only |
+
+- **`api` and `web`** are absolute `http://` or `https://` URLs, any trailing `/` trimmed; a REST base takes the scheme it names.
+- **`git`** is checked against a strict grammar when the config loads: DNS labels of ASCII letters, digits and inner hyphens, 1 to 63 bytes each and at most 253 in all, separated by dots, with an optional decimal port from 1 to 65535 written without a leading zero. Anything else, such as a scheme, a path, user info, whitespace or shell metacharacters, is refused with an error at `github.git`. The host is kept in canonical form, ASCII lower case with a `:443` port dropped, and every comparison is made in that form: with a remote URL's authority, and with git's credential `host=` line.
+- **Remotes.** The plane derives every remote it tells a runner, of a code repository or of the memory store, as `https://<git>/<owner/name>.git`. An `https://` remote is read on the host when its whole authority matches `git`; an `ssh://` or scp-style remote when its hostname matches `git`'s hostname. Git remotes stay `https://`-only for the runner's fetches and pushes.
+- **`ca_file`** is a non-empty path, resolved against the runner directory when it is relative. It replaces git's default CA bundle for URLs on the `git` host only, passed as `-c http.https://<git>/.sslCAInfo=<file>` on each fetch, push and `ls-remote` command line; it is never written to any repository's config, and every other host keeps the default bundle. The plane refuses `ca_file`, and the runner refuses `web`.
 
 ## Envelope
 
