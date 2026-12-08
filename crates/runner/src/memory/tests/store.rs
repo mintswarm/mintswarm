@@ -1,12 +1,14 @@
 //! The memory store's clone against a fixture store and a seeded `FakePlane`: clone and refetch,
 //! the token only in git's environment, reads at a revision with their skips, recall at a
-//! revision and its log, the errors before facts and without a memory store, and fetches that
-//! run one at a time, an abandoned one included.
+//! revision and its log, the errors before facts, without a memory store and for a store branch
+//! the remote lacks, and fetches that run one at a time, an abandoned one included.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use super::{BOUND, Log, Source, TOKEN_TEXT, clone_in, connected, memory, plane, script, session};
+use super::{
+    BOUND, BRANCH, Log, Source, TOKEN_TEXT, clone_in, connected, memory, plane, script, session,
+};
 use crate::memory::store::StoreCloneError;
 use crate::memory::{Created, Provenance, Scope, write};
 
@@ -284,6 +286,25 @@ async fn fetch_without_a_memory_store_is_no_memory_store() {
     let (_tmp, _runner, clone) = clone_in(&Log::default());
     let error = clone.fetch(&session).await.unwrap_err();
     assert!(matches!(error, StoreCloneError::NoMemoryStore), "{error:?}");
+}
+
+#[tokio::test]
+async fn fetch_of_a_branch_the_remote_lacks_names_the_branch() {
+    // The source has no commit, so its store branch does not exist.
+    let source = Source::new();
+    let plane = plane(Some(source.url())).await;
+    let session = connected(&plane, &Log::default()).await;
+    let (_tmp, _runner, clone) = clone_in(&Log::default());
+    let error = clone.fetch(&session).await.unwrap_err();
+    let StoreCloneError::BranchMissing { branch, source } = &error else {
+        panic!("not BranchMissing: {error:?}");
+    };
+    assert_eq!(branch, BRANCH);
+    assert!(source.is_missing_remote_ref(), "{source:?}");
+    assert!(
+        error.to_string().contains(&format!("`{BRANCH}`")),
+        "{error}"
+    );
 }
 
 #[tokio::test]

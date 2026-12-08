@@ -46,9 +46,12 @@ pub(super) const PERMANENT_MARKERS: &[&str] = &[
     "returned error: 404",
     "repository '…' not found",
     // Missing ref or id.
-    "couldn't find remote ref",
+    MISSING_REMOTE_REF,
     "not our ref",
 ];
+
+/// git's phrase, under `LC_ALL=C`, for a ref the remote does not have.
+pub(super) const MISSING_REMOTE_REF: &str = "couldn't find remote ref";
 
 /// Phrases of git and curl, under `LC_ALL=C`, that make an exit code 128 a network failure:
 /// a connection that could not be made or broke, and a server error.
@@ -142,7 +145,7 @@ fn classify(output: &Output) -> Class {
 }
 
 /// Whether any line of `text` matches any of `markers`.
-fn matches_any(text: &str, markers: &[&str]) -> bool {
+pub(super) fn matches_any(text: &str, markers: &[&str]) -> bool {
     text.lines()
         .any(|line| markers.iter().any(|marker| matches_marker(line, marker)))
 }

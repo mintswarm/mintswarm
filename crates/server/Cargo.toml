@@ -16,6 +16,10 @@ pg-tests = ["mintswarm-core/pg-tests"]
 # build/mcp/session-plugin/listener.mjs; enabled only by the rust-test-listener-interop gate, after
 # it builds the bundle.
 listener-interop = []
+# The memory store's end-to-end test, tests/memory_e2e.rs, which runs the built runner and the
+# bundled build/mcp/{session-mcp,job-mcp}/index.mjs on a Postgres of its own; enabled only by the
+# rust-test-memory-e2e gate, after it builds the runner and both bundles.
+memory-e2e = ["pg-tests"]
 
 [lib]
 path = "src/lib.rs"

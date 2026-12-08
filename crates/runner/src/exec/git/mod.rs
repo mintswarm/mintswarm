@@ -167,6 +167,19 @@ pub enum GitError {
     Unsupported(&'static str),
 }
 
+impl GitError {
+    /// Whether this is a failed `git fetch` whose standard error says the remote has no such
+    /// ref, read line by line under `LC_ALL=C` as the fetch's retry reads its markers.
+    pub fn is_missing_remote_ref(&self) -> bool {
+        matches!(
+            self,
+            GitError::Git { command, stderr, .. }
+                if command == "fetch"
+                    && retry::matches_any(stderr, &[retry::MISSING_REMOTE_REF])
+        )
+    }
+}
+
 /// The git host a store's fetches and pushes reach, and the root trusted for it: the runner
 /// config's `github.git` and `github.ca_file`. The default is `github.com` with git's default
 /// CA bundle.
