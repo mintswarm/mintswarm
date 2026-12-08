@@ -83,8 +83,23 @@ pub struct Home {
 }
 
 impl Home {
+    /// A home in a fresh directory under `CARGO_TARGET_TMPDIR`.
     pub fn new() -> Self {
-        let dir = temp_dir();
+        Self::in_dir(temp_dir())
+    }
+
+    /// A home at `parent/h`, which must not exist yet: for a test whose home must lie outside
+    /// any git work tree, as the `file` key store requires when the real `git` checks it.
+    pub fn new_in(parent: &Path) -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix("h")
+            .rand_bytes(0)
+            .tempdir_in(parent)
+            .expect("cannot create the home directory");
+        Self::in_dir(dir)
+    }
+
+    fn in_dir(dir: TempDir) -> Self {
         std::fs::create_dir_all(dir.path().join(".config").join("mintswarm"))
             .expect("cannot create the config directory");
         let git = dir.path().join("fake-git");
