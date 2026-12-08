@@ -35,7 +35,8 @@
 //! A string field's [`STRING_RULE`] option writes `line` as the [`LINE`]
 //! pattern and `text` as `minLength: 1` without a pattern; generation fails for
 //! the option on a field that is not a string ([`Error::StringRuleKind`]) and
-//! for a non-default rule beside [`MULTILINE`] ([`Error::StringRuleMultiline`]).
+//! for a non-default rule beside [`MULTILINE`] ([`Error::StringRuleMultiline`]),
+//! and an unknown rule number fails it too ([`Error::StringRuleUnknown`]).
 //! A message marked [`NEVER_NULL`] gives each of its repeated fields an array
 //! type without `null`, still not required. The domain reader applies the same
 //! rules from the table `crates/domain/build.rs` generates from the same
@@ -225,6 +226,13 @@ pub enum Error {
         /// The field's full name.
         field: String,
     },
+    /// A field carries a [`STRING_RULE`] number that is no known rule.
+    StringRuleUnknown {
+        /// The field's full name.
+        field: String,
+        /// The option's number.
+        rule: i32,
+    },
     /// A field carries a non-default [`STRING_RULE`] and the [`MULTILINE`]
     /// option.
     StringRuleMultiline {
@@ -319,6 +327,9 @@ impl std::fmt::Display for Error {
             ),
             Self::StringRuleKind { field } => {
                 write!(f, "{field} has a string rule but is not a string")
+            }
+            Self::StringRuleUnknown { field, rule } => {
+                write!(f, "{field} has the unknown string rule {rule}")
             }
             Self::StringRuleMultiline { field } => {
                 write!(f, "{field} has a string rule and is marked multiline")
@@ -802,6 +813,12 @@ fn field_schema(
     let rule = string_rule(field);
     if rule != 0 && field.kind() != Kind::String {
         return Err(Error::StringRuleKind { field: name() });
+    }
+    if !matches!(rule, 0 | STRING_RULE_LINE | STRING_RULE_TEXT) {
+        return Err(Error::StringRuleUnknown {
+            field: name(),
+            rule,
+        });
     }
     if rule != 0 && multiline {
         return Err(Error::StringRuleMultiline { field: name() });

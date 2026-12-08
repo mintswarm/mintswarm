@@ -4,8 +4,8 @@
 //! repeated field of a message with an external schema is a `$ref`. The data
 //! shapes' generator honours the `multiline`, `present` and `positive` options
 //! and 64-bit integers in serde naming, refuses each option on the wrong field
-//! kind, refuses a `string_rule` beside `multiline`, and refuses an empty or
-//! repeated `data_kind`.
+//! kind, refuses a `string_rule` beside `multiline` and an unknown
+//! `string_rule`, and refuses an empty or repeated `data_kind`.
 
 #![cfg(test)]
 
@@ -884,6 +884,21 @@ fn a_string_rule_on_a_non_string_or_beside_multiline_is_refused() {
     assert!(matches!(
         schema::data_schemas_in(&pool),
         Err(Error::StringRuleMultiline { field }) if field == "test.v1.Both.a"
+    ));
+}
+
+#[test]
+fn an_unknown_string_rule_is_refused() {
+    use prost::encoding::{WireType, encode_key, encode_varint};
+    let mut options = Vec::new();
+    encode_key(STRING_RULE_OPTION, WireType::Varint, &mut options);
+    encode_varint(7, &mut options);
+    let mut unknown = prost::Message::encode_to_vec(&numbered("a", 1, Type::String, None));
+    append_message(&mut unknown, 8, &options);
+    let pool = data_pool(&[data_message("Unknown", &[unknown], Some("unknown"))]);
+    assert!(matches!(
+        schema::data_schemas_in(&pool),
+        Err(Error::StringRuleUnknown { field, rule: 7 }) if field == "test.v1.Unknown.a"
     ));
 }
 
