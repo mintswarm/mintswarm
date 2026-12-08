@@ -107,9 +107,11 @@ if [ -n "$comment" ]; then
 else
     tool_args+=(--note "Set by hand to plan approved on the tracker (assessed $band).")
 fi
+# Mint first: a failed mint is no binding mismatch, so only the tool's own exit 1 refuses.
+msw_mint '{"issues":"read"}' || msw_fail "no issues-read token could be minted for tool approval-record"
 tool_exit=0
-{ msw_mint '{"issues":"read"}' && MSW_TOKEN="$msw_token" msw_tool --head "origin/$MSW_WORK_BRANCH" "${tool_args[@]}"; } \
-    >"$tmp/record.md" 2>"$tmp/tool.err" || tool_exit=$?
+MSW_TOKEN="$msw_token" msw_tool --head "origin/$MSW_WORK_BRANCH" "${tool_args[@]}" >"$tmp/record.md" 2>"$tmp/tool.err" ||
+    tool_exit=$?
 case "$tool_exit" in
 0) ;;
 1) msw_refuse binding-mismatch "$(cat "$tmp/tool.err")" ;;

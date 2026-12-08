@@ -991,7 +991,7 @@ msw_keeper() {
     *pulls/*/reviews*) echo "APPROVED https://example.invalid/keeper-review 2026-12-03T13:00:00Z keeper[bot]" ;;
     esac
 }
-msw_mint() { msw_token=stub-token; }
+msw_mint() { [ -z "${MSW_STUB_MINT_FAIL:-}" ] || return "$MSW_STUB_MINT_FAIL"; msw_token=stub-token; }
 # msw_stub_save [--text] --round N INPUT OUTPUT: tool save-output. With --text, INPUT without its
 # fence lines; a transcript (first byte `{`) as a fixed document; anything else refused, as the
 # tool refuses it. A record goes beside OUTPUT. $MSW_STUB_SAVE_FAIL, when set, is its exit code.
@@ -1507,6 +1507,11 @@ def test_record_approval(tmp: Path):
     ok = done.returncode == 1 and refused(done) == "binding-mismatch" and "approval-record " in log
     ok = ok and "\nrecord\n" not in log and "state " not in log and facts(stub) == []
     check("record-approval refuses binding-mismatch when the tool finds a listed artefact changed, posting nothing", ok,
+          f"exit {done.returncode}, refused {refused(done)}, log {log[-300:]!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+    done, log = stub_run(f'bash "{script}" 1 x "{url}" likely-safe plan', stub, tmp, MSW_STUB_MINT_FAIL="1")
+    ok = done.returncode == 2 and refused(done) is None and "approval-record " not in log
+    ok = ok and "\nrecord\n" not in log and "state " not in log and facts(stub) == []
+    check("record-approval fails with exit 2 and no refusal code when the token mint fails with 1", ok,
           f"exit {done.returncode}, refused {refused(done)}, log {log[-300:]!r}, {done.stderr.strip()[:200]}")  # fmt: skip
 
 
