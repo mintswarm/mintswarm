@@ -17,7 +17,7 @@
 //! 5. Under the clone's save lock, in one blocking task, it commits the one file on that head as
 //!    [`AUTHOR_NAME`], with the message `Add memory <path>`, and takes
 //!    [`GitStore::changes_bundle_sha256`] of the commit on the branch
-//!    `mintswarm/memory-<12 hex>`.
+//!    `mintswarm-memory-change/<12 hex>`.
 //! 6. It pushes the branch, with no lease and no force, with a `push` credential on
 //!    `memory_store` that carries the branch, the commit, no expected remote head and the
 //!    bundle's sha256.
@@ -58,7 +58,7 @@ use crate::exec::store::Store;
 use crate::tool::pr;
 
 /// The prefix of every memory branch, before the 12 hex.
-pub const BRANCH_PREFIX: &str = "mintswarm/memory-";
+pub const BRANCH_PREFIX: &str = "mintswarm-memory-change/";
 
 /// How many hex digits of the file's sha256 the branch and the slug carry.
 pub const HASH_HEX: usize = 12;
