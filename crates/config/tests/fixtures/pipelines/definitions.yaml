@@ -29,6 +29,7 @@ agents:
   assessor:
     model: sonnet                      # differs from the producers' model
     fragments: ["@mintswarm/pipeline/agents/assess.md"]
+  merge_triager: { model: haiku, fragments: ["@mintswarm/pipeline/agents/merge-triage.md"] }
 
 # ── Artefact kinds ──────────────────────────────────────────────────────────────────────────
 artefacts:
@@ -53,6 +54,12 @@ artefacts:
   triage:
     format: markdown
     template: "@mintswarm/pipeline/templates/triage.md"   # one resolution per finding
+  merge_triage:
+    format: markdown
+    frontmatter: { schema: "@mintswarm/pipeline/kinds/merge_triage.schema.json" }
+    outcome: verdict                               # the frontmatter field carrying the outcome
+    template: "@mintswarm/pipeline/templates/merge_triage.md"
+    instructions: "@mintswarm/pipeline/fragments/merge-triage-output.md"
 
 # ── Actions ─────────────────────────────────────────────────────────────────────────────────
 actions:
@@ -122,6 +129,14 @@ actions:
       plan: { kind: plan, optional: true }
     outputs: { findings: review_result }
     outcomes: [no_findings, change_request]
+    evidence: { subject: subject, pass: [no_findings] }
+
+  merge_triage:
+    impl: { kind: agent, agent: merge_triager }
+    inputs: { issue: issue, delta: pr_delta, resolutions: conflict_resolutions, work_branch: work_branch_delta }
+    outputs: { triage: merge_triage }
+    outcomes: [clean, investigate]
+    evidence: { subject: { provided: pr_diff }, pass: [clean] }   # judges the head it ran on
 
   assess_plan:
     impl: { kind: agent, agent: assessor }
@@ -197,6 +212,7 @@ actions:
         The review reached its round limit with open findings: {$in.findings}
     inputs: { findings: review_result }
     outcomes: [continue, accept, stop]            # called only from exceeded chains
+    evidence: { subject: findings, pass: [accept] }               # accepted findings
     before: [{ call: assign, params: { reason: escalation } }]
     after: [{ call: release_assignments, params: { reason: escalation } }]
     outcome:

@@ -8,8 +8,9 @@ use std::collections::BTreeMap;
 
 use mintswarm_config::parse_yaml;
 use mintswarm_domain::pipeline::{
-    Action, ActionImpl, Actions, Agent, CallSite, Chain, ChainEntry, CustomKind, Document, Import,
-    Name, PackManifest, ParamDecl, ParamValue, Pipeline,
+    Action, ActionImpl, Actions, Agent, CallSite, Chain, ChainEntry, CustomKind, Document,
+    EvidenceDecl, EvidenceSubject, FrontmatterDecl, Import, Name, Outcome, PackManifest, ParamDecl,
+    ParamValue, Pipeline,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -36,13 +37,13 @@ fn document() -> Document {
 #[test]
 fn agents_deserialise() {
     let agents: BTreeMap<Name, Agent> = section("agents");
-    assert_eq!(agents.len(), 7);
+    assert_eq!(agents.len(), 8);
 }
 
 #[test]
 fn artefacts_deserialise() {
     let artefacts: BTreeMap<Name, CustomKind> = section("artefacts");
-    assert_eq!(artefacts.len(), 7);
+    assert_eq!(artefacts.len(), 8);
 }
 
 #[test]
@@ -186,4 +187,42 @@ fn fixture_holds_the_required_forms() {
         calls.iter().any(|site| !site.rounds.is_empty()),
         "a call site with rounds"
     );
+}
+
+fn name(text: &str) -> Name {
+    Name::parse(text).unwrap()
+}
+
+#[test]
+fn merge_triage_kind_and_evidence() {
+    let doc = document();
+
+    let kind = &doc.artefacts[&name("merge_triage")];
+    assert!(matches!(kind.frontmatter, Some(FrontmatterDecl::Schema(_))));
+    assert_eq!(kind.outcome, Some(name("verdict")));
+
+    let evidence = |action: &str| -> &EvidenceDecl {
+        doc.actions.0[&name(action)]
+            .evidence
+            .as_ref()
+            .unwrap_or_else(|| panic!("`{action}` declares evidence"))
+    };
+    let pass = |evidence: &EvidenceDecl| -> Vec<String> {
+        evidence.pass.iter().map(Outcome::to_string).collect()
+    };
+
+    let review = evidence("review");
+    assert_eq!(review.subject, EvidenceSubject::Input(name("subject")));
+    assert_eq!(pass(review), ["no_findings"]);
+
+    let merge_triage = evidence("merge_triage");
+    assert!(matches!(
+        &merge_triage.subject,
+        EvidenceSubject::Provider(provider) if provider.provided == name("pr_diff")
+    ));
+    assert_eq!(pass(merge_triage), ["clean"]);
+
+    let review_cap = evidence("review_cap");
+    assert_eq!(review_cap.subject, EvidenceSubject::Input(name("findings")));
+    assert_eq!(pass(review_cap), ["accept"]);
 }
