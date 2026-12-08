@@ -61,7 +61,7 @@ mintswarm/
 │   ├── config/             # repository and runner config
 │   ├── github/             # GitHub App client
 │   ├── rules/              # shared pure rules, PR labels
-│   ├── tenets/             # tenet, pipeline schemas; rendering
+│   ├── tenets/             # tenet validation, pipeline schemas, rendering
 │   ├── glossary/           # glossary checks, `mintswarm-glossary`
 │   ├── proto/              # protos and job rules
 │   ├── core/               # control plane library
