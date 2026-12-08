@@ -4,7 +4,8 @@
 //! repeated field of a message with an external schema is a `$ref`. The data
 //! shapes' generator honours the `multiline`, `present` and `positive` options
 //! and 64-bit integers in serde naming, refuses each option on the wrong field
-//! kind, and refuses an empty or repeated `data_kind`.
+//! kind, refuses a `string_rule` beside `multiline` and an unknown
+//! `string_rule`, and refuses an empty or repeated `data_kind`.
 
 #![cfg(test)]
 
@@ -652,6 +653,9 @@ fn an_external_message_used_otherwise_is_refused() {
 /// options and of the `data_kind` message option.
 const MULTILINE_OPTION: u32 = 50111;
 const PRESENT_OPTION: u32 = 50112;
+/// The number of the `string_rule` field option; [`flagged_field`] writes it
+/// as 1, `STRING_RULE_LINE`.
+const STRING_RULE_OPTION: u32 = 50113;
 const DATA_KIND_OPTION: u32 = 50121;
 
 /// `field` encoded with the bool options `flags` set to true, appended by
@@ -858,6 +862,43 @@ fn a_multiline_or_present_option_on_the_wrong_kind_is_refused() {
     assert!(matches!(
         schema::data_schemas_in(&pool),
         Err(Error::PositiveKind { .. })
+    ));
+}
+
+#[test]
+fn a_string_rule_on_a_non_string_or_beside_multiline_is_refused() {
+    let number = [flagged_field(
+        &numbered("a", 1, Type::Uint32, None),
+        &[STRING_RULE_OPTION],
+    )];
+    let pool = data_pool(&[data_message("Number", &number, Some("number"))]);
+    assert!(matches!(
+        schema::data_schemas_in(&pool),
+        Err(Error::StringRuleKind { field }) if field == "test.v1.Number.a"
+    ));
+    let both = [flagged_field(
+        &numbered("a", 1, Type::String, None),
+        &[STRING_RULE_OPTION, MULTILINE_OPTION],
+    )];
+    let pool = data_pool(&[data_message("Both", &both, Some("both"))]);
+    assert!(matches!(
+        schema::data_schemas_in(&pool),
+        Err(Error::StringRuleMultiline { field }) if field == "test.v1.Both.a"
+    ));
+}
+
+#[test]
+fn an_unknown_string_rule_is_refused() {
+    use prost::encoding::{WireType, encode_key, encode_varint};
+    let mut options = Vec::new();
+    encode_key(STRING_RULE_OPTION, WireType::Varint, &mut options);
+    encode_varint(7, &mut options);
+    let mut unknown = prost::Message::encode_to_vec(&numbered("a", 1, Type::String, None));
+    append_message(&mut unknown, 8, &options);
+    let pool = data_pool(&[data_message("Unknown", &[unknown], Some("unknown"))]);
+    assert!(matches!(
+        schema::data_schemas_in(&pool),
+        Err(Error::StringRuleUnknown { field, rule: 7 }) if field == "test.v1.Unknown.a"
     ));
 }
 

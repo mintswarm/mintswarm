@@ -71,13 +71,75 @@ pub use review::{
 };
 pub use scale::SizeJudgement;
 
-/// Test fixtures exported to other crates' tests, behind the `test-fixtures` feature.
-#[cfg(feature = "test-fixtures")]
+/// Test fixtures exported to other crates' tests, behind the `test-fixtures` feature, and
+/// compiled for this crate's own tests too, which read the string rules fixture.
+#[cfg(any(test, feature = "test-fixtures"))]
 pub mod test_fixtures {
+    use serde::Deserialize;
+    use serde_json::Value;
+
+    use crate::artefact::{ArtefactKind, MessageRules};
+    use crate::frontmatter::{Frontmatter, FrontmatterError};
+
     /// The fact id fixture `tests/facts.rs` checks: items with their trace, root and span ids,
     /// and one or more example facts per kind with their span and fact ids, computed
     /// independently of this crate.
     pub const FACT_IDS: &str = include_str!("../tests/fixtures/fact-ids.json");
+
+    include!(concat!(env!("OUT_DIR"), "/string_rules_fixture.rs"));
+
+    /// The encoded descriptor set `build.rs` compiles: `artefact.proto`, `data.proto`,
+    /// `events.proto` and the string rules fixture `tests/fixtures/string_rules.proto`, with
+    /// their imports, so that a schema test walks the very descriptors the fixture's rule table
+    /// comes from.
+    pub const STRING_RULES_DESCRIPTORS: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/string_rules_fixture.bin"));
+
+    /// The rules of the fixture message `full_name`, such as
+    /// `mintswarm.domain.fixtures.RulesData`, from the fixture's generated table.
+    pub fn fixture_rules(full_name: &str) -> Option<&'static MessageRules> {
+        crate::artefact::lookup(&FIXTURE_RULES, full_name)
+    }
+
+    /// The Rust type the fixture messages `RulesData` and `RulesDataChanged` read into: the
+    /// same fields, with the requiredness the schema generator gives them.
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct RulesData {
+        pub title: String,
+        pub summary: String,
+        pub body: String,
+        #[serde(default)]
+        pub tags: Vec<String>,
+        #[serde(default)]
+        pub items: Vec<RulesItem>,
+        #[serde(default)]
+        pub note: Option<String>,
+        #[serde(default)]
+        pub lead: Option<RulesItem>,
+    }
+
+    /// The fixture message `RulesItem`.
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct RulesItem {
+        pub text: String,
+    }
+
+    /// Reads `value` as a `kind` frontmatter whose data keys are the fixture message `message`
+    /// with its rules, as [`Frontmatter::from_value`] reads a kind's own data message; an unknown
+    /// `message` reads with no rules.
+    ///
+    /// # Errors
+    ///
+    /// What [`Frontmatter::from_value`] refuses.
+    pub fn read_with_fixture_rules(
+        kind: ArtefactKind,
+        value: Value,
+        message: &str,
+    ) -> Result<Frontmatter<RulesData>, FrontmatterError> {
+        crate::frontmatter::read_with_rules(kind, value, fixture_rules(message))
+    }
 }
 
 /// The name of this crate, as Cargo knows it.

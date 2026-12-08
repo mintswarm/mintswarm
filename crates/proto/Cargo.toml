@@ -60,7 +60,8 @@ sha2 = { workspace = true, optional = true }
 # workspace-wide test and lint runs build every crate against proto with
 # `fakes`, so each crate that uses the fakes must declare the feature itself.
 mintswarm-proto = { path = ".", features = ["fakes", "test-fixtures"] }
-# The fact id fixture, whose example facts `tests/otlp.rs` encodes.
+# The fact id fixture, whose example facts `tests/otlp.rs` encodes, and the string rules fixture,
+# whose descriptors, rule table and `RulesData` type `tests/string_rules.rs` reads.
 mintswarm-domain = { path = "../domain", features = ["test-fixtures"] }
 # Reads the YAML samples of `tests/frontmatter.rs`, the contract tests of the frontmatter
 # schemas against the domain `Frontmatter`, and, in the shared `tests/subset` validator, the

@@ -42,16 +42,36 @@ extend google.protobuf.FieldOptions {
   // kind.
   bool positive = 50110;
   // Set on a `string` field, singular or repeated, whose values may span
-  // lines: `crates/proto/src/schema.rs` leaves out the single-line pattern
-  // every other string carries in serde naming, and generation fails when it
-  // is set on a field of any other kind. It is meant for the data shapes; the
-  // frontmatter reader refuses a line break in any field.
+  // lines and may be empty: `crates/proto/src/schema.rs` leaves out the
+  // single-line pattern every other string carries in serde naming, the
+  // domain reader accepts any string for it, and generation fails when it is
+  // set on a field of any other kind or together with a `string_rule`.
   bool multiline = 50111;
   // Set on a repeated field or a singular message field that must be present:
   // in serde naming `crates/proto/src/schema.rs` lists it in `required` and
   // refuses `null` for it, and generation fails when it is set on a scalar
   // field.
   bool present = 50112;
+  // The rule a `string` field's values follow, singular or repeated, a
+  // property of its message wherever the message is used:
+  // `crates/proto/src/schema.rs` writes it in serde naming, the domain reader
+  // applies it from the table `crates/domain/build.rs` generates, and
+  // generation fails when it is set on a field of any other kind or together
+  // with `multiline`.
+  StringRule string_rule = 50113;
+}
+
+// The rule a `string` field's values follow in serde naming, set by the
+// `string_rule` option.
+enum StringRule {
+  // A single line, possibly empty: the `^[^\r\n]*$` pattern every string
+  // carries by default.
+  STRING_RULE_UNSPECIFIED = 0;
+  // A line: not empty and no line feed, the `^[^\n]+$` pattern, the rule of
+  // the glossary's `Line`.
+  STRING_RULE_LINE = 1;
+  // Text: not empty, and may span lines, `minLength: 1` with no pattern.
+  STRING_RULE_TEXT = 2;
 }
 
 extend google.protobuf.MessageOptions {
@@ -68,6 +88,12 @@ extend google.protobuf.MessageOptions {
   // `api/schemas/runner/v1/data/<name>.schema.json`, and generation fails for
   // an empty name and for a name two messages carry.
   string data_kind = 50121;
+  // Set on a message whose repeated fields may be absent but are never
+  // `null`, a property of the message wherever it is used:
+  // `crates/proto/src/schema.rs` leaves `null` out of their types in serde
+  // naming without making them required, and the domain reader refuses
+  // `null` for them from the table `crates/domain/build.rs` generates.
+  bool never_null = 50122;
 }
 
 // The closed set of documents the pipeline writes for a work item.

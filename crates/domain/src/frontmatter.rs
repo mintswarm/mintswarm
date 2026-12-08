@@ -21,7 +21,12 @@
 //! `mintswarm-server check --frontmatter-schemas` keeps one generated JSON Schema per kind under
 //! `api/schemas/runner/v1/frontmatter/`, and [`Frontmatter::from_value`] reads a kind's
 //! frontmatter by the same rules: snake_case keys, lower-case enum values, no other key at any
-//! depth, no line break in any string, and the kind's own `artefact`.
+//! depth, the string and null rules, and the kind's own `artefact`. A header key's strings, and
+//! any string the data message's rule table does not describe, hold no line break. A data key's
+//! strings and nulls follow the generated table of its message, [`crate::artefact::message_rules`],
+//! the rules the schema writes: a single line by default, a `line` neither empty nor holding a
+//! line feed, a `text` not empty, a `multiline` string anything; a repeated field of a
+//! `never_null` message never `null`, and a `present` field neither absent nor `null`.
 //!
 //! The keys are split between the header and the data by the field names serde derive gives the
 //! two types themselves, and the keys of each question, option, recommendation and reference are
@@ -36,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::analysis::AnalysisData;
-use crate::artefact::ArtefactKind;
+use crate::artefact::{ArtefactKind, FieldRules, MessageRules, NullRule, StringBreach};
 use crate::assessment::{AssessmentData, AssessmentEnvelope, LandingData};
 use crate::decomposition::DecompositionData;
 use crate::design::DesignData;
@@ -98,9 +103,16 @@ pub enum FrontmatterError {
     NoFrontmatter { kind: ArtefactKind },
     /// The frontmatter is not a mapping.
     NotMapping,
-    /// A string holds a carriage return or a line feed; `at` is its path, such as
-    /// `$.questions[0].why`.
+    /// A string holds a carriage return or a line feed its rule refuses; `at` is its path, such
+    /// as `$.questions[0].why`.
     LineBreak { at: String },
+    /// A string whose rule is `line` or `text` is empty; `at` is its path.
+    Empty { at: String },
+    /// A field that is never `null`, a repeated field of a `never_null` message or a `present`
+    /// field, is `null`; `at` is its path.
+    Null { at: String },
+    /// A `present` field is absent; `at` is its path.
+    Absent { at: String },
     /// The data type does not name its fields through serde derive, for example because it
     /// flattens or has a hand-written `Deserialize`.
     DataNotAStruct,
@@ -131,6 +143,9 @@ impl fmt::Display for FrontmatterError {
             }
             Self::NotMapping => f.write_str("the frontmatter is not a mapping"),
             Self::LineBreak { at } => write!(f, "{at} holds a line break"),
+            Self::Empty { at } => write!(f, "{at} is empty"),
+            Self::Null { at } => write!(f, "{at} is null"),
+            Self::Absent { at } => write!(f, "{at} is absent"),
             Self::DataNotAStruct => f.write_str("the data type names no fields"),
             Self::DataClash { key } => write!(f, "the data key {key} is a header key"),
             Self::UnknownKey { key } => write!(f, "unknown key {key}"),
@@ -157,57 +172,73 @@ impl<D: DeserializeOwned> Frontmatter<D> {
     /// # Errors
     ///
     /// In this order: [`FrontmatterError::NoFrontmatter`] for a kind without frontmatter,
-    /// [`FrontmatterError::NotMapping`], [`FrontmatterError::LineBreak`] for the first string
-    /// with a line break, [`FrontmatterError::DataNotAStruct`] and
+    /// [`FrontmatterError::NotMapping`], then the first breach of the string and null rules:
+    /// each object's keys are checked in order, [`FrontmatterError::LineBreak`],
+    /// [`FrontmatterError::Empty`] or [`FrontmatterError::Null`] for a string or `null` that
+    /// breaks its rule, a nested message's checks running in full when its key is reached, and
+    /// [`FrontmatterError::Absent`] for the object's first absent `present` field once its own
+    /// keys are checked; then [`FrontmatterError::DataNotAStruct`] and
     /// [`FrontmatterError::DataClash`] for a data type that cannot split the keys,
     /// [`FrontmatterError::UnknownKey`] for the first key in neither type, then for the first
     /// unknown key inside `questions`, [`FrontmatterError::Header`] and
     /// [`FrontmatterError::Data`] when either part does not deserialise, and
     /// [`FrontmatterError::WrongKind`].
     pub fn from_value(kind: ArtefactKind, value: Value) -> Result<Self, FrontmatterError> {
-        if !kind.has_frontmatter() {
-            return Err(FrontmatterError::NoFrontmatter { kind });
-        }
-        let Value::Object(object) = value else {
-            return Err(FrontmatterError::NotMapping);
-        };
-        for (key, field) in &object {
-            line_break(field, &format!("$.{key}"))?;
-        }
-        let header_names = Header::field_names();
-        let data_names = struct_fields::<D>().ok_or(FrontmatterError::DataNotAStruct)?;
-        if let Some(key) = data_names.iter().find(|name| header_names.contains(name)) {
-            return Err(FrontmatterError::DataClash {
-                key: (*key).to_owned(),
-            });
-        }
-
-        let mut header = Map::new();
-        let mut data = Map::new();
-        for (key, field) in object {
-            if header_names.contains(&key.as_str()) {
-                header.insert(key, field);
-            } else if data_names.contains(&key.as_str()) {
-                data.insert(key, field);
-            } else {
-                return Err(FrontmatterError::UnknownKey { key });
-            }
-        }
-        if let Some(questions) = header.get("questions") {
-            questions_unknown_key(questions)?;
-        }
-        let header: Header = serde_json::from_value(Value::Object(header))
-            .map_err(|error| FrontmatterError::Header(error.to_string()))?;
-        let data: D = serde_json::from_value(Value::Object(data))
-            .map_err(|error| FrontmatterError::Data(error.to_string()))?;
-        if header.artefact != kind {
-            return Err(FrontmatterError::WrongKind {
-                expected: kind,
-                found: header.artefact,
-            });
-        }
-        Ok(Self { header, data })
+        read_with_rules(
+            kind,
+            value,
+            kind.data_message().and_then(crate::artefact::message_rules),
+        )
     }
+}
+
+/// [`Frontmatter::from_value`] with `rules` as the data message's rule table; the test fixtures
+/// pass a fixture message's.
+pub(crate) fn read_with_rules<D: DeserializeOwned>(
+    kind: ArtefactKind,
+    value: Value,
+    rules: Option<&'static MessageRules>,
+) -> Result<Frontmatter<D>, FrontmatterError> {
+    if !kind.has_frontmatter() {
+        return Err(FrontmatterError::NoFrontmatter { kind });
+    }
+    let Value::Object(object) = value else {
+        return Err(FrontmatterError::NotMapping);
+    };
+    check_object(&object, rules, "$")?;
+    let header_names = Header::field_names();
+    let data_names = struct_fields::<D>().ok_or(FrontmatterError::DataNotAStruct)?;
+    if let Some(key) = data_names.iter().find(|name| header_names.contains(name)) {
+        return Err(FrontmatterError::DataClash {
+            key: (*key).to_owned(),
+        });
+    }
+
+    let mut header = Map::new();
+    let mut data = Map::new();
+    for (key, field) in object {
+        if header_names.contains(&key.as_str()) {
+            header.insert(key, field);
+        } else if data_names.contains(&key.as_str()) {
+            data.insert(key, field);
+        } else {
+            return Err(FrontmatterError::UnknownKey { key });
+        }
+    }
+    if let Some(questions) = header.get("questions") {
+        questions_unknown_key(questions)?;
+    }
+    let header: Header = serde_json::from_value(Value::Object(header))
+        .map_err(|error| FrontmatterError::Header(error.to_string()))?;
+    let data: D = serde_json::from_value(Value::Object(data))
+        .map_err(|error| FrontmatterError::Data(error.to_string()))?;
+    if header.artefact != kind {
+        return Err(FrontmatterError::WrongKind {
+            expected: kind,
+            found: header.artefact,
+        });
+    }
+    Ok(Frontmatter { header, data })
 }
 
 /// A document's frontmatter, read as the type its kind's data needs: one variant per data type.
@@ -547,6 +578,65 @@ fn questions_unknown_key(questions: &Value) -> Result<(), FrontmatterError> {
         }
     }
     Ok(())
+}
+
+/// Refuses the first value of `object`, at path `at`, that breaks `rules`: the keys in order,
+/// each key `rules` describes by its field's rules, a nested message checked in full, its own
+/// absent `present` fields included, when its key is reached, and any other key by
+/// [`line_break`]; then the object's first `present` field that is absent. Without rules, every
+/// key is read by [`line_break`].
+fn check_object(
+    object: &Map<String, Value>,
+    rules: Option<&'static MessageRules>,
+    at: &str,
+) -> Result<(), FrontmatterError> {
+    for (key, value) in object {
+        let at = format!("{at}.{key}");
+        match rules.and_then(|rules| rules.field(key)) {
+            Some(field) => check_field(value, field, &at)?,
+            None => line_break(value, &at)?,
+        }
+    }
+    let absent = rules
+        .into_iter()
+        .flat_map(|rules| rules.fields)
+        .find(|field| field.null == NullRule::Present && !object.contains_key(field.name));
+    match absent {
+        Some(field) => Err(FrontmatterError::Absent {
+            at: format!("{at}.{}", field.name),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Refuses `value`, the value of `field` at path `at`, when it breaks the field's rules: a
+/// `null` the field refuses, then each item of a list or the value itself by [`check_single`].
+fn check_field(value: &Value, field: &FieldRules, at: &str) -> Result<(), FrontmatterError> {
+    match value {
+        Value::Null if field.null == NullRule::Allowed => Ok(()),
+        Value::Null => Err(FrontmatterError::Null { at: at.to_owned() }),
+        Value::Array(items) if field.list => items
+            .iter()
+            .enumerate()
+            .try_for_each(|(index, item)| check_single(item, field, &format!("{at}[{index}]"))),
+        _ if field.list => line_break(value, at),
+        _ => check_single(value, field, at),
+    }
+}
+
+/// Refuses one value of `field` at path `at` that breaks its rules: a string by its
+/// [`StringRule`](crate::artefact::StringRule), an object by its nested message's rules, and anything else, a value of
+/// another type included, by [`line_break`].
+fn check_single(value: &Value, field: &FieldRules, at: &str) -> Result<(), FrontmatterError> {
+    match (value, field.string, field.nested) {
+        (Value::String(text), Some(rule), _) => match rule.breach(text) {
+            Some(StringBreach::Empty) => Err(FrontmatterError::Empty { at: at.to_owned() }),
+            Some(StringBreach::LineBreak) => Err(FrontmatterError::LineBreak { at: at.to_owned() }),
+            None => Ok(()),
+        },
+        (Value::Object(object), _, Some(nested)) => check_object(object, Some(nested), at),
+        _ => line_break(value, at),
+    }
 }
 
 /// Refuses the first string in `value`, at path `at`, that holds `\r` or `\n`.
@@ -2078,5 +2168,143 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod rule_tests {
+    use serde_json::{Value, json};
+
+    use super::{Frontmatter, FrontmatterError, read_with_rules};
+    use crate::artefact::ArtefactKind;
+    use crate::test_fixtures::{RulesData, fixture_rules};
+
+    const RULES: &str = "mintswarm.domain.fixtures.RulesData";
+    const CHANGED: &str = "mintswarm.domain.fixtures.RulesDataChanged";
+
+    /// A plan frontmatter with the fixture's data keys, every rule kept, after `change`.
+    fn sample(change: impl FnOnce(&mut Value)) -> Value {
+        let mut value = json!({
+            "status": "complete",
+            "artefact": "plan",
+            "reason": "",
+            "title": "a title",
+            "summary": "a summary",
+            "body": "a body",
+            "tags": ["a"],
+            "items": [{ "text": "an item" }],
+            "note": "",
+            "lead": { "text": "a lead" },
+        });
+        change(&mut value);
+        value
+    }
+
+    /// Reads `value` under the plan kind with the fixture message `message`'s rules.
+    fn read(value: Value, message: &str) -> Result<Frontmatter<RulesData>, FrontmatterError> {
+        let rules = fixture_rules(message).expect("the fixture message has rules");
+        read_with_rules(ArtefactKind::Plan, value, Some(rules))
+    }
+
+    #[test]
+    fn a_sample_keeping_every_rule_reads() {
+        let read = read(sample(|_| {}), RULES).expect("the sample reads");
+        assert_eq!(
+            read.data.lead.map(|lead| lead.text).as_deref(),
+            Some("a lead")
+        );
+        let read = read_absent(&["tags", "items", "note"]);
+        assert!(read.data.tags.is_empty() && read.data.items.is_empty());
+    }
+
+    /// The sample without `keys`, read with the fixture `RulesData` rules.
+    fn read_absent(keys: &[&str]) -> Frontmatter<RulesData> {
+        let value = sample(|value| {
+            for key in keys {
+                value.as_object_mut().map(|object| object.remove(*key));
+            }
+        });
+        read(value, RULES).expect("absent never-null lists and an absent note read")
+    }
+
+    #[test]
+    fn a_multi_line_text_and_multiline_key_read() {
+        let value = sample(|value| {
+            value["body"] = json!("two\nlines");
+            value["note"] = json!("also\r\ntwo");
+            value["items"][0]["text"] = json!("nested\nlines");
+        });
+        let read = read(value, RULES).expect("text and multiline span lines");
+        assert_eq!(read.data.body, "two\nlines");
+    }
+
+    #[test]
+    fn an_empty_text_or_line_is_refused() {
+        for (key, path) in [("body", "$.body"), ("summary", "$.summary")] {
+            let value = sample(|value| value[key] = json!(""));
+            assert!(
+                matches!(read(value, RULES), Err(FrontmatterError::Empty { at }) if at == path),
+                "{key}"
+            );
+        }
+        let value = sample(|value| value["items"][0]["text"] = json!(""));
+        assert!(matches!(
+            read(value, RULES),
+            Err(FrontmatterError::Empty { at }) if at == "$.items[0].text"
+        ));
+    }
+
+    #[test]
+    fn a_line_feed_in_a_line_or_a_default_string_is_refused() {
+        for key in ["summary", "title"] {
+            let value = sample(|value| value[key] = json!("two\nlines"));
+            assert!(
+                matches!(read(value, RULES), Err(FrontmatterError::LineBreak { .. })),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn null_for_a_never_null_list_or_a_present_field_is_refused() {
+        for key in ["tags", "items", "lead"] {
+            let value = sample(|value| value[key] = Value::Null);
+            assert!(
+                matches!(read(value, RULES), Err(FrontmatterError::Null { at }) if at == format!("$.{key}")),
+                "{key}"
+            );
+        }
+        let value = sample(|value| value["note"] = Value::Null);
+        read(value, RULES).expect("a null note reads");
+    }
+
+    #[test]
+    fn an_absent_present_field_is_refused() {
+        let value = sample(|value| {
+            value.as_object_mut().map(|object| object.remove("lead"));
+        });
+        assert!(matches!(
+            read(value, RULES),
+            Err(FrontmatterError::Absent { at }) if at == "$.lead"
+        ));
+    }
+
+    #[test]
+    fn a_line_break_in_a_header_key_is_still_refused() {
+        let value = sample(|value| value["reason"] = json!("two\nlines"));
+        assert!(matches!(
+            read(value, RULES),
+            Err(FrontmatterError::LineBreak { at }) if at == "$.reason"
+        ));
+    }
+
+    #[test]
+    fn the_changed_rule_changes_the_answer() {
+        let value = sample(|value| value["body"] = json!("two\nlines"));
+        read(value.clone(), RULES).expect("a text body spans lines");
+        assert!(matches!(
+            read(value, CHANGED),
+            Err(FrontmatterError::LineBreak { at }) if at == "$.body"
+        ));
     }
 }
