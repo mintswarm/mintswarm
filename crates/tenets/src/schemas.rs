@@ -1,13 +1,16 @@
 //! The tenet and glossary schemas, generated from the types in `mintswarm_domain::tenets` and
-//! `mintswarm_domain::glossary`.
+//! `mintswarm_domain::glossary`, and the pipeline schemas, `definitions` and `pipeline-pack`,
+//! generated from `mintswarm_domain::pipeline`.
 //!
 //! They are read by the people who write packs, so they keep the types' descriptions and are
 //! written as YAML: JSON Schema 2020-12 is a data model, and YAML carries it as well as JSON
 //! does. Keys are sorted, so the text depends only on the types. `mintswarm-tenets schema`
-//! prints them, and `cargo xtask schemas --api api` commits them under [`DIR`] and [`GLOSSARY_DIR`], where
-//! the `schemas-drift` gate keeps them equal to this output.
+//! prints the schemas in [`NAMES`] only, and `cargo xtask schemas --api api` commits every
+//! schema [`all`] lists under [`DIR`], [`GLOSSARY_DIR`] and [`PIPELINE_DIR`], where the
+//! `schemas-drift` gate keeps them equal to this output.
 
 use mintswarm_domain::glossary::Glossary;
+use mintswarm_domain::pipeline::{Document, PackManifest};
 use mintswarm_domain::tenets::{FrontMatter, Manifest, Pack, Settings};
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
@@ -19,16 +22,31 @@ use yaml_rust2::{Yaml, YamlEmitter};
 pub const DIR: &str = "api/schemas/tenets/v1";
 /// Where the glossary schema is committed.
 pub const GLOSSARY_DIR: &str = "api/schemas/glossary/v1";
+/// Where the pipeline schemas are committed.
+pub const PIPELINE_DIR: &str = "api/schemas/pipeline/v1";
 /// Where the committed schemas are addressed from.
 const BASE: &str = "https://github.com/mintswarm/mintswarm/blob/master";
 
 /// The documents that have a schema, by the name `mintswarm-tenets schema` takes.
 pub const NAMES: [&str; 5] = ["manifest", "pack", "tenet", "settings", "glossary"];
 
+/// The pipeline documents that have a schema: the definitions document and a pipeline pack's
+/// `pack.yaml`. `mintswarm-tenets schema` does not print them.
+pub const PIPELINE_NAMES: [&str; 2] = ["definitions", "pipeline-pack"];
+
+/// The header line of the schemas in [`NAMES`].
+const HEADER: &str =
+    "# Generated from crates/domain/src/tenets (`mintswarm-tenets schema`); do not edit.";
+/// The header line of the schemas in [`PIPELINE_NAMES`].
+const PIPELINE_HEADER: &str =
+    "# Generated from crates/domain/src/pipeline (`cargo xtask schemas --api api`); do not edit.";
+
 /// The directory a schema is committed in.
 pub fn dir(name: &str) -> &'static str {
     if name == "glossary" {
         GLOSSARY_DIR
+    } else if PIPELINE_NAMES.contains(&name) {
+        PIPELINE_DIR
     } else {
         DIR
     }
@@ -38,11 +56,21 @@ pub fn dir(name: &str) -> &'static str {
 /// name.
 pub fn schema(name: &str) -> Option<String> {
     match name {
-        "manifest" => Some(text::<Manifest>(name)),
-        "pack" => Some(text::<Pack>(name)),
-        "tenet" => Some(text::<FrontMatter>(name)),
-        "settings" => Some(text::<Settings>(name)),
-        "glossary" => Some(text::<Glossary>(name)),
+        "manifest" => Some(text::<Manifest>(name, HEADER)),
+        "pack" => Some(text::<Pack>(name, HEADER)),
+        "tenet" => Some(text::<FrontMatter>(name, HEADER)),
+        "settings" => Some(text::<Settings>(name, HEADER)),
+        "glossary" => Some(text::<Glossary>(name, HEADER)),
+        _ => None,
+    }
+}
+
+/// The schema of the pipeline document `name` (one of [`PIPELINE_NAMES`]) as YAML text, or
+/// `None` for any other name.
+pub fn pipeline_schema(name: &str) -> Option<String> {
+    match name {
+        "definitions" => Some(text::<Document>(name, PIPELINE_HEADER)),
+        "pipeline-pack" => Some(text::<PackManifest>(name, PIPELINE_HEADER)),
         _ => None,
     }
 }
@@ -54,16 +82,18 @@ pub fn file_name(name: &str) -> String {
 
 /// Every schema: its path relative to the mintswarm repository root, and its text.
 pub fn all() -> Vec<(String, String)> {
-    NAMES
-        .iter()
-        .map(|name| {
-            let text = schema(name).expect("every name in NAMES has a schema");
-            (format!("{}/{}", dir(name), file_name(name)), text)
-        })
-        .collect()
+    let tenets = NAMES.iter().map(|name| {
+        let text = schema(name).expect("every name in NAMES has a schema");
+        (format!("{}/{}", dir(name), file_name(name)), text)
+    });
+    let pipeline = PIPELINE_NAMES.iter().map(|name| {
+        let text = pipeline_schema(name).expect("every name in PIPELINE_NAMES has a schema");
+        (format!("{}/{}", dir(name), file_name(name)), text)
+    });
+    tenets.chain(pipeline).collect()
 }
 
-fn text<T: JsonSchema>(name: &str) -> String {
+fn text<T: JsonSchema>(name: &str, header: &str) -> String {
     let generator = SchemaSettings::draft2020_12().into_generator();
     let mut schema = generator.into_root_schema_for::<T>().to_value();
     drop_null(&mut schema);
@@ -73,7 +103,7 @@ fn text<T: JsonSchema>(name: &str) -> String {
             Value::from(format!("{BASE}/{}/{}", dir(name), file_name(name))),
         );
     }
-    yaml_text(&schema)
+    yaml_text(header, &schema)
 }
 
 /// Removes the null alternatives schemars gives optional fields: an optional field is left
@@ -111,12 +141,9 @@ fn drop_null(schema: &mut Value) {
     }
 }
 
-/// A JSON value as YAML text, with a header comment and a trailing newline.
-fn yaml_text(value: &Value) -> String {
-    format!(
-        "# Generated from crates/domain/src/tenets (`mintswarm-tenets schema`); do not edit.\n{}",
-        yaml(value)
-    )
+/// A JSON value as YAML text, after the `header` comment line, with a trailing newline.
+fn yaml_text(header: &str, value: &Value) -> String {
+    format!("{header}\n{}", yaml(value))
 }
 
 /// A JSON value as a YAML document, without the `---` marker, ending in a newline.
@@ -176,8 +203,45 @@ mod tests {
 
     #[test]
     fn only_the_listed_names_have_schemas() {
+        assert_eq!(NAMES, ["manifest", "pack", "tenet", "settings", "glossary"]);
         assert!(NAMES.iter().all(|name| schema(name).is_some()));
         assert_eq!(schema("fact"), None);
+        assert_eq!(schema("definitions"), None);
+        assert_eq!(schema("pipeline-pack"), None);
+        assert!(PIPELINE_NAMES.iter().all(|n| pipeline_schema(n).is_some()));
+        assert_eq!(pipeline_schema("pack"), None);
+    }
+
+    #[test]
+    fn all_lists_the_pipeline_schemas_after_the_tenet_ones() {
+        let paths: Vec<String> = all().into_iter().map(|(path, _)| path).collect();
+        assert_eq!(paths.len(), NAMES.len() + PIPELINE_NAMES.len());
+        assert_eq!(
+            paths[NAMES.len()..],
+            [
+                "api/schemas/pipeline/v1/definitions.schema.yaml",
+                "api/schemas/pipeline/v1/pipeline-pack.schema.yaml",
+            ]
+        );
+    }
+
+    #[test]
+    fn each_list_keeps_its_header() {
+        let tenet = schema("tenet").expect("the tenet schema");
+        assert!(tenet.starts_with(&format!("{HEADER}\n")));
+        let definitions = pipeline_schema("definitions").expect("the definitions schema");
+        assert!(definitions.starts_with(&format!("{PIPELINE_HEADER}\n")));
+        assert!(
+            definitions
+                .lines()
+                .next()
+                .unwrap()
+                .contains("crates/domain/src/pipeline")
+        );
+        assert!(
+            definitions.contains("additionalProperties: false"),
+            "unknown keys are refused"
+        );
     }
 
     #[test]
