@@ -37,7 +37,13 @@ The document has these parts:
 
 - **Agent and kind keys.** Every key of an agent and of a custom kind is optional:
   - an agent, under `agents`, takes `model`, `effort` and `harness`, each a string, and `fragments`, a list of file references ([References](#references)), empty when absent;
-  - a custom kind, under `artefacts`, takes `format`, `markdown` or `html` and `markdown` when absent, and `template` and `instructions`, each a file reference.
+  - a custom kind, under `artefacts`, takes:
+    - `format`, `markdown` or `html`, and `markdown` when absent;
+    - `frontmatter`, what checks its frontmatter: either `{ builtin: <data message> }`, naming a built-in data message, or `{ schema: <file reference> }`, naming a JSON Schema 2020-12 file. Absent, the frontmatter holds no data keys;
+    - `outcome`, the top-level frontmatter field whose value is the action's outcome. A kind never declares outcomes: they belong to actions ([6.1](#61-actions-and-results));
+    - `template` and `instructions`, each a file reference.
+
+  The merge triage's kind in [6.6](#66-passes-revisions-and-evidence) uses each of them.
 
 - **Imports.** A document imports a pipeline pack under `imports`, a list of `{ pack, from, tag }` entries, each key required:
   - `pack` is the pipeline pack, `"@<owner>/<pack>"`, the first two segments of its pack references;
@@ -127,11 +133,11 @@ No string reads as two forms:
 - an artefact reference holds exactly one `:` and no `@` or `/`, because names hold neither;
 - a call path with an output appears only under a `ref` beside `provided`, read in the origin run, where `/` separates segments and the one `:` precedes the output. Under a `ref` with no `provided` (planned, `format_template` only), the value is an artefact reference or `$in.<name>`, read in the current sequence. So `plan:plan` reads by whether `provided` stands beside it;
 - `$in.` and `$param.` are prefixes no name can take, because a name never holds `$` or `.`;
-- a local reference never starts with `@` and appears only in file positions (`fragments`, `template`, `instructions`, and, planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), `format_template`'s `params.template`).
+- a local reference never starts with `@` and appears only in file positions (`fragments`, `template`, `instructions`, `frontmatter.schema`, and, planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), `format_template`'s `params.template`).
 
 **Parameters in file positions** (planned). A string parameter substituted into a file position, such as a sequence's `params: { template: $param.template }` on a `format_template` call, resolves as a file reference after parameter substitution, and the checker resolves it per call site.
 
-**Which syntax a file uses** (planned). The files at `format_template`'s `params.template` are templates, rendered under the rules of [Templates](#templates), and are not read for `{ref}` placeholders ([Interpolation](#interpolation)). The `template`, `fragments` and `instructions` positions of agents and artefacts keep the placeholders.
+**Which syntax a file uses** (planned). The files at `format_template`'s `params.template` are templates, rendered under the rules of [Templates](#templates), and are not read for `{ref}` placeholders ([Interpolation](#interpolation)). The `template`, `fragments` and `instructions` positions of agents and artefacts keep the placeholders. A `frontmatter.schema` file is a JSON Schema document and is not read for `{ref}` placeholders.
 
 ## Reserved words
 
@@ -160,6 +166,8 @@ Every position that takes more than one form names what tells its forms apart, s
 | Input binding | A string starting `$in.` is a sequence input, one starting `$param.` is a load-time parameter, and any other string is an artefact reference. A mapping's form is told by its keys, in this order ([References](#references)): a mapping with `provided` is a provider binding, with optional `ref` and, under `format_template`'s `with`, optional `path`; without `provided`, a mapping with `ref` is a ref binding and needs `path` (planned, `format_template` only); any other mapping is a template binding, holding only `template` (a composed text, see [Interpolation](#interpolation)). |
 | Input declaration | A string is a kind, and a list is a kind list. A mapping has `kind` (a kind or a kind list) and optional `optional`. |
 | Output declaration | A string is a kind. A mapping has `kind` and at most one of `optional` and `required_when`, plus `from` (an artefact reference) on a sequence's outputs. |
+| Kind `frontmatter` | A mapping with exactly one key, `builtin` (a data message) or `schema` (a file reference). |
+| Evidence `subject` | A string names one of the action's inputs. A mapping is a provider `{ provided: <name> }`. |
 | Call arguments, built-ins included | `params` holds only load-time values (strings and action names), and `with` holds only input bindings. The one-key shorthand `{ <action>: { … } }` is refused. |
 | Trigger | Exactly one of `issue`, `comment` and `pr`, beside optional `limit` and `concurrency`. A `comment` trigger's subject is exactly one of the keys `issue` and `pr` (planned, [#1418](https://github.com/mintswarm/mintswarm/issues/1418); [6.8](#68-triggers)). |
 | `comment.kind` (planned) | The bare string `review` or `any` is that kind. A mapping has exactly the key `command`, whose value is the command word. |
@@ -206,7 +214,7 @@ Every action has an `impl` block, internally tagged on `kind`. A document may de
 
 `builtin` is the action kind of the code-defined catalogue: documents call built-ins by name and never define them, and an `impl` block with `kind: builtin` is refused. The block key is `impl`, never `executor`, because an executor is who takes a job.
 
-An action's other keys are `inputs`, `outputs`, `outcomes`, `params`, `outcome`, `on_status`, `before`, `after`, `rewind` and `state`.
+An action's other keys are `inputs`, `outputs`, `outcomes`, `evidence`, `params`, `outcome`, `on_status`, `before`, `after`, `rewind` and `state`. `evidence: { subject, pass }` declares which of its outcomes are review evidence: `subject` is one of its inputs or a provider, and `pass` is a non-empty list of its outcomes ([6.6](#66-passes-revisions-and-evidence)).
 
 ```yaml
 run_gates:
@@ -581,6 +589,7 @@ The rules below are normative for the types, the loader and the engine.
   - `inputs`: each a name mapped to a kind, a kind list, or `{ kind, optional }`;
   - `outputs`: each a name mapped to a kind, or `{ kind, optional }` or `{ kind, required_when: <input> }`;
   - `outcomes`: names beyond its own routing keys;
+  - optionally `evidence: { subject, pass }`: the input or provider its result judges, and the outcomes that make that result review evidence ([6.6](#66-passes-revisions-and-evidence));
   - `before` and `after` hooks, an outcome map, `on_status` and `rewind`.
 - **Load-time parameters** (`params`) are strings, or actions for built-ins only: an action-valued parameter ends only in a built-in's argument. They are distinct from inputs, which are artefacts.
 - **Known outcomes** are the action's own outcome-map keys plus its declared `outcomes`.
@@ -819,10 +828,12 @@ If every job's executor returns, every automatic execution reaches completion, f
   - A **forward reference** (the producer comes before the consumer) reads only a valid, current revision. `plan_stage` restarted at `write_plan` keeps `$in.analysis` and the root's `analyse:analysis` current. The `implementation` pipeline's `{ restart: plan }` makes `plan:plan` stale until `plan` runs again, and keeps `analyse:analysis` current.
   - A **backward reference** (the consumer comes before the producer) is loop-carried feedback. It reads the latest valid revision, whatever its pass, so feedback stays visible until it is replaced, whether it was addressed or not.
   - Call sites that a `skip_to` jumps over, or that an ordinary `skip` skips, produce no revision in the current pass. Forward references to them count as absent, for definite assignment and at run time.
-- **Evidence binds the revision it judged**, by subject kind:
-  - an artefact by its content digest, which a moving head never touches;
-  - code (`pr_diff`) by a range-diff equivalent patch at the head, which a moving head makes stale.
-- **`check_review`** takes its subject explicitly and returns `current` only when the last review of that revision ended `no_findings`, its findings were accepted at the review cap, or it was a merge triage that ended `clean`.
+- **Evidence declarations.** An action's `evidence: { subject, pass }` makes its results review evidence. `subject` names one of the action's inputs, or a provider, and `pass` lists the outcomes that pass. The loader refuses a `subject` that names neither an input nor a provider, a subject of a kind none of the cases below binds, and a `pass` outcome the action does not declare.
+- **Evidence binds the revision it judged**, by the subject's kind:
+  - an artefact input by its content digest, which a moving head never touches;
+  - code (`pr_diff`), bound or provided, by the range-diff equivalent patch at the head the job ran on, which a moving head makes stale;
+  - an input of the built-in kind `review_result` by the revision that review judged, so a result on the findings is evidence for the reviewed revision.
+- **`check_review`** takes its subject explicitly and returns `current` for a revision when the latest result bound to that revision by an `evidence` declaration ended with an outcome in that action's `pass`. A later `change_request` therefore makes it not current again.
   - Equivalence alone never skips a review.
   - Gates and landing always run again on a new head.
 - **The re-review after a conflict resolution.** When `resolve_conflict` has merged the work branch, resolved the conflicts and run its gate round, the pipeline pack judges the new head with a merge triage on a light model before any review:
@@ -830,15 +841,32 @@ If every job's executor returns, every automatic execution reaches completion, f
   ```yaml
   agents:
     merge_triager: { model: haiku, fragments: ["@mintswarm/pipeline/agents/merge-triage.md"] }
+  artefacts:
+    merge_triage:
+      format: markdown
+      frontmatter: { schema: "@mintswarm/pipeline/kinds/merge_triage.schema.json" }
+      outcome: verdict                               # the frontmatter field carrying the outcome
+      template: "@mintswarm/pipeline/templates/merge_triage.md"
+      instructions: "@mintswarm/pipeline/fragments/merge-triage-output.md"
   actions:
+    review:
+      # inputs: { subject: ..., points: ... }
+      outcomes: [no_findings, change_request]
+      evidence: { subject: subject, pass: [no_findings] }
     merge_triage:
       impl: { kind: agent, agent: merge_triager }
       inputs: { issue: issue, delta: pr_delta, resolutions: conflict_resolutions, work_branch: work_branch_delta }
       outputs: { triage: merge_triage }
       outcomes: [clean, investigate]
+      evidence: { subject: { provided: pr_diff }, pass: [clean] }   # judges the head it ran on
+    review_cap:
+      inputs: { findings: review_result }
+      outcomes: [continue, accept, stop]
+      evidence: { subject: findings, pass: [accept] }               # accepted findings
   ```
 
-  - The action reads what the stage spec reads: the issue, the merge's own changes (`{ provided: pr_delta }`), the conflict resolutions and the work branch's change between the old and the new merge base, limited to the paths the change touches and to the repository's conventions. It returns its `triage`, an artefact of kind `merge_triage` holding a `verdict` and the `points` worth a closer look.
+  - The action reads what the stage spec reads: the issue, the merge's own changes (`{ provided: pr_delta }`), the conflict resolutions and the work branch's change between the old and the new merge base, limited to the paths the change touches and to the repository's conventions. It returns its `triage`, an artefact of the custom kind `merge_triage`: its frontmatter, checked by the kind's schema, holds a `verdict`, the kind's outcome field, and the `points` worth a closer look.
+  - `review` and `review_cap` are excerpts, showing only their `evidence` beside the keys it reads. `review` passes its subject with `no_findings`, and `review_cap` passes the reviewed revision with `accept`, because its `findings` input is a `review_result`.
   - The resolutions and the work-branch delta are the outputs `resolutions` (kind `conflict_resolutions`) and `work_branch` (kind `work_branch_delta`) of `resolve_conflict`'s merge call site `merge_work_branch`. That call site and both kinds are planned: the pipeline pack does not define them yet, and until it does the session writes the two inputs (`.mintswarm/dogfood/github/README.md`, "Merge triage").
   - Any doubt is `investigate`, and every point gets one.
   - Its call site in `resolve_conflict`, after the gate round, routes the two outcomes:
@@ -854,7 +882,7 @@ If every job's executor returns, every automatic execution reaches completion, f
             with: { subject: { provided: pr_diff }, points: merge_triage:triage }
     ```
 
-  - `clean` passes the re-review: the triage is the review evidence of the merge head, so `check_review` returns `current` for it.
+  - `clean` passes the re-review: `merge_triage`'s evidence declaration binds the result to the merge head through `pr_diff` and passes it with `clean`, so `check_review` returns `current` for that head.
   - `investigate` calls `review` with `points` bound, which scopes it to the points: it judges each point against the delta and the head, and never the whole change. Its findings route as any review's.
 - **The candidate** is `landing_floor`'s output: the PR, its head and base, the diff and its digest, and the plan revision.
   - The assessment, the approval and `merge` bind it explicitly.
