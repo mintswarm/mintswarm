@@ -355,6 +355,12 @@ async fn a_create_holding_an_untyped_rule_sends_nothing() {
             rule_type: "required_status_checks".to_owned(),
         })
     );
+    assert!(responder.requests().is_empty());
+}
+
+#[tokio::test]
+async fn an_invalid_branch_reads_no_rules() {
+    let responder = Responder::start().await;
     let rules = client(&responder)
         .branch_rules(&token(), &BranchName("bad..name".to_owned()))
         .await;
