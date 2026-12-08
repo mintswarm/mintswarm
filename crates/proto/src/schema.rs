@@ -674,9 +674,8 @@ fn is_required(field: &FieldDescriptor) -> bool {
 /// proto3 `optional` field that is not [`PRESENT`], and not a repeated field of
 /// a [`NEVER_NULL`] message.
 fn nullable(field: &FieldDescriptor) -> bool {
-    !flag(field, PRESENT)
-        && !(field.is_list() && message_flag(&field.parent_message(), NEVER_NULL))
-        && may_be_absent(field)
+    let never_null = field.is_list() && message_flag(field.parent_message(), NEVER_NULL);
+    !(flag(field, PRESENT) || never_null) && may_be_absent(field)
 }
 
 /// Whether `field` is a repeated, message or proto3 `optional` field, which
