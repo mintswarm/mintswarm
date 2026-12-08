@@ -705,9 +705,8 @@ fn the_memory_store_works_end_to_end_from_nothing() {
          shorter TMPDIR",
         socket.display()
     );
-    let inside = Command::new("git")
+    let inside = git(&base, None, &base)
         .args(["rev-parse", "--is-inside-work-tree"])
-        .current_dir(&base)
         .stderr(Stdio::null())
         .output()
         .expect("git runs");
