@@ -66,6 +66,7 @@ fn a_worker_tool_without_a_worktree_exits_2() {
     for (name, rest) in [
         ("msw-vcs", &["log"][..]),
         ("render-agents", &["--check"]),
+        ("job-agent", &["--job", "j", "--remove"]),
         ("run-gates", &["--verdict"]),
         ("commit", &["-m", "x"]),
         ("gate-select", &["--base", "x"]),

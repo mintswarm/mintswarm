@@ -426,6 +426,10 @@ fn components_in_the_tracker_mapping_give_the_same_labels() {
 /// a name, so `hyper-util` and `tokio-hyper` count as `hyper`.
 const NETWORK_CLIENTS: [&str; 3] = ["hyper", "ureq", "octocrab"];
 
+/// The dependencies, by name, that name a network client yet connect only to a local Unix
+/// socket: `hyper-util`'s tokio adapter is the connector of `tool job-agent`'s job tools client.
+const LOCAL_CONNECTORS: [&str; 1] = ["hyper-util"];
+
 /// Every network client `manifest` lets link into the binary, one line each naming where:
 ///
 /// - the name or the `package` name of a dependency in a [`linked_dependency_tables`] table;
@@ -454,7 +458,11 @@ fn network_clients(manifest: &toml::Table) -> Vec<String> {
     for (path, table) in linked_dependency_tables(manifest) {
         for (name, spec) in table {
             let package = spec.get("package").and_then(toml::Value::as_str);
-            for text in std::iter::once(name.as_str()).chain(package) {
+            let local = LOCAL_CONNECTORS.contains(&name.as_str()) && package.is_none();
+            for text in std::iter::once(name.as_str())
+                .chain(package)
+                .filter(|_| !local)
+            {
                 if let Some(client) = named(text) {
                     found.push(format!("[{path}] {name}: {text} names {client}"));
                 }
@@ -511,8 +519,8 @@ fn linked_dependency_tables(manifest: &toml::Table) -> Vec<(String, &toml::Table
 /// network client. The manifest, parsed as TOML, lets no other link into the binary, as
 /// [`network_clients`] reads it: by a dependency's name, its `package` or the features it turns
 /// on, in `dependencies` and `build-dependencies` at the top and under every `target.<cfg>`, or by
-/// the `[features]` table. Only `dev-dependencies` may name one, since only tests build them:
-/// `tests/daemon.rs` connects to the job tools socket with `hyper-util`.
+/// the `[features]` table. Only `dev-dependencies` may name one, since only tests build them, and
+/// [`LOCAL_CONNECTORS`], which reach no network.
 #[test]
 fn pr_labels_uses_no_network_dependency() {
     // gate-inputs: none

@@ -15,11 +15,16 @@
 //!   `run mintswarm-runner tool render-agents --worktree . to regenerate` last and exits 1, and
 //!   otherwise it prints nothing and exits 0.
 //!
+//! The per-job agents `msw-job-*.md` that `tool job-agent` writes ([`JOB_AGENT_PREFIX`]) are not
+//! its own: it neither deletes nor reports them, and it refuses a stage whose name starts with
+//! [`JOB_STAGE_PREFIX`], whose agent would carry that prefix.
+//!
 //! Any other argument is the usage line on stderr and exit 2. Sources it cannot use (no stage, a
-//! stage that does not parse, a fragment that cannot be read or spliced in, a fragment no stage
-//! includes) and files it cannot read, write or delete are one `render-agents: ` line on stderr
-//! and exit 2, with nothing on stdout when it fails before writing. OS errors are given in the
-//! fixed phrases of [`mintswarm_rules::io_phrase`]. It runs no process.
+//! stage named `job-*`, a stage that does not parse, a fragment that cannot be read or spliced
+//! in, a fragment no stage includes) and files it cannot read, write or delete are one
+//! `render-agents: ` line on stderr and exit 2, with nothing on stdout when it fails before
+//! writing. OS errors are given in the fixed phrases of [`mintswarm_rules::io_phrase`]. It runs
+//! no process.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -31,10 +36,10 @@ use mintswarm_rules::io_phrase::{read_phrase, write_phrase};
 
 use super::atomic_write;
 use crate::harness::claude::{
-    AGENT_PREFIX, FRAGMENTS, GENERATOR, STAGE_README, claude_agent, first_difference,
-    markdown_files, sources, spliced,
+    AGENT_PREFIX, FRAGMENTS, GENERATOR, JOB_AGENT_PREFIX, STAGE_README, claude_agent,
+    first_difference, markdown_files, sources, spliced,
 };
-use crate::harness::render::{STAGES_DIR, parse};
+use crate::harness::render::{Frontmatter, STAGES_DIR, parse};
 
 /// The usage line.
 pub const USAGE: &str = "usage: mintswarm-runner tool render-agents --worktree DIR [--check]";
@@ -44,6 +49,20 @@ pub const AGENTS_DIR: &str = ".claude/agents";
 
 /// The last line of a drift report.
 pub const REGENERATE: &str = "run mintswarm-runner tool render-agents --worktree . to regenerate";
+
+/// The prefix no stage name may start with: its agent's name would start with
+/// [`JOB_AGENT_PREFIX`], which belongs to `tool job-agent`.
+pub const JOB_STAGE_PREFIX: &str = "job-";
+
+/// A stage of the job's worktree, parsed, with its fragments spliced in.
+pub(crate) struct Stage {
+    /// The stage's frontmatter.
+    pub(crate) frontmatter: Frontmatter,
+    /// The body, with the fragments spliced in.
+    pub(crate) body: String,
+    /// The sources an agent's header names, relative to the job's worktree.
+    pub(crate) sources: String,
+}
 
 /// Runs the tool on `argv`, the arguments after `tool render-agents` exactly as given, in the
 /// job's worktree `worktree`. Failures to write either stream are ignored.
@@ -86,6 +105,21 @@ fn cannot_read(path: &Path, error: &std::io::Error) -> Unusable {
 
 /// The agent path, relative to the job's worktree, of each stage, and its rendered text.
 pub(crate) fn render(cwd: &Path) -> Result<Vec<(PathBuf, String)>, Unusable> {
+    Ok(stages(cwd)?
+        .into_iter()
+        .map(|stage| {
+            let text = claude_agent(&stage.frontmatter, &stage.body, &stage.sources, GENERATOR);
+            let agent =
+                Path::new(AGENTS_DIR).join(format!("{AGENT_PREFIX}{}.md", stage.frontmatter.name));
+            (agent, text)
+        })
+        .collect())
+}
+
+/// Every stage of the job's worktree in name order, `README.md` aside, parsed and with its
+/// fragments spliced in. A stage named `job-*`, a stage that cannot be used and a fragment no
+/// stage includes are refused.
+pub(crate) fn stages(cwd: &Path) -> Result<Vec<Stage>, Unusable> {
     let stage_dir = Path::new(STAGES_DIR);
     let fragments_dir = stage_dir.join(FRAGMENTS);
     let stage_files: Vec<String> = markdown_files(&cwd.join(stage_dir), true)
@@ -99,24 +133,29 @@ pub(crate) fn render(cwd: &Path) -> Result<Vec<(PathBuf, String)>, Unusable> {
         )));
     }
     let mut included: BTreeSet<String> = BTreeSet::new();
-    let mut rendered = Vec::new();
+    let mut stages = Vec::new();
     for file in &stage_files {
         let stage = file.strip_suffix(".md").unwrap_or(file);
         let path = stage_dir.join(file);
+        if stage.starts_with(JOB_STAGE_PREFIX) {
+            return Err(Unusable::new(format!(
+                "{}: a stage name may not start with `{JOB_STAGE_PREFIX}`: its agent would be \
+                 named like the {JOB_AGENT_PREFIX}*.md agents of tool job-agent",
+                path.display()
+            )));
+        }
         let bytes = std::fs::read(cwd.join(&path)).map_err(|error| cannot_read(&path, &error))?;
         let (frontmatter, body) = parse(stage, &bytes)
             .map_err(|error| Unusable::new(format!("{}: {error}", path.display())))?;
         included.extend(frontmatter.includes.iter().cloned());
         let (frontmatter, body) = spliced(cwd, &fragments_dir, &bytes, frontmatter, &body)
             .map_err(|error| Unusable::new(format!("{}: {error}", path.display())))?;
-        let text = claude_agent(
-            &frontmatter,
-            &body,
-            &sources(stage_dir, &frontmatter),
-            GENERATOR,
-        );
-        let agent = Path::new(AGENTS_DIR).join(format!("{AGENT_PREFIX}{stage}.md"));
-        rendered.push((agent, text));
+        let sources = sources(stage_dir, &frontmatter);
+        stages.push(Stage {
+            frontmatter,
+            body,
+            sources,
+        });
     }
     let fragments = markdown_files(&cwd.join(&fragments_dir), true)
         .map_err(|error| cannot_read(&fragments_dir, &error))?;
@@ -129,17 +168,17 @@ pub(crate) fn render(cwd: &Path) -> Result<Vec<(PathBuf, String)>, Unusable> {
             )));
         }
     }
-    Ok(rendered)
+    Ok(stages)
 }
 
 /// The `msw-*.md` files in the agents directory that no rendered agent names, relative to the
-/// job's worktree, sorted.
+/// job's worktree, sorted; the per-job `msw-job-*.md` agents are not among them.
 fn orphans(cwd: &Path, rendered: &[(PathBuf, String)]) -> Result<Vec<PathBuf>, Unusable> {
     let dir = Path::new(AGENTS_DIR);
     let files = markdown_files(&cwd.join(dir), true).map_err(|error| cannot_read(dir, &error))?;
     Ok(files
         .into_iter()
-        .filter(|file| file.starts_with(AGENT_PREFIX))
+        .filter(|file| file.starts_with(AGENT_PREFIX) && !file.starts_with(JOB_AGENT_PREFIX))
         .map(|file| dir.join(file))
         .filter(|path| !rendered.iter().any(|(agent, _)| agent == path))
         .collect())

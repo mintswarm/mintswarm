@@ -113,7 +113,7 @@ The job MCP, `mintswarm-job`, gives one stage of one job the memory tools `save_
 
 The package exports `./daemon`, `./errors`, `./tools` and `./server` to the session MCP, which imports its daemon call, its error lines, its tool schemas and its `save_memory` and `recall` handlers.
 
-**Launch.** The per-job agent file that `tool job-agent` renders, which is planned ([#1399](https://github.com/mintswarm/mintswarm/issues/1399)), starts it as:
+**Launch.** The per-job agent file that [`tool job-agent`](#tool-job-agent) renders starts it as:
 
 ```sh
 node <main checkout>/build/mcp/job-mcp/index.mjs --job <job id> --step <step> --socket <runner dir>/run/tools.sock
@@ -181,3 +181,14 @@ The session MCP gives the dogfood session the runner daemon it owns: it starts, 
 - **Shutdown.** When stdin closes, on SIGTERM, SIGINT or SIGHUP, the server stops its child, even one still waiting for its ready line, with SIGTERM and then SIGKILL after 15 s, and exits: with 0 for stdin, and with 128 plus the signal's number for a signal. The shutdown runs once, whichever comes first; it refuses every pending and later lifecycle call, which answers `<what failed>: the session MCP is shutting down`, and makes no `Status` call. On any other exit, the child gets SIGTERM. A server killed with SIGKILL leaves its daemon running, holding the runner directory's lock, until it is stopped by hand.
 
 **Errors.** The session MCP answers with the job MCP's error lines, from the same mapping, plus the guard, start and stop lines above. Its wording is shared: `UNAVAILABLE` from any call reads `the runner is not connected to the plane`, and the `FAILED_PRECONDITION` line names `tool job-agent`, which an unbound call does not meet.
+
+## tool job-agent
+
+`mintswarm-runner [--work-dir RUNNER_DIR] tool job-agent --worktree DIR --job JOB --stage STAGE`, in [`crates/runner/src/tool/job_agent.rs`](../../crates/runner/src/tool/job_agent.rs), binds one stage of one job and writes the per-job agent that launches the job MCP bound to them. The dogfood session runs it from the main checkout before each stage, and with `--remove` when the job ends.
+
+- **Guard.** `DIR` must be the main working tree of a mintswarm checkout, checked with `lstat`: `DIR/.git` a directory, never a linked worktree's `.git` file or a symbolic link, and `DIR/.mintswarm/dogfood/project-setup.yaml` a regular file. Anywhere else it refuses, calls nothing and writes nothing.
+- **Names.** `JOB` and `STAGE` must each match `[a-z0-9]+(-[a-z0-9]+)*` in full, so no name holds `--` or starts or ends with `-`, and `STAGE` must be a stage of `DIR/.mintswarm/stages/`; the step bound is `STAGE`.
+- **The file.** `DIR/.claude/agents/msw-job-<JOB>--<STAGE>.md`, git-ignored, is the stage's rendering as `tool render-agents` makes it, with its header naming `mintswarm-runner tool job-agent` as the generator and `name: msw-job-<JOB>--<STAGE>`. Its `tools` are the stage's followed by `mcp__mintswarm-job__save_memory` and `mcp__mintswarm-job__recall`, and its `mcpServers` list holds one inline `mintswarm-job` entry, `type: stdio`, that runs the launch line above with absolute paths: `DIR/build/mcp/job-mcp/index.mjs` and `RUNNER_DIR/run/tools.sock`. `tool render-agents`, its `--check` and `tool check sync` leave `msw-job-*.md` files alone, and render-agents refuses a stage named `job-*`.
+- **Order.** It checks the guard, the names and the stage, renders the file and refuses a rendering that would grant any `mcp__mintswarm-session` tool. An identical existing file is kept and a different one refused. Then it calls `BindStage`, writes the file atomically, and prints `pin <pin>` and `wrote <path>` or `kept <path>`. A failed call writes nothing.
+- **Removal.** `--job JOB --remove` calls `EndJob`, then deletes every `msw-job-<JOB>--<step>.md` whose step is a valid name, so another job's files are never matched, and prints `removed <path>` for each. When `EndJob` fails, the files are still deleted and the tool exits 2.
+- **Failures.** Every refusal and failure is one `job-agent: ` line on stderr and exit 2; an absent socket is `job-agent: the runner is not running: <socket>`.

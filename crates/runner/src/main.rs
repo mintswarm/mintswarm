@@ -35,8 +35,9 @@ use mintswarm_runner::tool::worktree;
 use mintswarm_runner::tool::{
     address, approval_record, artefact, artefact_name, check, cla, commit, corpus,
     decomposition_floor, fact, frontmatter, gate_launch, gate_paths, gate_select, glossary,
-    guideline_pack, job_inputs, msw_tracker, msw_vcs, plan_decision, plan_floor, pr, pr_labels,
-    push, readiness, related, render_agents, run_gates, save_output, ship, size, template,
+    guideline_pack, job_agent, job_inputs, msw_tracker, msw_vcs, plan_decision, plan_floor, pr,
+    pr_labels, push, readiness, related, render_agents, run_gates, save_output, ship, size,
+    template,
 };
 
 /// The mintswarm runner
@@ -465,6 +466,18 @@ enum Tool {
     )]
     RenderAgents {
         /// `[--check]`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Bind a stage of a job on the runner daemon and write its per-job agent in the main
+    /// checkout, or with --remove end the job and delete its agents
+    #[command(
+        name = "job-agent",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool job-agent --worktree DIR --job JOB (--stage STAGE | --remove)"
+    )]
+    JobAgent {
+        /// `--job JOB (--stage STAGE | --remove)`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -1093,6 +1106,16 @@ fn main() -> ExitCode {
             render_agents::run(
                 &argv,
                 &worktree,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::JobAgent { .. }) => {
+            let (argv, worktree) = or_exit!(worker("job-agent"));
+            job_agent::run(
+                &argv,
+                &worktree,
+                &work_dir,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )

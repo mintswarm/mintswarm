@@ -7,8 +7,10 @@ The harness-neutral source of every mintswarm stage agent: capabilities, model t
 - `<stage>.md` is the definition of one stage, the source of truth for its agent: `analyse`, `design`, `decompose`, `plan`, `assess`, `assess-decomposition`, `implement`, `gates`, `merge-triage`, `review` and `landing`.
 - `fragments/<name>.md` is a fragment: a section several stages share, written once and spliced into each stage that includes it.
 - `fragments/outputs.md` states the reply contract; every stage includes it.
+- `fragments/memories.md` says when a stage agent with the job tools saves and recalls memories; the stages that read the code include it: `analyse`, `design`, `decompose`, `plan`, `implement` and `review`.
 - `.mintswarm/stages.md`, next to this directory, is different: it holds the rules every stage follows, and the definitions refer to it.
 - `.claude/agents/msw-<stage>.md` is generated from these files by `mintswarm-runner tool render-agents --worktree .`; its header still names `.mintswarm/dogfood/render-agents.py` as the generator. Never edit it by hand.
+- `.claude/agents/msw-job-<job id>--<step>.md` is a git-ignored per-job agent, which `mintswarm-runner tool job-agent` writes in the main checkout for one job and step; `render-agents` and its check leave it alone, so a stage name may not start with `job-`.
 
 ## Format
 

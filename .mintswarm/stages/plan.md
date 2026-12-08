@@ -3,7 +3,7 @@ name: plan
 description: mintswarm plan stage. Turns one implementation issue into ordered steps, files to touch and tests derived from its acceptance criteria. Read-only.
 capabilities: [read, search, shell]
 tier: strong
-includes: [glossary, tracker, outputs]
+includes: [glossary, tracker, memories, outputs]
 ---
 
 # Plan stage
@@ -82,6 +82,8 @@ The frontmatter also carries `related`, as "Tracker corpus" below describes; the
 <!-- fragment: glossary -->
 
 <!-- fragment: tracker -->
+
+<!-- fragment: memories -->
 
 <!-- fragment: outputs -->
 

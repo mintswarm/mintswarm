@@ -3,7 +3,7 @@ name: implement
 description: mintswarm implement stage. Carries out the approved plan of one implementation issue in its worktree and commits; also answers review findings in address rounds. Never pushes.
 capabilities: [read, search, shell, edit]
 tier: strong
-includes: [outputs]
+includes: [memories, outputs]
 ---
 
 # Implement stage
@@ -38,6 +38,8 @@ When `inputs/artefacts/review.md` is present, the round is an address round. Rea
 - A finding below the setting may be fixed, or answered `left` with the reason.
 - Do not fix what was not raised, unless a fix requires it.
 - A finding that asks for a glossary change is answered `disputed`, citing rule 8, and its term raised in the frontmatter's `questions` as rule 8 says.
+
+<!-- fragment: memories -->
 
 <!-- fragment: outputs -->
 

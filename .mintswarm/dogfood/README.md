@@ -219,7 +219,7 @@ bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head
 ```
 
 - Every `mintswarm-runner` command runs as `mintswarm-runner [--work-dir DIR] <subcommand>`. The work directory, the current directory unless `--work-dir` names another, is the runner directory: the runner reads its config and runner-wide data from there, `runner.yaml` and the tracker corpus among them. The helper passes its own `--work-dir DIR` before `tool`, and none without it. The session's work directory is `build/corpus` of the main checkout, which holds the tracker corpus (step 20 of the [GitHub README](github/README.md)).
-- A worker tool works on one job's checkout, which it is given as `--worktree DIR`, the first argument after the tool's name; it never takes the current directory as its checkout, and its relative paths resolve against DIR, as `git -C` does. Run from the job worktree, a call passes `--worktree .`. The worker tools are msw-vcs, plan-floor, decomposition-floor, plan-decision, pr-labels, cla, gate-select, gate-launch, glossary, gate-paths, run-gates, commit, report-gates, keep-round, job-inputs, new-packages, landing-facts, landing-floor, pr, push, field, ship, address, ancestor-decisions, render-agents, readiness and guideline-pack. The path-only tools, save-output, artefact, artefact-name, approval-record, size, frontmatter, check, prefetch and screen, refuse it. corpus seed, fact end, fact root, fact append with `--repo` and related write require it, and corpus sync, fact request, fact decision, plain fact append and related check refuse it. `tool tracker` takes it optionally, to log the call in that job's served-results log.
+- A worker tool works on one job's checkout, which it is given as `--worktree DIR`, the first argument after the tool's name; it never takes the current directory as its checkout, and its relative paths resolve against DIR, as `git -C` does. Run from the job worktree, a call passes `--worktree .`. The worker tools are msw-vcs, plan-floor, decomposition-floor, plan-decision, pr-labels, cla, gate-select, gate-launch, glossary, gate-paths, run-gates, commit, report-gates, keep-round, job-inputs, new-packages, landing-facts, landing-floor, pr, push, field, ship, address, ancestor-decisions, render-agents, job-agent, readiness and guideline-pack. The path-only tools, save-output, artefact, artefact-name, approval-record, size, frontmatter, check, prefetch and screen, refuse it. corpus seed, fact end, fact root, fact append with `--repo` and related write require it, and corpus sync, fact request, fact decision, plain fact append and related check refuse it. `tool tracker` takes it optionally, to log the call in that job's served-results log.
 - It runs from the job worktree as its working directory, using the work-branch checkout's copy of `runner-at-base.sh`, never the job worktree's own copy.
 - The session's skills (`.claude/skills/`, through `msw_tool` in `msw-new-job/common.sh`) pass `--head origin/<work branch>` on every call they make from a job worktree, so the merge base is the work branch's tip and the binary is built at the work branch, never at the job's own branch or its older fork point. The skills and the binary then always come from the same reviewed commit: a job cut before a tool or a flag landed, such as `--worktree`, still gets a binary that has it, without a rebase. The ancestor decisions (step 17 of the [GitHub README](github/README.md)) and landing step 2 run the work-branch checkout's copy that way too, and the gates stage runs the job worktree's own copy the same way, as does `hooks/pre-commit`. Without `--head`, a call builds at the job's merge base, as `gate-select.sh` does, pairing with that merge base's own scripts.
 - `--base` defaults to `origin/<work branch>`, read by `project-setup.py`, and `--head` to `HEAD`. The helper never fetches, so callers fetch `origin/<work branch>` first; a stale ref gives an older merge base, and a missing one a refusal, never a build from `HEAD`.
@@ -242,3 +242,24 @@ pnpm --dir mcp build
 ```
 
 The build writes `build/mcp/session-plugin/listener.mjs`, beside the console MCP's bundle. The gate `rust-test-listener-interop` builds the same bundle and runs it against the watch service, so it needs `node` and `pnpm` on `PATH`.
+
+### Job agents
+
+A stage agent reaches the memory tools of its own job and step through a per-job agent, `.claude/agents/msw-job-<job id>--<stage>.md`, which `tool job-agent` writes in the main checkout only; it refuses a job worktree and any other directory. The file is git-ignored, and `tool render-agents` and `tool check sync` leave it alone. Render the committed agents with the Rust `tool render-agents` while a job is bound: `render-agents.py` would report the per-job files as orphans, or delete them.
+
+1. Build the job MCP once, and again after it changes: `pnpm --dir mcp build` writes `build/mcp/job-mcp/index.mjs`.
+2. The runner directory is `build/runner/` of the main checkout, where the runner daemon runs and serves its job tools socket, `build/runner/run/tools.sock`.
+3. Before each stage, bind it from the main checkout, with the job worktree's directory name as the job id:
+
+   ```sh
+   bash .mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> --work-dir build/runner job-agent --worktree . --job <job id> --stage <stage>
+   ```
+
+   Job ids and stages must match `[a-z0-9]+(-[a-z0-9]+)*`. The tool prints the job's memory pin and the file it wrote.
+4. Launch the `msw-job-<job id>--<stage>` subagent in place of `msw-<stage>`. It has the stage's tools and instructions, plus `save_memory` and `recall` bound to the job and stage; the `memories` fragment tells it when to use them.
+5. A later round of the same stage binds the stage again with the same command: an identical file is kept, and the job keeps its pin. When the file differs, because the stage's sources changed since the last round, the tool refuses: delete that one file, as the refusal names it, and bind again, which keeps the job and its pin, never `--remove`.
+6. When the job ends, remove it, which ends the job on the daemon and deletes its per-job agents:
+
+   ```sh
+   bash .mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> --work-dir build/runner job-agent --worktree . --job <job id> --remove
+   ```

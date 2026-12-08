@@ -222,6 +222,19 @@ fn an_agent_without_a_stage_is_an_agents_finding() {
 }
 
 #[test]
+fn a_per_job_agent_is_neither_checked_nor_scanned() {
+    let tree = Tree::new();
+    tree.write(
+        "agents/msw-job-x--plan.md",
+        "---\nname: msw-job-x--plan\n---\n```json\n{}\n```\n",
+    );
+    let output = tree.check();
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    assert_eq!(stdout(&output), RESOLVED);
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
 fn a_fragment_no_stage_includes_is_a_stages_finding() {
     let tree = Tree::new();
     tree.write("stages/fragments/unused.md", "## Unused\n");
