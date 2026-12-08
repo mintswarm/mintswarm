@@ -4,7 +4,9 @@
 
 #![cfg(test)]
 
-use mintswarm_config::{Formatter, RepoConfig, load_repo_config};
+use mintswarm_config::{
+    Formatter, ProjectConfigError, RepoConfig, document_formatters, load_repo_config,
+};
 use serde_json::{Value, json};
 
 const REPO_JSON: &str = include_str!("conformance/repo-config.json");
@@ -27,6 +29,25 @@ fn with_format(format: Value) -> Value {
 fn load(config: Value) -> Result<RepoConfig, mintswarm_config::Error> {
     let text = serde_json::to_string_pretty(&config).expect("a JSON value serialises");
     load_repo_config(&text)
+}
+
+/// The formatters of `config` read alone through `document_formatters`, as the document
+/// `config.yaml`.
+fn alone(config: &Value) -> Result<Vec<Formatter>, ProjectConfigError> {
+    let text = serde_json::to_string_pretty(config).expect("a JSON value serialises");
+    document_formatters("config.yaml", text.as_bytes())
+}
+
+/// The key path of the check error in `error`, which must be a `Document` error naming
+/// `config.yaml`.
+fn alone_path(error: &ProjectConfigError) -> String {
+    match error {
+        ProjectConfigError::Document { document, error } => {
+            assert_eq!(document, "config.yaml");
+            error.path().to_owned()
+        }
+        other => panic!("not a document error: {other:?}"),
+    }
 }
 
 fn rustfmt() -> Value {
@@ -190,9 +211,99 @@ fn invalid_entries_are_rejected() {
         ),
     ];
     for (label, format, path) in cases {
-        let error = load(with_format(format)).expect_err(label);
+        let config = with_format(format);
+        let error = load(config.clone()).expect_err(label);
         assert_eq!(error.path(), path, "{label}: {error}");
+        let error = alone(&config).expect_err(label);
+        assert_eq!(alone_path(&error), path, "{label} alone: {error}");
     }
+}
+
+#[test]
+fn alone_an_unknown_gate_is_accepted() {
+    let config = with_format(json!([entry(|e| {
+        e.insert("gate".to_owned(), json!("no-such-gate"));
+    })]));
+    let formatters = alone(&config).expect("the gate is not matched alone");
+    assert_eq!(formatters.len(), 1);
+    assert_eq!(formatters[0].gate, "no-such-gate");
+    let error = load(config).expect_err("the full load matches the gate");
+    assert_eq!(error.path(), "pipeline.gates.format[0].gate");
+}
+
+#[test]
+fn alone_a_non_mapping_parent_is_refused_at_its_path() {
+    let cases = [
+        (json!({"pipeline": []}), "pipeline"),
+        (json!({"pipeline": "x"}), "pipeline"),
+        (json!({"pipeline": {"gates": 3}}), "pipeline.gates"),
+        (json!({"pipeline": {"gates": ["a"]}}), "pipeline.gates"),
+        (
+            json!({"pipeline": {"gates": {"format": {"name": "rustfmt"}}}}),
+            "pipeline.gates.format",
+        ),
+    ];
+    for (config, path) in cases {
+        let error = alone(&config).expect_err("a malformed parent");
+        assert_eq!(alone_path(&error), path, "{config}");
+    }
+    let error = document_formatters("config.yaml", b"- a list\n").expect_err("a list root");
+    assert_eq!(alone_path(&error), "");
+}
+
+#[test]
+fn alone_absent_or_null_parents_read_as_none() {
+    let cases = [
+        json!({}),
+        json!({"pipeline": null}),
+        json!({"pipeline": {}}),
+        json!({"pipeline": {"gates": null}}),
+        json!({"pipeline": {"gates": {}}}),
+        json!({"pipeline": {"gates": {"format": null}}}),
+        json!({"pipeline": {"gates": {"format": []}}}),
+    ];
+    for config in cases {
+        assert_eq!(alone(&config).expect("no formatters"), [], "{config}");
+    }
+    for text in ["~\n", "null\n"] {
+        let formatters = document_formatters("config.yaml", text.as_bytes())
+            .expect("a null document reads as empty");
+        assert!(formatters.is_empty(), "{text:?}");
+    }
+}
+
+#[test]
+fn alone_text_that_does_not_parse_is_refused() {
+    // empty text holds no YAML document, which the loader refuses as it refuses it in the full
+    // load
+    for text in ["", "pipeline: [\n", "a: b\n  c: d\n", "a: 1\na: 2\n"] {
+        let error = document_formatters("config.yaml", text.as_bytes())
+            .expect_err("text that does not parse");
+        assert!(
+            matches!(&error, ProjectConfigError::Document { document, .. } if document == "config.yaml"),
+            "{text:?}: {error:?}"
+        );
+    }
+    let error = document_formatters("config.yaml", &[0xff, 0xfe]).expect_err("not UTF-8");
+    assert!(
+        matches!(error, ProjectConfigError::Document { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn alone_a_key_outside_the_formatters_is_not_checked() {
+    let mut config = with_format(json!([rustfmt()]));
+    config
+        .pointer_mut("/pipeline")
+        .and_then(Value::as_object_mut)
+        .expect("the config has a pipeline mapping")
+        .insert("no-such-block".to_owned(), json!({"x": 1}));
+    let formatters = alone(&config).expect("the unknown block is not read");
+    assert_eq!(formatters.len(), 1);
+    assert_eq!(formatters[0].name, "rustfmt");
+    let error = load(config).expect_err("the full load refuses the unknown block");
+    assert_eq!(error.path(), "pipeline.no-such-block");
 }
 
 #[test]
