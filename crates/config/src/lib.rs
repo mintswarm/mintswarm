@@ -1,7 +1,8 @@
 //! Loaders for mintswarm's YAML configuration: the repository config `.mintswarm/config.yaml`,
 //! the runner config, the control plane's `mintswarm.yaml`, the capability probe definitions, the
 //! activity rules, which share one schema between the runner's defaults and `metrics.activity` in
-//! the repository config, and the project setup file ([`load_project_setup`]), the dogfood
+//! the repository config, the GitHub host settings both the plane and the runner read
+//! ([`GithubSettings`]), and the project setup file ([`load_project_setup`]), the dogfood
 //! stand-in for the project record.
 //!
 //! The project's factory definitions and factory settings, split into the documents of design
@@ -18,6 +19,7 @@
 mod activity;
 mod cla;
 mod documents;
+mod github;
 mod homes;
 mod mapping;
 mod plane;
@@ -42,6 +44,7 @@ pub use documents::{
     RepositoryPipeline, RepositorySettingsDocument, ReviewSettings, SettingsComponent,
     SettingsContributions, SettingsDocument, SettingsMetrics, SettingsPipeline, TrustDocument,
 };
+pub use github::{DEFAULT_GIT_HOST, DEFAULT_GITHUB_API, DEFAULT_GITHUB_WEB, GithubSettings};
 pub use homes::{
     CONFIG_FILE, DEFINITIONS_DIR, DocumentKind, GLOSSARY_FILE, HOMES, Home, HomeError,
     LocationKind, Lookup, RECORD_HOMES, SETUP_FILE, SINGLE_FILES, STAGE_FILES, STAGES_FILE, Scope,

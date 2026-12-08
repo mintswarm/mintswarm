@@ -1,7 +1,8 @@
 //! The control plane's settings, `mintswarm.yaml`: the address `mintswarm-server serve` listens
 //! on, the database it keeps its state in, the projects it serves, how it polls GitHub's
-//! status page, the job queue's assignment timeout, and the development runner setting, which
-//! names the loopback address and the project of the relaxed development `RunnerService`.
+//! status page, the job queue's assignment timeout, the development runner setting, which
+//! names the loopback address and the project of the relaxed development `RunnerService`, and
+//! the GitHub host settings: the REST base, the sign-in pages and the git host.
 //!
 //! A fixed set of environment variables overrides keys of the file, each also in a `_FILE` form
 //! that names a file holding the value. The database URL and password are secrets: neither the
@@ -31,6 +32,7 @@ use crate::record::{
     optional_app_role, optional_installation, optional_target, owner_and_name, positive, repo_key,
     sequence, string, tracker_key, tracker_role,
 };
+use crate::github::{GITHUB, GithubSettings, plane_github};
 use crate::{Error, Path, parse_yaml};
 
 /// The variable that overrides `listen`.
@@ -89,6 +91,9 @@ pub struct PlaneConfig {
     /// `development_runner`: where and for which project `serve` hosts the relaxed development
     /// `RunnerService`; `None` when absent, and the plane then serves no `RunnerService`.
     pub development_runner: Option<DevelopmentRunner>,
+    /// `github`: the REST base, the sign-in pages and the git host the plane reaches GitHub
+    /// at, each today's GitHub value when absent.
+    pub github: GithubSettings,
 }
 
 /// `development_runner`: the relaxed development `RunnerService`'s address and project.
@@ -165,7 +170,15 @@ struct Override {
 /// mapping of `assignment_timeout` (whole seconds from 1 to [`MAX_ASSIGNMENT_TIMEOUT`], default
 /// [`DEFAULT_ASSIGNMENT_TIMEOUT`]), and `development_runner`, a mapping of `listen` (an address
 /// and port, required) and `project_id` (the `project_id` of one of `projects`, required), absent
-/// by default. Any other key is rejected. An empty text holds no keys.
+/// by default, and `github`, a mapping of `api` and `web` (absolute `http` or `https` URLs,
+/// any trailing `/` trimmed, default [`DEFAULT_GITHUB_API`] and [`DEFAULT_GITHUB_WEB`]) and
+/// `git` (`hostname[:port]` as [`GitHost::parse`] reads it, default [`DEFAULT_GIT_HOST`]). Any
+/// other key is rejected. An empty text holds no keys.
+///
+/// [`DEFAULT_GITHUB_API`]: crate::DEFAULT_GITHUB_API
+/// [`DEFAULT_GITHUB_WEB`]: crate::DEFAULT_GITHUB_WEB
+/// [`DEFAULT_GIT_HOST`]: crate::DEFAULT_GIT_HOST
+/// [`GitHost::parse`]: mintswarm_domain::hosting::GitHost::parse
 ///
 /// A project entry is a mapping of `project_id` (required), `name`, `owner`, `weight`,
 /// `installations`, `repositories` (each with its `work_branch`), `trackers`, `locations`
@@ -213,6 +226,7 @@ pub fn load_plane_config(
             "github_status",
             "queue",
             "development_runner",
+            GITHUB,
         ]
         .contains(&key.as_str())
     }) {
@@ -288,6 +302,10 @@ pub fn load_plane_config(
             &projects,
         )?),
     };
+    let github = match map.get(GITHUB) {
+        None => GithubSettings::default(),
+        Some(value) => plane_github(value, &root.key(GITHUB))?,
+    };
     Ok(PlaneConfig {
         listen,
         database: DatabaseSettings { url, password },
@@ -295,6 +313,7 @@ pub fn load_plane_config(
         github_status,
         queue,
         development_runner,
+        github,
     })
 }
 
@@ -388,7 +407,7 @@ fn github_status(value: &Value, path: &Path) -> Result<GithubStatusSettings, Err
 
 /// Whether `url` is an absolute `http://` or `https://` URL with a non-empty host and no
 /// whitespace.
-fn is_http_url(url: &str) -> bool {
+pub(crate) fn is_http_url(url: &str) -> bool {
     let Some(rest) = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))

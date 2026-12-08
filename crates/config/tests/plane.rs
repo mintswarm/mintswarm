@@ -12,10 +12,12 @@ use std::time::Duration;
 
 use mintswarm_config::{
     DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_ASSIGNMENT_TIMEOUT,
-    DEFAULT_GITHUB_STATUS_ENDPOINT, DEFAULT_GITHUB_STATUS_INTERVAL, DEFAULT_MEMORY_BRANCH,
-    DevelopmentRunner, Error, GithubStatusSettings, Host, LISTEN_ENV, MAX_ASSIGNMENT_TIMEOUT,
+    DEFAULT_GIT_HOST, DEFAULT_GITHUB_API, DEFAULT_GITHUB_STATUS_ENDPOINT,
+    DEFAULT_GITHUB_STATUS_INTERVAL, DEFAULT_GITHUB_WEB, DEFAULT_MEMORY_BRANCH, DevelopmentRunner,
+    Error, GithubSettings, GithubStatusSettings, Host, LISTEN_ENV, MAX_ASSIGNMENT_TIMEOUT,
     MAX_GITHUB_STATUS_INTERVAL, PlaneConfig, QueueSettings, load_plane_config,
 };
+use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{
     GitHubUserId, InstallationId, MappingName, ProjectId, RepoKey, TrackerKey,
 };
@@ -444,6 +446,71 @@ fn the_github_status_block_refuses_unknown_keys_and_non_mappings() {
         load(&format!("{MINIMAL}github_status: 60\n")),
         "github_status",
     );
+}
+
+#[test]
+fn without_the_github_block_the_plane_reaches_github() {
+    let config = load(MINIMAL).expect("loads");
+    assert_eq!(config.github, GithubSettings::default());
+    assert_eq!(config.github.api, "https://api.github.com");
+    assert_eq!(config.github.api, DEFAULT_GITHUB_API);
+    assert_eq!(config.github.web, "https://github.com");
+    assert_eq!(config.github.web, DEFAULT_GITHUB_WEB);
+    assert_eq!(config.github.git.as_str(), "github.com");
+    assert_eq!(config.github.git.as_str(), DEFAULT_GIT_HOST);
+    let empty = load(&format!("{MINIMAL}github:\n")).expect("loads");
+    assert_eq!(empty.github, GithubSettings::default());
+}
+
+#[test]
+fn the_github_block_takes_an_api_a_web_base_and_a_git_host() {
+    let config = load(&format!(
+        "{MINIMAL}github:\n  api: http://127.0.0.1:9/api/\n  web: https://git.example.test/\n  git: localhost:8443\n"
+    ))
+    .expect("loads");
+    assert_eq!(
+        config.github,
+        GithubSettings {
+            api: "http://127.0.0.1:9/api".to_owned(),
+            web: "https://git.example.test".to_owned(),
+            git: GitHost::parse("localhost:8443").unwrap(),
+        }
+    );
+    let config = load(&format!("{MINIMAL}github:\n  git: Git.Example.test\n")).expect("loads");
+    assert_eq!(config.github.git.as_str(), "git.example.test");
+    assert_eq!(config.github.api, DEFAULT_GITHUB_API);
+}
+
+#[test]
+fn a_git_host_outside_the_grammar_is_refused_at_git() {
+    for value in [
+        "https://git.example.test",
+        "git.example.test/x",
+        "user@git.example.test",
+        "git.example.test:0",
+        "git.example.test:70000",
+        "-git.example.test",
+        "git example.test",
+    ] {
+        schema_error_at(
+            load(&format!("{MINIMAL}github:\n  git: {value:?}\n")),
+            "github.git",
+        );
+    }
+    schema_error_at(load(&format!("{MINIMAL}github:\n  git: 8443\n")), "github.git");
+}
+
+#[test]
+fn the_github_block_refuses_other_keys_and_bad_urls() {
+    for (block, path) in [
+        ("  ca_file: root.pem\n", "github.ca_file"),
+        ("  token: x\n", "github.token"),
+        ("  api: api.github.com\n", "github.api"),
+        ("  web: 'ftp://github.com'\n", "github.web"),
+    ] {
+        schema_error_at(load(&format!("{MINIMAL}github:\n{block}")), path);
+    }
+    schema_error_at(load(&format!("{MINIMAL}github: 1\n")), "github");
 }
 
 #[test]
