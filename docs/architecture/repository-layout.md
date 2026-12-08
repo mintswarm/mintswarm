@@ -54,14 +54,14 @@ mintswarm/
 │   │           └── local/
 │   │               └── v1/ # runner's local job tools
 │   ├── openapi/            # OpenAPI generated from proto
-│   └── schemas/            # generated JSON Schemas; tenets/, glossary/ in YAML
+│   └── schemas/            # generated JSON Schemas; tenets/, glossary/, pipeline/ in YAML
 │
 ├── crates/                 # Rust workspace members
 │   ├── domain/             # shared types and traits
 │   ├── config/             # repository and runner config
 │   ├── github/             # GitHub App client
 │   ├── rules/              # shared pure rules, PR labels
-│   ├── tenets/             # tenet validation, schemas, rendering
+│   ├── tenets/             # tenet, pipeline schemas; rendering
 │   ├── glossary/           # glossary checks, `mintswarm-glossary`
 │   ├── proto/              # protos and job rules
 │   ├── core/               # control plane library
