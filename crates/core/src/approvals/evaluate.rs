@@ -11,8 +11,10 @@
 //!    the issue's owner for the package's kind.
 //! 4. A hand-set `plan approved`: on a trusted issue whose current package no plan approval
 //!    record decides, the value goes to another record's target when one decides the package;
-//!    a carried label sender that passes [`judge::judge_label`] records the approval and runs the
-//!    shared steps; otherwise the value is set back with one set-back answer per current
+//!    a carried label sender that passes [`judge::judge_label`] has the package's listed
+//!    artefacts checked and stored ([`write::check_and_store`]), then records the approval and
+//!    runs the shared steps; a lasting fault in the check sets the value back with its reason;
+//!    otherwise the value is set back with one set-back answer per current
 //!    package, and under [`ApprovalCause::Opened`] the owner is assigned as on opening. The
 //!    label and the open commands are taken in time order: when the owner's `approve` or bare
 //!    `reject` still to answer predates the label's delivery, the label is not judged, the value
@@ -27,10 +29,13 @@
 //!    the issue, `awaiting approval`, so a later `approve` or `reject` is refused as already
 //!    decided (check 9).
 //! 7. Carry out the verdicts in judging order, through [`write`](super::write): a fresh
-//!    `approve` or `reject` reacts `+1`, posts its record, the commit point, and runs the shared
-//!    steps (`msw-state` and the status, the release of the plane's assignments, and for a plan
-//!    the shadow line and the decision artefact); a refusal, a help or a near miss gets its one
-//!    answer.
+//!    `approve` has its package's listed artefacts checked and stored first (check 12); then a
+//!    fresh `approve` or `reject` reacts `+1`, posts its record, the commit point, and runs the
+//!    shared steps (`msw-state` and the status, the release of the plane's assignments, and for a
+//!    plan the shadow line and the decision artefact); a refusal, a help or a near miss gets its
+//!    one answer. An `approve` refused by check 12 gets the refusal answer, and the pass stops
+//!    there: the later commands are judged afresh by the next evaluation. A check that failed in
+//!    a way that may clear fails the evaluation with nothing written, and its job tries again.
 //! 8. With no fresh decision, the completion pass: when a record of the plane's own answers a
 //!    command after the latest, current package, run the shared steps for it, so a crash
 //!    between the record and its effects is finished. The shared steps run only while
@@ -50,10 +55,14 @@ use mintswarm_rules::render::decision::Ruling;
 use serde_json::{Value, json};
 
 use super::approver::{self, ApproverError, issue_owner};
-use super::judge::{self, Approver, Facts, Judged, Verdict, latest_package, needs_approver};
+use super::judge::{
+    self, Approver, Facts, Judged, Refusal, Verdict, latest_package, needs_approver,
+};
 use super::trigger::{ApprovalCause, Sender};
-use super::write::{self, Decided, Effects, target_of};
+use super::write::{self, Checked, Decided, Effects, target_of};
+use crate::blob::BlobStore;
 use crate::state_sync::Settings;
+use crate::tracker::ReadFailure;
 
 /// The set-back reason when no one judged who set `plan approved`.
 const UNREAD_SENDER: &str = "`plan approved` was set by hand, and who set it cannot be read";
@@ -67,10 +76,13 @@ const COMMAND_FIRST: &str =
 ///
 /// - `evaluator` (`approvals`), `issue`, `cause` and `state`, the value first read;
 /// - `context`, `package` and `sha256` of the latest package;
-/// - `judged`: each `comment`, `author`, `verdict`, and `check` and `reason` on a refusal;
-/// - `wrote`: the names of the steps that wrote, in order (`react`, `record`, `value`,
-///   `status`, `shadow`, `artifact`, `answer`, `set_back` for the set-back answer posted, and
-///   `assign` for an assignment called, whether or not it added anyone);
+/// - `judged`: each `comment`, `author`, `verdict`, and `check` and `reason` on a refusal; an
+///   `approve` refused by check 12, the bytes of a listed artefact, is `refused` with check 12,
+///   and the commands after it are left out, since the pass stops there;
+/// - `wrote`: the names of the steps that wrote, in order (`store` once every listed artefact
+///   was put into the blob store, `react`, `record`, `value`, `status`, `shadow`, `artifact`,
+///   `answer`, `set_back` for the set-back answer posted, and `assign` for an assignment called,
+///   whether or not it added anyone);
 /// - `release_called`: whether the plane's assignments were released; it does not mean anyone
 ///   was removed;
 /// - `event`: the decision's `job/v1` `Event` by its generated name (`EVENT_APPROVED` or
@@ -80,9 +92,16 @@ const COMMAND_FIRST: &str =
 ///   as written;
 /// - `outcome`: `judged`; `deferred` when the value left the window before its write, logged
 ///   and not tried again; or `failed`, when a read or write failed or a step could not be done,
-///   such as an opening with no owner to assign; with a `detail` on a deferral or failure.
-pub async fn evaluate<T>(
+///   such as an opening with no owner to assign; with a `detail` on a deferral or failure, and
+///   on a pass that stopped at a check-12 refusal;
+/// - `retry`: `true` only when the check and store of the listed artefacts failed in a way that
+///   may clear (an artefact read failing other than as not found, or the blob store failing), so
+///   the `evaluate` job is tried again; `false` on every other line.
+///
+/// `blobs` is where the canonical bytes of an approval's listed artefacts are put.
+pub async fn evaluate<T, B>(
     tracker: &T,
+    blobs: &B,
     settings: &Settings,
     issue: IssueNumber,
     cause: ApprovalCause,
@@ -98,6 +117,8 @@ where
         + Reactions
         + CommentEdits
         + ArtifactReads,
+    T::Error: ReadFailure,
+    B: BlobStore,
 {
     let mut line = json!({
         "evaluator": "approvals",
@@ -114,10 +135,12 @@ where
         "approval_matches": Value::Null,
         "outcome": "judged",
         "detail": Value::Null,
+        "retry": false,
     });
     let mut effects = Effects::default();
     let result = run(
         tracker,
+        blobs,
         settings,
         issue,
         cause,
@@ -128,6 +151,7 @@ where
     .await;
     line["wrote"] = effects.wrote.clone().into();
     line["release_called"] = effects.release_called.into();
+    line["retry"] = effects.retry.into();
     if let Some(event) = effects.event {
         line["event"] = event.as_str_name().into();
         line["approval_matches"] = true.into();
@@ -255,8 +279,13 @@ async fn assign_owner<T: Collaborators + Assignments>(
 }
 
 /// The evaluation's steps, filling `line`; an error is the failure's detail.
-async fn run<T>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the evaluation's inputs and the line and effects it fills"
+)]
+async fn run<T, B>(
     tracker: &T,
+    blobs: &B,
     settings: &Settings,
     issue: IssueNumber,
     cause: ApprovalCause,
@@ -274,6 +303,8 @@ where
         + Reactions
         + CommentEdits
         + ArtifactReads,
+    T::Error: ReadFailure,
+    B: BlobStore,
 {
     let read = tracker
         .read_issue(issue.clone(), None)
@@ -359,43 +390,59 @@ where
                     match judge::judge_label(&facts, sender).map_err(|error| error.to_string())? {
                         _ if first => Some(COMMAND_FIRST.to_owned()),
                         Err(refusal) => Some(refusal.reason()),
-                        Ok(binding) => {
-                            let package = comments
-                                .iter()
-                                .find(|comment| comment.id == binding.package_id)
-                                .ok_or_else(|| {
-                                    format!("package comment {} not found", binding.package_id)
-                                })?;
-                            let record = write::post_record(
-                                tracker,
-                                &issue,
-                                None,
-                                &sender.login,
-                                &sender.at,
-                                Ruling::Approved,
-                                &binding,
-                                "",
-                                effects,
-                            )
-                            .await?;
-                            let decided = Decided {
-                                kind: binding.kind,
-                                ruling: Ruling::Approved,
-                                package,
-                                command_id: None,
-                                approver: Some((&sender.login, &sender.at)),
-                                record_url: record.url.clone(),
-                            };
-                            write::complete(
-                                tracker, settings, &issue, comments, &state, &decided, effects,
-                            )
-                            .await?;
-                            if effects.deferred.is_some() {
-                                return Ok(());
+                        Ok(binding) => match write::check_and_store(
+                            tracker,
+                            blobs,
+                            &issue,
+                            &binding.entries,
+                            effects,
+                        )
+                        .await
+                        {
+                            Checked::Refused(reason) => Some(reason),
+                            Checked::Failed(detail) => {
+                                effects.retry = true;
+                                return Err(detail);
                             }
-                            label_record = Some(record);
-                            None
-                        }
+                            Checked::Stored => {
+                                let package = comments
+                                    .iter()
+                                    .find(|comment| comment.id == binding.package_id)
+                                    .ok_or_else(|| {
+                                        format!("package comment {} not found", binding.package_id)
+                                    })?;
+                                let record = write::post_record(
+                                    tracker,
+                                    &issue,
+                                    None,
+                                    &sender.login,
+                                    &sender.at,
+                                    Ruling::Approved,
+                                    &binding,
+                                    "",
+                                    effects,
+                                )
+                                .await?;
+                                let decided = Decided {
+                                    kind: binding.kind,
+                                    ruling: Ruling::Approved,
+                                    package,
+                                    command_id: None,
+                                    approver: Some((&sender.login, &sender.at)),
+                                    record_url: record.url.clone(),
+                                    decision: write::decision_of(&record.body),
+                                };
+                                write::complete(
+                                    tracker, settings, &issue, comments, &state, &decided, effects,
+                                )
+                                .await?;
+                                if effects.deferred.is_some() {
+                                    return Ok(());
+                                }
+                                label_record = Some(record);
+                                None
+                            }
+                        },
                     }
                 }
             };
@@ -446,8 +493,9 @@ where
     .map_err(|error| error.to_string())?;
     line["judged"] = judged.iter().map(judged_line).collect();
 
+    let judged_all = &judged;
     let mut fresh = false;
-    for judged in &judged {
+    for (at, judged) in judged_all.iter().enumerate() {
         let (ruling, binding, note) = match &judged.verdict {
             Verdict::Approve { binding, note } => (Ruling::Approved, binding, note),
             Verdict::Reject { binding, note } => (Ruling::Rejected, binding, note),
@@ -465,6 +513,32 @@ where
             .iter()
             .find(|comment| comment.id == binding.package_id)
             .ok_or_else(|| format!("package comment {} not found", binding.package_id))?;
+        if ruling == Ruling::Approved {
+            match write::check_and_store(tracker, blobs, &issue, &binding.entries, effects).await {
+                Checked::Stored => {}
+                Checked::Refused(reason) => {
+                    let refused = Verdict::Refused(Refusal::Bytes(reason));
+                    let mut lines: Vec<Value> = judged_all[..at].iter().map(judged_line).collect();
+                    lines.push(judged_line(&Judged {
+                        verdict: refused.clone(),
+                        ..judged.clone()
+                    }));
+                    line["judged"] = lines.into();
+                    line["detail"] = format!(
+                        "the pass stopped at comment {}, refused by check 12; the commands after \
+                         it are judged by the next evaluation",
+                        command.id
+                    )
+                    .into();
+                    write::answer(tracker, &issue, command.id, &refused, effects).await?;
+                    return Ok(());
+                }
+                Checked::Failed(detail) => {
+                    effects.retry = true;
+                    return Err(detail);
+                }
+            }
+        }
         write::react(tracker, command.id, effects).await?;
         let record = write::post_record(
             tracker,
@@ -484,6 +558,7 @@ where
             package,
             command_id: Some(command.id),
             approver: Some((&command.author, &command.created_at)),
+            decision: write::decision_of(&record.body),
             record_url: record.url,
         };
         write::complete(

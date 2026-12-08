@@ -14,6 +14,7 @@ use mintswarm_config::{
     StateSettings, StatusMode, Trust, TrustMatch,
 };
 use mintswarm_core::approvals::trigger::reduce as approvals_reduce;
+use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::state_sync::evaluate::evaluate;
 use mintswarm_core::state_sync::queue::{Entry, Evaluator};
 use mintswarm_core::state_sync::report;
@@ -190,7 +191,7 @@ const ATTEMPTS: u32 = 3;
 /// due within a drain, so a completed job is gone. The lines are kept.
 struct Plane {
     fake: Arc<FakeTracker>,
-    evaluator: Evaluator<FakeTracker>,
+    evaluator: Evaluator<FakeTracker, MemoryBlobs>,
     jobs: Vec<(IssueNumber, Value, u32)>,
     hand_offs: u64,
     lines: Arc<Mutex<Vec<Value>>>,
@@ -200,7 +201,8 @@ fn plane(fake: FakeTracker, status: StatusMode) -> Plane {
     let fake = Arc::new(fake);
     let lines = Arc::new(Mutex::new(Vec::new()));
     let sink_lines = Arc::clone(&lines);
-    let evaluator = Evaluator::new(Arc::clone(&fake), settings(status)).with_sink(Arc::new(
+    let blobs = Arc::new(MemoryBlobs::new());
+    let evaluator = Evaluator::new(Arc::clone(&fake), blobs, settings(status)).with_sink(Arc::new(
         move |line: &str| {
             sink_lines
                 .lock()

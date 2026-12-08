@@ -19,6 +19,7 @@ use mintswarm_config::{
     BLOCKED, DONE, PLANNING, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode,
     Trust, TrustMatch,
 };
+use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, PlaneJobHandler, Timings};
 use mintswarm_core::migrations;
 use mintswarm_core::queue::PgJobQueue;
@@ -588,23 +589,27 @@ impl World {
 
     /// The evaluators of `served`, writing their lines to the world's and counting each
     /// state-sync line as the end of an evaluation of its number.
-    fn evaluator(&self, served: &Served) -> Evaluator<Hooked> {
+    fn evaluator(&self, served: &Served) -> Evaluator<Hooked, MemoryBlobs> {
         let lines = Arc::clone(&self.lines);
         let tracker = Arc::clone(&served.tracker);
-        Evaluator::new(Arc::clone(&served.tracker), settings(served.repository)).with_sink(
-            Arc::new(move |line: &str| {
-                let line: Value = serde_json::from_str(line).expect("a line is JSON");
-                if line["evaluator"] == "state_sync"
-                    && let Some(number) = line["issue"].as_u64()
-                {
-                    tracker.leave(number);
-                }
-                lines
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push((Instant::now(), line));
-            }),
+        let blobs = Arc::new(MemoryBlobs::new());
+        Evaluator::new(
+            Arc::clone(&served.tracker),
+            blobs,
+            settings(served.repository),
         )
+        .with_sink(Arc::new(move |line: &str| {
+            let line: Value = serde_json::from_str(line).expect("a line is JSON");
+            if line["evaluator"] == "state_sync"
+                && let Some(number) = line["issue"].as_u64()
+            {
+                tracker.leave(number);
+            }
+            lines
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((Instant::now(), line));
+        }))
     }
 
     /// An executor serving `served`, on a queue of its own, with a settle delay of `settle`.

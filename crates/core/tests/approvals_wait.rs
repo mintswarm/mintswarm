@@ -10,8 +10,10 @@ use mintswarm_config::{
 };
 use mintswarm_core::approvals::evaluate::evaluate;
 use mintswarm_core::approvals::trigger::{ApprovalCause, Sender};
+use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::state_sync::Settings;
 use mintswarm_core::testing::tracker::{FakeTracker, FakeWrite};
+use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::records::Json;
@@ -20,8 +22,10 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_github::AssignedEvent;
 use mintswarm_proto::job::v1;
-use mintswarm_rules::command::PackageKind;
+use mintswarm_rules::binding::digest;
+use mintswarm_rules::command::{BindingEntry, PackageKind, binding_list};
 use mintswarm_rules::json::{self, Style};
+use mintswarm_rules::output::canonical;
 use mintswarm_rules::render::decision::{self, Marker, PENDING_DECISION, Record, Ruling};
 use serde_json::Value;
 
@@ -30,13 +34,18 @@ const BOT: &str = "bee[bot]";
 const KEEPER: &str = "keeper[bot]";
 const MAINTAINER: &str = "maintainer";
 const COLLEAGUE: &str = "colleague";
-const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+/// The main artefact's body on every issue, whatever the package's kind.
+const MAIN_BODY: &str = "# Main\n";
+/// The sha256 of [`MAIN_BODY`], the digest every package binds.
+const SHA: &str = "3f81d490fecff0e6614b0e887b18b80cca52a9c51b6ddbb8557d4d416fabc909";
 const IN_PROGRESS: &str = "In progress";
 const IN_REVIEW: &str = "In review";
 const UNREAD_SENDER: &str = "`plan approved` was set by hand, and who set it cannot be read";
 const COMMAND_FIRST: &str =
     "`plan approved` was set by hand after an `approve` or `reject` that decides first";
 
+/// The main artefact's number on every issue: the plan, design or decomposition.
+const MAIN_ARTIFACT: u64 = 2;
 /// The decision artefact's number on every issue.
 const DECISION_ARTIFACT: u64 = 3;
 /// The package comment's id.
@@ -143,10 +152,33 @@ fn comment_on(id: u64, number: u64, login: &str, minute: u32, body: &str) -> Com
     }
 }
 
-/// The current package of `kind` on `number` at minute 1; a plan's carries a Mode line linking
-/// the decision artefact and the shadow record.
+/// The binding list of a `kind` package: its main artefact and, for a plan, the decision
+/// artefact as seeded.
+fn entries(kind: PackageKind) -> Vec<BindingEntry> {
+    let mut entries = vec![BindingEntry {
+        kind: kind.artefact_kind(),
+        sha256: SHA.to_owned(),
+        number: MAIN_ARTIFACT,
+    }];
+    if kind == PackageKind::Plan {
+        entries.push(BindingEntry {
+            kind: ArtefactKind::Decision,
+            sha256: digest(canonical(&decision_body()).as_bytes()),
+            number: DECISION_ARTIFACT,
+        });
+    }
+    entries
+}
+
+/// The current package of `kind` on `number` at minute 1, with its binding list; a plan's
+/// carries a Mode line linking the decision artefact and the shadow record.
 fn package(number: u64, kind: PackageKind) -> Comment {
-    let mut body = format!("{}\n{}\n\n", kind.marker(), kind.digest_line(SHA));
+    let mut body = format!(
+        "{}\n{}\n{}\n",
+        kind.marker(),
+        kind.digest_line(SHA),
+        binding_list(&entries(kind))
+    );
     if kind == PackageKind::Plan {
         body.push_str(&format!(
             "- **Mode `shadow`:** decision **human**, `judged_decision` **auto** \
@@ -201,7 +233,7 @@ fn issue_record(number: u64) -> Issue {
 }
 
 /// A fake holding `issue` at `value` in `source`, its status the value's, with the shadow
-/// record and the decision artefact, one assignment by an own login, the given `package`, and
+/// record, the main and decision artefacts, one assignment by an own login, the given `package`, and
 /// the maintainer and colleague with write access.
 fn seeded(
     issue: Issue,
@@ -229,6 +261,14 @@ fn seeded(
             0,
             &format!("## Shadow record\n\n{PENDING_DECISION}\n- **Reason:** none\n"),
         ),
+    );
+    fake.add_artifact(
+        &number,
+        MAIN_ARTIFACT,
+        Artifact {
+            name: "Main".to_owned(),
+            body: MAIN_BODY.to_owned(),
+        },
     );
     fake.add_artifact(
         &number,
@@ -290,6 +330,7 @@ fn record_body(
         time: &time(minute),
         package_url: &comment_url(number, PACKAGE),
         sha256: SHA,
+        entries: &entries(kind),
         note: "",
     })
 }
@@ -313,7 +354,15 @@ async fn run(
     cause: ApprovalCause,
     label: Option<&Sender>,
 ) -> Value {
-    evaluate(fake, &settings(source), IssueNumber(number), cause, label).await
+    evaluate(
+        fake,
+        &MemoryBlobs::new(),
+        &settings(source),
+        IssueNumber(number),
+        cause,
+        label,
+    )
+    .await
 }
 
 fn sender(login: &str, minute: u32) -> Sender {
@@ -1018,6 +1067,7 @@ async fn labels_mode_sets_back_a_label_on_a_design_package() {
     let owner = sender(MAINTAINER, 5);
     let line = evaluate(
         &fake,
+        &MemoryBlobs::new(),
         &settings,
         IssueNumber(46),
         ApprovalCause::Triggered,

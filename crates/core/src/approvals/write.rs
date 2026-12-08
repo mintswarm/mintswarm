@@ -2,19 +2,33 @@
 //!
 //! A fresh `approve` or `reject` runs, in order:
 //!
-//! 1. [`react`]: `+1` on the command comment;
-//! 2. [`post_record`]: the approval or rejection record, keyed by its answer line, the commit
-//!    point. A record made from a `plan approved` label's sender answers no command, so it has
-//!    no answer line and an empty note;
+//! 1. for an approval only, [`check_and_store`]: each artefact the binding list names is read by
+//!    its number, put in canonical form, and its sha256 compared with its entry's (check 12);
+//!    only when every one matches is each canonical body put into the blob store under its
+//!    sha256, before anything is written on the tracker. A mismatch, a listed number with no
+//!    artefact on the issue (a read that fails as not found) and a put the store refuses are
+//!    lasting: the command is answered with a refusal naming the entry, or a `plan approved`
+//!    label set back with it, and nothing else is written. Any other read failure and a store
+//!    failure may clear: the evaluation fails with nothing written on the tracker, and its
+//!    `evaluate` job is tried again. A reject approves nothing, and is neither checked nor
+//!    stored;
+//! 2. [`react`]: `+1` on the command comment;
+//! 3. [`post_record`]: the approval or rejection record, keyed by its answer line, the commit
+//!    point, which repeats the package's binding list. A record made from a `plan approved`
+//!    label's sender answers no command, so it has no answer line and an empty note;
 //!
 //! then the shared steps [`complete`] runs:
 //!
-//! 3. `msw-state` set to the decision's target, read again just before the write, and the issue
+//! 4. `msw-state` set to the decision's target, read again just before the write, and the issue
 //!    status repaired as state-sync's step 6 does;
-//! 4. the assignments the plane's own logins made released;
-//! 5. for a plan package with a Mode line only: the shadow record's maintainer decision line
+//! 5. the assignments the plane's own logins made released;
+//! 6. for a plan package with a Mode line only: the shadow record's maintainer decision line
 //!    filled in shadow mode, and the maintainer's decision written into the `Plan approval
-//!    decision` artefact. The plan artefact is never edited.
+//!    decision` artefact. That artefact is located by the number in the record's `decision`
+//!    entry ([`decision::bound`]), never by the Mode line's link, and its bytes, checked and
+//!    stored in step 1 as they stood when the package was posted, are not checked again: it is
+//!    read once, for the edit. A record without a `decision` entry, such as one posted before
+//!    records carried a binding list, writes no artefact. The plan artefact is never edited.
 //!
 //! An evaluation with no fresh decision finds the record a crash may have left with
 //! [`recorded`], and runs the shared steps for it. The shared steps run only inside a window,
@@ -38,15 +52,19 @@ use mintswarm_domain::tracker::{
     ArtifactReads, Assignments, Comment, CommentEdits, Comments, Fields, Login, Reactions, Statuses,
 };
 use mintswarm_proto::job::v1;
-use mintswarm_rules::command::PackageKind;
-use mintswarm_rules::render::approval::{decision_link, judged_decision, shadow_record_link};
+use mintswarm_rules::binding::digest;
+use mintswarm_rules::command::{BindingEntry, PackageKind};
+use mintswarm_rules::output::canonical;
+use mintswarm_rules::render::approval::{judged_decision, shadow_record_link};
 use mintswarm_rules::render::decision::{
     self, ArtifactDecision, Marker, Record, Ruling, agrees, decide_artifact, decide_shadow,
 };
 
 use super::judge::{Binding, Verdict, latest_package};
+use crate::blob::{BlobStore, PutError};
 use crate::state_sync::Settings;
 use crate::state_sync::evaluate::{Stop, repair_status, value_of};
+use crate::tracker::{ReadFailure, ReadFailureKind};
 
 /// What the evaluation's line records of the effects.
 #[derive(Debug, Default)]
@@ -62,6 +80,9 @@ pub(crate) struct Effects {
     pub(crate) failures: Vec<String>,
     /// Why the sequence was deferred: the value moved out of the window before its write.
     pub(crate) deferred: Option<String>,
+    /// Whether the evaluation failed in a way that may clear, so its job is tried again: a
+    /// [`check_and_store`] that [`Checked::Failed`].
+    pub(crate) retry: bool,
 }
 
 impl Effects {
@@ -108,6 +129,14 @@ pub(crate) struct Decided<'a> {
     pub(crate) approver: Option<(&'a Login, &'a str)>,
     /// The record comment's URL.
     pub(crate) record_url: String,
+    /// The number of the record's `decision` entry, the artefact step 6 edits; `None` when the
+    /// record lists none.
+    pub(crate) decision: Option<u64>,
+}
+
+/// The number of the `decision` entry of the record `body`.
+pub(crate) fn decision_of(body: &str) -> Option<u64> {
+    decision::bound(body).and_then(|bound| bound.decision_number())
 }
 
 /// The order comments are taken in, as the judge takes them.
@@ -155,10 +184,88 @@ pub(crate) fn recorded<'a>(comments: &'a [Comment], self_logins: &[Login]) -> Op
             .find(|comment| comment.id == command_id)
             .map(|command| (&command.author, command.created_at.as_str())),
         record_url: record.url.clone(),
+        decision: decision_of(&record.body),
     })
 }
 
-/// Step 1: `+1` on the command comment.
+/// What [`check_and_store`] found.
+#[derive(Debug)]
+pub(crate) enum Checked {
+    /// Every listed artefact matched its entry and is stored.
+    Stored,
+    /// A lasting fault, answered with this reason, which names the entry.
+    Refused(String),
+    /// A fault that may clear; the evaluation fails with this detail and is tried again.
+    Failed(String),
+}
+
+/// Step 1: every artefact of `entries` read from `issue` by its number and put in canonical form,
+/// every sha256 compared with its entry's, and only then each canonical body put into `blobs`.
+/// Entries put before a refused put stay stored: they are kept by their own digest.
+pub(crate) async fn check_and_store<T, B>(
+    tracker: &T,
+    blobs: &B,
+    issue: &IssueNumber,
+    entries: &[BindingEntry],
+    effects: &mut Effects,
+) -> Checked
+where
+    T: ArtifactReads,
+    T::Error: ReadFailure,
+    B: BlobStore,
+{
+    let mut bodies = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let kind = entry.kind.as_str();
+        let number = entry.number;
+        match tracker.read_artifact(issue.clone(), number).await {
+            Ok(artifact) => bodies.push(canonical(&artifact.body)),
+            Err(error) if error.read_failure() == ReadFailureKind::NotFound => {
+                return Checked::Refused(format!(
+                    "the binding list's `{kind}` entry names artefact {number}, which the issue \
+                     does not have"
+                ));
+            }
+            Err(error) => {
+                return Checked::Failed(format!("`{kind}` artefact {number} read: {error}"));
+            }
+        }
+    }
+    for (entry, body) in entries.iter().zip(&bodies) {
+        let actual = digest(body.as_bytes());
+        if actual != entry.sha256 {
+            return Checked::Refused(format!(
+                "the `{}` artefact {} has sha256 {actual}, not the {} its binding entry lists",
+                entry.kind.as_str(),
+                entry.number,
+                entry.sha256
+            ));
+        }
+    }
+    for (entry, body) in entries.iter().zip(&bodies) {
+        match blobs.put(&entry.sha256, body.as_bytes()).await {
+            Ok(()) => {}
+            Err(PutError::Refused(refusal)) => {
+                return Checked::Refused(format!(
+                    "the blob store refused the `{}` artefact {}: {refusal}",
+                    entry.kind.as_str(),
+                    entry.number
+                ));
+            }
+            Err(PutError::Store(error)) => {
+                return Checked::Failed(format!(
+                    "`{}` artefact {} store: {error}",
+                    entry.kind.as_str(),
+                    entry.number
+                ));
+            }
+        }
+    }
+    effects.wrote("store", None);
+    Checked::Stored
+}
+
+/// Step 2: `+1` on the command comment.
 pub(crate) async fn react<T: Reactions>(
     tracker: &T,
     comment: u64,
@@ -172,8 +279,9 @@ pub(crate) async fn react<T: Reactions>(
     Ok(())
 }
 
-/// Step 2: the record of the decision on `binding` by `approver` at `time`, answering the
-/// command comment `answer`, or none for a label's record; gives the record comment.
+/// Step 3: the record of the decision on `binding` by `approver` at `time`, answering the
+/// command comment `answer`, or none for a label's record, with the binding's entries; gives the
+/// record comment.
 #[expect(
     clippy::too_many_arguments,
     reason = "each is one part of the record or the effects it adds to"
@@ -197,6 +305,7 @@ pub(crate) async fn post_record<T: Comments>(
         time,
         package_url: &binding.package_url,
         sha256: &binding.sha256,
+        entries: &binding.entries,
         note,
     });
     let record = tracker
@@ -229,7 +338,7 @@ pub(crate) async fn answer<T: Comments>(
     Ok(())
 }
 
-/// Steps 3 to 5 for `decided`, only while `state`, the value the evaluation read, is in its
+/// Steps 4 to 6 for `decided`, only while `state`, the value the evaluation read, is in its
 /// window. A tracker error stops the sequence and is its detail; a value that moved out of the
 /// window before its write defers it.
 pub(crate) async fn complete<T>(
@@ -271,7 +380,7 @@ where
         return Ok(());
     }
     let body = decided.package.body.as_str();
-    let (Some(judged), Some(link)) = (judged_decision(body), decision_link(body)) else {
+    let Some(judged) = judged_decision(body) else {
         return Ok(());
     };
     if let Some(shadow) = shadow_record_link(body) {
@@ -286,7 +395,7 @@ where
         )
         .await?;
     }
-    write_artifact(tracker, settings, issue, link, judged, decided, effects).await
+    write_artifact(tracker, issue, judged, decided, effects).await
 }
 
 /// The `msw-state` value of `read`, and whether it was the labels pair `awaiting approval` and
@@ -306,7 +415,7 @@ pub(crate) fn approvals_value(
     value_of(read, state).map(|value| (value, false))
 }
 
-/// Step 3: `msw-state` set to `target` when it differs or reads as the labels pair, then the
+/// Step 4: `msw-state` set to `target` when it differs or reads as the labels pair, then the
 /// status repaired. Gives whether the sequence goes on: not when the value read again left the
 /// window, which defers it. The writes carry `ruling`'s event; with none, they log no event.
 pub(crate) async fn set_value<T>(
@@ -391,7 +500,7 @@ where
     .await
 }
 
-/// Step 5, in shadow mode: the maintainer decision line of the shadow record at `link`, a
+/// Step 6, in shadow mode: the maintainer decision line of the shadow record at `link`, a
 /// comment by one of `self_logins`, filled when it is still pending.
 async fn fill_shadow<T: CommentEdits>(
     tracker: &T,
@@ -423,32 +532,12 @@ async fn fill_shadow<T: CommentEdits>(
     Ok(())
 }
 
-/// The number of the artefact `link` names, when it is exactly
-/// `https://github.com/{repository}/issues/{issue}/artifacts/{number}`, the host and repository
-/// in any ASCII case.
-fn artifact_number(link: &str, repository: &str, issue: &IssueNumber) -> Option<u64> {
-    // GitHub takes owner and repository names in any case, so that part is compared ignoring
-    // ASCII case; the issue and artefact numbers are compared as written.
-    let repo = format!("https://github.com/{repository}/issues/");
-    let rest = link
-        .get(..repo.len())
-        .filter(|head| head.eq_ignore_ascii_case(&repo))
-        .and_then(|_| link.get(repo.len()..))?;
-    let number = rest.strip_prefix(&format!("{}/artifacts/", issue.0))?;
-    let digits = !number.is_empty() && number.bytes().all(|c| c.is_ascii_digit());
-    if !digits || number.starts_with('0') {
-        return None;
-    }
-    number.parse().ok()
-}
-
-/// Step 5: the maintainer's decision written into the `Plan approval decision` artefact at
-/// `link`, unless it holds one already.
+/// Step 6: the maintainer's decision written into the `Plan approval decision` artefact the
+/// record's `decision` entry numbers, unless it holds one already. The artefact is read once, for
+/// the edit, and never checked against its entry.
 async fn write_artifact<T>(
     tracker: &T,
-    settings: &Settings,
     issue: &IssueNumber,
-    link: &str,
     judged: Decision,
     decided: &Decided<'_>,
     effects: &mut Effects,
@@ -463,9 +552,10 @@ where
         });
         return Ok(());
     };
-    let Some(number) = artifact_number(link, &settings.repository, issue) else {
+    let Some(number) = decided.decision else {
         effects.failures.push(format!(
-            "decision link {link} is not an artefact of this issue"
+            "record {} lists no decision artefact",
+            decided.record_url
         ));
         return Ok(());
     };
@@ -502,33 +592,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_this_issues_artefacts_are_taken() {
-        let issue = IssueNumber(7);
-        let base = "https://github.com/o/r/issues/7/artifacts/";
-        assert_eq!(artifact_number(&format!("{base}3"), "o/r", &issue), Some(3));
-        assert_eq!(
-            artifact_number("https://github.com/O/R/issues/7/artifacts/3", "o/r", &issue),
-            Some(3)
-        );
-        assert_eq!(
-            artifact_number("https://GitHub.com/o/R/issues/7/artifacts/4", "O/r", &issue),
-            Some(4)
-        );
-        for link in [
-            format!("{base}03"),
-            base.to_owned(),
-            format!("{base}3/"),
-            format!("{base}3#x"),
-            "https://github.com/o/r/issues/8/artifacts/3".to_owned(),
-            "https://github.com/o/other/issues/7/artifacts/3".to_owned(),
-            "https://github.com/O/R/issues/7/Artifacts/3".to_owned(),
-            "https://github.com/o/r/issues/7/artifacts/3x".to_owned(),
-        ] {
-            assert_eq!(artifact_number(&link, "o/r", &issue), None, "{link}");
-        }
-    }
 
     #[test]
     fn every_reject_sets_none() {
