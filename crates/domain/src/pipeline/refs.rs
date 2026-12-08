@@ -206,20 +206,20 @@ string_form!(
 );
 
 /// A pack reference's owner and pack word: `[a-z0-9][a-z0-9._-]*`.
-const PACK_WORD: Grammar = Grammar(&[Part::Word {
+pub(super) const PACK_WORD: Grammar = Grammar(&[Part::Word {
     first: Chars::alnum(""),
     rest: Chars::alnum("._-"),
 }]);
 
 /// One path segment: anything but `/` and `\`, and never `.` or `..`.
-const SEGMENT: &str = r"([^/\\.][^/\\]*|\.[^/\\.][^/\\]*|\.\.[^/\\]+)";
+pub(super) const SEGMENT: &str = r"([^/\\.][^/\\]*|\.[^/\\.][^/\\]*|\.\.[^/\\]+)";
 
 /// The first segment of a local reference, which also never starts with `@`.
 const FIRST_LOCAL_SEGMENT: &str = r"([^/\\.@][^/\\]*|\.[^/\\.][^/\\]*|\.\.[^/\\]+)";
 
 /// Checks a relative path: one or more non-empty `/` segments, none of them `.` or `..`, with no
 /// backslash.
-fn check_path(form: &'static str, whole: &str, path: &str) -> Result<(), FormError> {
+pub(super) fn check_path(form: &'static str, whole: &str, path: &str) -> Result<(), FormError> {
     if path.contains('\\') {
         return Err(FormError::new(form, whole, "a path holds no `\\`"));
     }

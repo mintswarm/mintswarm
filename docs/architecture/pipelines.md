@@ -39,6 +39,30 @@ The document has these parts:
   - an agent, under `agents`, takes `model`, `effort` and `harness`, each a string, and `fragments`, a list of file references ([References](#references)), empty when absent;
   - a custom kind, under `artefacts`, takes `format`, `markdown` or `html` and `markdown` when absent, and `template` and `instructions`, each a file reference.
 
+- **Imports.** A document imports a pipeline pack under `imports`, a list of `{ pack, from, tag }` entries, each key required:
+  - `pack` is the pipeline pack, `"@<owner>/<pack>"`, the first two segments of its pack references;
+  - `from` is its repository, a URL starting with `https://`, `git+https://` or `git+ssh://`;
+  - `tag` is the release it is pinned to, `<pack>/vX.Y.Z`, each part a decimal integer without a leading zero.
+
+  ```yaml
+  imports:
+    - { pack: "@mintswarm/pipeline", from: "git+https://github.com/mintswarm/pipelines", tag: "pipeline/v0.1.0" }
+  ```
+
+- **`pack.yaml`.** A pipeline pack holds a `pack.yaml` at its root, with `name`, `version` and `format` required:
+  - `name` is the pack's own word, the second segment of `@<owner>/<pack>`;
+  - `version` is its release, `X.Y.Z`;
+  - `format` is the format version, `1`;
+  - `documents` lists its definitions documents and `files` its other files, such as fragments and templates. Each is a path inside the pack, with non-empty segments, none of them `.` or `..`, and each list is empty when absent.
+
+  ```yaml
+  name: pipeline
+  version: 0.1.0
+  format: 1
+  documents: [definitions.yaml]
+  files: [agents/analyse.md, templates/plan.md]
+  ```
+
 - **One namespace.** Named entries (agents, actions, kinds and pipelines) share one namespace with the imported pipeline packs. A project entry with the same name as a pipeline pack's entry replaces it whole, and every pipeline pack call site that calls that name then calls the project's entry. A replaced entry is still type-checked at every call site that uses it: an override that changes a signature fails at load, and the error names the call sites.
 
 - **Names.** A name matches `[a-z][a-z0-9_]*` and is none of `true`, `false` and `null`, which the YAML reader turns into a boolean or a null as a value. The rule covers agents, actions, kinds, pipelines, call sites, `as:` names, outcomes, parameters, inputs and outputs. A name therefore never holds `:`, `/`, `.`, `@`, `$`, `{` or `}`.
@@ -1015,7 +1039,7 @@ external_pr:                           # planned (#1418)
 
 The checker is planned, with the language:
 
-- **Placement.** The language's types and its loader live in `domain::pipeline`, in [`crates/domain/src/pipeline/`](../../crates/domain/src/pipeline/). The action-level types are built there: the checked scalar forms, agents, custom kinds, actions, call sites, chains, `rounds` entries and timeouts. The document-level types (pipelines, triggers, imports and the root document) and the schemas are planned ([#1275](https://github.com/mintswarm/mintswarm/issues/1275)). The serde types are the schema source, and `cargo xtask schemas` generates the schemas into `api/schemas/pipeline/v1/`, which the `schemas-drift` gate keeps equal to the types.
+- **Placement.** The language's types and its loader live in `domain::pipeline`, in [`crates/domain/src/pipeline/`](../../crates/domain/src/pipeline/). The types are built there: the checked scalar forms, agents, custom kinds, actions, call sites, chains, `rounds` entries and timeouts, and at the document level the root document, pipelines, triggers, import entries and `pack.yaml`. The serde types are the schema source: `cargo xtask schemas` generates the `definitions` schema (the root document) and the `pipeline-pack` schema (`pack.yaml`) into [`api/schemas/pipeline/v1/`](../../api/schemas/pipeline/v1/), and the `schemas-drift` gate keeps them equal to the types.
 - **The command line.** The checker is a `mintswarm-runner tool` subcommand, beside `tool check otlp-boundary`:
 
   ```text

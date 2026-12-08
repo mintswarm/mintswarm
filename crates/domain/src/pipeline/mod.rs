@@ -1,5 +1,6 @@
-//! The pipeline definition language's action-level types: checked scalar forms, agents, custom
-//! kinds, actions, call sites, chains, `rounds` entries and timeouts.
+//! The pipeline definition language's types: checked scalar forms, agents, custom kinds,
+//! actions, call sites, chains, `rounds` entries and timeouts, and at the document level the root
+//! document, pipelines, triggers, import entries and a pipeline pack's `pack.yaml`.
 //!
 //! `docs/architecture/pipelines.md` fixes the spelling these types parse. Every scalar form is a
 //! checked newtype that refuses a malformed string, every structural type refuses unknown keys,
@@ -100,9 +101,11 @@ macro_rules! string_form {
 pub mod action;
 pub mod agent;
 pub mod call;
+pub mod document;
 pub mod interpolation;
 pub mod refs;
 pub mod scalar;
+pub mod trigger;
 
 pub use action::{
     Action, ActionImpl, InputDecl, Kinds, OutcomeMap, OutputDecl, ParamDecl, StatusKey, StatusMap,
@@ -110,12 +113,21 @@ pub use action::{
 };
 pub use agent::{Agent, CustomKind, KindFormat};
 pub use call::{CallSite, Chain, ChainEntry, RESERVED, Reset, RoundsEntry, TimeoutStep};
+pub use document::{
+    Actions, Document, Import, PackManifest, PackName, PackPath, PackUrl, PackWord, Pipeline,
+    SemVer, Tag, Version,
+};
 pub use interpolation::{Interpolated, PlaceholderRef, Segment};
 pub use refs::{
     ArtefactRef, CallPath, CrossRunRef, FileRef, InputBinding, LocalRef, PackRef, ParamRef,
     ParamValue, Provider, SequenceInput,
 };
 pub use scalar::{Duration, DurationUnit, ExitCode, ExitCodes, Name, Outcome, name_core};
+pub use trigger::{
+    Author, Authors, CancelOn, CommentEvent, CommentIssue, CommentKind, CommentPr, CommentSubject,
+    CommentTrigger, Concurrency, ConcurrencyPer, IssueTrigger, Limit, LimitPer, NonEmptyString,
+    PrEvent, PrSource, PrState, PrTrigger, Sender, Trigger, TriggerOn, Trust,
+};
 
 #[cfg(test)]
 mod tests;
