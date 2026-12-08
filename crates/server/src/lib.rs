@@ -10,7 +10,10 @@
 //! and `release` subcommands do. [`pr`] reads a pull request's PR snapshot, [`label`] adds a
 //! label with the re-add rule or removes one, and [`check_run`] sets a check run on a pull
 //! request's head, each as the keeper, which the `pr snapshot`, `label add|remove` and
-//! `check-run` subcommands do. [`reclassify`] re-types a split implementation issue as a plan,
+//! `check-run` subcommands do; [`pr`] also closes and reopens a pull request, which `pr
+//! close|reopen` do. [`workflow_runs`] approves a pull request's workflow runs that wait on a
+//! head, and [`review`] posts one review by the keeper's posting rule, as the keeper, which the
+//! `workflow-runs approve` and `review post` subcommands do. [`reclassify`] re-types a split implementation issue as a plan,
 //! and checks that a parent is a plan or a design issue, as the keeper, which the `reclassify
 //! split` and `reclassify check-parent` subcommands do. [`setup`] fills in a project setup file's settings location
 //! and writes the default repository settings documents, offline, which the `project setup
