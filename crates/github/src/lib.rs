@@ -61,13 +61,17 @@
 //! a message. An approval or a dismissal whose repeat GitHub refuses after an attempt that may
 //! have landed reads the run or the review once to tell whether it is done.
 //!
-//! For a pull request's licence check, five clients each declare their own `permissions()`.
+//! For a pull request's licence check, six clients each declare their own `permissions()`.
+//! [`PullRequestReads`] reads the pull request as
+//! [`PullRequestData`](mintswarm_domain::data_kinds::PullRequestData), and its comments, with
+//! their edit histories, as [`PrComment`](mintswarm_domain::cla::PrComment)s.
 //! [`PullCommitReads`] reads a pull request's commits, up to GitHub's [`MAX_PR_COMMITS`], with
 //! each author's and committer's account, name and e-mail, the whole message and the
 //! verification flag, and says when GitHub's list was cut. [`LabelEventReads`] reads its
 //! timeline's `labeled` and `unlabeled` events in order, with their actor and App.
 //! [`EditHistoryReads`] reads the edit history of its body or of a comment on it through
-//! read-only GraphQL queries, as [`EditHistory`]: each edit's editor and time, whether the
+//! read-only GraphQL queries, as
+//! [`EditHistory`](mintswarm_domain::cla::EditHistory): each edit's editor and time, whether the
 //! history is complete, and the last editor, last edit time and creation time.
 //! [`MembershipReads`] tells a member of the repository's owner from an external login, never
 //! external for a bot, with the permissions its owner's kind needs. [`CheckRunWrites`] creates a
@@ -130,6 +134,7 @@ mod limit;
 mod membership;
 mod merges;
 mod pull_commits;
+mod pull_request;
 mod pull_state;
 mod pull_writes;
 mod pulls;
@@ -155,29 +160,28 @@ pub use catalogue::GitHubFieldCatalogue;
 pub use check_runs::{
     CheckRunError, CheckRunOutcome, CheckRunState, CheckRunWrite, CheckRunWrites, MAX_SUMMARY_CHARS,
 };
-pub use comments::{CommentClient, CommentError, PROBE_MARGIN};
+pub use comments::{CommentClient, CommentError, PROBE_MARGIN, normalised_body};
 pub use config::{AppConfig, ConfigError, KeyStore};
 pub use corpus_reads::{
     CorpusComment, CorpusCommentList, CorpusItem, CorpusItemList, CorpusItemRead, CorpusPage,
     CorpusPull, corpus_comments_of,
 };
-pub use edit_history::{ContentEdit, EditHistory, EditHistoryReads};
+pub use edit_history::EditHistoryReads;
 pub use fields::{FieldClient, FieldPass};
 pub use git_data::{EMPTY_TREE, GitDataError, GitDataWrites};
 pub use identity::{BEE_CONFIG_VAR, BotIdentity, BotIdentityError, valid_slug};
 pub use installations::{UserInstallation, UserInstallationReads};
 pub use jwt::{JWT_BACKDATE_SECS, JWT_LIFETIME_SECS, JwtError, app_jwt};
 pub use key_store::{DEFAULT_TIMEOUT, KeyStoreEnv, KeyStoreError, Tools, read_key};
-pub use label_events::{LabelEvent, LabelEventKind, LabelEventReads};
+pub use label_events::LabelEventReads;
 pub use labels::LabelWrites;
 pub use limit::{CONTENT_PER_HOUR, CONTENT_PER_MINUTE, ContentLimiter};
 pub use membership::{Membership, MembershipReads};
 pub use merges::{MergeClient, MergeError};
 pub use mintswarm_domain::retry::{Exhausted, Failure, RetryPolicy};
 pub use mintswarm_domain::tracker::{KindSource, Kinds};
-pub use pull_commits::{
-    Account, CommitIdentity, MAX_PR_COMMITS, PullCommit, PullCommitReads, PullCommits,
-};
+pub use pull_commits::{MAX_PR_COMMITS, PullCommitReads, PullCommits};
+pub use pull_request::PullRequestReads;
 pub use pull_state::{PullStateWrites, ReopenOutcome};
 pub use pull_writes::{OpenedPull, PullWriteError, PullWrites};
 pub use pulls::{PullState, PullSummary};

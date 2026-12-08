@@ -199,7 +199,7 @@ stdout carries the token and a newline, nothing else, so callers capture it into
 ## Posting a comment as the keeper
 
 ```sh
-mintswarm-server comment --repo OWNER/NAME --issue N --body-file PATH [--marker steer]
+mintswarm-server comment --repo OWNER/NAME --issue N --body-file PATH [--marker steer] [--key KEY] [--external]
 ```
 
 `comment` posts the body file's text as one comment on an issue or a pull request as the keeper, the control plane's App, and prints the comment's URL.
@@ -208,6 +208,8 @@ mintswarm-server comment --repo OWNER/NAME --issue N --body-file PATH [--marker 
 - `--issue N`: the issue's number, 1 or more. A pull request's comments are its issue's, so a PR number is passed as `--issue`.
 - `--body-file PATH`: the comment's body, UTF-8 and not blank, posted as it is.
 - `--marker steer`: opens the body with the line `<!-- mintswarm: steer -->` and a newline, unless the body's first line, trimmed, already is it, so the line is never doubled. Approval records already carry their own marker lines and are posted without `--marker`.
+- `--key KEY`: opens the body with the line `<!-- mintswarm: KEY -->` and a newline, unless the body's first line, trimmed, already is it, and edits the keeper's newest comment holding that line in place. When that comment's body equals the one sent (CRLF read as LF, trailing whitespace trimmed), nothing is written; when the keeper has no such comment, one is posted as below. The URL printed is the edited, unchanged or posted comment's.
+- `--external`: the comment is a keeper post on an external pull request, under the marker guard: a body holding a line, trimmed, that opens `<!-- mintswarm:` and is not the key's marker is refused with exit 2 before any request. Without `--key` no marker line is allowed, so `--marker steer` with `--external` is refused. Without `--external`, the body is posted as before, whatever marker lines it holds.
 
 The keeper's App config is the file `MSW_KEEPER_CONFIG` names, or `~/.config/mintswarm/keeper-app.json`. It is checked in this order, and the first refusal wins: it is the bee's file (`MSW_APP_CONFIG` or `~/.config/mintswarm/bee-app.json`); it is missing or does not load; it has no usable slug; it has the bee's slug; it has the bee's app id, then the bee's client id. The token is minted in process from that config, with `issues` and `pull_requests` write and `metadata` read for this repository only; an inherited `MSW_TOKEN` is never read.
 
@@ -216,10 +218,66 @@ A body with a key line, such as a decision record's `<!-- mintswarm: answer <id>
 stdout carries the comment's URL and a newline, nothing else. Neither the token, the App JWT nor any part of the private key appears on stdout or stderr. Exit codes:
 
 - `0`: the comment was posted, and its URL is on stdout.
-- `2`: refused before GitHub is reached: a bad argument, a body file that cannot be read, is not UTF-8 or is blank, an unusable environment, a keeper config refused as above, a key that cannot be read, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server comment: ` line on stderr says why.
+- `2`: refused before GitHub is reached: a bad argument, a body file that cannot be read, is not UTF-8 or is blank, a body the marker guard refuses under `--external`, an unusable environment, a keeper config refused as above, a key that cannot be read, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server comment: ` line on stderr says why.
 - `1`: a failure while reaching GitHub or answered by it, such as a request whose retries ran out or an error status, or an attempt that may have landed and could not be confirmed. Nothing is on stdout, and one `mintswarm-server comment: ` line on stderr says why.
 
 Two exit-1 lines say the comment was posted and give its URL. A comment by another login than the keeper's means the config's slug does not match the App that posted it, so the config needs fixing. A URL that could not be written to stdout means only the output was lost. Do not post the comment again after either.
+
+## Reading a PR snapshot as the keeper
+
+```sh
+mintswarm-server pr snapshot --repo OWNER/NAME PR
+```
+
+`pr snapshot` reads pull request `PR` as the keeper and prints its PR snapshot, the CLA check's input, as one JSON document and a newline: the pull request in the `pull_request` shape, its commits (at most 250) with their count and whether the list was cut, the edit history of its description, its comments with their edit histories, and its timeline label events. The snapshot carries no membership.
+
+- `--repo OWNER/NAME`: the repository.
+- `PR`: the pull request's number, 1 or more.
+
+The keeper's App config is checked as `comment` checks it. The token is minted in process with `pull_requests`, `issues` and `metadata` read for this repository only; an inherited `MSW_TOKEN` is never read. Exit codes:
+
+- `0`: the snapshot is on stdout.
+- `2`: refused before GitHub is reached: a bad argument, an unusable environment, a keeper config refused as for `comment`, a key that cannot be read, or an HTTP client or runtime that cannot start. One `mintswarm-server pr snapshot: ` line on stderr says why.
+- `1`: a failure while reaching GitHub or answered by it, or a snapshot that could not be written to stdout. One `mintswarm-server pr snapshot: ` line on stderr says why.
+
+## Adding and removing a label as the keeper
+
+```sh
+mintswarm-server label add --repo OWNER/NAME N LABEL
+mintswarm-server label remove --repo OWNER/NAME N LABEL
+```
+
+`label add` adds `LABEL` to issue or pull request `N` as the keeper, with the re-add rule. A label the item does not carry is added. A label whose newest `labeled` event the keeper's bot login made (compared ASCII case-insensitively) is left as it is, and nothing is written. A label another sender added last is removed and added again, so its newest `labeled` event is the keeper's. `label remove` removes `LABEL`, and writes nothing when the item does not carry it. Label names are compared without regard to case. Neither prints anything.
+
+- `--repo OWNER/NAME`: the repository.
+- `N`: the issue's or pull request's number, 1 or more.
+- `LABEL`: the label's name.
+
+The keeper's App config is checked as `comment` checks it. The token is minted in process with `issues` write, and for `label add` `pull_requests` and `issues` read, with `metadata` read, for this repository only. Exit codes:
+
+- `0`: done.
+- `2`: refused before GitHub is reached, as for `pr snapshot`. One `mintswarm-server label add: ` or `label remove: ` line on stderr says why.
+- `1`: a failure while reaching GitHub or answered by it. One line on stderr says why.
+
+## Setting a check run as the keeper
+
+```sh
+mintswarm-server check-run --repo OWNER/NAME PR --name NAME --state STATE --summary-file PATH
+```
+
+`check-run` sets the keeper App's check run `NAME` on pull request `PR`'s current head, as GitHub's read of the pull request gives it, to `STATE`, with a fixed title per state and the summary file's text. A run that already holds the name, head, state, title and summary is left as it is, and nothing is written. It prints nothing.
+
+- `--repo OWNER/NAME`: the repository.
+- `PR`: the pull request's number, 1 or more.
+- `--name NAME`: the check run's name.
+- `--state STATE`: one of `in_progress`, `success`, `failure`, `action_required`, `neutral` and `skipped`.
+- `--summary-file PATH`: the run's summary, UTF-8.
+
+The summary is under the marker guard: a line, trimmed, that opens `<!-- mintswarm:` is refused, as is a summary longer than GitHub's 65,535 characters, both before any request. The keeper's App config is checked as `comment` checks it. The token is minted in process with `checks` write and `pull_requests` and `metadata` read for this repository only; the keeper installation must have accepted `checks` write. Exit codes:
+
+- `0`: done.
+- `2`: refused before GitHub is reached: a bad argument, a summary file that cannot be read or is not UTF-8, a summary the marker guard refuses or one too long, or a refusal as for `pr snapshot`. One `mintswarm-server check-run: ` line on stderr says why.
+- `1`: a failure while reaching GitHub or answered by it. One `mintswarm-server check-run: ` line on stderr says why.
 
 ## Assigning and releasing an issue's owner as the keeper
 

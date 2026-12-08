@@ -2,6 +2,11 @@
 //! pull request, as the keeper, with a token minted in process, and prints the comment's URL on
 //! stdout. The keeper's App config is refused when it is missing, has no usable slug, or is the
 //! bee's, and an inherited `MSW_TOKEN` is never read.
+//!
+//! With `--key KEY` the keeper's comment carrying `<!-- mintswarm: KEY -->` is edited in place,
+//! or left when its body is equal, or posted when there is none; with `--external` the marker
+//! guard refuses a body holding any other `<!-- mintswarm:` line before any request. Both go
+//! through [`KeeperClient::post_pr_comment`]; without either, the body is posted as before.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -47,6 +52,11 @@ pub struct Request {
     pub body_file: PathBuf,
     /// The marker line that opens the body, if any.
     pub marker: Option<Marker>,
+    /// The key whose marker line opens the body and finds the keeper's comment to edit, if any.
+    pub key: Option<String>,
+    /// Whether the comment is a keeper post on an external pull request, under the marker
+    /// guard.
+    pub external: bool,
 }
 
 /// Why `comment` printed no URL.
@@ -126,14 +136,27 @@ async fn post(
         None => body,
     };
     let keeper = KeeperClient::new(owner, repo, source, lookup, key_env)?;
-    let comment = keeper
-        .post_comment(IssueNumber(request.issue), &body)
-        .await?;
-    let line = format!("{}\n", comment.url);
+    let url = if request.key.is_some() || request.external {
+        keeper
+            .post_pr_comment(
+                IssueNumber(request.issue),
+                &body,
+                request.key.as_deref(),
+                request.external,
+            )
+            .await?
+            .url
+    } else {
+        keeper
+            .post_comment(IssueNumber(request.issue), &body)
+            .await?
+            .url
+    };
+    let line = format!("{url}\n");
     stdout
         .write_all(line.as_bytes())
         .and_then(|()| stdout.flush())
-        .map_err(|_| CommentCommandError::Write { url: comment.url })
+        .map_err(|_| CommentCommandError::Write { url })
 }
 
 /// The text of the body file at `path`, refused when it cannot be read, is not UTF-8 or is

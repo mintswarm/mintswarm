@@ -799,7 +799,7 @@ fn no_head_with_a_setup_file_and_a_config_staged_runs_no_formatter() {
 }
 
 #[test]
-fn an_out_of_tree_settings_location_exits_2_and_commits_nothing() {
+fn an_out_of_tree_settings_location_is_not_read() {
     let f = Fixture::new();
     f.write(
         SETUP_FILE,
@@ -810,12 +810,151 @@ fn an_out_of_tree_settings_location_exits_2_and_commits_nothing() {
     );
     f.git(&["add", SETUP_FILE]);
     f.git(&["commit", "-q", "-m", "settings elsewhere"]);
-    let head = f.head();
     f.write("y.fmt", "lower\n");
+    exits(&f.tool(&["-m", "x", "--", "y.fmt"]), 0);
+    assert_eq!(f.committed("y.fmt"), "LOWER\n");
+}
+
+/// A block under `pipeline` that the runner's config schema does not know.
+const UNKNOWN_BLOCK: &str = "  no-such-block:\n    x: 1\n";
+
+/// A `pipeline` holding only `upper` on `**/*.fmt` and the unknown block.
+fn upper_only(f: &Fixture) -> String {
+    format!(
+        "pipeline:\n  gates:\n    format:\n      \
+         - name: upper\n        command: \"sh {}/upper.sh\"\n        paths: [\"**/*.fmt\"]\n        \
+         gate: check\n{UNKNOWN_BLOCK}",
+        f.dir().display()
+    )
+}
+
+/// The stub config with its second entry, `upper`, missing its `command`.
+fn without_upper_command(f: &Fixture) -> String {
+    let config = f.config();
+    let command = format!("        command: \"sh {}/upper.sh\"\n", f.dir().display());
+    assert!(config.contains(&command));
+    config.replace(&command, "")
+}
+
+/// Commits `text` as `.mintswarm/config.yaml`.
+fn commit_config(f: &Fixture, text: &str) {
+    f.write(".mintswarm/config.yaml", text);
+    f.git(&["add", ".mintswarm/config.yaml"]);
+    f.git(&["commit", "-q", "-m", "config"]);
+}
+
+/// `text` written beside the repository as `name`, its path as an argument.
+fn given(f: &Fixture, name: &str, text: &str) -> String {
+    let path = f.dir().join(name);
+    fs::write(&path, text).expect("the config given");
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn an_unknown_key_at_head_outside_the_formatters_still_formats() {
+    let f = Fixture::new();
+    commit_config(&f, &format!("{}{UNKNOWN_BLOCK}", f.config()));
+    f.write("u.fmt", "lower\n");
+    let output = f.tool(&["-m", "x", "--", "u.fmt"]);
+    exits(&output, 0);
+    assert_eq!(f.committed("u.fmt"), "LOWER\n");
+    assert!(stderr(&output).contains("commit: running upper"));
+}
+
+#[test]
+fn an_unknown_key_in_the_config_given_still_formats() {
+    let f = Fixture::new();
+    let config = given(&f, "other.yaml", &format!("{}{UNKNOWN_BLOCK}", f.config()));
+    f.write("u.fmt", "lower\n");
+    let output = f.tool(&["--config", &config, "-m", "x", "--", "u.fmt"]);
+    exits(&output, 0);
+    assert_eq!(f.committed("u.fmt"), "LOWER\n");
+    assert!(stderr(&output).contains("commit: running upper"));
+}
+
+#[test]
+fn the_repository_document_under_definitions_is_read() {
+    let f = Fixture::new();
+    f.git(&["rm", "-q", ".mintswarm/config.yaml"]);
+    f.write(".mintswarm/definitions.yaml", "{}\n");
+    f.write(
+        ".mintswarm/repositories/acme--widgets.yaml",
+        &upper_only(&f),
+    );
+    f.git(&["add", ".mintswarm"]);
+    f.git(&["commit", "-q", "-m", "documents"]);
+    f.write("u.fmt", "lower\n");
+    let output = f.tool(&["-m", "x", "--", "u.fmt"]);
+    exits(&output, 0);
+    assert_eq!(f.committed("u.fmt"), "LOWER\n");
+    assert!(stderr(&output).contains("commit: running upper"));
+}
+
+#[test]
+fn definitions_without_the_repository_document_exits_2() {
+    let f = Fixture::new();
+    f.git(&["rm", "-q", ".mintswarm/config.yaml"]);
+    f.write(".mintswarm/definitions.yaml", "{}\n");
+    f.git(&["add", ".mintswarm/definitions.yaml"]);
+    f.git(&["commit", "-q", "-m", "definitions alone"]);
+    let head = f.head();
+    f.write("u.fmt", "lower\n");
     refused(
-        &f.tool(&["-m", "x", "--", "y.fmt"]),
+        &f.tool(&["-m", "x", "--", "u.fmt"]),
         2,
         "unusable config at HEAD",
+    );
+    assert_eq!(f.head(), head);
+}
+
+#[test]
+fn a_malformed_entry_at_head_exits_2_naming_it() {
+    let f = Fixture::new();
+    commit_config(&f, &without_upper_command(&f));
+    let head = f.head();
+    f.write("u.fmt", "lower\n");
+    let output = f.tool(&["-m", "x", "--", "u.fmt"]);
+    refused(&output, 2, "unusable config at HEAD");
+    assert!(stderr(&output).contains("pipeline.gates.format[1]"));
+    assert_eq!(f.head(), head);
+}
+
+#[test]
+fn a_malformed_entry_in_the_config_given_exits_2_naming_it() {
+    let f = Fixture::new();
+    let config = given(&f, "other.yaml", &without_upper_command(&f));
+    let head = f.head();
+    f.write("u.fmt", "lower\n");
+    let output = f.tool(&["--config", &config, "-m", "x", "--", "u.fmt"]);
+    refused(&output, 2, "unusable config");
+    assert!(stderr(&output).contains("pipeline.gates.format[1]"));
+    assert_eq!(f.head(), head);
+}
+
+#[test]
+fn a_pipeline_that_is_not_a_mapping_exits_2() {
+    let f = Fixture::new();
+    commit_config(&f, "pipeline: [a]\n");
+    let head = f.head();
+    f.write("u.fmt", "lower\n");
+    refused(
+        &f.tool(&["-m", "x", "--", "u.fmt"]),
+        2,
+        "unusable config at HEAD",
+    );
+    assert_eq!(f.head(), head);
+}
+
+#[test]
+fn a_config_given_that_does_not_parse_exits_2() {
+    let f = Fixture::new();
+    let config = given(&f, "other.yaml", "pipeline: [\n");
+    let head = f.head();
+    f.write("u.fmt", "lower\n");
+    refused(
+        &f.tool(&["--config", &config, "-m", "x", "--", "u.fmt"]),
+        2,
+        "unusable config",
     );
     assert_eq!(f.head(), head);
 }

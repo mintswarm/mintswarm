@@ -25,18 +25,24 @@
 //! 4. An unmerged path, then a staged path that also has unstaged changes, is refused, naming
 //!    each path and committing nothing. The staged set is every path the index adds or modifies
 //!    against `HEAD`, or every staged path before the first commit; deletions are not part of it.
-//! 5. When the staged set is not empty, the formatters come from `pipeline.gates.format` in the
-//!    project config at `HEAD`, or in PATH with `--config`, parsed alone through
-//!    [`load_repo_config`]. The project config is the checkout's repository's view: the record
-//!    from the setup file in the checkout, and the documents read at `HEAD` through the git
-//!    location reader. Without `HEAD`, without a setup file, or without a definitions document
-//!    or the config file that stands in for it, no formatter runs. Every other load failure
-//!    exits 2 with `unusable config at HEAD: …`, so the hook refuses every commit while it
-//!    lasts. Among them: a setup file that cannot be read or is not a valid project record; a
-//!    record whose definitions location is not in the tree of a code repository's work branch;
-//!    and a settings location the git location reader refuses as out of repository, on another
-//!    ref or in another repository, until out-of-tree locations can be read. Those with a
-//!    `paths` glob ([`Glob`]) that matches a staged path are selected, in declaration order.
+//! 5. When the staged set is not empty, the formatters come from `pipeline.gates.format` of the
+//!    one document that homes it, checked alone ([`load_formatters`], or [`document_formatters`]
+//!    with `--config`): no key outside that subtree is read or checked, and an entry's `gate` is
+//!    not matched against `pipeline.gates.run`. At `HEAD`, the record comes from the setup file
+//!    in the checkout and the document is read through the git location reader at the
+//!    definitions location: `repositories/<repo-key>.yaml` of the checkout's repository beside a
+//!    `definitions.yaml`, or else `config.yaml`; with `--config`, PATH itself is that document.
+//!    Without `HEAD`, without a setup file, or without a definitions document or the config file
+//!    that stands in for it, and for a null document (`~` or `null`), at `HEAD` or given by path,
+//!    no formatter runs. An empty document, one with no YAML in it, is refused, at `HEAD` and
+//!    given by path alike: only a null document reads as no formatters. Every other failure exits 2 with `unusable config at HEAD: …`, or
+//!    `unusable config: …` for PATH, so the hook refuses every commit while it lasts. Among them:
+//!    a setup file that cannot be read or is not a valid project record; a record whose
+//!    definitions location is not in the tree of a code repository's work branch; a
+//!    `definitions.yaml` without the repository's document; and a document that does not parse,
+//!    or whose `pipeline`, `pipeline.gates` or `pipeline.gates.format` entry is malformed, the
+//!    error naming its key path. Those with a `paths` glob ([`Glob`]) that matches a staged path
+//!    are selected, in declaration order.
 //! 6. Only when a formatter is selected, the tool records every non-ignored work-tree path
 //!    outside the staged set, runs each selected command with `sh -c` at the top of the work tree,
 //!    its stdout on stderr, then puts back every recorded file or link a formatter changed or
@@ -68,14 +74,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use mintswarm_config::{
-    DocumentKind, Formatter, LocationKind, ProjectConfigError, load_repo_config,
+    DocumentKind, Formatter, LocationKind, ProjectConfigError, document_formatters, load_formatters,
 };
 use mintswarm_github::{BEE_CONFIG_VAR, BotIdentity};
 use mintswarm_rules::glob::Glob;
 use sha2::{Digest, Sha256};
 
-use super::project_setup::{self, LoadError, SetupError};
-use crate::exec::git::GitStore;
+use super::project_setup::{self, SetupError};
+use super::tracker::runtime;
+use crate::exec::git::{GitLocationReader, GitStore};
 
 /// The usage line.
 pub const USAGE: &str = "usage: mintswarm-runner tool commit --worktree DIR [-m MSG]... [--config PATH] [--hook] [-- PATHS...]";
@@ -333,24 +340,20 @@ fn git_path(top: &Path, name: &str) -> Outcome<PathBuf> {
 
 /// The formatters of the config at `config`, or of the project config at `HEAD` without it.
 fn formatters(top: &Path, config: Option<&Path>) -> Outcome<Vec<Formatter>> {
-    let (text, what) = match config {
-        Some(path) => match fs::read(path) {
-            Ok(bytes) => (bytes, path.display().to_string()),
-            Err(err) => return unusable(format!("cannot read {}: {err}", path.display())),
-        },
-        None => return head_formatters(top),
+    let Some(path) = config else {
+        return head_formatters(top);
     };
-    let Ok(text) = String::from_utf8(text) else {
-        return unusable(format!("{what} is not UTF-8"));
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => return unusable(format!("cannot read {}: {err}", path.display())),
     };
-    match load_repo_config(&text) {
-        Ok(config) => Ok(config.formatters().to_vec()),
-        Err(err) => unusable(format!("unusable config {what}: {err}")),
-    }
+    document_formatters(&path.display().to_string(), &bytes)
+        .or_else(|error| unusable(format!("unusable config: {error}")))
 }
 
-/// The formatters of the checkout's repository's view of the project config at `HEAD`; none
-/// without `HEAD`, without a setup file in the checkout, or without a definitions document.
+/// The formatters of the checkout's repository, read at `HEAD` from the one document that homes
+/// `pipeline.gates.format`; none without `HEAD`, without a setup file in the checkout, or without
+/// a definitions document.
 fn head_formatters(top: &Path) -> Outcome<Vec<Formatter>> {
     let at_head = |message: String| unusable(format!("unusable config at HEAD: {message}"));
     let checkout = match GitStore::open_checkout(top) {
@@ -365,26 +368,29 @@ fn head_formatters(top: &Path) -> Outcome<Vec<Formatter>> {
         Err(SetupError::Missing) => return Ok(Vec::new()),
         Err(error) => return at_head(error.to_string()),
     };
-    let config = match project_setup::load_blocking(&checkout.store, &record, head) {
-        Ok(config) => config,
-        Err(LoadError::Config(ProjectConfigError::Missing { document, kind, .. }))
-            if kind == LocationKind::Definitions
-                && document == DocumentKind::Definitions.template() =>
-        {
-            return Ok(Vec::new());
-        }
-        Err(error) => return at_head(error.to_string()),
-    };
     let repository = match project_setup::checkout_repository(&record) {
         Ok(repository) => repository,
         Err(message) => return at_head(message),
     };
-    match config.view(&repository.repo_key) {
-        Some(view) => Ok(view.config().formatters().to_vec()),
-        None => at_head(format!(
-            "the project config has no view of {}",
-            repository.repo_key
-        )),
+    let reader = GitLocationReader::new(&checkout.store, repository);
+    let runtime = match runtime() {
+        Ok(runtime) => runtime,
+        Err(message) => return at_head(message),
+    };
+    match runtime.block_on(load_formatters(
+        &reader,
+        &record,
+        head,
+        &repository.repo_key,
+    )) {
+        Ok(formatters) => Ok(formatters),
+        Err(ProjectConfigError::Missing { document, kind, .. })
+            if kind == LocationKind::Definitions
+                && document == DocumentKind::Definitions.template() =>
+        {
+            Ok(Vec::new())
+        }
+        Err(error) => at_head(error.to_string()),
     }
 }
 

@@ -22,6 +22,7 @@
 //! on a plain issue or on another pull request, or a reply whose errors are all of type
 //! `NOT_FOUND`.
 
+use mintswarm_domain::cla::{ContentEdit, EditHistory};
 use mintswarm_domain::ids::PrNumber;
 use mintswarm_domain::retry::RetryPolicy;
 use mintswarm_domain::tracker::{Login, is_bot};
@@ -45,37 +46,6 @@ fn subject_fields() -> String {
          {{ pageInfo {{ hasNextPage endCursor }} \
          nodes {{ editedAt deletedAt diff editor {{ __typename login }} }} }}"
     )
-}
-
-/// One revision of a body.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ContentEdit {
-    /// Who made it; `None` when GitHub names nobody, as for a deleted account.
-    pub editor: Option<Login>,
-    /// When, as `YYYY-MM-DDTHH:MM:SSZ`.
-    pub edited_at: String,
-    /// Whether the revision was deleted from the history.
-    pub deleted: bool,
-    /// The revision's text, GitHub's `diff`; `None` when GitHub gives none.
-    pub text: Option<String>,
-}
-
-/// The edit history of a pull request's body or a comment.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EditHistory {
-    /// The revisions, oldest first.
-    pub edits: Vec<ContentEdit>,
-    /// Whether every page was read, no revision was deleted and each carries its text.
-    pub complete: bool,
-    /// GitHub's `includesCreatedEdit`: whether the history holds the revision that created the
-    /// body.
-    pub includes_created_edit: bool,
-    /// Who last edited the body, GraphQL's `editor`; `None` for a body never edited.
-    pub last_edited_by: Option<Login>,
-    /// When the body was last edited, as `YYYY-MM-DDTHH:MM:SSZ`; `None` for a body never edited.
-    pub last_edited_at: Option<String>,
-    /// When the subject was created, as `YYYY-MM-DDTHH:MM:SSZ`.
-    pub created_at: String,
 }
 
 /// Whose history is read.

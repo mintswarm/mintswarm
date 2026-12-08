@@ -12,11 +12,14 @@ use mintswarm_core::mint::{MintSource, Role};
 use mintswarm_core::watch::{Retention, WatchError};
 use mintswarm_core::{migrations, plane};
 use mintswarm_domain::tracker::Login;
-use mintswarm_github::{GITHUB_API, KeyStore, KeyStoreEnv, RetryPolicy, Tools};
+use mintswarm_github::{CheckRunState, GITHUB_API, KeyStore, KeyStoreEnv, RetryPolicy, Tools};
 use mintswarm_server::assign::{self, ReasonArg};
 use mintswarm_server::check;
+use mintswarm_server::check_run;
 use mintswarm_server::cla;
 use mintswarm_server::comment;
+use mintswarm_server::label;
+use mintswarm_server::pr;
 use mintswarm_server::reclassify;
 use mintswarm_server::serve::{self, ServeSettings};
 use mintswarm_server::setup;
@@ -56,8 +59,20 @@ enum Command {
     /// MSW_KEEPER_CONFIG names (a missing config, one with no usable slug, and the bee's file,
     /// slug, app id or client id are refused), minting its token in process, and print the
     /// comment's URL: exit 0 with the URL, 2 for a bad argument, an unusable body file or a
-    /// refusal before GitHub is reached, 1 for anything else
+    /// refusal before GitHub is reached, 1 for anything else. With --key, the keeper's comment
+    /// carrying the key's marker is edited in place, or left when its body is equal; with
+    /// --external, a body holding another `<!-- mintswarm:` line is refused with exit 2
     Comment(CommentArgs),
+    /// Read a pull request as the keeper
+    Pr(PrArgs),
+    /// Add or remove a label as the keeper
+    Label(LabelArgs),
+    /// Set the keeper's check run of a name on a pull request's current head, with the config
+    /// MSW_KEEPER_CONFIG names, and print nothing: a run that already holds the name, head, state
+    /// and summary is left as it is. Exit 0 when done, 2 for a bad argument, an unusable summary
+    /// file, a summary holding a `<!-- mintswarm:` line or too long, or a refusal before GitHub
+    /// is reached, 1 for anything else
+    CheckRun(CheckRunArgs),
     /// Assign an issue to its owner for a wait of REASON as the keeper, with the config
     /// MSW_KEEPER_CONFIG names, and print the owner's login: the issue's author, or for a
     /// bot-filed issue the author of the nearest person-filed ancestor. Exit 0 with the login, 2
@@ -436,6 +451,121 @@ struct CommentArgs {
     /// The marker line that opens the body, unless its first line already is it
     #[arg(long, value_enum)]
     marker: Option<MarkerArg>,
+    /// Open the body with `<!-- mintswarm: KEY -->` and edit the keeper's comment carrying it in
+    /// place, writing nothing when its body is equal, or post one when there is none
+    #[arg(long, value_name = "KEY")]
+    key: Option<String>,
+    /// A keeper post on an external pull request: refuse a body holding a `<!-- mintswarm:`
+    /// line other than the key's marker
+    #[arg(long)]
+    external: bool,
+}
+
+/// The `pr` options.
+#[derive(Debug, Args)]
+struct PrArgs {
+    #[command(subcommand)]
+    action: PrAction,
+}
+
+/// The `pr` subcommands.
+#[derive(Debug, Subcommand)]
+enum PrAction {
+    /// Read a pull request's PR snapshot as the keeper, with the config MSW_KEEPER_CONFIG names,
+    /// and print it as one JSON document: exit 0 with the snapshot, 2 for a bad argument or a
+    /// refusal before GitHub is reached, 1 for anything else
+    Snapshot(PrSnapshotArgs),
+}
+
+/// The `pr snapshot` options.
+#[derive(Debug, Args)]
+struct PrSnapshotArgs {
+    /// The repository the pull request is in
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: String,
+    /// The pull request number
+    #[arg(value_name = "PR", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    pr: u64,
+}
+
+/// The `label` options.
+#[derive(Debug, Args)]
+struct LabelArgs {
+    #[command(subcommand)]
+    action: LabelAction,
+}
+
+/// The `label` subcommands.
+#[derive(Debug, Subcommand)]
+enum LabelAction {
+    /// Add a label to an issue or a pull request as the keeper, with the config
+    /// MSW_KEEPER_CONFIG names, and print nothing: a label the keeper added last is left, and
+    /// one another sender added last is removed and added again. Exit 0 when done, 2 for a bad
+    /// argument or a refusal before GitHub is reached, 1 for anything else
+    Add(LabelItemArgs),
+    /// Remove a label from an issue or a pull request as the keeper, with the config
+    /// MSW_KEEPER_CONFIG names, and print nothing: an absent label writes nothing. Exit 0 when
+    /// done, 2 for a bad argument or a refusal before GitHub is reached, 1 for anything else
+    Remove(LabelItemArgs),
+}
+
+/// The `label add` and `label remove` options.
+#[derive(Debug, Args)]
+struct LabelItemArgs {
+    /// The repository the issue or pull request is in
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: String,
+    /// The issue or pull request number
+    #[arg(value_name = "N", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    item: u64,
+    /// The label's name
+    #[arg(value_name = "LABEL")]
+    label: String,
+}
+
+/// The `check-run` options.
+#[derive(Debug, Args)]
+struct CheckRunArgs {
+    /// The repository the pull request is in
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: String,
+    /// The pull request number
+    #[arg(value_name = "PR", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    pr: u64,
+    /// The check run's name
+    #[arg(long, value_name = "NAME")]
+    name: String,
+    /// The state to set the run to
+    #[arg(long, value_enum)]
+    state: StateArg,
+    /// The file holding the run's summary, UTF-8
+    #[arg(long, value_name = "PATH")]
+    summary_file: PathBuf,
+}
+
+/// The states `check-run` can set, in snake case.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+#[value(rename_all = "snake_case")]
+enum StateArg {
+    InProgress,
+    Success,
+    Failure,
+    ActionRequired,
+    Neutral,
+    Skipped,
+}
+
+impl From<StateArg> for CheckRunState {
+    fn from(state: StateArg) -> Self {
+        match state {
+            StateArg::InProgress => Self::InProgress,
+            StateArg::Success => Self::Success,
+            StateArg::Failure => Self::Failure,
+            StateArg::ActionRequired => Self::ActionRequired,
+            StateArg::Neutral => Self::Neutral,
+            StateArg::Skipped => Self::Skipped,
+        }
+    }
 }
 
 /// The `assign` and `release` options.
@@ -599,6 +729,11 @@ fn main() -> ExitCode {
         Command::Check(args) => run_check(args),
         Command::Token(args) => run_token(args),
         Command::Comment(args) => run_comment(args),
+        Command::Pr(PrArgs {
+            action: PrAction::Snapshot(args),
+        }) => run_pr_snapshot(args),
+        Command::Label(LabelArgs { action }) => run_label(action),
+        Command::CheckRun(args) => run_check_run(args),
         Command::Assign(args) => run_assign(assign::Action::Assign, args),
         Command::Release(args) => run_assign(assign::Action::Release, args),
         Command::Project(ProjectArgs {
@@ -758,6 +893,8 @@ fn run_comment(args: CommentArgs) -> ExitCode {
         issue: args.issue,
         body_file: args.body_file,
         marker: args.marker.map(Into::into),
+        key: args.key,
+        external: args.external,
     };
     let source = MintSource {
         api_base: GITHUB_API.to_owned(),
@@ -770,6 +907,93 @@ fn run_comment(args: CommentArgs) -> ExitCode {
         |name| std::env::var_os(name),
         KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    ));
+    ExitCode::from(code)
+}
+
+/// The keeper's source on GitHub's API, with the default retry policy and tools.
+fn keeper_source() -> MintSource {
+    MintSource {
+        api_base: GITHUB_API.to_owned(),
+        retry: RetryPolicy::default(),
+        tools: Tools::default(),
+    }
+}
+
+/// Runs `pr snapshot` against GitHub's API with the process's environment: the snapshot on
+/// stdout and exit 0, or one line on stderr and exit 2 for a refusal before GitHub is reached, 1
+/// for anything else.
+fn run_pr_snapshot(args: PrSnapshotArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server pr snapshot: cannot start the runtime");
+        return ExitCode::from(pr::REFUSED);
+    };
+    let request = pr::Request {
+        repo: args.repo,
+        pr: args.pr,
+    };
+    let code = runtime.block_on(pr::run(
+        &request,
+        &keeper_source(),
+        |name| std::env::var_os(name),
+        KeyStoreEnv::from_process(),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    ));
+    ExitCode::from(code)
+}
+
+/// Runs `label add` or `label remove` against GitHub's API with the process's environment: exit
+/// 0 when done, or one line on stderr and exit 2 for a refusal before GitHub is reached, 1 for
+/// anything else.
+fn run_label(action: LabelAction) -> ExitCode {
+    let (action, args) = match action {
+        LabelAction::Add(args) => (label::Action::Add, args),
+        LabelAction::Remove(args) => (label::Action::Remove, args),
+    };
+    let Ok(runtime) = runtime() else {
+        eprintln!(
+            "mintswarm-server {}: cannot start the runtime",
+            action.name()
+        );
+        return ExitCode::from(label::REFUSED);
+    };
+    let request = label::Request {
+        repo: args.repo,
+        item: args.item,
+        label: args.label,
+    };
+    let code = runtime.block_on(label::run(
+        action,
+        &request,
+        &keeper_source(),
+        |name| std::env::var_os(name),
+        KeyStoreEnv::from_process(),
+        &mut std::io::stderr().lock(),
+    ));
+    ExitCode::from(code)
+}
+
+/// Runs `check-run` against GitHub's API with the process's environment: exit 0 when done, or
+/// one line on stderr and exit 2 for a refusal before GitHub is reached, 1 for anything else.
+fn run_check_run(args: CheckRunArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server check-run: cannot start the runtime");
+        return ExitCode::from(check_run::REFUSED);
+    };
+    let request = check_run::Request {
+        repo: args.repo,
+        pr: args.pr,
+        name: args.name,
+        state: args.state.into(),
+        summary_file: args.summary_file,
+    };
+    let code = runtime.block_on(check_run::run(
+        &request,
+        &keeper_source(),
+        |name| std::env::var_os(name),
+        KeyStoreEnv::from_process(),
         &mut std::io::stderr().lock(),
     ));
     ExitCode::from(code)

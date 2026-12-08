@@ -6,13 +6,13 @@
 
 mod support;
 
+use std::num::NonZeroU64;
 use std::time::Duration;
 
+use mintswarm_domain::cla::{LabelEvent, LabelEventKind};
 use mintswarm_domain::ids::PrNumber;
 use mintswarm_domain::tracker::Login;
-use mintswarm_github::{
-    LabelEvent, LabelEventKind, LabelEventReads, Permissions, ReadError, RetryPolicy, Token,
-};
+use mintswarm_github::{LabelEventReads, Permissions, ReadError, RetryPolicy, Token};
 use serde_json::Value;
 use support::Responder;
 
@@ -49,7 +49,7 @@ fn event(
         actor: actor.map(|login| Login(login.to_owned())),
         app: app.map(str::to_owned),
         created_at: created_at.to_owned(),
-        id,
+        id: NonZeroU64::new(id).unwrap(),
     }
 }
 
@@ -132,7 +132,7 @@ async fn the_timeline_is_read_page_by_page() {
         .read(&token(), PrNumber(7))
         .await
         .unwrap();
-    let ids: Vec<u64> = events.iter().map(|event| event.id).collect();
+    let ids: Vec<u64> = events.iter().map(|event| event.id.get()).collect();
     assert_eq!(ids, [9001, 9002, 9003, 9004]);
     assert_eq!(
         responder.requests()[1].path,

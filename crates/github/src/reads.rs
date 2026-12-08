@@ -21,6 +21,7 @@
 //! [`ReadError::Exhausted`]. After a rate-limited reply that names a wait, the client sends nothing
 //! until that long has passed.
 
+use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -1202,6 +1203,16 @@ pub(crate) fn u64_at(body: &Value, key: &str, endpoint: &str) -> Result<u64, Rea
     body.get(key)
         .and_then(Value::as_u64)
         .ok_or_else(|| unexpected(endpoint))
+}
+
+/// The non-zero id at `key`; a zero, a missing key or another shape is
+/// [`ReadError::Unexpected`].
+pub(crate) fn nonzero_u64_at(
+    body: &Value,
+    key: &str,
+    endpoint: &str,
+) -> Result<NonZeroU64, ReadError> {
+    NonZeroU64::new(u64_at(body, key, endpoint)?).ok_or_else(|| unexpected(endpoint))
 }
 
 /// The count at `total` in the summary object at `summary`, as GitHub's issue body carries

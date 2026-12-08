@@ -14,7 +14,8 @@
 //! checks together, as one disjoint union, never an overlay. Intake trust is checked in
 //! `trust.yaml`, and the actions in `settings.yaml` `actions` and the repository settings
 //! documents, which name App roles. [`load_tracker_mapping`] reads and checks one tracker's
-//! mapping alone.
+//! mapping alone. [`load_formatters`] and [`document_formatters`] are the formatter-only entry
+//! points: they read and check `pipeline.gates.format` of its one home document alone.
 //!
 //! Once every check passes, the loader keeps one [`RepoView`] per code repository: that checked
 //! union, with the mapping of the repository's tracker merged under `tracker` and `tracker.kind`
@@ -57,8 +58,10 @@ use crate::homes::{
     record_text, split, unmapped_text,
 };
 use crate::mapping::is_section_form;
-use crate::schema::{check_intake_trust, check_mapping, check_role_actions, mapping};
-use crate::{Error, IntakeTrust, Path, RepoConfig, RoleActionTable, parse_yaml};
+use crate::schema::{
+    check_format_section, check_intake_trust, check_mapping, check_role_actions, mapping,
+};
+use crate::{Error, Formatter, IntakeTrust, Path, RepoConfig, RoleActionTable, parse_yaml};
 
 /// Reads a file at a commit of a location, without a clone.
 pub trait LocationReader: Send + Sync {
@@ -706,6 +709,41 @@ impl Transitional {
     }
 }
 
+/// How a definitions commit is read.
+enum DefinitionsShape {
+    /// From its documents: `definitions.yaml`, read at `path` with `bytes`, and the repository
+    /// files.
+    Documents { path: String, bytes: Vec<u8> },
+    /// From `config.yaml`, read at `path` with `bytes`.
+    Transitional { path: String, bytes: Vec<u8> },
+}
+
+/// How the definitions commit of `at` is read, the one rule the full load and
+/// [`load_formatters`] follow: from its documents when it holds `definitions.yaml`; from
+/// `config.yaml` when it holds that file alone; and refused with `definitions.yaml` missing when
+/// it holds neither.
+async fn definitions_shape<R: LocationReader>(
+    at: &At<'_, R>,
+) -> Result<DefinitionsShape, ProjectConfigError> {
+    let name = DocumentKind::Definitions.template();
+    let (path, bytes) = at.read(name).await?;
+    if let Some(bytes) = bytes {
+        return Ok(DefinitionsShape::Documents { path, bytes });
+    }
+    let (config_path, config_bytes) = at.read(CONFIG_FILE).await?;
+    let Some(bytes) = config_bytes else {
+        return Err(ProjectConfigError::Missing {
+            document: name.to_owned(),
+            kind: at.kind,
+            path,
+        });
+    };
+    Ok(DefinitionsShape::Transitional {
+        path: config_path,
+        bytes,
+    })
+}
+
 /// Reads `definitions.yaml` and the repository files, from their own files or, when
 /// `definitions.yaml` is absent and `config.yaml` is present, split from `config.yaml` without
 /// slug-to-role pairs, since definitions never hold actions.
@@ -719,34 +757,29 @@ async fn read_definitions<R: LocationReader>(
         .map(|repository| repository_name(&repository.repo_key))
         .collect();
     let project_name = DocumentKind::Definitions.template();
-    let (project_path, project_bytes) = at.read(project_name).await?;
-    if let Some(bytes) = project_bytes {
-        let definitions = Raw {
-            value: parse_document(project_name, &bytes)?,
-            source: at.source(project_name, &project_path, &bytes),
-        };
-        let mut repositories = Vec::with_capacity(names.len());
-        for name in &names {
-            repositories.push(at.required(name).await?);
+    match definitions_shape(at).await? {
+        DefinitionsShape::Documents { path, bytes } => {
+            let definitions = Raw {
+                value: parse_document(project_name, &bytes)?,
+                source: at.source(project_name, &path, &bytes),
+            };
+            let mut repositories = Vec::with_capacity(names.len());
+            for name in &names {
+                repositories.push(at.required(name).await?);
+            }
+            Ok((definitions, repositories))
         }
-        return Ok((definitions, repositories));
+        DefinitionsShape::Transitional { path, bytes } => {
+            let split = Transitional::new(at.kind, project, path, bytes, None)?;
+            Ok((
+                split.derived(at, DocumentKind::Definitions, project_name),
+                names
+                    .iter()
+                    .map(|name| split.derived(at, DocumentKind::Repository, name))
+                    .collect(),
+            ))
+        }
     }
-    let (config_path, config_bytes) = at.read(CONFIG_FILE).await?;
-    let Some(bytes) = config_bytes else {
-        return Err(ProjectConfigError::Missing {
-            document: project_name.to_owned(),
-            kind: at.kind,
-            path: project_path,
-        });
-    };
-    let split = Transitional::new(at.kind, project, config_path, bytes, None)?;
-    Ok((
-        split.derived(at, DocumentKind::Definitions, project_name),
-        names
-            .iter()
-            .map(|name| split.derived(at, DocumentKind::Repository, name))
-            .collect(),
-    ))
 }
 
 /// How a settings commit is read.
@@ -1374,4 +1407,55 @@ pub async fn load_tracker_mapping<R: LocationReader>(
     check_document(&raw, DocumentKind::Mapping)?;
     check_mapping_sections(&raw)?;
     finish(raw)
+}
+
+/// The formatters of the document `name`, whose text is `bytes`: its `pipeline.gates.format`
+/// alone, checked as the full load checks each entry, except that an entry's `gate` is not
+/// matched against `pipeline.gates.run`. No key outside that subtree is read or checked. The
+/// text is parsed as the loader parses a document: an empty document, one with no YAML in it,
+/// is refused, and only a null document (`~` or `null`) reads as an empty mapping, so as no
+/// formatters.
+pub fn document_formatters(name: &str, bytes: &[u8]) -> Result<Vec<Formatter>, ProjectConfigError> {
+    check_format_section(&parse_document(name, bytes)?).map_err(|error| {
+        ProjectConfigError::Document {
+            document: name.to_owned(),
+            error,
+        }
+    })
+}
+
+/// The formatters of the repository keyed `repo_key`, read through `reads` at `commit` of the
+/// project's definitions location from the one document that homes `pipeline.gates.format`, and
+/// checked by [`document_formatters`]. The document is chosen by the rule
+/// [`load_project_config`] follows: `repositories/<repo-key>.yaml`, required, when the commit
+/// holds `definitions.yaml`; `config.yaml` as it stands, with no split and no
+/// one-repository, one-tracker check, when it holds that file alone; and `definitions.yaml`
+/// missing when it holds neither. The settings location is never read.
+pub async fn load_formatters<R: LocationReader>(
+    reads: &R,
+    project: &ProjectRecord,
+    commit: &RevId,
+    repo_key: &RepoKey,
+) -> Result<Vec<Formatter>, ProjectConfigError> {
+    let at = At {
+        reads,
+        kind: LocationKind::Definitions,
+        location: project.definitions(),
+        commit,
+    };
+    match definitions_shape(&at).await? {
+        DefinitionsShape::Documents { .. } => {
+            let name = repository_name(repo_key);
+            let (path, bytes) = at.read(&name).await?;
+            let Some(bytes) = bytes else {
+                return Err(ProjectConfigError::Missing {
+                    document: name,
+                    kind: at.kind,
+                    path,
+                });
+            };
+            document_formatters(&name, &bytes)
+        }
+        DefinitionsShape::Transitional { bytes, .. } => document_formatters(CONFIG_FILE, &bytes),
+    }
 }
