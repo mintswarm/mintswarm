@@ -1035,3 +1035,23 @@ terms:
     kind: "project"
     see: ["job MCP", "job tools service", "job"]
     refs: ["docs/architecture/job-tools.md", "https://github.com/mintswarm/mintswarm/issues/1106"]
+
+  - term: "envoy"
+    aliases: ["sign-in App"]
+    definition: >-
+      The GitHub App that people sign in with and through which the control plane acts for a
+      person, with user authorisation, device flow and expiring user tokens (mintswarm-dev-envoy
+      in development). Each installation creates its own.
+    kind: "project"
+    see: ["bee", "keeper", "GitHub link"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "GitHub link"
+    definition: >-
+      A mintswarm identity's authorisation of the envoy on one GitHub account: the GitHub user
+      id, login, state (active, refresh_failed or revoked) and, held only by the control plane,
+      the user token pair.
+    kind: "project"
+    see: ["envoy"]
+    refs: ["docs/architecture/authentication.md"]
+    symbols: ["LinkState"]
