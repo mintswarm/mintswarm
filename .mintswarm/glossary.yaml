@@ -1189,13 +1189,12 @@ terms:
 
   - term: "PR snapshot"
     definition: >-
-      A pull request as the keeper reads it for a CLA check: its pull_request data, its commits
-      with their messages, accounts and verification, its comments, the edit histories of its
-      body and comments, and its timeline label events.
+      A pull request as the keeper reads it for a CLA check: its `pull_request` data, its
+      commits with their identities and verification, the edit history of its description, its
+      comments and its timeline label events.
     kind: "project"
-    see: ["keeper", "signature record"]
-    refs: ["docs/architecture/runner-protocol.md"]
-    symbols: ["PrSnapshot"]
+    see: ["keeper"]
+    refs: ["crates/domain/src/cla.rs"]
 
   - term: "required version"
     definition: >-
@@ -1214,3 +1213,12 @@ terms:
     kind: "project"
     see: ["contributor licence agreement", "keeper"]
     refs: ["docs/architecture/pipelines.md"]
+
+  - term: "marker guard"
+    definition: >-
+      The refusal of a body or a check run summary that holds a line opening `<!-- mintswarm:`
+      other than the marker the posting operation adds itself. It applies only to text from
+      formatting built-ins and to keeper posts on an external pull request.
+    kind: "project"
+    see: ["keeper"]
+    refs: ["docs/architecture/pipelines.md#built-in-actions"]
