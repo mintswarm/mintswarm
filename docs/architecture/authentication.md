@@ -1,6 +1,6 @@
 # Authentication
 
-Logging in to the control plane, its sessions and the GitHub link are defined as contracts in two proto packages. This document describes those contracts as the protos define them, and the GitHub write calls in `crates/github` that a person's actions use. Planned: the plane side behind the contracts, and the path that makes those calls as a person (`act-write-path`). The reasoning is in the [authentication design on #634](https://github.com/mintswarm/mintswarm/issues/634/artifacts/3), whose sections the proto comments cite as "§n". Enum values are written in lowercase without their prefix: `open_on_github` stands for `AVAILABILITY_STATE_OPEN_ON_GITHUB`.
+Logging in to the control plane, its sessions and the GitHub link are defined as contracts in two proto packages. This document describes those contracts as the protos define them, the GitHub write calls in `crates/github` that a person's actions use, and the envoy's user-token client there, `UserTokenClient`. Planned: the plane side behind the contracts, and the path that makes those calls as a person (`act-write-path`). The reasoning is in the [authentication design on #634](https://github.com/mintswarm/mintswarm/issues/634/artifacts/3), whose sections the proto comments cite as "§n". Enum values are written in lowercase without their prefix: `open_on_github` stands for `AVAILABILITY_STATE_OPEN_ON_GITHUB`.
 
 ## Packages
 
@@ -100,3 +100,27 @@ These calls in `crates/github` make the label, field and review writes a person'
 Labels are an issue resource, and a pull request's number is its issue number, so the label calls serve both. GitHub's [labels endpoints](https://docs.github.com/en/rest/issues/labels) accept either issues write or pull requests write, on issues and pull requests alike, so the labels permissions hold issues write. The [reviews endpoints](https://docs.github.com/en/rest/pulls/reviews) take pull requests write.
 
 Label and field writes return no event id in any case, so echo linking matches their events by repository, item, kind, value, user and time window. A review returns its `id`, which links its event directly.
+
+## GitHub user tokens
+
+`UserTokenClient` in `crates/github` obtains, refreshes and uses the envoy's user tokens. It is built from GitHub's web host, its API and the App's client id; the client secret is optional, because the device flow does not need it. It returns every token pair to its caller as `UserTokens` and stores none. Every token and secret it holds or returns prints redacted, and its errors carry no credential and no text of GitHub's, only an OAuth error's code.
+
+| Call | Endpoint | Host | Credentials | Attempts |
+| --- | --- | --- | --- | --- |
+| `start_device` | `POST /login/device/code` | web | client id | one |
+| `poll_device`, `wait_for_device` | `POST /login/oauth/access_token`, `grant_type` the device-code grant | web | client id and device code | one per poll |
+| `exchange_code` | `POST /login/oauth/access_token` with `code`, and `code_verifier` when given | web | client id and secret | one |
+| `refresh` | `POST /login/oauth/access_token`, `grant_type=refresh_token` | web | client id and secret | one, cut off after 10 seconds |
+| `user` | `GET /user` | API | user token | retried |
+| `own_membership` | `GET /user/memberships/orgs/{org}` | API | user token | retried |
+| `revoke_grant` | `DELETE /applications/{client_id}/grant` with `access_token` in the body | API | client id and secret as HTTP Basic | one |
+
+The OAuth posts ask for JSON and read an OAuth error from `error` whatever the status. `expired_token`, `access_denied`, `device_flow_disabled`, `incorrect_client_credentials` and `incorrect_device_code` each have their own class; any other code, such as `bad_refresh_token` or `bad_verification_code`, is refused with that code. A device code, an authorisation code and a refresh token are single-use, so these posts and the revocation are never sent again by the client; the caller decides whether to start over. A pair without `expires_in`, from an App with user-token expiry turned off, has no access expiry and no refresh token.
+
+Findings from GitHub's documentation:
+
+- **R3, Proof Key for Code Exchange.** GitHub Apps support it on the user authorisation: the authorisation URL takes `code_challenge` with `code_challenge_method` `S256`, the only method GitHub accepts, and the code exchange then takes the matching `code_verifier`. `exchange_code` sends the verifier when its caller gives one, beside the client secret, which the exchange still needs. See [generating a user access token for a GitHub App](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app).
+- **R5, grant revocation.** `DELETE /applications/{client_id}/grant`, with the App's client id and secret as HTTP Basic credentials and the user's access token in the body, revokes the person's grant of the App and every token it issued, which unlinks them from the envoy. GitHub answers 204 on success; `revoke_grant` reads a 404 as a grant already gone. Revoking one token alone is `DELETE /applications/{client_id}/token`, which leaves the grant. See [delete an app authorization](https://docs.github.com/en/rest/apps/oauth-applications#delete-an-app-authorization).
+- **R6, refresh.** With user-token expiry on, an access token lasts 8 hours (`expires_in` 28800) and its refresh token 6 months (`refresh_token_expires_in` 15811200). A refresh posts `grant_type=refresh_token` with the client id, the client secret and the refresh token, and returns a new pair: the refresh token rotates, and the old one is spent. A refused refresh answers `bad_refresh_token`. See [refreshing user access tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/refreshing-user-access-tokens).
+- **R18, device flow.** The App's settings must enable Device Flow, or the device-code request is refused with `device_flow_disabled`. A device code lasts 900 seconds (`expires_in`), and the client polls no more often than `interval`, at least 5 seconds. A `slow_down` adds 5 seconds to the interval, and its reply names the new interval; `authorization_pending` means keep polling, and `expired_token` and `access_denied` end the flow. See the device flow in [generating a user access token for a GitHub App](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app).
+- **R19, the person's own membership.** `GET /user/memberships/orgs/{org}` reads the token owner's membership of an organisation, with `state` `active` or `pending`; a token for a GitHub App needs the organisation permission Members at read level. GitHub answers 404 when the person is not a member and 403 when the token may not read it, so `own_membership` reads a 404 or a pending invitation as not a member and a 403 as an error, never as not a member. See [get an organization membership for the authenticated user](https://docs.github.com/en/rest/orgs/members#get-an-organization-membership-for-the-authenticated-user).
