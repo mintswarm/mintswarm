@@ -27,6 +27,7 @@ pub mod item_graph;
 pub mod markup;
 pub mod names;
 pub mod ownership;
+pub mod pipeline;
 pub mod plan;
 pub mod plane;
 pub mod priority;
