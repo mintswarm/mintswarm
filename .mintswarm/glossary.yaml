@@ -1118,3 +1118,12 @@ terms:
       other branches.
     kind: "domain"
     see: ["settings branch", "memory store"]
+
+  - term: "memory change branch"
+    definition: >-
+      A branch under mintswarm-memory-change/ that carries one change proposed to the memory
+      store, written only by the bee and merged into the store's branch through a PR by the
+      keeper.
+    kind: "project"
+    see: ["memory store", "bee"]
+    refs: ["crates/runner/src/memory/save.rs"]
