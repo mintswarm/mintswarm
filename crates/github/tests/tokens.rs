@@ -1004,3 +1004,54 @@ async fn a_reply_without_permissions_lists_none() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn the_installation_lookup_returns_the_id_and_mints_nothing() {
+    let setup = setup().await;
+    setup.server.reply(200, r#"{"id": 4242}"#);
+    let id = setup
+        .client
+        .installation("mintswarm", "mintswarm")
+        .await
+        .unwrap();
+    assert_eq!(id, installation(4242));
+    let requests = setup.server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].path, "/repos/mintswarm/mintswarm/installation");
+    assert!(
+        requests[0]
+            .header("authorization")
+            .is_some_and(|value| value.starts_with("Bearer "))
+    );
+    // The token cache is untouched: nothing was minted.
+    assert!(format!("{:?}", setup.client).contains("tokens: 0"));
+}
+
+#[tokio::test]
+async fn the_installation_lookup_refuses_invalid_names_before_any_request() {
+    let setup = setup().await;
+    for (owner, repo) in [("mint/swarm", "mintswarm"), ("mintswarm", "..")] {
+        let error = setup.client.installation(owner, repo).await.unwrap_err();
+        assert!(matches!(error, TokenError::InvalidName { .. }), "{error}");
+    }
+    assert!(setup.server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn the_installation_lookup_maps_a_404_to_a_status() {
+    let setup = setup().await;
+    setup.server.reply(404, r#"{"message": "Not Found"}"#);
+    let error = setup
+        .client
+        .installation("mintswarm", "mintswarm")
+        .await
+        .unwrap_err();
+    match &error {
+        TokenError::Status { endpoint, status } => {
+            assert_eq!(status.as_u16(), 404);
+            assert_eq!(endpoint, "GET /repos/mintswarm/mintswarm/installation");
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}

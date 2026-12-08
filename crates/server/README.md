@@ -1,6 +1,6 @@
 # mintswarm-server
 
-The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log and serves that log to watch clients; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; `cla rows`, `cla record` and `cla mark-evidence` move the plane's CLA records between its database and the files `tool cla check` reads and prints; and `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents.
+The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log and serves that log to watch clients; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; `cla rows`, `cla record` and `cla mark-evidence` move the plane's CLA records between its database and the files `tool cla check` reads and prints; `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents; and `project setup memories` creates the memory store branch as the bee and protects it with two rulesets made as the envoy's signed-in user.
 
 ## Running the control plane
 
@@ -488,6 +488,46 @@ Exit codes:
 - `1`: a write failed after the checks. One `mintswarm-server project setup settings: ` line on stderr says why, and the stdout lines already printed say what was done.
 
 The step sends no request to GitHub and reads no environment, so it gives no work-branch advice. It commits and pushes nothing, and creates no branch: committing the documents is the setup PR's work.
+
+## Creating and protecting the memory store branch
+
+```sh
+mintswarm-server project setup memories --setup FILE [--github-api URL] [--github-web URL]
+```
+
+`project setup memories` is the setup step that creates a project's memory store branch and protects it (see [The record](../../docs/architecture/projects.md#the-record)). It runs while the project's admin signs in through the envoy App, and needs the bee, the keeper and the envoy role configs.
+
+- `--setup FILE`: the project setup file, loaded as `load_project_setup` loads it; its `memories` gives the store's repository and branch.
+- `--github-api URL`: GitHub's REST API, `https://api.github.com` by default.
+- `--github-web URL`: GitHub's web host, which serves the device flow's `/login/device/code` and `/login/oauth/access_token`, `https://github.com` by default.
+
+Every check runs before the first write, in this order:
+
+1. The bee's App config (the file `MSW_APP_CONFIG` names, or `~/.config/mintswarm/bee-app.json`), the keeper's, found and checked as for [`comment`](#posting-a-comment-as-the-keeper), and the envoy's key-less role config (the file `MSW_ENVOY_CONFIG` names, or `~/.config/mintswarm/envoy-app.json`) load.
+2. As the bee, the step looks up the bee App's installation on the store's repository, mints a token there with `contents` write and `metadata` read, and reads the store branch's ref.
+3. The envoy's device flow starts with the envoy's client id alone. The step prints `sign in: open <verification URL> and enter <code>` on stdout and polls at GitHub's interval, handling `authorization_pending` and `slow_down`, until the person authorises the envoy. The user token is held in memory for this run only, and never printed or stored.
+4. With the user token, `GET /user/installations` must hold the envoy App's installation, granted `administration: write`, and `GET /user/installations/{id}/repositories` must include the store's repository.
+5. With the user token, the repository's own rulesets are listed. A ruleset already named `mintswarm-memory-store` or `mintswarm-memory-change-branches` is read by id and compared with the expected one by target, enforcement, ref patterns, rule types, `pull_request` parameters and bypass actors, whatever their order. A difference is named and nothing is written.
+
+Then the writes, each only where it is missing:
+
+- **The store branch,** as the bee: an orphan branch whose one commit has no parents and git's empty tree. A branch that exists is left exactly as it is.
+- **`mintswarm-memory-store`,** as the envoy user, on `refs/heads/<branch>`: the rules `deletion`, `non_fast_forward`, `update` and `pull_request`, with `required_approving_review_count: 0` and `dismiss_stale_reviews_on_push`, `require_code_owner_review`, `require_last_push_approval` and `required_review_thread_resolution` all `false`. Its one bypass actor is the keeper App, in pull-request mode, so only the keeper merges into the store, through PRs.
+- **`mintswarm-memory-change-branches`,** as the envoy user, on `refs/heads/mintswarm-memory-change/**`: the rules `creation`, `update` and `non_fast_forward`, and no `deletion`, so the keeper can delete a merged change branch. Its one bypass actor is the bee App, always, so only the bee writes the change branches.
+
+A read-back then checks that the rules GitHub applies to the store branch include the store ruleset's four, that those on `mintswarm-memory-change/000000000000` include the change ruleset's three, and that each ruleset, read by id, still matches, its `pull_request` parameters and bypass actor included.
+
+stdout carries the sign-in line, then one line per outcome, each printed as soon as it is done:
+
+- `branch <name> <head> created` or `branch <name> <head> already present`;
+- `bee installation <id>`: the bee's installation id on the store's repository, for the plane settings;
+- `ruleset <name> <id> created` or `ruleset <name> <id> already present`, for each ruleset.
+
+Neither the tokens, the device code, the App JWT nor any part of the private key appears on stdout or stderr. Exit codes:
+
+- `0`: done.
+- `2`: refused before anything is written: a setup or config error; a mint refused before GitHub was reached; the device flow refused, declined, expired or disabled; a missing envoy installation, `administration: write` or repository; or a differing ruleset. One `mintswarm-server project setup memories: ` line on stderr says why.
+- `1`: any other GitHub failure, before or after the writes, a failed read-back among them. One `mintswarm-server project setup memories: ` line on stderr says why, and the stdout lines already printed say what was done.
 
 ## Receiving webhooks
 

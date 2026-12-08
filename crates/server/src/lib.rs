@@ -16,10 +16,12 @@
 //! `workflow-runs approve` and `review post` subcommands do. [`reclassify`] re-types a split implementation issue as a plan,
 //! and checks that a parent is a plan or a design issue, as the keeper, which the `reclassify
 //! split` and `reclassify check-parent` subcommands do. [`setup`] fills in a project setup file's settings location
-//! and writes the default repository settings documents, offline, which the `project setup
-//! settings` subcommand does. [`cla`] moves the plane's CLA records between its database and
-//! the files `tool cla check` reads and prints, which the `cla rows`, `cla record` and `cla
-//! mark-evidence` subcommands do.
+//! and writes the default repository settings documents, sending no request, which the `project
+//! setup settings` subcommand does. [`setup_memories`] creates the memory store branch as the bee
+//! and its two rulesets as the envoy's signed-in user, which the `project setup memories`
+//! subcommand does. [`cla`] moves the plane's CLA records between its database and the files
+//! `tool cla check` reads and prints, which the `cla rows`, `cla record` and `cla mark-evidence`
+//! subcommands do.
 
 pub mod assign;
 pub mod check;
@@ -32,6 +34,7 @@ pub mod reclassify;
 pub mod review;
 pub mod serve;
 pub mod setup;
+pub mod setup_memories;
 pub mod token;
 pub mod webhooks;
 pub mod workflow_runs;

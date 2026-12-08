@@ -12,7 +12,9 @@ use mintswarm_core::mint::{MintSource, Role};
 use mintswarm_core::watch::{Retention, WatchError};
 use mintswarm_core::{migrations, plane};
 use mintswarm_domain::tracker::Login;
-use mintswarm_github::{CheckRunState, GITHUB_API, KeyStore, KeyStoreEnv, RetryPolicy, Tools};
+use mintswarm_github::{
+    CheckRunState, GITHUB_API, GITHUB_WEB, KeyStore, KeyStoreEnv, RetryPolicy, Tools,
+};
 use mintswarm_server::assign::{self, ReasonArg};
 use mintswarm_server::check;
 use mintswarm_server::check_run;
@@ -24,6 +26,7 @@ use mintswarm_server::reclassify;
 use mintswarm_server::review;
 use mintswarm_server::serve::{self, ServeSettings};
 use mintswarm_server::setup;
+use mintswarm_server::setup_memories;
 use mintswarm_server::token;
 use mintswarm_server::webhooks::{
     self, DEFAULT_IN_FLIGHT, DEFAULT_QUEUED, DEFAULT_READ_TIMEOUT, DEFAULT_SECRET_ENV, DeliveryLog,
@@ -90,7 +93,7 @@ enum Command {
     /// those a person made, whatever REASON, as the keeper: exit 0 when done, 2 for a bad
     /// argument or a refusal before GitHub is reached, 1 for anything else
     Release(AssignArgs),
-    /// Work on a project's setup, offline
+    /// Work on a project's setup
     Project(ProjectArgs),
     /// Re-classify a split implementation issue as a plan, or check a parent's type, as the
     /// keeper, with the types from the kinds of the tracker mapping at --base
@@ -283,6 +286,28 @@ enum SetupAction {
     /// sending no request: exit 0 when done, 2 when refused before anything is written, 1 when
     /// a write fails
     Settings(SetupSettingsArgs),
+    /// Create the memory store branch named by the setup file's `memories` as the bee, when it is
+    /// missing, and its two rulesets as the envoy's signed-in user, after the device flow's sign-in
+    /// and the envoy's installation checks; print the sign-in line, then the branch, the bee's
+    /// installation id and each ruleset. Exit 0 when done, 2 when refused before anything is
+    /// written (a setup or config error, a mint refused before GitHub is reached, the device flow
+    /// refused, a missing envoy installation, administration write or repository, or a differing
+    /// ruleset), 1 for any other failure
+    Memories(SetupMemoriesArgs),
+}
+
+/// The `project setup memories` options.
+#[derive(Debug, Args)]
+struct SetupMemoriesArgs {
+    /// The project setup file `memories` is read from
+    #[arg(long, value_name = "FILE")]
+    setup: PathBuf,
+    /// GitHub's REST API
+    #[arg(long, value_name = "URL", default_value = GITHUB_API)]
+    github_api: String,
+    /// GitHub's web host, which serves the device flow
+    #[arg(long, value_name = "URL", default_value = GITHUB_WEB)]
+    github_web: String,
 }
 
 /// The `project setup settings` options.
@@ -845,6 +870,12 @@ fn main() -> ExitCode {
                     action: SetupAction::Settings(args),
                 }),
         }) => run_project_setup_settings(args),
+        Command::Project(ProjectArgs {
+            action:
+                ProjectAction::Setup(SetupArgs {
+                    action: SetupAction::Memories(args),
+                }),
+        }) => run_project_setup_memories(args),
         Command::Reclassify(ReclassifyArgs { action }) => run_reclassify(action),
         Command::Cla(ClaArgs { action }) => run_cla(action),
     }
@@ -949,6 +980,34 @@ fn run_project_setup_settings(args: SetupSettingsArgs) -> ExitCode {
         &mut std::io::stdout().lock(),
         &mut std::io::stderr().lock(),
     );
+    ExitCode::from(code)
+}
+
+/// Runs `project setup memories` against the GitHub API and web host given, with the process's
+/// environment: exit 0 when done, with its lines on stdout, or one line on stderr and exit 2 or 1
+/// as the subcommand's help says.
+fn run_project_setup_memories(args: SetupMemoriesArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server project setup memories: cannot start the runtime");
+        return ExitCode::from(setup_memories::REFUSED);
+    };
+    let request = setup_memories::Request {
+        setup: args.setup,
+        web_base: args.github_web,
+    };
+    let source = MintSource {
+        api_base: args.github_api,
+        retry: RetryPolicy::default(),
+        tools: Tools::default(),
+    };
+    let code = runtime.block_on(setup_memories::run(
+        &request,
+        &source,
+        |name| std::env::var_os(name),
+        KeyStoreEnv::from_process(),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    ));
     ExitCode::from(code)
 }
 

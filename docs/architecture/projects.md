@@ -10,6 +10,7 @@ A project is what the plane serves: one or more code repositories, the trackers 
 - [`crates/core/src/projects.rs`](../../crates/core/src/projects.rs): `ProjectRoutes`, the map from a repository to its project, and [`projects/reconcile.rs`](../../crates/core/src/projects/reconcile.rs), the reconcile of the records into the tables.
 - The tables come from the migration `crates/core/migrations/mintswarm/migrations/20261203193607_plane.up.sql`.
 - [`crates/core/src/testing/project.rs`](../../crates/core/src/testing/project.rs): valid records for tests.
+- [`crates/server/src/setup_memories.rs`](../../crates/server/src/setup_memories.rs): `mintswarm-server project setup memories`, which creates the store branch as the bee and the two rulesets as the envoy user.
 - [`crates/core/src/pins.rs`](../../crates/core/src/pins.rs): the [pins](#pins) of a work item, with the `pin` handler in [`executor/pin.rs`](../../crates/core/src/executor/pin.rs).
 
 ## The record
@@ -20,7 +21,7 @@ A project is what the plane serves: one or more code repositories, the trackers 
 - **Code repositories,** keyed by a repo key unique in the project, each with its host, its `owner/name`, an optional installation and its work branch. A project may have none.
 - **Trackers,** keyed by a tracker key unique in the project, each with its kind, its locator (`owner/name` on GitHub), its role, `tracking` or `source`, the name of the tracker mapping it uses, a `MappingName` under the same one-path-component rule as a tracker key, its target, and an optional field account and installation. A source tracker's target is the tracker key of the tracking tracker it sends its work to; a tracking tracker has none. At least one tracker has the tracking role.
 - **Installations,** each a host, an installation id, the account the App is installed on and an optional App role, `bee`, `keeper` or `sign-in`, by which settings name the App. Every installation id the record names elsewhere is one of them. An installation without a role resolves no App role, so it is trusted for no App action.
-- **Locations.** The factory definitions and the factory settings, each a repository, a ref and a path, and the memory store, a backend, a repository and a branch. A location's repository may be any repository, not only a code repository.
+- **Locations.** The factory definitions and the factory settings, each a repository, a ref and a path, and the memory store, a backend, a repository and a branch. A location's repository may be any repository, not only a code repository. The setup step `mintswarm-server project setup memories` creates the memory store's branch as the bee, as an orphan branch, and the two rulesets that protect it as the envoy's signed-in user: `mintswarm-memory-store`, which only the keeper bypasses, by merging a PR, and `mintswarm-memory-change-branches`, which keeps `mintswarm-memory-change/*` to the bee.
 - **Decision tracker,** the tracker every Decision issue is filed on, one with the tracking role.
 
 The role is optional on installations for now, and making it required is planned (`role-required`). Once [#911](https://github.com/mintswarm/mintswarm/issues/911) lands and the plane resolves roles to the installed Apps, an installation of `mintswarm.yaml` needs `role` added to stay trusted for App actions such as the keeper's merge.
