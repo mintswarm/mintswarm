@@ -81,12 +81,20 @@
 //! [`status_page`] reads GitHub's public status page, which is not its API: one GET with no token
 //! and no retry, giving the status of each GitHub component the plane depends on.
 //!
+//! [`UserTokenClient`] holds the envoy's user tokens' calls: it starts and polls GitHub's device
+//! flow with the client id alone, exchanges an authorisation code with the client secret,
+//! refreshes a pair, reads the token's person with `GET /user` and their own membership of an
+//! organisation, and revokes the envoy's grant. It returns tokens to its caller as
+//! [`UserTokens`] and stores them nowhere.
+//!
 //! [`verify`] checks a webhook delivery's `X-Hub-Signature-256` against the [`WebhookSecret`]
 //! in constant time, giving a [`Verdict`]; the `signature` module holds the check.
 //!
 //! Every request to GitHub's API goes through one retry layer: a transient failure is retried
 //! within a [`RetryPolicy`], with bounded, jittered backoff and the waits a rate limit names, and
-//! a call whose retries run out ends in [`Exhausted`].
+//! a call whose retries run out ends in [`Exhausted`]. The one exception is
+//! [`UserTokenClient`]'s grant revocation, sent once with the App's client credentials, since
+//! a single-use credential must not be sent again.
 //!
 //! `test_fixtures`, behind the `test-fixtures` feature: the recorded and hand-written GitHub
 //! replies under `tests/fixtures/` that other crates' tests replay, and the scripted responder
@@ -125,6 +133,7 @@ pub mod status_page;
 #[cfg(feature = "test-fixtures")]
 pub mod test_fixtures;
 mod token;
+mod user_token;
 mod workflow_runs;
 mod writes;
 
@@ -171,6 +180,10 @@ pub use status::{StatusClient, StatusError, StatusPass};
 pub use token::{
     Access, CONNECT_TIMEOUT, Clock, GITHUB_API, Permissions, PermissionsError, REFRESH_MARGIN_SECS,
     REQUEST_TIMEOUT, TokenClient, TokenError,
+};
+pub use user_token::{
+    DeviceAuthorisation, DevicePoll, GITHUB_WEB, GitHubUser, GrantRevocation, NEVER_EXPIRES,
+    OwnMembership, PollSleep, REFRESH_TIMEOUT, UserTokenClient, UserTokenError, UserTokens,
 };
 pub use workflow_runs::{WaitingRun, WorkflowRuns};
 pub use writes::{IssueWrites, LinkWrite, WriteError};
