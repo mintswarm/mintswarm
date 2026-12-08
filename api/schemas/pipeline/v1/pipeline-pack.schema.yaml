@@ -1,0 +1,49 @@
+# Generated from crates/domain/src/pipeline (`cargo xtask schemas --api api`); do not edit.
+$defs:
+  PackPath:
+    description: "A path inside a pipeline pack: non-empty `/` segments, none of them `.` or `..`."
+    pattern: "^([^/\\\\.][^/\\\\]*|\\.[^/\\\\.][^/\\\\]*|\\.\\.[^/\\\\]+)(/([^/\\\\.][^/\\\\]*|\\.[^/\\\\.][^/\\\\]*|\\.\\.[^/\\\\]+))*$"
+    type: string
+  PackWord:
+    description: "A pipeline pack's owner or name: lower-case letters and digits, then also `.`, `_` and `-`."
+    pattern: "^[a-z0-9][a-z0-9._-]*$"
+    type: string
+  SemVer:
+    description: "A release version, `X.Y.Z`, each part a decimal integer without a leading zero."
+    pattern: "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+    type: string
+  Version:
+    const: 1
+    description: The format version; the only version read is 1.
+$id: "https://github.com/mintswarm/mintswarm/blob/master/api/schemas/pipeline/v1/pipeline-pack.schema.yaml"
+$schema: "https://json-schema.org/draft/2020-12/schema"
+additionalProperties: false
+description: "A pipeline pack's `pack.yaml`."
+properties:
+  documents:
+    default: []
+    description: The definitions documents it holds; empty when absent.
+    items:
+      $ref: "#/$defs/PackPath"
+    type: array
+  files:
+    default: []
+    description: "The other files it holds, such as fragments and templates; empty when absent."
+    items:
+      $ref: "#/$defs/PackPath"
+    type: array
+  format:
+    $ref: "#/$defs/Version"
+    description: "The format version, `1`."
+  name:
+    $ref: "#/$defs/PackWord"
+    description: "The pack's name, the second word of `@<owner>/<pack>`."
+  version:
+    $ref: "#/$defs/SemVer"
+    description: "The pack's release version."
+required:
+  - name
+  - version
+  - format
+title: PackManifest
+type: object
