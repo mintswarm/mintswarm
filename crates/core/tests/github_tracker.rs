@@ -13,6 +13,7 @@ use mintswarm_core::state_sync::sweep::Listing;
 use mintswarm_core::tracker::github::{
     GitHubClients, GitHubTracker, GitHubTrackerError, InstallationTokens,
 };
+use mintswarm_core::tracker::{ReadFailure, ReadFailureKind};
 use mintswarm_domain::field::{
     FieldError, FieldFinding, FieldRead, FieldRef, FieldSource, FieldValue,
 };
@@ -1499,6 +1500,17 @@ async fn an_unchanged_login_fails_the_assignment_change() {
             if *left == logins(&["erin"])),
         "{error:?}"
     );
+}
+
+#[tokio::test]
+async fn a_missing_artefact_reads_as_not_found() {
+    let responder = Responder::start().await;
+    responder.reply(404, NOT_FOUND);
+    let error = tracker(&responder)
+        .read_artifact(ISSUE, 9)
+        .await
+        .unwrap_err();
+    assert_eq!(error.read_failure(), ReadFailureKind::NotFound, "{error:?}");
 }
 
 #[tokio::test]

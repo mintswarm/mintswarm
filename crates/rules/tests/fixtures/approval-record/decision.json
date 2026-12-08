@@ -1,0 +1,8 @@
+{
+  "tool": "mintswarm-approval-decision",
+  "version": 3,
+  "decision": "human",
+  "reasons": [
+    "größer"
+  ]
+}

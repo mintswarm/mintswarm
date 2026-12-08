@@ -22,6 +22,7 @@ use crate::markdown::{is_py_space, py_strip, scan_fences};
 
 mod bindings;
 
+pub(crate) use bindings::entry as binding_entry;
 pub use bindings::{
     BINDINGS_CLOSE, BINDINGS_OPEN, BindingEntry, BindingsError, binding_list, bindings,
 };

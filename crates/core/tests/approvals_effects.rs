@@ -10,8 +10,10 @@ use mintswarm_config::{
 };
 use mintswarm_core::approvals::evaluate::evaluate;
 use mintswarm_core::approvals::trigger::ApprovalCause;
+use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::state_sync::Settings;
 use mintswarm_core::testing::tracker::{FakeTracker, FakeWrite};
+use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::records::Decision;
@@ -19,8 +21,10 @@ use mintswarm_domain::records::Json;
 use mintswarm_domain::tracker::{Artifact, Comment, Issue, IssueType, Login, RepoRole};
 use mintswarm_github::AssignedEvent;
 use mintswarm_proto::job::v1;
-use mintswarm_rules::command::PackageKind;
+use mintswarm_rules::binding::digest;
+use mintswarm_rules::command::{BindingEntry, PackageKind, binding_list};
 use mintswarm_rules::json::{self, Style};
+use mintswarm_rules::output::canonical;
 use mintswarm_rules::render::commands;
 use mintswarm_rules::render::decision::{
     self, Marker, PENDING_DECISION, Record, Ruling, shadow_line,
@@ -32,11 +36,14 @@ const BOT: &str = "bee[bot]";
 const KEEPER: &str = "keeper[bot]";
 const MAINTAINER: &str = "maintainer";
 const COLLEAGUE: &str = "colleague";
-const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+/// The main artefact's body on every issue, whatever the package's kind.
+const MAIN_BODY: &str = "# Main\n";
+/// The sha256 of [`MAIN_BODY`], the digest every package binds.
+const SHA: &str = "3f81d490fecff0e6614b0e887b18b80cca52a9c51b6ddbb8557d4d416fabc909";
 const IN_PROGRESS: &str = "In progress";
 const WAITING: &str = "Waiting";
 
-/// The plan artefact's number on every issue.
+/// The main artefact's number on every issue: the plan, design or decomposition.
 const PLAN_ARTIFACT: u64 = 2;
 /// The decision artefact's number on every issue.
 const DECISION_ARTIFACT: u64 = 3;
@@ -116,10 +123,33 @@ fn comment_on(id: u64, number: u64, login: &str, minute: u32, body: &str) -> Com
     }
 }
 
-/// The package of `kind` on `number`; a plan's carries a Mode line linking the decision
-/// artefact and the shadow record.
+/// The binding list of a `kind` package: its main artefact and, for a plan, the decision
+/// artefact as seeded.
+fn entries(kind: PackageKind) -> Vec<BindingEntry> {
+    let mut entries = vec![BindingEntry {
+        kind: kind.artefact_kind(),
+        sha256: SHA.to_owned(),
+        number: PLAN_ARTIFACT,
+    }];
+    if kind == PackageKind::Plan {
+        entries.push(BindingEntry {
+            kind: ArtefactKind::Decision,
+            sha256: digest(canonical(&decision_body()).as_bytes()),
+            number: DECISION_ARTIFACT,
+        });
+    }
+    entries
+}
+
+/// The package of `kind` on `number`, with its binding list; a plan's carries a Mode line
+/// linking the decision artefact and the shadow record.
 fn package(number: u64, kind: PackageKind) -> Comment {
-    let mut body = format!("{}\n{}\n\n", kind.marker(), kind.digest_line(SHA));
+    let mut body = format!(
+        "{}\n{}\n{}\n",
+        kind.marker(),
+        kind.digest_line(SHA),
+        binding_list(&entries(kind))
+    );
     if kind == PackageKind::Plan {
         body.push_str(&format!(
             "- **Mode `shadow`:** decision **human**, `judged_decision` **auto** \
@@ -154,9 +184,9 @@ fn decision_body() -> String {
     json::to_file_text(&tree, Style::DISK)
 }
 
-/// A fake with the plane's own logins, an issue `number` at `value` with a `kind` package, and
-/// for a plan the shadow record, the plan and decision artefacts, and two assignments, one by
-/// an own login and one by a person.
+/// A fake with the plane's own logins, an issue `number` at `value` with a `kind` package, its
+/// main artefact, and for a plan the shadow record and the decision artefact, and two
+/// assignments, one by an own login and one by a person.
 fn issue(number: u64, value: &str, kind: PackageKind) -> FakeTracker {
     let fake = FakeTracker::new(Login(BOT.to_owned()))
         .with_own_logins(vec![Login(BOT.to_owned()), Login(KEEPER.to_owned())]);
@@ -178,16 +208,16 @@ fn issue(number: u64, value: &str, kind: PackageKind) -> FakeTracker {
     fake.set_role(Login(MAINTAINER.to_owned()), RepoRole::Write);
     fake.set_role(Login(COLLEAGUE.to_owned()), RepoRole::Write);
     fake.set_now("2026-11-24T11:00:00Z");
+    fake.add_artifact(
+        &IssueNumber(number),
+        PLAN_ARTIFACT,
+        Artifact {
+            name: "Main".to_owned(),
+            body: MAIN_BODY.to_owned(),
+        },
+    );
     if kind == PackageKind::Plan {
         fake.add_comment(&IssueNumber(number), shadow(number));
-        fake.add_artifact(
-            &IssueNumber(number),
-            PLAN_ARTIFACT,
-            Artifact {
-                name: "Plan".to_owned(),
-                body: "# Plan\n".to_owned(),
-            },
-        );
         fake.add_artifact(
             &IssueNumber(number),
             DECISION_ARTIFACT,
@@ -224,6 +254,7 @@ fn command(fake: &FakeTracker, number: u64, id: u64, login: &str, minute: u32, b
 async fn run(fake: &FakeTracker, number: u64) -> Value {
     evaluate(
         fake,
+        &MemoryBlobs::new(),
         &settings(),
         IssueNumber(number),
         ApprovalCause::Triggered,
@@ -243,6 +274,7 @@ fn record_body(number: u64, kind: PackageKind, ruling: Ruling) -> String {
         time: &time(5),
         package_url: &comment_url(number, PACKAGE),
         sha256: SHA,
+        entries: &entries(kind),
         note: "",
     })
 }
@@ -383,13 +415,15 @@ async fn a_plan_approve_writes_every_effect_in_order() {
     // The plan artefact is never written.
     assert_eq!(
         fake.artifact(&IssueNumber(4), PLAN_ARTIFACT).unwrap().body,
-        "# Plan\n"
+        MAIN_BODY
     );
 
     assert_eq!(line["outcome"], "judged", "{line}");
     assert_eq!(
         line["wrote"],
-        json!(["react", "record", "value", "status", "shadow", "artifact"])
+        json!([
+            "store", "react", "record", "value", "status", "shadow", "artifact"
+        ])
     );
     assert_eq!(line["release_called"], true);
 }

@@ -3316,7 +3316,10 @@ gl_comment() {  # gl_comment ID LOGIN BODY [CREATED]: one source comment, as JSO
       author_association: "NONE", created_at: $t, body: $body}}'
 }
 K_BOT="mintswarm-dev-keeper[bot]"
+# The record tool approval-record prints and the plane posts, byte for byte: its binding list and fenced note.
+approval_record="$here/../../../crates/rules/tests/fixtures/approval-record/record.md"
 for c in \
+  "$(gl_comment 790 "$K_BOT" "$(cat "$approval_record")")" \
   "$(gl_comment 782 "$K_BOT" "$(gl_record Plan plan Plan)")" \
   "$(gl_comment 783 "$K_BOT" "$(gl_record Design design Design)")" \
   "$(gl_comment 784 'mintswarm-dev-bee[bot]' "$(gl_record Plan plan Plan)")" \
@@ -3426,6 +3429,8 @@ check "--glossary refuses a keeper comment that is not a record" \
 glossary_fixture 195 "$(gl_source 789)"
 check "--glossary refuses a keeper record created after the PR" \
   refused_land "the source comment 789 was not written before the PR" 195 --glossary
+glossary_fixture 196 "$(gl_source 790)"
+check "--glossary lands on the keeper's record as tool approval-record prints it" glossary_merged 196
 check "and none of the keeper sources had a permission read" eq "$(gl_perm_reads)" 0
 rm -f "$MSW_STUB_STATE/permissions.json"
 
@@ -4329,6 +4334,17 @@ check "an answer marker from anyone but the bot does not answer, and the bot's o
   eq "$(wpa_lines 81 --base "$real_base")" "react #81 comment 11
 refuse #81 comment 11 by mallory: mallory is not a trusted approver"
 check "the owner is read from the issue through bot-gh.sh" gh_argv_seen '["api","repos/{owner}/{repo}/issues/81"]'
+# The record tool approval-record prints, answering comment 71 with the answer marker the plane writes.
+wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 71 zmij 05 '/approve-plan')" \
+  "$(wpa_comment 81 72 'mintswarm-dev-keeper[bot]' 06 "$(cat "$approval_record")" 06 Bot)" \
+  "$(wpa_comment 81 73 zmij 07 '/approve-plan')"
+check "a command the tool's record answers gives no line, and makes a later one already approved" \
+  eq "$(wpa_lines 81 --base "$real_base")" "react #81 comment 73
+refuse #81 comment 73 by zmij: the plan is already approved"
+wpa_seed 81 "plan approved" "$(wpa_package 81 10 00)" "$(wpa_comment 81 71 zmij 05 '/approve-plan')" \
+  "$(wpa_comment 81 72 'mintswarm-dev-keeper[bot]' 06 "$(cat "$approval_record")" 06 Bot)"
+check "the tool's record lets plan approved stand: no set-back and no hand-set line" \
+  eq "$(wpa_lines 81 --base "$real_base")" ""
 wpa_bee_approved="$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: approve-plan 11 -->')"
 wpa_seed 81 implementing "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')" \
   "$(wpa_comment 81 12 'mintswarm-dev-bee[bot]' 06 "$wpa_bee_approved" 06 Bot)"

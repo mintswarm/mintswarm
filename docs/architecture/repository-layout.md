@@ -128,6 +128,7 @@ mintswarm/
 │
 ├── docs/
 │   ├── architecture/       # approved target architecture
+│   │   ├── approvals.md          # approval judging and binding
 │   │   ├── authentication.md     # auth contracts
 │   │   ├── field-maps.md         # field-role drift state
 │   │   ├── item-dag.md           # the work-item DAG store

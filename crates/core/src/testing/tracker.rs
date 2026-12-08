@@ -10,7 +10,8 @@
 //! support yet. Assignments are released by [`releasable`], as on GitHub, with the own logins
 //! [`FakeTracker::with_own_logins`] gives; none by default. A test may also make it refuse a
 //! comment's reactions and edits, or an artifact's updates, as GitHub refuses a change the
-//! installation may not make. It does not model labels, but a test may make a role read as a
+//! installation may not make. Artifact reads are counted per artifact, and a test may make one
+//! artifact's reads fail with [`FakeTracker::fail_artifact_reads`], as a transient fault would. It does not model labels, but a test may make a role read as a
 //! labels conflict with [`FakeTracker::put_conflict`]; any [`Fields::set_field`] on that role
 //! clears it, as the labels write leaves one label. A test may script a role's value to change
 //! between reads with [`FakeTracker::script_field_changes`], as a session writing between the
@@ -161,6 +162,9 @@ pub enum FakeTrackerError {
     /// The test made listings fail.
     #[error("the listing failed")]
     ListingFailed,
+    /// The test made the artifact's reads fail with [`FakeTracker::fail_artifact_reads`].
+    #[error("artifact {number} on issue #{0} cannot be read", issue.0)]
+    ArtifactReadFailed { issue: IssueNumber, number: u64 },
     /// The test made the issue's reads hit a rate limit, with the host's wait.
     #[error("issue #{0} is rate limited", issue.0)]
     RateLimited {
@@ -170,11 +174,12 @@ pub enum FakeTrackerError {
 }
 
 impl ReadFailure for FakeTrackerError {
-    /// [`FakeTrackerError::NoSuchIssue`] is `NotFound`, [`FakeTrackerError::RateLimited`] is
-    /// `RateLimited` with its wait, and anything else is `Other`.
+    /// [`FakeTrackerError::NoSuchIssue`] and [`FakeTrackerError::NoSuchArtifact`] are `NotFound`,
+    /// as GitHub's 404 is, [`FakeTrackerError::RateLimited`] is `RateLimited` with its wait, and
+    /// anything else, [`FakeTrackerError::ArtifactReadFailed`] included, is `Other`.
     fn read_failure(&self) -> ReadFailureKind {
         match self {
-            Self::NoSuchIssue { .. } => ReadFailureKind::NotFound,
+            Self::NoSuchIssue { .. } | Self::NoSuchArtifact { .. } => ReadFailureKind::NotFound,
             Self::RateLimited { wait, .. } => ReadFailureKind::RateLimited { retry_after: *wait },
             _ => ReadFailureKind::Other,
         }
@@ -211,6 +216,11 @@ struct State {
     roles: HashMap<Login, RepoRole>,
     refused_comments: HashSet<u64>,
     refused_artifacts: HashSet<(IssueNumber, u64)>,
+    /// How many times [`ArtifactReads::read_artifact`] was called for each artifact, failed
+    /// reads included.
+    artifact_reads: HashMap<(IssueNumber, u64), usize>,
+    /// The artifacts whose reads fail with [`FakeTrackerError::ArtifactReadFailed`].
+    failing_artifacts: HashSet<(IssueNumber, u64)>,
     /// The pull requests; each one's `head` is its current head.
     pulls: HashMap<PrNumber, PullDetail>,
     reviews: HashMap<PrNumber, Vec<Review>>,
@@ -390,6 +400,8 @@ impl FakeTracker {
                 roles: HashMap::new(),
                 refused_comments: HashSet::new(),
                 refused_artifacts: HashSet::new(),
+                artifact_reads: HashMap::new(),
+                failing_artifacts: HashSet::new(),
                 pulls: HashMap::new(),
                 reviews: HashMap::new(),
                 review_comments: HashMap::new(),
@@ -590,6 +602,31 @@ impl FakeTracker {
         self.state()
             .refused_artifacts
             .insert((issue.clone(), number));
+    }
+
+    /// Makes every read of the artifact numbered `number` on `issue` fail with
+    /// [`FakeTrackerError::ArtifactReadFailed`], until [`FakeTracker::serve_artifact_reads`].
+    pub fn fail_artifact_reads(&self, issue: &IssueNumber, number: u64) {
+        self.state()
+            .failing_artifacts
+            .insert((issue.clone(), number));
+    }
+
+    /// Makes the reads of the artifact numbered `number` on `issue` succeed again.
+    pub fn serve_artifact_reads(&self, issue: &IssueNumber, number: u64) {
+        self.state()
+            .failing_artifacts
+            .remove(&(issue.clone(), number));
+    }
+
+    /// How many times [`ArtifactReads::read_artifact`] was called for the artifact numbered
+    /// `number` on `issue`, failed reads included.
+    pub fn artifact_reads(&self, issue: &IssueNumber, number: u64) -> usize {
+        self.state()
+            .artifact_reads
+            .get(&(issue.clone(), number))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Seeds `pull`, replacing any pull request of its number; its `head` becomes the pull
@@ -1022,15 +1059,22 @@ impl Assignments for FakeTracker {
 }
 
 impl ArtifactReads for FakeTracker {
-    /// The seeded or last updated artifact numbered `number` on `issue`.
+    /// The seeded or last updated artifact numbered `number` on `issue`; counted, and failing
+    /// while the test makes it fail.
     async fn read_artifact(
         &self,
         issue: IssueNumber,
         number: u64,
     ) -> Result<Artifact, Self::Error> {
-        self.state()
+        let mut state = self.state();
+        let key = (issue.clone(), number);
+        *state.artifact_reads.entry(key.clone()).or_default() += 1;
+        if state.failing_artifacts.contains(&key) {
+            return Err(FakeTrackerError::ArtifactReadFailed { issue, number });
+        }
+        state
             .artifacts
-            .get(&(issue.clone(), number))
+            .get(&key)
             .cloned()
             .ok_or(FakeTrackerError::NoSuchArtifact { issue, number })
     }

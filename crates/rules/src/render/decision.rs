@@ -5,7 +5,9 @@
 //!   the only writer, written by [`Marker::lines`] and read back by [`read`] and [`answer_of`];
 //!   `mintswarm_domain::corpus::KNOWN_MARKERS` lists the decision-record lines, and a test
 //!   checks them against [`Marker`];
-//! - [`record`]: the approval and rejection record of a plan, design or decomposition;
+//! - [`record`]: the approval and rejection record of a plan, design or decomposition, which
+//!   repeats the package's binding list right after its digest line, and [`bound`], which reads
+//!   what a record binds back: its binding list, or the one digest of a record without one;
 //! - [`refusal`], [`help`], [`hint`] and [`pr_hint`]: the answers to a comment;
 //! - [`set_back`]: the reply when a hand-set approval is set back to
 //!   [`AWAITING_APPROVAL`](mintswarm_config::AWAITING_APPROVAL);
@@ -19,17 +21,23 @@
 //! User text (a note, a reason, a login, a check name, a hint's token, a head) goes in a
 //! [`span`] or, for the note, in a fence longer than any backtick run it holds, so it carries no
 //! live mention and no marker the readers take. The readers look at the opening lines only, so text further down never counts.
+//! [`bound`] reads the lines right after the record's `- Package:` line, which come before the
+//! note, so a binding list in a note never counts either.
 //!
 //! The bodies on a pull request ([`merge_ready`], [`merge_refused`] and [`pr_hint`]) never carry a
 //! `<!-- mintswarm: steer -->` line: on a pull request that line withdraws an approval.
 
+use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::ids::RevId;
 pub use mintswarm_domain::records::Ruling;
 use mintswarm_domain::records::{Decision, Json, MaintainerDecision};
 use mintswarm_domain::tracker::{CheckState, Login, Review};
 
 use super::{commands, span};
-use crate::command::{Command, Hint, PackageKind};
+use crate::command::{
+    BINDINGS_CLOSE, BINDINGS_OPEN, BindingEntry, Command, Hint, PackageKind, binding_entry,
+    binding_list,
+};
 use crate::json::{self, Style};
 use crate::markdown::py_strip;
 
@@ -225,6 +233,8 @@ pub struct Record<'a> {
     pub package_url: &'a str,
     /// The digest the package binds, as 64 lowercase hexadecimal characters.
     pub sha256: &'a str,
+    /// The package's binding list, repeated right after the digest line; empty for none.
+    pub entries: &'a [BindingEntry],
     /// The note the command comment carries; blank for none.
     pub note: &'a str,
 }
@@ -247,8 +257,12 @@ fn note_block(note: &str) -> String {
     format!("Note:\n\n{fence}\n{note}{newline}{fence}\n")
 }
 
+/// What opens the line that names the package in a decision record.
+const PACKAGE_LINE: &str = "- Package: ";
+
 /// The approval or rejection record: the [`Marker::Decision`] lines, the ruling with the
-/// approver and time, the package's URL and digest line, and the note.
+/// approver and time, the package's URL and digest line, the binding list right after the digest
+/// line as [`binding_list`] renders it, nothing for none, and the note.
 pub fn record(record: &Record<'_>) -> String {
     let marker = Marker::Decision {
         kind: record.kind,
@@ -256,7 +270,7 @@ pub fn record(record: &Record<'_>) -> String {
         answer: record.answer,
     };
     format!(
-        "{}\n**{} {}** by {} at {}.\n\n- Package: {}\n- {}\n\n{}",
+        "{}\n**{} {}** by {} at {}.\n\n{PACKAGE_LINE}{}\n- {}\n{}\n{}",
         marker.lines(),
         record.kind.label(),
         record.ruling.word(),
@@ -264,8 +278,87 @@ pub fn record(record: &Record<'_>) -> String {
         span(record.time),
         record.package_url,
         record.kind.digest_line(record.sha256),
+        binding_list(record.entries),
         note_block(record.note)
     )
+}
+
+/// What a decision record binds, as [`bound`] reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Bound {
+    /// The record repeats its package's binding list: every artefact the decision binds.
+    Listed(Vec<BindingEntry>),
+    /// A record without a binding list, such as one posted before records carried it: it binds
+    /// only the one digest of its digest line.
+    DigestOnly {
+        /// The kind of the package's main artefact.
+        kind: ArtefactKind,
+        /// The digest the digest line binds, as 64 lowercase hexadecimal characters.
+        sha256: String,
+    },
+}
+
+impl Bound {
+    /// The number of the `decision` entry; `None` for a list without one and for a record that
+    /// binds only its digest.
+    pub fn decision_number(&self) -> Option<u64> {
+        match self {
+            Bound::Listed(entries) => entries
+                .iter()
+                .find(|entry| entry.kind == ArtefactKind::Decision)
+                .map(|entry| entry.number),
+            Bound::DigestOnly { .. } => None,
+        }
+    }
+}
+
+/// What the decision record `body` binds, or nothing when it is no decision record or its lines
+/// do not read.
+///
+/// CRLF becomes LF and each line is stripped. The record must open with a [`Marker::Decision`];
+/// its digest line is the line right after its first `- Package:` line, and must be `- `, the
+/// kind's label, ` sha256: ` and 64 lowercase hexadecimal characters. When the next line opens a
+/// binding list, the record binds its entries, each read as a package's entry is: at most one per
+/// kind, and one of the package's own kind whose sha256 is the digest line's; a list that does not
+/// read so gives nothing. Otherwise the record binds only the digest. Nothing under the list, the
+/// note included, counts.
+pub fn bound(body: &str) -> Option<Bound> {
+    let Marker::Decision { kind, .. } = read(body)? else {
+        return None;
+    };
+    let text = body.replace("\r\n", "\n");
+    let lines: Vec<&str> = text.split('\n').map(py_strip).collect();
+    let at = lines
+        .iter()
+        .position(|line| line.starts_with(PACKAGE_LINE))?;
+    let sha256 = lines
+        .get(at + 1)?
+        .strip_prefix("- ")?
+        .strip_prefix(&kind.digest_line(""))
+        .filter(|hex| {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        })?
+        .to_owned();
+    let main = kind.artefact_kind();
+    if lines.get(at + 2) != Some(&BINDINGS_OPEN) {
+        return Some(Bound::DigestOnly { kind: main, sha256 });
+    }
+    let close = (at + 3..lines.len()).find(|&index| lines[index] == BINDINGS_CLOSE)?;
+    let mut entries: Vec<BindingEntry> = Vec::new();
+    for (index, line) in lines.iter().enumerate().take(close).skip(at + 3) {
+        let entry = binding_entry(line, index + 1).ok()?;
+        if entries.iter().any(|other| other.kind == entry.kind) {
+            return None;
+        }
+        entries.push(entry);
+    }
+    entries
+        .iter()
+        .any(|entry| entry.kind == main && entry.sha256 == sha256)
+        .then_some(Bound::Listed(entries))
 }
 
 /// The answer to a command that is not carried out: `Not done: ` and the reason.
