@@ -8,7 +8,8 @@
 //! - a line of a paragraph's or tight list item's inline content, split at soft and hard breaks,
 //!   made of plain text alone, unless the whole content opens with `$$` and closes with a second
 //!   `$$`, on one line or across several, which GitHub renders as display math; a `$$` elsewhere,
-//!   or content with text before the opener or after the closer, hides nothing;
+//!   or content with text or other inline markup before the opener or after the closer, hides
+//!   nothing;
 //! - a line of a fenced code block whose info word is not a diagram or math (`mermaid`,
 //!   `geojson`, `topojson`, `stl`, `math`), matched as written, in lowercase.
 //!
@@ -153,6 +154,11 @@ struct Line {
     text: String,
     /// Whether it holds plain text alone.
     clean: bool,
+    /// Whether content other than text, such as a code span or inline HTML, comes before its
+    /// first text.
+    lead: bool,
+    /// Whether content other than text comes after its last text.
+    trail: bool,
 }
 
 /// The fenced code block being read.
@@ -313,10 +319,13 @@ impl<'c> Scan<'c> {
         }
         if let Some(line) = &mut self.line {
             line.text.push_str(text);
+            line.trail = false;
         } else if self.inline_context() {
             self.line = Some(Line {
                 text: text.to_owned(),
                 clean: self.inline_depth == 0,
+                lead: false,
+                trail: false,
             });
         }
     }
@@ -325,10 +334,17 @@ impl<'c> Scan<'c> {
     fn dirty(&mut self) {
         if let Some(line) = &mut self.line {
             line.clean = false;
+            if line.text.is_empty() {
+                line.lead = true;
+            } else {
+                line.trail = true;
+            }
         } else if self.inline_context() {
             self.line = Some(Line {
                 text: String::new(),
                 clean: false,
+                lead: true,
+                trail: false,
             });
         }
     }
@@ -344,8 +360,8 @@ impl<'c> Scan<'c> {
     /// End the current inline content, counting its candidate lines unless the whole content is
     /// display math: its first line, trimmed at the start, opens with `$$` and its last line,
     /// trimmed at the end, closes with a second `$$`. On one line the opener and the closer are
-    /// distinct marks, so a lone `$$` hides nothing, and neither does a `$$` with text before the
-    /// opener or after the closer.
+    /// distinct marks, so a lone `$$` hides nothing, and neither does a `$$` with content before
+    /// the opener or after the closer, plain text or other inline markup alike.
     fn settle(&mut self) {
         self.flush();
         let lines = std::mem::take(&mut self.lines);
@@ -397,8 +413,8 @@ fn display_math(lines: &[(Line, bool)]) -> bool {
     let (Some((first, _)), Some((last, _))) = (lines.first(), lines.last()) else {
         return false;
     };
-    let opens = first.text.trim_start().starts_with(DISPLAY_MATH);
-    let closes = last.text.trim_end().ends_with(DISPLAY_MATH);
+    let opens = !first.lead && first.text.trim_start().starts_with(DISPLAY_MATH);
+    let closes = !last.trail && last.text.trim_end().ends_with(DISPLAY_MATH);
     let apart = lines.len() > 1 || first.text.trim().len() >= 2 * DISPLAY_MATH.len();
     opens && closes && apart
 }

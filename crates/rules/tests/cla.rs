@@ -887,6 +887,9 @@ fn sign_off_lines_that_count() {
         ("after a lone $$", format!("$$\n{V1}")),
         ("$$ lines after text", format!("Thanks\n$$\n{V1}\n$$")),
         ("$$ lines before text", format!("$$\n{V1}\n$$\nmore")),
+        ("$$ lines after a code span", format!("`c` $$\n{V1}\n$$")),
+        ("$$ lines before a code span", format!("$$\n{V1}\n$$ `c`")),
+        ("$$ lines after inline HTML", format!("<b></b>$$\n{V1}\n$$")),
         (
             "a capitalised geojson fence",
             format!("~~~ GeoJSON\n{V1}\n~~~"),
