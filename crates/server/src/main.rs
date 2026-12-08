@@ -21,6 +21,7 @@ use mintswarm_server::comment;
 use mintswarm_server::label;
 use mintswarm_server::pr;
 use mintswarm_server::reclassify;
+use mintswarm_server::review;
 use mintswarm_server::serve::{self, ServeSettings};
 use mintswarm_server::setup;
 use mintswarm_server::token;
@@ -28,6 +29,7 @@ use mintswarm_server::webhooks::{
     self, DEFAULT_IN_FLIGHT, DEFAULT_QUEUED, DEFAULT_READ_TIMEOUT, DEFAULT_SECRET_ENV, DeliveryLog,
     Limits, PATH, Receiver, SecretSource, Stopped,
 };
+use mintswarm_server::workflow_runs;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::oneshot;
 
@@ -63,7 +65,7 @@ enum Command {
     /// carrying the key's marker is edited in place, or left when its body is equal; with
     /// --external, a body holding another `<!-- mintswarm:` line is refused with exit 2
     Comment(CommentArgs),
-    /// Read a pull request as the keeper
+    /// Read, close or reopen a pull request as the keeper
     Pr(PrArgs),
     /// Add or remove a label as the keeper
     Label(LabelArgs),
@@ -73,6 +75,10 @@ enum Command {
     /// file, a summary holding a `<!-- mintswarm:` line or too long, or a refusal before GitHub
     /// is reached, 1 for anything else
     CheckRun(CheckRunArgs),
+    /// Approve a pull request's workflow runs that wait for approval as the keeper
+    WorkflowRuns(WorkflowRunsArgs),
+    /// Post a review on a pull request as the keeper
+    Review(ReviewArgs),
     /// Assign an issue to its owner for a wait of REASON as the keeper, with the config
     /// MSW_KEEPER_CONFIG names, and print the owner's login: the issue's author, or for a
     /// bot-filed issue the author of the nearest person-filed ancestor. Exit 0 with the login, 2
@@ -475,6 +481,95 @@ enum PrAction {
     /// and print it as one JSON document: exit 0 with the snapshot, 2 for a bad argument or a
     /// refusal before GitHub is reached, 1 for anything else
     Snapshot(PrSnapshotArgs),
+    /// Close a pull request as the keeper, with the config MSW_KEEPER_CONFIG names, and print
+    /// nothing; one already closed stays closed. Exit 0 when done, 2 for a bad argument or a
+    /// refusal before GitHub is reached, 1 for anything else
+    Close(PrSnapshotArgs),
+    /// Reopen a pull request as the keeper, with the config MSW_KEEPER_CONFIG names, and print
+    /// nothing. Exit 0 when done, 3 when GitHub refuses the reopen, 2 for a bad argument or a
+    /// refusal before GitHub is reached, 1 for anything else
+    Reopen(PrSnapshotArgs),
+}
+
+/// The `workflow-runs` options.
+#[derive(Debug, Args)]
+struct WorkflowRunsArgs {
+    #[command(subcommand)]
+    action: WorkflowRunsAction,
+}
+
+/// The `workflow-runs` subcommands.
+#[derive(Debug, Subcommand)]
+enum WorkflowRunsAction {
+    /// Approve the workflow runs that wait for approval on --head as the keeper, with the config
+    /// MSW_KEEPER_CONFIG names, and print them as one workflow_runs JSON document, with an empty
+    /// approved list when none waits. Exit 0 when done, 2 for a bad argument or a refusal before
+    /// GitHub is reached, 1 for anything else
+    Approve(WorkflowRunsApproveArgs),
+}
+
+/// The `workflow-runs approve` options.
+#[derive(Debug, Args)]
+struct WorkflowRunsApproveArgs {
+    /// The repository the pull request is in
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: String,
+    /// The pull request number
+    #[arg(value_name = "PR", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    pr: u64,
+    /// The head whose waiting runs are approved, a full commit id
+    #[arg(long, value_name = "COMMIT")]
+    head: String,
+}
+
+/// The `review` options.
+#[derive(Debug, Args)]
+struct ReviewArgs {
+    #[command(subcommand)]
+    action: ReviewAction,
+}
+
+/// The `review` subcommands.
+#[derive(Debug, Subcommand)]
+enum ReviewAction {
+    /// Post one review pinned to --head as the keeper, with the config MSW_KEEPER_CONFIG names:
+    /// the report as its body, a line comment per line text whose finding's position is in the
+    /// diff, REQUEST_CHANGES when a finding is at or above pipeline.clear (read at --base through
+    /// --setup) and COMMENT otherwise, never APPROVE; before a COMMENT review the keeper's own
+    /// earlier REQUEST_CHANGES reviews are dismissed. Print the event and the review's URL. Exit
+    /// 0 when posted, 2 for a bad argument, an unusable file, setup or project config, a text
+    /// holding a `<!-- mintswarm:` line, a line text for no finding, or a refusal before GitHub
+    /// is reached, 1 for anything else
+    Post(ReviewPostArgs),
+}
+
+/// The `review post` options.
+#[derive(Debug, Args)]
+struct ReviewPostArgs {
+    /// The repository the pull request is in
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: String,
+    /// The pull request number
+    #[arg(value_name = "PR", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    pr: u64,
+    /// The judged head the review is pinned to, a full commit id
+    #[arg(long, value_name = "COMMIT")]
+    head: String,
+    /// The base commit pipeline.clear is read at, a full commit id
+    #[arg(long, value_name = "COMMIT")]
+    base: String,
+    /// The project setup file the project record is read from
+    #[arg(long, value_name = "FILE")]
+    setup: PathBuf,
+    /// The review document whose frontmatter holds the findings
+    #[arg(long, value_name = "FILE")]
+    review: PathBuf,
+    /// The report text, UTF-8
+    #[arg(long, value_name = "FILE")]
+    body_file: PathBuf,
+    /// The line texts, a texts JSON document whose indexes name findings
+    #[arg(long, value_name = "FILE")]
+    lines: Option<PathBuf>,
 }
 
 /// The `pr snapshot` options.
@@ -729,11 +824,19 @@ fn main() -> ExitCode {
         Command::Check(args) => run_check(args),
         Command::Token(args) => run_token(args),
         Command::Comment(args) => run_comment(args),
-        Command::Pr(PrArgs {
-            action: PrAction::Snapshot(args),
-        }) => run_pr_snapshot(args),
+        Command::Pr(PrArgs { action }) => match action {
+            PrAction::Snapshot(args) => run_pr_snapshot(args),
+            PrAction::Close(args) => run_pr_state(pr::Action::Close, args),
+            PrAction::Reopen(args) => run_pr_state(pr::Action::Reopen, args),
+        },
         Command::Label(LabelArgs { action }) => run_label(action),
         Command::CheckRun(args) => run_check_run(args),
+        Command::WorkflowRuns(WorkflowRunsArgs {
+            action: WorkflowRunsAction::Approve(args),
+        }) => run_workflow_runs_approve(args),
+        Command::Review(ReviewArgs {
+            action: ReviewAction::Post(args),
+        }) => run_review_post(args),
         Command::Assign(args) => run_assign(assign::Action::Assign, args),
         Command::Release(args) => run_assign(assign::Action::Release, args),
         Command::Project(ProjectArgs {
@@ -934,6 +1037,85 @@ fn run_pr_snapshot(args: PrSnapshotArgs) -> ExitCode {
         pr: args.pr,
     };
     let code = runtime.block_on(pr::run(
+        &request,
+        &keeper_source(),
+        |name| std::env::var_os(name),
+        KeyStoreEnv::from_process(),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    ));
+    ExitCode::from(code)
+}
+
+/// Runs `pr close` or `pr reopen` against GitHub's API with the process's environment: exit 0
+/// when done, or one line on stderr and exit 3 for a refused reopen, 2 for a refusal before
+/// GitHub is reached, 1 for anything else.
+fn run_pr_state(action: pr::Action, args: PrSnapshotArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!(
+            "mintswarm-server {}: cannot start the runtime",
+            action.name()
+        );
+        return ExitCode::from(pr::REFUSED);
+    };
+    let request = pr::Request {
+        repo: args.repo,
+        pr: args.pr,
+    };
+    let code = runtime.block_on(pr::run_state(
+        action,
+        &request,
+        &keeper_source(),
+        |name| std::env::var_os(name),
+        KeyStoreEnv::from_process(),
+        &mut std::io::stderr().lock(),
+    ));
+    ExitCode::from(code)
+}
+
+/// Runs `workflow-runs approve` against GitHub's API with the process's environment: the
+/// approved runs on stdout and exit 0, or one line on stderr and exit 2 for a refusal before
+/// GitHub is reached, 1 for anything else.
+fn run_workflow_runs_approve(args: WorkflowRunsApproveArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server workflow-runs approve: cannot start the runtime");
+        return ExitCode::from(workflow_runs::REFUSED);
+    };
+    let request = workflow_runs::Request {
+        repo: args.repo,
+        pr: args.pr,
+        head: args.head,
+    };
+    let code = runtime.block_on(workflow_runs::run(
+        &request,
+        &keeper_source(),
+        |name| std::env::var_os(name),
+        KeyStoreEnv::from_process(),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    ));
+    ExitCode::from(code)
+}
+
+/// Runs `review post` against GitHub's API with the process's environment: the event and the
+/// review's URL on stdout and exit 0, or one line on stderr and exit 2 or 1 as the subcommand's
+/// help says.
+fn run_review_post(args: ReviewPostArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server review post: cannot start the runtime");
+        return ExitCode::from(review::REFUSED);
+    };
+    let request = review::Request {
+        repo: args.repo,
+        pr: args.pr,
+        head: args.head,
+        base: args.base,
+        setup: args.setup,
+        review: args.review,
+        body_file: args.body_file,
+        lines: args.lines,
+    };
+    let code = runtime.block_on(review::run(
         &request,
         &keeper_source(),
         |name| std::env::var_os(name),

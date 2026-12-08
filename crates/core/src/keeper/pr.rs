@@ -1,6 +1,7 @@
 //! The keeper's pull request operations, as [`KeeperClient`] methods: a PR snapshot for the CLA
 //! check, a label added with the re-add rule or removed, a check run set on the pull request's
-//! head, and a comment posted keyed or unkeyed, with the marker guard on external text.
+//! head, a comment posted keyed or unkeyed, with the marker guard on external text, the pull
+//! request closed or reopened, and its workflow runs that wait for approval on a head approved.
 //!
 //! [`KeeperClient::pr_snapshot`] composes five reads under one token for their read
 //! permissions. [`KeeperClient::add_label`] adds a label the item does not carry, leaves one the
@@ -9,6 +10,10 @@
 //! is absent. [`KeeperClient::set_check_run`] writes nothing when the run already holds the
 //! name, head, state and summary. [`KeeperClient::post_pr_comment`] edits the keeper's comment
 //! carrying the key's marker in place, writing nothing on an equal body, or posts one.
+//! [`KeeperClient::close_pr`] and [`KeeperClient::reopen_pr`] set the pull request's state, a
+//! reopen GitHub refuses coming back as [`ReopenOutcome::Refused`].
+//! [`KeeperClient::approve_workflow_runs`] approves the runs of a given head that wait for
+//! approval, in listed order, and reads no pull request.
 //!
 //! [`marker_guard`] refuses a text holding a line opening `<!-- mintswarm:` other than the
 //! operation's own marker. It applies to external comment text and to check run summaries.
@@ -16,13 +21,13 @@
 use std::num::NonZeroU64;
 
 use mintswarm_domain::cla::{LabelEvent, LabelEventKind, PrSnapshot};
-use mintswarm_domain::data_kinds::CommentRefData;
-use mintswarm_domain::ids::{IssueNumber, PrNumber};
+use mintswarm_domain::data_kinds::{CommentRefData, WorkflowRun, WorkflowRunsData};
+use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{Comment, Login};
 use mintswarm_github::{
     CheckRunError, CheckRunState, CheckRunWrite, CheckRunWrites, EditHistoryReads, LabelEventReads,
     LabelWrites, MAX_SUMMARY_CHARS, Permissions, PullCommitReads, PullRequestReads,
-    normalised_body,
+    PullStateWrites, ReopenOutcome, WaitingRun, WorkflowRuns, normalised_body,
 };
 
 use crate::keeper_client::{KeeperClient, KeeperError};
@@ -113,6 +118,19 @@ fn opened_by(body: &str, marker: &str) -> String {
     } else {
         format!("{marker}\n{body}")
     }
+}
+
+/// `run` as a [`WorkflowRun`], its name empty when GitHub gives none; an id of zero is
+/// [`KeeperError::Unexpected`].
+fn workflow_run(run: WaitingRun) -> Result<WorkflowRun, KeeperError> {
+    let id = NonZeroU64::new(run.id).ok_or_else(|| KeeperError::Unexpected {
+        endpoint: run.url.clone(),
+    })?;
+    Ok(WorkflowRun {
+        id,
+        name: run.name.unwrap_or_default(),
+        url: run.url,
+    })
 }
 
 /// `comment` as a [`CommentRefData`]; an id of zero is [`KeeperError::Unexpected`].
@@ -330,6 +348,64 @@ impl KeeperClient {
         comment_ref(edited)
     }
 
+    /// Closes pull request `pr`; one already closed stays closed.
+    pub async fn close_pr(&self, pr: PrNumber) -> Result<(), KeeperError> {
+        let token = self.token(&PullStateWrites::permissions()).await?;
+        self.pull_state_writes()?
+            .close(&token, pr)
+            .await
+            .map_err(KeeperError::PullWrite)
+    }
+
+    /// Reopens pull request `pr`: [`ReopenOutcome::Refused`] when GitHub refuses the reopen.
+    pub async fn reopen_pr(&self, pr: PrNumber) -> Result<ReopenOutcome, KeeperError> {
+        let token = self.token(&PullStateWrites::permissions()).await?;
+        self.pull_state_writes()?
+            .reopen(&token, pr)
+            .await
+            .map_err(KeeperError::PullWrite)
+    }
+
+    /// Approves the workflow runs of commit `head` that wait for approval, in the order GitHub
+    /// lists them, and gives them as approved; none waiting gives an empty list. No pull request
+    /// is read: the head is the caller's.
+    pub async fn approve_workflow_runs(
+        &self,
+        head: &RevId,
+    ) -> Result<WorkflowRunsData, KeeperError> {
+        let token = self.token(&WorkflowRuns::permissions()).await?;
+        let runs = WorkflowRuns::new(
+            &self.api_base,
+            &self.owner,
+            &self.repo,
+            std::sync::Arc::clone(&self.limiter),
+        )?
+        .with_retry(self.retry);
+        let waiting = runs
+            .waiting(&token, head)
+            .await
+            .map_err(KeeperError::PullWrite)?;
+        let mut approved = Vec::with_capacity(waiting.len());
+        for run in waiting {
+            runs.approve(&token, run.id)
+                .await
+                .map_err(KeeperError::PullWrite)?;
+            approved.push(workflow_run(run)?);
+        }
+        Ok(WorkflowRunsData { approved })
+    }
+
+    /// Pull request state writes on the keeper's repository, sharing its limiter.
+    fn pull_state_writes(&self) -> Result<PullStateWrites, KeeperError> {
+        Ok(PullStateWrites::new(
+            &self.api_base,
+            &self.owner,
+            &self.repo,
+            std::sync::Arc::clone(&self.limiter),
+        )?
+        .with_retry(self.retry))
+    }
+
     /// Label writes on the keeper's repository, sharing its limiter.
     fn label_writes(&self) -> Result<LabelWrites, KeeperError> {
         Ok(LabelWrites::new(
@@ -350,7 +426,9 @@ mod tests {
     use mintswarm_domain::tracker::Login;
     use mintswarm_github::MAX_SUMMARY_CHARS;
 
-    use super::{added_last_by, check_summary, key_marker, marker_guard};
+    use mintswarm_github::WaitingRun;
+
+    use super::{added_last_by, check_summary, key_marker, marker_guard, workflow_run};
     use crate::keeper_client::KeeperError;
 
     const BOT: &str = "acme-keeper[bot]";
@@ -430,5 +508,24 @@ mod tests {
         let error = check_summary(&summary).expect_err("too long");
         assert!(error.before_request(), "{error:?}");
         assert!(check_summary(&"x".repeat(MAX_SUMMARY_CHARS)).is_ok());
+    }
+
+    #[test]
+    fn a_run_without_a_name_is_named_empty_and_an_id_of_zero_is_unexpected() {
+        let url = "https://github.com/acme/widgets/actions/runs/7".to_owned();
+        let run = workflow_run(WaitingRun {
+            id: 7,
+            name: None,
+            url: url.clone(),
+        })
+        .expect("a run");
+        assert_eq!(run.name, "");
+        assert_eq!(run.id.get(), 7);
+        let zero = workflow_run(WaitingRun {
+            id: 0,
+            name: Some("gates".to_owned()),
+            url,
+        });
+        assert!(matches!(zero, Err(KeeperError::Unexpected { .. })));
     }
 }

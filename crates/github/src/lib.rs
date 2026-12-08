@@ -16,6 +16,7 @@
 //! issues that block an issue or that it blocks, a listing of issues since a time with GitHub's
 //! clock at its first reply, issue artifacts, and pull requests with their reviews, review
 //! comments, review threads (a read-only GraphQL query), requested reviewers and changed files,
+//! the files a comparison of a branch with a commit changes as [`FilePatch`]es with their patches,
 //! and the check runs, check suites and statuses on a commit, paged, revalidated with ETags and
 //! paused by `retry-after`. The raw-reply reads give an issue's parent, the issue, one page of
 //! its comments, a login's permission and the body's `lastEditedAt` (a read-only GraphQL query)
@@ -52,8 +53,8 @@
 //!
 //! [`LabelWrites`] adds labels to an issue or a pull request and removes one, with a token its
 //! caller passes per call, and returns the item's label names as GitHub answers, with no event
-//! id. [`ReviewWrites`] submits a review pinned to a commit, with a token its caller passes per
-//! call, once: an attempt that may have landed is answered by a probe of the pull request's
+//! id. [`ReviewWrites`] submits a review pinned to a commit, with its [`LineComment`]s, with a
+//! token its caller passes per call, once: an attempt that may have landed is answered by a probe of the pull request's
 //! reviews, and the review GitHub made is returned with its id.
 //!
 //! [`PullStateWrites`] closes and reopens a pull request, a reopen GitHub refuses coming back as
@@ -187,7 +188,7 @@ pub use pull_commits::{MAX_PR_COMMITS, PullCommitReads, PullCommits};
 pub use pull_request::PullRequestReads;
 pub use pull_state::{PullStateWrites, ReopenOutcome};
 pub use pull_writes::{OpenedPull, PullWriteError, PullWrites};
-pub use pulls::{PullState, PullSummary};
+pub use pulls::{FilePatch, PullState, PullSummary};
 pub use reads::{
     GitHubReads, IssueList, IssueQuery, IssueState, IssueSummary, MAX_PAGES, NOTE_MARKER, PER_PAGE,
     ReadError, STEER_MARKER, comment_mark,
@@ -195,7 +196,7 @@ pub use reads::{
 pub use repo::{GitHubRepoReads, is_commit_id, is_readable_path};
 pub use rest::ClientError;
 pub use retry::SECONDARY_LIMIT_WAIT;
-pub use reviews::{ReviewEvent, ReviewWrites};
+pub use reviews::{DiffSide, LineComment, ReviewEvent, ReviewWrites};
 pub use rulesets::{
     ActorType, BranchRule, BypassActor, BypassMode, Conditions, Enforcement, PullRequestRule,
     RefNameCondition, Rule, Ruleset, RulesetClient, RulesetError, RulesetRead, RulesetSummary,
