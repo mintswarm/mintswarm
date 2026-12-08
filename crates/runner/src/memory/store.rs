@@ -69,6 +69,17 @@ pub enum StoreCloneError {
     /// The fetch credential was not given.
     #[error("no fetch credential for the memory store")]
     Credential(#[source] CredentialError),
+    /// The memory store's branch is not on the remote: the fetch found no such ref.
+    #[error(
+        "the memory store branch `{branch}` is not on the remote; run `project setup memories`"
+    )]
+    BranchMissing {
+        /// The branch the plane's facts name.
+        branch: String,
+        /// The fetch's failure.
+        #[source]
+        source: GitError,
+    },
     /// A git operation on the clone failed.
     #[error("the memory store's clone failed")]
     Git(#[source] GitError),
@@ -196,8 +207,9 @@ impl StoreClone {
     ///
     /// [`StoreCloneError::NotConnected`] before the session has facts,
     /// [`StoreCloneError::NoMemoryStore`] when they name no memory store,
-    /// [`StoreCloneError::Credential`] when the plane gives no credential, and
-    /// [`StoreCloneError::Git`] or [`StoreCloneError::Join`] when the fetch fails.
+    /// [`StoreCloneError::Credential`] when the plane gives no credential,
+    /// [`StoreCloneError::BranchMissing`] when the remote has no such branch, and
+    /// [`StoreCloneError::Git`] or [`StoreCloneError::Join`] when the fetch fails otherwise.
     pub async fn fetch(&self, session: &Session) -> Result<RevId, StoreCloneError> {
         let guard = Arc::clone(&self.fetching).lock_owned().await;
         let location = self.location(session)?;
@@ -212,6 +224,7 @@ impl StoreClone {
         let git = Arc::clone(&self.git);
         let remote = Self::remote(&location);
         let wants = [RefOrId::Ref(format!("refs/heads/{}", location.branch))];
+        let branch = location.branch.0;
         let fetched = tokio::task::spawn_blocking(move || {
             let report = git.fetch(&remote, &wants, Some(&credential));
             // Released only once git has returned, whether or not the caller still waits.
@@ -220,7 +233,13 @@ impl StoreClone {
         })
         .await
         .map_err(|error| StoreCloneError::Join(error.to_string()))?
-        .map_err(StoreCloneError::Git)?;
+        .map_err(|source| {
+            if source.is_missing_remote_ref() {
+                StoreCloneError::BranchMissing { branch, source }
+            } else {
+                StoreCloneError::Git(source)
+            }
+        })?;
         fetched
             .refs
             .into_iter()

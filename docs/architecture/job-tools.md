@@ -67,7 +67,7 @@ The daemon's local store holds the runner directory's lock. The daemon, the serv
 
 A memory's file, its scope's path under `memories/` and its reader and writer are defined in [`crates/runner/src/memory.rs`](../../crates/runner/src/memory.rs). The runner's clone of the memory store, at `memory/store.git` in the runner directory, its fetch with a credential from the plane, and its reads at a revision are in [`crates/runner/src/memory/store.rs`](../../crates/runner/src/memory/store.rs), and the ranking of a recall in [`crates/runner/src/memory/recall.rs`](../../crates/runner/src/memory/recall.rs). The daemon opens the clone at start; a clone that cannot be opened, for example because git is missing, stops the start.
 
-Every memory store error, whether the session has no facts, the project has no memory store, no credential is given, or git fails, is answered `UNAVAILABLE` with the error's own message, which never holds a token.
+Every memory store error, whether the session has no facts, the project has no memory store, no credential is given, the store branch is missing on the remote, or git fails, is answered `UNAVAILABLE` with the error's own message, which never holds a token.
 
 ## The save path
 
