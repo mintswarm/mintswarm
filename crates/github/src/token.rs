@@ -514,13 +514,42 @@ impl TokenClient {
             |now| async move {
                 tracing::debug!(owner, repo, ?permissions, "minting an installation token");
                 let jwt = self.app_jwt(now).await?;
-                let path = format!("/repos/{owner}/{repo}/installation");
-                let installation: Installation = self.call(&path, &jwt, None).await?;
-                self.access_token(&jwt, installation.id, owner, repo, permissions, None)
+                let installation = self.lookup(&jwt, owner, repo).await?;
+                self.access_token(&jwt, installation, owner, repo, permissions, None)
                     .await
             },
         )
         .await
+    }
+
+    /// The id of the App's installation on `owner/repo`, from
+    /// `GET /repos/{owner}/{repo}/installation` with a freshly signed App JWT: the id
+    /// [`TokenClient::token_for_installation`] takes. It mints no token and leaves the token cache
+    /// alone. An invalid owner or repository name is refused as [`TokenError::InvalidName`]
+    /// before any request.
+    pub async fn installation(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> Result<InstallationId, TokenError> {
+        validate_names(owner, repo)?;
+        let jwt = self.app_jwt(self.clock.now()).await?;
+        let id = self.lookup(&jwt, owner, repo).await?;
+        let endpoint = || format!("GET /repos/{owner}/{repo}/installation");
+        i64::try_from(id)
+            .map(InstallationId)
+            .map_err(|_| TokenError::Response {
+                endpoint: endpoint(),
+                what: "the installation id is out of range",
+            })
+    }
+
+    /// The installation id `GET /repos/{owner}/{repo}/installation` answers, asked for with
+    /// `jwt`.
+    async fn lookup(&self, jwt: &Token, owner: &str, repo: &str) -> Result<u64, TokenError> {
+        let path = format!("/repos/{owner}/{repo}/installation");
+        let installation: Installation = self.call(&path, jwt, None).await?;
+        Ok(installation.id)
     }
 
     /// An installation token from the installation `installation`, for `owner/repo` with
@@ -719,6 +748,11 @@ fn validate(owner: &str, repo: &str, permissions: &Permissions) -> Result<(), To
             });
         }
     }
+    validate_names(owner, repo)
+}
+
+/// Refuses an invalid owner or repository name.
+fn validate_names(owner: &str, repo: &str) -> Result<(), TokenError> {
     for (what, value) in [("owner", owner), ("repository", repo)] {
         if !crate::config::valid_name(value) {
             return Err(TokenError::InvalidName {
