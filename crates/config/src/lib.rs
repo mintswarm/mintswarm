@@ -9,7 +9,9 @@
 //! [`SettingsDocument`], [`MappingDocument`], [`TrustDocument`], [`RepositorySettingsDocument`])
 //! with one home per key ([`HOMES`]), are read from the project's two locations by
 //! [`load_project_config`], over a [`LocationReader`], and one tracker's mapping alone by
-//! [`load_tracker_mapping`]. A loaded project config gives each code repository's checked
+//! [`load_tracker_mapping`]. [`load_formatters`] and [`document_formatters`] are the
+//! formatter-only entry points: they read and check `pipeline.gates.format` of its one home
+//! document alone. A loaded project config gives each code repository's checked
 //! config as a [`RepoView`], and [`TrackerMapping`] types a mapping's sections.
 //!
 //! YAML is read natively, with the same result as `yq -p=yaml -o=json .` (yq v4.45.1) gives for
@@ -61,7 +63,8 @@ pub use probes::{
 };
 pub use project_config::{
     Document, DocumentSource, FileEntry, LocationReader, OptionalDocument, Pins, ProjectConfig,
-    ProjectConfigError, RepoView, SingleFile, load_project_config, load_tracker_mapping,
+    ProjectConfigError, RepoView, SingleFile, document_formatters, load_formatters,
+    load_project_config, load_tracker_mapping,
 };
 pub use record::DEFAULT_MEMORY_BRANCH;
 pub use runner::{DEFAULT_WALL_CLOCK, RunnerConfig, Stage, load_runner_config};
