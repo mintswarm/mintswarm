@@ -5,7 +5,10 @@
 #   for the issue, with the package digest; for a plan, a design or a decomposition approved by
 #   comment, the cited comment by the issue owner with write access, unedited, after the latest
 #   package, with `approve` (or, for a plan, `/approve-plan`) as its first line.
-#   Then the keeper's approval record, the maintainer object in the decision record, published
+#   Then the keeper's approval record, rendered by `tool approval-record` from the package body, the
+#   approval's facts and, for a comment, the command comment itself (its note, and its id as the
+#   answer marker), after the tool has checked every listed artefact on the issue; the maintainer
+#   object in the decision record, published
 #   again with its kind given through the publish helper (as the next `decision` round), and the
 #   shadow record (plans), which gains the maintainer's line and that round's URL; the release
 #   and, for a plan, `plan approved` then `implementing`.
@@ -13,8 +16,9 @@
 #   first line is `approve`, and every design or decomposition comment, with the root of a
 #   decomposed issue; --hand-set and `/approve-plan` record nothing, the watcher being the writer.
 #   A fact not recorded, the watcher's exit 3 included, refuses fact-not-recorded at the end.
-# Refuses factory-branch first; digest-mismatch unless outputs/<kind>.md is the package digest; on
-#   a failed check passes its refusal code through and posts nothing.
+# Refuses factory-branch first; digest-mismatch unless outputs/<kind>.md is the package digest;
+#   binding-mismatch when the tool finds a listed artefact changed or missing; on a failed check
+#   passes its refusal code through and posts nothing.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
@@ -23,9 +27,7 @@ msw_refuse_factory_branch
 [ "$#" -eq 4 ] || [ "$#" -eq 5 ] || msw_fail "usage: record-approval.sh ISSUE SLUG COMMENT_URL|--hand-set BAND [plan|design|decomposition]"
 issue="$1" slug="$2" source_="$3" band="$4" kind="${5:-plan}"
 case "$kind" in
-plan) title=Plan ;;
-design) title=Design ;;
-decomposition) title=Decomposition ;;
+plan | design | decomposition) ;;
 *) msw_fail "the kind must be plan, design or decomposition" ;;
 esac
 job="$(msw_job_dir "$issue" "$slug")"
@@ -77,18 +79,42 @@ json.dump(found[-1] if found else {}, open(sys.argv[4], "w"))
 fi
 login="$(sed -n 1p <<<"$checked")" package="$(sed -n 2p <<<"$checked")"
 
-{
-    printf '<!-- mintswarm: %s approved -->\n<!-- mintswarm: steer -->\n' "$kind"
-    if [ -n "$comment" ] && [ "$kind" = plan ]; then
-        printf '<!-- mintswarm: approve-plan %s -->\n' "$comment"
-    fi
-    printf "**%s approved** by \`%s\` at \`%s\`.\n\n- Package: %s\n- %s sha256: %s\n\n" "$title" "$login" "$at" "$package" "$title" "$sha"
-    if [ -n "$comment" ]; then
-        printf '> Approved on the tracker: %s (assessed %s).\n' "$source_" "$band"
+# The package body: from the package comment read above, or by the id in the hand-set line's URL.
+if [ -n "$comment" ]; then
+    python3 -I -c 'import json, sys; open(sys.argv[2], "w").write(json.load(open(sys.argv[1]))["body"])' \
+        "$tmp/package.json" "$tmp/package.md"
+else
+    package_id="${package##*issuecomment-}"
+    case "$package_id" in '' | *[!0-9]*) msw_fail "the hand-set line names no package comment: $package" ;; esac
+    msw_gh api "repos/{owner}/{repo}/issues/comments/$package_id" --jq .body >"$tmp/package.md"
+fi
+# The record's note: the command comment's own, as the plane takes it; the hand-set sentence otherwise.
+tool_args=(approval-record --repo "$MSW_REPO" --issue "$issue" --package "$tmp/package.md" --package-url "$package"
+    --ruling approved --approver "$login" --time "$at")
+if [ -n "$comment" ]; then
+    python3 -I -c 'import json, sys; open(sys.argv[2], "w").write(json.load(open(sys.argv[1]))["body"])' \
+        "$tmp/comment.json" "$tmp/command.md"
+    tool_args+=(--answer "$comment")
+    if [ "$first" = /approve-plan ]; then
+        # `/approve-plan` is no command the tool reads: its other lines are the note, blank when none.
+        note="$(python3 -I -c 'import sys; t = open(sys.argv[1]).read().replace("\r\n", "\n"); print(t.split("\n", 1)[1].strip() if "\n" in t else "")' "$tmp/command.md")"
+        if [ -n "$note" ]; then
+            tool_args+=(--note "$note")
+        fi
     else
-        printf '> Set by hand to plan approved on the tracker (assessed %s).\n' "$band"
+        tool_args+=(--command "$tmp/command.md")
     fi
-} >"$tmp/record.md"
+else
+    tool_args+=(--note "Set by hand to plan approved on the tracker (assessed $band).")
+fi
+tool_exit=0
+{ msw_mint '{"issues":"read"}' && MSW_TOKEN="$msw_token" msw_tool --head "origin/$MSW_WORK_BRANCH" "${tool_args[@]}"; } \
+    >"$tmp/record.md" 2>"$tmp/tool.err" || tool_exit=$?
+case "$tool_exit" in
+0) ;;
+1) msw_refuse binding-mismatch "$(cat "$tmp/tool.err")" ;;
+*) msw_fail "tool approval-record failed: $(cat "$tmp/tool.err")" ;;
+esac
 record="$(msw_keeper_comment "$issue" "$tmp/record.md")"
 echo "record $record"
 

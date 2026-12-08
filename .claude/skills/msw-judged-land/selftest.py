@@ -1021,6 +1021,9 @@ msw_stub_save() {
 # as for a frontmatter that does not read;
 # frontmatter render ARGS...: that binary's output with $MSW_STUB_REAL, else a fixed related table;
 # artefact-name --kind K --issue N --round R: the name in the renderer's form, `<Kind> N rR`;
+# approval-record ARGS...: logs `approval-record ARGS`, its package file's first line and whether
+# MSW_TOKEN was set, then prints the fixture record the plane's test pins, or, with
+# $MSW_STUB_BINDING set, names a changed artefact on stderr and exits 1;
 # fact [--worktree DIR] ARGS...: one JSON line in $MSW_STUB/facts.jsonl, ARGS with DIR beside them;
 # the call numbered $MSW_STUB_FACT_FAIL exits 2; with $MSW_STUB_REAL, request and decision run on
 # that binary too.
@@ -1030,7 +1033,7 @@ msw_tool() {
     # as the binary: a worker tool needs --worktree right after its name, a path-only tool refuses
     # it; then it goes, but for fact, which keeps its own for the fact log to check
     case "${1:-}" in
-    save-output | artefact | artefact-name | size | frontmatter | check | prefetch | screen)
+    save-output | artefact | artefact-name | size | frontmatter | check | prefetch | screen | approval-record)
         [ "${2:-}" != --worktree ] || msw_fail "path-only tool $1 given --worktree: $*"
         ;;
     fact | corpus | related | tracker) ;;
@@ -1045,6 +1048,21 @@ msw_tool() {
         return
     fi
     if [ "${1:-}" = decomposition-floor ]; then return "${MSW_STUB_FLOOR:-0}"; fi
+    if [ "${1:-}" = approval-record ]; then
+        local arg previous=""
+        msw_stub_log "approval-record ${*:2}"
+        for arg in "$@"; do
+            [ "$previous" != --package ] || msw_stub_log "package $(head -1 "$arg")"
+            previous="$arg"
+        done
+        msw_stub_log "token ${MSW_TOKEN:+set}"
+        if [ -n "${MSW_STUB_BINDING:-}" ]; then
+            echo "plan artefact 2 does not have the listed sha256" >&2
+            return 1
+        fi
+        cat "$STUB_RECORD"
+        return
+    fi
     if [ "${1:-}" = frontmatter ] && [ "${2:-}" = render ]; then
         if [ -n "${MSW_STUB_REAL:-}" ]; then
             "$MSW_STUB_REAL" tool "$@"
@@ -1146,6 +1164,9 @@ STUBS += f"STUB_RELATED='{STUB_RELATED}'\n"
 # The digest the stubbed publish helpers print in every binding line.
 STUB_SHA = "ab" * 32
 STUBS += f"MSW_STUB_SHA={STUB_SHA}\n"
+# The record tool approval-record prints, as the plane's and the tool's tests pin it.
+RECORD = ROOT / "crates" / "rules" / "tests" / "fixtures" / "approval-record" / "record.md"
+STUBS += f"STUB_RECORD='{RECORD}'\n"
 FAKE_GITHUB = {
     "assign-approvers.py": "import sys\n\n\ndef bee_login():\n    return 'bee'\n\n\n"
     "if __name__ == '__main__':\n    print('owner' if sys.argv[1] == 'assign' else 'released')\n",
@@ -1449,8 +1470,14 @@ def test_record_approval(tmp: Path):
         done, log = stub_run(f'bash "{script}" 1 x "{url}" likely-safe plan', stub, tmp)
         clean = "WATCHER-RAN" not in done.stdout + done.stderr
         if refusal is None:
-            ok = done.returncode == 0 and clean and "<!-- mintswarm: approve-plan 42 -->" in log
-            ok = ok and f"Plan sha256: {sha}" in log and log.endswith("state 1 plan approved\nstate 1 implementing\n")
+            given = "approval-record --repo example/repo --issue 1 --package "
+            ok = done.returncode == 0 and clean and given in log and "--package-url https://example.invalid/p" in log
+            ok = ok and "--ruling approved --approver owner --time 2026-12-02T10:00:00Z --answer 42" in log
+            ok = ok and "package <!-- mintswarm: plan approval package -->\n" in log and "token set\n" in log
+            given = "--answer 42\n" if body == "/approve-plan" else "--answer 42 --command "
+            ok = ok and given in log and ("--note" not in log if body == "/approve-plan" else True)
+            ok = ok and "record\n" + RECORD.read_text() in log
+            ok = ok and log.endswith("state 1 plan approved\nstate 1 implementing\n")
             calls = facts(stub)
             if body == "/approve-plan":
                 ok = ok and calls == []
@@ -1473,6 +1500,14 @@ def test_record_approval(tmp: Path):
             ok = done.returncode == 1 and refused(done) == refusal and clean and "record" not in log
         check(f"record-approval plan comment {name}", ok,
               f"exit {done.returncode}, refused {refused(done)}, log {log[-200:]!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+    data = {"user": {"login": "owner", "type": "User"}, "body": "approve", "created_at": "2026-12-02T10:00:00Z"}
+    data["updated_at"] = data["created_at"]
+    write(stub, "comment.json", data)
+    done, log = stub_run(f'bash "{script}" 1 x "{url}" likely-safe plan', stub, tmp, MSW_STUB_BINDING="1")
+    ok = done.returncode == 1 and refused(done) == "binding-mismatch" and "approval-record " in log
+    ok = ok and "\nrecord\n" not in log and "state " not in log and facts(stub) == []
+    check("record-approval refuses binding-mismatch when the tool finds a listed artefact changed, posting nothing", ok,
+          f"exit {done.returncode}, refused {refused(done)}, log {log[-300:]!r}, {done.stderr.strip()[:200]}")  # fmt: skip
 
 
 def test_record_approval_shadow(tmp: Path):
@@ -1498,18 +1533,45 @@ def test_record_approval_shadow(tmp: Path):
           f"exit {done.returncode}, log {log[-400:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
 
+def test_landing_pre_reads_the_record(tmp: Path):
+    """landing-pre.sh's own filter, run on the fixture record as the keeper posts it, captures its
+    approver and time; the same record by another login, or a comment that is no record, is not read."""
+    script = (SKILLS / "msw-landing-pre" / "landing-pre.sh").read_text().splitlines()
+    start = next(i for i, line in enumerate(script) if line.startswith('approval="$(msw_gh api'))
+    statement = "\n".join(script[start : start + 2])
+    record = RECORD.read_text()
+    comments = [
+        {"user": {"login": "keeper"}, "created_at": "2026-12-08T10:00:01Z", "body": record},
+        {"user": {"login": "bee"}, "created_at": "2026-12-08T10:00:02Z", "body": record},
+        {"user": {"login": "keeper"}, "created_at": "2026-12-08T10:00:03Z", "body": "Approved, said someone."},
+    ]
+    write(tmp, "landing-comments.json", comments)
+    run = (
+        'msw_gh() { local expr=""; while [ "$#" -gt 0 ]; do [ "$1" != --jq ] || expr="$2"; shift; done;'
+        ' jq -r "$expr" "$COMMENTS"; }\n'
+        f"keeper=keeper issue=1\n{statement}\nprintf '%s\\n' \"$approval\""
+    )
+    done = subprocess.run(["bash", "-c", run], capture_output=True, text=True,
+                          env={**HERMETIC, "COMMENTS": str(tmp / "landing-comments.json")})  # fmt: skip
+    check("landing-pre.sh reads the approver and time of the record tool approval-record prints",
+          done.returncode == 0 and done.stdout == "2026-12-08T10:00:01Z\tmaintainer\n",
+          f"exit {done.returncode}, {done.stdout!r}, {done.stderr.strip()[:300]}")  # fmt: skip
+
+
 def test_record_approval_facts(tmp: Path):
     repo, job, stub = stubbed(tmp)
     script = repo / ".claude" / "skills" / "msw-record-approval" / "record-approval.sh"
     plan = job / "outputs" / "plan.md"
     plan.write_text("# Plan: x\n")
     sha = hashlib.sha256(plan.read_bytes()).hexdigest()
-    line = f"hand-set #1 by owner package https://example.invalid/p sha256 {sha}"
+    line = f"hand-set #1 by owner package https://example.invalid/issues/1#issuecomment-40 sha256 {sha}"
     for watch, refusal, posted in (("3", "fact-not-recorded", True), ("1", "watcher-failed", False)):
         done, log = stub_run(f'bash "{script}" 1 x --hand-set likely-safe plan', stub, tmp,
                              MSW_STUB_WATCH=watch, MSW_STUB_WATCH_LINE=line)  # fmt: skip
         if posted:
             ok = "record" in log and log.endswith("state 1 plan approved\nstate 1 implementing\n")
+            ok = ok and "--note Set by hand to plan approved on the tracker (assessed likely-safe)." in log
+            ok = ok and "--answer" not in log and "--command" not in log
         else:
             ok = log == ""
         ok = ok and done.returncode == 1 and refused(done) == refusal and facts(stub) == []
@@ -2242,6 +2304,7 @@ def main() -> int:
             test_record_approval,
             test_record_approval_shadow,
             test_record_approval_facts,
+            test_landing_pre_reads_the_record,
             test_package_request,
             test_pr_ready,
             test_land_facts,
