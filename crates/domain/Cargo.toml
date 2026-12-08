@@ -9,8 +9,8 @@ license.workspace = true
 workspace = true
 
 [features]
-# Exports test fixtures, such as the fact id fixture, to other crates' tests; see `test_fixtures`
-# in `src/lib.rs`.
+# Exports test fixtures, such as the fact id fixture and the string rules fixture, to other
+# crates' tests; see `test_fixtures` in `src/lib.rs`.
 test-fixtures = []
 
 [dependencies]
@@ -24,7 +24,9 @@ tokio = { workspace = true, features = ["sync"] }
 yaml-rust2 = { workspace = true }
 
 [build-dependencies]
-# `build.rs` compiles `api/proto/mintswarm/runner/v1/artefact.proto` with `protox` and reads its
-# `artefact_class` value options through the `prost-reflect` pool, to generate `ArtefactKind`.
+# `build.rs` compiles `artefact.proto`, `data.proto` and `events.proto` of
+# `api/proto/mintswarm/runner/v1` and `tests/fixtures/string_rules.proto` with `protox`, and reads
+# their options through the `prost-reflect` pool, to generate `ArtefactKind`, the string and null
+# rule tables and the fixture's encoded descriptor set.
 prost-reflect = { workspace = true }
 protox = { workspace = true }

@@ -1,0 +1,56 @@
+syntax = "proto3";
+
+// Test data messages carrying the string and null rules, compiled by
+// `crates/domain/build.rs` into a fixtures-only rule table and descriptor set
+// (`test_fixtures` in `crates/domain/src/lib.rs`). No artefact kind names
+// them; the tests attach them to the header themselves.
+package mintswarm.domain.fixtures;
+
+import "mintswarm/runner/v1/artefact.proto";
+
+// A data message with every rule: each string rule, never-null lists, a
+// multiline string and a present message.
+message RulesData {
+  option (mintswarm.runner.v1.never_null) = true;
+
+  // The default rule: a single line, possibly empty.
+  string title = 1;
+  // Not empty, and no line feed.
+  string summary = 2 [(mintswarm.runner.v1.string_rule) = STRING_RULE_LINE];
+  // Not empty, and may span lines.
+  string body = 3 [(mintswarm.runner.v1.string_rule) = STRING_RULE_TEXT];
+  // May be absent, never `null`.
+  repeated string tags = 4;
+  // May be absent, never `null`; each item's own rules apply.
+  repeated RulesItem items = 5;
+  // May be absent or `null`, and may span lines or be empty.
+  optional string note = 6 [(mintswarm.runner.v1.multiline) = true];
+  // Must be present, and never `null`.
+  RulesItem lead = 7 [(mintswarm.runner.v1.present) = true];
+}
+
+// An item of `RulesData`.
+message RulesItem {
+  // Not empty, and may span lines.
+  string text = 1 [(mintswarm.runner.v1.string_rule) = STRING_RULE_TEXT];
+}
+
+// `RulesData` with one rule changed: `body` is a line, not text.
+message RulesDataChanged {
+  option (mintswarm.runner.v1.never_null) = true;
+
+  // The default rule: a single line, possibly empty.
+  string title = 1;
+  // Not empty, and no line feed.
+  string summary = 2 [(mintswarm.runner.v1.string_rule) = STRING_RULE_LINE];
+  // Not empty, and no line feed: the one change from `RulesData`.
+  string body = 3 [(mintswarm.runner.v1.string_rule) = STRING_RULE_LINE];
+  // May be absent, never `null`.
+  repeated string tags = 4;
+  // May be absent, never `null`; each item's own rules apply.
+  repeated RulesItem items = 5;
+  // May be absent or `null`, and may span lines or be empty.
+  optional string note = 6 [(mintswarm.runner.v1.multiline) = true];
+  // Must be present, and never `null`.
+  RulesItem lead = 7 [(mintswarm.runner.v1.present) = true];
+}
