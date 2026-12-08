@@ -587,7 +587,7 @@ The summary file holds one line, such as `Checking the CLA signatures.`
 
 1. Read the PR: `server pr snapshot --repo <repo> <PR> > D/snapshot.json`.
 2. Read the recorded rows: `server cla rows --repo <repo> <PR> signatures > D/signatures.json` and `server cla rows --repo <repo> <PR> commits > D/commits.json`.
-3. Check: `runner cla --worktree . check --base origin/<work branch> --pr D/snapshot.json --signatures D/signatures.json --commits D/commits.json > D/check.json`.
+3. Check: `runner cla --worktree . check --base "$(git rev-parse origin/<work branch>)" --pr D/snapshot.json --signatures D/signatures.json --commits D/commits.json > D/check.json`.
 4. Record: `server cla record --repo <repo> <PR> --from D/check.json > D/record.json`.
 5. **`post_cla_evidence`**, when `record.json`'s `signatures` is not empty:
    1. `runner template render --definitions .mintswarm --template pipelines/templates/cla-evidence.md --with pr=D/snapshot.json --path pr=pull_request --with signatures=D/record.json --strict > D/evidence.md`;
