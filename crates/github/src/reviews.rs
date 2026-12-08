@@ -155,6 +155,10 @@ impl ReviewWrites {
     /// user's for a user token. The probe matches on it, so a wrong one makes an ambiguous
     /// attempt look unlanded and send again. GitHub refuses approving or asking for changes on
     /// one's own pull request with a 422, which is [`PullWriteError::Unprocessable`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is one part of the review GitHub takes, or the author its probe matches"
+    )]
     pub async fn submit(
         &self,
         token: &Token,
