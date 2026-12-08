@@ -1,8 +1,11 @@
-//! The recorded and hand-written GitHub replies under `tests/fixtures/`, and the scripted
-//! responder that serves them, for other crates' tests, behind the `test-fixtures` feature. Each
-//! reply submodule mirrors one fixture directory, and each constant embeds the file it is named
-//! after. [`responder`] is the github tests' own `tests/support/responder.rs`.
+//! The recorded and hand-written GitHub replies under `tests/fixtures/`, the scripted responder
+//! that serves them, and the fake GitHub, for other crates' tests, behind the `test-fixtures`
+//! feature. Each reply submodule mirrors one fixture directory, and each constant embeds the file
+//! it is named after. [`responder`] is the github tests' own `tests/support/responder.rs`, and
+//! [`fake_github`] their `tests/support/fake_github/`.
 
+#[path = "../tests/support/fake_github/mod.rs"]
+pub mod fake_github;
 #[path = "../tests/support/responder.rs"]
 pub mod responder;
 
