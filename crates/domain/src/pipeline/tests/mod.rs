@@ -2,4 +2,5 @@
 
 mod actions;
 mod calls;
+mod document;
 mod scalars;
