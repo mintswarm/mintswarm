@@ -61,8 +61,7 @@ impl GitHost {
             Some((hostname, port)) => (hostname, Some(port)),
             None => (text, None),
         };
-        if hostname.is_empty() || hostname.len() > 253 || !hostname.split('.').all(is_dns_label)
-        {
+        if hostname.is_empty() || hostname.len() > 253 || !hostname.split('.').all(is_dns_label) {
             return Err(InvalidGitHost);
         }
         let port = match port {
@@ -83,7 +82,9 @@ impl GitHost {
 
     /// The hostname, without the port.
     pub fn hostname(&self) -> &str {
-        self.0.split_once(':').map_or(self.0.as_str(), |(hostname, _)| hostname)
+        self.0
+            .split_once(':')
+            .map_or(self.0.as_str(), |(hostname, _)| hostname)
     }
 
     /// Whether the URL authority `authority` is this host, compared in canonical form: ASCII
@@ -110,7 +111,9 @@ impl fmt::Display for GitHost {
 /// first or last.
 fn is_dns_label(label: &str) -> bool {
     (1..=63).contains(&label.len())
-        && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         && !label.starts_with('-')
         && !label.ends_with('-')
 }
@@ -159,10 +162,14 @@ impl RemoteRepository {
                 Some(_) => return None,
                 None => hostport,
             };
-            hostname.eq_ignore_ascii_case(git.hostname()).then_some(path)?
+            hostname
+                .eq_ignore_ascii_case(git.hostname())
+                .then_some(path)?
         } else if let Some(rest) = remote.strip_prefix("git@") {
             let (hostname, path) = rest.split_once(':')?;
-            hostname.eq_ignore_ascii_case(git.hostname()).then_some(path)?
+            hostname
+                .eq_ignore_ascii_case(git.hostname())
+                .then_some(path)?
         } else {
             return None;
         };
@@ -349,14 +356,8 @@ mod tests {
 
     #[test]
     fn the_hostname_is_matched_in_any_case_and_the_repository_kept_as_written() {
-        assert_eq!(
-            parse("https://GitHub.COM/Owner/Repo"),
-            github("Owner/Repo")
-        );
-        assert_eq!(
-            parse("git@GITHUB.com:Owner/Repo.git"),
-            github("Owner/Repo")
-        );
+        assert_eq!(parse("https://GitHub.COM/Owner/Repo"), github("Owner/Repo"));
+        assert_eq!(parse("git@GITHUB.com:Owner/Repo.git"), github("Owner/Repo"));
     }
 
     #[test]
@@ -392,7 +393,10 @@ mod tests {
         assert_eq!(git("localhost:8443").as_str(), "localhost:8443");
         assert_eq!(git("Git.Example.test").as_str(), "git.example.test");
         assert_eq!(git("Git.Example.test:443").as_str(), "git.example.test");
-        assert_eq!(git("git.example.test:65535").as_str(), "git.example.test:65535");
+        assert_eq!(
+            git("git.example.test:65535").as_str(),
+            "git.example.test:65535"
+        );
         assert_eq!(git("a-b.c1").as_str(), "a-b.c1");
         assert_eq!(git("Git.Example.test:8443").hostname(), "git.example.test");
         assert_eq!(git("Git.Example.test").to_string(), "git.example.test");
@@ -459,7 +463,11 @@ mod tests {
             "https://git.example.test/o/r",
             "https://Git.Example.Test:443/o/r",
         ] {
-            assert_eq!(RemoteRepository::parse(remote, &host), github("o/r"), "{remote}");
+            assert_eq!(
+                RemoteRepository::parse(remote, &host),
+                github("o/r"),
+                "{remote}"
+            );
         }
         assert_eq!(parse("https://github.com:443/o/r"), github("o/r"));
     }

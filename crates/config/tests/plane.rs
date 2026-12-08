@@ -11,11 +11,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use mintswarm_config::{
-    DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_ASSIGNMENT_TIMEOUT,
-    DEFAULT_GIT_HOST, DEFAULT_GITHUB_API, DEFAULT_GITHUB_STATUS_ENDPOINT,
-    DEFAULT_GITHUB_STATUS_INTERVAL, DEFAULT_GITHUB_WEB, DEFAULT_MEMORY_BRANCH, DevelopmentRunner,
-    Error, GithubSettings, GithubStatusSettings, Host, LISTEN_ENV, MAX_ASSIGNMENT_TIMEOUT,
-    MAX_GITHUB_STATUS_INTERVAL, PlaneConfig, QueueSettings, load_plane_config,
+    DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_ASSIGNMENT_TIMEOUT, DEFAULT_GIT_HOST,
+    DEFAULT_GITHUB_API, DEFAULT_GITHUB_STATUS_ENDPOINT, DEFAULT_GITHUB_STATUS_INTERVAL,
+    DEFAULT_GITHUB_WEB, DEFAULT_MEMORY_BRANCH, DevelopmentRunner, Error, GithubSettings,
+    GithubStatusSettings, Host, LISTEN_ENV, MAX_ASSIGNMENT_TIMEOUT, MAX_GITHUB_STATUS_INTERVAL,
+    PlaneConfig, QueueSettings, load_plane_config,
 };
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{
@@ -497,7 +497,10 @@ fn a_git_host_outside_the_grammar_is_refused_at_git() {
             "github.git",
         );
     }
-    schema_error_at(load(&format!("{MINIMAL}github:\n  git: 8443\n")), "github.git");
+    schema_error_at(
+        load(&format!("{MINIMAL}github:\n  git: 8443\n")),
+        "github.git",
+    );
 }
 
 #[test]

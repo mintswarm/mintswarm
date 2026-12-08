@@ -27,12 +27,12 @@ use mintswarm_domain::tracker::Login;
 use mintswarm_domain::vcs::BranchName;
 use serde_json::{Map, Value};
 
+use crate::github::{GITHUB, GithubSettings, plane_github};
 use crate::record::{
     DEFAULT_MEMORY_BRANCH, field, host, location, mapping, mapping_name, memories, only_keys,
     optional_app_role, optional_installation, optional_target, owner_and_name, positive, repo_key,
     sequence, string, tracker_key, tracker_role,
 };
-use crate::github::{GITHUB, GithubSettings, plane_github};
 use crate::{Error, Path, parse_yaml};
 
 /// The variable that overrides `listen`.

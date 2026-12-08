@@ -5,8 +5,8 @@
 
 use std::path::PathBuf;
 
-use mintswarm_domain::hosting::GitHost;
 pub use mintswarm_domain::hosting::DEFAULT_GIT_HOST;
+use mintswarm_domain::hosting::GitHost;
 use serde_json::{Map, Value};
 
 use crate::plane::is_http_url;
