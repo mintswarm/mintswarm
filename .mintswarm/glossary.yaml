@@ -38,12 +38,13 @@ terms:
 
   - term: "stage"
     definition: >-
-      One step of the pipeline, run by a job with its own agent and instructions: analyse,
-      design, decompose, plan, assess, assess-decomposition, implement, address, gates, review
-      and landing.
+      A composite action of a pipeline: a sequence of call sites with its own inputs, outputs
+      and outcomes, named in the pipeline definitions, such as analyse, design, plan or
+      implement in the pipeline pack, whose exits return an outcome to the call site that
+      entered it.
     kind: "project"
-    see: ["job", "work item"]
-    refs: [".mintswarm/stages.md"]
+    see: ["call site", "job", "work item", "fragment"]
+    refs: ["docs/architecture/pipelines.md#documents-and-names"]
 
   - term: "job"
     definition: >-
@@ -356,13 +357,13 @@ terms:
 
   - term: "fragment"
     definition: >-
-      A piece of stage instructions shared by several stages, kept in
-      .mintswarm/stages/fragments/<name>.md. A stage lists the fragments it uses in its
-      includes: front matter, and the renderer splices each one into the stage's agent.
+      An instruction file that an agent or an agent action references by path, in the project's
+      definitions or pack-qualified from a pinned pack, such as the instructions of a stage's
+      agent; fragments only append, the agent's first and then the action's.
     kind: "project"
-    see: ["stage", "glossary"]
+    see: ["stage", "pack", "glossary"]
     not: ["part"]
-    refs: [".mintswarm/stages/README.md"]
+    refs: [".mintswarm/stages/README.md", "docs/architecture/pipelines.md#references"]
 
   - term: "command"
     definition: >-
@@ -524,14 +525,15 @@ terms:
 
   - term: "artefact kind"
     definition: >-
-      The closed kind of a document the pipeline writes for a work item: one value of the
-      ArtefactKind enum in the runner/v1 protos, either approvable (analysis, design, plan,
-      decomposition) or evidence (assessment, handoff, address, gates, review, landing, and
-      decision, which holds a decision record).
+      The kind of a document a pipeline writes for a work item: a built-in kind, declared in the
+      runner/v1 protos and read by code, or a custom kind, markdown or HTML that a pipeline
+      document's artefacts key defines with a frontmatter schema, a template and instructions,
+      which is checked and bound by digest and never routed or decided on; only format_template
+      reads its data, by path, to render it.
     kind: "project"
     see: ["assessment", "decision record", "stage"]
     not: ["selection"]
-    refs: ["api/proto/mintswarm/runner/v1", ".mintswarm/stages.md"]
+    refs: ["api/proto/mintswarm/runner/v1", "docs/architecture/pipelines.md#documents-and-names"]
     symbols: ["ArtefactKind"]
 
   - term: "service job"
@@ -1035,3 +1037,194 @@ terms:
     kind: "project"
     see: ["job MCP", "job tools service", "job"]
     refs: ["docs/architecture/job-tools.md", "https://github.com/mintswarm/mintswarm/issues/1106"]
+
+  - term: "envoy"
+    aliases: ["sign-in App"]
+    definition: >-
+      The GitHub App that people sign in with and through which the control plane acts for a
+      person, with user authorisation, device flow and expiring user tokens (mintswarm-dev-envoy
+      in development). Each installation creates its own.
+    kind: "project"
+    see: ["bee", "keeper", "GitHub link"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "GitHub link"
+    definition: >-
+      A mintswarm identity's authorisation of the envoy on one GitHub account: the GitHub user
+      id, login, state (active, refresh_failed or revoked) and, held only by the control plane,
+      the user token pair.
+    kind: "project"
+    see: ["envoy"]
+    refs: ["docs/architecture/authentication.md"]
+    symbols: ["LinkState"]
+
+  - term: "binding list"
+    definition: >-
+      The list of every artefact one approval binds, each by its artefact kind, the sha256 of
+      its canonical form and its artefact number. An approval package carries it from its third
+      line, and the approval record repeats it below its digest line.
+    kind: "project"
+    see: ["approval package", "approval record", "canonical form", "artefact kind"]
+    refs: ["crates/rules/src/command/bindings.rs", ".mintswarm/dogfood/plan-approval/README.md"]
+    symbols: ["BindingEntry"]
+
+  - term: "approval record"
+    definition: >-
+      The comment posted when a plan, a design or a decomposition is approved or rejected, by a
+      person or under a delegated policy: its decision marker and steer line, the answer marker
+      of the command it answers, who decided and when, the package's URL and digest line, the
+      binding list, and the note. It is the commit point of the decision.
+    kind: "project"
+    see: ["approval package", "binding list", "keeper"]
+    not: ["decision record"]
+    refs: ["crates/rules/src/render/decision.rs"]
+
+  - term: "call site"
+    definition: >-
+      One use of an action inside a sequence of a pipeline definition, which binds its inputs,
+      overrides its outcome routing and status handlers, and may carry rounds, timeouts and a
+      name of its own.
+    kind: "project"
+    see: ["stage", "call path"]
+    refs: ["docs/architecture/pipelines.md#discriminated-positions"]
+
+  - term: "call path"
+    definition: >-
+      A call site's address: the names of its enclosing call sites joined by slashes from a
+      root, absolute when it starts with the pipeline name.
+    kind: "project"
+    see: ["call site"]
+    refs: ["docs/architecture/pipelines.md#references"]
+
+  - term: "ruleset"
+    definition: >-
+      A named set of rules on a GitHub repository or organisation that applies to the branches
+      or tags its ref-name conditions match, and that only its bypass actors may bypass.
+    kind: "domain"
+    see: ["bypass actor"]
+    refs: ["https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets"]
+
+  - term: "bypass actor"
+    definition: >-
+      An App, team, role or deploy key that a ruleset lets bypass its rules, either always or
+      only by merging pull requests.
+    kind: "domain"
+    see: ["ruleset"]
+    refs: ["https://docs.github.com/en/rest/repos/rules#create-a-repository-ruleset"]
+
+  - term: "orphan branch"
+    definition: >-
+      A branch whose first commit has no parents, so it shares no history with the repository's
+      other branches.
+    kind: "domain"
+    see: ["settings branch", "memory store"]
+
+  - term: "memory change branch"
+    definition: >-
+      A branch under mintswarm-memory-change/ that carries one change proposed to the memory
+      store, written only by the bee and merged into the store's branch through a PR by the
+      keeper.
+    kind: "project"
+    see: ["memory store", "bee"]
+    refs: ["crates/runner/src/memory/save.rs"]
+
+  - term: "role config"
+    aliases: ["App config"]
+    definition: >-
+      The JSON file of one GitHub App role (bee, keeper or envoy) holding the App's public
+      identifiers, app_id, slug and client_id, plus, for a role with a private key, where that
+      key is kept. It holds no secret, and an environment variable per role can name it in place
+      of its default path under ~/.config/mintswarm/.
+    kind: "project"
+    see: ["bee", "keeper", "envoy"]
+    not: ["profile"]
+    refs: [".mintswarm/dogfood/github/README.md#roles"]
+    symbols: ["AppConfig"]
+
+  - term: "contributor licence agreement"
+    aliases: ["CLA"]
+    definition: >-
+      The agreement a contributor signs, for a given version, before their contribution to the
+      project can be accepted.
+    kind: "domain"
+    refs: ["CLA.md"]
+
+  - term: "sign-off line"
+    definition: >-
+      The exact line, configured per CLA version under contributions.cla, that a person posts on
+      its own line in a pull request's description or in a comment on it to sign that version.
+    kind: "project"
+    refs: [".mintswarm/config.yaml", "CONTRIBUTING.md#contributor-licence-agreement"]
+
+  - term: "signature record"
+    definition: >-
+      The plane's record of one person's signature of one CLA version, keyed by their code host
+      user id: their login, where the sign-off line was posted, who added it, its edit time and
+      the sha256 of the text that held it.
+    kind: "project"
+    see: ["sign-off line", "contributor licence agreement"]
+    refs: ["CLA.md#8-signing-and-versions"]
+
+  - term: "exempt identity"
+    definition: >-
+      A person or account the CLA check never asks to sign: a pull request author that is a bot
+      account or a login under contributions.cla exempt.logins, the author of a verified commit
+      when that author is such an account and committed the commit itself, and a co-author
+      trailer whose e-mail exempt.trailers lists; no other trailer is exempt.
+    kind: "project"
+    see: ["commit attribution", "contributor licence agreement"]
+    refs: ["CONTRIBUTING.md#contributor-licence-agreement"]
+
+  - term: "commit attribution"
+    definition: >-
+      The identity a pull request's commit counts for in the CLA check: its author, except that
+      a commit whose author is a bot or an exempt login and fails the exempt test counts for its
+      verified committer when that committer is neither a bot nor web-flow, and otherwise for
+      the PR author.
+    kind: "project"
+    see: ["exempt identity", "required version"]
+    refs: ["CONTRIBUTING.md#contributor-licence-agreement"]
+
+  - term: "PR snapshot"
+    definition: >-
+      A pull request as the keeper reads it for a CLA check: its `pull_request` data, its
+      commits with their identities and verification, the edit history of its description, its
+      comments and its timeline label events.
+    kind: "project"
+    see: ["keeper"]
+    refs: ["crates/domain/src/cla.rs"]
+
+  - term: "required version"
+    definition: >-
+      The CLA version a signer must have signed, or a later one, for a pull request: the newest
+      version published at or before the latest first-seen time of the commits that count for
+      them in it, or of any of its commits for a PR author none counts for; the oldest version
+      when none was published by then.
+    kind: "project"
+    see: ["sign-off line", "signature record", "commit attribution"]
+    refs: ["CLA.md#8-signing-and-versions"]
+
+  - term: "evidence comment"
+    definition: >-
+      The keeper's comment on a pull request that records the CLA signatures found there; its
+      URL is stored as the signature rows' evidence_url once it is posted.
+    kind: "project"
+    see: ["contributor licence agreement", "keeper"]
+    refs: ["docs/architecture/pipelines.md"]
+
+  - term: "marker guard"
+    definition: >-
+      The refusal of a body or a check run summary that holds a line opening `<!-- mintswarm:`
+      other than the marker the posting operation adds itself. It applies only to text from
+      formatting built-ins and to keeper posts on an external pull request.
+    kind: "project"
+    see: ["keeper"]
+    refs: ["docs/architecture/pipelines.md#built-in-actions"]
+
+  - term: "external pull request"
+    aliases: ["external PR"]
+    definition: >-
+      A pull request whose head branch lives in a fork and which targets the configured work
+      branch, whoever opened it; the CLA check runs on it before anything else does.
+    kind: "project"
+    refs: ["docs/architecture/pipelines.md"]

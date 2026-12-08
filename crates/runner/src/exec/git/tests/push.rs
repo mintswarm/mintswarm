@@ -399,7 +399,7 @@ fn sha256(bytes: &[u8]) -> String {
 fn the_changes_bundle_sha256_is_the_hash_of_a_raw_single_threaded_bundle() {
     let fixture = Fixture::new();
     let store = fixture.fetched_store("bundle-hash");
-    let name = "mintswarm/memory-0123456789ab";
+    let name = "mintswarm-memory-change/0123456789ab";
     let refname = format!("refs/heads/{name}");
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("own.bundle");
@@ -460,7 +460,7 @@ fn the_changes_bundle_sha256_is_the_hash_of_a_raw_single_threaded_bundle() {
 fn a_failed_changes_bundle_leaves_no_ref_and_bad_input_is_refused() {
     let fixture = Fixture::new();
     let store = fixture.fetched_store("bundle-failed");
-    let name = "mintswarm/memory-failed";
+    let name = "mintswarm-memory-change/failed";
     // A leftover ref is overwritten.
     let leftover = store.raw_git(["update-ref", &format!("refs/heads/{name}"), &fixture.main.0]);
     assert!(leftover.status.success());

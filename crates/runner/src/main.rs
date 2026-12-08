@@ -33,10 +33,11 @@ use mintswarm_runner::tool::landing_floor;
 use mintswarm_runner::tool::report_gates;
 use mintswarm_runner::tool::worktree;
 use mintswarm_runner::tool::{
-    address, artefact, artefact_name, check, commit, corpus, decomposition_floor, fact,
-    frontmatter, gate_launch, gate_paths, gate_select, glossary, guideline_pack, job_agent,
-    job_inputs, msw_tracker, msw_vcs, plan_decision, plan_floor, pr, pr_labels, push, readiness,
-    related, render_agents, run_gates, save_output, ship, size, template,
+    address, approval_record, artefact, artefact_name, check, cla, commit, corpus,
+    decomposition_floor, fact, frontmatter, gate_launch, gate_paths, gate_select, glossary,
+    guideline_pack, job_agent, job_inputs, msw_tracker, msw_vcs, plan_decision, plan_floor, pr,
+    pr_labels, push, readiness, related, render_agents, run_gates, save_output, ship, size,
+    template,
 };
 
 /// The mintswarm runner
@@ -141,6 +142,19 @@ enum Tool {
     )]
     PrLabels {
         /// The tool's arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Print a PR's CLA status, with the signatures and commits to record, from saved PR data and
+    /// the config at a base commit, without calling GitHub
+    #[command(
+        name = "cla",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool cla --worktree DIR check --base COMMIT --pr PATH --signatures PATH --commits PATH"
+    )]
+    Cla {
+        /// `check --base COMMIT --pr PATH --signatures PATH --commits PATH`, checked by the tool
+        /// itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -328,6 +342,18 @@ enum Tool {
         override_usage = "mintswarm-runner tool artefact publish --repo OWNER/NAME --issue N (--result PATH | --kind KIND --file PATH)\n       mintswarm-runner tool artefact state --repo OWNER/NAME --issue N --file PATH"
     )]
     Artefact {
+        /// The tool's arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Print the keeper's approval or rejection record of a package, as the plane posts it,
+    /// after checking each listed artefact for an approval
+    #[command(
+        name = "approval-record",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool approval-record --repo OWNER/NAME --issue N --package PATH --package-url URL --ruling approved|rejected --approver LOGIN --time TIME [--answer ID] [--command PATH | --note TEXT]"
+    )]
+    ApprovalRecord {
         /// The tool's arguments, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
@@ -554,12 +580,13 @@ enum Tool {
         operands: Vec<OsString>,
     },
     /// Render a template of a definitions directory and pack directories over example data and
-    /// print the text, an authoring aid
+    /// print the text, or with `--each` the `texts` kind as JSON, an authoring aid
     #[command(
         name = "template",
         disable_help_flag = true,
         override_usage = "mintswarm-runner tool template render --definitions DIR [--packs DIR]... \
-                          --template REF --with NAME=FILE... [--path NAME=PATH]... [--strict]"
+                          --template REF --with NAME=FILE... [--path NAME=PATH]... [--each PATH] \
+                          [--strict]"
     )]
     Template {
         /// `render ...`, checked by the tool itself
@@ -813,6 +840,15 @@ fn main() -> ExitCode {
                 &mut io::stderr().lock(),
             )
         }
+        Command::Tool(Tool::Cla { .. }) => {
+            let (argv, worktree) = or_exit!(worker("cla"));
+            cla::run(
+                &argv,
+                &worktree,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
         Command::Tool(Tool::GateSelect { .. }) => {
             let (argv, worktree) = or_exit!(worker("gate-select"));
             gate_select::run(
@@ -961,6 +997,16 @@ fn main() -> ExitCode {
         Command::Tool(Tool::Artefact { .. }) => {
             let (argv, _) = or_exit!(path_only("artefact"));
             artefact::run(
+                &argv,
+                &|name| std::env::var_os(name),
+                GITHUB_API,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::ApprovalRecord { .. }) => {
+            let (argv, _) = or_exit!(path_only("approval-record"));
+            approval_record::run(
                 &argv,
                 &|name| std::env::var_os(name),
                 GITHUB_API,

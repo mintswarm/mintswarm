@@ -45,6 +45,7 @@ minijinja = { version = "3.1", features = ["fuel", "loop_controls"] }
 lzma-rust2 = { version = "0.15.8", default-features = false, features = ["std"] }
 prost = "0.14.6"
 prost-reflect = "0.16.5"
+pulldown-cmark = { version = "0.13.6", default-features = false }
 protox = "0.9.1"
 regex = "1.13.2"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-webpki-roots"] }
@@ -63,6 +64,7 @@ tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = "1.54.1"
 tokio-postgres = "0.7.18"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 tokio-stream = "0.1.19"
 toml = "1.2.2"
 tonic = "0.14.5" # 0.14.6 and later need Rust 1.88; move with the toolchain

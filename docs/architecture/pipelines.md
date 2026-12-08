@@ -35,6 +35,34 @@ The document has these parts:
       outputs: { analysis: analysis }
   ```
 
+- **Agent and kind keys.** Every key of an agent and of a custom kind is optional:
+  - an agent, under `agents`, takes `model`, `effort` and `harness`, each a string, and `fragments`, a list of file references ([References](#references)), empty when absent;
+  - a custom kind, under `artefacts`, takes `format`, `markdown` or `html` and `markdown` when absent, and `template` and `instructions`, each a file reference.
+
+- **Imports.** A document imports a pipeline pack under `imports`, a list of `{ pack, from, tag }` entries, each key required:
+  - `pack` is the pipeline pack, `"@<owner>/<pack>"`, the first two segments of its pack references;
+  - `from` is its repository, a URL starting with `https://`, `git+https://` or `git+ssh://`;
+  - `tag` is the release it is pinned to, `<pack>/vX.Y.Z`, each part a decimal integer without a leading zero.
+
+  ```yaml
+  imports:
+    - { pack: "@mintswarm/pipeline", from: "git+https://github.com/mintswarm/pipelines", tag: "pipeline/v0.1.0" }
+  ```
+
+- **`pack.yaml`.** A pipeline pack holds a `pack.yaml` at its root, with `name`, `version` and `format` required:
+  - `name` is the pack's own word, the second segment of `@<owner>/<pack>`;
+  - `version` is its release, `X.Y.Z`;
+  - `format` is the format version, `1`;
+  - `documents` lists its definitions documents and `files` its other files, such as fragments and templates. Each is a path inside the pack, with non-empty segments, none of them `.` or `..`, and each list is empty when absent.
+
+  ```yaml
+  name: pipeline
+  version: 0.1.0
+  format: 1
+  documents: [definitions.yaml]
+  files: [agents/analyse.md, templates/plan.md]
+  ```
+
 - **One namespace.** Named entries (agents, actions, kinds and pipelines) share one namespace with the imported pipeline packs. A project entry with the same name as a pipeline pack's entry replaces it whole, and every pipeline pack call site that calls that name then calls the project's entry. A replaced entry is still type-checked at every call site that uses it: an override that changes a signature fails at load, and the error names the call sites.
 
 - **Names.** A name matches `[a-z][a-z0-9_]*` and is none of `true`, `false` and `null`, which the YAML reader turns into a boolean or a null as a value. The rule covers agents, actions, kinds, pipelines, call sites, `as:` names, outcomes, parameters, inputs and outputs. A name therefore never holds `:`, `/`, `.`, `@`, `$`, `{` or `}`.
@@ -150,6 +178,7 @@ after: [commit]
 **Every outcome-map entry is a list.** `reject: [stop]` and `change: [{ restart: write_plan }]` are entries, and `[]` falls through explicitly. These are spelled like outcome-map entries, as lists of chain entries:
 
 - `before` and `after` hooks;
+- an action's `rewind` chain;
 - `on_status` handlers;
 - `rounds` `exceeded` chains;
 - timeout `then` chains;
@@ -214,7 +243,7 @@ The built-in catalogue is closed in code. The table lists the built-ins added to
   - Removing a label that is absent writes nothing and raises no event.
   - Adding a label that is present writes nothing when the identity was its last adder, as the subject's timeline `labeled` events show. When another sender added it last, `add_label` removes it and adds it again, so the `labeled` event that a `sender: [keeper]` trigger trusts is raised ([6.8](#68-triggers)).
   - Labels are the keeper's on every subject, because label triggers trust only the senders they name.
-  - `check_label` reads the subject's current labels, not the snapshot.
+  - `check_label` reads the subject's current labels, not the `pr` read at admission.
 - **`set_check_run`** creates or updates the check run named `name` on `pr.head.sha`. Its summary is the rendered text, and its title is a fixed line per state. A second call with the same name, head and state, and an equal summary, writes nothing.
 - **`reopen_pr`** returns `refused` when GitHub refuses the reopen: the branch was force-pushed or deleted while the PR was closed, or the fork is gone.
 - **`approve_workflow_runs`** lists the workflow runs of `pr.head.sha` that wait for approval (`action_required`) and approves each. It returns `none` when none waits.
@@ -360,7 +389,7 @@ gated_plan:
 
 ## Templates
 
-**Status** (planned). The rendering rules are implemented in `mintswarm_rules::template` (`crates/rules/src/template.rs`), and [the render tool](#the-render-tool) is built on them. Their users are planned: the formatting built-in `format_template` ([#1436](https://github.com/mintswarm/mintswarm/issues/1436)), and the checker's template parsing, overrides and document-set rule ([#1448](https://github.com/mintswarm/mintswarm/issues/1448)). The design is in [#1419](https://github.com/mintswarm/mintswarm/issues/1419).
+**Status** (planned). The rendering rules are implemented in `mintswarm_rules::template` (`crates/rules/src/template.rs`), `each` rendering included, and [the render tool](#the-render-tool) is built on them. Their users are planned: the formatting built-in `format_template` ([#1441](https://github.com/mintswarm/mintswarm/issues/1441)), and the checker's template parsing, overrides and document-set rule ([#1448](https://github.com/mintswarm/mintswarm/issues/1448)). The design is in [#1419](https://github.com/mintswarm/mintswarm/issues/1419).
 
 A template turns a data artefact into text a person reads: the agents fill in the data, and the template writes the prose. The first users are the replies of [#1418](https://github.com/mintswarm/mintswarm/issues/1418); findings, doubts and other reports follow.
 
@@ -464,8 +493,8 @@ The marker guard of [Built-in actions](#built-in-actions) is the backstop when a
 
 - **Fuel.** A render may spend 1,000,000 units of the engine's fuel, and running out is `budget`.
 - **Recursion.** The engine's recursion limit is 500 levels, through includes, macros and recursive loops, and exceeding it is `engine`.
-- **Length.** A rendered text holds at most 65,279 characters, GitHub's comment limit of 65,535 less 256 kept for the marker line, and a longer one is `too_long`.
-- **Render faults** are classed by the innermost engine error, as `missing_value`, `template_not_found`, `budget`, `too_long` or `engine`. A fault names its class, the innermost template and its line, and, for a binding path, the input and its path. Its text never quotes the data. A render fault makes the `format_template` call `failed`.
+- **Length.** A rendered text holds at most 65,279 characters, GitHub's comment limit of 65,535 less 256 kept for the marker line, and a longer one is `too_long`. Each text of an `each` list is limited on its own, and a list whose index passes `u32::MAX` is `too_long`.
+- **Render faults** are classed by the innermost engine error, as `missing_value`, `template_not_found`, `budget`, `too_long` or `engine`. A fault names its class, the innermost template and its line, and, for a binding path, the input and its path. Its text never quotes the data. An `each` path that misses or names no list is `missing_value` in both missing modes, naming the `each` path, and an input named `item` or `index` beside `each` is `engine`, naming the input. A render fault makes the `format_template` call `failed`.
 - **Load faults** are a file or an override that does not parse, named with its line, and an override of an unknown target ([Location, includes and overrides](#location-includes-and-overrides)). A load reports every fault it finds, and each is a load error.
 
 ### Location, includes and overrides
@@ -483,18 +512,20 @@ The marker guard of [Built-in actions](#built-in-actions) is the backstop when a
 
 ### The render tool
 
-`tool template render` renders one template over example data and prints the text. It is an authoring aid, not a gate:
+`tool template render` renders one template over example data and prints the text, or with `--each` the `texts` kind. It is an authoring aid, not a gate:
 
 ```text
-mintswarm-runner tool template render --definitions <dir> [--packs <dir>]… --template <ref> --with <name>=<file>… [--path <name>=<path>]… [--strict]
+mintswarm-runner tool template render --definitions <dir> [--packs <dir>]… --template <ref> --with <name>=<file>… [--path <name>=<path>]… [--each <path>] [--strict]
 ```
 
 - **The set.** The tool reads `pipelines/templates/` and `pipelines/overrides/` of the definitions directory, and each pipeline pack directory `--packs` names. In a pipeline pack, and in an override, only files under a `templates` directory are templates. Example data and hidden files are left out.
 - **The inputs.** `--template` is a full reference. Each `--with` binds the file it names: a `.md` file binds as an artefact, its frontmatter the data and its body the prose, and a `.yaml`, `.yml` or `.json` file as plain data. Each `--path` narrows the input of its name, as a binding's `path:` does.
 - **Missing values.** `--strict` renders with `missing: fail`.
+- **Each.** `--each` renders as `format_template`'s `each` does, and prints the `texts` kind as compact JSON and one line break. `item` and `index` cannot be `--with` names beside it (exit 2), and an `--each` path that misses or names no list is a render fault (exit 1) in both missing modes.
 - **The output.** The rendered text goes to stdout with exit 0. A load or render fault is written to stderr with exit 1, followed by the engine's own message for a load fault, and for a render fault under `--strict`. These are written to stderr with exit 2, and nothing goes to stdout:
   - a missing, repeated or unknown argument;
   - a `--path` that does not parse, or that names no `--with` input;
+  - an `--each` that does not parse, or a `--with` named `item` or `index` beside it;
   - a `--template` the set does not hold;
   - an input of another extension, an input whose frontmatter, YAML or JSON does not parse, and an input or template file that cannot be read or is not UTF-8;
   - a definitions or pipeline pack directory that is missing or cannot be read;
@@ -730,7 +761,7 @@ If every job's executor returns, every automatic execution reaches completion, f
 
 - **Every input is bound by name at every call site**, under `with`, by one of the binding forms of [Discriminated positions](#discriminated-positions): an artefact reference `<call>:<output>` naming a call site in the same sequence, `$in.<name>` naming a sequence input, `{ provided: <name> }` naming a provider, a binding with a path ([References](#references); planned, `format_template` only), or a template binding. Omitting an optional input is fine.
 - **Providers** are a closed list in code: `issue`, `glossary`, `ancestor_decisions`, `tenets`, `memories`, `corpus_seed`, `memory_index`, `pr_diff`, `pr_delta`, `kept_rounds`, `comment`, `refusal`, `pr` (planned), `previous_run` and `origin_run`.
-- **`pr`** (planned, [#1418](https://github.com/mintswarm/mintswarm/issues/1418)) is the PR's snapshot, of kind `pull_request`, read when the run is admitted, not when the event arrived: a pending event is admitted later and coalesced ([6.8](#68-triggers)), and the run acts on the head as it is then. `pr_diff` is read in the same read, so `pr` and `pr_diff` always describe the same head, and every built-in that binds `pr.head.sha` acts on that head.
+- **`pr`** (planned, [#1418](https://github.com/mintswarm/mintswarm/issues/1418)) is the PR, of kind `pull_request`, as read when the run is admitted, not when the event arrived: a pending event is admitted later and coalesced ([6.8](#68-triggers)), and the run acts on the head as it is then. `pr_diff` is read in the same read, so `pr` and `pr_diff` always describe the same head, and every built-in that binds `pr.head.sha` acts on that head.
 - **No opening run** (planned). A pipeline with a lifecycle `pr` trigger or a PR-subject `comment` trigger ([6.8](#68-triggers)) has no opening run, so `{ provided: origin_run }` in it is a load error.
 - **Cross-run references.** `previous_run` and `origin_run` take `ref: <call path>:<output>`. The call path is relative and is read from the origin pipeline's root: `plan:plan` names the output `plan` of the call site `plan` at the root of the pipeline whose run is the origin.
   - **The origin, at run time.**
@@ -921,11 +952,11 @@ external_pr:                           # planned (#1418)
   | `events` | a list from `created` and `edited` | Absent means `[created]`. |
   | `author` | `{ action: <tracker action> }`, `any`, `pr_author`, or a list of these | `any` is any account that is not a bot. `pr_author` is the PR's author. |
 
-  A comment trigger never matches a comment by the factory's own Apps (the bee and the keeper), so the keeper's keyed comment edits cannot start a run. `{ provided: comment }` is unchanged. A trigger with a `pr` subject also binds `{ provided: pr }`, the PR's snapshot read at admission ([6.5](#65-binding-and-definite-assignment)).
+  A comment trigger never matches a comment by the factory's own Apps (the bee and the keeper), so the keeper's keyed comment edits cannot start a run. `{ provided: comment }` is unchanged. A trigger with a `pr` subject also binds `{ provided: pr }`, the PR as read at admission ([6.5](#65-binding-and-definite-assignment)).
 - **`pr`** with refusal events (`checks_failed`, `conflict` or `changes_requested`) matches a PR whose head is a mintswarm branch. Each refusal kind has its own pipeline.
   - With refusal events, `{ provided: refusal }` is the event's artefact.
   - With refusal events, `{ provided: origin_run, ref: … }` reads an artefact of the opening run ([6.5](#65-binding-and-definite-assignment)).
-  - For every `pr` trigger, refusal or lifecycle, `{ provided: pr }` is the PR's snapshot ([6.5](#65-binding-and-definite-assignment); planned).
+  - For every `pr` trigger, refusal or lifecycle, `{ provided: pr }` is the PR as read at admission ([6.5](#65-binding-and-definite-assignment); planned).
 
   Planned ([#1418](https://github.com/mintswarm/mintswarm/issues/1418)), `pr` gains lifecycle events beside the refusal events:
 
@@ -1008,7 +1039,7 @@ external_pr:                           # planned (#1418)
 
 The checker is planned, with the language:
 
-- **Placement.** The language's types and its loader live in `domain::pipeline`, in `crates/domain`. The serde types are the schema source, and `cargo xtask schemas` generates the schemas into `api/schemas/pipeline/v1/`, which the `schemas-drift` gate keeps equal to the types.
+- **Placement.** The language's types and its loader live in `domain::pipeline`, in [`crates/domain/src/pipeline/`](../../crates/domain/src/pipeline/). The types are built there: the checked scalar forms, agents, custom kinds, actions, call sites, chains, `rounds` entries and timeouts, and at the document level the root document, pipelines, triggers, import entries and `pack.yaml`. The serde types are the schema source: `cargo xtask schemas` generates the `definitions` schema (the root document) and the `pipeline-pack` schema (`pack.yaml`) into [`api/schemas/pipeline/v1/`](../../api/schemas/pipeline/v1/), and the `schemas-drift` gate keeps them equal to the types.
 - **The command line.** The checker is a `mintswarm-runner tool` subcommand, beside `tool check otlp-boundary`:
 
   ```text

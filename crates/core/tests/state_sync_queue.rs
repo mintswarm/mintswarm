@@ -1,7 +1,7 @@
 //! The `evaluate` jobs' model without Postgres: the trigger reduction, merged causes, the
 //! payload whose shallow merge gives `Entry::merge`, its decoding with the settle marker, the
 //! completion's base, and the evaluator's fan-out, settle and outcome decisions, with approvals
-//! after state-sync.
+//! after state-sync, and the retry an approval's failed artefact read asks for.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -15,6 +15,7 @@ use mintswarm_config::{
     REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustMatch,
 };
 use mintswarm_core::approvals::trigger::{ApprovalCause, Sender, reduce as approvals_reduce};
+use mintswarm_core::blob::{BlobStore, MemoryBlobs};
 use mintswarm_core::state_sync::Settings;
 use mintswarm_core::state_sync::queue::{
     Entry, Evaluated, Evaluator, SETTLE, SettleNeed, completion, evaluate_key, settle_marker,
@@ -22,7 +23,9 @@ use mintswarm_core::state_sync::queue::{
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::state_sync::trigger::reduce;
 use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError, FakeWrite};
+use mintswarm_core::tracker::ReadFailure;
 use mintswarm_core::watch::WEBHOOK_KIND;
+use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::field::{FieldError, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
 use mintswarm_domain::tracker::{
@@ -34,6 +37,7 @@ use mintswarm_proto::job::queue::Carry;
 use mintswarm_proto::watch::v1::{
     GitHubWebhook, IssueDependency, ItemKind, ItemRef, Subject, WatchEvent, watch_event,
 };
+use mintswarm_rules::command::{BindingEntry, PackageKind, binding_list};
 use serde_json::{Map, Value, json};
 
 const REPO: &str = "mintswarm/mintswarm";
@@ -625,10 +629,11 @@ fn the_evaluate_key_names_the_project_and_number() {
     );
 }
 
-/// An evaluator over `fake`, whose lines are kept.
+/// An evaluator over `fake` and an in-memory blob store, whose lines are kept.
 struct Rig<T> {
     fake: Arc<T>,
-    evaluator: Evaluator<T>,
+    blobs: Arc<MemoryBlobs>,
+    evaluator: Evaluator<T, MemoryBlobs>,
     lines: Arc<Mutex<Vec<Value>>>,
 }
 
@@ -644,19 +649,23 @@ where
         + Reactions
         + CommentEdits
         + ArtifactReads,
+    T::Error: ReadFailure,
 {
     let fake = Arc::new(fake);
+    let blobs = Arc::new(MemoryBlobs::new());
     let lines = Arc::new(Mutex::new(Vec::new()));
     let sink_lines = Arc::clone(&lines);
-    let evaluator =
-        Evaluator::new(Arc::clone(&fake), settings()).with_sink(Arc::new(move |line: &str| {
+    let evaluator = Evaluator::new(Arc::clone(&fake), Arc::clone(&blobs), settings()).with_sink(
+        Arc::new(move |line: &str| {
             sink_lines
                 .lock()
                 .unwrap()
                 .push(serde_json::from_str(line).unwrap());
-        }));
+        }),
+    );
     Rig {
         fake,
+        blobs,
         evaluator,
         lines,
     }
@@ -1027,7 +1036,12 @@ async fn a_failed_fan_out_keeps_its_mark_for_the_settle_repeat() {
     assert_eq!(rig.lines()[1]["fan_out"], "done");
 }
 
-const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+/// The plan's body on every issue with a plan package.
+const PLAN_BODY: &str = "# Main\n";
+/// The sha256 of [`PLAN_BODY`], which every plan package binds.
+const SHA: &str = "3f81d490fecff0e6614b0e887b18b80cca52a9c51b6ddbb8557d4d416fabc909";
+/// The plan's artefact number on every issue.
+const PLAN_ARTIFACT: u64 = 2;
 
 /// A comment on `number`, by `login`, at `minute`.
 fn comment_on(id: u64, number: u64, login: &str, minute: u32, body: &str) -> Comment {
@@ -1043,14 +1057,42 @@ fn comment_on(id: u64, number: u64, login: &str, minute: u32, body: &str) -> Com
     }
 }
 
-/// The plane's plan package on `number`.
-fn plan_package(id: u64, number: u64) -> Comment {
+/// The plane's plan package on `number`, listing the plan and, after it, `more`.
+fn listed_package(id: u64, number: u64, more: &[(ArtefactKind, &str, u64)]) -> Comment {
+    let mut entries = vec![BindingEntry {
+        kind: ArtefactKind::Plan,
+        sha256: SHA.to_owned(),
+        number: PLAN_ARTIFACT,
+    }];
+    entries.extend(more.iter().map(|(kind, sha256, number)| BindingEntry {
+        kind: *kind,
+        sha256: (*sha256).to_owned(),
+        number: *number,
+    }));
     let body = format!(
-        "{}\n{}\nPlease approve.",
-        mintswarm_rules::command::PackageKind::Plan.marker(),
-        mintswarm_rules::command::PackageKind::Plan.digest_line(SHA)
+        "{}\n{}\n{}Please approve.",
+        PackageKind::Plan.marker(),
+        PackageKind::Plan.digest_line(SHA),
+        binding_list(&entries)
     );
     comment_on(id, number, BOT, 0, &body)
+}
+
+/// The plane's plan package on `number`, listing the plan alone.
+fn plan_package(id: u64, number: u64) -> Comment {
+    listed_package(id, number, &[])
+}
+
+/// Seeds the plan artefact on `number`, which every plan package lists.
+fn add_plan(fake: &FakeTracker, number: u64) {
+    fake.add_artifact(
+        &IssueNumber(number),
+        PLAN_ARTIFACT,
+        Artifact {
+            name: "Plan".to_owned(),
+            body: PLAN_BODY.to_owned(),
+        },
+    );
 }
 
 /// A person's comment delivery on issue `number`.
@@ -1101,6 +1143,7 @@ async fn an_awaiting_issue_with_an_approve_writes_its_decision() {
     seed(&fake, 4, true, AWAITING_APPROVAL, &[]);
     fake.set_role(Login(MAINTAINER.to_owned()), RepoRole::Write);
     fake.add_comment(&IssueNumber(4), plan_package(10, 4));
+    add_plan(&fake, 4);
     fake.add_comment(&IssueNumber(4), comment_on(11, 4, MAINTAINER, 5, "approve"));
     let rig = rig(fake);
     let evaluated = rig
@@ -1134,7 +1177,11 @@ async fn an_awaiting_issue_with_an_approve_writes_its_decision() {
         }
     );
     assert_eq!(lines[0]["release_called"], true);
-    assert_eq!(lines[0]["wrote"], json!(["react", "record", "value"]));
+    assert_eq!(
+        lines[0]["wrote"],
+        json!(["store", "react", "record", "value"])
+    );
+    assert_eq!(lines[0]["retry"], false);
     assert_eq!(lines[0]["outcome"], "judged");
 }
 
@@ -1195,6 +1242,7 @@ async fn the_owner_and_role_are_read_only_for_an_approve() {
     );
     fake.set_role(Login(MAINTAINER.to_owned()), RepoRole::Write);
     fake.add_comment(&IssueNumber(9), plan_package(10, 9));
+    add_plan(&fake, 9);
     fake.add_comment(&IssueNumber(9), comment_on(11, 9, MAINTAINER, 5, "help"));
     let rig = rig(fake);
     let entry = delivered(&[comment_event(9)], 9);
@@ -1221,5 +1269,73 @@ fn self_logins_are_the_bot_then_its_peers() {
     assert_eq!(
         settings().self_logins(),
         [Login(BOT.to_owned()), Login(PEER.to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_artefact_read_retries_the_evaluation() {
+    let fake = tracker();
+    seed(&fake, 4, true, AWAITING_APPROVAL, &[]);
+    fake.set_role(Login(MAINTAINER.to_owned()), RepoRole::Write);
+    fake.add_comment(&IssueNumber(4), plan_package(10, 4));
+    add_plan(&fake, 4);
+    fake.add_comment(&IssueNumber(4), comment_on(11, 4, MAINTAINER, 5, "approve"));
+    fake.fail_artifact_reads(&IssueNumber(4), PLAN_ARTIFACT);
+    let rig = rig(fake);
+    let entry = delivered(&[comment_event(4)], 4);
+
+    let evaluated = rig.evaluator.run(IssueNumber(4), &entry).await;
+    assert!(evaluated.retry);
+    let lines = rig.approvals_lines();
+    assert_eq!(lines[0]["outcome"], "failed", "{}", lines[0]);
+    assert_eq!(lines[0]["retry"], true);
+    assert_eq!(lines[0]["wrote"], json!([]));
+    assert!(rig.fake.writes().is_empty(), "{:?}", rig.fake.writes());
+    assert!(!rig.blobs.contains(SHA).await.unwrap());
+
+    rig.fake
+        .serve_artifact_reads(&IssueNumber(4), PLAN_ARTIFACT);
+    let evaluated = rig.evaluator.run(IssueNumber(4), &entry).await;
+    assert!(!evaluated.retry);
+    let lines = rig.approvals_lines();
+    assert_eq!(lines[1]["outcome"], "judged", "{}", lines[1]);
+    assert_eq!(lines[1]["retry"], false);
+    assert!(rig.fake.writes().iter().any(|write| matches!(write,
+        FakeWrite::PostComment { body, .. } if body.starts_with("<!-- mintswarm: plan approved -->"))));
+    assert!(rig.blobs.contains(SHA).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_listed_number_with_no_artefact_is_answered() {
+    let fake = tracker();
+    seed(&fake, 4, true, AWAITING_APPROVAL, &[]);
+    fake.set_role(Login(MAINTAINER.to_owned()), RepoRole::Write);
+    let missing = "d".repeat(64);
+    fake.add_comment(
+        &IssueNumber(4),
+        listed_package(10, 4, &[(ArtefactKind::Analysis, &missing, 9)]),
+    );
+    add_plan(&fake, 4);
+    fake.add_comment(&IssueNumber(4), comment_on(11, 4, MAINTAINER, 5, "approve"));
+    let rig = rig(fake);
+
+    let evaluated = rig
+        .evaluator
+        .run(IssueNumber(4), &delivered(&[comment_event(4)], 4))
+        .await;
+    assert!(!evaluated.retry);
+    let lines = rig.approvals_lines();
+    assert_eq!(lines[0]["retry"], false);
+    assert_eq!(lines[0]["judged"][0]["verdict"], "refused");
+    assert_eq!(lines[0]["judged"][0]["check"], 12);
+    assert_eq!(lines[0]["wrote"], json!(["answer"]));
+    let writes = rig.fake.writes();
+    let [FakeWrite::PostComment { body, .. }] = &writes[..] else {
+        panic!("one answer and nothing else: {writes:?}");
+    };
+    assert!(body.starts_with("<!-- mintswarm: answer 11 -->"), "{body}");
+    assert!(
+        body.contains("analysis") && body.contains("artefact 9"),
+        "{body}"
     );
 }

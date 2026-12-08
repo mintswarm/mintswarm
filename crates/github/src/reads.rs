@@ -21,6 +21,7 @@
 //! [`ReadError::Exhausted`]. After a rate-limited reply that names a wait, the client sends nothing
 //! until that long has passed.
 
+use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -281,6 +282,37 @@ impl GitHubReads {
             kinds,
             trusted,
             bot,
+            etags: Mutex::new(EtagCache::new(ETAG_CACHE_LIMIT)),
+        })
+    }
+
+    /// Reads of `owner/repo` for a client of one call family, which maps no issue and marks no
+    /// comment: no kind names, no trusted logins and an empty bot login. It shares the paging,
+    /// the ETag cache and the retry layer of [`GitHubReads::new`].
+    pub(crate) fn plain(api_base: &str, owner: &str, repo: &str) -> Result<Self, ClientError> {
+        Self::new(
+            api_base,
+            owner,
+            repo,
+            Kinds::issue_types([]),
+            Vec::new(),
+            Login(String::new()),
+        )
+    }
+
+    /// Reads on the API at `api_base` that belong to no repository, such as a user's own
+    /// installations, for a client of one call family. It shares the paging, the ETag cache and
+    /// the retry layer of [`GitHubReads::new`], with an empty owner and repository, so the
+    /// repository-scoped helpers ([`GitHubReads::repo_path`], [`GitHubReads::issue_path`] and
+    /// the reads built on them) are not for it.
+    pub(crate) fn unscoped(api_base: &str) -> Result<Self, ClientError> {
+        Ok(Self {
+            rest: Rest::pausing(api_base, RetryPolicy::default())?,
+            owner: String::new(),
+            repo: String::new(),
+            kinds: Kinds::issue_types([]),
+            trusted: Vec::new(),
+            bot: Login(String::new()),
             etags: Mutex::new(EtagCache::new(ETAG_CACHE_LIMIT)),
         })
     }
@@ -1171,6 +1203,16 @@ pub(crate) fn u64_at(body: &Value, key: &str, endpoint: &str) -> Result<u64, Rea
     body.get(key)
         .and_then(Value::as_u64)
         .ok_or_else(|| unexpected(endpoint))
+}
+
+/// The non-zero id at `key`; a zero, a missing key or another shape is
+/// [`ReadError::Unexpected`].
+pub(crate) fn nonzero_u64_at(
+    body: &Value,
+    key: &str,
+    endpoint: &str,
+) -> Result<NonZeroU64, ReadError> {
+    NonZeroU64::new(u64_at(body, key, endpoint)?).ok_or_else(|| unexpected(endpoint))
 }
 
 /// The count at `total` in the summary object at `summary`, as GitHub's issue body carries

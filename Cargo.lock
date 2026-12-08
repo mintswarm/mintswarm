@@ -1540,10 +1540,13 @@ dependencies = [
 name = "mintswarm-github"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "base64 0.22.1",
  "hmac",
  "jsonwebtoken",
  "mintswarm-config",
  "mintswarm-domain",
+ "mintswarm-github",
  "reqwest",
  "rustix",
  "serde",
@@ -1552,6 +1555,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 
@@ -1595,6 +1599,7 @@ dependencies = [
  "mintswarm-config",
  "mintswarm-domain",
  "mintswarm-glossary",
+ "pulldown-cmark",
  "regex",
  "serde",
  "serde_json",
@@ -1607,6 +1612,7 @@ dependencies = [
 name = "mintswarm-runner"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "base64 0.22.1",
  "clap",
  "fastembed",
@@ -1631,6 +1637,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "toml",
  "tonic",

@@ -1,6 +1,7 @@
 //! `mintswarm-runner tool template <name>`: the template authoring tools. [`render`] renders one
 //! template of a definitions directory and pack directories over example data and prints the
-//! text; [`files`] collects and keys the template files.
+//! text, or with `--each` the `texts` kind as JSON; [`files`] collects and keys the template
+//! files.
 //!
 //! The first operand names the tool, and the tool reads the rest. A missing or unknown name is
 //! one `template: ` line on stderr, exit 2 and nothing on stdout.

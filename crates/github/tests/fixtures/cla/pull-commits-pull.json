@@ -1,0 +1,26 @@
+{
+  "url": "https://api.github.com/repos/acme/widgets/pulls/7",
+  "id": 3001,
+  "number": 7,
+  "state": "open",
+  "title": "feat(widgets): add the gear",
+  "user": {
+    "login": "ada",
+    "id": 2001,
+    "type": "User"
+  },
+  "head": {
+    "ref": "gear",
+    "sha": "3333333333333333333333333333333333333333"
+  },
+  "base": {
+    "ref": "master",
+    "sha": "0000000000000000000000000000000000000000"
+  },
+  "draft": false,
+  "merged": false,
+  "commits": 3,
+  "additions": 12,
+  "deletions": 2,
+  "changed_files": 2
+}

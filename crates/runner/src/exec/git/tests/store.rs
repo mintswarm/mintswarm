@@ -3,9 +3,10 @@
 use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-use std::process::Stdio;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 
+use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{JobId, RepoKey, RevId};
 use mintswarm_domain::plane::Credential;
 use mintswarm_domain::probe::ProbeValue;
@@ -13,7 +14,8 @@ use mintswarm_domain::vcs::{RefOrId, Remote, Vcs};
 
 use super::super::fetch::credential_command;
 use super::super::{
-    GIT_REQUIREMENT, GitError, GitStore, Snapshots, job_head_ref, snapshots_path, store_path,
+    GIT_REQUIREMENT, GitError, GitHostSettings, GitStore, Snapshots, job_head_ref, snapshots_path,
+    store_path,
 };
 use super::{Fixture, fixture_command, fixture_git, git_probe, run_fixture, script, text};
 
@@ -498,6 +500,146 @@ fn credential_helper_answers_only_github_https() {
         &child.wait_with_output().unwrap().stdout,
         b"password="
     ));
+}
+
+/// Runs `command` with `request` on its standard input.
+fn run_with_input(mut command: Command, request: &str) -> Output {
+    command.stdin(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(request.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// The settings of the git host `host`, with the root `ca_file` when given.
+fn settings(host: &str, ca_file: Option<&str>) -> GitHostSettings {
+    GitHostSettings {
+        host: GitHost::parse(host).unwrap(),
+        ca_file: ca_file.map(PathBuf::from),
+    }
+}
+
+#[test]
+fn credential_helper_answers_the_configured_host_in_any_case() {
+    let fx = Fixture::new();
+    let mut store = fx.store("configured-helper");
+    let token = format!("msw-configured-token-{}", std::process::id());
+    let password = format!("password={token}\n");
+    for (host, request, answered) in [
+        (
+            "localhost:8443",
+            "protocol=https\nhost=localhost:8443\n\n",
+            true,
+        ),
+        (
+            "localhost:8443",
+            "protocol=https\nhost=LocalHost:8443\n\n",
+            true,
+        ),
+        (
+            "localhost:8443",
+            "protocol=https\nhost=github.com\n\n",
+            false,
+        ),
+        (
+            "localhost:8443",
+            "protocol=https\nhost=localhost\n\n",
+            false,
+        ),
+        (
+            "localhost:8443",
+            "protocol=https\nhost=localhost:9443\n\n",
+            false,
+        ),
+        (
+            "localhost:8443",
+            "protocol=http\nhost=localhost:8443\n\n",
+            false,
+        ),
+        (
+            "Git.Example.test",
+            "protocol=https\nhost=git.example.test\n\n",
+            true,
+        ),
+        (
+            "Git.Example.test",
+            "protocol=https\nhost=Git.Example.test:443\n\n",
+            true,
+        ),
+        (
+            "Git.Example.test",
+            "protocol=https\nhost=git.example.test:8443\n\n",
+            false,
+        ),
+        (
+            "Git.Example.test",
+            "protocol=https\nhost=other.example.test\n\n",
+            false,
+        ),
+    ] {
+        store.set_git_host(settings(host, None));
+        let output = run_with_input(
+            credential_command(&store, Some(&credential(&token)), &["credential", "fill"]),
+            request,
+        );
+        assert_eq!(
+            contains(&output.stdout, password.as_bytes()),
+            answered,
+            "{host}: {request:?}"
+        );
+        assert!(!contains(&output.stderr, token.as_bytes()));
+        if !answered {
+            assert!(!contains(&output.stdout, token.as_bytes()));
+        }
+    }
+}
+
+/// The arguments of `command` that name `sslCAInfo`, in any letter case.
+fn ssl_ca_info_args(command: &Command) -> Vec<String> {
+    command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .filter(|arg| arg.to_ascii_lowercase().contains("sslcainfo"))
+        .collect()
+}
+
+#[test]
+fn no_command_line_carries_ssl_ca_info_by_default() {
+    let fx = Fixture::new();
+    let store = fx.store("no-root");
+    for cred in [Some(credential("t")), None] {
+        let command = credential_command(&store, cred.as_ref(), &["fetch", "https://x/o/r"]);
+        assert_eq!(ssl_ca_info_args(&command), Vec::<String>::new());
+    }
+    let mut configured = fx.store("host-no-root");
+    configured.set_git_host(settings("localhost:8443", None));
+    let command = credential_command(&configured, None, &["fetch", "https://x/o/r"]);
+    assert_eq!(ssl_ca_info_args(&command), Vec::<String>::new());
+}
+
+#[test]
+fn a_root_is_passed_for_the_git_host_only_on_each_command_line() {
+    let fx = Fixture::new();
+    let mut store = fx.store("root");
+    store.set_git_host(settings("LocalHost:8443", Some("/certs/root.pem")));
+    for cred in [Some(credential("t")), None] {
+        let command = credential_command(&store, cred.as_ref(), &["fetch", "https://x/o/r"]);
+        assert_eq!(
+            ssl_ca_info_args(&command),
+            ["http.https://localhost:8443/.sslCAInfo=/certs/root.pem"]
+        );
+        let args: Vec<_> = command.get_args().collect();
+        let at = args
+            .iter()
+            .position(|arg| arg.to_string_lossy().contains("sslCAInfo"))
+            .unwrap();
+        assert_eq!(args[at - 1], "-c");
+        assert!(at < args.iter().position(|arg| *arg == "fetch").unwrap());
+    }
 }
 
 #[test]

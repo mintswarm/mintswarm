@@ -2,7 +2,7 @@
 //! and on variants of it written to a temporary directory: the render prints what
 //! `TemplateSet::render` gives, pack references, includes, local references and overrides
 //! resolve, inputs read by path and prose, `--path` narrows, `--strict` fails on a missing value,
-//! and faults and unusable arguments give their exit codes, an empty stdout and stderr lines in
+//! `--each` prints the texts `TemplateSet::render_each` gives, and faults and unusable arguments give their exit codes, an empty stdout and stderr lines in
 //! the tool's own words.
 
 use std::collections::BTreeMap;
@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use mintswarm_config::parse_yaml;
+use mintswarm_domain::data_kinds::{IndexedText, TextsData};
 use mintswarm_rules::frontmatter;
-use mintswarm_rules::template::{Input, Missing, TemplateSet};
+use mintswarm_rules::template::{Input, Missing, TemplateSet, ValuePath};
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-runner");
@@ -321,6 +322,118 @@ fn missing_value_shows_or_fails_under_strict() {
         lines,
         ["template render: missing_value: the input `r` has no value at `nope`"]
     );
+}
+
+/// The `--each` template's source.
+const EACH_SOURCE: &str = "{{ index }}: {{ item }}";
+
+/// `tool template render` of the `--each` template in `dir` over the fixture review, with
+/// `extra` arguments.
+fn render_each_in(dir: &Path, extra: &[&str]) -> Output {
+    let mut args = vec![
+        "--definitions",
+        "definitions",
+        "--packs",
+        "packs",
+        "--template",
+        "@o/p/templates/each.md",
+        "--with",
+        "review=data/review.md",
+    ];
+    args.extend(extra);
+    render_in(dir, &args)
+}
+
+#[test]
+fn each_prints_the_texts_render_each_gives() {
+    let dir = with_pack_template("each.md", EACH_SOURCE);
+    let output = render_each_in(dir.path(), &["--each", "review.items"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    let json = text.strip_suffix('\n').expect("one closing line break");
+    assert!(!json.contains('\n'), "{text}");
+    let texts: TextsData = serde_json::from_str(json).expect("stdout is the texts kind");
+    assert_eq!(
+        texts,
+        TextsData {
+            texts: vec![
+                IndexedText {
+                    index: 0,
+                    body: "0: first".to_owned(),
+                },
+                IndexedText {
+                    index: 1,
+                    body: "1: second".to_owned(),
+                },
+            ],
+        }
+    );
+
+    let set = TemplateSet::load(
+        BTreeMap::from([("@o/p/templates/each.md".to_owned(), EACH_SOURCE.to_owned())]),
+        BTreeMap::new(),
+    )
+    .expect("the set loads");
+    let review = fs::read_to_string(dir.path().join("data/review.md")).expect("the review reads");
+    let (block, body) = frontmatter::split(&review).expect("the review splits");
+    let inputs = BTreeMap::from([(
+        "review".to_owned(),
+        Input {
+            data: parse_yaml(block).expect("the frontmatter reads"),
+            prose: Some(body.to_owned()),
+            path: None,
+        },
+    )]);
+    let expected = set
+        .render_each(
+            "@o/p/templates/each.md",
+            &inputs,
+            &ValuePath::parse("review.items").expect("the path parses"),
+            Missing::Show,
+        )
+        .expect("the render succeeds");
+    assert_eq!(texts, expected);
+
+    let again = render_each_in(dir.path(), &["--each", "review.items"]);
+    assert_eq!(again.stdout, output.stdout);
+}
+
+#[test]
+fn each_path_that_misses_or_names_no_list_fails_in_both_modes() {
+    let dir = with_pack_template("each.md", EACH_SOURCE);
+    for path in ["review.nope", "review.title"] {
+        for strict in [false, true] {
+            let mut extra = vec!["--each", path];
+            if strict {
+                extra.push("--strict");
+            }
+            let output = render_each_in(dir.path(), &extra);
+            assert_failed(&output, 1);
+            let lines: Vec<&str> = stderr(&output).lines().collect();
+            assert_eq!(
+                lines,
+                [format!(
+                    "template render: missing_value: the `each` path `{path}` names no list"
+                )],
+                "{path} strict={strict}"
+            );
+        }
+    }
+}
+
+#[test]
+fn each_arguments_that_do_not_read_are_usage_errors() {
+    let dir = with_pack_template("each.md", EACH_SOURCE);
+    for extra in [
+        &["--each", "review.items", "--with", "item=data/review.md"][..],
+        &["--each", "review.items", "--with", "index=data/extra.json"],
+        &["--each", "review.items", "--each", "review.items"],
+        &["--each", "review.items["],
+    ] {
+        let output = render_each_in(dir.path(), extra);
+        assert_usage(&output);
+        assert!(stderr(&output).contains("usage: "), "{extra:?}");
+    }
 }
 
 #[test]

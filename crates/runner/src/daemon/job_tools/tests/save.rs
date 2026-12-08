@@ -9,6 +9,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use mintswarm_config::load_runner_config;
+use mintswarm_domain::hosting::GitHost;
+use mintswarm_github::GITHUB_API;
 use mintswarm_github::test_fixtures::responder::Request as GithubRequest;
 use mintswarm_proto::fakes::plane::{CredentialAnswer, CredentialLogEntry, Intention};
 use mintswarm_proto::runner::local::v1::job_tools_service_server::JobToolsService;
@@ -21,7 +24,7 @@ use sha2::{Digest as _, Sha256};
 use tonic::{Code, Request, Status};
 
 use super::{Fixture, PR_REPOSITORY, Setup, one_memory, with_binding};
-use crate::memory::save::{self, BRANCH_PREFIX, NewMemory, SaveHook};
+use crate::memory::save::{self, BRANCH_PREFIX, NewMemory, PullRequestHost, SaveHook};
 use crate::memory::tests::{BOUND, BRANCH, Source, TOKEN_TEXT, memory, script};
 use crate::memory::{Created, Provenance, Scope, parse, path_for, scope_path_matches};
 use crate::memory::{save::hash_hex, slug_from_title};
@@ -110,12 +113,12 @@ fn memory_branches(source: &Source) -> Vec<String> {
         .collect()
 }
 
-/// The local `refs/heads/mintswarm/` refs of the runner's clone.
+/// The local `refs/heads/mintswarm-memory-change/` refs of the runner's clone.
 fn local_memory_refs(fixture: &Fixture) -> String {
     let output = fixture.clone.git().raw_git([
         "for-each-ref",
         "--format=%(refname)",
-        "refs/heads/mintswarm/",
+        "refs/heads/mintswarm-memory-change/",
     ]);
     assert!(output.status.success());
     String::from_utf8(output.stdout).unwrap()
@@ -181,6 +184,10 @@ async fn an_accepted_save_pushes_one_branch_from_the_store_head_and_opens_one_pr
         assert_eq!(file, path);
         let text = source.git(&["show", &format!("{branch}:{path}")], b"");
         let text = format!("{text}\n");
+        assert!(
+            branch.starts_with("mintswarm-memory-change/"),
+            "the pushed branch {branch} is not a memory change branch"
+        );
         assert_eq!(*branch, format!("{BRANCH_PREFIX}{}", hash_hex(&text)));
         assert_eq!(parent, head.0, "the base is the store's head, not the pin");
 
@@ -204,6 +211,42 @@ async fn an_accepted_save_pushes_one_branch_from_the_store_head_and_opens_one_pr
         assert!(local_memory_refs(&fixture).is_empty());
         assert!(fixture.log.text().contains("PR #7"));
     }
+}
+
+#[tokio::test]
+async fn a_save_on_the_configured_host_opens_its_pr_on_the_configured_api() {
+    let source = one_memory();
+    let setup = Setup {
+        tls: true,
+        ..Setup::default()
+    };
+    let fixture = Fixture::with(Some(&source), setup).await;
+    script_opened(&fixture, 9);
+
+    let path = accepted(
+        save(&fixture, project("Configured host"), None)
+            .await
+            .unwrap(),
+    );
+
+    let branches = memory_branches(&source);
+    assert_eq!(branches.len(), 1, "{branches:?}");
+    let (_, _, file) = pushed(&source, &branches[0]);
+    assert_eq!(file, path);
+    let requests = fixture.github.requests();
+    let posts = pr_posts(&requests);
+    assert_eq!(posts.len(), 1, "{requests:?}");
+    assert_eq!(posts[0].path, format!("/repos/{PR_REPOSITORY}/pulls"));
+    let body: serde_json::Value = serde_json::from_str(&posts[0].body).unwrap();
+    assert_eq!(body["head"], branches[0].as_str());
+}
+
+#[test]
+fn the_default_pr_host_is_github_api() {
+    let config = load_runner_config("{}").unwrap();
+    let host = PullRequestHost::from_config(&config);
+    assert_eq!(host.api_base(), GITHUB_API);
+    assert_eq!(host.git_host(), &GitHost::default());
 }
 
 #[tokio::test]
@@ -479,7 +522,7 @@ async fn a_store_not_on_github_is_unavailable_before_any_credential_request() {
     let error = save(&fixture, project("Nowhere"), None).await.unwrap_err();
     assert_eq!(error.code(), Code::Unavailable);
     assert!(
-        error.message().contains("not a GitHub repository"),
+        error.message().contains("not on the configured git host"),
         "{error:?}"
     );
     assert!(added(&fixture, before).is_empty());

@@ -7,7 +7,10 @@
 //! them.
 //! [`pr_labels`] and [`gate_select`] have no Python counterpart: they apply the PR labelling rule
 //! and the gate selection rule to git's history, and share [`changed`], the paths a change
-//! touches. [`gate_paths`] has none either: it enforces the gate paths rule, exiting 1 on the
+//! touches. [`cla`] has none either: `cla check` applies the CLA rule of
+//! [`mintswarm_rules::cla`] to a saved PR snapshot, the recorded signatures and the commits seen,
+//! with `contributions.cla` from the config at a base commit, and prints the status with the
+//! signatures and commits to record, making no GitHub call. [`gate_paths`] has none either: it enforces the gate paths rule, exiting 1 on the
 //! paths a gate's command loads that the gate's `paths` do not cover, the unknown package names
 //! and the crate reads that leave their crate, from the config given as `--config`, the tree at
 //! `HEAD` and the workspace members.
@@ -53,7 +56,9 @@
 //! `mintswarm_github`: publishing a stage artefact on an issue under its rendered name and
 //! checking it reads back with the bound sha256, and opening a job's draft PR.
 //! [`artefact_name`] prints the name an artefact of a kind, issue and round carries, from the one
-//! renderer [`artefact`] names by.
+//! renderer [`artefact`] names by. [`approval_record`] prints the keeper's approval or rejection
+//! record from a package and the approval's facts, through the plane's own record renderer, after
+//! checking each listed artefact's canonical sha256 on the issue for an approval.
 //! [`tracker`] holds the helpers [`artefact`], [`pr`], [`field`] and [`glossary`] share: the token
 //! read, the repository split, the runtime and the reads client.
 //!
@@ -121,8 +126,8 @@
 //! checked by `rust-test` rather than a self-test.
 //!
 //! [`template`] has no Python counterpart: `template render` renders one template of a
-//! definitions directory and pack directories over example data files and prints the text, an
-//! authoring aid that is never a gate. It is checked by `rust-test` rather than a self-test.
+//! definitions directory and pack directories over example data files and prints the text, or
+//! with `--each` the `texts` kind as JSON, an authoring aid that is never a gate. It is checked by `rust-test` rather than a self-test.
 //!
 //! [`related`] has no Python counterpart: `check --artefact` applies the relation stop rule of
 //! [`mintswarm_rules::related`], the one the plan and decomposition floors apply, to a design
@@ -149,11 +154,11 @@
 //! its name: the job's checkout the tool works on, resolved against the current directory, and
 //! the directory its relative operands resolve against. A worker tool never takes the current
 //! directory as its checkout. The worker tools require it: msw-vcs, plan-floor,
-//! decomposition-floor, plan-decision, pr-labels, gate-select, gate-launch, glossary, gate-paths,
+//! decomposition-floor, plan-decision, pr-labels, cla, gate-select, gate-launch, glossary, gate-paths,
 //! run-gates, commit, report-gates, keep-round, job-inputs, new-packages, landing-facts,
 //! landing-floor, pr, push, field, ship, address, ancestor-decisions, render-agents, job-agent,
 //! readiness and guideline-pack. The path-only tools, which open no checkout and resolve their path operands
-//! against the current directory, refuse it: save-output, artefact, artefact-name, size,
+//! against the current directory, refuse it: save-output, artefact, artefact-name, approval-record, size,
 //! frontmatter, check, template, prefetch and screen. corpus, fact and related decide per subcommand:
 //! corpus seed, fact end, fact root, fact append with `--repo` and related write require it, and
 //! corpus sync, fact request, fact decision, plain fact append and related check refuse it.
@@ -163,11 +168,13 @@
 
 pub mod address;
 pub mod ancestor_decisions;
+pub mod approval_record;
 pub mod artefact;
 pub mod artefact_name;
 pub mod atomic_write;
 pub mod changed;
 pub mod check;
+pub mod cla;
 pub mod commit;
 pub(crate) mod composite;
 pub mod corpus;

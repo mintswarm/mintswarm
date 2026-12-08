@@ -10,14 +10,15 @@
 //!    `<title slug>-<12 hex>`, the first 12 hex of the text's sha256.
 //! 2. It runs the output check ([`check::check`]); a refused memory is answered
 //!    [`Saved::Refused`] before any credential request or git command.
-//! 3. It names the store's repository on GitHub from the store's remote; a store not on GitHub
-//!    is [`SaveError::NotOnGithub`], before any credential request.
+//! 3. It names the store's repository from the store's remote, read on the configured git host
+//!    ([`PullRequestHost`]); a store not on that host is [`SaveError::NotOnGitHost`], before any
+//!    credential request.
 //! 4. It fetches the store branch's head with a `fetch` credential: that head, never a job's
 //!    pin, is the commit's base.
 //! 5. Under the clone's save lock, in one blocking task, it commits the one file on that head as
 //!    [`AUTHOR_NAME`], with the message `Add memory <path>`, and takes
 //!    [`GitStore::changes_bundle_sha256`] of the commit on the branch
-//!    `mintswarm/memory-<12 hex>`.
+//!    `mintswarm-memory-change/<12 hex>`.
 //! 6. It pushes the branch, with no lease and no force, with a `push` credential on
 //!    `memory_store` that carries the branch, the commit, no expected remote head and the
 //!    bundle's sha256.
@@ -40,7 +41,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mintswarm_domain::hosting::{Host, RemoteRepository};
+use mintswarm_config::RunnerConfig;
+use mintswarm_domain::hosting::{GitHost, Host, RemoteRepository};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::plane::{
     CredentialBinding, CredentialRequest, CredentialTarget, MemoryStoreLocation,
@@ -58,7 +60,7 @@ use crate::exec::store::Store;
 use crate::tool::pr;
 
 /// The prefix of every memory branch, before the 12 hex.
-pub const BRANCH_PREFIX: &str = "mintswarm/memory-";
+pub const BRANCH_PREFIX: &str = "mintswarm-memory-change/";
 
 /// How many hex digits of the file's sha256 the branch and the slug carry.
 pub const HASH_HEX: usize = 12;
@@ -87,20 +89,28 @@ pub struct NewMemory {
 }
 
 /// Where the memory store's pull requests are opened: the API base, and the repository, which is
-/// read from the store's remote unless the tests fix it.
+/// read from the store's remote on the git host unless the tests fix it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PullRequestHost {
     api_base: String,
+    git: GitHost,
     repository: Option<String>,
 }
 
 impl PullRequestHost {
-    /// GitHub's API, for the repository the store's remote names.
-    pub fn github() -> PullRequestHost {
+    /// The API at `api_base`, for the repository the store's remote names on the git host `git`.
+    pub fn new(api_base: &str, git: GitHost) -> PullRequestHost {
         PullRequestHost {
-            api_base: mintswarm_github::GITHUB_API.to_owned(),
+            api_base: api_base.to_owned(),
+            git,
             repository: None,
         }
+    }
+
+    /// The host the runner config names: `github.api`, for the repository the store's remote
+    /// names on `github.git`; GitHub's API and `github.com` by default.
+    pub fn from_config(config: &RunnerConfig) -> PullRequestHost {
+        PullRequestHost::new(config.github_api(), config.git_host().clone())
     }
 
     /// The API at `api_base`, for the repository `repository` (`owner/name`) whatever the
@@ -109,15 +119,26 @@ impl PullRequestHost {
     pub(crate) fn fixed(api_base: &str, repository: &str) -> PullRequestHost {
         PullRequestHost {
             api_base: api_base.to_owned(),
+            git: GitHost::default(),
             repository: Some(repository.to_owned()),
         }
     }
 
+    /// The API base pull requests are opened on.
+    pub fn api_base(&self) -> &str {
+        &self.api_base
+    }
+
+    /// The git host remotes are read on.
+    pub fn git_host(&self) -> &GitHost {
+        &self.git
+    }
+
     /// The repository, `owner/name`, the pull request is opened on for a store at `remote`;
-    /// `None` when the remote is not on GitHub.
+    /// `None` when the remote is not on the git host.
     fn repository(&self, remote: &str) -> Option<String> {
         self.repository.clone().or_else(|| {
-            RemoteRepository::parse(remote)
+            RemoteRepository::parse(remote, &self.git)
                 .filter(|parsed| parsed.host == Host::Github)
                 .map(|parsed| parsed.repository)
         })
@@ -142,9 +163,10 @@ pub enum SaveError {
     /// The save time has no RFC 3339 form.
     #[error("the save time is outside 1970-01-01T00:00:00Z to 9999-12-31T23:59:59Z")]
     Clock,
-    /// The memory store's remote is not a GitHub repository, so no pull request can be opened.
-    #[error("the memory store is not a GitHub repository")]
-    NotOnGithub,
+    /// The memory store's remote is not on the configured git host, so no pull request can be
+    /// opened.
+    #[error("the memory store is not on the configured git host")]
+    NotOnGitHost,
     /// The memory store's location or head could not be had.
     #[error(transparent)]
     Store(#[from] StoreCloneError),
@@ -263,8 +285,8 @@ fn pr_body(memory: &Memory, path: &str) -> String {
 ///
 /// # Errors
 ///
-/// [`SaveError::Clock`] for a time with no RFC 3339 form, [`SaveError::NotOnGithub`] for a store
-/// not on GitHub, [`SaveError::Store`] when the location or the head cannot be had,
+/// [`SaveError::Clock`] for a time with no RFC 3339 form, [`SaveError::NotOnGitHost`] for a
+/// store not on the configured git host, [`SaveError::Store`] when the location or the head cannot be had,
 /// [`SaveError::Commit`] when the commit or the bundle fails, [`SaveError::PushCredential`] and
 /// [`SaveError::Push`] when the push cannot be made, [`SaveError::PullRequest`] for every failure
 /// after it, and [`SaveError::Join`] when a blocking task before the push does not finish.
@@ -289,7 +311,7 @@ pub async fn save(
     let location = clone.location(session)?;
     let repository = host
         .repository(&location.remote)
-        .ok_or(SaveError::NotOnGithub)?;
+        .ok_or(SaveError::NotOnGitHost)?;
     let base = clone.fetch(session).await?;
     let sha256 = sha256_hex(&text);
     let branch = BranchName(format!("{BRANCH_PREFIX}{}", hash_hex(&text)));

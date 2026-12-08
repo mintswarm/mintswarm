@@ -115,7 +115,8 @@ impl Reply {
 }
 
 /// GitHub's REST API at one base URL, one attempt per request: the only client of GitHub's API
-/// in this crate. Only this module can build one, and only [`Rest`] holds one.
+/// in this crate but `user_token`'s own sender, which revokes a grant once with the App's
+/// client credentials. Only this module can build one, and only [`Rest`] holds one.
 #[derive(Debug)]
 pub(crate) struct Http {
     http: reqwest::Client,

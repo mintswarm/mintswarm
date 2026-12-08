@@ -15,8 +15,9 @@
 //!
 //! [`EvaluateHandler`] runs each job: it decodes the payload ([`Entry::from_payload`]) and runs
 //! the project's [`Evaluator`], which fans out, then runs state-sync, then approvals. It plans the
-//! issues a fan-out names, fails the attempt when state-sync ended `failed` or `deferred`, so
-//! the queue retries it, and otherwise completes. After a fresh triggered evaluation the job
+//! issues a fan-out names, fails the attempt when state-sync ended `failed` or `deferred`, or when
+//! the approvals line asks for a `retry` (its check and store of an approval's listed artefacts
+//! failed in a way that may clear), so the queue retries it, and otherwise completes. After a fresh triggered evaluation the job
 //! re-opens [`SETTLE`] later for its settle repeat: its payload becomes the settle marker
 //! `triggered: {repeat, due}`, with `due` on the plane's clock, and `settle_fan_out` when the
 //! fan-out failed, so the repeat reads the blocked issues again. A run that finds the marker not
@@ -51,8 +52,10 @@ use super::rule::{BlockerChange, BlockerChangeKind, Cause};
 use super::trigger;
 use crate::approvals::evaluate as approvals_evaluate;
 use crate::approvals::trigger::{self as approvals_trigger, ApprovalCause, Sender};
+use crate::blob::BlobStore;
 use crate::executor::{Done, HandlerFuture, PlaneJobHandler};
 use crate::queue::{PgJobQueue, PgJobQueueError};
+use crate::tracker::ReadFailure;
 
 /// How long after a fresh triggered evaluation the issue is evaluated once more.
 pub const SETTLE: Duration = Duration::from_secs(60);
@@ -619,7 +622,9 @@ impl StateSync {
 /// What one evaluation of an entry gave.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Evaluated {
-    /// Whether state-sync ended `failed` or `deferred`, so the evaluation is tried again.
+    /// Whether the evaluation is tried again: state-sync ended `failed` or `deferred`, or the
+    /// approvals line's `retry` is `true`, its check and store having failed in a way that may
+    /// clear.
     pub retry: bool,
     /// The issues a fan-out names, each with its entry.
     pub fan_out: Vec<(IssueNumber, Entry)>,
@@ -634,14 +639,16 @@ pub struct SettleNeed {
     pub fan_out_failed: bool,
 }
 
-/// The evaluators of one repository: one decoded entry at a time, from fresh tracker reads.
-pub struct Evaluator<T> {
+/// The evaluators of one repository: one decoded entry at a time, from fresh tracker reads, with
+/// the blob store an approval's listed artefacts are put into.
+pub struct Evaluator<T, B> {
     tracker: Arc<T>,
+    blobs: Arc<B>,
     settings: Settings,
     sink: Sink,
 }
 
-impl<T> std::fmt::Debug for Evaluator<T> {
+impl<T, B> std::fmt::Debug for Evaluator<T, B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Evaluator")
             .field("repository", &self.settings.repository)
@@ -649,7 +656,7 @@ impl<T> std::fmt::Debug for Evaluator<T> {
     }
 }
 
-impl<T> Evaluator<T>
+impl<T, B> Evaluator<T, B>
 where
     T: Issues
         + Links
@@ -661,12 +668,14 @@ where
         + Reactions
         + CommentEdits
         + ArtifactReads,
+    T::Error: ReadFailure,
+    B: BlobStore,
 {
-    /// The evaluators of `settings.repository` with `tracker`, writing each line as a `tracing`
-    /// event.
+    /// The evaluators of `settings.repository` with `tracker` and `blobs`, writing each line as
+    /// a `tracing` event.
     ///
     /// `settings.peer_logins` must not repeat `settings.bot`.
-    pub fn new(tracker: Arc<T>, settings: Settings) -> Self {
+    pub fn new(tracker: Arc<T>, blobs: Arc<B>, settings: Settings) -> Self {
         debug_assert!(
             !settings
                 .peer_logins
@@ -676,6 +685,7 @@ where
         );
         Self {
             tracker,
+            blobs,
             settings,
             sink: Arc::new(|line: &str| tracing::info!(target: "state_sync", "{line}")),
         }
@@ -694,7 +704,8 @@ where
     }
 
     /// Runs each evaluator `entry` has a cause for on `issue`, in order: the fan-out, state-sync,
-    /// then approvals. A PR cause runs nothing yet.
+    /// then approvals. A PR cause runs nothing yet. The evaluation is tried again when either
+    /// state-sync or approvals asks for it.
     pub async fn run(&self, issue: IssueNumber, entry: &Entry) -> Evaluated {
         let mut evaluated = Evaluated {
             retry: false,
@@ -707,6 +718,7 @@ where
         if let Some(cause) = entry.approvals {
             let line = approvals_evaluate::evaluate(
                 &*self.tracker,
+                &*self.blobs,
                 &self.settings,
                 issue,
                 cause,
@@ -714,6 +726,9 @@ where
             )
             .await;
             (self.sink)(&line.to_string());
+            if line["retry"] == true {
+                evaluated.retry = true;
+            }
         }
         evaluated
     }
@@ -789,13 +804,13 @@ where
 }
 
 /// Runs `evaluate` jobs with the [`Evaluator`] of each project it serves.
-pub struct EvaluateHandler<T> {
+pub struct EvaluateHandler<T, B> {
     queue: PgJobQueue,
-    evaluators: HashMap<ProjectId, Arc<Evaluator<T>>>,
+    evaluators: HashMap<ProjectId, Arc<Evaluator<T, B>>>,
     settle: Duration,
 }
 
-impl<T> std::fmt::Debug for EvaluateHandler<T> {
+impl<T, B> std::fmt::Debug for EvaluateHandler<T, B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EvaluateHandler")
             .field("projects", &self.evaluators.keys().collect::<Vec<_>>())
@@ -804,13 +819,13 @@ impl<T> std::fmt::Debug for EvaluateHandler<T> {
     }
 }
 
-impl<T> EvaluateHandler<T> {
+impl<T, B> EvaluateHandler<T, B> {
     /// The handler of the projects of `evaluators`, each with its evaluators, built by the caller
     /// from the project's record and its repository's config, planning fan-outs on `queue`, with
     /// a settle delay of [`SETTLE`].
     pub fn new(
         queue: PgJobQueue,
-        evaluators: impl IntoIterator<Item = (ProjectId, Evaluator<T>)>,
+        evaluators: impl IntoIterator<Item = (ProjectId, Evaluator<T, B>)>,
     ) -> Self {
         Self {
             queue,
@@ -830,7 +845,7 @@ impl<T> EvaluateHandler<T> {
     }
 }
 
-impl<T> PlaneJobHandler for EvaluateHandler<T>
+impl<T, B> PlaneJobHandler for EvaluateHandler<T, B>
 where
     T: Issues
         + Links
@@ -845,10 +860,13 @@ where
         + Send
         + Sync
         + 'static,
+    T::Error: ReadFailure,
+    B: BlobStore + 'static,
 {
     /// Decodes the job's payload and runs its project's evaluators on its number, then plans the
     /// fan-out. The attempt fails for a job of a project the handler does not serve, on a queue
-    /// error, and when state-sync ended `failed` or `deferred`. Otherwise the job completes with
+    /// error, when state-sync ended `failed` or `deferred`, and when the approvals line asks for
+    /// a `retry`. Otherwise the job completes with
     /// the carry rule over the base its settle state calls for: after a fresh triggered
     /// evaluation a new settle marker, re-opening after the settle delay; when a marker not yet
     /// due was set aside, that marker, re-opening when it is due; and otherwise nothing.

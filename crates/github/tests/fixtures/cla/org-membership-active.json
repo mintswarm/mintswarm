@@ -1,0 +1,15 @@
+{
+  "url": "https://api.github.com/orgs/acme/memberships/charles",
+  "state": "active",
+  "role": "member",
+  "organization_url": "https://api.github.com/orgs/acme",
+  "organization": {
+    "login": "acme",
+    "id": 1001
+  },
+  "user": {
+    "login": "charles",
+    "id": 2002,
+    "type": "User"
+  }
+}

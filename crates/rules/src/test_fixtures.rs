@@ -51,3 +51,46 @@ pub const LANDING_PAGES: &[(&str, &str)] = &[
         include_str!("../tests/fixtures/landing_facts/responses/issue-comments.2.json"),
     ),
 ];
+
+/// One plan approval under `tests/fixtures/approval-record/`, the one source of an approval
+/// record's bytes: the plane's test, `tool approval-record`'s test and the session's selftests
+/// all approve [`PACKAGE`](approval_record::PACKAGE) with [`COMMAND`](approval_record::COMMAND)
+/// and compare what they render with [`RECORD`](approval_record::RECORD).
+pub mod approval_record {
+    /// The repository, `owner/name`.
+    pub const REPO: &str = "o/r";
+    /// The issue's number.
+    pub const ISSUE: u64 = 7;
+    /// The plan approval package: a Mode line, and `plan`, `analysis` and `decision` entries.
+    pub const PACKAGE: &str = include_str!("../tests/fixtures/approval-record/package.md");
+    /// The package comment's id.
+    pub const PACKAGE_ID: u64 = 70;
+    /// The package comment's URL.
+    pub const PACKAGE_URL: &str = "https://github.com/o/r/issues/7#issuecomment-70";
+    /// When the package was posted.
+    pub const PACKAGE_TIME: &str = "2026-12-08T09:00:00Z";
+    /// The shadow record comment's id, which the package's Mode line links.
+    pub const SHADOW_ID: u64 = 69;
+    /// The plan, in canonical form.
+    pub const PLAN: &str = include_str!("../tests/fixtures/approval-record/plan.md");
+    /// The plan's artefact number.
+    pub const PLAN_NUMBER: u64 = 2;
+    /// The analysis, in canonical form.
+    pub const ANALYSIS: &str = include_str!("../tests/fixtures/approval-record/analysis.md");
+    /// The analysis's artefact number.
+    pub const ANALYSIS_NUMBER: u64 = 1;
+    /// The plan approval decision, in its disk form, which is also its canonical form.
+    pub const DECISION: &str = include_str!("../tests/fixtures/approval-record/decision.json");
+    /// The decision's artefact number.
+    pub const DECISION_NUMBER: u64 = 3;
+    /// The `approve` command comment, with a note line.
+    pub const COMMAND: &str = include_str!("../tests/fixtures/approval-record/command.md");
+    /// The command comment's id.
+    pub const COMMAND_ID: u64 = 71;
+    /// Who approved.
+    pub const APPROVER: &str = "maintainer";
+    /// When the command was posted.
+    pub const TIME: &str = "2026-12-08T10:00:00Z";
+    /// The record the plane posts and `tool approval-record` prints for this approval.
+    pub const RECORD: &str = include_str!("../tests/fixtures/approval-record/record.md");
+}

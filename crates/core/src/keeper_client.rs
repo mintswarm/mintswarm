@@ -19,6 +19,9 @@
 //! [`KeeperClient::set_issue_type`] sets it and checks GitHub's answer, and
 //! [`KeeperClient::find_marked_comment`] finds a comment holding a marker.
 //!
+//! The pull request operations, a snapshot, labels, a check run and keyed or external comments,
+//! are in [`keeper::pr`](crate::keeper::pr).
+//!
 //! For the waits on an issue's owner, [`KeeperClient::read_issue`] reads an issue, and the client
 //! is a tracker: [`Collaborators`] for the owner walk and [`Assignments`] for the assignment and
 //! its release, through the same GitHub helpers as the plane's tracker. Its own logins, whose
@@ -38,9 +41,9 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_domain::vcs::RepoPath;
 use mintswarm_github::{
-    ClientError, Clock, CommentClient, CommentError, ContentLimiter, GitHubReads, GitHubRepoReads,
-    IssueWrites, KeyStoreEnv, KeyStoreError, Kinds, Permissions, Token, TokenClient, is_commit_id,
-    is_readable_path,
+    CheckRunError, ClientError, Clock, CommentClient, CommentError, ContentLimiter, GitHubReads,
+    GitHubRepoReads, IssueWrites, KeyStoreEnv, KeyStoreError, Kinds, Permissions, PullWriteError,
+    ReadError, RetryPolicy, Token, TokenClient, WriteError, is_commit_id, is_readable_path,
 };
 
 use crate::mint::{MintError, MintSource, keeper_token_client};
@@ -89,11 +92,53 @@ pub enum KeeperError {
         /// The commit.
         rev: RevId,
     },
+    /// The marker guard refused the text: it holds a line opening `<!-- mintswarm:` that is not
+    /// the operation's own marker. Nothing was sent.
+    #[error("the text holds the marker line '{line}', which is not this post's own marker")]
+    MarkerGuard {
+        /// The refused line, trimmed.
+        line: String,
+    },
+    /// A check run could not be set; [`CheckRunError::SummaryTooLong`] is refused before any
+    /// request.
+    #[error(transparent)]
+    CheckRun(CheckRunError),
+    /// A label read, add or removal failed.
+    #[error(transparent)]
+    Labels(WriteError),
+    /// A pull request read failed.
+    #[error(transparent)]
+    PullRead(ReadError),
+    /// A pull request write failed: a close or reopen, a workflow run's listing or approval, or
+    /// a review's submission or dismissal.
+    #[error(transparent)]
+    PullWrite(PullWriteError),
+    /// A line text names a finding the review does not hold. Nothing was sent.
+    #[error("a line text is for finding {index}, which the review does not hold")]
+    NoFinding {
+        /// The text's zero-based finding index.
+        index: u32,
+    },
+    /// The findings document is not a review artefact, or the texts document does not parse.
+    /// Nothing was sent.
+    #[error("{reason}")]
+    ReviewInput {
+        /// Why the input is unusable.
+        reason: String,
+    },
+    /// GitHub's answer is not of the expected shape, such as a comment with an id of zero.
+    #[error("{endpoint}: not the expected answer")]
+    Unexpected {
+        /// The method and path, or the item read.
+        endpoint: String,
+    },
 }
 
 impl KeeperError {
     /// Whether the call failed before any request reached GitHub: a refused mint, a client that
-    /// could not be built, a body with nothing to post, or a revision or path no read can take.
+    /// could not be built, a body with nothing to post, a revision or path no read can take, a
+    /// text the marker guard refuses, a check run summary that is too long, a line text for no
+    /// finding, or an unusable review input.
     /// A failure while reaching GitHub, one GitHub answered, and an attempt that may have
     /// landed are not.
     pub fn before_request(&self) -> bool {
@@ -101,12 +146,21 @@ impl KeeperError {
             Self::Mint(error) => error.before_request(),
             Self::Client(_)
             | Self::Comment(CommentError::Unmarked | CommentError::Blank)
-            | Self::Read(RepoReadError::InvalidRev | RepoReadError::InvalidPath) => true,
+            | Self::Read(RepoReadError::InvalidRev | RepoReadError::InvalidPath)
+            | Self::MarkerGuard { .. }
+            | Self::CheckRun(CheckRunError::SummaryTooLong { .. })
+            | Self::NoFinding { .. }
+            | Self::ReviewInput { .. } => true,
             Self::Comment(_)
             | Self::Read(_)
             | Self::Tracker(_)
             | Self::Author { .. }
-            | Self::UnknownCommit { .. } => false,
+            | Self::UnknownCommit { .. }
+            | Self::CheckRun(_)
+            | Self::Labels(_)
+            | Self::PullRead(_)
+            | Self::PullWrite(_)
+            | Self::Unexpected { .. } => false,
         }
     }
 }
@@ -114,16 +168,24 @@ impl KeeperError {
 /// The keeper acting on one repository, with tokens minted from its checked App config.
 #[derive(Debug)]
 pub struct KeeperClient {
-    owner: String,
-    repo: String,
+    pub(crate) owner: String,
+    pub(crate) repo: String,
     bot: Login,
     tokens: TokenClient,
     comments: CommentClient,
-    /// Assignee changes; it shares the [`ContentLimiter`] of `comments`.
-    writes: IssueWrites,
+    /// Assignee changes and comment edits; it shares the [`ContentLimiter`] of `comments`.
+    pub(crate) writes: IssueWrites,
     /// File, issue, parent, role and assignee reads. Its kinds and trusted logins are
     /// placeholders, so an issue read through it has no type and its comments no marks.
-    reads: GitHubReads,
+    pub(crate) reads: GitHubReads,
+    /// The API base the pull request clients are built on.
+    pub(crate) api_base: String,
+    /// The retry policy every client retries with.
+    pub(crate) retry: RetryPolicy,
+    /// The limiter every write shares.
+    pub(crate) limiter: Arc<ContentLimiter>,
+    /// The keeper App's id, from its checked config, whose own check runs are looked up.
+    pub(crate) app_id: u64,
     /// The logins whose assignments a release removes: the keeper's bot login, then each bee
     /// config's.
     own_logins: Vec<Login>,
@@ -166,8 +228,8 @@ impl KeeperClient {
             clock,
         )?
         .with_retry(source.retry);
-        let writes =
-            IssueWrites::new(&source.api_base, owner, repo, limiter)?.with_retry(source.retry);
+        let writes = IssueWrites::new(&source.api_base, owner, repo, Arc::clone(&limiter))?
+            .with_retry(source.retry);
         let reads = GitHubReads::new(
             &source.api_base,
             owner,
@@ -185,6 +247,10 @@ impl KeeperClient {
             comments,
             writes,
             reads,
+            api_base: source.api_base.clone(),
+            retry: source.retry,
+            limiter,
+            app_id: config.app_id,
             own_logins,
         })
     }
@@ -320,12 +386,12 @@ impl KeeperClient {
     }
 
     /// A keeper token for [`write_permissions`](Self::write_permissions).
-    async fn write_token(&self) -> Result<Token, KeeperError> {
+    pub(crate) async fn write_token(&self) -> Result<Token, KeeperError> {
         self.token(&Self::write_permissions()).await
     }
 
     /// A keeper token for the repository with `permissions` only.
-    async fn token(&self, permissions: &Permissions) -> Result<Token, KeeperError> {
+    pub(crate) async fn token(&self, permissions: &Permissions) -> Result<Token, KeeperError> {
         self.tokens
             .token(&self.owner, &self.repo, permissions)
             .await
@@ -459,7 +525,10 @@ mod tests {
     use mintswarm_domain::ids::RevId;
     use mintswarm_domain::retry::{Exhausted, Failure};
     use mintswarm_domain::tracker::Login;
-    use mintswarm_github::{ClientError, CommentError, Permissions, TokenError};
+    use mintswarm_github::{
+        CheckRunError, ClientError, CommentError, Permissions, PullWriteError, ReadError,
+        TokenError, WriteError,
+    };
 
     use super::{FirstError, KeeperClient, KeeperError, in_repository};
     use crate::mint::MintError;
@@ -519,6 +588,14 @@ mod tests {
             KeeperError::Comment(CommentError::Blank),
             KeeperError::Read(RepoReadError::InvalidRev),
             KeeperError::Read(RepoReadError::InvalidPath),
+            KeeperError::MarkerGuard {
+                line: "<!-- mintswarm: steer -->".to_owned(),
+            },
+            KeeperError::CheckRun(CheckRunError::SummaryTooLong { chars: 70_000 }),
+            KeeperError::NoFinding { index: 3 },
+            KeeperError::ReviewInput {
+                reason: "the document is not a review".to_owned(),
+            },
         ];
         for error in &before {
             assert!(error.before_request(), "{error:?}");
@@ -551,6 +628,17 @@ mod tests {
                 logins: vec![Login("alice".to_owned())],
             }),
             KeeperError::Tracker(GitHubTrackerError::Token(TokenError::NoPermissions)),
+            KeeperError::CheckRun(CheckRunError::Write(PullWriteError::InvalidRev)),
+            KeeperError::Labels(WriteError::Refused {
+                endpoint: endpoint(),
+            }),
+            KeeperError::PullRead(ReadError::NotFound {
+                endpoint: endpoint(),
+            }),
+            KeeperError::PullWrite(PullWriteError::InvalidRev),
+            KeeperError::Unexpected {
+                endpoint: endpoint(),
+            },
         ];
         for error in &after {
             assert!(!error.before_request(), "{error:?}");

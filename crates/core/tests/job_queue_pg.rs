@@ -2123,6 +2123,11 @@ const ASSIGN_REASON_UP: &str =
 const ASSIGN_REASON_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261205134030_assign_reason_names.down.sql");
 
+/// The migration that adds the CLA records' tables.
+const CLA_UP: &str = include_str!("../migrations/mintswarm/migrations/20261208083542_cla.up.sql");
+const CLA_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261208083542_cla.down.sql");
+
 /// The version of an embedded file: the leading 14 digits of its file name.
 fn version_of_file(path: &str) -> &str {
     let file = path.rsplit('/').next().unwrap_or(path);
@@ -2218,6 +2223,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(&admin, CLA_DOWN, "the CLA records' down migration").await;
     run_migration(
         &admin,
         ASSIGN_REASON_DOWN,
@@ -2275,8 +2281,48 @@ async fn the_plane_migration_reverts_and_applies_again() {
         "the assign reason names' up migration",
     )
     .await;
+    run_migration(&admin, CLA_UP, "the CLA records' up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
+}
+
+/// Whether each of the CLA records' tables exists.
+async fn cla_tables(admin: &Client) -> (bool, bool) {
+    let row = admin
+        .query_one(
+            "SELECT to_regclass('mintswarm.cla_signature') IS NOT NULL, \
+                    to_regclass('mintswarm.cla_commit') IS NOT NULL",
+            &[],
+        )
+        .await
+        .expect("the test database answers");
+    (row.get(0), row.get(1))
+}
+
+#[tokio::test]
+async fn the_cla_migration_reverts_and_applies_again() {
+    let (_db, _queue, admin) = setup().await;
+    let before = catalog(&admin).await;
+    assert_eq!(cla_tables(&admin).await, (true, true));
+    run_migration(&admin, CLA_DOWN, "the CLA records' down migration").await;
+    assert_eq!(
+        cla_tables(&admin).await,
+        (false, false),
+        "the down drops both"
+    );
+    run_migration(&admin, CLA_UP, "the CLA records' up migration").await;
+    assert_eq!(
+        cla_tables(&admin).await,
+        (true, true),
+        "the up creates both"
+    );
+    assert_eq!(catalog(&admin).await, before);
+    run_migration(&admin, CLA_DOWN, "the CLA records' down migration").await;
+    assert_eq!(
+        cla_tables(&admin).await,
+        (false, false),
+        "the down drops both again"
+    );
 }
 
 /// The name a generated value was stored under before the `job/v1` names: the generated name

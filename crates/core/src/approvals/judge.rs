@@ -6,11 +6,19 @@
 //! §6.3, and the first that fails is its [`Refusal`]; one that passes every check is bound to
 //! the current approval package's kind, URL, comment id and sha256. A `reject` that names a
 //! target stage and passes all nine is refused by a tenth check, because the plane does not act
-//! on targets yet; it decides nothing. A `help` or a near miss gets its answer's context, and a
-//! partial reading is answered only by its near miss, if it has one.
+//! on targets yet; it decides nothing. An `approve` that passes the first ten is refused by an
+//! eleventh check when the package has no binding list, or one that does not read
+//! ([`command::bindings`]), so the session posts a new package; a `reject` approves nothing and
+//! needs no list. A passing command's [`Binding`] carries the list's entries. A `help` or a near
+//! miss gets its answer's context, and a partial reading is answered only by its near miss, if it
+//! has one.
 //!
-//! [`judge_label`] judges the sender of a `plan approved` label the same way, by checks 1–4, 6
-//! and 7: the label is the command, the `approve_plan` row is its action whatever the package,
+//! The judge reads no artefact. Check 12, that each listed artefact's canonical bytes still hash
+//! to its entry, is applied after judging, by
+//! [`write::check_and_store`](super::write::check_and_store), before anything is written.
+//!
+//! [`judge_label`] judges the sender of a `plan approved` label the same way, by checks 1–4, 6, 7
+//! and 11: the label is the command, the `approve_plan` row is its action whatever the package,
 //! and the delivery's time is its time.
 //!
 //! The plane's own comments, those by one of [`Facts::self_logins`], are where packages,
@@ -27,7 +35,9 @@ use std::fmt;
 use mintswarm_config::{AWAITING_APPROVAL, Action, ActionTable, People, Stage, Trust};
 use mintswarm_domain::tracker::{Comment, Issue, Login, RepoRole, is_bot};
 use mintswarm_rules::approver::{NotApprover, issue_approver};
-use mintswarm_rules::command::{self, Command, Hint, PackageKind, PackageRead, Reading, TARGETS};
+use mintswarm_rules::command::{
+    self, BindingEntry, BindingsError, Command, Hint, PackageKind, PackageRead, Reading, TARGETS,
+};
 use mintswarm_rules::render::decision::{self, Marker, Ruling};
 
 use super::trigger::Sender;
@@ -71,18 +81,30 @@ pub struct Package<'a> {
     pub kind: PackageKind,
     /// The digest its second line binds; `None` when the package is not current.
     pub sha256: Option<String>,
+    /// Its binding list as [`command::bindings`] reads it: empty when it has none.
+    pub bindings: Result<Vec<BindingEntry>, BindingsError>,
 }
 
 impl Package<'_> {
-    /// What a command passing every check on this package binds; `None` when the package is
-    /// not current.
+    /// What a command passing every check on this package binds, with the list's entries, none
+    /// when the list does not read; `None` when the package is not current.
     pub fn binding(&self) -> Option<Binding> {
         Some(Binding {
             kind: self.kind,
             package_url: self.comment.url.clone(),
             package_id: self.comment.id,
             sha256: self.sha256.clone()?,
+            entries: self.bindings.clone().unwrap_or_default(),
         })
+    }
+
+    /// Check 11: the package's binding list holds entries and reads.
+    fn list_check(&self) -> Result<(), Refusal> {
+        match &self.bindings {
+            Ok(entries) if entries.is_empty() => Err(Refusal::NoBindingList),
+            Ok(_) => Ok(()),
+            Err(error) => Err(Refusal::BadBindingList(error.clone())),
+        }
     }
 }
 
@@ -97,6 +119,9 @@ pub struct Binding {
     pub package_id: u64,
     /// The digest the package's second line binds.
     pub sha256: String,
+    /// Every artefact the package's binding list binds, the main one included; empty when the
+    /// package has none.
+    pub entries: Vec<BindingEntry>,
 }
 
 /// Why a command is not carried out, one class per failing check of §6.3.
@@ -126,10 +151,18 @@ pub enum Refusal {
     AlreadyDecided,
     /// Check 10: the `reject` names this target stage, which the plane does not act on yet.
     TargetNotActedOn(Stage),
+    /// Check 11: the approved package has no binding list.
+    NoBindingList,
+    /// Check 11: the approved package's binding list does not read.
+    BadBindingList(BindingsError),
+    /// Check 12, applied after judging by
+    /// [`write::check_and_store`](super::write::check_and_store): a listed artefact cannot be
+    /// approved as listed; the reason names the entry.
+    Bytes(String),
 }
 
 impl Refusal {
-    /// The number of the failing check, 1 to 10.
+    /// The number of the failing check, 1 to 12.
     pub fn check(&self) -> u8 {
         match self {
             Self::Bot => 1,
@@ -142,6 +175,8 @@ impl Refusal {
             Self::Edited => 8,
             Self::AlreadyDecided => 9,
             Self::TargetNotActedOn(_) => 10,
+            Self::NoBindingList | Self::BadBindingList(_) => 11,
+            Self::Bytes(_) => 12,
         }
     }
 
@@ -174,6 +209,13 @@ impl Refusal {
                      nothing changed"
                 )
             }
+            Self::NoBindingList => "the approval package has no binding list of the artefacts \
+                 it binds; a new package must list them"
+                .to_owned(),
+            Self::BadBindingList(error) => {
+                format!("the approval package's binding list does not read: {error}")
+            }
+            Self::Bytes(reason) => reason.clone(),
         }
     }
 }
@@ -277,6 +319,7 @@ pub fn latest_package<'a>(comments: &'a [Comment], self_logins: &[Login]) -> Opt
             comment,
             kind,
             sha256,
+            bindings: command::bindings(&comment.body),
         });
     }
     latest
@@ -415,6 +458,8 @@ pub fn judge(facts: &Facts<'_>) -> Result<Vec<Judged>, ApproverNotRead> {
                     current.as_ref(),
                     taken,
                 )?;
+                // Check 11, for an approve only: the package lists what it binds.
+                let listed = package.as_ref().map_or(Ok(()), Package::list_check);
                 match (passed, target.filter(|_| command == Command::Reject)) {
                     (Err(refusal), _) => Verdict::Refused(refusal),
                     // Check 10: a target is not acted on yet, so the reject decides nothing.
@@ -423,10 +468,13 @@ pub fn judge(facts: &Facts<'_>) -> Result<Vec<Judged>, ApproverNotRead> {
                         taken = true;
                         Verdict::Reject { binding, note }
                     }
-                    (Ok(binding), None) => {
-                        taken = true;
-                        Verdict::Approve { binding, note }
-                    }
+                    (Ok(binding), None) => match listed {
+                        Err(refusal) => Verdict::Refused(refusal),
+                        Ok(()) => {
+                            taken = true;
+                            Verdict::Approve { binding, note }
+                        }
+                    },
                 }
             }
         };
@@ -498,7 +546,7 @@ fn person_checks(
     }
 }
 
-/// The first of checks 1–4, 6 and 7 the sender of a `plan approved` label fails, or, when it
+/// The first of checks 1–4, 6, 7 and 11 the sender of a `plan approved` label fails, or, when it
 /// passes them all, what the label binds.
 ///
 /// Checks 1 to 4 read the `approve_plan` row whatever the latest package's kind. The sender is
@@ -519,14 +567,18 @@ pub fn judge_label(
         .filter(|package| package.kind == PackageKind::Plan)
         .and_then(|package| {
             let binding = package.binding()?;
-            Some((package.comment, binding))
+            Some((package, binding))
         })
     else {
         return Ok(Err(Refusal::NoPackage));
     };
     // Check 7.
-    if sender.at.as_str() <= package.created_at.as_str() {
+    if sender.at.as_str() <= package.comment.created_at.as_str() {
         return Ok(Err(Refusal::Predates));
+    }
+    // Check 11.
+    if let Err(refusal) = package.list_check() {
+        return Ok(Err(refusal));
     }
     Ok(Ok(binding))
 }

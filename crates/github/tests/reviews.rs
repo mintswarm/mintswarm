@@ -1,7 +1,8 @@
 //! Submitting reviews against a scripted local server answering with hand-written replies that
 //! hold only the fields the submission reads: the request GitHub documents for each event, the
-//! token in its header only, an ambiguous submission answered by the probe, probes that find
-//! another author's or another body's review, and GitHub's refusals as error classes; and
+//! token in its header only, line comments sent in the one review, an ambiguous submission
+//! answered by the probe, probes that find another author's or another body's review, and
+//! GitHub's refusals as error classes; and
 //! dismissing reviews: the PUT GitHub documents with the given message, and an ambiguous
 //! dismissal settled by one read of the review.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
@@ -15,8 +16,8 @@ use std::time::Duration;
 use mintswarm_domain::ids::{PrNumber, RevId};
 use mintswarm_domain::tracker::{Login, Review};
 use mintswarm_github::{
-    Clock, ContentLimiter, Permissions, PullWriteError, RetryPolicy, ReviewEvent, ReviewWrites,
-    Token,
+    Clock, ContentLimiter, DiffSide, LineComment, Permissions, PullWriteError, RetryPolicy,
+    ReviewEvent, ReviewWrites, Token,
 };
 use support::{Request, Responder};
 
@@ -81,6 +82,7 @@ async fn submit(responder: &Responder, event: ReviewEvent) -> Result<Review, Pul
             &RevId(COMMIT.to_owned()),
             event,
             BODY,
+            &[],
             &Login(AUTHOR.to_owned()),
         )
         .await
@@ -150,6 +152,56 @@ async fn each_event_is_sent_as_documented() {
         let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
         assert_eq!(body["event"], sent);
     }
+}
+
+#[tokio::test]
+async fn line_comments_are_sent_in_the_one_review() {
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        review_json(82, AUTHOR, BODY, "CHANGES_REQUESTED").to_string(),
+    );
+    let comments = [
+        LineComment {
+            path: "src/gear.rs".to_owned(),
+            line: 12,
+            side: DiffSide::Right,
+            body: "The gear slips.".to_owned(),
+        },
+        LineComment {
+            path: "docs/gear.md".to_owned(),
+            line: 3,
+            side: DiffSide::Right,
+            body: "Say which gear.".to_owned(),
+        },
+    ];
+    let submitted = client(&responder)
+        .submit(
+            &token(),
+            PrNumber(42),
+            &RevId(COMMIT.to_owned()),
+            ReviewEvent::RequestChanges,
+            BODY,
+            &comments,
+            &Login(AUTHOR.to_owned()),
+        )
+        .await;
+    assert_eq!(submitted, Ok(review(82, "CHANGES_REQUESTED")));
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 1);
+    let sent: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(
+        sent,
+        serde_json::json!({
+            "commit_id": COMMIT,
+            "body": BODY,
+            "event": "REQUEST_CHANGES",
+            "comments": [
+                { "path": "src/gear.rs", "line": 12, "side": "RIGHT", "body": "The gear slips." },
+                { "path": "docs/gear.md", "line": 3, "side": "RIGHT", "body": "Say which gear." },
+            ],
+        })
+    );
 }
 
 #[tokio::test]

@@ -1,7 +1,8 @@
 //! The approval judge: the judging cases of `watch-plan-approvals.py`'s selftest, ported with
 //! `/approve-plan` as `approve` and the dogfood markers as `render::decision` markers; one case
 //! per check of design #548 §6.3, their order, the binding per package kind, a widened
-//! footprint, relayed steers, and when the approver is needed. Outcome classes only.
+//! footprint, relayed steers, and when the approver is needed; and check 11, the binding list an
+//! approve needs. Outcome classes only.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -12,9 +13,10 @@ use mintswarm_core::approvals::judge::{
     Approver, ApproverNotRead, Binding, Facts, Judged, Refusal, Verdict, decision_before, judge,
     latest_package, needs_approver,
 };
+use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{Comment, Issue, IssueType, Login, RepoRole};
-use mintswarm_rules::command::{Command, Hint, PackageKind};
+use mintswarm_rules::command::{BindingEntry, Command, Hint, PackageKind, binding_list};
 use mintswarm_rules::render::decision::{Marker, Ruling};
 
 const BOT: &str = "mintswarm-dev-keeper[bot]";
@@ -51,7 +53,33 @@ fn bot_comment(id: u64, login: &str, minute: u32, body: &str) -> Comment {
     }
 }
 
+/// The binding list of a `kind` package binding `sha256`: its main entry and an analysis.
+fn entries(kind: PackageKind, sha256: &str) -> Vec<BindingEntry> {
+    vec![
+        BindingEntry {
+            kind: kind.artefact_kind(),
+            sha256: sha256.to_owned(),
+            number: 2,
+        },
+        BindingEntry {
+            kind: ArtefactKind::Analysis,
+            sha256: "c".repeat(64),
+            number: 1,
+        },
+    ]
+}
+
 fn package_body(kind: PackageKind, sha256: &str) -> String {
+    format!(
+        "{}\n{}\n{}\nPlease approve.",
+        kind.marker(),
+        kind.digest_line(sha256),
+        binding_list(&entries(kind, sha256))
+    )
+}
+
+/// A `kind` package binding `sha256` without a binding list.
+fn unlisted_body(kind: PackageKind, sha256: &str) -> String {
     format!(
         "{}\n{}\nPlease approve.",
         kind.marker(),
@@ -584,6 +612,7 @@ fn a_passing_command_binds_its_package_of_every_kind() {
             package_url: url(10),
             package_id: 10,
             sha256: SHA.to_owned(),
+            entries: entries(kind, SHA),
         };
         assert!(
             matches!(&judged[..], [Judged { verdict: Verdict::Approve { binding, .. }, .. }] if *binding == expected),
@@ -798,5 +827,62 @@ fn a_partial_line_keeps_the_hint_of_a_near_miss() {
             hint: Hint::DidYouMean(Command::Approve),
             context: Some(PackageKind::Plan),
         }
+    );
+}
+
+#[test]
+fn an_approve_without_a_binding_list_is_refused() {
+    for kind in PackageKind::ALL {
+        let case = case(vec![
+            bot_comment(10, BOT, 0, &unlisted_body(kind, SHA)),
+            comment(11, OWNER, 5, "approve"),
+        ]);
+        assert_eq!(case.classes(), [(11, Class::Check(11))], "{kind:?}");
+        let refusal = refusal_of(&case, 11);
+        assert_eq!(refusal, Refusal::NoBindingList);
+        assert!(refusal.reason().contains("binding list"), "{refusal}");
+    }
+}
+
+#[test]
+fn an_approve_with_an_unreadable_binding_list_is_refused() {
+    let body = format!(
+        "{}\n{}\n<!-- mintswarm: bindings\nplan {SHA} 2\n",
+        PackageKind::Plan.marker(),
+        PackageKind::Plan.digest_line(SHA)
+    );
+    let case = case(vec![
+        bot_comment(10, BOT, 0, &body),
+        comment(11, OWNER, 5, "approve"),
+    ]);
+    assert_eq!(case.classes(), [(11, Class::Check(11))]);
+    let refusal = refusal_of(&case, 11);
+    assert!(matches!(refusal, Refusal::BadBindingList(_)), "{refusal:?}");
+    assert!(refusal.reason().contains("binding list"), "{refusal}");
+}
+
+#[test]
+fn a_reject_needs_no_binding_list() {
+    let case = case(vec![
+        bot_comment(10, BOT, 0, &unlisted_body(PackageKind::Plan, SHA)),
+        comment(11, OWNER, 5, "reject"),
+    ]);
+    let judged = case.run().unwrap();
+    assert!(
+        matches!(&judged[..], [Judged { verdict: Verdict::Reject { binding, .. }, .. }] if binding.entries.is_empty()),
+        "{judged:?}"
+    );
+}
+
+#[test]
+fn a_refused_approve_leaves_the_package_open() {
+    let case = case(vec![
+        bot_comment(10, BOT, 0, &unlisted_body(PackageKind::Plan, SHA)),
+        comment(11, OWNER, 5, "approve"),
+        comment(12, OWNER, 6, "reject"),
+    ]);
+    assert_eq!(
+        case.classes(),
+        [(11, Class::Check(11)), (12, Class::Reject)]
     );
 }

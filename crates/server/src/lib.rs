@@ -7,17 +7,34 @@
 //! prints alone on stdout. [`comment`] posts a body from a file as one comment as the keeper,
 //! which the `comment` subcommand does, printing the comment's URL. [`assign`] assigns an
 //! issue to its owner, or releases the plane's assignments, as the keeper, which the `assign`
-//! and `release` subcommands do. [`reclassify`] re-types a split implementation issue as a plan,
+//! and `release` subcommands do. [`pr`] reads a pull request's PR snapshot, [`label`] adds a
+//! label with the re-add rule or removes one, and [`check_run`] sets a check run on a pull
+//! request's head, each as the keeper, which the `pr snapshot`, `label add|remove` and
+//! `check-run` subcommands do; [`pr`] also closes and reopens a pull request, which `pr
+//! close|reopen` do. [`workflow_runs`] approves a pull request's workflow runs that wait on a
+//! head, and [`review`] posts one review by the keeper's posting rule, as the keeper, which the
+//! `workflow-runs approve` and `review post` subcommands do. [`reclassify`] re-types a split implementation issue as a plan,
 //! and checks that a parent is a plan or a design issue, as the keeper, which the `reclassify
 //! split` and `reclassify check-parent` subcommands do. [`setup`] fills in a project setup file's settings location
-//! and writes the default repository settings documents, offline, which the `project setup
-//! settings` subcommand does.
+//! and writes the default repository settings documents, sending no request, which the `project
+//! setup settings` subcommand does. [`setup_memories`] creates the memory store branch as the bee
+//! and its two rulesets as the envoy's signed-in user, which the `project setup memories`
+//! subcommand does. [`cla`] moves the plane's CLA records between its database and the files
+//! `tool cla check` reads and prints, which the `cla rows`, `cla record` and `cla mark-evidence`
+//! subcommands do.
 
 pub mod assign;
 pub mod check;
+pub mod check_run;
+pub mod cla;
 pub mod comment;
+pub mod label;
+pub mod pr;
 pub mod reclassify;
+pub mod review;
 pub mod serve;
 pub mod setup;
+pub mod setup_memories;
 pub mod token;
 pub mod webhooks;
+pub mod workflow_runs;

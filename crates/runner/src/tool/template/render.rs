@@ -1,6 +1,7 @@
 //! `mintswarm-runner tool template render --definitions DIR [--packs DIR]... --template REF
-//! --with NAME=FILE... [--path NAME=PATH]... [--strict]`: renders one template over example data
-//! and prints the text, an authoring aid that is never a gate.
+//! --with NAME=FILE... [--path NAME=PATH]... [--each PATH] [--strict]`: renders one template over
+//! example data and prints the text, or with `--each` the `texts` kind as JSON, an authoring aid
+//! that is never a gate.
 //!
 //! The set is the template files of `--definitions` and of each `--packs` directory, keyed as
 //! [`super::files`] describes, and `--template` is the full reference of one of its files. Each
@@ -11,19 +12,27 @@
 //!
 //! A missing value prints `[undefined]`; under `--strict` it fails the render.
 //!
+//! `--each` renders the template once per element of the list its value path names, as
+//! `format_template`'s `each` does with [`TemplateSet::render_each`]: the path's head names an
+//! input, read after its `--path`, and each render binds `item` and `index` beside the inputs,
+//! so no `--with` may take those names.
+//!
 //! # Output
 //!
-//! The rendered text goes to stdout exactly as the engine gives it, with exit 0. Nothing goes
-//! to stdout on any failure:
+//! The rendered text goes to stdout exactly as the engine gives it, with exit 0; with `--each`,
+//! stdout is the compact JSON of the `texts` kind, `{"texts":[{"index":0,"body":"…"},…]}`, and
+//! one line break. Nothing goes to stdout on any failure:
 //!
 //! - a template that does not load is one `template render: ` line per fault, naming the
 //!   template and its line, each followed by a `template render: ` line with the engine's parse
 //!   message when there is one, exit 1;
 //! - a render fault is one `template render: ` line with its class, template and line, and,
 //!   under `--strict` only, a second with the innermost engine error when there is one, exit 1;
+//!   an `--each` path that misses or names no list is a `missing_value` fault in both modes;
 //! - a missing, repeated or unknown argument, a value path that does not parse, a `--path` for
-//!   a name no `--with` binds, a `--template` the set does not hold, and an input or template
-//!   file that cannot be read are one `template render: ` line and exit 2.
+//!   a name no `--with` binds, a `--with` named `item` or `index` beside `--each`, a
+//!   `--template` the set does not hold, and an input or template file that cannot be read are
+//!   one `template render: ` line and exit 2.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -33,14 +42,14 @@ use std::path::{Path, PathBuf};
 use mintswarm_config::parse_yaml;
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::frontmatter;
-use mintswarm_rules::template::{Input, Missing, TemplateSet, ValuePath};
+use mintswarm_rules::template::{EACH_NAMES, Input, Missing, TemplateSet, ValuePath};
 
 use super::files;
 
 /// The usage line, appended to the argument refusals.
 pub const USAGE: &str = "usage: mintswarm-runner tool template render --definitions DIR \
                          [--packs DIR]... --template REF --with NAME=FILE... \
-                         [--path NAME=PATH]... [--strict]";
+                         [--path NAME=PATH]... [--each PATH] [--strict]";
 
 /// The prefix of every stderr line.
 const PREFIX: &str = "template render: ";
@@ -53,6 +62,7 @@ struct Args {
     template: String,
     with: BTreeMap<String, PathBuf>,
     paths: BTreeMap<String, ValuePath>,
+    each: Option<ValuePath>,
     strict: bool,
 }
 
@@ -78,7 +88,8 @@ pub fn run(
     }
 }
 
-/// The rendered text, or `None` once a load or render fault is written to `stderr`.
+/// The rendered text, or with `--each` the texts' JSON and a line break, or `None` once a load
+/// or render fault is written to `stderr`.
 fn render(
     argv: &[OsString],
     cwd: &Path,
@@ -115,7 +126,17 @@ fn render(
     } else {
         Missing::Show
     };
-    match set.render(&args.template, &inputs, missing) {
+    let rendered = match &args.each {
+        Some(each) => set
+            .render_each(&args.template, &inputs, each, missing)
+            .map(|texts| {
+                let mut json = serde_json::to_string(&texts).expect("texts serialise as JSON");
+                json.push('\n');
+                json
+            }),
+        None => set.render(&args.template, &inputs, missing),
+    };
+    match rendered {
         Ok(text) => Ok(Some(text)),
         Err(fault) => {
             let _ = writeln!(stderr, "{PREFIX}{fault}");
@@ -137,6 +158,7 @@ fn parse(argv: &[OsString], cwd: &Path) -> Result<Args, Unusable> {
     let mut packs = Vec::new();
     let mut with = BTreeMap::new();
     let mut path_texts: Vec<(String, String)> = Vec::new();
+    let mut each_text = None;
     let mut strict = false;
     let mut i = 0;
     while i < argv.len() {
@@ -151,7 +173,7 @@ fn parse(argv: &[OsString], cwd: &Path) -> Result<Args, Unusable> {
         }
         if !matches!(
             flag,
-            "--definitions" | "--packs" | "--template" | "--with" | "--path"
+            "--definitions" | "--packs" | "--template" | "--with" | "--path" | "--each"
         ) {
             let arg = argv[i].to_string_lossy();
             return Err(usage(format!("unknown argument {arg:?}")));
@@ -164,6 +186,7 @@ fn parse(argv: &[OsString], cwd: &Path) -> Result<Args, Unusable> {
         match flag {
             "--definitions" => once(&mut definitions, flag, cwd.join(value))?,
             "--template" => once(&mut template, flag, value.to_owned())?,
+            "--each" => once(&mut each_text, flag, value.to_owned())?,
             "--packs" => packs.push(cwd.join(value)),
             "--with" => {
                 let (name, file) = name_value(flag, value)?;
@@ -206,12 +229,22 @@ fn parse(argv: &[OsString], cwd: &Path) -> Result<Args, Unusable> {
             ValuePath::parse(&text).map_err(|fault| usage(format!("--path {name}: {fault}")))?;
         paths.insert(name, path);
     }
+    let each = match each_text {
+        Some(text) => {
+            if let Some(name) = EACH_NAMES.iter().find(|name| with.contains_key(**name)) {
+                return Err(usage(format!("--with {name} is reserved with --each")));
+            }
+            Some(ValuePath::parse(&text).map_err(|fault| usage(format!("--each: {fault}")))?)
+        }
+        None => None,
+    };
     Ok(Args {
         definitions,
         packs,
         template,
         with,
         paths,
+        each,
         strict,
     })
 }
@@ -317,7 +350,27 @@ mod tests {
         assert_eq!(args.template, "@o/p/templates/a.md");
         assert_eq!(args.with["r"], PathBuf::from("/work/r.md"));
         assert_eq!(args.paths["r"].to_string(), "items");
+        assert!(args.each.is_none());
         assert!(args.strict);
+
+        let args = parse(
+            &os(&[
+                "--definitions",
+                "d",
+                "--template",
+                "t",
+                "--with",
+                "r=r.md",
+                "--each",
+                "r.items",
+            ]),
+            Path::new("/work"),
+        )
+        .expect("arguments");
+        assert_eq!(
+            args.each.map(|each| each.to_string()).as_deref(),
+            Some("r.items")
+        );
     }
 
     #[test]
@@ -331,6 +384,11 @@ mod tests {
             &["--path", "r=a", "--path", "r=b"],
             &["--template", "u"],
             &["--strict", "--strict"],
+            &["--each", "r.a", "--each", "r.b"],
+            &["--each", "r.items["],
+            &["--each"],
+            &["--each", "r", "--with", "item=i.md"],
+            &["--each", "r", "--with", "index=i.md"],
             &["--packs"],
             &["--other", "x"],
         ] {

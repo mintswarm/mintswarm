@@ -1,5 +1,6 @@
 //! The `schemas` task: `api/schemas/fact.schema.json`, generated from `domain::facts::Fact`,
-//! and the tenet schemas from `domain::tenets` (`mintswarm_tenets::schemas`).
+//! and the tenet, glossary and pipeline schemas (`definitions` and `pipeline-pack`, from
+//! `domain::pipeline`) that `mintswarm_tenets::schemas::all` lists.
 //!
 //! schemars derives the schema with every subschema inlined; this module then reduces it to the
 //! keyword subset the Python validator reads (`type`, `enum`, `const`, `required`,
@@ -370,7 +371,33 @@ mod tests {
                 .join("schemas/tenets/v1/manifest.schema.yaml")
                 .is_file()
         );
+        for name in PIPELINE_SCHEMAS {
+            assert!(root.path().join(name).is_file(), "{name}");
+        }
         assert!(!root.path().join("api").exists());
+    }
+
+    /// The pipeline schemas, relative to the `--api` directory.
+    const PIPELINE_SCHEMAS: [&str; 2] = [
+        "schemas/pipeline/v1/definitions.schema.yaml",
+        "schemas/pipeline/v1/pipeline-pack.schema.yaml",
+    ];
+
+    #[test]
+    fn check_reports_pipeline_schema_drift() {
+        for name in PIPELINE_SCHEMAS {
+            let root = tempfile::tempdir().unwrap();
+            write(root.path()).unwrap();
+            check_schemas(root.path()).unwrap();
+            let path = root.path().join(name);
+            let mut text = std::fs::read_to_string(&path).unwrap();
+            text.push_str("# edited\n");
+            std::fs::write(&path, text).unwrap();
+            let error = check_schemas(root.path()).unwrap_err();
+            assert!(matches!(&error, Error::Drift(at) if *at == path), "{name}");
+            let message = error.to_string();
+            assert!(message.contains(&path.display().to_string()) && message.contains(FIX));
+        }
     }
 
     /// The files of the two-file table the composed test pins; each holds its name and a newline.
@@ -422,7 +449,7 @@ mod tests {
                 &table,
             )
         };
-        let breakages: [(&str, Breakage); 4] = [
+        let breakages: [(&str, Breakage); 5] = [
             ("none", |_| {}),
             ("a changed vendored file", |api| {
                 std::fs::write(api.join("proto/vendored/proto/a.proto"), "changed\n").unwrap();
@@ -438,6 +465,12 @@ mod tests {
                 let path = api.join("schemas/fact.schema.json");
                 let mut text = std::fs::read_to_string(&path).unwrap();
                 text.push(' ');
+                std::fs::write(path, text).unwrap();
+            }),
+            ("an edited pipeline schema", |api| {
+                let path = api.join("schemas/pipeline/v1/definitions.schema.yaml");
+                let mut text = std::fs::read_to_string(&path).unwrap();
+                text.push_str("# edited\n");
                 std::fs::write(path, text).unwrap();
             }),
         ];

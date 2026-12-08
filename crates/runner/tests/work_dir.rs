@@ -114,6 +114,7 @@ fn a_path_only_tool_with_a_worktree_exits_2() {
         ("prefetch", &["--dir", "deps"]),
         ("screen", &["review", "--dir", "deps"]),
         ("artefact", &["publish"]),
+        ("approval-record", &["--repo", "o/r"]),
         (
             "artefact-name",
             &["--kind", "plan", "--issue", "1", "--round", "1"],

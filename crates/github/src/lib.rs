@@ -5,7 +5,8 @@
 //! The App's private key is read from the key store its configuration names, for each JWT, and
 //! dropped after signing; or [`TokenClient::with_app_key`] holds it in memory as
 //! [`SecretBytes`], with the App id as the JWT's issuer. [`BotIdentity`] resolves the bee's bot
-//! login and noreply e-mail from its role config, without its key or a token. [`FieldClient`]
+//! login and noreply e-mail from its role config, without its key or a token. [`EnvoyConfig`] is
+//! the envoy's key-less role config, which the device flow's client id comes from. [`FieldClient`]
 //! and [`GitHubFieldCatalogue`] read and write a role's issue field or labels with a token their
 //! caller passes in, and [`FieldPass::read_named`] reads any field's raw value by its name.
 //!
@@ -15,6 +16,7 @@
 //! issues that block an issue or that it blocks, a listing of issues since a time with GitHub's
 //! clock at its first reply, issue artifacts, and pull requests with their reviews, review
 //! comments, review threads (a read-only GraphQL query), requested reviewers and changed files,
+//! the files a comparison of a branch with a commit changes as [`FilePatch`]es with their patches,
 //! and the check runs, check suites and statuses on a commit, paged, revalidated with ETags and
 //! paused by `retry-after`. The raw-reply reads give an issue's parent, the issue, one page of
 //! its comments, a login's permission and the body's `lastEditedAt` (a read-only GraphQL query)
@@ -51,8 +53,8 @@
 //!
 //! [`LabelWrites`] adds labels to an issue or a pull request and removes one, with a token its
 //! caller passes per call, and returns the item's label names as GitHub answers, with no event
-//! id. [`ReviewWrites`] submits a review pinned to a commit, with a token its caller passes per
-//! call, once: an attempt that may have landed is answered by a probe of the pull request's
+//! id. [`ReviewWrites`] submits a review pinned to a commit, with its [`LineComment`]s, with a
+//! token its caller passes per call, once: an attempt that may have landed is answered by a probe of the pull request's
 //! reviews, and the review GitHub made is returned with its id.
 //!
 //! [`PullStateWrites`] closes and reopens a pull request, a reopen GitHub refuses coming back as
@@ -61,6 +63,33 @@
 //! a message. An approval or a dismissal whose repeat GitHub refuses after an attempt that may
 //! have landed reads the run or the review once to tell whether it is done.
 //!
+//! For a pull request's licence check, six clients each declare their own `permissions()`.
+//! [`PullRequestReads`] reads the pull request as
+//! [`PullRequestData`](mintswarm_domain::data_kinds::PullRequestData), and its comments, with
+//! their edit histories, as [`PrComment`](mintswarm_domain::cla::PrComment)s.
+//! [`PullCommitReads`] reads a pull request's commits, up to GitHub's [`MAX_PR_COMMITS`], with
+//! each author's and committer's account, name and e-mail, the whole message and the
+//! verification flag, and says when GitHub's list was cut. [`LabelEventReads`] reads its
+//! timeline's `labeled` and `unlabeled` events in order, with their actor and App.
+//! [`EditHistoryReads`] reads the edit history of its body or of a comment on it through
+//! read-only GraphQL queries, as
+//! [`EditHistory`](mintswarm_domain::cla::EditHistory): each edit's editor and time, whether the
+//! history is complete, and the last editor, last edit time and creation time.
+//! [`MembershipReads`] tells a member of the repository's owner from an external login, never
+//! external for a bot, with the permissions its owner's kind needs. [`CheckRunWrites`] creates a
+//! check run by name on a head commit, or updates the one the same App made, writing nothing
+//! when it already holds the state, title and summary.
+//!
+//! For the memory store's setup, three clients each declare what they need. [`GitDataWrites`]
+//! reads a branch's commit, with an absent branch as `None`, and creates an orphan branch: a
+//! commit with no parents on the [`EMPTY_TREE`], then its ref, probed by reading the ref back.
+//! [`RulesetClient`] lists the repository's rulesets, reads one by id as a [`Ruleset`] that it
+//! also creates, probed by reading back an equal ruleset of the name, and reads the
+//! [`BranchRule`]s that apply to a branch with the id of the ruleset each comes from.
+//! [`UserInstallationReads`] lists, with a person's user token, the installations it reaches as
+//! [`UserInstallation`]s with each App's id and granted permissions, and each one's
+//! repositories.
+//!
 //! [`GitHubReads::read_assignees`] and [`GitHubReads::read_assigned_events`] read an issue's
 //! assignees and its [`AssignedEvent`]s, and [`releasable`] names the assignments the plane's own
 //! logins, or the App one of them acts as, made, keeping those a person made.
@@ -68,30 +97,48 @@
 //! [`status_page`] reads GitHub's public status page, which is not its API: one GET with no token
 //! and no retry, giving the status of each GitHub component the plane depends on.
 //!
+//! [`UserTokenClient`] holds the envoy's user tokens' calls: it starts and polls GitHub's device
+//! flow with the client id alone, exchanges an authorisation code with the client secret,
+//! refreshes a pair, reads the token's person with `GET /user` and their own membership of an
+//! organisation, and revokes the envoy's grant. It returns tokens to its caller as
+//! [`UserTokens`] and stores them nowhere.
+//!
 //! [`verify`] checks a webhook delivery's `X-Hub-Signature-256` against the [`WebhookSecret`]
 //! in constant time, giving a [`Verdict`]; the `signature` module holds the check.
 //!
 //! Every request to GitHub's API goes through one retry layer: a transient failure is retried
 //! within a [`RetryPolicy`], with bounded, jittered backoff and the waits a rate limit names, and
-//! a call whose retries run out ends in [`Exhausted`].
+//! a call whose retries run out ends in [`Exhausted`]. The one exception is
+//! [`UserTokenClient`]'s grant revocation, sent once with the App's client credentials, since
+//! a single-use credential must not be sent again.
 //!
 //! `test_fixtures`, behind the `test-fixtures` feature: the recorded and hand-written GitHub
-//! replies under `tests/fixtures/` that other crates' tests replay, and the scripted responder
-//! that serves them.
+//! replies under `tests/fixtures/` that other crates' tests replay, the scripted responder
+//! that serves them, and a stateful fake GitHub over a local bare repository that serves the
+//! memory chain's REST calls, the device flow and git.
 
 mod assignees;
 mod catalogue;
+mod check_runs;
 mod comments;
 mod config;
 mod corpus_reads;
+mod edit_history;
+mod envoy;
 mod etag;
 mod fields;
+mod git_data;
 mod identity;
+mod installations;
 mod jwt;
 mod key_store;
+mod label_events;
 mod labels;
 mod limit;
+mod membership;
 mod merges;
+mod pull_commits;
+mod pull_request;
 mod pull_state;
 mod pull_writes;
 mod pulls;
@@ -100,6 +147,7 @@ mod repo;
 mod rest;
 mod retry;
 mod reviews;
+mod rulesets;
 mod secret;
 mod signature;
 mod status;
@@ -107,29 +155,41 @@ pub mod status_page;
 #[cfg(feature = "test-fixtures")]
 pub mod test_fixtures;
 mod token;
+mod user_token;
 mod workflow_runs;
 mod writes;
 
 pub use assignees::{AssignedEvent, releasable};
 pub use catalogue::GitHubFieldCatalogue;
-pub use comments::{CommentClient, CommentError, PROBE_MARGIN};
+pub use check_runs::{
+    CheckRunError, CheckRunOutcome, CheckRunState, CheckRunWrite, CheckRunWrites, MAX_SUMMARY_CHARS,
+};
+pub use comments::{CommentClient, CommentError, PROBE_MARGIN, normalised_body};
 pub use config::{AppConfig, ConfigError, KeyStore};
 pub use corpus_reads::{
     CorpusComment, CorpusCommentList, CorpusItem, CorpusItemList, CorpusItemRead, CorpusPage,
     CorpusPull, corpus_comments_of,
 };
+pub use edit_history::EditHistoryReads;
+pub use envoy::{ENVOY_CONFIG_VAR, EnvoyConfig, EnvoyConfigError};
 pub use fields::{FieldClient, FieldPass};
+pub use git_data::{EMPTY_TREE, GitDataError, GitDataWrites};
 pub use identity::{BEE_CONFIG_VAR, BotIdentity, BotIdentityError, valid_slug};
+pub use installations::{UserInstallation, UserInstallationReads};
 pub use jwt::{JWT_BACKDATE_SECS, JWT_LIFETIME_SECS, JwtError, app_jwt};
 pub use key_store::{DEFAULT_TIMEOUT, KeyStoreEnv, KeyStoreError, Tools, read_key};
+pub use label_events::LabelEventReads;
 pub use labels::LabelWrites;
 pub use limit::{CONTENT_PER_HOUR, CONTENT_PER_MINUTE, ContentLimiter};
+pub use membership::{Membership, MembershipReads};
 pub use merges::{MergeClient, MergeError};
 pub use mintswarm_domain::retry::{Exhausted, Failure, RetryPolicy};
 pub use mintswarm_domain::tracker::{KindSource, Kinds};
+pub use pull_commits::{MAX_PR_COMMITS, PullCommitReads, PullCommits};
+pub use pull_request::PullRequestReads;
 pub use pull_state::{PullStateWrites, ReopenOutcome};
 pub use pull_writes::{OpenedPull, PullWriteError, PullWrites};
-pub use pulls::{PullState, PullSummary};
+pub use pulls::{FilePatch, PullState, PullSummary};
 pub use reads::{
     GitHubReads, IssueList, IssueQuery, IssueState, IssueSummary, MAX_PAGES, NOTE_MARKER, PER_PAGE,
     ReadError, STEER_MARKER, comment_mark,
@@ -137,13 +197,22 @@ pub use reads::{
 pub use repo::{GitHubRepoReads, is_commit_id, is_readable_path};
 pub use rest::ClientError;
 pub use retry::SECONDARY_LIMIT_WAIT;
-pub use reviews::{ReviewEvent, ReviewWrites};
+pub use reviews::{DiffSide, LineComment, ReviewEvent, ReviewWrites};
+pub use rulesets::{
+    ActorType, BranchRule, BypassActor, BypassMode, Conditions, Enforcement, PullRequestRule,
+    RefNameCondition, Rule, Ruleset, RulesetClient, RulesetError, RulesetRead, RulesetSummary,
+    RulesetTarget,
+};
 pub use secret::{SecretBytes, Token};
 pub use signature::{Verdict, WebhookSecret, parse_signature, verify};
 pub use status::{StatusClient, StatusError, StatusPass};
 pub use token::{
     Access, CONNECT_TIMEOUT, Clock, GITHUB_API, Permissions, PermissionsError, REFRESH_MARGIN_SECS,
     REQUEST_TIMEOUT, TokenClient, TokenError,
+};
+pub use user_token::{
+    DeviceAuthorisation, DevicePoll, GITHUB_WEB, GitHubUser, GrantRevocation, NEVER_EXPIRES,
+    OwnMembership, PollSleep, REFRESH_TIMEOUT, UserTokenClient, UserTokenError, UserTokens,
 };
 pub use workflow_runs::{WaitingRun, WorkflowRuns};
 pub use writes::{IssueWrites, LinkWrite, WriteError};

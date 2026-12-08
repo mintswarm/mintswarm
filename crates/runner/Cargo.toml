@@ -63,6 +63,10 @@ mintswarm-github = { path = "../github", features = ["test-fixtures"] }
 # The saved landing pages, for `tests/landing_facts.rs`.
 mintswarm-rules = { path = "../rules", features = ["test-fixtures"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
+# The local TLS git server of `src/exec/git/tests/tls.rs`: `git http-backend` behind axum, over a
+# `tokio-rustls` listener whose certificate a generated root signed.
+axum = { workspace = true }
+tokio-rustls = { workspace = true }
 
 [lints]
 workspace = true

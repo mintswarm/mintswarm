@@ -29,9 +29,11 @@ fn schema_prints_the_generated_schema() {
 
 #[test]
 fn an_unknown_schema_is_a_usage_error() {
-    let out = run(&["schema", "fact"]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(out.stdout.is_empty());
+    for name in ["fact", "definitions", "pipeline-pack"] {
+        let out = run(&["schema", name]);
+        assert_eq!(out.status.code(), Some(2), "schema {name}");
+        assert!(out.stdout.is_empty(), "schema {name}");
+    }
 }
 
 #[test]

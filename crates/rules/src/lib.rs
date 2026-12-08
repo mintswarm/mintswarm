@@ -35,6 +35,8 @@
 //!   bindings, judgement layer and landing mode, with the `landing.json` record and its comment.
 //! - [`landing_facts`]: the landing facts, `landing/collect-facts.py assemble`'s rules over the
 //!   saved GitHub pages of a pull request, its kept rounds and the session's arguments.
+//! - [`cla`]: the CLA check, who must sign a pull request, which version each needs and who has
+//!   signed, from a PR snapshot, the `contributions.cla` configuration and the plane's records.
 //! - [`pr_labels`]: the pull request labelling rule, the component and band labels a factory PR
 //!   should carry.
 //! - [`gate_select`]: the gate selection rule, which `pipeline.gates.run` entries a change can
@@ -69,6 +71,7 @@
 pub mod activity;
 pub mod approver;
 pub mod binding;
+pub mod cla;
 pub mod command;
 pub mod decomposition_floor;
 pub mod exit;

@@ -8,8 +8,8 @@
 //! they are behind a gate, as a create is; [`put`](Retrying::put) is never sent again
 //! after an attempt that may have been carried out; [`create`](Retrying::create) cannot be called
 //! without a probe that tells whether an earlier attempt landed. The transport trait is sealed and
-//! its only real implementation cannot be built outside `rest.rs`, so no request reaches GitHub
-//! around the layer.
+//! its only real implementation cannot be built outside `rest.rs`, so no request reaches GitHub's
+//! API around the layer, but `user_token`'s grant revocation, which is sent once.
 //!
 //! A success, a 304 or a 4xx that is not a rate limit is returned at once, and a request that
 //! could not be built ([`Failure::Request`]) ends the call after its one attempt. A 5xx, a

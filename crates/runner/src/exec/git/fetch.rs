@@ -2,6 +2,7 @@
 //! the store; the credential reaches git only through the inline helper, which reads it from the
 //! child's environment, so it is never in a URL, the store's config or argv.
 
+use std::ffi::OsString;
 use std::process::Command;
 
 use mintswarm_domain::ids::RevId;
@@ -17,9 +18,11 @@ use super::{GitError, GitStore};
 /// `<FETCHED>/ids/<id>`.
 pub(super) const FETCHED: &str = "refs/mintswarm/fetched";
 
-/// `github/common.sh`'s inline helper, word for word: it answers only for `https://github.com`,
-/// with the token from `MSW_TOKEN` in its own environment.
-pub(super) const CREDENTIAL_HELPER: &str = r#"credential.helper=!f() { test "$1" = get || exit 0; p=; h=; while IFS= read -r l; do case "$l" in "") break;; protocol=https) p=1;; host=github.com) h=1;; esac; done; test "$p$h" = 11 && printf "username=x-access-token\npassword=%s\n" "$MSW_TOKEN"; }; f"#;
+/// The inline credential helper: it answers only for `https` on the store's git host, with the
+/// token from `MSW_TOKEN` in its own environment. The host comes from `MSW_GIT_HOST`, which
+/// [`credential_command`] sets, never from the script's text. Each `host=` line is compared in
+/// ASCII lower case (`LC_ALL=C` is fixed), with a trailing `:443` dropped, as the host is kept.
+pub(super) const CREDENTIAL_HELPER: &str = r#"credential.helper=!f() { test "$1" = get || exit 0; p=; h=; while IFS= read -r l; do case "$l" in "") break;; protocol=https) p=1;; host=*) v=$(printf %s "${l#host=}" | tr '[:upper:]' '[:lower:]'); v=${v%:443}; test "$v" = "$MSW_GIT_HOST" && h=1;; esac; done; test "$p$h" = 11 && printf "username=x-access-token\npassword=%s\n" "$MSW_TOKEN"; }; f"#;
 
 /// Fetch `wants` from `from` into the store, retrying a transient failure of `git fetch` under
 /// the store's retry policy; see [`super::retry`].
@@ -74,20 +77,33 @@ pub(super) fn fetch(
     read_back(store, &targets)
 }
 
-/// A git command with the inline credential helper and, when given, the credential in
-/// `MSW_TOKEN`; without a credential, no helper answers.
+/// A git command that reaches the store's git host: with the inline credential helper, the
+/// credential in `MSW_TOKEN` and the host in `MSW_GIT_HOST` when a credential is given, else no
+/// helper; and, in both cases, with the host's trusted root as an
+/// `http.https://<host>/.sslCAInfo` option when one is set, which replaces git's default CA
+/// bundle for that host's URLs only.
 pub(super) fn credential_command(
     store: &GitStore,
     cred: Option<&Credential>,
     args: &[&str],
 ) -> Command {
+    let settings = store.git_host();
+    let mut config: Vec<OsString> = Vec::new();
+    if let Some(ca_file) = &settings.ca_file {
+        let mut item = OsString::from(format!("http.https://{}/.sslCAInfo=", settings.host));
+        item.push(ca_file);
+        config.push(item);
+    }
     match cred {
         Some(cred) => {
-            let mut command = store.command_with(&[CREDENTIAL_HELPER], args);
-            command.env("MSW_TOKEN", &cred.token);
+            config.push(OsString::from(CREDENTIAL_HELPER));
+            let mut command = store.command_with(&config, args);
+            command
+                .env("MSW_TOKEN", &cred.token)
+                .env("MSW_GIT_HOST", settings.host.as_str());
             command
         }
-        None => store.command(args),
+        None => store.command_with(&config, args),
     }
 }
 

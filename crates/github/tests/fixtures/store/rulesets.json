@@ -1,0 +1,31 @@
+[
+  {
+    "id": 42,
+    "name": "mintswarm-memories",
+    "target": "branch",
+    "source_type": "Repository",
+    "source": "acme/widgets",
+    "enforcement": "active",
+    "node_id": "RRS_lACqUmVwb3NpdG9yec5lMa8qzgAAACo",
+    "_links": {
+      "self": { "href": "https://api.github.com/repos/acme/widgets/rulesets/42" },
+      "html": { "href": "https://github.com/acme/widgets/rules/42" }
+    },
+    "created_at": "2026-12-01T10:00:00.000Z",
+    "updated_at": "2026-12-01T10:00:00.000Z"
+  },
+  {
+    "id": 77,
+    "name": "org default branch",
+    "source_type": "Organization",
+    "source": "acme",
+    "enforcement": "evaluate",
+    "node_id": "RRS_lACqT3JnYW5pemF0aW9uzgAAAE0",
+    "_links": {
+      "self": { "href": "https://api.github.com/orgs/acme/rulesets/77" },
+      "html": { "href": "https://github.com/organizations/acme/settings/rules/77" }
+    },
+    "created_at": "2026-11-01T10:00:00.000Z",
+    "updated_at": "2026-11-02T10:00:00.000Z"
+  }
+]

@@ -4,7 +4,10 @@
 
 use std::time::Duration;
 
-use mintswarm_config::{DEFAULT_WALL_CLOCK, RunnerConfig, Stage, load_runner_config};
+use mintswarm_config::{
+    DEFAULT_GITHUB_API, DEFAULT_WALL_CLOCK, RunnerConfig, Stage, load_runner_config,
+};
+use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::retry::RetryPolicy;
 
 #[test]
@@ -237,5 +240,72 @@ fn plane_address_must_be_an_http_url_with_a_host() {
         let text = format!("plane_address: {value}\n");
         let error = load_runner_config(&text).expect_err(value);
         assert_eq!(error.path(), "plane_address", "{value}: {error}");
+    }
+}
+
+/// The `git` values the grammar refuses, as criterion 2 of #1481 lists them.
+const REFUSED_GIT: [&str; 7] = [
+    "https://git.example.test",
+    "git.example.test/x",
+    "user@git.example.test",
+    "git.example.test:0",
+    "git.example.test:70000",
+    "-git.example.test",
+    "git example.test",
+];
+
+#[test]
+fn without_github_the_runner_reaches_github() {
+    let config = load_runner_config("{}").expect("loads");
+    assert_eq!(config.github_api(), "https://api.github.com");
+    assert_eq!(config.github_api(), DEFAULT_GITHUB_API);
+    assert_eq!(config.git_host(), &GitHost::default());
+    assert_eq!(config.git_host().as_str(), "github.com");
+    assert_eq!(config.ca_file(), None);
+    let empty = load_runner_config("github:\n").expect("loads");
+    assert_eq!(empty, config);
+}
+
+#[test]
+fn the_runner_github_block_takes_an_api_a_git_host_and_a_root() {
+    let config = load_runner_config(
+        "github:\n  api: http://127.0.0.1:9/api/\n  git: localhost:8443\n  ca_file: certs/root.pem\n",
+    )
+    .expect("loads");
+    assert_eq!(config.github_api(), "http://127.0.0.1:9/api");
+    assert_eq!(config.git_host().as_str(), "localhost:8443");
+    assert_eq!(
+        config.ca_file(),
+        Some(std::path::Path::new("certs/root.pem"))
+    );
+    let config = load_runner_config("github: {git: Git.Example.test}\n").expect("loads");
+    assert_eq!(config.git_host().as_str(), "git.example.test");
+}
+
+#[test]
+fn the_runner_git_host_outside_the_grammar_is_refused_at_git() {
+    for value in REFUSED_GIT {
+        let text = format!("github:\n  git: {value:?}\n");
+        let error = load_runner_config(&text).expect_err(value);
+        assert_eq!(error.path(), "github.git", "{value}: {error}");
+    }
+    let error = load_runner_config("github: {git: 8443}\n").expect_err("not a string");
+    assert_eq!(error.path(), "github.git", "{error}");
+}
+
+#[test]
+fn the_runner_github_block_refuses_other_keys_and_bad_values() {
+    for (text, path) in [
+        ("github: {web: https://github.com}\n", "github.web"),
+        ("github: {token: x}\n", "github.token"),
+        ("github: 1\n", "github"),
+        ("github: {api: api.github.com}\n", "github.api"),
+        ("github: {api: 'ftp://x'}\n", "github.api"),
+        ("github: {ca_file: ''}\n", "github.ca_file"),
+        ("github: {ca_file: \"a\\nb\"}\n", "github.ca_file"),
+        ("github: {ca_file: 3}\n", "github.ca_file"),
+    ] {
+        let error = load_runner_config(text).expect_err(text);
+        assert_eq!(error.path(), path, "{text}: {error}");
     }
 }

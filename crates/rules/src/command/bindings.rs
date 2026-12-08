@@ -233,7 +233,7 @@ fn openers(lines: &[&str], from: usize, opens: &impl Fn(&str) -> bool) -> Option
 }
 
 /// The entry the stripped line `line`, line number `number`, holds.
-fn entry(line: &str, number: usize) -> Result<BindingEntry, BindingsError> {
+pub(crate) fn entry(line: &str, number: usize) -> Result<BindingEntry, BindingsError> {
     let fields: Vec<&str> = line.split(is_py_space).filter(|f| !f.is_empty()).collect();
     let [kind, sha256, artefact] = fields.as_slice() else {
         return Err(BindingsError::MalformedEntry { line: number });

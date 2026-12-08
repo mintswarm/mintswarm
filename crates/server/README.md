@@ -1,6 +1,6 @@
 # mintswarm-server
 
-The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log and serves that log to watch clients; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; and `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents.
+The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log and serves that log to watch clients; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; `cla rows`, `cla record` and `cla mark-evidence` move the plane's CLA records between its database and the files `tool cla check` reads and prints; `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents; and `project setup memories` creates the memory store branch as the bee and protects it with two rulesets made as the envoy's signed-in user.
 
 ## Running the control plane
 
@@ -42,7 +42,7 @@ No auth provider exists yet, so nothing could check who calls the plane. `serve`
 
 `development_runner` in the settings serves the runner protocol's `RunnerService` for one project, relaxed for development as [the runner protocol](../../docs/architecture/runner-protocol.md#development-mode) describes: `Register` and `Authenticate` are answered without checks, `Connect` takes no access token, and nothing is written to the database. It is absent by default, and `serve` then serves no `RunnerService`. Every instance serves it from the start, standby or leader, without waiting for the database.
 
-- **Its project.** `Register` and `HelloAccepted` carry the project's code repositories, each with its remote `https://github.com/<owner/name>.git` and its work branch, and its memory store's remote and branch. A project with no code repository is refused at start, with an error naming it.
+- **Its project.** `Register` and `HelloAccepted` carry the project's code repositories, each with its remote `https://<git>/<owner/name>.git`, on the git host `github.git` (`github.com` by default), and its work branch, and its memory store's remote and branch. A project with no code repository is refused at start, with an error naming it.
 - **Credentials.** A credential request for the memory store is answered with a bee installation token from the memory store's installation, for the store's repository only and narrowed to the request's intention; a request for a code repository is refused with `POLICY`. The bee's App config is the one `token` uses as the bee (`MSW_APP_CONFIG`, or else `~/.config/mintswarm/bee-app.json`), with its key in the key store it names. When its token client cannot be set up, one JSON line says why, such as `{"at":"…","development_runner":"tokens_unavailable","error":"…"}`, `serve` keeps running, and every credential request is refused with `UNAVAILABLE`.
 - **Exposure.** Any local process that reaches the address can mint the memory store's tokens, `contents: write` and `pull_requests: write` among them, so it is for a development machine only.
 
@@ -127,7 +127,13 @@ queue:                          # optional: the job queue's settings
 development_runner:             # optional, absent by default: serve the relaxed development RunnerService
   listen: 127.0.0.1:7443        # required: its address and port, loopback only
   project_id: mintswarm         # required: one of projects, with at least one code repository
+github:                         # optional: where the plane reaches GitHub, each key GitHub's own value by default
+  api: https://api.github.com   # optional: the REST base, an absolute http or https URL, any trailing / trimmed
+  web: https://github.com       # optional: the base of the sign-in pages, an absolute http or https URL
+  git: github.com               # optional: the git host remotes are on, hostname[:port]
 ```
+
+`github.api` is the base every REST client of the plane uses: the keeper's trust reads, `reconcile` reads and `pin` host, and the development runner's bee mints. `github.git` is the host of every remote the plane derives, `https://<git>/<owner/name>.git`, and the host the runner registry reads runners' remotes on. It is checked when the file loads: DNS labels of ASCII letters, digits and inner hyphens, 1 to 63 bytes each and at most 253 in all, separated by dots, with an optional port from 1 to 65535 written without a leading zero; anything else, such as `https://git.example.test`, `git.example.test/x`, `user@git.example.test` or `git.example.test:0`, is refused with an error at `github.git`. It is kept and compared in ASCII lower case, with a `:443` port dropped. `ca_file` is the runner's key alone, and refused here. See [GitHub host settings](../../docs/architecture/runner-protocol.md#github-host-settings).
 
 Any other key is refused at every level, so an entry with a top-level `repo` or `work_branch`, the shape before projects had several repositories, is refused as an unknown key. An invalid `work_branch` is refused with its name, and an entry that breaks a rule of the project record, such as a decision tracker that is not one of its trackers, an installation id it does not list, a source tracker without a `target`, a target that is not one of its tracking trackers, or two installations on one account with the same `role`, with the rule. A project's mode is not a key. Installations need `role` added before [#911](https://github.com/mintswarm/mintswarm/issues/911) lands to stay trusted for App actions such as the keeper's merge, and a later change makes it required.
 
@@ -199,7 +205,7 @@ stdout carries the token and a newline, nothing else, so callers capture it into
 ## Posting a comment as the keeper
 
 ```sh
-mintswarm-server comment --repo OWNER/NAME --issue N --body-file PATH [--marker steer]
+mintswarm-server comment --repo OWNER/NAME --issue N --body-file PATH [--marker steer] [--key KEY] [--external]
 ```
 
 `comment` posts the body file's text as one comment on an issue or a pull request as the keeper, the control plane's App, and prints the comment's URL.
@@ -208,6 +214,8 @@ mintswarm-server comment --repo OWNER/NAME --issue N --body-file PATH [--marker 
 - `--issue N`: the issue's number, 1 or more. A pull request's comments are its issue's, so a PR number is passed as `--issue`.
 - `--body-file PATH`: the comment's body, UTF-8 and not blank, posted as it is.
 - `--marker steer`: opens the body with the line `<!-- mintswarm: steer -->` and a newline, unless the body's first line, trimmed, already is it, so the line is never doubled. Approval records already carry their own marker lines and are posted without `--marker`.
+- `--key KEY`: opens the body with the line `<!-- mintswarm: KEY -->` and a newline, unless the body's first line, trimmed, already is it, and edits the keeper's newest comment holding that line in place. When that comment's body equals the one sent (CRLF read as LF, trailing whitespace trimmed), nothing is written; when the keeper has no such comment, one is posted as below. The URL printed is the edited, unchanged or posted comment's.
+- `--external`: the comment is a keeper post on an external pull request, under the marker guard: a body holding a line, trimmed, that opens `<!-- mintswarm:` and is not the key's marker is refused with exit 2 before any request. Without `--key` no marker line is allowed, so `--marker steer` with `--external` is refused. Without `--external`, the body is posted as before, whatever marker lines it holds.
 
 The keeper's App config is the file `MSW_KEEPER_CONFIG` names, or `~/.config/mintswarm/keeper-app.json`. It is checked in this order, and the first refusal wins: it is the bee's file (`MSW_APP_CONFIG` or `~/.config/mintswarm/bee-app.json`); it is missing or does not load; it has no usable slug; it has the bee's slug; it has the bee's app id, then the bee's client id. The token is minted in process from that config, with `issues` and `pull_requests` write and `metadata` read for this repository only; an inherited `MSW_TOKEN` is never read.
 
@@ -216,10 +224,132 @@ A body with a key line, such as a decision record's `<!-- mintswarm: answer <id>
 stdout carries the comment's URL and a newline, nothing else. Neither the token, the App JWT nor any part of the private key appears on stdout or stderr. Exit codes:
 
 - `0`: the comment was posted, and its URL is on stdout.
-- `2`: refused before GitHub is reached: a bad argument, a body file that cannot be read, is not UTF-8 or is blank, an unusable environment, a keeper config refused as above, a key that cannot be read, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server comment: ` line on stderr says why.
+- `2`: refused before GitHub is reached: a bad argument, a body file that cannot be read, is not UTF-8 or is blank, a body the marker guard refuses under `--external`, an unusable environment, a keeper config refused as above, a key that cannot be read, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server comment: ` line on stderr says why.
 - `1`: a failure while reaching GitHub or answered by it, such as a request whose retries ran out or an error status, or an attempt that may have landed and could not be confirmed. Nothing is on stdout, and one `mintswarm-server comment: ` line on stderr says why.
 
 Two exit-1 lines say the comment was posted and give its URL. A comment by another login than the keeper's means the config's slug does not match the App that posted it, so the config needs fixing. A URL that could not be written to stdout means only the output was lost. Do not post the comment again after either.
+
+## Reading a PR snapshot as the keeper
+
+```sh
+mintswarm-server pr snapshot --repo OWNER/NAME PR
+```
+
+`pr snapshot` reads pull request `PR` as the keeper and prints its PR snapshot, the CLA check's input, as one JSON document and a newline: the pull request in the `pull_request` shape, its commits (at most 250) with their count and whether the list was cut, the edit history of its description, its comments with their edit histories, and its timeline label events. The snapshot carries no membership.
+
+- `--repo OWNER/NAME`: the repository.
+- `PR`: the pull request's number, 1 or more.
+
+The keeper's App config is checked as `comment` checks it. The token is minted in process with `pull_requests`, `issues` and `metadata` read for this repository only; an inherited `MSW_TOKEN` is never read. Exit codes:
+
+- `0`: the snapshot is on stdout.
+- `2`: refused before GitHub is reached: a bad argument, an unusable environment, a keeper config refused as for `comment`, a key that cannot be read, or an HTTP client or runtime that cannot start. One `mintswarm-server pr snapshot: ` line on stderr says why.
+- `1`: a failure while reaching GitHub or answered by it, or a snapshot that could not be written to stdout. One `mintswarm-server pr snapshot: ` line on stderr says why.
+
+## Adding and removing a label as the keeper
+
+```sh
+mintswarm-server label add --repo OWNER/NAME N LABEL
+mintswarm-server label remove --repo OWNER/NAME N LABEL
+```
+
+`label add` adds `LABEL` to issue or pull request `N` as the keeper, with the re-add rule. A label the item does not carry is added. A label whose newest `labeled` event the keeper's bot login made (compared ASCII case-insensitively) is left as it is, and nothing is written. A label another sender added last is removed and added again, so its newest `labeled` event is the keeper's. `label remove` removes `LABEL`, and writes nothing when the item does not carry it. Label names are compared without regard to case. Neither prints anything.
+
+- `--repo OWNER/NAME`: the repository.
+- `N`: the issue's or pull request's number, 1 or more.
+- `LABEL`: the label's name.
+
+The keeper's App config is checked as `comment` checks it. The token is minted in process with `issues` write, and for `label add` `pull_requests` and `issues` read, with `metadata` read, for this repository only. Exit codes:
+
+- `0`: done.
+- `2`: refused before GitHub is reached, as for `pr snapshot`. One `mintswarm-server label add: ` or `label remove: ` line on stderr says why.
+- `1`: a failure while reaching GitHub or answered by it. One line on stderr says why.
+
+## Setting a check run as the keeper
+
+```sh
+mintswarm-server check-run --repo OWNER/NAME PR --name NAME --state STATE --summary-file PATH
+```
+
+`check-run` sets the keeper App's check run `NAME` on pull request `PR`'s current head, as GitHub's read of the pull request gives it, to `STATE`, with a fixed title per state and the summary file's text. A run that already holds the name, head, state, title and summary is left as it is, and nothing is written. It prints nothing.
+
+- `--repo OWNER/NAME`: the repository.
+- `PR`: the pull request's number, 1 or more.
+- `--name NAME`: the check run's name.
+- `--state STATE`: one of `in_progress`, `success`, `failure`, `action_required`, `neutral` and `skipped`.
+- `--summary-file PATH`: the run's summary, UTF-8.
+
+The summary is under the marker guard: a line, trimmed, that opens `<!-- mintswarm:` is refused, as is a summary longer than GitHub's 65,535 characters, both before any request. The keeper's App config is checked as `comment` checks it. The token is minted in process with `checks` write and `pull_requests` and `metadata` read for this repository only; the keeper installation must have accepted `checks` write. Exit codes:
+
+- `0`: done.
+- `2`: refused before GitHub is reached: a bad argument, a summary file that cannot be read or is not UTF-8, a summary the marker guard refuses or one too long, or a refusal as for `pr snapshot`. One `mintswarm-server check-run: ` line on stderr says why.
+- `1`: a failure while reaching GitHub or answered by it. One `mintswarm-server check-run: ` line on stderr says why.
+
+## Closing and reopening a pull request as the keeper
+
+```sh
+mintswarm-server pr close|reopen --repo OWNER/NAME PR
+```
+
+`pr close` closes pull request `PR`, and `pr reopen` reopens it, each with one `PATCH` of its `state`; a pull request already in that state stays in it. Neither prints anything.
+
+- `--repo OWNER/NAME`: the repository.
+- `PR`: the pull request's number, 1 or more.
+
+The keeper's App config is checked as `comment` checks it. The token is minted in process with `pull_requests` write and `metadata` read for this repository only. GitHub refuses a reopen with a 422, for example when the head branch was force-pushed or deleted while the pull request was closed, or its fork is gone; that refusal is told by its status alone. Exit codes:
+
+- `0`: done.
+- `3`: `pr reopen` only: GitHub refused the reopen. One `mintswarm-server pr reopen: ` line on stderr says so.
+- `2`: refused before GitHub is reached: a bad argument, or a refusal as for `pr snapshot`. One `mintswarm-server pr close: ` or `mintswarm-server pr reopen: ` line on stderr says why.
+- `1`: any other failure while reaching GitHub or answered by it. One line on stderr says why.
+
+## Approving a pull request's waiting workflow runs as the keeper
+
+```sh
+mintswarm-server workflow-runs approve --repo OWNER/NAME PR --head COMMIT
+```
+
+`workflow-runs approve` approves the workflow runs that wait for approval on commit `COMMIT`, as a pull request from a fork's runs do, and prints them on stdout as one `workflow_runs` JSON document and a newline: `approved`, each run's `id`, `name` and `url`, in the order approved. Only runs waiting on the given `--head` are approved: GitHub lists the runs of that commit, and a run is approved only when its `status` or `conclusion` is `action_required`. With none waiting it sends no approval and prints `{"approved":[]}`. A run GitHub lists without a name is printed with an empty `name`. No pull request is read: the head is the caller's.
+
+- `--repo OWNER/NAME`: the repository.
+- `PR`: the pull request's number, 1 or more.
+- `--head COMMIT`: the head whose waiting runs are approved, a full commit id.
+
+The keeper's App config is checked as `comment` checks it. The token is minted in process with `actions` write and `metadata` read for this repository only; the keeper installation must have accepted `actions` write. Exit codes:
+
+- `0`: done; the approved runs are on stdout.
+- `2`: refused before GitHub is reached: a bad argument, a `--head` that is not a full commit id, or a refusal as for `pr snapshot`. One `mintswarm-server workflow-runs approve: ` line on stderr says why.
+- `1`: a failure while reaching GitHub or answered by it, or a document that could not be written to stdout. One line on stderr says why.
+
+## Posting a review as the keeper
+
+```sh
+mintswarm-server review post --repo OWNER/NAME PR --head COMMIT --base COMMIT --setup FILE --review FILE --body-file FILE [--lines FILE]
+```
+
+`review post` posts one review on pull request `PR` as the keeper, pinned to the judged head `--head` as its `commit_id`, and prints `event: comment` or `event: request_changes`, then `review: URL`, each with a newline.
+
+- `--repo OWNER/NAME`: the repository.
+- `PR`: the pull request's number, 1 or more.
+- `--head COMMIT`: the judged head, a full commit id.
+- `--base COMMIT`: the base commit `pipeline.clear` is read at, a full commit id.
+- `--setup FILE`: the project setup file the project record is read from.
+- `--review FILE`: a review document; its frontmatter's `findings` are read.
+- `--body-file FILE`: the report, UTF-8, posted as the review's body as it is.
+- `--lines FILE`: optional line texts, a `texts` JSON document; each text's `index` names a finding of `--review`.
+
+What is sent:
+
+- The event is `REQUEST_CHANGES` when a finding's severity is at or above `pipeline.clear`, and `COMMENT` otherwise, with no findings among them. `pipeline.clear` is read from the project config of `--setup`'s record loaded at `--base`, for both its definitions and its settings, in the view of the repository `--repo`; an absent key reads as `major`. `APPROVE` is never sent: the event type has only these two values.
+- Before a `COMMENT` review, the keeper's own earlier reviews in state `CHANGES_REQUESTED` on the pull request are dismissed with one fixed line; reviews by every other account, and the keeper's other reviews, are left alone. A `REQUEST_CHANGES` review dismisses nothing.
+- The diff rule: a finding's position is its `location` read as `path:line`, on the new side of the diff. The diff is GitHub's comparison of the pull request's base branch with `--head`. A line text gets a line comment only when its finding's position is an added or context line of that file's patch; a file GitHub lists without a patch, a location of another form, and a line outside the diff get none, and the finding stays only in the report. The comments go in the same review.
+- The marker guard: a report or line text with a line, trimmed, that opens `<!-- mintswarm:` is refused before any request. The keeper renders nothing: every text is sent as given.
+
+The keeper's App config is checked as `comment` checks it. The project config is read with a token for `contents` read; the review with one for `pull_requests` write and `contents` and `metadata` read, for this repository only. Exit codes:
+
+- `0`: posted; the event and the review's URL are on stdout.
+- `2`: refused before GitHub is reached or an unusable input: a bad argument, a `--head` or `--base` that is not a full commit id, a file that cannot be read or is not UTF-8, an unusable setup file, a `--review` that is not a review document, a `--lines` that is not a texts document, a line text whose index names no finding, a text the marker guard refuses, a `--repo` that is not a repository of the project, a project config the loader refuses, or a refusal as for `pr snapshot`. A project config read that fails is classed as `reclassify` classes its mapping read. One `mintswarm-server review post: ` line on stderr says why.
+- `1`: anything else: a failure while reaching GitHub or answered by it. One line on stderr says why.
 
 ## Assigning and releasing an issue's owner as the keeper
 
@@ -240,6 +370,39 @@ On success `assign` prints the assigned owner's login and a newline on stdout, a
 - `0`: done; for `assign`, the owner's login is on stdout.
 - `2`: refused before GitHub is reached: a bad argument, `assign` with `pr` or `merge` (the line names `#358` and says nothing was sent), an unusable environment, a keeper config refused as above, a key that cannot be read, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server assign: ` or `mintswarm-server release: ` line on stderr says why.
 - `1`: anything else: a failure while reaching GitHub or answered by it; an issue with no person-filed ancestor, whose line names the issue and says no one was assigned; GitHub leaving an assignee unchanged, as it does for a login it cannot assign; or an owner's login that could not be written to stdout after the assignment. Nothing is on stdout, and one line on stderr says why.
+
+## Recording CLA signatures and commits
+
+```sh
+mintswarm-server cla rows --repo OWNER/NAME PR signatures|commits [--config PATH]
+mintswarm-server cla record --repo OWNER/NAME PR --from PATH [--config PATH]
+mintswarm-server cla mark-evidence --repo OWNER/NAME --from PATH --url URL [--config PATH]
+```
+
+The three subcommands move the plane's CLA records between its database and the files `mintswarm-runner tool cla check` reads and prints. They send nothing to GitHub.
+
+- `--repo OWNER/NAME`: a repository on GitHub. Its project is the one whose code repositories hold it, compared in ASCII lower case, and its rows carry the repository as the project spells it.
+- `PR`: the pull request number, 1 or more.
+- `--config PATH`: the plane's settings, `mintswarm.yaml` in the current directory by default. The whole file must load, as for [`migrate`](#applying-the-migrations), though only `database` is used.
+
+Two tables hold the records, and neither row is ever changed once written, except as `mark-evidence` says:
+
+- `cla_signature`: one row per signer and CLA version in a project on GitHub, with the pull request and text it was found in.
+- `cla_commit`: one row per commit of a pull request, with the time the plane first saw it there.
+
+The subcommands:
+
+- `rows ... signatures` prints every signature of the project, as the `cla_signatures` data shape `tool cla check --signatures` reads. `rows ... commits` prints pull request `PR`'s commits, as the `ClaCommitsSeen` shape `tool cla check --commits` reads. Signatures are listed in the order recorded, commits in the order first seen.
+- `record` reads the `--from` file as `tool cla check` printed it, unchanged. In one transaction it records each signature in its `signatures` against pull request `PR`, and each commit in its `commits`. A signature whose signer and version already have a row, and a commit the pull request already has a row for, leave that row as it is. Then it prints the pull request's signatures whose evidence URL is still unset, those of an earlier run included, as `cla_signatures`.
+- `mark-evidence` reads the `--from` file as `record` printed it, and sets the evidence URL to `--url` on each signature it lists, by signer id and version, where it is still unset. A URL already set is never overwritten. It prints nothing.
+
+Times are the plane's: a signature's recorded time and a commit's first-seen time are when `record` stored them, whatever time the tool output gives. They are printed as UTC `YYYY-MM-DDTHH:MM:SSZ`, in whole seconds.
+
+`rows` and `record` print their JSON and a newline on stdout; `mark-evidence` prints nothing. Exit codes:
+
+- `0`: done; for `rows` and `record`, the rows are on stdout.
+- `2`: refused before the database is reached: a bad argument, a `--from` file that cannot be read or does not parse as its shape, settings that do not load, or a runtime that cannot start. Nothing is on stdout, and one `mintswarm-server cla rows: `, `mintswarm-server cla record: ` or `mintswarm-server cla mark-evidence: ` line on stderr says why.
+- `1`: anything else: a database that cannot be reached or fails, a repository no project holds, or rows that could not be written to stdout. Nothing is on stdout, and one line on stderr says why.
 
 ## Re-classifying a split issue as the keeper
 
@@ -325,6 +488,46 @@ Exit codes:
 - `1`: a write failed after the checks. One `mintswarm-server project setup settings: ` line on stderr says why, and the stdout lines already printed say what was done.
 
 The step sends no request to GitHub and reads no environment, so it gives no work-branch advice. It commits and pushes nothing, and creates no branch: committing the documents is the setup PR's work.
+
+## Creating and protecting the memory store branch
+
+```sh
+mintswarm-server project setup memories --setup FILE [--github-api URL] [--github-web URL]
+```
+
+`project setup memories` is the setup step that creates a project's memory store branch and protects it (see [The record](../../docs/architecture/projects.md#the-record)). It runs while the project's admin signs in through the envoy App, and needs the bee, the keeper and the envoy role configs.
+
+- `--setup FILE`: the project setup file, loaded as `load_project_setup` loads it; its `memories` gives the store's repository and branch.
+- `--github-api URL`: GitHub's REST API, `https://api.github.com` by default.
+- `--github-web URL`: GitHub's web host, which serves the device flow's `/login/device/code` and `/login/oauth/access_token`, `https://github.com` by default.
+
+Every check runs before the first write, in this order:
+
+1. The bee's App config (the file `MSW_APP_CONFIG` names, or `~/.config/mintswarm/bee-app.json`), the keeper's, found and checked as for [`comment`](#posting-a-comment-as-the-keeper), and the envoy's key-less role config (the file `MSW_ENVOY_CONFIG` names, or `~/.config/mintswarm/envoy-app.json`) load.
+2. As the bee, the step looks up the bee App's installation on the store's repository, mints a token there with `contents` write and `metadata` read, and reads the store branch's ref.
+3. The envoy's device flow starts with the envoy's client id alone. The step prints `sign in: open <verification URL> and enter <code>` on stdout and polls at GitHub's interval, handling `authorization_pending` and `slow_down`, until the person authorises the envoy. The user token is held in memory for this run only, and never printed or stored.
+4. With the user token, `GET /user/installations` must hold the envoy App's installation, granted `administration: write`, and `GET /user/installations/{id}/repositories` must include the store's repository.
+5. With the user token, the repository's own rulesets are listed. A ruleset already named `mintswarm-memory-store` or `mintswarm-memory-change-branches` is read by id and compared with the expected one by target, enforcement, ref patterns, rule types, `pull_request` parameters and bypass actors, whatever their order. A difference is named and nothing is written.
+
+Then the writes, each only where it is missing:
+
+- **The store branch,** as the bee: an orphan branch whose one commit has no parents and git's empty tree. A branch that exists is left exactly as it is.
+- **`mintswarm-memory-store`,** as the envoy user, on `refs/heads/<branch>`: the rules `deletion`, `non_fast_forward`, `update` and `pull_request`, with `required_approving_review_count: 0` and `dismiss_stale_reviews_on_push`, `require_code_owner_review`, `require_last_push_approval` and `required_review_thread_resolution` all `false`. Its one bypass actor is the keeper App, in pull-request mode, so only the keeper merges into the store, through PRs.
+- **`mintswarm-memory-change-branches`,** as the envoy user, on `refs/heads/mintswarm-memory-change/**`: the rules `creation`, `update` and `non_fast_forward`, and no `deletion`, so the keeper can delete a merged change branch. Its one bypass actor is the bee App, always, so only the bee writes the change branches.
+
+A read-back then checks that the rules GitHub applies to the store branch include the store ruleset's four, that those on `mintswarm-memory-change/000000000000` include the change ruleset's three, and that each ruleset, read by id, still matches, its `pull_request` parameters and bypass actor included.
+
+stdout carries the sign-in line, then one line per outcome, each printed as soon as it is done:
+
+- `branch <name> <head> created` or `branch <name> <head> already present`;
+- `bee installation <id>`: the bee's installation id on the store's repository, for the plane settings;
+- `ruleset <name> <id> created` or `ruleset <name> <id> already present`, for each ruleset.
+
+Neither the tokens, the device code, the App JWT nor any part of the private key appears on stdout or stderr. Exit codes:
+
+- `0`: done.
+- `2`: refused before anything is written: a setup or config error; a mint refused before GitHub was reached; the device flow refused, declined, expired or disabled; a missing envoy installation, `administration: write` or repository; or a differing ruleset. One `mintswarm-server project setup memories: ` line on stderr says why.
+- `1`: any other GitHub failure, before or after the writes, a failed read-back among them. One `mintswarm-server project setup memories: ` line on stderr says why, and the stdout lines already printed say what was done.
 
 ## Receiving webhooks
 

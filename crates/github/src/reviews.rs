@@ -7,7 +7,8 @@
 //! reviews: one by the same author, on the same commit, with the same body and state, means an
 //! earlier attempt landed, and it is returned instead of a second one. Two deliberately
 //! identical reviews by one author on one commit are therefore taken as one. Each attempt
-//! takes a grant of the [`ContentLimiter`] first.
+//! takes a grant of the [`ContentLimiter`] first. A submission may carry [`LineComment`]s, each
+//! a comment on one line of the diff, sent in the same review.
 //!
 //! Dismissing a review leaves it dismissed however often it is repeated, so the dismissal is
 //! retried as a gated idempotent PUT, each attempt taking a grant. A repeat after an attempt
@@ -63,6 +64,38 @@ impl ReviewEvent {
     }
 }
 
+/// The side of the diff a line comment is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffSide {
+    /// The old side: a deleted line, or a context line by its old number.
+    Left,
+    /// The new side: an added line, or a context line by its new number.
+    Right,
+}
+
+impl DiffSide {
+    /// The `side` a line comment sends.
+    fn sent(self) -> &'static str {
+        match self {
+            Self::Left => "LEFT",
+            Self::Right => "RIGHT",
+        }
+    }
+}
+
+/// A comment on one line of a pull request's diff, sent within a review submission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineComment {
+    /// The file's path in the diff.
+    pub path: String,
+    /// The line's number on `side`.
+    pub line: u64,
+    /// The side of the diff the line is on.
+    pub side: DiffSide,
+    /// The comment's text.
+    pub body: String,
+}
+
 /// One review submission: what the probe compares a listed review with.
 struct Submission<'a> {
     pr: PrNumber,
@@ -114,13 +147,18 @@ impl ReviewWrites {
         Permissions::write(["pull_requests"]).and(Permissions::read(["metadata"]))
     }
 
-    /// Submits a review of pull request `pr` on `commit`, saying `event` with `body`, and
-    /// returns the review GitHub made, with its id.
+    /// Submits a review of pull request `pr` on `commit`, saying `event` with `body` and the
+    /// line comments `comments`, and returns the review GitHub made, with its id. With no line
+    /// comments the request carries no `comments` array.
     ///
     /// `author` is the login the token acts as: the bot login for an installation token, the
     /// user's for a user token. The probe matches on it, so a wrong one makes an ambiguous
     /// attempt look unlanded and send again. GitHub refuses approving or asking for changes on
     /// one's own pull request with a 422, which is [`PullWriteError::Unprocessable`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is one part of the review GitHub takes, or the author its probe matches"
+    )]
     pub async fn submit(
         &self,
         token: &Token,
@@ -128,14 +166,28 @@ impl ReviewWrites {
         commit: &RevId,
         event: ReviewEvent,
         body: &str,
+        comments: &[LineComment],
         author: &Login,
     ) -> Result<Review, PullWriteError> {
         let path = self.reviews_path(&pr);
-        let request = serde_json::json!({
+        let mut request = serde_json::json!({
             "commit_id": commit.0,
             "body": body,
             "event": event.sent(),
         });
+        if !comments.is_empty() {
+            request["comments"] = comments
+                .iter()
+                .map(|comment| {
+                    serde_json::json!({
+                        "path": comment.path,
+                        "line": comment.line,
+                        "side": comment.side.sent(),
+                        "body": comment.body,
+                    })
+                })
+                .collect();
+        }
         let submission = Submission {
             pr,
             commit,

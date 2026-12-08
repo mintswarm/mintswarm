@@ -1,5 +1,6 @@
 //! Value paths: Jinja's dot, `[n]` and quoted-key forms, parsed and resolved on raw data.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use super::fault::PathFault;
@@ -41,14 +42,30 @@ impl ValuePath {
     /// Resolves the path on `data`. A missing key, an index past the end, or a step into a
     /// scalar or null is `None`; a null at the path's end is present.
     pub(crate) fn resolve<'a>(&self, data: &'a serde_json::Value) -> Option<&'a serde_json::Value> {
-        self.steps
-            .iter()
-            .try_fold(data, |at, step| match (step, at) {
-                (Step::Key(key), serde_json::Value::Object(map)) => map.get(key),
-                (Step::Index(i), serde_json::Value::Array(items)) => items.get(*i),
-                _ => None,
-            })
+        walk(&self.steps, data)
     }
+
+    /// Resolves the path against named `roots`: its head step names a root, and the rest
+    /// resolve on that root as [`ValuePath::resolve`] does. A head that is an index, or names no
+    /// root, is `None`.
+    pub(crate) fn resolve_in<'a>(
+        &self,
+        roots: &BTreeMap<&str, &'a serde_json::Value>,
+    ) -> Option<&'a serde_json::Value> {
+        let (Step::Key(head), rest) = self.steps.split_first()? else {
+            return None;
+        };
+        walk(rest, roots.get(head.as_str())?)
+    }
+}
+
+/// Follows `steps` from `data`, as [`ValuePath::resolve`] describes.
+fn walk<'a>(steps: &[Step], data: &'a serde_json::Value) -> Option<&'a serde_json::Value> {
+    steps.iter().try_fold(data, |at, step| match (step, at) {
+        (Step::Key(key), serde_json::Value::Object(map)) => map.get(key),
+        (Step::Index(i), serde_json::Value::Array(items)) => items.get(*i),
+        _ => None,
+    })
 }
 
 impl fmt::Display for ValuePath {

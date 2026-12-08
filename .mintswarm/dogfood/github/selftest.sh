@@ -21,7 +21,10 @@
 # creation with store-credentials.sh create, whose listener is driven over
 # 127.0.0.1 (matching and wrong states, loopback only, the timeout, a client that
 # trickles bytes, a held port) with the conversion and the bot user answered by
-# the curl stub; recording the bot user id with bot-id;
+# the curl stub; recording the bot user id with bot-id; writing the envoy's
+# config with store-credentials.sh envoy, from the App's public record or a
+# private App's 404 answered by the curl stub, the arguments it then needs, its
+# refusals, and no key store touched;
 # the JWT and the installation token; key rotation for both Apps, with no
 # per-use confirmation; every key store backend (selection, round trips, put
 # --confirm, the file backend's modes and refusals, rotate and jwt through
@@ -132,6 +135,7 @@ unset MSW_REPO MSW_TOKEN MSW_PUSH_URL GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN 
       MSW_STUB_UNAME MSW_STUB_SYSTEMD_VERSION MSW_STUB_SECRET_TOOL_HANG MSW_KEY_STORE_TIMEOUT \
       MSW_KEEPER_CONFIG MSW_MANIFEST_TIMEOUT MSW_STUB_CONV_SLUG MSW_STUB_CONV_MANIFEST MSW_STUB_CURL_FAIL \
       MSW_STUB_BOT_LOGIN MSW_STUB_BOT_TYPE MSW_STUB_BOT_ID MSW_STUB_BOT_FAIL \
+      MSW_ENVOY_CONFIG MSW_STUB_APP_PUBLIC MSW_STUB_APP_ID MSW_STUB_APP_SLUG MSW_STUB_APP_CLIENT_ID \
       MSW_STUB_SECURITY_READ_FAIL MSW_STUB_SECURITY_WRITE_FAIL MSW_LAND_RETRY_DELAY
 export HOME="$sandbox/home"
 export TMPDIR="$sandbox/tmp"
@@ -394,7 +398,11 @@ cat > "$stubs/curl" <<'EOF'
 # named by $MSW_STUB_CONV_MANIFEST, when set. users/SLUG%5Bbot%5D answers the login
 # $MSW_STUB_BOT_LOGIN (SLUG[bot] by default), the type $MSW_STUB_BOT_TYPE (Bot) and
 # the id $MSW_STUB_BOT_ID (359856778), only when no Authorization header is sent,
-# and fails when $MSW_STUB_BOT_FAIL is set.
+# and fails when $MSW_STUB_BOT_FAIL is set. apps/SLUG answers a public App record,
+# the id $MSW_STUB_APP_ID (2400002), the slug $MSW_STUB_APP_SLUG (SLUG) and the
+# client id $MSW_STUB_APP_CLIENT_ID (Iv23liEnvoyPublic0001), only when
+# $MSW_STUB_APP_PUBLIC is set and no Authorization header is sent, on stdin or in
+# argv; otherwise it answers 404, as GitHub does for a private App.
 import json, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from stublib import STATE, record, record_stdin, opt
@@ -417,6 +425,8 @@ if m:
     urls.append(m.group(1))
 url = urls[-1] if urls else ""
 bot_user = re.fullmatch(r"https://api\.github\.com/users/([A-Za-z0-9-]+)%5Bbot%5D", url)
+app_record = re.fullmatch(r"https://api\.github\.com/apps/([A-Za-z0-9-]+)", url)
+argv_credential = any(a.lower().startswith("authorization") for a in argv)
 authed = re.search(r"^Authorization: Bearer [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$", headers, re.M)
 
 if url == "https://api.github.com/repos/mintswarm/mintswarm/installation" and authed:
@@ -431,6 +441,13 @@ elif bot_user and not headers and opt(argv, "-X") is None:
     print(json.dumps({"login": os.environ.get("MSW_STUB_BOT_LOGIN", bot_user.group(1) + "[bot]"),
                       "id": int(ident) if ident.isdigit() else ident,
                       "type": os.environ.get("MSW_STUB_BOT_TYPE", "Bot")}))
+elif app_record and os.environ.get("MSW_STUB_APP_PUBLIC") and not headers and not argv_credential \
+        and opt(argv, "-X") is None:
+    app_id = os.environ.get("MSW_STUB_APP_ID", "2400002")
+    print(json.dumps({"id": int(app_id) if app_id.isdigit() else app_id,
+                      "slug": os.environ.get("MSW_STUB_APP_SLUG", app_record.group(1)),
+                      "client_id": os.environ.get("MSW_STUB_APP_CLIENT_ID", "Iv23liEnvoyPublic0001"),
+                      "owner": {"login": "mintswarm"}}))
 elif url == "https://api.github.com/app-manifests/%s/conversions" % os.environ["MSW_STUB_CODE"] \
         and opt(argv, "-X") == "POST":
     pem = open(os.path.join(STATE, "conv-key.pem")).read()
@@ -1022,7 +1039,7 @@ check "no here-string, heredoc or tracing in the tools" no_secret_redirections
 
 profile_of() {  # profile_of ROLE: MSW_PROFILE_CONFIG for ROLE
   (
-    unset MSW_KEEPER_CONFIG
+    unset MSW_KEEPER_CONFIG MSW_ENVOY_CONFIG
     # shellcheck source=common.sh
     . "$here/common.sh"
     msw_app_profile "$1" || exit 1
@@ -1053,7 +1070,17 @@ keeper_config_not_derived() {
 }
 check "the keeper's config is never derived from MSW_APP_CONFIG" \
   eq "$(keeper_config_not_derived)" "$HOME/.config/mintswarm/keeper-app.json"
-check "envoy is reserved and has no profile yet" fails_saying "envoy has no profile yet" profile_of envoy
+check "the envoy's profile is envoy-app.json" eq "$(profile_of envoy)" "$HOME/.config/mintswarm/envoy-app.json"
+envoy_config_from_env() {
+  (
+    MSW_ENVOY_CONFIG="$sandbox/elsewhere-envoy.json"
+    # shellcheck source=common.sh
+    . "$here/common.sh"
+    msw_app_profile envoy
+    printf '%s\n' "$MSW_PROFILE_CONFIG"
+  )
+}
+check "MSW_ENVOY_CONFIG from the environment is taken first" eq "$(envoy_config_from_env)" "$sandbox/elsewhere-envoy.json"
 refuses "an App's slug is not a role" profile_of mintswarm-dev-bee
 refuses "an unknown role has no profile" profile_of other
 
@@ -1344,8 +1371,9 @@ check "create refuses a manifest that is not an object" refused_early "is not a 
 check "create without a role is bad usage" exits_2 "$S" create "$here/manifests/mintswarm-dev-bee.json"
 check "create refuses an unknown role" \
   refused_early "no profile for the role 'mintswarm-dev-bee'" "$S" create mintswarm-dev-bee "$(manifest_copy mintswarm-dev-bee)"
-check "create refuses envoy, a reserved role with no profile yet" \
-  refused_early "no profile for the role 'envoy'" "$S" create envoy "$(manifest_copy mintswarm-dev-bee)"
+check "create refuses envoy, pointing at store-credentials.sh envoy" \
+  refused_early "create makes only the bee's and the keeper's Apps: write the envoy's config with store-credentials.sh envoy SLUG" \
+  "$S" create envoy "$(manifest_copy mintswarm-dev-bee)"
 check "create refuses an App name that is not a slug" \
   refused_early "unexpected App name" "$S" create bee "$(manifest_copy mintswarm-dev-bee '.name = "mintswarm_other"')"
 check "create refuses a localhost redirect_url" \
@@ -1750,6 +1778,130 @@ calls="$(curl_calls)"
 check "bot-id refuses a malformed slug" fails_saying "has no usable slug" env MSW_APP_CONFIG="$sandbox/bot-id-bad.json" "$S" bot-id
 check "before any curl call" eq "$(curl_calls)" "$calls"
 check "bot-id with an argument is bad usage" exits_2 "$S" bot-id x
+
+# --- envoy: an existing App's config -----------------------------------------
+
+ENVOY=mintswarm-dev-envoy
+envoy_read='["-q","-fsS","-H","Accept: application/vnd.github+json","https://api.github.com/apps/mintswarm-dev-envoy"]'
+envoy_cfg() { printf '%s\n' "$sandbox/envoy/$1/envoy-app.json"; }  # envoy_cfg CASE: that case's own target
+envoy_at() {  # envoy_at CASE ARGS...: store-credentials.sh envoy ARGS... writing to CASE's own target
+  local case="$1"; shift
+  env MSW_ENVOY_CONFIG="$(envoy_cfg "$case")" "$S" envoy "$@"
+}
+key_store_calls() {
+  jq -r 'select(.cmd == "security" or .cmd == "secret-tool" or .cmd == "pass" or .cmd == "systemd-creds") | .cmd' \
+    "$argv_log" | wc -l | tr -d ' '
+}
+dir_state() { if [ -e "$1" ]; then echo present; else echo absent; fi; }
+last_curl() { jq -c 'select(.cmd == "curl") | .argv' "$argv_log" | tail -n 1; }
+envoy_case() {  # envoy_case COMMAND...: COMMAND succeeds, with no key-store call and the key directories as they were
+  local calls keys_dir credstore_dir
+  calls="$(key_store_calls)"
+  keys_dir="$(dir_state "$HOME/.config/mintswarm/keys")"
+  credstore_dir="$(dir_state "$HOME/.config/mintswarm/credstore")"
+  "$@" || return 1
+  eq "$(key_store_calls)" "$calls" || return 1
+  eq "$(dir_state "$HOME/.config/mintswarm/keys")" "$keys_dir" || return 1
+  eq "$(dir_state "$HOME/.config/mintswarm/credstore")" "$credstore_dir"
+}
+config_is() { eq "$(jq -cS . "$1")" "$2"; }  # config_is FILE JSON: FILE holds exactly JSON
+
+# A private App: GitHub's public record answers 404, so the arguments give the values.
+check "a private App's config is written from --app-id and --client-id, at the default path" \
+  envoy_case "$S" envoy "$ENVOY" --app-id 2400001 --client-id Iv23liEnvoySelfTest
+check "it holds exactly app_id, slug and client_id" \
+  config_is "$HOME/.config/mintswarm/envoy-app.json" '{"app_id":2400001,"client_id":"Iv23liEnvoySelfTest","slug":"mintswarm-dev-envoy"}'
+check "it read GitHub's public record with no credential" eq "$(last_curl)" "$envoy_read"
+check "a private App without --app-id and --client-id is refused, naming both" \
+  envoy_case fails_saying "give --app-id and --client-id, copied from the App's settings page" envoy_at none "$ENVOY"
+check "and writes no config" test ! -e "$(envoy_cfg none)"
+check "a private App with only --app-id is refused, naming --client-id" \
+  envoy_case fails_saying "give --client-id, copied" envoy_at one "$ENVOY" --app-id 2400001
+check "and writes no config" test ! -e "$(envoy_cfg one)"
+check "a private App with only --client-id is refused, naming --app-id" \
+  envoy_case fails_saying "give --app-id, copied" envoy_at other "$ENVOY" --client-id Iv23liEnvoySelfTest
+check "and writes no config" test ! -e "$(envoy_cfg other)"
+
+# A public App: its record gives the values, and arguments must agree with it.
+check "a public App's config is written from its record" \
+  envoy_case env MSW_STUB_APP_PUBLIC=1 MSW_ENVOY_CONFIG="$(envoy_cfg public)" "$S" envoy "$ENVOY"
+check "it holds exactly the record's app_id, slug and client_id" \
+  config_is "$(envoy_cfg public)" '{"app_id":2400002,"client_id":"Iv23liEnvoyPublic0001","slug":"mintswarm-dev-envoy"}'
+check "the record was read with no credential" eq "$(last_curl)" "$envoy_read"
+check "a public App with matching arguments is written" \
+  envoy_case env MSW_STUB_APP_PUBLIC=1 MSW_ENVOY_CONFIG="$(envoy_cfg matching)" \
+  "$S" envoy "$ENVOY" --app-id 2400002 --client-id Iv23liEnvoyPublic0001
+check "with the record's values" \
+  config_is "$(envoy_cfg matching)" '{"app_id":2400002,"client_id":"Iv23liEnvoyPublic0001","slug":"mintswarm-dev-envoy"}'
+check "a public App with a differing --app-id is refused" \
+  envoy_case fails_saying "--app-id 2400003 differs from GitHub's public record" \
+  env MSW_STUB_APP_PUBLIC=1 MSW_ENVOY_CONFIG="$(envoy_cfg app-differs)" "$S" envoy "$ENVOY" --app-id 2400003
+check "and writes no config" test ! -e "$(envoy_cfg app-differs)"
+check "a public App with a differing --client-id is refused" \
+  envoy_case fails_saying "--client-id Iv23liOther differs from GitHub's public record" \
+  env MSW_STUB_APP_PUBLIC=1 MSW_ENVOY_CONFIG="$(envoy_cfg client-differs)" "$S" envoy "$ENVOY" --client-id Iv23liOther
+check "and writes no config" test ! -e "$(envoy_cfg client-differs)"
+check "an answer for another slug falls back to the arguments" \
+  envoy_case env MSW_STUB_APP_PUBLIC=1 MSW_STUB_APP_SLUG=someone-else MSW_ENVOY_CONFIG="$(envoy_cfg slug-args)" \
+  "$S" envoy "$ENVOY" --app-id 2400001 --client-id Iv23liEnvoySelfTest
+check "and writes their values" \
+  config_is "$(envoy_cfg slug-args)" '{"app_id":2400001,"client_id":"Iv23liEnvoySelfTest","slug":"mintswarm-dev-envoy"}'
+check "an answer for another slug without the arguments is refused" \
+  envoy_case fails_saying "give --app-id and --client-id" \
+  env MSW_STUB_APP_PUBLIC=1 MSW_STUB_APP_SLUG=someone-else MSW_ENVOY_CONFIG="$(envoy_cfg slug-none)" "$S" envoy "$ENVOY"
+check "and writes no config" test ! -e "$(envoy_cfg slug-none)"
+check "a failed read falls back to the arguments" \
+  envoy_case env MSW_STUB_CURL_FAIL=1 MSW_ENVOY_CONFIG="$(envoy_cfg fail-args)" \
+  "$S" envoy "$ENVOY" --app-id 2400001 --client-id Iv23liEnvoySelfTest
+check "and writes their values" \
+  config_is "$(envoy_cfg fail-args)" '{"app_id":2400001,"client_id":"Iv23liEnvoySelfTest","slug":"mintswarm-dev-envoy"}'
+check "a failed read without the arguments is refused" \
+  envoy_case fails_saying "give --app-id and --client-id" \
+  env MSW_STUB_CURL_FAIL=1 MSW_ENVOY_CONFIG="$(envoy_cfg fail-none)" "$S" envoy "$ENVOY"
+check "and writes no config" test ! -e "$(envoy_cfg fail-none)"
+
+# The target: never an existing file, never another role's config.
+cp "$(envoy_cfg public)" "$sandbox/envoy-public.before"
+check "an existing config is refused" \
+  envoy_case fails_saying "exists: move the file aside to write it again" \
+  envoy_at public "$ENVOY" --app-id 2400001 --client-id Iv23liEnvoySelfTest
+check "and is unchanged" cmp "$sandbox/envoy-public.before" "$(envoy_cfg public)"
+cp "$MSW_APP_CONFIG" "$sandbox/envoy-bee.before"
+cp "$HOME/.config/mintswarm/keeper-app.json" "$sandbox/envoy-keeper.before"
+check "the bee's config as the envoy's is refused" \
+  envoy_case fails_saying "is the bee's config" \
+  env MSW_ENVOY_CONFIG="$MSW_APP_CONFIG" "$S" envoy "$ENVOY" --app-id 2400001 --client-id Iv23liEnvoySelfTest
+check "the keeper's config as the envoy's is refused" \
+  envoy_case fails_saying "is the keeper's config" \
+  env MSW_ENVOY_CONFIG="$HOME/.config/mintswarm/keeper-app.json" "$S" envoy "$ENVOY" --app-id 2400001 --client-id Iv23liEnvoySelfTest
+check "a path with .. through a missing directory is refused" \
+  envoy_case fails_saying "must not hold .." \
+  env MSW_ENVOY_CONFIG="$HOME/missing/../.config/mintswarm/bee-app.json" "$S" envoy "$ENVOY" --app-id 2400001 --client-id Iv23liEnvoySelfTest
+check "and creates no directory" test ! -e "$HOME/missing"
+check "the bee's config is byte-identical" cmp "$sandbox/envoy-bee.before" "$MSW_APP_CONFIG"
+check "the keeper's config is byte-identical" cmp "$sandbox/envoy-keeper.before" "$HOME/.config/mintswarm/keeper-app.json"
+
+# Bad values are refused before any request.
+envoy_refused_early() {  # envoy_refused_early TEXT CASE ARGS...: refused saying TEXT, with no curl call and no config
+  local text="$1" case="$2" calls; shift 2
+  calls="$(curl_calls)"
+  fails_saying "$text" envoy_at "$case" "$@" || return 1
+  eq "$(curl_calls)" "$calls" || return 1
+  test ! -e "$(envoy_cfg "$case")"
+}
+check "a malformed slug is refused before any request" \
+  envoy_case envoy_refused_early "unexpected slug" bad-slug acme/envoy --app-id 2400001 --client-id Iv23liEnvoySelfTest
+for bad_id in 0123 0 1234567890123456 abc; do
+  check "an --app-id of $bad_id is refused before any request" \
+    envoy_case envoy_refused_early "unexpected --app-id" "bad-id-$bad_id" "$ENVOY" --app-id "$bad_id" --client-id Iv23liEnvoySelfTest
+done
+check "a malformed --client-id is refused before any request" \
+  envoy_case envoy_refused_early "unexpected --client-id" bad-client "$ENVOY" --app-id 2400001 --client-id -lead
+check "envoy without a slug is bad usage" exits_2 "$S" envoy
+check "envoy with an unknown option is bad usage" exits_2 envoy_at usage "$ENVOY" --key x
+check "envoy with a repeated option is bad usage" exits_2 envoy_at usage "$ENVOY" --app-id 1 --app-id 2
+check "envoy with an option without its value is bad usage" exits_2 envoy_at usage "$ENVOY" --client-id
+check "and bad usage writes no config" test ! -e "$(envoy_cfg usage)"
 
 # --- JWT and installation token ----------------------------------------------
 
@@ -3316,7 +3468,10 @@ gl_comment() {  # gl_comment ID LOGIN BODY [CREATED]: one source comment, as JSO
       author_association: "NONE", created_at: $t, body: $body}}'
 }
 K_BOT="mintswarm-dev-keeper[bot]"
+# The record tool approval-record prints and the plane posts, byte for byte: its binding list and fenced note.
+approval_record="$here/../../../crates/rules/tests/fixtures/approval-record/record.md"
 for c in \
+  "$(gl_comment 790 "$K_BOT" "$(cat "$approval_record")")" \
   "$(gl_comment 782 "$K_BOT" "$(gl_record Plan plan Plan)")" \
   "$(gl_comment 783 "$K_BOT" "$(gl_record Design design Design)")" \
   "$(gl_comment 784 'mintswarm-dev-bee[bot]' "$(gl_record Plan plan Plan)")" \
@@ -3426,6 +3581,8 @@ check "--glossary refuses a keeper comment that is not a record" \
 glossary_fixture 195 "$(gl_source 789)"
 check "--glossary refuses a keeper record created after the PR" \
   refused_land "the source comment 789 was not written before the PR" 195 --glossary
+glossary_fixture 196 "$(gl_source 790)"
+check "--glossary lands on the keeper's record as tool approval-record prints it" glossary_merged 196
 check "and none of the keeper sources had a permission read" eq "$(gl_perm_reads)" 0
 rm -f "$MSW_STUB_STATE/permissions.json"
 
@@ -4329,6 +4486,17 @@ check "an answer marker from anyone but the bot does not answer, and the bot's o
   eq "$(wpa_lines 81 --base "$real_base")" "react #81 comment 11
 refuse #81 comment 11 by mallory: mallory is not a trusted approver"
 check "the owner is read from the issue through bot-gh.sh" gh_argv_seen '["api","repos/{owner}/{repo}/issues/81"]'
+# The record tool approval-record prints, answering comment 71 with the answer marker the plane writes.
+wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 71 zmij 05 '/approve-plan')" \
+  "$(wpa_comment 81 72 'mintswarm-dev-keeper[bot]' 06 "$(cat "$approval_record")" 06 Bot)" \
+  "$(wpa_comment 81 73 zmij 07 '/approve-plan')"
+check "a command the tool's record answers gives no line, and makes a later one already approved" \
+  eq "$(wpa_lines 81 --base "$real_base")" "react #81 comment 73
+refuse #81 comment 73 by zmij: the plan is already approved"
+wpa_seed 81 "plan approved" "$(wpa_package 81 10 00)" "$(wpa_comment 81 71 zmij 05 '/approve-plan')" \
+  "$(wpa_comment 81 72 'mintswarm-dev-keeper[bot]' 06 "$(cat "$approval_record")" 06 Bot)"
+check "the tool's record lets plan approved stand: no set-back and no hand-set line" \
+  eq "$(wpa_lines 81 --base "$real_base")" ""
 wpa_bee_approved="$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: approve-plan 11 -->')"
 wpa_seed 81 implementing "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')" \
   "$(wpa_comment 81 12 'mintswarm-dev-bee[bot]' 06 "$wpa_bee_approved" 06 Bot)"

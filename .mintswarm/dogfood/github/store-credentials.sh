@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Create a GitHub App from its manifest, record its bot user id, or rotate an App's
-# private key.
+# Create a GitHub App from its manifest, record its bot user id, rotate an App's
+# private key, or write the envoy's config for its existing App.
 #
 #   store-credentials.sh create ROLE MANIFEST
 #       Run the whole manifest flow for the App of ROLE (bee or keeper; see
@@ -50,6 +50,23 @@
 #       confirmation; a config whose key_confirm is neither none nor absent is
 #       refused, storing nothing.
 #       Moving to another key store leaves the old item where it is.
+#   store-credentials.sh envoy SLUG [--app-id ID] [--client-id ID]
+#       Write the envoy's config ($MSW_ENVOY_CONFIG, default
+#       ~/.config/mintswarm/envoy-app.json; common.sh, msw_app_profile envoy)
+#       for the existing App SLUG, the user-facing sign-in App. A missing slug,
+#       an unknown option and a repeated or valueless option exit 2. Before any
+#       request it refuses a slug outside [A-Za-z0-9-]+, an --app-id outside
+#       [1-9][0-9]* or longer than 15 digits, a --client-id outside
+#       [A-Za-z0-9][A-Za-z0-9._-]*, a config path with a .. component, the
+#       bee's or the keeper's config, and an existing config. It then reads
+#       GitHub's public record of the App, https://api.github.com/apps/SLUG,
+#       with no credential. A record that is an object with SLUG as its slug,
+#       a usable numeric id and a usable client_id gives the values, and a
+#       given --app-id or --client-id that differs from it is refused. Any
+#       other answer, the 404 a private App gives among them, needs both
+#       --app-id and --client-id, copied from the App's settings page; without
+#       them it exits 1 naming the missing ones. Nothing is written on any
+#       refusal, and no key store is touched: the envoy has no key.
 #
 # The code passes only through a pipe, a shell variable and curl's stdin; it is
 # never in argv, a file or the output. The key passes only through shell
@@ -60,7 +77,7 @@
 # (the key's service name in every key store), key_store, key_fingerprint,
 # bot_user_id (the number in the bot's noreply e-mail), key_confirm (always
 # none: no App's key needs per-use confirmation; a config without it means
-# none).
+# none). The envoy's config holds only app_id, slug and client_id.
 set -euo pipefail
 
 # shellcheck source=common.sh
@@ -69,7 +86,7 @@ set -euo pipefail
 umask 077
 
 usage() {
-  printf '%s\n' "usage: store-credentials.sh create ROLE MANIFEST | bot-id | rotate PEM_PATH [--keep]" >&2
+  printf '%s\n' "usage: store-credentials.sh create ROLE MANIFEST | bot-id | rotate PEM_PATH [--keep] | envoy SLUG [--app-id ID] [--client-id ID]" >&2
   exit 2
 }
 
@@ -164,7 +181,8 @@ create() {
   # Everything that can fail before GitHub is involved fails here.
   case "$role" in
     bee|keeper) msw_app_profile "$role" ;;
-    *) msw_die "no profile for the role '$role' (known: bee, keeper; envoy is reserved)" ;;
+    envoy) msw_die "create makes only the bee's and the keeper's Apps: write the envoy's config with store-credentials.sh envoy SLUG" ;;
+    *) msw_die "no profile for the role '$role' (known: bee, keeper)" ;;
   esac
   [ -f "$manifest" ] || msw_die "no such manifest: $manifest"
   jq -e 'type == "object"' "$manifest" >/dev/null 2>&1 || msw_die "$manifest is not a JSON object"
@@ -369,7 +387,117 @@ rotate() {
   printf '%s\n' "then delete the old key in the App's settings on GitHub"
 }
 
+# --- envoy -------------------------------------------------------------------
+
+valid_app_id() {  # valid_app_id ID: [1-9][0-9]*, at most 15 digits (exact in jq, within u64)
+  case "$1" in
+    ''|0*|*[!0-9]*) return 1 ;;
+  esac
+  [ "${#1}" -le 15 ]
+}
+
+valid_client_id() {  # valid_client_id ID: [A-Za-z0-9][A-Za-z0-9._-]*
+  case "$1" in
+    ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) return 1 ;;
+  esac
+}
+
+envoy() {
+  local slug="" app_id="" client_id="" have_app_id=0 have_client_id=0
+  local cfg other answer record_id="" record_client_id="" source missing
+
+  [ $# -ge 1 ] || usage
+  slug="$1"
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --app-id)
+        { [ $# -ge 2 ] && [ "$have_app_id" = 0 ]; } || usage
+        app_id="$2"; have_app_id=1; shift 2 ;;
+      --client-id)
+        { [ $# -ge 2 ] && [ "$have_client_id" = 0 ]; } || usage
+        client_id="$2"; have_client_id=1; shift 2 ;;
+      *) usage ;;
+    esac
+  done
+
+  case "$slug" in
+    ''|*[!A-Za-z0-9-]*) msw_die "unexpected slug: '$slug' (letters, digits and -)" ;;
+  esac
+  if [ "$have_app_id" = 1 ] && ! valid_app_id "$app_id"; then
+    msw_die "unexpected --app-id: '$app_id' (digits, no leading 0, at most 15)"
+  fi
+  if [ "$have_client_id" = 1 ] && ! valid_client_id "$client_id"; then
+    msw_die "unexpected --client-id: '$client_id' ([A-Za-z0-9][A-Za-z0-9._-]*)"
+  fi
+
+  msw_app_profile envoy
+  cfg="$MSW_PROFILE_CONFIG"
+  # canon resolves only directories that exist, so a .. after a missing one could reach another file.
+  case "/$cfg/" in
+    */../*) msw_die "the envoy's config path $cfg must not hold .." ;;
+  esac
+  for other in "$MSW_APP_CONFIG" "$MSW_CONFIG_DIR/bee-app.json"; do
+    [ "$(canon "$cfg")" != "$(canon "$other")" ] \
+      || msw_die "the envoy's config $cfg is the bee's config: set MSW_ENVOY_CONFIG to a file of its own"
+  done
+  for other in "$MSW_KEEPER_CONFIG" "$MSW_CONFIG_DIR/keeper-app.json"; do
+    [ "$(canon "$cfg")" != "$(canon "$other")" ] \
+      || msw_die "the envoy's config $cfg is the keeper's config: set MSW_ENVOY_CONFIG to a file of its own"
+  done
+  if [ -e "$cfg" ] || [ -L "$cfg" ]; then
+    msw_die "$cfg exists: move the file aside to write it again"
+  fi
+
+  # GitHub's public record of the App, read with no credential; a private App's answers 404.
+  if answer="$(curl -q -fsS -H "Accept: application/vnd.github+json" "https://api.github.com/apps/$slug" 2>/dev/null)" \
+     && printf '%s' "$answer" | jq -e --arg slug "$slug" \
+          'type == "object" and .slug == $slug and (.id | type) == "number" and (.client_id | type) == "string"' \
+          >/dev/null 2>&1; then
+    record_id="$(printf '%s' "$answer" | jq -r '.id | tostring' 2>/dev/null)" || record_id=""
+    record_client_id="$(printf '%s' "$answer" | jq -r '.client_id' 2>/dev/null)" || record_client_id=""
+    if ! valid_app_id "$record_id" || ! valid_client_id "$record_client_id"; then
+      record_id=""
+      record_client_id=""
+    fi
+  fi
+  answer=""
+
+  if [ -n "$record_id" ]; then
+    if [ "$have_app_id" = 1 ] && ! [ "$app_id" -eq "$record_id" ]; then
+      msw_die "--app-id $app_id differs from GitHub's public record of $slug ($record_id): nothing was written"
+    fi
+    if [ "$have_client_id" = 1 ] && [ "$client_id" != "$record_client_id" ]; then
+      msw_die "--client-id $client_id differs from GitHub's public record of $slug ($record_client_id): nothing was written"
+    fi
+    app_id="$record_id"
+    client_id="$record_client_id"
+    source="GitHub's public record"
+  else
+    missing=""
+    [ "$have_app_id" = 1 ] || missing="--app-id"
+    if [ "$have_client_id" = 0 ]; then
+      missing="${missing:+$missing and }--client-id"
+    fi
+    [ -z "$missing" ] \
+      || msw_die "GitHub gave no usable public record of $slug (a private App's answers 404): give $missing, copied from the App's settings page; nothing was written"
+    source="the given arguments"
+  fi
+
+  mkdir -p "$(dirname "$cfg")"
+  # noclobber: the config was checked to be absent above.
+  ( set -C
+    jq -n --arg id "$app_id" --arg slug "$slug" --arg client_id "$client_id" \
+          '{app_id: ($id|tonumber), slug: $slug, client_id: $client_id}' > "$cfg"
+  ) || msw_die "cannot write $cfg"
+  printf '%s\n' "envoy: app $slug (id $app_id, client $client_id), from $source"
+  printf '%s\n' "identifiers: $cfg"
+}
+
 case "${1:-}" in
+  envoy)
+    shift
+    envoy "$@" ;;
   create)
     [ $# -eq 3 ] || usage
     trap on_exit EXIT

@@ -1,0 +1,1000 @@
+# Generated from crates/domain/src/pipeline (`cargo xtask schemas --api api`); do not edit.
+$defs:
+  Action:
+    additionalProperties: false
+    description: "An action definition, an entry under `actions`."
+    properties:
+      after:
+        $ref: "#/$defs/Chain"
+        description: "The hook run after its kind's execution."
+      before:
+        $ref: "#/$defs/Chain"
+        description: "The hook run before its kind's execution."
+      impl:
+        $ref: "#/$defs/ActionImpl"
+        description: The kind-tagged block that says how it runs.
+      inputs:
+        additionalProperties: false
+        description: Its inputs.
+        patternProperties:
+          "^[a-z][a-z0-9_]*$":
+            $ref: "#/$defs/InputDecl"
+        type: object
+      on_status:
+        additionalProperties:
+          $ref: "#/$defs/Chain"
+        description: Its own status handlers.
+        type: object
+      outcome:
+        additionalProperties: false
+        description: Its own outcome map.
+        patternProperties:
+          "^[a-z][a-z0-9_]*$":
+            $ref: "#/$defs/Chain"
+        type: object
+      outcomes:
+        default: []
+        description: The outcomes it returns.
+        items:
+          $ref: "#/$defs/Outcome"
+        type: array
+      outputs:
+        additionalProperties: false
+        description: Its outputs.
+        patternProperties:
+          "^[a-z][a-z0-9_]*$":
+            $ref: "#/$defs/OutputDecl"
+        type: object
+      params:
+        additionalProperties: false
+        description: Its load-time parameters.
+        patternProperties:
+          "^[a-z][a-z0-9_]*$":
+            $ref: "#/$defs/ParamDecl"
+        type: object
+      rewind:
+        $ref: "#/$defs/Chain"
+        description: The chain that undoes its effect when its owner is abandoned.
+      state:
+        $ref: "#/$defs/WorkState"
+        description: "Its lifecycle state; on a sequence, the state of its call sites."
+    required:
+      - impl
+    type: object
+  ActionImpl:
+    description: "The `impl` block, internally tagged on `kind`. `builtin` is not a kind a document defines."
+    oneOf:
+      - additionalProperties: false
+        description: Runs an agent.
+        properties:
+          agent:
+            $ref: "#/$defs/Name"
+            description: The agent it runs.
+          fragments:
+            default: []
+            description: "Fragments appended after the agent's own; empty when absent."
+            items:
+              $ref: "#/$defs/FileRef"
+            type: array
+          kind:
+            const: agent
+            type: string
+        required:
+          - kind
+          - agent
+        type: object
+      - additionalProperties: false
+        description: Runs a command and maps its exit code to an outcome.
+        properties:
+          argv:
+            description: "The command line, never empty."
+            items:
+              type: string
+            minItems: 1
+            type: array
+          exit_codes:
+            $ref: "#/$defs/ExitCodes"
+            description: "Each exit code's outcome."
+          kind:
+            const: command
+            type: string
+        required:
+          - kind
+          - argv
+          - exit_codes
+        type: object
+      - additionalProperties: false
+        description: Waits for a person.
+        properties:
+          kind:
+            const: human
+            type: string
+          prompt:
+            $ref: "#/$defs/Interpolated"
+            description: What the person is asked.
+          who:
+            $ref: "#/$defs/Who"
+            description: Who may answer.
+        required:
+          - kind
+          - who
+          - prompt
+        type: object
+      - additionalProperties: false
+        description: Runs a call list.
+        properties:
+          calls:
+            description: The call list.
+            items:
+              $ref: "#/$defs/CallSite"
+            type: array
+          kind:
+            const: sequence
+            type: string
+        required:
+          - kind
+          - calls
+        type: object
+  Actions:
+    additionalProperties:
+      $ref: "#/$defs/Action"
+    description: "The actions, by name; a reserved word is never an action name."
+    propertyNames:
+      not:
+        enum:
+          - "true"
+          - "false"
+          - "null"
+          - do_step
+          - skip
+          - skip_to
+          - restart
+          - exit
+          - stop
+          - rematch
+          - reset
+          - default
+      pattern: "^[a-z][a-z0-9_]*$"
+    type: object
+  Agent:
+    additionalProperties: false
+    description: An agent definition. Every key is optional.
+    properties:
+      effort:
+        default: ~
+        description: The reasoning effort.
+        type: string
+      fragments:
+        default: []
+        description: "Its fragments, in order; empty when absent."
+        items:
+          $ref: "#/$defs/FileRef"
+        type: array
+      harness:
+        default: ~
+        description: The harness that runs it.
+        type: string
+      model:
+        default: ~
+        description: The model it runs on.
+        type: string
+    type: object
+  ArtefactRef:
+    description: "An artefact reference, `<call>:<output>`, read in the current sequence."
+    pattern: "^[a-z][a-z0-9_]*:[a-z][a-z0-9_]*$"
+    type: string
+  Author:
+    description: "A comment author: `any`, `pr_author`, or `{ action: <tracker action> }`."
+    oneOf:
+      - enum:
+          - any
+          - pr_author
+        type: string
+      - additionalProperties: false
+        properties:
+          action:
+            $ref: "#/$defs/Name"
+        required:
+          - action
+        type: object
+  Authors:
+    description: "A comment author, or a list of comment authors any of which matches."
+    oneOf:
+      - $ref: "#/$defs/Author"
+      - items:
+          $ref: "#/$defs/Author"
+        minItems: 1
+        type: array
+  CallSite:
+    additionalProperties: false
+    description: "A call site: a call of an action, with its bindings, routing, guards and hooks."
+    properties:
+      after:
+        $ref: "#/$defs/Chain"
+        description: The hook run after the action.
+      as:
+        $ref: "#/$defs/Name"
+        default: ~
+        description: "Its name in the sequence, when it isn't the action's name."
+      before:
+        $ref: "#/$defs/Chain"
+        description: The hook run before the action.
+      call:
+        $ref: "#/$defs/Name"
+        description: The action it calls.
+      on_status:
+        additionalProperties:
+          $ref: "#/$defs/Chain"
+        description: Its status handlers.
+        type: object
+      outcome:
+        additionalProperties: false
+        description: "Its outcome map, which overrides the action's entry by entry."
+        patternProperties:
+          "^[a-z][a-z0-9_]*$":
+            $ref: "#/$defs/Chain"
+        type: object
+      params:
+        additionalProperties: false
+        default: {}
+        description: Its load-time values.
+        patternProperties:
+          "^[a-z][a-z0-9_]*$":
+            $ref: "#/$defs/ParamValue"
+        type: object
+      rounds:
+        description: "Its guard entries, one per restarting call site."
+        items:
+          $ref: "#/$defs/RoundsEntry"
+        type: array
+      timeout:
+        $ref: "#/$defs/Duration"
+        default: ~
+        description: "The attempt timeout of an agent or `command` call."
+      timeouts:
+        description: The timeout steps of a human call.
+        items:
+          $ref: "#/$defs/TimeoutStep"
+        type: array
+      with:
+        additionalProperties: false
+        description: Its input bindings.
+        patternProperties:
+          "^[a-z][a-z0-9_]*$":
+            $ref: "#/$defs/InputBinding"
+        type: object
+    required:
+      - call
+    type: object
+  CancelOn:
+    description: "An event that abandons a group's runs."
+    oneOf:
+      - const: head_moved
+        description: "The PR's head moved past a run's head."
+        type: string
+      - const: closed
+        description: The PR closed.
+        type: string
+  Chain:
+    description: |-
+      A chain: the one type of every outcome-map entry, hook, `on_status` handler, `rewind`,
+      `exceeded` chain and timeout `then` chain. `[]` falls through.
+    items:
+      $ref: "#/$defs/ChainEntry"
+    type: array
+  ChainEntry:
+    description: "A chain entry: a bare control expression, a bare action name, a call site, or a one-key `restart`, `skip_to`, `exit` or `reset` mapping."
+    oneOf:
+      - enum:
+          - do_step
+          - skip
+          - stop
+          - rematch
+        type: string
+      - not:
+          enum:
+            - "true"
+            - "false"
+            - "null"
+            - do_step
+            - skip
+            - skip_to
+            - restart
+            - exit
+            - stop
+            - rematch
+            - reset
+            - default
+        pattern: "^[a-z][a-z0-9_]*$"
+        type: string
+      - $ref: "#/$defs/CallSite"
+      - additionalProperties: false
+        properties:
+          restart:
+            $ref: "#/$defs/Name"
+        required:
+          - restart
+        type: object
+      - additionalProperties: false
+        properties:
+          skip_to:
+            $ref: "#/$defs/Name"
+        required:
+          - skip_to
+        type: object
+      - additionalProperties: false
+        properties:
+          exit:
+            $ref: "#/$defs/Outcome"
+        required:
+          - exit
+        type: object
+      - additionalProperties: false
+        properties:
+          reset:
+            $ref: "#/$defs/Reset"
+        required:
+          - reset
+        type: object
+  CommentEvent:
+    description: A comment event.
+    oneOf:
+      - const: created
+        description: "`created`."
+        type: string
+      - const: edited
+        description: "`edited`."
+        type: string
+  CommentIssue:
+    additionalProperties: false
+    description: "A `comment` trigger's `issue` subject."
+    properties:
+      labels:
+        default: []
+        description: "The labels, all of which must be present; empty when absent."
+        items:
+          $ref: "#/$defs/NonEmptyString"
+        type: array
+      type:
+        $ref: "#/$defs/NonEmptyString"
+        description: The issue type.
+    required:
+      - type
+    type: object
+  CommentKind:
+    description: "A comment kind: `review`, `any`, or `{ command: <word> }`."
+    oneOf:
+      - enum:
+          - review
+          - any
+        type: string
+      - additionalProperties: false
+        properties:
+          command:
+            $ref: "#/$defs/Name"
+        required:
+          - command
+        type: object
+  CommentPr:
+    additionalProperties: false
+    description: "A `comment` trigger's `pr` subject."
+    properties:
+      base:
+        $ref: "#/$defs/NonEmptyString"
+        default: ~
+        description: "The PR's target branch, a name or a glob; the work branch when absent."
+      labels:
+        default: []
+        description: "The labels, all of which must be present; empty when absent."
+        items:
+          $ref: "#/$defs/NonEmptyString"
+        type: array
+      source:
+        $ref: "#/$defs/PrSource"
+        description: "Where the PR's head is; either when absent."
+      state:
+        $ref: "#/$defs/PrState"
+        description: "The PR's state."
+    required:
+      - state
+    type: object
+  CommentTrigger:
+    description: "A comment trigger: exactly one subject, `issue` or `pr`, with the comment's kind, events and author."
+    oneOf:
+      - additionalProperties: false
+        properties:
+          author:
+            $ref: "#/$defs/Authors"
+          events:
+            items:
+              $ref: "#/$defs/CommentEvent"
+            type: array
+          issue:
+            $ref: "#/$defs/CommentIssue"
+          kind:
+            $ref: "#/$defs/CommentKind"
+        required:
+          - issue
+          - kind
+          - author
+        type: object
+      - additionalProperties: false
+        properties:
+          author:
+            $ref: "#/$defs/Authors"
+          events:
+            items:
+              $ref: "#/$defs/CommentEvent"
+            type: array
+          kind:
+            $ref: "#/$defs/CommentKind"
+          pr:
+            $ref: "#/$defs/CommentPr"
+        required:
+          - pr
+          - kind
+          - author
+        type: object
+  Concurrency:
+    additionalProperties: false
+    description: "`concurrency: { per, group, cancel_on }`: who owns the subject while a run is admitted."
+    properties:
+      cancel_on:
+        description: "The events that abandon the group's runs; empty when absent."
+        items:
+          $ref: "#/$defs/CancelOn"
+        type: array
+      group:
+        $ref: "#/$defs/Name"
+        default: ~
+        description: "The group whose runs share ownership; the subject's default group when absent."
+      per:
+        $ref: "#/$defs/ConcurrencyPer"
+        description: What ownership is scoped to.
+    required:
+      - per
+    type: object
+  ConcurrencyPer:
+    description: "What `concurrency` scopes ownership to."
+    oneOf:
+      - const: work_item
+        description: "The work item, the issue that opened the PR."
+        type: string
+      - const: pr
+        description: The PR.
+        type: string
+  CrossRunRef:
+    description: "A cross-run ref, `<call path>:<output>`, read in the origin run."
+    pattern: "^[a-z][a-z0-9_]*(/[a-z][a-z0-9_]*)*:[a-z][a-z0-9_]*$"
+    type: string
+  CustomKind:
+    additionalProperties: false
+    description: "A custom artefact kind, an entry under `artefacts`. Every key is optional."
+    properties:
+      format:
+        $ref: "#/$defs/KindFormat"
+        description: "`markdown` or `html`; `markdown` when absent."
+      instructions:
+        $ref: "#/$defs/FileRef"
+        default: ~
+        description: The instructions an agent writing the kind follows.
+      template:
+        $ref: "#/$defs/FileRef"
+        default: ~
+        description: The artefact template.
+    type: object
+  Duration:
+    description: "A duration: a positive integer without a leading zero, then `m`, `h` or `d`."
+    pattern: "^[1-9][0-9]*[mhd]$"
+    type: string
+  ExitCodes:
+    additionalProperties:
+      $ref: "#/$defs/Outcome"
+    description: "Each listed exit code's outcome; an exit code not listed gives the status `failed`."
+    propertyNames:
+      pattern: "^(0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])$"
+    type: object
+  FileRef:
+    description: "A file reference: a pack reference when it starts with `@`, else a local reference."
+    pattern: "^(@[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*/([^/\\\\.][^/\\\\]*|\\.[^/\\\\.][^/\\\\]*|\\.\\.[^/\\\\]+)(/([^/\\\\.][^/\\\\]*|\\.[^/\\\\.][^/\\\\]*|\\.\\.[^/\\\\]+))*|([^/\\\\.@][^/\\\\]*|\\.[^/\\\\.][^/\\\\]*|\\.\\.[^/\\\\]+)(/([^/\\\\.][^/\\\\]*|\\.[^/\\\\.][^/\\\\]*|\\.\\.[^/\\\\]+))*)$"
+    type: string
+  Import:
+    additionalProperties: false
+    description: "An entry under `imports`: a pipeline pack, its repository and the tag it is pinned to."
+    properties:
+      from:
+        $ref: "#/$defs/PackUrl"
+        description: The repository it is fetched from.
+      pack:
+        $ref: "#/$defs/PackName"
+        description: "The pack, `@<owner>/<pack>`."
+      tag:
+        $ref: "#/$defs/Tag"
+        description: The release tag it is pinned to.
+    required:
+      - pack
+      - from
+      - tag
+    type: object
+  InputBinding:
+    description: "An input binding: `<call>:<output>`, `$in.<name>`, `$param.<name>`, `{ provided, ref }` or `{ template }`."
+    oneOf:
+      - $ref: "#/$defs/ArtefactRef"
+      - $ref: "#/$defs/SequenceInput"
+      - $ref: "#/$defs/ParamRef"
+      - $ref: "#/$defs/Provider"
+      - additionalProperties: false
+        properties:
+          template:
+            $ref: "#/$defs/Interpolated"
+        required:
+          - template
+        type: object
+  InputDecl:
+    description: "An input declaration: a kind, a kind list, or `{ kind, optional }`."
+    oneOf:
+      - $ref: "#/$defs/Name"
+      - items:
+          $ref: "#/$defs/Name"
+        minItems: 1
+        type: array
+      - additionalProperties: false
+        properties:
+          kind:
+            $ref: "#/$defs/Kinds"
+          optional:
+            type: boolean
+        required:
+          - kind
+        type: object
+  Interpolated:
+    description: "Prose with `{<reference>}` placeholders naming `<call>:<output>`, `$in.<name>` or `$param.<name>`; `{{` and `}}` write literal braces."
+    pattern: "^([^{}]|\\{\\{|\\}\\}|\\{([a-z][a-z0-9_]*:[a-z][a-z0-9_]*|\\$in\\.[a-z][a-z0-9_]*|\\$param\\.[a-z][a-z0-9_]*)\\})*$"
+    type: string
+  IssueTrigger:
+    additionalProperties: false
+    description: "`issue: { type, labels, trust }`: matches an issue of the type, with all the labels."
+    properties:
+      labels:
+        default: []
+        description: "The labels, all of which must be present; empty when absent."
+        items:
+          $ref: "#/$defs/NonEmptyString"
+        type: array
+      trust:
+        $ref: "#/$defs/Trust"
+        description: The trust intake must have decided.
+      type:
+        $ref: "#/$defs/NonEmptyString"
+        description: "The issue type, as the tracker's type source gives it."
+    required:
+      - type
+    type: object
+  KindFormat:
+    description: "The format of a custom kind's artefacts."
+    oneOf:
+      - const: markdown
+        description: "Markdown, the default."
+        type: string
+      - const: html
+        description: HTML.
+        type: string
+  Kinds:
+    description: "A kind, or a list of kinds."
+    oneOf:
+      - $ref: "#/$defs/Name"
+      - items:
+          $ref: "#/$defs/Name"
+        minItems: 1
+        type: array
+  Limit:
+    additionalProperties: false
+    description: |-
+      `limit: { per, group, max, exceeded }`: the bound on the runs admitted per subject, counted
+      across the pipelines sharing the group.
+    properties:
+      exceeded:
+        $ref: "#/$defs/Chain"
+        description: The chain run instead of a run once the limit is reached.
+      group:
+        $ref: "#/$defs/Name"
+        description: The group whose pipelines share the count.
+      max:
+        description: The number of runs admitted.
+        format: uint32
+        minimum: 1
+        type: integer
+      per:
+        $ref: "#/$defs/LimitPer"
+        description: What it counts per.
+    required:
+      - per
+      - group
+      - max
+      - exceeded
+    type: object
+  LimitPer:
+    description: "What a `limit` counts per."
+    oneOf:
+      - const: pr
+        description: Per PR.
+        type: string
+  Name:
+    description: "A name: lower-case letters, digits and `_`, starting with a letter, and none of `true`, `false` and `null`."
+    not:
+      enum:
+        - "true"
+        - "false"
+        - "null"
+    pattern: "^[a-z][a-z0-9_]*$"
+    type: string
+  NonEmptyString:
+    description: A non-empty string.
+    minLength: 1
+    type: string
+  Outcome:
+    description: "An outcome: a name other than `default`, which is a routing key."
+    not:
+      enum:
+        - "true"
+        - "false"
+        - "null"
+        - default
+    pattern: "^[a-z][a-z0-9_]*$"
+    type: string
+  OutputDecl:
+    description: "An output declaration: a kind, or `{ kind, optional | required_when, from }`."
+    oneOf:
+      - $ref: "#/$defs/Name"
+      - additionalProperties: false
+        not:
+          required:
+            - optional
+            - required_when
+        properties:
+          from:
+            $ref: "#/$defs/ArtefactRef"
+          kind:
+            $ref: "#/$defs/Name"
+          optional:
+            type: boolean
+          required_when:
+            $ref: "#/$defs/Name"
+        required:
+          - kind
+        type: object
+  PackName:
+    description: "A pipeline pack, `@<owner>/<pack>`."
+    pattern: "^@[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$"
+    type: string
+  PackUrl:
+    description: "A pack repository URL, starting with `https://`, `git+https://` or `git+ssh://`."
+    pattern: "^(https://|git\\+https://|git\\+ssh://).+$"
+    type: string
+  ParamDecl:
+    description: "A load-time parameter declaration, internally tagged on `type`."
+    oneOf:
+      - additionalProperties: false
+        description: A scalar string.
+        properties:
+          type:
+            const: string
+            type: string
+        required:
+          - type
+        type: object
+      - additionalProperties: false
+        description: An action name whose outputs include each declared output with its kind.
+        properties:
+          outputs:
+            additionalProperties: false
+            description: "The outputs the action must have, each with its kind."
+            patternProperties:
+              "^[a-z][a-z0-9_]*$":
+                $ref: "#/$defs/Name"
+            type: object
+          type:
+            const: action
+            type: string
+        required:
+          - type
+          - outputs
+        type: object
+  ParamRef:
+    description: "A load-time parameter reference, `$param.<name>`."
+    pattern: "^\\$param\\.[a-z][a-z0-9_]*$"
+    type: string
+  ParamValue:
+    description: "A load-time value: a string or an action name, or `$param.<name>`."
+    pattern: "^([^$][\\s\\S]*|\\$param\\.[a-z][a-z0-9_]*)?$"
+    type: string
+  Pipeline:
+    additionalProperties: false
+    description: "A pipeline: a top-level sequence with a trigger."
+    properties:
+      calls:
+        description: The call list.
+        items:
+          $ref: "#/$defs/CallSite"
+        type: array
+      state:
+        $ref: "#/$defs/WorkState"
+        description: The state of its call sites.
+      trigger:
+        $ref: "#/$defs/Trigger"
+        description: What starts a run.
+    required:
+      - trigger
+      - calls
+    type: object
+  PrEvent:
+    description: "A `pr` trigger's event: a refusal event or a lifecycle event."
+    oneOf:
+      - const: checks_failed
+        description: "Refusal: required checks failed."
+        type: string
+      - const: conflict
+        description: "Refusal: the PR conflicts with its base."
+        type: string
+      - const: changes_requested
+        description: "Refusal: a review requested changes."
+        type: string
+      - const: opened
+        description: "Lifecycle: the PR was opened."
+        type: string
+      - const: reopened
+        description: "Lifecycle: the PR was reopened."
+        type: string
+      - const: synchronize
+        description: "Lifecycle: the PR's head moved."
+        type: string
+      - const: edited
+        description: "Lifecycle: the PR's body was edited."
+        type: string
+      - const: labeled
+        description: "Lifecycle: a label was added."
+        type: string
+  PrSource:
+    description: "Where a PR's head is."
+    oneOf:
+      - const: fork
+        description: The head is in a fork.
+        type: string
+      - const: repository
+        description: The head is in the repository itself.
+        type: string
+  PrState:
+    description: "A PR's state."
+    oneOf:
+      - const: open
+        description: "`open`."
+        type: string
+      - const: closed
+        description: "`closed`."
+        type: string
+  PrTrigger:
+    additionalProperties: false
+    description: "`pr: { events, head, source, base, label, sender }`: matches an event on a PR."
+    properties:
+      base:
+        $ref: "#/$defs/NonEmptyString"
+        default: ~
+        description: "The PR's target branch, a name or a glob; the work branch when absent."
+      events:
+        description: "The events it matches, never empty."
+        items:
+          $ref: "#/$defs/PrEvent"
+        minItems: 1
+        type: array
+      head:
+        $ref: "#/$defs/NonEmptyString"
+        default: ~
+        description: "A glob the PR's head branch matches; any head when absent."
+      label:
+        $ref: "#/$defs/NonEmptyString"
+        default: ~
+        description: "The label a `labeled` event added."
+      sender:
+        description: Who may have added the label.
+        items:
+          $ref: "#/$defs/Sender"
+        type: array
+      source:
+        $ref: "#/$defs/PrSource"
+        description: "Where the PR's head is; either when absent."
+    required:
+      - events
+    type: object
+  Provider:
+    additionalProperties: false
+    description: |-
+      `{ provided: <name> }`, optionally with `ref: <call path>:<output>` for `origin_run` and
+      `previous_run`.
+    properties:
+      provided:
+        $ref: "#/$defs/Name"
+        description: "The provider, from the closed list the loader checks."
+      ref:
+        $ref: "#/$defs/CrossRunRef"
+        default: ~
+        description: The output in the other run.
+    required:
+      - provided
+    type: object
+  Reset:
+    additionalProperties: false
+    description: |-
+      `{ reset: { call, rounds } }`: zeroes the counter of the guarded `call` for the `from` call
+      site `rounds`.
+    properties:
+      call:
+        $ref: "#/$defs/Name"
+        description: The guarded call.
+      rounds:
+        $ref: "#/$defs/Name"
+        description: "The `from` call site of the counter."
+    required:
+      - call
+      - rounds
+    type: object
+  RoundsEntry:
+    additionalProperties: false
+    description: "A `rounds` guard entry on the restarted call site."
+    properties:
+      exceeded:
+        $ref: "#/$defs/Chain"
+        description: The chain run instead of the call once the bound is reached.
+      from:
+        $ref: "#/$defs/Name"
+        description: The restarting call site.
+      max:
+        description: The number of restarts allowed from it.
+        format: uint32
+        minimum: 0
+        type: integer
+    required:
+      - from
+      - max
+      - exceeded
+    type: object
+  Sender:
+    description: "A sender: `keeper`, or `{ action: <tracker action> }`."
+    oneOf:
+      - enum:
+          - keeper
+        type: string
+      - additionalProperties: false
+        properties:
+          action:
+            $ref: "#/$defs/Name"
+        required:
+          - action
+        type: object
+  SequenceInput:
+    description: "A sequence input, `$in.<name>`."
+    pattern: "^\\$in\\.[a-z][a-z0-9_]*$"
+    type: string
+  Tag:
+    description: "A release tag, `<pack>/vX.Y.Z`."
+    pattern: "^[a-z0-9][a-z0-9._-]*/v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+    type: string
+  TimeoutStep:
+    additionalProperties: false
+    description: "One step of a human call's `timeouts`."
+    properties:
+      after:
+        $ref: "#/$defs/Duration"
+        description: How long after the interaction job starts the step fires.
+      then:
+        $ref: "#/$defs/Chain"
+        description: The chain it runs.
+    required:
+      - after
+      - then
+    type: object
+  Trigger:
+    description: "A trigger: exactly one of `issue`, `comment` and `pr`, beside optional `limit` and `concurrency`."
+    oneOf:
+      - additionalProperties: false
+        properties:
+          concurrency:
+            $ref: "#/$defs/Concurrency"
+          issue:
+            $ref: "#/$defs/IssueTrigger"
+          limit:
+            $ref: "#/$defs/Limit"
+        required:
+          - issue
+        type: object
+      - additionalProperties: false
+        properties:
+          comment:
+            $ref: "#/$defs/CommentTrigger"
+          concurrency:
+            $ref: "#/$defs/Concurrency"
+          limit:
+            $ref: "#/$defs/Limit"
+        required:
+          - comment
+        type: object
+      - additionalProperties: false
+        properties:
+          concurrency:
+            $ref: "#/$defs/Concurrency"
+          limit:
+            $ref: "#/$defs/Limit"
+          pr:
+            $ref: "#/$defs/PrTrigger"
+        required:
+          - pr
+        type: object
+  Trust:
+    description: "The trust an `issue` trigger requires, as intake trust decides it."
+    oneOf:
+      - const: trusted
+        description: "`trusted`."
+        type: string
+  Version:
+    const: 1
+    description: The format version; the only version read is 1.
+  Who:
+    additionalProperties: false
+    description: "A human action's `who`: the `tracker.actions` entry whose holders may answer."
+    properties:
+      action:
+        $ref: "#/$defs/ParamValue"
+        description: "The tracker action, or a `$param.<name>` standing for it."
+    required:
+      - action
+    type: object
+  WorkState:
+    description: One of the six work states an action or a sequence may declare.
+    enum:
+      - planning
+      - awaiting approval
+      - implementing
+      - in review
+      - awaiting merge
+      - escalated
+    type: string
+$id: "https://github.com/mintswarm/mintswarm/blob/master/api/schemas/pipeline/v1/definitions.schema.yaml"
+$schema: "https://json-schema.org/draft/2020-12/schema"
+additionalProperties: false
+description: "A definitions document: `version` and the optional sections."
+properties:
+  actions:
+    $ref: "#/$defs/Actions"
+    description: "The actions, by name."
+  agents:
+    additionalProperties: false
+    description: "The agents, by name."
+    patternProperties:
+      "^[a-z][a-z0-9_]*$":
+        $ref: "#/$defs/Agent"
+    type: object
+  artefacts:
+    additionalProperties: false
+    description: "The custom artefact kinds, by name."
+    patternProperties:
+      "^[a-z][a-z0-9_]*$":
+        $ref: "#/$defs/CustomKind"
+    type: object
+  imports:
+    description: The pipeline packs imported.
+    items:
+      $ref: "#/$defs/Import"
+    type: array
+  pipelines:
+    additionalProperties: false
+    description: "The pipelines, by name."
+    patternProperties:
+      "^[a-z][a-z0-9_]*$":
+        $ref: "#/$defs/Pipeline"
+    type: object
+  version:
+    $ref: "#/$defs/Version"
+    description: "The format version, `1`."
+required:
+  - version
+title: Document
+type: object

@@ -10,8 +10,9 @@
 //! - **Registration.** [`PgRegistry::register`] uses the token, checks every remote the runner
 //!   lists against the project's repositories and inserts the runner's row, in one READ
 //!   COMMITTED transaction: a refused registration uses up nothing and stores nothing.
-//! - **Remotes.** A remote matches when [`RemoteRepository`] reads it and it names one of the
-//!   project's repositories, the repository compared in ASCII lower case. The rule holds at
+//! - **Remotes.** A remote matches when [`RemoteRepository`] reads it on the registry's git host
+//!   ([`PgRegistry::with_git_host`], `github.com` by default) and it names one of the project's
+//!   repositories, the repository compared in ASCII lower case. The rule holds at
 //!   registration and at every `Hello` ([`PgRegistry::check_remotes`]).
 //! - **Capabilities.** [`PgRegistry::record_capabilities`] adds a `runner_capabilities` row and
 //!   a `capabilities_changed` runner event in the job log only when the capabilities' sha256
@@ -32,7 +33,7 @@ use std::time::Duration;
 
 use deadpool_postgres::{Pool, PoolError};
 use mintswarm_domain::digest::sha256_hex;
-use mintswarm_domain::hosting::{Host, RemoteRepository};
+use mintswarm_domain::hosting::{GitHost, Host, RemoteRepository};
 use mintswarm_domain::ids::{ProjectId, RunnerId};
 use mintswarm_proto::job::queue::Holder;
 use serde_json::{Value, json};
@@ -249,13 +250,14 @@ fn seconds(duration: Duration) -> f64 {
 }
 
 /// Fails with [`RegistryError::RepositoryMismatch`] for the first of `remotes` that is not one
-/// of `repositories`, each a host name and an `owner/name`.
+/// of `repositories`, each a host name and an `owner/name`, on the git host `git`.
 fn check_against(
+    git: &GitHost,
     repositories: &[(String, String)],
     remotes: &[String],
 ) -> Result<(), RegistryError> {
     for remote in remotes {
-        let matched = RemoteRepository::parse(remote).is_some_and(|parsed| {
+        let matched = RemoteRepository::parse(remote, git).is_some_and(|parsed| {
             repositories.iter().any(|(host, repository)| {
                 host_named(host).is_some_and(|host| parsed.matches(host, repository))
             })
@@ -301,12 +303,22 @@ fn runner_event(
 #[derive(Clone, Debug)]
 pub struct PgRegistry {
     pool: Pool,
+    git: GitHost,
 }
 
 impl PgRegistry {
-    /// The registry over `pool`'s database.
+    /// The registry over `pool`'s database, reading remotes on `github.com`.
     pub fn new(pool: Pool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            git: GitHost::default(),
+        }
+    }
+
+    /// This registry, reading runners' remotes on the git host `git` in place of `github.com`.
+    pub fn with_git_host(mut self, git: GitHost) -> Self {
+        self.git = git;
+        self
     }
 
     /// Opens a READ COMMITTED transaction on `client`.
@@ -412,7 +424,7 @@ impl PgRegistry {
         }
         let grant = Self::use_token_in(&tx, &token).await?;
         let repositories = repositories_in(&tx, &grant.project).await?;
-        check_against(&repositories, &remotes)?;
+        check_against(&self.git, &repositories, &remotes)?;
         let inserted = tx
             .query_opt(
                 INSERT_RUNNER,
@@ -480,7 +492,7 @@ impl PgRegistry {
             .iter()
             .map(|row| (row.get(0), row.get(1)))
             .collect();
-        check_against(&repositories, remotes)?;
+        check_against(&self.git, &repositories, remotes)?;
         Ok(project)
     }
 
@@ -630,6 +642,7 @@ mod tests {
         RECORD_CAPABILITIES, REVOKE_RUNNER, REVOKE_TOKEN, RUNNER_EXISTS, RUNNER_PROJECT,
         RUNNER_REGISTRATION, Registration, RegistryError, USE_TOKEN, check_against,
     };
+    use mintswarm_domain::hosting::GitHost;
     use mintswarm_domain::ids::RunnerId;
 
     #[test]
@@ -711,8 +724,8 @@ mod tests {
             "https://github.com/owner/repo".to_owned(),
             "git@github.com:OWNER/repo.git".to_owned(),
         ];
-        assert!(check_against(&repositories(), &remotes).is_ok());
-        assert!(check_against(&repositories(), &[]).is_ok());
+        assert!(check_against(&GitHost::default(), &repositories(), &remotes).is_ok());
+        assert!(check_against(&GitHost::default(), &repositories(), &[]).is_ok());
     }
 
     #[test]
@@ -723,13 +736,43 @@ mod tests {
             "not a remote".to_owned(),
         ];
         assert!(matches!(
-            check_against(&repositories(), &remotes),
+            check_against(&GitHost::default(), &repositories(), &remotes),
             Err(RegistryError::RepositoryMismatch { remote }) if remote == remotes[1]
         ));
         let unread = ["not a remote".to_owned()];
         assert!(matches!(
-            check_against(&repositories(), &unread),
+            check_against(&GitHost::default(), &repositories(), &unread),
             Err(RegistryError::RepositoryMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn remotes_on_the_configured_host_pass_in_any_letter_case() {
+        let git = GitHost::parse("git.example.test:8443").unwrap();
+        let remotes = [
+            "https://Git.Example.TEST:8443/owner/repo".to_owned(),
+            "https://git.example.test:8443/OWNER/repo.git".to_owned(),
+            "git@GIT.example.test:owner/repo.git".to_owned(),
+        ];
+        assert!(check_against(&git, &repositories(), &remotes).is_ok());
+    }
+
+    #[test]
+    fn remotes_on_another_host_are_refused_on_the_configured_host() {
+        let git = GitHost::parse("git.example.test:8443").unwrap();
+        for remote in [
+            "https://github.com/owner/repo",
+            "git@github.com:owner/repo.git",
+            "https://git.example.test/owner/repo",
+            "https://other.example.test:8443/owner/repo",
+        ] {
+            assert!(
+                matches!(
+                    check_against(&git, &repositories(), &[remote.to_owned()]),
+                    Err(RegistryError::RepositoryMismatch { .. })
+                ),
+                "{remote}"
+            );
+        }
     }
 }
