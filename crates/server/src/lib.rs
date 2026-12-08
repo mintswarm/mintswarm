@@ -30,3 +30,4 @@ pub mod serve;
 pub mod setup;
 pub mod token;
 pub mod webhooks;
+pub mod workflow_runs;
