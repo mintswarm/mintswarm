@@ -110,12 +110,12 @@ fn memory_branches(source: &Source) -> Vec<String> {
         .collect()
 }
 
-/// The local `refs/heads/mintswarm/` refs of the runner's clone.
+/// The local `refs/heads/mintswarm-memory-change/` refs of the runner's clone.
 fn local_memory_refs(fixture: &Fixture) -> String {
     let output = fixture.clone.git().raw_git([
         "for-each-ref",
         "--format=%(refname)",
-        "refs/heads/mintswarm/",
+        "refs/heads/mintswarm-memory-change/",
     ]);
     assert!(output.status.success());
     String::from_utf8(output.stdout).unwrap()
@@ -181,6 +181,10 @@ async fn an_accepted_save_pushes_one_branch_from_the_store_head_and_opens_one_pr
         assert_eq!(file, path);
         let text = source.git(&["show", &format!("{branch}:{path}")], b"");
         let text = format!("{text}\n");
+        assert!(
+            branch.starts_with("mintswarm-memory-change/"),
+            "the pushed branch {branch} is not a memory change branch"
+        );
         assert_eq!(*branch, format!("{BRANCH_PREFIX}{}", hash_hex(&text)));
         assert_eq!(parent, head.0, "the base is the store's head, not the pin");
 
