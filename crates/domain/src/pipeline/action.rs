@@ -12,7 +12,7 @@ use serde::{Deserialize, Deserializer};
 use super::FormError;
 use super::call::{CallSite, Chain};
 use super::interpolation::Interpolated;
-use super::refs::{ArtefactRef, FileRef, ParamValue};
+use super::refs::{ArtefactRef, FileRef, ParamValue, Provider};
 use super::scalar::{ExitCodes, Name, Outcome};
 use crate::projection::LifecycleState;
 
@@ -48,6 +48,9 @@ pub struct Action {
     /// The outcomes it returns.
     #[serde(default)]
     pub outcomes: Vec<Outcome>,
+    /// Which of its outcomes are review evidence, and for which subject.
+    #[serde(default)]
+    pub evidence: Option<EvidenceDecl>,
     /// Its load-time parameters.
     #[serde(default)]
     pub params: BTreeMap<Name, ParamDecl>,
@@ -116,6 +119,81 @@ fn non_empty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, 
         )));
     }
     Ok(argv)
+}
+
+/// An action's `evidence`: a result ending in one of the `pass` outcomes is review evidence for
+/// the revision of `subject` it judged.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceDecl {
+    /// What the result judged: one of the action's inputs, or a provider.
+    pub subject: EvidenceSubject,
+    /// The outcomes that pass, never empty.
+    #[serde(deserialize_with = "non_empty_pass")]
+    #[schemars(length(min = 1))]
+    pub pass: Vec<Outcome>,
+}
+
+fn non_empty_pass<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Outcome>, D::Error> {
+    let pass = Vec::<Outcome>::deserialize(deserializer)?;
+    if pass.is_empty() {
+        return Err(de::Error::custom(FormError::new(
+            "evidence pass list",
+            "[]",
+            "`pass` names at least one outcome",
+        )));
+    }
+    Ok(pass)
+}
+
+/// An evidence `subject`: a string names one of the action's inputs, and a mapping is a provider
+/// `{ provided: <name> }`. Whether the input or provider exists is the loader's question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EvidenceSubject {
+    /// One of the action's inputs.
+    Input(Name),
+    /// A provider.
+    Provider(Provider),
+}
+
+impl<'de> Deserialize<'de> for EvidenceSubject {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SubjectVisitor;
+
+        impl<'de> Visitor<'de> for SubjectVisitor {
+            type Value = EvidenceSubject;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an evidence subject: an input name or `{ provided: <name> }`")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<EvidenceSubject, E> {
+                Name::parse(value)
+                    .map(EvidenceSubject::Input)
+                    .map_err(E::custom)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<EvidenceSubject, A::Error> {
+                Provider::deserialize(de::value::MapAccessDeserializer::new(map))
+                    .map(EvidenceSubject::Provider)
+            }
+        }
+
+        deserializer.deserialize_any(SubjectVisitor)
+    }
+}
+
+impl JsonSchema for EvidenceSubject {
+    fn schema_name() -> Cow<'static, str> {
+        "EvidenceSubject".into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "An evidence subject: an input name, or a provider `{ provided: <name> }`.",
+            "oneOf": [generator.subschema_for::<Name>(), generator.subschema_for::<Provider>()],
+        })
+    }
 }
 
 /// A human action's `who`: the `tracker.actions` entry whose holders may answer.

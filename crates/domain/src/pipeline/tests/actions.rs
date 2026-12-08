@@ -1,12 +1,13 @@
 //! Agents, custom kinds and actions: the document's examples, the kind-tagged block, unknown
-//! keys, the lifecycle `state` and kind names.
+//! keys, the lifecycle `state`, kind names, a custom kind's frontmatter and outcome, and an action's
+//! evidence.
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::pipeline::{
-    Action, ActionImpl, Agent, CustomKind, FileRef, InputDecl, KindFormat, Kinds, Name, Outcome,
-    ParamDecl, ParamValue, WorkState,
+    Action, ActionImpl, Agent, CustomKind, EvidenceDecl, EvidenceSubject, FileRef, FrontmatterDecl,
+    InputDecl, KindFormat, Kinds, Name, Outcome, ParamDecl, ParamValue, WorkState,
 };
 use crate::projection::LifecycleState;
 
@@ -294,4 +295,123 @@ fn kind_names_are_strings() {
             .map(|r| r.to_string()),
         Some("run_gates:report".to_owned())
     );
+}
+
+#[test]
+fn custom_kind_frontmatter_and_outcome() {
+    let merge_triage: CustomKind = read(json!({
+        "format": "markdown",
+        "frontmatter": { "schema": "@mintswarm/pipeline/kinds/merge_triage.schema.json" },
+        "outcome": "verdict",
+        "template": "@mintswarm/pipeline/templates/merge_triage.md",
+        "instructions": "@mintswarm/pipeline/fragments/merge-triage-output.md",
+    }));
+    assert!(matches!(
+        merge_triage.frontmatter,
+        Some(FrontmatterDecl::Schema(FileRef::Pack(_)))
+    ));
+    assert_eq!(merge_triage.outcome, Some(name("verdict")));
+    assert!(matches!(merge_triage.template, Some(FileRef::Pack(_))));
+    assert!(matches!(merge_triage.instructions, Some(FileRef::Pack(_))));
+
+    let local: CustomKind =
+        read(json!({ "frontmatter": { "schema": "pipelines/kinds/x.schema.json" } }));
+    assert!(matches!(
+        local.frontmatter,
+        Some(FrontmatterDecl::Schema(FileRef::Local(_)))
+    ));
+
+    let plan: CustomKind = read(json!({ "frontmatter": { "builtin": "plan_data" } }));
+    assert_eq!(
+        plan.frontmatter,
+        Some(FrontmatterDecl::Builtin(name("plan_data")))
+    );
+    assert_eq!(plan.outcome, None);
+
+    let bare: CustomKind = read(json!({}));
+    assert_eq!(bare.frontmatter, None);
+    assert_eq!(bare.outcome, None);
+}
+
+#[test]
+fn custom_kind_frontmatter_refused() {
+    let kind = |frontmatter: Value| json!({ "frontmatter": frontmatter });
+    refused::<CustomKind>(kind(json!({
+        "builtin": "plan_data",
+        "schema": "pipelines/kinds/x.schema.json",
+    })));
+    refused::<CustomKind>(kind(json!({ "path": "x" })));
+    refused::<CustomKind>(kind(json!({})));
+    refused::<CustomKind>(kind(json!("pipelines/kinds/x.schema.json")));
+    refused::<CustomKind>(kind(json!({ "builtin": "Plan-Data" })));
+    refused::<CustomKind>(json!({ "outcome": "verdict", "outcomes": ["clean"] }));
+    refused::<CustomKind>(json!({ "outcome": "Verdict" }));
+}
+
+#[test]
+fn action_evidence() {
+    let agent = || json!({ "kind": "agent", "agent": "a" });
+    let review: Action = read(json!({
+        "impl": agent(),
+        "outcomes": ["no_findings", "change_request"],
+        "evidence": { "subject": "subject", "pass": ["no_findings"] },
+    }));
+    assert_eq!(
+        review.evidence,
+        Some(EvidenceDecl {
+            subject: EvidenceSubject::Input(name("subject")),
+            pass: vec![Outcome::parse("no_findings").unwrap()],
+        })
+    );
+
+    let triage: Action = read(json!({
+        "impl": agent(),
+        "evidence": { "subject": { "provided": "pr_diff" }, "pass": ["clean"] },
+    }));
+    let Some(EvidenceDecl {
+        subject: EvidenceSubject::Provider(provider),
+        pass,
+    }) = &triage.evidence
+    else {
+        panic!("not a provider subject: {triage:?}");
+    };
+    assert_eq!(provider.provided, name("pr_diff"));
+    assert_eq!(provider.reference, None);
+    assert_eq!(pass.len(), 1);
+
+    let none: Action = read(json!({ "impl": agent() }));
+    assert_eq!(none.evidence, None);
+
+    let with = |evidence: Value| json!({ "impl": agent(), "evidence": evidence });
+    refused::<Action>(with(json!({ "subject": "s", "pass": ["a"], "when": "x" })));
+    refused::<Action>(with(json!({ "subject": "s" })));
+    refused::<Action>(with(json!({ "pass": ["a"] })));
+    refused::<Action>(with(json!({ "subject": "s", "pass": [] })));
+    refused::<Action>(with(json!({ "subject": "s", "pass": ["default"] })));
+    refused::<Action>(with(json!({ "subject": "S", "pass": ["a"] })));
+    refused::<Action>(with(json!({ "subject": ["s"], "pass": ["a"] })));
+    refused::<Action>(with(json!({
+        "subject": { "provided": "pr_diff", "path": "x" },
+        "pass": ["a"],
+    })));
+    refused::<Action>(with(json!({ "subject": {}, "pass": ["a"] })));
+}
+
+#[test]
+fn kind_and_evidence_schemas() {
+    let frontmatter = schemars::schema_for!(FrontmatterDecl).to_value();
+    let branches = frontmatter["oneOf"].as_array().unwrap();
+    assert_eq!(branches.len(), 2);
+    for branch in branches {
+        assert_eq!(branch["required"].as_array().unwrap().len(), 1);
+        assert_eq!(branch["additionalProperties"], json!(false));
+    }
+
+    let subject = schemars::schema_for!(EvidenceSubject).to_value();
+    assert_eq!(subject["oneOf"].as_array().unwrap().len(), 2);
+
+    let evidence = schemars::schema_for!(EvidenceDecl).to_value();
+    assert_eq!(evidence["additionalProperties"], json!(false));
+    assert_eq!(evidence["properties"]["pass"]["minItems"], json!(1));
+    assert_eq!(evidence["required"], json!(["subject", "pass"]));
 }

@@ -4,6 +4,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::refs::FileRef;
+use super::scalar::Name;
 
 /// An agent definition. Every key is optional.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -34,6 +35,19 @@ pub enum KindFormat {
     Html,
 }
 
+/// A custom kind's `frontmatter`: a mapping with exactly one key, `builtin` or `schema`, which is
+/// its discriminant.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FrontmatterDecl {
+    /// `{ builtin: <data message> }`: a built-in data message checks the frontmatter. Whether the
+    /// message exists is the loader's question.
+    Builtin(Name),
+    /// `{ schema: <file reference> }`: a JSON Schema 2020-12 file checks the frontmatter. It is a
+    /// file position, resolved like `fragments`, `template` and `instructions`.
+    Schema(FileRef),
+}
+
 /// A custom artefact kind, an entry under `artefacts`. Every key is optional.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -41,6 +55,12 @@ pub struct CustomKind {
     /// `markdown` or `html`; `markdown` when absent.
     #[serde(default)]
     pub format: KindFormat,
+    /// What checks its frontmatter; absent, the frontmatter holds no data keys.
+    #[serde(default)]
+    pub frontmatter: Option<FrontmatterDecl>,
+    /// The top-level frontmatter field whose value is the action's outcome.
+    #[serde(default)]
+    pub outcome: Option<Name>,
     /// The artefact template.
     #[serde(default)]
     pub template: Option<FileRef>,
