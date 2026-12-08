@@ -32,6 +32,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{JobId, RunnerId};
 use mintswarm_domain::plane::{
     Assignment, Fence, Heartbeat, Lease, RunnerInfo, RunnerMode, RunnerState,
@@ -285,6 +286,13 @@ impl RunnerLink {
             report,
             _tasks: tasks,
         }
+    }
+
+    /// This link, checking runners' remotes at `Hello` on the git host `git` in place of
+    /// `github.com`.
+    pub fn with_git_host(mut self, git: GitHost) -> Self {
+        self.registry = self.registry.with_git_host(git);
+        self
     }
 
     /// Answers the `Hello` of the registered runner `info` describes, which lists the stores

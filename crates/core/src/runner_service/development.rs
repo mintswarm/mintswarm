@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::plane::CredentialRequest as DomainCredentialRequest;
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_proto::check::Receive as _;
@@ -71,11 +72,17 @@ struct Inner {
 }
 
 impl DevelopmentRunnerService {
-    /// The service of the project `record`, minting credentials with `tokens`, which stops its
-    /// streams when `stop` holds `true` or its sender is dropped.
-    pub fn new(record: ProjectRecord, tokens: BeeTokens, stop: watch::Receiver<bool>) -> Self {
-        let repositories = project_repositories(&record);
-        let memory_store = memory_store_location(&record);
+    /// The service of the project `record`, whose remotes are on the git host `git`, minting
+    /// credentials with `tokens`, which stops its streams when `stop` holds `true` or its sender
+    /// is dropped.
+    pub fn new(
+        record: ProjectRecord,
+        git: &GitHost,
+        tokens: BeeTokens,
+        stop: watch::Receiver<bool>,
+    ) -> Self {
+        let repositories = project_repositories(&record, git);
+        let memory_store = memory_store_location(&record, git);
         Self(Arc::new(Inner {
             record,
             tokens,
