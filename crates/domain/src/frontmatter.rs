@@ -172,10 +172,12 @@ impl<D: DeserializeOwned> Frontmatter<D> {
     /// # Errors
     ///
     /// In this order: [`FrontmatterError::NoFrontmatter`] for a kind without frontmatter,
-    /// [`FrontmatterError::NotMapping`], [`FrontmatterError::LineBreak`],
-    /// [`FrontmatterError::Empty`] and [`FrontmatterError::Null`] for the first string or `null`
-    /// that breaks its rule, [`FrontmatterError::Absent`] for the first `present` field that is
-    /// absent, [`FrontmatterError::DataNotAStruct`] and
+    /// [`FrontmatterError::NotMapping`], then the first breach of the string and null rules:
+    /// each object's keys are checked in order, [`FrontmatterError::LineBreak`],
+    /// [`FrontmatterError::Empty`] or [`FrontmatterError::Null`] for a string or `null` that
+    /// breaks its rule, a nested message's checks running in full when its key is reached, and
+    /// [`FrontmatterError::Absent`] for the object's first absent `present` field once its own
+    /// keys are checked; then [`FrontmatterError::DataNotAStruct`] and
     /// [`FrontmatterError::DataClash`] for a data type that cannot split the keys,
     /// [`FrontmatterError::UnknownKey`] for the first key in neither type, then for the first
     /// unknown key inside `questions`, [`FrontmatterError::Header`] and
@@ -578,9 +580,11 @@ fn questions_unknown_key(questions: &Value) -> Result<(), FrontmatterError> {
     Ok(())
 }
 
-/// Refuses the first value of `object`, at path `at`, that breaks `rules`: each key `rules`
-/// describes by its field's rules, any other key by [`line_break`], then the first `present`
-/// field that is absent. Without rules, every key is read by [`line_break`].
+/// Refuses the first value of `object`, at path `at`, that breaks `rules`: the keys in order,
+/// each key `rules` describes by its field's rules, a nested message checked in full, its own
+/// absent `present` fields included, when its key is reached, and any other key by
+/// [`line_break`]; then the object's first `present` field that is absent. Without rules, every
+/// key is read by [`line_break`].
 fn check_object(
     object: &Map<String, Value>,
     rules: Option<&'static MessageRules>,
