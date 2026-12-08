@@ -52,8 +52,8 @@
 //!
 //! [`LabelWrites`] adds labels to an issue or a pull request and removes one, with a token its
 //! caller passes per call, and returns the item's label names as GitHub answers, with no event
-//! id. [`ReviewWrites`] submits a review pinned to a commit, with a token its caller passes per
-//! call, once: an attempt that may have landed is answered by a probe of the pull request's
+//! id. [`ReviewWrites`] submits a review pinned to a commit, with its [`LineComment`]s, with a
+//! token its caller passes per call, once: an attempt that may have landed is answered by a probe of the pull request's
 //! reviews, and the review GitHub made is returned with its id.
 //!
 //! [`PullStateWrites`] closes and reopens a pull request, a reopen GitHub refuses coming back as
@@ -195,7 +195,7 @@ pub use reads::{
 pub use repo::{GitHubRepoReads, is_commit_id, is_readable_path};
 pub use rest::ClientError;
 pub use retry::SECONDARY_LIMIT_WAIT;
-pub use reviews::{ReviewEvent, ReviewWrites};
+pub use reviews::{DiffSide, LineComment, ReviewEvent, ReviewWrites};
 pub use rulesets::{
     ActorType, BranchRule, BypassActor, BypassMode, Conditions, Enforcement, PullRequestRule,
     RefNameCondition, Rule, Ruleset, RulesetClient, RulesetError, RulesetRead, RulesetSummary,
