@@ -268,7 +268,7 @@ The subcommands:
 
 Times are the plane's: a signature's recorded time and a commit's first-seen time are when `record` stored them, whatever time the tool output gives. They are printed as UTC `YYYY-MM-DDTHH:MM:SSZ`, in whole seconds.
 
-Each subcommand prints its JSON and a newline on stdout. Exit codes:
+`rows` and `record` print their JSON and a newline on stdout; `mark-evidence` prints nothing. Exit codes:
 
 - `0`: done; for `rows` and `record`, the rows are on stdout.
 - `2`: refused before the database is reached: a bad argument, a `--from` file that cannot be read or does not parse as its shape, settings that do not load, or a runtime that cannot start. Nothing is on stdout, and one `mintswarm-server cla rows: `, `mintswarm-server cla record: ` or `mintswarm-server cla mark-evidence: ` line on stderr says why.
