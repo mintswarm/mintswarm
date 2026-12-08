@@ -115,6 +115,11 @@ impl Source {
         }
     }
 
+    /// The source's bare repository.
+    pub(crate) fn git_dir(&self) -> &Path {
+        &self.git_dir
+    }
+
     /// The source as a `file://` URL.
     pub(crate) fn url(&self) -> String {
         format!("file://{}", self.git_dir.display())

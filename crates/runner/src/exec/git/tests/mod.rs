@@ -1,5 +1,5 @@
 //! Tests of the git adapter, on fixture repositories built with git plumbing and fetched through
-//! the test-only `file://` remote.
+//! the test-only `file://` remote, or over HTTPS from a local TLS git server ([`tls`]).
 
 mod bundle;
 mod commit_files;
@@ -12,6 +12,7 @@ mod read;
 mod retry;
 mod snapshot;
 mod store;
+pub(crate) mod tls;
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
