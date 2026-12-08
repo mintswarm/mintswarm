@@ -285,6 +285,72 @@ The summary is under the marker guard: a line, trimmed, that opens `<!-- mintswa
 - `2`: refused before GitHub is reached: a bad argument, a summary file that cannot be read or is not UTF-8, a summary the marker guard refuses or one too long, or a refusal as for `pr snapshot`. One `mintswarm-server check-run: ` line on stderr says why.
 - `1`: a failure while reaching GitHub or answered by it. One `mintswarm-server check-run: ` line on stderr says why.
 
+## Closing and reopening a pull request as the keeper
+
+```sh
+mintswarm-server pr close|reopen --repo OWNER/NAME PR
+```
+
+`pr close` closes pull request `PR`, and `pr reopen` reopens it, each with one `PATCH` of its `state`; a pull request already in that state stays in it. Neither prints anything.
+
+- `--repo OWNER/NAME`: the repository.
+- `PR`: the pull request's number, 1 or more.
+
+The keeper's App config is checked as `comment` checks it. The token is minted in process with `pull_requests` write and `metadata` read for this repository only. GitHub refuses a reopen with a 422, for example when the head branch was force-pushed or deleted while the pull request was closed, or its fork is gone; that refusal is told by its status alone. Exit codes:
+
+- `0`: done.
+- `3`: `pr reopen` only: GitHub refused the reopen. One `mintswarm-server pr reopen: ` line on stderr says so.
+- `2`: refused before GitHub is reached: a bad argument, or a refusal as for `pr snapshot`. One `mintswarm-server pr close: ` or `mintswarm-server pr reopen: ` line on stderr says why.
+- `1`: any other failure while reaching GitHub or answered by it. One line on stderr says why.
+
+## Approving a pull request's waiting workflow runs as the keeper
+
+```sh
+mintswarm-server workflow-runs approve --repo OWNER/NAME PR --head COMMIT
+```
+
+`workflow-runs approve` approves the workflow runs that wait for approval on commit `COMMIT`, as a pull request from a fork's runs do, and prints them on stdout as one `workflow_runs` JSON document and a newline: `approved`, each run's `id`, `name` and `url`, in the order approved. Only runs waiting on the given `--head` are approved: GitHub lists the runs of that commit, and a run is approved only when its `status` or `conclusion` is `action_required`. With none waiting it sends no approval and prints `{"approved":[]}`. A run GitHub lists without a name is printed with an empty `name`. No pull request is read: the head is the caller's.
+
+- `--repo OWNER/NAME`: the repository.
+- `PR`: the pull request's number, 1 or more.
+- `--head COMMIT`: the head whose waiting runs are approved, a full commit id.
+
+The keeper's App config is checked as `comment` checks it. The token is minted in process with `actions` write and `metadata` read for this repository only; the keeper installation must have accepted `actions` write. Exit codes:
+
+- `0`: done; the approved runs are on stdout.
+- `2`: refused before GitHub is reached: a bad argument, a `--head` that is not a full commit id, or a refusal as for `pr snapshot`. One `mintswarm-server workflow-runs approve: ` line on stderr says why.
+- `1`: a failure while reaching GitHub or answered by it, or a document that could not be written to stdout. One line on stderr says why.
+
+## Posting a review as the keeper
+
+```sh
+mintswarm-server review post --repo OWNER/NAME PR --head COMMIT --base COMMIT --setup FILE --review FILE --body-file FILE [--lines FILE]
+```
+
+`review post` posts one review on pull request `PR` as the keeper, pinned to the judged head `--head` as its `commit_id`, and prints `event: comment` or `event: request_changes`, then `review: URL`, each with a newline.
+
+- `--repo OWNER/NAME`: the repository.
+- `PR`: the pull request's number, 1 or more.
+- `--head COMMIT`: the judged head, a full commit id.
+- `--base COMMIT`: the base commit `pipeline.clear` is read at, a full commit id.
+- `--setup FILE`: the project setup file the project record is read from.
+- `--review FILE`: a review document; its frontmatter's `findings` are read.
+- `--body-file FILE`: the report, UTF-8, posted as the review's body as it is.
+- `--lines FILE`: optional line texts, a `texts` JSON document; each text's `index` names a finding of `--review`.
+
+What is sent:
+
+- The event is `REQUEST_CHANGES` when a finding's severity is at or above `pipeline.clear`, and `COMMENT` otherwise, with no findings among them. `pipeline.clear` is read from the project config of `--setup`'s record loaded at `--base`, for both its definitions and its settings, in the view of the repository `--repo`; an absent key reads as `major`. `APPROVE` is never sent: the event type has only these two values.
+- Before a `COMMENT` review, the keeper's own earlier reviews in state `CHANGES_REQUESTED` on the pull request are dismissed with one fixed line; reviews by every other account, and the keeper's other reviews, are left alone. A `REQUEST_CHANGES` review dismisses nothing.
+- The diff rule: a finding's position is its `location` read as `path:line`, on the new side of the diff. The diff is GitHub's comparison of the pull request's base branch with `--head`. A line text gets a line comment only when its finding's position is an added or context line of that file's patch; a file GitHub lists without a patch, a location of another form, and a line outside the diff get none, and the finding stays only in the report. The comments go in the same review.
+- The marker guard: a report or line text with a line, trimmed, that opens `<!-- mintswarm:` is refused before any request. The keeper renders nothing: every text is sent as given.
+
+The keeper's App config is checked as `comment` checks it. The project config is read with a token for `contents` read; the review with one for `pull_requests` write and `contents` and `metadata` read, for this repository only. Exit codes:
+
+- `0`: posted; the event and the review's URL are on stdout.
+- `2`: refused before GitHub is reached or an unusable input: a bad argument, a `--head` or `--base` that is not a full commit id, a file that cannot be read or is not UTF-8, an unusable setup file, a `--review` that is not a review document, a `--lines` that is not a texts document, a line text whose index names no finding, a text the marker guard refuses, a `--repo` that is not a repository of the project, a project config the loader refuses, or a refusal as for `pr snapshot`. A project config read that fails is classed as `reclassify` classes its mapping read. One `mintswarm-server review post: ` line on stderr says why.
+- `1`: anything else: a failure while reaching GitHub or answered by it. One line on stderr says why.
+
 ## Assigning and releasing an issue's owner as the keeper
 
 ```sh
