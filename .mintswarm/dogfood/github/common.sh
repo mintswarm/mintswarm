@@ -42,8 +42,9 @@
 #       bee     the runner App: $MSW_APP_CONFIG
 #       keeper  the control plane's App: $MSW_KEEPER_CONFIG, never derived
 #               from $MSW_APP_CONFIG
-#       envoy   the user-facing sign-in App: reserved, it has no profile yet
-#               and returns 1
+#       envoy   the user-facing sign-in App: $MSW_ENVOY_CONFIG, key-less
+#               (app_id, slug and client_id only), never derived from the
+#               bee's or the keeper's config
 #     and returns 1 for any other name. The key's service and label are
 #     derived from the slug (store-credentials.sh).
 #   - msw_work_branch prints the work branch, the branch the factory
@@ -71,6 +72,7 @@ MSW_BRANCH_PREFIX=mintswarm/
 MSW_CONFIG_DIR="$HOME/.config/mintswarm"
 MSW_APP_CONFIG="${MSW_APP_CONFIG:-$MSW_CONFIG_DIR/bee-app.json}"
 MSW_KEEPER_CONFIG="${MSW_KEEPER_CONFIG:-$MSW_CONFIG_DIR/keeper-app.json}"
+MSW_ENVOY_CONFIG="${MSW_ENVOY_CONFIG:-$MSW_CONFIG_DIR/envoy-app.json}"
 MSW_KEY_FILE_DIR="$MSW_CONFIG_DIR/keys"
 MSW_CREDSTORE_DIR="$MSW_CONFIG_DIR/credstore"
 MSW_KEY_STORES="keychain, secret-service, pass, systemd-creds, file"
@@ -164,9 +166,7 @@ msw_app_profile() {  # msw_app_profile ROLE: set MSW_PROFILE_CONFIG; 1 for an un
   case "$1" in
     bee) MSW_PROFILE_CONFIG="$MSW_APP_CONFIG" ;;
     keeper) MSW_PROFILE_CONFIG="$MSW_KEEPER_CONFIG" ;;
-    envoy)
-      printf '%s\n' "$(basename "$0"): envoy has no profile yet" >&2
-      return 1 ;;
+    envoy) MSW_PROFILE_CONFIG="$MSW_ENVOY_CONFIG" ;;
     *) return 1 ;;
   esac
 }
