@@ -6,6 +6,7 @@ pub mod approval;
 pub mod artefact;
 pub mod assessment;
 pub mod auth;
+pub mod cla;
 pub mod codeowners;
 pub mod corpus;
 pub mod cost;

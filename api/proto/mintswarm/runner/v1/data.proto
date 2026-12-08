@@ -16,8 +16,9 @@ import "mintswarm/runner/v1/artefact.proto";
 // Timestamps are RFC 3339 strings and digests lower-case hex SHA-256, as the
 // code host's own types carry them.
 
-// A pull request as the plane reads it when a run is admitted: the PR
-// snapshot, read in the same read as its diff.
+// A pull request as the plane reads it when a run is admitted, read in the
+// same read as its diff. A PR snapshot (`domain::cla::PrSnapshot`) holds it
+// beside the commits, comments and edit histories.
 message PullRequestData {
   option (data_kind) = "pull_request";
 
@@ -125,7 +126,7 @@ message ClaSigner {
   ClaSignerState state = 5;
   // The CLA version the person has to sign, when it is not the status's.
   optional string required_version = 6;
-  // The commit trailer or PR line the person was found on.
+  // The sign-off line of the version the person has to sign.
   optional string line = 7;
   // Why the person is exempt or unresolved.
   optional string reason = 8;
@@ -139,7 +140,8 @@ enum ClaRole {
   CLA_ROLE_UNSPECIFIED = 0;
   // The person opened the PR.
   CLA_ROLE_PR_AUTHOR = 1;
-  // The person authored a commit.
+  // The person authored a commit, or a commit counts as theirs: a verified
+  // commit they committed, or one attributed to the PR author.
   CLA_ROLE_AUTHOR = 2;
   // A commit names the person as a co-author.
   CLA_ROLE_CO_AUTHOR = 3;
