@@ -108,10 +108,10 @@ pub mod scalar;
 pub mod trigger;
 
 pub use action::{
-    Action, ActionImpl, InputDecl, Kinds, OutcomeMap, OutputDecl, ParamDecl, StatusKey, StatusMap,
-    Who, WorkState,
+    Action, ActionImpl, EvidenceDecl, EvidenceSubject, InputDecl, Kinds, OutcomeMap, OutputDecl,
+    ParamDecl, StatusKey, StatusMap, Who, WorkState,
 };
-pub use agent::{Agent, CustomKind, KindFormat};
+pub use agent::{Agent, CustomKind, FrontmatterDecl, KindFormat};
 pub use call::{CallSite, Chain, ChainEntry, RESERVED, Reset, RoundsEntry, TimeoutStep};
 pub use document::{
     Actions, Document, Import, PackManifest, PackName, PackPath, PackUrl, PackWord, Pipeline,

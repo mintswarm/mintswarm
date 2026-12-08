@@ -10,6 +10,9 @@ $defs:
       before:
         $ref: "#/$defs/Chain"
         description: "The hook run before its kind's execution."
+      evidence:
+        $ref: "#/$defs/EvidenceDecl"
+        description: "Which of its outcomes are review evidence, and for which subject."
       impl:
         $ref: "#/$defs/ActionImpl"
         description: The kind-tagged block that says how it runs.
@@ -474,10 +477,17 @@ $defs:
       format:
         $ref: "#/$defs/KindFormat"
         description: "`markdown` or `html`; `markdown` when absent."
+      frontmatter:
+        $ref: "#/$defs/FrontmatterDecl"
+        description: "What checks its frontmatter; absent, the frontmatter holds no data keys."
       instructions:
         $ref: "#/$defs/FileRef"
         default: ~
         description: The instructions an agent writing the kind follows.
+      outcome:
+        $ref: "#/$defs/Name"
+        default: ~
+        description: "The top-level frontmatter field whose value is the action's outcome."
       template:
         $ref: "#/$defs/FileRef"
         default: ~
@@ -487,6 +497,30 @@ $defs:
     description: "A duration: a positive integer without a leading zero, then `m`, `h` or `d`."
     pattern: "^[1-9][0-9]*[mhd]$"
     type: string
+  EvidenceDecl:
+    additionalProperties: false
+    description: |-
+      An action's `evidence`: a result ending in one of the `pass` outcomes is review evidence for
+      the revision of `subject` it judged.
+    properties:
+      pass:
+        description: "The outcomes that pass, never empty."
+        items:
+          $ref: "#/$defs/Outcome"
+        minItems: 1
+        type: array
+      subject:
+        $ref: "#/$defs/EvidenceSubject"
+        description: "What the result judged: one of the action's inputs, or a provider."
+    required:
+      - subject
+      - pass
+    type: object
+  EvidenceSubject:
+    description: "An evidence subject: an input name, or a provider `{ provided: <name> }`."
+    oneOf:
+      - $ref: "#/$defs/Name"
+      - $ref: "#/$defs/Provider"
   ExitCodes:
     additionalProperties:
       $ref: "#/$defs/Outcome"
@@ -498,6 +532,31 @@ $defs:
     description: "A file reference: a pack reference when it starts with `@`, else a local reference."
     pattern: "^(@[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*/([^/\\\\.][^/\\\\]*|\\.[^/\\\\.][^/\\\\]*|\\.\\.[^/\\\\]+)(/([^/\\\\.][^/\\\\]*|\\.[^/\\\\.][^/\\\\]*|\\.\\.[^/\\\\]+))*|([^/\\\\.@][^/\\\\]*|\\.[^/\\\\.][^/\\\\]*|\\.\\.[^/\\\\]+)(/([^/\\\\.][^/\\\\]*|\\.[^/\\\\.][^/\\\\]*|\\.\\.[^/\\\\]+))*)$"
     type: string
+  FrontmatterDecl:
+    description: |-
+      A custom kind's `frontmatter`: a mapping with exactly one key, `builtin` or `schema`, which is
+      its discriminant.
+    oneOf:
+      - additionalProperties: false
+        description: |-
+          `{ builtin: <data message> }`: a built-in data message checks the frontmatter. Whether the
+          message exists is the loader's question.
+        properties:
+          builtin:
+            $ref: "#/$defs/Name"
+        required:
+          - builtin
+        type: object
+      - additionalProperties: false
+        description: |-
+          `{ schema: <file reference> }`: a JSON Schema 2020-12 file checks the frontmatter. It is a
+          file position, resolved like `fragments`, `template` and `instructions`.
+        properties:
+          schema:
+            $ref: "#/$defs/FileRef"
+        required:
+          - schema
+        type: object
   Import:
     additionalProperties: false
     description: "An entry under `imports`: a pipeline pack, its repository and the tag it is pinned to."
