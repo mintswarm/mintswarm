@@ -67,7 +67,8 @@
 //! verification flag, and says when GitHub's list was cut. [`LabelEventReads`] reads its
 //! timeline's `labeled` and `unlabeled` events in order, with their actor and App.
 //! [`EditHistoryReads`] reads the edit history of its body or of a comment on it through
-//! read-only GraphQL queries, as [`EditHistory`]: each edit's editor and time, whether the
+//! read-only GraphQL queries, as
+//! [`EditHistory`](mintswarm_domain::cla::EditHistory): each edit's editor and time, whether the
 //! history is complete, and the last editor, last edit time and creation time.
 //! [`MembershipReads`] tells a member of the repository's owner from an external login, never
 //! external for a bot, with the permissions its owner's kind needs. [`CheckRunWrites`] creates a
@@ -148,21 +149,19 @@ pub use corpus_reads::{
     CorpusComment, CorpusCommentList, CorpusItem, CorpusItemList, CorpusItemRead, CorpusPage,
     CorpusPull, corpus_comments_of,
 };
-pub use edit_history::{ContentEdit, EditHistory, EditHistoryReads};
+pub use edit_history::EditHistoryReads;
 pub use fields::{FieldClient, FieldPass};
 pub use identity::{BEE_CONFIG_VAR, BotIdentity, BotIdentityError, valid_slug};
 pub use jwt::{JWT_BACKDATE_SECS, JWT_LIFETIME_SECS, JwtError, app_jwt};
 pub use key_store::{DEFAULT_TIMEOUT, KeyStoreEnv, KeyStoreError, Tools, read_key};
-pub use label_events::{LabelEvent, LabelEventKind, LabelEventReads};
+pub use label_events::LabelEventReads;
 pub use labels::LabelWrites;
 pub use limit::{CONTENT_PER_HOUR, CONTENT_PER_MINUTE, ContentLimiter};
 pub use membership::{Membership, MembershipReads};
 pub use merges::{MergeClient, MergeError};
 pub use mintswarm_domain::retry::{Exhausted, Failure, RetryPolicy};
 pub use mintswarm_domain::tracker::{KindSource, Kinds};
-pub use pull_commits::{
-    Account, CommitIdentity, MAX_PR_COMMITS, PullCommit, PullCommitReads, PullCommits,
-};
+pub use pull_commits::{MAX_PR_COMMITS, PullCommitReads, PullCommits};
 pub use pull_state::{PullStateWrites, ReopenOutcome};
 pub use pull_writes::{OpenedPull, PullWriteError, PullWrites};
 pub use pulls::{PullState, PullSummary};

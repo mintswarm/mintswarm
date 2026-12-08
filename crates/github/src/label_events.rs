@@ -4,41 +4,16 @@
 //! The read pages `issues/{n}/timeline` and keeps only the two label kinds, in the order GitHub
 //! lists them; every other entry, such as a comment or a commit, is left out.
 
+use mintswarm_domain::cla::{LabelEvent, LabelEventKind};
 use mintswarm_domain::ids::PrNumber;
 use mintswarm_domain::retry::RetryPolicy;
 use mintswarm_domain::tracker::Login;
 use serde_json::Value;
 
-use crate::reads::{GitHubReads, ReadError, str_at, u64_at, unexpected, utc_at};
+use crate::reads::{GitHubReads, ReadError, nonzero_u64_at, str_at, unexpected, utc_at};
 use crate::rest::ClientError;
 use crate::secret::Token;
 use crate::token::Permissions;
-
-/// Whether a label was added or removed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LabelEventKind {
-    /// A `labeled` event: the label was added.
-    Labeled,
-    /// An `unlabeled` event: the label was removed.
-    Unlabeled,
-}
-
-/// One `labeled` or `unlabeled` event of a pull request.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LabelEvent {
-    /// Whether the label was added or removed.
-    pub kind: LabelEventKind,
-    /// The label's name.
-    pub label: String,
-    /// The login that acted; `None` when GitHub names none, as for a deleted account.
-    pub actor: Option<Login>,
-    /// The slug of the App the event was performed through, if any.
-    pub app: Option<String>,
-    /// When, as `YYYY-MM-DDTHH:MM:SSZ`.
-    pub created_at: String,
-    /// The event's id.
-    pub id: u64,
-}
 
 /// Reads the label events of one repository's pull requests.
 #[derive(Debug)]
@@ -72,7 +47,7 @@ impl LabelEventReads {
     /// The `labeled` and `unlabeled` events of pull request `pr`, in the order GitHub lists them.
     ///
     /// A timeline longer than [`MAX_PAGES`](crate::MAX_PAGES) pages is
-    /// [`ReadError::TooManyPages`], and a label event without its label, time or id
+    /// [`ReadError::TooManyPages`], and a label event without its label, time or a non-zero id
     /// [`ReadError::Unexpected`].
     pub async fn read(&self, token: &Token, pr: PrNumber) -> Result<Vec<LabelEvent>, ReadError> {
         let path = format!("{}/timeline", self.reads.issue_path(pr.0));
@@ -109,6 +84,6 @@ fn label_event(entry: &Value, endpoint: &str) -> Result<Option<LabelEvent>, Read
         actor,
         app,
         created_at: utc_at(entry, "created_at", endpoint)?,
-        id: u64_at(entry, "id", endpoint)?,
+        id: nonzero_u64_at(entry, "id", endpoint)?,
     }))
 }
