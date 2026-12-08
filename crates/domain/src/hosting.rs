@@ -22,23 +22,116 @@ impl Host {
             Host::Github => "github",
         }
     }
+}
 
-    /// The host whose hostname is `hostname`, compared in ASCII lower case, or `None` for a
-    /// hostname no host has.
-    pub fn from_hostname(hostname: &str) -> Option<Self> {
-        hostname
-            .eq_ignore_ascii_case("github.com")
-            .then_some(Host::Github)
+/// The git host remotes are on, `hostname[:port]`, in canonical form: ASCII lower case, with a
+/// port of `443`, the https default, dropped. [`GitHost::default`] is `github.com`.
+///
+/// [`GitHost::parse`] reads DNS labels of ASCII letters, digits and inner hyphens, 1 to 63
+/// bytes each and at most 253 in all, separated by dots, with an optional decimal port from 1
+/// to 65535 written without a leading zero. It refuses anything else, such as a scheme, a path,
+/// user info, whitespace or shell metacharacters, so the host is safe to name in a git config
+/// key or to compare with git's credential `host=` line.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct GitHost(String);
+
+/// The git host when none is configured.
+pub const DEFAULT_GIT_HOST: &str = "github.com";
+
+/// Why a text is not a git host: it breaks [`GitHost::parse`]'s grammar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvalidGitHost;
+
+impl fmt::Display for InvalidGitHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "must be hostname[:port]: dot-separated DNS labels of ASCII letters, digits and \
+             inner hyphens, with an optional port from 1 to 65535",
+        )
     }
+}
+
+impl std::error::Error for InvalidGitHost {}
+
+impl GitHost {
+    /// The host `text` names, in canonical form, or [`InvalidGitHost`] when it breaks the
+    /// grammar.
+    pub fn parse(text: &str) -> Result<Self, InvalidGitHost> {
+        let (hostname, port) = match text.split_once(':') {
+            Some((hostname, port)) => (hostname, Some(port)),
+            None => (text, None),
+        };
+        if hostname.is_empty() || hostname.len() > 253 || !hostname.split('.').all(is_dns_label)
+        {
+            return Err(InvalidGitHost);
+        }
+        let port = match port {
+            None => None,
+            Some(port) => Some(parse_port(port).ok_or(InvalidGitHost)?),
+        };
+        let hostname = hostname.to_ascii_lowercase();
+        Ok(Self(match port {
+            None | Some(443) => hostname,
+            Some(port) => format!("{hostname}:{port}"),
+        }))
+    }
+
+    /// The host in canonical form, `hostname[:port]`.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The hostname, without the port.
+    pub fn hostname(&self) -> &str {
+        self.0.split_once(':').map_or(self.0.as_str(), |(hostname, _)| hostname)
+    }
+
+    /// Whether the URL authority `authority` is this host, compared in canonical form: ASCII
+    /// lower case, with a `:443` port dropped. An authority that is not a git host, such as
+    /// one with user info, is never this host.
+    pub fn matches_authority(&self, authority: &str) -> bool {
+        GitHost::parse(authority).is_ok_and(|other| other == *self)
+    }
+}
+
+impl Default for GitHost {
+    fn default() -> Self {
+        Self(DEFAULT_GIT_HOST.to_owned())
+    }
+}
+
+impl fmt::Display for GitHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Whether `label` is a DNS label: 1 to 63 ASCII letters, digits and hyphens, with no hyphen
+/// first or last.
+fn is_dns_label(label: &str) -> bool {
+    (1..=63).contains(&label.len())
+        && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+}
+
+/// A decimal port from 1 to 65535 with no leading zero.
+fn parse_port(port: &str) -> Option<u16> {
+    if port.is_empty() || port.starts_with('0') || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    port.parse::<u16>().ok().filter(|&port| port != 0)
 }
 
 /// The repository a git remote URL names: its host and its `owner/name`, as written.
 ///
-/// [`RemoteRepository::parse`] reads three forms, each optionally ending in `.git` and a `/`:
+/// [`RemoteRepository::parse`] reads three forms on the configured [`GitHost`], `github.com`
+/// by default, each optionally ending in `.git` and a `/`:
 ///
-/// - `https://github.com/owner/name`
-/// - `ssh://git@github.com[:port]/owner/name`
-/// - `git@github.com:owner/name`
+/// - `https://<git>/owner/name`, whose authority is compared with the whole host in canonical
+///   form;
+/// - `ssh://git@<hostname>[:port]/owner/name`, whose hostname alone is compared;
+/// - `git@<hostname>:owner/name`, whose hostname alone is compared.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteRepository {
     /// The code host.
@@ -48,11 +141,12 @@ pub struct RemoteRepository {
 }
 
 impl RemoteRepository {
-    /// The repository `remote` names, or `None` for any other scheme, an unknown host, or a
-    /// path that is not exactly two non-empty segments.
-    pub fn parse(remote: &str) -> Option<Self> {
-        let (hostname, path) = if let Some(rest) = remote.strip_prefix("https://") {
-            rest.split_once('/')?
+    /// The repository `remote` names on the git host `git`, or `None` for any other scheme,
+    /// another host, or a path that is not exactly two non-empty segments.
+    pub fn parse(remote: &str, git: &GitHost) -> Option<Self> {
+        let path = if let Some(rest) = remote.strip_prefix("https://") {
+            let (authority, path) = rest.split_once('/')?;
+            git.matches_authority(authority).then_some(path)?
         } else if let Some(rest) = remote.strip_prefix("ssh://") {
             let (authority, path) = rest.split_once('/')?;
             let hostport = authority.strip_prefix("git@")?;
@@ -65,13 +159,14 @@ impl RemoteRepository {
                 Some(_) => return None,
                 None => hostport,
             };
-            (hostname, path)
+            hostname.eq_ignore_ascii_case(git.hostname()).then_some(path)?
         } else if let Some(rest) = remote.strip_prefix("git@") {
-            rest.split_once(':')?
+            let (hostname, path) = rest.split_once(':')?;
+            hostname.eq_ignore_ascii_case(git.hostname()).then_some(path)?
         } else {
             return None;
         };
-        let host = Host::from_hostname(hostname)?;
+        let host = Host::Github;
         let path = path.strip_suffix('/').unwrap_or(path);
         let path = path.strip_suffix(".git").unwrap_or(path);
         let (owner, name) = path.split_once('/')?;
@@ -209,7 +304,15 @@ pub trait RepoReads: Send + Sync {
 mod tests {
     use std::time::Duration;
 
-    use super::{Host, RemoteRepository, RepoReadError};
+    use super::{GitHost, Host, RemoteRepository, RepoReadError};
+
+    fn parse(remote: &str) -> Option<RemoteRepository> {
+        RemoteRepository::parse(remote, &GitHost::default())
+    }
+
+    fn git(text: &str) -> GitHost {
+        GitHost::parse(text).unwrap()
+    }
 
     fn github(repository: &str) -> Option<RemoteRepository> {
         Some(RemoteRepository {
@@ -226,7 +329,7 @@ mod tests {
             "ssh://git@github.com:22/o/r",
             "git@github.com:o/r",
         ] {
-            assert_eq!(RemoteRepository::parse(remote), github("o/r"), "{remote}");
+            assert_eq!(parse(remote), github("o/r"), "{remote}");
         }
     }
 
@@ -240,18 +343,18 @@ mod tests {
             "git@github.com:o/r.git",
             "git@github.com:o/r/",
         ] {
-            assert_eq!(RemoteRepository::parse(remote), github("o/r"), "{remote}");
+            assert_eq!(parse(remote), github("o/r"), "{remote}");
         }
     }
 
     #[test]
     fn the_hostname_is_matched_in_any_case_and_the_repository_kept_as_written() {
         assert_eq!(
-            RemoteRepository::parse("https://GitHub.COM/Owner/Repo"),
+            parse("https://GitHub.COM/Owner/Repo"),
             github("Owner/Repo")
         );
         assert_eq!(
-            RemoteRepository::parse("git@GITHUB.com:Owner/Repo.git"),
+            parse("git@GITHUB.com:Owner/Repo.git"),
             github("Owner/Repo")
         );
     }
@@ -274,8 +377,91 @@ mod tests {
             "git@github.com:o",
             "git@github.com:o/r/x",
         ] {
-            assert_eq!(RemoteRepository::parse(remote), None, "{remote:?}");
+            assert_eq!(parse(remote), None, "{remote:?}");
         }
+    }
+
+    #[test]
+    fn the_default_git_host_is_github() {
+        assert_eq!(GitHost::default().as_str(), "github.com");
+        assert_eq!(GitHost::default(), git("GitHub.com:443"));
+    }
+
+    #[test]
+    fn a_git_host_is_kept_in_lower_case_without_the_https_port() {
+        assert_eq!(git("localhost:8443").as_str(), "localhost:8443");
+        assert_eq!(git("Git.Example.test").as_str(), "git.example.test");
+        assert_eq!(git("Git.Example.test:443").as_str(), "git.example.test");
+        assert_eq!(git("git.example.test:65535").as_str(), "git.example.test:65535");
+        assert_eq!(git("a-b.c1").as_str(), "a-b.c1");
+        assert_eq!(git("Git.Example.test:8443").hostname(), "git.example.test");
+        assert_eq!(git("Git.Example.test").to_string(), "git.example.test");
+    }
+
+    #[test]
+    fn a_git_host_outside_the_grammar_is_refused() {
+        let long_label = "a".repeat(64);
+        let long_host = vec!["a".repeat(63); 4].join(".");
+        for text in [
+            "",
+            "https://git.example.test",
+            "git.example.test/x",
+            "user@git.example.test",
+            "git.example.test:0",
+            "git.example.test:70000",
+            "git.example.test:",
+            "localhost:08443",
+            "git.example.test:+1",
+            "git.example.test:1:2",
+            "-git.example.test",
+            "git-.example.test",
+            "git..example.test",
+            ".git.example.test",
+            "git.example.test.",
+            "git example.test",
+            " git.example.test",
+            "git.example.test;rm",
+            "git_example.test",
+            "[::1]:8443",
+            "gït.example.test",
+            &long_label,
+            &long_host,
+        ] {
+            assert!(GitHost::parse(text).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_remote_on_the_configured_host_is_read() {
+        let host = git("Git.Example.test:8443");
+        let on = |remote: &str| RemoteRepository::parse(remote, &host);
+        assert_eq!(on("https://git.example.test:8443/o/r.git"), github("o/r"));
+        assert_eq!(on("https://GIT.example.TEST:8443/o/r"), github("o/r"));
+        assert_eq!(on("ssh://git@git.example.test:22/o/r"), github("o/r"));
+        assert_eq!(on("git@Git.Example.Test:o/r"), github("o/r"));
+        for remote in [
+            "https://git.example.test/o/r",
+            "https://git.example.test:443/o/r",
+            "https://git.example.test:9443/o/r",
+            "https://github.com/o/r",
+            "https://user@git.example.test:8443/o/r",
+            "git@github.com:o/r",
+            "ssh://git@other.test/o/r",
+        ] {
+            assert_eq!(on(remote), None, "{remote}");
+        }
+    }
+
+    #[test]
+    fn the_https_port_is_matched_whether_or_not_it_is_written() {
+        let host = git("git.example.test");
+        for remote in [
+            "https://git.example.test/o/r",
+            "https://Git.Example.Test:443/o/r",
+        ] {
+            assert_eq!(RemoteRepository::parse(remote, &host), github("o/r"), "{remote}");
+        }
+        assert_eq!(parse("https://github.com:443/o/r"), github("o/r"));
     }
 
     #[test]
