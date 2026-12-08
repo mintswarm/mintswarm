@@ -5,7 +5,8 @@
 //! The App's private key is read from the key store its configuration names, for each JWT, and
 //! dropped after signing; or [`TokenClient::with_app_key`] holds it in memory as
 //! [`SecretBytes`], with the App id as the JWT's issuer. [`BotIdentity`] resolves the bee's bot
-//! login and noreply e-mail from its role config, without its key or a token. [`FieldClient`]
+//! login and noreply e-mail from its role config, without its key or a token. [`EnvoyConfig`] is
+//! the envoy's key-less role config, which the device flow's client id comes from. [`FieldClient`]
 //! and [`GitHubFieldCatalogue`] read and write a role's issue field or labels with a token their
 //! caller passes in, and [`FieldPass::read_named`] reads any field's raw value by its name.
 //!
@@ -107,6 +108,7 @@ mod comments;
 mod config;
 mod corpus_reads;
 mod edit_history;
+mod envoy;
 mod etag;
 mod fields;
 mod identity;
@@ -149,6 +151,7 @@ pub use corpus_reads::{
     CorpusPull, corpus_comments_of,
 };
 pub use edit_history::{ContentEdit, EditHistory, EditHistoryReads};
+pub use envoy::{ENVOY_CONFIG_VAR, EnvoyConfig, EnvoyConfigError};
 pub use fields::{FieldClient, FieldPass};
 pub use identity::{BEE_CONFIG_VAR, BotIdentity, BotIdentityError, valid_slug};
 pub use jwt::{JWT_BACKDATE_SECS, JWT_LIFETIME_SECS, JwtError, app_jwt};
