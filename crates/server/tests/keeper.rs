@@ -2,7 +2,10 @@
 //! a keeper installation token it mints itself, opened by the marker when asked, ignores an
 //! inherited `MSW_TOKEN`, refuses every unusable keeper config before any request, posts once
 //! after an ambiguous attempt, reports a comment by another author as posted, and leaks no
-//! secret on any path; and the base-ref reader returns a file's text at the commit it is given,
+//! secret on any path; `comment --key` edits the keeper's keyed comment, posts one when there is
+//! none and writes nothing on an equal body, `--external` refuses a foreign marker before any
+//! request, and a record holding another marker posts as before without it; and the base-ref
+//! reader returns a file's text at the commit it is given,
 //! never the worktree's.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
@@ -82,6 +85,8 @@ struct Case {
     repo: &'static str,
     body: String,
     marker: Option<Marker>,
+    key: Option<String>,
+    external: bool,
     vars: Vec<(&'static str, OsString)>,
     attempts: u32,
 }
@@ -92,6 +97,8 @@ impl Default for Case {
             repo: REPO,
             body: TEXT.to_owned(),
             marker: None,
+            key: None,
+            external: false,
             vars: Vec::new(),
             attempts: 1,
         }
@@ -120,6 +127,8 @@ async fn run(home: &Home, server: &Responder, case: &Case) -> Outcome {
         issue: 7,
         body_file,
         marker: case.marker,
+        key: case.key.clone(),
+        external: case.external,
     };
     let vars: HashMap<&str, OsString> = case.vars.iter().cloned().collect();
     let lookup = |name: &str| vars.get(name).cloned();
@@ -660,4 +669,143 @@ async fn a_steer_quoting_a_record_marker_is_not_taken_for_the_record() {
     for create in posted {
         assert_eq!(json(&create.body), serde_json::json!({ "body": steer }));
     }
+}
+
+/// The `cla` key's marker line.
+const CLA_MARKER: &str = "<!-- mintswarm: cla -->";
+const ISSUE_PATH: &str = "/repos/octo/widgets/issues/7";
+
+/// GitHub's JSON for pull request 7 read as an issue.
+fn pull_as_issue() -> String {
+    serde_json::json!({
+        "id": 3_000_007, "number": 7, "title": "feat(widgets): add the gear", "body": "The gear.",
+        "state": "open", "html_url": "https://github.com/octo/widgets/pull/7",
+        "user": {"login": "ada", "id": 2001, "type": "User"},
+        "labels": [],
+        "created_at": "2026-12-01T09:00:00Z", "updated_at": "2026-12-01T10:00:00Z",
+    })
+    .to_string()
+}
+
+/// Scripts the mint and the read of issue 7 with `comments`.
+fn script_keyed_read(server: &Responder, comments: &[serde_json::Value]) {
+    script_mint(server, KEEPER_TOKEN);
+    server.reply(200, pull_as_issue());
+    server.reply(200, serde_json::Value::Array(comments.to_vec()).to_string());
+}
+
+/// The comment edits GitHub saw.
+fn edits(requests: &[Request]) -> Vec<&Request> {
+    requests
+        .iter()
+        .filter(|request| request.method == "PATCH")
+        .collect()
+}
+
+fn cla_case() -> Case {
+    Case {
+        key: Some("cla".to_owned()),
+        ..Case::default()
+    }
+}
+
+#[tokio::test]
+async fn a_keyed_comment_edits_the_keepers_comment_carrying_the_key() {
+    let home = Home::new();
+    home.put_keeper();
+    let server = Responder::start().await;
+    let old = format!("{CLA_MARKER}\nPlease sign the CLA.\n");
+    let body = format!("{CLA_MARKER}\n{TEXT}");
+    script_keyed_read(
+        &server,
+        &[
+            comment_json(9320, "ada", &old),
+            comment_json(9321, &keeper_login(), &old),
+        ],
+    );
+    server.reply(200, comment_json(9321, &keeper_login(), &body).to_string());
+    let outcome = run(&home, &server, &cla_case()).await;
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    assert_eq!(outcome.stdout, format!("{}\n", url(9321)));
+    assert!(creates(&outcome.requests).is_empty());
+    let edited = edits(&outcome.requests);
+    assert_eq!(edited.len(), 1);
+    assert_eq!(edited[0].path, "/repos/octo/widgets/issues/comments/9321");
+    assert_eq!(json(&edited[0].body), serde_json::json!({ "body": body }));
+    assert_eq!(
+        outcome.requests[2].path, ISSUE_PATH,
+        "{:?}",
+        outcome.requests
+    );
+}
+
+#[tokio::test]
+async fn a_keyed_comment_is_posted_when_the_keeper_has_none() {
+    let home = Home::new();
+    home.put_keeper();
+    let server = Responder::start().await;
+    let body = format!("{CLA_MARKER}\n{TEXT}");
+    script_keyed_read(&server, &[comment_json(9322, "ada", "Hello.")]);
+    server.reply(201, comment_json(9323, &keeper_login(), &body).to_string());
+    let outcome = run(&home, &server, &cla_case()).await;
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    assert_eq!(outcome.stdout, format!("{}\n", url(9323)));
+    assert!(edits(&outcome.requests).is_empty());
+    let posted = creates(&outcome.requests);
+    assert_eq!(posted.len(), 1);
+    assert_eq!(json(&posted[0].body), serde_json::json!({ "body": body }));
+}
+
+#[tokio::test]
+async fn a_keyed_comment_with_an_equal_body_writes_nothing() {
+    let home = Home::new();
+    home.put_keeper();
+    let server = Responder::start().await;
+    let stored = format!("{CLA_MARKER}\r\n{TEXT}  \n");
+    script_keyed_read(&server, &[comment_json(9324, &keeper_login(), &stored)]);
+    let outcome = run(&home, &server, &cla_case()).await;
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    assert_eq!(outcome.stdout, format!("{}\n", url(9324)));
+    assert!(creates(&outcome.requests).is_empty());
+    assert!(edits(&outcome.requests).is_empty());
+}
+
+#[tokio::test]
+async fn an_external_comment_with_a_foreign_marker_is_refused_before_github() {
+    let home = Home::new();
+    home.put_keeper();
+    let server = Responder::start().await;
+    let body = format!("Please sign.\n<!-- mintswarm: plan approved -->\n{TEXT}");
+    for key in [None, Some("cla".to_owned())] {
+        let case = Case {
+            body: body.clone(),
+            key: key.clone(),
+            external: true,
+            ..Case::default()
+        };
+        let outcome = run(&home, &server, &case).await;
+        assert_failed(&outcome, REFUSED, &format!("{key:?}"));
+        assert!(outcome.requests.is_empty(), "{:?}", outcome.requests);
+    }
+}
+
+#[tokio::test]
+async fn without_external_a_record_holding_another_marker_posts_as_before() {
+    let home = Home::new();
+    home.put_keeper();
+    let server = Responder::start().await;
+    script_mint(&server, KEEPER_TOKEN);
+    let body =
+        format!("<!-- mintswarm: plan approved -->\n<!-- mintswarm: design approved -->\n{TEXT}");
+    server.reply(201, comment_json(9325, &keeper_login(), &body).to_string());
+    let case = Case {
+        body: body.clone(),
+        ..Case::default()
+    };
+    let outcome = run(&home, &server, &case).await;
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    assert_eq!(outcome.stdout, format!("{}\n", url(9325)));
+    let posted = creates(&outcome.requests);
+    assert_eq!(posted.len(), 1);
+    assert_eq!(json(&posted[0].body), serde_json::json!({ "body": body }));
 }
