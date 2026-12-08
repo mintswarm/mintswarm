@@ -74,6 +74,16 @@
 //! check run by name on a head commit, or updates the one the same App made, writing nothing
 //! when it already holds the state, title and summary.
 //!
+//! For the memory store's setup, three clients each declare what they need. [`GitDataWrites`]
+//! reads a branch's commit, with an absent branch as `None`, and creates an orphan branch: a
+//! commit with no parents on the [`EMPTY_TREE`], then its ref, probed by reading the ref back.
+//! [`RulesetClient`] lists the repository's rulesets, reads one by id as a [`Ruleset`] that it
+//! also creates, probed by reading back an equal ruleset of the name, and reads the
+//! [`BranchRule`]s that apply to a branch with the id of the ruleset each comes from.
+//! [`UserInstallationReads`] lists, with a person's user token, the installations it reaches as
+//! [`UserInstallation`]s with each App's id and granted permissions, and each one's
+//! repositories.
+//!
 //! [`GitHubReads::read_assignees`] and [`GitHubReads::read_assigned_events`] read an issue's
 //! assignees and its [`AssignedEvent`]s, and [`releasable`] names the assignments the plane's own
 //! logins, or the App one of them acts as, made, keeping those a person made.
@@ -109,7 +119,9 @@ mod corpus_reads;
 mod edit_history;
 mod etag;
 mod fields;
+mod git_data;
 mod identity;
+mod installations;
 mod jwt;
 mod key_store;
 mod label_events;
@@ -126,6 +138,7 @@ mod repo;
 mod rest;
 mod retry;
 mod reviews;
+mod rulesets;
 mod secret;
 mod signature;
 mod status;
@@ -150,7 +163,9 @@ pub use corpus_reads::{
 };
 pub use edit_history::{ContentEdit, EditHistory, EditHistoryReads};
 pub use fields::{FieldClient, FieldPass};
+pub use git_data::{EMPTY_TREE, GitDataError, GitDataWrites};
 pub use identity::{BEE_CONFIG_VAR, BotIdentity, BotIdentityError, valid_slug};
+pub use installations::{UserInstallation, UserInstallationReads};
 pub use jwt::{JWT_BACKDATE_SECS, JWT_LIFETIME_SECS, JwtError, app_jwt};
 pub use key_store::{DEFAULT_TIMEOUT, KeyStoreEnv, KeyStoreError, Tools, read_key};
 pub use label_events::{LabelEvent, LabelEventKind, LabelEventReads};
@@ -174,6 +189,11 @@ pub use repo::{GitHubRepoReads, is_commit_id, is_readable_path};
 pub use rest::ClientError;
 pub use retry::SECONDARY_LIMIT_WAIT;
 pub use reviews::{ReviewEvent, ReviewWrites};
+pub use rulesets::{
+    ActorType, BranchRule, BypassActor, BypassMode, Conditions, Enforcement, PullRequestRule,
+    RefNameCondition, Rule, Ruleset, RulesetClient, RulesetError, RulesetRead, RulesetSummary,
+    RulesetTarget,
+};
 pub use secret::{SecretBytes, Token};
 pub use signature::{Verdict, WebhookSecret, parse_signature, verify};
 pub use status::{StatusClient, StatusError, StatusPass};

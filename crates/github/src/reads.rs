@@ -299,6 +299,23 @@ impl GitHubReads {
         )
     }
 
+    /// Reads on the API at `api_base` that belong to no repository, such as a user's own
+    /// installations, for a client of one call family. It shares the paging, the ETag cache and
+    /// the retry layer of [`GitHubReads::new`], with an empty owner and repository, so the
+    /// repository-scoped helpers ([`GitHubReads::repo_path`], [`GitHubReads::issue_path`] and
+    /// the reads built on them) are not for it.
+    pub(crate) fn unscoped(api_base: &str) -> Result<Self, ClientError> {
+        Ok(Self {
+            rest: Rest::pausing(api_base, RetryPolicy::default())?,
+            owner: String::new(),
+            repo: String::new(),
+            kinds: Kinds::issue_types([]),
+            trusted: Vec::new(),
+            bot: Login(String::new()),
+            etags: Mutex::new(EtagCache::new(ETAG_CACHE_LIMIT)),
+        })
+    }
+
     /// The reads retrying with `policy` in place of the default.
     #[must_use]
     pub fn with_retry(mut self, policy: RetryPolicy) -> Self {

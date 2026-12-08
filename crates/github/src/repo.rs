@@ -195,7 +195,7 @@ fn checked_path(path: &RepoPath) -> Result<String, RepoReadError> {
 }
 
 /// `text` with each `/`-separated segment percent-encoded and the `/` kept.
-fn encode_segments(text: &str) -> String {
+pub(crate) fn encode_segments(text: &str) -> String {
     text.split('/')
         .map(path_segment)
         .collect::<Vec<_>>()

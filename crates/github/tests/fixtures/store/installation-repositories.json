@@ -1,0 +1,26 @@
+{
+  "total_count": 2,
+  "repository_selection": "selected",
+  "repositories": [
+    {
+      "id": 501,
+      "node_id": "R_kgDOAAAB9Q",
+      "name": "widgets",
+      "full_name": "acme/widgets",
+      "private": false,
+      "owner": { "login": "acme", "id": 1, "type": "Organization" },
+      "default_branch": "master",
+      "permissions": { "admin": true, "push": true, "pull": true }
+    },
+    {
+      "id": 502,
+      "node_id": "R_kgDOAAAB9g",
+      "name": "gadgets",
+      "full_name": "acme/gadgets",
+      "private": true,
+      "owner": { "login": "acme", "id": 1, "type": "Organization" },
+      "default_branch": "main",
+      "permissions": { "admin": false, "push": true, "pull": true }
+    }
+  ]
+}
