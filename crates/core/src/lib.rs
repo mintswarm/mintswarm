@@ -18,10 +18,13 @@
 //! item's commits and reads its definitions and settings at them through the hosting
 //! integration. [`field_maps`] keeps each field role's drift state, reads a role at its read
 //! point, checks every field read and write passively and falls back to the role's default.
+//! [`cla`] stores the CLA signatures found on a project's pull requests and the time each of
+//! their commits was first seen.
 
 pub mod approvals;
 pub mod assigner;
 pub mod blob;
+pub mod cla;
 pub mod executor;
 pub mod field_maps;
 pub mod github_status;
