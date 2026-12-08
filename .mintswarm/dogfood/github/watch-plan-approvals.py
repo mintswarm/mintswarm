@@ -58,9 +58,11 @@ the bee or the keeper have no command.
 
 A comment whose command is `/approve-plan` is an approval command. It is
 answered when a comment by the keeper (or by the bee before the cut-over) holds a line
-that is exactly `<!-- mintswarm: approve-plan ID -->`, and answered with an
-approval when that comment also opens with `<!-- mintswarm: plan approved -->`
-(the session's record). An answered command is not checked again: it prints
+that is exactly `<!-- mintswarm: answer ID -->`, the answer marker of the plane's
+records and of `tool approval-record`'s, or `<!-- mintswarm: approve-plan ID -->`,
+the marker of records posted before the session took them from the tool, and
+answered with an approval when that comment also opens with
+`<!-- mintswarm: plan approved -->` (the approval record). An answered command is not checked again: it prints
 nothing, and it counts as approved only when it was answered with an approval
 and was posted after the current package, so a command refused earlier never
 counts, whatever the state is now. Each unanswered command is checked in this
@@ -171,7 +173,7 @@ DESIGN = "<!-- mintswarm: design approval package -->"
 # The context each package marker puts an issue in while it awaits approval.
 CONTEXTS = {PACKAGE: "plan", DECOMPOSITION: "decomposition", DESIGN: "design"}
 RECORD = "<!-- mintswarm: plan approved -->"
-ANSWER = re.compile(r"<!-- mintswarm: approve-plan (\d+) -->")
+ANSWER = re.compile(r"<!-- mintswarm: (?:answer|approve-plan) (\d+) -->")
 REPLY = re.compile(r"<!-- mintswarm: command-reply (\d+) -->")
 TOKEN = re.compile(r"/[A-Za-z][A-Za-z0-9-]*")
 SLUG = re.compile(r"[A-Za-z0-9-]+")
