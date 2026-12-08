@@ -1,8 +1,8 @@
-//! The data shapes the runner tools, the keeper and the plane exchange: a PR snapshot
-//! ([`PullRequestData`]), a CLA status ([`ClaStatusData`]), the recorded CLA signatures
-//! ([`ClaSignaturesData`]), a posted comment ([`CommentRefData`]), the approved workflow runs
-//! ([`WorkflowRunsData`]), and formatted text, alone ([`TextData`]) or one per list item
-//! ([`TextsData`]).
+//! The data shapes the runner tools, the keeper and the plane exchange: a pull request as read
+//! at admission ([`PullRequestData`]), a CLA status ([`ClaStatusData`]), the recorded CLA
+//! signatures ([`ClaSignaturesData`]), a posted comment ([`CommentRefData`]), the approved
+//! workflow runs ([`WorkflowRunsData`]), and formatted text, alone ([`TextData`]) or one per list
+//! item ([`TextsData`]).
 //!
 //! The messages of `api/proto/mintswarm/runner/v1/data.proto` are the source of the generated
 //! schemas under `api/schemas/runner/v1/data/`; these types read and write the same keys, with
@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::tracker::Login;
 
-/// A pull request as the plane reads it when a run is admitted: the PR snapshot.
+/// A pull request as the plane reads it when a run is admitted. A PR snapshot
+/// ([`crate::cla::PrSnapshot`]) holds it beside the commits, comments and edit histories.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PullRequestData {
@@ -138,7 +139,7 @@ pub struct ClaSigner {
     /// The CLA version the person has to sign, when it is not the status's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_version: Option<String>,
-    /// The commit trailer or PR line the person was found on.
+    /// The sign-off line of the version the person has to sign.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<String>,
     /// Why the person is exempt or unresolved.
@@ -155,7 +156,8 @@ pub struct ClaSigner {
 pub enum ClaRole {
     /// The person opened the PR.
     PrAuthor,
-    /// The person authored a commit.
+    /// The person authored a commit, or a commit counts as theirs: a verified commit they
+    /// committed, or one attributed to the PR author.
     Author,
     /// A commit names the person as a co-author.
     CoAuthor,
