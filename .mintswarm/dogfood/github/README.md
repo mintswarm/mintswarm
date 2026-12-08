@@ -560,6 +560,51 @@ A full URL is the `https://github.com/…` URL GitHub returned for the artifact 
 
 Each Bash call in the session is a fresh shell, so the scripts mint a token per call; that stays far inside the rate limits below.
 
+## External contributions
+
+An external pull request is one whose head branch lives in a fork and which targets the work branch, whoever opened it (#1418, decision 10). Nothing else runs on it until everyone it names has signed the CLA. Until the plane runs the CLA pipelines itself (#1441), the session runs them from the watch log, from the main checkout, after `git fetch origin <work branch>`, and keeps each PR's files under the main checkout's `build/cla/<PR>/`.
+
+| Event | Action | Pipeline |
+| --- | --- | --- |
+| `pull_request` | `opened`, `reopened` or `synchronize` | `cla` |
+| `pull_request` | `edited`, with `changes.body` | `cla_on_edit` |
+| `issue_comment` on an open external PR | `created` | `cla_on_comment` |
+| `issue_comment` on an open external PR | `edited` | `cla_on_comment` |
+
+**`cla`** removes the `cla-signed` label, marks the `mintswarm/cla` check run in progress, then runs the CLA round:
+
+```
+bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> label remove --repo <repo> <PR> cla-signed
+bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> check-run --repo <repo> <PR> \
+  --name mintswarm/cla --state in_progress --summary-file build/cla/<PR>/in-progress.md
+```
+
+The summary file holds one line, such as `Checking the CLA signatures.`
+
+**`cla_on_edit`** and **`cla_on_comment`** run the CLA round only.
+
+**The CLA round** (`cla_round`). Below, `server` stands for `bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch>`, `runner` for the same helper without `--server`, and `D` for `build/cla/<PR>`. The `cla` subcommands read the plane's database through `--config <plane settings>`, `mintswarm.yaml` in the current directory when it is left out.
+
+1. Read the PR: `server pr snapshot --repo <repo> <PR> > D/snapshot.json`.
+2. Read the recorded rows: `server cla rows --repo <repo> <PR> signatures > D/signatures.json` and `server cla rows --repo <repo> <PR> commits > D/commits.json`.
+3. Check: `runner cla --worktree . check --base origin/<work branch> --pr D/snapshot.json --signatures D/signatures.json --commits D/commits.json > D/check.json`.
+4. Record: `server cla record --repo <repo> <PR> --from D/check.json > D/record.json`.
+5. **`post_cla_evidence`**, when `record.json`'s `signatures` is not empty:
+   1. `runner template render --definitions .mintswarm --template pipelines/templates/cla-evidence.md --with pr=D/snapshot.json --path pr=pull_request --with signatures=D/record.json --strict > D/evidence.md`;
+   2. `server comment --repo <repo> --issue <PR> --body-file D/evidence.md --external`, which prints the comment's URL;
+   3. `server cla mark-evidence --repo <repo> --from D/record.json --url <that URL>`.
+6. **`post_cla_state`**:
+   1. render `cla-signed.md` when `check.json`'s `cla_status.complete` is true, and `cla-request.md` otherwise: `runner template render --definitions .mintswarm --template pipelines/templates/<template> --with pr=D/snapshot.json --path pr=pull_request --with status=D/check.json --path status=cla_status --strict > D/state.md`;
+   2. `server comment --repo <repo> --issue <PR> --body-file D/state.md --key cla --external`, which edits the keeper's earlier `cla` comment in place;
+   3. `server check-run --repo <repo> <PR> --name mintswarm/cla --state success --summary-file D/state.md` when complete, and `--state action_required` otherwise.
+7. The labels: when complete, `server label remove --repo <repo> <PR> cla-pending`, then `server label add --repo <repo> <PR> cla-signed`; otherwise `server label remove --repo <repo> <PR> cla-signed`, then `server label add --repo <repo> <PR> cla-pending`.
+
+- **Order.** The steps follow design §10's `cla`, `cla_round`, `post_cla_state` and `post_cla_evidence`, with one departure: the check runs once, before `cla record`, because `record` reads the check's output, and that output's `cla_status` already counts the signatures it found.
+- **Samples.** The templates' sample data sit beside them, as `pipelines/templates/cla-*.example.json`, in the data shapes themselves, so a render over a sample needs no `--path`; a real snapshot or check output does.
+- **Exits.** A step that exits non-zero ends the round, and the session reports its line. The next event runs a full round again. A `comment` that exits 1 with a line saying the comment was posted is not posted again (`crates/server/README.md`).
+- **The check run.** The keeper installation accepted `checks` write on 2026-12-07, so the round always sets `mintswarm/cla`. It is not required by the ruleset.
+- **Rerun.** Removing `cla-signed`, or adding it by hand, makes the next CLA round (a push, a description edit or a comment) set the label again as the keeper, and the keeper's `labeled` event starts the external_pr path (#1440), which reruns its triage and review.
+
 ## msw-state
 
 Every open `mintswarm` issue the session works on carries one `msw-state` value, its coarse phase in the pipeline, so issues can be filtered by where they are. The session sets it with `tool field state set` (Session procedure, step 12), and the value changes only when the phase changes.
