@@ -1095,3 +1095,26 @@ terms:
     kind: "project"
     see: ["call site"]
     refs: ["docs/architecture/pipelines.md#references"]
+
+  - term: "ruleset"
+    definition: >-
+      A named set of rules on a GitHub repository or organisation that applies to the branches
+      or tags its ref-name conditions match, and that only its bypass actors may bypass.
+    kind: "domain"
+    see: ["bypass actor"]
+    refs: ["https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets"]
+
+  - term: "bypass actor"
+    definition: >-
+      An App, team, role or deploy key that a ruleset lets bypass its rules, either always or
+      only by merging pull requests.
+    kind: "domain"
+    see: ["ruleset"]
+    refs: ["https://docs.github.com/en/rest/repos/rules#create-a-repository-ruleset"]
+
+  - term: "orphan branch"
+    definition: >-
+      A branch whose first commit has no parents, so it shares no history with the repository's
+      other branches.
+    kind: "domain"
+    see: ["settings branch", "memory store"]
