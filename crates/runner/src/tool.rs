@@ -121,8 +121,8 @@
 //! checked by `rust-test` rather than a self-test.
 //!
 //! [`template`] has no Python counterpart: `template render` renders one template of a
-//! definitions directory and pack directories over example data files and prints the text, an
-//! authoring aid that is never a gate. It is checked by `rust-test` rather than a self-test.
+//! definitions directory and pack directories over example data files and prints the text, or
+//! with `--each` the `texts` kind as JSON, an authoring aid that is never a gate. It is checked by `rust-test` rather than a self-test.
 //!
 //! [`related`] has no Python counterpart: `check --artefact` applies the relation stop rule of
 //! [`mintswarm_rules::related`], the one the plan and decomposition floors apply, to a design

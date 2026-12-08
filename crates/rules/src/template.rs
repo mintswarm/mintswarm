@@ -1,7 +1,8 @@
 //! Jinja templates over data that cannot turn into markup, a mention or a marker.
 //!
 //! A [`TemplateSet`] holds in-memory sources keyed by their full reference, with overrides
-//! applied, and renders one of them over named [`Input`]s with `minijinja`:
+//! applied, and renders one of them over named [`Input`]s with `minijinja`, once with
+//! [`TemplateSet::render`] or once per element of a list with [`TemplateSet::render_each`]:
 //!
 //! - every data string and map key is escaped on entry with a fixed table of numeric
 //!   entities, so the formatter prints values as they are and template text unchanged;
@@ -29,6 +30,7 @@ use std::collections::BTreeMap;
 
 use minijinja::syntax::SyntaxConfig;
 use minijinja::{AutoEscape, Environment, UndefinedBehavior, Value};
+use mintswarm_domain::data_kinds::{IndexedText, TextsData};
 
 pub use fault::{FaultClass, LoadFault, LoadFaultKind, PathFault, RenderFault};
 pub use path::ValuePath;
@@ -58,6 +60,10 @@ pub struct Input {
 
 /// The fuel each render may spend.
 const FUEL: u64 = 1_000_000;
+
+/// The names `each` binds for each element, `item` and then `index`; no input may take them
+/// beside `each`.
+pub const EACH_NAMES: [&str; 2] = ["item", "index"];
 
 /// The longest rendered text, in characters: GitHub's comment limit less the marker reserve.
 const MAX_CHARS: usize = 65_279;
@@ -117,24 +123,62 @@ impl TemplateSet {
         inputs: &BTreeMap<String, Input>,
         missing: Missing,
     ) -> Result<String, RenderFault> {
-        let mut context = BTreeMap::new();
-        for (input_name, input) in inputs {
-            let value = match &input.path {
-                Some(path) => match path.resolve(&input.data) {
-                    Some(data) => value::convert(data),
-                    None if missing == Missing::Fail => {
-                        return Err(RenderFault::binding(input_name, &path.to_string()));
-                    }
-                    None => Value::UNDEFINED,
-                },
-                None => match &input.prose {
-                    Some(prose) => value::Artefact::value(&input.data, prose),
-                    None => value::convert(&input.data),
-                },
-            };
-            context.insert(input_name.clone(), value);
-        }
+        let context = context(inputs, missing)?;
+        let env = self.environment(missing)?;
+        self.render_in(&env, name, context, missing)
+    }
 
+    /// Renders `name` once per element of the list `each` names, binding the inputs as
+    /// [`TemplateSet::render`] does, plus `item`, the element, and `index`, its zero-based
+    /// position, as a native integer. The texts come out in element order, each limited and
+    /// fuelled as one render; an empty list gives no texts.
+    ///
+    /// An input named in [`EACH_NAMES`] is an `engine` fault. The `each` path's head names an
+    /// input, and the path resolves on that input's raw data after its binding path narrows it
+    /// (an artefact's fields when it has none); a path that misses or names no list is a
+    /// `missing_value` fault under either mode. An index past `u32::MAX` is `too_long`.
+    pub fn render_each(
+        &self,
+        name: &str,
+        inputs: &BTreeMap<String, Input>,
+        each: &ValuePath,
+        missing: Missing,
+    ) -> Result<TextsData, RenderFault> {
+        if let Some(reserved) = inputs
+            .keys()
+            .find(|input| EACH_NAMES.contains(&input.as_str()))
+        {
+            return Err(RenderFault::each_reserved(reserved));
+        }
+        let context = context(inputs, missing)?;
+        let roots: BTreeMap<&str, &serde_json::Value> = inputs
+            .iter()
+            .filter_map(|(input_name, input)| {
+                let data = match &input.path {
+                    Some(path) => path.resolve(&input.data)?,
+                    None => &input.data,
+                };
+                Some((input_name.as_str(), data))
+            })
+            .collect();
+        let Some(serde_json::Value::Array(items)) = each.resolve_in(&roots) else {
+            return Err(RenderFault::each_path(&each.to_string()));
+        };
+        let env = self.environment(missing)?;
+        let mut texts = Vec::with_capacity(items.len());
+        for (position, item) in items.iter().enumerate() {
+            let index = u32::try_from(position).map_err(|_| RenderFault::too_long())?;
+            let mut context = context.clone();
+            context.insert(EACH_NAMES[0].to_owned(), value::convert(item));
+            context.insert(EACH_NAMES[1].to_owned(), Value::from(index));
+            let body = self.render_in(&env, name, context, missing)?;
+            texts.push(IndexedText { index, body });
+        }
+        Ok(TextsData { texts })
+    }
+
+    /// The environment every render of the set runs in, with each source added.
+    fn environment(&self, missing: Missing) -> Result<Environment<'_>, RenderFault> {
         let mut env = Environment::new();
         env.set_syntax(syntax());
         env.set_auto_escape_callback(|_| AutoEscape::None);
@@ -150,7 +194,17 @@ impl TemplateSet {
                 return Err(RenderFault::classify(error, missing, &self.sources));
             }
         }
+        Ok(env)
+    }
 
+    /// Renders `name` in `env` over `context`, refusing a text longer than the limit.
+    fn render_in(
+        &self,
+        env: &Environment<'_>,
+        name: &str,
+        context: BTreeMap<String, Value>,
+        missing: Missing,
+    ) -> Result<String, RenderFault> {
         let text = env
             .get_template(name)
             .and_then(|template| template.render(Value::from(context)))
@@ -160,6 +214,32 @@ impl TemplateSet {
         }
         Ok(text)
     }
+}
+
+/// Each input bound to its name, its binding path resolved on the raw data first: a miss is
+/// undefined under [`Missing::Show`] and a `missing_value` fault under [`Missing::Fail`].
+fn context(
+    inputs: &BTreeMap<String, Input>,
+    missing: Missing,
+) -> Result<BTreeMap<String, Value>, RenderFault> {
+    let mut context = BTreeMap::new();
+    for (input_name, input) in inputs {
+        let value = match &input.path {
+            Some(path) => match path.resolve(&input.data) {
+                Some(data) => value::convert(data),
+                None if missing == Missing::Fail => {
+                    return Err(RenderFault::binding(input_name, &path.to_string()));
+                }
+                None => Value::UNDEFINED,
+            },
+            None => match &input.prose {
+                Some(prose) => value::Artefact::value(&input.data, prose),
+                None => value::convert(&input.data),
+            },
+        };
+        context.insert(input_name.clone(), value);
+    }
+    Ok(context)
 }
 
 /// The syntax every template uses.

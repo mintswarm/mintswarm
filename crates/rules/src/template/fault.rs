@@ -1,7 +1,8 @@
 //! The faults of value paths, loading and rendering, and the classing of engine errors.
 //!
-//! Every `Display` is built from the fault's class or kind, set keys, lines, and binding names
-//! and paths only, never from the engine's message, so no fault text quotes the render's data.
+//! Every `Display` is built from the fault's class or kind, set keys, lines, binding names and
+//! paths, and the `each` path or a reserved input name only, never from the engine's message,
+//! so no fault text quotes the render's data.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -103,15 +104,18 @@ impl std::error::Error for LoadFault {}
 /// The class of a render fault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultClass {
-    /// A missing value under [`Missing::Fail`].
+    /// A missing value under [`Missing::Fail`], or an `each` path that misses or names no list
+    /// under either mode.
     MissingValue,
     /// An include, import or `extends` named a template the set does not hold.
     TemplateNotFound,
     /// The render ran out of fuel.
     Budget,
-    /// The rendered text is longer than the limit.
+    /// The rendered text is longer than the limit, or an `each` list has an index past
+    /// `u32::MAX`.
     TooLong,
-    /// Any other engine fault, a recursion overflow included.
+    /// Any other engine fault, a recursion overflow included, and an input named `item` or
+    /// `index` beside `each`.
     Engine,
 }
 
@@ -145,7 +149,17 @@ pub struct RenderFault {
     pub line: Option<usize>,
     /// The input name and its value path, for a binding path that misses.
     pub binding: Option<(String, String)>,
+    each: Option<Box<Each>>,
     error: Option<minijinja::Error>,
+}
+
+/// What an `each` fault names.
+#[derive(Debug)]
+enum Each {
+    /// The `each` path, which misses or names no list.
+    Path(String),
+    /// An input bound under a name `each` reserves.
+    Reserved(String),
 }
 
 impl RenderFault {
@@ -155,6 +169,29 @@ impl RenderFault {
             template: None,
             line: None,
             binding: Some((input.to_owned(), path.to_owned())),
+            each: None,
+            error: None,
+        }
+    }
+
+    pub(crate) fn each_path(path: &str) -> RenderFault {
+        RenderFault {
+            class: FaultClass::MissingValue,
+            template: None,
+            line: None,
+            binding: None,
+            each: Some(Box::new(Each::Path(path.to_owned()))),
+            error: None,
+        }
+    }
+
+    pub(crate) fn each_reserved(input: &str) -> RenderFault {
+        RenderFault {
+            class: FaultClass::Engine,
+            template: None,
+            line: None,
+            binding: None,
+            each: Some(Box::new(Each::Reserved(input.to_owned()))),
             error: None,
         }
     }
@@ -165,6 +202,7 @@ impl RenderFault {
             template: None,
             line: None,
             binding: None,
+            each: None,
             error: None,
         }
     }
@@ -193,12 +231,14 @@ impl RenderFault {
             template,
             line,
             binding: None,
+            each: None,
             error: Some(error),
         }
     }
 
     /// The innermost `minijinja::Error` of the fault, when it came from the engine; `None` for
-    /// `too_long` and for a binding path that misses. It is not part of the fault's `Display`.
+    /// `too_long`, for a binding path that misses, for an `each` path that misses or names no
+    /// list, and for an input named `item` or `index` beside `each`. It is not part of the fault's `Display`.
     pub fn engine_error(&self) -> Option<&minijinja::Error> {
         self.error.as_ref().map(innermost)
     }
@@ -209,6 +249,13 @@ impl fmt::Display for RenderFault {
         write!(f, "{}", self.class)?;
         if let Some((input, path)) = &self.binding {
             write!(f, ": the input `{input}` has no value at `{path}`")?;
+        }
+        match self.each.as_deref() {
+            Some(Each::Path(path)) => write!(f, ": the `each` path `{path}` names no list")?,
+            Some(Each::Reserved(input)) => {
+                write!(f, ": the input `{input}` is reserved with `each`")?;
+            }
+            None => {}
         }
         if let Some(template) = &self.template {
             write!(f, " in `{template}`")?;

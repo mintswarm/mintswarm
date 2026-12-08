@@ -155,6 +155,36 @@ fn the_payload_stays_inert_through_every_construct() {
     assert_inert(&included, "include");
 }
 
+/// `text` with every entity of the table decoded back to its character.
+fn decoded(text: &str) -> String {
+    TABLE.iter().fold(text.to_owned(), |at, (c, entity)| {
+        at.replace(entity, &c.to_string())
+    })
+}
+
+#[test]
+fn markers_tags_and_mentions_print_inert() {
+    for value in [
+        "<!-- mintswarm: cla -->",
+        "<!-- mintswarm: plan approved -->",
+        "<img src=x>",
+        "Name <a@b.c>",
+        "@org/team",
+        "@person",
+    ] {
+        let output = render("{{ x }}", &with("x", json!(value)), Missing::Show);
+        for forbidden in ["<!--", "<", "@"] {
+            assert!(!output.contains(forbidden), "{forbidden:?} in {output}");
+        }
+        assert_eq!(output, escaped(value), "{value}");
+        assert_eq!(decoded(&output), value);
+    }
+    assert_eq!(
+        render("{{ x }}", &with("x", json!("Name <a@b.c>")), Missing::Show),
+        "Name &#60;a&#64;b.c&#62;"
+    );
+}
+
 // Printing whole structures.
 
 #[test]
@@ -312,6 +342,23 @@ fn code_writes_the_exact_block() {
         assert!(
             with_lang[1..].starts_with(&format!("{}rust\n", "`".repeat(check_block(&with_lang))))
         );
+    }
+}
+
+#[test]
+fn code_keeps_each_value_whole() {
+    for value in [
+        "a```b",
+        "x\n\n@person <img src=x>",
+        "`lead",
+        "trail`",
+        "```",
+        "`",
+    ] {
+        let output = code(json!(value), None);
+        check_block(&output);
+        let lines: Vec<&str> = output[1..].split('\n').collect();
+        assert_eq!(lines[1..lines.len() - 2].join("\n"), value, "{output:?}");
     }
 }
 

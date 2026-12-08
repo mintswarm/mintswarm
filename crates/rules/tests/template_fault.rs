@@ -212,6 +212,55 @@ fn no_fault_text_holds_data() {
 }
 
 #[test]
+fn each_fault_texts_name_the_path_or_input_only() {
+    let template = set(&[("t.md", "{{ item }}")]);
+    let each = |inputs: &BTreeMap<String, Input>, path: &str| {
+        template
+            .render_each(
+                "t.md",
+                inputs,
+                &ValuePath::parse(path).expect("the path parses"),
+                Missing::Fail,
+            )
+            .expect_err("the render fails")
+    };
+    let data = with(
+        "d",
+        json!({"s": SENTINEL, "l": [format!("<!-- mintswarm: cla --> {SENTINEL}")]}),
+    );
+    let missing = each(&data, "d.nope");
+    assert_eq!(
+        missing.to_string(),
+        "missing_value: the `each` path `d.nope` names no list"
+    );
+    let not_list = each(&data, "d.l[0]");
+    assert_eq!(
+        not_list.to_string(),
+        "missing_value: the `each` path `d.l[0]` names no list"
+    );
+    let mut reserved_inputs = data.clone();
+    reserved_inputs.insert(
+        "item".to_owned(),
+        Input {
+            data: json!(SENTINEL),
+            prose: None,
+            path: None,
+        },
+    );
+    let reserved = each(&reserved_inputs, "d.l");
+    assert_eq!(
+        reserved.to_string(),
+        "engine: the input `item` is reserved with `each`"
+    );
+    for fault in [&missing, &not_list, &reserved] {
+        let text = fault.to_string();
+        assert!(!text.contains(SENTINEL), "{text}");
+        assert!(!text.contains("<!--"), "{text}");
+        assert!(fault.engine_error().is_none(), "{text}");
+    }
+}
+
+#[test]
 fn the_engine_error_is_returned_inside_an_include() {
     let none = BTreeMap::new();
     for (body, missing, kind) in [
