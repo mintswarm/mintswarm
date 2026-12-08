@@ -6,39 +6,37 @@
 //! raw HTML. A candidate is one line:
 //!
 //! - a line of a paragraph's or tight list item's inline content, split at soft and hard breaks,
-//!   made of plain text alone;
-//! - a line of a fenced code block whose info word is not a diagram (`mermaid`, `geojson`,
-//!   `topojson`, `stl`).
+//!   made of plain text alone, unless the content opens with `$$` and closes with `$$`, which
+//!   GitHub renders as display math;
+//! - a line of a fenced code block whose info word is not a diagram or math (`mermaid`,
+//!   `geojson`, `topojson`, `stl`, `math`).
 //!
 //! Lines in a block quote, a heading, a table cell or indented code are never candidates, and
-//! neither is a line holding any other inline markup. Every piece of raw HTML is fed, in document
-//! order, to a small HTML tokenizer ([`HtmlTokenizer`]), and a candidate counts only while the
-//! tokenizer is in its data state, so a line after an unclosed comment, tag, quoted attribute or
-//! raw-text element never counts. The rendered text between raw HTML is not fed: it only escapes
-//! `<`, `>`, `&` and `"`, so leaving it out can keep a state open longer than a browser would,
-//! never close one early. Every approximation here only rejects.
+//! neither is a line holding any other inline markup.
+//!
+//! Every piece of raw HTML, each inline HTML event and each HTML block, is fed in document order
+//! to a small HTML tokenizer ([`HtmlTokenizer`]) that follows a browser's tokenizer. The text
+//! GitHub renders between those pieces is not fed, and the markup it generates there (quoted
+//! `href`, `lang` and `type` attributes among it) would move a browser's state where the
+//! tokenizer's does not follow. So the scan fails closed: once a piece of raw HTML ends with the
+//! tokenizer outside its data state, inside a tag, an attribute value, a comment or a raw-text
+//! element, no later candidate of the text counts.
+//!
+//! GitHub's tag filter escapes `script`, `style`, `textarea`, `title`, `xmp`, `iframe`,
+//! `noembed` and `noframes`, so the tokenizer reads them as ordinary tags; `noscript` holds raw
+//! text up to its end tag, and `plaintext` never ends.
 
 use mintswarm_config::{Cla, ClaVersion};
 use mintswarm_domain::cla::EditHistory;
 use mintswarm_domain::tracker::Login;
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
-/// The fence info words GitHub renders as diagrams or maps, whose lines never show as text.
-const DIAGRAMS: [&str; 4] = ["mermaid", "geojson", "topojson", "stl"];
+/// The fence info words GitHub renders as diagrams, maps or math, whose lines never show as
+/// text.
+const DIAGRAMS: [&str; 5] = ["mermaid", "geojson", "topojson", "stl", "math"];
 
-/// The elements whose content the HTML tokenizer reads as raw text, up to their end tag.
-const RAW_TEXT: [&str; 10] = [
-    "script",
-    "style",
-    "textarea",
-    "title",
-    "xmp",
-    "iframe",
-    "noembed",
-    "noframes",
-    "noscript",
-    "plaintext",
-];
+/// The display-math delimiter GitHub renders the content between as LaTeX.
+const DISPLAY_MATH: &str = "$$";
 
 /// The configured versions whose sign-off line `text` shows on a line of its own, oldest first.
 pub fn signed_versions<'c>(text: &str, cla: &'c Cla) -> Vec<&'c ClaVersion> {
@@ -51,7 +49,7 @@ pub fn signed_versions<'c>(text: &str, cla: &'c Cla) -> Vec<&'c ClaVersion> {
     for event in Parser::new_ext(&text, options) {
         scan.event(event);
     }
-    scan.flush();
+    scan.settle();
     cla.versions()
         .iter()
         .zip(scan.found)
@@ -73,7 +71,8 @@ pub fn holds(text: &str, cla: &Cla, version: &str) -> bool {
 /// - A text never edited (no revisions, no last editor) is the owner's.
 /// - The history is partial when it is not `complete`, when it lacks the created revision while
 ///   revisions exist, or when any revision is deleted or has no text. Then the text counts only
-///   when its last editor is absent or is the owner, and the editor is the owner.
+///   when its last editor is the owner and no revision present that holds the line names another
+///   editor; the editor is the owner. An edited text whose last editor is unknown never counts.
 /// - In a full history, the earliest revision that holds the line decides: the created revision
 ///   is the owner's, and a later one counts only when the owner made it.
 ///
@@ -99,10 +98,16 @@ pub fn added_by_owner(
             .iter()
             .any(|edit| edit.deleted || edit.text.is_none());
     if partial {
+        let other_added = history.edits.iter().any(|edit| {
+            edit.editor.as_ref().is_some_and(|editor| !is_owner(editor))
+                && edit
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| holds(text, cla, version))
+        });
         return match &history.last_edited_by {
-            None => Some(owner.clone()),
-            Some(editor) if is_owner(editor) => Some(owner.clone()),
-            Some(_) => None,
+            Some(editor) if is_owner(editor) && !other_added => Some(owner.clone()),
+            _ => None,
         };
     }
     let (index, edit) = history.edits.iter().enumerate().find(|(_, edit)| {
@@ -136,11 +141,13 @@ enum Block {
     Item,
     /// A block quote, inside which nothing is a candidate.
     Quote,
+    /// An HTML block, whose raw HTML is checked once it ends.
+    Html,
     /// Any other block.
     Other,
 }
 
-/// The line of inline content being read.
+/// A line of inline content.
 struct Line {
     text: String,
     /// Whether it holds plain text alone.
@@ -150,7 +157,8 @@ struct Line {
 /// The fenced code block being read.
 struct Code {
     text: String,
-    /// Whether its lines are candidates: a non-diagram fence, outside quotes, in the data state.
+    /// Whether its lines are candidates: a non-diagram fence, outside quotes, before any hiding
+    /// raw HTML.
     counts: bool,
 }
 
@@ -159,9 +167,14 @@ struct Scan<'c> {
     cla: &'c Cla,
     found: Vec<bool>,
     html: HtmlTokenizer,
+    /// Set once a piece of raw HTML ended outside the data state; no later line counts.
+    hidden: bool,
     blocks: Vec<Block>,
     inline_depth: usize,
+    /// The line being read.
     line: Option<Line>,
+    /// The lines of the current inline content read so far, each with whether it is a candidate.
+    lines: Vec<(Line, bool)>,
     code: Option<Code>,
 }
 
@@ -171,9 +184,11 @@ impl<'c> Scan<'c> {
             cla,
             found: vec![false; cla.versions().len()],
             html: HtmlTokenizer::new(),
+            hidden: false,
             blocks: Vec::new(),
             inline_depth: 0,
             line: None,
+            lines: Vec::new(),
             code: None,
         }
     }
@@ -186,12 +201,17 @@ impl<'c> Scan<'c> {
             Event::InlineHtml(html) => {
                 self.dirty();
                 self.html.feed(&html);
+                self.latch();
             }
             Event::Html(html) => {
-                self.flush();
+                self.settle();
                 self.html.feed(&html);
+                if !self.blocks.contains(&Block::Html) {
+                    self.latch();
+                }
             }
-            Event::SoftBreak | Event::HardBreak | Event::Rule => self.flush(),
+            Event::SoftBreak | Event::HardBreak => self.flush(),
+            Event::Rule => self.settle(),
             Event::Code(_)
             | Event::InlineMath(_)
             | Event::DisplayMath(_)
@@ -213,7 +233,7 @@ impl<'c> Scan<'c> {
                 self.inline_depth += 1;
             }
             Tag::CodeBlock(kind) => {
-                self.flush();
+                self.settle();
                 let fenced = match kind {
                     CodeBlockKind::Fenced(info) => {
                         let word = info.split_whitespace().next().unwrap_or("");
@@ -223,7 +243,7 @@ impl<'c> Scan<'c> {
                     }
                     CodeBlockKind::Indented => false,
                 };
-                let counts = fenced && !self.quoted() && self.html.in_data();
+                let counts = fenced && !self.quoted() && self.visible();
                 self.code = Some(Code {
                     text: String::new(),
                     counts,
@@ -233,8 +253,8 @@ impl<'c> Scan<'c> {
             Tag::Paragraph => self.open(Block::Paragraph),
             Tag::Item => self.open(Block::Item),
             Tag::BlockQuote(_) => self.open(Block::Quote),
+            Tag::HtmlBlock => self.open(Block::Html),
             Tag::Heading { .. }
-            | Tag::HtmlBlock
             | Tag::List(_)
             | Tag::FootnoteDefinition(_)
             | Tag::DefinitionList
@@ -265,20 +285,25 @@ impl<'c> Scan<'c> {
                     && code.counts
                 {
                     for line in code.text.split('\n') {
-                        self.candidate(line);
+                        self.matches(line);
                     }
                 }
                 self.blocks.pop();
             }
+            TagEnd::HtmlBlock => {
+                self.settle();
+                self.blocks.pop();
+                self.latch();
+            }
             _ => {
-                self.flush();
+                self.settle();
                 self.blocks.pop();
             }
         }
     }
 
     fn open(&mut self, block: Block) {
-        self.flush();
+        self.settle();
         self.blocks.push(block);
     }
 
@@ -309,25 +334,54 @@ impl<'c> Scan<'c> {
         }
     }
 
-    /// End the current line, counting it when it is a candidate.
+    /// End the current line, noting whether it is a candidate where it stands.
     fn flush(&mut self) {
-        if let Some(line) = self.line.take()
-            && line.clean
-        {
-            self.candidate(&line.text);
+        if let Some(line) = self.line.take() {
+            let candidate = line.clean && self.visible();
+            self.lines.push((line, candidate));
         }
     }
 
-    /// Count `line` when it is a sign-off line and no raw HTML hides it.
-    fn candidate(&mut self, line: &str) {
-        if !self.html.in_data() {
+    /// End the current inline content, counting its candidate lines unless it is display math.
+    fn settle(&mut self) {
+        self.flush();
+        let lines = std::mem::take(&mut self.lines);
+        let math = match (lines.first(), lines.last()) {
+            (Some((first, _)), Some((last, _))) => {
+                first.text.trim_start().starts_with(DISPLAY_MATH)
+                    && last.text.trim_end().ends_with(DISPLAY_MATH)
+            }
+            _ => false,
+        };
+        if math {
             return;
         }
+        for (line, candidate) in lines {
+            if candidate {
+                self.matches(&line.text);
+            }
+        }
+    }
+
+    /// Note every configured version whose sign-off line `line` is, once trimmed.
+    fn matches(&mut self, line: &str) {
         let line = line.trim();
         for (found, version) in self.found.iter_mut().zip(self.cla.versions()) {
             if version.line() == line {
                 *found = true;
             }
+        }
+    }
+
+    /// Whether text here can show: no earlier raw HTML hid what follows it.
+    fn visible(&self) -> bool {
+        !self.hidden && self.html.in_data()
+    }
+
+    /// Hide every later line when the raw HTML read so far left the data state.
+    fn latch(&mut self) {
+        if !self.html.in_data() {
+            self.hidden = true;
         }
     }
 
@@ -342,62 +396,59 @@ impl<'c> Scan<'c> {
     }
 }
 
-/// The state of an [`HtmlTokenizer`].
+/// The state of an [`HtmlTokenizer`], named after the browser tokenizer's states it follows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum State {
-    /// Text.
     Data,
-    /// After `<`.
     TagOpen,
-    /// After `</`.
     EndTagOpen,
+    /// The tag name, lower-cased so far, and whether the tag is an end tag; the same pair rides
+    /// along the attribute states.
+    TagName(TagRead),
+    BeforeAttributeName(TagRead),
+    AttributeName(TagRead),
+    AfterAttributeName(TagRead),
+    BeforeAttributeValue(TagRead),
+    AttributeValueQuoted(TagRead, char),
+    AttributeValueUnquoted(TagRead),
+    AfterAttributeValueQuoted(TagRead),
+    SelfClosingStartTag(TagRead),
     /// After `<!`, with the dashes read since (none or one).
-    Declaration { dashes: u8 },
-    /// Inside a tag.
-    Tag {
-        /// The tag name read so far, lower-cased.
-        name: String,
-        /// Whether the name is still being read.
-        naming: bool,
-        /// Whether it is an end tag.
-        end: bool,
-        /// The quote of the attribute value being read.
-        quote: Option<char>,
-    },
-    /// Inside `<!-- … -->`, with the dashes read just before.
-    Comment { dashes: u8 },
-    /// Inside `<!…>` or `<?…>`.
+    MarkupDeclarationOpen(u8),
+    CommentStart,
+    CommentStartDash,
+    Comment,
+    CommentEndDash,
+    CommentEnd,
+    CommentEndBang,
     BogusComment,
-    /// Inside a raw-text element, with how many characters of its end tag `</name` were read.
-    RawText {
-        /// The element's name.
-        name: &'static str,
-        /// The characters of `</name` read.
-        matched: usize,
-        /// For `script`: inside `<!-- … -->`, where its end tag is not read.
-        escaped: bool,
-        /// The dashes read just before, up to two, for `-->`.
-        dashes: u8,
-        /// The characters of `<!--` read.
-        opening: usize,
-    },
-    /// After `</name` in a raw-text element.
-    RawTextEnd { name: &'static str },
-    /// Inside `<plaintext>`, which never ends.
+    /// Inside `noscript`, with how many characters of `</noscript` were read.
+    RawText(usize),
+    /// After `</noscript`.
+    RawTextEnd,
+    /// Inside `plaintext`, which never ends.
     Plaintext,
 }
 
+/// A tag being read: its name, lower-cased, and whether it is an end tag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TagRead {
+    name: String,
+    end: bool,
+}
+
+/// The element whose content the tokenizer reads as raw text, up to its end tag.
+const RAW_TEXT: &str = "noscript";
+
+/// The element whose content never ends.
+const PLAINTEXT: &str = "plaintext";
+
 /// A small HTML tokenizer over the raw HTML of a text, fed piece by piece in document order. It
-/// follows a browser's tokenizer where that decides what shows, and errs towards staying out of
-/// the data state:
-///
-/// - a `<` opens a tag only before a letter, `/`, `!` or `?`;
-/// - a quote in a tag opens a value, in which `>` does not end the tag;
-/// - a comment runs from `<!--` to `-->`, read strictly, so `<!-->` does not close it;
-/// - `<!…>` (other than `<!--`) and `<?…>` are bogus comments, up to `>`;
-/// - `script`, `style`, `textarea`, `title`, `xmp`, `iframe`, `noembed`, `noframes` and
-///   `noscript` hold raw text up to their end tag, and `plaintext` never ends; inside `script`,
-///   an end tag between `<!--` and `-->` does not end it.
+/// follows the browser tokenizer's states for tags, attributes (a quote opens a value only after
+/// `=`), comments (`<!-->`, `<!--->` and `--!>` close one), bogus comments (`<!…>` other than
+/// `<!--`, `<?…>`, and `</` before a non-letter, up to `>`), `noscript` raw text up to its end
+/// tag, and `plaintext`, which never ends. The elements GitHub's tag filter escapes are ordinary
+/// tags here.
 #[derive(Clone, Debug)]
 pub struct HtmlTokenizer {
     state: State,
@@ -423,198 +474,184 @@ impl HtmlTokenizer {
     /// Read `html`, continuing from the state the earlier pieces left.
     pub fn feed(&mut self, html: &str) {
         for c in html.chars() {
-            self.step(c);
+            let mut state = std::mem::replace(&mut self.state, State::Data);
+            // A state that hands the character on to the next one returns `Err`.
+            loop {
+                match step(state, c) {
+                    Ok(next) => {
+                        state = next;
+                        break;
+                    }
+                    Err(next) => state = next,
+                }
+            }
+            self.state = state;
         }
     }
-
-    fn step(&mut self, c: char) {
-        let state = std::mem::replace(&mut self.state, State::Data);
-        self.state = match state {
-            State::Data => data(c),
-            State::TagOpen => match c {
-                c if c.is_ascii_alphabetic() => tag(c, false),
-                '/' => State::EndTagOpen,
-                '!' => State::Declaration { dashes: 0 },
-                '?' => State::BogusComment,
-                c => data(c),
-            },
-            State::EndTagOpen => match c {
-                c if c.is_ascii_alphabetic() => tag(c, true),
-                '>' => State::Data,
-                _ => State::BogusComment,
-            },
-            State::Declaration { dashes } => match (c, dashes) {
-                ('-', 0) => State::Declaration { dashes: 1 },
-                ('-', _) => State::Comment { dashes: 0 },
-                ('>', _) => State::Data,
-                _ => State::BogusComment,
-            },
-            State::Comment { dashes } => match c {
-                '-' => State::Comment {
-                    dashes: dashes.saturating_add(1).min(2),
-                },
-                '>' if dashes >= 2 => State::Data,
-                _ => State::Comment { dashes: 0 },
-            },
-            State::BogusComment => match c {
-                '>' => State::Data,
-                _ => State::BogusComment,
-            },
-            State::Tag {
-                name,
-                naming,
-                end,
-                quote,
-            } => in_tag(c, name, naming, end, quote),
-            State::RawText {
-                name,
-                matched,
-                escaped,
-                dashes,
-                opening,
-            } => raw_text(c, name, matched, escaped, dashes, opening),
-            State::RawTextEnd { name } => match c {
-                '>' => State::Data,
-                c if c.is_ascii_whitespace() || c == '/' => State::Tag {
-                    name: name.to_owned(),
-                    naming: false,
-                    end: true,
-                    quote: None,
-                },
-                c => raw_text(c, name, 0, false, 0, 0),
-            },
-            State::Plaintext => State::Plaintext,
-        };
-    }
 }
 
-fn data(c: char) -> State {
-    if c == '<' {
-        State::TagOpen
-    } else {
-        State::Data
-    }
-}
-
-fn tag(first: char, end: bool) -> State {
-    State::Tag {
-        name: first.to_ascii_lowercase().to_string(),
-        naming: true,
-        end,
-        quote: None,
-    }
-}
-
-fn in_tag(c: char, mut name: String, naming: bool, end: bool, quote: Option<char>) -> State {
-    if let Some(open) = quote {
-        let quote = (c != open).then_some(open);
-        return State::Tag {
-            name,
-            naming,
-            end,
-            quote,
-        };
-    }
-    match c {
-        '"' | '\'' => State::Tag {
-            name,
-            naming: false,
-            end,
-            quote: Some(c),
+/// The state after `c` in `state`: `Ok` once `c` is consumed, `Err` with the state that reads
+/// `c` again.
+fn step(state: State, c: char) -> Result<State, State> {
+    let space = matches!(c, '\t' | '\n' | '\x0c' | ' ');
+    Ok(match state {
+        State::Data => match c {
+            '<' => State::TagOpen,
+            _ => State::Data,
         },
-        '>' => {
-            if end {
-                return State::Data;
-            }
-            match RAW_TEXT.iter().find(|raw| **raw == name) {
-                Some(&"plaintext") => State::Plaintext,
-                Some(raw) => State::RawText {
-                    name: raw,
-                    matched: 0,
-                    escaped: false,
-                    dashes: 0,
-                    opening: 0,
-                },
-                None => State::Data,
-            }
-        }
-        c if naming && !c.is_ascii_whitespace() && c != '/' => {
-            name.push(c.to_ascii_lowercase());
-            State::Tag {
-                name,
-                naming: true,
-                end,
-                quote: None,
-            }
-        }
-        _ => State::Tag {
-            name,
-            naming: false,
-            end,
-            quote: None,
+        State::TagOpen => match c {
+            c if c.is_ascii_alphabetic() => State::TagName(TagRead {
+                name: c.to_ascii_lowercase().to_string(),
+                end: false,
+            }),
+            '/' => State::EndTagOpen,
+            '!' => State::MarkupDeclarationOpen(0),
+            '?' => return Err(State::BogusComment),
+            _ => return Err(State::Data),
         },
-    }
+        State::EndTagOpen => match c {
+            c if c.is_ascii_alphabetic() => State::TagName(TagRead {
+                name: c.to_ascii_lowercase().to_string(),
+                end: true,
+            }),
+            '>' => State::Data,
+            _ => return Err(State::BogusComment),
+        },
+        State::TagName(mut tag) => match c {
+            _ if space => State::BeforeAttributeName(tag),
+            '/' => State::SelfClosingStartTag(tag),
+            '>' => emit(tag),
+            c => {
+                tag.name.push(c.to_ascii_lowercase());
+                State::TagName(tag)
+            }
+        },
+        State::BeforeAttributeName(tag) => match c {
+            _ if space => State::BeforeAttributeName(tag),
+            '/' | '>' => return Err(State::AfterAttributeName(tag)),
+            '=' => State::AttributeName(tag),
+            _ => return Err(State::AttributeName(tag)),
+        },
+        State::AttributeName(tag) => match c {
+            _ if space => return Err(State::AfterAttributeName(tag)),
+            '/' | '>' => return Err(State::AfterAttributeName(tag)),
+            '=' => State::BeforeAttributeValue(tag),
+            _ => State::AttributeName(tag),
+        },
+        State::AfterAttributeName(tag) => match c {
+            _ if space => State::AfterAttributeName(tag),
+            '/' => State::SelfClosingStartTag(tag),
+            '=' => State::BeforeAttributeValue(tag),
+            '>' => emit(tag),
+            _ => return Err(State::AttributeName(tag)),
+        },
+        State::BeforeAttributeValue(tag) => match c {
+            _ if space => State::BeforeAttributeValue(tag),
+            '"' | '\'' => State::AttributeValueQuoted(tag, c),
+            '>' => emit(tag),
+            _ => return Err(State::AttributeValueUnquoted(tag)),
+        },
+        State::AttributeValueQuoted(tag, quote) => {
+            if c == quote {
+                State::AfterAttributeValueQuoted(tag)
+            } else {
+                State::AttributeValueQuoted(tag, quote)
+            }
+        }
+        State::AttributeValueUnquoted(tag) => match c {
+            _ if space => State::BeforeAttributeName(tag),
+            '>' => emit(tag),
+            _ => State::AttributeValueUnquoted(tag),
+        },
+        State::AfterAttributeValueQuoted(tag) => match c {
+            _ if space => State::BeforeAttributeName(tag),
+            '/' => State::SelfClosingStartTag(tag),
+            '>' => emit(tag),
+            _ => return Err(State::BeforeAttributeName(tag)),
+        },
+        State::SelfClosingStartTag(tag) => match c {
+            '>' => emit(tag),
+            _ => return Err(State::BeforeAttributeName(tag)),
+        },
+        State::MarkupDeclarationOpen(dashes) => match (c, dashes) {
+            ('-', 0) => State::MarkupDeclarationOpen(1),
+            ('-', _) => State::CommentStart,
+            _ => return Err(State::BogusComment),
+        },
+        State::CommentStart => match c {
+            '-' => State::CommentStartDash,
+            '>' => State::Data,
+            _ => return Err(State::Comment),
+        },
+        State::CommentStartDash => match c {
+            '-' => State::CommentEnd,
+            '>' => State::Data,
+            _ => return Err(State::Comment),
+        },
+        State::Comment => match c {
+            '-' => State::CommentEndDash,
+            _ => State::Comment,
+        },
+        State::CommentEndDash => match c {
+            '-' => State::CommentEnd,
+            _ => return Err(State::Comment),
+        },
+        State::CommentEnd => match c {
+            '>' => State::Data,
+            '!' => State::CommentEndBang,
+            '-' => State::CommentEnd,
+            _ => return Err(State::Comment),
+        },
+        State::CommentEndBang => match c {
+            '-' => State::CommentEndDash,
+            '>' => State::Data,
+            _ => return Err(State::Comment),
+        },
+        State::BogusComment => match c {
+            '>' => State::Data,
+            _ => State::BogusComment,
+        },
+        State::RawText(matched) => {
+            let expected = match matched {
+                0 => Some('<'),
+                1 => Some('/'),
+                at => RAW_TEXT.chars().nth(at - 2),
+            };
+            let lower = c.to_ascii_lowercase();
+            if expected == Some(lower) {
+                if matched + 1 == RAW_TEXT.len() + 2 {
+                    State::RawTextEnd
+                } else {
+                    State::RawText(matched + 1)
+                }
+            } else if lower == '<' {
+                State::RawText(1)
+            } else {
+                State::RawText(0)
+            }
+        }
+        State::RawTextEnd => match c {
+            _ if space => State::BeforeAttributeName(TagRead {
+                name: RAW_TEXT.to_owned(),
+                end: true,
+            }),
+            '/' => State::SelfClosingStartTag(TagRead {
+                name: RAW_TEXT.to_owned(),
+                end: true,
+            }),
+            '>' => State::Data,
+            _ => return Err(State::RawText(0)),
+        },
+        State::Plaintext => State::Plaintext,
+    })
 }
 
-/// One character of a raw-text element's content. Inside `script`, `<!--` opens an escaped run
-/// that only `-->` closes, read strictly, and the end tag does not end the element inside it.
-fn raw_text(
-    c: char,
-    name: &'static str,
-    matched: usize,
-    escaped: bool,
-    dashes: u8,
-    opening: usize,
-) -> State {
-    let lower = c.to_ascii_lowercase();
-    let script = name == "script";
-    let mut escaped = escaped && !(lower == '>' && dashes >= 2);
-    let mut dashes = if lower == '-' {
-        dashes.saturating_add(1).min(2)
-    } else {
-        0
-    };
-    let opening = match (opening, lower) {
-        (_, '<') => 1,
-        (1, '!') => 2,
-        (2, '-') => 3,
-        (3, '-') => 4,
-        _ => 0,
-    };
-    if script && opening == 4 {
-        escaped = true;
-        dashes = 0;
-    }
-    let escaped = script && escaped;
-    let expected = match matched {
-        0 => Some('<'),
-        1 => Some('/'),
-        at => name.chars().nth(at - 2),
-    };
-    let matched = if expected == Some(lower) {
-        matched + 1
-    } else if lower == '<' {
-        1
-    } else {
-        0
-    };
-    if matched == name.len() + 2 {
-        if !escaped {
-            return State::RawTextEnd { name };
-        }
-        return State::RawText {
-            name,
-            matched: 0,
-            escaped,
-            dashes,
-            opening,
-        };
-    }
-    State::RawText {
-        name,
-        matched,
-        escaped,
-        dashes,
-        opening,
+/// The state after a tag's `>`: raw text for a `noscript` start tag, never-ending text for a
+/// `plaintext` one, and data otherwise.
+fn emit(tag: TagRead) -> State {
+    match (tag.end, tag.name.as_str()) {
+        (false, RAW_TEXT) => State::RawText(0),
+        (false, PLAINTEXT) => State::Plaintext,
+        _ => State::Data,
     }
 }

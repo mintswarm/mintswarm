@@ -879,6 +879,12 @@ fn sign_off_lines_that_count() {
         ("a footnote", format!("x[^1]\n\n[^1]: {V1}")),
         ("before an unclosed comment", format!("{V1}\n\n<!-- later")),
         ("escaped punctuation", V1.replace("1.0", "1\\.0")),
+        ("after an abrupt empty comment", format!("<!-->\n\n{V1}")),
+        (
+            "after a filtered script",
+            format!("<script>x</script>\n\n{V1}"),
+        ),
+        ("after a lone $$", format!("$$\n{V1}")),
         // A comment or link title that never closes is no comment or title: CommonMark prints
         // it as text, and the line after it shows.
         (
@@ -989,7 +995,38 @@ fn sign_off_lines_that_do_not_count() {
             "a script end inside its comment",
             format!("<script><!--\n\n</script>\n\n{V1}\n\n--></script>"),
         ),
-        ("a strict empty comment", format!("<!-->\n\n{V1}")),
+        // Raw HTML that ends outside the data state hides every later line, wherever the
+        // browser's state goes after it.
+        (
+            "a quote in an unquoted value, then an open value",
+            format!("<div a=x\">\n\n<div b=\">\n\n{V1}"),
+        ),
+        (
+            "a quote in an attribute name, then an open value",
+            format!("<div x\"y>\n\n<div b=\">\n\n{V1}"),
+        ),
+        (
+            "an open value inside a filtered script",
+            format!("<script>\n<div b=\">\n</script>\n\n{V1}"),
+        ),
+        (
+            "an open value after an abrupt comment",
+            format!("<!-->\n\n<div b=\">\n\n<div x>-->\n\n{V1}"),
+        ),
+        (
+            "an open value around generated markup",
+            format!("<div title=\"\n\n[l](http://a)\n\n<div c=\">\n\n{V1}"),
+        ),
+        (
+            "an open value after an unquoted one in one piece",
+            format!("<div a=x\" b=\">\n\n{V1}"),
+        ),
+        (
+            "an open value after an abrupt comment in one piece",
+            format!("<!--> <div b=\"> -->\n\n{V1}"),
+        ),
+        ("a math fence", format!("```math\n{V1}\n```")),
+        ("display math", format!("$$\n{V1}\n$$")),
     ];
     let counted: Vec<(&str, String)> = cases
         .into_iter()
@@ -1027,6 +1064,17 @@ fn the_tokenizer_leaves_its_data_state_only_where_html_hides_text() {
         &["<style>a</style>"],
         &["<textarea>", "</textarea>"],
         &["<div", " title=\"a\"", ">"],
+        &["<!-->"],
+        &["<!--->"],
+        &["<!-- x --!>"],
+        &["<script>"],
+        &["<script>x</scrip>"],
+        &["<style>x"],
+        &["<div a=x\">"],
+        &["<div x\"y>"],
+        &["<div =\"a\">"],
+        &["<br/>"],
+        &["<noscript>x</noscript >"],
     ];
     for pieces in data {
         assert!(in_data(pieces), "{pieces:?}");
@@ -1038,16 +1086,16 @@ fn the_tokenizer_leaves_its_data_state_only_where_html_hides_text() {
         &["<"],
         &["<!--"],
         &["<!-- x"],
-        &["<!-->"],
-        &["<!--->"],
-        &["<!-- x --!>"],
+        &["<!-- x --!"],
+        &["<!--> <div b=\">"],
+        &["<div a=x\" b=\">"],
+        &["<div =\"a b=\"c>"],
         &["<!x"],
         &["<?x"],
         &["</b"],
-        &["<script>"],
-        &["<script>x</scrip>"],
         &["<script><!--</script>"],
-        &["<style>x"],
+        &["<noscript>"],
+        &["<noscript>x</noscrip>"],
         &["<plaintext>"],
         &["<plaintext>x</plaintext>"],
         &["<noscript>", "x"],
@@ -1317,9 +1365,20 @@ fn a_partial_history_falls_back_to_the_last_editor() {
             "{case}"
         );
     }
+    // An unknown last editor of an edited text never counts.
     let mut unknown = incomplete("maintainer");
     unknown.last_edited_by = None;
-    assert_eq!(body_counts(V1, &unknown), Some(login("alice")));
+    assert_eq!(body_counts(V1, &unknown), None);
+    let mut unknown = incomplete("alice");
+    unknown.last_edited_by = None;
+    assert_eq!(body_counts(V1, &unknown), None);
+    // Nor does a line a revision present shows another editor added.
+    let mut added = incomplete("maintainer");
+    added
+        .edits
+        .push(revision("alice", "2026-12-11T06:00:00Z", V1));
+    added.last_edited_by = Some(login("alice"));
+    assert_eq!(body_counts(V1, &added), None);
 }
 
 #[test]
