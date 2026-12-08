@@ -211,14 +211,15 @@ pub enum UserTokenError {
         /// The method and path.
         endpoint: String,
     },
-    /// GitHub refused the read (403); for a membership, the token may lack the permission, so
-    /// this is never read as not a member.
+    /// GitHub refused the read (403). For a membership, GitHub documents a 403 only for a request
+    /// made by a GitHub App that the organisation blocks; it is never read as not a member.
     #[error("{endpoint}: forbidden")]
     Forbidden {
         /// The method and path.
         endpoint: String,
     },
-    /// The call needs the client secret, and the client has none; nothing was sent.
+    /// The code exchange or the grant revocation needs the client secret, and the client has
+    /// none; nothing was sent.
     #[error("the client has no client secret")]
     NoClientSecret,
     /// An organisation name GitHub would not accept; nothing was sent.
@@ -295,8 +296,8 @@ impl UserTokenClient {
         })
     }
 
-    /// The client with the App's client secret, which the code exchange, the refresh and the
-    /// grant revocation need.
+    /// The client with the App's client secret, which the code exchange and the grant revocation
+    /// need, and a refresh sends when the client has it.
     #[must_use]
     pub fn with_client_secret(mut self, secret: SecretBytes) -> Self {
         self.client_secret = Some(secret);
@@ -452,14 +453,18 @@ impl UserTokenClient {
     /// Refreshes a token pair with its `refresh` token, giving the new pair; GitHub rotates the
     /// refresh token, so the old one is spent. The request ends as
     /// [`UserTokenError::Timeout`] after the client's refresh timeout.
+    ///
+    /// The client secret is sent when the client has one. GitHub needs it unless the pair came
+    /// from the device flow, so a client without it can still refresh a device-flow pair; for
+    /// any other pair GitHub refuses the request.
     pub async fn refresh(&self, refresh: &Token) -> Result<UserTokens, UserTokenError> {
-        let secret = self.secret()?;
-        let fields = [
-            ("client_id", self.client_id.as_str()),
-            ("client_secret", secret.as_ref()),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh.expose()),
-        ];
+        let secret = self.secret().ok();
+        let mut fields = vec![("client_id", self.client_id.as_str())];
+        if let Some(secret) = &secret {
+            fields.push(("client_secret", secret.as_ref()));
+        }
+        fields.push(("grant_type", "refresh_token"));
+        fields.push(("refresh_token", refresh.expose()));
         let (status, body) = self
             .post_form(ACCESS_TOKEN_PATH, &fields, Some(self.refresh_timeout))
             .await?;
@@ -488,8 +493,10 @@ impl UserTokenClient {
 
     /// The membership of `org` of the person `access` belongs to, from
     /// `GET /user/memberships/orgs/{org}`: an `active` state is [`OwnMembership::Member`], and a
-    /// `pending` state or a 404 [`OwnMembership::NotMember`]. A 403 is
-    /// [`UserTokenError::Forbidden`], never not a member.
+    /// `pending` state or a 404 [`OwnMembership::NotMember`]: GitHub answers 404 when the person
+    /// is not affiliated with the organisation. A 403, which GitHub documents only for a request
+    /// made by a GitHub App that the organisation blocks, is [`UserTokenError::Forbidden`], never
+    /// not a member.
     pub async fn own_membership(
         &self,
         access: &Token,

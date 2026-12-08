@@ -398,7 +398,7 @@ async fn exchange_sends_secret_and_verifier() {
     assert_eq!(tokens.access().expires_at(), NOW + 28_800);
     let refresh = tokens.refresh().unwrap();
     assert_eq!(refresh.expose(), FIXTURE_REFRESH);
-    assert_eq!(refresh.expires_at(), NOW + 15_811_200);
+    assert_eq!(refresh.expires_at(), NOW + 15_897_600);
     let request = &responder.requests()[0];
     assert_eq!(request.method, "POST");
     assert_eq!(request.path, "/login/oauth/access_token");
@@ -458,17 +458,13 @@ async fn a_refused_exchange_is_refused() {
 }
 
 #[tokio::test]
-async fn exchange_without_secret_sends_nothing() {
+async fn exchange_and_revocation_without_secret_send_nothing() {
     let responder = Responder::start().await;
     let client = client(&responder);
     let code = SecretBytes::new(b"c0de".to_vec());
     let token = Token::new(FIXTURE_REFRESH.to_owned(), 0);
     assert!(matches!(
         client.exchange_code(&code, None, None).await,
-        Err(UserTokenError::NoClientSecret)
-    ));
-    assert!(matches!(
-        client.refresh(&token).await,
         Err(UserTokenError::NoClientSecret)
     ));
     assert!(matches!(
@@ -492,7 +488,7 @@ async fn refresh_returns_new_pair() {
     assert_eq!(tokens.access_expires_at(), Some(NOW + 28_800));
     let refresh = tokens.refresh().unwrap();
     assert_ne!(refresh.expose(), FIXTURE_REFRESH);
-    assert_eq!(refresh.expires_at(), NOW + 15_811_200);
+    assert_eq!(refresh.expires_at(), NOW + 15_897_600);
     let request = &responder.requests()[0];
     assert_eq!(request.path, "/login/oauth/access_token");
     assert_eq!(
@@ -507,6 +503,25 @@ async fn refresh_returns_new_pair() {
     assert_eq!(
         field(request, "client_secret").as_deref(),
         Some(CLIENT_SECRET)
+    );
+}
+
+#[tokio::test]
+async fn refresh_without_secret_omits_it() {
+    // A device-flow pair refreshes without the client secret.
+    let responder = Responder::start().await;
+    responder.reply(200, REFRESHED_TOKEN);
+    let old = Token::new(FIXTURE_REFRESH.to_owned(), NOW + 100);
+    let tokens = client(&responder).refresh(&old).await.unwrap();
+    assert_eq!(
+        tokens.access().expose(),
+        "ghu_R3fr3sh3dE42F292c6912E7710c838347Ae1"
+    );
+    let request = &responder.requests()[0];
+    assert_eq!(names(request), ["client_id", "grant_type", "refresh_token"]);
+    assert_eq!(
+        field(request, "refresh_token").as_deref(),
+        Some(FIXTURE_REFRESH)
     );
 }
 

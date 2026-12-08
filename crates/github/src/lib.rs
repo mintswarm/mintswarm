@@ -82,8 +82,8 @@
 //! and no retry, giving the status of each GitHub component the plane depends on.
 //!
 //! [`UserTokenClient`] holds the envoy's user tokens' calls: it starts and polls GitHub's device
-//! flow with the client id alone, exchanges an authorisation code and refreshes a pair with the
-//! client secret, reads the token's person with `GET /user` and their own membership of an
+//! flow with the client id alone, exchanges an authorisation code with the client secret,
+//! refreshes a pair, reads the token's person with `GET /user` and their own membership of an
 //! organisation, and revokes the envoy's grant. It returns tokens to its caller as
 //! [`UserTokens`] and stores them nowhere.
 //!
