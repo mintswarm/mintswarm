@@ -19,12 +19,12 @@
 //! GitHub renders between those pieces is not fed, and the markup it generates there (quoted
 //! `href`, `lang` and `type` attributes among it) would move a browser's state where the
 //! tokenizer's does not follow. So the scan fails closed: once a piece of raw HTML ends with the
-//! tokenizer outside its data state, inside a tag, an attribute value, a comment or a raw-text
-//! element, no later candidate of the text counts.
+//! tokenizer outside its data state, inside a tag, an attribute value or a comment, or after a
+//! `noscript` or `plaintext` start tag, no later candidate of the text counts.
 //!
 //! GitHub's tag filter escapes `script`, `style`, `textarea`, `title`, `xmp`, `iframe`,
-//! `noembed` and `noframes`, so the tokenizer reads them as ordinary tags; `noscript` holds raw
-//! text up to its end tag, and `plaintext` never ends.
+//! `noembed` and `noframes`, so the tokenizer reads them as ordinary tags. A `noscript` or
+//! `plaintext` start tag leaves the tokenizer hidden for good, whether or not an end tag follows.
 
 use mintswarm_config::{Cla, ClaVersion};
 use mintswarm_domain::cla::EditHistory;
@@ -342,22 +342,28 @@ impl<'c> Scan<'c> {
         }
     }
 
-    /// End the current inline content, counting its candidate lines unless it is display math.
+    /// End the current inline content, counting its candidate lines except those from a `$$`
+    /// opener to the next `$$` closer, which GitHub renders as display math. A `$$` with no closer
+    /// hides nothing.
     fn settle(&mut self) {
         self.flush();
         let lines = std::mem::take(&mut self.lines);
-        let math = match (lines.first(), lines.last()) {
-            (Some((first, _)), Some((last, _))) => {
-                first.text.trim_start().starts_with(DISPLAY_MATH)
-                    && last.text.trim_end().ends_with(DISPLAY_MATH)
+        // The line of each `$$`, in order; consecutive pairs open and close display math.
+        let marks: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .flat_map(|(index, (line, _))| {
+                std::iter::repeat_n(index, line.text.matches(DISPLAY_MATH).count())
+            })
+            .collect();
+        let mut math = vec![false; lines.len()];
+        for pair in marks.chunks_exact(2) {
+            for hidden in &mut math[pair[0]..=pair[1]] {
+                *hidden = true;
             }
-            _ => false,
-        };
-        if math {
-            return;
         }
-        for (line, candidate) in lines {
-            if candidate {
+        for ((line, candidate), math) in lines.into_iter().zip(math) {
+            if candidate && !math {
                 self.matches(&line.text);
             }
         }
@@ -422,12 +428,8 @@ enum State {
     CommentEnd,
     CommentEndBang,
     BogusComment,
-    /// Inside `noscript`, with how many characters of `</noscript` were read.
-    RawText(usize),
-    /// After `</noscript`.
-    RawTextEnd,
-    /// Inside `plaintext`, which never ends.
-    Plaintext,
+    /// After a `noscript` or `plaintext` start tag, which hides for good.
+    Hidden,
 }
 
 /// A tag being read: its name, lower-cased, and whether it is an end tag.
@@ -437,17 +439,14 @@ struct TagRead {
     end: bool,
 }
 
-/// The element whose content the tokenizer reads as raw text, up to its end tag.
-const RAW_TEXT: &str = "noscript";
-
-/// The element whose content never ends.
-const PLAINTEXT: &str = "plaintext";
+/// The elements whose start tag hides everything after it, closed or not.
+const HIDING: [&str; 2] = ["noscript", "plaintext"];
 
 /// A small HTML tokenizer over the raw HTML of a text, fed piece by piece in document order. It
 /// follows the browser tokenizer's states for tags, attributes (a quote opens a value only after
 /// `=`), comments (`<!-->`, `<!--->` and `--!>` close one), bogus comments (`<!…>` other than
-/// `<!--`, `<?…>`, and `</` before a non-letter, up to `>`), `noscript` raw text up to its end
-/// tag, and `plaintext`, which never ends. The elements GitHub's tag filter escapes are ordinary
+/// `<!--`, `<?…>`, and `</` before a non-letter, up to `>`). A `noscript` or `plaintext` start
+/// tag leaves it hidden for good. The elements GitHub's tag filter escapes are ordinary
 /// tags here.
 #[derive(Clone, Debug)]
 pub struct HtmlTokenizer {
@@ -611,47 +610,16 @@ fn step(state: State, c: char) -> Result<State, State> {
             '>' => State::Data,
             _ => State::BogusComment,
         },
-        State::RawText(matched) => {
-            let expected = match matched {
-                0 => Some('<'),
-                1 => Some('/'),
-                at => RAW_TEXT.chars().nth(at - 2),
-            };
-            let lower = c.to_ascii_lowercase();
-            if expected == Some(lower) {
-                if matched + 1 == RAW_TEXT.len() + 2 {
-                    State::RawTextEnd
-                } else {
-                    State::RawText(matched + 1)
-                }
-            } else if lower == '<' {
-                State::RawText(1)
-            } else {
-                State::RawText(0)
-            }
-        }
-        State::RawTextEnd => match c {
-            _ if space => State::BeforeAttributeName(TagRead {
-                name: RAW_TEXT.to_owned(),
-                end: true,
-            }),
-            '/' => State::SelfClosingStartTag(TagRead {
-                name: RAW_TEXT.to_owned(),
-                end: true,
-            }),
-            '>' => State::Data,
-            _ => return Err(State::RawText(0)),
-        },
-        State::Plaintext => State::Plaintext,
+        State::Hidden => State::Hidden,
     })
 }
 
-/// The state after a tag's `>`: raw text for a `noscript` start tag, never-ending text for a
-/// `plaintext` one, and data otherwise.
+/// The state after a tag's `>`: hidden for good after a `noscript` or `plaintext` start tag, and
+/// data otherwise.
 fn emit(tag: TagRead) -> State {
-    match (tag.end, tag.name.as_str()) {
-        (false, RAW_TEXT) => State::RawText(0),
-        (false, PLAINTEXT) => State::Plaintext,
-        _ => State::Data,
+    if !tag.end && HIDING.contains(&tag.name.as_str()) {
+        State::Hidden
+    } else {
+        State::Data
     }
 }

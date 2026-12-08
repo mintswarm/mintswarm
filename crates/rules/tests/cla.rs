@@ -1027,6 +1027,12 @@ fn sign_off_lines_that_do_not_count() {
         ),
         ("a math fence", format!("```math\n{V1}\n```")),
         ("display math", format!("$$\n{V1}\n$$")),
+        ("display math after text", format!("Thanks\n$$\n{V1}\n$$")),
+        ("display math before text", format!("$$\n{V1}\n$$\nmore")),
+        (
+            "an open value inside a closed noscript",
+            format!("<noscript>\n<div b=\">\n</noscript>\n\n{V1}"),
+        ),
     ];
     let counted: Vec<(&str, String)> = cases
         .into_iter()
@@ -1074,7 +1080,6 @@ fn the_tokenizer_leaves_its_data_state_only_where_html_hides_text() {
         &["<div x\"y>"],
         &["<div =\"a\">"],
         &["<br/>"],
-        &["<noscript>x</noscript >"],
     ];
     for pieces in data {
         assert!(in_data(pieces), "{pieces:?}");
@@ -1096,6 +1101,7 @@ fn the_tokenizer_leaves_its_data_state_only_where_html_hides_text() {
         &["<script><!--</script>"],
         &["<noscript>"],
         &["<noscript>x</noscrip>"],
+        &["<noscript>x</noscript>"],
         &["<plaintext>"],
         &["<plaintext>x</plaintext>"],
         &["<noscript>", "x"],
