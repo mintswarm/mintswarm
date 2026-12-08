@@ -214,7 +214,7 @@ The built-in catalogue is closed in code. The table lists the built-ins added to
   - Removing a label that is absent writes nothing and raises no event.
   - Adding a label that is present writes nothing when the identity was its last adder, as the subject's timeline `labeled` events show. When another sender added it last, `add_label` removes it and adds it again, so the `labeled` event that a `sender: [keeper]` trigger trusts is raised ([6.8](#68-triggers)).
   - Labels are the keeper's on every subject, because label triggers trust only the senders they name.
-  - `check_label` reads the subject's current labels, not the snapshot.
+  - `check_label` reads the subject's current labels, not the `pr` read at admission.
 - **`set_check_run`** creates or updates the check run named `name` on `pr.head.sha`. Its summary is the rendered text, and its title is a fixed line per state. A second call with the same name, head and state, and an equal summary, writes nothing.
 - **`reopen_pr`** returns `refused` when GitHub refuses the reopen: the branch was force-pushed or deleted while the PR was closed, or the fork is gone.
 - **`approve_workflow_runs`** lists the workflow runs of `pr.head.sha` that wait for approval (`action_required`) and approves each. It returns `none` when none waits.
@@ -732,7 +732,7 @@ If every job's executor returns, every automatic execution reaches completion, f
 
 - **Every input is bound by name at every call site**, under `with`, by one of the binding forms of [Discriminated positions](#discriminated-positions): an artefact reference `<call>:<output>` naming a call site in the same sequence, `$in.<name>` naming a sequence input, `{ provided: <name> }` naming a provider, a binding with a path ([References](#references); planned, `format_template` only), or a template binding. Omitting an optional input is fine.
 - **Providers** are a closed list in code: `issue`, `glossary`, `ancestor_decisions`, `tenets`, `memories`, `corpus_seed`, `memory_index`, `pr_diff`, `pr_delta`, `kept_rounds`, `comment`, `refusal`, `pr` (planned), `previous_run` and `origin_run`.
-- **`pr`** (planned, [#1418](https://github.com/mintswarm/mintswarm/issues/1418)) is the PR's snapshot, of kind `pull_request`, read when the run is admitted, not when the event arrived: a pending event is admitted later and coalesced ([6.8](#68-triggers)), and the run acts on the head as it is then. `pr_diff` is read in the same read, so `pr` and `pr_diff` always describe the same head, and every built-in that binds `pr.head.sha` acts on that head.
+- **`pr`** (planned, [#1418](https://github.com/mintswarm/mintswarm/issues/1418)) is the PR, of kind `pull_request`, as read when the run is admitted, not when the event arrived: a pending event is admitted later and coalesced ([6.8](#68-triggers)), and the run acts on the head as it is then. `pr_diff` is read in the same read, so `pr` and `pr_diff` always describe the same head, and every built-in that binds `pr.head.sha` acts on that head.
 - **No opening run** (planned). A pipeline with a lifecycle `pr` trigger or a PR-subject `comment` trigger ([6.8](#68-triggers)) has no opening run, so `{ provided: origin_run }` in it is a load error.
 - **Cross-run references.** `previous_run` and `origin_run` take `ref: <call path>:<output>`. The call path is relative and is read from the origin pipeline's root: `plan:plan` names the output `plan` of the call site `plan` at the root of the pipeline whose run is the origin.
   - **The origin, at run time.**
@@ -923,11 +923,11 @@ external_pr:                           # planned (#1418)
   | `events` | a list from `created` and `edited` | Absent means `[created]`. |
   | `author` | `{ action: <tracker action> }`, `any`, `pr_author`, or a list of these | `any` is any account that is not a bot. `pr_author` is the PR's author. |
 
-  A comment trigger never matches a comment by the factory's own Apps (the bee and the keeper), so the keeper's keyed comment edits cannot start a run. `{ provided: comment }` is unchanged. A trigger with a `pr` subject also binds `{ provided: pr }`, the PR's snapshot read at admission ([6.5](#65-binding-and-definite-assignment)).
+  A comment trigger never matches a comment by the factory's own Apps (the bee and the keeper), so the keeper's keyed comment edits cannot start a run. `{ provided: comment }` is unchanged. A trigger with a `pr` subject also binds `{ provided: pr }`, the PR as read at admission ([6.5](#65-binding-and-definite-assignment)).
 - **`pr`** with refusal events (`checks_failed`, `conflict` or `changes_requested`) matches a PR whose head is a mintswarm branch. Each refusal kind has its own pipeline.
   - With refusal events, `{ provided: refusal }` is the event's artefact.
   - With refusal events, `{ provided: origin_run, ref: … }` reads an artefact of the opening run ([6.5](#65-binding-and-definite-assignment)).
-  - For every `pr` trigger, refusal or lifecycle, `{ provided: pr }` is the PR's snapshot ([6.5](#65-binding-and-definite-assignment); planned).
+  - For every `pr` trigger, refusal or lifecycle, `{ provided: pr }` is the PR as read at admission ([6.5](#65-binding-and-definite-assignment); planned).
 
   Planned ([#1418](https://github.com/mintswarm/mintswarm/issues/1418)), `pr` gains lifecycle events beside the refusal events:
 

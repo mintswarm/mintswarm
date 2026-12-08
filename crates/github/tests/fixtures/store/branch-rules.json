@@ -1,0 +1,27 @@
+[
+  {
+    "type": "creation",
+    "ruleset_source_type": "Repository",
+    "ruleset_source": "acme/widgets",
+    "ruleset_id": 42
+  },
+  {
+    "type": "pull_request",
+    "parameters": {
+      "required_approving_review_count": 1,
+      "dismiss_stale_reviews_on_push": true,
+      "require_code_owner_review": false,
+      "require_last_push_approval": true,
+      "required_review_thread_resolution": true
+    },
+    "ruleset_source_type": "Repository",
+    "ruleset_source": "acme/widgets",
+    "ruleset_id": 42
+  },
+  {
+    "type": "required_signatures",
+    "ruleset_source_type": "Organization",
+    "ruleset_source": "acme",
+    "ruleset_id": 77
+  }
+]

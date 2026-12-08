@@ -2049,7 +2049,8 @@ fn check_gates(gates: Option<&Map<String, Value>>, path: &Path) -> Result<Gates,
     if let Some(report) = gates.get("report") {
         check_report_at(report, &path.key("report"))?;
     }
-    let formatters = check_formatters(gates.get("format"), &path.key("format"), &checked)?;
+    let gate_names: Vec<&str> = checked.iter().map(|gate| gate.name.as_str()).collect();
+    let formatters = check_formatters(gates.get("format"), &path.key("format"), Some(&gate_names))?;
     let summary = match gates.get("summary") {
         None | Some(Value::Null) => GatesSummary::Off,
         Some(Value::String(value)) if value == "off" => GatesSummary::Off,
@@ -2114,12 +2115,31 @@ fn check_crate_inputs(
     Ok(inputs)
 }
 
-/// `pipeline.gates.format`, absent or null reading as empty, each entry naming a
-/// `pipeline.gates.run` entry.
+/// `pipeline.gates.format` of the document `document` alone, checked as the full load checks its
+/// entries except that the `gate` of an entry is not matched against `pipeline.gates.run`, which
+/// is not read: the root must be a mapping, a `pipeline` or `pipeline.gates` that is present and
+/// not null must be a mapping, and an absent or null `pipeline`, `pipeline.gates` or
+/// `pipeline.gates.format` reads as no formatters.
+pub(crate) fn check_format_section(document: &Value) -> Result<Vec<Formatter>, Error> {
+    let root = Path::root();
+    let mut parent = mapping(document, &root)?;
+    let mut path = root;
+    for key in ["pipeline", "gates"] {
+        path = path.key(key);
+        parent = match parent.get(key) {
+            None | Some(Value::Null) => return Ok(Vec::new()),
+            Some(value) => mapping(value, &path)?,
+        };
+    }
+    check_formatters(parent.get("format"), &path.key("format"), None)
+}
+
+/// `pipeline.gates.format`, absent or null reading as empty, each entry naming one of `gates`,
+/// the `pipeline.gates.run` names, when they are given.
 fn check_formatters(
     value: Option<&Value>,
     path: &Path,
-    run: &[RunGate],
+    gates: Option<&[&str]>,
 ) -> Result<Vec<Formatter>, Error> {
     let entries = match value {
         None | Some(Value::Null) => return Ok(Vec::new()),
@@ -2131,10 +2151,9 @@ fn check_formatters(
             ));
         }
     };
-    let gates: Vec<&str> = run.iter().map(|gate| gate.name.as_str()).collect();
     let mut formatters: Vec<Formatter> = Vec::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
-        let formatter = check_formatter(entry, path, index, &formatters, &gates)?;
+        let formatter = check_formatter(entry, path, index, &formatters, gates)?;
         formatters.push(formatter);
     }
     Ok(formatters)
@@ -2145,7 +2164,7 @@ fn check_formatter(
     list: &Path,
     index: usize,
     earlier: &[Formatter],
-    gates: &[&str],
+    gates: Option<&[&str]>,
 ) -> Result<Formatter, Error> {
     let path = &list.index(index);
     let map = mapping(entry, path)?;
@@ -2184,7 +2203,7 @@ fn check_formatter(
 
     let gate_path = path.key("gate");
     let gate = string(required("gate")?, &gate_path)?.to_owned();
-    if !gates.contains(&gate.as_str()) {
+    if gates.is_some_and(|gates| !gates.contains(&gate.as_str())) {
         return Err(Error::schema(
             &gate_path,
             format!("formatter {name} names gate {gate}, which is no pipeline.gates.run entry"),

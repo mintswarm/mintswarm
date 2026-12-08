@@ -38,12 +38,13 @@ terms:
 
   - term: "stage"
     definition: >-
-      One step of the pipeline, run by a job with its own agent and instructions: analyse,
-      design, decompose, plan, assess, assess-decomposition, implement, address, gates, review
-      and landing.
+      A composite action of a pipeline: a sequence of call sites with its own inputs, outputs
+      and outcomes, named in the pipeline definitions, such as analyse, design, plan or
+      implement in the pipeline pack, whose exits return an outcome to the call site that
+      entered it.
     kind: "project"
-    see: ["job", "work item"]
-    refs: [".mintswarm/stages.md"]
+    see: ["call site", "job", "work item", "fragment"]
+    refs: ["docs/architecture/pipelines.md#documents-and-names"]
 
   - term: "job"
     definition: >-
@@ -356,13 +357,13 @@ terms:
 
   - term: "fragment"
     definition: >-
-      A piece of stage instructions shared by several stages, kept in
-      .mintswarm/stages/fragments/<name>.md. A stage lists the fragments it uses in its
-      includes: front matter, and the renderer splices each one into the stage's agent.
+      An instruction file that an agent or an agent action references by path, in the project's
+      definitions or pack-qualified from a pinned pack, such as the instructions of a stage's
+      agent; fragments only append, the agent's first and then the action's.
     kind: "project"
-    see: ["stage", "glossary"]
+    see: ["stage", "pack", "glossary"]
     not: ["part"]
-    refs: [".mintswarm/stages/README.md"]
+    refs: [".mintswarm/stages/README.md", "docs/architecture/pipelines.md#references"]
 
   - term: "command"
     definition: >-
@@ -524,14 +525,15 @@ terms:
 
   - term: "artefact kind"
     definition: >-
-      The closed kind of a document the pipeline writes for a work item: one value of the
-      ArtefactKind enum in the runner/v1 protos, either approvable (analysis, design, plan,
-      decomposition) or evidence (assessment, handoff, address, gates, review, landing, and
-      decision, which holds a decision record).
+      The kind of a document a pipeline writes for a work item: a built-in kind, declared in the
+      runner/v1 protos and read by code, or a custom kind, markdown or HTML that a pipeline
+      document's artefacts key defines with a frontmatter schema, a template and instructions,
+      which is checked and bound by digest and never routed or decided on; only format_template
+      reads its data, by path, to render it.
     kind: "project"
     see: ["assessment", "decision record", "stage"]
     not: ["selection"]
-    refs: ["api/proto/mintswarm/runner/v1", ".mintswarm/stages.md"]
+    refs: ["api/proto/mintswarm/runner/v1", "docs/architecture/pipelines.md#documents-and-names"]
     symbols: ["ArtefactKind"]
 
   - term: "service job"
@@ -1076,3 +1078,65 @@ terms:
     see: ["approval package", "binding list", "keeper"]
     not: ["decision record"]
     refs: ["crates/rules/src/render/decision.rs"]
+
+  - term: "call site"
+    definition: >-
+      One use of an action inside a sequence of a pipeline definition, which binds its inputs,
+      overrides its outcome routing and status handlers, and may carry rounds, timeouts and a
+      name of its own.
+    kind: "project"
+    see: ["stage", "call path"]
+    refs: ["docs/architecture/pipelines.md#discriminated-positions"]
+
+  - term: "call path"
+    definition: >-
+      A call site's address: the names of its enclosing call sites joined by slashes from a
+      root, absolute when it starts with the pipeline name.
+    kind: "project"
+    see: ["call site"]
+    refs: ["docs/architecture/pipelines.md#references"]
+
+  - term: "ruleset"
+    definition: >-
+      A named set of rules on a GitHub repository or organisation that applies to the branches
+      or tags its ref-name conditions match, and that only its bypass actors may bypass.
+    kind: "domain"
+    see: ["bypass actor"]
+    refs: ["https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets"]
+
+  - term: "bypass actor"
+    definition: >-
+      An App, team, role or deploy key that a ruleset lets bypass its rules, either always or
+      only by merging pull requests.
+    kind: "domain"
+    see: ["ruleset"]
+    refs: ["https://docs.github.com/en/rest/repos/rules#create-a-repository-ruleset"]
+
+  - term: "orphan branch"
+    definition: >-
+      A branch whose first commit has no parents, so it shares no history with the repository's
+      other branches.
+    kind: "domain"
+    see: ["settings branch", "memory store"]
+
+  - term: "memory change branch"
+    definition: >-
+      A branch under mintswarm-memory-change/ that carries one change proposed to the memory
+      store, written only by the bee and merged into the store's branch through a PR by the
+      keeper.
+    kind: "project"
+    see: ["memory store", "bee"]
+    refs: ["crates/runner/src/memory/save.rs"]
+
+  - term: "role config"
+    aliases: ["App config"]
+    definition: >-
+      The JSON file of one GitHub App role (bee, keeper or envoy) holding the App's public
+      identifiers, app_id, slug and client_id, plus, for a role with a private key, where that
+      key is kept. It holds no secret, and an environment variable per role can name it in place
+      of its default path under ~/.config/mintswarm/.
+    kind: "project"
+    see: ["bee", "keeper", "envoy"]
+    not: ["profile"]
+    refs: [".mintswarm/dogfood/github/README.md#roles"]
+    symbols: ["AppConfig"]

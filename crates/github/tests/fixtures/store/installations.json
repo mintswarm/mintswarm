@@ -1,0 +1,46 @@
+{
+  "total_count": 2,
+  "installations": [
+    {
+      "id": 9001,
+      "account": { "login": "acme", "id": 1, "type": "Organization" },
+      "repository_selection": "selected",
+      "access_tokens_url": "https://api.github.com/app/installations/9001/access_tokens",
+      "repositories_url": "https://api.github.com/installation/repositories",
+      "html_url": "https://github.com/organizations/acme/settings/installations/9001",
+      "app_id": 3003,
+      "app_slug": "acme-envoy",
+      "target_id": 1,
+      "target_type": "Organization",
+      "permissions": {
+        "administration": "write",
+        "metadata": "read",
+        "contents": "write"
+      },
+      "events": [],
+      "created_at": "2026-12-01T10:00:00Z",
+      "updated_at": "2026-12-01T10:00:00Z",
+      "single_file_name": null
+    },
+    {
+      "id": 9002,
+      "account": { "login": "acme", "id": 1, "type": "Organization" },
+      "repository_selection": "all",
+      "access_tokens_url": "https://api.github.com/app/installations/9002/access_tokens",
+      "repositories_url": "https://api.github.com/installation/repositories",
+      "html_url": "https://github.com/organizations/acme/settings/installations/9002",
+      "app_id": 3001,
+      "app_slug": "acme-bee",
+      "target_id": 1,
+      "target_type": "Organization",
+      "permissions": {
+        "issues": "write",
+        "metadata": "read"
+      },
+      "events": ["issues"],
+      "created_at": "2026-12-01T10:00:00Z",
+      "updated_at": "2026-12-01T10:00:00Z",
+      "single_file_name": null
+    }
+  ]
+}

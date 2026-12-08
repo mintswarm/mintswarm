@@ -5,7 +5,8 @@
 //! from it. Also `trust.yaml`, the actions of `settings.yaml` and the repository settings
 //! documents, which name App roles, and the slug-to-role pairs of the transitional split; and
 //! the per-repository view, with the tracker's mapping and the record's kind, and the typed
-//! mapping sections in both state forms.
+//! mapping sections in both state forms. Also `load_formatters`, which reads only the document
+//! that homes `pipeline.gates.format`, at the definitions location.
 
 #![cfg(test)]
 
@@ -19,8 +20,9 @@ use mintswarm_config::{
     Action, Document, DocumentKind, HomeError, IntakeTrust, LocationKind, LocationReader,
     MappingDocument, People, Pins, ProjectConfig, ProjectConfigError, RECORD_HOMES,
     REQUIRED_OPTIONS, RepoConfig, RoleActionTable, SINGLE_FILES, STAGE_FILES, STAGES_FILE,
-    TENETS_FILE, TrackerMapping, TrustPermission, UnmappedApp, leaf_paths, load_project_config,
-    load_project_setup, load_repo_config, load_tracker_mapping, normalise, parse_yaml, split,
+    TENETS_FILE, TrackerMapping, TrustPermission, UnmappedApp, leaf_paths, load_formatters,
+    load_project_config, load_project_setup, load_repo_config, load_tracker_mapping, normalise,
+    parse_yaml, split,
 };
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::RepoReadError;
@@ -1938,4 +1940,139 @@ fn both_state_forms_give_the_same_options() {
     }
     assert_eq!(flat.source, sectioned.source);
     assert_eq!(flat.status, sectioned.status);
+}
+
+/// The unknown key the formatter-only read leaves unread, under `pipeline`.
+const UNKNOWN_BLOCK: &str = "no-such-block";
+
+/// The formatters of `one_repo`'s repository `a`, read by `load_formatters` at the definitions
+/// pin.
+fn formatters_of(
+    reader: &FakeReader,
+    project: &ProjectRecord,
+) -> Result<Vec<mintswarm_config::Formatter>, ProjectConfigError> {
+    block_on(load_formatters(
+        reader,
+        project,
+        &RevId(DEFINITIONS_PIN.to_owned()),
+        &repo_key("a"),
+    ))
+}
+
+/// `value` with `pipeline.no-such-block: { x: 1 }`, as YAML text.
+fn with_unknown_block(mut value: Value) -> String {
+    value
+        .as_object_mut()
+        .expect("a mapping")
+        .entry("pipeline")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .expect("a pipeline mapping")
+        .insert(UNKNOWN_BLOCK.to_owned(), json!({"x": 1}));
+    serde_json::to_string_pretty(&value).expect("a JSON value serialises")
+}
+
+/// Asserts that `load_formatters` read nothing at the settings location: no settings document
+/// by name, and no path outside `.mintswarm/`, where `one_repo` keeps its definitions.
+fn assert_settings_unread(reader: &FakeReader) {
+    for name in [
+        "settings.yaml",
+        "trust.yaml",
+        "mappings/default.yaml",
+        "repository-settings/a.yaml",
+    ] {
+        assert_eq!(reader.reads_of(name), 0, "{name} was read");
+    }
+    let reads = reader.reads.lock().expect("the read counts");
+    for path in reads.keys() {
+        assert!(path.starts_with(".mintswarm/"), "{path} was read");
+    }
+}
+
+#[test]
+fn formatters_of_a_transitional_config_skip_an_unknown_key() {
+    let project = one_repo();
+    let text = with_unknown_block(parse_yaml(CONFIG_YAML).expect("the config is YAML"));
+    let mut reader = FakeReader::default();
+    reader.put(project.definitions(), DEFINITIONS_PIN, "config.yaml", &text);
+    let expected = load_repo_config(CONFIG_YAML)
+        .expect("the snapshot loads")
+        .formatters()
+        .to_vec();
+    assert!(!expected.is_empty());
+    assert_eq!(
+        formatters_of(&reader, &project).expect("the formatters load"),
+        expected
+    );
+    assert_settings_unread(&reader);
+    reader.put(project.settings(), SETTINGS_PIN, "config.yaml", &text);
+    let error = load(&reader, &project).expect_err("the full load refuses the unknown key");
+    let (document, path, _) = document_error(&error);
+    assert_eq!(document, "config.yaml");
+    assert_eq!(path, format!("pipeline.{UNKNOWN_BLOCK}"));
+}
+
+#[test]
+fn formatters_come_from_the_repository_document() {
+    let project = one_repo();
+    let format = json!({"pipeline": {"gates": {"format": [{
+        "name": "upper",
+        "command": "upper",
+        "paths": ["**/*.fmt"],
+        "gate": "no-such-gate",
+    }]}}});
+    let mut repository = parse_yaml(REPOSITORY).expect("YAML");
+    repository
+        .as_object_mut()
+        .expect("a mapping")
+        .extend(format.as_object().expect("a mapping").clone());
+    let plain = serde_json::to_string_pretty(&repository).expect("a JSON value serialises");
+    let reader = documents(&project, &[("a", &plain)], SETTINGS);
+    let formatters = formatters_of(&reader, &project).expect("the formatters load");
+    assert_eq!(formatters.len(), 1);
+    assert_eq!(formatters[0].name, "upper");
+    assert_settings_unread(&reader);
+
+    let unknown = with_unknown_block(repository);
+    let reader = documents(&project, &[("a", &unknown)], SETTINGS);
+    let formatters = formatters_of(&reader, &project).expect("the unknown key is not read");
+    assert_eq!(formatters.len(), 1);
+    assert_settings_unread(&reader);
+    let error = load(&reader, &project).expect_err("the full load refuses the unknown key");
+    let (document, path, _) = document_error(&error);
+    assert_eq!(document, "repositories/a.yaml");
+    assert_eq!(path, format!("pipeline.{UNKNOWN_BLOCK}"));
+}
+
+#[test]
+fn formatters_need_the_repository_document_beside_definitions() {
+    let project = one_repo();
+    let reader = documents(&project, &[], SETTINGS);
+    let error = formatters_of(&reader, &project).expect_err("the repository document is missing");
+    assert_eq!(
+        error,
+        ProjectConfigError::Missing {
+            document: "repositories/a.yaml".to_owned(),
+            kind: LocationKind::Definitions,
+            path: ".mintswarm/repositories/a.yaml".to_owned(),
+        }
+    );
+    assert_settings_unread(&reader);
+}
+
+#[test]
+fn formatters_without_a_definitions_document_are_missing_definitions() {
+    let project = one_repo();
+    let mut reader = FakeReader::default();
+    reader.put(project.settings(), SETTINGS_PIN, "settings.yaml", SETTINGS);
+    let error = formatters_of(&reader, &project).expect_err("no definitions document");
+    assert_eq!(
+        error,
+        ProjectConfigError::Missing {
+            document: DocumentKind::Definitions.template().to_owned(),
+            kind: LocationKind::Definitions,
+            path: ".mintswarm/definitions.yaml".to_owned(),
+        }
+    );
+    assert_settings_unread(&reader);
 }

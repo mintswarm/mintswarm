@@ -1595,6 +1595,7 @@ dependencies = [
  "mintswarm-config",
  "mintswarm-domain",
  "mintswarm-glossary",
+ "pulldown-cmark",
  "regex",
  "serde",
  "serde_json",
