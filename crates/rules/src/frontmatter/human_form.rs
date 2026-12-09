@@ -278,9 +278,9 @@
 //! ```
 //!
 //! A `decomposition_data` is one bullet per child, then the related items. A bullet adds
-//! `; components: <a, b>`, `; after: `<key>`, `<key>``, `; waits on issues <12, 14>` and `; is
-//! issue <7>` only when each holds something; the issue numbers are plain, never `#N`, so the
-//! form makes no cross-reference. With no children, the first paragraph is `**Children:** None.`:
+//! `; components: <a, b>`, then `; after: ` and the sibling keys, each a code span, joined by
+//! `, `, then `; waits on issues <12, 14>` and `; is issue <7>`, each only when it holds
+//! something; the issue numbers are plain, never `#N`, so the form makes no cross-reference. With no children, the first paragraph is `**Children:** None.`:
 //!
 //! ```text
 //! **Children:**
