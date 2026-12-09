@@ -196,6 +196,19 @@ enum ArtefactKind {
     (artefact_data) = "mintswarm.runner.v1.AssumptionsData",
     (artefact_data_only) = true
   ];
+  // An agent's request for access it lacks: the access, what it is for and
+  // why. Code consumes it; it is not the runner's `CredentialRequest`.
+  ARTEFACT_KIND_ACCESS_REQUEST = 17 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.AccessRequestData",
+    (artefact_data_only) = true
+  ];
+  // One gate round's report: its verdict, its counts and each gate's outcome.
+  ARTEFACT_KIND_GATE_REPORT = 18 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.GateReportData",
+    (artefact_data_only) = true
+  ];
 }
 
 // What a decomposition child becomes when it is filed.
@@ -660,4 +673,71 @@ message ResultData {
   optional string outcome = 2 [(string_rule) = STRING_RULE_LINE];
   // The artefacts the action returns, each by kind and output name.
   repeated ResultArtefact artefacts = 3;
+}
+
+// The data of an `access_request`: an agent's request for access it lacks,
+// which code consumes. It is not the runner's credential fetch
+// (`CredentialRequest` in `connect.proto`), and shares no field with it.
+message AccessRequestData {
+  // The access asked for, for example a scope on a repository.
+  string access = 1 [(string_rule) = STRING_RULE_LINE];
+  // What the access is for.
+  string purpose = 2 [(string_rule) = STRING_RULE_LINE];
+  // Why the agent needs it.
+  string reason = 3 [(string_rule) = STRING_RULE_TEXT];
+}
+
+// How a gate round ended.
+enum GateReportVerdict {
+  // Not set; never written.
+  GATE_REPORT_VERDICT_UNSPECIFIED = 0;
+  // Every gate that ran passed.
+  GATE_REPORT_VERDICT_PASSED = 1;
+  // At least one gate failed.
+  GATE_REPORT_VERDICT_FAILED = 2;
+}
+
+// How one gate of a round ended.
+enum GateReportStatus {
+  // Not set; never written.
+  GATE_REPORT_STATUS_UNSPECIFIED = 0;
+  // The gate passed.
+  GATE_REPORT_STATUS_PASSED = 1;
+  // The gate failed.
+  GATE_REPORT_STATUS_FAILED = 2;
+  // The gate did not run.
+  GATE_REPORT_STATUS_SKIPPED = 3;
+}
+
+// One gate's outcome in a gate round.
+message GateReportEntry {
+  // The gate's name.
+  string name = 1 [(string_rule) = STRING_RULE_LINE];
+  // How the gate ended.
+  GateReportStatus status = 2;
+  // A one-line note on the outcome, for example why the gate was skipped.
+  optional string message = 3 [(string_rule) = STRING_RULE_LINE];
+  // The gate's output; left out when it wrote none.
+  optional string output = 4 [(string_rule) = STRING_RULE_TEXT];
+}
+
+// The data of a `gate_report`: one gate round, its verdict, its counts and
+// each gate's outcome. An absent `gates` list reads as empty.
+message GateReportData {
+  option (never_null) = true;
+
+  // The round, counted from 1.
+  uint32 round = 1;
+  // The commit the gates ran at.
+  string commit = 2 [(string_rule) = STRING_RULE_LINE];
+  // How the round ended.
+  GateReportVerdict verdict = 3;
+  // How many gates passed.
+  uint32 passed = 4;
+  // How many gates failed.
+  uint32 failed = 5;
+  // How many gates were skipped.
+  uint32 skipped = 6;
+  // Each gate's outcome, in the order the gates ran.
+  repeated GateReportEntry gates = 7;
 }

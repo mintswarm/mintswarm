@@ -1,0 +1,23 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "access": {
+      "pattern": "^[^\\n]+$",
+      "type": "string"
+    },
+    "purpose": {
+      "pattern": "^[^\\n]+$",
+      "type": "string"
+    },
+    "reason": {
+      "minLength": 1,
+      "type": "string"
+    }
+  },
+  "required": [
+    "access",
+    "purpose",
+    "reason"
+  ],
+  "type": "object"
+}
