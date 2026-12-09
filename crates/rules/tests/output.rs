@@ -135,6 +135,36 @@ pr_title: \"feat(domain): a parser\"\nverification: []\n---\n# Handoff: a parser
     assert_eq!(record["questions"][0]["kind"], "recommended");
 }
 
+/// The kinds a stage may return, the kinds that are not data-only, as the savers list them.
+fn stage_kinds() -> String {
+    ArtefactKind::ALL
+        .into_iter()
+        .filter(|kind| !kind.is_data_only())
+        .map(ArtefactKind::as_str)
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+#[test]
+fn a_data_only_artefact_is_refused_listing_the_kinds_a_stage_returns() {
+    let reply = reply_of(&DOCUMENT.replace("artefact: review", "artefact: result"));
+    let fault = capture(&reply, 1, PATH).expect_err("a result is refused");
+    assert_eq!(fault.rule, "rule 5");
+    assert!(fault.fault.contains("a result document"), "{}", fault.fault);
+    let kinds = stage_kinds();
+    assert!(
+        fault.fault.ends_with(&format!("one of {kinds}")),
+        "{}",
+        fault.fault
+    );
+    let listed = EXPECTED_RULE
+        .lines()
+        .find_map(|line| line.split_once("closed ArtefactKind set: "))
+        .map(|(_, list)| list)
+        .expect("the artefact line lists the kinds");
+    assert_eq!(listed, kinds);
+}
+
 #[test]
 fn each_refusal_names_its_rule() {
     let doc = DOCUMENT;
@@ -161,6 +191,10 @@ fn each_refusal_names_its_rule() {
         (
             "rule 5",
             reply_of(&doc.replace("artefact: review", "artefact: decision")),
+        ),
+        (
+            "rule 5",
+            reply_of(&doc.replace("artefact: review", "artefact: result")),
         ),
         ("rule 5", reply_of(&doc.replace("artefact: review\n", ""))),
         (
