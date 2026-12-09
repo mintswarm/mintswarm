@@ -188,12 +188,10 @@ export async function listen(options: Options, dependencies: Dependencies): Prom
     while (!stop.signal.aborted) {
       if (dependencies.readRunner !== undefined) {
         const reading = await untilEnded(
-          dependencies.readRunner().catch(
-            (error: unknown): RunnerReading => ({
-              ok: false,
-              message: error instanceof Error ? error.message : String(error),
-            }),
-          ),
+          dependencies.readRunner().catch((error: unknown): RunnerReading => ({
+            ok: false,
+            message: error instanceof Error ? error.message : String(error),
+          })),
           stop.signal,
         );
         if (reading === undefined || ended()) {

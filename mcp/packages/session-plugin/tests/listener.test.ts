@@ -378,7 +378,9 @@ const RUNNER: StatusResponseJson = {
   runnerVersion: "9.9.9",
   planeConnection: "PLANE_CONNECTION_STATE_CONNECTED",
 };
-const FACTS: ProjectFactsResponseJson = { repositories: [{ repoKey: "main", ownerName: "o/n", workBranch: "trunk" }] };
+const FACTS: ProjectFactsResponseJson = {
+  repositories: [{ repoKey: "main", ownerName: "o/n", workBranch: "trunk" }],
+};
 const good = (): RunnerReading => ({ ok: true, runner: RUNNER, facts: FACTS });
 const down = (): RunnerReading => ({ ok: false, message: "the runner is not running: ENOENT" });
 
@@ -411,10 +413,14 @@ describe("listen with a runner reading", () => {
   });
 
   it("writes the runner's state before waiting when only the facts failed", async () => {
-    const harness = run([{ end: "silence" }], {}, {
-      readRunner: () =>
-        Promise.resolve({ ok: false, runner: RUNNER, message: "the runner is not connected" }),
-    });
+    const harness = run(
+      [{ end: "silence" }],
+      {},
+      {
+        readRunner: () =>
+          Promise.resolve({ ok: false, runner: RUNNER, message: "the runner is not connected" }),
+      },
+    );
     await vi.advanceTimersByTimeAsync(10);
     await harness.stop();
     expect(harness.lines).toEqual([
@@ -470,9 +476,13 @@ describe("listen with a runner reading", () => {
 
   it("stops on a stop code after a good reading", async () => {
     const runner = reading(0);
-    const harness = run([{ end: new ConnectError("refused", Code.PermissionDenied) }], {}, {
-      readRunner: runner.read,
-    });
+    const harness = run(
+      [{ end: new ConnectError("refused", Code.PermissionDenied) }],
+      {},
+      {
+        readRunner: runner.read,
+      },
+    );
     await vi.advanceTimersByTimeAsync(10);
     await expect(harness.result).resolves.toBe(1);
     expect(harness.lines.at(-1)).toEqual({
@@ -485,10 +495,14 @@ describe("listen with a runner reading", () => {
   it("exits 0 while waiting when the parent is gone", async () => {
     let gone = false;
     const runner = reading(Number.POSITIVE_INFINITY);
-    const harness = run([{ end: "silence" }], {}, {
-      readRunner: runner.read,
-      parentGone: () => gone,
-    });
+    const harness = run(
+      [{ end: "silence" }],
+      {},
+      {
+        readRunner: runner.read,
+        parentGone: () => gone,
+      },
+    );
     await vi.advanceTimersByTimeAsync(14_000);
     gone = true;
     await vi.advanceTimersByTimeAsync(1_000);
@@ -501,9 +515,13 @@ describe("listen with a runner reading", () => {
     await vi.advanceTimersByTimeAsync(10);
     await expect(waiting.stop()).resolves.toBe(0);
 
-    const hanging = run([{ end: "silence" }], {}, {
-      readRunner: () => new Promise<RunnerReading>(() => undefined),
-    });
+    const hanging = run(
+      [{ end: "silence" }],
+      {},
+      {
+        readRunner: () => new Promise<RunnerReading>(() => undefined),
+      },
+    );
     await vi.advanceTimersByTimeAsync(10);
     await expect(hanging.stop()).resolves.toBe(0);
     expect(hanging.lines).toEqual([]);

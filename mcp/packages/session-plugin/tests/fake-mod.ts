@@ -13,9 +13,18 @@ import type {
   StartEvent,
   SubmitAnswer,
   Timer,
-  ToolAnswer,
   WatchEventJson,
 } from "../hooks/api";
+
+/** The runner line the fake listener writes first by default. */
+export const RUNNER_LINE = {
+  runner: { runnerVersion: "0.9.0-test", planeConnection: "PLANE_CONNECTION_STATE_CONNECTED" },
+} as const satisfies ListenerLine;
+
+/** The facts line the fake listener writes after the runner line by default. */
+export const FACTS_LINE = {
+  facts: { repositories: [{ repoKey: "main", ownerName: "example/project", workBranch: "trunk" }] },
+} as const satisfies ListenerLine;
 
 /** Lets every queued promise callback run. */
 export async function flush(): Promise<void> {
@@ -98,14 +107,11 @@ export class FakeHost implements Host {
   readonly held: Promise<void>[] = [];
   /** The paths `exists` was asked about. */
   readonly checked: string[] = [];
-  /** Answers `project_facts`; a function is asked on each call. */
-  facts: ToolAnswer | (() => ToolAnswer) = {
-    ok: true,
-    text: JSON.stringify({
-      repositories: [{ repo_key: "main", owner_name: "example/project", work_branch: "trunk" }],
-    }),
-  };
-  runner: ToolAnswer = { ok: false, error: "the runner daemon is not running" };
+  /**
+   * The lines each new fake child writes before any the test writes, as the listener does once
+   * it has read the runner: by default a runner line and a facts line.
+   */
+  opening: ListenerLine[] = [RUNNER_LINE, FACTS_LINE];
   /** The answers `submit` gives, in turn; once used up, every submission is delivered. */
   readonly answers: SubmitAnswer[] = [];
   versionText = "2.1.340";
@@ -113,8 +119,14 @@ export class FakeHost implements Host {
   openError: Error | undefined;
   /** A host member that throws a TypeError, as on a Claude Code that lacks the call. */
   missing: keyof Host | undefined;
-  /** Called on each open; the default gives a plain fake child. */
-  onOpen: (argv: readonly string[]) => FakeChild = (argv) => new FakeChild(argv);
+  /** Called on each open; the default gives a fake child that writes the opening lines. */
+  onOpen: (argv: readonly string[]) => FakeChild = (argv) => {
+    const child = new FakeChild(argv);
+    for (const line of this.opening) {
+      child.line(line);
+    }
+    return child;
+  };
   private timers: FakeTimer[] = [];
 
   private use(name: keyof Host): void {
@@ -206,15 +218,6 @@ export class FakeHost implements Host {
     return Promise.resolve(child);
   }
 
-  callTool(tool: "project_facts" | "runner_status"): Promise<ToolAnswer> {
-    this.use("callTool");
-    this.calls.push(`callTool:${tool}`);
-    if (tool === "runner_status") {
-      return Promise.resolve(this.runner);
-    }
-    return Promise.resolve(typeof this.facts === "function" ? this.facts() : this.facts);
-  }
-
   toast(text: string): void {
     this.use("toast");
     this.toasts.push(text);
@@ -264,7 +267,6 @@ export class FakeEngine {
     userConfig: { plane_watch_url: { default: "http://127.0.0.1:9999" } },
   });
   registerError: Error | undefined;
-  readonly servers: string[] = [];
   readonly registered: string[] = [];
   private readonly handles = new Map<string, Child>();
 
@@ -321,15 +323,6 @@ export class FakeEngine {
           return { stream: chunk.kind, text: chunk.text };
         },
         close: (handle) => this.handles.get(handle.token)?.close() ?? Promise.resolve(),
-      },
-      mcp: {
-        call: async ({ server, tool }) => {
-          this.servers.push(server);
-          const answer = await host.callTool(tool as "project_facts" | "runner_status");
-          return answer.ok
-            ? { content: [{ type: "text", text: answer.text }] }
-            : { content: [{ type: "text", text: answer.error }], isError: true };
-        },
       },
       command: {
         register: ({ name }) => {

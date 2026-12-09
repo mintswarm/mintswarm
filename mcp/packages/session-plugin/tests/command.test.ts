@@ -1,16 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { COMMAND, fromPerson, parse, statusText } from "../hooks/command";
+import { COMMAND, fromPerson, parse, runnerText, statusText } from "../hooks/command";
 import { emptyEntry, readEntry } from "../hooks/entry";
-import {
-  DEFAULT_PLANE,
-  chunkOf,
-  planeUrl,
-  register,
-  serverName,
-  submitAnswer,
-  toolAnswer,
-} from "../hooks/session";
-import { FakeEngine, FakeHost, flush } from "./fake-mod";
+import { DEFAULT_PLANE, chunkOf, planeUrl, register, submitAnswer } from "../hooks/session";
+import { FakeEngine, FakeHost, RUNNER_LINE, flush } from "./fake-mod";
 
 const KEY = "session/session-a";
 
@@ -94,7 +86,7 @@ describe("person-only", () => {
 
 describe("the status", () => {
   it("shows the settings, the listener, the cursor's age, the pending batch, lastError and the runner", async () => {
-    const { hooks, host } = await started((engine) => {
+    const { hooks } = await started((engine) => {
       engine.host.store.set(KEY, {
         ...emptyEntry(engine.host.time),
         prompts: true,
@@ -108,46 +100,62 @@ describe("the status", () => {
       });
       engine.host.answers.push({ dropped: "busy" });
     });
-    host.runner = { ok: true, text: '{"plane_connection":"CONNECTED"}' };
     const text = (await hooks.command({ args: "", origin: { kind: "sdk" } })).text;
     expect(text).toContain("toasts: off; prompts: on");
     expect(text).toContain("listener: starting");
     expect(text).toMatch(/cursor: stored \d+ s ago/);
     expect(text).toContain("pending prompt lines: 2");
     expect(text).toContain("last error: the listener is reconnecting");
-    expect(text).toContain('runner: {"plane_connection":"CONNECTED"}');
+    expect(text).toContain("runner: version 0.9.0-test, connected to the plane (0 s ago)");
   });
 
-  it("says when the runner's state cannot be read", async () => {
+  it("says when no runner line has come", async () => {
     const { hooks } = await started();
     const text = (await hooks.command({ args: "" })).text;
-    expect(text).toContain("runner: unavailable (the runner daemon is not running)");
+    expect(text).toContain("runner: no runner line yet");
     expect(text).toContain("listener: off");
     expect(text).toContain("cursor: none");
   });
 
-  it("formats the report with every field", () => {
-    const text = statusText(
-      { entry: { ...emptyEntry(0), toasts: true }, status: "connected", cursorAgeMs: 3 * 3600_000 },
-      "stopped",
+  it("shows the runner in each of its three forms", () => {
+    expect(runnerText(undefined, undefined)).toBe("no runner line yet");
+    expect(runnerText({ kind: "state", state: RUNNER_LINE.runner }, 4000)).toBe(
+      "version 0.9.0-test, connected to the plane (4 s ago)",
     );
+    expect(
+      runnerText(
+        { kind: "state", state: { planeConnection: "PLANE_CONNECTION_STATE_DISCONNECTED" } },
+        0,
+      ),
+    ).toBe("version unknown, not connected to the plane (0 s ago)");
+    expect(
+      runnerText({ kind: "waiting", message: "the runner is not running: ENOENT" }, 180_000),
+    ).toBe("unreachable: the runner is not running: ENOENT (3 min ago)");
+  });
+
+  it("formats the report with every field", () => {
+    const text = statusText({
+      entry: { ...emptyEntry(0), toasts: true },
+      status: "connected",
+      cursorAgeMs: 3 * 3600_000,
+    });
     expect(text.split("\n")).toHaveLength(7);
     expect(text).toContain("stored 3 h ago");
   });
 });
 
 describe("the wiring", () => {
-  it("calls the session MCP by the plugin's own name, and opens the repository's listener on the manifest's URL", async () => {
-    const { hooks, engine, host } = await started();
+  it("opens the repository's listener on its root and the manifest's URL", async () => {
+    const { hooks, host } = await started();
     await hooks.command({ args: "prompts on" });
-    expect(engine.servers).toEqual(["plugin:mintswarm-session-check:mintswarm-session"]);
     expect(host.child().argv).toEqual([
       "node",
       "/repo/build/mcp/session-plugin/listener.mjs",
+      "--root",
+      "/repo",
       "--plane",
       "http://127.0.0.1:9999",
     ]);
-    expect(serverName("mintswarm-session")).toBe("plugin:mintswarm-session:mintswarm-session");
     expect(host.checked).toEqual(["/repo/build/mcp/session-plugin/listener.mjs"]);
   });
 
@@ -197,20 +205,7 @@ describe("adapting the mod API's answers", () => {
     expect(chunkOf({ exitCode: 0 })).toEqual({ kind: "end", code: 0 });
   });
 
-  it("reads tool answers and prompt answers", () => {
-    expect(
-      toolAnswer({
-        content: [
-          { type: "text", text: "a" },
-          { type: "text", text: "b" },
-        ],
-      }),
-    ).toEqual({ ok: true, text: "a\nb" });
-    expect(toolAnswer({ content: [{ type: "text", text: "down" }], isError: true })).toEqual({
-      ok: false,
-      error: "down",
-    });
-    expect(toolAnswer("plain")).toEqual({ ok: true, text: "plain" });
+  it("reads prompt answers", () => {
     expect(submitAnswer({ drop: "over the cap" })).toEqual({ dropped: "over the cap" });
     expect(submitAnswer(undefined)).toEqual({ delivered: true });
   });

@@ -1,7 +1,8 @@
 // The session module's supervisor: it keeps one session's entry, opens the session listener when
 // a setting is on, turns each of its lines into one store write, toasts and pending prompt lines,
 // submits the pending lines in batches, and reports failures once. It reaches Claude Code only
-// through the injected host, and the plane only through the listener's watch stream.
+// through the injected host, and the plane and the runner only through the listener's lines: the
+// project facts come from its `facts` line, and the runner's state from its `runner` line.
 import type {
   Child,
   Entry,
@@ -9,6 +10,7 @@ import type {
   ListenerLine,
   PendingLine,
   ProjectFacts,
+  StatusResponseJson,
   SubmitAnswer,
 } from "./api";
 import {
@@ -59,6 +61,8 @@ export interface SupervisorOptions {
   readonly session: string;
   /** Whether a person sees the session: headless sessions get no toasts. */
   readonly interactive: boolean;
+  /** The session's checkout root, whose runner daemon the listener reads. */
+  readonly root: string;
   /** The listener bundle, `<repository root>/build/mcp/session-plugin/listener.mjs`. */
   readonly listener: string;
   /** The plane's watch URL. */
@@ -69,12 +73,21 @@ export interface SupervisorOptions {
   readonly random?: () => number;
 }
 
+/** The runner's state as the listener last wrote it: a `runner` line, or a `waiting` line. */
+export type RunnerState =
+  | { readonly kind: "state"; readonly state: StatusResponseJson }
+  | { readonly kind: "waiting"; readonly message: string };
+
 /** What `/msw-events` shows of the supervisor. */
 export interface Report {
   readonly entry: Entry;
   readonly status: ListenerStatus;
   /** The cursor's age in milliseconds, when there is a cursor. */
   readonly cursorAgeMs?: number;
+  /** The runner's state from the listener's last `runner` or `waiting` line, when one came. */
+  readonly runner?: RunnerState;
+  /** The age of that line in milliseconds, when one came. */
+  readonly runnerAgeMs?: number;
 }
 
 /** The delay before retry `attempt`: 1, 2, 4 seconds and so on, up to 30, with a quarter jitter. */
@@ -100,24 +113,15 @@ export function atLeast(have: string, need: string): boolean {
   return true;
 }
 
-/** The project facts in a `project_facts` answer's text, or why it could not be read. */
-export function parseFacts(text: string): ProjectFacts | string {
-  let value: unknown;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    return "project_facts did not answer JSON";
-  }
-  const repositories = (value as { repositories?: unknown }).repositories;
-  if (!Array.isArray(repositories)) {
-    return "project_facts named no repositories";
-  }
+/**
+ * The project facts in a `facts` line's value, the runner's `ProjectFacts` answer in its JSON
+ * form; a repository without its `owner/name` or its work branch is left out.
+ */
+export function parseFacts(value: unknown): ProjectFacts {
+  const repositories = (value as { repositories?: unknown } | null)?.repositories;
   const read = [];
-  for (const item of repositories as unknown[]) {
-    const { owner_name: ownerName, work_branch: workBranch } = (item ?? {}) as Record<
-      string,
-      unknown
-    >;
+  for (const item of Array.isArray(repositories) ? (repositories as unknown[]) : []) {
+    const { ownerName, workBranch } = (item ?? {}) as Record<string, unknown>;
     if (typeof ownerName === "string" && typeof workBranch === "string") {
       read.push({ ownerName, workBranch });
     }
@@ -151,7 +155,9 @@ export class Supervisor {
   private entry: Entry;
   private status: ListenerStatus = "off";
   private child: Child | undefined;
+  /** The facts from the current child's `facts` line; its events wait for them. */
   private facts: ProjectFacts | undefined;
+  private runner: { readonly state: RunnerState; readonly at: number } | undefined;
   private line: LineState;
   /** Bumped whenever the listener stops, so the loops of an older child end. */
   private generation = 0;
@@ -236,12 +242,16 @@ export class Supervisor {
   /** What `/msw-events` shows. */
   report(): Report {
     const at = this.entry.cursor_at;
+    const runner = this.runner;
     return {
       entry: this.entry,
       status: this.status,
       ...(this.entry.cursor !== undefined && at !== undefined
         ? { cursorAgeMs: this.host.now() - at }
         : {}),
+      ...(runner === undefined
+        ? {}
+        : { runner: runner.state, runnerAgeMs: this.host.now() - runner.at }),
     };
   }
 
@@ -366,30 +376,16 @@ export class Supervisor {
     }
   }
 
-  /** Reads the project facts, then opens the listener; while the facts fail, retries with backoff. */
+  /**
+   * Opens the listener on the checkout root, after the stored cursor when there is one. The
+   * listener reads the project facts from the runner itself; its events wait for its `facts` line.
+   */
   private async startListener(): Promise<void> {
     this.closeChild();
     this.stopReported = false;
+    this.facts = undefined;
     const generation = this.generation;
     this.status = "waiting for project facts";
-    let answer;
-    try {
-      answer = await this.host.callTool("project_facts");
-    } catch (error) {
-      answer = { ok: false as const, error: messageOf(error) };
-    }
-    if (generation !== this.generation) {
-      return;
-    }
-    const facts = answer.ok ? parseFacts(answer.text) : answer.error;
-    if (typeof facts === "string") {
-      this.fail(
-        `no listener runs: project_facts failed, so the session MCP or the runner may be down (${facts})`,
-      );
-      this.scheduleRetry(generation);
-      return;
-    }
-    this.facts = facts;
     try {
       if (!(await this.host.exists(this.options.listener))) {
         this.record(
@@ -398,7 +394,14 @@ export class Supervisor {
         this.status = "not running";
         return;
       }
-      const argv = ["node", this.options.listener, "--plane", this.options.plane];
+      const argv = [
+        "node",
+        this.options.listener,
+        "--root",
+        this.options.root,
+        "--plane",
+        this.options.plane,
+      ];
       if (this.entry.cursor !== undefined) {
         argv.push("--after", this.entry.cursor);
       }
@@ -408,7 +411,6 @@ export class Supervisor {
         return;
       }
       this.child = child;
-      this.status = "starting";
       this.line = { entry: this.entry, catchingUp: true, held: [] };
       void this.pump(child, generation);
     } catch (error) {
@@ -536,14 +538,32 @@ export class Supervisor {
       }
       return;
     }
+    if ("runner" in line) {
+      this.runner = { state: { kind: "state", state: line.runner }, at: this.host.now() };
+      return;
+    }
+    if ("facts" in line) {
+      this.facts = parseFacts(line.facts);
+      this.status = "starting";
+      return;
+    }
     if ("status" in line) {
       this.onStatus(line);
       return;
     }
-    const result =
-      "event" in line
-        ? handleEvent(this.line, line.event, this.facts ?? { repositories: [] }, this.host.now())
-        : handleMark(this.line, line.mark, this.host.now());
+    let result;
+    if ("event" in line) {
+      const facts = this.facts;
+      if (facts === undefined) {
+        this.host.log(
+          `the listener wrote an event before the project facts; it was dropped (${line.event.id ?? "no id"})`,
+        );
+        return;
+      }
+      result = handleEvent(this.line, line.event, facts, this.host.now());
+    } else {
+      result = handleMark(this.line, line.mark, this.host.now());
+    }
     if ("mark" in line && line.mark.kind === "MARK_KIND_CAUGHT_UP") {
       this.attempt = 0;
     }
@@ -568,6 +588,13 @@ export class Supervisor {
           this.host.log("the listener is connected again");
           this.toast(`${TOAST_PREFIX}plane events are flowing again`);
         }
+        return;
+      case "waiting":
+        this.status = "waiting for project facts";
+        this.runner = { state: { kind: "waiting", message: line.message }, at: this.host.now() };
+        this.fail(
+          `no events are delivered: the listener cannot read the project facts from the runner (${line.message})`,
+        );
         return;
       case "reconnecting":
         this.status = "reconnecting";

@@ -2,23 +2,36 @@
 // and the host the core runs against. Types only, so Claude Code's type stripping erases the
 // whole file; the generated `*Json` types come in through `import type` for the same reason.
 import type {
+  ProjectFactsResponseJson,
+  StatusResponseJson,
+} from "@gen/mintswarm/runner/local/v1/job_tools_pb";
+import type {
   GetServerInfoResponseJson,
   MarkJson,
   WatchEventJson,
 } from "@gen/mintswarm/watch/v1/watch_pb";
 
-export type { GetServerInfoResponseJson, MarkJson, WatchEventJson };
+export type {
+  GetServerInfoResponseJson,
+  MarkJson,
+  ProjectFactsResponseJson,
+  StatusResponseJson,
+  WatchEventJson,
+};
 
 /** One JSON line the session listener writes on its stdout. */
 export type ListenerLine =
+  | { readonly runner: StatusResponseJson }
+  | { readonly facts: ProjectFactsResponseJson }
   | { readonly server: GetServerInfoResponseJson }
   | { readonly event: WatchEventJson }
   | { readonly mark: MarkJson }
   | { readonly status: "connected" }
+  | { readonly status: "waiting"; readonly message: string }
   | { readonly status: "reconnecting"; readonly code?: string; readonly message: string }
   | { readonly status: "stopped"; readonly code: string; readonly message: string };
 
-/** One repository of the project, as `project_facts` answers it. */
+/** One repository of the project, as the listener's `facts` line gives it. */
 export interface Repository {
   /** `owner/name`. */
   readonly ownerName: string;
@@ -94,10 +107,6 @@ export interface Child {
   close(): Promise<void>;
 }
 
-/** What the answer to one `$.mcp.call` came to: its text, or a failure line. */
-export type ToolAnswer =
-  { readonly ok: true; readonly text: string } | { readonly ok: false; readonly error: string };
-
 /** What `$.prompt.submit` answered: delivered, or refused with a reason. */
 export type SubmitAnswer = { readonly delivered: true } | { readonly dropped: string };
 
@@ -120,7 +129,6 @@ export interface Host {
   storeKeys(): Promise<readonly string[]>;
   exists(path: string): Promise<boolean>;
   open(argv: readonly string[]): Promise<Child>;
-  callTool(tool: "project_facts" | "runner_status"): Promise<ToolAnswer>;
   toast(text: string): void;
   log(text: string): void;
   submit(text: string): Promise<SubmitAnswer>;
@@ -165,7 +173,6 @@ export interface Engine {
     read(handle: ProcessHandle): Promise<unknown>;
     close(handle: ProcessHandle): Promise<unknown>;
   };
-  readonly mcp: { call(request: { server: string; tool: string }): Promise<unknown> };
   readonly command: {
     register(request: {
       name: string;

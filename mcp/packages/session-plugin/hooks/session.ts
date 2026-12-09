@@ -1,6 +1,7 @@
 // The mintswarm-session plugin's module. Claude Code calls register when it loads the plugin.
 // This file only adapts Claude Code's `$` to the supervisor's host and registers the hooks; every
-// `$` call is made plainly at its call site, as the mod loader requires.
+// `$` call is made plainly at its call site, as the mod loader requires. The module runs the
+// session listener and reads only its lines; it calls no MCP server.
 import type {
   Child,
   Chunk,
@@ -11,7 +12,6 @@ import type {
   On,
   StartEvent,
   SubmitAnswer,
-  ToolAnswer,
 } from "./api";
 import {
   COMMAND,
@@ -31,9 +31,6 @@ export const DEFAULT_PLANE = "http://127.0.0.1:8788";
 /** The listener bundle, under the session's repository root. */
 export const LISTENER = "build/mcp/session-plugin/listener.mjs";
 
-/** The session MCP's name in the plugin's manifest. */
-export const SESSION_MCP = "mintswarm-session";
-
 // Module scope outlives `/clear` and `/branch`, which reset `$.state`: it holds the session's
 // supervisor, and with it the key the session last used.
 let supervisor: Supervisor | undefined;
@@ -41,11 +38,6 @@ let supervisor: Supervisor | undefined;
 /** A failure's message. */
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-/** The server name `$.mcp.call` takes for a plugin's own MCP server. */
-export function serverName(plugin: string): string {
-  return `plugin:${plugin}:${SESSION_MCP}`;
 }
 
 /** A `$.process.read` answer as a chunk: stdout or stderr text, or the end of the child. */
@@ -60,21 +52,6 @@ export function chunkOf(raw: unknown): Chunk {
   const exit =
     typeof code === "number" ? code : typeof exitCode === "number" ? exitCode : undefined;
   return exit === undefined ? { kind: "end" } : { kind: "end", code: exit };
-}
-
-/** A `$.mcp.call` answer as text, or the failure it reports. */
-export function toolAnswer(raw: unknown): ToolAnswer {
-  if (typeof raw === "string") {
-    return { ok: true, text: raw };
-  }
-  const result = (raw ?? {}) as { content?: unknown; isError?: unknown };
-  const text = Array.isArray(result.content)
-    ? (result.content as unknown[])
-        .map((part) => (part as { text?: unknown }).text)
-        .filter((part): part is string => typeof part === "string")
-        .join("\n")
-    : JSON.stringify(raw);
-  return result.isError === true ? { ok: false, error: text } : { ok: true, text };
 }
 
 /** A `$.prompt.submit` answer: a refusal names its reason under `drop`. */
@@ -160,8 +137,6 @@ function hostOf($: Engine): Host {
     exists: async (path) =>
       (await orNothing(() => $.fs.stat(path, { resolve: true }))) !== undefined,
     open: (argv) => openChild($, argv),
-    callTool: async (tool) =>
-      toolAnswer(await $.mcp.call({ server: serverName($.plugin.name), tool })),
     toast: (text) => {
       void orNothing(() => $.ui.toast(text));
     },
@@ -192,6 +167,7 @@ async function start($: Engine, e: StartEvent): Promise<void> {
     host: hostOf($),
     session,
     interactive: e.isInteractive === true,
+    root,
     listener: `${root}/${LISTENER}`,
     plane,
     env: await orNothing(() => $.env.get("MSW_SESSION_EVENTS")),
@@ -243,16 +219,7 @@ async function run($: Engine, e: CommandEvent): Promise<string> {
     await current.set(request.setting, request.on);
     return changed(request.setting, request.on);
   }
-  let runner: string;
-  try {
-    const answer = toolAnswer(
-      await $.mcp.call({ server: serverName($.plugin.name), tool: "runner_status" }),
-    );
-    runner = answer.ok ? answer.text : `unavailable (${answer.error})`;
-  } catch (error) {
-    runner = `unavailable: the session MCP did not answer (${messageOf(error)})`;
-  }
-  return statusText(current.report(), runner);
+  return statusText(current.report());
 }
 
 /** Registers the module's hooks. */

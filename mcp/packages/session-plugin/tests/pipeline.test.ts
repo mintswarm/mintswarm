@@ -1,5 +1,7 @@
 // End to end through the real listener code: the session listener's listen() runs over an
-// in-memory WatchService, and its lines reach the supervisor through a fake child.
+// in-memory WatchService with an injected runner reading, and its lines reach the supervisor
+// through a fake child. The listener's clock runs ten times faster than real time, so its backoff
+// while the runner cannot be read takes a fraction of a second.
 import type { MessageInitShape } from "@bufbuild/protobuf";
 import { createRouterTransport } from "@connectrpc/connect";
 import {
@@ -15,6 +17,7 @@ import {
 import { describe, expect, it } from "vitest";
 import { listen } from "../listener/listen";
 import { parseOptions } from "../listener/options";
+import type { RunnerReading } from "../listener/runner";
 import { emptyEntry, readEntry } from "../hooks/entry";
 import { Supervisor } from "../hooks/supervisor";
 import { FakeChild, FakeHost, flush } from "./fake-mod";
@@ -22,6 +25,9 @@ import { FakeChild, FakeHost, flush } from "./fake-mod";
 type Response = MessageInitShape<typeof SubscribeResponseSchema>;
 
 const KEY = "session/s1";
+
+/** How many times faster than real time the listener's clock runs. */
+const SPEED = 10;
 const LISTENER = "/repo/build/mcp/session-plugin/listener.mjs";
 
 /** An in-memory plane: a log of events, cursors that have expired, and live subscribers. */
@@ -32,6 +38,10 @@ class Plane {
   readonly expired = new Set<string>();
   /** Whether a subscription after a cursor serves that cursor's event again. */
   replay = false;
+  /** How many runner readings fail before one answers. */
+  runnerFailures = 0;
+  /** How many runner readings were made. */
+  readings = 0;
   private readonly wakers = new Set<() => void>();
 
   /** Appends a maintainer comment numbered `n`, cursor `epoch.<n>`. */
@@ -67,6 +77,22 @@ class Plane {
     for (const wake of this.wakers) {
       wake();
     }
+  }
+
+  /** The runner reading the listener is given: it fails `runnerFailures` times, then answers. */
+  readRunner(): Promise<RunnerReading> {
+    this.readings += 1;
+    if (this.runnerFailures > 0) {
+      this.runnerFailures -= 1;
+      return Promise.resolve({ ok: false, message: "the runner is not running: ENOENT" });
+    }
+    return Promise.resolve({
+      ok: true,
+      runner: { runnerVersion: "0.9.0-test", planeConnection: "PLANE_CONNECTION_STATE_CONNECTED" },
+      facts: {
+        repositories: [{ repoKey: "main", ownerName: "example/project", workBranch: "trunk" }],
+      },
+    });
   }
 
   private cursorOf(index: number): string {
@@ -154,10 +180,12 @@ class ListenerChild extends FakeChild {
 
   constructor(argv: readonly string[], plane: Plane) {
     super(argv);
-    void listen(parseOptions(argv.slice(2)), {
+    const options = parseOptions(argv.slice(2));
+    void listen(options, {
       connect: () => ({ transport: plane.transport(), close: () => undefined }),
+      ...(options.root === undefined ? {} : { readRunner: () => plane.readRunner() }),
       clock: {
-        setTimeout: (callback, ms) => setTimeout(callback, ms),
+        setTimeout: (callback, ms) => setTimeout(callback, ms / SPEED),
         clearTimeout: (handle) => {
           clearTimeout(handle as ReturnType<typeof setTimeout>);
         },
@@ -199,6 +227,7 @@ function setup(plane: Plane, host = new FakeHost()) {
       host,
       session: "s1",
       interactive,
+      root: "/repo",
       listener: LISTENER,
       plane: "http://plane",
       env: undefined,
@@ -209,15 +238,28 @@ function setup(plane: Plane, host = new FakeHost()) {
 }
 
 describe("the pipeline from the watch stream to the session", () => {
-  it("delivers a maintainer comment as one prompt, quoted under its author, after /msw-events prompts on", async () => {
+  it("delivers nothing while the runner cannot be read, then a maintainer comment as one prompt, quoted under its author, after /msw-events prompts on", async () => {
     const plane = new Plane();
     plane.comment(1);
-    const { host, supervisor } = setup(plane);
+    plane.runnerFailures = 2;
+    const { host, supervisor, entry } = setup(plane);
     const current = supervisor();
     await current.begin();
     await current.set("prompts", true);
-    expect(host.children[0]?.argv).toEqual(["node", LISTENER, "--plane", "http://plane"]);
+    expect(host.children[0]?.argv).toEqual([
+      "node",
+      LISTENER,
+      "--root",
+      "/repo",
+      "--plane",
+      "http://plane",
+    ]);
+    await until(() => entry()?.lastError?.includes("project facts") === true);
+    expect(current.report().status).toBe("waiting for project facts");
+    expect(plane.requests).toEqual([]);
     await until(() => plane.requests.length === 1);
+    expect(plane.readings).toBe(3);
+    expect(current.report().runner?.kind).toBe("state");
     expect(plane.requests[0]?.start).toEqual({ case: "startAt", value: StartAt.NOW });
     await until(() => current.report().status === "connected");
     plane.comment(2);
@@ -249,6 +291,8 @@ describe("the pipeline from the watch stream to the session", () => {
     expect(host.child().argv).toEqual([
       "node",
       LISTENER,
+      "--root",
+      "/repo",
       "--plane",
       "http://plane",
       "--after",

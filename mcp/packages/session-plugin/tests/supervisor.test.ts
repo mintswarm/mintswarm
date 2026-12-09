@@ -13,7 +13,7 @@ import {
   splitLines,
   type SupervisorOptions,
 } from "../hooks/supervisor";
-import { FakeHost, flush, maintainerComment } from "./fake-mod";
+import { FACTS_LINE, FakeHost, RUNNER_LINE, flush, maintainerComment, webhook } from "./fake-mod";
 
 const LISTENER = "/repo/build/mcp/session-plugin/listener.mjs";
 const KEY = "session/s1";
@@ -29,6 +29,7 @@ function make(
     host,
     session: "s1",
     interactive: true,
+    root: "/repo",
     listener: LISTENER,
     plane: "http://plane",
     env: undefined,
@@ -71,12 +72,21 @@ describe("starting the listener", () => {
     const fresh = await begun();
     await fresh.supervisor.set("prompts", true);
     await flush();
-    expect(fresh.host.child().argv).toEqual(["node", LISTENER, "--plane", "http://plane"]);
+    expect(fresh.host.child().argv).toEqual([
+      "node",
+      LISTENER,
+      "--root",
+      "/repo",
+      "--plane",
+      "http://plane",
+    ]);
 
     const reload = await begun({ stored: { prompts: true, cursor: "epoch.41", cursor_at: 1 } });
     expect(reload.host.child().argv).toEqual([
       "node",
       LISTENER,
+      "--root",
+      "/repo",
       "--plane",
       "http://plane",
       "--after",
@@ -84,16 +94,7 @@ describe("starting the listener", () => {
     ]);
   });
 
-  it("reads the project facts before every start", async () => {
-    const { host } = await begun({ stored: { prompts: true } });
-    expect(host.calls.indexOf("callTool:project_facts")).toBeLessThan(host.calls.indexOf("open"));
-    host.child().exit(1);
-    await host.advance(1000);
-    expect(host.calls.filter((call) => call === "callTool:project_facts")).toHaveLength(2);
-    expect(host.children).toHaveLength(2);
-  });
-
-  it("calls only the session MCP's project_facts and runner_status, and nothing on the network", async () => {
+  it("calls only the store, the clock, the child and the session's UI, and nothing on the network", async () => {
     const { host } = await begun({ stored: { prompts: true, toasts: true } });
     host.child().line({ server: { retention: { maxAge: "60s" } } });
     host.child().line(caughtUp);
@@ -109,8 +110,6 @@ describe("starting the listener", () => {
       "storeKeys",
       "exists",
       "open",
-      "callTool",
-      "callTool:project_facts",
       "toast",
       "log",
       "submit",
@@ -283,48 +282,105 @@ describe("the version check", () => {
   });
 });
 
-describe("while project_facts fails", () => {
-  it("runs no listener, retries with backoff, and then starts from the stored cursor", async () => {
+describe("the project facts and the runner's state from the listener", () => {
+  const waiting = { status: "waiting", message: "the runner is not running: ENOENT" } as const;
+
+  it("reports waiting lines once in lastError, the log and a toast, and the recovery once", async () => {
     const host = new FakeHost();
-    let failures = 3;
-    const answer = host.facts;
-    host.facts = () => {
-      if (failures > 0) {
-        failures -= 1;
-        return { ok: false, error: "the runner daemon is not running" };
-      }
-      return typeof answer === "function" ? answer() : answer;
-    };
-    const { stored } = await begun({ host, stored: { prompts: true, cursor: "epoch.7" } });
-    expect(host.calls).not.toContain("open");
-    expect(stored().lastError).toContain("project_facts failed");
-    expect(host.armed()).toEqual([1000]);
-    await host.advance(1000);
-    expect(host.armed()).toEqual([2000]);
-    await host.advance(2000);
-    expect(host.armed()).toEqual([4000]);
-    expect(host.calls).not.toContain("open");
-    await host.advance(4000);
-    expect(host.child().argv).toEqual([
-      "node",
-      LISTENER,
-      "--plane",
-      "http://plane",
-      "--after",
-      "epoch.7",
-    ]);
+    host.opening = [];
+    const { stored, supervisor } = await begun({ host, stored: { toasts: true } });
+    expect(supervisor.report().status).toBe("waiting for project facts");
+    for (let n = 0; n < 3; n += 1) {
+      host.child().line(waiting);
+    }
+    await flush();
+    expect(stored().lastError).toContain("cannot read the project facts from the runner");
+    expect(stored().lastError).toContain("not running");
+    expect(host.logs.filter((line) => line.includes("project facts"))).toHaveLength(1);
+    expect(host.toasts.filter((toast) => toast.includes("project facts"))).toHaveLength(1);
+    expect(host.children).toHaveLength(1);
+    host.child().line(RUNNER_LINE);
+    host.child().line(FACTS_LINE);
+    host.child().line({ status: "connected" });
+    await flush();
+    expect(host.toasts.filter((toast) => toast.includes("flowing again"))).toHaveLength(1);
+    expect(supervisor.report().status).toBe("connected");
   });
 
-  it("reads the facts it is given", () => {
-    expect(
-      parseFacts(
-        '{"repositories":[{"repo_key":"m","owner_name":"o/n","work_branch":"trunk"},{"x":1}]}',
-      ),
-    ).toEqual({
-      repositories: [{ ownerName: "o/n", workBranch: "trunk" }],
+  it("drops an event that comes before the facts, without moving the cursor", async () => {
+    const host = new FakeHost();
+    host.opening = [];
+    const { stored } = await begun({
+      host,
+      stored: { prompts: true, cursor: "epoch.4", cursor_at: 1 },
     });
-    expect(parseFacts("not json")).toContain("JSON");
-    expect(parseFacts("{}")).toContain("no repositories");
+    host.child().line({ event: maintainerComment({ id: "early", cursor: "epoch.5" }) });
+    await host.advance(BATCH_MS * 2);
+    expect(stored().cursor).toBe("epoch.4");
+    expect(stored().pending).toEqual([]);
+    expect(host.submissions).toEqual([]);
+    expect(host.logs.some((line) => line.includes("before the project facts"))).toBe(true);
+  });
+
+  it("delivers events once the facts line has come, by the facts it names", async () => {
+    const host = new FakeHost();
+    host.opening = [];
+    const { stored } = await begun({ host, stored: { prompts: true } });
+    host.child().line(FACTS_LINE);
+    host.child().line(caughtUp);
+    const push = (id: string, ref: string) =>
+      webhook({
+        id,
+        cursor: `epoch.${id}`,
+        event: "push",
+        attributes: { head_sha: "0".repeat(40) },
+        detail: { ref },
+      });
+    host.child().line({ event: push("6", "trunk") });
+    host.child().line({ event: push("7", "master") });
+    await host.advance(BATCH_MS);
+    expect(stored().cursor).toBe("epoch.7");
+    expect(host.submissions).toHaveLength(1);
+    expect(host.submissions[0]).toContain("id 6");
+    expect(host.submissions[0]).not.toContain("id 7");
+  });
+
+  it("forgets the facts when the listener restarts, until the new child writes them", async () => {
+    const host = new FakeHost();
+    const { stored } = await begun({ host, stored: { prompts: true, cursor: "epoch.2" } });
+    host.opening = [];
+    host.child().exit(1);
+    await host.advance(1000);
+    expect(host.children).toHaveLength(2);
+    host.child().line({ event: maintainerComment({ id: "x", cursor: "epoch.3" }) });
+    await flush();
+    expect(stored().cursor).toBe("epoch.2");
+  });
+
+  it("keeps the runner's last line and its age for the report", async () => {
+    const host = new FakeHost();
+    host.opening = [];
+    const { supervisor } = await begun({ host, stored: { toasts: true } });
+    expect(supervisor.report().runner).toBeUndefined();
+    host.child().line(RUNNER_LINE);
+    await flush();
+    await host.advance(5000);
+    expect(supervisor.report().runner).toEqual({ kind: "state", state: RUNNER_LINE.runner });
+    expect(supervisor.report().runnerAgeMs).toBe(5000);
+    host.child().line(waiting);
+    await flush();
+    expect(supervisor.report().runner).toEqual({ kind: "waiting", message: waiting.message });
+    expect(supervisor.report().runnerAgeMs).toBe(0);
+  });
+
+  it("reads the facts from the line's JSON", () => {
+    expect(
+      parseFacts({
+        repositories: [{ repoKey: "m", ownerName: "o/n", workBranch: "trunk" }, { x: 1 }],
+      }),
+    ).toEqual({ repositories: [{ ownerName: "o/n", workBranch: "trunk" }] });
+    expect(parseFacts({})).toEqual({ repositories: [] });
+    expect(parseFacts(null)).toEqual({ repositories: [] });
   });
 });
 

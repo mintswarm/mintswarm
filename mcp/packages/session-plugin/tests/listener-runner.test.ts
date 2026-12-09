@@ -7,10 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Code, ConnectError } from "@connectrpc/connect";
 import { connectNodeAdapter } from "@connectrpc/connect-node";
-import {
-  JobToolsService,
-  PlaneConnectionState,
-} from "@gen/mintswarm/runner/local/v1/job_tools_pb";
+import { JobToolsService, PlaneConnectionState } from "@gen/mintswarm/runner/local/v1/job_tools_pb";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { RUNNER_SOCKET, readRunner } from "../listener/runner";
 

@@ -360,14 +360,12 @@ describe("the module's sources", () => {
     }
   });
 
-  it("call the session MCP only for project_facts and runner_status", () => {
-    const tools = new Set<string>();
-    for (const { text } of sources) {
-      for (const match of text.matchAll(/callTool\("([a-z_]+)"\)|tool: "([a-z_]+)"/g)) {
-        tools.add(match[1] ?? match[2] ?? "");
-      }
+  it("call no MCP server: the facts and the runner's state come only from the listener's lines", () => {
+    for (const { name, text } of sources) {
+      expect(text, name).not.toMatch(/\$\.mcp\b/);
+      expect(text, name).not.toMatch(/\bmcp\.call\b/);
+      expect(text, name).not.toMatch(/\bcallTool\b/);
     }
-    expect([...tools].sort()).toEqual(["project_facts", "runner_status"]);
   });
 
   it("name no repository of the project", () => {

@@ -2,7 +2,7 @@
 // status it shows. Claude Code does not let the model run a mod's command (its Skill tool refuses
 // one), and a call whose origin names another source, such as another plugin, is refused too.
 import type { Setting } from "./entry";
-import type { Report } from "./supervisor";
+import type { Report, RunnerState } from "./supervisor";
 
 /** The command's name, without the slash. */
 export const COMMAND = "msw-events";
@@ -93,8 +93,33 @@ export function changed(setting: Setting, on: boolean): string {
   return `mintswarm: ${setting} ${on ? "on" : "off"} for this session.`;
 }
 
+/** The plane connection's state in plain words. */
+function planeText(state: string | undefined): string {
+  switch (state) {
+    case "PLANE_CONNECTION_STATE_CONNECTED":
+      return "connected to the plane";
+    case "PLANE_CONNECTION_STATE_DISCONNECTED":
+      return "not connected to the plane";
+    default:
+      return "its plane connection unknown";
+  }
+}
+
+/** The runner's state from the listener's last `runner` or `waiting` line, with its age. */
+export function runnerText(runner: RunnerState | undefined, ageMs: number | undefined): string {
+  if (runner === undefined) {
+    return "no runner line yet";
+  }
+  const when = ageMs === undefined ? "" : ` (${age(ageMs)} ago)`;
+  if (runner.kind === "waiting") {
+    return `unreachable: ${runner.message}${when}`;
+  }
+  const version = runner.state.runnerVersion ?? "unknown";
+  return `version ${version}, ${planeText(runner.state.planeConnection)}${when}`;
+}
+
 /** The status `/msw-events` shows: settings, listener, cursor age, pending batch, last error, runner. */
-export function statusText(report: Report, runner: string): string {
+export function statusText(report: Report): string {
   const { entry } = report;
   const setting = (value: boolean | undefined): string => (value === true ? "on" : "off");
   const submitting = entry.pending.filter((line) => line.submitting === true).length;
@@ -105,6 +130,6 @@ export function statusText(report: Report, runner: string): string {
     `- cursor: ${report.cursorAgeMs === undefined ? "none (the listener starts at the head)" : `stored ${age(report.cursorAgeMs)} ago`}`,
     `- pending prompt lines: ${String(entry.pending.length)}${submitting > 0 ? ` (${String(submitting)} being submitted)` : ""}`,
     `- last error: ${entry.lastError ?? "none"}`,
-    `- runner: ${runner}`,
+    `- runner: ${runnerText(report.runner, report.runnerAgeMs)}`,
   ].join("\n");
 }
