@@ -1,0 +1,729 @@
+# Early adopter guide
+
+This guide takes you from an empty Linux host to a mintswarm session running on your own GitHub repository, from mintswarm's published releases rather than its source. It describes the pre-release `v0.1.0-rc.1`. Every command, flag and path below is that tag's: when you install another tag, read this guide as that tag has it.
+
+You run the same session process that mintswarm uses to develop itself (dogfooding), without a control plane: a Claude Code session stands in for it and drives the stages, and two GitHub Apps of your own, the bee and the keeper, act on GitHub.
+
+The examples use these values. Replace each with your own wherever it appears:
+
+| Example | What it is |
+| --- | --- |
+| `acme/widgets` | your organisation and repository, `OWNER/NAME` |
+| `main` | the repository's work branch, the branch mintswarm integrates into |
+| `alice` | the maintainer: the person who approves plans and PRs |
+| `acme-mintswarm-bee`, `acme-mintswarm-keeper` | your two GitHub Apps |
+| `~/src/widgets` | your main checkout of the repository |
+
+## 1. What you get
+
+The release [`v0.1.0-rc.1`](https://github.com/mintswarm/mintswarm/releases/tag/v0.1.0-rc.1) holds these assets:
+
+| Asset | Holds |
+| --- | --- |
+| `mintswarm-runner-<target>.tar.xz` | `mintswarm-runner`, with `msw-vcs` and `msw-tracker` beside it |
+| `mintswarm-server-<target>.tar.xz` | `mintswarm-server`: token minting, keeper comments and `serve`, the webhook receiver |
+| `mintswarm-glossary-<target>.tar.xz` | `mintswarm-glossary`, the glossary checker |
+| `mintswarm-tenets-<target>.tar.xz` | `mintswarm-tenets`, the tenet pack checker |
+| `mintswarm-tooling.tar.xz` | the session tooling: `tree/`, the files to copy into your repository, with `LICENSE.md` and the model pins `bge-small-en-v1.5.tsv` beside it |
+| `sha256.sum`, `source.tar.gz`, `dist-manifest.json` | the combined checksums of the binary archives and the source, the source, and the release's manifest |
+
+`<target>` is `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`. Every archive has its own `<archive>.sha256` beside it. Each binary archive unpacks into one directory, `<package>-<target>/`, holding its binaries, a `README.md` and `LICENSE.md`. The tooling archive has no top-level directory.
+
+`tree/` holds, at their repository paths:
+
+- the session skills, `.claude/skills/msw-*/`;
+- the stage sources and pipelines, `.mintswarm/stages.md`, `.mintswarm/stages/` and `.mintswarm/pipelines/`;
+- the session scripts, `.mintswarm/dogfood/`, without mintswarm's own project setup file;
+- `defaults/dependencies/popular-names.json`, which the plan's dependency screen reads;
+- two workflows, `.github/workflows/mintswarm-gates.yml` and `.github/workflows/mintswarm-glossary.yml`, with the yq action they use, `.github/actions/mintswarm-yq/`.
+
+**What runs where:**
+
+- **On your host:** the binaries, from a version directory on `PATH`, and Claude Code, which runs the session.
+- **In your repository:** the tooling, committed like any other file, and your own config, project setup file, glossary, gate setup action and `.claude/settings.json`, which no release ships.
+- **On GitHub Actions:** the two workflows, which produce the checks the keeper requires before it merges.
+- **Behind your tunnel:** `mintswarm-server serve`, which receives the keeper App's webhook into a local Postgres (section 7).
+
+Set these once in the shell you install from; the later commands use them:
+
+```sh
+VERSION=v0.1.0-rc.1
+TARGET=x86_64-unknown-linux-gnu        # or aarch64-unknown-linux-gnu
+REPO=acme/widgets
+```
+
+## 2. Host prerequisites
+
+- **Linux** on either target, with **glibc 2.39 or newer**. The binaries are built on Ubuntu 24.04 (`ubuntu-24.04` and `ubuntu-24.04-arm` in `dist-workspace.toml`), because the statically linked onnxruntime needs its newer libstdc++. Ubuntu 24.04, Debian 13 and Fedora 40 or later qualify. Check with:
+
+  ```sh
+  ldd --version | head -n 1
+  ```
+
+- **bash, git, `gh`, jq, openssl, curl and python3**, which the session scripts use.
+- **xz** (`xz-utils` on Debian and Ubuntu), to unpack the `.tar.xz` archives.
+- **yq** (mikefarah's, v4), which `project-setup.py` and `msw-state.py` use.
+- **node 24**, the version the session plugin targets (`node24` in `mcp/packages/session-plugin/build.mjs`).
+- **Docker or Podman**, for Postgres (section 7).
+- **A key store** that `.mintswarm/dogfood/github/linux-check.sh` exercises: `secret-service` (GNOME Keyring or KeePassXC on a D-Bus session bus, with `secret-tool` from `libsecret-tools`), `pass` with an initialised store, or `systemd-creds` (systemd 256 or later for a non-root user). The `file` store also works, but keeps keys unencrypted; it is never chosen automatically. "Key store" in the [GitHub README](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/.mintswarm/dogfood/github/README.md#key-store) says what each needs.
+- **Claude Code.**
+- **An organisation-owned GitHub repository.** The Apps, the issue types and the organisation issue fields the config uses all belong to an organisation; a repository under a personal account is not supported. You need to be an owner of the organisation for the setup steps.
+
+## 3. Install
+
+### Download and check
+
+Download the four binary archives for your target and the tooling archive, each with its `.sha256`, into a directory of their own, and check every one before you unpack anything:
+
+```sh
+mkdir -p ~/.cache/mintswarm/$VERSION && cd ~/.cache/mintswarm/$VERSION
+base=https://github.com/mintswarm/mintswarm/releases/download/$VERSION
+for a in mintswarm-{runner,server,glossary,tenets}-$TARGET.tar.xz mintswarm-tooling.tar.xz; do
+  curl -fsSLO "$base/$a" && curl -fsSLO "$base/$a.sha256"
+done
+sha256sum -c mintswarm-{runner,server,glossary,tenets}-$TARGET.tar.xz.sha256 mintswarm-tooling.tar.xz.sha256
+```
+
+The last line must print `OK` for all five archives. Stop on anything else. The binary archives' `.sha256` files mark the file as binary (`<hash> *<archive>`) and the tooling's does not; `sha256sum -c` reads both. `sha256.sum` does not cover the tooling archive, so check each `.sha256` as above.
+
+### Unpack the binaries
+
+Unpack the binaries into a directory named after the version, so that two versions never mix:
+
+```sh
+dest=~/.local/lib/mintswarm/$VERSION
+mkdir -p "$dest"
+for p in runner server glossary tenets; do
+  tar -xJf mintswarm-$p-$TARGET.tar.xz -C "$dest" --strip-components=1 --exclude='*/README.md'
+done
+ls "$dest"   # LICENSE.md mintswarm-glossary mintswarm-runner mintswarm-server mintswarm-tenets msw-tracker msw-vcs
+```
+
+Then write an environment file that every shell you start the session from sources. It sets `MSW_BIN_DIR`, which makes `.mintswarm/dogfood/runner-at-base.sh` run the installed binaries instead of building mintswarm from source, and puts the same directory first on `PATH`:
+
+```sh
+mkdir -p ~/.config/mintswarm/acme/widgets
+cat > ~/.config/mintswarm/acme/widgets/env <<'EOF'
+export MSW_BIN_DIR="$HOME/.local/lib/mintswarm/v0.1.0-rc.1"
+export PATH="$MSW_BIN_DIR:$PATH"
+EOF
+. ~/.config/mintswarm/acme/widgets/env
+command -v mintswarm-runner   # ~/.local/lib/mintswarm/v0.1.0-rc.1/mintswarm-runner
+```
+
+Section 4 adds the App variables to the same file.
+
+### Unpack the tooling
+
+Unpack the tooling outside your repository, then copy `tree/` over your main checkout's root, on a new topic branch:
+
+```sh
+tooling=~/.cache/mintswarm/$VERSION/tooling
+mkdir -p "$tooling" && tar -xJf ~/.cache/mintswarm/$VERSION/mintswarm-tooling.tar.xz -C "$tooling"
+cd ~/src/widgets
+git switch -c chore/mintswarm-tooling
+cp -R "$tooling/tree/." .
+```
+
+`LICENSE.md` and `bge-small-en-v1.5.tsv` stay outside: copying `tree/` never replaces your own licence.
+
+### Ignore the build and job directories
+
+The tooling ships no `.gitignore`. Add these lines to yours:
+
+```gitignore
+/build/
+.mintswarm/job/
+.mintswarm/worktrees/
+.claude/worktrees/
+.claude/agents/msw-job-*.md
+.claude/settings.local.json
+```
+
+`build/` holds the runner's work directory for the tracker corpus; `.mintswarm/worktrees/` the jobs' worktrees; `.mintswarm/job/` a job's inputs and outputs.
+
+### Fetch the embedding model
+
+The stages search your issues and PRs through the tracker corpus, which embeds text with the `bge-small-en-v1.5` model. Its work directory is `build/corpus/` of your main checkout, and its `runner.yaml` names the model directory, `embedding_model_dir`. Fetch each file the tooling's `bge-small-en-v1.5.tsv` pins, one `curl` per row after the header, and check each against its pinned SHA-256:
+
+```sh
+cd ~/src/widgets
+model=build/corpus/models/bge-small-en-v1.5
+mkdir -p "$model"
+printf 'embedding_model_dir: models/bge-small-en-v1.5\n' > build/corpus/runner.yaml
+tail -n +2 "$tooling/bge-small-en-v1.5.tsv" | while IFS=$'\t' read -r file url sha; do
+  curl -fsSL --retry 3 -o "$model/$file" "$url" &&
+    printf '%s  %s\n' "$sha" "$model/$file" | sha256sum -c - || exit 1
+done
+```
+
+It must print `OK` for five files: `model.onnx`, `tokenizer.json`, `config.json`, `special_tokens_map.json` and `tokenizer_config.json`.
+
+### Render the stage agents
+
+The stage agents, `.claude/agents/msw-*.md`, are derived from the stage sources, so they are not shipped. Render them with the installed runner, from the repository root:
+
+```sh
+mintswarm-runner tool render-agents --worktree .
+```
+
+It writes eleven agents, from `msw-analyse.md` to `msw-review.md`. `--check` reports drift instead of writing.
+
+### Write the gate setup action
+
+Every gate job of `mintswarm-gates.yml` runs `./.github/actions/mintswarm-gate-setup` before the gate's command, to install what your gates need. It is your own file and no release ships it; a gate job without it fails. Write `.github/actions/mintswarm-gate-setup/action.yml` as a composite action with at least one step. When your gates need nothing beyond the runner image, one no-op step is enough:
+
+```yaml
+name: mintswarm gate setup
+description: Installs what this repository's gates run.
+runs:
+  using: composite
+  steps:
+    - name: Nothing to install
+      run: "true"
+      shell: bash
+```
+
+Section 6 shows one that installs a toolchain.
+
+### Allow the session skills
+
+Write `.claude/settings.json`, which pre-approves the session skills and nothing else. The skills' own `allowed-tools` lets each run its one script; no standing `Bash` rule is written for them. This generates the file from the skills you copied:
+
+```sh
+ls -d .claude/skills/msw-*/ | xargs -n 1 basename | jq -R . | jq -s '
+  {permissions: {allow: (map("Skill(\(.))", "Skill(\(.) *)")
+    + ["Bash(bash .claude/skills/msw-package-request/package-request.sh *)"])}}' > .claude/settings.json
+```
+
+It lists `Skill(<name>)` and `Skill(<name> *)` for each of the sixteen skills, and the one `Bash` rule that `msw-package-request` needs, as mintswarm's own `.claude/settings.json` does.
+
+### Commit and push
+
+Commit everything on the topic branch. Do not open the PR yet: section 5 adds the config to the same branch first.
+
+```sh
+git add .gitignore .claude .mintswarm .github defaults
+git commit -m "chore: add the mintswarm $VERSION tooling"
+```
+
+Push over HTTPS with your own `gh` login. The branch adds files under `.github/workflows/`, and GitHub refuses such a push from a token without the `workflow` scope, so add the scope first:
+
+```sh
+gh auth refresh -s workflow
+git push -u origin chore/mintswarm-tooling
+```
+
+**The first PR** is opened once section 5's files are on the branch. You merge it yourself: the keeper lands only `mintswarm/*` branches with an approval, and nothing is set up for that yet. Its `gates-matrix` runs every gate, since the base has no `gate-match.py` yet.
+
+## 4. Apps
+
+The session acts on GitHub as two Apps that you create in your organisation:
+
+- **the bee**, the runner: it pushes `mintswarm/*` and `mintswarm-glossary/*` branches, opens PRs and writes issues and artefacts;
+- **the keeper**, the control plane: it lands PRs, receives the webhook and posts the comments that count as evidence, such as approval records and steers.
+
+### Derive the manifests
+
+Copy the shipped manifests into a directory of your own, as `bee.json` and `keeper.json`:
+
+```sh
+mkdir -p ~/.config/mintswarm/acme/widgets/manifests && cd ~/.config/mintswarm/acme/widgets/manifests
+cp ~/src/widgets/.mintswarm/dogfood/github/manifests/mintswarm-dev-bee.json bee.json
+cp ~/src/widgets/.mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json keeper.json
+```
+
+In each, change three keys and nothing else:
+
+- `name`: your App's name, such as `acme-mintswarm-bee` and `acme-mintswarm-keeper`. GitHub must accept it as the App's slug, so use lower-case letters, digits and `-`.
+- `url`: `https://github.com/acme/widgets`. `create` reads the organisation and repository from it.
+- `description`: your own.
+
+Keep the permissions. Keep the bee's `default_events: []`: the bee has no events and no webhook. Neither manifest has a `hook_attributes` key, so both Apps are created without a webhook; section 7 sets the keeper's once the tunnel exists.
+
+### Create the Apps
+
+Create each with `store-credentials.sh create ROLE --manifests DIR`, from your checkout:
+
+```sh
+cd ~/src/widgets
+.mintswarm/dogfood/github/store-credentials.sh create bee --manifests ~/.config/mintswarm/acme/widgets/manifests
+.mintswarm/dogfood/github/store-credentials.sh create keeper --manifests ~/.config/mintswarm/acme/widgets/manifests
+```
+
+Each run checks the manifest and that a key store is available, then prints a local page to open in a browser signed in as an owner of the organisation. GitHub creates the App and redirects back to `127.0.0.1:8765`. The script stores the App's private key in the key store, under the service `<slug>-private-key`, and writes the App's config to `~/.config/mintswarm/acme/widgets/bee-app.json` or `keeper-app.json`. Set `MSW_KEY_STORE` to choose a store; otherwise the first available one is used. Compare the fingerprint it prints with the App's settings page. If it warns that the bot user id could not be read, run the `bot-id` command it prints.
+
+Then install both Apps on the repository only: organisation settings, GitHub Apps, the App, Configure, "Only select repositories", `acme/widgets`.
+
+### Add the App variables
+
+Add the repository and the two configs to the environment file:
+
+```sh
+cat >> ~/.config/mintswarm/acme/widgets/env <<'EOF'
+export MSW_REPO=acme/widgets
+export MSW_APP_CONFIG="$HOME/.config/mintswarm/acme/widgets/bee-app.json"
+export MSW_KEEPER_CONFIG="$HOME/.config/mintswarm/acme/widgets/keeper-app.json"
+EOF
+. ~/.config/mintswarm/acme/widgets/env
+```
+
+The shell scripts read `MSW_REPO`, `MSW_APP_CONFIG` and `MSW_KEEPER_CONFIG`. `mintswarm-server` and the runner tools read the two config variables too, but take the repository as `--repo acme/widgets`, since they do not read `MSW_REPO`.
+
+### Repository and organisation settings
+
+These need the organisation's admin rights, so no script runs them. The "Keeper" and "Setup" sections of the [GitHub README](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/.mintswarm/dogfood/github/README.md#keeper) give the API form of each ruleset.
+
+1. **The work branch's ruleset.** In the repository's settings, Rules, Rulesets, have a ruleset that targets `main` and requires a pull request. Add the keeper to its bypass list, set to "For pull requests only": that is what lets `land.py` merge. Removing it again is the kill switch.
+2. **Pull requests.** Allow squash merging, which `land.py` uses, and turn on automatic deletion of head branches.
+3. **`mintswarm-glossary-branches`.** A ruleset that targets `refs/heads/mintswarm-glossary/**`, with the rules creation, update, deletion and non_fast_forward, and the bee as its only bypass actor, set to "Always". `land.py --glossary` trusts a glossary PR because only the bee can write its branch. Never add the keeper.
+4. **The `mintswarm/**` ruleset.** A ruleset that targets `refs/heads/mintswarm/**` in the same way, with the bee as its only bypass actor, so that only the bee writes factory branches. Never add the keeper: it lands PRs and never writes branches.
+5. **Code owners.** `request-review.py` and `assign-approvers.py` choose reviewers from CODEOWNERS and exit 2 when a changed path has no user code owner. Commit a `.github/CODEOWNERS` that covers every path, such as `* @alice`.
+
+### Bot identity
+
+Make every commit on a `mintswarm/*` branch the bee's, then check that a bee token works:
+
+```sh
+.mintswarm/dogfood/github/bot-identity.sh install
+.mintswarm/dogfood/github/bot-gh.sh api repos/{owner}/{repo} --jq .full_name   # acme/widgets
+```
+
+`bot-identity.sh status` on a `mintswarm/*` branch shows the identity git uses there.
+
+**Not now:**
+
+- The keeper's webhook URL and secret are set in section 7, once the tunnel exists.
+- No envoy App is created: the envoy's only use here would be the memory store, whose tools wait on the session plugin (section 8).
+
+## 5. Project setup, config and gates
+
+Add the files of this section to the same topic branch as the tooling.
+
+### The project setup file
+
+`.mintswarm/dogfood/project-setup.yaml` stands in for the project record while a session runs without a control plane. The session scripts, `runner-at-base.sh` and the runner tools read your repository, its work branch and your tracker from it. Its schema is `load_project_setup` in [`crates/config/src/setup.rs`](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/crates/config/src/setup.rs): six keys, each required.
+
+```yaml
+project: widgets
+repositories:
+  - { repo_key: acme--widgets, repo: acme/widgets, work_branch: main }
+trackers:
+  - { tracker_key: acme--widgets, repo: acme/widgets }
+locations:
+  definitions: { repo: acme/widgets, ref: main, path: .mintswarm }
+  settings:    { repo: acme/widgets, ref: main, path: .mintswarm }
+memories: { backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }
+decision_tracker: acme--widgets
+```
+
+- `repositories`: your organisation repository and its work branch.
+- `trackers`: the repository whose issues are your tracker, with the tracking role by default.
+- `locations`: your own repository, where `.mintswarm/` holds the definitions and settings.
+- `memories`: where the memory store will live. Nothing creates the branch yet (section 8).
+- `decision_tracker`: the tracker key of the tracker above.
+
+### The config
+
+`.mintswarm/config.yaml` is the repository config every stage and script reads. Take mintswarm's own file at the tag, [`.mintswarm/config.yaml` at `v0.1.0-rc.1`](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/.mintswarm/config.yaml), as the reference; its comments explain each key.
+
+- **Keep** the `tracker` and `pipeline` structure: every block and key the reference has, with its values unless a point below says otherwise.
+- **Keep the organisation issue fields at `source: field`:** `tracker.state` (`msw-state`), `tracker.plan_verdict` (`msw-plan`), `tracker.decomp_verdict` (`msw-decomp`), `tracker.short_title` (`msw-short-title`) and `tracker.fields.size` (`Effort`). Create them in your organisation (below).
+- **Replace `components`** with your own: one entry per part of your repository, each with a `description` and its `paths`. Keep an `agents` component that covers the tooling's paths: the stages treat its paths as protected, and `pipeline.plan.approval.require_human.components` sends plans that touch it to a person.
+- **Replace `shared`** with the files any component may touch.
+- **Replace each mintswarm value:**
+  - `tracker.ingest.trusted.authors`: your maintainers' logins;
+  - `tracker.actions.merge.apps`: your keeper's slug. `land.py` acts only as a keeper whose slug is listed there;
+  - `pipeline.reviewers`: your default reviewers;
+  - `pipeline.non_production`, `pipeline.plan.approval.require_human.paths` and `pipeline.landing.require_human.paths`: globs for your own tests, lockfiles and sensitive paths.
+- **Drop** `contributions` and `tenets`: they are mintswarm's CLA and its own tenet packs.
+- **Choose the modes.** `pipeline.plan.approval.mode` and `pipeline.landing.mode` take `human`, `shadow`, `judged` or `dangerously-auto`; start with `human`, where a person approves every plan and PR.
+
+A config for a TypeScript service:
+
+```yaml
+tracker:
+  kind: github
+  kinds:
+    source: issue_types
+    design:         { issue_type: Design }
+    plan:           { issue_type: Plan }
+    implementation: { issue_type: Task }
+  components:
+    source: labels
+    label: "component:{name}"
+  state:
+    source: field
+    field: msw-state
+    label: "msw-state:{option}"
+    status: issue_status
+    options:
+      - { name: none }
+      - { name: queued, status: Todo }
+      - { name: blocked, status: Todo }
+      - { name: analysing, status: In progress }
+      - { name: designing, status: In progress }
+      - { name: planning, status: In progress }
+      - { name: awaiting approval, status: In review }
+      - { name: plan approved, status: In progress }
+      - { name: implementing, status: In progress }
+      - { name: in review, status: In review }
+      - { name: awaiting merge, status: In review }
+      - { name: escalated, status: In review }
+      - { name: done, status: Done }
+  plan_verdict:   { source: field, field: msw-plan, label: "msw-plan:{option}" }
+  decomp_verdict: { source: field, field: msw-decomp, label: "msw-decomp:{option}" }
+  short_title:    { source: field, field: msw-short-title, label: "msw-short-title:{option}" }
+  fields:
+    size:
+      source: field
+      field: Effort
+      label: "effort:{option}"
+      default: M
+      options:
+        XS:  { range: XS }
+        S:   { range: S }
+        M:   { range: M }
+        L:   { range: L }
+        XL:  { range: XL }
+        2XL: { range: 2XL }
+        3XL: { range: 3XL }
+        4XL: { range: 4XL }
+  ingest:
+    trusted:
+      labels: [mintswarm]
+      authors: [alice]
+    match: any
+  actions:
+    approve_plan:          { people: issue_owner, apps: [] }
+    approve_design:        { people: issue_owner, apps: [] }
+    approve_decomposition: { people: issue_owner, apps: [] }
+    approve_pr:            { people: codeowners,  apps: [] }
+    merge:                 { people: none,        apps: [acme-mintswarm-keeper] }
+
+components:
+  app:
+    description: "the widgets service and its tests"
+    paths: ["src/**", "test/**", "package.json", "package-lock.json"]
+    system: { lang: ["typescript"] }
+  docs:
+    description: "the README and the guides"
+    paths: ["docs/**", "README.md"]
+  ci:
+    description: "the workflows and the gate setup action"
+    paths: [".github/**"]
+  agents:
+    description: "the mintswarm tooling: stages, session scripts, skills, agents and the glossary"
+    paths: [".claude/agents/**", ".mintswarm/stages.md", ".mintswarm/stages/**", ".mintswarm/pipelines/**",
+            ".mintswarm/glossary.yaml", ".mintswarm/dogfood/**", "defaults/dependencies/**",
+            ".claude/skills/**", ".claude/settings.json"]
+
+shared:
+  - .gitignore
+  - .mintswarm/config.yaml
+  - tsconfig.json
+
+pipeline:
+  agent: { harness: claude, model: opus, effort: high }
+  clear: major
+  reviewers: [alice]
+  non_production: ["test/**", "**/*.test.*", "**/package-lock.json", ".claude/agents/msw-*.md"]
+  design:
+    store: issue_artifacts
+  plan:
+    approval:
+      mode: human
+      require_human:
+        components: [agents]
+        paths: [".mintswarm/config.yaml", ".github/workflows/**"]
+      limits: { files: 10, lines: 500, new_files: 3 }
+  assess:
+    agent: { model: sonnet }
+  gates:
+    agent: { model: sonnet, effort: low }
+    tests: unit
+    run_all: ["Makefile", "package.json", "package-lock.json", "tsconfig.json", ".github/actions/mintswarm-gate-setup/**"]
+    toolchain: ["node --version", "npm --version", "python3 -V"]
+    run:
+      - name: whitespace
+        command: "python3 -I .mintswarm/dogfood/project-setup.py diff-check"
+      - name: typecheck
+        command: "make typecheck"
+        paths: ["src/**", "test/**", "tsconfig.json"]
+      - name: lint
+        command: "make lint"
+        paths: ["src/**", "test/**", "eslint.config.mjs"]
+      - name: test
+        command: "make test"
+        paths: ["src/**", "test/**"]
+    format:
+      - name: prettier
+        command: "make format"
+        paths: ["src/**", "test/**"]
+        gate: lint
+    report:
+      formats: [ctrf]
+  merge-triage:
+    agent: { model: haiku }
+  review:
+    max_rounds: 5
+    dependencies: agent
+  landing:
+    agent: { model: sonnet }
+    mode: human
+    require_human:
+      paths: [".mintswarm/**", ".github/**", ".claude/agents/**", ".claude/skills/**", ".claude/settings.json"]
+    footprint: { lines_factor: 1.5 }
+```
+
+Check the two files with the installed runner. It prints the trust and setup it resolved, and exits 0 when it finds nothing:
+
+```sh
+mintswarm-runner tool check config --config .mintswarm/config.yaml --setup .mintswarm/dogfood/project-setup.yaml
+```
+
+It reports, as `activity:` findings, a gate whose command the runner's default activity rules do not classify; they know `make`, `bash`, `python3`, `cargo` and `black`, so start each gate's command with one of these, as the `make` targets above do.
+
+### Organisation and repository setup for the tracker
+
+- **Issue types.** The organisation's issue types include `Design`, `Plan` and `Task`, the names `tracker.kinds` uses.
+- **Issue fields.** An organisation admin creates the organisation issue fields once: `msw-state`, a single select whose options are the names in `tracker.state.options`, `plan approved` included; `msw-plan` and `msw-decomp`, single selects with the options `blocked`, `uncertain`, `needs-review`, `likely-safe` and `safe`, in that order; `msw-short-title`, free text; and `Effort`, a single select with the options in `tracker.fields.size.options`. The bot cannot read the organisation's fields, so once the first issue exists, set each field on it in GitHub and run `python3 .mintswarm/dogfood/github/msw-state.py fields resolve <issue> --base origin/main`, which learns their ids into `~/.config/mintswarm/issue-fields.json`. Where issue fields are not available, every block takes `source: labels` instead.
+- **Issue status.** `tracker.state.status: issue_status` sets GitHub's issue status from the state's `status`: the repository's statuses must include `Todo`, `In progress`, `In review` and `Done`, or set `status: off`.
+- **Labels.** Create `mintswarm`, the trusted label in `tracker.ingest.trusted.labels`, and one `component:<name>` label per component.
+- **Conventions.** The stages follow your `AGENTS.md` and `CONTRIBUTING.md`. Write them, with your language, style and commit rules.
+
+### Gates
+
+Gates are the commands that check a change, run locally by the gates stage and on GitHub Actions by `mintswarm-gates.yml`. Each entry under `pipeline.gates.run` has:
+
+- `name`, the gate's check name;
+- `command`, a command for your own stack, run with `bash -c` from the repository root;
+- `paths`, the globs whose change selects the gate.
+
+Give no `crates` and no `crate_inputs`: those select mintswarm's Rust gates through its Cargo workspace, and the shipped workflow ignores them. Selection is by path alone. `run_all` lists the files whose change runs every gate, such as your build files and lockfiles, and `toolchain` the probe commands whose output keys the local gate result cache, such as `node --version`.
+
+Keep one gate without `paths`, such as `whitespace` above, which runs `git diff --check` against the work branch with the shipped `project-setup.py`. A gate without `paths` runs on every PR, so `gates-matrix` always has a gate to run beside it, which the keeper requires (section 6).
+
+### Glossary
+
+Start with an empty glossary, `.mintswarm/glossary.yaml`:
+
+```yaml
+terms: []
+```
+
+No `.mintswarm/glossary/` directory is needed. `mintswarm-glossary check --glossary .mintswarm/glossary.yaml --glossary .mintswarm/glossary --root .` passes on it. Terms then arrive through glossary PRs (section 8).
+
+### Open the first PR
+
+Commit these files on the topic branch, with your `AGENTS.md` and `CONTRIBUTING.md` if they are new, push, and open the PR with your own `gh` login:
+
+```sh
+git add .mintswarm/dogfood/project-setup.yaml .mintswarm/config.yaml .mintswarm/glossary.yaml .github/CODEOWNERS
+git commit -m "chore: configure mintswarm"
+git push
+gh pr create --fill
+```
+
+Merge it once its checks pass.
+
+## 6. CI
+
+The tooling ships two workflows. Both run on every `pull_request` and name no branch. Neither builds anything of mintswarm.
+
+### `mintswarm-gates.yml`
+
+- **`gates-matrix`** reads `pipeline.gates` from `.mintswarm/config.yaml` with yq, through `./.github/actions/mintswarm-yq`, and chooses the gates the change affects with `.mintswarm/dogfood/gate-match.py`.
+  - `pipeline.gates.run` is read from the PR's merge ref, so a PR that changes the gates runs its own list. Only `gate-match.py` is taken from the PR's base commit, so a change never decides its own selection.
+  - Every gate runs, with the cause in the job summary, when the base has no `gate-match.py`, as on the first tooling PR, or when the selection fails or selects nothing.
+  - A PR from a `mintswarm-glossary/*` branch gets one entry, `no gates: glossary PR`, whose job skips every step and succeeds.
+- **One job per selected gate**, named after the gate. It checks out the PR, runs `./.github/actions/mintswarm-gate-setup`, then the gate's command, within the gate's `timeout` (1800 seconds by default).
+- **`gates`** runs on every PR and succeeds only when `gates-matrix` and every gate job succeeded.
+
+No job has a job-level condition, so no job ends `skipped`. A gate the matrix does not select makes no check run at all.
+
+### `mintswarm-glossary.yml`
+
+Its one job, `glossary`, runs on every PR. On a PR that is not from a `mintswarm-glossary/*` branch, its first step finds nothing to check, every later step is skipped and the job succeeds. On a glossary PR it checks that the change touches only `.mintswarm/glossary.yaml` or `.mintswarm/glossary/`, downloads `mintswarm-glossary` for the runner's architecture from the mintswarm release named in its `RELEASE_TAG` (`v0.1.0-rc.1`, written by the release), checks the archive's SHA-256, and runs `mintswarm-glossary check`.
+
+### The checks the keeper requires
+
+`land.py` merges only when the PR's head commit has:
+
+- a `gates-matrix` check run by `github-actions`;
+- at least one gate check run in the same check suite, which is why one gate must have no `paths`;
+- for a glossary PR (`land.py --glossary`), a `glossary` check run by `github-actions`.
+
+Each of these must end in `success`. `land.py` refuses `skipped`, `neutral` and every other conclusion for them, and refuses while any check is pending or failing.
+
+### The gate setup action
+
+You write `.github/actions/mintswarm-gate-setup/` to install your stack; section 3 shows the no-op form. Every gate job runs it after the checkout and before the gate's command. For the TypeScript example in section 5:
+
+```yaml
+name: mintswarm gate setup
+description: Installs node and the dependencies this repository's gates run.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 24
+        cache: npm
+    - name: Install the dependencies
+      run: npm ci
+      shell: bash
+```
+
+The `whitespace` gate needs python3, git and yq, which GitHub's `ubuntu-latest` image already has. List the action's directory in `run_all`, so that changing it runs every gate.
+
+## 7. Events
+
+**Waiting on the session plugin.** The steps below receive the keeper App's webhook into a local watch log. Events reach the session only once the children of [#1293](https://github.com/mintswarm/mintswarm/issues/1293) land: the session plugin's MCP, its events module and its support for any repository with a project setup file. Until then `serve` stores the events but no session reads them, and the session runs the session procedure's polling steps, such as step 14's poll for approvals. You can set this up now, or skip to section 8 and come back.
+
+### Postgres
+
+Run Postgres 17 in a container, with its port published on `127.0.0.1` only and its data in a named volume:
+
+```sh
+umask 077
+openssl rand -hex 24 > ~/.config/mintswarm/acme/widgets/db-password
+docker volume create mintswarm-pgdata
+docker run -d --name mintswarm-postgres --restart unless-stopped \
+  -e POSTGRES_USER=mintswarm -e POSTGRES_DB=mintswarm \
+  -e POSTGRES_PASSWORD="$(cat ~/.config/mintswarm/acme/widgets/db-password)" \
+  -p 127.0.0.1:5432:5432 -v mintswarm-pgdata:/var/lib/postgresql/data postgres:17
+```
+
+With Podman, the same command works with `podman` in place of `docker`. `serve` needs Postgres 16 or later.
+
+### The webhook secret
+
+Generate a secret and store it in your key store with `key-store.sh put`, under a service and account of your choosing. Keep the secret at hand for the keeper's settings below:
+
+```sh
+cd ~/src/widgets
+secret=$(openssl rand -hex 32)
+printf '%s' "$secret" | .mintswarm/dogfood/github/key-store.sh put mintswarm-webhook acme-widgets
+.mintswarm/dogfood/github/key-store.sh backend   # the store it used, for --key-store below
+```
+
+`key-store.sh` needs `MSW_REPO` from the environment file.
+
+### The settings
+
+Write `~/.config/mintswarm/acme/widgets/serve.yaml`, with a loopback `listen`, the database and one project with the same values as your project setup file:
+
+```yaml
+listen: 127.0.0.1:8080
+database:
+  url: postgres://mintswarm@127.0.0.1:5432/mintswarm
+projects:
+  - project_id: widgets
+    repositories:
+      - { repo_key: acme--widgets, repo: acme/widgets, work_branch: main }
+    trackers:
+      - { tracker_key: acme--widgets, repo: acme/widgets, mapping: default }
+    locations:
+      definitions: { repo: acme/widgets, ref: main, path: .mintswarm }
+      settings:    { repo: acme/widgets, ref: main, path: .mintswarm }
+    memories: { backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }
+    decision_tracker: acme--widgets
+```
+
+`serve` refuses a `listen` or `--watch-listen` that is not loopback. The database password comes from `MINTSWARM_DATABASE_PASSWORD_FILE` in the unit below, so it is not in the file. [The settings](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/crates/server/README.md#the-settings) in `crates/server/README.md` lists every key.
+
+### The systemd user unit
+
+`serve` exits 1 when it loses its leader lock, so it runs under a supervisor that restarts it. Write `~/.config/systemd/user/mintswarm-serve.service`, with your key store in `--key-store` and your keeper's bot login, `<slug>[bot]`, in `--self-login`:
+
+```ini
+[Unit]
+Description=mintswarm-server serve for acme/widgets
+After=network-online.target
+
+[Service]
+Environment=MSW_KEEPER_CONFIG=%h/.config/mintswarm/acme/widgets/keeper-app.json
+Environment=MSW_APP_CONFIG=%h/.config/mintswarm/acme/widgets/bee-app.json
+Environment=MINTSWARM_DATABASE_PASSWORD_FILE=%h/.config/mintswarm/acme/widgets/db-password
+ExecStart=%h/.local/lib/mintswarm/v0.1.0-rc.1/mintswarm-server serve \
+  --config %h/.config/mintswarm/acme/widgets/serve.yaml \
+  --watch-listen 127.0.0.1:8788 \
+  --self-login acme-mintswarm-keeper[bot] \
+  --key-store secret-service --key-service mintswarm-webhook --key-account acme-widgets
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+```sh
+jq -r '.slug + "[bot]"' "$MSW_KEEPER_CONFIG"   # the keeper's bot login
+systemctl --user daemon-reload
+systemctl --user enable --now mintswarm-serve
+journalctl --user -u mintswarm-serve -f
+```
+
+- `MSW_KEEPER_CONFIG` names the keeper's config, which `serve` uses to read `tracker.ingest.trusted.authors` from your work branch and to tell the keeper's own events, classed SELF, from a person's. The keeper is the plane's App, so its bot login is the plane's own.
+- The `--key-store`, `--key-service` and `--key-account` flags must match the `put` above. Without them `serve` reads the secret from `MSW_WEBHOOK_SECRET`, and exits 1 when that is unset.
+- A key store that needs a session, such as a locked GNOME Keyring, must be unlocked before the unit starts.
+- On start it prints `listening on http://127.0.0.1:8080` and `serving the watch on http://127.0.0.1:8788`. `curl -s http://127.0.0.1:8080/readyz` answers `ready` once it holds the lock and has applied its migrations.
+
+Besides the watch log, `serve` migrates the database, prunes the log to seven days or 10000 events by default, and polls GitHub's status page into the same database.
+
+### The tunnel and the keeper's webhook
+
+GitHub must reach `listen` over HTTPS. Point your own tunnel at it, such as `ngrok http 127.0.0.1:8080` or a Cloudflare Tunnel to `http://127.0.0.1:8080`, and note its public address. Then, in the keeper App's settings (organisation settings, Developer settings, GitHub Apps, the keeper, General):
+
+1. Tick **Active** under **Webhook**.
+2. Set **Webhook URL** to the tunnel's address followed by `/github/webhook/keeper`, such as `https://widgets-hooks.example.com/github/webhook/keeper`.
+3. Set **Webhook secret** by hand to the secret you stored, then `unset secret`.
+4. Check that **Subscribe to events** lists the events of `keeper.json`'s `default_events`.
+
+GitHub sends a `ping` at once; the App's **Advanced**, **Recent Deliveries** shows it answered `202`. The bee keeps no webhook.
+
+## 8. Running the session
+
+Start Claude Code in your main checkout, on the work branch, from a shell that sourced the environment file:
+
+```sh
+cd ~/src/widgets && git switch main && git pull
+. ~/.config/mintswarm/acme/widgets/env
+claude
+```
+
+The session follows the session procedure, "Session procedure" in `.mintswarm/dogfood/github/README.md`, now in your own tree ([the same file at the tag](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/.mintswarm/dogfood/github/README.md#session-procedure)). It runs the procedure through the `msw-*` skills and dispatches the `msw-<stage>` agents you rendered. The procedure is written for mintswarm's own repository. Read each mintswarm value it names as yours:
+
+| The procedure names | Read it as |
+| --- | --- |
+| `mintswarm/mintswarm`, as `--repo` and in `git` URLs | `acme/widgets`: `$MSW_REPO`, the repository in your project setup file |
+| `<repo>` | `acme/widgets` |
+| `master`, `origin/master`, `--into master`, "(`master` here)" | `main`, `origin/main`: the `work_branch` in your project setup file |
+| `<work branch>` | `main` |
+| `<work-branch checkout>`, `<main checkout>` | `~/src/widgets`, your main checkout on `main` |
+| `~/.config/mintswarm/bee-app.json` | `~/.config/mintswarm/acme/widgets/bee-app.json`, through `MSW_APP_CONFIG` |
+| `~/.config/mintswarm/keeper-app.json` | `~/.config/mintswarm/acme/widgets/keeper-app.json`, through `MSW_KEEPER_CONFIG` |
+| `build/runner-at-base/<origin/work branch sha>/mintswarm-runner`, in the dispatch's tracker command | `$MSW_BIN_DIR/mintswarm-runner` |
+| `runner-at-base.sh` building the runner or the server at the merge base | the same calls; with `MSW_BIN_DIR` set it runs the installed binaries and builds nothing |
+| `mintswarm-runner tool glossary` in step 18 | the same, from `PATH` |
+| `build/corpus/`, the corpus directory | `build/corpus/` of `~/src/widgets`, set up in section 3 |
+| `cargo xtask model-fetch --pins crates/runner/tests/fixtures/bge-small-en-v1.5.tsv --dir build/corpus` | the model fetch of section 3, from the tooling's `bge-small-en-v1.5.tsv` |
+| `.github/workflows/glossary.yml` and the gates workflow | `.github/workflows/mintswarm-glossary.yml` and `.github/workflows/mintswarm-gates.yml` |
+| `AGENTS.md`, `CONTRIBUTING.md`, `docs/conventions/` in the merge triage's `work-branch.patch` | your own convention documents |
+| the repository setting that deletes head branches (`CONTRIBUTING.md`) | the same setting on your repository (section 4) |
+| `crates/server/README.md`, `crates/runner/src/tool/field.rs`, `crates/rules/src/render/decision.rs`, `docs/architecture/metrics.md`, `docs/architecture/tracker-corpus.md` | not in your tree: read them at `https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/<path>` |
+
+The procedure's mints, comments and other server calls run `runner-at-base.sh --server --head origin/main …` with `--repo acme/widgets`. The memory tools and per-job agents (`tool job-agent`) need the session plugin's bundles, which no release ships until [#1539](https://github.com/mintswarm/mintswarm/issues/1539) lands; until then the session dispatches the plain `msw-<stage>` agents and keeps no memories.
+
+The stage sources are mintswarm's, and some of their text speaks of its Rust stack. Your `AGENTS.md`, `CONTRIBUTING.md` and config steer the stages towards your own; adapting the stage text itself is yours to do, and an upgrade overwrites it (section 9).
+
+## 9. Upgrading
+
+Install a new tag's binaries and tooling together, never one without the other: the scripts, skills and stages of one tag expect that tag's binaries.
+
+1. **Binaries.** Download and check the new tag's archives as in section 3, and unpack them into a new version directory, `~/.local/lib/mintswarm/<new tag>`. Move `MSW_BIN_DIR` and `PATH` in the environment file, and the `ExecStart` path of the systemd unit, to it; then `systemctl --user daemon-reload` and `systemctl --user restart mintswarm-serve`. Keep the old directory until the upgrade has landed, to go back to.
+2. **Tooling, in one PR.** On a topic branch, unpack the same tag's tooling and copy its `tree/.` over your checkout, then render the agents again with `mintswarm-runner tool render-agents --worktree .`. Review the diff: it overwrites any local edit you made to the shipped files, such as stage text you adapted. Merge the PR before the session runs on the new binaries.
+3. **The model.** Compare the new tooling's `bge-small-en-v1.5.tsv` with the old; fetch again only when it changed.
+
+Your own files are never in the tooling, so an upgrade never overwrites them: the gate setup action, `.gitignore`, `.mintswarm/config.yaml`, the project setup file, the glossary, `.claude/settings.json` and `.github/CODEOWNERS`. After the copy, check that `.claude/settings.json` still lists every skill the new tooling has; regenerate it as in section 3 when a skill was added.
