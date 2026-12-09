@@ -21,10 +21,15 @@ edition = "2024"
 # Equal to the channel rust-toolchain.toml pins; the sync-check gate fails when they differ.
 rust-version = "1.89"
 license = "FSL-1.1-ALv2"
+repository = "https://github.com/mintswarm/mintswarm"
 
 # Gate and implement builds share one set of outputs; the gate round's cargo sweep would delete implement's incremental copies.
 [profile.dev]
 incremental = false
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
 
 [workspace.dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1"] }

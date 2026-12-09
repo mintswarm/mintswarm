@@ -10,6 +10,7 @@ mintswarm/
 ├── rustfmt.toml
 ├── clippy.toml             # clippy settings for the workspace
 ├── deny.toml               # cargo-deny dependency policy
+├── dist-workspace.toml     # cargo-dist release settings
 ├── compose.yaml            # development compose file
 ├── .dockerignore           # Docker build context filter
 ├── AGENTS.md               # conventions for any coding agent
@@ -149,6 +150,7 @@ mintswarm/
 │
 └── .github/
     ├── actions/            # shared composite CI steps
+    ├── build-setup.yml     # dist build setup steps
     ├── workflows/          # GitHub Actions CI workflows
     ├── CODEOWNERS
     └── pull_request_template.md

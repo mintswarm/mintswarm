@@ -139,7 +139,7 @@ components:                          # system and domain: the profile tenets' ap
     paths: ["docker/**", "packaging/**", "compose.yaml", ".dockerignore"]
   tooling:
     description: "repository tasks, CI workflows and end-to-end tests"
-    paths: ["xtask/**", ".github/**", "tests/**", "Makefile"]
+    paths: ["xtask/**", ".github/**", "tests/**", "Makefile", "dist-workspace.toml"]
     system: { lang: ["rust"] }
   docs:
     description: "architecture documents, guides and the repository's top-level documents"
