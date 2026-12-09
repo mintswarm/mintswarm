@@ -1,5 +1,7 @@
 //! `cargo xtask`: repository tasks. Every path a task reads or writes is a named argument,
-//! resolved against the working directory.
+//! resolved against the working directory, except for `pack tooling`, whose command line the
+//! release fixes: its paths are fixed, relative to the working directory, which must be the
+//! repository root.
 //!
 //! - `schemas --api A` writes the schemas generated from Rust types under `A/schemas/` (the
 //!   tenet ones as YAML).
@@ -26,14 +28,19 @@
 //!   into `D/models/<stem of P>/`, each checked against its SHA-256 in `P` and skipped when
 //!   already present; `--record` fetches the files without a hash and writes their hashes into
 //!   `P`, checking each file Hugging Face stores in LFS against its tree listing first.
+//! - `pack tooling --version X.Y.Z` packs the tooling archive from HEAD: the files
+//!   `packaging/release/tooling.txt` selects, under `tree/`, beside `LICENSE.md` and the model
+//!   pins file. It writes `build/dist/mintswarm-tooling.tar.xz` and its `.sha256`, and nothing
+//!   else; `X.Y.Z` must be the workspace version of HEAD's `Cargo.toml`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod attributes;
 mod fetch;
 mod model_fetch;
 mod ort_fetch;
+mod pack;
 mod schemas;
 mod tenet_imports;
 mod vendored;
@@ -46,6 +53,7 @@ const USAGE: &str = "usage: cargo xtask schemas --api <dir>
            --run-tag <tag> --wait <seconds> --report <file> --summary <file>
        cargo xtask ort-fetch --cargo-config <file>
        cargo xtask model-fetch --pins <file> --dir <dir> [--record]
+       cargo xtask pack tooling --version <X.Y.Z>
 regenerate this repository's schemas with: cargo xtask schemas --api api";
 
 /// One task, with every path it reads or writes.
@@ -71,6 +79,8 @@ enum Task {
         dir: PathBuf,
         record: bool,
     },
+    /// Pack the tooling archive of HEAD for the workspace version `version`.
+    PackTooling { version: String },
 }
 
 /// The command line does not name one task with all its arguments.
@@ -194,6 +204,12 @@ fn parse(args: &[&str]) -> Result<Task, UsageError> {
                 record: found.iter().any(|(name, _)| *name == "--record"),
             })
         }
+        ["pack", "tooling", rest @ ..] => {
+            let found = flags(rest, &["--version"], &[])?;
+            Ok(Task::PackTooling {
+                version: required_str(&found, "--version")?,
+            })
+        }
         _ => Err(UsageError),
     }
 }
@@ -239,6 +255,7 @@ fn main() -> ExitCode {
             .and_then(|transport| ort_fetch::run(&cargo_config, &transport)),
         Task::ModelFetch { pins, dir, record } => fetch::ReqwestTransport::new()
             .and_then(|transport| model_fetch::run(&pins, &dir, record, &transport)),
+        Task::PackTooling { version } => pack::tooling(Path::new("."), &version),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -510,6 +527,23 @@ mod tests {
         );
         assert_eq!(parse(&["model-fetch", "--pins", "p.tsv"]), Err(UsageError));
         assert_eq!(parse(&["model-fetch", "--dir", "build"]), Err(UsageError));
+    }
+
+    #[test]
+    fn pack_tooling_needs_the_version() {
+        assert_eq!(
+            parse(&["pack", "tooling", "--version", "0.1.0"]),
+            Ok(Task::PackTooling {
+                version: "0.1.0".into()
+            })
+        );
+        assert_eq!(parse(&["pack", "tooling"]), Err(UsageError));
+        assert_eq!(parse(&["pack", "tooling", "--version"]), Err(UsageError));
+        assert_eq!(parse(&["pack"]), Err(UsageError));
+        assert_eq!(
+            parse(&["pack", "plugin", "--version", "0.1.0"]),
+            Err(UsageError)
+        );
     }
 
     #[test]
