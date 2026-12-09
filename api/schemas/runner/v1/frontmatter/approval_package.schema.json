@@ -1,0 +1,34 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "bindings": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "pattern": "^[^\\n]+$",
+            "type": "string"
+          },
+          "sha256": {
+            "pattern": "^[^\\n]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "sha256"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "text": {
+      "minLength": 1,
+      "type": "string"
+    }
+  },
+  "required": [
+    "text"
+  ],
+  "type": "object"
+}

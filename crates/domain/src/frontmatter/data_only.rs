@@ -11,7 +11,9 @@ use serde_json::{Map, Value};
 
 use super::{FrontmatterError, check_object, questions_unknown_key, struct_fields};
 use crate::action_result::ResultData;
+use crate::approval_data::{ApprovalPackageData, ApprovalRecordData};
 use crate::artefact::ArtefactKind;
+use crate::assessment::VerdictData;
 use crate::question::{AssumptionsData, QuestionKind, QuestionsData};
 
 /// A data-only kind's document, read as the type its data needs: one variant per data-only kind.
@@ -23,6 +25,12 @@ pub enum DataFrontmatter {
     Questions(QuestionsData),
     /// An `assumptions`: the assumptions a stage went ahead with, each of kind `assumption`.
     Assumptions(AssumptionsData),
+    /// A `verdict`: an assessment envelope bound to the revision it judged.
+    Verdict(VerdictData),
+    /// An `approval_record`: the keeper's record of the answer to a human action.
+    ApprovalRecord(ApprovalRecordData),
+    /// An `approval_package`: the text that asks for an approval and the digests it binds.
+    ApprovalPackage(ApprovalPackageData),
 }
 
 impl DataFrontmatter {
@@ -32,6 +40,9 @@ impl DataFrontmatter {
             Self::Result(_) => ArtefactKind::Result,
             Self::Questions(_) => ArtefactKind::Questions,
             Self::Assumptions(_) => ArtefactKind::Assumptions,
+            Self::Verdict(_) => ArtefactKind::Verdict,
+            Self::ApprovalRecord(_) => ArtefactKind::ApprovalRecord,
+            Self::ApprovalPackage(_) => ArtefactKind::ApprovalPackage,
         }
     }
 }
@@ -48,7 +59,10 @@ impl DataFrontmatter {
 /// then, for `questions` and `assumptions`, for the first key inside the list that is no field of
 /// a question or its parts, named by its path such as `$.questions[0].extra`, and
 /// [`FrontmatterError::Data`] when the data does not deserialise, or when an `assumptions` item's
-/// kind is not `assumption`.
+/// kind is not `assumption`. The deserialisation refuses, among others, an unknown key nested in a
+/// `verdict`'s envelope or doubts or in an `approval_package`'s bindings, a `verdict` band that is
+/// none of the five band identifiers, and an `approval_record` mode that is none of the four
+/// approval modes.
 pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, FrontmatterError> {
     /// Reads a checked object as one data-only kind's variant.
     type Reader = fn(Map<String, Value>) -> Result<DataFrontmatter, FrontmatterError>;
@@ -77,6 +91,13 @@ pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, Fr
                 None => Ok(DataFrontmatter::Assumptions(data)),
             }
         },
+        ArtefactKind::Verdict => |object| read_object(object).map(DataFrontmatter::Verdict),
+        ArtefactKind::ApprovalRecord => {
+            |object| read_object(object).map(DataFrontmatter::ApprovalRecord)
+        }
+        ArtefactKind::ApprovalPackage => {
+            |object| read_object(object).map(DataFrontmatter::ApprovalPackage)
+        }
         _ => return Err(FrontmatterError::NoDataReader { kind }),
     };
     let Value::Object(object) = value else {

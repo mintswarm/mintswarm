@@ -196,6 +196,27 @@ enum ArtefactKind {
     (artefact_data) = "mintswarm.runner.v1.AssumptionsData",
     (artefact_data_only) = true
   ];
+  // An assessing action's judgement: an assessment envelope bound to the
+  // digest of the revision it judged.
+  ARTEFACT_KIND_VERDICT = 17 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.VerdictData",
+    (artefact_data_only) = true
+  ];
+  // The keeper's record of the answer to a human action: who decided what,
+  // under which mode, on which subject.
+  ARTEFACT_KIND_APPROVAL_RECORD = 18 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.ApprovalRecordData",
+    (artefact_data_only) = true
+  ];
+  // The person-facing text that asks for an approval, and the digests it
+  // binds.
+  ARTEFACT_KIND_APPROVAL_PACKAGE = 19 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.ApprovalPackageData",
+    (artefact_data_only) = true
+  ];
 }
 
 // What a decomposition child becomes when it is filed.
@@ -371,7 +392,8 @@ message AssessmentDoubt {
 }
 
 // The judgement an assessment or a landing document carries under `envelope`
-// in its frontmatter.
+// in its frontmatter, and that a verdict carries under its `envelope` beside
+// the revision it judged.
 message AssessmentEnvelope {
   // The confidence, an integer from 0 to 100 within the band's range.
   uint32 confidence = 1;
@@ -660,4 +682,61 @@ message ResultData {
   optional string outcome = 2 [(string_rule) = STRING_RULE_LINE];
   // The artefacts the action returns, each by kind and output name.
   repeated ResultArtefact artefacts = 3;
+}
+
+// The data of a `verdict`, the data-only kind an assessing action outputs: the
+// one assessment envelope, unchanged, bound to the revision it judged.
+message VerdictData {
+  // The judgement. Required and never `null`.
+  AssessmentEnvelope envelope = 1 [(present) = true];
+  // The digest of the revision judged, such as a commit or an artefact's
+  // sha256.
+  string revision = 2 [(string_rule) = STRING_RULE_LINE];
+}
+
+// The data of an `approval_record`, the keeper's record of the answer to a
+// human action and the commit point of the decision. It carries no steer: a
+// steer is a separate artefact the human action outputs.
+message ApprovalRecordData {
+  // The call path of the action answered.
+  string call_path = 1 [(string_rule) = STRING_RULE_LINE];
+  // The outcome, one of the action's known outcomes, such as `approve` or
+  // `change`. Open here: `builtins`, which holds the compiled program, checks
+  // it against the action's known outcomes.
+  string outcome = 2 [(string_rule) = STRING_RULE_LINE];
+  // The identity that made the decision: the person who answered, or the
+  // keeper's identity when a delegated mode (`judged`, `dangerously-auto`)
+  // decided.
+  string person = 3 [(string_rule) = STRING_RULE_LINE];
+  // The approval mode in force at decision time: one of `human`, `shadow`,
+  // `judged` and `dangerously-auto`. The schema reads it as a string; the
+  // domain reader alone refuses any other value.
+  string mode = 4 [(string_rule) = STRING_RULE_LINE];
+  // The confidence threshold in force at decision time, when the mode has one.
+  optional uint32 min_confidence = 5;
+  // The digest of the subject the decision binds.
+  string subject = 6 [(string_rule) = STRING_RULE_LINE];
+}
+
+// One digest an approval package binds, by the kind of what it binds.
+message ApprovalBinding {
+  // The kind of what is bound, such as `plan`.
+  string kind = 1 [(string_rule) = STRING_RULE_LINE];
+  // Its sha256 digest.
+  string sha256 = 2 [(string_rule) = STRING_RULE_LINE];
+}
+
+// The data of an `approval_package`: the person-facing text that asks for an
+// approval, and the digests it binds. An absent `bindings` list reads as
+// empty.
+//
+// Code (`build_package`) alone writes the text, and its canonical form writes
+// it unchanged; text an agent produced must never reach this kind.
+message ApprovalPackageData {
+  option (never_null) = true;
+
+  // The person-facing text, possibly spanning lines.
+  string text = 1 [(string_rule) = STRING_RULE_TEXT];
+  // The digests the package binds, in order.
+  repeated ApprovalBinding bindings = 2;
 }

@@ -18,7 +18,10 @@
         "ARTEFACT_KIND_EXTERNAL_TRIAGE",
         "ARTEFACT_KIND_RESULT",
         "ARTEFACT_KIND_QUESTIONS",
-        "ARTEFACT_KIND_ASSUMPTIONS"
+        "ARTEFACT_KIND_ASSUMPTIONS",
+        "ARTEFACT_KIND_VERDICT",
+        "ARTEFACT_KIND_APPROVAL_RECORD",
+        "ARTEFACT_KIND_APPROVAL_PACKAGE"
       ],
       "type": "string"
     },
@@ -46,7 +49,10 @@
               "ARTEFACT_KIND_EXTERNAL_TRIAGE",
               "ARTEFACT_KIND_RESULT",
               "ARTEFACT_KIND_QUESTIONS",
-              "ARTEFACT_KIND_ASSUMPTIONS"
+              "ARTEFACT_KIND_ASSUMPTIONS",
+              "ARTEFACT_KIND_VERDICT",
+              "ARTEFACT_KIND_APPROVAL_RECORD",
+              "ARTEFACT_KIND_APPROVAL_PACKAGE"
             ],
             "type": "string"
           },
