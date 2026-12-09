@@ -14,8 +14,8 @@
 //! anything is written.
 //!
 //! `pack tooling --check` ([`check`]) writes nothing: it checks at HEAD that the list selects the
-//! adopter's workflows and the yq action, that the glossary workflow takes the workspace
-//! version's tag, and the shipped workflow sources with [`crate::workflows::check`].
+//! adopter's workflows and the yq action, the files it selects for the two workflows with
+//! [`crate::workflows::check`], and that the glossary workflow takes the workspace version's tag.
 //!
 //! The archive holds, in this order: `LICENSE.md`, `bge-small-en-v1.5.tsv` (from
 //! `crates/runner/tests/fixtures/`), a `tree/` directory, then `tree/<target>` for every selected
@@ -74,19 +74,16 @@ pub const TAGGED: &str = ".github/workflows/mintswarm-glossary.yml";
 /// The placeholder the pack replaces with the release tag, `v` and the version.
 pub const TAG_PLACEHOLDER: &str = "__MINTSWARM_TAG__";
 
+/// The target under `tree/` of the adopter's gates workflow.
+const GATES_TARGET: &str = ".github/workflows/mintswarm-gates.yml";
+
 /// The targets under `tree/` that [`check`] requires the list to select: the adopter's two
 /// workflows and the yq action the gates workflow uses.
 const SHIPPED: &[&str] = &[
-    ".github/workflows/mintswarm-gates.yml",
+    GATES_TARGET,
     TAGGED,
     ".github/actions/mintswarm-yq/action.yml",
 ];
-
-/// The shipped gates workflow's source, relative to the repository root.
-const GATES_SOURCE: &str = "packaging/release/github/workflows/mintswarm-gates.yml";
-
-/// The shipped glossary workflow's source, relative to the repository root.
-const GLOSSARY_SOURCE: &str = "packaging/release/github/workflows/mintswarm-glossary.yml";
 
 /// mintswarm's own gates workflow, whose yq pin the shipped one must equal.
 const REFERENCE: &str = ".github/workflows/gates.yml";
@@ -638,8 +635,9 @@ fn stamp(files: &mut [(Selected, Vec<u8>)], version: &str) -> Result<(), String>
 }
 
 /// Checks the tooling archive's workflows at HEAD of the repository at `root`, writing nothing:
-/// that the list selects every [`SHIPPED`] target, that the glossary workflow takes the release
-/// tag of HEAD's workspace version, and the shipped sources with [`crate::workflows::check`].
+/// that the list selects every [`SHIPPED`] target, the files it selects for the two workflow
+/// targets with [`crate::workflows::check`], before the tag is stamped, and that the glossary
+/// workflow takes the release tag of HEAD's workspace version.
 pub fn check(root: &Path) -> Result<(), String> {
     let commit = head(root)?;
     let commit = commit.as_str();
@@ -657,6 +655,19 @@ pub fn check(root: &Path) -> Result<(), String> {
         ));
     }
     let mut files = with_contents(root, commit, selected)?;
+    let shipped = |target: &str| {
+        let (file, data) = files
+            .iter()
+            .find(|(file, _)| file.target == target)
+            .ok_or_else(|| format!("{LIST} selects nothing for tree/{target}"))?;
+        String::from_utf8(data.clone()).map_err(|_| format!("`{}` is not UTF-8", file.source))
+    };
+    let gates = shipped(GATES_TARGET)?;
+    let glossary = shipped(TAGGED)?;
+    let reference = contents(root, commit, &[REFERENCE])?;
+    let reference =
+        String::from_utf8(reference[0].clone()).map_err(|_| format!("{REFERENCE} is not UTF-8"))?;
+    crate::workflows::check(&gates, &glossary, &reference)?;
     stamp(&mut files, &version)?;
     let stamped = files
         .iter()
@@ -667,15 +678,6 @@ pub fn check(root: &Path) -> Result<(), String> {
     if !stamped.contains(&wanted) {
         return Err(format!("the packed tree/{TAGGED} does not hold `{wanted}`"));
     }
-    let sources = contents(root, commit, &[GATES_SOURCE, GLOSSARY_SOURCE, REFERENCE])?;
-    let source = |index: usize, path: &str| {
-        String::from_utf8(sources[index].clone()).map_err(|_| format!("{path} is not UTF-8"))
-    };
-    crate::workflows::check(
-        &source(0, GATES_SOURCE)?,
-        &source(1, GLOSSARY_SOURCE)?,
-        &source(2, REFERENCE)?,
-    )?;
     println!("checked the shipped workflows");
     Ok(())
 }
@@ -1131,6 +1133,81 @@ ci/ .github/
             "{error}"
         );
         assert!(!root.join("build").exists());
+    }
+
+    /// A committed repository holding `files`.
+    fn committed(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        for (path, body) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        run(root, &["init", "-q"]);
+        run(root, &["add", "."]);
+        run(
+            root,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "fixture",
+            ],
+        );
+        scratch
+    }
+
+    #[test]
+    fn check_reads_the_files_the_list_selects_for_the_workflows() {
+        const GATES: &str = include_str!("../tests/fixtures/workflows/mintswarm-gates.yml");
+        const GLOSSARY: &str = include_str!("../tests/fixtures/workflows/mintswarm-glossary.yml");
+        const GLOSSARY_LINE: &str = "packaging/release/github/workflows/mintswarm-glossary.yml \
+             .github/workflows/mintswarm-glossary.yml\n";
+        const YQ: &str = "yq/ .github/actions/mintswarm-yq/\n";
+        let broken = GATES.replacen("    if: ${{ always() }}\n", "", 1);
+        assert_ne!(broken, GATES);
+        let plain = format!("packaging/release/github/ .github/\n{YQ}");
+        // The gates workflow at its usual source is still in the tree, but the list ships
+        // another file in its place.
+        let swapped = format!(
+            "other/mintswarm-gates.yml .github/workflows/mintswarm-gates.yml\n{GLOSSARY_LINE}{YQ}"
+        );
+        for (list, wanted) in [(plain.as_str(), true), (swapped.as_str(), false)] {
+            let scratch = committed(&[
+                ("Cargo.toml", "[workspace.package]\nversion = \"1.2.3\"\n"),
+                (LIST, list),
+                (
+                    REFERENCE,
+                    include_str!("../tests/fixtures/workflows/gates.yml"),
+                ),
+                (
+                    "packaging/release/github/workflows/mintswarm-gates.yml",
+                    GATES,
+                ),
+                (
+                    "packaging/release/github/workflows/mintswarm-glossary.yml",
+                    GLOSSARY,
+                ),
+                ("other/mintswarm-gates.yml", &broken),
+                ("yq/action.yml", "name: yq\n"),
+            ]);
+            let result = check(scratch.path());
+            if wanted {
+                assert_eq!(result, Ok(()), "{list}");
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    error.contains("mintswarm-gates.yml") && error.contains("always()"),
+                    "{error}"
+                );
+            }
+            assert!(!scratch.path().join("build").exists(), "{list}");
+        }
     }
 
     #[test]
