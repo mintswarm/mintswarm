@@ -122,7 +122,13 @@ describe("prompt lines", () => {
     expect(line).toContain("url https://github.com/example/project/issues/7");
     expect(line).toContain("work branch trunk");
     expect(line).toContain("id 0190a5e8-aaaa-7000-8000-00000000000b");
-    const ci = promptEvents[2] as WatchEventJson;
+    const ci = webhook({
+      event: "check_suite",
+      action: "completed",
+      actorClass: "ACTOR_CLASS_APP",
+      attributes: { conclusion: "failure", head_sha: SHA, pull_requests: "3,4" },
+      detail: { head_branch: "mintswarm/9" },
+    });
     expect(promptLine(ci, decide(ci, facts))).toContain("conclusion failure; head_sha");
     expect(promptLine(ci, decide(ci, facts))).toContain("pull_requests 3,4");
   });

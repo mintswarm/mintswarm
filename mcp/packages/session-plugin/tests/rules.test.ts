@@ -310,21 +310,22 @@ describe("a rule never matches without an attribute it needs", () => {
     it(`${name} matches with every attribute and with none of them missing`, () => {
       expect(rule(event)).toBe(name);
       for (const key of needs) {
-        const attributes = { ...event.attributes };
-        delete attributes[key];
+        const attributes = Object.fromEntries(
+          Object.entries(event.attributes ?? {}).filter(([name]) => name !== key),
+        );
         expect(rule({ ...event, attributes })).not.toBe(name);
         expect(rule({ ...event, attributes: { ...event.attributes, [key]: "" } })).not.toBe(name);
       }
       for (const key of detail ?? []) {
-        const kept = { ...event.githubWebhook?.detail };
-        delete kept[key];
+        const kept = Object.fromEntries(
+          Object.entries(event.githubWebhook?.detail ?? {}).filter(([name]) => name !== key),
+        );
         expect(
           rule({ ...event, githubWebhook: { ...event.githubWebhook, detail: kept } }),
         ).not.toBe(name);
       }
-      const { actor: _actor, ...noActor } = event;
       if (name !== "ci-finished" && name !== "work-branch-push") {
-        expect(rule(noActor)).not.toBe(name);
+        expect(rule({ ...event, actor: {} })).not.toBe(name);
       }
     });
   }
