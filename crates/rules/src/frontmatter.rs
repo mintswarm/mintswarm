@@ -13,7 +13,8 @@
 //! - a mapping without a string `artefact` is [`ReadError::NoArtefact`], and a name no kind has
 //!   is [`ReadError::UnknownArtefact`];
 //! - whatever else the domain reader refuses is [`ReadError::Schema`], `decision` included,
-//!   which has no frontmatter.
+//!   which has no frontmatter, and a data-only kind such as `result`, whose document has no
+//!   header and which no stage returns.
 //!
 //! The [`Document`] keeps the parsed value as written, so a caller can print the frontmatter
 //! exactly as the document holds it, beside the typed frontmatter and the body.
@@ -24,9 +25,13 @@
 //! `findings`, rendered by [`findings`], `questions`, rendered by [`questions`], `related`,
 //! rendered by [`related`], `responses`, rendered by [`responses`], and `verification`, rendered
 //! by [`verification`].
+//!
+//! [`human_form`] renders a data-only kind's data, as [`mintswarm_domain::read_data`] reads it, in
+//! its canonical human form, with one arm per data-only kind and no wildcard.
 
 pub mod envelope;
 pub mod findings;
+pub mod human_form;
 pub mod questions;
 pub mod related;
 pub mod responses;
