@@ -1,6 +1,6 @@
 //! The generator of the domain [`ArtefactKind`](super::ArtefactKind): Rust source from the values
-//! of the proto `ArtefactKind` and their `artefact_class`, `artefact_data` and
-//! `artefact_without_frontmatter` options.
+//! of the proto `ArtefactKind` and their `artefact_class`, `artefact_data`,
+//! `artefact_without_frontmatter` and `artefact_data_only` options.
 //!
 //! `build.rs` reads the proto and includes this file by `#[path]`; the crate compiles it only for
 //! its tests, which feed it made-up value lists. It works on plain data, so it needs no
@@ -28,6 +28,9 @@ pub struct Value {
     pub data: Option<String>,
     /// Whether its `artefact_without_frontmatter` option is set and true.
     pub without_frontmatter: bool,
+    /// Whether its `artefact_data_only` option is set and true: its document is its data
+    /// message alone.
+    pub data_only: bool,
 }
 
 /// One kind, as the generated enum holds it.
@@ -37,6 +40,7 @@ struct Kind {
     approvable: bool,
     data: Option<String>,
     without_frontmatter: bool,
+    data_only: bool,
 }
 
 /// Whether `name` is a full proto message name: identifiers joined by single dots.
@@ -73,6 +77,18 @@ fn kind(value: &Value) -> Result<Kind, String> {
         Some(other) => return Err(format!("{name}: the artefact_class {other} is unknown")),
         None => return Err(format!("{name}: the artefact_class option is missing")),
     };
+    if value.data_only {
+        if value.without_frontmatter {
+            return Err(format!(
+                "{name}: artefact_data_only and artefact_without_frontmatter are both set"
+            ));
+        }
+        if value.data.is_none() {
+            return Err(format!(
+                "{name}: artefact_data_only is set without artefact_data"
+            ));
+        }
+    }
     if let Some(data) = &value.data {
         if value.without_frontmatter {
             return Err(format!(
@@ -99,6 +115,7 @@ fn kind(value: &Value) -> Result<Kind, String> {
         approvable,
         data: value.data.clone(),
         without_frontmatter: value.without_frontmatter,
+        data_only: value.data_only,
     })
 }
 
@@ -108,10 +125,12 @@ fn kind(value: &Value) -> Result<Kind, String> {
 /// The name after [`PREFIX`] in lower case is the serde name, and its CamelCase form the
 /// variant: `ARTEFACT_KIND_FOO_BAR` gives `FooBar` and `foo_bar`. [`APPROVABLE`] marks an
 /// approvable kind and [`EVIDENCE`] an evidence one. A value's `artefact_data` becomes its
-/// `data_message`, and `artefact_without_frontmatter` makes its `has_frontmatter` false. A value
-/// without the prefix, without the class option, with it unspecified or with an unknown number,
-/// with a data name that is not a full message name, or with both frontmatter options set is an
-/// error naming the value.
+/// `data_message`, `artefact_without_frontmatter` makes its `has_frontmatter` false, and
+/// `artefact_data_only` makes its `is_data_only` true. A value without the prefix, without the
+/// class option, with it unspecified or with an unknown number, with a data name that is not a
+/// full message name, with both frontmatter options set, or with `artefact_data_only` set without
+/// `artefact_data` or together with `artefact_without_frontmatter` is an error naming the
+/// value.
 pub fn generate(values: &[Value]) -> Result<String, String> {
     let kinds = values.iter().map(kind).collect::<Result<Vec<_>, _>>()?;
     if kinds.is_empty() {
@@ -216,7 +235,24 @@ pub fn generate(values: &[Value]) -> Result<String, String> {
         out,
         "    /// Whether a document of this kind opens with frontmatter: its\n    \
          /// `artefact_without_frontmatter` option is not set.\n    \
-         pub const fn has_frontmatter(self) -> bool {{\n        {body}\n    }}\n}}"
+         pub const fn has_frontmatter(self) -> bool {{\n        {body}\n    }}\n"
+    );
+
+    let data_only: Vec<String> = kinds
+        .iter()
+        .filter(|kind| kind.data_only)
+        .map(|kind| format!("Self::{}", kind.variant))
+        .collect();
+    let body = if data_only.is_empty() {
+        "let _ = self;\n        false".to_owned()
+    } else {
+        format!("matches!(self, {})", data_only.join(" | "))
+    };
+    let _ = writeln!(
+        out,
+        "    /// Whether a document of this kind is its data message alone, with no stage-result\n    \
+         /// header: its `artefact_data_only` option is set. No stage returns such a kind.\n    \
+         pub const fn is_data_only(self) -> bool {{\n        {body}\n    }}\n}}"
     );
     Ok(out)
 }
@@ -242,6 +278,15 @@ mod tests {
             class: Some(EVIDENCE),
             data: data.map(str::to_owned),
             without_frontmatter,
+            data_only: false,
+        }
+    }
+
+    /// An evidence value named `name` with the data-only option and the two frontmatter options.
+    fn data_only(name: &str, data: Option<&str>, without_frontmatter: bool) -> Value {
+        Value {
+            data_only: true,
+            ..with_options(name, data, without_frontmatter)
         }
     }
 
@@ -371,5 +416,45 @@ mod tests {
                 .expect_err("a malformed data name fails");
             assert!(error.starts_with("ARTEFACT_KIND_ONE:"), "{data}: {error}");
         }
+    }
+
+    #[test]
+    fn data_only_without_data_fails() {
+        let error = generate(&[data_only("ARTEFACT_KIND_ONE", None, false)])
+            .expect_err("the data-only option without data fails");
+        assert!(error.starts_with("ARTEFACT_KIND_ONE:"), "{error}");
+        assert!(error.contains("without artefact_data"), "{error}");
+    }
+
+    #[test]
+    fn data_only_without_frontmatter_fails() {
+        for data in [Some("test.v1.OneData"), None] {
+            let error = generate(&[data_only("ARTEFACT_KIND_ONE", data, true)])
+                .expect_err("the data-only option without frontmatter fails");
+            assert!(error.starts_with("ARTEFACT_KIND_ONE:"), "{error}");
+            assert!(
+                error.contains("artefact_data_only and artefact_without_frontmatter"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_data_only_follows_the_option() {
+        let source = generate(&[
+            data_only("ARTEFACT_KIND_ONE", Some("test.v1.OneData"), false),
+            with_options("ARTEFACT_KIND_TWO", Some("test.v1.TwoData"), false),
+            data_only("ARTEFACT_KIND_THREE", Some("test.v1.ThreeData"), false),
+        ])
+        .expect("a valid list generates");
+        assert!(source.contains(
+            "pub const fn is_data_only(self) -> bool {\n        matches!(self, Self::One | Self::Three)\n    }"
+        ));
+
+        let none = generate(&[with_options("ARTEFACT_KIND_ONE", None, false)])
+            .expect("a valid list generates");
+        assert!(none.contains(
+            "pub const fn is_data_only(self) -> bool {\n        let _ = self;\n        false\n    }"
+        ));
     }
 }

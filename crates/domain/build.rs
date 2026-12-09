@@ -5,12 +5,13 @@
 //! `OUT_DIR/string_rules_fixture.rs` and `OUT_DIR/string_rules_fixture.bin`, the table and the
 //! encoded descriptor set of `tests/fixtures/string_rules.proto`.
 //!
-//! The proto is compiled with `protox`, and each value's `artefact_class`, `artefact_data` and
-//! `artefact_without_frontmatter` options are read through the `prost-reflect` pool `protox`
-//! builds, which keeps extension options; `prost_types` descriptors drop them. The generator is
-//! `src/artefact/codegen.rs`, included by `#[path]` so its unit tests run with the crate's. A
-//! value without a class, or with it unspecified, a malformed data name or both frontmatter
-//! options fails the build, naming the value.
+//! The proto is compiled with `protox`, and each value's `artefact_class`, `artefact_data`,
+//! `artefact_without_frontmatter` and `artefact_data_only` options are read through the
+//! `prost-reflect` pool `protox` builds, which keeps extension options; `prost_types` descriptors
+//! drop them. The generator is `src/artefact/codegen.rs`, included by `#[path]` so its unit tests
+//! run with the crate's. A value without a class, or with it unspecified, a malformed data name,
+//! both frontmatter options, or the data-only option without `artefact_data` or together with
+//! `artefact_without_frontmatter` fails the build, naming the value.
 //!
 //! The rule tables come from `src/artefact/rules_codegen.rs`, also included by `#[path]`, over
 //! one pool holding `artefact.proto`, `data.proto` and `events.proto`, the files that hold or may
@@ -76,6 +77,9 @@ const DATA: &str = "mintswarm.runner.v1.artefact_data";
 /// The full name of the option that marks a kind without frontmatter.
 const WITHOUT_FRONTMATTER: &str = "mintswarm.runner.v1.artefact_without_frontmatter";
 
+/// The full name of the option that marks a data-only kind.
+const DATA_ONLY: &str = "mintswarm.runner.v1.artefact_data_only";
+
 fn main() -> ExitCode {
     // gate-inputs: api/proto/**
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -125,6 +129,7 @@ fn generate(root: &Path, fixtures: &Path) -> Result<(), String> {
     let option = extension(OPTION)?;
     let data = extension(DATA)?;
     let without_frontmatter = extension(WITHOUT_FRONTMATTER)?;
+    let data_only = extension(DATA_ONLY)?;
 
     let values: Vec<codegen::Value> = kinds
         .values()
@@ -150,11 +155,17 @@ fn generate(root: &Path, fixtures: &Path) -> Result<(), String> {
                     options.get_extension(&without_frontmatter).as_ref(),
                     Value::Bool(true)
                 );
+            let data_only = options.has_extension(&data_only)
+                && matches!(
+                    options.get_extension(&data_only).as_ref(),
+                    Value::Bool(true)
+                );
             codegen::Value {
                 name: value.name().to_owned(),
                 class,
                 data,
                 without_frontmatter,
+                data_only,
             }
         })
         .collect();
