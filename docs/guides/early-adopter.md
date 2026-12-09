@@ -99,19 +99,20 @@ done
 ls "$dest"   # LICENSE.md mintswarm-glossary mintswarm-runner mintswarm-server mintswarm-tenets msw-tracker msw-vcs
 ```
 
-Then write an environment file that every shell you start the session from sources. It sets `MSW_BIN_DIR`, which makes `.mintswarm/dogfood/runner-at-base.sh` run the installed binaries instead of building mintswarm from source, and puts the same directory first on `PATH`:
+Then write an environment file that every shell you start the session from sources. It sets `MSW_BIN_DIR`, which makes `.mintswarm/dogfood/runner-at-base.sh` run the installed binaries instead of building mintswarm from source, and puts the same directory first on `PATH`. It also sets `MSW_REPO`, the repository the session scripts act on: they read it from the project setup file when it is unset, and that file does not exist until section 5, so `store-credentials.sh` in section 4 needs it here:
 
 ```sh
 mkdir -p ~/.config/mintswarm/acme/widgets
 cat > ~/.config/mintswarm/acme/widgets/env <<'EOF'
 export MSW_BIN_DIR="$HOME/.local/lib/mintswarm/v0.1.0-rc.1"
 export PATH="$MSW_BIN_DIR:$PATH"
+export MSW_REPO=acme/widgets
 EOF
 . ~/.config/mintswarm/acme/widgets/env
 command -v mintswarm-runner   # ~/.local/lib/mintswarm/v0.1.0-rc.1/mintswarm-runner
 ```
 
-Section 4 adds the App variables to the same file.
+Section 4 adds the App configs to the same file.
 
 ### Unpack the tooling
 
@@ -220,8 +221,8 @@ git push -u origin chore/mintswarm-tooling
 
 The session acts on GitHub as two Apps that you create in your organisation:
 
-- **the bee**, the runner: it pushes `mintswarm/*` and `mintswarm-glossary/*` branches, opens PRs and writes issues and artefacts;
-- **the keeper**, the control plane: it lands PRs, receives the webhook and posts the comments that count as evidence, such as approval records and steers.
+- **the bee**, the runner's App: it pushes `mintswarm/*` and `mintswarm-glossary/*` branches, opens PRs and writes issues and artefacts;
+- **the keeper**, the control plane's App: it lands PRs, receives the webhook and posts the comments that count as evidence, such as approval records and steers.
 
 ### Derive the manifests
 
@@ -257,11 +258,10 @@ Then install both Apps on the repository only: organisation settings, GitHub App
 
 ### Add the App variables
 
-Add the repository and the two configs to the environment file:
+Add the two configs to the environment file, beside `MSW_REPO`:
 
 ```sh
 cat >> ~/.config/mintswarm/acme/widgets/env <<'EOF'
-export MSW_REPO=acme/widgets
 export MSW_APP_CONFIG="$HOME/.config/mintswarm/acme/widgets/bee-app.json"
 export MSW_KEEPER_CONFIG="$HOME/.config/mintswarm/acme/widgets/keeper-app.json"
 EOF
@@ -327,7 +327,7 @@ decision_tracker: acme--widgets
 
 `.mintswarm/config.yaml` is the repository config every stage and script reads. Take mintswarm's own file at the tag, [`.mintswarm/config.yaml` at `v0.1.0-rc.1`](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/.mintswarm/config.yaml), as the reference; its comments explain each key.
 
-- **Keep** the `tracker` and `pipeline` structure: every block and key the reference has, with its values unless a point below says otherwise.
+- **Keep** the `tracker` and `pipeline` structure: the blocks and keys the reference has. The values are yours to choose; the points below say which to keep and which to replace, and the example below shows one choice.
 - **Keep the organisation issue fields at `source: field`:** `tracker.state` (`msw-state`), `tracker.plan_verdict` (`msw-plan`), `tracker.decomp_verdict` (`msw-decomp`), `tracker.short_title` (`msw-short-title`) and `tracker.fields.size` (`Effort`). Create them in your organisation (below).
 - **Replace `components`** with your own: one entry per part of your repository, each with a `description` and its `paths`. Keep an `agents` component that covers the tooling's paths: the stages treat its paths as protected, and `pipeline.plan.approval.require_human.components` sends plans that touch it to a person.
 - **Replace `shared`** with the files any component may touch.
@@ -338,6 +338,11 @@ decision_tracker: acme--widgets
   - `pipeline.non_production`, `pipeline.plan.approval.require_human.paths` and `pipeline.landing.require_human.paths`: globs for your own tests, lockfiles and sensitive paths.
 - **Drop** `contributions` and `tenets`: they are mintswarm's CLA and its own tenet packs.
 - **Choose the modes.** `pipeline.plan.approval.mode` and `pipeline.landing.mode` take `human`, `shadow`, `judged` or `dangerously-auto`; start with `human`, where a person approves every plan and PR.
+- **Choose your own settings** where the reference holds mintswarm's:
+  - `pipeline.clear`, the lowest severity of review finding that must be cleared before a PR is ready: `blocker`, `major`, `minor` or `nit` (the reference has `nit`; the example `major`, the default when absent);
+  - `pipeline.gates.tests`, the name of your test kind (the reference's `selftests`; the example's `unit`). Only `none` forces plan approval;
+  - `pipeline.plan.approval.limits` for your own sizes. Drop `limits_by_component`, which names mintswarm's components, or key it by your own;
+  - `tracker.fields.size.options`: keep `XS` to `4XL`. The reference's `Low`, `Medium` and `High` entries (`write: false`) are options a person may choose that mintswarm reads as a range but never writes; keep them only if your `Effort` field has those options.
 
 A config for a TypeScript service:
 
@@ -482,7 +487,7 @@ Check the two files with the installed runner. It prints the trust and setup it 
 mintswarm-runner tool check config --config .mintswarm/config.yaml --setup .mintswarm/dogfood/project-setup.yaml
 ```
 
-It reports, as `activity:` findings, a gate whose command the runner's default activity rules do not classify; they know `make`, `bash`, `python3`, `cargo` and `black`, so start each gate's command with one of these, as the `make` targets above do.
+It reports, as `activity:` findings, a gate whose command the runner's default activity rules do not classify; they know programs such as `make`, `bash`, `python3`, `git` and `cargo`, but not `npm`, `npx` or `node`, so start each gate's command with a program they know, as the `make` targets above do. The full list is [`defaults/activity/rules.yaml` at the tag](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/defaults/activity/rules.yaml).
 
 ### Organisation and repository setup for the tracker
 
@@ -540,7 +545,7 @@ The tooling ships two workflows. Both run on every `pull_request` and name no br
 - **One job per selected gate**, named after the gate. It checks out the PR, runs `./.github/actions/mintswarm-gate-setup`, then the gate's command, within the gate's `timeout` (1800 seconds by default).
 - **`gates`** runs on every PR and succeeds only when `gates-matrix` and every gate job succeeded.
 
-No job has a job-level condition, so no job ends `skipped`. A gate the matrix does not select makes no check run at all.
+No job has a job-level condition that could leave it skipped, so no job ends `skipped`. A gate the matrix does not select makes no check run at all.
 
 ### `mintswarm-glossary.yml`
 
