@@ -19,6 +19,8 @@
 # - host alone has contents: write, and runs in the protected release environment;
 # - every target/distrib path reads build/target/distrib, because .cargo/config.toml sets
 #   target-dir = "build/target" and dist writes its archives under the target directory.
+# The pull_request trigger is absent because dist-workspace.toml sets pr-run-mode = "skip", as
+# `dist generate` emits for that mode.
 # With allow-dirty = ["ci"], `dist generate` skips this file rather than overwriting it, so a dist
 # config change or upgrade does not reach it on its own. To take one in: remove allow-dirty from
 # dist-workspace.toml, run `dist generate`, reapply the edits listed above, then restore
@@ -49,7 +51,6 @@ permissions: {}
 # If there's a prerelease-style suffix to the version, then the release(s)
 # will be marked as a prerelease.
 on:
-  pull_request:
   push:
     tags:
       - '**[0-9]+.[0-9]+.[0-9]+*'
