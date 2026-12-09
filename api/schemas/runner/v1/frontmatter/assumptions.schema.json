@@ -1,0 +1,158 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "assumptions": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "must_decide",
+              "recommended",
+              "assumption"
+            ],
+            "type": "string"
+          },
+          "options": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "consequence": {
+                  "pattern": "^[^\r\n]*$",
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^[^\r\n]*$",
+                  "type": "string"
+                },
+                "label": {
+                  "pattern": "^[^\r\n]*$",
+                  "type": "string"
+                },
+                "trade_off": {
+                  "pattern": "^[^\r\n]*$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "consequence",
+                "id",
+                "label"
+              ],
+              "type": "object"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "question": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "recommendation": {
+            "additionalProperties": false,
+            "properties": {
+              "answer": {
+                "pattern": "^[^\r\n]*$",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "choice": {
+                "items": {
+                  "pattern": "^[^\r\n]*$",
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "reason": {
+                "pattern": "^[^\r\n]*$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "references": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "file",
+                    "artefact",
+                    "ticket",
+                    "design",
+                    "answer",
+                    "url"
+                  ],
+                  "type": "string"
+                },
+                "lines": {
+                  "pattern": "^[^\r\n]*$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "target": {
+                  "pattern": "^[^\r\n]*$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "target"
+              ],
+              "type": "object"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "shape": {
+            "enum": [
+              "one",
+              "several",
+              "yes_no",
+              "open"
+            ],
+            "type": "string"
+          },
+          "why": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "question",
+          "shape",
+          "why"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    }
+  },
+  "type": "object"
+}

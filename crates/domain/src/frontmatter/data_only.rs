@@ -9,15 +9,20 @@
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-use super::{FrontmatterError, check_object, struct_fields};
+use super::{FrontmatterError, check_object, questions_unknown_key, struct_fields};
 use crate::action_result::ResultData;
 use crate::artefact::ArtefactKind;
+use crate::question::{AssumptionsData, QuestionKind, QuestionsData};
 
 /// A data-only kind's document, read as the type its data needs: one variant per data-only kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DataFrontmatter {
     /// A `result`: the status, outcome and artefacts an action returns.
     Result(ResultData),
+    /// A `questions`: a stage's questions, each of any kind.
+    Questions(QuestionsData),
+    /// An `assumptions`: the assumptions a stage went ahead with, each of kind `assumption`.
+    Assumptions(AssumptionsData),
 }
 
 impl DataFrontmatter {
@@ -25,6 +30,8 @@ impl DataFrontmatter {
     pub const fn kind(&self) -> ArtefactKind {
         match self {
             Self::Result(_) => ArtefactKind::Result,
+            Self::Questions(_) => ArtefactKind::Questions,
+            Self::Assumptions(_) => ArtefactKind::Assumptions,
         }
     }
 }
@@ -38,7 +45,10 @@ impl DataFrontmatter {
 /// [`FrontmatterError::NotMapping`], then the first breach of the string and null rules of the
 /// kind's data message, as [`Frontmatter::from_value`](super::Frontmatter::from_value) checks
 /// them, [`FrontmatterError::UnknownKey`] for the first key that is no field of the data type,
-/// and [`FrontmatterError::Data`] when the data does not deserialise.
+/// then, for `questions` and `assumptions`, for the first key inside the list that is no field of
+/// a question or its parts, named by its path such as `$.questions[0].extra`, and
+/// [`FrontmatterError::Data`] when the data does not deserialise, or when an `assumptions` item's
+/// kind is not `assumption`.
 pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, FrontmatterError> {
     /// Reads a checked object as one data-only kind's variant.
     type Reader = fn(Map<String, Value>) -> Result<DataFrontmatter, FrontmatterError>;
@@ -49,6 +59,23 @@ pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, Fr
         // Each data-only kind adds an arm here, beside a `DataFrontmatter` variant holding its
         // data type.
         ArtefactKind::Result => |object| read_object(object).map(DataFrontmatter::Result),
+        ArtefactKind::Questions => {
+            |object| read_list(object, "questions").map(DataFrontmatter::Questions)
+        }
+        ArtefactKind::Assumptions => |object| {
+            let data: AssumptionsData = read_list(object, "assumptions")?;
+            match data
+                .assumptions
+                .iter()
+                .find(|item| item.kind != QuestionKind::Assumption)
+            {
+                Some(item) => Err(FrontmatterError::Data(format!(
+                    "assumption {} is not of kind assumption",
+                    item.id
+                ))),
+                None => Ok(DataFrontmatter::Assumptions(data)),
+            }
+        },
         _ => return Err(FrontmatterError::NoDataReader { kind }),
     };
     let Value::Object(object) = value else {
@@ -62,12 +89,36 @@ pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, Fr
     reader(object)
 }
 
+/// Reads `object` as `D`, whose one field `key` is a list of questions: refuses first a key that is
+/// no field of `D`, then a key inside the list that is no field of a question or its parts.
+fn read_list<D: DeserializeOwned>(
+    object: Map<String, Value>,
+    key: &str,
+) -> Result<D, FrontmatterError> {
+    known_keys::<D>(&object)?;
+    if let Some(list) = object.get(key) {
+        questions_unknown_key(list, &format!("$.{key}"))?;
+    }
+    deserialise(object)
+}
+
 /// Reads `object` as `D`, refusing first a key that is no field of `D`.
 fn read_object<D: DeserializeOwned>(object: Map<String, Value>) -> Result<D, FrontmatterError> {
+    known_keys::<D>(&object)?;
+    deserialise(object)
+}
+
+/// Refuses the first key of `object` that is no field of `D`.
+fn known_keys<D: DeserializeOwned>(object: &Map<String, Value>) -> Result<(), FrontmatterError> {
     let names = struct_fields::<D>().ok_or(FrontmatterError::DataNotAStruct)?;
-    if let Some(key) = object.keys().find(|key| !names.contains(&key.as_str())) {
-        return Err(FrontmatterError::UnknownKey { key: key.clone() });
+    match object.keys().find(|key| !names.contains(&key.as_str())) {
+        Some(key) => Err(FrontmatterError::UnknownKey { key: key.clone() }),
+        None => Ok(()),
     }
+}
+
+/// Deserialises `object` as `D`.
+fn deserialise<D: DeserializeOwned>(object: Map<String, Value>) -> Result<D, FrontmatterError> {
     serde_json::from_value(Value::Object(object))
         .map_err(|error| FrontmatterError::Data(error.to_string()))
 }
@@ -80,6 +131,10 @@ mod tests {
     use crate::action_result::{ResultArtefact, ResultData, ResultStatus};
     use crate::artefact::ArtefactKind;
     use crate::frontmatter::FrontmatterError;
+    use crate::question::{
+        AssumptionsData, Question, QuestionKind, QuestionOption, QuestionShape, QuestionsData,
+        Recommendation,
+    };
 
     fn result(value: Value) -> Result<DataFrontmatter, FrontmatterError> {
         read_data(ArtefactKind::Result, value)
@@ -168,6 +223,154 @@ mod tests {
                 read_data(kind, json!({})),
                 Err(FrontmatterError::NotDataOnly { kind }),
                 "{kind:?}"
+            );
+        }
+    }
+
+    /// A `one` question of `kind` as JSON, with two options and a recommendation.
+    fn question_json(kind: &str) -> Value {
+        json!({
+            "id": "q1",
+            "kind": kind,
+            "question": "Which reader?",
+            "why": "It decides where the arms go.",
+            "shape": "one",
+            "options": [
+                { "id": "a", "label": "Domain", "consequence": "one place" },
+                { "id": "b", "label": "Runner", "consequence": "no domain change", "trade_off": "far" },
+            ],
+            "recommendation": { "choice": ["a"], "reason": "The types live in domain." },
+        })
+    }
+
+    /// The question `question_json` writes, of `kind`.
+    fn question(kind: QuestionKind) -> Question {
+        Question {
+            id: "q1".to_owned(),
+            kind,
+            question: "Which reader?".to_owned(),
+            why: "It decides where the arms go.".to_owned(),
+            shape: QuestionShape::One,
+            options: vec![
+                QuestionOption {
+                    id: "a".to_owned(),
+                    label: "Domain".to_owned(),
+                    consequence: "one place".to_owned(),
+                    trade_off: None,
+                },
+                QuestionOption {
+                    id: "b".to_owned(),
+                    label: "Runner".to_owned(),
+                    consequence: "no domain change".to_owned(),
+                    trade_off: Some("far".to_owned()),
+                },
+            ],
+            recommendation: Some(Recommendation {
+                choice: vec!["a".to_owned()],
+                answer: None,
+                reason: "The types live in domain.".to_owned(),
+            }),
+            references: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_questions_document_reads() {
+        let read = read_data(
+            ArtefactKind::Questions,
+            json!({ "questions": [question_json("must_decide")] }),
+        )
+        .expect("a questions document reads");
+        assert_eq!(read.kind(), ArtefactKind::Questions);
+        assert_eq!(
+            read,
+            DataFrontmatter::Questions(QuestionsData {
+                questions: vec![question(QuestionKind::MustDecide)],
+            })
+        );
+    }
+
+    #[test]
+    fn an_assumptions_document_reads() {
+        let read = read_data(
+            ArtefactKind::Assumptions,
+            json!({ "assumptions": [question_json("assumption")] }),
+        )
+        .expect("an assumptions document reads");
+        assert_eq!(read.kind(), ArtefactKind::Assumptions);
+        assert_eq!(
+            read,
+            DataFrontmatter::Assumptions(AssumptionsData {
+                assumptions: vec![question(QuestionKind::Assumption)],
+            })
+        );
+    }
+
+    #[test]
+    fn an_empty_or_absent_list_reads_as_empty() {
+        for value in [json!({ "questions": [] }), json!({})] {
+            assert_eq!(
+                read_data(ArtefactKind::Questions, value),
+                Ok(DataFrontmatter::Questions(QuestionsData {
+                    questions: Vec::new()
+                }))
+            );
+        }
+        for value in [json!({ "assumptions": [] }), json!({})] {
+            assert_eq!(
+                read_data(ArtefactKind::Assumptions, value),
+                Ok(DataFrontmatter::Assumptions(AssumptionsData {
+                    assumptions: Vec::new()
+                }))
+            );
+        }
+    }
+
+    #[test]
+    fn a_null_list_is_refused() {
+        assert!(matches!(
+            read_data(ArtefactKind::Questions, json!({ "questions": null })),
+            Err(FrontmatterError::Null { at }) if at == "$.questions"
+        ));
+        assert!(matches!(
+            read_data(ArtefactKind::Assumptions, json!({ "assumptions": null })),
+            Err(FrontmatterError::Null { at }) if at == "$.assumptions"
+        ));
+    }
+
+    #[test]
+    fn an_unknown_key_is_refused_with_its_path() {
+        let mut item = question_json("recommended");
+        item["options"][1]["extra"] = json!("x");
+        assert!(matches!(
+            read_data(ArtefactKind::Questions, json!({ "questions": [item] })),
+            Err(FrontmatterError::UnknownKey { key }) if key == "$.questions[0].options[1].extra"
+        ));
+        let mut item = question_json("assumption");
+        item["recommendation"]["extra"] = json!("x");
+        assert!(matches!(
+            read_data(ArtefactKind::Assumptions, json!({ "assumptions": [item] })),
+            Err(FrontmatterError::UnknownKey { key })
+                if key == "$.assumptions[0].recommendation.extra"
+        ));
+        assert!(matches!(
+            read_data(ArtefactKind::Questions, json!({ "questions": [], "status": "complete" })),
+            Err(FrontmatterError::UnknownKey { key }) if key == "status"
+        ));
+    }
+
+    #[test]
+    fn an_assumption_of_another_kind_is_refused() {
+        for kind in ["must_decide", "recommended"] {
+            assert!(
+                matches!(
+                    read_data(
+                        ArtefactKind::Assumptions,
+                        json!({ "assumptions": [question_json(kind)] })
+                    ),
+                    Err(FrontmatterError::Data(_))
+                ),
+                "{kind}"
             );
         }
     }
