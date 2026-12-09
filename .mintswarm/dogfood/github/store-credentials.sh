@@ -44,7 +44,8 @@
 #       config are stored and usable. The client secret and webhook secret are
 #       discarded. For the envoy, no key store is checked or touched and no bot
 #       user is looked up: the private key, client secret and webhook secret
-#       are discarded unread, the config gets app_id, slug and client_id only,
+#       are discarded unread (the key stays registered on the App, held by
+#       nobody), the config gets app_id, slug and client_id only,
 #       as envoy writes it, and create prints the steps that follow (enabling
 #       Device Flow, installing the App). When that config cannot be written,
 #       create names the envoy command that writes it for the App it made.
@@ -305,7 +306,11 @@ create() {
   slug="$(printf '%s' "$conv" | jq -r '.slug // empty')"
   owner="$(printf '%s' "$conv" | jq -r '.owner.login // empty')"
   client_id="$(printf '%s' "$conv" | jq -r '.client_id // empty')"
-  pem="$(printf '%s' "$conv" | jq -r '.pem // empty')"
+  # The envoy has no key: its private key is never read out of the conversion.
+  pem=""
+  if [ "$role" != envoy ]; then
+    pem="$(printf '%s' "$conv" | jq -r '.pem // empty')"
+  fi
   perms_ok="$(printf '%s' "$conv" | jq --slurpfile m "$manifest" '(.permissions // null) == $m[0].default_permissions')"
   events_ok="$(printf '%s' "$conv" | jq --slurpfile m "$manifest" '(.events // null) == $m[0].default_events')"
   conv=""
@@ -333,14 +338,12 @@ create() {
     || printf '%s\n' "warning: $slug's events differ from the manifest's; check them in the App's settings" >&2
 
   if [ "$role" = envoy ]; then
-    # The envoy has no key: nothing reads the private key, and nothing keeps it.
-    pem=""
     ENVOY_RECOVERY="MSW_ENVOY_CONFIG=$cfg $MSW_HERE/store-credentials.sh envoy $slug --app-id $id --client-id $client_id"
     write_envoy_config "$cfg" "$id" "$slug" "$client_id"
     PENDING=""
     printf '%s\n' "created: app $slug (id $id, client $client_id)"
     printf '%s\n' "identifiers: $cfg"
-    printf '%s\n' "the private key, client secret and webhook secret GitHub returned were discarded, never stored: nobody holds the App's key"
+    printf '%s\n' "the private key, client secret and webhook secret GitHub returned were discarded, never stored: the key stays registered on the App, but nobody holds it, and GitHub keeps at least one key per App"
     printf '%s\n' "next: enable Device Flow in the App's settings (organisation settings, Developer settings, GitHub Apps, $slug, General): the envoy signs in only through it"
     printf '%s\n' "next: install the App on $MSW_REPO, with its administration write ($MSW_HERE/README.md, Roles)"
     print_use "$role" "$cfg"

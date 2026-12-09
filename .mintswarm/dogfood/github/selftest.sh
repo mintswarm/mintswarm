@@ -1869,6 +1869,22 @@ check "and names the envoy command that writes the config" \
 check "and mentions no key" sh -c '! grep -qwi key "$@"' sh "$sandbox"/c-env-f.*
 check "and asks for no deletion of the App" sh -c '! grep -qi delete "$@"' sh "$sandbox"/c-env-f.*
 
+# A conversion for another App, before the envoy's recovery command is known: the App may exist, delete it.
+m_emis="$(manifest_copy mintswarm-dev-envoy)"
+lport="$(port_of "$m_emis")"
+ec_ks="$(key_store_calls)"
+check "create envoy with a slug mismatch: the listener starts" \
+  start_create c-env-mis env MSW_ENVOY_CONFIG="$ec_root/mis/envoy-app.json" MSW_STUB_CONV_SLUG=someone-else \
+  MSW_STUB_CONV_MANIFEST="$m_emis" "$S" create envoy "$m_emis"
+state="$(create_state)" || state=""
+check "its redirect is accepted" accept env-mis
+check "it fails, saying the App may exist on GitHub" \
+  failed_saying "the App someone-else (id 5874301) may exist on GitHub, but its config was not written."
+check "and says to delete it" present "delete it (organisation settings, GitHub Apps) and run create again." "$create_out.err"
+check "and names no envoy command" sh -c '! grep -qF "store-credentials.sh envoy" "$@"' sh "$sandbox"/c-env-mis.*
+check "and writes no config" test ! -e "$ec_root/mis"
+check "and calls no key-store command" eq "$(key_store_calls)" "$ec_ks"
+
 # (g) An adopting project's manifests, in a directory of its own.
 acme="$sandbox/acme-apps"
 mkdir -p "$acme"
@@ -1940,6 +1956,23 @@ cp "$acme_cfgs/bee-app.json" "$sandbox/acme-bee.before"
 check "create --manifests refuses an existing project config" \
   refused_early "bee-app.json exists" "$S" create bee --manifests "$acme"
 check "which is unchanged" cmp "$sandbox/acme-bee.before" "$acme_cfgs/bee-app.json"
+other_owner="$sandbox/other-owner-apps"
+mkdir -p "$other_owner"
+acme_manifest mintswarm-dev-keeper acme-keeper https://github.com/acme/widgets "$other_owner/keeper.json"
+lport="$(port_of "$other_owner/keeper.json")"
+ls -A "$acme_cfgs" > "$sandbox/acme-cfgs.before"
+cp "$MSW_STUB_STATE/keychain.json" "$sandbox/keychain.before-owner"
+ec_ks="$(key_store_calls)"
+check "create keeper --manifests whose conversion answers another owner: the listener starts" \
+  start_create c-man-owner env MSW_STUB_CONV_OWNER=someone-else MSW_STUB_CONV_SLUG=acme-keeper \
+  MSW_STUB_CONV_MANIFEST="$other_owner/keeper.json" "$S" create keeper --manifests "$other_owner"
+state="$(create_state)" || state=""
+check "its redirect is accepted" accept man-owner
+check "another owner fails and stores nothing" failed_saying "owned by 'someone-else', not acme-keeper owned by acme: nothing was stored"
+check "and writes no config under ~/.config/mintswarm/acme/widgets/" \
+  sh -c 'ls -A "$1" | cmp -s - "$2"' sh "$acme_cfgs" "$sandbox/acme-cfgs.before"
+check "and calls no key-store command" eq "$(key_store_calls)" "$ec_ks"
+check "and leaves the stub keychain byte-identical" cmp "$sandbox/keychain.before-owner" "$MSW_STUB_STATE/keychain.json"
 check "create --manifests without DIR is bad usage" exits_2 "$S" create bee --manifests
 check "create --manifests with an extra argument is bad usage" exits_2 "$S" create bee --manifests "$acme" extra
 
