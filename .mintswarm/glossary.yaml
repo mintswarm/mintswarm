@@ -920,23 +920,24 @@ terms:
 
   - term: "session MCP"
     definition: >-
-      The dogfood session's MCP server, shipped in the session plugin. It starts, stops and
-      restarts the session's runner daemon and stops it when it exits, serves the project's
-      facts, and offers the job tools service to the session with no job bound. It works only in
-      the main working tree of a mintswarm checkout.
+      The MCP server of a session that stands in for the control plane, in dogfooding or for an
+      early adopter, shipped in the session plugin. It starts, stops and restarts the session's
+      runner daemon and stops it when it exits, serves the project's facts, and offers the job
+      tools service to the session with no job bound. It works only in the main working tree of
+      a repository that holds a project setup file.
     kind: "project"
-    see: ["dogfooding", "runner", "session plugin", "job tools service"]
+    see: ["dogfooding", "early adopter", "runner", "session plugin", "job tools service"]
     not: ["job MCP"]
     refs: ["https://github.com/mintswarm/mintswarm/issues/1106"]
 
   - term: "session plugin"
     definition: >-
-      The Claude Code plugin the dogfood session installs at local scope in the mintswarm
-      checkout from this repository's marketplace: it bundles the session MCP, subscribes to the
-      control plane's watch feed over gRPC, and by its own rules turns each event into a toast,
-      a prompt or nothing, according to that session's opt-ins.
+      The Claude Code plugin a dogfooding or early adopter session installs at local scope in
+      the main working tree of a repository that holds a project setup file: it bundles the
+      session MCP, subscribes to the control plane's watch feed over gRPC, and by its own rules
+      turns each event into a toast, a prompt or nothing, according to that session's opt-ins.
     kind: "project"
-    see: ["session MCP", "watch feed", "toast", "dogfooding"]
+    see: ["session MCP", "watch feed", "toast", "dogfooding", "early adopter"]
     not: ["channel"]
     refs: ["https://github.com/mintswarm/mintswarm/issues/1106"]
 
@@ -1228,3 +1229,12 @@ terms:
       branch, whoever opened it; the CLA check runs on it before anything else does.
     kind: "project"
     refs: ["docs/architecture/pipelines.md"]
+
+  - term: "early adopter"
+    definition: >-
+      A project outside mintswarm that runs mintswarm's session process on its own repository,
+      as dogfooding does, from mintswarm's published releases rather than its source, without a
+      control plane of its own.
+    kind: "project"
+    see: ["dogfooding", "session plugin"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/1524"]
