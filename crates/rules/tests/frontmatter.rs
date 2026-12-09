@@ -12,7 +12,9 @@
 //! bindings, a `candidate` with a multi-line diff whose backtick run lengthens the fence and whose
 //! `\r` is cleaned, a `pr_ref`, a `refusal` of each kind, a `steer` with and without an edit time,
 //! its multi-line text fenced with its backtick run, marker line and `\r` cleaned, and a
-//! `review_result` with and without findings, and the exact forms of a `plan_data`, an
+//! `review_result` with and without findings, a `floor_record` with two hits, a detail's backtick
+//! run lengthening its fence and its `\r` cleaned, and a clean one with no hits, a `ticket_refs`
+//! with and without tickets, partial and not, and the exact forms of a `plan_data`, an
 //! `analysis_data` and a `decomposition_data`, each full and with every list empty, with their
 //! absent optional keys as `None.` paragraphs, a backtick and a line break in an inert string
 //! made `'` and a space, and a `|` escaped only inside a related table cell.
@@ -1686,5 +1688,80 @@ fn a_decomposition_data_with_every_list_empty_renders_none() {
             json!({ "children": [], "related": [] }),
         ),
         "**Children:** None.\n\n**Related:** None.\n"
+    );
+}
+
+#[test]
+fn a_floor_record_renders_its_outcome_counts_and_fenced_hits() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::FloorRecord,
+            json!({
+                "outcome": "hit",
+                "evaluated": 12,
+                "hit": 2,
+                "not_evaluated": 1,
+                "hits": [
+                    { "rule": "size `ceiling`", "detail": "The change is L.\r\nThe ceiling is M." },
+                    { "rule": "weakens_safeguard", "detail": "It drops ```rust``` checks." },
+                ],
+            }),
+        ),
+        "**Outcome:** hit: 12 evaluated, 2 hit, 1 not evaluated\n\n\
+         **Hit size 'ceiling':**\n\n\
+         ```text\n\
+         The change is L.\n\
+         The ceiling is M.\n\
+         ```\n\n\
+         **Hit weakens_safeguard:**\n\n\
+         ````text\n\
+         It drops ```rust``` checks.\n\
+         ````\n"
+    );
+}
+
+#[test]
+fn a_clean_floor_record_renders_no_hits() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::FloorRecord,
+            json!({ "outcome": "clean", "evaluated": 12, "hit": 0, "not_evaluated": 0 }),
+        ),
+        "**Outcome:** clean: 12 evaluated, 0 hit, 0 not evaluated\n\n**Hits:** None.\n"
+    );
+}
+
+#[test]
+fn ticket_refs_render_each_ticket_and_partial() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::TicketRefs,
+            json!({
+                "tickets": [
+                    {
+                        "key": "record-`kinds`",
+                        "number": 1284,
+                        "url": "https://github.com/mintswarm/mintswarm/issues/1284",
+                    },
+                    {
+                        "key": "prose-kinds",
+                        "number": 1285,
+                        "url": "https://github.com/mintswarm/mintswarm/issues/1285",
+                    },
+                ],
+                "partial": true,
+            }),
+        ),
+        "**Tickets:**\n\n\
+         - record-'kinds': 1284, https://github.com/mintswarm/mintswarm/issues/1284\n\
+         - prose-kinds: 1285, https://github.com/mintswarm/mintswarm/issues/1285\n\n\
+         **Partial:** yes\n"
+    );
+    assert_eq!(
+        data_form(
+            ArtefactKind::TicketRefs,
+            json!({ "tickets": [], "partial": false }),
+        ),
+        "**Tickets:** None.\n\n**Partial:** no\n"
     );
 }

@@ -227,6 +227,8 @@ fn is_data_only_is_the_proto_option() {
         ArtefactKind::Refusal,
         ArtefactKind::Steer,
         ArtefactKind::ReviewResult,
+        ArtefactKind::FloorRecord,
+        ArtefactKind::TicketRefs,
     ] {
         assert!(kind.is_data_only(), "{kind:?}");
         assert!(kind.is_evidence(), "{kind:?}");

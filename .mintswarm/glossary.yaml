@@ -1238,3 +1238,33 @@ terms:
     kind: "project"
     see: ["dogfooding", "session plugin"]
     refs: ["https://github.com/mintswarm/mintswarm/issues/1524"]
+
+  - term: "tooling archive"
+    definition: >-
+      The release asset mintswarm-tooling.tar.xz: for one tag, the session skills, stage
+      sources, session scripts, the dependency screen's popular-names list, and the early
+      adopter's CI workflows with their yq action, at their repository paths under tree/, with
+      LICENSE.md and the embedding model's pins beside them, unpacked into the adopter's
+      repository and committed there.
+    kind: "project"
+    see: ["early adopter"]
+    refs: ["packaging/release/tooling.txt", "CONTRIBUTING.md#releases"]
+
+  - term: "project setup file"
+    definition: >-
+      The file .mintswarm/dogfood/project-setup.yaml, which stands in for the project record
+      while a session runs without a control plane: it names the project's repositories with
+      their work branches, its trackers, its definitions and settings locations, its memory
+      store and its decision tracker.
+    kind: "project"
+    see: ["project", "work branch", "dogfooding", "early adopter"]
+    refs: [".mintswarm/dogfood/project-setup.yaml"]
+
+  - term: "gate setup action"
+    definition: >-
+      The composite action .github/actions/mintswarm-gate-setup/ in an early adopter's
+      repository, written by the adopter and never shipped, which every gate job of the shipped
+      gates workflow runs before the gate's command to install what the adopter's gates need.
+    kind: "project"
+    see: ["early adopter", "gate", "tooling archive"]
+    refs: ["packaging/release/github/workflows/mintswarm-gates.yml"]

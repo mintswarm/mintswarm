@@ -22,6 +22,7 @@ use crate::gate_report::GateReportData;
 use crate::landing_kinds::{CandidateData, PrRefData, RefusalData};
 use crate::plan::PlanData;
 use crate::question::{AssumptionsData, QuestionKind, QuestionsData};
+use crate::record_kinds::{FloorRecordData, TicketRefsData};
 use crate::review::finding_ids_problem;
 
 /// A data-only kind's document, read as the type its data needs: one variant per data-only kind.
@@ -53,6 +54,10 @@ pub enum DataFrontmatter {
     Steer(SteerData),
     /// A `review_result`: a review's verdict and the findings still open.
     ReviewResult(ReviewResultData),
+    /// A `floor_record`: a floor's outcome, its counts and each rule hit.
+    FloorRecord(FloorRecordData),
+    /// A `ticket_refs`: the tickets filed and whether filing was partial.
+    TicketRefs(TicketRefsData),
     /// A `plan_data`: a plan's related items, footprint, size and glossary changes.
     PlanData(PlanData),
     /// An `analysis_data`: an analysis's related items, split, size, short title and glossary
@@ -79,6 +84,8 @@ impl DataFrontmatter {
             Self::Refusal(_) => ArtefactKind::Refusal,
             Self::Steer(_) => ArtefactKind::Steer,
             Self::ReviewResult(_) => ArtefactKind::ReviewResult,
+            Self::FloorRecord(_) => ArtefactKind::FloorRecord,
+            Self::TicketRefs(_) => ArtefactKind::TicketRefs,
             Self::PlanData(_) => ArtefactKind::PlanData,
             Self::AnalysisData(_) => ArtefactKind::AnalysisData,
             Self::DecompositionData(_) => ArtefactKind::DecompositionData,
@@ -107,9 +114,10 @@ impl DataFrontmatter {
 /// findings, in a `plan_data`'s footprint, in an `analysis_data`'s split or in a
 /// `decomposition_data`'s children, a `verdict` band that is none of the five band identifiers, an
 /// `approval_record` mode that is none of the four approval modes, a `refusal` kind that is none
-/// of the three refusal kinds, a `0` in a `candidate`'s `pr`, a `pr_ref`'s `number` or a
-/// `decomposition_data` child's `existing`, a `review_result` verdict that is neither `pass` nor
-/// `changes_required`, and a `steer` kind or via that is none of its values. A
+/// of the three refusal kinds, a `0` in a `candidate`'s `pr`, a `pr_ref`'s `number`, a
+/// `ticket_refs` ticket's `number` or a `decomposition_data` child's `existing`, a
+/// `review_result` verdict that is neither `pass` nor `changes_required`, a `steer` kind or via
+/// that is none of its values, and a `floor_record` outcome that is neither `clean` nor `hit`. A
 /// `decomposition_data` without its `children`, or with them `null`, breaks the null rules.
 pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, FrontmatterError> {
     /// Reads a checked object as one data-only kind's variant.
@@ -161,6 +169,8 @@ pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, Fr
                 None => Ok(DataFrontmatter::ReviewResult(data)),
             }
         },
+        ArtefactKind::FloorRecord => |object| read_object(object).map(DataFrontmatter::FloorRecord),
+        ArtefactKind::TicketRefs => |object| read_object(object).map(DataFrontmatter::TicketRefs),
         ArtefactKind::PlanData => |object| {
             let data: PlanData = read_object(object)?;
             match data.problem(false) {

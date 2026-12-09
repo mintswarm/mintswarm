@@ -266,6 +266,21 @@ enum ArtefactKind {
     (artefact_data) = "mintswarm.runner.v1.ReviewResultData",
     (artefact_data_only) = true
   ];
+  // A floor's record, which `plan_floor`, `decomposition_floor`,
+  // `landing_floor` and project floors output: the outcome, the counts and
+  // each rule hit with its detail.
+  ARTEFACT_KIND_FLOOR_RECORD = 27 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.FloorRecordData",
+    (artefact_data_only) = true
+  ];
+  // The tickets `file_tickets` filed, each with its sibling key, number and
+  // URL, and whether filing was partial.
+  ARTEFACT_KIND_TICKET_REFS = 28 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.TicketRefsData",
+    (artefact_data_only) = true
+  ];
   // A plan's data alone, the `PlanData` a `plan` carries in its frontmatter:
   // the related items, the footprint, the size and the glossary changes.
   ARTEFACT_KIND_PLAN_DATA = 29 [
@@ -999,4 +1014,62 @@ message ReviewResultData {
   ReviewVerdict verdict = 1;
   // The findings still open, in the order the review lists them.
   repeated Finding findings = 2 [(present) = true];
+}
+
+// How a floor ended.
+enum FloorOutcome {
+  // Not set; never written.
+  FLOOR_OUTCOME_UNSPECIFIED = 0;
+  // No rule hit.
+  FLOOR_OUTCOME_CLEAN = 1;
+  // At least one rule hit.
+  FLOOR_OUTCOME_HIT = 2;
+}
+
+// One rule a floor hit, and why.
+message FloorHit {
+  // The rule's name.
+  string rule = 1 [(string_rule) = STRING_RULE_LINE];
+  // Why the rule hit, possibly spanning lines.
+  string detail = 2 [(string_rule) = STRING_RULE_TEXT];
+}
+
+// The data of a `floor_record`: a floor's outcome, its counts and each rule
+// hit. Neither the counts nor the outcome are checked against the hits. An
+// absent `hits` list reads as empty.
+message FloorRecordData {
+  option (never_null) = true;
+
+  // How the floor ended.
+  FloorOutcome outcome = 1;
+  // How many rules were evaluated.
+  uint32 evaluated = 2;
+  // How many rules hit.
+  uint32 hit = 3;
+  // How many rules were not evaluated.
+  uint32 not_evaluated = 4;
+  // Each rule hit, in the order the floor evaluated them.
+  repeated FloorHit hits = 5;
+}
+
+// One ticket `file_tickets` filed.
+message TicketRef {
+  // The sibling key the ticket was filed for.
+  string key = 1 [(string_rule) = STRING_RULE_LINE];
+  // The ticket's number.
+  uint64 number = 2 [(positive) = true];
+  // The ticket's URL.
+  string url = 3 [(string_rule) = STRING_RULE_LINE];
+}
+
+// The data of a `ticket_refs`: the tickets filed and whether filing was
+// partial. The flag is not checked against the tickets. An absent `tickets`
+// list reads as empty.
+message TicketRefsData {
+  option (never_null) = true;
+
+  // The tickets filed, in the order they were filed.
+  repeated TicketRef tickets = 1;
+  // Whether some tickets were left unfiled.
+  bool partial = 2;
 }
