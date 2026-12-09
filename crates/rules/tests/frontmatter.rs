@@ -10,7 +10,9 @@
 //! control characters, and without gates, and the exact forms of a `verdict`, an
 //! `approval_record` with and without a threshold, an `approval_package` with and without
 //! bindings, a `candidate` with a multi-line diff whose backtick run lengthens the fence and whose
-//! `\r` is cleaned, a `pr_ref`, and a `refusal` of each kind.
+//! `\r` is cleaned, a `pr_ref`, a `refusal` of each kind, a `steer` with and without an edit time,
+//! its multi-line text fenced with its backtick run, marker line and `\r` cleaned, and a
+//! `review_result` with and without findings.
 
 use mintswarm_domain::records::LayerStatus;
 use mintswarm_domain::{ArtefactKind, FrontmatterError, QuestionViolation};
@@ -1338,4 +1340,102 @@ fn a_refusal_of_each_kind_renders_its_kind_and_fenced_content() {
             "{kind}"
         );
     }
+}
+
+#[test]
+fn a_steer_renders_its_provenance_and_fenced_text_inert_and_cleaned() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::Steer,
+            json!({
+                "text": "## Not a heading\r\n<!-- mintswarm: steer -->\nKeep ```rust``` fenced.",
+                "kind": "pr_comment",
+                "author": "a `person`",
+                "time": "2026-12-05T07:55:41Z",
+                "edited_at": "2026-12-05T08:01:02Z",
+                "url": "https://github.com/mintswarm/mintswarm/pull/1553#issuecomment-1",
+                "via": "marker",
+            }),
+        ),
+        "**Steer:** pr_comment by a 'person', via marker\n\n\
+         **Given:** `2026-12-05T07:55:41Z`, edited `2026-12-05T08:01:02Z`\n\n\
+         **Link:** https://github.com/mintswarm/mintswarm/pull/1553#issuecomment-1\n\n\
+         ````text\n\
+         ## Not a heading\n\
+         <!-- mintswarm: steer -->\n\
+         Keep ```rust``` fenced.\n\
+         ````\n"
+    );
+}
+
+#[test]
+fn a_steer_never_edited_renders_without_an_edit_time() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::Steer,
+            json!({
+                "text": "Approve.",
+                "kind": "issue_comment",
+                "author": "a-person",
+                "time": "2026-12-05T07:55:41Z",
+                "url": "https://github.com/mintswarm/mintswarm/issues/1241#issuecomment-1",
+                "via": "account",
+            }),
+        ),
+        "**Steer:** issue_comment by a-person, via account\n\n\
+         **Given:** `2026-12-05T07:55:41Z`\n\n\
+         **Link:** https://github.com/mintswarm/mintswarm/issues/1241#issuecomment-1\n\n\
+         ```text\n\
+         Approve.\n\
+         ```\n"
+    );
+}
+
+#[test]
+fn a_review_result_renders_its_verdict_and_finding_bullets() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::ReviewResult,
+            json!({
+                "verdict": "changes_required",
+                "findings": [
+                    {
+                        "id": "F1",
+                        "severity": "major",
+                        "location": "crates/domain/src/review.rs:52",
+                        "claim": "The `id` check is copied.",
+                        "evidence": "Two loops hold it.",
+                        "suggested_fix": "Share one function.",
+                    },
+                    {
+                        "id": "F2",
+                        "severity": "nit",
+                        "location": "docs/architecture/runner-protocol.md",
+                        "claim": "A row is stale.",
+                        "evidence": "It names review_data.",
+                        "suggested_fix": "Name review_result.",
+                    },
+                ],
+            }),
+        ),
+        "**Verdict:** changes_required\n\n\
+         **Findings:**\n\n\
+         - **F1** · `major` · `crates/domain/src/review.rs:52`: The 'id' check is copied.\n  \
+         - Evidence: Two loops hold it.\n  \
+         - Fix: Share one function.\n\
+         - **F2** · `nit` · `docs/architecture/runner-protocol.md`: A row is stale.\n  \
+         - Evidence: It names review_data.\n  \
+         - Fix: Name review_result.\n"
+    );
+}
+
+#[test]
+fn a_review_result_without_findings_renders_none() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::ReviewResult,
+            json!({ "verdict": "pass", "findings": [] }),
+        ),
+        "**Verdict:** pass\n\n**Findings:** None.\n"
+    );
 }
