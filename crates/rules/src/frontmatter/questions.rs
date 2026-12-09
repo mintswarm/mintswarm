@@ -1,10 +1,12 @@
-//! The `questions` renderer: a document's questions as the bullets of a `## Questions` section.
+//! The `questions` renderer: any list of [`Question`] as the bullets of a `## Questions` section.
 //!
 //! # Contract
 //!
-//! This renderer owns the question bullets format: the frontmatter's `questions` are the data,
-//! and the bullets are only their rendering for people. Each question is one bullet, in order,
-//! and every line ends with LF; no questions give empty output, never a placeholder.
+//! This renderer owns the question bullets format for any list of [`Question`]: a header's
+//! `questions`, through [`render`], and the lists of the data-only `questions` and `assumptions`
+//! kinds, through [`bullets`] in their canonical human forms. The list is the data, and the
+//! bullets are only its rendering for people. Each question is one bullet, in order, and every
+//! line ends with LF; no questions give empty output, never a placeholder.
 //!
 //! **Markers.** A bullet opens with its kind's marker and the question text:
 //!
