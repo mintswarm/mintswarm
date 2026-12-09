@@ -17,8 +17,6 @@
 # - the root permissions are {} rather than contents: write;
 # - plan, build-local-artifacts, build-global-artifacts and announce each have contents: read;
 # - host alone has contents: write, and runs in the protected release environment;
-# - every target/distrib path reads build/target/distrib, because .cargo/config.toml sets
-#   target-dir = "build/target" and dist writes its archives under the target directory;
 # - custom-pack-tooling calls ./.github/workflows/pack-tooling.yml, where dist 0.34.0 writes
 #   $/.github/workflows/pack-tooling.yml, which GitHub cannot resolve;
 # - custom-pack-tooling has contents: read and no secrets: inherit, because the tooling job
@@ -132,7 +130,7 @@ jobs:
     container: ${{ matrix.container && matrix.container.image || null }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      BUILD_MANIFEST_NAME: build/target/distrib/${{ join(matrix.targets, '-') }}-dist-manifest.json
+      BUILD_MANIFEST_NAME: target/distrib/${{ join(matrix.targets, '-') }}-dist-manifest.json
     steps:
       - name: enable windows longpaths
         run: |
@@ -165,7 +163,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           pattern: artifacts-*
-          path: build/target/distrib/
+          path: target/distrib/
           merge-multiple: true
       - name: Install dependencies
         run: |
@@ -206,7 +204,7 @@ jobs:
       contents: read
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      BUILD_MANIFEST_NAME: build/target/distrib/global-dist-manifest.json
+      BUILD_MANIFEST_NAME: target/distrib/global-dist-manifest.json
     steps:
       - uses: actions/checkout@v6
         with:
@@ -223,7 +221,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           pattern: artifacts-*
-          path: build/target/distrib/
+          path: target/distrib/
           merge-multiple: true
       - id: cargo-dist
         shell: bash
@@ -287,7 +285,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           pattern: artifacts-*
-          path: build/target/distrib/
+          path: target/distrib/
           merge-multiple: true
       - id: host
         shell: bash
