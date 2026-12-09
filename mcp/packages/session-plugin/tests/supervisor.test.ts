@@ -1,0 +1,797 @@
+import { describe, expect, it } from "vitest";
+import type { Entry } from "../hooks/api";
+import { statusText } from "../hooks/command";
+import { emptyEntry, readEntry } from "../hooks/entry";
+import { RESUBMIT_NOTE } from "../hooks/render";
+import {
+  BATCH_CAP_MS,
+  BATCH_MS,
+  MIN_VERSION,
+  Supervisor,
+  atLeast,
+  backoffMs,
+  parseFacts,
+  splitLines,
+  type SupervisorOptions,
+} from "../hooks/supervisor";
+import { FACTS_LINE, FakeHost, RUNNER_LINE, flush, maintainerComment, webhook } from "./fake-mod";
+
+const LISTENER = "/repo/build/mcp/session-plugin/listener.mjs";
+const KEY = "session/s1";
+
+function make(
+  options: Partial<SupervisorOptions> & { stored?: Partial<Entry>; host?: FakeHost } = {},
+) {
+  const host = options.host ?? new FakeHost();
+  if (options.stored !== undefined) {
+    host.store.set(KEY, { ...emptyEntry(host.time), ...options.stored });
+  }
+  const supervisor = new Supervisor({
+    host,
+    session: "s1",
+    interactive: true,
+    root: "/repo",
+    listener: LISTENER,
+    plane: "http://plane",
+    env: undefined,
+    random: () => 0,
+    ...options,
+  });
+  const stored = (): Entry => {
+    const entry = readEntry(host.store.get(KEY), host.time);
+    if (entry === undefined) {
+      throw new Error("no entry stored");
+    }
+    return entry;
+  };
+  return { host, supervisor, stored };
+}
+
+async function begun(options: Parameters<typeof make>[0] = {}) {
+  const made = make(options);
+  await made.supervisor.begin();
+  await flush();
+  return made;
+}
+
+const caughtUp = { mark: { kind: "MARK_KIND_CAUGHT_UP" as const, cursor: "epoch.0" } };
+
+describe("with both settings off", () => {
+  it("runs no listener and shows or submits nothing", async () => {
+    for (const stored of [undefined, { toasts: false, prompts: false }]) {
+      const { host, supervisor } = await begun(stored === undefined ? {} : { stored });
+      expect(host.calls).not.toContain("open");
+      expect(host.calls).not.toContain("toast");
+      expect(host.calls).not.toContain("submit");
+      expect(supervisor.report().status).toBe("off");
+    }
+  });
+});
+
+describe("starting the listener", () => {
+  it("opens it at the head on the first setting on, and after the stored cursor on a reload", async () => {
+    const fresh = await begun();
+    await fresh.supervisor.set("prompts", true);
+    await flush();
+    expect(fresh.host.child().argv).toEqual([
+      "node",
+      LISTENER,
+      "--root",
+      "/repo",
+      "--plane",
+      "http://plane",
+    ]);
+
+    const reload = await begun({ stored: { prompts: true, cursor: "epoch.41", cursor_at: 1 } });
+    expect(reload.host.child().argv).toEqual([
+      "node",
+      LISTENER,
+      "--root",
+      "/repo",
+      "--plane",
+      "http://plane",
+      "--after",
+      "epoch.41",
+    ]);
+  });
+
+  it("calls only the store, the clock, the child and the session's UI, and nothing on the network", async () => {
+    const { host } = await begun({ stored: { prompts: true, toasts: true } });
+    host.child().line({ server: { retention: { maxAge: "60s" } } });
+    host.child().line(caughtUp);
+    host.child().line({ event: maintainerComment() });
+    await host.advance(BATCH_MS);
+    const allowed = new Set<string>([
+      "now",
+      "after",
+      "version",
+      "storeGet",
+      "storeSet",
+      "storeDelete",
+      "storeKeys",
+      "exists",
+      "open",
+      "toast",
+      "log",
+      "submit",
+      "hold",
+    ]);
+    expect(host.calls.filter((call) => !allowed.has(call))).toEqual([]);
+  });
+});
+
+describe("delivery", () => {
+  it("with toasts on alone, turns a prompt outcome into a toast and submits nothing", async () => {
+    const { host } = await begun({ stored: { toasts: true } });
+    host.child().line(caughtUp);
+    host.child().line({ event: maintainerComment() });
+    await host.advance(BATCH_MS * 2);
+    expect(host.toasts).toHaveLength(1);
+    expect(host.submissions).toEqual([]);
+  });
+
+  it("submits lines that arrive within two seconds of each other as one prompt", async () => {
+    const { host, stored } = await begun({ stored: { prompts: true } });
+    host.child().line(caughtUp);
+    host.child().line({ event: maintainerComment({ id: "a" }) });
+    await host.advance(1000);
+    host.child().line({ event: maintainerComment({ id: "b" }) });
+    await host.advance(1500);
+    expect(host.submissions).toEqual([]);
+    await host.advance(500);
+    expect(host.submissions).toHaveLength(1);
+    expect(host.submissions[0]).toContain("id a");
+    expect(host.submissions[0]).toContain("id b");
+    expect(stored().pending).toEqual([]);
+  });
+
+  it("submits within ten seconds however often lines arrive", async () => {
+    const { host } = await begun({ stored: { prompts: true } });
+    host.child().line(caughtUp);
+    for (let n = 0; n < 8; n += 1) {
+      host.child().line({ event: maintainerComment({ id: `e${String(n)}` }) });
+      await host.advance(1500);
+    }
+    expect(host.submissions.length).toBeGreaterThan(0);
+    expect(BATCH_CAP_MS).toBe(10_000);
+  });
+
+  it("keeps a line pending after one refusal, and drops it with a report after the second", async () => {
+    const { host, stored } = await begun({ stored: { prompts: true } });
+    host.answers.push({ dropped: "over the cap" }, { dropped: "over the cap" });
+    host.child().line(caughtUp);
+    host.child().line({ event: maintainerComment({ id: "a" }) });
+    await host.advance(BATCH_MS);
+    expect(host.submissions).toHaveLength(1);
+    expect(stored().pending).toEqual([expect.objectContaining({ id: "a", refused: 1 })]);
+    expect(stored().pending[0]).not.toHaveProperty("submitting");
+    await host.advance(BATCH_MS);
+    expect(host.submissions).toHaveLength(2);
+    expect(stored().pending).toEqual([]);
+    expect(stored().lastError).toContain("refused twice (over the cap)");
+    expect(host.logs.some((line) => line.includes("refused twice"))).toBe(true);
+  });
+
+  it("marks a batch submitting in the store while it is in flight", async () => {
+    const host = new FakeHost();
+    let seen: unknown;
+    const submit = host.submit.bind(host);
+    host.submit = (text) => {
+      seen = structuredClone(host.store.get(KEY));
+      return submit(text);
+    };
+    const { stored } = await begun({ host, stored: { prompts: true } });
+    host.child().line(caughtUp);
+    host.child().line({ event: maintainerComment({ id: "a" }) });
+    await host.advance(BATCH_MS);
+    expect(readEntry(seen, 0)?.pending).toEqual([
+      expect.objectContaining({ id: "a", submitting: true }),
+    ]);
+    expect(stored().pending).toEqual([]);
+  });
+
+  it("after a restart, submits every pending line first, the in-flight ones under the may-repeat note", async () => {
+    const { host, stored } = await begun({
+      stored: {
+        prompts: true,
+        cursor: "epoch.3",
+        pending: [
+          { id: "plain", text: "- plain line" },
+          { id: "flight", text: "- in-flight line", submitting: true },
+        ],
+      },
+    });
+    expect(host.submissions).toHaveLength(1);
+    expect(host.calls.indexOf("submit")).toBeLessThan(host.calls.indexOf("open"));
+    const text = host.submissions[0] ?? "";
+    expect(text.indexOf(RESUBMIT_NOTE)).toBeGreaterThan(0);
+    expect(text.indexOf("- in-flight line")).toBeGreaterThan(text.indexOf(RESUBMIT_NOTE));
+    expect(text.indexOf("- plain line")).toBeGreaterThan(text.indexOf("- in-flight line"));
+    expect(stored().pending).toEqual([]);
+  });
+
+  it("in a headless session with MSW_SESSION_EVENTS=prompts, submits prompts and shows no toast", async () => {
+    for (const env of ["prompts", "toasts,prompts"]) {
+      const { host } = await begun({ interactive: false, env });
+      host.child().line(caughtUp);
+      host.child().line({ event: maintainerComment() });
+      host.child().line({ mark: { kind: "MARK_KIND_GAP", prunedBefore: "2026-12-01T00:00:00Z" } });
+      host.child().line({ status: "reconnecting", message: "lost" });
+      await host.advance(BATCH_MS);
+      expect(host.submissions).toHaveLength(1);
+      expect(host.calls).not.toContain("toast");
+    }
+  });
+
+  it("holds a headless exit while a batch waits", async () => {
+    const { host } = await begun({ stored: { prompts: true } });
+    host.child().line(caughtUp);
+    host.child().line({ event: maintainerComment() });
+    await flush();
+    expect(host.held.length).toBeGreaterThan(0);
+    let released = false;
+    void Promise.all(host.held).then(() => {
+      released = true;
+    });
+    await host.advance(BATCH_MS);
+    expect(released).toBe(true);
+  });
+});
+
+describe("a session gone", () => {
+  const unbound = "not available in this mode: no session is bound in this process";
+
+  it("keeps the lines of a submission that throws pending, unmarked and unrefused, for the next session start", async () => {
+    const host = new FakeHost();
+    const submit = host.submit.bind(host);
+    let throws = true;
+    host.submit = (text) => {
+      if (throws) {
+        host.calls.push("submit");
+        host.submissions.push(text);
+        return Promise.reject(new Error(unbound));
+      }
+      return submit(text);
+    };
+    const { supervisor, stored } = await begun({ host, stored: { prompts: true } });
+    host.child().line(caughtUp);
+    host.child().line({ event: maintainerComment({ id: "a" }) });
+    await host.advance(BATCH_MS);
+    expect(host.submissions).toHaveLength(1);
+    expect(stored().pending).toEqual([{ id: "a", text: expect.any(String) as string }]);
+    expect(stored().lastError).toBeUndefined();
+    expect(supervisor.report().suspended).toContain(unbound);
+    expect(statusText(supervisor.report())).toContain(
+      `- prompt delivery: suspended until the next session start: ${unbound}`,
+    );
+    let released = false;
+    void Promise.all(host.held).then(() => {
+      released = true;
+    });
+    await flush();
+    expect(released).toBe(true);
+
+    host.child().line({ event: maintainerComment({ id: "b" }) });
+    await host.advance(BATCH_CAP_MS * 3);
+    expect(host.submissions).toHaveLength(1);
+    expect(stored().pending.map((line) => line.id)).toEqual(["a", "b"]);
+
+    throws = false;
+    const next = new Supervisor({
+      host,
+      session: "s1",
+      interactive: true,
+      root: "/repo",
+      listener: LISTENER,
+      plane: "http://plane",
+      env: undefined,
+      random: () => 0,
+    });
+    await next.begin();
+    await flush();
+    expect(host.submissions).toHaveLength(2);
+    expect(host.submissions[1]).not.toContain(RESUBMIT_NOTE);
+    expect(stored().pending).toEqual([]);
+    expect(next.report().suspended).toBeUndefined();
+    expect(statusText(next.report())).not.toContain("prompt delivery");
+  });
+
+  it("shows no suspension once a session start rebinds the session", async () => {
+    const host = new FakeHost();
+    const submit = host.submit.bind(host);
+    let throws = true;
+    host.submit = (text) => {
+      if (throws) {
+        return Promise.reject(new Error(unbound));
+      }
+      return submit(text);
+    };
+    const { supervisor } = await begun({ host, stored: { prompts: true } });
+    host.child().line(caughtUp);
+    host.child().line({ event: maintainerComment({ id: "a" }) });
+    await host.advance(BATCH_MS);
+    await flush();
+    expect(supervisor.report().suspended).toContain(unbound);
+    throws = false;
+    await supervisor.rekey("s1");
+    expect(supervisor.report().suspended).toBeUndefined();
+  });
+
+  it("schedules no batch after the session's end", async () => {
+    const { host, supervisor } = await begun({ stored: { prompts: true } });
+    host.child().line(caughtUp);
+    host.child().line({ event: maintainerComment({ id: "a" }) });
+    await flush();
+    supervisor.end("prompt_input_exit");
+    await host.advance(BATCH_CAP_MS * 3);
+    expect(host.submissions).toEqual([]);
+  });
+});
+
+describe("turning the last setting off", () => {
+  it("stops the listener and clears the cursor and the pending batch", async () => {
+    const { host, supervisor, stored } = await begun({ stored: { prompts: true } });
+    host.child().line(caughtUp);
+    host.child().line({ event: maintainerComment() });
+    await flush();
+    expect(stored().pending).toHaveLength(1);
+    await supervisor.set("prompts", false);
+    await host.advance(BATCH_MS * 2);
+    expect(host.child().closed).toBe(true);
+    expect(stored().cursor).toBeUndefined();
+    expect(stored().pending).toEqual([]);
+    expect(host.submissions).toEqual([]);
+    expect(supervisor.report().status).toBe("off");
+  });
+});
+
+describe("the version check", () => {
+  it("records an older Claude Code in lastError at the start, and opens no listener", async () => {
+    const host = new FakeHost();
+    host.versionText = "2.1.335";
+    const { stored } = await begun({ host, stored: { prompts: true } });
+    expect(stored().lastError).toContain(`older than ${MIN_VERSION}`);
+    expect(host.calls).not.toContain("open");
+  });
+
+  it("records each missing call the start uses in lastError, and opens no listener", async () => {
+    for (const missing of ["storeGet", "version", "storeKeys"] as const) {
+      const host = new FakeHost();
+      host.missing = missing;
+      host.store.set("plane", { max_age_ms: 1000, stored_at: 0 });
+      const { stored, supervisor } = await begun({ host, stored: { prompts: true } });
+      expect(supervisor.report().entry.lastError, missing).toContain("lacks a call");
+      // An entry that could not be read is never written over; one that was read keeps the error.
+      expect(stored().lastError, missing).toBe(
+        missing === "storeGet" ? undefined : supervisor.report().entry.lastError,
+      );
+      expect(host.calls, missing).not.toContain("open");
+    }
+  });
+
+  it("stores a setting change on an older Claude Code, opens no listener and answers with the shortfall", async () => {
+    const host = new FakeHost();
+    host.versionText = "2.1.0";
+    const { supervisor, stored } = await begun({ host, stored: { prompts: true } });
+    for (const [setting, on] of [
+      ["toasts", true],
+      ["prompts", false],
+    ] as const) {
+      const answer = await supervisor.set(setting, on);
+      await supervisor.settled();
+      expect(answer, setting).toContain("no listener runs");
+      expect(answer, setting).toContain(`older than ${MIN_VERSION}`);
+      expect(stored()[setting], setting).toBe(on);
+    }
+    expect(host.children).toEqual([]);
+    expect(host.calls).not.toContain("open");
+    expect(supervisor.report().status).toBe("not running");
+  });
+
+  it("compares versions by their numbers", () => {
+    expect(atLeast("2.1.340", "2.1.340")).toBe(true);
+    expect(atLeast("2.10.0", "2.1.340")).toBe(true);
+    expect(atLeast("2.1.99", "2.1.340")).toBe(false);
+    expect(atLeast("garbage", "2.1.340")).toBe(false);
+  });
+});
+
+describe("the project facts and the runner's state from the listener", () => {
+  const waiting = { status: "waiting", message: "the runner is not running: ENOENT" } as const;
+
+  it("reports waiting lines once in lastError, the log and a toast, and the recovery once", async () => {
+    const host = new FakeHost();
+    host.opening = [];
+    const { stored, supervisor } = await begun({ host, stored: { toasts: true } });
+    expect(supervisor.report().status).toBe("waiting for project facts");
+    for (let n = 0; n < 3; n += 1) {
+      host.child().line(waiting);
+    }
+    await flush();
+    expect(stored().lastError).toContain("cannot read the project facts from the runner");
+    expect(stored().lastError).toContain("not running");
+    expect(host.logs.filter((line) => line.includes("project facts"))).toHaveLength(1);
+    expect(host.toasts.filter((toast) => toast.includes("project facts"))).toHaveLength(1);
+    expect(host.children).toHaveLength(1);
+    host.child().line(RUNNER_LINE);
+    host.child().line(FACTS_LINE);
+    host.child().line({ status: "connected" });
+    await flush();
+    expect(host.toasts.filter((toast) => toast.includes("flowing again"))).toHaveLength(1);
+    expect(supervisor.report().status).toBe("connected");
+  });
+
+  it("drops an event that comes before the facts, without moving the cursor", async () => {
+    const host = new FakeHost();
+    host.opening = [];
+    const { stored } = await begun({
+      host,
+      stored: { prompts: true, cursor: "epoch.4", cursor_at: 1 },
+    });
+    host.child().line({ event: maintainerComment({ id: "early", cursor: "epoch.5" }) });
+    await host.advance(BATCH_MS * 2);
+    expect(stored().cursor).toBe("epoch.4");
+    expect(stored().pending).toEqual([]);
+    expect(host.submissions).toEqual([]);
+    expect(host.logs.some((line) => line.includes("before the project facts"))).toBe(true);
+  });
+
+  it("delivers events once the facts line has come, by the facts it names", async () => {
+    const host = new FakeHost();
+    host.opening = [];
+    const { stored } = await begun({ host, stored: { prompts: true } });
+    host.child().line(FACTS_LINE);
+    host.child().line(caughtUp);
+    const push = (id: string, ref: string) =>
+      webhook({
+        id,
+        cursor: `epoch.${id}`,
+        event: "push",
+        attributes: { head_sha: "0".repeat(40) },
+        detail: { ref },
+      });
+    host.child().line({ event: push("6", "trunk") });
+    host.child().line({ event: push("7", "master") });
+    await host.advance(BATCH_MS);
+    expect(stored().cursor).toBe("epoch.7");
+    expect(host.submissions).toHaveLength(1);
+    expect(host.submissions[0]).toContain("id 6");
+    expect(host.submissions[0]).not.toContain("id 7");
+  });
+
+  it("forgets the facts when the listener restarts, until the new child writes them", async () => {
+    const host = new FakeHost();
+    const { stored } = await begun({ host, stored: { prompts: true, cursor: "epoch.2" } });
+    host.opening = [];
+    host.child().exit(1);
+    await host.advance(1000);
+    expect(host.children).toHaveLength(2);
+    host.child().line({ event: maintainerComment({ id: "x", cursor: "epoch.3" }) });
+    await flush();
+    expect(stored().cursor).toBe("epoch.2");
+  });
+
+  it("keeps the runner's last line and its age for the report", async () => {
+    const host = new FakeHost();
+    host.opening = [];
+    const { supervisor } = await begun({ host, stored: { toasts: true } });
+    expect(supervisor.report().runner).toBeUndefined();
+    host.child().line(RUNNER_LINE);
+    await flush();
+    await host.advance(5000);
+    expect(supervisor.report().runner).toEqual({ kind: "state", state: RUNNER_LINE.runner });
+    expect(supervisor.report().runnerAgeMs).toBe(5000);
+    host.child().line(waiting);
+    await flush();
+    expect(supervisor.report().runner).toEqual({
+      kind: "waiting",
+      message: waiting.message,
+      state: RUNNER_LINE.runner,
+    });
+    expect(supervisor.report().runnerAgeMs).toBe(0);
+  });
+
+  it("reads the facts from the line's JSON", () => {
+    expect(
+      parseFacts({
+        repositories: [{ repoKey: "m", ownerName: "o/n", workBranch: "trunk" }, { x: 1 }],
+      }),
+    ).toEqual({ repositories: [{ ownerName: "o/n", workBranch: "trunk" }] });
+    expect(parseFacts({})).toEqual({ repositories: [] });
+    expect(parseFacts(null)).toEqual({ repositories: [] });
+  });
+});
+
+describe("failure reporting", () => {
+  it("records a reconnect's first failure once, logs and toasts it once, and toasts the recovery once", async () => {
+    const { host, stored } = await begun({ stored: { toasts: true } });
+    for (let n = 0; n < 3; n += 1) {
+      host.child().line({ status: "reconnecting", code: "UNAVAILABLE", message: "refused" });
+    }
+    await flush();
+    expect(stored().lastError).toContain("reconnecting: UNAVAILABLE refused");
+    expect(host.logs.filter((line) => line.includes("reconnecting"))).toHaveLength(1);
+    expect(host.toasts.filter((toast) => toast.includes("reconnecting"))).toHaveLength(1);
+    host.child().line({ status: "connected" });
+    host.child().line({ status: "connected" });
+    await flush();
+    expect(host.toasts.filter((toast) => toast.includes("flowing again"))).toHaveLength(1);
+  });
+
+  it("restarts an exited child after the backoff, and reports repeated exits once", async () => {
+    const { host, stored } = await begun({ stored: { prompts: true, cursor: "epoch.2" } });
+    host.child().exit(1);
+    await host.advance(1000);
+    host.child().exit(1);
+    await host.advance(2000);
+    expect(host.children).toHaveLength(3);
+    expect(host.child().argv).toContain("epoch.2");
+    expect(host.logs.filter((line) => line.includes("exited"))).toHaveLength(1);
+    expect(stored().lastError).toContain("exited with code 1");
+  });
+
+  it("ends without a report or a restart when the child exits cleanly", async () => {
+    const { host, supervisor, stored } = await begun({
+      stored: { toasts: true, cursor: "epoch.2" },
+    });
+    host.child().line({ status: "connected" });
+    await flush();
+    host.child().exit(0);
+    await host.advance(60_000);
+    expect(host.children).toHaveLength(1);
+    expect(stored().lastError).toBeUndefined();
+    expect(host.logs.filter((line) => line.includes("exited"))).toEqual([]);
+    expect(host.toasts).toEqual([]);
+    expect(supervisor.report().status).toBe("ended");
+  });
+
+  it("reports a stopped listener once and does not restart it", async () => {
+    const { host, supervisor, stored } = await begun({ stored: { toasts: true } });
+    host.child().line({ status: "stopped", code: "PERMISSION_DENIED", message: "no" });
+    host.child().line({ status: "stopped", code: "PERMISSION_DENIED", message: "no" });
+    host.child().exit(1);
+    await host.advance(60_000);
+    expect(host.children).toHaveLength(1);
+    expect(host.toasts.filter((toast) => toast.includes("stopped"))).toHaveLength(1);
+    expect(stored().lastError).toContain("PERMISSION_DENIED");
+    expect(supervisor.report().status).toBe("stopped");
+  });
+
+  it("records a refused open, a missing node and a missing bundle, and runs no listener", async () => {
+    const refused = new FakeHost();
+    refused.openError = new Error("process.open: refused to a container-sandboxed mod");
+    const missingNode = new FakeHost();
+    missingNode.openError = new Error("spawn node ENOENT");
+    const noBundle = new FakeHost();
+    noBundle.bundle = false;
+    for (const [host, text] of [
+      [refused, "refused"],
+      [missingNode, "ENOENT"],
+      [noBundle, "is missing"],
+    ] as const) {
+      const { stored, supervisor } = await begun({ host, stored: { prompts: true } });
+      await host.advance(60_000);
+      expect(stored().lastError).toContain(text);
+      expect(host.children).toEqual([]);
+      expect(supervisor.report().status).toBe("not running");
+    }
+  });
+});
+
+describe("an entry that cannot be read", () => {
+  it("writes nothing over it, and keeps the failure for the status", async () => {
+    const host = new FakeHost();
+    const kept = { ...emptyEntry(host.time), prompts: true, cursor: "epoch.9" };
+    host.store.set(KEY, structuredClone(kept));
+    const get = host.storeGet.bind(host);
+    host.storeGet = (key) => (key === KEY ? Promise.reject(new Error("store locked")) : get(key));
+    const { supervisor } = await begun({ host });
+    await supervisor.rekey("s2");
+    await supervisor.settled();
+    expect(host.store.get(KEY)).toEqual(kept);
+    expect(host.store.has("session/s2")).toBe(false);
+    expect(supervisor.report().entry.lastError).toContain("store locked");
+    expect(host.logs.some((line) => line.includes("store locked"))).toBe(true);
+    expect(supervisor.report().status).toBe("not running");
+  });
+
+  it("refuses a setting change while the entry still cannot be read, storing nothing and opening no listener", async () => {
+    const host = new FakeHost();
+    host.storeGet = () => Promise.reject(new Error("store locked"));
+    const { supervisor } = await begun({ host });
+    const answer = await supervisor.set("prompts", true);
+    await supervisor.settled();
+    expect(answer).toContain("cannot be read");
+    expect(answer).toContain("store locked");
+    expect(supervisor.report().entry.lastError).toContain("cannot be read");
+    expect(supervisor.report().entry.prompts).not.toBe(true);
+    expect(host.children).toEqual([]);
+    expect(host.store.size).toBe(0);
+  });
+
+  it("makes the change when the read succeeds on the retry", async () => {
+    const host = new FakeHost();
+    const get = host.storeGet.bind(host);
+    let locked = true;
+    host.storeGet = (key) => (locked ? Promise.reject(new Error("store locked")) : get(key));
+    const { supervisor, stored } = await begun({ host });
+    locked = false;
+    const answer = await supervisor.set("prompts", true);
+    await supervisor.settled();
+    expect(answer).toBeUndefined();
+    expect(stored().prompts).toBe(true);
+    expect(host.children).toHaveLength(1);
+  });
+});
+
+describe("a setting change during the start", () => {
+  /** A host whose reads of the session's entry wait until the returned gate opens. */
+  const gated = () => {
+    const host = new FakeHost();
+    const get = host.storeGet.bind(host);
+    const gates: (() => void)[] = [];
+    host.storeGet = (key) => {
+      if (key !== KEY) {
+        return get(key);
+      }
+      const read = get(key);
+      return new Promise((resolve) => {
+        gates.push(() => {
+          resolve(read);
+        });
+      });
+    };
+    return { host, gates };
+  };
+
+  it("waits for the start's own read, so the entry it read never lands over the change", async () => {
+    const { host, gates } = gated();
+    host.store.set("plane", { max_age_ms: 1000, stored_at: 0 });
+    const { supervisor, stored } = make({ host, stored: { toasts: false } });
+    const begin = supervisor.begin();
+    await flush();
+    let answer: string | undefined = "not answered";
+    const change = supervisor.set("prompts", true).then((given) => {
+      answer = given;
+    });
+    await flush();
+    expect(gates).toHaveLength(1);
+    expect(answer).toBe("not answered");
+    gates[0]?.();
+    await begin;
+    await change;
+    await supervisor.settled();
+    await flush();
+    expect(answer).toBeUndefined();
+    expect(supervisor.report().entry.prompts).toBe(true);
+    expect(stored().prompts).toBe(true);
+    expect(host.children).toHaveLength(1);
+    expect(host.calls.filter((call) => call === "version")).toHaveLength(1);
+    expect(host.calls.filter((call) => call === "storeKeys")).toHaveLength(1);
+  });
+
+  it("runs one retry for changes that come together after an unread entry", async () => {
+    const host = new FakeHost();
+    const get = host.storeGet.bind(host);
+    let locked = true;
+    let reads = 0;
+    host.storeGet = (key) => {
+      if (key === KEY) {
+        reads += 1;
+      }
+      return locked ? Promise.reject(new Error("store locked")) : get(key);
+    };
+    const { supervisor, stored } = await begun({ host });
+    locked = false;
+    const answers = await Promise.all([
+      supervisor.set("prompts", true),
+      supervisor.set("toasts", true),
+    ]);
+    await supervisor.settled();
+    await flush();
+    expect(answers).toEqual([undefined, undefined]);
+    expect(reads).toBe(2);
+    expect(stored().prompts).toBe(true);
+    expect(stored().toasts).toBe(true);
+    expect(host.calls.filter((call) => call === "version")).toHaveLength(1);
+  });
+});
+
+describe("housekeeping", () => {
+  const seed = (host: FakeHost) => {
+    host.store.set("session/old", {
+      ...emptyEntry(host.time - 10_000),
+      pending: [{ id: "x", text: "- lost line" }],
+    });
+    host.store.set("session/new", { ...emptyEntry(host.time - 10) });
+  };
+
+  it("deletes stale entries at the start, reporting their pending lines first", async () => {
+    const host = new FakeHost();
+    seed(host);
+    host.store.set("plane", { max_age_ms: 1000, stored_at: 0 });
+    await begun({ host, stored: { toasts: true } });
+    expect(host.store.has("session/old")).toBe(false);
+    expect(host.store.has("session/new")).toBe(true);
+    expect(host.logs.some((line) => line.includes("- lost line"))).toBe(true);
+    expect(host.toasts.some((toast) => toast.includes("1 undelivered prompt lines"))).toBe(true);
+  });
+
+  it("waits for the first server line when none has been stored", async () => {
+    const host = new FakeHost();
+    seed(host);
+    await begun({ host, stored: { toasts: true } });
+    expect(host.store.has("session/old")).toBe(true);
+    host.child().line({ server: { retention: { maxAge: "1s" } } });
+    await flush();
+    expect(host.store.get("plane")).toEqual({ max_age_ms: 1000, stored_at: host.time });
+    expect(host.store.has("session/old")).toBe(false);
+  });
+});
+
+describe("a changed session key", () => {
+  it("moves the whole entry to the new key and deletes the old one", async () => {
+    const host = new FakeHost();
+    host.answers.push({ dropped: "busy" });
+    const { supervisor } = await begun({
+      host,
+      stored: { prompts: true, cursor: "epoch.5", pending: [{ id: "p", text: "- p" }] },
+    });
+    await supervisor.rekey("s2");
+    expect(host.store.has(KEY)).toBe(false);
+    expect(readEntry(host.store.get("session/s2"), 0)).toMatchObject({
+      prompts: true,
+      cursor: "epoch.5",
+    });
+    expect(readEntry(host.store.get("session/s2"), 0)?.pending).toHaveLength(1);
+    expect(supervisor.storeKey).toBe("session/s2");
+    expect(host.children).toHaveLength(1);
+  });
+
+  it("leaves the entry as it is when the key is unchanged", async () => {
+    const { host, supervisor } = await begun({ stored: { toasts: true, cursor: "epoch.5" } });
+    const before = structuredClone(host.store.get(KEY));
+    const writes = host.calls.filter((call) => call === "storeSet").length;
+    await supervisor.rekey("s1");
+    expect(host.store.get(KEY)).toEqual(before);
+    expect(host.calls.filter((call) => call === "storeSet")).toHaveLength(writes);
+  });
+});
+
+describe("the session's end", () => {
+  it("closes the child on any end but /clear", async () => {
+    const cleared = await begun({ stored: { prompts: true } });
+    cleared.supervisor.end("clear");
+    expect(cleared.host.child().closed).toBe(false);
+    cleared.supervisor.end("prompt_input_exit");
+    expect(cleared.host.child().closed).toBe(true);
+  });
+
+  it("opens the listener again at the next session start after an end", async () => {
+    const { host, supervisor } = await begun({ stored: { prompts: true } });
+    supervisor.end("other");
+    await supervisor.rekey("s1");
+    await flush();
+    expect(host.children).toHaveLength(2);
+  });
+});
+
+describe("reading the child", () => {
+  it("joins lines split across chunks", async () => {
+    expect(splitLines("", 'a\n{"b"')).toEqual({ lines: ["a"], carry: '{"b"' });
+    expect(splitLines('{"b"', ":1}\n\n")).toEqual({ lines: ['{"b":1}'], carry: "" });
+    const { host, stored } = await begun({ stored: { prompts: true } });
+    const text = `${JSON.stringify(caughtUp)}\n${JSON.stringify({ event: maintainerComment({ cursor: "epoch.77" }) })}\n`;
+    host.child().stdout(text.slice(0, 30));
+    host.child().stdout(text.slice(30));
+    await flush();
+    expect(stored().cursor).toBe("epoch.77");
+  });
+
+  it("backs off 1, 2, 4 seconds and so on up to 30, with up to a quarter more", () => {
+    expect([0, 1, 2, 5, 9].map((attempt) => backoffMs(attempt, 0))).toEqual([
+      1000, 2000, 4000, 30_000, 30_000,
+    ]);
+    expect(backoffMs(0, 0.999)).toBeCloseTo(1250, -1);
+  });
+});

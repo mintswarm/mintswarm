@@ -1,0 +1,841 @@
+// The session module's supervisor: it keeps one session's entry, opens the session listener when
+// a setting is on, turns each of its lines into one store write, toasts and pending prompt lines,
+// submits the pending lines in batches, and reports failures once. It reaches Claude Code only
+// through the injected host, and the plane and the runner only through the listener's lines: the
+// project facts come from its `facts` line, and the runner's state from its `runner` line.
+import type {
+  Child,
+  Entry,
+  Host,
+  ListenerLine,
+  PendingLine,
+  ProjectFacts,
+  StatusResponseJson,
+  SubmitAnswer,
+} from "./api";
+import {
+  PLANE_KEY,
+  SESSION_PREFIX,
+  applyEnv,
+  emptyEntry,
+  handleEvent,
+  handleMark,
+  isOn,
+  planeOf,
+  readEntry,
+  readPlane,
+  setSetting,
+  staleEntries,
+  type LineState,
+  type Setting,
+} from "./entry";
+import { TOAST_PREFIX, batchText } from "./render";
+
+/** The oldest Claude Code the module was checked against: `$.process.open` and command origins. */
+export const MIN_VERSION = "2.1.340";
+
+/** How long the module waits for more prompt lines before it submits a batch. */
+export const BATCH_MS = 2_000;
+
+/** The longest a prompt line waits for a batch, however often more lines arrive. */
+export const BATCH_CAP_MS = 10_000;
+
+/** A line leaves `pending` once a submission holding it is refused this many times. */
+export const REFUSALS_MAX = 2;
+
+/** The listener's state, as `/msw-events` shows it. */
+export type ListenerStatus =
+  | "off"
+  | "waiting for project facts"
+  | "starting"
+  | "connected"
+  | "reconnecting"
+  | "restarting"
+  | "stopped"
+  | "ended"
+  | "not running";
+
+/** What the supervisor is started with. */
+export interface SupervisorOptions {
+  readonly host: Host;
+  /** The session's id; its entry is `session/<id>`. */
+  readonly session: string;
+  /** Whether a person sees the session: headless sessions get no toasts. */
+  readonly interactive: boolean;
+  /** The session's checkout root, whose runner daemon the listener reads. */
+  readonly root: string;
+  /** The listener bundle, `<repository root>/build/mcp/session-plugin/listener.mjs`. */
+  readonly listener: string;
+  /** The plane's watch URL. */
+  readonly plane: string;
+  /** `MSW_SESSION_EVENTS`, read once at the start. */
+  readonly env: string | undefined;
+  /** A uniform random number in [0, 1), for the backoff's jitter. */
+  readonly random?: () => number;
+}
+
+/**
+ * The runner's state as the listener last wrote it: a `runner` line, or a `waiting` line with
+ * the state of the `runner` line before it, when one came.
+ */
+export type RunnerState =
+  | { readonly kind: "state"; readonly state: StatusResponseJson }
+  | { readonly kind: "waiting"; readonly message: string; readonly state?: StatusResponseJson };
+
+/** What `/msw-events` shows of the supervisor. */
+export interface Report {
+  readonly entry: Entry;
+  readonly status: ListenerStatus;
+  /** The cursor's age in milliseconds, when there is a cursor. */
+  readonly cursorAgeMs?: number;
+  /** The runner's state from the listener's last `runner` or `waiting` line, when one came. */
+  readonly runner?: RunnerState;
+  /** The age of that line in milliseconds, when one came. */
+  readonly runnerAgeMs?: number;
+  /** Why prompt delivery waits for the next session start, when a submission threw. */
+  readonly suspended?: string;
+}
+
+/** The delay before retry `attempt`: 1, 2, 4 seconds and so on, up to 30, with a quarter jitter. */
+export function backoffMs(attempt: number, random: number): number {
+  return Math.min(30, 2 ** attempt * (1 + random / 4)) * 1000;
+}
+
+/** Whether version `have` is at least `need`, both `major.minor.patch`. */
+export function atLeast(have: string, need: string): boolean {
+  const parse = (version: string): number[] =>
+    (/^(\d+)\.(\d+)\.(\d+)/.exec(version) ?? []).slice(1).map((part) => Number.parseInt(part, 10));
+  const a = parse(have);
+  const b = parse(need);
+  if (a.length !== 3 || b.length !== 3) {
+    return false;
+  }
+  for (let index = 0; index < 3; index += 1) {
+    const difference = (a[index] ?? 0) - (b[index] ?? 0);
+    if (difference !== 0) {
+      return difference > 0;
+    }
+  }
+  return true;
+}
+
+/**
+ * The project facts in a `facts` line's value, the runner's `ProjectFacts` answer in its JSON
+ * form; a repository without its `owner/name` or its work branch is left out.
+ */
+export function parseFacts(value: unknown): ProjectFacts {
+  const repositories = (value as { repositories?: unknown } | null)?.repositories;
+  const read = [];
+  for (const item of Array.isArray(repositories) ? (repositories as unknown[]) : []) {
+    const { ownerName, workBranch } = (item ?? {}) as Record<string, unknown>;
+    if (typeof ownerName === "string" && typeof workBranch === "string") {
+      read.push({ ownerName, workBranch });
+    }
+  }
+  return { repositories: read };
+}
+
+/** A failure's message, for `lastError` and the log. */
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Whether `error` says Claude Code lacks a call: reaching for a missing member throws a TypeError. */
+function isMissingCall(error: unknown): boolean {
+  return error instanceof TypeError;
+}
+
+/** The lines `chunk` completes, after `carry`; the incomplete rest is the new carry. */
+export function splitLines(carry: string, chunk: string): { lines: string[]; carry: string } {
+  const parts = `${carry}${chunk}`.split("\n");
+  const rest = parts.pop() ?? "";
+  return { lines: parts.filter((line) => line.trim() !== ""), carry: rest };
+}
+
+/** One session's supervisor. */
+export class Supervisor {
+  private host: Host;
+  private readonly options: SupervisorOptions;
+  private readonly random: () => number;
+  private key: string;
+  private entry: Entry;
+  private status: ListenerStatus = "off";
+  private child: Child | undefined;
+  /** The facts from the current child's `facts` line; its events wait for them. */
+  private facts: ProjectFacts | undefined;
+  private runner: { readonly state: RunnerState; readonly at: number } | undefined;
+  private line: LineState;
+  /** Bumped whenever the listener stops, so the loops of an older child end. */
+  private generation = 0;
+  private attempt = 0;
+  private retry: { cancel(): void } | undefined;
+  private batch: { cancel(): void } | undefined;
+  private batchSince: number | undefined;
+  /** Ends the hold on a headless exit that a waiting batch keeps. */
+  private release: (() => void) | undefined;
+  private submitting = false;
+  /**
+   * Set when a submission threw or the session ended: no session takes prompts, so no batch is
+   * scheduled and the pending lines wait for the next session start.
+   */
+  private gone = false;
+  /**
+   * The message of the submission that threw and set `gone`, for the status only: it is kept in
+   * memory, never stored, so the next session does not report it.
+   */
+  private suspended: string | undefined;
+  /** Whether the stored entry was read; until it is, nothing is written over it. */
+  private loaded = false;
+  /** The `session.start` work, which a setting change waits for before it reads `loaded`. */
+  private starting: Promise<void> | undefined;
+  /** A start run again after an unread entry, shared by the setting changes that wait on it. */
+  private retrying: Promise<void> | undefined;
+  /**
+   * Why this Claude Code cannot run the listener, from the version check or a missing call at
+   * the start; while it is set, a setting change is stored but opens no listener.
+   */
+  private shortfall: string | undefined;
+  private failing = false;
+  private stopReported = false;
+  private housekeepingWaits = false;
+  /** The ids of lines that were in flight when the session last stopped. */
+  private readonly resubmit = new Set<string>();
+  private writes: Promise<void> = Promise.resolve();
+
+  constructor(options: SupervisorOptions) {
+    this.options = options;
+    this.host = options.host;
+    this.random = options.random ?? Math.random;
+    this.key = `${SESSION_PREFIX}${options.session}`;
+    this.entry = emptyEntry(options.host.now());
+    this.line = { entry: this.entry, catchingUp: true, held: [] };
+  }
+
+  /** The session's store key. */
+  get storeKey(): string {
+    return this.key;
+  }
+
+  /**
+   * The `session.start` work: the version check, the stored entry with `MSW_SESSION_EVENTS`
+   * where nothing is stored, housekeeping, pending lines submitted first, then the listener.
+   * A setting change made meanwhile waits for it.
+   */
+  begin(): Promise<void> {
+    this.starting = this.run();
+    return this.starting;
+  }
+
+  /** One run of the start work. */
+  private async run(): Promise<void> {
+    this.shortfall = undefined;
+    try {
+      const stored = readEntry(await this.host.storeGet(this.key), this.host.now());
+      this.loaded = true;
+      this.entry = applyEnv(stored ?? emptyEntry(this.host.now()), this.options.env);
+      const version = await this.host.version();
+      if (!atLeast(version, MIN_VERSION)) {
+        this.shortfall = `Claude Code ${version} is older than ${MIN_VERSION}, which the session module needs`;
+        this.record(this.shortfall);
+        this.status = "not running";
+        return;
+      }
+      await this.housekeeping();
+    } catch (error) {
+      if (isMissingCall(error)) {
+        this.shortfall = `this Claude Code lacks a call the session module uses: ${messageOf(error)}`;
+      }
+      this.record(this.shortfall ?? `the session module could not start: ${messageOf(error)}`);
+      this.status = "not running";
+      return;
+    }
+    for (const line of this.entry.pending) {
+      if (line.submitting === true) {
+        this.resubmit.add(line.id);
+      }
+    }
+    this.persist();
+    if (this.entry.prompts === true && this.entry.pending.length > 0) {
+      await this.deliver();
+    }
+    if (isOn(this.entry)) {
+      void this.startListener();
+    }
+  }
+
+  /** Points the supervisor at the host of the latest hook. */
+  rebind(host: Host): void {
+    this.host = host;
+  }
+
+  /** Records a failure the wiring met, such as a refused command registration. */
+  note(message: string): void {
+    this.record(message);
+  }
+
+  /** What `/msw-events` shows. */
+  report(): Report {
+    const at = this.entry.cursor_at;
+    const runner = this.runner;
+    return {
+      entry: this.entry,
+      status: this.status,
+      ...(this.entry.cursor !== undefined && at !== undefined
+        ? { cursorAgeMs: this.host.now() - at }
+        : {}),
+      ...(runner === undefined
+        ? {}
+        : { runner: runner.state, runnerAgeMs: this.host.now() - runner.at }),
+      ...(this.suspended === undefined ? {} : { suspended: this.suspended }),
+    };
+  }
+
+  /**
+   * Changes one setting, starting the listener at the head or stopping it as the change says.
+   * When the stored entry was never read, the start is tried again first; if the entry still
+   * cannot be read, the change is refused, since neither it nor the listener's cursor and pending
+   * lines could be stored, and the refusal is returned and kept in the in-memory `lastError`.
+   * When this Claude Code cannot run the listener, the setting is stored, no listener opens and
+   * the shortfall is returned. The change waits for the `session.start` work first, so the entry
+   * that work reads never lands over it.
+   */
+  async set(setting: Setting, on: boolean): Promise<string | undefined> {
+    await this.starting;
+    if (!this.loaded && !(await this.retryStart())) {
+      const message = `the session's stored entry cannot be read, so ${setting} ${on ? "on" : "off"} was not made: ${this.entry.lastError ?? "unknown failure"}`;
+      this.record(message);
+      return `mintswarm: ${message}`;
+    }
+    const change = setSetting(this.entry, setting, on, this.host.now());
+    this.entry = change.entry;
+    this.line = { ...this.line, entry: this.entry };
+    if (this.shortfall !== undefined) {
+      this.persist();
+      await this.writes;
+      return `mintswarm: ${setting} ${on ? "on" : "off"} was stored, but no listener runs in this session: ${this.shortfall}`;
+    }
+    if (change.stop) {
+      this.stopListener();
+      this.status = "off";
+    }
+    this.persist();
+    await this.writes;
+    if (change.start) {
+      this.stopListener();
+      await this.startListener();
+    } else if (setting === "prompts" && on && this.entry.pending.length > 0) {
+      this.scheduleBatch();
+    }
+    return undefined;
+  }
+
+  /**
+   * Runs the start again after the stored entry could not be read; true once it was read.
+   * Changes that come while a run is going wait for that run rather than starting another.
+   */
+  private async retryStart(): Promise<boolean> {
+    this.retrying ??= this.run().finally(() => {
+      this.retrying = undefined;
+    });
+    await this.retrying;
+    return this.loaded;
+  }
+
+  /**
+   * The session ended. After `/clear` the session goes on under a new key, so the listener
+   * stays; on any other end its stdin is closed and it exits.
+   */
+  end(reason: string | undefined): void {
+    if (reason === "clear") {
+      return;
+    }
+    this.gone = true;
+    this.stopListener();
+    this.status = "off";
+  }
+
+  /**
+   * A `classic.SessionStart`: when the session's key changed, its entry moves to the new key
+   * with everything in it; then the listener runs again if a setting is on and it is not running.
+   */
+  async rekey(session: string): Promise<void> {
+    this.gone = false;
+    this.suspended = undefined;
+    const next = `${SESSION_PREFIX}${session}`;
+    if (next !== this.key && !this.loaded) {
+      this.key = next;
+    } else if (next !== this.key) {
+      const from = this.key;
+      this.key = next;
+      this.entry = { ...this.entry, touched_at: this.host.now() };
+      this.line = { ...this.line, entry: this.entry };
+      this.writes = this.writes
+        .then(async () => {
+          await this.host.storeSet(next, this.entry);
+          await this.host.storeDelete(from);
+        })
+        .catch((error: unknown) => {
+          this.host.log(`could not move the session's entry from ${from}: ${messageOf(error)}`);
+        });
+      await this.writes;
+    }
+    if (this.entry.prompts === true && this.entry.pending.length > 0) {
+      this.scheduleBatch();
+    }
+    if (
+      isOn(this.entry) &&
+      this.child === undefined &&
+      this.retry === undefined &&
+      this.status !== "stopped" &&
+      this.status !== "not running"
+    ) {
+      await this.startListener();
+    }
+  }
+
+  /** Waits for every store write made so far. */
+  async settled(): Promise<void> {
+    await this.writes;
+  }
+
+  /** Records `message` in `lastError` and the log. */
+  private record(message: string): void {
+    this.entry = { ...this.entry, lastError: message, touched_at: this.host.now() };
+    this.line = { ...this.line, entry: this.entry };
+    this.host.log(message);
+    this.persist();
+  }
+
+  /** Shows a toast when a person sees the session and toasts are on. */
+  private toast(text: string): void {
+    if (this.options.interactive && this.entry.toasts === true) {
+      this.host.toast(text);
+    }
+  }
+
+  /** Writes the entry, in order behind every earlier write; never before the stored one was read. */
+  private persist(): void {
+    if (!this.loaded) {
+      return;
+    }
+    const key = this.key;
+    const entry = this.entry;
+    this.writes = this.writes
+      .then(() => this.host.storeSet(key, entry))
+      .catch((error: unknown) => {
+        this.host.log(`could not store the session's entry: ${messageOf(error)}`);
+      });
+  }
+
+  /**
+   * Deletes the session entries untouched for longer than the plane's retention age, reporting
+   * a deleted entry's pending lines first. With no `plane` stored yet, it waits for a `server` line.
+   */
+  private async housekeeping(): Promise<void> {
+    const plane = readPlane(await this.host.storeGet(PLANE_KEY));
+    if (plane === undefined) {
+      this.housekeepingWaits = true;
+      return;
+    }
+    this.housekeepingWaits = false;
+    const values = new Map<string, unknown>();
+    for (const key of await this.host.storeKeys()) {
+      if (key.startsWith(SESSION_PREFIX) && key !== this.key) {
+        values.set(key, await this.host.storeGet(key));
+      }
+    }
+    for (const stale of staleEntries(values, this.key, plane, this.host.now())) {
+      if (stale.pending.length > 0) {
+        const message = `an expired session entry (${stale.key}) had ${String(stale.pending.length)} undelivered prompt lines; they were not delivered`;
+        this.host.log(`${message}:\n${stale.pending.map((line) => line.text).join("\n")}`);
+        this.toast(`${TOAST_PREFIX}${message}`);
+      }
+      await this.host.storeDelete(stale.key);
+    }
+  }
+
+  /**
+   * Opens the listener on the checkout root, after the stored cursor when there is one. The
+   * listener reads the project facts from the runner itself; its events wait for its `facts` line.
+   */
+  private async startListener(): Promise<void> {
+    this.closeChild();
+    this.stopReported = false;
+    this.facts = undefined;
+    const generation = this.generation;
+    this.status = "waiting for project facts";
+    try {
+      if (!(await this.host.exists(this.options.listener))) {
+        this.record(
+          `no listener runs: its bundle ${this.options.listener} is missing; build the mcp workspace`,
+        );
+        this.status = "not running";
+        return;
+      }
+      const argv = [
+        "node",
+        this.options.listener,
+        "--root",
+        this.options.root,
+        "--plane",
+        this.options.plane,
+      ];
+      if (this.entry.cursor !== undefined) {
+        argv.push("--after", this.entry.cursor);
+      }
+      const child = await this.host.open(argv);
+      if (generation !== this.generation) {
+        void child.close();
+        return;
+      }
+      this.child = child;
+      this.line = { entry: this.entry, catchingUp: true, held: [] };
+      void this.pump(child, generation);
+    } catch (error) {
+      this.record(`no listener runs: it could not be opened (${messageOf(error)})`);
+      this.status = "not running";
+    }
+  }
+
+  /** Closes the child and cancels a pending restart; the loops of the old child end. */
+  private closeChild(): void {
+    this.generation += 1;
+    this.retry?.cancel();
+    this.retry = undefined;
+    const child = this.child;
+    this.child = undefined;
+    if (child !== undefined) {
+      void child.close().catch((error: unknown) => {
+        this.host.log(`could not close the listener: ${messageOf(error)}`);
+      });
+    }
+  }
+
+  /** Stops the listener outright: the child, the restart and the batch timer; reports start over. */
+  private stopListener(): void {
+    this.closeChild();
+    this.batch?.cancel();
+    this.batch = undefined;
+    this.batchSince = undefined;
+    this.unhold();
+    this.attempt = 0;
+    this.failing = false;
+    this.stopReported = false;
+  }
+
+  /** Restarts the listener after the backoff, unless it was stopped meanwhile. */
+  private scheduleRetry(generation: number): void {
+    const delay = backoffMs(this.attempt, this.random());
+    this.attempt += 1;
+    this.retry = this.host.after(delay, () => {
+      this.retry = undefined;
+      if (generation === this.generation) {
+        void this.startListener();
+      }
+    });
+  }
+
+  /** Records the first failure since the last recovery: `lastError`, the log and a toast. */
+  private fail(message: string): void {
+    if (this.failing) {
+      return;
+    }
+    this.failing = true;
+    this.record(message);
+    this.toast(`${TOAST_PREFIX}${message}`);
+  }
+
+  /** Reads the child's chunks until it ends. */
+  private async pump(child: Child, generation: number): Promise<void> {
+    let carry = "";
+    for (;;) {
+      let chunk;
+      try {
+        chunk = await child.read();
+      } catch (error) {
+        chunk = { kind: "end" as const, error: messageOf(error) };
+      }
+      if (generation !== this.generation) {
+        return;
+      }
+      if (chunk.kind === "stderr") {
+        this.host.log(`listener: ${chunk.text.trimEnd()}`);
+        continue;
+      }
+      if (chunk.kind === "end") {
+        this.exited(generation, chunk.code);
+        return;
+      }
+      const split = splitLines(carry, chunk.text);
+      carry = split.carry;
+      for (const text of split.lines) {
+        await this.handle(text);
+        if (generation !== this.generation) {
+          return;
+        }
+      }
+    }
+  }
+
+  /**
+   * The child ended. A clean exit, code 0, comes only when its stdin closed or its parent is gone,
+   * as when Claude Code closes it at the session's end: that is an end, not a failure, and it is
+   * not restarted. A stopped child is not restarted either; any other exit restarts after the
+   * backoff.
+   */
+  private exited(generation: number, code: number | undefined): void {
+    this.child = undefined;
+    if (this.status === "stopped") {
+      return;
+    }
+    if (code === 0) {
+      this.status = "ended";
+      return;
+    }
+    this.status = "restarting";
+    this.fail(
+      `the listener exited${code === undefined ? "" : ` with code ${String(code)}`}; it restarts from the stored cursor`,
+    );
+    this.scheduleRetry(generation);
+  }
+
+  /** Handles one line of the listener. */
+  private async handle(text: string): Promise<void> {
+    let line: ListenerLine;
+    try {
+      line = JSON.parse(text) as ListenerLine;
+    } catch {
+      this.host.log(`listener wrote a line that is not JSON: ${text.slice(0, 200)}`);
+      return;
+    }
+    if ("server" in line) {
+      const plane = planeOf(line.server, this.host.now());
+      if (plane !== undefined) {
+        this.writes = this.writes
+          .then(() => this.host.storeSet(PLANE_KEY, plane))
+          .catch((error: unknown) => {
+            this.host.log(`could not store the plane's retention: ${messageOf(error)}`);
+          });
+        if (this.housekeepingWaits) {
+          await this.writes;
+          await this.housekeeping().catch((error: unknown) => {
+            this.host.log(`housekeeping failed: ${messageOf(error)}`);
+          });
+        }
+      }
+      return;
+    }
+    if ("runner" in line) {
+      this.runner = { state: { kind: "state", state: line.runner }, at: this.host.now() };
+      return;
+    }
+    if ("facts" in line) {
+      this.facts = parseFacts(line.facts);
+      this.status = "starting";
+      return;
+    }
+    if ("status" in line) {
+      this.onStatus(line);
+      return;
+    }
+    let result;
+    if ("event" in line) {
+      const facts = this.facts;
+      if (facts === undefined) {
+        this.host.log(
+          `the listener wrote an event before the project facts; it was dropped (${line.event.id ?? "no id"})`,
+        );
+        return;
+      }
+      result = handleEvent(this.line, line.event, facts, this.host.now());
+    } else {
+      result = handleMark(this.line, line.mark, this.host.now());
+    }
+    if ("mark" in line && line.mark.kind === "MARK_KIND_CAUGHT_UP") {
+      this.attempt = 0;
+    }
+    this.line = result.state;
+    this.entry = result.state.entry;
+    this.persist();
+    for (const toast of result.toasts) {
+      this.toast(toast);
+    }
+    if (result.prompted) {
+      this.scheduleBatch();
+    }
+  }
+
+  /** A `status` line: failures are reported once, recovery once, and `stopped` once. */
+  private onStatus(line: Extract<ListenerLine, { status: string }>): void {
+    switch (line.status) {
+      case "connected":
+        this.status = "connected";
+        if (this.failing) {
+          this.failing = false;
+          this.host.log("the listener is connected again");
+          this.toast(`${TOAST_PREFIX}plane events are flowing again`);
+        }
+        return;
+      case "waiting":
+        this.status = "waiting for project facts";
+        this.runner = {
+          state: {
+            kind: "waiting",
+            message: line.message,
+            ...(this.runner?.state.state === undefined ? {} : { state: this.runner.state.state }),
+          },
+          at: this.host.now(),
+        };
+        this.fail(
+          `no events are delivered: the listener cannot read the project facts from the runner (${line.message})`,
+        );
+        return;
+      case "reconnecting":
+        this.status = "reconnecting";
+        this.fail(`the listener is reconnecting: ${line.code ?? "no code"} ${line.message}`.trim());
+        return;
+      case "stopped":
+        this.status = "stopped";
+        if (!this.stopReported) {
+          this.stopReported = true;
+          const message = `the listener stopped (${line.code}: ${line.message}); it waits for a setting change or a reload`;
+          this.record(message);
+          this.toast(`${TOAST_PREFIX}${message}`);
+        }
+        return;
+      default:
+        return;
+    }
+  }
+
+  /** Arms the batch timer: two seconds after the last line, and at most ten after the first. */
+  private scheduleBatch(): void {
+    if (this.entry.prompts !== true || this.gone) {
+      return;
+    }
+    const now = this.host.now();
+    this.batchSince ??= now;
+    if (this.release === undefined) {
+      this.host.hold(
+        new Promise<void>((resolve) => {
+          this.release = resolve;
+        }),
+      );
+    }
+    this.batch?.cancel();
+    const wait = Math.max(0, Math.min(BATCH_MS, this.batchSince + BATCH_CAP_MS - now));
+    this.batch = this.host.after(wait, () => {
+      this.batch = undefined;
+      this.batchSince = undefined;
+      void this.deliver();
+    });
+  }
+
+  /**
+   * Submits every pending line as one prompt. The lines are marked `submitting` in the store
+   * first; a delivered line leaves `pending`, and one refused twice leaves it with a report.
+   * Resolves once the submission is handed to the host; its answer is handled after that.
+   */
+  private async deliver(): Promise<void> {
+    if (this.submitting || this.gone) {
+      this.unhold();
+      return;
+    }
+    const lines = this.entry.pending;
+    if (lines.length === 0 || this.entry.prompts !== true) {
+      this.unhold();
+      return;
+    }
+    this.submitting = true;
+    this.entry = { ...this.entry, pending: lines.map((line) => ({ ...line, submitting: true })) };
+    this.line = { ...this.line, entry: this.entry };
+    this.persist();
+    await this.writes;
+    let answer: Promise<SubmitAnswer>;
+    try {
+      answer = this.host.submit(batchText(lines, this.resubmit));
+    } catch (error) {
+      answer = Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+    const settled = this.settle(new Set(lines.map((line) => line.id)), answer);
+    this.host.hold(settled);
+  }
+
+  /**
+   * Applies a submission's answer to the lines it held. A submission that throws, as when no
+   * session is bound any more, is not a refusal: the session is gone, so its lines stay pending
+   * as they were, unmarked, for the next session start, and no further batch is scheduled.
+   */
+  private async settle(ids: ReadonlySet<string>, answer: Promise<SubmitAnswer>): Promise<void> {
+    let dropped: string | undefined;
+    try {
+      const given = await answer;
+      dropped = "dropped" in given ? given.dropped : undefined;
+    } catch (error) {
+      this.submitting = false;
+      this.gone = true;
+      this.suspended = messageOf(error);
+      this.host.log(
+        `a prompt could not be submitted (${messageOf(error)}); its lines wait for the next session start`,
+      );
+      this.entry = {
+        ...this.entry,
+        pending: this.entry.pending.map((line) =>
+          ids.has(line.id)
+            ? {
+                id: line.id,
+                text: line.text,
+                ...(line.refused === undefined ? {} : { refused: line.refused }),
+              }
+            : line,
+        ),
+        touched_at: this.host.now(),
+      };
+      this.line = { ...this.line, entry: this.entry };
+      this.persist();
+      await this.writes;
+      this.batch?.cancel();
+      this.batch = undefined;
+      this.batchSince = undefined;
+      this.unhold();
+      return;
+    }
+    this.submitting = false;
+    const kept: PendingLine[] = [];
+    const lost: PendingLine[] = [];
+    for (const line of this.entry.pending) {
+      if (!ids.has(line.id)) {
+        kept.push(line);
+      } else if (dropped !== undefined) {
+        const refused = (line.refused ?? 0) + 1;
+        (refused >= REFUSALS_MAX ? lost : kept).push({ id: line.id, text: line.text, refused });
+      }
+    }
+    for (const id of ids) {
+      if (dropped === undefined || lost.some((line) => line.id === id)) {
+        this.resubmit.delete(id);
+      }
+    }
+    this.entry = { ...this.entry, pending: kept, touched_at: this.host.now() };
+    this.line = { ...this.line, entry: this.entry };
+    if (lost.length > 0) {
+      this.record(
+        `a prompt was refused twice (${dropped ?? "no reason"}); ${String(lost.length)} lines were not delivered:\n${lost.map((line) => line.text).join("\n")}`,
+      );
+    } else {
+      this.persist();
+    }
+    await this.writes;
+    this.unhold();
+    if (kept.length > 0) {
+      this.scheduleBatch();
+    }
+  }
+
+  /** Ends the hold a waiting batch keeps on a headless exit. */
+  private unhold(): void {
+    const release = this.release;
+    this.release = undefined;
+    release?.();
+  }
+}

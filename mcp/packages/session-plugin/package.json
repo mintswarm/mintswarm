@@ -10,7 +10,8 @@
   "dependencies": {
     "@bufbuild/protobuf": "catalog:",
     "@connectrpc/connect": "2.3.0",
-    "@connectrpc/connect-node": "2.3.0"
+    "@connectrpc/connect-node": "2.3.0",
+    "@mintswarm/job-mcp": "workspace:*"
   },
   "devDependencies": {
     "esbuild": "0.28.2",
