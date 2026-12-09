@@ -1,10 +1,13 @@
-//! The `envelope` renderer: an assessment's or a landing document's envelope as the lines the
-//! approval packages and the landing comments show.
+//! The `envelope` renderer: the envelope of an assessment, a landing document or a verdict as the
+//! lines the approval packages, the landing comments and the `verdict` canonical form show.
 //!
 //! # Contract
 //!
 //! This renderer owns the envelope lines: the frontmatter's `envelope` is the data, and the lines
-//! are only its rendering for people. Every line ends with LF, in this order:
+//! are only its rendering for people. [`lines`] is their one source: [`render`] writes them for a
+//! document's envelope, for the packages and the landing comments, and the `verdict` canonical form
+//! of [`human_form`](super::human_form) writes them for a verdict's. Every line ends with LF, in
+//! this order:
 //!
 //! ```text
 //! - **Confidence:** `<band name> · <confidence>`, <reason>
@@ -24,6 +27,8 @@
 //! document without an envelope, of another kind or a failed reply, is refused with
 //! [`RenderError::NoEnvelope`].
 
+use mintswarm_domain::AssessmentEnvelope;
+
 use super::{Document, RenderError};
 use crate::plan_decision::envelope::band_name;
 use crate::render::comment::{doubt_row, hard_triggers_row};
@@ -39,6 +44,11 @@ pub fn render(document: &Document) -> Result<String, RenderError> {
         .frontmatter
         .envelope()
         .ok_or(RenderError::NoEnvelope)?;
+    Ok(lines(envelope))
+}
+
+/// The lines of `envelope`, as the contract above writes them.
+pub fn lines(envelope: &AssessmentEnvelope) -> String {
     let mut lines = vec![format!(
         "- **Confidence:** `{} · {}`, {}",
         band_name(envelope.band),
@@ -54,5 +64,5 @@ pub fn render(document: &Document) -> Result<String, RenderError> {
         out.push_str(&line);
         out.push('\n');
     }
-    Ok(out)
+    out
 }
