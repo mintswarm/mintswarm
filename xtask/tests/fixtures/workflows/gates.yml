@@ -1,0 +1,15 @@
+# A minimal mintswarm gates.yml for the workflow check's tests: only its yq pin is read.
+name: gates
+
+on:
+  pull_request:
+
+env:
+  YQ_VERSION: v4.45.1
+
+jobs:
+  gates:
+    name: gates
+    runs-on: ubuntu-latest
+    steps:
+      - run: "true"

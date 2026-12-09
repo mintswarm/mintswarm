@@ -1,0 +1,122 @@
+# The adopter's glossary workflow: checks a PR from a mintswarm-glossary/* branch, whose change must
+# touch only the glossary, .mintswarm/glossary.yaml and .mintswarm/glossary/, and whose glossary
+# must pass mintswarm-glossary check. The tooling archive ships it as
+# .github/workflows/mintswarm-glossary.yml; it never runs in the mintswarm repository. It is the
+# stack-neutral twin of mintswarm's own glossary.yml: instead of building mintswarm-glossary, it
+# downloads the binary for the runner's architecture from the mintswarm release whose tag
+# cargo xtask pack tooling writes into RELEASE_TAG below, and verifies the archive's SHA-256 before
+# it unpacks it. It runs on every PR; on any other PR its first step finds nothing to check and
+# every later step is skipped, so the job still succeeds. A change to land.py's check rules must
+# update it in the same PR.
+name: mintswarm-glossary
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # The mintswarm release the glossary checker comes from: cargo xtask pack tooling writes the
+  # release's tag here.
+  RELEASE_TAG: "__MINTSWARM_TAG__"
+  RELEASES: https://github.com/mintswarm/mintswarm/releases/download
+
+jobs:
+  glossary:
+    name: glossary
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: A glossary PR
+        id: branch
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$HEAD_REF" == mintswarm-glossary/* ]]; then
+            echo "run=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "run=false" >>"$GITHUB_OUTPUT"
+            echo "$HEAD_REF is not a mintswarm-glossary/* branch, so this is not a glossary PR: there is nothing to check"
+          fi
+      - uses: actions/checkout@v7
+        if: steps.branch.outputs.run == 'true'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The change touches only the glossary
+        if: steps.branch.outputs.run == 'true'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          paths=$(git diff --name-only --no-renames "$BASE_SHA...HEAD")
+          if [ -z "$paths" ]; then
+            echo "::error::the change touches no paths"
+            exit 1
+          fi
+          status=0
+          while IFS= read -r path; do
+            case "$path" in
+              .mintswarm/glossary.yaml | .mintswarm/glossary/*) ;;
+              *)
+                echo "::error::$path is not part of the glossary"
+                status=1
+                ;;
+            esac
+          done <<<"$paths"
+          exit "$status"
+      - name: Download mintswarm-glossary
+        id: download
+        if: steps.branch.outputs.run == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            echo "::error::RELEASE_TAG $RELEASE_TAG is not a release tag: use the workflow from the tooling archive"
+            exit 1
+          fi
+          if [ "$RUNNER_OS" != Linux ]; then
+            echo "::error::mintswarm-glossary is released for Linux only, not $RUNNER_OS"
+            exit 1
+          fi
+          case "$RUNNER_ARCH" in
+            X64) triple=x86_64-unknown-linux-gnu ;;
+            ARM64) triple=aarch64-unknown-linux-gnu ;;
+            *)
+              echo "::error::mintswarm-glossary is not released for the runner architecture $RUNNER_ARCH"
+              exit 1
+              ;;
+          esac
+          asset="mintswarm-glossary-$triple.tar.xz"
+          dir="$RUNNER_TEMP/mintswarm-glossary"
+          rm -rf "$dir"
+          mkdir -p "$dir/unpacked"
+          curl -fsSL --retry 3 --retry-all-errors -o "$dir/$asset" "$RELEASES/$RELEASE_TAG/$asset"
+          curl -fsSL --retry 3 --retry-all-errors -o "$dir/$asset.sha256" "$RELEASES/$RELEASE_TAG/$asset.sha256"
+          expected=$(awk 'NR == 1 { print $1 }' "$dir/$asset.sha256")
+          if ! [[ "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::$asset.sha256 holds no SHA-256"
+            exit 1
+          fi
+          # The archive is verified before anything in it is unpacked.
+          (cd "$dir" && echo "$expected  $asset" | sha256sum -c -)
+          tar -xJf "$dir/$asset" -C "$dir/unpacked"
+          mapfile -t found < <(find "$dir/unpacked" -type f -name mintswarm-glossary)
+          if [ "${#found[@]}" -ne 1 ]; then
+            echo "::error::$asset holds ${#found[@]} files named mintswarm-glossary, not one"
+            exit 1
+          fi
+          chmod +x "${found[0]}"
+          echo "bin=${found[0]}" >>"$GITHUB_OUTPUT"
+      - name: Check the glossary
+        if: steps.branch.outputs.run == 'true'
+        env:
+          BIN: ${{ steps.download.outputs.bin }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$BIN" check --glossary .mintswarm/glossary.yaml --glossary .mintswarm/glossary --root .

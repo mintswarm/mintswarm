@@ -114,7 +114,7 @@ mintswarm/
 ├── packaging/              # native runner distribution
 │   ├── systemd/            # user unit template
 │   ├── launchd/            # agent plist template
-│   ├── release/            # release archive file lists
+│   ├── release/            # release archive lists and workflows
 │   └── macos/              # macOS .pkg and notarisation
 │
 ├── defaults/               # data embedded into binaries
