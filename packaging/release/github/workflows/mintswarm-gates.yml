@@ -1,0 +1,219 @@
+# The adopter's gates workflow: runs entries of pipeline.gates.run in .mintswarm/config.yaml, each
+# as its own check named after the gate, and builds nothing of mintswarm. The tooling archive ships
+# it as .github/workflows/mintswarm-gates.yml; it never runs in the mintswarm repository. It is the
+# stack-neutral twin of mintswarm's own gates.yml, keeping its gate-match route, its job names and
+# its checks, without the Rust route, the toolchains and the push and schedule triggers. A change
+# to land.py's check rules must update it in the same PR.
+#
+# Every PR runs only the gates its change can affect: gate-match.py, taken from the PR's base
+# commit so that the change never decides its own selection, matches the paths changed since the
+# merge base against each gate's paths and pipeline.gates.run_all. Crate declarations are ignored
+# and every command runs as written. Every gate runs, with the cause in the job summary, when the
+# base has no gate-match.py, the selection fails or selects no gate, or its document is unusable.
+# A PR from a mintswarm-glossary/* branch runs none of the gates: its matrix is one entry, no gates:
+# glossary PR, whose job skips every step and succeeds, since an empty matrix would fail the
+# workflow; mintswarm-glossary.yml checks such a PR instead. Each gate job runs the project's own
+# ./.github/actions/mintswarm-gate-setup, which installs what the gates need, and then the gate's
+# command. No job has a job-level condition that could leave it skipped. The gates job succeeds only
+# when the matrix job and every gate job succeeded: it is the one check that stands for the run.
+name: mintswarm-gates
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # mintswarm's gates.yml pin; cargo xtask pack tooling --check keeps the two equal.
+  YQ_VERSION: v4.45.1
+
+jobs:
+  matrix:
+    name: gates-matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      gates: ${{ steps.read.outputs.gates }}
+    steps:
+      # The full history: git merge-base and the base commit's gate-match.py need it.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: yq ${{ env.YQ_VERSION }}
+        uses: ./.github/actions/mintswarm-yq
+        with:
+          version: ${{ env.YQ_VERSION }}
+      - name: Choose the selector
+        id: route
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Writes outputs only: a routing problem never fails this step. A malformed block is
+          # passed on, and the read step's validation names the problem.
+          block="$RUNNER_TEMP/gates-block.json"
+          if ! yq -o=json -I=0 '.pipeline.gates // {}' .mintswarm/config.yaml >"$block"; then
+            echo '{}' >"$block"
+          fi
+          selector=gate-match
+          if [[ "$HEAD_REF" == mintswarm-glossary/* ]]; then
+            selector=glossary
+          fi
+          printf 'selector: %s\n' "$selector"
+          echo "selector=$selector" >>"$GITHUB_OUTPUT"
+      - name: Read pipeline.gates.run
+        id: read
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SELECTOR: ${{ steps.route.outputs.selector }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          config=$(yq -o=json -I=0 '.pipeline.gates.run // []' .mintswarm/config.yaml)
+          # Every route ends as a selection document, gates[].{name, command, timeout, run, reason}:
+          # gate-match.py's, or a full run's, in which every gate runs with the cause as reason.
+          glossary=false
+          selected=false
+          doc=""
+          cause=""
+          since=""
+          selector=none
+          case "$SELECTOR" in
+            glossary)
+              glossary=true
+              ;;
+            gate-match)
+              selector="gate-match.py from the base commit"
+              if ! git show "$BASE_SHA:.mintswarm/dogfood/gate-match.py" >"$RUNNER_TEMP/gate-match.py" 2>/dev/null; then
+                cause="the base commit has no .mintswarm/dogfood/gate-match.py"
+              else
+                since=$(git merge-base "$BASE_SHA" "$HEAD_SHA" || true)
+                if doc=$(python3 -I "$RUNNER_TEMP/gate-match.py" --gates "$RUNNER_TEMP/gates-block.json" --base "$BASE_SHA" --head "$HEAD_SHA"); then
+                  selected=true
+                else
+                  cause="the gate selection failed"
+                fi
+              fi
+              ;;
+          esac
+          # A selector's document is used only when it is usable; otherwise every gate runs.
+          if [ "$selected" = true ]; then
+            if ! jq -e 'type == "object" and (.gates | type) == "array" and all(.gates[]; type == "object")' <<<"$doc" >/dev/null 2>&1; then
+              cause="the selector printed no valid selection document"
+            elif ! jq -e 'all(.gates[]; .run != true or (.command | type) == "string")' <<<"$doc" >/dev/null; then
+              cause="the selector printed a run gate with no command"
+            elif ! jq -e 'any(.gates[]; .run == true)' <<<"$doc" >/dev/null; then
+              cause="the selection selected no gate"
+            fi
+            if [ -n "$cause" ]; then
+              selected=false
+            fi
+          fi
+          if [ "$selected" != true ]; then
+            doc=$(jq -c --arg cause "$cause" '
+              if type == "array"
+              then {gates: map(if type == "object" then . + {run: true, reason: $cause} else . end)}
+              else {gates: .} end
+            ' <<<"$config")
+          fi
+          {
+            printf 'Selector: %s.\n\n' "$selector"
+            if [ "$glossary" = true ]; then
+              printf 'A glossary PR runs no gate: the glossary workflow checks it.\n'
+            elif [ "$selected" = true ]; then
+              printf 'Selected %s of %s gates for the paths changed since %s.\n' \
+                "$(jq '[.gates[] | select(.run == true)] | length' <<<"$doc")" "$(jq '.gates | length' <<<"$doc")" "$since"
+            else
+              printf 'Every gate runs: %s.\n' "$cause"
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"
+          if [ "$glossary" = true ]; then
+            gates="$config"
+          else
+            gates=$(jq -c '
+              if (.gates | type) != "array" then .gates
+              else [.gates[] | if type != "object" then . elif .run == true then {name, command, timeout} else empty end] end
+            ' <<<"$doc")
+          fi
+          gates=$(jq -c --argjson glossary "$glossary" '
+            if type != "array" or length == 0 then error("pipeline.gates.run is missing or empty") else . end
+            | if $glossary then [{name: "no gates: glossary PR", command: "true", skip: true}] else map(. + {skip: false}) end
+            | map(
+                if (.name | type) != "string" or .name == "" then error("a pipeline.gates.run entry has no name") else . end
+                | if .name == "gates-matrix" then error("gate name gates-matrix is reserved for this job") else . end
+                | if .name == "gates" then error("gate name gates is reserved for the aggregate job") else . end
+                | if .name == "no gates: glossary PR" and (.skip | not) then error("gate name no gates: glossary PR is reserved for a glossary PR") else . end
+                | if (.command | type) != "string" or .command == "" then error("gate \(.name) has no command") else . end
+                | (.timeout // 1800) as $t
+                | if ($t | type) != "number" or $t <= 0 then error("gate \(.name) has an invalid timeout") else . end
+                | {name, command, timeout: $t, minutes: (($t / 60 | ceil) + 30), skip})
+            | ([.[].name] | group_by(.) | map(select(length > 1) | .[0])) as $dups
+            | if ($dups | length) > 0 then error("duplicate gate names: \($dups | join(", "))") else . end
+          ' <<<"$gates")
+          if [ "$glossary" != true ]; then
+            {
+              printf '\nGates:\n\n'
+              jq -r '
+                .gates[]
+                | "- `\(.name)`: \(if .run == true then "ran" else "not affected" end); \(.reason // "")"
+              ' <<<"$doc"
+            } >>"$GITHUB_STEP_SUMMARY"
+          fi
+          echo "gates=$gates" >>"$GITHUB_OUTPUT"
+          jq -r '.[].name' <<<"$gates"
+
+  gate:
+    name: ${{ matrix.name }}
+    needs: [matrix]
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.matrix.outputs.gates) }}
+    steps:
+      - if: ${{ !matrix.skip }}
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # The project's own action, never shipped: it installs what the project's gates run.
+      - name: The project's gate setup
+        if: ${{ !matrix.skip }}
+        uses: ./.github/actions/mintswarm-gate-setup
+      - name: Run the gate
+        if: ${{ !matrix.skip }}
+        env:
+          GATE_COMMAND: ${{ matrix.command }}
+          GATE_TIMEOUT: ${{ matrix.timeout }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          printf 'gate command: %s\n' "$GATE_COMMAND"
+          status=0
+          timeout --kill-after=30 "$GATE_TIMEOUT" bash -c "$GATE_COMMAND" || status=$?
+          if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+            echo "::error::the gate exceeded its timeout of ${GATE_TIMEOUT} s"
+          fi
+          exit "$status"
+
+  gates:
+    name: gates
+    needs: [matrix, gate]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every selected gate passed
+        env:
+          MATRIX: ${{ needs.matrix.result }}
+          GATE: ${{ needs.gate.result }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'gates-matrix: %s, gates: %s\n' "$MATRIX" "$GATE"
+          [ "$MATRIX" = success ] && [ "$GATE" = success ]

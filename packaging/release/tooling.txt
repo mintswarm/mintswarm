@@ -24,3 +24,8 @@
 
 # Read by .mintswarm/dogfood/dependencies/screen.py, the plan's dependency screen.
 defaults/dependencies/popular-names.json
+
+# The adopter's CI workflows, and the yq action the gates workflow uses; `pack` writes the
+# release's tag into the glossary workflow.
+packaging/release/github/ .github/
+.github/actions/yq/ .github/actions/mintswarm-yq/
