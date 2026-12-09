@@ -16,9 +16,10 @@
 //!   [`claude_job_agent`]: the stage's tools followed by the two [`JOB_TOOLS`](crate::harness::claude::JOB_TOOLS), and an
 //!   `mcpServers` list holding one inline [`JOB_SERVER`] entry that runs `node
 //!   DIR/build/mcp/job-mcp/index.mjs --job JOB --step STAGE --socket RUNNER_DIR/run/tools.sock`,
-//!   with absolute paths. A rendering that would grant any `mcp__mintswarm-session` tool is
-//!   refused. An identical `DIR/.claude/agents/msw-job-JOB--STAGE.md` is kept and a different one
-//!   refused, both before the daemon is called. It then calls `BindStage`, writes the file
+//!   with absolute paths. A rendering that would grant any `mcp__mintswarm-session` tool, or any
+//!   `mcp__plugin_mintswarm-session_` tool of the session plugin, is refused. An identical
+//!   `DIR/.claude/agents/msw-job-JOB--STAGE.md` is kept and a different one refused, both before
+//!   the daemon is called. It then calls `BindStage`, writes the file
 //!   atomically and prints `pin <pin>` and then `wrote <path>` or `kept <path>`, exit 0.
 //! - `--remove` calls `EndJob`, then deletes every `msw-job-JOB--<step>.md` in
 //!   `DIR/.claude/agents/`, printing `removed <path>` for each. When `EndJob` fails, the files
@@ -62,8 +63,10 @@ pub const JOB_MCP_BUNDLE: &str = "build/mcp/job-mcp/index.mjs";
 /// The program that runs the job MCP's bundle.
 pub const NODE: &str = "node";
 
-/// The prefix of the session MCP's tools, which a per-job agent never grants.
-pub const SESSION_TOOL_PREFIX: &str = "mcp__mintswarm-session";
+/// The prefixes of the session MCP's tools, which a per-job agent never grants: the server as a
+/// project or user server, and any server of the session plugin.
+pub const SESSION_TOOL_PREFIXES: [&str; 2] =
+    ["mcp__mintswarm-session", "mcp__plugin_mintswarm-session_"];
 
 /// The main checkout's `.git`, a directory there.
 const GIT_DIR: &str = ".git";
@@ -179,10 +182,11 @@ fn check_name(flag: &str, value: &str) -> Result<(), Unusable> {
 
 /// The first of `tools` that is a session MCP tool, which a per-job agent never grants.
 pub(crate) fn session_grant<'a>(tools: &[&'a str]) -> Option<&'a str> {
-    tools
-        .iter()
-        .copied()
-        .find(|tool| tool.starts_with(SESSION_TOOL_PREFIX))
+    tools.iter().copied().find(|tool| {
+        SESSION_TOOL_PREFIXES
+            .iter()
+            .any(|prefix| tool.starts_with(prefix))
+    })
 }
 
 /// The per-job agent's path relative to the main checkout.
@@ -401,11 +405,14 @@ mod tests {
         let mut tools = vec!["Read", "Bash"];
         tools.extend(JOB_TOOLS);
         assert_eq!(session_grant(&tools), None);
-        tools.push("mcp__mintswarm-session__runner_start");
-        assert_eq!(
-            session_grant(&tools),
-            Some("mcp__mintswarm-session__runner_start")
-        );
+        for session_tool in [
+            "mcp__mintswarm-session__runner_start",
+            "mcp__plugin_mintswarm-session_mintswarm-session__runner_start",
+        ] {
+            let mut granted = tools.clone();
+            granted.push(session_tool);
+            assert_eq!(session_grant(&granted), Some(session_tool));
+        }
     }
 
     #[test]
