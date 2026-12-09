@@ -10,8 +10,9 @@ child's issue body is the `Child of #PARENT, key …, after: …` line followed 
 section, verbatim but for its heading, with every heading of level 4 or deeper outside fenced
 blocks shifted up two levels (`####` to `##`). Before each child it runs
 `reclassify.py check-parent PARENT --base BASE` and stops on a non-zero exit. Each child is
-created with the `mintswarm` label and one `component:<name>` label per component, its issue
-type set by name from `tracker.kinds.<kind>.issue_type` in `.mintswarm/config.yaml` at BASE,
+created with every label in `tracker.ingest.trusted.labels` (none when the key is absent) and
+one `component:<name>` label per component, its issue type set by name from
+`tracker.kinds.<kind>.issue_type`, both read from `.mintswarm/config.yaml` at BASE,
 added as a sub-issue of its parent, and recorded in MAP_JSON (key to number), so a rerun files
 only the children still missing. A child whose `existing` names an issue is not filed: it gets
 no check-parent and no sub-issue link, and its number is recorded in MAP_JSON under its key, so
@@ -55,14 +56,28 @@ def gh(*args: str, check: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run([str(GITHUB / "bot-gh.sh"), *args], capture_output=True, text=True, input="", check=check)
 
 
-def issue_types(base: str) -> dict:
+def base_config(base: str) -> dict:
+    """`.mintswarm/config.yaml` at BASE, parsed."""
     text = subprocess.run(
         ["git", "-C", str(ROOT), "show", f"{base}:.mintswarm/config.yaml"], capture_output=True, text=True, check=True
     ).stdout
-    kinds = yaml.safe_load(text)["tracker"]["kinds"]
+    return yaml.safe_load(text)
+
+
+def issue_types(config: dict) -> dict:
+    kinds = config["tracker"]["kinds"]
     if kinds.get("source") != "issue_types":
         raise SystemExit("file-children.py: tracker.kinds.source is not issue_types")
     return {name: entry["issue_type"] for name, entry in kinds.items() if isinstance(entry, dict)}
+
+
+def trusted_labels(config: dict) -> list:
+    """The labels of `tracker.ingest.trusted.labels` in CONFIG, none when the key is absent."""
+    trusted = ((config.get("tracker") or {}).get("ingest") or {}).get("trusted") or {}
+    labels = trusted.get("labels") or []
+    if not isinstance(labels, list) or not all(isinstance(label, str) and label for label in labels):
+        raise SystemExit("file-children.py: tracker.ingest.trusted.labels is not a list of labels")
+    return labels
 
 
 def nanos(stamp: str) -> int:
@@ -196,7 +211,7 @@ def body(child: dict, section: str, parent: str, link: str, approval: str) -> st
     )
 
 
-def file_all(children, bodies, numbers, types, parent, mapfile, link, approval, base, facts) -> int:
+def file_all(children, bodies, numbers, types, labels, parent, mapfile, link, approval, base, facts) -> int:
     """Files the missing children and their dependencies, adding a link fact to FACTS as each link is made."""
     for child in children:
         key = child["key"]
@@ -213,7 +228,7 @@ def file_all(children, bodies, numbers, types, parent, mapfile, link, approval, 
             return 1
         args = ["api", "-X", "POST", "repos/{owner}/{repo}/issues", "-f", f"title={child['title']}"]
         args += ["-f", f"body={body(child, bodies[key], parent, link, approval)}", "-f", f"type={types[child['kind']]}"]
-        for label in ["mintswarm"] + [f"component:{c}" for c in child.get("components") or []]:
+        for label in labels + [f"component:{c}" for c in child.get("components") or []]:
             args += ["-f", f"labels[]={label}"]
         created = json.loads(gh(*args, "--jq", "{number, id, created_at}").stdout)
         gh(
@@ -259,14 +274,16 @@ def main(argv: list) -> int:
     if missing:
         sys.stderr.write(f"file-children.py: no single '### <key>' section for {', '.join(missing)}\n")
         return 1
-    types = issue_types(base)
+    config = base_config(base)
+    types = issue_types(config)
+    labels = trusted_labels(config)
     try:
         numbers = json.loads(Path(mapfile).read_text())
     except (OSError, ValueError):
         numbers = {}
     facts = []
     try:
-        code = file_all(children, bodies, numbers, types, parent, mapfile, link, approval, base, facts)
+        code = file_all(children, bodies, numbers, types, labels, parent, mapfile, link, approval, base, facts)
     finally:
         # The links made so far are recorded on every path, a failed call's included.
         recorded = record(facts, base)

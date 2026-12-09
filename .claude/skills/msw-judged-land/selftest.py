@@ -745,6 +745,38 @@ def test_factory_branch(tmp: Path):
             check(f"{name} refuses", done.returncode == 1 and refused(done) == "factory-branch", done.stderr)
 
 
+def test_setup_repository(tmp: Path):
+    repo = repository(tmp / "setup")
+    dogfood = repo / ".mintswarm" / "dogfood"
+    dogfood.mkdir(parents=True)
+    shutil.copy(SKILLS.parent.parent / ".mintswarm" / "dogfood" / "project-setup.py", dogfood / "project-setup.py")
+    (dogfood / "project-setup.yaml").write_text(
+        "project: widgets\n"
+        "repositories:\n  - {repo_key: widgets, repo: acme/widgets, work_branch: develop}\n"
+        "trackers:\n  - {tracker_key: widgets, repo: acme/widgets}\n"
+        "locations:\n  definitions: {repo: acme/widgets, ref: develop, path: .mintswarm}\n"
+        "memories: {backend: github-branch, repo: acme/widgets, branch: memories}\n"
+        "decision_tracker: widgets\n"
+    )
+    common = repo / ".claude" / "skills" / "msw-new-job" / "common.sh"
+    script = f'set -euo pipefail; source "{common}"; msw_setup; echo "$MSW_REPO $MSW_SETUP_REPO $MSW_WORK_BRANCH"'
+    done = subprocess.run(["bash", "-c", script], cwd=tmp, capture_output=True, text=True,
+                          env=dict(HERMETIC, MSW_REPO="other/repo"))  # fmt: skip
+    check(
+        "msw_setup takes the repository from the project setup over MSW_REPO",
+        done.returncode == 0 and done.stdout.split() == ["acme/widgets", "acme/widgets", "develop"],
+        done.stdout + done.stderr,
+    )
+    (dogfood / "project-setup.yaml").unlink()
+    done = subprocess.run(["bash", "-c", script], cwd=tmp, capture_output=True, text=True,
+                          env=dict(HERMETIC, MSW_REPO="other/repo", MSW_WORK_BRANCH="develop"))  # fmt: skip
+    check(
+        "msw_setup exits 2 when the repository cannot be read",
+        done.returncode == 2 and "cannot read the repository from project-setup.yaml" in done.stderr,
+        f"exit {done.returncode}, {done.stderr.strip()[-300:]}",
+    )
+
+
 def test_rename(tmp: Path):
     repo = repository(tmp / "rename")
     git(repo, "mv", ".claude/skills/msw-judged-land/preconditions.py", "p.py")
@@ -1766,6 +1798,7 @@ def test_file_children(tmp: Path):
     runner.write_text(FAKE_RUNNER)
     runner.chmod(0o755)
     config = "tracker:\n  kinds:\n    source: issue_types\n    implementation: {issue_type: Task}\n"
+    config += "  ingest: {trusted: {labels: [acme-trusted]}}\n"
     (repo / ".mintswarm" / "config.yaml").write_text(config)
     git(repo, "add", ".mintswarm/config.yaml")
     git(repo, "-c", "user.name=selftest", "-c", "user.email=selftest", "commit", "-q", "-m", "config")
@@ -1829,6 +1862,13 @@ def test_file_children(tmp: Path):
         and "\n#### fenced\n" in created
         and "\n## Acceptance criteria\n\n1. It is done." in created
         and "### a" not in created,
+        created[-600:],
+    )
+    check(
+        "file-children labels each child with the config's trusted labels, never a built-in one",
+        created.count("repos/{owner}/{repo}/issues -f") == 2
+        and created.count(" -f labels[]=acme-trusted -f labels[]=component:agents --jq") == 2
+        and "labels[]=mintswarm" not in created,
         created[-600:],
     )
     # A call failing partway: the sub-issue already filed is still recorded, and it exits 1.
@@ -2299,6 +2339,7 @@ def main() -> int:
             sub.mkdir()
             test(sub)
         test_factory_branch(tmp)
+        test_setup_repository(tmp)
         test_rename(tmp)
         test_own_helpers(tmp)
         for test in (
