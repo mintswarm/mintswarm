@@ -60,7 +60,7 @@ tools:
 gates:
   - { id: "format", run: "x --check", output: "text", uses: ["fmt"] }
   - { id: "partial", run: { x: "x", z: "z" }, output: "text", uses: ["fmt"] }
-  - { id: "plain", run: "tsc", output: "text", report: "out.sarif" }
+  - { id: "plain", run: "tsc -p {{ project }}", output: "text", report: "out.sarif" }
   - { id: "ghost", run: "g", output: "text", uses: ["missing-tool"] }
   - { id: "plain", run: "tsc", output: "text" }
 "#,
@@ -172,6 +172,7 @@ fn every_rule_is_reported_where_it_breaks() {
         "parameter mode has the default String(\"c\"), which is not one of its choices",
     );
     has(&p, pack, "context uses undeclared parameter nope");
+    has(&p, pack, "gate plain uses undeclared parameter project");
     let tenet = "packs/bad/tenets/wide.md";
     has(
         &p,

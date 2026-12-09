@@ -289,6 +289,19 @@ fn check_pack(
             }
         }
     }
+    for gate in &pack.gates {
+        let commands: Vec<&str> = match &gate.run {
+            Run::Command(command) => vec![command.as_str()],
+            Run::PerChoice(commands) => commands.values().map(String::as_str).collect(),
+        };
+        for text in commands.into_iter().chain(gate.report.as_deref()) {
+            for used in parameters_used(text) {
+                if !parameters.contains(used) {
+                    at.report(format!("gate {} uses undeclared parameter {used}", gate.id));
+                }
+            }
+        }
+    }
     (gates, parameters)
 }
 

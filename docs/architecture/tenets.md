@@ -59,6 +59,8 @@ For each enabled pack, `render`:
 4. applies the import's overrides: `skip` drops a tenet and records the reason, and a strength replaces the declared one, with both recorded;
 5. substitutes the parameters into the statements and the pack's `context` lines.
 
+A pack's gate commands may use parameters too, such as the directory a C++ build writes `compile_commands.json` to; the validator checks they are declared. Each value is substituted as one shell-quoted word. Nothing runs a pack's gates from its `pack.yaml` yet.
+
 The **index** is Markdown. It says which kinds and components it was rendered for, and how the repository's conventions (`tenets.conventions`) rank against the tenets. Then it lists each pack with its context lines and its tenets, as `**strength** id: statement`. The **record** (`render --record`) shows how each choice was made:
 
 - the selection, the components and the profile;
