@@ -1,0 +1,84 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "commit": {
+      "pattern": "^[^\\n]+$",
+      "type": "string"
+    },
+    "failed": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "gates": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "message": {
+            "pattern": "^[^\\n]+$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "pattern": "^[^\\n]+$",
+            "type": "string"
+          },
+          "output": {
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "enum": [
+              "passed",
+              "failed",
+              "skipped"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "status"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "passed": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "round": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "skipped": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "verdict": {
+      "enum": [
+        "passed",
+        "failed"
+      ],
+      "type": "string"
+    }
+  },
+  "required": [
+    "commit",
+    "failed",
+    "passed",
+    "round",
+    "skipped",
+    "verdict"
+  ],
+  "type": "object"
+}

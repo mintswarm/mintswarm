@@ -18,7 +18,9 @@
         "ARTEFACT_KIND_EXTERNAL_TRIAGE",
         "ARTEFACT_KIND_RESULT",
         "ARTEFACT_KIND_QUESTIONS",
-        "ARTEFACT_KIND_ASSUMPTIONS"
+        "ARTEFACT_KIND_ASSUMPTIONS",
+        "ARTEFACT_KIND_ACCESS_REQUEST",
+        "ARTEFACT_KIND_GATE_REPORT"
       ],
       "type": "string"
     },
@@ -46,7 +48,9 @@
               "ARTEFACT_KIND_EXTERNAL_TRIAGE",
               "ARTEFACT_KIND_RESULT",
               "ARTEFACT_KIND_QUESTIONS",
-              "ARTEFACT_KIND_ASSUMPTIONS"
+              "ARTEFACT_KIND_ASSUMPTIONS",
+              "ARTEFACT_KIND_ACCESS_REQUEST",
+              "ARTEFACT_KIND_GATE_REPORT"
             ],
             "type": "string"
           },

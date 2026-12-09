@@ -7,7 +7,11 @@
 //!
 //! # Contract
 //!
-//! Every line ends with LF. In a `result`, every string from the data is [`inert`] text:
+//! Every line ends with LF. Every string from the data is [`inert`] text, with two exceptions: the
+//! strings of a `questions` and an `assumptions` are carried as their bullets carry them, and a
+//! gate's output in a `gate_report` is written as cleaned lines inside a fenced `text` block.
+//!
+//! A `result`:
 //!
 //! ```text
 //! **Status:** <status>
@@ -30,16 +34,56 @@
 //! line by the string rule the reader applies, and refused by the bullet rules where a bullet
 //! could not carry them back unchanged.
 //!
+//! An `access_request`:
+//!
+//! ```text
+//! **Access:** <access>
+//!
+//! **Purpose:** <purpose>
+//!
+//! **Reason:** <reason>
+//! ```
+//!
+//! A `gate_report`:
+//!
+//! ````text
+//! **Round:** <round>, at <commit>
+//!
+//! **Verdict:** <verdict>: <passed> passed, <failed> failed, <skipped> skipped
+//!
+//! **Gates:**
+//!
+//! - <name>: <status>, <message>
+//!
+//! **Output of <name>:**
+//!
+//! ```text
+//! <output>
+//! ```
+//! ````
+//!
+//! - the verdict and each status are their serde names, such as `skipped`;
+//! - there is one bullet per gate, in the order the report lists them, and `, <message>` is there
+//!   only when the gate has a message;
+//! - with no gates, the gates paragraph is `**Gates:** None.`;
+//! - each gate with output, in list order, adds its `**Output of <name>:**` paragraph and a fenced
+//!   `text` block of its output's lines, split as [`str::lines`] splits them: each line keeps its
+//!   tabs and loses `\r` and every other character [`is_removed`] names, and the fence is one
+//!   backtick longer than the cleaned output's longest backtick run, at least three.
+//!
 //! # Errors
 //!
 //! The form of a `questions` or an `assumptions` fails as [`RenderError::Question`] for the first
 //! question that breaks a bullet rule, as [`questions`] lists them, for example an id that is not
-//! `q<n>` for the n-th item; a `result` always renders.
+//! `q<n>` for the n-th item; a `result`, an `access_request` and a `gate_report` always render.
 
-use mintswarm_domain::{DataFrontmatter, ResultData, ResultStatus};
+use mintswarm_domain::{
+    AccessRequestData, DataFrontmatter, GateReportData, GateReportStatus, GateReportVerdict,
+    ResultData, ResultStatus,
+};
 
 use super::{RenderError, questions};
-use crate::render::inert;
+use crate::render::{fence_len, inert, is_removed};
 
 /// The canonical human form of `data`, as the contract above writes it.
 ///
@@ -52,6 +96,8 @@ pub fn render(data: &DataFrontmatter) -> Result<String, RenderError> {
         DataFrontmatter::Result(result) => Ok(result_form(result)),
         DataFrontmatter::Questions(data) => questions::bullets(&data.questions),
         DataFrontmatter::Assumptions(data) => questions::bullets(&data.assumptions),
+        DataFrontmatter::AccessRequest(data) => Ok(access_request_form(data)),
+        DataFrontmatter::GateReport(data) => Ok(gate_report_form(data)),
     }
 }
 
@@ -83,5 +129,87 @@ const fn status(status: ResultStatus) -> &'static str {
         ResultStatus::Failed => "failed",
         ResultStatus::Suspended => "suspended",
         ResultStatus::CannotProceed => "cannot_proceed",
+    }
+}
+
+/// The form of an `access_request`.
+fn access_request_form(data: &AccessRequestData) -> String {
+    format!(
+        "**Access:** {}\n\n**Purpose:** {}\n\n**Reason:** {}\n",
+        inert(&data.access),
+        inert(&data.purpose),
+        inert(&data.reason)
+    )
+}
+
+/// The form of a `gate_report`.
+fn gate_report_form(data: &GateReportData) -> String {
+    let mut out = format!(
+        "**Round:** {}, at {}\n\n**Verdict:** {}: {} passed, {} failed, {} skipped\n\n",
+        data.round,
+        inert(&data.commit),
+        verdict(data.verdict),
+        data.passed,
+        data.failed,
+        data.skipped
+    );
+    if data.gates.is_empty() {
+        out.push_str("**Gates:** None.\n");
+        return out;
+    }
+    out.push_str("**Gates:**\n\n");
+    for gate in &data.gates {
+        out.push_str(&format!(
+            "- {}: {}",
+            inert(&gate.name),
+            gate_status(gate.status)
+        ));
+        if let Some(message) = &gate.message {
+            out.push_str(&format!(", {}", inert(message)));
+        }
+        out.push('\n');
+    }
+    for gate in &data.gates {
+        if let Some(output) = &gate.output {
+            let cleaned = clean_output(output);
+            let fence = "`".repeat(fence_len(&cleaned));
+            out.push_str(&format!(
+                "\n**Output of {}:**\n\n{fence}text\n{cleaned}\n{fence}\n",
+                inert(&gate.name)
+            ));
+        }
+    }
+    out
+}
+
+/// A gate's output as the lines a fenced block carries: split as [`str::lines`] splits it, each
+/// line keeping its tabs and losing `\r` and every other character [`is_removed`] names, joined
+/// by LF.
+fn clean_output(output: &str) -> String {
+    output
+        .lines()
+        .map(|line| {
+            line.chars()
+                .filter(|c| *c == '\t' || !is_removed(*c))
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The serde name of `verdict`.
+const fn verdict(verdict: GateReportVerdict) -> &'static str {
+    match verdict {
+        GateReportVerdict::Passed => "passed",
+        GateReportVerdict::Failed => "failed",
+    }
+}
+
+/// The serde name of `status`.
+const fn gate_status(status: GateReportStatus) -> &'static str {
+    match status {
+        GateReportStatus::Passed => "passed",
+        GateReportStatus::Failed => "failed",
+        GateReportStatus::Skipped => "skipped",
     }
 }
