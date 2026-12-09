@@ -8,8 +8,9 @@
 //! decide a result, the gates job's aggregate, the glossary job's branch step and its path
 //! check, with `bash` in scenarios whose outcome is known. Each run gets a fresh scratch
 //! directory under the system's temporary directory, the neutral git environment of
-//! [`crate::pack::neutral_env`] with only its scenario's own variables on top, no standard input,
-//! and [`SCRIPT_TIMEOUT`] to finish.
+//! [`crate::pack::neutral_env`] without the variables that change how bash starts or runs
+//! ([`SHELL_VARS`] and every exported `BASH_FUNC_*` function), with only its scenario's own
+//! variables on top, no standard input, and [`SCRIPT_TIMEOUT`] to finish.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -35,6 +36,21 @@ const GLOSSARY: &str = "mintswarm-glossary.yml";
 
 /// The variables a scenario may set; a run gets only its own of them.
 const SCENARIO_VARS: &[&str] = &["MATRIX", "GATE", "HEAD_REF", "GITHUB_OUTPUT", "BASE_SHA"];
+
+/// The variables removed from every scripted run because they change how bash starts or runs:
+/// a startup file even a non-interactive `bash -c` sources, inherited options, and the lookups
+/// of `cd` and globs.
+const SHELL_VARS: &[&str] = &[
+    "BASH_ENV",
+    "ENV",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "CDPATH",
+    "GLOBIGNORE",
+];
+
+/// The prefix of the variables bash exports its functions in.
+const BASH_FUNC_PREFIX: &str = "BASH_FUNC_";
 
 /// The arguments the glossary job's check step gives `mintswarm-glossary`.
 const CHECK_ARGS: &str =
@@ -403,24 +419,56 @@ fn scratch(name: &str) -> Result<Scratch, String> {
     Ok(Scratch(dir))
 }
 
-/// Runs `script` with `bash`, as a workflow step's `shell: bash` does, in `dir`, with the neutral
-/// environment and `vars`, until it exits or `timeout` passes. Returns whether it exited 0, or
-/// the problem when it could not run or ran past `timeout`.
-fn run_script(
-    script: &str,
-    dir: &Path,
-    vars: &[(&str, &str)],
-    timeout: Duration,
-) -> Result<bool, String> {
+/// Removes from `command` every [`SHELL_VARS`] variable and every `BASH_FUNC_*` variable, of
+/// the current process or set on `command` itself. The current process's own environment is
+/// never changed.
+fn neutral_shell(command: &mut Command) {
+    let set: Vec<std::ffi::OsString> = command
+        .get_envs()
+        .filter(|(_, value)| value.is_some())
+        .map(|(name, _)| name.to_owned())
+        .collect();
+    for name in std::env::vars_os().map(|(name, _)| name).chain(set) {
+        if name.to_string_lossy().starts_with(BASH_FUNC_PREFIX) {
+            command.env_remove(&name);
+        }
+    }
+    for name in SHELL_VARS {
+        command.env_remove(name);
+    }
+}
+
+/// The `bash` command that runs `script`, as a workflow step's `shell: bash` does, in `dir`, with
+/// the neutral environment, no shell variables of the caller's and `vars`.
+fn bash(script: &str, dir: &Path, vars: &[(&str, &str)]) -> Command {
     let mut command = Command::new("bash");
     neutral_env(&mut command);
+    neutral_shell(&mut command);
     for name in SCENARIO_VARS {
         command.env_remove(name);
     }
     command
         .args(["--noprofile", "--norc", "-eo", "pipefail", "-c", script])
         .current_dir(dir)
-        .envs(vars.iter().copied())
+        .envs(vars.iter().copied());
+    command
+}
+
+/// Runs `script` with [`bash`] in `dir` with `vars`, until it exits or `timeout` passes. Returns
+/// whether it exited 0, or the problem when it could not run or ran past `timeout`.
+fn run_script(
+    script: &str,
+    dir: &Path,
+    vars: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<bool, String> {
+    run(bash(script, dir, vars), timeout)
+}
+
+/// Runs `command` with no standard streams until it exits or `timeout` passes. Returns whether
+/// it exited 0, or the problem when it could not run or ran past `timeout`.
+fn run(mut command: Command, timeout: Duration) -> Result<bool, String> {
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -743,6 +791,40 @@ mod tests {
             &found(GATES_FIXTURE, &glossary, REFERENCE_FIXTURE),
             &[GLOSSARY, "path check", "README.md", "exits 0"],
         );
+    }
+
+    #[test]
+    fn a_scripted_run_takes_no_shell_variables_from_the_caller() {
+        let command = bash("exit 0", Path::new("."), &[]);
+        let envs: Vec<_> = command.get_envs().collect();
+        for name in SHELL_VARS {
+            assert!(
+                envs.contains(&(std::ffi::OsStr::new(name), None)),
+                "{name}: {envs:?}"
+            );
+        }
+        let dir = scratch("shell").unwrap();
+        let startup = dir.0.join("startup.sh");
+        fs::write(&startup, "exit 0\n").unwrap();
+        let caller = |neutral: bool, name: &str, value: &str| {
+            let mut command = Command::new("bash");
+            command
+                .args(["--noprofile", "--norc", "-c", "verdict; false"])
+                .current_dir(&dir.0)
+                .env(name, value);
+            if neutral {
+                neutral_shell(&mut command);
+            }
+            run(command, SCRIPT_TIMEOUT).unwrap()
+        };
+        let shown = startup.to_string_lossy().into_owned();
+        for (name, value) in [
+            ("BASH_ENV", shown.as_str()),
+            ("BASH_FUNC_verdict%%", "() { exit 0; }"),
+        ] {
+            assert!(caller(false, name, value), "{name} does not reach bash");
+            assert!(!caller(true, name, value), "{name} decides the run");
+        }
     }
 
     #[test]
