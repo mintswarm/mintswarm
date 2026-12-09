@@ -26,14 +26,13 @@ The plane serves `RunnerService` in a relaxed development mode when its settings
 - **`Connect`** reads no `authorization` header. Every message still goes through its receive check, and one that fails it, a first message that is not `Hello` or a second `Hello` ends the stream with `FAILED_PRECONDITION`. `Hello` passes without the registry check, and `HelloAccepted` carries a fresh `session_id`, the default limits, fixed timings, `acked_seq` 0, the repositories and the memory store.
 - **The stream's answers are minimal.** A `Heartbeat` gets a `HeartbeatAck` with no lease states and the plane's clock as `plane_time`; a `Claim` gets `no_work` at once; a `Reauthenticate` gets `Reauthenticated` with a far expiry; `Goodbye` ends the stream; events, capabilities, telemetry and claim cancels are accepted and ignored.
 - **The blob RPCs.** `StatBlobs`, `PutBlob` and `GetBlob` answer `UNIMPLEMENTED`.
-- **Credentials.** The fence and the bundle of a request are trusted and not checked, and credentials are minted for the memory store only. The plane answers in this order:
-  1. a `repo_key` the project does not name gets `unknown_target`;
-  2. every `repo_key` the project names gets `policy`;
-  3. a memory store that names no installation, or one the project does not list, gets `no_installation`;
-  4. an installation whose role is not `bee`, a keeper's or one with no role, gets `policy`;
-  5. otherwise the plane mints a token from that installation for the memory store's repository only, narrowed to the intention. The answer's `permissions` are the ones GitHub granted. A plane with no bee token client, or a mint that failed before GitHub was reached, gets `unavailable`, and a mint GitHub refused or failed to answer gets `host_refused`.
+- **Credentials.** The fence and the bundle of a request are trusted and not checked, and credentials are minted for the project's code repositories and its memory store alike. The plane answers in this order:
+  1. a `repo_key` the project does not name gets `unknown_target`; one it names stands for that code repository, with its own installation, as the memory store does;
+  2. a target that names no installation, or one the project does not list, gets `no_installation`;
+  3. an installation whose role is not `bee`, a keeper's or one with no role, gets `policy`;
+  4. otherwise the plane mints a token from that installation for the target's repository only, narrowed to the intention. The answer's `permissions` are the ones GitHub granted. A plane with no bee token client, or a mint that failed before GitHub was reached, gets `unavailable`, and a mint GitHub refused or failed to answer gets `host_refused`.
 
-  The plane's span of a credential request records only its target, its intention and its outcome, and no token is logged. The handler of these rules is the plane's permanent one; an authenticated server lifts only the `policy` answer to a known `repo_key`.
+  The plane's span of a credential request records only its target, its intention and its outcome, and no token is logged. The handler of these rules is the plane's permanent one.
 
 ### GitHub host settings
 
