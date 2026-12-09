@@ -212,24 +212,14 @@ pub fn render(data: &DataFrontmatter) -> Result<String, RenderError> {
 
 /// The form of a `candidate`.
 fn candidate_form(candidate: &CandidateData) -> String {
-    let mut out = format!("**Pull request:** {}
-
-", candidate.pr);
-    out.push_str(&format!("**Head:** {}
-
-", span(&candidate.head)));
-    out.push_str(&format!("**Base:** {}
-
-", span(&candidate.base)));
+    let mut out = format!("**Pull request:** {}\n\n", candidate.pr);
+    out.push_str(&format!("**Head:** {}\n\n", span(&candidate.head)));
+    out.push_str(&format!("**Base:** {}\n\n", span(&candidate.base)));
     out.push_str(&format!(
-        "**Plan revision:** {}
-
-",
+        "**Plan revision:** {}\n\n",
         span(&candidate.plan_sha256)
     ));
-    out.push_str(&format!("**Diff:** {}
-
-", span(&candidate.diff_sha256)));
+    out.push_str(&format!("**Diff:** {}\n\n", span(&candidate.diff_sha256)));
     out.push_str(&fenced("diff", &candidate.diff));
     out
 }
