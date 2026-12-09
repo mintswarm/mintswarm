@@ -266,7 +266,7 @@ pub(crate) fn read_with_rules<D: DeserializeOwned>(
         }
     }
     if let Some(questions) = header.get("questions") {
-        questions_unknown_key(questions)?;
+        questions_unknown_key(questions, "$.questions")?;
     }
     let header: Header = serde_json::from_value(Value::Object(header))
         .map_err(|error| FrontmatterError::Header(error.to_string()))?;
@@ -599,15 +599,16 @@ fn items<'a>(value: Option<&'a Value>, at: &str) -> Vec<(String, &'a Value)> {
         .unwrap_or_default()
 }
 
-/// Refuses the first key inside `questions` that is no field of its [`Question`],
-/// [`QuestionOption`], [`Recommendation`] or [`Reference`], as serde derive names them.
-fn questions_unknown_key(questions: &Value) -> Result<(), FrontmatterError> {
+/// Refuses the first key inside the list of questions `questions`, at path `at`, that is no
+/// field of its [`Question`], [`QuestionOption`], [`Recommendation`] or [`Reference`], as serde
+/// derive names them.
+fn questions_unknown_key(questions: &Value, at: &str) -> Result<(), FrontmatterError> {
     // Each type derives `Deserialize` for a plain struct, so its names are always captured.
     let question = struct_fields::<Question>().unwrap_or_default();
     let option = struct_fields::<QuestionOption>().unwrap_or_default();
     let recommendation = struct_fields::<Recommendation>().unwrap_or_default();
     let reference = struct_fields::<Reference>().unwrap_or_default();
-    for (at, item) in items(Some(questions), "$.questions") {
+    for (at, item) in items(Some(questions), at) {
         unknown_key(item, question, &at)?;
         for (at, choice) in items(item.get("options"), &format!("{at}.options")) {
             unknown_key(choice, option, &at)?;

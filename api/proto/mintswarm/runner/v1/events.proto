@@ -387,6 +387,22 @@ message Question {
   repeated QuestionReference references = 8;
 }
 
+// The data of a `questions` document: its questions alone, in order.
+message QuestionsData {
+  option (never_null) = true;
+
+  // The questions, each of any kind.
+  repeated Question questions = 1;
+}
+
+// The data of an `assumptions` document: its assumptions alone, in order.
+message AssumptionsData {
+  option (never_null) = true;
+
+  // The assumptions: questions whose kind is `assumption` only.
+  repeated Question assumptions = 1;
+}
+
 // How a question blocks the item.
 enum QuestionKind {
   // Not set; never sent.

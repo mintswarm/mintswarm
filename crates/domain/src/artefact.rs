@@ -126,8 +126,9 @@ pub fn message_rules(full_name: &str) -> Option<&'static MessageRules> {
 mod tests {
     use super::ArtefactKind;
 
-    /// The frontmatter's `artefact` values, `decision`, and the data-only `result`.
-    const NAMES: [&str; 14] = [
+    /// The frontmatter's `artefact` values, `decision`, and the data-only `result`, `questions`
+    /// and `assumptions`.
+    const NAMES: [&str; 16] = [
         "analysis",
         "design",
         "plan",
@@ -142,6 +143,8 @@ mod tests {
         "merge_triage",
         "external_triage",
         "result",
+        "questions",
+        "assumptions",
     ];
 
     #[test]

@@ -65,8 +65,8 @@ pub use frontmatter::{
 pub use handoff::{HandoffData, VerificationRow};
 pub use plan::{Assumption, Dependency, Footprint, PlanData};
 pub use question::{
-    Question, QuestionKind, QuestionOption, QuestionShape, QuestionViolation, Recommendation,
-    Reference, ReferenceKind,
+    AssumptionsData, Question, QuestionKind, QuestionOption, QuestionShape, QuestionViolation,
+    QuestionsData, Recommendation, Reference, ReferenceKind,
 };
 pub use related::{RelatedItem, Relation};
 pub use review::{

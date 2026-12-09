@@ -147,6 +147,33 @@ pub enum ReferenceKind {
     Url,
 }
 
+/// The data of a `questions` document, the data-only kind that holds a stage's questions alone.
+/// The proto `QuestionsData` is the source of its generated schema, and
+/// `crates/proto/tests/question_kinds.rs` keeps the two in agreement.
+///
+/// An absent list reads as empty; the rule table refuses `null` for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionsData {
+    /// The questions, each of any kind, in order.
+    #[serde(default)]
+    pub questions: Vec<Question>,
+}
+
+/// The data of an `assumptions` document, the data-only kind that holds the assumptions a stage
+/// went ahead with. The proto `AssumptionsData` is the source of its generated schema;
+/// [`read_data`](crate::frontmatter::read_data) also refuses an item whose kind is not
+/// `assumption`, which the schema cannot express.
+///
+/// An absent list reads as empty; the rule table refuses `null` for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssumptionsData {
+    /// The assumptions, in order.
+    #[serde(default)]
+    pub assumptions: Vec<Question>,
+}
+
 /// A rule a question or an outcome's questions break. Each names the question's id, except the
 /// status rule for `needs_input`, which concerns the outcome as a whole.
 #[derive(Clone, Debug, PartialEq, Eq)]

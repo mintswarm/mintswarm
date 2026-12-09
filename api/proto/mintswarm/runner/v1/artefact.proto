@@ -183,6 +183,19 @@ enum ArtefactKind {
     (artefact_data) = "mintswarm.runner.v1.ResultData",
     (artefact_data_only) = true
   ];
+  // The questions a stage leaves for a person, each a `Question` of any kind.
+  ARTEFACT_KIND_QUESTIONS = 15 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.QuestionsData",
+    (artefact_data_only) = true
+  ];
+  // The assumptions a stage went ahead with: `Question`s whose kind is
+  // `assumption` only, which the domain reader checks.
+  ARTEFACT_KIND_ASSUMPTIONS = 16 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.AssumptionsData",
+    (artefact_data_only) = true
+  ];
 }
 
 // What a decomposition child becomes when it is filed.
