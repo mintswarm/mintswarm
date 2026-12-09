@@ -266,6 +266,28 @@ enum ArtefactKind {
     (artefact_data) = "mintswarm.runner.v1.ReviewResultData",
     (artefact_data_only) = true
   ];
+  // A plan's data alone, the `PlanData` a `plan` carries in its frontmatter:
+  // the related items, the footprint, the size and the glossary changes.
+  ARTEFACT_KIND_PLAN_DATA = 29 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.PlanData",
+    (artefact_data_only) = true
+  ];
+  // An analysis's data alone, the `AnalysisData` an `analysis` carries in its
+  // frontmatter: the related items, the split, the size, the short title and
+  // the glossary changes.
+  ARTEFACT_KIND_ANALYSIS_DATA = 30 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.AnalysisData",
+    (artefact_data_only) = true
+  ];
+  // A decomposition's data alone, the `DecompositionData` a `decomposition`
+  // carries in its frontmatter: the children and the related items.
+  ARTEFACT_KIND_DECOMPOSITION_DATA = 31 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.DecompositionData",
+    (artefact_data_only) = true
+  ];
 }
 
 // What a decomposition child becomes when it is filed.
@@ -302,8 +324,9 @@ message DecompositionChild {
 
 // The data keys of a decomposition's frontmatter.
 message DecompositionData {
-  // The children, in the order the decomposition lists them.
-  repeated DecompositionChild children = 1;
+  // The children, in the order the decomposition lists them. The list is
+  // required and never `null`; an empty list says there is no child.
+  repeated DecompositionChild children = 1 [(present) = true];
   // The decomposition's relations to existing tracker items: `DesignData`'s field,
   // embedded beside the children.
   repeated RelatedItem related = 2;

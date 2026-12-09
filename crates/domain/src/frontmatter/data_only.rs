@@ -12,12 +12,15 @@ use serde_json::{Map, Value};
 use super::{FrontmatterError, check_object, questions_unknown_key, struct_fields};
 use crate::access_request::AccessRequestData;
 use crate::action_result::ResultData;
+use crate::analysis::AnalysisData;
 use crate::approval_data::{ApprovalPackageData, ApprovalRecordData};
 use crate::artefact::ArtefactKind;
 use crate::assessment::VerdictData;
+use crate::decomposition::DecompositionData;
 use crate::feedback_kinds::{ReviewResultData, SteerData};
 use crate::gate_report::GateReportData;
 use crate::landing_kinds::{CandidateData, PrRefData, RefusalData};
+use crate::plan::PlanData;
 use crate::question::{AssumptionsData, QuestionKind, QuestionsData};
 use crate::review::finding_ids_problem;
 
@@ -50,6 +53,13 @@ pub enum DataFrontmatter {
     Steer(SteerData),
     /// A `review_result`: a review's verdict and the findings still open.
     ReviewResult(ReviewResultData),
+    /// A `plan_data`: a plan's related items, footprint, size and glossary changes.
+    PlanData(PlanData),
+    /// An `analysis_data`: an analysis's related items, split, size, short title and glossary
+    /// changes.
+    AnalysisData(AnalysisData),
+    /// A `decomposition_data`: a decomposition's children and related items.
+    DecompositionData(DecompositionData),
 }
 
 impl DataFrontmatter {
@@ -69,6 +79,9 @@ impl DataFrontmatter {
             Self::Refusal(_) => ArtefactKind::Refusal,
             Self::Steer(_) => ArtefactKind::Steer,
             Self::ReviewResult(_) => ArtefactKind::ReviewResult,
+            Self::PlanData(_) => ArtefactKind::PlanData,
+            Self::AnalysisData(_) => ArtefactKind::AnalysisData,
+            Self::DecompositionData(_) => ArtefactKind::DecompositionData,
         }
     }
 }
@@ -85,13 +98,19 @@ impl DataFrontmatter {
 /// then, for `questions` and `assumptions`, for the first key inside the list that is no field of
 /// a question or its parts, named by its path such as `$.questions[0].extra`, and
 /// [`FrontmatterError::Data`] when the data does not deserialise, when an `assumptions` item's
-/// kind is not `assumption`, or when a `review_result` finding's id is blank or given twice. The
-/// deserialisation refuses, among others, an unknown key nested in a `verdict`'s envelope or
-/// doubts, in an `approval_package`'s bindings or in a `review_result`'s findings, a `verdict`
-/// band that is none of the five band identifiers, an `approval_record` mode that is none of the
-/// four approval modes, a `refusal` kind that is none of the three refusal kinds, a `0` in a
-/// `candidate`'s `pr` or a `pr_ref`'s `number`, a `review_result` verdict that is neither `pass`
-/// nor `changes_required`, and a `steer` kind or via that is none of its values.
+/// kind is not `assumption`, when a `review_result` finding's id is blank or given twice, or when
+/// a `plan_data` or an `analysis_data` breaks what [`PlanData::problem`] or
+/// [`AnalysisData::problem`] refuses for a reply that is not `failed`: a missing footprint, split,
+/// size, short title or glossary, a bad size name or reason count, a bad short title or a bad
+/// footprint path among them. The deserialisation refuses, among others, an unknown key nested in
+/// a `verdict`'s envelope or doubts, in an `approval_package`'s bindings, in a `review_result`'s
+/// findings, in a `plan_data`'s footprint, in an `analysis_data`'s split or in a
+/// `decomposition_data`'s children, a `verdict` band that is none of the five band identifiers, an
+/// `approval_record` mode that is none of the four approval modes, a `refusal` kind that is none
+/// of the three refusal kinds, a `0` in a `candidate`'s `pr`, a `pr_ref`'s `number` or a
+/// `decomposition_data` child's `existing`, a `review_result` verdict that is neither `pass` nor
+/// `changes_required`, and a `steer` kind or via that is none of its values. A
+/// `decomposition_data` without its `children`, or with them `null`, breaks the null rules.
 pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, FrontmatterError> {
     /// Reads a checked object as one data-only kind's variant.
     type Reader = fn(Map<String, Value>) -> Result<DataFrontmatter, FrontmatterError>;
@@ -142,6 +161,23 @@ pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, Fr
                 None => Ok(DataFrontmatter::ReviewResult(data)),
             }
         },
+        ArtefactKind::PlanData => |object| {
+            let data: PlanData = read_object(object)?;
+            match data.problem(false) {
+                Some(problem) => Err(FrontmatterError::Data(problem)),
+                None => Ok(DataFrontmatter::PlanData(data)),
+            }
+        },
+        ArtefactKind::AnalysisData => |object| {
+            let data: AnalysisData = read_object(object)?;
+            match data.problem(false) {
+                Some(problem) => Err(FrontmatterError::Data(problem)),
+                None => Ok(DataFrontmatter::AnalysisData(data)),
+            }
+        },
+        ArtefactKind::DecompositionData => {
+            |object| read_object(object).map(DataFrontmatter::DecompositionData)
+        }
         _ => return Err(FrontmatterError::NoDataReader { kind }),
     };
     let Value::Object(object) = value else {
