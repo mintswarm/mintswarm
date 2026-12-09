@@ -26,6 +26,10 @@
 //! ```
 //!
 //! A document that is not a review is refused with [`RenderError::NoFindings`].
+//!
+//! [`bullets`] writes the bullets alone, which the `review_result` canonical form writes too.
+
+use mintswarm_domain::Finding;
 
 use super::{Document, RenderError};
 use crate::render::inert;
@@ -45,16 +49,25 @@ pub fn render(document: &Document) -> Result<String, RenderError> {
         out.push_str("None.\n");
         return Ok(out);
     }
-    for finding in findings {
-        out.push_str(&format!(
-            "- **{}** · `{}` · `{}`: {}\n  - Evidence: {}\n  - Fix: {}\n",
-            inert(&finding.id),
-            finding.severity.as_str(),
-            inert(&finding.location),
-            inert(&finding.claim),
-            inert(&finding.evidence),
-            inert(&finding.suggested_fix)
-        ));
-    }
+    out.push_str(&bullets(findings));
     Ok(out)
+}
+
+/// The bullets of `findings` as the contract above writes them, one per finding in order; empty
+/// for no findings.
+pub fn bullets(findings: &[Finding]) -> String {
+    findings
+        .iter()
+        .map(|finding| {
+            format!(
+                "- **{}** · `{}` · `{}`: {}\n  - Evidence: {}\n  - Fix: {}\n",
+                inert(&finding.id),
+                finding.severity.as_str(),
+                inert(&finding.location),
+                inert(&finding.claim),
+                inert(&finding.evidence),
+                inert(&finding.suggested_fix)
+            )
+        })
+        .collect()
 }
