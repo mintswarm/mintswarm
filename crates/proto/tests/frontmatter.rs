@@ -35,7 +35,8 @@
 //! The data-only `plan_data`, `analysis_data` and `decomposition_data` kinds are evidence over the
 //! very `PlanData`, `AnalysisData` and `DecompositionData` messages of the `plan`, `analysis` and
 //! `decomposition` kinds, the one message of each shape, with the fields #886, #885 and #865 name,
-//! the default single-line string rule throughout and `present` on `children` alone. Each
+//! the default single-line string rule throughout, apart from the glossary changes, which follow
+//! the `GlossaryEntry` and `GlossaryChanges` rules, and `present` on `children` alone. Each
 //! data-only schema's properties and required keys are its header schema's without the header
 //! keys, and the schema and `read_data` accept the same samples and refuse the same mutations; the
 //! domain alone refuses, as for a reply that is not failed, a missing `split`, `size`,
@@ -300,8 +301,10 @@ fn each_kind_with_frontmatter_has_one_schema() {
 
 /// Every string schema under `schema` that lists no enum carries [`SINGLE_LINE`], and every
 /// enum value is lower case. The glossary changes are left out: their strings follow the
-/// `GlossaryEntry` and `GlossaryChanges` rules, which `tests/glossary_changes.rs` checks against
-/// the glossary schema.
+/// `GlossaryEntry` and `GlossaryChanges` rules, and
+/// `each_glossary_embedder_holds_the_glossary_changes_schema` checks that each kind embedding them
+/// holds the `glossary_changes` schema, which `tests/glossary_changes.rs` checks against the
+/// glossary schema.
 fn check_strings(schema: &Value, at: &str) {
     if schema.get("$ref").is_some() || at.ends_with(".glossary") {
         return;
@@ -1535,6 +1538,36 @@ fn read_either(kind: ArtefactKind, value: &Value) -> Result<(), FrontmatterError
         read_data(kind, value.clone()).map(|_| ())
     } else {
         domain(kind, value).map(|_| ())
+    }
+}
+
+/// The `glossary_changes` kind's generated schema.
+fn glossary_changes_schema() -> Value {
+    serde_json::from_str(
+        &schemas()
+            .into_iter()
+            .find(|generated| generated.kind == ArtefactKind::GlossaryChanges.as_str())
+            .expect("glossary_changes has a frontmatter schema")
+            .text,
+    )
+    .expect("the schema is JSON")
+}
+
+#[test]
+fn each_glossary_embedder_holds_the_glossary_changes_schema() {
+    let expected = glossary_changes_schema()["properties"].clone();
+    assert!(expected.is_object(), "the glossary_changes properties");
+    let embedders = glossary_embedders();
+    assert_eq!(
+        embedders.len(),
+        5,
+        "analysis, design, plan and their data kinds"
+    );
+    for (kind, _, schema) in embedders {
+        assert_eq!(
+            schema["properties"]["glossary"]["properties"], expected,
+            "{kind:?}"
+        );
     }
 }
 
