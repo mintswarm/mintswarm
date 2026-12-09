@@ -221,15 +221,29 @@ impl fmt::Display for QuestionRule {
     }
 }
 
-/// Renders the document's questions as the bullets the module doc describes.
+/// Renders the document's questions as the bullets the module doc describes: the
+/// [`bullets`] of its header's questions.
 ///
 /// # Errors
 ///
 /// [`RenderError::Question`] for the first question that breaks a rule, as the module doc lists
 /// them.
 pub fn render(document: &Document) -> Result<String, RenderError> {
+    bullets(&document.frontmatter.header().questions)
+}
+
+/// Renders `questions` as the bullets the module doc describes, one per question in order, with
+/// empty output for none. It is the one bullet writer: [`render`] calls it for a header's
+/// questions, and the canonical human forms of `questions` and `assumptions` in
+/// [`human_form`](super::human_form) for their lists.
+///
+/// # Errors
+///
+/// [`RenderError::Question`] for the first question that breaks a rule, as the module doc lists
+/// them.
+pub fn bullets(questions: &[Question]) -> Result<String, RenderError> {
     let mut out = String::new();
-    for (index, question) in document.frontmatter.header().questions.iter().enumerate() {
+    for (index, question) in questions.iter().enumerate() {
         let lines = bullet(index, question).map_err(|rule| RenderError::Question {
             id: question.id.clone(),
             rule,

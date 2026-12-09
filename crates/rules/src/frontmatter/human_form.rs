@@ -7,7 +7,7 @@
 //!
 //! # Contract
 //!
-//! Every line ends with LF, and every string from the data is [`inert`] text. A `result`:
+//! Every line ends with LF. In a `result`, every string from the data is [`inert`] text:
 //!
 //! ```text
 //! **Status:** <status>
@@ -23,15 +23,35 @@
 //! - the outcome paragraph is there only when the result has an outcome;
 //! - there is one bullet per artefact, in the order the result lists them;
 //! - with no artefacts, the last paragraph is `**Artefacts:** None.`.
+//!
+//! A `questions` and an `assumptions` are their list's question bullets, as
+//! [`questions::bullets`] writes them for a header's questions, with empty output for an empty
+//! list. Their strings are carried as that renderer carries them, not as [`inert`] text: on one
+//! line by the string rule the reader applies, and refused by the bullet rules where a bullet
+//! could not carry them back unchanged.
+//!
+//! # Errors
+//!
+//! The form of a `questions` or an `assumptions` fails as [`RenderError::Question`] for the first
+//! question that breaks a bullet rule, as [`questions`] lists them, for example an id that is not
+//! `q<n>` for the n-th item; a `result` always renders.
 
 use mintswarm_domain::{DataFrontmatter, ResultData, ResultStatus};
 
+use super::{RenderError, questions};
 use crate::render::inert;
 
 /// The canonical human form of `data`, as the contract above writes it.
-pub fn render(data: &DataFrontmatter) -> String {
+///
+/// # Errors
+///
+/// [`RenderError::Question`] for the first question of a `questions` or an `assumptions` that
+/// breaks a bullet rule.
+pub fn render(data: &DataFrontmatter) -> Result<String, RenderError> {
     match data {
-        DataFrontmatter::Result(result) => result_form(result),
+        DataFrontmatter::Result(result) => Ok(result_form(result)),
+        DataFrontmatter::Questions(data) => questions::bullets(&data.questions),
+        DataFrontmatter::Assumptions(data) => questions::bullets(&data.assumptions),
     }
 }
 
