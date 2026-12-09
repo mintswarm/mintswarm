@@ -27,12 +27,20 @@ extend google.protobuf.EnumValueOptions {
   // `mintswarm.runner.v1.PlanData`. A kind without it has the header keys
   // only: the `StageResult` fields but `outputs` and `round`.
   // `crates/proto/src/schema.rs` generates each kind's frontmatter schema
-  // from the header and this message.
+  // from the header and this message, except for a data-only kind, whose
+  // schema is this message alone.
   string artefact_data = 50101;
   // Set on an `ArtefactKind` value whose documents carry no frontmatter, such
   // as the decision records scripts write; such a kind sets no
   // `artefact_data` and gets no frontmatter schema.
   bool artefact_without_frontmatter = 50102;
+  // Set on an `ArtefactKind` value whose document is its `artefact_data`
+  // message alone, with no `StageResult` header and no `artefact` key: a
+  // data-only kind. It requires `artefact_data` and excludes
+  // `artefact_without_frontmatter`; `crates/domain/build.rs` and
+  // `crates/proto/src/schema.rs` fail otherwise. No stage returns a data-only
+  // kind as its result.
+  bool artefact_data_only = 50103;
 }
 
 extend google.protobuf.FieldOptions {
@@ -168,6 +176,25 @@ enum ArtefactKind {
   ARTEFACT_KIND_EXTERNAL_TRIAGE = 13 [
     (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
     (artefact_data) = "mintswarm.runner.v1.ExternalTriageData"
+  ];
+  // The result an action returns: its status, its outcome and its artefacts.
+  ARTEFACT_KIND_RESULT = 14 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.ResultData",
+    (artefact_data_only) = true
+  ];
+  // The questions a stage leaves for a person, each a `Question` of any kind.
+  ARTEFACT_KIND_QUESTIONS = 15 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.QuestionsData",
+    (artefact_data_only) = true
+  ];
+  // The assumptions a stage went ahead with: `Question`s whose kind is
+  // `assumption` only, which the domain reader checks.
+  ARTEFACT_KIND_ASSUMPTIONS = 16 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.AssumptionsData",
+    (artefact_data_only) = true
   ];
 }
 
@@ -597,4 +624,40 @@ message ExternalTriageData {
   // The problems found, in the order the triage lists them; empty when the
   // verdict is `clean`.
   repeated ExternalTriagePoint points = 2;
+}
+
+// How an action ended.
+enum ResultStatus {
+  // Not set; never written.
+  RESULT_STATUS_UNSPECIFIED = 0;
+  // The action finished; its outcome says how.
+  RESULT_STATUS_COMPLETE = 1;
+  // The action failed.
+  RESULT_STATUS_FAILED = 2;
+  // The action waits on something outside it.
+  RESULT_STATUS_SUSPENDED = 3;
+  // The action cannot proceed, for example on a self-contradictory issue.
+  RESULT_STATUS_CANNOT_PROCEED = 4;
+}
+
+// One artefact a result returns, by kind and output name.
+message ResultArtefact {
+  // The artefact's kind: a built-in or custom kind's name.
+  string kind = 1 [(string_rule) = STRING_RULE_LINE];
+  // The output name the action declares it under.
+  string name = 2 [(string_rule) = STRING_RULE_LINE];
+}
+
+// The data of a `result`, the document every action returns. An absent
+// `artefacts` list reads as empty.
+message ResultData {
+  option (never_null) = true;
+
+  // How the action ended.
+  ResultStatus status = 1;
+  // The outcome, meaningful only when the status is `complete`, for example
+  // `change`. The engine checks it against the action's known outcomes.
+  optional string outcome = 2 [(string_rule) = STRING_RULE_LINE];
+  // The artefacts the action returns, each by kind and output name.
+  repeated ResultArtefact artefacts = 3;
 }

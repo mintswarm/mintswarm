@@ -4,9 +4,9 @@
 //! The proto `ArtefactKind` in `api/proto/mintswarm/runner/v1/artefact.proto` is the one list of
 //! kinds. `build.rs` generates [`ArtefactKind`] from it, with its serde names, its
 //! approvable/evidence split from each value's `artefact_class` option, and its frontmatter
-//! mapping from the `artefact_data` and `artefact_without_frontmatter` options:
-//! [`ArtefactKind::data_message`] and [`ArtefactKind::has_frontmatter`]. No variant and no
-//! mapping is written here. This set is not the selection axis of the tenets,
+//! mapping from the `artefact_data`, `artefact_without_frontmatter` and `artefact_data_only`
+//! options: [`ArtefactKind::data_message`], [`ArtefactKind::has_frontmatter`] and
+//! [`ArtefactKind::is_data_only`]. No variant and no mapping is written here. This set is not the selection axis of the tenets,
 //! [`crate::tenets::Kind`].
 //!
 //! `build.rs` also generates the string and null rule table of the data messages from the same
@@ -126,8 +126,9 @@ pub fn message_rules(full_name: &str) -> Option<&'static MessageRules> {
 mod tests {
     use super::ArtefactKind;
 
-    /// The frontmatter's `artefact` values, and `decision`.
-    const NAMES: [&str; 13] = [
+    /// The frontmatter's `artefact` values, `decision`, and the data-only `result`, `questions`
+    /// and `assumptions`.
+    const NAMES: [&str; 16] = [
         "analysis",
         "design",
         "plan",
@@ -141,6 +142,9 @@ mod tests {
         "decision",
         "merge_triage",
         "external_triage",
+        "result",
+        "questions",
+        "assumptions",
     ];
 
     #[test]

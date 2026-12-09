@@ -1,5 +1,6 @@
 //! The frontmatter of a stage artefact: the YAML block that opens the document, holding the
-//! header and the kind's data keys at its top level.
+//! header and the kind's data keys at its top level, or, for a data-only kind, its data keys
+//! alone.
 //!
 //! The header is the proto `StageResult` without the two fields the saver fills, `outputs` and
 //! `round`: [`Header`]. A kind's data keys are the fields of the message its `artefact_data`
@@ -18,6 +19,11 @@
 //! [`KindFrontmatter::related`] gives the related list of those and of a decomposition, and
 //! [`KindFrontmatter::glossary`] the glossary changes of an analysis, a design or a plan. A kind
 //! whose [`ArtefactKind::has_frontmatter`] is false has no frontmatter.
+//!
+//! A data-only kind, whose [`ArtefactKind::is_data_only`] is true, has no header: its document is
+//! its data message alone. [`read_kind`] and [`Frontmatter::from_value`] refuse it with
+//! [`FrontmatterError::DataOnly`], which lists the kinds a stage may return, and [`read_data`]
+//! reads it for a kind the caller supplies into [`DataFrontmatter`], by the same rules.
 //! `mintswarm-server check --frontmatter-schemas` keeps one generated JSON Schema per kind under
 //! `api/schemas/runner/v1/frontmatter/`, and [`Frontmatter::from_value`] reads a kind's
 //! frontmatter by the same rules: snake_case keys, lower-case enum values, no other key at any
@@ -54,6 +60,10 @@ use crate::review::{
     AddressData, ExternalTriageData, Finding, FindingResponse, MergeTriageData, ReviewData,
 };
 use crate::work::OutcomeStatus;
+
+mod data_only;
+
+pub use data_only::{DataFrontmatter, read_data};
 
 /// The frontmatter header: the proto `StageResult`'s fields but `outputs` and `round`, with the
 /// serde names `StageOutcome` uses.
@@ -133,6 +143,13 @@ pub enum FrontmatterError {
     },
     /// The kind names a data message, but [`read_kind`] has no arm that reads its data.
     NoDataType { kind: ArtefactKind },
+    /// The kind is data-only: its document has no header, so no stage returns it and
+    /// [`read_kind`] does not read it; [`read_data`] does.
+    DataOnly { kind: ArtefactKind },
+    /// [`read_data`] was asked to read a kind that is not data-only.
+    NotDataOnly { kind: ArtefactKind },
+    /// The kind is data-only, but [`read_data`] has no arm that reads its data.
+    NoDataReader { kind: ArtefactKind },
 }
 
 impl fmt::Display for FrontmatterError {
@@ -160,6 +177,26 @@ impl fmt::Display for FrontmatterError {
             Self::NoDataType { kind } => {
                 write!(f, "the {} data has no type to read it", kind.as_str())
             }
+            Self::DataOnly { kind } => {
+                let kinds: Vec<&str> = ArtefactKind::ALL
+                    .into_iter()
+                    .filter(|kind| !kind.is_data_only())
+                    .map(ArtefactKind::as_str)
+                    .collect();
+                write!(
+                    f,
+                    "a {} document is its data alone and no stage returns it; a stage result's \
+                     artefact is one of {}",
+                    kind.as_str(),
+                    kinds.join(" | ")
+                )
+            }
+            Self::NotDataOnly { kind } => {
+                write!(f, "a {} document is not data-only", kind.as_str())
+            }
+            Self::NoDataReader { kind } => {
+                write!(f, "the {} data has no reader", kind.as_str())
+            }
         }
     }
 }
@@ -172,7 +209,7 @@ impl<D: DeserializeOwned> Frontmatter<D> {
     /// # Errors
     ///
     /// In this order: [`FrontmatterError::NoFrontmatter`] for a kind without frontmatter,
-    /// [`FrontmatterError::NotMapping`], then the first breach of the string and null rules:
+    /// [`FrontmatterError::DataOnly`] for a data-only kind, [`FrontmatterError::NotMapping`], then the first breach of the string and null rules:
     /// each object's keys are checked in order, [`FrontmatterError::LineBreak`],
     /// [`FrontmatterError::Empty`] or [`FrontmatterError::Null`] for a string or `null` that
     /// breaks its rule, a nested message's checks running in full when its key is reached, and
@@ -202,6 +239,9 @@ pub(crate) fn read_with_rules<D: DeserializeOwned>(
     if !kind.has_frontmatter() {
         return Err(FrontmatterError::NoFrontmatter { kind });
     }
+    if kind.is_data_only() {
+        return Err(FrontmatterError::DataOnly { kind });
+    }
     let Value::Object(object) = value else {
         return Err(FrontmatterError::NotMapping);
     };
@@ -226,7 +266,7 @@ pub(crate) fn read_with_rules<D: DeserializeOwned>(
         }
     }
     if let Some(questions) = header.get("questions") {
-        questions_unknown_key(questions)?;
+        questions_unknown_key(questions, "$.questions")?;
     }
     let header: Header = serde_json::from_value(Value::Object(header))
         .map_err(|error| FrontmatterError::Header(error.to_string()))?;
@@ -413,6 +453,7 @@ impl KindFrontmatter {
 ///
 /// # Errors
 ///
+/// [`FrontmatterError::DataOnly`] for a data-only kind, which [`read_data`] reads,
 /// [`FrontmatterError::NoDataType`] for a kind whose [`ArtefactKind::data_message`] is set but
 /// that no arm here reads, [`FrontmatterError::Data`] for a `complete` assessment or landing
 /// document without an envelope, for analysis data that [`AnalysisData::problem`] refuses, for
@@ -478,6 +519,7 @@ pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, Fr
             envelope_present(&read.header, read.data.envelope.as_ref())?;
             Ok(KindFrontmatter::Landing(read))
         }
+        _ if kind.is_data_only() => Err(FrontmatterError::DataOnly { kind }),
         _ if kind.data_message().is_some() => Err(FrontmatterError::NoDataType { kind }),
         _ => Frontmatter::from_value(kind, value).map(KindFrontmatter::Plain),
     }
@@ -557,15 +599,16 @@ fn items<'a>(value: Option<&'a Value>, at: &str) -> Vec<(String, &'a Value)> {
         .unwrap_or_default()
 }
 
-/// Refuses the first key inside `questions` that is no field of its [`Question`],
-/// [`QuestionOption`], [`Recommendation`] or [`Reference`], as serde derive names them.
-fn questions_unknown_key(questions: &Value) -> Result<(), FrontmatterError> {
+/// Refuses the first key inside the list of questions `questions`, at path `at`, that is no
+/// field of its [`Question`], [`QuestionOption`], [`Recommendation`] or [`Reference`], as serde
+/// derive names them.
+fn questions_unknown_key(questions: &Value, at: &str) -> Result<(), FrontmatterError> {
     // Each type derives `Deserialize` for a plain struct, so its names are always captured.
     let question = struct_fields::<Question>().unwrap_or_default();
     let option = struct_fields::<QuestionOption>().unwrap_or_default();
     let recommendation = struct_fields::<Recommendation>().unwrap_or_default();
     let reference = struct_fields::<Reference>().unwrap_or_default();
-    for (at, item) in items(Some(questions), "$.questions") {
+    for (at, item) in items(Some(questions), at) {
         unknown_key(item, question, &at)?;
         for (at, choice) in items(item.get("options"), &format!("{at}.options")) {
             unknown_key(choice, option, &at)?;
@@ -1012,7 +1055,10 @@ mod tests {
 
     #[test]
     fn every_kind_with_frontmatter_reads_through_its_arm() {
-        for kind in ArtefactKind::ALL {
+        for kind in ArtefactKind::ALL
+            .into_iter()
+            .filter(|kind| !kind.is_data_only())
+        {
             let read = read_kind(kind, minimal_of(kind));
             if kind.has_frontmatter() {
                 let frontmatter = read.expect("a minimal sample reads");
@@ -1088,7 +1134,10 @@ mod tests {
 
     #[test]
     fn no_kind_lacks_a_data_type() {
-        for kind in ArtefactKind::ALL {
+        for kind in ArtefactKind::ALL
+            .into_iter()
+            .filter(|kind| !kind.is_data_only())
+        {
             assert!(
                 !matches!(
                     read_kind(kind, minimal_of(kind)),
@@ -1426,7 +1475,7 @@ mod tests {
     #[test]
     fn other_kinds_carry_no_glossary() {
         for kind in ArtefactKind::ALL {
-            if GLOSSARY.contains(&kind) || !kind.has_frontmatter() {
+            if GLOSSARY.contains(&kind) || !kind.has_frontmatter() || kind.is_data_only() {
                 continue;
             }
             let read = read_kind(kind, minimal_of(kind)).expect("a minimal sample reads");
@@ -1524,7 +1573,7 @@ mod tests {
     #[test]
     fn other_kinds_carry_no_related_list() {
         for kind in ArtefactKind::ALL {
-            if RELATED.contains(&kind) || !kind.has_frontmatter() {
+            if RELATED.contains(&kind) || !kind.has_frontmatter() || kind.is_data_only() {
                 continue;
             }
             let read = read_kind(kind, minimal_of(kind)).expect("a minimal sample reads");
@@ -1692,7 +1741,7 @@ mod tests {
     #[test]
     fn only_an_analysis_has_analysis_data() {
         for kind in ArtefactKind::ALL {
-            if kind == ArtefactKind::Analysis || !kind.has_frontmatter() {
+            if kind == ArtefactKind::Analysis || !kind.has_frontmatter() || kind.is_data_only() {
                 continue;
             }
             let read = read_kind(kind, minimal_of(kind)).expect("a minimal sample reads");
@@ -1801,11 +1850,68 @@ mod tests {
     #[test]
     fn only_a_plan_has_plan_data() {
         for kind in ArtefactKind::ALL {
-            if kind == ArtefactKind::Plan || !kind.has_frontmatter() {
+            if kind == ArtefactKind::Plan || !kind.has_frontmatter() || kind.is_data_only() {
                 continue;
             }
             let read = read_kind(kind, minimal_of(kind)).expect("a minimal sample reads");
             assert_eq!(read.plan(), None, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn read_kind_refuses_every_data_only_kind() {
+        let data_only: Vec<ArtefactKind> = ArtefactKind::ALL
+            .into_iter()
+            .filter(|kind| kind.is_data_only())
+            .collect();
+        assert!(data_only.contains(&ArtefactKind::Result));
+        for kind in data_only {
+            let mut value = minimal();
+            value["artefact"] = json!(kind.as_str());
+            assert_eq!(
+                read_kind(kind, value),
+                Err(FrontmatterError::DataOnly { kind }),
+                "{kind:?}"
+            );
+            assert_eq!(
+                Frontmatter::<NoData>::from_value(kind, json!({ "status": "complete" })),
+                Err(FrontmatterError::DataOnly { kind }),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_data_only_refusal_lists_the_kinds_a_stage_returns() {
+        let message = FrontmatterError::DataOnly {
+            kind: ArtefactKind::Result,
+        }
+        .to_string();
+        let stage_kinds: Vec<&str> = ArtefactKind::ALL
+            .into_iter()
+            .filter(|kind| !kind.is_data_only())
+            .map(ArtefactKind::as_str)
+            .collect();
+        assert!(
+            message.ends_with(&format!("one of {}", stage_kinds.join(" | "))),
+            "{message}"
+        );
+        assert!(message.starts_with("a result document"), "{message}");
+    }
+
+    #[test]
+    fn no_data_only_kind_lacks_a_reader() {
+        for kind in ArtefactKind::ALL
+            .into_iter()
+            .filter(|kind| kind.is_data_only())
+        {
+            assert!(
+                !matches!(
+                    super::read_data(kind, json!({})),
+                    Err(FrontmatterError::NoDataReader { .. })
+                ),
+                "{kind:?}"
+            );
         }
     }
 
@@ -2148,7 +2254,7 @@ mod tests {
     #[test]
     fn only_the_loop_kinds_have_loop_lists() {
         for kind in ArtefactKind::ALL {
-            if !kind.has_frontmatter() {
+            if !kind.has_frontmatter() || kind.is_data_only() {
                 continue;
             }
             let read = read_kind(kind, minimal_of(kind)).expect("a minimal sample reads");

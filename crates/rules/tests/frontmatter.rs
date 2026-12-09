@@ -3,7 +3,9 @@
 //! refusal by class, the envelope renderer's exact package and landing-comment lines, and the
 //! related renderer's exact table and empty section, and the findings, responses and verification
 //! renderers' exact sections over every severity and response value, with their empty sections
-//! and refusals by class.
+//! and refusals by class, the canonical human form of a `result` with and without an outcome
+//! and artefacts, and the forms of a `questions` and an `assumptions` as the header's question
+//! bullets, with a bullet refusal by class.
 
 use mintswarm_domain::records::LayerStatus;
 use mintswarm_domain::{ArtefactKind, FrontmatterError, QuestionViolation};
@@ -938,4 +940,123 @@ fn a_review_without_findings_is_refused() {
         refused("---\nstatus: complete\nartefact: review\nreason: ''\n---\n# Review\n"),
         ReadError::Schema(FrontmatterError::Data(_))
     ));
+}
+
+/// The canonical human form of the `result` `value`, read through `read_data`.
+fn result_form(value: Value) -> String {
+    let data = mintswarm_domain::read_data(ArtefactKind::Result, value).expect("the result reads");
+    mintswarm_rules::frontmatter::human_form::render(&data).expect("the result renders")
+}
+
+#[test]
+fn a_complete_result_renders_its_status_outcome_and_artefacts() {
+    let form = result_form(json!({
+        "status": "complete",
+        "outcome": "change",
+        "artefacts": [
+            { "kind": "plan", "name": "plan" },
+            { "kind": "release_notes", "name": "the `notes`" },
+        ],
+    }));
+    assert_eq!(
+        form,
+        "**Status:** complete\n\n\
+         **Outcome:** change\n\n\
+         **Artefacts:**\n\n\
+         - plan (plan)\n\
+         - the 'notes' (release_notes)\n"
+    );
+}
+
+#[test]
+fn a_suspended_result_without_artefacts_renders_none() {
+    assert_eq!(
+        result_form(json!({ "status": "suspended" })),
+        "**Status:** suspended\n\n**Artefacts:** None.\n"
+    );
+    assert_eq!(
+        result_form(json!({ "status": "cannot_proceed", "artefacts": [] })),
+        "**Status:** cannot_proceed\n\n**Artefacts:** None.\n"
+    );
+}
+
+/// The canonical human form of a `kind` document holding `questions` under `key`, read through
+/// `read_data`.
+fn question_form(kind: ArtefactKind, key: &str, questions: &Value) -> Result<String, RenderError> {
+    let data = mintswarm_domain::read_data(kind, json!({ key: questions }))
+        .expect("the question list reads");
+    mintswarm_rules::frontmatter::human_form::render(&data)
+}
+
+#[test]
+fn the_question_forms_are_the_header_bullets() {
+    let assumptions = json!([
+        question(
+            "assumption",
+            "one",
+            json!({ "options": two(), "recommendation": { "choice": ["a"], "reason": "One place." } }),
+        ),
+        {
+            "id": "q2",
+            "kind": "assumption",
+            "question": "Refuse it?",
+            "why": "It decides what the reader accepts.",
+            "shape": "yes_no",
+            "recommendation": { "choice": ["yes"], "reason": "One byte form." },
+            "references": [{ "kind": "file", "target": "crates/domain/src/frontmatter.rs", "lines": "40-72" }],
+        },
+    ]);
+    let mut questions = assumptions.clone();
+    questions[0] = question(
+        "must_decide",
+        "several",
+        json!({ "options": three(), "recommendation": { "choice": ["a", "c"], "reason": "Both." } }),
+    );
+    for (kind, key, list) in [
+        (ArtefactKind::Questions, "questions", &questions),
+        (ArtefactKind::Assumptions, "assumptions", &assumptions),
+    ] {
+        let header = bullets(list);
+        assert!(!header.is_empty(), "{key}");
+        let typed: Vec<mintswarm_domain::Question> =
+            serde_json::from_value(list.clone()).expect("the questions deserialise");
+        assert_eq!(
+            question_form(kind, key, list).expect("the form renders"),
+            header,
+            "{key}"
+        );
+        assert_eq!(
+            mintswarm_rules::frontmatter::questions::bullets(&typed).expect("the bullets render"),
+            header,
+            "{key}"
+        );
+        assert_eq!(
+            question_form(kind, key, &json!([])).expect("an empty form renders"),
+            "",
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn a_question_form_refuses_a_bullet_rule_by_class() {
+    let mut item = question(
+        "assumption",
+        "one",
+        json!({ "options": two(), "recommendation": { "choice": ["a"], "reason": "One place." } }),
+    );
+    item["id"] = json!("q7");
+    for (kind, key) in [
+        (ArtefactKind::Questions, "questions"),
+        (ArtefactKind::Assumptions, "assumptions"),
+    ] {
+        assert!(
+            matches!(
+                question_form(kind, key, &json!([item])),
+                Err(RenderError::Question { ref id, rule: QuestionRule::IdOrder { ref expected } })
+                    if id == "q7" && expected == "q1"
+            ),
+            "{key}"
+        );
+    }
 }

@@ -1,6 +1,7 @@
 //! Domain types for mintswarm: the vocabulary shared by the control plane, the runners and the
 //! tools.
 
+pub mod action_result;
 pub mod analysis;
 pub mod approval;
 pub mod artefact;
@@ -51,17 +52,21 @@ pub mod tracker;
 pub mod vcs;
 pub mod work;
 
+pub use action_result::{ResultArtefact, ResultData, ResultStatus};
 pub use analysis::{AnalysisData, AnalysisSplit, SplitReason};
 pub use artefact::ArtefactKind;
 pub use assessment::{AssessmentData, AssessmentEnvelope, LandingData};
 pub use decomposition::{ChildKind, DecompositionChild, DecompositionData};
 pub use design::DesignData;
-pub use frontmatter::{Frontmatter, FrontmatterError, Header, KindFrontmatter, NoData, read_kind};
+pub use frontmatter::{
+    DataFrontmatter, Frontmatter, FrontmatterError, Header, KindFrontmatter, NoData, read_data,
+    read_kind,
+};
 pub use handoff::{HandoffData, VerificationRow};
 pub use plan::{Assumption, Dependency, Footprint, PlanData};
 pub use question::{
-    Question, QuestionKind, QuestionOption, QuestionShape, QuestionViolation, Recommendation,
-    Reference, ReferenceKind,
+    AssumptionsData, Question, QuestionKind, QuestionOption, QuestionShape, QuestionViolation,
+    QuestionsData, Recommendation, Reference, ReferenceKind,
 };
 pub use related::{RelatedItem, Relation};
 pub use review::{

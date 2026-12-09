@@ -69,7 +69,7 @@ questions: []             # the open questions and assumptions (see Questions); 
 reason: ""                # failed: why, in one sentence
 ```
 
-`status`, `artefact` and `reason` are required; `questions` may be left out when it is empty, and `commit` and `pr_title` are optional, an absent or `null` one meaning none. `artefact` is one value of the closed set of artefact kinds (`api/proto/mintswarm/runner/v1/artefact.proto`); `decision` carries no frontmatter, so no stage returns it. `status` is `complete`, `needs_input` or `failed`. Unknown keys, at any level and in any question object, are refused, so nothing is dropped from the record. Every string is on one line: quote a value that YAML would read otherwise, such as one holding `: ` or starting with a backtick, and write an empty `reason` as `""`. The kinds that carry data keys add them beside the header.
+`status`, `artefact` and `reason` are required; `questions` may be left out when it is empty, and `commit` and `pr_title` are optional, an absent or `null` one meaning none. `artefact` is one value of the closed set of artefact kinds that are not data-only (`api/proto/mintswarm/runner/v1/artefact.proto`); `decision` carries no frontmatter, so no stage returns it. `status` is `complete`, `needs_input` or `failed`. Unknown keys, at any level and in any question object, are refused, so nothing is dropped from the record. Every string is on one line: quote a value that YAML would read otherwise, such as one holding `: ` or starting with a backtick, and write an empty `reason` as `""`. The kinds that carry data keys add them beside the header.
 
 A document opens like this, its title on the line right after the frontmatter:
 

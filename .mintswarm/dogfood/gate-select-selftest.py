@@ -9,8 +9,8 @@ repository, with `/build/` in its .gitignore, and runs .mintswarm/dogfood/gate-s
 .mintswarm/dogfood/runner-at-base.sh directly, in it with stub `cargo` and `rustup` first on PATH.
 gate-select.sh delegates to runner-at-base.sh, so the layout under build/runner-at-base/, the
 MSW_RUNNER_AT_BASE_* variables and the `runner-at-base.sh: ` prefix of the helper's own failures
-are the same for both. The environment is neutral: no GIT_* variables, no
-global or system git config, pinned identities, and HOME and TMPDIR inside the case's directory.
+are the same for both. The environment is neutral: no GIT_*, MSW_TOKEN or MSW_BIN_DIR variables,
+no global or system git config, pinned identities, and HOME and TMPDIR inside the case's directory.
 
 The stubs, written once per run under <run>/bin, are Python scripts that count their calls and take
 their behaviour from files in the case's control directory: `<stub>.block` and `<stub>.grandchild`
@@ -37,7 +37,9 @@ file `target/PACKAGE/debug/.fingerprint/u-1/lib-u` beside it has its access time
 modification time (`reset`, `not-reset` or `no-target`) and whether the stamp directory exists, and
 writes its sweep.timestamp; at `--recursive --file DIR PROJECT` it appends its arguments and
 $CARGO_TARGET_DIR to `order.log` and removes the stamp. Each build appends `build PACKAGE
-target=$CARGO_TARGET_DIR` to `order.log` and writes that unit file under $CARGO_TARGET_DIR. The case environment's PATH holds no
+target=$CARGO_TARGET_DIR` to `order.log` and writes that unit file under $CARGO_TARGET_DIR. The stub tool is also written once per run, with
+`installed` for its commit and source, as <run>/installed/mintswarm-runner and mintswarm-server,
+which the MSW_BIN_DIR cases name. The case environment's PATH holds no
 real cargo-sweep; the sweep cases put a stub `cargo-sweep`, written once per run under <run>/sweep,
 first on PATH.
 
@@ -79,6 +81,14 @@ build and a runner build at a later merge base, each stamping, building and swee
 package's target; a build that leaves in `target/` only the packages' own targets, removing an older
 layout's `debug/`, `CACHEDIR.TAG` and hidden files; and no cargo sweep without cargo-sweep on PATH or at a merge base without
 `xtask/`.
+The MSW_BIN_DIR cases cover the installed runner run with `--work-dir`, `tool`, the tool's name
+and its arguments, its stdout, stderr, exit code and MSW_TOKEN passed through, and the installed
+server run with its subcommand and arguments alone; no cargo or rustup call, target lock, target,
+cargo-sweep stamp or installed binary for the runner, the server or `--checkout`, and nothing
+under build/runner-at-base/ at all without `--checkout`; a held target lock blocking no run;
+`--checkout` passing a clean `<merge-base>/src`, adding a dirtied one again, and pruning the other
+merge bases; and an empty MSW_BIN_DIR, a missing binary and a non-executable one refused with
+exit 2 and one line, creating nothing.
 After each case the scratch repository shows nothing outside
 build/ in `git status --porcelain --untracked-files=all`; every process a case started is reaped or
 killed by process group. Prints one line per case; exits 0 only when every case passes, the whole
@@ -376,7 +386,9 @@ class Case:
         env = {
             k: v
             for k, v in os.environ.items()
-            if not k.startswith(("GIT_", "MSW_GATE_SELECT_", "MSW_RUNNER_AT_BASE_", "CARGO_", "MSW_TOKEN"))
+            if not k.startswith(
+                ("GIT_", "MSW_GATE_SELECT_", "MSW_RUNNER_AT_BASE_", "CARGO_", "MSW_TOKEN", "MSW_BIN_DIR")
+            )
         }
         # No real cargo-sweep: the cargo sweep cases put the stub's directory on PATH themselves.
         path = [
@@ -1404,6 +1416,108 @@ def case_server_at_work_branch_tip(f: Case) -> None:
     f.git("checkout", "-q", "trunk")
 
 
+def bin_dir(f: Case) -> dict:
+    """The extra environment that points MSW_BIN_DIR at the run's installed stub binaries."""
+    return {"MSW_BIN_DIR": str(f.stubs.parent / "installed")}
+
+
+def expect_no_build(f: Case, commit: str) -> None:
+    """No cargo or rustup call, no target lock, target, cargo-sweep stamp or installed binary."""
+    expect((f.calls("cargo"), f.calls("rustup")) == (0, 0), "a run with MSW_BIN_DIR called cargo or rustup")
+    for leaf in ("locks/target", "target", "cargo-sweep"):
+        expect(not (f.root / leaf).exists(), f"a run with MSW_BIN_DIR created {leaf}")
+    for name in ("mintswarm-runner", "mintswarm-server"):
+        expect(not (f.mb(commit) / name).exists(), f"a run with MSW_BIN_DIR installed {name}")
+
+
+def case_bin_dir_runner(f: Case) -> None:
+    commit = f.c[3]
+    f.control("tool.exit", "7")
+    env = {**bin_dir(f), "MSW_TOKEN": "ghs_selftest"}
+    args = ("--base", commit, "--head", commit, "--work-dir", "wd", "sometool", "a", "b")
+    code, out, err = f.runner(*args, extra_env=env).finish()
+    expect(code == 7, f"the installed runner's exit code 7 came back as {code}: {err!r}")
+    got = stub_output(out)
+    expect(got["source"] == "installed", f"the tool ran from {got['source']}, not MSW_BIN_DIR")
+    expect(got["args"] == ["--work-dir", "wd", "tool", "sometool", "a", "b"], f"the runner got {got['args']}")
+    expect(got["cwd"] == os.path.realpath(f.repo), f"the runner ran in {got['cwd']}")
+    expect(err == b"stub tool stderr\n", f"stderr: {err!r}")
+    seen = (f.ctl / "tool.token").read_text()
+    expect(seen == "set", f"the installed runner did not get MSW_TOKEN: {seen}")
+
+
+def case_bin_dir_server(f: Case) -> None:
+    commit = f.c[3]
+    code, out, err = f.runner(
+        "--server", "--base", commit, "--head", commit, "token", "x", extra_env=bin_dir(f)
+    ).finish()
+    expect(code == 0, f"the helper exited {code}: {err!r}")
+    got = stub_output(out)
+    expect(got["source"] == "installed", f"the server ran from {got['source']}, not MSW_BIN_DIR")
+    expect(got["args"] == ["token", "x"], f"the server got {got['args']}")
+    calls = (f.ctl / "tool.count").read_text().splitlines()
+    expect(calls == ["token x"], f"the installed binaries ran {calls}")
+
+
+def case_bin_dir_no_build(f: Case) -> None:
+    commit = f.c[3]
+    args = ("--base", commit, "--head", commit)
+    for run in ((*args, "sometool"), ("--server", *args, "token")):
+        code, _, err = f.runner(*run, extra_env=bin_dir(f)).finish()
+        expect(code == 0, f"{run} exited {code}: {err!r}")
+    expect(not f.root.exists(), "a run with MSW_BIN_DIR and without --checkout created build/runner-at-base/")
+    expect_no_build(f, commit)
+    code, _, err = f.runner("--checkout", *args, "sometool", extra_env=bin_dir(f)).finish()
+    expect(code == 0, f"the --checkout run exited {code}: {err!r}")
+    expect_no_build(f, commit)
+
+
+def case_bin_dir_target_lock_held(f: Case) -> None:
+    commit = f.c[3]
+    f.hold("target")
+    for flags in ((), ("--checkout",)):
+        code, out, err = f.runner(*flags, "--base", commit, "--head", commit, "sometool", extra_env=bin_dir(f)).finish()
+        expect(code == 0, f"{flags} with the target lock held exited {code}: {err!r}")
+        expect(stub_output(out)["source"] == "installed", f"{flags}: the tool did not run from MSW_BIN_DIR")
+
+
+def case_bin_dir_checkout(f: Case) -> None:
+    prune_layout(f)
+    commit = f.c[5]
+    src = f.mb(commit) / "src"
+    for _ in range(2):
+        code, out, err = f.runner(
+            "--checkout", "--base", commit, "--head", commit, "sometool", "--worktree", ".", extra_env=bin_dir(f)
+        ).finish()
+        expect(code == 0, f"the --checkout run exited {code}: {err!r}")
+        got = stub_output(out)
+        expect(got["source"] == "installed", f"the tool ran from {got['source']}, not MSW_BIN_DIR")
+        argv = got["args"]
+        expect(argv[:-1] == ["tool", "sometool", "--worktree", ".", "--checkout"], f"tool arguments {argv}")
+        expect(os.path.realpath(argv[-1]) == os.path.realpath(src), f"--checkout {argv[-1]}, expected {src}")
+        expect(f.git("rev-parse", "HEAD", cwd=src).strip() == commit, "src is not at the merge base")
+        status = f.git("status", "--porcelain", "--untracked-files=normal", cwd=src)
+        expect(status == "", f"src is not clean: {status!r}")
+        (src / "untracked.txt").write_text("dirty\n")
+    expect_kept(f, [commit], [f.c[1], f.c[2], f.c[3], f.c[4]])
+    expect_no_build(f, commit)
+
+
+def case_bin_dir_refusals(f: Case) -> None:
+    empty = f.base / "empty"
+    empty.mkdir()
+    plain = f.base / "plain"
+    plain.mkdir()
+    (plain / "mintswarm-runner").write_text("#!/bin/sh\nexit 0\n")
+    for where in ("", str(empty), str(plain)):
+        args = ("--base", f.c[3], "--head", f.c[3], "sometool")
+        code, out, err = f.runner(*args, extra_env={"MSW_BIN_DIR": where}).finish()
+        expect(code == 2 and out == b"", f"MSW_BIN_DIR={where!r} gave {code}, {out!r}")
+        expect(err.startswith(b"runner-at-base.sh: ") and err.count(b"\n") == 1, f"MSW_BIN_DIR={where!r}: {err!r}")
+    expect(not f.root.exists(), "a refused run created build/runner-at-base/")
+    expect((f.calls("cargo"), f.calls("rustup")) == (0, 0), "a refused run built")
+
+
 CASES = [
     ("protocol", case_protocol),
     ("unknown-protocol", case_unknown_protocol),
@@ -1457,6 +1571,12 @@ CASES = [
     ("sweep-needs-cargo-sweep-and-xtask", case_sweep_needs_cargo_sweep_and_xtask),
     ("sweep-keeps-packages-apart", case_sweep_keeps_packages_apart),
     ("target-keeps-only-package-targets", case_target_keeps_only_package_targets),
+    ("bin-dir-runner", case_bin_dir_runner),
+    ("bin-dir-server", case_bin_dir_server),
+    ("bin-dir-no-build", case_bin_dir_no_build),
+    ("bin-dir-target-lock-held", case_bin_dir_target_lock_held),
+    ("bin-dir-checkout", case_bin_dir_checkout),
+    ("bin-dir-refusals", case_bin_dir_refusals),
 ]
 
 
@@ -1487,6 +1607,13 @@ def write_stubs(stubs: Path) -> None:
     shim.parent.mkdir(parents=True)
     shim.write_text(PRUNE_SHIM.format(python=python))
     shim.chmod(0o755)
+    installed = stubs.parent / "installed"
+    installed.mkdir()
+    tool = TOOL_STUB.format(python=python).replace("@COMMIT@", "installed").replace("@SOURCE@", "installed")
+    for name in ("mintswarm-runner", "mintswarm-server"):
+        binary = installed / name
+        binary.write_text(tool)
+        binary.chmod(0o755)
 
 
 def run_case(case, base: Path, stubs: Path) -> None:

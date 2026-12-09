@@ -72,6 +72,7 @@ fn kinds() -> Vec<(ArtefactKind, Value)> {
             let value = serde_json::from_str(&generated.text).expect("the schema is JSON");
             (kind, value)
         })
+        .filter(|(kind, _)| !kind.is_data_only())
         .collect()
 }
 
