@@ -1,0 +1,51 @@
+# A minimal glossary workflow written to the shipped one's rules, for the workflow check's tests.
+name: mintswarm-glossary
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: "__MINTSWARM_TAG__"
+  RELEASES: https://example.invalid/releases/download
+
+jobs:
+  glossary:
+    runs-on: ubuntu-latest
+    steps:
+      - id: branch
+        run: |
+          if [[ "$HEAD_REF" == mintswarm-glossary/* ]]; then
+            echo "run=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "run=false" >>"$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v7
+        if: steps.branch.outputs.run == 'true'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The change touches only the glossary
+        if: steps.branch.outputs.run == 'true'
+        run: |
+          paths=$(git diff --name-only --no-renames "$BASE_SHA...HEAD")
+          [ -n "$paths" ]
+          status=0
+          while IFS= read -r path; do
+            case "$path" in
+              .mintswarm/glossary.yaml | .mintswarm/glossary/*) ;;
+              *) status=1 ;;
+            esac
+          done <<<"$paths"
+          exit "$status"
+      - id: download
+        if: steps.branch.outputs.run == 'true'
+        run: |
+          curl -fsSL -o a.tar.xz "$RELEASES/$RELEASE_TAG/a.tar.xz"
+          echo "0  a.tar.xz" | sha256sum -c -
+          tar -xJf a.tar.xz
+      - name: Check the glossary
+        if: steps.branch.outputs.run == 'true'
+        run: mintswarm-glossary check --glossary .mintswarm/glossary.yaml --glossary .mintswarm/glossary --root .

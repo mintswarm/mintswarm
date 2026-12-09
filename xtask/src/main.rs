@@ -30,8 +30,12 @@
 //!   `P`, checking each file Hugging Face stores in LFS against its tree listing first.
 //! - `pack tooling --version X.Y.Z` packs the tooling archive from HEAD: the files
 //!   `packaging/release/tooling.txt` selects, under `tree/`, beside `LICENSE.md` and the model
-//!   pins file. It writes `build/dist/mintswarm-tooling.tar.xz` and its `.sha256`, and nothing
-//!   else; `X.Y.Z` must be the workspace version of HEAD's `Cargo.toml`.
+//!   pins file, with the release tag `vX.Y.Z` written into the adopter's glossary workflow. It
+//!   writes `build/dist/mintswarm-tooling.tar.xz` and its `.sha256`, and nothing else; `X.Y.Z`
+//!   must be the workspace version of HEAD's `Cargo.toml`.
+//! - `pack tooling --check` writes nothing: it checks at HEAD that the list selects the adopter's
+//!   gates and glossary workflows and the yq action they use, that the glossary workflow takes
+//!   the workspace version's tag, and the shipped workflows against their rules.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -44,6 +48,7 @@ mod pack;
 mod schemas;
 mod tenet_imports;
 mod vendored;
+mod workflows;
 mod xref_verify;
 
 const USAGE: &str = "usage: cargo xtask schemas --api <dir>
@@ -54,6 +59,7 @@ const USAGE: &str = "usage: cargo xtask schemas --api <dir>
        cargo xtask ort-fetch --cargo-config <file>
        cargo xtask model-fetch --pins <file> --dir <dir> [--record]
        cargo xtask pack tooling --version <X.Y.Z>
+       cargo xtask pack tooling --check
 regenerate this repository's schemas with: cargo xtask schemas --api api";
 
 /// One task, with every path it reads or writes.
@@ -81,6 +87,8 @@ enum Task {
     },
     /// Pack the tooling archive of HEAD for the workspace version `version`.
     PackTooling { version: String },
+    /// Check the tooling archive's workflows at HEAD, writing nothing.
+    PackToolingCheck,
 }
 
 /// The command line does not name one task with all its arguments.
@@ -205,10 +213,14 @@ fn parse(args: &[&str]) -> Result<Task, UsageError> {
             })
         }
         ["pack", "tooling", rest @ ..] => {
-            let found = flags(rest, &["--version"], &[])?;
-            Ok(Task::PackTooling {
-                version: required_str(&found, "--version")?,
-            })
+            let found = flags(rest, &["--version"], &["--check"])?;
+            match found[..] {
+                [("--check", _)] => Ok(Task::PackToolingCheck),
+                _ if found.iter().any(|(name, _)| *name == "--check") => Err(UsageError),
+                _ => Ok(Task::PackTooling {
+                    version: required_str(&found, "--version")?,
+                }),
+            }
         }
         _ => Err(UsageError),
     }
@@ -256,6 +268,7 @@ fn main() -> ExitCode {
         Task::ModelFetch { pins, dir, record } => fetch::ReqwestTransport::new()
             .and_then(|transport| model_fetch::run(&pins, &dir, record, &transport)),
         Task::PackTooling { version } => pack::tooling(Path::new("."), &version),
+        Task::PackToolingCheck => pack::check(Path::new(".")),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -544,6 +557,27 @@ mod tests {
             parse(&["pack", "plugin", "--version", "0.1.0"]),
             Err(UsageError)
         );
+    }
+
+    #[test]
+    fn pack_tooling_check_takes_no_version() {
+        assert_eq!(
+            parse(&["pack", "tooling", "--check"]),
+            Ok(Task::PackToolingCheck)
+        );
+        assert_eq!(
+            parse(&["pack", "tooling", "--check", "--version", "0.1.0"]),
+            Err(UsageError)
+        );
+        assert_eq!(
+            parse(&["pack", "tooling", "--version", "0.1.0", "--check"]),
+            Err(UsageError)
+        );
+        assert_eq!(
+            parse(&["pack", "tooling", "--check", "--check"]),
+            Err(UsageError)
+        );
+        assert_eq!(parse(&["pack", "plugin", "--check"]), Err(UsageError));
     }
 
     #[test]
