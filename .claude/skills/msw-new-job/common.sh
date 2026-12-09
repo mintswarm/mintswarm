@@ -101,20 +101,8 @@ msw_setup() {
         export MSW_WORK_BRANCH
     fi
     if [ -z "${MSW_SETUP_REPO:-}" ]; then
-        MSW_SETUP_REPO="$(python3 -I -c '
-import importlib.util, sys
-spec = importlib.util.spec_from_file_location("msw_project_setup", sys.argv[1])
-setup = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(setup)
-repositories = setup.load_setup()["repositories"]
-wanted = [r for r in repositories if r["work_branch"] == sys.argv[2]]
-if len(repositories) > 1:
-    origin = setup.origin_repo(setup.SETUP.parent)
-    wanted = [r for r in repositories if setup.fold(r["repo"]) == setup.fold(origin)]
-if len(wanted) != 1:
-    sys.exit("no single repository in project-setup.yaml")
-print(wanted[0]["repo"])
-' "$MSW_DOGFOOD/project-setup.py" "$MSW_WORK_BRANCH")" || msw_fail "cannot read the repository from project-setup.yaml"
+        MSW_SETUP_REPO="$(python3 -I "$MSW_DOGFOOD/project-setup.py" repository)" ||
+            msw_fail "cannot read the repository from project-setup.yaml"
         MSW_REPO="$MSW_SETUP_REPO"
         export MSW_SETUP_REPO MSW_REPO
     fi

@@ -12,6 +12,13 @@ prints (Session procedure, step 14, in this directory's README). It never writes
 to the tracker: every GitHub call is a read through bot-gh.sh, and the session
 posts every reaction and reply. Its one write is to the fact journal, below.
 
+The repository it reads and records against is a non-empty $MSW_REPO, else
+the repository ../project-setup.py reads from the project-setup.yaml beside
+it, loaded by path; either must be owner/name, as common.sh checks it. It is
+exported as MSW_REPO to every script it runs, so bot-gh.sh reads the same
+repository; a setup that cannot be read, or a value that is not owner/name,
+exits 2 before any GitHub call. --commands reads neither.
+
 It reads tracker.state with msw-state.py's settings() at the base ref (--base,
 resolved in the current directory). An issue's one trusted approver is its
 owner, the person a waiting plan is assigned to: assign-approvers.py's
@@ -162,7 +169,10 @@ sys.dont_write_bytecode = True  # no __pycache__ next to the scripts it loads
 
 HERE = Path(__file__).resolve().parent
 RUNNER_AT_BASE = HERE.parent / "runner-at-base.sh"
-REPO = "mintswarm/mintswarm"
+# The repository as owner/name, set by main() from $MSW_REPO or ../project-setup.yaml.
+REPO = ""
+# common.sh's owner/name rule for MSW_REPO.
+REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_-][A-Za-z0-9._-]*", re.ASCII)
 # The exit of a poll whose lines were printed but whose facts were not all recorded.
 NOT_RECORDED = 3
 COMMAND = "/approve-plan"
@@ -539,6 +549,26 @@ def record(records: list) -> bool:
     return recorded
 
 
+def repository() -> str:
+    """A non-empty $MSW_REPO, else the repository from ../project-setup.py loaded by path, as
+    owner/name; UsageError when it cannot be read or is not owner/name."""
+    repo = os.environ.get("MSW_REPO", "")
+    if not repo:
+        try:
+            spec = importlib.util.spec_from_file_location("msw_project_setup", HERE.parent / "project-setup.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        except Exception:
+            raise ms.UsageError("cannot load project-setup.py") from None
+        try:
+            repo = module.repository()
+        except module.SetupError as err:
+            raise ms.UsageError(f"MSW_REPO is unset and the repository cannot be read: {err}") from None
+    if not REPO_RE.fullmatch(repo):
+        raise ms.UsageError(f"MSW_REPO must be owner/name, not {repo}")
+    return repo
+
+
 def main(argv: list) -> int:
     parser = argparse.ArgumentParser(description="Report tracker commands and hand-set plan approved values.")
     parser.add_argument("issues", type=int, nargs="*", metavar="ISSUE", help="issue numbers")
@@ -546,6 +576,7 @@ def main(argv: list) -> int:
     parser.add_argument("--commands", metavar="CONTEXT", help="print the Commands section of CONTEXT and exit")
     args = parser.parse_args(argv)
 
+    global REPO
     try:
         if args.commands is not None:
             if args.issues:
@@ -558,6 +589,8 @@ def main(argv: list) -> int:
             raise ms.UsageError("give at least one issue")
         if any(number <= 0 for number in args.issues):
             raise ms.UsageError("issue numbers must be positive")
+        REPO = repository()
+        os.environ["MSW_REPO"] = REPO
         if args.base is None:
             args.base = ms.default_base()
         config = ms.settings(args.base)

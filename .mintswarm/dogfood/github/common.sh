@@ -4,6 +4,12 @@
 # Sourced, never run.
 #
 # Contract:
+#   - MSW_REPO is the repository the helpers act on, as owner/name: a
+#     non-empty MSW_REPO from the environment, else the repository
+#     ../project-setup.py reads from the project-setup.yaml beside it (an unset
+#     or empty MSW_REPO only reads the setup). Either must be owner/name;
+#     sourcing dies with exit 1 when it is not, or when the setup cannot be
+#     read. MSW_REPO_OWNER, MSW_REPO_NAME and MSW_REPO_URL derive from it.
 #   - The repository and the config locations are defined here and nowhere
 #     else in .mintswarm/dogfood/github/. No App's slug, login or e-mail is:
 #     each is read from the role's config file when it is needed, never when
@@ -56,17 +62,6 @@
 
 MSW_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# The repository the helpers act on, as owner/name; mintswarm/mintswarm unless
-# MSW_REPO names another repository the App is installed on.
-MSW_REPO="${MSW_REPO:-mintswarm/mintswarm}"
-if ! [[ "$MSW_REPO" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_-][A-Za-z0-9._-]*$ ]]; then
-  printf '%s: MSW_REPO must be owner/name, not %s\n' "$(basename "$0")" "$MSW_REPO" >&2
-  exit 1
-fi
-MSW_REPO_OWNER="${MSW_REPO%%/*}"
-MSW_REPO_NAME="${MSW_REPO#*/}"
-MSW_REPO_URL="https://github.com/$MSW_REPO.git"
-
 MSW_BRANCH_PREFIX=mintswarm/
 
 MSW_CONFIG_DIR="$HOME/.config/mintswarm"
@@ -85,6 +80,19 @@ msw_die() {
   printf '%s: %s\n' "$(basename "$0")" "$*" >&2
   exit 1
 }
+
+# The repository the helpers act on, as owner/name: the project setup's
+# repository unless MSW_REPO names another one the App is installed on.
+if [ -z "${MSW_REPO:-}" ]; then
+  MSW_REPO="$(python3 -I "$MSW_HERE/../project-setup.py" repository)" \
+    || msw_die "MSW_REPO is unset and the repository cannot be read from $MSW_HERE/../project-setup.yaml"
+fi
+if ! [[ "$MSW_REPO" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_-][A-Za-z0-9._-]*$ ]]; then
+  msw_die "MSW_REPO must be owner/name, not $MSW_REPO"
+fi
+MSW_REPO_OWNER="${MSW_REPO%%/*}"
+MSW_REPO_NAME="${MSW_REPO#*/}"
+MSW_REPO_URL="https://github.com/$MSW_REPO.git"
 
 msw_work_branch() {
   local work

@@ -59,14 +59,18 @@ three lines count only at the top of a comment by the keeper.
 
 The work branch is the branch the factory integrates into, read when the
 script starts by ../project-setup.py (loaded by path, without writing
-bytecode) from the project-setup.yaml beside it.
+bytecode) from the project-setup.yaml beside it. The repository is a
+non-empty $MSW_REPO, else the repository project-setup.py reads from that
+file; either must be owner/name, as common.sh checks it, and it is exported
+as MSW_REPO to every script land.py runs, so gh and the checks below name
+the same repository. It is compared ignoring ASCII case, as GitHub does.
 
 Checks, all made with the keeper's token; every failure is collected and
 printed on stderr, and nothing is merged unless all of them hold:
 
 - pulls/PR: open, not a draft, base the work branch, head ref mintswarm/* (in
   glossary mode, mintswarm-glossary/* instead), head repo
-  mintswarm/mintswarm, head sha equal to SHA; no label named hold; mergeable
+  the repository, head sha equal to SHA; no label named hold; mergeable
   true and mergeable_state not dirty. While mergeable is null on an open PR,
   pulls/PR is read again up to 5 times, $MSW_LAND_RETRY_DELAY seconds apart
   (default 3); after that it refuses.
@@ -117,7 +121,7 @@ these:
   .mintswarm/glossary.yaml or under .mintswarm/glossary/;
 - the body's first line is <!-- mintswarm: glossary -->, and a line
   "Source: URL" names a comment on an issue or PR of this repository, as
-  https://github.com/mintswarm/mintswarm/(issues|pull)/N#issuecomment-ID; that
+  https://github.com/OWNER/NAME/(issues|pull)/N#issuecomment-ID; that
   comment exists, was written before the PR, and is either
   - a comment by a person (not a bot) for whom
     repos/{owner}/{repo}/collaborators/LOGIN/permission, read with the
@@ -152,12 +156,12 @@ command is $MSW_RUST_BIN tool fact ... when MSW_RUST_BIN is set, and bash
 checkout both calls name with --worktree ., with the keeper's token as
 MSW_TOKEN in its environment only. It runs, in order:
 
-- fact --worktree . append --repo mintswarm/mintswarm --issue N --base COMMIT, COMMIT the
+- fact --worktree . append --repo REPO --issue N --base COMMIT, COMMIT the
   commit --base names, with a pr_merged fact at the PR's merged_at:
   mintswarm.pr.number the PR and mintswarm.pr.authored_by factory, the head
   being a mintswarm/* branch;
 - when a line of the PR body is exactly Closes #N, fact --worktree . root --repo
-  mintswarm/mintswarm --issue N --base COMMIT --outcome merged --landed-by PR
+  REPO --issue N --base COMMIT --outcome merged --landed-by PR
   --end MERGED_AT --require-kind implementation, the item root of an
   implementation issue; a Refs #N PR leaves its issue open and records none.
 
@@ -169,7 +173,7 @@ Exit codes: 0 when merged, or when --dry-run passes every check; 3 when merged
 with a fact not recorded; 1 on any refusal or GitHub failure, including a refused merge call, which is what
 removing the keeper from the bypass list of the ruleset on the work branch
 (`master` here; the kill switch) causes; 2 on bad arguments or when the work
-branch cannot be read. Standard library only.
+branch or the repository cannot be read. Standard library only.
 """
 
 import argparse
@@ -189,19 +193,21 @@ BOT_GH = HERE / "bot-gh.sh"
 RUNNER_AT_BASE = HERE.parent / "runner-at-base.sh"
 MINT_TOKEN = HERE / "mint-token.sh"
 
-REPO = "mintswarm/mintswarm"
-OWNER, NAME = REPO.split("/")
-# The work branch, read by main() from ../project-setup.yaml before any check.
+# The repository as owner/name, its two parts, and the work branch, set by main() from
+# $MSW_REPO and ../project-setup.yaml before any check.
+REPO = ""
+OWNER = NAME = ""
 BASE = ""
+# common.sh's owner/name rule for MSW_REPO.
+REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_-][A-Za-z0-9._-]*", re.ASCII)
 BRANCH_PREFIX = "mintswarm/"
 HOLD_LABEL = "hold"
 GLOSSARY_BRANCH_PREFIX = "mintswarm-glossary/"
 GLOSSARY_MARKER = "<!-- mintswarm: glossary -->"
 GLOSSARY_FILE = ".mintswarm/glossary.yaml"
 GLOSSARY_DIR = ".mintswarm/glossary/"
-SOURCE_RE = re.compile(
-    r"^Source: https://github\.com/mintswarm/mintswarm/(?:issues|pull)/[0-9]+#issuecomment-([0-9]+)\s*$"
-)
+# The Source: line of a glossary PR, built by main() from REPO.
+SOURCE_RE = re.compile(r"(?!)")
 REQUIRED_CHECK = "gates-matrix"
 GLOSSARY_CHECK = "glossary"
 ACTIONS_APP = "github-actions"
@@ -400,8 +406,8 @@ def pull_settled(keeper: Keeper, pr: int, delay: float) -> dict:
     return data
 
 
-def work_branch() -> str:
-    """The work branch, from ../project-setup.py loaded by path; UsageError when it cannot be read."""
+def project_setup():
+    """../project-setup.py, loaded by path; UsageError when it cannot be loaded."""
     sys.dont_write_bytecode = True  # leave no __pycache__ next to project-setup.py
     try:
         spec = importlib.util.spec_from_file_location("msw_project_setup", HERE.parent / "project-setup.py")
@@ -409,10 +415,44 @@ def work_branch() -> str:
         spec.loader.exec_module(module)
     except Exception:
         raise UsageError("cannot load project-setup.py") from None
+    return module
+
+
+def work_branch() -> str:
+    """The work branch, from ../project-setup.py; UsageError when it cannot be read."""
+    module = project_setup()
     try:
         return module.work_branch()
     except module.SetupError as err:
         raise UsageError(f"cannot read the work branch: {err}") from None
+
+
+def repository() -> str:
+    """A non-empty $MSW_REPO, else the repository from ../project-setup.py, as owner/name;
+    UsageError when it cannot be read or is not owner/name."""
+    repo = os.environ.get("MSW_REPO", "")
+    if not repo:
+        module = project_setup()
+        try:
+            repo = module.repository()
+        except module.SetupError as err:
+            raise UsageError(f"MSW_REPO is unset and the repository cannot be read: {err}") from None
+    if not REPO_RE.fullmatch(repo):
+        raise UsageError(f"MSW_REPO must be owner/name, not {repo}")
+    return repo
+
+
+def ascii_fold(text: str) -> str:
+    """TEXT with A-Z in lower case and nothing else changed, as project-setup.py's fold."""
+    return text.translate({c: c + 32 for c in range(ord("A"), ord("Z") + 1)})
+
+
+def source_re(repo: str) -> re.Pattern:
+    """The Source: line citing a comment on an issue or PR of REPO, REPO matched ignoring ASCII case."""
+    return re.compile(
+        r"^Source: https://github\.com/(?i:" + re.escape(repo) + r")/(?:issues|pull)/[0-9]+#issuecomment-([0-9]+)\s*$",
+        re.ASCII,
+    )
 
 
 def check_pull(data: dict, sha: str, glossary: bool = False) -> list:
@@ -429,7 +469,7 @@ def check_pull(data: dict, sha: str, glossary: bool = False) -> list:
         reasons.append(f"the PR targets {base.get('ref')!r}, not {BASE}")
     if not str(head.get("ref") or "").startswith(prefix):
         reasons.append(f"the head branch {head.get('ref')!r} is not a {prefix}* branch")
-    if head_repo != REPO:
+    if not isinstance(head_repo, str) or ascii_fold(head_repo) != ascii_fold(REPO):
         reasons.append(f"the head branch is in {head_repo!r}, not {REPO}")
     if head.get("sha") != sha:
         reasons.append(f"the head is {head.get('sha')}, not the approved {sha}: it moved since the approval")
@@ -856,9 +896,13 @@ def main(argv: list) -> int:
     )
     args = parser.parse_args(argv)
 
-    global BASE
+    global BASE, REPO, OWNER, NAME, SOURCE_RE
     try:
         BASE = work_branch()
+        REPO = repository()
+        OWNER, NAME = REPO.split("/")
+        SOURCE_RE = source_re(REPO)
+        os.environ["MSW_REPO"] = REPO
         if args.pr <= 0:
             raise UsageError("PR must be a positive number")
         if not SHA_RE.match(args.sha):

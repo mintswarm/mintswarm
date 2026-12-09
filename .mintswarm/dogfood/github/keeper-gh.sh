@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run gh as the keeper, the control plane's App, against $MSW_REPO (owner/name, mintswarm/mintswarm by default).
+# Run gh as the keeper, the control plane's App, against $MSW_REPO (owner/name; the project setup's repository unless MSW_REPO is set).
 #
 #   keeper-gh.sh ARGS...   for example: keeper-gh.sh api repos/{owner}/{repo}/issues/comments/ID/reactions -f content=+1
 #

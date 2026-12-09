@@ -2,6 +2,7 @@
 """Read the project setup: the dogfood stand-in for the project record.
 
     project-setup.py work-branch    print the work branch
+    project-setup.py repository     print the repository, as owner/name
     project-setup.py diff-check     git diff --check origin/<work branch>...HEAD
     project-setup.py packs-check    mintswarm-runner tool guideline-pack --worktree . check --base origin/<work branch>
 
@@ -40,8 +41,9 @@ the trackers and then when it is a source tracker, and then, tracker by
 tracker, trackers[i].target when it is missing on a source tracker, given on a
 tracking tracker, not one of the trackers, or a source tracker.
 
-The work branch is the one of the repository whose remote is the checkout's.
-When the file lists one repository it is that one's, without asking git.
+The work branch and the repository are those of the repository entry whose
+remote is the checkout's. When the file lists one repository it is that one,
+without asking git.
 With several, `git -C <this file's directory> remote get-url origin` names
 the remote: a trailing `/` and `.git` are dropped, and its last two segments,
 split on `/` or `:`, give `owner/name`, matched against each repo ignoring
@@ -56,12 +58,14 @@ The whitespace and packs-check gates run diff-check and packs-check, which
 read the work branch and then run the check against origin/<work branch> from
 the current directory, the repository root; common.sh wraps work-branch as
 msw_work_branch; and the Python tools load this script by path with
-importlib.util, without writing bytecode, and call work_branch(), which raises
-SetupError naming the key path on any failure. load_setup() returns the
-checked document.
+importlib.util, without writing bytecode, and call work_branch() or
+repository(), which raise SetupError naming the key path on any failure.
+common.sh, land.py and watch-plan-approvals.py act on repository() unless
+MSW_REPO is set. load_setup() returns the checked document.
 
-work-branch exits 0 with the name on stdout. diff-check and packs-check exit
-with the check's status, or 1 when it cannot be started. All three exit 2 on a
+work-branch and repository exit 0 with the value on stdout. diff-check and
+packs-check exit with the check's status, or 1 when it cannot be started. All
+four exit 2 on a
 usage error or when the setup cannot be read, with
 `project-setup: <path>: <what>` on stderr, and then run nothing.
 """
@@ -72,7 +76,7 @@ import sys
 from pathlib import Path
 
 SETUP = Path(__file__).with_name("project-setup.yaml")
-USAGE = "usage: project-setup.py work-branch|diff-check|packs-check"
+USAGE = "usage: project-setup.py work-branch|repository|diff-check|packs-check"
 ROOT_KEYS = (
     "project",
     "repositories",
@@ -340,19 +344,32 @@ def origin_repo(directory: Path) -> str:
     return f"{parts[-2]}/{parts[-1]}"
 
 
-def work_branch(path: Path = SETUP) -> str:
-    """The work branch of the checkout's repository in the setup at PATH; SetupError when
-    it cannot be read or no repository is the checkout's."""
+def repository_entry(path: Path = SETUP) -> dict:
+    """The checkout's entry under `repositories` in the setup at PATH: the only one, else
+    the one whose repo is the origin's ignoring ASCII case; SetupError when it cannot be
+    read or no repository is the checkout's."""
     repositories = load_setup(path)["repositories"]
     if len(repositories) == 1:
-        return repositories[0]["work_branch"]
+        return repositories[0]
     origin = origin_repo(Path(path).parent)
     if not origin:
         raise SetupError("repositories", "the checkout has no origin to choose by")
-    for repository in repositories:
-        if fold(repository["repo"]) == fold(origin):
-            return repository["work_branch"]
+    for entry in repositories:
+        if fold(entry["repo"]) == fold(origin):
+            return entry
     raise SetupError("repositories", f"no repository is the checkout's origin {origin}")
+
+
+def work_branch(path: Path = SETUP) -> str:
+    """The work branch of the checkout's repository in the setup at PATH; SetupError as
+    repository_entry."""
+    return repository_entry(path)["work_branch"]
+
+
+def repository(path: Path = SETUP) -> str:
+    """The checkout's repository, as owner/name, in the setup at PATH; SetupError as
+    repository_entry."""
+    return repository_entry(path)["repo"]
 
 
 def check_command(action: str, name: str) -> list:
@@ -372,15 +389,15 @@ def check_command(action: str, name: str) -> list:
 
 
 def main(argv: list) -> int:
-    if len(argv) != 1 or argv[0] not in ("work-branch", "diff-check", "packs-check"):
+    if len(argv) != 1 or argv[0] not in ("work-branch", "repository", "diff-check", "packs-check"):
         sys.stderr.write(USAGE + "\n")
         return 2
     try:
-        name = work_branch()
+        name = repository() if argv[0] == "repository" else work_branch()
     except SetupError as e:
         sys.stderr.write(f"project-setup: {e}\n")
         return 2
-    if argv[0] == "work-branch":
+    if argv[0] in ("work-branch", "repository"):
         sys.stdout.write(name + "\n")
         return 0
     sys.stdout.flush()
