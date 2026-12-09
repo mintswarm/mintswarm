@@ -8,8 +8,9 @@
 //! bullets, with a bullet refusal by class, the form of an `access_request` with its strings
 //! inert, the forms of a `gate_report` with gates and fenced output, keeping a tab and stripping
 //! control characters, and without gates, and the exact forms of a `verdict`, an
-//! `approval_record` with and without a threshold, and an `approval_package` with and without
-//! bindings.
+//! `approval_record` with and without a threshold, an `approval_package` with and without
+//! bindings, a `candidate` with a multi-line diff whose backtick run lengthens the fence and whose
+//! `\r` is cleaned, a `pr_ref`, and a `refusal` of each kind.
 
 use mintswarm_domain::records::LayerStatus;
 use mintswarm_domain::{ArtefactKind, FrontmatterError, QuestionViolation};
@@ -1259,4 +1260,82 @@ fn an_approval_package_renders_its_text_unchanged_and_its_bindings() {
         ),
         "Reply `approve`.\n\n**Binds:** None.\n"
     );
+}
+
+#[test]
+fn a_candidate_renders_its_commits_digests_and_fenced_diff() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::Candidate,
+            json!({
+                "pr": 1548,
+                "head": "3f1c9a0e",
+                "base": "bb06fb09",
+                "diff": "--- a/x.md\r\n+++ b/x.md\n@@ -1 +1 @@\n-old\n+```rust\n",
+                "diff_sha256": "0a1b2c3d4e5f",
+                "plan_sha256": "69604139b7b2",
+            }),
+        ),
+        "**Pull request:** 1548\n\n\
+         **Head:** `3f1c9a0e`\n\n\
+         **Base:** `bb06fb09`\n\n\
+         **Plan revision:** `69604139b7b2`\n\n\
+         **Diff:** `0a1b2c3d4e5f`\n\n\
+         ````diff\n\
+         --- a/x.md\n\
+         +++ b/x.md\n\
+         @@ -1 +1 @@\n\
+         -old\n\
+         +```rust\n\
+         ````\n"
+    );
+}
+
+#[test]
+fn a_pr_ref_renders_its_repository_number_head_and_run() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::PrRef,
+            json!({
+                "repository": "mintswarm/mintswarm",
+                "number": 1548,
+                "head": "mintswarm/1282-landing-kinds",
+                "run": "run-42",
+            }),
+        ),
+        "**Repository:** mintswarm/mintswarm\n\n\
+         **Pull request:** 1548\n\n\
+         **Head:** `mintswarm/1282-landing-kinds`\n\n\
+         **Opened by run:** `run-42`\n"
+    );
+}
+
+#[test]
+fn a_refusal_of_each_kind_renders_its_kind_and_fenced_content() {
+    for (kind, content, expected) in [
+        (
+            "checks_failed",
+            "rust-test failed\n\tassertion failed",
+            "**Refusal:** checks_failed\n\n```text\nrust-test failed\n\tassertion failed\n```\n",
+        ),
+        (
+            "conflict",
+            "crates/domain/src/lib.rs",
+            "**Refusal:** conflict\n\n```text\ncrates/domain/src/lib.rs\n```\n",
+        ),
+        (
+            "changes_requested",
+            "Use `inert` here.\r\nAnd a test.",
+            "**Refusal:** changes_requested\n\n```text\nUse `inert` here.\nAnd a test.\n```\n",
+        ),
+    ] {
+        assert_eq!(
+            data_form(
+                ArtefactKind::Refusal,
+                json!({ "kind": kind, "content": content }),
+            ),
+            expected,
+            "{kind}"
+        );
+    }
 }
