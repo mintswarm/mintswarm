@@ -1,6 +1,7 @@
 // The `/msw-events` command: its arguments, the check that a call came from the person, and the
 // status it shows. Claude Code does not let the model run a mod's command (its Skill tool refuses
 // one), and a call whose origin names another source, such as another plugin, is refused too.
+import type { StatusResponseJson } from "./api";
 import type { Setting } from "./entry";
 import type { Report, RunnerState } from "./supervisor";
 
@@ -111,11 +112,13 @@ export function runnerText(runner: RunnerState | undefined, ageMs: number | unde
     return "no runner line yet";
   }
   const when = ageMs === undefined ? "" : ` (${age(ageMs)} ago)`;
+  const state = (value: StatusResponseJson): string =>
+    `version ${value.runnerVersion ?? "unknown"}, ${planeText(value.planeConnection)}`;
   if (runner.kind === "waiting") {
-    return `unreachable: ${runner.message}${when}`;
+    const last = runner.state === undefined ? "" : `${state(runner.state)}; `;
+    return `${last}no project facts: ${runner.message}${when}`;
   }
-  const version = runner.state.runnerVersion ?? "unknown";
-  return `version ${version}, ${planeText(runner.state.planeConnection)}${when}`;
+  return `${state(runner.state)}${when}`;
 }
 
 /** The status `/msw-events` shows: settings, listener, cursor age, pending batch, last error, runner. */

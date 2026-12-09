@@ -237,6 +237,69 @@ describe("delivery", () => {
   });
 });
 
+describe("a session gone", () => {
+  const unbound = "not available in this mode: no session is bound in this process";
+
+  it("keeps the lines of a submission that throws pending, unmarked and unrefused, for the next session start", async () => {
+    const host = new FakeHost();
+    const submit = host.submit.bind(host);
+    let throws = true;
+    host.submit = (text) => {
+      if (throws) {
+        host.calls.push("submit");
+        host.submissions.push(text);
+        return Promise.reject(new Error(unbound));
+      }
+      return submit(text);
+    };
+    const { stored } = await begun({ host, stored: { prompts: true } });
+    host.child().line(caughtUp);
+    host.child().line({ event: maintainerComment({ id: "a" }) });
+    await host.advance(BATCH_MS);
+    expect(host.submissions).toHaveLength(1);
+    expect(stored().pending).toEqual([{ id: "a", text: expect.any(String) as string }]);
+    expect(stored().lastError).toBeUndefined();
+    let released = false;
+    void Promise.all(host.held).then(() => {
+      released = true;
+    });
+    await flush();
+    expect(released).toBe(true);
+
+    host.child().line({ event: maintainerComment({ id: "b" }) });
+    await host.advance(BATCH_CAP_MS * 3);
+    expect(host.submissions).toHaveLength(1);
+    expect(stored().pending.map((line) => line.id)).toEqual(["a", "b"]);
+
+    throws = false;
+    const next = new Supervisor({
+      host,
+      session: "s1",
+      interactive: true,
+      root: "/repo",
+      listener: LISTENER,
+      plane: "http://plane",
+      env: undefined,
+      random: () => 0,
+    });
+    await next.begin();
+    await flush();
+    expect(host.submissions).toHaveLength(2);
+    expect(host.submissions[1]).not.toContain(RESUBMIT_NOTE);
+    expect(stored().pending).toEqual([]);
+  });
+
+  it("schedules no batch after the session's end", async () => {
+    const { host, supervisor } = await begun({ stored: { prompts: true } });
+    host.child().line(caughtUp);
+    host.child().line({ event: maintainerComment({ id: "a" }) });
+    await flush();
+    supervisor.end("prompt_input_exit");
+    await host.advance(BATCH_CAP_MS * 3);
+    expect(host.submissions).toEqual([]);
+  });
+});
+
 describe("turning the last setting off", () => {
   it("stops the listener and clears the cursor and the pending batch", async () => {
     const { host, supervisor, stored } = await begun({ stored: { prompts: true } });
@@ -268,8 +331,12 @@ describe("the version check", () => {
       const host = new FakeHost();
       host.missing = missing;
       host.store.set("plane", { max_age_ms: 1000, stored_at: 0 });
-      const { stored } = await begun({ host, stored: { prompts: true } });
-      expect(stored().lastError, missing).toContain("lacks a call");
+      const { stored, supervisor } = await begun({ host, stored: { prompts: true } });
+      expect(supervisor.report().entry.lastError, missing).toContain("lacks a call");
+      // An entry that could not be read is never written over; one that was read keeps the error.
+      expect(stored().lastError, missing).toBe(
+        missing === "storeGet" ? undefined : supervisor.report().entry.lastError,
+      );
       expect(host.calls, missing).not.toContain("open");
     }
   });
@@ -369,7 +436,11 @@ describe("the project facts and the runner's state from the listener", () => {
     expect(supervisor.report().runnerAgeMs).toBe(5000);
     host.child().line(waiting);
     await flush();
-    expect(supervisor.report().runner).toEqual({ kind: "waiting", message: waiting.message });
+    expect(supervisor.report().runner).toEqual({
+      kind: "waiting",
+      message: waiting.message,
+      state: RUNNER_LINE.runner,
+    });
     expect(supervisor.report().runnerAgeMs).toBe(0);
   });
 
@@ -412,6 +483,21 @@ describe("failure reporting", () => {
     expect(stored().lastError).toContain("exited with code 1");
   });
 
+  it("ends without a report or a restart when the child exits cleanly", async () => {
+    const { host, supervisor, stored } = await begun({
+      stored: { toasts: true, cursor: "epoch.2" },
+    });
+    host.child().line({ status: "connected" });
+    await flush();
+    host.child().exit(0);
+    await host.advance(60_000);
+    expect(host.children).toHaveLength(1);
+    expect(stored().lastError).toBeUndefined();
+    expect(host.logs.filter((line) => line.includes("exited"))).toEqual([]);
+    expect(host.toasts).toEqual([]);
+    expect(supervisor.report().status).toBe("ended");
+  });
+
   it("reports a stopped listener once and does not restart it", async () => {
     const { host, supervisor, stored } = await begun({ stored: { toasts: true } });
     host.child().line({ status: "stopped", code: "PERMISSION_DENIED", message: "no" });
@@ -442,6 +528,24 @@ describe("failure reporting", () => {
       expect(host.children).toEqual([]);
       expect(supervisor.report().status).toBe("not running");
     }
+  });
+});
+
+describe("an entry that cannot be read", () => {
+  it("writes nothing over it, and keeps the failure for the status", async () => {
+    const host = new FakeHost();
+    const kept = { ...emptyEntry(host.time), prompts: true, cursor: "epoch.9" };
+    host.store.set(KEY, structuredClone(kept));
+    const get = host.storeGet.bind(host);
+    host.storeGet = (key) => (key === KEY ? Promise.reject(new Error("store locked")) : get(key));
+    const { supervisor } = await begun({ host });
+    await supervisor.rekey("s2");
+    await supervisor.settled();
+    expect(host.store.get(KEY)).toEqual(kept);
+    expect(host.store.has("session/s2")).toBe(false);
+    expect(supervisor.report().entry.lastError).toContain("store locked");
+    expect(host.logs.some((line) => line.includes("store locked"))).toBe(true);
+    expect(supervisor.report().status).toBe("not running");
   });
 });
 

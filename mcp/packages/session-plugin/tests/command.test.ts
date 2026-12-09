@@ -117,7 +117,7 @@ describe("the status", () => {
     expect(text).toContain("cursor: none");
   });
 
-  it("shows the runner in each of its three forms", () => {
+  it("shows the runner in each of its forms", () => {
     expect(runnerText(undefined, undefined)).toBe("no runner line yet");
     expect(runnerText({ kind: "state", state: RUNNER_LINE.runner }, 4000)).toBe(
       "version 0.9.0-test, connected to the plane (4 s ago)",
@@ -130,7 +130,15 @@ describe("the status", () => {
     ).toBe("version unknown, not connected to the plane (0 s ago)");
     expect(
       runnerText({ kind: "waiting", message: "the runner is not running: ENOENT" }, 180_000),
-    ).toBe("unreachable: the runner is not running: ENOENT (3 min ago)");
+    ).toBe("no project facts: the runner is not running: ENOENT (3 min ago)");
+    expect(
+      runnerText(
+        { kind: "waiting", message: "UNAVAILABLE: not connected", state: RUNNER_LINE.runner },
+        1000,
+      ),
+    ).toBe(
+      "version 0.9.0-test, connected to the plane; no project facts: UNAVAILABLE: not connected (1 s ago)",
+    );
   });
 
   it("formats the report with every field", () => {

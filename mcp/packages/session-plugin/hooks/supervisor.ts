@@ -52,6 +52,7 @@ export type ListenerStatus =
   | "reconnecting"
   | "restarting"
   | "stopped"
+  | "ended"
   | "not running";
 
 /** What the supervisor is started with. */
@@ -73,10 +74,13 @@ export interface SupervisorOptions {
   readonly random?: () => number;
 }
 
-/** The runner's state as the listener last wrote it: a `runner` line, or a `waiting` line. */
+/**
+ * The runner's state as the listener last wrote it: a `runner` line, or a `waiting` line with
+ * the state of the `runner` line before it, when one came.
+ */
 export type RunnerState =
   | { readonly kind: "state"; readonly state: StatusResponseJson }
-  | { readonly kind: "waiting"; readonly message: string };
+  | { readonly kind: "waiting"; readonly message: string; readonly state?: StatusResponseJson };
 
 /** What `/msw-events` shows of the supervisor. */
 export interface Report {
@@ -168,6 +172,13 @@ export class Supervisor {
   /** Ends the hold on a headless exit that a waiting batch keeps. */
   private release: (() => void) | undefined;
   private submitting = false;
+  /**
+   * Set when a submission threw or the session ended: no session takes prompts, so no batch is
+   * scheduled and the pending lines wait for the next session start.
+   */
+  private gone = false;
+  /** Whether the stored entry was read; until it is, nothing is written over it. */
+  private loaded = false;
   private failing = false;
   private stopReported = false;
   private housekeepingWaits = false;
@@ -196,6 +207,7 @@ export class Supervisor {
   async begin(): Promise<void> {
     try {
       const stored = readEntry(await this.host.storeGet(this.key), this.host.now());
+      this.loaded = true;
       this.entry = applyEnv(stored ?? emptyEntry(this.host.now()), this.options.env);
       const version = await this.host.version();
       if (!atLeast(version, MIN_VERSION)) {
@@ -282,6 +294,7 @@ export class Supervisor {
     if (reason === "clear") {
       return;
     }
+    this.gone = true;
     this.stopListener();
     this.status = "off";
   }
@@ -291,8 +304,11 @@ export class Supervisor {
    * with everything in it; then the listener runs again if a setting is on and it is not running.
    */
   async rekey(session: string): Promise<void> {
+    this.gone = false;
     const next = `${SESSION_PREFIX}${session}`;
-    if (next !== this.key) {
+    if (next !== this.key && !this.loaded) {
+      this.key = next;
+    } else if (next !== this.key) {
       const from = this.key;
       this.key = next;
       this.entry = { ...this.entry, touched_at: this.host.now() };
@@ -306,6 +322,9 @@ export class Supervisor {
           this.host.log(`could not move the session's entry from ${from}: ${messageOf(error)}`);
         });
       await this.writes;
+    }
+    if (this.entry.prompts === true && this.entry.pending.length > 0) {
+      this.scheduleBatch();
     }
     if (
       isOn(this.entry) &&
@@ -338,8 +357,11 @@ export class Supervisor {
     }
   }
 
-  /** Writes the entry, in order behind every earlier write. */
+  /** Writes the entry, in order behind every earlier write; never before the stored one was read. */
   private persist(): void {
+    if (!this.loaded) {
+      return;
+    }
     const key = this.key;
     const entry = this.entry;
     this.writes = this.writes
@@ -499,10 +521,19 @@ export class Supervisor {
     }
   }
 
-  /** The child ended: unless it stopped on a stop code, it restarts after the backoff. */
+  /**
+   * The child ended. A clean exit, code 0, comes only when its stdin closed or its parent is gone,
+   * as when Claude Code closes it at the session's end: that is an end, not a failure, and it is
+   * not restarted. A stopped child is not restarted either; any other exit restarts after the
+   * backoff.
+   */
   private exited(generation: number, code: number | undefined): void {
     this.child = undefined;
     if (this.status === "stopped") {
+      return;
+    }
+    if (code === 0) {
+      this.status = "ended";
       return;
     }
     this.status = "restarting";
@@ -591,7 +622,14 @@ export class Supervisor {
         return;
       case "waiting":
         this.status = "waiting for project facts";
-        this.runner = { state: { kind: "waiting", message: line.message }, at: this.host.now() };
+        this.runner = {
+          state: {
+            kind: "waiting",
+            message: line.message,
+            ...(this.runner?.state.state === undefined ? {} : { state: this.runner.state.state }),
+          },
+          at: this.host.now(),
+        };
         this.fail(
           `no events are delivered: the listener cannot read the project facts from the runner (${line.message})`,
         );
@@ -616,7 +654,7 @@ export class Supervisor {
 
   /** Arms the batch timer: two seconds after the last line, and at most ten after the first. */
   private scheduleBatch(): void {
-    if (this.entry.prompts !== true) {
+    if (this.entry.prompts !== true || this.gone) {
       return;
     }
     const now = this.host.now();
@@ -643,7 +681,8 @@ export class Supervisor {
    * Resolves once the submission is handed to the host; its answer is handled after that.
    */
   private async deliver(): Promise<void> {
-    if (this.submitting) {
+    if (this.submitting || this.gone) {
+      this.unhold();
       return;
     }
     const lines = this.entry.pending;
@@ -666,14 +705,43 @@ export class Supervisor {
     this.host.hold(settled);
   }
 
-  /** Applies a submission's answer to the lines it held. */
+  /**
+   * Applies a submission's answer to the lines it held. A submission that throws, as when no
+   * session is bound any more, is not a refusal: the session is gone, so its lines stay pending
+   * as they were, unmarked, for the next session start, and no further batch is scheduled.
+   */
   private async settle(ids: ReadonlySet<string>, answer: Promise<SubmitAnswer>): Promise<void> {
     let dropped: string | undefined;
     try {
       const given = await answer;
       dropped = "dropped" in given ? given.dropped : undefined;
     } catch (error) {
-      dropped = messageOf(error);
+      this.submitting = false;
+      this.gone = true;
+      this.host.log(
+        `a prompt could not be submitted (${messageOf(error)}); its lines wait for the next session start`,
+      );
+      this.entry = {
+        ...this.entry,
+        pending: this.entry.pending.map((line) =>
+          ids.has(line.id)
+            ? {
+                id: line.id,
+                text: line.text,
+                ...(line.refused === undefined ? {} : { refused: line.refused }),
+              }
+            : line,
+        ),
+        touched_at: this.host.now(),
+      };
+      this.line = { ...this.line, entry: this.entry };
+      this.persist();
+      await this.writes;
+      this.batch?.cancel();
+      this.batch = undefined;
+      this.batchSince = undefined;
+      this.unhold();
+      return;
     }
     this.submitting = false;
     const kept: PendingLine[] = [];

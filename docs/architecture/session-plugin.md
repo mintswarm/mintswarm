@@ -99,11 +99,11 @@ Each listener line gives one new entry, written in one store write, in order beh
 **`/msw-events`** takes `toasts on|off` or `prompts on|off`. The first setting on starts the listener at the head, dropping the cursor. The last setting off stops the listener and clears the cursor and the pending lines. A call whose origin names a source other than the person's input, such as another plugin or an automatic continuation, is refused and changes nothing; Claude Code does not let the model run a mod's command. With no argument it shows:
 
 - the two settings;
-- the listener's status: `off`, `waiting for project facts`, `starting`, `connected`, `reconnecting`, `restarting`, `stopped` or `not running`;
+- the listener's status: `off`, `waiting for project facts`, `starting`, `connected`, `reconnecting`, `restarting`, `stopped`, `ended` or `not running`;
 - the cursor's age;
 - the pending lines, and how many are being submitted;
 - `lastError`;
-- the runner's state from the listener's last `runner` line, as its version and its plane connection, or the message of a later `waiting` line, each with the line's age, or `no runner line yet`.
+- the runner's state from the listener's last `runner` line, as its version and its plane connection, and after a later `waiting` line that state with `no project facts:` and the line's message, each with the latest line's age, or `no runner line yet`.
 
 ## Rules
 
@@ -119,7 +119,7 @@ The rules read only the event's fields and the project facts from the listener's
 | `other-comment` | A new comment or review by `PERSON` or `APP` | toast |
 | `unmatched` | Anything else | nothing |
 
-The work branch comes from the facts, never from a constant; every `SELF` actor is skipped, whatever its login; and comments by anyone but the maintainer are toasts.
+The work branch comes from the facts, never from a constant; `issue-state` and `dependency-change` skip every `SELF` actor, whatever its login; and comments by anyone but the maintainer are toasts.
 
 **The opt-ins.** A prompt outcome is a prompt when prompts are on, and also a toast when toasts are on; with toasts on alone it is a toast and nothing is submitted. A toast outcome is a toast when toasts are on. With both off nothing is delivered and no listener runs. A session no person sees gets no toasts.
 
@@ -136,6 +136,7 @@ The work branch comes from the facts, never from a constant; every `SELF` actor 
 
 - **Batching.** A prompt line goes into `pending`. The batch is submitted 2 s after the last line arrives, and at most 10 s after the first. The lines are marked `submitting` in the store before `$.prompt.submit`.
 - **The answer.** A delivered line leaves `pending`. A refused one stays, and after its second refusal it leaves `pending` with a report in `lastError` and the log.
+- **A session gone.** A submission that throws, as when no session is bound any more, is not a refusal: its lines stay in `pending` without a mark or a refusal, the hold ends, and no batch is scheduled until a session starts again, which submits them. The session's end stops batches the same way.
 - **Headless sessions.** While a batch waits or a submission is in flight, the module holds the session open with `$.session.waitUntil`, so a `-p` run does not exit before its prompts are submitted.
 - **After a restart.** At `session.start` every pending line is submitted before the listener opens; lines that were `submitting` go under a note that they may repeat an earlier prompt.
 - **Duplicates.** An event whose id is in `recent` is passed over, so an event replayed across a restart gives one toast or prompt.
@@ -145,7 +146,8 @@ The work branch comes from the facts, never from a constant; every `SELF` actor 
 ## Failure handling
 
 - **Reporting once.** The first failure since the last recovery, a `waiting` line, a `reconnecting` line or a listener exit, is recorded in `lastError`, logged, and toasted when toasts are on. Further failures are not reported again until the next `connected`, which is toasted once as a recovery.
-- **Restarts.** A listener that exits is restarted from the stored cursor after the same backoff as the listener's own, reset at `CAUGHT_UP`.
+- **Restarts.** A listener that exits with a failure is restarted from the stored cursor after the same backoff as the listener's own, reset at `CAUGHT_UP`. A clean exit, code 0, which comes only when its stdin closes or its parent is gone, as when Claude Code closes it at the session's end, is an end: it is not reported and not restarted.
+- **An unread entry.** When the stored entry cannot be read at `session.start`, the failure is logged and kept in `lastError` in memory for `/msw-events`, and nothing is written over the stored entry.
 - **Stopping.** A `stopped` line is reported once, and the listener is not restarted until a setting changes or the session reloads.
 - **Not starting.** A refused open, a missing `node` or a missing bundle is recorded in `lastError`, and no listener runs.
 
