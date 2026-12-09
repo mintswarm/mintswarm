@@ -8,5 +8,11 @@
       "description": "The URL of the plane's event stream that the session's listener connects to.",
       "default": "http://127.0.0.1:8788"
     }
+  },
+  "mcpServers": {
+    "mintswarm-session": {
+      "command": "node",
+      "args": ["${CLAUDE_PROJECT_DIR}/build/mcp/session-mcp/index.mjs"]
+    }
   }
 }

@@ -26,16 +26,30 @@ function asArray(value: unknown): unknown[] {
 describe("plugin manifest", () => {
   const manifest = asRecord(readJson(`${packageDir}.claude-plugin/plugin.json`));
 
-  it("names the mintswarm-session plugin with no version and no MCP servers", () => {
+  it("names the mintswarm-session plugin with no version", () => {
     expect(manifest["name"]).toBe("mintswarm-session");
     expect(manifest).not.toHaveProperty("version");
-    expect(manifest).not.toHaveProperty("mcpServers");
+  });
+
+  it("declares one MCP server, mintswarm-session, running the checkout's session MCP bundle", () => {
+    const servers = asRecord(manifest["mcpServers"]);
+    expect(Object.keys(servers)).toEqual(["mintswarm-session"]);
+    const server = asRecord(servers["mintswarm-session"]);
+    expect(server["command"]).toBe("node");
+    expect(server["args"]).toEqual(["${CLAUDE_PROJECT_DIR}/build/mcp/session-mcp/index.mjs"]);
   });
 
   it("has one user option, plane_watch_url, defaulting to the local plane", () => {
     const userConfig = asRecord(manifest["userConfig"]);
     expect(Object.keys(userConfig)).toEqual(["plane_watch_url"]);
     expect(asRecord(userConfig["plane_watch_url"])["default"]).toBe("http://127.0.0.1:8788");
+  });
+});
+
+describe("session MCP bundle", () => {
+  it("is written where the plugin's server runs it from", () => {
+    const build = readFileSync(`${repositoryRoot}mcp/packages/session-mcp/build.mjs`, "utf8");
+    expect(build).toContain("outfile: `${root}build/mcp/session-mcp/index.mjs`");
   });
 });
 
