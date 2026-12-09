@@ -17,10 +17,12 @@
 //! severity and response included; the domain alone refuses such a list absent or `null` on a
 //! reply that is not failed, a finding id given twice, a blank `detail` on a `disputed` or `left`
 //! response and a blank verification criterion. The glossary changes of an analysis, a design
-//! and a plan read the same way in both, their entries and terms through the `$ref`s into the
-//! glossary schema; the domain alone refuses the key absent or `null` on a reply that is not
-//! failed, a line break inside an entry's `definition`, `refs` or `symbols`, and a carriage return
-//! in a `term`, an alias or a `remove` item, which the glossary `Line` pattern allows. A merge
+//! and a plan read the same way in both, their entries inlined from the `GlossaryEntry` message;
+//! the schema and the domain both refuse a line break in an entry's `refs` or `symbols`, which the
+//! glossary schema's `Entry` allows, and each of the five kinds that embed the changes flips there.
+//! The domain alone refuses the key absent or `null` on a reply that is not failed, a line break
+//! in a `definition`, and a carriage return in a `term`, an alias or a `remove` item, which the
+//! `line` rule allows, since a stage result's values never span lines. A merge
 //! triage's verdict and points read the same way in both, both verdicts included; the domain
 //! alone refuses an absent `verdict` or `points` on a reply that is not failed, a `clean` verdict
 //! with points, an `investigate` verdict without one, and a blank or repeated point id. An
@@ -297,9 +299,11 @@ fn each_kind_with_frontmatter_has_one_schema() {
 }
 
 /// Every string schema under `schema` that lists no enum carries [`SINGLE_LINE`], and every
-/// enum value is lower case.
+/// enum value is lower case. The glossary changes are left out: their strings follow the
+/// `GlossaryEntry` and `GlossaryChanges` rules, which `tests/glossary_changes.rs` checks against
+/// the glossary schema.
 fn check_strings(schema: &Value, at: &str) {
-    if schema.get("$ref").is_some() {
+    if schema.get("$ref").is_some() || at.ends_with(".glossary") {
         return;
     }
     let is_string = match &schema["type"] {
@@ -1442,21 +1446,27 @@ fn both_readers_refuse_the_glossary_mutations() {
                 !problems(&value, &schema).is_empty(),
                 "the schema accepts {name} on {kind:?}"
             );
+            let read = domain(kind, &value);
             assert!(
-                matches!(domain(kind, &value), Err(FrontmatterError::Data(_))),
-                "{kind:?} {name}"
+                matches!(
+                    read,
+                    Err(FrontmatterError::Data(_)
+                        | FrontmatterError::Empty { .. }
+                        | FrontmatterError::Null { .. })
+                ),
+                "{kind:?} {name}: {read:?}"
             );
         }
     }
 }
 
 /// The divergences of the glossary changes: the generated schema cannot require a singular
-/// message field, and the glossary schema allows a line break in an entry's `definition`, `refs`
-/// and `symbols` and a carriage return in a `term`, an alias and a `remove` item; the domain
-/// alone refuses each of these.
+/// message field, and the entry's rules allow a line break in its `definition` and a carriage
+/// return in a `term`, an alias and a `remove` item; the domain alone refuses each of these in a
+/// stage result.
 #[test]
 fn only_the_domain_refuses_the_glossary_divergences() {
-    let mutations: [GlossaryMutation; 8] = [
+    let mutations: [GlossaryMutation; 6] = [
         ("a missing glossary", |value| {
             value.as_object_mut().expect("a mapping").remove("glossary");
         }),
@@ -1465,12 +1475,6 @@ fn only_the_domain_refuses_the_glossary_divergences() {
         }),
         ("a line break in a definition", |value| {
             value["glossary"]["terms"][0]["definition"] = Value::from("One.\nTwo.");
-        }),
-        ("a line break in a ref", |value| {
-            value["glossary"]["terms"][0]["refs"][0] = Value::from("docs/a.md\ndocs/b.md");
-        }),
-        ("a line break in a symbol", |value| {
-            value["glossary"]["terms"][0]["symbols"][0] = Value::from("Bee\nKeeper");
         }),
         ("a carriage return in a term", |value| {
             value["glossary"]["terms"][0]["term"] = Value::from("bee\r");
@@ -1502,22 +1506,68 @@ fn only_the_domain_refuses_the_glossary_divergences() {
     }
 }
 
+/// The glossary schema's `Entry`, which the frontmatter schemas referenced before the entry was
+/// inlined from `GlossaryEntry`.
+fn glossary_entry_schema() -> Value {
+    serde_json::json!({ "$ref": "../../../glossary/v1/glossary.schema.yaml#/$defs/Entry" })
+}
+
+/// The kinds that embed the glossary changes, each with its sample holding [`with_changes`]'s
+/// changes and its generated schema.
+fn glossary_embedders() -> Vec<(ArtefactKind, Value, Value)> {
+    let changes = with_changes(ArtefactKind::Plan)["glossary"].clone();
+    let mut embedders: Vec<(ArtefactKind, Value, Value)> = glossary_kinds()
+        .into_iter()
+        .map(|(kind, schema)| (kind, with_changes(kind), schema))
+        .collect();
+    for kind in [ArtefactKind::AnalysisData, ArtefactKind::PlanData] {
+        let mut sample = prose_data_sample(kind);
+        sample["glossary"] = changes.clone();
+        embedders.push((kind, sample, data_schema(kind)));
+    }
+    embedders
+}
+
+/// Reads `value` as `kind`, a header kind by `read_kind` and a data-only kind by `read_data`,
+/// keeping only the error.
+fn read_either(kind: ArtefactKind, value: &Value) -> Result<(), FrontmatterError> {
+    if kind.is_data_only() {
+        read_data(kind, value.clone()).map(|_| ())
+    } else {
+        domain(kind, value).map(|_| ())
+    }
+}
+
+/// The answers that flip when the entry is inlined: a line feed and a carriage return in an
+/// entry's `refs` and `symbols`, which the glossary schema's `Entry` accepts, are refused by the
+/// generated schema of each kind that embeds the changes and by the domain.
 #[test]
-fn the_glossary_references_resolve_into_the_glossary_schema() {
-    for (kind, schema) in glossary_kinds() {
-        let changes = &schema["properties"]["glossary"]["properties"];
-        for (list, definition) in [("terms", "Entry"), ("remove", "Line")] {
-            let reference = changes[list]["items"]["$ref"]
-                .as_str()
-                .unwrap_or_else(|| panic!("{kind:?} {list} items are a $ref"));
-            assert_eq!(
-                reference,
-                format!("../../../glossary/v1/glossary.schema.yaml#/$defs/{definition}"),
-                "{kind:?} {list}"
-            );
-            let (target, _) =
-                resolve(reference, &schema).unwrap_or_else(|error| panic!("{kind:?}: {error}"));
-            assert!(target.is_object(), "{kind:?} {list}");
+fn the_glossary_refs_and_symbols_line_break_flips() {
+    let embedders = glossary_embedders();
+    assert_eq!(embedders.len(), 5, "analysis, design, plan and their data kinds");
+    for (kind, sample, schema) in embedders {
+        assert_eq!(problems(&sample, &schema), Vec::<String>::new(), "{kind:?}");
+        assert_eq!(read_either(kind, &sample), Ok(()), "{kind:?}");
+        for field in ["refs", "symbols"] {
+            for line_break in ["\n", "\r"] {
+                let mut value = sample.clone();
+                value["glossary"]["terms"][0][field][0] = Value::from(format!("a{line_break}b"));
+                let name = format!("{kind:?} {field} {line_break:?}");
+                assert_eq!(
+                    problems(&value["glossary"]["terms"][0], &glossary_entry_schema()),
+                    Vec::<String>::new(),
+                    "the glossary Entry refuses {name}"
+                );
+                assert!(
+                    !problems(&value, &schema).is_empty(),
+                    "the schema accepts {name}"
+                );
+                let read = read_either(kind, &value);
+                assert!(
+                    matches!(read, Err(FrontmatterError::LineBreak { .. })),
+                    "{name}: {read:?}"
+                );
+            }
         }
     }
 }
@@ -1538,30 +1588,6 @@ fn a_reference_to_a_missing_file_or_fragment_fails() {
         "items": { "$ref": "../../../glossary/v1/glossary.schema.yaml#/$defs/Missing" }
     });
     assert!(!problems(&value, &missing).is_empty());
-}
-
-/// Whether `schema` defines an object property named `term` or `definition` anywhere.
-fn defines_an_entry(schema: &Value) -> bool {
-    match schema {
-        Value::Object(object) => {
-            object
-                .get("properties")
-                .and_then(Value::as_object)
-                .is_some_and(|properties| {
-                    properties.contains_key("term") || properties.contains_key("definition")
-                })
-                || object.values().any(defines_an_entry)
-        }
-        Value::Array(items) => items.iter().any(defines_an_entry),
-        _ => false,
-    }
-}
-
-#[test]
-fn no_frontmatter_schema_defines_a_glossary_entry_itself() {
-    for (kind, schema) in kinds() {
-        assert!(!defines_an_entry(&schema), "{kind:?}");
-    }
 }
 
 /// A merge triage sample to investigate, with two points, and the kind's parsed schema.

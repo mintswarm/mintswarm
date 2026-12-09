@@ -229,6 +229,7 @@ fn is_data_only_is_the_proto_option() {
         ArtefactKind::ReviewResult,
         ArtefactKind::FloorRecord,
         ArtefactKind::TicketRefs,
+        ArtefactKind::GlossaryChanges,
     ] {
         assert!(kind.is_data_only(), "{kind:?}");
         assert!(kind.is_evidence(), "{kind:?}");

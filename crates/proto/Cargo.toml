@@ -65,7 +65,8 @@ mintswarm-proto = { path = ".", features = ["fakes", "test-fixtures"] }
 mintswarm-domain = { path = "../domain", features = ["test-fixtures"] }
 # Reads the YAML samples of `tests/frontmatter.rs`, the contract tests of the frontmatter
 # schemas against the domain `Frontmatter`, and, in the shared `tests/subset` validator, the
-# glossary schema the frontmatter schemas reference.
+# glossary schema whose `$defs/Entry` the glossary drift test `tests/glossary_changes.rs`
+# resolves.
 yaml-rust2 = { workspace = true }
 # The runtime of the fake plane's tests in `tests/fake_plane.rs`, whose stream tests
 # guard each read with a timeout, of the conformance suite's tests in
