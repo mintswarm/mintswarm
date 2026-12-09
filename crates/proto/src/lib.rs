@@ -465,14 +465,14 @@ pub mod test_fixtures {
     pub const JOURNAL_LINES: &str = include_str!("../tests/fixtures/otlp/journal.jsonl");
 
     /// Where the glossary schema is committed, relative to the workspace root: the one file
-    /// outside [`FRONTMATTER_SCHEMAS`] that the frontmatter schemas' `external_schema`
-    /// references reach.
+    /// outside [`FRONTMATTER_SCHEMAS`] that a reference relative to that directory may reach, such
+    /// as the glossary drift test's reference to its `$defs/Entry`.
     ///
     /// [`FRONTMATTER_SCHEMAS`]: crate::schema::FRONTMATTER_SCHEMAS
     pub const GLOSSARY_SCHEMA_PATH: &str = "api/schemas/glossary/v1/glossary.schema.yaml";
 
-    /// The glossary schema at [`GLOSSARY_SCHEMA_PATH`], which the schema tests resolve those
-    /// references in.
+    /// The glossary schema at [`GLOSSARY_SCHEMA_PATH`], in which the glossary drift test, and the
+    /// frontmatter tests' answers that flip against it, resolve `$defs/Entry` and `$defs/Line`.
     pub const GLOSSARY_SCHEMA: &str =
         include_str!("../../../api/schemas/glossary/v1/glossary.schema.yaml");
 }

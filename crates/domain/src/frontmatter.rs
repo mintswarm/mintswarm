@@ -461,17 +461,22 @@ impl KindFrontmatter {
 /// refuses, for review, address, handoff, merge triage and external triage data that
 /// [`ReviewData::problem`], [`AddressData::problem`], [`HandoffData::problem`],
 /// [`MergeTriageData::problem`] and [`ExternalTriageData::problem`] refuse, and otherwise what [`Frontmatter::from_value`] refuses, such as
-/// [`FrontmatterError::NoFrontmatter`] for a kind without frontmatter.
+/// [`FrontmatterError::NoFrontmatter`] for a kind without frontmatter. Before any of these, an
+/// analysis, a design or a plan whose `glossary` holds a `\r` or a `\n` anywhere is refused with
+/// [`FrontmatterError::LineBreak`], since a stage result's values never span lines, though the
+/// `GlossaryEntry` message lets a definition span lines and a term hold a carriage return.
 pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, FrontmatterError> {
     match kind {
         // Each family child adds an arm here for the kind whose data type it adds, beside a
         // `KindFrontmatter` variant holding `Frontmatter<ThatData>`.
         ArtefactKind::Analysis => {
+            glossary_single_line(&value)?;
             let read: Frontmatter<AnalysisData> = Frontmatter::from_value(kind, value)?;
             analysis_checks(&read)?;
             Ok(KindFrontmatter::Analysis(read))
         }
         ArtefactKind::Plan => {
+            glossary_single_line(&value)?;
             let read: Frontmatter<PlanData> = Frontmatter::from_value(kind, value)?;
             plan_checks(&read)?;
             Ok(KindFrontmatter::Plan(read))
@@ -502,6 +507,7 @@ pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, Fr
             Ok(KindFrontmatter::ExternalTriage(read))
         }
         ArtefactKind::Design => {
+            glossary_single_line(&value)?;
             let read: Frontmatter<DesignData> = Frontmatter::from_value(kind, value)?;
             data_problem(&read.header, |failed| read.data.problem(failed))?;
             Ok(KindFrontmatter::Design(read))
@@ -522,6 +528,15 @@ pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, Fr
         _ if kind.is_data_only() => Err(FrontmatterError::DataOnly { kind }),
         _ if kind.data_message().is_some() => Err(FrontmatterError::NoDataType { kind }),
         _ => Frontmatter::from_value(kind, value).map(KindFrontmatter::Plain),
+    }
+}
+
+/// Refuses the first string under the `glossary` key of the stage result `value` that holds `\r`
+/// or `\n`, at its path under `$.glossary`.
+fn glossary_single_line(value: &Value) -> Result<(), FrontmatterError> {
+    match value.get("glossary") {
+        Some(glossary) => line_break(glossary, "$.glossary"),
+        None => Ok(()),
     }
 }
 
@@ -1468,7 +1483,42 @@ mod tests {
                 mutate(&mut value["glossary"]);
                 let read = read_kind(kind, value);
                 assert!(
-                    matches!(read, Err(FrontmatterError::Data(_))),
+                    matches!(
+                        read,
+                        Err(FrontmatterError::Data(_) | FrontmatterError::Empty { .. })
+                    ),
+                    "{kind:?} {name}: {read:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_glossary_line_break_is_refused_in_a_stage_result() {
+        let cases: [(&str, Mutation); 4] = [
+            ("a multi-line definition", |g| {
+                g["terms"][0]["definition"] = json!("An App.\nIt acts.")
+            }),
+            ("a carriage return in a term", |g| {
+                g["terms"][0]["term"] = json!("bee\r")
+            }),
+            ("a carriage return in an alias", |g| {
+                g["terms"][0]["aliases"] = json!(["the\rbee"])
+            }),
+            ("a carriage return in a removal", |g| {
+                g["remove"] = json!(["steward\r"])
+            }),
+        ];
+        for kind in GLOSSARY {
+            for (name, mutate) in cases {
+                let mut value = minimal_of(kind);
+                value["glossary"]["terms"] =
+                    json!([{ "term": "bee", "definition": "An App.", "kind": "project" }]);
+                mutate(&mut value["glossary"]);
+                let read = read_kind(kind, value);
+                assert!(
+                    matches!(&read, Err(FrontmatterError::LineBreak { at })
+                        if at.starts_with("$.glossary.")),
                     "{kind:?} {name}: {read:?}"
                 );
             }

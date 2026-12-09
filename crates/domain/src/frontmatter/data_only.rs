@@ -19,6 +19,7 @@ use crate::assessment::VerdictData;
 use crate::decomposition::DecompositionData;
 use crate::feedback_kinds::{ReviewResultData, SteerData};
 use crate::gate_report::GateReportData;
+use crate::glossary::Changes;
 use crate::landing_kinds::{CandidateData, PrRefData, RefusalData};
 use crate::plan::PlanData;
 use crate::question::{AssumptionsData, QuestionKind, QuestionsData};
@@ -65,6 +66,8 @@ pub enum DataFrontmatter {
     AnalysisData(AnalysisData),
     /// A `decomposition_data`: a decomposition's children and related items.
     DecompositionData(DecompositionData),
+    /// A `glossary_changes`: the glossary entries to add or replace and the terms to remove.
+    GlossaryChanges(Changes),
 }
 
 impl DataFrontmatter {
@@ -89,6 +92,7 @@ impl DataFrontmatter {
             Self::PlanData(_) => ArtefactKind::PlanData,
             Self::AnalysisData(_) => ArtefactKind::AnalysisData,
             Self::DecompositionData(_) => ArtefactKind::DecompositionData,
+            Self::GlossaryChanges(_) => ArtefactKind::GlossaryChanges,
         }
     }
 }
@@ -109,10 +113,13 @@ impl DataFrontmatter {
 /// a `plan_data` or an `analysis_data` breaks what [`PlanData::problem`] or
 /// [`AnalysisData::problem`] refuses for a reply that is not `failed`: a missing footprint, split,
 /// size, short title or glossary, a bad size name or reason count, a bad short title or a bad
-/// footprint path among them. The deserialisation refuses, among others, an unknown key nested in
+/// footprint path among them, or a `glossary_changes` that [`Changes::problem`] refuses, an entry
+/// with an empty definition. The deserialisation refuses, among others, an unknown key nested in
 /// a `verdict`'s envelope or doubts, in an `approval_package`'s bindings, in a `review_result`'s
-/// findings, in a `plan_data`'s footprint, in an `analysis_data`'s split or in a
-/// `decomposition_data`'s children, a `verdict` band that is none of the five band identifiers, an
+/// findings, in a `plan_data`'s footprint, in an `analysis_data`'s split, in a
+/// `decomposition_data`'s children or in a `glossary_changes` entry, a `glossary_changes` entry
+/// without its `term`, `definition` or `kind`, or with a `kind` that is neither `domain` nor
+/// `project`, a `verdict` band that is none of the five band identifiers, an
 /// `approval_record` mode that is none of the four approval modes, a `refusal` kind that is none
 /// of the three refusal kinds, a `0` in a `candidate`'s `pr`, a `pr_ref`'s `number`, a
 /// `ticket_refs` ticket's `number` or a `decomposition_data` child's `existing`, a
@@ -188,6 +195,13 @@ pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, Fr
         ArtefactKind::DecompositionData => {
             |object| read_object(object).map(DataFrontmatter::DecompositionData)
         }
+        ArtefactKind::GlossaryChanges => |object| {
+            let data: Changes = read_object(object)?;
+            match data.problem() {
+                Some(problem) => Err(FrontmatterError::Data(problem)),
+                None => Ok(DataFrontmatter::GlossaryChanges(data)),
+            }
+        },
         _ => return Err(FrontmatterError::NoDataReader { kind }),
     };
     let Value::Object(object) = value else {

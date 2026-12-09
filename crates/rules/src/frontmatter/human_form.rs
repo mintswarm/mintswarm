@@ -319,14 +319,26 @@
 //! **Related:** None.
 //! ```
 //!
+//! A `glossary_changes` is the glossary paragraph a `plan_data` and an `analysis_data` write: one
+//! bullet per entry, in the order the changes list them, then one per removal, or
+//! `**Glossary:** None.` when both lists are empty. The definition, which may span lines, is
+//! [`inert`] text on one line:
+//!
+//! ```text
+//! **Glossary:**
+//!
+//! - adds or replaces <term>: <definition>
+//! - removes <term>
+//! ```
+//!
 //! # Errors
 //!
 //! The form of a `questions` or an `assumptions` fails as [`RenderError::Question`] for the first
 //! question that breaks a bullet rule, as [`questions`] lists them, for example an id that is not
 //! `q<n>` for the n-th item; a `result`, an `access_request`, a `gate_report`, a `verdict`, an
 //! `approval_record`, an `approval_package`, a `candidate`, a `pr_ref`, a `refusal`, a `steer`,
-//! a `review_result`, a `floor_record`, a `ticket_refs`, a `plan_data`, an `analysis_data` and a
-//! `decomposition_data` always render.
+//! a `review_result`, a `floor_record`, a `ticket_refs`, a `plan_data`, an `analysis_data`, a
+//! `decomposition_data` and a `glossary_changes` always render.
 
 use mintswarm_domain::glossary::Changes;
 use mintswarm_domain::records::{ReviewVerdict, SteerVia};
@@ -346,8 +358,8 @@ use crate::render::{fence_len, inert, is_removed, span};
 /// # Errors
 ///
 /// [`RenderError::Question`] for the first question of a `questions` or an `assumptions` that
-/// breaks a bullet rule; the other kinds, `plan_data`, `analysis_data` and `decomposition_data`
-/// among them, always render.
+/// breaks a bullet rule; the other kinds, `plan_data`, `analysis_data`, `decomposition_data` and
+/// `glossary_changes` among them, always render.
 pub fn render(data: &DataFrontmatter) -> Result<String, RenderError> {
     match data {
         DataFrontmatter::Result(result) => Ok(result_form(result)),
@@ -369,6 +381,9 @@ pub fn render(data: &DataFrontmatter) -> Result<String, RenderError> {
         DataFrontmatter::AnalysisData(analysis) => Ok(analysis_data_form(analysis)),
         DataFrontmatter::DecompositionData(decomposition) => {
             Ok(decomposition_data_form(decomposition))
+        }
+        DataFrontmatter::GlossaryChanges(changes) => {
+            Ok(paragraphs(&[glossary_paragraph(Some(changes))]))
         }
     }
 }

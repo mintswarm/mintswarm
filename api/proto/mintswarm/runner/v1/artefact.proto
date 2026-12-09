@@ -303,6 +303,13 @@ enum ArtefactKind {
     (artefact_data) = "mintswarm.runner.v1.DecompositionData",
     (artefact_data_only) = true
   ];
+  // Glossary changes alone, the `GlossaryChanges` an analysis, a design and a
+  // plan carry in their frontmatter, which `propose_glossary` will read.
+  ARTEFACT_KIND_GLOSSARY_CHANGES = 32 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.GlossaryChanges",
+    (artefact_data_only) = true
+  ];
 }
 
 // What a decomposition child becomes when it is filed.
@@ -375,28 +382,54 @@ message RelatedItem {
   string evidence = 3;
 }
 
-// One glossary entry to add or replace, written out in full. Its shape is the
-// glossary schema's `Entry`, which `mintswarm-tenets schema` renders from the
-// Rust glossary types; this placeholder only points to it.
-message GlossaryEntry {
-  option (external_schema) = "../../../glossary/v1/glossary.schema.yaml#/$defs/Entry";
+// Whose word a glossary term is, `domain::glossary::TermKind`.
+enum GlossaryTermKind {
+  // Not set; never written.
+  GLOSSARY_TERM_KIND_UNSPECIFIED = 0;
+  // The problem's: a word the domain uses, whatever the system.
+  GLOSSARY_TERM_KIND_DOMAIN = 1;
+  // The system's own: a word this project coined or uses in its own sense.
+  GLOSSARY_TERM_KIND_PROJECT = 2;
 }
 
-// One term to remove from the glossary: the glossary schema's `Line`, which
-// this placeholder only points to.
-message GlossaryLine {
-  option (external_schema) = "../../../glossary/v1/glossary.schema.yaml#/$defs/Line";
+// One glossary entry to add or replace, written out in full. It mirrors
+// `domain::glossary::Entry` field for field, the shape of the glossary
+// schema's `Entry`, and `crates/proto/tests/glossary_changes.rs` keeps the
+// three in step.
+message GlossaryEntry {
+  option (never_null) = true;
+
+  // The term as it is written, in its canonical spelling and case.
+  string term = 1 [(string_rule) = STRING_RULE_LINE];
+  // Other spellings that mean the same term.
+  repeated string aliases = 2 [(string_rule) = STRING_RULE_LINE];
+  // What it means here: a sentence or a short paragraph, never empty.
+  string definition = 3 [(string_rule) = STRING_RULE_TEXT];
+  // Whose word it is.
+  GlossaryTermKind kind = 4;
+  // Related terms, each the term or an alias of another entry.
+  repeated string see = 5 [(string_rule) = STRING_RULE_LINE];
+  // Terms it is easily confused with, each the term or an alias of another
+  // entry.
+  repeated string not = 6 [(string_rule) = STRING_RULE_LINE];
+  // Given material to read on demand: a repository path, optionally with a
+  // `#section`, or an `https://` URL.
+  repeated string refs = 7;
+  // Names of the code that implements the concept, never locations.
+  repeated string symbols = 8;
+  // Retired names this term replaced.
+  repeated string replaces = 9 [(string_rule) = STRING_RULE_LINE];
 }
 
 // The glossary changes an analysis proposes, or a design or a plan commits on
-// approval. The schema cannot require the key; the domain reader refuses an
-// analysis, a design or a plan that is not `failed` without it. An absent or
-// `null` list reads as empty.
+// approval, and the data of a `glossary_changes`. The schema cannot require
+// the key; the domain reader refuses an analysis, a design or a plan that is
+// not `failed` without it. An absent or `null` list reads as empty.
 message GlossaryChanges {
   // The entries to add or replace.
   repeated GlossaryEntry terms = 1;
-  // The terms to remove.
-  repeated GlossaryLine remove = 2;
+  // The terms to remove, each a line, the glossary schema's `Line`.
+  repeated string remove = 2 [(string_rule) = STRING_RULE_LINE];
 }
 
 // The data keys of a design's frontmatter. The analysis, the plan and the
