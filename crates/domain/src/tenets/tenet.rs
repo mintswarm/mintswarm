@@ -87,9 +87,12 @@ pub struct Check {
 /// A condition on one of the pack's parameters: the tenet applies only when the parameter's
 /// value, as resolved for the repository, meets it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    expecting = "a value, a list of values, or { min, max } bounds on an integer"
+)]
 pub enum Condition {
-    /// The value equals this one: `true` and `false` for a boolean, as a tag present or absent.
+    /// The value equals this one, such as `true` or `false` for a boolean parameter.
     Is(Scalar),
     /// The value equals one of these.
     OneOf(#[schemars(length(min = 1))] Vec<Scalar>),

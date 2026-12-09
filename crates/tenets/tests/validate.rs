@@ -59,8 +59,8 @@ tools:
   - { id: "fmt", choices: { x: { package: { npm: "x" } }, y: { package: { npm: "y" } } } }
 gates:
   - { id: "format", run: "x --check", output: "text", uses: ["fmt"] }
-  - { id: "partial", run: { x: "x", z: "z" }, output: "text", uses: ["fmt"] }
-  - { id: "plain", run: "tsc -p {{ project }}", output: "text", report: "out.sarif" }
+  - { id: "partial", run: { x: "x {{ px }}", z: "z" }, output: "text", uses: ["fmt"] }
+  - { id: "plain", run: "tsc -p {{ project }}", output: "text", report: "{{ outdir }}/out.sarif" }
   - { id: "ghost", run: "g", output: "text", uses: ["missing-tool"] }
   - { id: "plain", run: "tsc", output: "text" }
 "#,
@@ -92,6 +92,11 @@ gates:
         root,
         "packs/bad/tenets/when-empty.md",
         &conditioned("when-empty", "{ width: {}, mode: [] }"),
+    );
+    write(
+        root,
+        "packs/bad/tenets/when-shape.md",
+        &conditioned("when-shape", "{ width: { min: 1, foo: 2 } }"),
     );
     write(root, "packs/bad/tenets/nofront.md", "# no front matter\n");
     write(
@@ -173,6 +178,8 @@ fn every_rule_is_reported_where_it_breaks() {
     );
     has(&p, pack, "context uses undeclared parameter nope");
     has(&p, pack, "gate plain uses undeclared parameter project");
+    has(&p, pack, "gate plain uses undeclared parameter outdir");
+    has(&p, pack, "gate partial uses undeclared parameter px");
     let tenet = "packs/bad/tenets/wide.md";
     has(
         &p,
@@ -208,6 +215,11 @@ fn every_rule_is_reported_where_it_breaks() {
     let empty = "packs/bad/tenets/when-empty.md";
     has(&p, empty, "when.width gives neither min nor max");
     has(&p, empty, "when.mode lists no value");
+    has(
+        &p,
+        "packs/bad/tenets/when-shape.md",
+        "a value, a list of values, or { min, max } bounds on an integer",
+    );
     has(
         &p,
         "packs/bad/tenets/abbreviated.md",

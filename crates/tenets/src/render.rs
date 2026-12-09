@@ -5,13 +5,13 @@
 //! of it), resolves every imported pack, and then for each pack, in import order:
 //!
 //! 1. skips the pack when `enabled: false`;
-//! 2. keeps the tenets that apply to the selection (see [`applies`]);
-//! 3. gives each parameter its value: from the first `derive` source that has the key, looked
+//! 2. keeps the tenets that apply to the selection (see [`applies`]), less those the import's
+//!    overrides `skip`;
+//! 3. when any are left, gives each parameter its value: from the first `derive` source that has the key, looked
 //!    up in the roots of the selected components the pack's system matches and then at the
 //!    repository root, else the import's `parameters`, else the pack's default;
 //! 4. keeps the tenets whose `when` conditions all hold for those values;
-//! 5. applies the import's overrides: a `skip` drops the tenet, a strength replaces the
-//!    declared one.
+//! 5. applies the import's strength overrides.
 //!
 //! The library reads no network. A pack from another repository is read from a local clone of
 //! it, at the commit its tag or hash names; fetching that clone is the caller's job.
@@ -331,13 +331,23 @@ pub fn render(
                 });
             }
         }
-        let candidates: Vec<&(Slug, FrontMatter)> = pack
-            .tenets
-            .iter()
-            .filter(|(_, tenet)| applies(&effective(&pack.pack, tenet), &record, &paths))
-            .collect();
-        // Parameters only matter where they are rendered or decide a `when`: a pack with nothing
-        // for this stage can't block it.
+        let mut candidates = Vec::new();
+        for (slug, tenet) in &pack.tenets {
+            if !applies(&effective(&pack.pack, tenet), &record, &paths) {
+                continue;
+            }
+            if let Some(Override::Skip { reason }) = source.overrides.get(slug) {
+                record.skipped.push(SkipRecord {
+                    id: tenet.id.clone(),
+                    reason: reason.clone(),
+                });
+                continue;
+            }
+            candidates.push((slug, tenet));
+        }
+        // A pack with no tenet left for this stage can't block it. Its parameters are resolved
+        // otherwise, since they decide `when`: their problems count even when `when` then drops
+        // every tenet.
         if candidates.is_empty() {
             record.packs.push(pack.record);
             continue;
@@ -358,18 +368,12 @@ pub fn render(
                 continue;
             }
             let (strength, declared, reason) = match source.overrides.get(slug) {
-                Some(Override::Skip { reason }) => {
-                    record.skipped.push(SkipRecord {
-                        id: tenet.id.clone(),
-                        reason: reason.clone(),
-                    });
-                    continue;
-                }
                 Some(Override::Strength { strength, reason }) if *strength != tenet.strength => {
                     (*strength, Some(tenet.strength), reason.clone())
                 }
                 Some(Override::Strength { reason, .. }) => (tenet.strength, None, reason.clone()),
-                None => (tenet.strength, None, None),
+                // A skipped tenet is never a candidate.
+                Some(Override::Skip { .. }) | None => (tenet.strength, None, None),
             };
             kept.push(TenetRecord {
                 id: tenet.id.clone(),
