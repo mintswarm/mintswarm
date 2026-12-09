@@ -10,6 +10,11 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { backoffMs, codeName, listen, type Line } from "../listener/listen";
 import type { Options } from "../listener/options";
+import type { RunnerReading } from "../listener/runner";
+import type {
+  ProjectFactsResponseJson,
+  StatusResponseJson,
+} from "@gen/mintswarm/runner/local/v1/job_tools_pb";
 
 type Response = MessageInitShape<typeof SubscribeResponseSchema>;
 
@@ -64,7 +69,11 @@ function unreachableTransport(): Transport {
 function run(
   scripts: readonly Script[],
   options: Partial<Options> = {},
-  extra: { random?: number; parentGone?: () => boolean } = {},
+  extra: {
+    random?: number;
+    parentGone?: () => boolean;
+    readRunner?: () => Promise<RunnerReading>;
+  } = {},
 ) {
   const lines: Line[] = [];
   const requests: SubscribeRequest[] = [];
@@ -124,6 +133,7 @@ function run(
       },
       parentGone: extra.parentGone ?? (() => false),
       signal: stopper.signal,
+      ...(extra.readRunner === undefined ? {} : { readRunner: extra.readRunner }),
     },
   );
 
@@ -361,5 +371,149 @@ describe("listen", () => {
     gone = true;
     await vi.advanceTimersByTimeAsync(1_000);
     await expect(harness.result).resolves.toBe(0);
+  });
+});
+
+const RUNNER: StatusResponseJson = {
+  runnerVersion: "9.9.9",
+  planeConnection: "PLANE_CONNECTION_STATE_CONNECTED",
+};
+const FACTS: ProjectFactsResponseJson = { repositories: [{ repoKey: "main", ownerName: "o/n", workBranch: "trunk" }] };
+const good = (): RunnerReading => ({ ok: true, runner: RUNNER, facts: FACTS });
+const down = (): RunnerReading => ({ ok: false, message: "the runner is not running: ENOENT" });
+
+/** A reading that fails `failures` times, then answers, counting its calls. */
+function reading(failures: number) {
+  const state = { calls: 0, at: [] as number[] };
+  const read = (): Promise<RunnerReading> => {
+    state.calls += 1;
+    state.at.push(Date.now());
+    return Promise.resolve(state.calls <= failures ? down() : good());
+  };
+  return { state, read };
+}
+
+describe("listen with a runner reading", () => {
+  it("writes waiting at backoff intervals and calls the plane not at all while the reading fails", async () => {
+    const runner = reading(Number.POSITIVE_INFINITY);
+    const harness = run([{ end: "silence" }], {}, { readRunner: runner.read });
+    await vi.advanceTimersByTimeAsync(7_500);
+    await harness.stop();
+    expect(harness.connects).toEqual([]);
+    expect(harness.lines).toEqual([
+      { status: "waiting", message: "the runner is not running: ENOENT" },
+      { status: "waiting", message: "the runner is not running: ENOENT" },
+      { status: "waiting", message: "the runner is not running: ENOENT" },
+      { status: "waiting", message: "the runner is not running: ENOENT" },
+    ]);
+    const gaps = runner.state.at.slice(1).map((at, i) => at - (runner.state.at[i] ?? 0));
+    expect(gaps).toEqual([1_000, 2_000, 4_000]);
+  });
+
+  it("writes the runner's state before waiting when only the facts failed", async () => {
+    const harness = run([{ end: "silence" }], {}, {
+      readRunner: () =>
+        Promise.resolve({ ok: false, runner: RUNNER, message: "the runner is not connected" }),
+    });
+    await vi.advanceTimersByTimeAsync(10);
+    await harness.stop();
+    expect(harness.lines).toEqual([
+      { runner: RUNNER },
+      { status: "waiting", message: "the runner is not connected" },
+    ]);
+  });
+
+  it("on the first good reading writes runner, facts, then server, and subscribes after --after", async () => {
+    const runner = reading(2);
+    const harness = run(
+      [{ messages: [caughtUp("e.7")], end: "silence" }],
+      { after: "e.5" },
+      { readRunner: runner.read },
+    );
+    await vi.advanceTimersByTimeAsync(3_100);
+    await harness.stop();
+    expect(harness.lines).toEqual([
+      { status: "waiting", message: "the runner is not running: ENOENT" },
+      { status: "waiting", message: "the runner is not running: ENOENT" },
+      { runner: RUNNER },
+      { facts: FACTS },
+      { server: { storeEpoch: "epoch", protocolMinor: 1 } },
+      { status: "connected" },
+      { mark: { kind: "MARK_KIND_CAUGHT_UP", cursor: "e.7" } },
+    ]);
+    expect(harness.connects).toHaveLength(1);
+    expect(harness.requests[0]?.start).toEqual({ case: "after", value: "e.5" });
+  });
+
+  it("reads the runner again before every reconnect", async () => {
+    const runner = reading(0);
+    const harness = run(
+      [{ messages: [caughtUp("e.1")], end: unavailable() }, { end: "silence" }],
+      {},
+      { readRunner: runner.read },
+    );
+    await vi.advanceTimersByTimeAsync(1_500);
+    await harness.stop();
+    expect(runner.state.calls).toBe(2);
+    const kinds = harness.lines.map((line) => Object.keys(line)[0]);
+    expect(kinds.slice(0, 7)).toEqual([
+      "runner",
+      "facts",
+      "server",
+      "status",
+      "mark",
+      "status",
+      "runner",
+    ]);
+    expect(harness.requests[1]?.start).toEqual({ case: "after", value: "e.1" });
+  });
+
+  it("stops on a stop code after a good reading", async () => {
+    const runner = reading(0);
+    const harness = run([{ end: new ConnectError("refused", Code.PermissionDenied) }], {}, {
+      readRunner: runner.read,
+    });
+    await vi.advanceTimersByTimeAsync(10);
+    await expect(harness.result).resolves.toBe(1);
+    expect(harness.lines.at(-1)).toEqual({
+      status: "stopped",
+      code: "PERMISSION_DENIED",
+      message: "refused",
+    });
+  });
+
+  it("exits 0 while waiting when the parent is gone", async () => {
+    let gone = false;
+    const runner = reading(Number.POSITIVE_INFINITY);
+    const harness = run([{ end: "silence" }], {}, {
+      readRunner: runner.read,
+      parentGone: () => gone,
+    });
+    await vi.advanceTimersByTimeAsync(14_000);
+    gone = true;
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(harness.result).resolves.toBe(0);
+    expect(harness.connects).toEqual([]);
+  });
+
+  it("ends on an abort while waiting, and while a reading hangs", async () => {
+    const waiting = run([{ end: "silence" }], {}, { readRunner: reading(Infinity).read });
+    await vi.advanceTimersByTimeAsync(10);
+    await expect(waiting.stop()).resolves.toBe(0);
+
+    const hanging = run([{ end: "silence" }], {}, {
+      readRunner: () => new Promise<RunnerReading>(() => undefined),
+    });
+    await vi.advanceTimersByTimeAsync(10);
+    await expect(hanging.stop()).resolves.toBe(0);
+    expect(hanging.lines).toEqual([]);
+    expect(hanging.connects).toEqual([]);
+  });
+
+  it("without a reading, writes no runner or facts line and keeps the base's order", async () => {
+    const harness = run([{ messages: [caughtUp("e.1")], end: "silence" }]);
+    await vi.advanceTimersByTimeAsync(10);
+    await harness.stop();
+    expect(harness.lines.map((line) => Object.keys(line)[0])).toEqual(["server", "status", "mark"]);
   });
 });

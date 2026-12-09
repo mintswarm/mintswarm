@@ -1,11 +1,13 @@
 #!/usr/bin/env node
-// The session listener's entry: parses the command line, then runs the listen loop with real
-// timers, a fresh HTTP/2 session per connection and the parent process as it was at start.
+// The session listener's entry: parses the command line, changes to the checkout root when it is
+// given one, then runs the listen loop with real timers, a fresh HTTP/2 session per connection,
+// the runner daemon's socket under the root, and the parent process as it was at start.
 // It exits when its stdin closes, on a stop code, when its parent is gone, and quietly when its
 // stdout's reader is gone.
 import { Http2SessionManager, createGrpcTransport } from "@connectrpc/connect-node";
 import { listen, type Connection, type Line } from "./listen";
 import { USAGE, UsageError, parseOptions, type Options } from "./options";
+import { RUNNER_SOCKET, readRunner } from "./runner";
 
 const initialPpid = process.ppid;
 
@@ -22,6 +24,16 @@ function options(): Options {
 }
 
 const parsed = options();
+if (parsed.root !== undefined) {
+  // The socket is named relative to the root, so its address fits the Unix limit at any depth.
+  try {
+    process.chdir(parsed.root);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`listener: cannot change to --root: ${message}\n`);
+    process.exit(2);
+  }
+}
 let exiting = false;
 
 /**
@@ -79,5 +91,6 @@ const code = await listen(parsed, {
   random: Math.random,
   write,
   parentGone: () => process.ppid !== initialPpid,
+  ...(parsed.root === undefined ? {} : { readRunner: () => readRunner(RUNNER_SOCKET) }),
 });
 exit(code);

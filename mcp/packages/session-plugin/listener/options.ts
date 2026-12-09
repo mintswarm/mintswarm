@@ -1,10 +1,12 @@
 // The session listener's command line:
 //
-//   listener.mjs --plane <url> [--after <cursor>] [--heartbeat-seconds <n>]
+//   listener.mjs --plane <url> [--root <dir>] [--after <cursor>] [--heartbeat-seconds <n>]
 //
-// `--plane` is the watch service's base URL, `--after` the cursor to resume after, and
-// `--heartbeat-seconds` the heartbeat interval asked of the server. The last is for tests: the
-// default is 15, and a value below the server's minimum of 5 is refused.
+// `--plane` is the watch service's base URL, `--root` the checkout root, whose runner daemon the
+// listener reads the project's facts and the runner's state from before every subscription,
+// `--after` the cursor to resume after, and `--heartbeat-seconds` the heartbeat interval asked of
+// the server. The last is for tests: the default is 15, and a value below the server's minimum
+// of 5 is refused. Without `--root`, the listener reads no runner and subscribes at once.
 
 /** The heartbeat interval, in seconds, when `--heartbeat-seconds` is not given. */
 export const HEARTBEAT_SECONDS_DEFAULT = 15;
@@ -16,6 +18,8 @@ export const HEARTBEAT_SECONDS_MIN = 5;
 export interface Options {
   /** The watch service's base URL, for example `http://127.0.0.1:8788`. */
   readonly plane: string;
+  /** The checkout root, when given: the listener reads the runner daemon there first. */
+  readonly root?: string;
   /** The cursor to resume after, when given. */
   readonly after?: string;
   /** The heartbeat interval the listener asks for, in seconds. */
@@ -32,7 +36,10 @@ export class UsageError extends Error {
 
 /** How to call the listener, for a usage error. */
 export const USAGE =
-  "usage: listener.mjs --plane <url> [--after <cursor>] [--heartbeat-seconds <n>]";
+  "usage: listener.mjs --plane <url> [--root <dir>] [--after <cursor>] [--heartbeat-seconds <n>]";
+
+/** The options the listener takes. */
+const NAMES: ReadonlySet<string> = new Set(["--plane", "--root", "--after", "--heartbeat-seconds"]);
 
 /**
  * Parses `argv`, the arguments after the script, as `--name value` or `--name=value`.
@@ -47,7 +54,7 @@ export function parseOptions(argv: readonly string[]): Options {
     const argument = argv[index] ?? "";
     const equals = argument.indexOf("=");
     const name = equals === -1 ? argument : argument.slice(0, equals);
-    if (name !== "--plane" && name !== "--after" && name !== "--heartbeat-seconds") {
+    if (!NAMES.has(name)) {
       throw new UsageError(`unknown option ${JSON.stringify(argument)}`);
     }
     if (values.has(name)) {
@@ -70,9 +77,15 @@ export function parseOptions(argv: readonly string[]): Options {
   if (plane === undefined) {
     throw new UsageError("--plane is required");
   }
+  const root = values.get("--root");
   const after = values.get("--after");
   const heartbeatSeconds = heartbeat(values.get("--heartbeat-seconds"));
-  return after === undefined ? { plane, heartbeatSeconds } : { plane, after, heartbeatSeconds };
+  return {
+    plane,
+    ...(root === undefined ? {} : { root }),
+    ...(after === undefined ? {} : { after }),
+    heartbeatSeconds,
+  };
 }
 
 /** The `--heartbeat-seconds` value, or the default when it is absent. */

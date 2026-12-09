@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { UsageError, parseOptions, silenceMs } from "../listener/options";
+import { USAGE, UsageError, parseOptions, silenceMs } from "../listener/options";
 
 const plane = "http://127.0.0.1:8788";
 
@@ -19,6 +19,33 @@ describe("parseOptions", () => {
       after: "e.2",
       heartbeatSeconds: 30,
     });
+  });
+
+  it("takes --root, in either form, and reads no runner without it", () => {
+    expect(parseOptions(["--plane", plane, "--root", "/checkout"])).toEqual({
+      plane,
+      root: "/checkout",
+      heartbeatSeconds: 15,
+    });
+    expect(parseOptions([`--plane=${plane}`, "--root=/checkout", "--after=e.3"])).toEqual({
+      plane,
+      root: "/checkout",
+      after: "e.3",
+      heartbeatSeconds: 15,
+    });
+    expect(parseOptions(["--plane", plane])).not.toHaveProperty("root");
+  });
+
+  it("refuses a repeated --root and one with no value", () => {
+    expect(() => parseOptions(["--plane", plane, "--root", "/a", "--root", "/b"])).toThrow(
+      UsageError,
+    );
+    expect(() => parseOptions(["--plane", plane, "--root"])).toThrow(UsageError);
+    expect(() => parseOptions(["--plane", plane, "--root="])).toThrow(UsageError);
+  });
+
+  it("names --root in the usage line", () => {
+    expect(USAGE).toContain("[--root <dir>]");
   });
 
   it("refuses a missing --plane", () => {

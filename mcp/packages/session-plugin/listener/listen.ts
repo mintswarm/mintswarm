@@ -1,7 +1,8 @@
-// The session listener's loop: subscribe to the plane's watch feed, write each server info,
-// event, mark and status as one JSON line, and reconnect and resume after the last cursor it
-// wrote. It applies no rules. Every outside effect is injected, so tests drive it over an
-// in-memory transport with a manual clock.
+// The session listener's loop: read the runner's state and the project's facts from the runner
+// daemon when it is given a reading, subscribe to the plane's watch feed, write each runner
+// state, facts, server info, event, mark and status as one JSON line, and reconnect and resume
+// after the last cursor it wrote. It applies no rules. Every outside effect is injected, so tests
+// drive it over an in-memory transport with a manual clock.
 import { create, toJson } from "@bufbuild/protobuf";
 import { Code, ConnectError, createClient, type Transport } from "@connectrpc/connect";
 import {
@@ -17,14 +18,22 @@ import {
   type SubscribeRequest,
   type WatchEventJson,
 } from "@gen/mintswarm/watch/v1/watch_pb";
+import type {
+  ProjectFactsResponseJson,
+  StatusResponseJson,
+} from "@gen/mintswarm/runner/local/v1/job_tools_pb";
 import { silenceMs, type Options } from "./options";
+import type { RunnerReading } from "./runner";
 
 /** One line the listener writes. */
 export type Line =
+  | { readonly runner: StatusResponseJson }
+  | { readonly facts: ProjectFactsResponseJson }
   | { readonly server: GetServerInfoResponseJson }
   | { readonly event: WatchEventJson }
   | { readonly mark: MarkJson }
   | { readonly status: "connected" }
+  | { readonly status: "waiting"; readonly message: string }
   | { readonly status: "reconnecting"; readonly code?: string; readonly message: string }
   | { readonly status: "stopped"; readonly code: string; readonly message: string };
 
@@ -53,6 +62,11 @@ export interface Dependencies {
   readonly parentGone: () => boolean;
   /** Ends the loop with exit code 0 when aborted. */
   readonly signal?: AbortSignal;
+  /**
+   * Reads the runner's state and the project's facts. When given, every attempt reads first and
+   * subscribes only once the facts are read; without it, the listener reads no runner.
+   */
+  readonly readRunner?: () => Promise<RunnerReading>;
 }
 
 /** The codes that stop the listener: retrying cannot help without a new session or request. */
@@ -166,8 +180,35 @@ export async function listen(options: Options, dependencies: Dependencies): Prom
   parentTimer = clock.setTimeout(tick, heartbeatMs);
 
   let retries = 0;
+  const backOff = async (): Promise<void> => {
+    await sleep(clock, backoffMs(retries, dependencies.random()), stop.signal);
+    retries += 1;
+  };
   try {
     while (!stop.signal.aborted) {
+      if (dependencies.readRunner !== undefined) {
+        const reading = await untilEnded(
+          dependencies.readRunner().catch(
+            (error: unknown): RunnerReading => ({
+              ok: false,
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+          stop.signal,
+        );
+        if (reading === undefined || ended()) {
+          break;
+        }
+        if (reading.runner !== undefined) {
+          write({ runner: reading.runner });
+        }
+        if (!reading.ok) {
+          write({ status: "waiting", message: reading.message });
+          await backOff();
+          continue;
+        }
+        write({ facts: reading.facts });
+      }
       const outcome = await attempt({
         dependencies,
         heartbeatSeconds: options.heartbeatSeconds,
@@ -192,8 +233,7 @@ export async function listen(options: Options, dependencies: Dependencies): Prom
           ? { status: "reconnecting", message: outcome.message }
           : { status: "reconnecting", code: outcome.code, message: outcome.message },
       );
-      await sleep(clock, backoffMs(retries, dependencies.random()), stop.signal);
-      retries += 1;
+      await backOff();
     }
   } finally {
     clock.clearTimeout(parentTimer);
@@ -299,6 +339,23 @@ async function attempt(context: Attempt): Promise<Outcome> {
     stop.removeEventListener("abort", onStop);
     connection.close();
   }
+}
+
+/** `work`'s value, or undefined as soon as `signal` aborts; `work` never rejects. */
+function untilEnded<T>(work: Promise<T>, signal: AbortSignal): Promise<T | undefined> {
+  if (signal.aborted) {
+    return Promise.resolve(undefined);
+  }
+  return new Promise((resolve) => {
+    const done = (): void => {
+      resolve(undefined);
+    };
+    signal.addEventListener("abort", done, { once: true });
+    void work.then((value) => {
+      signal.removeEventListener("abort", done);
+      resolve(value);
+    });
+  });
 }
 
 /** Waits `ms` milliseconds on `clock`, or less when `signal` aborts. */
