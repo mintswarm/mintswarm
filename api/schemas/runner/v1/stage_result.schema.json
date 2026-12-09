@@ -28,7 +28,9 @@
         "ARTEFACT_KIND_PR_REF",
         "ARTEFACT_KIND_REFUSAL",
         "ARTEFACT_KIND_STEER",
-        "ARTEFACT_KIND_REVIEW_RESULT"
+        "ARTEFACT_KIND_REVIEW_RESULT",
+        "ARTEFACT_KIND_FLOOR_RECORD",
+        "ARTEFACT_KIND_TICKET_REFS"
       ],
       "type": "string"
     },
@@ -66,7 +68,9 @@
               "ARTEFACT_KIND_PR_REF",
               "ARTEFACT_KIND_REFUSAL",
               "ARTEFACT_KIND_STEER",
-              "ARTEFACT_KIND_REVIEW_RESULT"
+              "ARTEFACT_KIND_REVIEW_RESULT",
+              "ARTEFACT_KIND_FLOOR_RECORD",
+              "ARTEFACT_KIND_TICKET_REFS"
             ],
             "type": "string"
           },
