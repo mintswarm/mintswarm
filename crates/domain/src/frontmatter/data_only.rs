@@ -70,8 +70,9 @@ pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, Fr
                 .find(|item| item.kind != QuestionKind::Assumption)
             {
                 Some(item) => Err(FrontmatterError::Data(format!(
-                    "assumption {} is not of kind assumption",
-                    item.id
+                    "assumptions item {} has kind {}, not assumption",
+                    item.id,
+                    kind_name(item.kind)
                 ))),
                 None => Ok(DataFrontmatter::Assumptions(data)),
             }
@@ -87,6 +88,15 @@ pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, Fr
         "$",
     )?;
     reader(object)
+}
+
+/// The serde name of a question's `kind`, as a document writes it.
+const fn kind_name(kind: QuestionKind) -> &'static str {
+    match kind {
+        QuestionKind::MustDecide => "must_decide",
+        QuestionKind::Recommended => "recommended",
+        QuestionKind::Assumption => "assumption",
+    }
 }
 
 /// Reads `object` as `D`, whose one field `key` is a list of questions: refuses first a key that is
@@ -362,14 +372,14 @@ mod tests {
     #[test]
     fn an_assumption_of_another_kind_is_refused() {
         for kind in ["must_decide", "recommended"] {
-            assert!(
-                matches!(
-                    read_data(
-                        ArtefactKind::Assumptions,
-                        json!({ "assumptions": [question_json(kind)] })
-                    ),
-                    Err(FrontmatterError::Data(_))
+            assert_eq!(
+                read_data(
+                    ArtefactKind::Assumptions,
+                    json!({ "assumptions": [question_json(kind)] })
                 ),
+                Err(FrontmatterError::Data(format!(
+                    "assumptions item q1 has kind {kind}, not assumption"
+                ))),
                 "{kind}"
             );
         }
