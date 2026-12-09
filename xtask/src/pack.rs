@@ -7,6 +7,16 @@
 //! the `[workspace.package] version` of HEAD's `Cargo.toml`; it is checked before anything is
 //! written. The task writes nothing outside `build/dist/`.
 //!
+//! The one change made to a file's content is the release tag: the selected file whose target is
+//! [`TAGGED`], the adopter's glossary workflow, must hold [`TAG_PLACEHOLDER`] exactly once, and
+//! the archive holds it with `v` and the version in its place. A list that selects no such file,
+//! or a file without the placeholder or with it more than once, is an error, found before
+//! anything is written.
+//!
+//! `pack tooling --check` ([`check`]) writes nothing: it checks at HEAD that the list selects the
+//! adopter's workflows and the yq action, the files it selects for the two workflows with
+//! [`crate::workflows::check`], and that the glossary workflow takes the workspace version's tag.
+//!
 //! The archive holds, in this order: `LICENSE.md`, `bge-small-en-v1.5.tsv` (from
 //! `crates/runner/tests/fixtures/`), a `tree/` directory, then `tree/<target>` for every selected
 //! file, sorted by target. Every entry has uid and gid 0, empty user and group names, and mode
@@ -56,6 +66,27 @@ const MANIFEST: &str = "Cargo.toml";
 
 /// The xz preset the archive is compressed with.
 const PRESET: u32 = 6;
+
+/// The target under `tree/` whose [`TAG_PLACEHOLDER`] the pack replaces with the release tag:
+/// the adopter's glossary workflow.
+pub const TAGGED: &str = ".github/workflows/mintswarm-glossary.yml";
+
+/// The placeholder the pack replaces with the release tag, `v` and the version.
+pub const TAG_PLACEHOLDER: &str = "__MINTSWARM_TAG__";
+
+/// The target under `tree/` of the adopter's gates workflow.
+const GATES_TARGET: &str = ".github/workflows/mintswarm-gates.yml";
+
+/// The targets under `tree/` that [`check`] requires the list to select: the adopter's two
+/// workflows and the yq action the gates workflow uses.
+const SHIPPED: &[&str] = &[
+    GATES_TARGET,
+    TAGGED,
+    ".github/actions/mintswarm-yq/action.yml",
+];
+
+/// mintswarm's own gates workflow, whose yq pin the shipped one must equal.
+const REFERENCE: &str = ".github/workflows/gates.yml";
 
 // The neutral git environment, copied from `crates/runner/src/exec/git/env.rs`, which is their
 // source: keep them in step with it. They are copied rather than shared because xtask cannot
@@ -136,6 +167,15 @@ const FIXED_ENV: &[(&str, &str)] = &[
 /// own environment is never changed.
 pub fn git_command(root: &Path) -> Command {
     let mut command = Command::new("git");
+    neutral_env(&mut command);
+    command.arg("-C").arg(root);
+    command
+}
+
+/// Gives `command` the neutral environment: every [`DROPPED_ENV`] variable and every current
+/// variable starting with one of [`DROPPED_ENV_PREFIXES`] removed, and every [`FIXED_ENV`] value
+/// set. The current process's own environment is never changed.
+pub(crate) fn neutral_env(command: &mut Command) {
     for (name, _) in std::env::vars_os() {
         let text = name.to_string_lossy();
         if DROPPED_ENV_PREFIXES
@@ -149,8 +189,6 @@ pub fn git_command(root: &Path) -> Command {
         command.env_remove(name);
     }
     command.envs(FIXED_ENV.iter().copied());
-    command.arg("-C").arg(root);
-    command
 }
 
 /// One line of the list.
@@ -520,18 +558,137 @@ fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
         .map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
-/// Packs the tooling archive of the repository at `root` from HEAD, for `version`, which must
-/// equal the workspace version, and writes it and its `.sha256` under `root`'s
-/// [`OUTPUT_DIR`].
-pub fn tooling(root: &Path, version: &str) -> Result<(), String> {
+/// HEAD's commit id in the repository at `root`.
+fn head(root: &Path) -> Result<String, String> {
     let commit = text(
         git(root, &["rev-parse", "--verify", "HEAD^{commit}"], &[])?,
         "HEAD",
     )?;
-    let commit = commit.trim();
+    Ok(commit.trim().to_owned())
+}
+
+/// The workspace version of `commit`'s `Cargo.toml`.
+fn head_version(root: &Path, commit: &str) -> Result<String, String> {
     let [manifest] = <[Vec<u8>; 1]>::try_from(contents(root, commit, &[MANIFEST])?)
         .map_err(|_| "cat-file printed no manifest")?;
-    let workspace = workspace_version(&manifest)?;
+    workspace_version(&manifest)
+}
+
+/// The files `commit`'s list selects from `commit`'s tree.
+fn selection(root: &Path, commit: &str) -> Result<Vec<Selected>, String> {
+    let [list] = <[Vec<u8>; 1]>::try_from(contents(root, commit, &[LIST])?)
+        .map_err(|_| "cat-file printed no list")?;
+    let list = std::str::from_utf8(&list).map_err(|_| format!("{LIST} is not UTF-8"))?;
+    select(&parse_list(list)?, &tree(root, commit)?)
+}
+
+/// `selected`, each with its contents at `commit`.
+fn with_contents(
+    root: &Path,
+    commit: &str,
+    selected: Vec<Selected>,
+) -> Result<Vec<(Selected, Vec<u8>)>, String> {
+    let paths: Vec<&str> = selected.iter().map(|file| file.source.as_str()).collect();
+    let blobs = contents(root, commit, &paths)?;
+    Ok(selected.into_iter().zip(blobs).collect())
+}
+
+/// How many times `needle` occurs in `haystack`, without overlaps.
+fn occurrences(haystack: &[u8], needle: &[u8]) -> usize {
+    let mut count = 0;
+    let mut at = 0;
+    while at + needle.len() <= haystack.len() {
+        if haystack[at..].starts_with(needle) {
+            count += 1;
+            at += needle.len();
+        } else {
+            at += 1;
+        }
+    }
+    count
+}
+
+/// Writes the release tag, `v` and `version`, in place of the one [`TAG_PLACEHOLDER`] of the file
+/// whose target is [`TAGGED`], and leaves every other file as it is. A list that selects no such
+/// file, and a file without the placeholder or with more than one, are errors.
+fn stamp(files: &mut [(Selected, Vec<u8>)], version: &str) -> Result<(), String> {
+    let Some((selected, data)) = files.iter_mut().find(|(file, _)| file.target == TAGGED) else {
+        return Err(format!("{LIST} selects no file for tree/{TAGGED}"));
+    };
+    let placeholder = TAG_PLACEHOLDER.as_bytes();
+    let count = occurrences(data, placeholder);
+    if count != 1 {
+        return Err(format!(
+            "`{}` holds {TAG_PLACEHOLDER} {count} times, not once",
+            selected.source
+        ));
+    }
+    let at = data
+        .windows(placeholder.len())
+        .position(|window| window == placeholder)
+        .ok_or_else(|| format!("`{}` lost its placeholder", selected.source))?;
+    data.splice(
+        at..at + placeholder.len(),
+        format!("v{version}").into_bytes(),
+    );
+    Ok(())
+}
+
+/// Checks the tooling archive's workflows at HEAD of the repository at `root`, writing nothing:
+/// that the list selects every [`SHIPPED`] target, the files it selects for the two workflow
+/// targets with [`crate::workflows::check`], before the tag is stamped, and that the glossary
+/// workflow takes the release tag of HEAD's workspace version.
+pub fn check(root: &Path) -> Result<(), String> {
+    let commit = head(root)?;
+    let commit = commit.as_str();
+    let version = head_version(root, commit)?;
+    let selected = selection(root, commit)?;
+    let missing: Vec<&str> = SHIPPED
+        .iter()
+        .copied()
+        .filter(|target| !selected.iter().any(|file| file.target == *target))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "{LIST} selects nothing for tree/{}",
+            missing.join(", tree/")
+        ));
+    }
+    let mut files = with_contents(root, commit, selected)?;
+    let shipped = |target: &str| {
+        let (file, data) = files
+            .iter()
+            .find(|(file, _)| file.target == target)
+            .ok_or_else(|| format!("{LIST} selects nothing for tree/{target}"))?;
+        String::from_utf8(data.clone()).map_err(|_| format!("`{}` is not UTF-8", file.source))
+    };
+    let gates = shipped(GATES_TARGET)?;
+    let glossary = shipped(TAGGED)?;
+    let reference = contents(root, commit, &[REFERENCE])?;
+    let reference =
+        String::from_utf8(reference[0].clone()).map_err(|_| format!("{REFERENCE} is not UTF-8"))?;
+    crate::workflows::check(&gates, &glossary, &reference)?;
+    stamp(&mut files, &version)?;
+    let stamped = files
+        .iter()
+        .find(|(file, _)| file.target == TAGGED)
+        .map(|(_, data)| String::from_utf8_lossy(data).into_owned())
+        .unwrap_or_default();
+    let wanted = format!("RELEASE_TAG: \"v{version}\"");
+    if !stamped.contains(&wanted) {
+        return Err(format!("the packed tree/{TAGGED} does not hold `{wanted}`"));
+    }
+    println!("checked the shipped workflows");
+    Ok(())
+}
+
+/// Packs the tooling archive of the repository at `root` from HEAD, for `version`, which must
+/// equal the workspace version, and writes it and its `.sha256` under `root`'s
+/// [`OUTPUT_DIR`].
+pub fn tooling(root: &Path, version: &str) -> Result<(), String> {
+    let commit = head(root)?;
+    let commit = commit.as_str();
+    let workspace = head_version(root, commit)?;
     if version.starts_with('v') {
         return Err(format!(
             "--version {version}: give the version without the tag's leading v"
@@ -550,13 +707,10 @@ pub fn tooling(root: &Path, version: &str) -> Result<(), String> {
         .trim()
         .parse()
         .map_err(|_| format!("the commit time `{}` is not a number", mtime.trim()))?;
-    let fixed = contents(root, commit, &[LIST, LICENSE, PINS])?;
-    let list = std::str::from_utf8(&fixed[0]).map_err(|_| format!("{LIST} is not UTF-8"))?;
-    let selected = select(&parse_list(list)?, &tree(root, commit)?)?;
-    let paths: Vec<&str> = selected.iter().map(|file| file.source.as_str()).collect();
-    let blobs = contents(root, commit, &paths)?;
-    let files: Vec<(Selected, Vec<u8>)> = selected.into_iter().zip(blobs).collect();
-    let archive = xz(&tar_bytes(&fixed[1], &fixed[2], &files, mtime)?)?;
+    let fixed = contents(root, commit, &[LICENSE, PINS])?;
+    let mut files = with_contents(root, commit, selection(root, commit)?)?;
+    stamp(&mut files, version)?;
+    let archive = xz(&tar_bytes(&fixed[0], &fixed[1], &files, mtime)?)?;
     let digest: String = Sha256::digest(&archive)
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -748,6 +902,7 @@ dogfood/
 !dogfood/project-setup.yaml
 extra/ moved/
 notes/a.txt renamed/b.txt
+ci/ .github/
 ";
 
     /// A committed repository whose list uses an exclusion, a directory target and a file
@@ -768,6 +923,10 @@ notes/a.txt renamed/b.txt
             ("dogfood/project-setup.yaml", "setup\n"),
             ("extra/deep/x.txt", "x\n"),
             ("notes/a.txt", "a\n"),
+            (
+                "ci/workflows/mintswarm-glossary.yml",
+                "tag: __MINTSWARM_TAG__\n",
+            ),
         ];
         for (path, body) in files {
             let path = root.join(path);
@@ -830,6 +989,11 @@ notes/a.txt renamed/b.txt
             ("LICENSE.md", 0o644, "licence\n"),
             ("bge-small-en-v1.5.tsv", 0o644, "file\tsha256\n"),
             ("tree/", 0o755, ""),
+            (
+                "tree/.github/workflows/mintswarm-glossary.yml",
+                0o644,
+                "tag: v1.2.3\n",
+            ),
             ("tree/dogfood/tool.py", 0o644, "tool\n"),
             ("tree/moved/deep/x.txt", 0o644, "x\n"),
             ("tree/renamed/b.txt", 0o644, "a\n"),
@@ -889,6 +1053,161 @@ notes/a.txt renamed/b.txt
             names(&root.join(OUTPUT_DIR)),
             [ARCHIVE.to_owned(), format!("{ARCHIVE}.sha256")]
         );
+    }
+
+    /// A selected file on `target` holding `body`.
+    fn file(target: &str, body: &str) -> (Selected, Vec<u8>) {
+        let selected = Selected {
+            source: format!("src/{target}"),
+            target: target.to_owned(),
+            mode: 0o644,
+        };
+        (selected, body.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn stamp_writes_the_tag_into_the_glossary_workflow_only() {
+        let mut files = vec![
+            file("a/other.yml", "tag: __MINTSWARM_TAG__\n"),
+            file(TAGGED, "env:\n  RELEASE_TAG: \"__MINTSWARM_TAG__\"\n"),
+        ];
+        stamp(&mut files, "1.2.3").unwrap();
+        assert_eq!(files[0].1, b"tag: __MINTSWARM_TAG__\n");
+        assert_eq!(files[1].1, b"env:\n  RELEASE_TAG: \"v1.2.3\"\n");
+    }
+
+    #[test]
+    fn stamp_refuses_a_missing_or_repeated_placeholder() {
+        for body in ["no tag\n", "__MINTSWARM_TAG__ __MINTSWARM_TAG__\n"] {
+            let mut files = vec![file(TAGGED, body)];
+            let error = stamp(&mut files, "1.2.3").unwrap_err();
+            assert!(error.contains(TAG_PLACEHOLDER), "{error}");
+            assert_eq!(files[0].1, body.as_bytes(), "{body}");
+        }
+    }
+
+    #[test]
+    fn stamp_refuses_a_list_without_the_glossary_workflow() {
+        let mut files = vec![file("a/other.yml", "tag: __MINTSWARM_TAG__\n")];
+        let error = stamp(&mut files, "1.2.3").unwrap_err();
+        assert!(error.contains(TAGGED), "{error}");
+    }
+
+    #[test]
+    fn the_pack_refuses_a_glossary_workflow_without_the_placeholder() {
+        let scratch = repository();
+        let root = scratch.path();
+        fs::write(
+            root.join("ci/workflows/mintswarm-glossary.yml"),
+            "tag: v0\n",
+        )
+        .unwrap();
+        run(
+            root,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "-am",
+                "no placeholder",
+            ],
+        );
+        assert!(tooling(root, "1.2.3").is_err());
+        assert!(!root.join("build").exists());
+    }
+
+    #[test]
+    fn check_refuses_a_list_without_the_workflows() {
+        let scratch = repository();
+        let root = scratch.path();
+        let error = check(root).unwrap_err();
+        assert!(
+            error.contains(".github/workflows/mintswarm-gates.yml"),
+            "{error}"
+        );
+        assert!(
+            error.contains(".github/actions/mintswarm-yq/action.yml"),
+            "{error}"
+        );
+        assert!(!root.join("build").exists());
+    }
+
+    /// A committed repository holding `files`.
+    fn committed(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        for (path, body) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        run(root, &["init", "-q"]);
+        run(root, &["add", "."]);
+        run(
+            root,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "fixture",
+            ],
+        );
+        scratch
+    }
+
+    #[test]
+    fn check_reads_the_files_the_list_selects_for_the_workflows() {
+        const GATES: &str = include_str!("../tests/fixtures/workflows/mintswarm-gates.yml");
+        const GLOSSARY: &str = include_str!("../tests/fixtures/workflows/mintswarm-glossary.yml");
+        const GLOSSARY_LINE: &str = "packaging/release/github/workflows/mintswarm-glossary.yml \
+             .github/workflows/mintswarm-glossary.yml\n";
+        const YQ: &str = "yq/ .github/actions/mintswarm-yq/\n";
+        let broken = GATES.replacen("    if: ${{ always() }}\n", "", 1);
+        assert_ne!(broken, GATES);
+        let plain = format!("packaging/release/github/ .github/\n{YQ}");
+        // The gates workflow at its usual source is still in the tree, but the list ships
+        // another file in its place.
+        let swapped = format!(
+            "other/mintswarm-gates.yml .github/workflows/mintswarm-gates.yml\n{GLOSSARY_LINE}{YQ}"
+        );
+        for (list, wanted) in [(plain.as_str(), true), (swapped.as_str(), false)] {
+            let scratch = committed(&[
+                ("Cargo.toml", "[workspace.package]\nversion = \"1.2.3\"\n"),
+                (LIST, list),
+                (
+                    REFERENCE,
+                    include_str!("../tests/fixtures/workflows/gates.yml"),
+                ),
+                (
+                    "packaging/release/github/workflows/mintswarm-gates.yml",
+                    GATES,
+                ),
+                (
+                    "packaging/release/github/workflows/mintswarm-glossary.yml",
+                    GLOSSARY,
+                ),
+                ("other/mintswarm-gates.yml", &broken),
+                ("yq/action.yml", "name: yq\n"),
+            ]);
+            let result = check(scratch.path());
+            if wanted {
+                assert_eq!(result, Ok(()), "{list}");
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    error.contains("mintswarm-gates.yml") && error.contains("always()"),
+                    "{error}"
+                );
+            }
+            assert!(!scratch.path().join("build").exists(), "{list}");
+        }
     }
 
     #[test]

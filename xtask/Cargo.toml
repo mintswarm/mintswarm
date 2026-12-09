@@ -21,6 +21,8 @@ sha2 = { workspace = true }
 tar = { workspace = true }
 tokio = { workspace = true, features = ["rt", "net", "time"] }
 toml = { workspace = true }
+# `pack tooling --check` parses the adopter's workflows.
+yaml-rust2 = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

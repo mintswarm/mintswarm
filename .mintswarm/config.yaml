@@ -341,6 +341,11 @@ pipeline:
         command: "make -f Makefile cargo-xtask -- schemas --check --api api --attributes .gitattributes --vendor-script api/proto/opentelemetry/vendor.py"
         crates: [mintswarm-xtask]
         paths: ["api/**", ".gitattributes"]
+      # Checks the adopter's workflows in the tooling archive, and their packing, at HEAD.
+      - name: pack-tooling-check
+        command: "make -f Makefile cargo-xtask -- pack tooling --check"
+        crates: [mintswarm-xtask]
+        paths: ["packaging/release/**", ".github/workflows/gates.yml", ".github/actions/yq/**", ".claude/skills/**", ".mintswarm/stages.md", ".mintswarm/stages/**", ".mintswarm/pipelines/**", ".mintswarm/dogfood/**", "defaults/dependencies/popular-names.json"]
       - name: tenet-imports
         command: "make -f Makefile cargo-xtask -- tenet-imports --config .mintswarm/config.yaml --clones build/tenet-imports"
         crates: [mintswarm-xtask]
