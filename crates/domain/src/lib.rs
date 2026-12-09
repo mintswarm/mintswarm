@@ -28,6 +28,7 @@ pub mod hosting;
 pub mod ids;
 pub mod item_dag;
 pub mod item_graph;
+pub mod landing_kinds;
 pub mod markup;
 pub mod names;
 pub mod ownership;
@@ -69,6 +70,7 @@ pub use frontmatter::{
 };
 pub use gate_report::{GateReportData, GateReportEntry, GateReportStatus, GateReportVerdict};
 pub use handoff::{HandoffData, VerificationRow};
+pub use landing_kinds::{CandidateData, PrRefData, RefusalData, RefusalKind};
 pub use plan::{Assumption, Dependency, Footprint, PlanData};
 pub use question::{
     AssumptionsData, Question, QuestionKind, QuestionOption, QuestionShape, QuestionViolation,

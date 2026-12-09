@@ -23,7 +23,10 @@
         "ARTEFACT_KIND_GATE_REPORT",
         "ARTEFACT_KIND_VERDICT",
         "ARTEFACT_KIND_APPROVAL_RECORD",
-        "ARTEFACT_KIND_APPROVAL_PACKAGE"
+        "ARTEFACT_KIND_APPROVAL_PACKAGE",
+        "ARTEFACT_KIND_CANDIDATE",
+        "ARTEFACT_KIND_PR_REF",
+        "ARTEFACT_KIND_REFUSAL"
       ],
       "type": "string"
     },
@@ -56,7 +59,10 @@
               "ARTEFACT_KIND_GATE_REPORT",
               "ARTEFACT_KIND_VERDICT",
               "ARTEFACT_KIND_APPROVAL_RECORD",
-              "ARTEFACT_KIND_APPROVAL_PACKAGE"
+              "ARTEFACT_KIND_APPROVAL_PACKAGE",
+              "ARTEFACT_KIND_CANDIDATE",
+              "ARTEFACT_KIND_PR_REF",
+              "ARTEFACT_KIND_REFUSAL"
             ],
             "type": "string"
           },

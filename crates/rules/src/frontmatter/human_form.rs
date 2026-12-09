@@ -10,9 +10,11 @@
 //! Every line ends with LF. Every string from the data is [`inert`] text, with these exceptions:
 //!
 //! - the strings of a `questions` and an `assumptions` are carried as their bullets carry them;
-//! - a gate's output in a `gate_report` is written as cleaned lines inside a fenced `text` block;
+//! - a gate's output in a `gate_report`, a `candidate`'s diff and a `refusal`'s content are written
+//!   as cleaned lines inside a fenced block;
 //! - a `verdict`'s envelope strings are carried as [`envelope::lines`] carries them, and its
-//!   revision, an `approval_record`'s subject and an `approval_package`'s digests are code spans;
+//!   revision, an `approval_record`'s subject, an `approval_package`'s digests, a `candidate`'s
+//!   commits and digests, and a `pr_ref`'s head and run are code spans;
 //! - an `approval_package`'s text is written unchanged.
 //!
 //! A `result`:
@@ -124,16 +126,63 @@
 //! writer, so it is markdown fixed in code, and text an agent produced must never reach
 //! this kind.
 //!
+//! A `candidate`:
+//!
+//! ````text
+//! **Pull request:** <pr>
+//!
+//! **Head:** `<head>`
+//!
+//! **Base:** `<base>`
+//!
+//! **Plan revision:** `<plan sha256>`
+//!
+//! **Diff:** `<diff sha256>`
+//!
+//! ```diff
+//! <diff>
+//! ```
+//! ````
+//!
+//! The diff is cleaned and fenced as a gate's output is, in a `diff` block. The form is for
+//! reading only: cleaning removes `\r` and the other removed characters, so the block is never a
+//! patch to apply.
+//!
+//! A `pr_ref`:
+//!
+//! ```text
+//! **Repository:** <repository>
+//!
+//! **Pull request:** <number>
+//!
+//! **Head:** `<head>`
+//!
+//! **Opened by run:** `<run>`
+//! ```
+//!
+//! A `refusal` is its kind's serde name, such as `checks_failed`, then its content, cleaned and
+//! fenced as a gate's output is, in a `text` block:
+//!
+//! ````text
+//! **Refusal:** <kind>
+//!
+//! ```text
+//! <content>
+//! ```
+//! ````
+//!
 //! # Errors
 //!
 //! The form of a `questions` or an `assumptions` fails as [`RenderError::Question`] for the first
 //! question that breaks a bullet rule, as [`questions`] lists them, for example an id that is not
 //! `q<n>` for the n-th item; a `result`, an `access_request`, a `gate_report`, a `verdict`, an
-//! `approval_record` and an `approval_package` always render.
+//! `approval_record`, an `approval_package`, a `candidate`, a `pr_ref` and a `refusal` always
+//! render.
 
 use mintswarm_domain::{
-    AccessRequestData, ApprovalPackageData, ApprovalRecordData, DataFrontmatter, GateReportData,
-    GateReportStatus, GateReportVerdict, ResultData, ResultStatus, VerdictData,
+    AccessRequestData, ApprovalPackageData, ApprovalRecordData, CandidateData, DataFrontmatter,
+    GateReportData, GateReportStatus, GateReportVerdict, PrRefData, RefusalData, RefusalKind,
+    ResultData, ResultStatus, VerdictData,
 };
 
 use super::{RenderError, envelope, questions};
@@ -155,7 +204,61 @@ pub fn render(data: &DataFrontmatter) -> Result<String, RenderError> {
         DataFrontmatter::Verdict(verdict) => Ok(verdict_form(verdict)),
         DataFrontmatter::ApprovalRecord(record) => Ok(record_form(record)),
         DataFrontmatter::ApprovalPackage(package) => Ok(package_form(package)),
+        DataFrontmatter::Candidate(candidate) => Ok(candidate_form(candidate)),
+        DataFrontmatter::PrRef(pr_ref) => Ok(pr_ref_form(pr_ref)),
+        DataFrontmatter::Refusal(refusal) => Ok(refusal_form(refusal)),
     }
+}
+
+/// The form of a `candidate`.
+fn candidate_form(candidate: &CandidateData) -> String {
+    let mut out = format!("**Pull request:** {}\n\n", candidate.pr);
+    out.push_str(&format!("**Head:** {}\n\n", span(&candidate.head)));
+    out.push_str(&format!("**Base:** {}\n\n", span(&candidate.base)));
+    out.push_str(&format!(
+        "**Plan revision:** {}\n\n",
+        span(&candidate.plan_sha256)
+    ));
+    out.push_str(&format!("**Diff:** {}\n\n", span(&candidate.diff_sha256)));
+    out.push_str(&fenced("diff", &candidate.diff));
+    out
+}
+
+/// The form of a `pr_ref`.
+fn pr_ref_form(pr_ref: &PrRefData) -> String {
+    format!(
+        "**Repository:** {}\n\n**Pull request:** {}\n\n**Head:** {}\n\n**Opened by run:** {}\n",
+        inert(&pr_ref.repository),
+        pr_ref.number,
+        span(&pr_ref.head),
+        span(&pr_ref.run)
+    )
+}
+
+/// The form of a `refusal`.
+fn refusal_form(refusal: &RefusalData) -> String {
+    format!(
+        "**Refusal:** {}\n\n{}",
+        refusal_kind(refusal.kind),
+        fenced("text", &refusal.content)
+    )
+}
+
+/// The serde name of `kind`.
+const fn refusal_kind(kind: RefusalKind) -> &'static str {
+    match kind {
+        RefusalKind::ChecksFailed => "checks_failed",
+        RefusalKind::Conflict => "conflict",
+        RefusalKind::ChangesRequested => "changes_requested",
+    }
+}
+
+/// `text` cleaned by [`clean_output`] in a fenced block tagged `info`, its fence one backtick
+/// longer than the cleaned text's longest backtick run, at least three, ending with LF.
+fn fenced(info: &str, text: &str) -> String {
+    let cleaned = clean_output(text);
+    let fence = "`".repeat(fence_len(&cleaned));
+    format!("{fence}{info}\n{cleaned}\n{fence}\n")
 }
 
 /// The form of a `verdict`.
@@ -269,18 +372,18 @@ fn gate_report_form(data: &GateReportData) -> String {
     }
     for gate in &data.gates {
         if let Some(output) = &gate.output {
-            let cleaned = clean_output(output);
-            let fence = "`".repeat(fence_len(&cleaned));
             out.push_str(&format!(
-                "\n**Output of {}:**\n\n{fence}text\n{cleaned}\n{fence}\n",
-                inert(&gate.name)
+                "\n**Output of {}:**\n\n{}",
+                inert(&gate.name),
+                fenced("text", output)
             ));
         }
     }
     out
 }
 
-/// A gate's output as the lines a fenced block carries: split as [`str::lines`] splits it, each
+/// Text from outside, such as a gate's output, a diff or a refusal's content, as the lines a
+/// fenced block carries: split as [`str::lines`] splits it, each
 /// line keeping its tabs and losing `\r` and every other character [`is_removed`] names, joined
 /// by LF.
 fn clean_output(output: &str) -> String {
