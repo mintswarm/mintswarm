@@ -26,8 +26,8 @@ use std::path::{Component, Path};
 use mintswarm_config::parse_yaml;
 use mintswarm_domain::tenets::names::Slug;
 use mintswarm_domain::tenets::{
-    ExportedPack, FrontMatter, Manifest, Origin, Pack, ParameterType, Pin, Run, Scalar, Settings,
-    Tool,
+    Condition, ExportedPack, FrontMatter, Manifest, Origin, Pack, ParameterType, Pin, Run, Scalar,
+    Settings, Tool,
 };
 use serde_json::Value;
 
@@ -289,6 +289,19 @@ fn check_pack(
             }
         }
     }
+    for gate in &pack.gates {
+        let commands: Vec<&str> = match &gate.run {
+            Run::Command(command) => vec![command.as_str()],
+            Run::PerChoice(commands) => commands.values().map(String::as_str).collect(),
+        };
+        for text in commands.into_iter().chain(gate.report.as_deref()) {
+            for used in parameters_used(text) {
+                if !parameters.contains(used) {
+                    at.report(format!("gate {} uses undeclared parameter {used}", gate.id));
+                }
+            }
+        }
+    }
     (gates, parameters)
 }
 
@@ -318,6 +331,57 @@ fn check_narrowing(tenet: &FrontMatter, pack: &Pack, at: &mut At<'_>) {
                         "applies.system.{dimension} adds {wider:?}, outside its pack's"
                     ));
                 }
+            }
+        }
+    }
+}
+
+/// A tenet's `when` names declared parameters, with values of their types and among their
+/// choices, and bounds only on integers.
+fn check_when(tenet: &FrontMatter, pack: &Pack, at: &mut At<'_>) {
+    let Some(when) = &tenet.when else {
+        return;
+    };
+    for (name, condition) in when {
+        let Some(parameter) = pack.parameters.iter().find(|p| &p.name == name) else {
+            at.report(format!("when names undeclared parameter {name}"));
+            continue;
+        };
+        let kind = parameter.kind;
+        let values: &[Scalar] = match condition {
+            Condition::Is(value) => std::slice::from_ref(value),
+            Condition::OneOf(values) => values,
+            Condition::Range(bounds) => {
+                if kind != ParameterType::Integer {
+                    at.report(format!(
+                        "when.{name} gives bounds, but {name} is of type {}",
+                        type_name(kind)
+                    ));
+                } else if bounds.min.is_none() && bounds.max.is_none() {
+                    at.report(format!("when.{name} gives neither min nor max"));
+                } else if let (Some(min), Some(max)) = (bounds.min, bounds.max)
+                    && min > max
+                {
+                    at.report(format!("when.{name} has min {min} above max {max}"));
+                }
+                &[]
+            }
+        };
+        if matches!(condition, Condition::OneOf(v) if v.is_empty()) {
+            at.report(format!("when.{name} lists no value"));
+        }
+        for value in values {
+            if !of_type(value, kind) {
+                at.report(format!(
+                    "when.{name} compares with {value:?}, which is not of type {}",
+                    type_name(kind)
+                ));
+            } else if let Some(choices) = &parameter.choices
+                && !choices.contains(value)
+            {
+                at.report(format!(
+                    "when.{name} compares with {value:?}, which is not one of its choices"
+                ));
             }
         }
     }
@@ -362,6 +426,7 @@ fn check_tenet(
         }
     }
     check_narrowing(&tenet, pack, &mut here);
+    check_when(&tenet, pack, &mut here);
     let sections: BTreeSet<&str> = body
         .lines()
         .filter_map(|l| l.strip_prefix("## "))

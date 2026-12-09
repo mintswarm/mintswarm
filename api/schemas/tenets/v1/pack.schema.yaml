@@ -85,11 +85,15 @@ $defs:
         $ref: "#/$defs/Output"
         description: How it reports.
       report:
-        description: "Where a sarif gate writes its report, when not to stdout; may use `${TMPDIR}`."
+        description: |-
+          Where a sarif gate writes its report, when not to stdout; may use `${TMPDIR}` and
+          `{{ parameter }}`.
         type: string
       run:
         $ref: "#/$defs/Run"
-        description: The command.
+        description: |-
+          The command. May use `{{ parameter }}`, which is replaced by the parameter's value
+          quoted as one shell word: a repository's choices such as where its build writes output.
       uses:
         description: "The ids of the pack's tools the command runs."
         items:
@@ -221,7 +225,7 @@ $defs:
         type: string
       name:
         $ref: "#/$defs/Ident"
-        description: "Its name, used as `{{ name }}` in statements and context lines."
+        description: "Its name, used as `{{ name }}` in statements, context lines and gate commands."
       type:
         $ref: "#/$defs/ParameterType"
         description: Its type.

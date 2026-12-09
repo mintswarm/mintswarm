@@ -1,12 +1,14 @@
 //! A tenet's front matter (`<pack>/tenets/<slug>.md`), and the parts packs share with it.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
-use super::names::{Domain, Slug, TenetId};
+use super::names::{Domain, Ident, Slug, TenetId};
+use super::pack::Scalar;
 use super::system::System;
 
 /// What breaking a tenet costs.
@@ -80,6 +82,48 @@ pub struct Check {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub rules: Option<Vec<String>>,
+}
+
+/// A condition on one of the pack's parameters: the tenet applies only when the parameter's
+/// value, as resolved for the repository, meets it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    untagged,
+    expecting = "a value, a list of values, or { min, max } bounds on an integer"
+)]
+pub enum Condition {
+    /// The value equals this one, such as `true` or `false` for a boolean parameter.
+    Is(Scalar),
+    /// The value equals one of these.
+    OneOf(#[schemars(length(min = 1))] Vec<Scalar>),
+    /// An integer value lies within these bounds, both inclusive.
+    Range(Bounds),
+}
+
+/// Inclusive bounds on an integer parameter; at least one is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Bounds {
+    /// The smallest value that meets the condition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<i64>,
+    /// The largest value that meets the condition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<i64>,
+}
+
+impl Condition {
+    /// Whether `value` meets the condition. A value of another type never does.
+    pub fn holds(&self, value: &Scalar) -> bool {
+        match self {
+            Condition::Is(expected) => expected == value,
+            Condition::OneOf(values) => values.contains(value),
+            Condition::Range(Bounds { min, max }) => match value {
+                Scalar::Integer(n) => min.is_none_or(|m| *n >= m) && max.is_none_or(|m| *n <= m),
+                _ => false,
+            },
+        }
+    }
 }
 
 /// One line of text, never empty: a statement or a context line.
@@ -157,4 +201,9 @@ pub struct FrontMatter {
     /// How it is checked, if a gate can decide it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<Check>,
+    /// Conditions on the pack's parameters, by name; the tenet applies only when every one
+    /// holds for the repository's values. Unlike `applies`, these follow the repository's own
+    /// choices (an error model, a library in use, a language version), not the work's place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<BTreeMap<Ident, Condition>>,
 }

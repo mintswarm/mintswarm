@@ -65,7 +65,7 @@ pub struct DeriveSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Parameter {
-    /// Its name, used as `{{ name }}` in statements and context lines.
+    /// Its name, used as `{{ name }}` in statements, context lines and gate commands.
     pub name: Ident,
     /// Its type.
     #[serde(rename = "type")]
@@ -192,11 +192,13 @@ pub enum Run {
 pub struct Gate {
     /// Its id, named by tenets' checks.
     pub id: Slug,
-    /// The command.
+    /// The command. May use `{{ parameter }}`, which is replaced by the parameter's value
+    /// quoted as one shell word: a repository's choices such as where its build writes output.
     pub run: Run,
     /// How it reports.
     pub output: Output,
-    /// Where a sarif gate writes its report, when not to stdout; may use `${TMPDIR}`.
+    /// Where a sarif gate writes its report, when not to stdout; may use `${TMPDIR}` and
+    /// `{{ parameter }}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<String>,
     /// The ids of the pack's tools the command runs.

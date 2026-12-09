@@ -32,6 +32,19 @@ $defs:
           values; `lang` takes canonical language names. A tenet matches when every dimension it
           names matches.
     type: object
+  Bounds:
+    additionalProperties: false
+    description: Inclusive bounds on an integer parameter; at least one is given.
+    properties:
+      max:
+        description: The largest value that meets the condition.
+        format: int64
+        type: integer
+      min:
+        description: The smallest value that meets the condition.
+        format: int64
+        type: integer
+    type: object
   Check:
     additionalProperties: false
     description: |-
@@ -50,6 +63,20 @@ $defs:
     required:
       - gate
     type: object
+  Condition:
+    anyOf:
+      - $ref: "#/$defs/Scalar"
+        description: "The value equals this one, such as `true` or `false` for a boolean parameter."
+      - description: The value equals one of these.
+        items:
+          $ref: "#/$defs/Scalar"
+        minItems: 1
+        type: array
+      - $ref: "#/$defs/Bounds"
+        description: "An integer value lies within these bounds, both inclusive."
+    description: |-
+      A condition on one of the pack's parameters: the tenet applies only when the parameter's
+      value, as resolved for the repository, meets it.
   Domain:
     description: "A domain, such as `payments` or `automotive`."
     pattern: "^[a-z0-9][a-z0-9._-]*$"
@@ -81,6 +108,16 @@ $defs:
   Line:
     pattern: "^[^\\n]+$"
     type: string
+  Scalar:
+    anyOf:
+      - description: A boolean.
+        type: boolean
+      - description: An integer.
+        format: int64
+        type: integer
+      - description: A string.
+        type: string
+    description: "A parameter's or setting's value."
   Slug:
     description: "A pack, tenet, tool, gate or choice name: lower-case letters, digits and `-`, starting with a letter."
     pattern: "^[a-z][a-z0-9-]*$"
@@ -165,6 +202,16 @@ properties:
   strength:
     $ref: "#/$defs/Strength"
     description: What breaking it costs.
+  when:
+    additionalProperties: false
+    description: |-
+      Conditions on the pack's parameters, by name; the tenet applies only when every one
+      holds for the repository's values. Unlike `applies`, these follow the repository's own
+      choices (an error model, a library in use, a language version), not the work's place.
+    patternProperties:
+      "^[a-z][a-z0-9_]*$":
+        $ref: "#/$defs/Condition"
+    type: object
 required:
   - id
   - statement

@@ -33,4 +33,4 @@ pub use settings::{
     is_hash,
 };
 pub use system::{LANG, NOT_CANONICAL, System, SystemError};
-pub use tenet::{Applies, Check, FrontMatter, Kind, Line, LineError, Strength};
+pub use tenet::{Applies, Bounds, Check, Condition, FrontMatter, Kind, Line, LineError, Strength};

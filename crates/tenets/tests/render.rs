@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use mintswarm_domain::tenets::{Kind, Selection, Strength};
+use mintswarm_domain::tenets::{Kind, Scalar, Selection, Strength};
 use mintswarm_tenets::render::{GitTree, Rendered, WorkTree, render};
 use mintswarm_tenets::{import_urls, validate_imports};
 use serde_json::{Value, json};
@@ -456,4 +456,116 @@ fn an_import_without_a_clone_is_a_problem() {
         problems[0].message.contains("has no local clone"),
         "{problems:#?}"
     );
+}
+
+/// Gives `local` the parameters `exceptions` (true) and `standard` (17), and conditioned
+/// tenets, each written as `(slug, when)`.
+fn conditioned_local(s: &Scratch, tenets: &[(&str, &str)]) {
+    write(
+        &s.repo,
+        "local/pack.yaml",
+        "id: \"local\"\nname: \"Local\"\nparameters:\n  - { name: \"exceptions\", type: \"boolean\", default: true }\n  - { name: \"standard\", type: \"integer\", default: 17 }\n",
+    );
+    for (slug, when) in tenets {
+        write(
+            &s.repo,
+            &format!("local/tenets/{slug}.md"),
+            &format!(
+                "---\nid: \"@acme/repo:local/{slug}\"\nstatement: \"{slug}.\"\nstrength: \"should\"\nwhen: {when}\n---\n## Rationale\nr\n## Compliant\n- c\n## Contradicting\n- x\n"
+            ),
+        );
+    }
+}
+
+/// The ids of `local`'s tenets rendered for the runner's code, by slug.
+fn local_for_runner(s: &Scratch) -> Vec<String> {
+    let r = rendered(s, &selection(&[Kind::Code], &["runner"], &[]));
+    ids(&r)
+        .into_iter()
+        .filter_map(|id| id.strip_prefix("@acme/repo:local/"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn set_local_parameters(s: &Scratch, parameters: Value) {
+    reconfigure(s, |c| c["tenets"]["sources"][1]["parameters"] = parameters);
+}
+
+#[test]
+fn when_keeps_the_tenets_whose_conditions_hold_for_the_parameters() {
+    let s = scratch();
+    conditioned_local(
+        &s,
+        &[
+            ("throws", "{ exceptions: true }"),
+            ("returns", "{ exceptions: false }"),
+            ("concepts", "{ standard: { min: 20 } }"),
+            ("listed", "{ standard: [17, 23] }"),
+            ("bounded", "{ standard: { min: 17, max: 23 } }"),
+            ("both", "{ exceptions: true, standard: { min: 20 } }"),
+        ],
+    );
+    assert_eq!(
+        local_for_runner(&s),
+        ["bounded", "everywhere", "listed", "throws"]
+    );
+
+    set_local_parameters(&s, json!({ "exceptions": false, "standard": 23 }));
+    assert_eq!(
+        local_for_runner(&s),
+        ["bounded", "concepts", "everywhere", "listed", "returns"]
+    );
+    let r = rendered(&s, &selection(&[Kind::Code], &["runner"], &[]));
+    assert!(!r.index.contains("throws."), "{}", r.index);
+    let values: Vec<(&str, &Scalar)> = r.record.packs[1]
+        .parameters
+        .iter()
+        .map(|p| (p.name.as_str(), &p.value))
+        .collect();
+    assert_eq!(
+        values,
+        [
+            ("exceptions", &Scalar::Bool(false)),
+            ("standard", &Scalar::Integer(23))
+        ]
+    );
+
+    set_local_parameters(&s, json!({ "exceptions": true, "standard": 24 }));
+    assert_eq!(
+        local_for_runner(&s),
+        ["both", "concepts", "everywhere", "throws"]
+    );
+}
+
+#[test]
+fn a_skipped_tenet_is_recorded_whatever_its_when_and_resolves_no_parameter() {
+    let s = scratch();
+    write(
+        &s.repo,
+        "local/pack.yaml",
+        "id: \"local\"\nname: \"Local\"\nparameters:\n  - { name: \"needed\", type: \"string\" }\n",
+    );
+    std::fs::remove_file(s.repo.join("local/tenets/everywhere.md")).expect("remove");
+    std::fs::remove_file(s.repo.join("local/tenets/accessible.md")).expect("remove");
+    write(
+        &s.repo,
+        "local/tenets/gated.md",
+        "---\nid: \"@acme/repo:local/gated\"\nstatement: \"Gated.\"\nstrength: \"should\"\nwhen: { needed: \"x\" }\n---\n## Rationale\nr\n## Compliant\n- c\n## Contradicting\n- x\n",
+    );
+    let web = selection(&[Kind::Code], &["web"], &[]);
+    let problems = render(&WorkTree(s.repo.clone()), &web, &s.clones)
+        .expect_err("needed has no value while gated reaches the stage");
+    assert!(
+        problems.iter().any(|p| p.message.contains("needed")),
+        "{problems:#?}"
+    );
+
+    reconfigure(&s, |c| {
+        c["tenets"]["sources"][1]["tenets"] =
+            json!({ "gated": { "skip": true, "reason": "not ours" } });
+    });
+    let r = rendered(&s, &web);
+    let skipped: Vec<&str> = r.record.skipped.iter().map(|k| k.id.as_str()).collect();
+    assert!(skipped.contains(&"@acme/repo:local/gated"), "{skipped:?}");
+    assert!(r.record.packs[1].parameters.is_empty());
 }
