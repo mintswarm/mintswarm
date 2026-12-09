@@ -28,7 +28,10 @@
         "ARTEFACT_KIND_PR_REF",
         "ARTEFACT_KIND_REFUSAL",
         "ARTEFACT_KIND_STEER",
-        "ARTEFACT_KIND_REVIEW_RESULT"
+        "ARTEFACT_KIND_REVIEW_RESULT",
+        "ARTEFACT_KIND_PLAN_DATA",
+        "ARTEFACT_KIND_ANALYSIS_DATA",
+        "ARTEFACT_KIND_DECOMPOSITION_DATA"
       ],
       "type": "string"
     },
@@ -66,7 +69,10 @@
               "ARTEFACT_KIND_PR_REF",
               "ARTEFACT_KIND_REFUSAL",
               "ARTEFACT_KIND_STEER",
-              "ARTEFACT_KIND_REVIEW_RESULT"
+              "ARTEFACT_KIND_REVIEW_RESULT",
+              "ARTEFACT_KIND_PLAN_DATA",
+              "ARTEFACT_KIND_ANALYSIS_DATA",
+              "ARTEFACT_KIND_DECOMPOSITION_DATA"
             ],
             "type": "string"
           },

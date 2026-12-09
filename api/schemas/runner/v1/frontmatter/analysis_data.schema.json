@@ -1,0 +1,141 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "glossary": {
+      "additionalProperties": false,
+      "properties": {
+        "remove": {
+          "items": {
+            "$ref": "../../../glossary/v1/glossary.schema.yaml#/$defs/Line"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "terms": {
+          "items": {
+            "$ref": "../../../glossary/v1/glossary.schema.yaml#/$defs/Entry"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "related": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "evidence": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "item": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "relation": {
+            "enum": [
+              "duplicate",
+              "overlaps",
+              "depends_on",
+              "blocks",
+              "contradicts",
+              "supersedes"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "evidence",
+          "item",
+          "relation"
+        ],
+        "type": "object"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "short_title": {
+      "pattern": "^[^\r\n]*$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "size": {
+      "additionalProperties": false,
+      "properties": {
+        "reasons": {
+          "items": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "value": {
+          "pattern": "^[^\r\n]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "split": {
+      "additionalProperties": false,
+      "properties": {
+        "components": {
+          "items": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "finding": {
+          "pattern": "^[^\r\n]*$",
+          "type": "string"
+        },
+        "proposed": {
+          "type": "boolean"
+        },
+        "reason": {
+          "enum": [
+            "components",
+            "other",
+            "none"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "finding",
+        "proposed",
+        "reason"
+      ],
+      "type": [
+        "object",
+        "null"
+      ]
+    }
+  },
+  "type": "object"
+}

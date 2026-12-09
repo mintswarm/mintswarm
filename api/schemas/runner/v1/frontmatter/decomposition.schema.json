@@ -73,10 +73,7 @@
         ],
         "type": "object"
       },
-      "type": [
-        "array",
-        "null"
-      ]
+      "type": "array"
     },
     "commit": {
       "pattern": "^[^\r\n]*$",
@@ -298,6 +295,7 @@
   },
   "required": [
     "artefact",
+    "children",
     "reason",
     "status"
   ],
