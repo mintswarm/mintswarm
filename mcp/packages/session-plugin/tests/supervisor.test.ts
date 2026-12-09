@@ -369,6 +369,25 @@ describe("the version check", () => {
     }
   });
 
+  it("stores a setting change on an older Claude Code, opens no listener and answers with the shortfall", async () => {
+    const host = new FakeHost();
+    host.versionText = "2.1.0";
+    const { supervisor, stored } = await begun({ host, stored: { prompts: true } });
+    for (const [setting, on] of [
+      ["toasts", true],
+      ["prompts", false],
+    ] as const) {
+      const answer = await supervisor.set(setting, on);
+      await supervisor.settled();
+      expect(answer, setting).toContain("no listener runs");
+      expect(answer, setting).toContain(`older than ${MIN_VERSION}`);
+      expect(stored()[setting], setting).toBe(on);
+    }
+    expect(host.children).toEqual([]);
+    expect(host.calls).not.toContain("open");
+    expect(supervisor.report().status).toBe("not running");
+  });
+
   it("compares versions by their numbers", () => {
     expect(atLeast("2.1.340", "2.1.340")).toBe(true);
     expect(atLeast("2.10.0", "2.1.340")).toBe(true);
@@ -602,6 +621,79 @@ describe("an entry that cannot be read", () => {
     expect(answer).toBeUndefined();
     expect(stored().prompts).toBe(true);
     expect(host.children).toHaveLength(1);
+  });
+});
+
+describe("a setting change during the start", () => {
+  /** A host whose reads of the session's entry wait until the returned gate opens. */
+  const gated = () => {
+    const host = new FakeHost();
+    const get = host.storeGet.bind(host);
+    const gates: (() => void)[] = [];
+    host.storeGet = (key) => {
+      if (key !== KEY) {
+        return get(key);
+      }
+      const read = get(key);
+      return new Promise((resolve) => {
+        gates.push(() => {
+          resolve(read);
+        });
+      });
+    };
+    return { host, gates };
+  };
+
+  it("waits for the start's own read, so the entry it read never lands over the change", async () => {
+    const { host, gates } = gated();
+    host.store.set("plane", { max_age_ms: 1000, stored_at: 0 });
+    const { supervisor, stored } = make({ host, stored: { toasts: false } });
+    const begin = supervisor.begin();
+    await flush();
+    let answer: string | undefined = "not answered";
+    const change = supervisor.set("prompts", true).then((given) => {
+      answer = given;
+    });
+    await flush();
+    expect(gates).toHaveLength(1);
+    expect(answer).toBe("not answered");
+    gates[0]?.();
+    await begin;
+    await change;
+    await supervisor.settled();
+    await flush();
+    expect(answer).toBeUndefined();
+    expect(supervisor.report().entry.prompts).toBe(true);
+    expect(stored().prompts).toBe(true);
+    expect(host.children).toHaveLength(1);
+    expect(host.calls.filter((call) => call === "version")).toHaveLength(1);
+    expect(host.calls.filter((call) => call === "storeKeys")).toHaveLength(1);
+  });
+
+  it("runs one retry for changes that come together after an unread entry", async () => {
+    const host = new FakeHost();
+    const get = host.storeGet.bind(host);
+    let locked = true;
+    let reads = 0;
+    host.storeGet = (key) => {
+      if (key === KEY) {
+        reads += 1;
+      }
+      return locked ? Promise.reject(new Error("store locked")) : get(key);
+    };
+    const { supervisor, stored } = await begun({ host });
+    locked = false;
+    const answers = await Promise.all([
+      supervisor.set("prompts", true),
+      supervisor.set("toasts", true),
+    ]);
+    await supervisor.settled();
+    await flush();
+    expect(answers).toEqual([undefined, undefined]);
+    expect(reads).toBe(2);
+    expect(stored().prompts).toBe(true);
+    expect(stored().toasts).toBe(true);
+    expect(host.calls.filter((call) => call === "version")).toHaveLength(1);
   });
 });
 

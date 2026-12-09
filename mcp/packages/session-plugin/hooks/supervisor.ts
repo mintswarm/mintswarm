@@ -186,6 +186,15 @@ export class Supervisor {
   private suspended: string | undefined;
   /** Whether the stored entry was read; until it is, nothing is written over it. */
   private loaded = false;
+  /** The `session.start` work, which a setting change waits for before it reads `loaded`. */
+  private starting: Promise<void> | undefined;
+  /** A start run again after an unread entry, shared by the setting changes that wait on it. */
+  private retrying: Promise<void> | undefined;
+  /**
+   * Why this Claude Code cannot run the listener, from the version check or a missing call at
+   * the start; while it is set, a setting change is stored but opens no listener.
+   */
+  private shortfall: string | undefined;
   private failing = false;
   private stopReported = false;
   private housekeepingWaits = false;
@@ -210,27 +219,33 @@ export class Supervisor {
   /**
    * The `session.start` work: the version check, the stored entry with `MSW_SESSION_EVENTS`
    * where nothing is stored, housekeeping, pending lines submitted first, then the listener.
+   * A setting change made meanwhile waits for it.
    */
-  async begin(): Promise<void> {
+  begin(): Promise<void> {
+    this.starting = this.run();
+    return this.starting;
+  }
+
+  /** One run of the start work. */
+  private async run(): Promise<void> {
+    this.shortfall = undefined;
     try {
       const stored = readEntry(await this.host.storeGet(this.key), this.host.now());
       this.loaded = true;
       this.entry = applyEnv(stored ?? emptyEntry(this.host.now()), this.options.env);
       const version = await this.host.version();
       if (!atLeast(version, MIN_VERSION)) {
-        this.record(
-          `Claude Code ${version} is older than ${MIN_VERSION}, which the session module needs`,
-        );
+        this.shortfall = `Claude Code ${version} is older than ${MIN_VERSION}, which the session module needs`;
+        this.record(this.shortfall);
         this.status = "not running";
         return;
       }
       await this.housekeeping();
     } catch (error) {
-      this.record(
-        isMissingCall(error)
-          ? `this Claude Code lacks a call the session module uses: ${messageOf(error)}`
-          : `the session module could not start: ${messageOf(error)}`,
-      );
+      if (isMissingCall(error)) {
+        this.shortfall = `this Claude Code lacks a call the session module uses: ${messageOf(error)}`;
+      }
+      this.record(this.shortfall ?? `the session module could not start: ${messageOf(error)}`);
       this.status = "not running";
       return;
     }
@@ -280,8 +295,12 @@ export class Supervisor {
    * When the stored entry was never read, the start is tried again first; if the entry still
    * cannot be read, the change is refused, since neither it nor the listener's cursor and pending
    * lines could be stored, and the refusal is returned and kept in the in-memory `lastError`.
+   * When this Claude Code cannot run the listener, the setting is stored, no listener opens and
+   * the shortfall is returned. The change waits for the `session.start` work first, so the entry
+   * that work reads never lands over it.
    */
   async set(setting: Setting, on: boolean): Promise<string | undefined> {
+    await this.starting;
     if (!this.loaded && !(await this.retryStart())) {
       const message = `the session's stored entry cannot be read, so ${setting} ${on ? "on" : "off"} was not made: ${this.entry.lastError ?? "unknown failure"}`;
       this.record(message);
@@ -290,6 +309,11 @@ export class Supervisor {
     const change = setSetting(this.entry, setting, on, this.host.now());
     this.entry = change.entry;
     this.line = { ...this.line, entry: this.entry };
+    if (this.shortfall !== undefined) {
+      this.persist();
+      await this.writes;
+      return `mintswarm: ${setting} ${on ? "on" : "off"} was stored, but no listener runs in this session: ${this.shortfall}`;
+    }
     if (change.stop) {
       this.stopListener();
       this.status = "off";
@@ -305,9 +329,15 @@ export class Supervisor {
     return undefined;
   }
 
-  /** Runs the start again after the stored entry could not be read; true once it was read. */
+  /**
+   * Runs the start again after the stored entry could not be read; true once it was read.
+   * Changes that come while a run is going wait for that run rather than starting another.
+   */
   private async retryStart(): Promise<boolean> {
-    await this.begin();
+    this.retrying ??= this.run().finally(() => {
+      this.retrying = undefined;
+    });
+    await this.retrying;
     return this.loaded;
   }
 

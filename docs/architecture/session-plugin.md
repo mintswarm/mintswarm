@@ -71,7 +71,7 @@ The module registers five hooks:
 
 **The session key** is `CLAUDE_CODE_HOST_SESSION_ID` when the desktop app sets it, else Claude Code's session id. The supervisor lives in module scope, which outlives `/clear` and `/branch`.
 
-**The version check.** Claude Code older than 2.1.340 is recorded in `lastError` at `session.start`, and no listener runs. A call the module uses that is missing throws a `TypeError`, which is recorded the same way.
+**The version check.** Claude Code older than 2.1.340 is recorded in `lastError` at `session.start`, and no listener runs. A call the module uses that is missing throws a `TypeError`, which is recorded the same way. A later `/msw-events` setting change in that session is stored, opens no listener, and is answered with the shortfall.
 
 **The plane's URL** is the plugin option as Claude Code exports it (`CLAUDE_PLUGIN_OPTION_PLANE_WATCH_URL`), else the option stored for the plugin in the `pluginConfigs` setting, else the manifest's default, else `http://127.0.0.1:8788`.
 
@@ -148,7 +148,7 @@ The work branch comes from the facts, never from a constant; `issue-state` and `
 
 - **Reporting once.** The first failure since the last recovery, a `waiting` line, a `reconnecting` line or a listener exit, is recorded in `lastError`, logged, and toasted when toasts are on. Further failures are not reported again until the next `connected`, which is toasted once as a recovery.
 - **Restarts.** A listener that exits with a failure is restarted from the stored cursor after the same backoff as the listener's own, reset at `CAUGHT_UP`. A clean exit, code 0, which comes only when its stdin closes or its parent is gone, as when Claude Code closes it at the session's end, is an end: it is not reported and not restarted.
-- **An unread entry.** When the stored entry cannot be read at `session.start`, the failure is logged and kept in `lastError` in memory for `/msw-events`, and nothing is written over the stored entry. A later setting change first runs the start again; if the entry still cannot be read, the change is refused with a message, kept in `lastError` in memory, and no listener is opened, since its cursor and pending lines could not be stored.
+- **An unread entry.** When the stored entry cannot be read at `session.start`, the failure is logged and kept in `lastError` in memory for `/msw-events`, and nothing is written over the stored entry. A setting change made while the start is still running waits for it. A later setting change first runs the start again, and changes that come together share that one run; if the entry still cannot be read, the change is refused with a message, kept in `lastError` in memory, and no listener is opened, since its cursor and pending lines could not be stored.
 - **Stopping.** A `stopped` line is reported once, and the listener is not restarted until a setting changes or the session reloads.
 - **Not starting.** A refused open, a missing `node` or a missing bundle is recorded in `lastError`, and no listener runs.
 
