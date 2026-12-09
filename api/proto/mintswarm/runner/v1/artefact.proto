@@ -251,6 +251,21 @@ enum ArtefactKind {
     (artefact_data) = "mintswarm.runner.v1.RefusalData",
     (artefact_data_only) = true
   ];
+  // A person's feedback, the artefact a human action outputs beside its
+  // approval record: the text and where and by whom it was given.
+  ARTEFACT_KIND_STEER = 25 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.SteerData",
+    (artefact_data_only) = true
+  ];
+  // A review's result: the reviewer's verdict and the findings still open,
+  // which `post_review`, the review loop and the produce stages' `findings`
+  // input read.
+  ARTEFACT_KIND_REVIEW_RESULT = 26 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.ReviewResultData",
+    (artefact_data_only) = true
+  ];
 }
 
 // What a decomposition child becomes when it is filed.
@@ -893,4 +908,72 @@ message RefusalData {
   // Its content: the failing checks' logs, the conflicting files or the
   // review comments.
   string content = 2 [(string_rule) = STRING_RULE_TEXT];
+}
+
+// Where a steer was given.
+enum SteerSource {
+  // Not set; never written.
+  STEER_SOURCE_UNSPECIFIED = 0;
+  // A comment on an issue.
+  STEER_SOURCE_ISSUE_COMMENT = 1;
+  // A comment on a pull request.
+  STEER_SOURCE_PR_COMMENT = 2;
+  // A pull request review.
+  STEER_SOURCE_REVIEW = 3;
+  // A comment in a pull request review.
+  STEER_SOURCE_REVIEW_COMMENT = 4;
+}
+
+// Why an item counts as a steer.
+enum SteerVia {
+  // Not set; never written.
+  STEER_VIA_UNSPECIFIED = 0;
+  // Its author's account is trusted.
+  STEER_VIA_ACCOUNT = 1;
+  // It carries the steer marker.
+  STEER_VIA_MARKER = 2;
+}
+
+// The data of a `steer`: a person's feedback and where, when and by whom it
+// was given.
+message SteerData {
+  // The person's text, possibly spanning lines.
+  string text = 1 [(string_rule) = STRING_RULE_TEXT];
+  // Where the steer was given.
+  SteerSource kind = 2;
+  // The steer's author.
+  string author = 3 [(string_rule) = STRING_RULE_LINE];
+  // When it was given.
+  string time = 4 [(string_rule) = STRING_RULE_LINE];
+  // When it was last edited; left out when it never was.
+  optional string edited_at = 5 [(string_rule) = STRING_RULE_LINE];
+  // Its URL.
+  string url = 6 [(string_rule) = STRING_RULE_LINE];
+  // Why it counts as a steer.
+  SteerVia via = 7;
+}
+
+// A review's verdict.
+enum ReviewVerdict {
+  // Not set; never written.
+  REVIEW_VERDICT_UNSPECIFIED = 0;
+  // The change may go on.
+  REVIEW_VERDICT_PASS = 1;
+  // The change needs changes first.
+  REVIEW_VERDICT_CHANGES_REQUIRED = 2;
+}
+
+// The data of a `review_result`: a review's verdict and the findings still
+// open, each the `Finding` a review round's frontmatter holds. The verdict is
+// the reviewer's, judged against `pipeline.clear`, and is not checked against
+// the findings. The findings list is required and never `null`, and an empty
+// list says no finding is open; the domain reader alone refuses a blank
+// finding id and one given twice.
+message ReviewResultData {
+  option (never_null) = true;
+
+  // The reviewer's verdict.
+  ReviewVerdict verdict = 1;
+  // The findings still open, in the order the review lists them.
+  repeated Finding findings = 2 [(present) = true];
 }
