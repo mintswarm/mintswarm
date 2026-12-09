@@ -68,7 +68,12 @@
 //! the [`SAVER_FIELDS`], and the fields of the message its `artefact_data`
 //! option names, all at the top level, with any other key refused and the
 //! header's `artefact` field accepting only the kind's own name. A kind with
-//! `artefact_without_frontmatter` gets no schema.
+//! `artefact_without_frontmatter` gets no schema. A data-only kind, one with
+//! `artefact_data_only`, has no header: its schema is the message its
+//! `artefact_data` option names alone, a closed object in [`Naming::Serde`]
+//! with no `artefact` key, and generation fails for the option without
+//! `artefact_data` or beside `artefact_without_frontmatter`
+//! ([`Error::DataOnlyOptions`]).
 //!
 //! A data shape is a message carrying the [`DATA_KIND`] option: its schema is
 //! the message alone, a closed object in [`Naming::Serde`], committed as
@@ -117,6 +122,10 @@ const ARTEFACT_DATA: &str = "mintswarm.runner.v1.artefact_data";
 
 /// The full name of the option marking a kind without frontmatter.
 const WITHOUT_FRONTMATTER: &str = "mintswarm.runner.v1.artefact_without_frontmatter";
+
+/// The full name of the option marking a data-only kind, whose document is its
+/// data message alone.
+const DATA_ONLY: &str = "mintswarm.runner.v1.artefact_data_only";
 
 /// The full name of the option marking an unsigned integer field whose values
 /// are positive.
@@ -202,6 +211,12 @@ pub enum Error {
     },
     /// A kind sets both `artefact_data` and `artefact_without_frontmatter`.
     ConflictingOptions {
+        /// The kind's value name.
+        kind: String,
+    },
+    /// A kind sets `artefact_data_only` without `artefact_data`, or together
+    /// with `artefact_without_frontmatter`.
+    DataOnlyOptions {
         /// The kind's value name.
         kind: String,
     },
@@ -314,6 +329,11 @@ impl std::fmt::Display for Error {
                 f,
                 "{kind} sets both artefact_data and artefact_without_frontmatter"
             ),
+            Self::DataOnlyOptions { kind } => write!(
+                f,
+                "{kind} sets artefact_data_only without artefact_data or with \
+                 artefact_without_frontmatter"
+            ),
             Self::PositiveKind { field } => write!(
                 f,
                 "{field} is marked positive but is not a uint32, fixed32, uint64 or fixed64"
@@ -374,14 +394,24 @@ pub struct SchemaFile {
 
 /// The frontmatter schema of every `ArtefactKind` value with frontmatter, in
 /// the order of the values: the header from `StageResult` and the fields of
-/// the message the value's `artefact_data` names.
+/// the message the value's `artefact_data` names, or, for a data-only kind,
+/// that message alone, with no header.
 pub fn frontmatter_schemas() -> Result<Vec<SchemaFile>, Error> {
     let pool = crate::json::pool().map_err(Error::DescriptorsMissing)?;
     frontmatter_schemas_in(pool)
 }
 
-/// [`frontmatter_schemas`] over `pool`.
-fn frontmatter_schemas_in(pool: &DescriptorPool) -> Result<Vec<SchemaFile>, Error> {
+/// [`frontmatter_schemas`] over `pool`: a data-only kind's schema is its data
+/// message alone, a closed object in [`Naming::Serde`] with no header.
+///
+/// # Errors
+///
+/// [`Error::ConflictingOptions`] for a kind with both `artefact_data` and
+/// `artefact_without_frontmatter`, [`Error::DataOnlyOptions`] for a kind with
+/// `artefact_data_only` without `artefact_data` or beside
+/// `artefact_without_frontmatter`, [`Error::DataMessageMissing`] for a data
+/// message the pool lacks, and the walker's errors for the fields.
+pub fn frontmatter_schemas_in(pool: &DescriptorPool) -> Result<Vec<SchemaFile>, Error> {
     let missing = |name: &str| Error::DescriptorsMissing(format!("no descriptor for {name}"));
     let name = StageResult::full_name();
     let header = pool
@@ -396,6 +426,7 @@ fn frontmatter_schemas_in(pool: &DescriptorPool) -> Result<Vec<SchemaFile>, Erro
     let without_option = pool
         .get_extension_by_name(WITHOUT_FRONTMATTER)
         .ok_or_else(|| missing(WITHOUT_FRONTMATTER))?;
+    let data_only_option = pool.get_extension_by_name(DATA_ONLY);
 
     let mut schemas = Vec::new();
     for kind in kinds.values().filter(|value| value.number() != 0) {
@@ -411,6 +442,14 @@ fn frontmatter_schemas_in(pool: &DescriptorPool) -> Result<Vec<SchemaFile>, Erro
             .flatten();
         let without = options.has_extension(&without_option)
             && options.get_extension(&without_option).as_bool() == Some(true);
+        let data_only = data_only_option.as_ref().is_some_and(|option| {
+            options.has_extension(option) && options.get_extension(option).as_bool() == Some(true)
+        });
+        if data_only && (data.is_none() || without) {
+            return Err(Error::DataOnlyOptions {
+                kind: kind.name().to_owned(),
+            });
+        }
         let data = match (data, without) {
             (Some(_), true) => {
                 return Err(Error::ConflictingOptions {
@@ -429,9 +468,15 @@ fn frontmatter_schemas_in(pool: &DescriptorPool) -> Result<Vec<SchemaFile>, Erro
             }
         };
         let serde = serde_name(&kind)?;
+        let text = match data {
+            Some(data) if data_only => {
+                pretty(&walk_message(&data, Naming::Serde, &mut Vec::new())?)?
+            }
+            data => frontmatter_schema(&header, &kind, data.as_ref())?,
+        };
         schemas.push(SchemaFile {
             file_name: format!("{serde}.schema.json"),
-            text: frontmatter_schema(&header, &kind, data.as_ref())?,
+            text,
             kind: serde,
         });
     }

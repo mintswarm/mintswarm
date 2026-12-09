@@ -5,7 +5,10 @@
 //! shapes' generator honours the `multiline`, `present` and `positive` options
 //! and 64-bit integers in serde naming, refuses each option on the wrong field
 //! kind, refuses a `string_rule` beside `multiline` and an unknown
-//! `string_rule`, and refuses an empty or repeated `data_kind`.
+//! `string_rule`, and refuses an empty or repeated `data_kind`. The
+//! frontmatter generator writes a data-only kind's schema as its data message
+//! alone, and refuses the data-only option without `artefact_data` or beside
+//! `artefact_without_frontmatter`.
 
 #![cfg(test)]
 
@@ -916,4 +919,179 @@ fn a_uint64_field_is_refused_in_proto_json() {
         schema::message_schema(&descriptor),
         Err(Error::UnsupportedKind { kind: "uint64", .. })
     ));
+}
+
+/// The numbers of the `artefact_data`, `artefact_without_frontmatter` and
+/// `artefact_data_only` enum value options.
+const ARTEFACT_DATA_OPTION: u32 = 50101;
+const WITHOUT_FRONTMATTER_OPTION: u32 = 50102;
+const DATA_ONLY_OPTION: u32 = 50103;
+
+/// The options of one hand-made `ArtefactKind` value.
+#[derive(Clone, Copy)]
+struct KindOptions {
+    data: Option<&'static str>,
+    without_frontmatter: bool,
+    data_only: bool,
+}
+
+/// A pool of its own holding `descriptor.proto` and a stand-in
+/// `mintswarm.runner.v1` package: the three kind options, a `StageResult`
+/// header with `artefact`, `outputs` and `round`, a `Data` message with a
+/// `line` and an `items` field, and an `ArtefactKind` whose values `ONE`,
+/// `TWO`, … carry `kinds`' options, encoded by hand because `prost_types`
+/// options drop extensions.
+fn kinds_pool(kinds: &[KindOptions]) -> DescriptorPool {
+    use prost::encoding::{WireType, encode_key, encode_varint};
+    let crate_pool = mintswarm_proto::descriptor_pool().expect("the crate's pool decodes");
+    let descriptor = crate_pool
+        .get_file_by_name("google/protobuf/descriptor.proto")
+        .expect("the crate's pool holds descriptor.proto");
+    let extension = |name: &str, number: i32, kind: Type| FieldDescriptorProto {
+        extendee: Some(".google.protobuf.EnumValueOptions".to_owned()),
+        ..numbered(name, number, kind, None)
+    };
+    let mut items = numbered("items", 2, Type::String, None);
+    items.label = Some(Label::Repeated.into());
+    let file = FileDescriptorProto {
+        name: Some("test/v1/kinds.proto".to_owned()),
+        package: Some("mintswarm.runner.v1".to_owned()),
+        syntax: Some("proto3".to_owned()),
+        dependency: vec!["google/protobuf/descriptor.proto".to_owned()],
+        extension: vec![
+            extension("artefact_data", 50101, Type::String),
+            extension("artefact_without_frontmatter", 50102, Type::Bool),
+            extension("artefact_data_only", 50103, Type::Bool),
+        ],
+        message_type: vec![
+            message(
+                "StageResult",
+                vec![
+                    numbered(
+                        "artefact",
+                        1,
+                        Type::Enum,
+                        Some(".mintswarm.runner.v1.ArtefactKind"),
+                    ),
+                    numbered("outputs", 2, Type::String, None),
+                    numbered("round", 3, Type::Uint32, None),
+                ],
+                &[],
+            ),
+            message(
+                "Data",
+                vec![numbered("line", 1, Type::String, None), items],
+                &[],
+            ),
+        ],
+        ..FileDescriptorProto::default()
+    };
+    let value = |name: &str, number: i32| {
+        prost::Message::encode_to_vec(&EnumValueDescriptorProto {
+            name: Some(name.to_owned()),
+            number: Some(number),
+            ..EnumValueDescriptorProto::default()
+        })
+    };
+    let mut kind_enum = prost::Message::encode_to_vec(&EnumDescriptorProto {
+        name: Some("ArtefactKind".to_owned()),
+        ..EnumDescriptorProto::default()
+    });
+    append_message(&mut kind_enum, 2, &value("ARTEFACT_KIND_UNSPECIFIED", 0));
+    let names = ["ONE", "TWO", "THREE"];
+    for (index, (options, name)) in kinds.iter().zip(names).enumerate() {
+        let mut encoded = Vec::new();
+        if let Some(data) = options.data {
+            encode_key(
+                ARTEFACT_DATA_OPTION,
+                WireType::LengthDelimited,
+                &mut encoded,
+            );
+            encode_varint(data.len() as u64, &mut encoded);
+            encoded.extend_from_slice(data.as_bytes());
+        }
+        for (set, number) in [
+            (options.without_frontmatter, WITHOUT_FRONTMATTER_OPTION),
+            (options.data_only, DATA_ONLY_OPTION),
+        ] {
+            if set {
+                encode_key(number, WireType::Varint, &mut encoded);
+                encode_varint(1, &mut encoded);
+            }
+        }
+        let number = i32::try_from(index + 1).expect("a small number");
+        let mut bytes = value(&format!("ARTEFACT_KIND_{name}"), number);
+        if !encoded.is_empty() {
+            append_message(&mut bytes, 3, &encoded);
+        }
+        append_message(&mut kind_enum, 2, &bytes);
+    }
+    let mut bytes = prost::Message::encode_to_vec(&file);
+    append_message(&mut bytes, 5, &kind_enum);
+    let mut pool = DescriptorPool::new();
+    pool.add_file_descriptor_proto(descriptor.file_descriptor_proto().clone())
+        .expect("descriptor.proto builds");
+    pool.decode_file_descriptor_proto(bytes.as_slice())
+        .expect("the test file builds");
+    pool
+}
+
+/// The options of a kind with the data message `Data`, data-only or not.
+const fn with_data(data_only: bool) -> KindOptions {
+    KindOptions {
+        data: Some("mintswarm.runner.v1.Data"),
+        without_frontmatter: false,
+        data_only,
+    }
+}
+
+#[test]
+fn a_data_only_kind_schema_is_its_data_message_alone() {
+    let pool = kinds_pool(&[with_data(true), with_data(false)]);
+    let files = schema::frontmatter_schemas_in(&pool).expect("the schemas generate");
+    let names: Vec<&str> = files.iter().map(|file| file.file_name.as_str()).collect();
+    assert_eq!(names, ["one.schema.json", "two.schema.json"]);
+    let one: Value = serde_json::from_str(&files[0].text).expect("the schema is JSON");
+    let keys: BTreeSet<&str> = one["properties"]
+        .as_object()
+        .expect("properties")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, BTreeSet::from(["items", "line"]));
+    assert_eq!(one["required"], serde_json::json!(["line"]));
+    assert_eq!(one["additionalProperties"], false);
+    let two: Value = serde_json::from_str(&files[1].text).expect("the schema is JSON");
+    assert_eq!(
+        two["properties"]["artefact"],
+        serde_json::json!({ "type": "string", "enum": ["two"] })
+    );
+    assert!(two["properties"].get("line").is_some());
+}
+
+#[test]
+fn the_data_only_option_without_data_or_without_frontmatter_is_refused() {
+    let refused = [
+        KindOptions {
+            data: None,
+            without_frontmatter: false,
+            data_only: true,
+        },
+        KindOptions {
+            data: None,
+            without_frontmatter: true,
+            data_only: true,
+        },
+        KindOptions {
+            without_frontmatter: true,
+            ..with_data(true)
+        },
+    ];
+    for options in refused {
+        let pool = kinds_pool(&[with_data(false), options]);
+        assert!(matches!(
+            schema::frontmatter_schemas_in(&pool),
+            Err(Error::DataOnlyOptions { kind }) if kind == "ARTEFACT_KIND_TWO"
+        ));
+    }
 }

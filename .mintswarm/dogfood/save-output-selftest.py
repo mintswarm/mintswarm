@@ -133,6 +133,12 @@ DOCUMENT = FRONTMATTER + "# Review round 1: An issue\n\nPass, no findings.\n\n##
 REPLY = "Review done.\n\n````markdown\n" + DOCUMENT + "````\n"
 SUMMARY = "The review is complete: no findings, verdict pass."
 MSW_RESULT_FENCE = "```yaml\nmsw-result:\n  status: complete\n  artefact: review\n```\n"
+# The kinds a stage may return, the artefact kinds that are not data-only, as the refusal of a
+# data-only kind lists them.
+STAGE_KINDS = (
+    "analysis | design | plan | decomposition | assessment | handoff | address | gates | review"
+    " | landing | decision | merge_triage | external_triage"
+)
 
 
 def load(path, name):
@@ -497,6 +503,7 @@ class SaveOutput(Harness):
             ("rule 5", broken(REPLY, 'reason: ""\n', 'reason: ""\nextra: 1\n'), "line 4"),
             ("rule 5", broken(REPLY, "questions: []", "questions: [}"), "line 4"),
             ("rule 5", broken(REPLY, "artefact: review", "artefact: summary"), "line 4"),
+            ("rule 5", broken(REPLY, "artefact: review", "artefact: result"), STAGE_KINDS),
             ("rule 6", REPLY + "\n" + MSW_RESULT_FENCE, "`msw-result` block"),
             ("rule 6", REPLY + "\nAnd again:\n\n" + REPLY, "2 document blocks"),
             ("rule 7", "```text\n" + REPLY + "```\n", "inside the code fence opened on line 1"),
