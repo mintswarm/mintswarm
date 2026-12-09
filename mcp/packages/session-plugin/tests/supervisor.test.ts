@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Entry } from "../hooks/api";
+import { statusText } from "../hooks/command";
 import { emptyEntry, readEntry } from "../hooks/entry";
 import { RESUBMIT_NOTE } from "../hooks/render";
 import {
@@ -252,13 +253,17 @@ describe("a session gone", () => {
       }
       return submit(text);
     };
-    const { stored } = await begun({ host, stored: { prompts: true } });
+    const { supervisor, stored } = await begun({ host, stored: { prompts: true } });
     host.child().line(caughtUp);
     host.child().line({ event: maintainerComment({ id: "a" }) });
     await host.advance(BATCH_MS);
     expect(host.submissions).toHaveLength(1);
     expect(stored().pending).toEqual([{ id: "a", text: expect.any(String) as string }]);
     expect(stored().lastError).toBeUndefined();
+    expect(supervisor.report().suspended).toContain(unbound);
+    expect(statusText(supervisor.report())).toContain(
+      `- prompt delivery: suspended until the next session start: ${unbound}`,
+    );
     let released = false;
     void Promise.all(host.held).then(() => {
       released = true;
@@ -287,6 +292,29 @@ describe("a session gone", () => {
     expect(host.submissions).toHaveLength(2);
     expect(host.submissions[1]).not.toContain(RESUBMIT_NOTE);
     expect(stored().pending).toEqual([]);
+    expect(next.report().suspended).toBeUndefined();
+    expect(statusText(next.report())).not.toContain("prompt delivery");
+  });
+
+  it("shows no suspension once a session start rebinds the session", async () => {
+    const host = new FakeHost();
+    const submit = host.submit.bind(host);
+    let throws = true;
+    host.submit = (text) => {
+      if (throws) {
+        return Promise.reject(new Error(unbound));
+      }
+      return submit(text);
+    };
+    const { supervisor } = await begun({ host, stored: { prompts: true } });
+    host.child().line(caughtUp);
+    host.child().line({ event: maintainerComment({ id: "a" }) });
+    await host.advance(BATCH_MS);
+    await flush();
+    expect(supervisor.report().suspended).toContain(unbound);
+    throws = false;
+    await supervisor.rekey("s1");
+    expect(supervisor.report().suspended).toBeUndefined();
   });
 
   it("schedules no batch after the session's end", async () => {
@@ -546,6 +574,34 @@ describe("an entry that cannot be read", () => {
     expect(supervisor.report().entry.lastError).toContain("store locked");
     expect(host.logs.some((line) => line.includes("store locked"))).toBe(true);
     expect(supervisor.report().status).toBe("not running");
+  });
+
+  it("refuses a setting change while the entry still cannot be read, storing nothing and opening no listener", async () => {
+    const host = new FakeHost();
+    host.storeGet = () => Promise.reject(new Error("store locked"));
+    const { supervisor } = await begun({ host });
+    const answer = await supervisor.set("prompts", true);
+    await supervisor.settled();
+    expect(answer).toContain("cannot be read");
+    expect(answer).toContain("store locked");
+    expect(supervisor.report().entry.lastError).toContain("cannot be read");
+    expect(supervisor.report().entry.prompts).not.toBe(true);
+    expect(host.children).toEqual([]);
+    expect(host.store.size).toBe(0);
+  });
+
+  it("makes the change when the read succeeds on the retry", async () => {
+    const host = new FakeHost();
+    const get = host.storeGet.bind(host);
+    let locked = true;
+    host.storeGet = (key) => (locked ? Promise.reject(new Error("store locked")) : get(key));
+    const { supervisor, stored } = await begun({ host });
+    locked = false;
+    const answer = await supervisor.set("prompts", true);
+    await supervisor.settled();
+    expect(answer).toBeUndefined();
+    expect(stored().prompts).toBe(true);
+    expect(host.children).toHaveLength(1);
   });
 });
 

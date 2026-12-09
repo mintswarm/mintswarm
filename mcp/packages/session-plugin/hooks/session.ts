@@ -216,8 +216,8 @@ async function run($: Engine, e: CommandEvent): Promise<string> {
     if (!fromPerson(e.origin)) {
       return refusal(e.origin);
     }
-    await current.set(request.setting, request.on);
-    return changed(request.setting, request.on);
+    const refused = await current.set(request.setting, request.on);
+    return refused ?? changed(request.setting, request.on);
   }
   return statusText(current.report());
 }

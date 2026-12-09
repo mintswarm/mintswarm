@@ -133,6 +133,9 @@ export function statusText(report: Report): string {
     `- cursor: ${report.cursorAgeMs === undefined ? "none (the listener starts at the head)" : `stored ${age(report.cursorAgeMs)} ago`}`,
     `- pending prompt lines: ${String(entry.pending.length)}${submitting > 0 ? ` (${String(submitting)} being submitted)` : ""}`,
     `- last error: ${entry.lastError ?? "none"}`,
+    ...(report.suspended === undefined
+      ? []
+      : [`- prompt delivery: suspended until the next session start: ${report.suspended}`]),
     `- runner: ${runnerText(report.runner, report.runnerAgeMs)}`,
   ].join("\n");
 }

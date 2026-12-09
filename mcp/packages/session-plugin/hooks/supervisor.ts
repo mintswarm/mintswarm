@@ -92,6 +92,8 @@ export interface Report {
   readonly runner?: RunnerState;
   /** The age of that line in milliseconds, when one came. */
   readonly runnerAgeMs?: number;
+  /** Why prompt delivery waits for the next session start, when a submission threw. */
+  readonly suspended?: string;
 }
 
 /** The delay before retry `attempt`: 1, 2, 4 seconds and so on, up to 30, with a quarter jitter. */
@@ -177,6 +179,11 @@ export class Supervisor {
    * scheduled and the pending lines wait for the next session start.
    */
   private gone = false;
+  /**
+   * The message of the submission that threw and set `gone`, for the status only: it is kept in
+   * memory, never stored, so the next session does not report it.
+   */
+  private suspended: string | undefined;
   /** Whether the stored entry was read; until it is, nothing is written over it. */
   private loaded = false;
   private failing = false;
@@ -264,11 +271,22 @@ export class Supervisor {
       ...(runner === undefined
         ? {}
         : { runner: runner.state, runnerAgeMs: this.host.now() - runner.at }),
+      ...(this.suspended === undefined ? {} : { suspended: this.suspended }),
     };
   }
 
-  /** Changes one setting, starting the listener at the head or stopping it as the change says. */
-  async set(setting: Setting, on: boolean): Promise<void> {
+  /**
+   * Changes one setting, starting the listener at the head or stopping it as the change says.
+   * When the stored entry was never read, the start is tried again first; if the entry still
+   * cannot be read, the change is refused, since neither it nor the listener's cursor and pending
+   * lines could be stored, and the refusal is returned and kept in the in-memory `lastError`.
+   */
+  async set(setting: Setting, on: boolean): Promise<string | undefined> {
+    if (!this.loaded && !(await this.retryStart())) {
+      const message = `the session's stored entry cannot be read, so ${setting} ${on ? "on" : "off"} was not made: ${this.entry.lastError ?? "unknown failure"}`;
+      this.record(message);
+      return `mintswarm: ${message}`;
+    }
     const change = setSetting(this.entry, setting, on, this.host.now());
     this.entry = change.entry;
     this.line = { ...this.line, entry: this.entry };
@@ -284,6 +302,13 @@ export class Supervisor {
     } else if (setting === "prompts" && on && this.entry.pending.length > 0) {
       this.scheduleBatch();
     }
+    return undefined;
+  }
+
+  /** Runs the start again after the stored entry could not be read; true once it was read. */
+  private async retryStart(): Promise<boolean> {
+    await this.begin();
+    return this.loaded;
   }
 
   /**
@@ -305,6 +330,7 @@ export class Supervisor {
    */
   async rekey(session: string): Promise<void> {
     this.gone = false;
+    this.suspended = undefined;
     const next = `${SESSION_PREFIX}${session}`;
     if (next !== this.key && !this.loaded) {
       this.key = next;
@@ -718,6 +744,7 @@ export class Supervisor {
     } catch (error) {
       this.submitting = false;
       this.gone = true;
+      this.suspended = messageOf(error);
       this.host.log(
         `a prompt could not be submitted (${messageOf(error)}); its lines wait for the next session start`,
       );

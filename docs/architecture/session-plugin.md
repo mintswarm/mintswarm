@@ -103,6 +103,7 @@ Each listener line gives one new entry, written in one store write, in order beh
 - the cursor's age;
 - the pending lines, and how many are being submitted;
 - `lastError`;
+- while a thrown submission holds prompt delivery, a line saying it is suspended until the next session start, with the submission's message, kept in memory only;
 - the runner's state from the listener's last `runner` line, as its version and its plane connection, and after a later `waiting` line that state with `no project facts:` and the line's message, each with the latest line's age, or `no runner line yet`.
 
 ## Rules
@@ -136,7 +137,7 @@ The work branch comes from the facts, never from a constant; `issue-state` and `
 
 - **Batching.** A prompt line goes into `pending`. The batch is submitted 2 s after the last line arrives, and at most 10 s after the first. The lines are marked `submitting` in the store before `$.prompt.submit`.
 - **The answer.** A delivered line leaves `pending`. A refused one stays, and after its second refusal it leaves `pending` with a report in `lastError` and the log.
-- **A session gone.** A submission that throws, as when no session is bound any more, is not a refusal: its lines stay in `pending` without a mark or a refusal, the hold ends, and no batch is scheduled until a session starts again, which submits them. The session's end stops batches the same way.
+- **A session gone.** A submission that throws, as when no session is bound any more, is not a refusal: its lines stay in `pending` without a mark or a refusal, the hold ends, and no batch is scheduled until a session starts again, which submits them. Until then `/msw-events` shows the delivery as suspended, with the submission's message; that line is kept in memory and never stored, so the next session does not report it. The session's end stops batches the same way.
 - **Headless sessions.** While a batch waits or a submission is in flight, the module holds the session open with `$.session.waitUntil`, so a `-p` run does not exit before its prompts are submitted.
 - **After a restart.** At `session.start` every pending line is submitted before the listener opens; lines that were `submitting` go under a note that they may repeat an earlier prompt.
 - **Duplicates.** An event whose id is in `recent` is passed over, so an event replayed across a restart gives one toast or prompt.
@@ -147,7 +148,7 @@ The work branch comes from the facts, never from a constant; `issue-state` and `
 
 - **Reporting once.** The first failure since the last recovery, a `waiting` line, a `reconnecting` line or a listener exit, is recorded in `lastError`, logged, and toasted when toasts are on. Further failures are not reported again until the next `connected`, which is toasted once as a recovery.
 - **Restarts.** A listener that exits with a failure is restarted from the stored cursor after the same backoff as the listener's own, reset at `CAUGHT_UP`. A clean exit, code 0, which comes only when its stdin closes or its parent is gone, as when Claude Code closes it at the session's end, is an end: it is not reported and not restarted.
-- **An unread entry.** When the stored entry cannot be read at `session.start`, the failure is logged and kept in `lastError` in memory for `/msw-events`, and nothing is written over the stored entry.
+- **An unread entry.** When the stored entry cannot be read at `session.start`, the failure is logged and kept in `lastError` in memory for `/msw-events`, and nothing is written over the stored entry. A later setting change first runs the start again; if the entry still cannot be read, the change is refused with a message, kept in `lastError` in memory, and no listener is opened, since its cursor and pending lines could not be stored.
 - **Stopping.** A `stopped` line is reported once, and the listener is not restarted until a setting changes or the session reloads.
 - **Not starting.** A refused open, a missing `node` or a missing bundle is recorded in `lastError`, and no listener runs.
 
