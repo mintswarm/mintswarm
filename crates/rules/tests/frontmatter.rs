@@ -17,7 +17,8 @@
 //! with and without tickets, partial and not, and the exact forms of a `plan_data`, an
 //! `analysis_data` and a `decomposition_data`, each full and with every list empty, with their
 //! absent optional keys as `None.` paragraphs, a backtick and a line break in an inert string
-//! made `'` and a space, and a `|` escaped only inside a related table cell.
+//! made `'` and a space, and a `|` escaped only inside a related table cell, and the exact forms
+//! of a `glossary_changes` with an entry and a removal, with a multi-line definition and empty.
 
 use mintswarm_domain::records::LayerStatus;
 use mintswarm_domain::{ArtefactKind, FrontmatterError, QuestionViolation};
@@ -1763,5 +1764,37 @@ fn ticket_refs_render_each_ticket_and_partial() {
             json!({ "tickets": [], "partial": false }),
         ),
         "**Tickets:** None.\n\n**Partial:** no\n"
+    );
+}
+
+#[test]
+fn a_glossary_changes_renders_its_entries_and_removals() {
+    assert_eq!(
+        data_form(ArtefactKind::GlossaryChanges, glossary_json()),
+        format!("{GLOSSARY_FORM}\n")
+    );
+}
+
+#[test]
+fn a_glossary_changes_with_a_multi_line_definition_renders_it_on_one_line() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::GlossaryChanges,
+            json!({
+                "terms": [{ "term": "keeper", "definition": "The App that lands.\nIt merges.", "kind": "project" }],
+            }),
+        ),
+        "**Glossary:**\n\n- adds or replaces keeper: The App that lands. It merges.\n"
+    );
+}
+
+#[test]
+fn an_empty_glossary_changes_renders_none() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::GlossaryChanges,
+            json!({ "terms": [], "remove": [] }),
+        ),
+        "**Glossary:** None.\n"
     );
 }
