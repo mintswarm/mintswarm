@@ -56,6 +56,9 @@ const BASH_FUNC_PREFIX: &str = "BASH_FUNC_";
 const CHECK_ARGS: &str =
     "check --glossary .mintswarm/glossary.yaml --glossary .mintswarm/glossary --root .";
 
+/// The binary the glossary job's download step verified, which its check step must run.
+const DOWNLOADED_BIN: &str = "${{ steps.download.outputs.bin }}";
+
 /// The condition of every glossary step after the branch step.
 const GLOSSARY_RUN: &str = "steps.branch.outputs.run == 'true'";
 
@@ -370,11 +373,20 @@ fn glossary_rules(text: &str, doc: &Yaml, problems: &mut Vec<String>) {
             if !script.contains("$RELEASES/$RELEASE_TAG/") {
                 problem("the download step does not fetch from $RELEASES/$RELEASE_TAG/".into());
             }
+            if !script.contains("bin=") || !script.contains(">>\"$GITHUB_OUTPUT\"") {
+                problem("the download step does not write its binary as the output bin".into());
+            }
+            if steps[check]["env"]["BIN"].as_str() != Some(DOWNLOADED_BIN) {
+                problem(format!(
+                    "the check step does not take BIN from `{DOWNLOADED_BIN}`"
+                ));
+            }
+            let wanted = format!("\"$BIN\" {CHECK_ARGS}");
             if !steps[check]["run"]
                 .as_str()
-                .is_some_and(|run| run.contains(CHECK_ARGS))
+                .is_some_and(|run| run.contains(&wanted))
             {
-                problem(format!("the check step does not run `{CHECK_ARGS}`"));
+                problem(format!("the check step does not run `{wanted}`"));
             }
         }
         _ => problem(
@@ -790,6 +802,28 @@ mod tests {
         assert_named(
             &found(GATES_FIXTURE, &glossary, REFERENCE_FIXTURE),
             &[GLOSSARY, "path check", "README.md", "exits 0"],
+        );
+    }
+
+    #[test]
+    fn check_refuses_a_check_step_that_runs_a_binary_from_path() {
+        let glossary = edit(
+            GLOSSARY_FIXTURE,
+            "\"$BIN\" check",
+            "mintswarm-glossary check",
+        );
+        assert_named(
+            &found(GATES_FIXTURE, &glossary, REFERENCE_FIXTURE),
+            &[GLOSSARY, "check step", "\"$BIN\" check"],
+        );
+        let glossary = edit(
+            GLOSSARY_FIXTURE,
+            "        env:\n          BIN: ${{ steps.download.outputs.bin }}\n",
+            "",
+        );
+        assert_named(
+            &found(GATES_FIXTURE, &glossary, REFERENCE_FIXTURE),
+            &[GLOSSARY, "check step", "BIN", DOWNLOADED_BIN],
         );
     }
 
