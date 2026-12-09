@@ -7,9 +7,13 @@
 //!
 //! # Contract
 //!
-//! Every line ends with LF. Every string from the data is [`inert`] text, with two exceptions: the
-//! strings of a `questions` and an `assumptions` are carried as their bullets carry them, and a
-//! gate's output in a `gate_report` is written as cleaned lines inside a fenced `text` block.
+//! Every line ends with LF. Every string from the data is [`inert`] text, with these exceptions:
+//!
+//! - the strings of a `questions` and an `assumptions` are carried as their bullets carry them;
+//! - a gate's output in a `gate_report` is written as cleaned lines inside a fenced `text` block;
+//! - a `verdict`'s envelope strings are carried as [`envelope::lines`] carries them, and its
+//!   revision, an `approval_record`'s subject and an `approval_package`'s digests are code spans;
+//! - an `approval_package`'s text is written unchanged.
 //!
 //! A `result`:
 //!
@@ -71,26 +75,76 @@
 //!   tabs and loses `\r` and every other character [`is_removed`] names, and the fence is one
 //!   backtick longer than the cleaned output's longest backtick run, at least three.
 //!
+//! A `verdict` is its envelope's lines, as [`envelope::lines`] writes them for the packages and
+//! the landing comments, followed by its revision as a code span:
+//!
+//! ```text
+//! - **Confidence:** `<band name> · <confidence>`, <reason>
+//! - **Hard triggers:** <every listed trigger in code spans, or none>
+//! - **Doubt:** <statement>; if wrong: <consequence>; resolved by: <resolution>
+//! - **Revision:** `<revision>`
+//! ```
+//!
+//! An `approval_record` is one paragraph per field; every string from the data but the subject is
+//! [`inert`] text, and the subject is a code span:
+//!
+//! ```text
+//! **Action:** <call path>
+//!
+//! **Outcome:** <outcome>
+//!
+//! **Person:** <person>
+//!
+//! **Mode:** <mode>
+//!
+//! **Threshold:** <min confidence>
+//!
+//! **Subject:** `<subject>`
+//! ```
+//!
+//! - the mode is its name as the records write it, such as `dangerously-auto`;
+//! - the threshold paragraph is there only when the record has one.
+//!
+//! An `approval_package` is its text, then the digests it binds, each kind [`inert`] text and each
+//! digest a code span:
+//!
+//! ```text
+//! <text>
+//!
+//! **Binds:**
+//!
+//! - <kind> `<sha256>`
+//! ```
+//!
+//! - the text is written unchanged, with a final LF added when it has none;
+//! - there is one bullet per binding, in the order the package lists them;
+//! - with no bindings, the last paragraph is `**Binds:** None.`.
+//!
+//! The package text is the one string a form writes unchanged: code (`build_package`) is its only
+//! writer, so it is markdown fixed in code, and text an agent produced must never reach
+//! this kind.
+//!
 //! # Errors
 //!
 //! The form of a `questions` or an `assumptions` fails as [`RenderError::Question`] for the first
 //! question that breaks a bullet rule, as [`questions`] lists them, for example an id that is not
-//! `q<n>` for the n-th item; a `result`, an `access_request` and a `gate_report` always render.
+//! `q<n>` for the n-th item; a `result`, an `access_request`, a `gate_report`, a `verdict`, an
+//! `approval_record` and an `approval_package` always render.
 
 use mintswarm_domain::{
-    AccessRequestData, DataFrontmatter, GateReportData, GateReportStatus, GateReportVerdict,
-    ResultData, ResultStatus,
+    AccessRequestData, ApprovalPackageData, ApprovalRecordData, DataFrontmatter, GateReportData,
+    GateReportStatus, GateReportVerdict, ResultData, ResultStatus, VerdictData,
 };
 
-use super::{RenderError, questions};
-use crate::render::{fence_len, inert, is_removed};
+use super::{RenderError, envelope, questions};
+use crate::render::{fence_len, inert, is_removed, span};
 
 /// The canonical human form of `data`, as the contract above writes it.
 ///
 /// # Errors
 ///
 /// [`RenderError::Question`] for the first question of a `questions` or an `assumptions` that
-/// breaks a bullet rule.
+/// breaks a bullet rule; the other kinds always render.
 pub fn render(data: &DataFrontmatter) -> Result<String, RenderError> {
     match data {
         DataFrontmatter::Result(result) => Ok(result_form(result)),
@@ -98,7 +152,51 @@ pub fn render(data: &DataFrontmatter) -> Result<String, RenderError> {
         DataFrontmatter::Assumptions(data) => questions::bullets(&data.assumptions),
         DataFrontmatter::AccessRequest(data) => Ok(access_request_form(data)),
         DataFrontmatter::GateReport(data) => Ok(gate_report_form(data)),
+        DataFrontmatter::Verdict(verdict) => Ok(verdict_form(verdict)),
+        DataFrontmatter::ApprovalRecord(record) => Ok(record_form(record)),
+        DataFrontmatter::ApprovalPackage(package) => Ok(package_form(package)),
     }
+}
+
+/// The form of a `verdict`.
+fn verdict_form(verdict: &VerdictData) -> String {
+    let mut out = envelope::lines(&verdict.envelope);
+    out.push_str(&format!("- **Revision:** {}\n", span(&verdict.revision)));
+    out
+}
+
+/// The form of an `approval_record`.
+fn record_form(record: &ApprovalRecordData) -> String {
+    let mut out = format!("**Action:** {}\n\n", inert(&record.call_path));
+    out.push_str(&format!("**Outcome:** {}\n\n", inert(&record.outcome)));
+    out.push_str(&format!("**Person:** {}\n\n", inert(&record.person)));
+    out.push_str(&format!("**Mode:** {}\n\n", record.mode.name()));
+    if let Some(threshold) = record.min_confidence {
+        out.push_str(&format!("**Threshold:** {threshold}\n\n"));
+    }
+    out.push_str(&format!("**Subject:** {}\n", span(&record.subject)));
+    out
+}
+
+/// The form of an `approval_package`.
+fn package_form(package: &ApprovalPackageData) -> String {
+    let mut out = package.text.clone();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if package.bindings.is_empty() {
+        out.push_str("\n**Binds:** None.\n");
+        return out;
+    }
+    out.push_str("\n**Binds:**\n\n");
+    for binding in &package.bindings {
+        out.push_str(&format!(
+            "- {} {}\n",
+            inert(&binding.kind),
+            span(&binding.sha256)
+        ));
+    }
+    out
 }
 
 /// The form of a `result`.

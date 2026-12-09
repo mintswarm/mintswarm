@@ -1,0 +1,41 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "call_path": {
+      "pattern": "^[^\\n]+$",
+      "type": "string"
+    },
+    "min_confidence": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "mode": {
+      "pattern": "^[^\\n]+$",
+      "type": "string"
+    },
+    "outcome": {
+      "pattern": "^[^\\n]+$",
+      "type": "string"
+    },
+    "person": {
+      "pattern": "^[^\\n]+$",
+      "type": "string"
+    },
+    "subject": {
+      "pattern": "^[^\\n]+$",
+      "type": "string"
+    }
+  },
+  "required": [
+    "call_path",
+    "mode",
+    "outcome",
+    "person",
+    "subject"
+  ],
+  "type": "object"
+}

@@ -127,8 +127,9 @@ mod tests {
     use super::ArtefactKind;
 
     /// The frontmatter's `artefact` values, `decision`, and the data-only `result`, `questions`,
-    /// `assumptions`, `access_request` and `gate_report`.
-    const NAMES: [&str; 18] = [
+    /// `assumptions`, `access_request`, `gate_report`, `verdict`, `approval_record` and
+    /// `approval_package`.
+    const NAMES: [&str; 21] = [
         "analysis",
         "design",
         "plan",
@@ -147,6 +148,9 @@ mod tests {
         "assumptions",
         "access_request",
         "gate_report",
+        "verdict",
+        "approval_record",
+        "approval_package",
     ];
 
     #[test]

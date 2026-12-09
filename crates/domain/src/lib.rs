@@ -5,6 +5,7 @@ pub mod access_request;
 pub mod action_result;
 pub mod analysis;
 pub mod approval;
+pub mod approval_data;
 pub mod artefact;
 pub mod assessment;
 pub mod auth;
@@ -57,8 +58,9 @@ pub mod work;
 pub use access_request::AccessRequestData;
 pub use action_result::{ResultArtefact, ResultData, ResultStatus};
 pub use analysis::{AnalysisData, AnalysisSplit, SplitReason};
+pub use approval_data::{ApprovalBinding, ApprovalPackageData, ApprovalRecordData};
 pub use artefact::ArtefactKind;
-pub use assessment::{AssessmentData, AssessmentEnvelope, LandingData};
+pub use assessment::{AssessmentData, AssessmentEnvelope, LandingData, VerdictData};
 pub use decomposition::{ChildKind, DecompositionChild, DecompositionData};
 pub use design::DesignData;
 pub use frontmatter::{

@@ -603,7 +603,7 @@ fn a_binding_list_is_refused_by_error_class() {
     let main = format!("plan {} 4", sha_of('1'));
     let with = |line: String| block(&[main.clone(), line]);
     assert!(matches!(
-        with(format!("verdict {} 5", sha_of('2'))),
+        with(format!("summary {} 5", sha_of('2'))),
         Err(BindingsError::UnknownKind { .. })
     ));
     for sha in [
