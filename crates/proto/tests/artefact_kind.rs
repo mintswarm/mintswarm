@@ -222,6 +222,9 @@ fn is_data_only_is_the_proto_option() {
         ArtefactKind::Verdict,
         ArtefactKind::ApprovalRecord,
         ArtefactKind::ApprovalPackage,
+        ArtefactKind::Candidate,
+        ArtefactKind::PrRef,
+        ArtefactKind::Refusal,
     ] {
         assert!(kind.is_data_only(), "{kind:?}");
         assert!(kind.is_evidence(), "{kind:?}");

@@ -230,6 +230,27 @@ enum ArtefactKind {
     (artefact_data) = "mintswarm.runner.v1.ApprovalPackageData",
     (artefact_data_only) = true
   ];
+  // The landing candidate `landing_floor` outputs: what may merge, fixed by
+  // the pull request, its head and base, the diff and its digest, and the
+  // plan revision.
+  ARTEFACT_KIND_CANDIDATE = 22 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.CandidateData",
+    (artefact_data_only) = true
+  ];
+  // A reference to an opened pull request: its repository, number and head
+  // branch, and the run that opened it.
+  ARTEFACT_KIND_PR_REF = 23 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.PrRefData",
+    (artefact_data_only) = true
+  ];
+  // Why a pull request could not land: the refusal's kind and its content.
+  ARTEFACT_KIND_REFUSAL = 24 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.RefusalData",
+    (artefact_data_only) = true
+  ];
 }
 
 // What a decomposition child becomes when it is filed.
@@ -819,4 +840,57 @@ message ApprovalPackageData {
   string text = 1 [(string_rule) = STRING_RULE_TEXT];
   // The digests the package binds, in order.
   repeated ApprovalBinding bindings = 2;
+}
+
+// The data of a `candidate`, the landing candidate `landing_floor` outputs:
+// what may merge. The digest is not checked against the diff here;
+// `landing_floor` computes it.
+message CandidateData {
+  // The pull request's number.
+  uint64 pr = 1 [(positive) = true];
+  // The head commit.
+  string head = 2 [(string_rule) = STRING_RULE_LINE];
+  // The base commit.
+  string base = 3 [(string_rule) = STRING_RULE_LINE];
+  // The diff from the base to the head, spanning lines.
+  string diff = 4 [(string_rule) = STRING_RULE_TEXT];
+  // The sha256 of the diff.
+  string diff_sha256 = 5 [(string_rule) = STRING_RULE_LINE];
+  // The sha256 of the plan revision the change implements.
+  string plan_sha256 = 6 [(string_rule) = STRING_RULE_LINE];
+}
+
+// The data of a `pr_ref`: a reference to an opened pull request and the run
+// that opened it.
+message PrRefData {
+  // The repository, as `owner/repo`.
+  string repository = 1 [(string_rule) = STRING_RULE_LINE];
+  // The pull request's number.
+  uint64 number = 2 [(positive) = true];
+  // The head branch.
+  string head = 3 [(string_rule) = STRING_RULE_LINE];
+  // The opening run: the pipeline run that opened the pull request.
+  string run = 4 [(string_rule) = STRING_RULE_LINE];
+}
+
+// Why a pull request could not land.
+enum RefusalKind {
+  // Not set; never written.
+  REFUSAL_KIND_UNSPECIFIED = 0;
+  // A required check failed.
+  REFUSAL_KIND_CHECKS_FAILED = 1;
+  // The head conflicts with the base.
+  REFUSAL_KIND_CONFLICT = 2;
+  // A review requested changes.
+  REFUSAL_KIND_CHANGES_REQUESTED = 3;
+}
+
+// The data of a `refusal`: why a pull request could not land, which a PR
+// trigger or `merge_work_branch` provides.
+message RefusalData {
+  // The refusal's kind.
+  RefusalKind kind = 1;
+  // Its content: the failing checks' logs, the conflicting files or the
+  // review comments.
+  string content = 2 [(string_rule) = STRING_RULE_TEXT];
 }

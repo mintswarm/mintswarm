@@ -16,6 +16,7 @@ use crate::approval_data::{ApprovalPackageData, ApprovalRecordData};
 use crate::artefact::ArtefactKind;
 use crate::assessment::VerdictData;
 use crate::gate_report::GateReportData;
+use crate::landing_kinds::{CandidateData, PrRefData, RefusalData};
 use crate::question::{AssumptionsData, QuestionKind, QuestionsData};
 
 /// A data-only kind's document, read as the type its data needs: one variant per data-only kind.
@@ -37,6 +38,12 @@ pub enum DataFrontmatter {
     ApprovalRecord(ApprovalRecordData),
     /// An `approval_package`: the text that asks for an approval and the digests it binds.
     ApprovalPackage(ApprovalPackageData),
+    /// A `candidate`: the landing candidate, what may merge.
+    Candidate(CandidateData),
+    /// A `pr_ref`: an opened pull request and the run that opened it.
+    PrRef(PrRefData),
+    /// A `refusal`: why a pull request could not land.
+    Refusal(RefusalData),
 }
 
 impl DataFrontmatter {
@@ -51,6 +58,9 @@ impl DataFrontmatter {
             Self::Verdict(_) => ArtefactKind::Verdict,
             Self::ApprovalRecord(_) => ArtefactKind::ApprovalRecord,
             Self::ApprovalPackage(_) => ArtefactKind::ApprovalPackage,
+            Self::Candidate(_) => ArtefactKind::Candidate,
+            Self::PrRef(_) => ArtefactKind::PrRef,
+            Self::Refusal(_) => ArtefactKind::Refusal,
         }
     }
 }
@@ -69,8 +79,9 @@ impl DataFrontmatter {
 /// [`FrontmatterError::Data`] when the data does not deserialise, or when an `assumptions` item's
 /// kind is not `assumption`. The deserialisation refuses, among others, an unknown key nested in a
 /// `verdict`'s envelope or doubts or in an `approval_package`'s bindings, a `verdict` band that is
-/// none of the five band identifiers, and an `approval_record` mode that is none of the four
-/// approval modes.
+/// none of the five band identifiers, an `approval_record` mode that is none of the four
+/// approval modes, a `refusal` kind that is none of the three refusal kinds, and a `0` in a
+/// `candidate`'s `pr` or a `pr_ref`'s `number`.
 pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, FrontmatterError> {
     /// Reads a checked object as one data-only kind's variant.
     type Reader = fn(Map<String, Value>) -> Result<DataFrontmatter, FrontmatterError>;
@@ -110,6 +121,9 @@ pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, Fr
         ArtefactKind::ApprovalPackage => {
             |object| read_object(object).map(DataFrontmatter::ApprovalPackage)
         }
+        ArtefactKind::Candidate => |object| read_object(object).map(DataFrontmatter::Candidate),
+        ArtefactKind::PrRef => |object| read_object(object).map(DataFrontmatter::PrRef),
+        ArtefactKind::Refusal => |object| read_object(object).map(DataFrontmatter::Refusal),
         _ => return Err(FrontmatterError::NoDataReader { kind }),
     };
     let Value::Object(object) = value else {
