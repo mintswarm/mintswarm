@@ -3880,9 +3880,16 @@ fixture 123 . '.check_runs[1].app.slug = "impostor"'
 check "refused: a gate run in the gates suite created by another App" \
   refused_land "the check run gates (ubuntu) in check suite 7 is by 'impostor', not github-actions" 123
 fixture 124 . '.check_runs[2].conclusion = "skipped"'
-check "refused: a skipped check run (only success passes)" refused_land "the check run gates (macos) concluded skipped, not success" 124
+check "refused: a skipped gate run in the gates workflow's suite" refused_land "the check run gates (macos) concluded skipped, not success" 124
 fixture 125 . '.check_runs[2].conclusion = "neutral"'
 check "refused: a neutral check run" refused_land "the check run gates (macos) concluded neutral, not success" 125
+fixture 410 . '.check_runs += [{name: "host", status: "completed", conclusion: "skipped", app: {slug: "github-actions"}, check_suite: {id: 11}}]
+  | .check_suites += [{id: 11, app: {slug: "github-actions"}, status: "completed", conclusion: "success", latest_check_runs_count: 2}]'
+check "a skipped run outside the gates workflow's suite passes, as GitHub counts it (--dry-run)" land 410 --sha "$(sha_of 410)" --dry-run
+fixture 411 . '.check_suites += [{id: 11, app: {slug: "github-actions"}, status: "completed", conclusion: "skipped", latest_check_runs_count: 1}]'
+check "a skipped check suite other than the gates workflow's passes (--dry-run)" land 411 --sha "$(sha_of 411)" --dry-run
+fixture 412 . '.check_suites |= map(if .id == 7 then .conclusion = "skipped" else . end)'
+check "refused: the gates workflow's suite concluded skipped" refused_land "the check suite 7 of github-actions concluded skipped, not success" 412
 fixture 98 . . '[true, true, false]'
 check "refused: an unresolved review thread, on the second page" refused_land "1 review thread(s) unresolved" 98
 fixture 99 '.[0].mergeable_state = "dirty"'
