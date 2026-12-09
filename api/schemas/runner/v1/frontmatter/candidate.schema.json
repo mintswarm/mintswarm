@@ -1,0 +1,39 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "base": {
+      "pattern": "^[^\\n]+$",
+      "type": "string"
+    },
+    "diff": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "diff_sha256": {
+      "pattern": "^[^\\n]+$",
+      "type": "string"
+    },
+    "head": {
+      "pattern": "^[^\\n]+$",
+      "type": "string"
+    },
+    "plan_sha256": {
+      "pattern": "^[^\\n]+$",
+      "type": "string"
+    },
+    "pr": {
+      "maximum": 18446744073709551615,
+      "minimum": 1,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "base",
+    "diff",
+    "diff_sha256",
+    "head",
+    "plan_sha256",
+    "pr"
+  ],
+  "type": "object"
+}

@@ -1,0 +1,22 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "content": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "kind": {
+      "enum": [
+        "checks_failed",
+        "conflict",
+        "changes_requested"
+      ],
+      "type": "string"
+    }
+  },
+  "required": [
+    "content",
+    "kind"
+  ],
+  "type": "object"
+}
