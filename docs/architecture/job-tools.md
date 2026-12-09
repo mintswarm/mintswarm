@@ -1,6 +1,6 @@
 # Job tools service
 
-The job tools service is the runner's local gRPC service, `JobToolsService` in [`api/proto/mintswarm/runner/local/v1/job_tools.proto`](../../api/proto/mintswarm/runner/local/v1/job_tools.proto). The runner daemon, `mintswarm-runner run`, serves it on a Unix socket in its runner directory. The job MCP calls it to save and recall memories for one job's stage, the session MCP calls it for the dogfood session, and `tool job-agent` binds and ends each job's stages through it. The design is §6 of [#1106](https://github.com/mintswarm/mintswarm/issues/1106).
+The job tools service is the runner's local gRPC service, `JobToolsService` in [`api/proto/mintswarm/runner/local/v1/job_tools.proto`](../../api/proto/mintswarm/runner/local/v1/job_tools.proto). The runner daemon, `mintswarm-runner run`, serves it on a Unix socket in its runner directory. The job MCP calls it to save and recall memories for one job's stage, the session MCP calls it for the dogfood session, the session plugin's session listener reads the project's facts and the runner's state from it, and `tool job-agent` binds and ends each job's stages through it. The design is §6 of [#1106](https://github.com/mintswarm/mintswarm/issues/1106).
 
 ## Where it lives
 
@@ -96,9 +96,9 @@ Every failure after a successful push, a denied or malformed `open_pull_request`
 
 **`EndJob`** ends a job, used by `tool job-agent --remove`: it removes the job's record. Errors: `INVALID_ARGUMENT` for a job id that is not one path component under the `RepoKey` rules; `INTERNAL` when the record file cannot be removed because of a file error.
 
-**`ProjectFacts`** returns the project's repositories from the latest `HelloAccepted`, used by the session MCP: each repository's key, its `owner/name` read from its remote, and its work branch. The `owner/name` is empty for a remote that does not name a repository on the configured git host. Errors: `UNAVAILABLE` until the daemon has a `HelloAccepted`; facts from `Register` alone are not served.
+**`ProjectFacts`** returns the project's repositories from the latest `HelloAccepted`, used by the session MCP and the session listener: each repository's key, its `owner/name` read from its remote, and its work branch. The `owner/name` is empty for a remote that does not name a repository on the configured git host. Errors: `UNAVAILABLE` until the daemon has a `HelloAccepted`; facts from `Register` alone are not served.
 
-**`Status`** returns the runner's version and whether its `Connect` stream with the plane is open, used by the session MCP. Errors: none of its own.
+**`Status`** returns the runner's version and whether its `Connect` stream with the plane is open, used by the session MCP and the session listener. Errors: none of its own.
 
 ## The job MCP
 
@@ -107,11 +107,11 @@ The job MCP, `mintswarm-job`, gives one stage of one job the memory tools `save_
 - [`src/main.ts`](../../mcp/packages/job-mcp/src/main.ts): the launch flags, and the server on stdio.
 - [`src/server.ts`](../../mcp/packages/job-mcp/src/server.ts): the server and its `tools/list` and `tools/call` handlers.
 - [`src/tools.ts`](../../mcp/packages/job-mcp/src/tools.ts): the two tools' descriptions and argument schemas, and their scopes and results.
-- [`src/daemon.ts`](../../mcp/packages/job-mcp/src/daemon.ts): one call to the daemon, over a connection of its own, bound to a job or, for the session MCP, unbound.
+- [`src/daemon.ts`](../../mcp/packages/job-mcp/src/daemon.ts): one call to the daemon, over a connection of its own, bound to a job or, for the session MCP and the session listener, unbound.
 - [`src/errors.ts`](../../mcp/packages/job-mcp/src/errors.ts): the error lines.
 - [`tests/`](../../mcp/packages/job-mcp/tests/): the server's tests against a scripted `JobToolsService`, and the interop test against the Rust stub. Both run in the `job-mcp-interop` gate.
 
-The package exports `./daemon`, `./errors`, `./tools` and `./server` to the session MCP, which imports its daemon call, its error lines, its tool schemas and its `save_memory` and `recall` handlers.
+The package exports `./daemon`, `./errors`, `./tools` and `./server` to the session MCP, which imports its daemon call, its error lines, its tool schemas and its `save_memory` and `recall` handlers. The session listener imports `./daemon` and, through it, `./errors`.
 
 **Launch.** The per-job agent file that [`tool job-agent`](#tool-job-agent) renders starts it as:
 

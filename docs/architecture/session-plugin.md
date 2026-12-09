@@ -1,0 +1,160 @@
+# Session plugin
+
+The session plugin, `mintswarm-session`, is the dogfood session's Claude Code plugin. It carries the session MCP, which owns the runner daemon and talks to it for the model, and the session module, which turns the plane's events into toasts for the person and prompts for the agent, under two opt-ins each session sets for itself. The design is [#1293](https://github.com/mintswarm/mintswarm/issues/1293).
+
+## Where it lives
+
+The plugin is `mcp/packages/session-plugin/`, installed from the root marketplace in `.claude-plugin/marketplace.json`.
+
+- [`.claude-plugin/plugin.json`](../../mcp/packages/session-plugin/.claude-plugin/plugin.json): the manifest. It declares the `plane_watch_url` option, with the default `http://127.0.0.1:8788`, and the session MCP as `mintswarm-session`.
+- [`hooks/hooks.json`](../../mcp/packages/session-plugin/hooks/hooks.json): loads the session module, `hooks/session.ts`.
+- [`hooks/session.ts`](../../mcp/packages/session-plugin/hooks/session.ts): adapts Claude Code's `$` to the supervisor's host and registers the hooks.
+- [`hooks/supervisor.ts`](../../mcp/packages/session-plugin/hooks/supervisor.ts): `Supervisor`, which keeps one session's entry, runs the listener, reads its lines, submits prompts and reports failures.
+- [`hooks/entry.ts`](../../mcp/packages/session-plugin/hooks/entry.ts): the store entry and what one listener line does to it, as pure functions.
+- [`hooks/rules.ts`](../../mcp/packages/session-plugin/hooks/rules.ts): the rule table and the opt-in table.
+- [`hooks/render.ts`](../../mcp/packages/session-plugin/hooks/render.ts): toasts, prompt lines and batches.
+- [`hooks/command.ts`](../../mcp/packages/session-plugin/hooks/command.ts): `/msw-events`.
+- [`hooks/api.ts`](../../mcp/packages/session-plugin/hooks/api.ts): the types the module shares, and the part of Claude Code's mod API it uses, declared by hand.
+- [`listener/`](../../mcp/packages/session-plugin/listener/): the session listener. [`build.mjs`](../../mcp/packages/session-plugin/build.mjs) bundles it to `build/mcp/session-plugin/listener.mjs`.
+- [`tests/`](../../mcp/packages/session-plugin/tests/): the module's tests on a fake mod host, the listener's tests over in-memory transports and a Unix socket, and an end-to-end test that runs the real listener loop into the real supervisor.
+- The session MCP is `mcp/packages/session-mcp/`, described in [job-tools.md](job-tools.md#the-session-mcp).
+
+## The layering
+
+- **The plugin runs what it needs.** The session module starts the session listener as a child with `$.process.open` and reads only its lines.
+- **The listener talks to the outside.** It reads the runner daemon's [job tools service](job-tools.md) for the project's facts and the runner's state, and the plane's watch stream for events.
+- **The session MCP serves the model only.** Its `project_facts` and `runner_status` tools are for the agent.
+- **No plugin or MCP code calls an MCP.** The module makes no MCP call and no network call of its own.
+- **`/msw-events` is deterministic command code.** It reads and changes the session's settings and shows its state.
+
+## The session listener
+
+The listener is a Node process with no rules of its own. Its command line is:
+
+```
+listener.mjs --plane <url> [--root <dir>] [--after <cursor>] [--heartbeat-seconds <n>]
+```
+
+`--plane` is the watch service's base URL, `--root` the checkout root, `--after` the cursor to resume after, and `--heartbeat-seconds` the heartbeat interval it asks of the plane (15 by default, at least 5).
+
+It writes one JSON line on its stdout per thing it learns:
+
+| Line | When |
+| --- | --- |
+| `{"runner": StatusResponse}` | The runner daemon answered `Status`. |
+| `{"facts": ProjectFactsResponse}` | The runner daemon answered `ProjectFacts`. |
+| `{"status": "waiting", "message": …}` | Either call failed; the message is the job MCP's error line. |
+| `{"server": GetServerInfoResponse}` | The plane answered `GetServerInfo`. |
+| `{"status": "connected"}` | The subscription's first message arrived. |
+| `{"event": WatchEvent}` and `{"mark": Mark}` | Each message of the subscription. |
+| `{"status": "reconnecting", "code"?: …, "message": …}` | The subscription failed, ended or fell silent for three heartbeat intervals. |
+| `{"status": "stopped", "code": …, "message": …}` | The plane answered `UNAUTHENTICATED`, `PERMISSION_DENIED` or `INVALID_ARGUMENT`; the listener exits with code 1. |
+
+Every message is in protobuf's JSON form.
+
+**The runner phase.** With `--root`, the listener changes its working directory to the root at start. Before every subscription attempt it makes two unbound calls through the job MCP's `callDaemon`, `Status` and then `ProjectFacts`, each with a 2 s deadline, and writes a `runner` line and a `facts` line. When either fails, it writes a `waiting` line, waits with the backoff and reads again; it subscribes only once it has the facts. Events wait on the plane meanwhile, and the listener resumes from its cursor. Without `--root`, it reads no runner and subscribes at once.
+
+**The socket's address.** The listener connects to `build/runner/run/tools.sock`, relative to its working directory: the runner's `run/tools.sock` under the runner directory `build/runner`, the file the session MCP reaches by its absolute path. A Unix socket's address holds at most 104 bytes with its NUL on macOS, and a relative name fits at any depth of the checkout. Where nothing listens there, the reading fails with `the runner is not running: …`.
+
+**Reconnecting.** It reconnects after `min(30, 2^n × (1 + r/4))` seconds, for the `n`th retry since the last `CAUGHT_UP` and a random `r` in [0, 1). It resumes after the last cursor it wrote, else after `--after`, else at the head; after a `CAUGHT_UP` with an empty cursor it resumes at the oldest event.
+
+**Ending.** It exits when its stdin closes, when its parent process is gone (checked at every heartbeat and every interval), quietly when its stdout's reader is gone, and after a stop code.
+
+## The session module
+
+The module registers five hooks:
+
+- **`session.start`** checks the Claude Code version, loads the session's entry, applies `MSW_SESSION_EVENTS`, runs housekeeping, submits the pending lines, registers `/msw-events`, and opens the listener when a setting is on. The work runs after the hook returns, under `$.session.waitUntil`.
+- **`classic.SessionStart`** follows a new session key after `/clear` or `/branch`.
+- **`session.end`** and **`classic.SessionEnd`** close the listener's stdin, except on the reason `clear`, after which the session goes on.
+- **`command.run`** for `/msw-events`.
+
+**The session key** is `CLAUDE_CODE_HOST_SESSION_ID` when the desktop app sets it, else Claude Code's session id. The supervisor lives in module scope, which outlives `/clear` and `/branch`.
+
+**The version check.** Claude Code older than 2.1.340 is recorded in `lastError` at `session.start`, and no listener runs. A call the module uses that is missing throws a `TypeError`, which is recorded the same way.
+
+**The plane's URL** is the plugin option as Claude Code exports it (`CLAUDE_PLUGIN_OPTION_PLANE_WATCH_URL`), else the option stored for the plugin in the `pluginConfigs` setting, else the manifest's default, else `http://127.0.0.1:8788`.
+
+**The listener** is opened as `node <root>/build/mcp/session-plugin/listener.mjs --root <root> --plane <url> [--after <cursor>]`, where the root is the session's repository root. A missing bundle, a refused `$.process.open` or a missing `node` is recorded in `lastError`, and no listener runs.
+
+## Settings and the store
+
+The module keeps its state in `$.store`, which is the plugin's own. Each session has one entry under `session/<key>`:
+
+| Field | Meaning |
+| --- | --- |
+| `toasts`, `prompts` | The two opt-ins; absent until set for the session. Both are off by default. |
+| `cursor`, `cursor_at` | The last cursor handled, and when it was stored. Absent on a fresh opt-in, so the listener starts at the head. |
+| `pending` | The prompt lines not delivered yet, each with its id, its text, `submitting` while a submission holds it, and `refused`, the count of refusals. |
+| `recent` | The ids of the last 50 events handled, to pass over an event delivered twice. |
+| `lastError` | The last failure, for `/msw-events`. |
+| `touched_at` | When the entry was last written. |
+
+The shared key `plane` holds the plane's `retention.max_age` from the last `server` line, and when it was stored.
+
+Each listener line gives one new entry, written in one store write, in order behind every earlier write.
+
+**`MSW_SESSION_EVENTS`** is read once at `session.start`. It is a comma list of `toasts` and `prompts`, in which a name turns its setting on and `none` turns both off. It applies only to a setting not yet stored for the session, so it never changes a stored setting.
+
+**`/msw-events`** takes `toasts on|off` or `prompts on|off`. The first setting on starts the listener at the head, dropping the cursor. The last setting off stops the listener and clears the cursor and the pending lines. A call whose origin names a source other than the person's input, such as another plugin or an automatic continuation, is refused and changes nothing; Claude Code does not let the model run a mod's command. With no argument it shows:
+
+- the two settings;
+- the listener's status: `off`, `waiting for project facts`, `starting`, `connected`, `reconnecting`, `restarting`, `stopped` or `not running`;
+- the cursor's age;
+- the pending lines, and how many are being submitted;
+- `lastError`;
+- the runner's state from the listener's last `runner` line, as its version and its plane connection, or the message of a later `waiting` line, each with the line's age, or `no runner line yet`.
+
+## Rules
+
+The rules read only the event's fields and the project facts from the listener's `facts` line. They are ordered, and the first that matches decides. A rule that needs an attribute never matches an event without it. Only `github.webhook` events match.
+
+| Rule | Matches | Outcome |
+| --- | --- | --- |
+| `maintainer-comment` | A new issue comment, review or review comment (`issue_comment` `created`, `pull_request_review` `submitted`, `pull_request_review_comment` `created`) by `MAINTAINER` | prompt |
+| `ci-finished` | `check_suite` `completed` with a `conclusion`, on a job branch `mintswarm/<job id>` | prompt |
+| `work-branch-push` | `push` with a `head_sha` to the work branch the facts give the event's repository | prompt |
+| `issue-state` | `issues` `closed` or `reopened` by a known actor that is not `SELF` | prompt |
+| `dependency-change` | `issue_dependencies` `blocked_by_added` or `blocked_by_removed` by a known actor that is not `SELF` | prompt |
+| `other-comment` | A new comment or review by `PERSON` or `APP` | toast |
+| `unmatched` | Anything else | nothing |
+
+The work branch comes from the facts, never from a constant; every `SELF` actor is skipped, whatever its login; and comments by anyone but the maintainer are toasts.
+
+**The opt-ins.** A prompt outcome is a prompt when prompts are on, and also a toast when toasts are on; with toasts on alone it is a toast and nothing is submitted. A toast outcome is a toast when toasts are on. With both off nothing is delivered and no listener runs. A session no person sees gets no toasts.
+
+**An event before the facts.** The module drops an event that comes before the current listener's `facts` line, logs it, and leaves the cursor where it was.
+
+## Rendering and trust
+
+- **A toast** is `mintswarm: ` and the plane's summary on one line.
+- **A prompt line** names its rule and the plane's summary, then only fields of a checked form: the actor's login and class, the attributes `event`, `action`, `conclusion`, `head_sha`, `pull_requests` and `review_state`, the subject's URL, the work branch from the facts, and the event's id.
+- **No `UntrustedText` is rendered**, such as a branch name or a title, with one exception: the body of a comment or review by `MAINTAINER`, quoted in a fence longer than any backtick run in it, under a line naming its author. A body by anyone else is never quoted.
+- **A submission** opens with a header naming the plugin, then the lines.
+
+## Delivery
+
+- **Batching.** A prompt line goes into `pending`. The batch is submitted 2 s after the last line arrives, and at most 10 s after the first. The lines are marked `submitting` in the store before `$.prompt.submit`.
+- **The answer.** A delivered line leaves `pending`. A refused one stays, and after its second refusal it leaves `pending` with a report in `lastError` and the log.
+- **Headless sessions.** While a batch waits or a submission is in flight, the module holds the session open with `$.session.waitUntil`, so a `-p` run does not exit before its prompts are submitted.
+- **After a restart.** At `session.start` every pending line is submitted before the listener opens; lines that were `submitting` go under a note that they may repeat an earlier prompt.
+- **Duplicates.** An event whose id is in `recent` is passed over, so an event replayed across a restart gives one toast or prompt.
+- **Catching up.** Toasts are held until `CAUGHT_UP`; more than 10 become one digest toast.
+- **A gap.** A `GAP` mark gives a toast naming the time before which events were lost and, with prompts on, a pending line asking the session to sweep the tracker for that period.
+
+## Failure handling
+
+- **Reporting once.** The first failure since the last recovery, a `waiting` line, a `reconnecting` line or a listener exit, is recorded in `lastError`, logged, and toasted when toasts are on. Further failures are not reported again until the next `connected`, which is toasted once as a recovery.
+- **Restarts.** A listener that exits is restarted from the stored cursor after the same backoff as the listener's own, reset at `CAUGHT_UP`.
+- **Stopping.** A `stopped` line is reported once, and the listener is not restarted until a setting changes or the session reloads.
+- **Not starting.** A refused open, a missing `node` or a missing bundle is recorded in `lastError`, and no listener runs.
+
+## Housekeeping
+
+At `session.start`, every other session's entry untouched for longer than the stored `retention.max_age` is deleted, and a deleted entry's pending lines are logged and toasted first. Until a `server` line has stored the `plane` key, housekeeping waits; it runs when the first one arrives.
+
+**A new session key.** When `classic.SessionStart` brings a key other than the one in use, after `/clear` or `/branch`, the whole entry moves to the new key with its settings, cursor and pending lines, and the old key is deleted. An unchanged key leaves the entry as it is.
+
+## Containment
+
+Planned ([#1370](https://github.com/mintswarm/mintswarm/issues/1370)): the plugin works only in the main working tree of a repository with a project setup file, and a job worktree's session runs no listener.

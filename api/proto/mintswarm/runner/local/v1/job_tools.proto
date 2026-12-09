@@ -69,14 +69,12 @@ service JobToolsService {
   // path, which is left in place.
   rpc EndJob(EndJobRequest) returns (EndJobResponse);
 
-  // Returns the project's repositories from the latest `HelloAccepted`, used
-  // by the session MCP.
+  // Returns the project's repositories from the latest `HelloAccepted`.
   //
   // Errors: `UNAVAILABLE` until the daemon has a `HelloAccepted`.
   rpc ProjectFacts(ProjectFactsRequest) returns (ProjectFactsResponse);
 
-  // Returns the runner's version and its connection to the plane, used by the
-  // session MCP.
+  // Returns the runner's version and its connection to the plane.
   //
   // Errors: none of its own.
   rpc Status(StatusRequest) returns (StatusResponse);
