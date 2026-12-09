@@ -978,7 +978,11 @@ fn kinds_pool(kinds: &[KindOptions]) -> DescriptorPool {
                 ],
                 &[],
             ),
-            message("Data", vec![numbered("line", 1, Type::String, None), items], &[]),
+            message(
+                "Data",
+                vec![numbered("line", 1, Type::String, None), items],
+                &[],
+            ),
         ],
         ..FileDescriptorProto::default()
     };
@@ -998,7 +1002,11 @@ fn kinds_pool(kinds: &[KindOptions]) -> DescriptorPool {
     for (index, (options, name)) in kinds.iter().zip(names).enumerate() {
         let mut encoded = Vec::new();
         if let Some(data) = options.data {
-            encode_key(ARTEFACT_DATA_OPTION, WireType::LengthDelimited, &mut encoded);
+            encode_key(
+                ARTEFACT_DATA_OPTION,
+                WireType::LengthDelimited,
+                &mut encoded,
+            );
             encode_varint(data.len() as u64, &mut encoded);
             encoded.extend_from_slice(data.as_bytes());
         }
