@@ -10,10 +10,12 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use super::{FrontmatterError, check_object, questions_unknown_key, struct_fields};
+use crate::access_request::AccessRequestData;
 use crate::action_result::ResultData;
 use crate::approval_data::{ApprovalPackageData, ApprovalRecordData};
 use crate::artefact::ArtefactKind;
 use crate::assessment::VerdictData;
+use crate::gate_report::GateReportData;
 use crate::question::{AssumptionsData, QuestionKind, QuestionsData};
 
 /// A data-only kind's document, read as the type its data needs: one variant per data-only kind.
@@ -25,6 +27,10 @@ pub enum DataFrontmatter {
     Questions(QuestionsData),
     /// An `assumptions`: the assumptions a stage went ahead with, each of kind `assumption`.
     Assumptions(AssumptionsData),
+    /// An `access_request`: an agent's request for access it lacks.
+    AccessRequest(AccessRequestData),
+    /// A `gate_report`: one gate round's verdict, counts and per-gate outcomes.
+    GateReport(GateReportData),
     /// A `verdict`: an assessment envelope bound to the revision it judged.
     Verdict(VerdictData),
     /// An `approval_record`: the keeper's record of the answer to a human action.
@@ -40,6 +46,8 @@ impl DataFrontmatter {
             Self::Result(_) => ArtefactKind::Result,
             Self::Questions(_) => ArtefactKind::Questions,
             Self::Assumptions(_) => ArtefactKind::Assumptions,
+            Self::AccessRequest(_) => ArtefactKind::AccessRequest,
+            Self::GateReport(_) => ArtefactKind::GateReport,
             Self::Verdict(_) => ArtefactKind::Verdict,
             Self::ApprovalRecord(_) => ArtefactKind::ApprovalRecord,
             Self::ApprovalPackage(_) => ArtefactKind::ApprovalPackage,
@@ -91,6 +99,10 @@ pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, Fr
                 None => Ok(DataFrontmatter::Assumptions(data)),
             }
         },
+        ArtefactKind::AccessRequest => {
+            |object| read_object(object).map(DataFrontmatter::AccessRequest)
+        }
+        ArtefactKind::GateReport => |object| read_object(object).map(DataFrontmatter::GateReport),
         ArtefactKind::Verdict => |object| read_object(object).map(DataFrontmatter::Verdict),
         ArtefactKind::ApprovalRecord => {
             |object| read_object(object).map(DataFrontmatter::ApprovalRecord)
@@ -159,9 +171,13 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{DataFrontmatter, read_data};
+    use crate::access_request::AccessRequestData;
     use crate::action_result::{ResultArtefact, ResultData, ResultStatus};
     use crate::artefact::ArtefactKind;
     use crate::frontmatter::FrontmatterError;
+    use crate::gate_report::{
+        GateReportData, GateReportEntry, GateReportStatus, GateReportVerdict,
+    };
     use crate::question::{
         AssumptionsData, Question, QuestionKind, QuestionOption, QuestionShape, QuestionsData,
         Recommendation,
@@ -404,5 +420,131 @@ mod tests {
                 "{kind}"
             );
         }
+    }
+
+    #[test]
+    fn an_access_request_reads() {
+        let read = read_data(
+            ArtefactKind::AccessRequest,
+            json!({
+                "access": "contents: write on mintswarm/tenets",
+                "purpose": "Push the tenet branch",
+                "reason": "The job edits tenets.\nIts token reads only.",
+            }),
+        )
+        .expect("an access request reads");
+        assert_eq!(read.kind(), ArtefactKind::AccessRequest);
+        assert_eq!(
+            read,
+            DataFrontmatter::AccessRequest(AccessRequestData {
+                access: "contents: write on mintswarm/tenets".to_owned(),
+                purpose: "Push the tenet branch".to_owned(),
+                reason: "The job edits tenets.\nIts token reads only.".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn an_access_request_breaking_its_rules_or_keys_is_refused() {
+        let base = json!({ "access": "a", "purpose": "p", "reason": "r" });
+        let with = |key: &str, value: Value| {
+            let mut value_of = base.clone();
+            value_of[key] = value;
+            read_data(ArtefactKind::AccessRequest, value_of)
+        };
+        assert!(matches!(
+            with("access", json!("two\nlines")),
+            Err(FrontmatterError::LineBreak { at }) if at == "$.access"
+        ));
+        assert!(matches!(
+            with("reason", json!("")),
+            Err(FrontmatterError::Empty { at }) if at == "$.reason"
+        ));
+        assert!(matches!(
+            with("target", json!("x")),
+            Err(FrontmatterError::UnknownKey { key }) if key == "target"
+        ));
+        assert!(matches!(
+            read_data(
+                ArtefactKind::AccessRequest,
+                json!({ "access": "a", "purpose": "p" })
+            ),
+            Err(FrontmatterError::Data(_))
+        ));
+    }
+
+    #[test]
+    fn a_gate_report_reads() {
+        let read = read_data(
+            ArtefactKind::GateReport,
+            json!({
+                "round": 2,
+                "commit": "abc123",
+                "verdict": "failed",
+                "passed": 1,
+                "failed": 1,
+                "skipped": 0,
+                "gates": [
+                    { "name": "rust-format", "status": "passed" },
+                    { "name": "rust-test", "status": "failed", "message": "1 failed", "output": "a\nb" },
+                ],
+            }),
+        )
+        .expect("a gate report reads");
+        assert_eq!(read.kind(), ArtefactKind::GateReport);
+        assert_eq!(
+            read,
+            DataFrontmatter::GateReport(GateReportData {
+                round: 2,
+                commit: "abc123".to_owned(),
+                verdict: GateReportVerdict::Failed,
+                passed: 1,
+                failed: 1,
+                skipped: 0,
+                gates: vec![
+                    GateReportEntry {
+                        name: "rust-format".to_owned(),
+                        status: GateReportStatus::Passed,
+                        message: None,
+                        output: None,
+                    },
+                    GateReportEntry {
+                        name: "rust-test".to_owned(),
+                        status: GateReportStatus::Failed,
+                        message: Some("1 failed".to_owned()),
+                        output: Some("a\nb".to_owned()),
+                    },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn a_gate_report_breaking_its_rules_or_keys_is_refused() {
+        let report = |gates: Value| {
+            read_data(
+                ArtefactKind::GateReport,
+                json!({
+                    "round": 1, "commit": "abc", "verdict": "passed",
+                    "passed": 0, "failed": 0, "skipped": 0, "gates": gates,
+                }),
+            )
+        };
+        assert!(matches!(
+            report(Value::Null),
+            Err(FrontmatterError::Null { at }) if at == "$.gates"
+        ));
+        assert!(matches!(
+            report(json!([{ "name": "g", "status": "passed", "output": "" }])),
+            Err(FrontmatterError::Empty { at }) if at == "$.gates[0].output"
+        ));
+        assert!(matches!(
+            report(json!([{ "name": "g", "status": "passed", "x": 1 }])),
+            Err(FrontmatterError::Data(_))
+        ));
+        assert!(matches!(
+            report(json!([{ "name": "g", "status": "flaky" }])),
+            Err(FrontmatterError::Data(_))
+        ));
     }
 }

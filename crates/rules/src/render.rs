@@ -187,6 +187,21 @@ pub(crate) fn code_list<'a>(names: impl IntoIterator<Item = &'a str>) -> String 
         .join(", ")
 }
 
+/// The fence length for `text`: one more than its longest backtick run, at least three.
+pub(crate) fn fence_len(text: &str) -> usize {
+    let mut longest = 0;
+    let mut run = 0;
+    for c in text.chars() {
+        if c == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    (longest + 1).max(3)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

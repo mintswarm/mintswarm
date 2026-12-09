@@ -215,8 +215,17 @@ fn is_data_only_is_the_proto_option() {
         .map(|kind| (kind.as_str().to_owned(), kind.is_data_only()))
         .collect();
     assert_eq!(domain, proto);
-    assert!(ArtefactKind::Result.is_data_only());
-    assert!(ArtefactKind::Result.is_evidence());
+    for kind in [
+        ArtefactKind::Result,
+        ArtefactKind::AccessRequest,
+        ArtefactKind::GateReport,
+        ArtefactKind::Verdict,
+        ArtefactKind::ApprovalRecord,
+        ArtefactKind::ApprovalPackage,
+    ] {
+        assert!(kind.is_data_only(), "{kind:?}");
+        assert!(kind.is_evidence(), "{kind:?}");
+    }
 }
 
 #[test]

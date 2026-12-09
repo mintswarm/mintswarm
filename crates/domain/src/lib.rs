@@ -1,6 +1,7 @@
 //! Domain types for mintswarm: the vocabulary shared by the control plane, the runners and the
 //! tools.
 
+pub mod access_request;
 pub mod action_result;
 pub mod analysis;
 pub mod approval;
@@ -20,6 +21,7 @@ pub mod digest;
 pub mod facts;
 pub mod field;
 pub mod frontmatter;
+pub mod gate_report;
 pub mod glossary;
 pub mod handoff;
 pub mod hosting;
@@ -53,6 +55,7 @@ pub mod tracker;
 pub mod vcs;
 pub mod work;
 
+pub use access_request::AccessRequestData;
 pub use action_result::{ResultArtefact, ResultData, ResultStatus};
 pub use analysis::{AnalysisData, AnalysisSplit, SplitReason};
 pub use approval_data::{ApprovalBinding, ApprovalPackageData, ApprovalRecordData};
@@ -64,6 +67,7 @@ pub use frontmatter::{
     DataFrontmatter, Frontmatter, FrontmatterError, Header, KindFrontmatter, NoData, read_data,
     read_kind,
 };
+pub use gate_report::{GateReportData, GateReportEntry, GateReportStatus, GateReportVerdict};
 pub use handoff::{HandoffData, VerificationRow};
 pub use plan::{Assumption, Dependency, Footprint, PlanData};
 pub use question::{

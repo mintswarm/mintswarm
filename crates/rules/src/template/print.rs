@@ -5,6 +5,7 @@ use minijinja::{Error, ErrorKind, Output, State, Value};
 
 use super::Missing;
 use super::value::{Artefact, decode, escape};
+use crate::render::fence_len;
 
 /// What an undefined value prints under [`Missing::Show`].
 pub(crate) const UNDEFINED: &str = "[undefined]";
@@ -202,21 +203,6 @@ fn pass_missing(missing: Missing, value: Value) -> Result<Value, Error> {
 /// `text` with each `\r\n`, `\n` or `\r` written as one space.
 fn one_line(text: &str) -> String {
     text.replace("\r\n", " ").replace(['\n', '\r'], " ")
-}
-
-/// The fence length for `text`: one more than its longest backtick run, at least three.
-fn fence_len(text: &str) -> usize {
-    let mut longest = 0;
-    let mut run = 0;
-    for c in text.chars() {
-        if c == '`' {
-            run += 1;
-            longest = longest.max(run);
-        } else {
-            run = 0;
-        }
-    }
-    (longest + 1).max(3)
 }
 
 /// Registers the formatter and the module's filters on `env`.

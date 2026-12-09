@@ -5,7 +5,9 @@
 //! renderers' exact sections over every severity and response value, with their empty sections
 //! and refusals by class, the canonical human form of a `result` with and without an outcome
 //! and artefacts, the forms of a `questions` and an `assumptions` as the header's question
-//! bullets, with a bullet refusal by class, and the exact forms of a `verdict`, an
+//! bullets, with a bullet refusal by class, the form of an `access_request` with its strings
+//! inert, the forms of a `gate_report` with gates and fenced output, keeping a tab and stripping
+//! control characters, and without gates, and the exact forms of a `verdict`, an
 //! `approval_record` with and without a threshold, and an `approval_package` with and without
 //! bindings.
 
@@ -1063,10 +1065,89 @@ fn a_question_form_refuses_a_bullet_rule_by_class() {
     }
 }
 
-/// The canonical human form of the `kind` document `value`, read through `read_data`.
+/// The canonical human form of the data-only `kind` read from `value`.
 fn data_form(kind: ArtefactKind, value: Value) -> String {
     let data = mintswarm_domain::read_data(kind, value).expect("the document reads");
     mintswarm_rules::frontmatter::human_form::render(&data).expect("the document renders")
+}
+
+#[test]
+fn an_access_request_renders_its_access_purpose_and_reason_inert() {
+    let form = data_form(
+        ArtefactKind::AccessRequest,
+        json!({
+            "access": "contents: write on mintswarm/tenets",
+            "purpose": "Push the tenet branch",
+            "reason": "The job edits `tenets`.\nIts token only reads.",
+        }),
+    );
+    assert_eq!(
+        form,
+        "**Access:** contents: write on mintswarm/tenets\n\n\
+         **Purpose:** Push the tenet branch\n\n\
+         **Reason:** The job edits 'tenets'. Its token only reads.\n"
+    );
+}
+
+#[test]
+fn a_failed_gate_report_renders_its_gates_and_fenced_output() {
+    let form = data_form(
+        ArtefactKind::GateReport,
+        json!({
+            "round": 2,
+            "commit": "abc123",
+            "verdict": "failed",
+            "passed": 1,
+            "failed": 1,
+            "skipped": 1,
+            "gates": [
+                { "name": "rust-format", "status": "passed" },
+                {
+                    "name": "rust-test",
+                    "status": "failed",
+                    "message": "1 of 3 failed",
+                    "output": "test\tresult\r\n```diff\u{1b}[0m\n- a\n",
+                },
+                { "name": "typescript-test", "status": "skipped", "message": "no change" },
+            ],
+        }),
+    );
+    assert_eq!(
+        form,
+        "**Round:** 2, at abc123\n\n\
+         **Verdict:** failed: 1 passed, 1 failed, 1 skipped\n\n\
+         **Gates:**\n\n\
+         - rust-format: passed\n\
+         - rust-test: failed, 1 of 3 failed\n\
+         - typescript-test: skipped, no change\n\
+         \n\
+         **Output of rust-test:**\n\n\
+         ````text\n\
+         test\tresult\n\
+         ```diff[0m\n\
+         - a\n\
+         ````\n"
+    );
+}
+
+#[test]
+fn a_passed_gate_report_without_gates_renders_none() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::GateReport,
+            json!({
+                "round": 1,
+                "commit": "def456",
+                "verdict": "passed",
+                "passed": 0,
+                "failed": 0,
+                "skipped": 0,
+            }),
+        ),
+        "**Round:** 1, at def456\n\n\
+         **Verdict:** passed: 0 passed, 0 failed, 0 skipped\n\n\
+         **Gates:** None.\n"
+    );
 }
 
 #[test]
