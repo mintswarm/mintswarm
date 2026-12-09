@@ -18,7 +18,13 @@
 # - plan, build-local-artifacts, build-global-artifacts and announce each have contents: read;
 # - host alone has contents: write, and runs in the protected release environment;
 # - every target/distrib path reads build/target/distrib, because .cargo/config.toml sets
-#   target-dir = "build/target" and dist writes its archives under the target directory.
+#   target-dir = "build/target" and dist writes its archives under the target directory;
+# - custom-pack-tooling calls ./.github/workflows/pack-tooling.yml, where dist 0.34.0 writes
+#   $/.github/workflows/pack-tooling.yml, which GitHub cannot resolve;
+# - custom-pack-tooling has contents: read and no secrets: inherit, because the tooling job
+#   needs no secret;
+# - host's if requires custom-pack-tooling to succeed, where dist also accepts it skipped, so a
+#   release never goes out without the tooling archive.
 # The pull_request trigger is absent because dist-workspace.toml sets pr-run-mode = "skip", as
 # `dist generate` emits for that mode.
 # With allow-dirty = ["ci"], `dist generate` skips this file rather than overwriting it, so a dist
@@ -238,14 +244,25 @@ jobs:
           path: |
             ${{ steps.cargo-dist.outputs.paths }}
             ${{ env.BUILD_MANIFEST_NAME }}
+
+  custom-pack-tooling:
+    needs:
+      - plan
+      - build-local-artifacts
+    uses: ./.github/workflows/pack-tooling.yml
+    permissions:
+      contents: read
+    with:
+      plan: ${{ needs.plan.outputs.val }}
   # Determines if we should publish/announce
   host:
     needs:
       - plan
       - build-local-artifacts
       - build-global-artifacts
+      - custom-pack-tooling
     # Only run if we're "publishing", and only if plan, local and global didn't fail (skipped is fine)
-    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
+    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && needs.custom-pack-tooling.result == 'success' && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     runs-on: "ubuntu-22.04"
