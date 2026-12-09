@@ -1,0 +1,26 @@
+# The files of the tooling archive's tree/, packed by `cargo xtask pack tooling` from HEAD.
+#
+# One entry per line; blank lines and lines starting with # are ignored.
+# - `SOURCE [TARGET]` includes the files SOURCE matches, at their repository paths or under
+#   TARGET. SOURCE is relative to the repository root, with no leading /, no . or .. segment and
+#   no **; a * matches any characters within one path segment, and a trailing / matches every
+#   file beneath a directory. TARGET, only on a source without *, is a directory ending in / for
+#   a directory source and a file path for a file source.
+# - `!SOURCE` drops the included files it matches; it takes no target.
+# An include that matches nothing, an exclusion that drops nothing, two files on one target and
+# a file that is not a regular file of HEAD are errors.
+
+# The session skills.
+.claude/skills/msw-*/
+
+# The stage sources and pipelines.
+.mintswarm/stages.md
+.mintswarm/stages/
+.mintswarm/pipelines/
+
+# The session scripts, without mintswarm's own project setup.
+.mintswarm/dogfood/
+!.mintswarm/dogfood/project-setup.yaml
+
+# Read by .mintswarm/dogfood/dependencies/screen.py, the plan's dependency screen.
+defaults/dependencies/popular-names.json
