@@ -16,8 +16,9 @@ installers = []
 targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 # Where to host releases
 hosting = "github"
-# Run 'dist plan' on pull requests
-pr-run-mode = "plan"
+# The release workflow runs only on a pushed tag: on a pull request its skipped jobs would fail
+# the landing floor's checks rule, which cannot tell them from a skipped gate
+pr-run-mode = "skip"
 # The steps run before 'dist build', relative to .github/workflows
 github-build-setup = "../build-setup.yml"
 # release.yml carries hand edits (listed in its header) that dist generate must not overwrite
