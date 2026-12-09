@@ -483,6 +483,7 @@ EXPECTED_NON_PRODUCTION = [
     "**/Cargo.lock",
     "**/pnpm-lock.yaml",
     ".claude/agents/msw-*.md",
+    "api/schemas/**",
 ]
 HUMAN_REFUSED = "mode human: the floor does not run"
 
