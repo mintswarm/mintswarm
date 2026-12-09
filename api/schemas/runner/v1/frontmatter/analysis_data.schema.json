@@ -6,7 +6,8 @@
       "properties": {
         "remove": {
           "items": {
-            "$ref": "../../../glossary/v1/glossary.schema.yaml#/$defs/Line"
+            "pattern": "^[^\\n]+$",
+            "type": "string"
           },
           "type": [
             "array",
@@ -15,7 +16,72 @@
         },
         "terms": {
           "items": {
-            "$ref": "../../../glossary/v1/glossary.schema.yaml#/$defs/Entry"
+            "additionalProperties": false,
+            "properties": {
+              "aliases": {
+                "items": {
+                  "pattern": "^[^\\n]+$",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "definition": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "domain",
+                  "project"
+                ],
+                "type": "string"
+              },
+              "not": {
+                "items": {
+                  "pattern": "^[^\\n]+$",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "refs": {
+                "items": {
+                  "pattern": "^[^\r\n]*$",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "replaces": {
+                "items": {
+                  "pattern": "^[^\\n]+$",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "see": {
+                "items": {
+                  "pattern": "^[^\\n]+$",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "symbols": {
+                "items": {
+                  "pattern": "^[^\r\n]*$",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "term": {
+                "pattern": "^[^\\n]+$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "definition",
+              "kind",
+              "term"
+            ],
+            "type": "object"
           },
           "type": [
             "array",
