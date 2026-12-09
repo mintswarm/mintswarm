@@ -1,0 +1,46 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "artefacts": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "pattern": "^[^\\n]+$",
+            "type": "string"
+          },
+          "name": {
+            "pattern": "^[^\\n]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "name"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "outcome": {
+      "pattern": "^[^\\n]+$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "status": {
+      "enum": [
+        "complete",
+        "failed",
+        "suspended",
+        "cannot_proceed"
+      ],
+      "type": "string"
+    }
+  },
+  "required": [
+    "status"
+  ],
+  "type": "object"
+}
