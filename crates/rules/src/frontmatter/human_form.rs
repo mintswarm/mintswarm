@@ -10,8 +10,8 @@
 //! Every line ends with LF. Every string from the data is [`inert`] text, with these exceptions:
 //!
 //! - the strings of a `questions` and an `assumptions` are carried as their bullets carry them;
-//! - a gate's output in a `gate_report`, a `candidate`'s diff, a `refusal`'s content and a
-//!   `steer`'s text are written as cleaned lines inside a fenced block;
+//! - a gate's output in a `gate_report`, a `candidate`'s diff, a `refusal`'s content, a `steer`'s
+//!   text and a `floor_record` hit's detail are written as cleaned lines inside a fenced block;
 //! - a `verdict`'s envelope strings are carried as [`envelope::lines`] carries them, and its
 //!   revision, an `approval_record`'s subject, an `approval_package`'s digests, a `candidate`'s
 //!   commits and digests, a `pr_ref`'s head and run, and a `steer`'s time and edit time are code
@@ -206,19 +206,49 @@
 //!
 //! With no findings, the last paragraph is `**Findings:** None.`.
 //!
+//! A `floor_record` is its outcome's serde name, `clean` or `hit`, with its counts, then each hit
+//! in list order, its rule then its detail, cleaned and fenced as a gate's output is, in a `text`
+//! block:
+//!
+//! ````text
+//! **Outcome:** <outcome>: <evaluated> evaluated, <hit> hit, <not_evaluated> not evaluated
+//!
+//! **Hit <rule>:**
+//!
+//! ```text
+//! <detail>
+//! ```
+//! ````
+//!
+//! With no hits, the last paragraph is `**Hits:** None.`.
+//!
+//! A `ticket_refs` is one bullet per ticket, in list order, then whether filing was partial,
+//! `yes` or `no`:
+//!
+//! ```text
+//! **Tickets:**
+//!
+//! - <key>: <number>, <url>
+//!
+//! **Partial:** <yes or no>
+//! ```
+//!
+//! With no tickets, the first paragraph is `**Tickets:** None.`.
+//!
 //! # Errors
 //!
 //! The form of a `questions` or an `assumptions` fails as [`RenderError::Question`] for the first
 //! question that breaks a bullet rule, as [`questions`] lists them, for example an id that is not
 //! `q<n>` for the n-th item; a `result`, an `access_request`, a `gate_report`, a `verdict`, an
-//! `approval_record`, an `approval_package`, a `candidate`, a `pr_ref`, a `refusal`, a `steer`
-//! and a `review_result` always render.
+//! `approval_record`, an `approval_package`, a `candidate`, a `pr_ref`, a `refusal`, a `steer`,
+//! a `review_result`, a `floor_record` and a `ticket_refs` always render.
 
 use mintswarm_domain::records::{ReviewVerdict, SteerVia};
 use mintswarm_domain::{
     AccessRequestData, ApprovalPackageData, ApprovalRecordData, CandidateData, DataFrontmatter,
-    GateReportData, GateReportStatus, GateReportVerdict, PrRefData, RefusalData, RefusalKind,
-    ResultData, ResultStatus, ReviewResultData, SteerData, SteerSource, VerdictData,
+    FloorOutcome, FloorRecordData, GateReportData, GateReportStatus, GateReportVerdict, PrRefData,
+    RefusalData, RefusalKind, ResultData, ResultStatus, ReviewResultData, SteerData, SteerSource,
+    TicketRefsData, VerdictData,
 };
 
 use super::{RenderError, envelope, findings, questions};
@@ -245,7 +275,58 @@ pub fn render(data: &DataFrontmatter) -> Result<String, RenderError> {
         DataFrontmatter::Refusal(refusal) => Ok(refusal_form(refusal)),
         DataFrontmatter::Steer(steer) => Ok(steer_form(steer)),
         DataFrontmatter::ReviewResult(result) => Ok(review_result_form(result)),
+        DataFrontmatter::FloorRecord(record) => Ok(floor_record_form(record)),
+        DataFrontmatter::TicketRefs(refs) => Ok(ticket_refs_form(refs)),
     }
+}
+
+/// The form of a `floor_record`.
+fn floor_record_form(record: &FloorRecordData) -> String {
+    let mut out = format!(
+        "**Outcome:** {}: {} evaluated, {} hit, {} not evaluated\n",
+        floor_outcome(record.outcome),
+        record.evaluated,
+        record.hit,
+        record.not_evaluated
+    );
+    if record.hits.is_empty() {
+        out.push_str("\n**Hits:** None.\n");
+        return out;
+    }
+    for hit in &record.hits {
+        out.push_str(&format!("\n**Hit {}:**\n\n", inert(&hit.rule)));
+        out.push_str(&fenced("text", &hit.detail));
+    }
+    out
+}
+
+/// The serde name of `outcome`.
+const fn floor_outcome(outcome: FloorOutcome) -> &'static str {
+    match outcome {
+        FloorOutcome::Clean => "clean",
+        FloorOutcome::Hit => "hit",
+    }
+}
+
+/// The form of a `ticket_refs`.
+fn ticket_refs_form(refs: &TicketRefsData) -> String {
+    let mut out = if refs.tickets.is_empty() {
+        "**Tickets:** None.\n".to_owned()
+    } else {
+        let mut out = "**Tickets:**\n\n".to_owned();
+        for ticket in &refs.tickets {
+            out.push_str(&format!(
+                "- {}: {}, {}\n",
+                inert(&ticket.key),
+                ticket.number,
+                inert(&ticket.url)
+            ));
+        }
+        out
+    };
+    let partial = if refs.partial { "yes" } else { "no" };
+    out.push_str(&format!("\n**Partial:** {partial}\n"));
+    out
 }
 
 /// The form of a `steer`.
@@ -475,9 +556,10 @@ fn gate_report_form(data: &GateReportData) -> String {
     out
 }
 
-/// Text from outside, such as a gate's output, a diff, a refusal's content or a steer's text, as
-/// the lines a fenced block carries: split as [`str::lines`] splits it, each line keeping its tabs
-/// and losing `\r` and every other character [`is_removed`] names, joined by LF.
+/// Text from outside, such as a gate's output, a diff, a refusal's content, a steer's text or a
+/// floor hit's detail, as the lines a fenced block carries: split as [`str::lines`] splits it,
+/// each line keeping its tabs and losing `\r` and every other character [`is_removed`] names,
+/// joined by LF.
 fn clean_output(output: &str) -> String {
     output
         .lines()

@@ -1,0 +1,39 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "partial": {
+      "type": "boolean"
+    },
+    "tickets": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "pattern": "^[^\\n]+$",
+            "type": "string"
+          },
+          "number": {
+            "maximum": 18446744073709551615,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "url": {
+            "pattern": "^[^\\n]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "number",
+          "url"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "partial"
+  ],
+  "type": "object"
+}

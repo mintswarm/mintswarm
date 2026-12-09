@@ -19,6 +19,7 @@ use crate::feedback_kinds::{ReviewResultData, SteerData};
 use crate::gate_report::GateReportData;
 use crate::landing_kinds::{CandidateData, PrRefData, RefusalData};
 use crate::question::{AssumptionsData, QuestionKind, QuestionsData};
+use crate::record_kinds::{FloorRecordData, TicketRefsData};
 use crate::review::finding_ids_problem;
 
 /// A data-only kind's document, read as the type its data needs: one variant per data-only kind.
@@ -50,6 +51,10 @@ pub enum DataFrontmatter {
     Steer(SteerData),
     /// A `review_result`: a review's verdict and the findings still open.
     ReviewResult(ReviewResultData),
+    /// A `floor_record`: a floor's outcome, its counts and each rule hit.
+    FloorRecord(FloorRecordData),
+    /// A `ticket_refs`: the tickets filed and whether filing was partial.
+    TicketRefs(TicketRefsData),
 }
 
 impl DataFrontmatter {
@@ -69,6 +74,8 @@ impl DataFrontmatter {
             Self::Refusal(_) => ArtefactKind::Refusal,
             Self::Steer(_) => ArtefactKind::Steer,
             Self::ReviewResult(_) => ArtefactKind::ReviewResult,
+            Self::FloorRecord(_) => ArtefactKind::FloorRecord,
+            Self::TicketRefs(_) => ArtefactKind::TicketRefs,
         }
     }
 }
@@ -90,8 +97,9 @@ impl DataFrontmatter {
 /// doubts, in an `approval_package`'s bindings or in a `review_result`'s findings, a `verdict`
 /// band that is none of the five band identifiers, an `approval_record` mode that is none of the
 /// four approval modes, a `refusal` kind that is none of the three refusal kinds, a `0` in a
-/// `candidate`'s `pr` or a `pr_ref`'s `number`, a `review_result` verdict that is neither `pass`
-/// nor `changes_required`, and a `steer` kind or via that is none of its values.
+/// `candidate`'s `pr`, a `pr_ref`'s `number` or a `ticket_refs` ticket's `number`, a
+/// `review_result` verdict that is neither `pass` nor `changes_required`, a `steer` kind or via
+/// that is none of its values, and a `floor_record` outcome that is neither `clean` nor `hit`.
 pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, FrontmatterError> {
     /// Reads a checked object as one data-only kind's variant.
     type Reader = fn(Map<String, Value>) -> Result<DataFrontmatter, FrontmatterError>;
@@ -142,6 +150,8 @@ pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, Fr
                 None => Ok(DataFrontmatter::ReviewResult(data)),
             }
         },
+        ArtefactKind::FloorRecord => |object| read_object(object).map(DataFrontmatter::FloorRecord),
+        ArtefactKind::TicketRefs => |object| read_object(object).map(DataFrontmatter::TicketRefs),
         _ => return Err(FrontmatterError::NoDataReader { kind }),
     };
     let Value::Object(object) = value else {

@@ -1,0 +1,55 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "evaluated": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "hit": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "hits": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "detail": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "rule": {
+            "pattern": "^[^\\n]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "detail",
+          "rule"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "not_evaluated": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "outcome": {
+      "enum": [
+        "clean",
+        "hit"
+      ],
+      "type": "string"
+    }
+  },
+  "required": [
+    "evaluated",
+    "hit",
+    "not_evaluated",
+    "outcome"
+  ],
+  "type": "object"
+}
