@@ -4,8 +4,10 @@
 //! related renderer's exact table and empty section, and the findings, responses and verification
 //! renderers' exact sections over every severity and response value, with their empty sections
 //! and refusals by class, the canonical human form of a `result` with and without an outcome
-//! and artefacts, and the forms of a `questions` and an `assumptions` as the header's question
-//! bullets, with a bullet refusal by class.
+//! and artefacts, the forms of a `questions` and an `assumptions` as the header's question
+//! bullets, with a bullet refusal by class, and the exact forms of a `verdict`, an
+//! `approval_record` with and without a threshold, and an `approval_package` with and without
+//! bindings.
 
 use mintswarm_domain::records::LayerStatus;
 use mintswarm_domain::{ArtefactKind, FrontmatterError, QuestionViolation};
@@ -1059,4 +1061,121 @@ fn a_question_form_refuses_a_bullet_rule_by_class() {
             "{key}"
         );
     }
+}
+
+/// The canonical human form of the `kind` document `value`, read through `read_data`.
+fn data_form(kind: ArtefactKind, value: Value) -> String {
+    let data = mintswarm_domain::read_data(kind, value).expect("the document reads");
+    mintswarm_rules::frontmatter::human_form::render(&data).expect("the document renders")
+}
+
+#[test]
+fn a_verdict_renders_its_envelope_lines_and_revision() {
+    let form = data_form(
+        ArtefactKind::Verdict,
+        json!({
+            "envelope": {
+                "confidence": 72,
+                "band": "needs-review",
+                "hard_triggers": ["credentials"],
+                "reason": "The plan adds a token to the runner.",
+                "doubts": [
+                    {
+                        "statement": "The token may reach project code.",
+                        "consequence": "A leaked credential.",
+                        "resolution": "Read the runner's environment handling.",
+                    },
+                    {
+                        "statement": "The gate may not cover it.",
+                        "consequence": "A broken gate lands.",
+                        "resolution": "Run the gate.",
+                    },
+                ],
+            },
+            "revision": "3f1c9a0e",
+        }),
+    );
+    assert_eq!(
+        form,
+        "- **Confidence:** `Needs review · 72`, `The plan adds a token to the runner.`\n\
+         - **Hard triggers:** `credentials`\n\
+         - **Doubt:** `The token may reach project code.`; if wrong: `A leaked credential.`; \
+         resolved by: `Read the runner's environment handling.`\n\
+         - **Doubt:** `The gate may not cover it.`; if wrong: `A broken gate lands.`; resolved \
+         by: `Run the gate.`\n\
+         - **Revision:** `3f1c9a0e`\n"
+    );
+    let document = read(ASSESSMENT).expect("the assessment reads");
+    let lines = render(&document, "envelope").expect("it renders");
+    assert!(
+        form.starts_with(&lines),
+        "the verdict's envelope lines are the package's"
+    );
+}
+
+#[test]
+fn an_approval_record_renders_its_rows_with_and_without_a_threshold() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::ApprovalRecord,
+            json!({
+                "call_path": "plan.approve_plan",
+                "outcome": "approve",
+                "person": "mintswarm-dev-keeper[bot]",
+                "mode": "judged",
+                "min_confidence": 80,
+                "subject": "69604139b7b2",
+            }),
+        ),
+        "**Action:** plan.approve_plan\n\n\
+         **Outcome:** approve\n\n\
+         **Person:** mintswarm-dev-keeper[bot]\n\n\
+         **Mode:** judged\n\n\
+         **Threshold:** 80\n\n\
+         **Subject:** `69604139b7b2`\n"
+    );
+    assert_eq!(
+        data_form(
+            ArtefactKind::ApprovalRecord,
+            json!({
+                "call_path": "plan.approve_plan",
+                "outcome": "the `change`",
+                "person": "a-person",
+                "mode": "dangerously-auto",
+                "subject": "69604139b7b2",
+            }),
+        ),
+        "**Action:** plan.approve_plan\n\n\
+         **Outcome:** the 'change'\n\n\
+         **Person:** a-person\n\n\
+         **Mode:** dangerously-auto\n\n\
+         **Subject:** `69604139b7b2`\n"
+    );
+}
+
+#[test]
+fn an_approval_package_renders_its_text_unchanged_and_its_bindings() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::ApprovalPackage,
+            json!({
+                "text": "## Plan approval\n\nReply `approve`.",
+                "bindings": [
+                    { "kind": "plan", "sha256": "69604139b7b2" },
+                    { "kind": "analysis", "sha256": "0a1b2c3d4e5f" },
+                ],
+            }),
+        ),
+        "## Plan approval\n\nReply `approve`.\n\n\
+         **Binds:**\n\n\
+         - plan `69604139b7b2`\n\
+         - analysis `0a1b2c3d4e5f`\n"
+    );
+    assert_eq!(
+        data_form(
+            ArtefactKind::ApprovalPackage,
+            json!({ "text": "Reply `approve`.\n" }),
+        ),
+        "Reply `approve`.\n\n**Binds:** None.\n"
+    );
 }
