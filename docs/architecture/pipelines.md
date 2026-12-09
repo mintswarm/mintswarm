@@ -243,7 +243,7 @@ The built-in catalogue is closed in code. The table lists the built-ins added to
 | `record_cla_signatures` | | `pr: pull_request` | `signatures: cla_signatures` | `recorded`, `none` | keeper (reads), plane (record) | persistent |
 | `mark_cla_evidence` | | `signatures: cla_signatures`, `comment: comment_ref` | | `done` | plane | persistent |
 | `check_cla` | | `pr: pull_request` | `status: cla_status` | `signed`, `pending` | keeper (reads), plane | persistent (the commit rows) |
-| `post_review` | | `pr: pull_request`, `findings: review_data`, `report: text`, `lines: texts` (optional) | | `comment`, `request_changes` | keeper | persistent |
+| `post_review` | | `pr: pull_request`, `findings: review_result`, `report: text`, `lines: texts` (optional) | | `comment`, `request_changes` | keeper | persistent |
 | `format_template` | `template` (a file position), `each` (optional, a path), `missing` (optional, `show` or `fail`, default `show`; [Missing values](#missing-values)) | the names the call site binds under `with`, each of kind `any` and each optionally narrowed by `path:`; they are not checked against the template | `text: text`; with `each`, `texts: texts` instead, a list of texts, each tagged with its element's index | `done` | plane | none |
 | `post_comment` (extended) | `key` (optional) | `body` (kind `any`, as today) | `comment: comment_ref` | `done` | bee; the keeper on a PR from a fork | persistent |
 
