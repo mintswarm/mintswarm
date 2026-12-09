@@ -3,17 +3,28 @@
 # private key, or write the envoy's config for its existing App.
 #
 #   store-credentials.sh create ROLE MANIFEST
-#       Run the whole manifest flow for the App of ROLE (bee or keeper; see
-#       README.md, Roles) that MANIFEST (a JSON file, see manifests/) describes.
-#       ROLE picks the profile in common.sh (msw_app_profile): the role's own
-#       config file. The key's service and label are derived from the
-#       manifest's name, which GitHub must return as the slug:
+#   store-credentials.sh create ROLE --manifests DIR
+#       Run the whole manifest flow for the App of ROLE (bee, keeper or envoy;
+#       see README.md, Roles) that MANIFEST (a JSON file, see manifests/)
+#       describes. ROLE picks the profile in common.sh (msw_app_profile): the
+#       role's own config file. The key's service and label are derived from
+#       the manifest's name, which GitHub must return as the slug:
 #       <slug>-private-key and "<slug> GitHub App private key".
+#       With --manifests, the manifest is DIR/ROLE.json, in a directory the
+#       adopting project chooses. Its url must be https://github.com/OWNER/NAME
+#       (OWNER/NAME as MSW_REPO takes it), or nothing is shown. OWNER is the
+#       organisation, compared with GitHub's answer ignoring case, and the
+#       role's config is ~/.config/mintswarm/OWNER/NAME/ROLE-app.json, as the
+#       url spells it, whatever MSW_APP_CONFIG, MSW_KEEPER_CONFIG or
+#       MSW_ENVOY_CONFIG say, so mintswarm's own configs are untouched. The
+#       output then ends with a use: line naming MSW_REPO and the role's config
+#       variable for the shell scripts, and --repo OWNER/NAME for
+#       mintswarm-server and the runner tools.
 #       Before anything is shown it checks the manifest (a plain name, public
 #       false, redirect_url http://127.0.0.1:PORT/ with PORT from 1024 to
-#       65535), that the role's config does not exist yet and is not the other
-#       role's, that MSW_MANIFEST_TIMEOUT (seconds, default 600) is valid and
-#       that a key store is available. It then writes
+#       65535), that the role's config does not exist yet and is not another
+#       role's, that MSW_MANIFEST_TIMEOUT (seconds, default 600) is valid and,
+#       for the bee and the keeper, that a key store is available. It then writes
 #       ~/.config/mintswarm/create-NAME.html (removed on exit), which posts the
 #       manifest to GitHub with a random state, and starts manifest-listener.py
 #       on 127.0.0.1:PORT. Once the listener says it is listening, open the page
@@ -21,7 +32,8 @@
 #       listener takes the first redirect whose state matches and hands the code over on a pipe; curl
 #       exchanges it for the App's credentials, reading the URL from its stdin
 #       (-K -). The App must come back with the manifest's name as slug and
-#       the organisation as owner, or nothing is stored. The private key goes
+#       the organisation as owner, or nothing is stored. For the bee and the
+#       keeper, the private key goes
 #       first to the App's own key-store item (key-store.sh put:
 #       $MSW_KEY_STORE, or the first available), without per-use
 #       confirmation. Then the App's bot user id is looked up as bot-id does,
@@ -30,7 +42,13 @@
 #       config is written without bot_user_id, create warns and prints the
 #       bot-id command to run next, and still exits 0, since the key and the
 #       config are stored and usable. The client secret and webhook secret are
-#       discarded.
+#       discarded. For the envoy, no key store is checked or touched and no bot
+#       user is looked up: the private key, client secret and webhook secret
+#       are discarded unread (the key stays registered on the App, held by
+#       nobody), the config gets app_id, slug and client_id only,
+#       as envoy writes it, and create prints the steps that follow (enabling
+#       Device Flow, installing the App). When that config cannot be written,
+#       create names the envoy command that writes it for the App it made.
 #   store-credentials.sh bot-id
 #       Record the bot user id of the App whose config $MSW_APP_CONFIG names
 #       (default ~/.config/mintswarm/bee-app.json) as bot_user_id in that
@@ -86,7 +104,7 @@ set -euo pipefail
 umask 077
 
 usage() {
-  printf '%s\n' "usage: store-credentials.sh create ROLE MANIFEST | bot-id | rotate PEM_PATH [--keep] | envoy SLUG [--app-id ID] [--client-id ID]" >&2
+  printf '%s\n' "usage: store-credentials.sh create ROLE MANIFEST | create ROLE --manifests DIR | bot-id | rotate PEM_PATH [--keep] | envoy SLUG [--app-id ID] [--client-id ID]" >&2
   exit 2
 }
 
@@ -161,10 +179,21 @@ import_key() {  # import_key SERVICE CLIENT_ID PEM STORE LABEL; sets KEY_FINGERP
 
 PAGE=""
 PENDING=""  # set while an App exists on GitHub and create has not finished
+CREATE_ROLE=""
+ENVOY_RECOVERY=""  # for the envoy, once its App is known: the envoy command that writes its config
+FROM_MANIFESTS=""  # set by create ROLE --manifests DIR
 on_exit() {
   if [ -n "$PAGE" ]; then rm -f "$PAGE"; fi
   [ -n "$PENDING" ] || return 0
-  if [ -n "$KEY_PUT" ]; then
+  if [ "$CREATE_ROLE" = envoy ]; then
+    if [ -n "$ENVOY_RECOVERY" ]; then
+      printf '%s\n' "store-credentials.sh: $PENDING exists on GitHub, but its config was not written." >&2
+      printf '%s\n' "store-credentials.sh: keep the App: fix the config path, then write its config with: $ENVOY_RECOVERY" >&2
+    else
+      printf '%s\n' "store-credentials.sh: $PENDING may exist on GitHub, but its config was not written." >&2
+      printf '%s\n' "store-credentials.sh: delete it (organisation settings, GitHub Apps) and run create again." >&2
+    fi
+  elif [ -n "$KEY_PUT" ]; then
     printf '%s\n' "store-credentials.sh: $PENDING exists on GitHub and its key is in the key store, but create did not finish." >&2
     printf '%s\n' "store-credentials.sh: delete the App (organisation settings, GitHub Apps) and the key ($KEY_PUT), then run create again." >&2
   else
@@ -176,14 +205,14 @@ on_exit() {
 create() {
   local role="$1" manifest="$2"
   local name redirect port cfg other timeout state compact service label
-  local code conv id slug owner client_id pem perms_ok events_ok store
+  local code conv id slug owner client_id pem perms_ok events_ok store owner_ok
 
   # Everything that can fail before GitHub is involved fails here.
   case "$role" in
-    bee|keeper) msw_app_profile "$role" ;;
-    envoy) msw_die "create makes only the bee's and the keeper's Apps: write the envoy's config with store-credentials.sh envoy SLUG" ;;
-    *) msw_die "no profile for the role '$role' (known: bee, keeper)" ;;
+    bee|keeper|envoy) msw_app_profile "$role" ;;
+    *) msw_die "no profile for the role '$role' (known: bee, keeper, envoy)" ;;
   esac
+  CREATE_ROLE="$role"
   [ -f "$manifest" ] || msw_die "no such manifest: $manifest"
   jq -e 'type == "object"' "$manifest" >/dev/null 2>&1 || msw_die "$manifest is not a JSON object"
   name="$(jq -r '.name // empty | strings' "$manifest")"
@@ -211,6 +240,8 @@ create() {
         [ "$(canon "$cfg")" != "$(canon "$other")" ] \
           || msw_die "the keeper's config $cfg is the bee's config: set MSW_KEEPER_CONFIG to a file of its own"
       done ;;
+    envoy)
+      envoy_config_guard "$cfg" ;;
     *)
       [ "$(canon "$cfg")" != "$(canon "$MSW_KEEPER_CONFIG")" ] \
         || msw_die "the bee's config $cfg is the keeper's config: set MSW_APP_CONFIG to a file of its own" ;;
@@ -225,7 +256,10 @@ create() {
   esac
 
   # A code works once: fail before asking for one when there is nowhere to keep the key.
-  "$MSW_HERE/key-store.sh" backend >/dev/null || exit 1
+  # The envoy has no key, so it needs no key store.
+  if [ "$role" != envoy ]; then
+    "$MSW_HERE/key-store.sh" backend >/dev/null || exit 1
+  fi
 
   # The page that posts the manifest, with a state held only here and in it.
   state="$(openssl rand -hex 16)"
@@ -272,23 +306,49 @@ create() {
   slug="$(printf '%s' "$conv" | jq -r '.slug // empty')"
   owner="$(printf '%s' "$conv" | jq -r '.owner.login // empty')"
   client_id="$(printf '%s' "$conv" | jq -r '.client_id // empty')"
-  pem="$(printf '%s' "$conv" | jq -r '.pem // empty')"
+  # The envoy has no key: its private key is never read out of the conversion.
+  pem=""
+  if [ "$role" != envoy ]; then
+    pem="$(printf '%s' "$conv" | jq -r '.pem // empty')"
+  fi
   perms_ok="$(printf '%s' "$conv" | jq --slurpfile m "$manifest" '(.permissions // null) == $m[0].default_permissions')"
   events_ok="$(printf '%s' "$conv" | jq --slurpfile m "$manifest" '(.events // null) == $m[0].default_events')"
   conv=""
   case "$id" in ''|*[!0-9]*) msw_die "the conversion response held no App id" ;; esac
   check_word "slug" "$slug"
   PENDING="the App $slug (id $id)"
-  if [ "$slug" != "$name" ] || [ "$owner" != "$MSW_REPO_OWNER" ]; then
+  if [ -n "$FROM_MANIFESTS" ]; then
+    # GitHub logins are case-insensitive, and the url is written by hand.
+    [ "$(printf '%s' "$owner" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$MSW_REPO_OWNER" | tr '[:upper:]' '[:lower:]')" ] \
+      && owner_ok=1 || owner_ok=0
+  else
+    [ "$owner" = "$MSW_REPO_OWNER" ] && owner_ok=1 || owner_ok=0
+  fi
+  if [ "$slug" != "$name" ] || [ "$owner_ok" != 1 ]; then
     pem=""
     msw_die "GitHub created the App $slug (id $id) owned by '$owner', not $name owned by $MSW_REPO_OWNER: nothing was stored"
   fi
-  [ -n "$pem" ] || msw_die "the conversion response held no private key"
+  if [ "$role" != envoy ]; then
+    [ -n "$pem" ] || msw_die "the conversion response held no private key"
+  fi
   check_word "client id" "$client_id"
   [ "$perms_ok" = true ] \
     || printf '%s\n' "warning: $slug's permissions differ from the manifest's; check them in the App's settings" >&2
   [ "$events_ok" = true ] \
     || printf '%s\n' "warning: $slug's events differ from the manifest's; check them in the App's settings" >&2
+
+  if [ "$role" = envoy ]; then
+    ENVOY_RECOVERY="MSW_ENVOY_CONFIG=$cfg $MSW_HERE/store-credentials.sh envoy $slug --app-id $id --client-id $client_id"
+    write_envoy_config "$cfg" "$id" "$slug" "$client_id"
+    PENDING=""
+    printf '%s\n' "created: app $slug (id $id, client $client_id)"
+    printf '%s\n' "identifiers: $cfg"
+    printf '%s\n' "the private key, client secret and webhook secret GitHub returned were discarded, never stored: the key stays registered on the App, but nobody holds it, and GitHub keeps at least one key per App"
+    printf '%s\n' "next: enable Device Flow in the App's settings (organisation settings, Developer settings, GitHub Apps, $slug, General): the envoy signs in only through it"
+    printf '%s\n' "next: install the App on $MSW_REPO, with its administration write ($MSW_HERE/README.md, Roles)"
+    print_use "$role" "$cfg"
+    return 0
+  fi
 
   store="$("$MSW_HERE/key-store.sh" backend "$service" "$client_id")" || exit 1
   import_key "$service" "$client_id" "$pem" "$store" "$label"
@@ -327,6 +387,43 @@ create() {
     *)
       printf '%s\n' "next: install the App ($MSW_HERE/README.md, Setup)" ;;
   esac
+  print_use "$role" "$cfg"
+}
+
+print_use() {  # print_use ROLE CFG: in the manifests form, how the other tools reach this project's config
+  local var
+  [ -n "$FROM_MANIFESTS" ] || return 0
+  case "$1" in
+    bee) var=MSW_APP_CONFIG ;;
+    keeper) var=MSW_KEEPER_CONFIG ;;
+    *) var=MSW_ENVOY_CONFIG ;;
+  esac
+  printf '%s\n' "use: MSW_REPO=$MSW_REPO $var=$2 for the shell scripts here; mintswarm-server and the runner tools take $var=$2 and --repo $MSW_REPO instead of MSW_REPO"
+}
+
+create_from_manifests() {  # create_from_manifests ROLE DIR: DIR/ROLE.json, with the project's repository and configs
+  local role="$1" dir="$2" manifest url owner repo_name base
+  case "$role" in
+    bee|keeper|envoy) ;;
+    *) msw_die "no profile for the role '$role' (known: bee, keeper, envoy)" ;;
+  esac
+  manifest="${dir%/}/$role.json"
+  [ -f "$manifest" ] || msw_die "no such manifest: $manifest"
+  jq -e 'type == "object"' "$manifest" >/dev/null 2>&1 || msw_die "$manifest is not a JSON object"
+  url="$(jq -r '.url // empty | strings' "$manifest")"
+  if ! [[ "$url" =~ ^https://github\.com/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9_-][A-Za-z0-9._-]*)$ ]]; then
+    msw_die "url in $manifest must be https://github.com/OWNER/NAME"
+  fi
+  owner="${BASH_REMATCH[1]}"
+  repo_name="${BASH_REMATCH[2]}"
+  MSW_REPO="$owner/$repo_name"
+  MSW_REPO_OWNER="$owner"
+  base="$MSW_CONFIG_DIR/$owner/$repo_name"
+  MSW_APP_CONFIG="$base/bee-app.json"
+  MSW_KEEPER_CONFIG="$base/keeper-app.json"
+  MSW_ENVOY_CONFIG="$base/envoy-app.json"
+  FROM_MANIFESTS=1
+  create "$role" "$manifest"
 }
 
 # --- bot-id ------------------------------------------------------------------
@@ -402,9 +499,35 @@ valid_client_id() {  # valid_client_id ID: [A-Za-z0-9][A-Za-z0-9._-]*
   esac
 }
 
+envoy_config_guard() {  # envoy_config_guard CFG: CFG holds no .. and is neither the bee's nor the keeper's config
+  local cfg="$1" other
+  # canon resolves only directories that exist, so a .. after a missing one could reach another file.
+  case "/$cfg/" in
+    */../*) msw_die "the envoy's config path $cfg must not hold .." ;;
+  esac
+  for other in "$MSW_APP_CONFIG" "$MSW_CONFIG_DIR/bee-app.json"; do
+    [ "$(canon "$cfg")" != "$(canon "$other")" ] \
+      || msw_die "the envoy's config $cfg is the bee's config: set MSW_ENVOY_CONFIG to a file of its own"
+  done
+  for other in "$MSW_KEEPER_CONFIG" "$MSW_CONFIG_DIR/keeper-app.json"; do
+    [ "$(canon "$cfg")" != "$(canon "$other")" ] \
+      || msw_die "the envoy's config $cfg is the keeper's config: set MSW_ENVOY_CONFIG to a file of its own"
+  done
+}
+
+write_envoy_config() {  # write_envoy_config CFG ID SLUG CLIENT_ID: the key-less three-key config, never over an existing file
+  local cfg="$1"
+  mkdir -p "$(dirname "$cfg")" || msw_die "cannot write $cfg"
+  # noclobber: the config was checked to be absent before.
+  ( set -C
+    jq -n --arg id "$2" --arg slug "$3" --arg client_id "$4" \
+          '{app_id: ($id|tonumber), slug: $slug, client_id: $client_id}' > "$cfg"
+  ) || msw_die "cannot write $cfg"
+}
+
 envoy() {
   local slug="" app_id="" client_id="" have_app_id=0 have_client_id=0
-  local cfg other answer record_id="" record_client_id="" source missing
+  local cfg answer record_id="" record_client_id="" source missing
 
   [ $# -ge 1 ] || usage
   slug="$1"
@@ -433,18 +556,7 @@ envoy() {
 
   msw_app_profile envoy
   cfg="$MSW_PROFILE_CONFIG"
-  # canon resolves only directories that exist, so a .. after a missing one could reach another file.
-  case "/$cfg/" in
-    */../*) msw_die "the envoy's config path $cfg must not hold .." ;;
-  esac
-  for other in "$MSW_APP_CONFIG" "$MSW_CONFIG_DIR/bee-app.json"; do
-    [ "$(canon "$cfg")" != "$(canon "$other")" ] \
-      || msw_die "the envoy's config $cfg is the bee's config: set MSW_ENVOY_CONFIG to a file of its own"
-  done
-  for other in "$MSW_KEEPER_CONFIG" "$MSW_CONFIG_DIR/keeper-app.json"; do
-    [ "$(canon "$cfg")" != "$(canon "$other")" ] \
-      || msw_die "the envoy's config $cfg is the keeper's config: set MSW_ENVOY_CONFIG to a file of its own"
-  done
+  envoy_config_guard "$cfg"
   if [ -e "$cfg" ] || [ -L "$cfg" ]; then
     msw_die "$cfg exists: move the file aside to write it again"
   fi
@@ -484,12 +596,7 @@ envoy() {
     source="the given arguments"
   fi
 
-  mkdir -p "$(dirname "$cfg")"
-  # noclobber: the config was checked to be absent above.
-  ( set -C
-    jq -n --arg id "$app_id" --arg slug "$slug" --arg client_id "$client_id" \
-          '{app_id: ($id|tonumber), slug: $slug, client_id: $client_id}' > "$cfg"
-  ) || msw_die "cannot write $cfg"
+  write_envoy_config "$cfg" "$app_id" "$slug" "$client_id"
   printf '%s\n' "envoy: app $slug (id $app_id, client $client_id), from $source"
   printf '%s\n' "identifiers: $cfg"
 }
@@ -499,9 +606,16 @@ case "${1:-}" in
     shift
     envoy "$@" ;;
   create)
-    [ $# -eq 3 ] || usage
-    trap on_exit EXIT
-    create "$2" "$3" ;;
+    case "$#:${3:-}" in
+      3:--manifests) usage ;;
+      3:*)
+        trap on_exit EXIT
+        create "$2" "$3" ;;
+      4:--manifests)
+        trap on_exit EXIT
+        create_from_manifests "$2" "$4" ;;
+      *) usage ;;
+    esac ;;
   bot-id)
     [ $# -eq 1 ] || usage
     bot_id ;;

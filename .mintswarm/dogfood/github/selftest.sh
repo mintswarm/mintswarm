@@ -21,7 +21,9 @@
 # creation with store-credentials.sh create, whose listener is driven over
 # 127.0.0.1 (matching and wrong states, loopback only, the timeout, a client that
 # trickles bytes, a held port) with the conversion and the bot user answered by
-# the curl stub; recording the bot user id with bot-id; writing the envoy's
+# the curl stub; create envoy, which writes the key-less config and touches no
+# key store, and create ROLE --manifests DIR, which reads an adopting project's
+# DIR/ROLE.json and writes under ~/.config/mintswarm/OWNER/NAME/; recording the bot user id with bot-id; writing the envoy's
 # config with store-credentials.sh envoy, from the App's public record or a
 # private App's 404 answered by the curl stub, the arguments it then needs, its
 # refusals, and no key store touched;
@@ -133,7 +135,7 @@ unset MSW_REPO MSW_TOKEN MSW_PUSH_URL GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN 
       GIT_ASKPASS SSH_ASKPASS GIT_SSL_NO_VERIFY GIT_SSL_CAINFO GIT_SSL_CAPATH \
       MSW_KEY_STORE DBUS_SESSION_BUS_ADDRESS PASSWORD_STORE_DIR GNUPGHOME CREDENTIALS_DIRECTORY \
       MSW_STUB_UNAME MSW_STUB_SYSTEMD_VERSION MSW_STUB_SECRET_TOOL_HANG MSW_KEY_STORE_TIMEOUT \
-      MSW_KEEPER_CONFIG MSW_MANIFEST_TIMEOUT MSW_STUB_CONV_SLUG MSW_STUB_CONV_MANIFEST MSW_STUB_CURL_FAIL \
+      MSW_KEEPER_CONFIG MSW_MANIFEST_TIMEOUT MSW_STUB_CONV_SLUG MSW_STUB_CONV_OWNER MSW_STUB_CONV_MANIFEST MSW_STUB_CURL_FAIL \
       MSW_STUB_BOT_LOGIN MSW_STUB_BOT_TYPE MSW_STUB_BOT_ID MSW_STUB_BOT_FAIL \
       MSW_ENVOY_CONFIG MSW_STUB_APP_PUBLIC MSW_STUB_APP_ID MSW_STUB_APP_SLUG MSW_STUB_APP_CLIENT_ID \
       MSW_STUB_SECURITY_READ_FAIL MSW_STUB_SECURITY_WRITE_FAIL MSW_LAND_RETRY_DELAY
@@ -394,7 +396,7 @@ cat > "$stubs/curl" <<'EOF'
 # Stub of curl for the GitHub endpoints mint-token.sh and store-credentials.sh call.
 # Headers come on stdin with -H @-; with -K - the stdin is a config whose url line
 # gives the URL. The conversion answers slug $MSW_STUB_CONV_SLUG (mintswarm-dev-bee
-# by default), owner mintswarm, and the permissions and events of the manifest
+# by default), owner $MSW_STUB_CONV_OWNER (mintswarm by default), and the permissions and events of the manifest
 # named by $MSW_STUB_CONV_MANIFEST, when set. users/SLUG%5Bbot%5D answers the login
 # $MSW_STUB_BOT_LOGIN (SLUG[bot] by default), the type $MSW_STUB_BOT_TYPE (Bot) and
 # the id $MSW_STUB_BOT_ID (359856778), only when no Authorization header is sent,
@@ -452,7 +454,8 @@ elif url == "https://api.github.com/app-manifests/%s/conversions" % os.environ["
         and opt(argv, "-X") == "POST":
     pem = open(os.path.join(STATE, "conv-key.pem")).read()
     conv = {"id": 5874301, "slug": os.environ.get("MSW_STUB_CONV_SLUG", "mintswarm-dev-bee"),
-            "owner": {"login": "mintswarm"}, "client_id": os.environ["MSW_STUB_CLIENT_ID"],
+            "owner": {"login": os.environ.get("MSW_STUB_CONV_OWNER", "mintswarm")},
+            "client_id": os.environ["MSW_STUB_CLIENT_ID"],
             "client_secret": "selftest-client-secret-value", "webhook_secret": "selftest-webhook-secret",
             "pem": pem}
     if os.environ.get("MSW_STUB_CONV_MANIFEST"):
@@ -1139,7 +1142,8 @@ key1_line="$(sed -n 2p "$keys/key1.pem")"
 key2_line="$(sed -n 2p "$keys/key2.pem")"
 
 # The manifests in the repository.
-check "both manifests are valid JSON" jq -e . "$here/manifests/mintswarm-dev-bee.json" "$here/manifests/mintswarm-dev-keeper.json"
+check "the three manifests are valid JSON" \
+  jq -e . "$here/manifests/mintswarm-dev-bee.json" "$here/manifests/mintswarm-dev-keeper.json" "$here/manifests/mintswarm-dev-envoy.json"
 dev_description="mintswarm's runner while dogfooding: pushes branches and opens PRs, issues and artifacts in mintswarm/mintswarm."
 # Name, url, description, permissions and events are App 5874301's settings.
 dev_manifest_as_before() {
@@ -1157,7 +1161,7 @@ check "the keeper's permissions are exactly contents, pull_requests, issues, iss
 check "the keeper's events are the webhook receiver's" \
   eq "$(jq -c .default_events "$here/manifests/mintswarm-dev-keeper.json")" \
      '["check_run","check_suite","issue_comment","issue_dependencies","issues","pull_request","pull_request_review","pull_request_review_comment","push","status","sub_issues"]'
-for f in mintswarm-dev-bee mintswarm-dev-keeper; do
+for f in mintswarm-dev-bee mintswarm-dev-keeper mintswarm-dev-envoy; do
   check "$f: named after its file, private, redirect to 127.0.0.1:8765" \
     jq -e --arg n "$f" '.name == $n and .public == false and .redirect_url == "http://127.0.0.1:8765/"' "$here/manifests/$f.json"
 done
@@ -1165,6 +1169,12 @@ check "mintswarm-dev-bee: no events, no webhook" \
   jq -e '.default_events == [] and (has("hook_attributes") | not)' "$here/manifests/mintswarm-dev-bee.json"
 check "mintswarm-dev-keeper: no hook_attributes: the webhook URL and secret are set by hand in the App's settings" \
   jq -e 'has("hook_attributes") | not' "$here/manifests/mintswarm-dev-keeper.json"
+check "the envoy's permissions are exactly administration write and metadata read" \
+  eq "$(jq -cS .default_permissions "$here/manifests/mintswarm-dev-envoy.json")" '{"administration":"write","metadata":"read"}'
+check "mintswarm-dev-envoy: no events, no webhook" \
+  jq -e '.default_events == [] and (has("hook_attributes") | not)' "$here/manifests/mintswarm-dev-envoy.json"
+check "mintswarm-dev-envoy: its description names administration" \
+  jq -e '.description | strings | test("administration")' "$here/manifests/mintswarm-dev-envoy.json"
 
 # Helpers for the runs of create.
 cat > "$sandbox/setsid.py" <<'EOF'
@@ -1274,9 +1284,9 @@ repoint() {  # repoint MANIFEST: MANIFEST rewritten in place to redirect to a fr
 start_create() {  # start_create NAME COMMAND...: COMMAND in the background, in its own process group, with
                   # stdout and stderr to NAME.out and NAME.err; waits at most 60 seconds for the listening line.
                   # When COMMAND exits because another process took lport, the manifest among its arguments
-                  # that redirects to lport is repointed, lport set to the new port and COMMAND started again,
-                  # at most 3 attempts in all.
-  local attempt=1 deadline m a
+                  # (or among the *.json of a --manifests DIR there) that redirects to lport is repointed, lport
+                  # set to the new port and COMMAND started again, at most 3 attempts in all.
+  local attempt=1 deadline m a prev cand
   create_out="$sandbox/$1"; shift
   while :; do
     m=""
@@ -1287,10 +1297,17 @@ start_create() {  # start_create NAME COMMAND...: COMMAND in the background, in 
     while ! grep -q '^manifest-listener.py: listening on ' "$create_out.err" 2>/dev/null; do
       if ! kill -0 "$create_pid" 2>/dev/null; then
         if [ "$attempt" -lt 3 ] && grep -qF "manifest-listener.py: cannot listen on 127.0.0.1:$lport:" "$create_out.err"; then
+          prev=""
           for a in "$@"; do
             case "$a" in
               "$sandbox"/manifests/*) if [ -f "$a" ] && [ "$(port_of "$a")" = "$lport" ]; then m="$a"; fi ;;
             esac
+            if [ "$prev" = --manifests ] && [ -d "$a" ]; then
+              for cand in "$a"/*.json; do
+                if [ -f "$cand" ] && [ "$(port_of "$cand")" = "$lport" ]; then m="$cand"; fi
+              done
+            fi
+            prev="$a"
           done
         fi
         [ -n "$m" ] && break
@@ -1355,6 +1372,12 @@ refused_early() {  # refused_early TEXT COMMAND...: COMMAND fails saying TEXT be
   eq "$(curl_calls)" "$calls" || return 1
   eq "$(find "$sandbox" -name 'create-*.html' | wc -l | tr -d ' ')" 0
 }
+key_store_calls() {
+  jq -r 'select(.cmd == "security" or .cmd == "secret-tool" or .cmd == "pass" or .cmd == "systemd-creds") | .cmd' \
+    "$argv_log" | wc -l | tr -d ' '
+}
+dir_state() { if [ -e "$1" ]; then echo present; else echo absent; fi; }
+config_is() { eq "$(jq -cS . "$1")" "$2"; }  # config_is FILE JSON: FILE holds exactly JSON
 create_argv_start="$(wc -l < "$argv_log" | tr -d ' ')"
 create_gh_start="$(gh_calls)"
 
@@ -1371,9 +1394,6 @@ check "create refuses a manifest that is not an object" refused_early "is not a 
 check "create without a role is bad usage" exits_2 "$S" create "$here/manifests/mintswarm-dev-bee.json"
 check "create refuses an unknown role" \
   refused_early "no profile for the role 'mintswarm-dev-bee'" "$S" create mintswarm-dev-bee "$(manifest_copy mintswarm-dev-bee)"
-check "create refuses envoy, pointing at store-credentials.sh envoy" \
-  refused_early "create makes only the bee's and the keeper's Apps: write the envoy's config with store-credentials.sh envoy SLUG" \
-  "$S" create envoy "$(manifest_copy mintswarm-dev-bee)"
 check "create refuses an App name that is not a slug" \
   refused_early "unexpected App name" "$S" create bee "$(manifest_copy mintswarm-dev-bee '.name = "mintswarm_other"')"
 check "create refuses a localhost redirect_url" \
@@ -1733,6 +1753,240 @@ check "it succeeds" created
 check "and records the secret-service store and no confirmation" \
   eq "$(jq -r '[.key_store, .key_confirm] | join(" ")' "$sandbox/lx/.config/mintswarm/keeper-app.json")" "secret-service none"
 
+# create envoy: the same flow, writing the key-less config, with no key store touched or needed.
+ec_root="$sandbox/envoy-create"
+mkdir -p "$ec_root"
+ec_three="{\"app_id\":5874301,\"client_id\":\"$CLIENT_ID\",\"slug\":\"mintswarm-dev-envoy\"}"
+ec_conv='["-q","-fsS","-X","POST","-H","Accept: application/vnd.github+json","-K","-"]'
+ms_configs() {  # mintswarm's own role configs under ~/.config/mintswarm/, or "absent" for each missing one
+  local r f
+  for r in bee keeper envoy; do
+    f="$HOME/.config/mintswarm/$r-app.json"
+    printf '%s: ' "$r"
+    if [ -e "$f" ]; then cat "$f"; else echo absent; fi
+  done
+}
+ms_configs > "$sandbox/ms-configs.before"
+
+# (a) With a key store available, its own config outside HOME.
+m_ea="$(manifest_copy mintswarm-dev-envoy)"
+lport="$(port_of "$m_ea")"
+home_files > "$sandbox/home-before"
+cp "$MSW_STUB_STATE/keychain.json" "$sandbox/keychain.before-envoy"
+ec_ks="$(key_store_calls)"
+ec_dirs="$(dir_state "$HOME/.config/mintswarm/keys") $(dir_state "$HOME/.config/mintswarm/credstore")"
+ec_argv_start="$(wc -l < "$argv_log" | tr -d ' ')"
+check "create envoy: the listener starts" \
+  start_create c-env-a env MSW_ENVOY_CONFIG="$ec_root/a/envoy-app.json" MSW_STUB_CONV_SLUG=mintswarm-dev-envoy \
+  MSW_STUB_CONV_MANIFEST="$m_ea" "$S" create envoy "$m_ea"
+state="$(create_state)" || state=""
+check "its redirect is accepted" accept env-a
+check "create envoy succeeds" created
+check "its config holds exactly app_id, slug and client_id" config_is "$ec_root/a/envoy-app.json" "$ec_three"
+check "it called no key-store command" eq "$(key_store_calls)" "$ec_ks"
+check "the stub keychain is byte-identical" cmp "$sandbox/keychain.before-envoy" "$MSW_STUB_STATE/keychain.json"
+check "the keys and credstore directories are as before" \
+  eq "$(dir_state "$HOME/.config/mintswarm/keys") $(dir_state "$HOME/.config/mintswarm/credstore")" "$ec_dirs"
+check "its only curl call is the conversion POST: no bot user is read" \
+  eq "$(tail -n "+$((ec_argv_start + 1))" "$argv_log" | jq -c 'select(.cmd == "curl") | .argv')" "$ec_conv"
+check "it warns of no permissions or events" sh -c '! grep -qF "differ from the manifest" "$1"' sh "$create_out.err"
+home_files > "$sandbox/home-after"
+check "HOME's files are unchanged" cmp "$sandbox/home-before" "$sandbox/home-after"
+
+# (b) With no key store at all: a fresh HOME on Linux, with no bus, pass store or credentials.
+ec_home_b="$ec_root/home-b"
+mkdir -p "$ec_home_b"
+check "in that HOME, key-store.sh backend fails" \
+  fails_saying "set MSW_KEY_STORE to one of" env HOME="$ec_home_b" MSW_STUB_UNAME=Linux "$here/key-store.sh" backend
+m_eb="$(manifest_copy mintswarm-dev-envoy)"
+lport="$(port_of "$m_eb")"
+ec_ks="$(key_store_calls)"
+check "create envoy with no key store: the listener starts" \
+  start_create c-env-b env HOME="$ec_home_b" MSW_STUB_UNAME=Linux MSW_ENVOY_CONFIG="$ec_root/b/envoy-app.json" \
+  MSW_STUB_CONV_SLUG=mintswarm-dev-envoy MSW_STUB_CONV_MANIFEST="$m_eb" "$S" create envoy "$m_eb"
+state="$(create_state)" || state=""
+check "its redirect is accepted" accept env-b
+check "create envoy with no key store succeeds" created
+check "with the same three-key config" config_is "$ec_root/b/envoy-app.json" "$ec_three"
+check "and no key-store command" eq "$(key_store_calls)" "$ec_ks"
+check "and no keys or credstore directory" \
+  sh -c 'test ! -e "$1/.config/mintswarm/keys" && test ! -e "$1/.config/mintswarm/credstore"' sh "$ec_home_b"
+
+# (c) Neither run shows or keeps a key or a secret.
+check "create envoy's output holds no PRIVATE KEY" absent "PRIVATE KEY" "$sandbox"/c-env-a.* "$sandbox"/c-env-b.*
+check "nor a key line" absent "$key1_line" "$sandbox"/c-env-a.* "$sandbox"/c-env-b.*
+check "nor a client or webhook secret" \
+  sh -c '! grep -qE "selftest-client-secret|selftest-webhook" "$@"' sh "$sandbox"/c-env-a.* "$sandbox"/c-env-b.*
+check "neither HOME holds a key or a secret" \
+  sh -c '! grep -rqE "selftest-client-secret|selftest-webhook|PRIVATE KEY" "$1" "$2"' sh "$HOME" "$ec_home_b"
+check "the key's base64 is in no argv" absent "$key1_b64" "$argv_log"
+
+# (d) The steps that follow.
+check "create envoy names Device Flow" present "enable Device Flow in the App's settings" "$sandbox/c-env-a.out"
+check "and installing the App" present "next: install the App on mintswarm/mintswarm" "$sandbox/c-env-a.out"
+check "and says the key was discarded" present "were discarded, never stored" "$sandbox/c-env-a.out"
+check "and prints the slug, id, client id and config" \
+  sh -c 'grep -qF "created: app mintswarm-dev-envoy (id 5874301, client $2)" "$1" && grep -qF "identifiers: $3" "$1"' \
+  sh "$sandbox/c-env-a.out" "$CLIENT_ID" "$ec_root/a/envoy-app.json"
+check "and asks for no deletion" sh -c '! grep -qi delete "$@"' sh "$sandbox"/c-env-a.* "$sandbox"/c-env-b.*
+check "and prints no use: line without --manifests" sh -c '! grep -q "^use:" "$1"' sh "$sandbox/c-env-a.out"
+
+# (e) Refusals, before anything is shown.
+mkdir -p "$ec_root/e"
+printf '%s\n' "$ec_three" > "$ec_root/e/envoy-app.json"
+cp "$ec_root/e/envoy-app.json" "$sandbox/envoy-e.before"
+check "create envoy refuses an existing envoy config" \
+  refused_early "envoy-app.json exists" env MSW_ENVOY_CONFIG="$ec_root/e/envoy-app.json" \
+  "$S" create envoy "$(manifest_copy mintswarm-dev-envoy)"
+check "which is unchanged" cmp "$sandbox/envoy-e.before" "$ec_root/e/envoy-app.json"
+cp "$MSW_APP_CONFIG" "$sandbox/envoy-create-bee.before"
+cp "$keeper_cfg" "$sandbox/envoy-create-keeper.before"
+check "create envoy refuses the bee's config" \
+  refused_early "is the bee's config" env MSW_ENVOY_CONFIG="$MSW_APP_CONFIG" "$S" create envoy "$(manifest_copy mintswarm-dev-envoy)"
+check "create envoy refuses the keeper's config" \
+  refused_early "is the keeper's config" env MSW_ENVOY_CONFIG="$keeper_cfg" "$S" create envoy "$(manifest_copy mintswarm-dev-envoy)"
+check "create envoy refuses a path with .. to the bee's config" \
+  refused_early "must not hold .." env MSW_ENVOY_CONFIG="$HOME/missing/../.config/mintswarm/bee-app.json" \
+  "$S" create envoy "$(manifest_copy mintswarm-dev-envoy)"
+check "and creates no directory" test ! -e "$HOME/missing"
+check "the bee's config is byte-identical" cmp "$sandbox/envoy-create-bee.before" "$MSW_APP_CONFIG"
+check "the keeper's config is byte-identical" cmp "$sandbox/envoy-create-keeper.before" "$keeper_cfg"
+
+# (f) The App exists but its config cannot be written: the envoy command writes it, and the App stays.
+printf 'not a directory\n' > "$ec_root/f-file"
+m_ef="$(manifest_copy mintswarm-dev-envoy)"
+lport="$(port_of "$m_ef")"
+check "create envoy whose config cannot be written: the listener starts" \
+  start_create c-env-f env MSW_ENVOY_CONFIG="$ec_root/f-file/envoy-app.json" MSW_STUB_CONV_SLUG=mintswarm-dev-envoy \
+  MSW_STUB_CONV_MANIFEST="$m_ef" "$S" create envoy "$m_ef"
+state="$(create_state)" || state=""
+check "its redirect is accepted" accept env-f
+check "it fails, saying the App exists and its config was not written" \
+  failed_saying "the App mintswarm-dev-envoy (id 5874301) exists on GitHub, but its config was not written."
+check "and names the envoy command that writes the config" \
+  present "MSW_ENVOY_CONFIG=$ec_root/f-file/envoy-app.json $here/store-credentials.sh envoy mintswarm-dev-envoy --app-id 5874301 --client-id $CLIENT_ID" \
+  "$create_out.err"
+check "and mentions no key" sh -c '! grep -qwi key "$@"' sh "$sandbox"/c-env-f.*
+check "and asks for no deletion of the App" sh -c '! grep -qi delete "$@"' sh "$sandbox"/c-env-f.*
+
+# A conversion for another App, before the envoy's recovery command is known: the App may exist, delete it.
+m_emis="$(manifest_copy mintswarm-dev-envoy)"
+lport="$(port_of "$m_emis")"
+ec_ks="$(key_store_calls)"
+check "create envoy with a slug mismatch: the listener starts" \
+  start_create c-env-mis env MSW_ENVOY_CONFIG="$ec_root/mis/envoy-app.json" MSW_STUB_CONV_SLUG=someone-else \
+  MSW_STUB_CONV_MANIFEST="$m_emis" "$S" create envoy "$m_emis"
+state="$(create_state)" || state=""
+check "its redirect is accepted" accept env-mis
+check "it fails, saying the App may exist on GitHub" \
+  failed_saying "the App someone-else (id 5874301) may exist on GitHub, but its config was not written."
+check "and says to delete it" present "delete it (organisation settings, GitHub Apps) and run create again." "$create_out.err"
+check "and names no envoy command" sh -c '! grep -qF "store-credentials.sh envoy" "$@"' sh "$sandbox"/c-env-mis.*
+check "and writes no config" test ! -e "$ec_root/mis"
+check "and calls no key-store command" eq "$(key_store_calls)" "$ec_ks"
+
+# (g) An adopting project's manifests, in a directory of its own.
+acme="$sandbox/acme-apps"
+mkdir -p "$acme"
+acme_manifest() {  # acme_manifest SOURCE NAME URL OUT: SOURCE's manifest named NAME, for URL, redirecting to a free port
+  jq --arg n "$2" --arg u "$3" --arg r "http://127.0.0.1:$(free_port)/" '.name = $n | .url = $u | .redirect_url = $r' \
+    "$here/manifests/$1.json" > "$4"
+}
+acme_manifest mintswarm-dev-bee acme-bee https://github.com/acme/widgets "$acme/bee.json"
+acme_manifest mintswarm-dev-envoy acme-envoy https://github.com/acme/widgets "$acme/envoy.json"
+acme_cfgs="$HOME/.config/mintswarm/acme/widgets"
+lport="$(port_of "$acme/bee.json")"
+check "create bee --manifests: the listener starts" \
+  start_create c-man-bee env MSW_STUB_CONV_OWNER=acme MSW_STUB_CONV_SLUG=acme-bee MSW_STUB_CONV_MANIFEST="$acme/bee.json" \
+  "$S" create bee --manifests "$acme"
+probe page "$(create_page)" > "$sandbox/page-acme.json" || true
+state="$(jq -r '.action | sub("^.*[?]state="; "")' "$sandbox/page-acme.json")"
+check "its page posts to acme's new-App form" \
+  sh -c 'jq -r .action "$1" | grep -qE "^https://github\.com/organizations/acme/settings/apps/new\?state=[0-9a-f]{32}$"' \
+  sh "$sandbox/page-acme.json"
+check "its redirect is accepted" accept man-bee
+check "create bee --manifests succeeds" created
+check "it writes acme's bee config under ~/.config/mintswarm/acme/widgets/, with acme-bee's slug and service" \
+  eq "$(jq -r '[.slug, .keychain_service] | join(" ")' "$acme_cfgs/bee-app.json")" "acme-bee acme-bee-private-key"
+check "it prints the use: line with MSW_REPO, MSW_APP_CONFIG and --repo" \
+  present "use: MSW_REPO=acme/widgets MSW_APP_CONFIG=$acme_cfgs/bee-app.json for the shell scripts here; mintswarm-server and the runner tools take MSW_APP_CONFIG=$acme_cfgs/bee-app.json and --repo acme/widgets instead of MSW_REPO" \
+  "$sandbox/c-man-bee.out"
+lport="$(port_of "$acme/envoy.json")"
+ec_ks="$(key_store_calls)"
+check "create envoy --manifests: the listener starts" \
+  start_create c-man-env env MSW_STUB_CONV_OWNER=acme MSW_STUB_CONV_SLUG=acme-envoy MSW_STUB_CONV_MANIFEST="$acme/envoy.json" \
+  "$S" create envoy --manifests "$acme"
+state="$(create_state)" || state=""
+check "its redirect is accepted" accept man-env
+check "create envoy --manifests succeeds" created
+check "it writes exactly the three keys to acme's envoy config" \
+  config_is "$acme_cfgs/envoy-app.json" "{\"app_id\":5874301,\"client_id\":\"$CLIENT_ID\",\"slug\":\"acme-envoy\"}"
+check "with no key-store call" eq "$(key_store_calls)" "$ec_ks"
+check "and prints the use: line with MSW_ENVOY_CONFIG" \
+  present "use: MSW_REPO=acme/widgets MSW_ENVOY_CONFIG=$acme_cfgs/envoy-app.json" "$sandbox/c-man-env.out"
+case_dir="$sandbox/case-apps"
+mkdir -p "$case_dir"
+acme_manifest mintswarm-dev-envoy acme-two-envoy https://github.com/Acme-Two/gadgets "$case_dir/envoy.json"
+lport="$(port_of "$case_dir/envoy.json")"
+check "create envoy --manifests with Acme-Two in the url and acme-two from GitHub: the listener starts" \
+  start_create c-man-case env MSW_STUB_CONV_OWNER=acme-two MSW_STUB_CONV_SLUG=acme-two-envoy \
+  MSW_STUB_CONV_MANIFEST="$case_dir/envoy.json" "$S" create envoy --manifests "$case_dir"
+state="$(create_state)" || state=""
+check "its redirect is accepted" accept man-case
+check "the owner matches ignoring case" created
+check "the config is under the url's spelling" \
+  config_is "$HOME/.config/mintswarm/Acme-Two/gadgets/envoy-app.json" \
+  "{\"app_id\":5874301,\"client_id\":\"$CLIENT_ID\",\"slug\":\"acme-two-envoy\"}"
+check "as identifiers: prints it" \
+  present "identifiers: $HOME/.config/mintswarm/Acme-Two/gadgets/envoy-app.json" "$sandbox/c-man-case.out"
+ms_configs > "$sandbox/ms-configs.after"
+check "mintswarm's own bee, keeper and envoy configs are as before" cmp "$sandbox/ms-configs.before" "$sandbox/ms-configs.after"
+
+# (h) Refusals of the manifests form, before anything is shown.
+check "create --manifests refuses a missing DIR/ROLE.json" \
+  refused_early "no such manifest: $acme/keeper.json" "$S" create keeper --manifests "$acme"
+for bad_url in https://example.com/acme/widgets https://github.com/acme; do
+  bad_dir="$sandbox/bad-url-$(printf '%s' "$bad_url" | tr -c 'A-Za-z0-9' '-')"
+  mkdir -p "$bad_dir"
+  acme_manifest mintswarm-dev-bee acme-bee "$bad_url" "$bad_dir/bee.json"
+  check "create --manifests refuses the url $bad_url" \
+    refused_early "url in $bad_dir/bee.json must be https://github.com/OWNER/NAME" "$S" create bee --manifests "$bad_dir"
+done
+cp "$acme_cfgs/bee-app.json" "$sandbox/acme-bee.before"
+check "create --manifests refuses an existing project config" \
+  refused_early "bee-app.json exists" "$S" create bee --manifests "$acme"
+check "which is unchanged" cmp "$sandbox/acme-bee.before" "$acme_cfgs/bee-app.json"
+other_owner="$sandbox/other-owner-apps"
+mkdir -p "$other_owner"
+acme_manifest mintswarm-dev-keeper acme-keeper https://github.com/acme/widgets "$other_owner/keeper.json"
+lport="$(port_of "$other_owner/keeper.json")"
+ls -A "$acme_cfgs" > "$sandbox/acme-cfgs.before"
+cp "$MSW_STUB_STATE/keychain.json" "$sandbox/keychain.before-owner"
+ec_ks="$(key_store_calls)"
+check "create keeper --manifests whose conversion answers another owner: the listener starts" \
+  start_create c-man-owner env MSW_STUB_CONV_OWNER=someone-else MSW_STUB_CONV_SLUG=acme-keeper \
+  MSW_STUB_CONV_MANIFEST="$other_owner/keeper.json" "$S" create keeper --manifests "$other_owner"
+state="$(create_state)" || state=""
+check "its redirect is accepted" accept man-owner
+check "another owner fails and stores nothing" failed_saying "owned by 'someone-else', not acme-keeper owned by acme: nothing was stored"
+check "and writes no config under ~/.config/mintswarm/acme/widgets/" \
+  sh -c 'ls -A "$1" | cmp -s - "$2"' sh "$acme_cfgs" "$sandbox/acme-cfgs.before"
+check "and calls no key-store command" eq "$(key_store_calls)" "$ec_ks"
+check "and leaves the stub keychain byte-identical" cmp "$sandbox/keychain.before-owner" "$MSW_STUB_STATE/keychain.json"
+check "create --manifests without DIR is bad usage" exits_2 "$S" create bee --manifests
+check "create --manifests with an extra argument is bad usage" exits_2 "$S" create bee --manifests "$acme" extra
+
+# (i) The README's places for the envoy and the manifests form.
+check "README: Creating a role's App names the envoy, --manifests and --repo" \
+  sh -c 'l="$(grep -F -- "- **Creating a role'"'"'s App:**" "$1")" && printf "%s" "$l" | grep -qF "\`envoy\`" \
+         && grep -qF -- "create ROLE --manifests DIR" "$1" && grep -qF -- "--repo OWNER/NAME" "$1"' sh "$here/README.md"
+check "README: the store-credentials.sh row describes create envoy" \
+  sh -c 'grep -F "| \`store-credentials.sh create" "$1" | grep -qF "\`create envoy\`"' sh "$here/README.md"
+check "README: the manifests/*.json row describes mintswarm-dev-envoy.json" \
+  sh -c 'grep -F "| \`manifests/*.json\`" "$1" | grep -qF "\`mintswarm-dev-envoy.json\`"' sh "$here/README.md"
+check "no 'create makes only' is left in README.md or store-credentials.sh" \
+  sh -c '! grep -qF "create makes only" "$1" "$2"' sh "$here/README.md" "$S"
+
 # Across every run of create.
 create_curls() { tail -n "+$((create_argv_start + 1))" "$argv_log" | jq -c 'select(.cmd == "curl") | .argv'; }
 check "every curl call of create is a conversion POST that reads its URL from stdin, or the public bot user read" \
@@ -1745,7 +1999,8 @@ check "and the only URL curl got is the conversion's" \
 check "the code reached curl on stdin" present "app-manifests/$CODE/conversions" "$MSW_STUB_STATE/stdin-curl.log"
 check "create made no gh call" eq "$(gh_calls)" "$create_gh_start"
 check "the code is in no output of create, no argv, no response and nothing under HOME or TMPDIR" \
-  absent "$CODE" "$sandbox"/c-*.out "$sandbox"/c-*.err "$argv_log" "$sandbox/probe" "$HOME" "$sandbox/lx" "$sandbox/macfile" "$TMPDIR"
+  absent "$CODE" "$sandbox"/c-*.out "$sandbox"/c-*.err "$argv_log" "$sandbox/probe" "$HOME" "$sandbox/lx" "$sandbox/macfile" \
+  "$ec_home_b" "$TMPDIR"
 check "TMPDIR is empty after the create runs" tmp_empty
 
 # --- bot user id: bot-id ------------------------------------------------------
@@ -1788,11 +2043,6 @@ envoy_at() {  # envoy_at CASE ARGS...: store-credentials.sh envoy ARGS... writin
   local case="$1"; shift
   env MSW_ENVOY_CONFIG="$(envoy_cfg "$case")" "$S" envoy "$@"
 }
-key_store_calls() {
-  jq -r 'select(.cmd == "security" or .cmd == "secret-tool" or .cmd == "pass" or .cmd == "systemd-creds") | .cmd' \
-    "$argv_log" | wc -l | tr -d ' '
-}
-dir_state() { if [ -e "$1" ]; then echo present; else echo absent; fi; }
 last_curl() { jq -c 'select(.cmd == "curl") | .argv' "$argv_log" | tail -n 1; }
 envoy_case() {  # envoy_case COMMAND...: COMMAND succeeds, with no key-store call and the key directories as they were
   local calls keys_dir credstore_dir
@@ -1804,8 +2054,6 @@ envoy_case() {  # envoy_case COMMAND...: COMMAND succeeds, with no key-store cal
   eq "$(dir_state "$HOME/.config/mintswarm/keys")" "$keys_dir" || return 1
   eq "$(dir_state "$HOME/.config/mintswarm/credstore")" "$credstore_dir"
 }
-config_is() { eq "$(jq -cS . "$1")" "$2"; }  # config_is FILE JSON: FILE holds exactly JSON
-
 # A private App: GitHub's public record answers 404, so the arguments give the values.
 check "a private App's config is written from --app-id and --client-id, at the default path" \
   envoy_case "$S" envoy "$ENVOY" --app-id 2400001 --client-id Iv23liEnvoySelfTest
