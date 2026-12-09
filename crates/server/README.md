@@ -44,7 +44,7 @@ No auth provider exists yet, so nothing could check who calls the plane. `serve`
 
 - **Its project.** `Register` and `HelloAccepted` carry the project's code repositories, each with its remote `https://<git>/<owner/name>.git`, on the git host `github.git` (`github.com` by default), and its work branch, and its memory store's remote and branch. A project with no code repository is refused at start, with an error naming it.
 - **Credentials.** A credential request for the memory store is answered with a bee installation token from the memory store's installation, for the store's repository only and narrowed to the request's intention; a request for a code repository is answered the same way, from that repository's installation and for that repository only. The bee's App config is the one `token` uses as the bee (`MSW_APP_CONFIG`, or else `~/.config/mintswarm/bee-app.json`), with its key in the key store it names. When its token client cannot be set up, one JSON line says why, such as `{"at":"…","development_runner":"tokens_unavailable","error":"…"}`, `serve` keeps running, and every credential request is refused with `UNAVAILABLE`.
-- **Exposure.** Any local process that reaches the address can mint the memory store's tokens, `contents: write` and `pull_requests: write` among them, so it is for a development machine only.
+- **Exposure.** Any local process that reaches the address can mint tokens for the project's code repositories and its memory store, `contents: write` and `pull_requests: write` among them, so it is for a development machine only.
 
 ### Webhooks and the watch
 
