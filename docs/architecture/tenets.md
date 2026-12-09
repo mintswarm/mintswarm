@@ -37,6 +37,8 @@ A tenet's effective `applies` is each field it gives, else its pack's. It reache
 
 An axis the tenet and its pack both leave out matches anything.
 
+A tenet can also give `when`: conditions on its pack's parameters, by name. Each is a value (`exceptions: false`), a list of values the parameter may take, or inclusive `min` and `max` bounds on an integer (`standard: { min: 20 }`). The tenet is kept only when every condition holds for the values resolved for the repository. `applies` follows where the work is; `when` follows the repository's own choices, such as its error model, a library it uses or its language version. The validator refuses a condition on an undeclared parameter, a value of the wrong type or outside the parameter's choices, and bounds on a parameter that isn't an integer.
+
 ## Rendering
 
 `render` reads `.mintswarm/config.yaml` from a tree: the working directory, or a commit through git. It then reads each import in order:
@@ -47,14 +49,15 @@ An axis the tenet and its pack both leave out matches anything.
 For each enabled pack, `render`:
 
 1. keeps the tenets that reach the selection;
-2. applies the import's overrides: `skip` drops a tenet and records the reason, and a strength replaces the declared one, with both recorded;
-3. for a pack with tenets left, resolves its parameters:
+2. for a pack with tenets left, resolves its parameters:
    - **derived:** the first `derive` source that has the key, looked up first in the root directories of the selected components the pack's `applies.system` matches, then at the repository root;
    - **set:** otherwise the import's `parameters`;
    - **default:** otherwise the pack's default.
 
    A package outside the repository root (`web/`) keeps its own `package.json` and formatter config, and those describe the code the tenets govern.
-4. substitutes the parameters into the statements and the pack's `context` lines.
+3. keeps the tenets whose `when` conditions hold for those values;
+4. applies the import's overrides: `skip` drops a tenet and records the reason, and a strength replaces the declared one, with both recorded;
+5. substitutes the parameters into the statements and the pack's `context` lines.
 
 The **index** is Markdown. It says which kinds and components it was rendered for, and how the repository's conventions (`tenets.conventions`) rank against the tenets. Then it lists each pack with its context lines and its tenets, as `**strength** id: statement`. The **record** (`render --record`) shows how each choice was made:
 
@@ -73,6 +76,6 @@ The **index** is Markdown. It says which kinds and components it was rendered fo
 - components that derive different values for one parameter;
 - a selection with no kinds, or a component that isn't defined.
 
-A repository that imports packs, but gets no tenet for the selection, is misconfigured, and that is a problem too. A repository that imports no packs gets an index that says so. Only packs with tenets for the selection resolve their parameters, so a pack that doesn't reach the stage can't block it.
+A repository that imports packs, but gets no tenet for the selection, is misconfigured, and that is a problem too. A repository that imports no packs gets an index that says so. Only packs with tenets for the selection resolve their parameters, before `when` is decided, so a pack that doesn't reach the stage can't block it.
 
 The runner does not call `render` yet.

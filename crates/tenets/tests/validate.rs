@@ -30,8 +30,17 @@ packs:
   missing: { path: "missing", intent: "public" }
 "#,
     );
-    write(root, "good/pack.yaml", "id: \"good\"\nname: \"Good\"\n");
+    write(
+        root,
+        "good/pack.yaml",
+        "id: \"good\"\nname: \"Good\"\nparameters:\n  - { name: \"strict\", type: \"boolean\", default: false }\n  - { name: \"level\", type: \"integer\", default: 20 }\n",
+    );
     write(root, "good/tenets/fine.md", GOOD_TENET);
+    write(
+        root,
+        "good/tenets/conditioned.md",
+        "---\nid: \"@acme/neg:good/conditioned\"\nstatement: \"Only when strict.\"\nstrength: \"should\"\nwhen: { strict: true, level: { min: 20 } }\n---\n## Rationale\nr\n## Compliant\n- c\n## Contradicting\n- x\n",
+    );
     write(root, "listpack/pack.yaml", "- just\n- a list\n");
     write(
         root,
@@ -60,6 +69,29 @@ gates:
         root,
         "packs/bad/tenets/wide.md",
         "---\nid: \"@acme/neg:bad/other\"\nstatement: \"Wrap at {{ width2 }}.\"\nstrength: \"should\"\napplies: { kind: [\"code\", \"plan\"], system: { lang: [\"typescript\", \"javascript\"] } }\ncheck: { gate: \"nowhere\" }\n---\n## Rationale\nr\n",
+    );
+    let conditioned = |slug: &str, when: &str| {
+        format!(
+            "---\nid: \"@acme/neg:bad/{slug}\"\nstatement: \"S.\"\nstrength: \"should\"\napplies: {{ kind: [\"code\"] }}\nwhen: {when}\n---\n## Rationale\nr\n## Compliant\n- c\n## Contradicting\n- x\n"
+        )
+    };
+    write(
+        root,
+        "packs/bad/tenets/when-names.md",
+        &conditioned(
+            "when-names",
+            "{ ghost: true, width: { min: 9, max: 1 }, mode: \"z\" }",
+        ),
+    );
+    write(
+        root,
+        "packs/bad/tenets/when-types.md",
+        &conditioned("when-types", "{ mode: { min: 1 }, width: [\"x\"] }"),
+    );
+    write(
+        root,
+        "packs/bad/tenets/when-empty.md",
+        &conditioned("when-empty", "{ width: {}, mode: [] }"),
     );
     write(root, "packs/bad/tenets/nofront.md", "# no front matter\n");
     write(
@@ -153,6 +185,28 @@ fn every_rule_is_reported_where_it_breaks() {
     has(&p, tenet, "no '## Compliant' section");
     has(&p, tenet, "no '## Contradicting' section");
     has(&p, "packs/bad/tenets/nofront.md", "no YAML front matter");
+    let names = "packs/bad/tenets/when-names.md";
+    has(&p, names, "when names undeclared parameter ghost");
+    has(&p, names, "when.width has min 9 above max 1");
+    has(
+        &p,
+        names,
+        "when.mode compares with String(\"z\"), which is not one of its choices",
+    );
+    let types = "packs/bad/tenets/when-types.md";
+    has(
+        &p,
+        types,
+        "when.mode gives bounds, but mode is of type string",
+    );
+    has(
+        &p,
+        types,
+        "when.width compares with String(\"x\"), which is not of type integer",
+    );
+    let empty = "packs/bad/tenets/when-empty.md";
+    has(&p, empty, "when.width gives neither min nor max");
+    has(&p, empty, "when.mode lists no value");
     has(
         &p,
         "packs/bad/tenets/abbreviated.md",

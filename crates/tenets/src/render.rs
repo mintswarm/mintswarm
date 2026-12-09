@@ -5,13 +5,13 @@
 //! of it), resolves every imported pack, and then for each pack, in import order:
 //!
 //! 1. skips the pack when `enabled: false`;
-//! 2. gives each parameter its value: from the first `derive` source that has the key, looked
+//! 2. keeps the tenets that apply to the selection (see [`applies`]);
+//! 3. gives each parameter its value: from the first `derive` source that has the key, looked
 //!    up in the roots of the selected components the pack's system matches and then at the
-//!    repository root, else the import's `parameters`, else the pack's
-//!    default;
-//! 3. applies the import's overrides: a `skip` drops the tenet, a strength replaces the
-//!    declared one;
-//! 4. keeps the tenets that apply to the selection (see [`applies`]).
+//!    repository root, else the import's `parameters`, else the pack's default;
+//! 4. keeps the tenets whose `when` conditions all hold for those values;
+//! 5. applies the import's overrides: a `skip` drops the tenet, a strength replaces the
+//!    declared one.
 //!
 //! The library reads no network. A pack from another repository is read from a local clone of
 //! it, at the commit its tag or hash names; fetching that clone is the caller's job.
@@ -331,9 +331,30 @@ pub fn render(
                 });
             }
         }
+        let candidates: Vec<&(Slug, FrontMatter)> = pack
+            .tenets
+            .iter()
+            .filter(|(_, tenet)| applies(&effective(&pack.pack, tenet), &record, &paths))
+            .collect();
+        // Parameters only matter where they are rendered or decide a `when`: a pack with nothing
+        // for this stage can't block it.
+        if candidates.is_empty() {
+            record.packs.push(pack.record);
+            continue;
+        }
+        let dirs = derive_dirs(&pack.pack, &config, &record.components);
+        let values = parameters(&pack.pack, source, repo, &dirs, &at_source, &mut problems);
+        pack.record.parameters = values
+            .iter()
+            .map(|(name, (value, from))| ParameterRecord {
+                name: name.clone(),
+                value: value.clone(),
+                from: from.clone(),
+            })
+            .collect();
         let mut kept = Vec::new();
-        for (slug, tenet) in &pack.tenets {
-            if !applies(&effective(&pack.pack, tenet), &record, &paths) {
+        for (slug, tenet) in candidates {
+            if !conditions_hold(tenet, &values) {
                 continue;
             }
             let (strength, declared, reason) = match source.overrides.get(slug) {
@@ -357,19 +378,7 @@ pub fn render(
                 reason,
             });
         }
-        // Parameters only matter where they are rendered: a pack with nothing for this stage
-        // can't block it.
         if !kept.is_empty() {
-            let dirs = derive_dirs(&pack.pack, &config, &record.components);
-            let values = parameters(&pack.pack, source, repo, &dirs, &at_source, &mut problems);
-            pack.record.parameters = values
-                .iter()
-                .map(|(name, (value, from))| ParameterRecord {
-                    name: name.clone(),
-                    value: value.clone(),
-                    from: from.clone(),
-                })
-                .collect();
             let statements: BTreeMap<&TenetId, &FrontMatter> =
                 pack.tenets.iter().map(|(_, t)| (&t.id, t)).collect();
             let lines = kept
@@ -941,6 +950,16 @@ pub fn applies(applies: &Applies, record: &Record, paths: &[String]) -> bool {
         _ => true,
     };
     kind && system && domain && in_paths
+}
+
+/// Whether every condition of `tenet`'s `when` holds for the resolved `values`. A parameter
+/// without a value (its resolution was a problem, already reported) meets no condition.
+fn conditions_hold(tenet: &FrontMatter, values: &BTreeMap<Ident, (Scalar, String)>) -> bool {
+    tenet.when.iter().flatten().all(|(name, condition)| {
+        values
+            .get(name)
+            .is_some_and(|(value, _)| condition.holds(value))
+    })
 }
 
 /// `text` with each `{{ name }}` replaced by its value.

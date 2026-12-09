@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use mintswarm_domain::tenets::{Kind, Selection, Strength};
+use mintswarm_domain::tenets::{Kind, Scalar, Selection, Strength};
 use mintswarm_tenets::render::{GitTree, Rendered, WorkTree, render};
 use mintswarm_tenets::{import_urls, validate_imports};
 use serde_json::{Value, json};
@@ -455,5 +455,74 @@ fn an_import_without_a_clone_is_a_problem() {
     assert!(
         problems[0].message.contains("has no local clone"),
         "{problems:#?}"
+    );
+}
+
+#[test]
+fn when_keeps_the_tenets_whose_conditions_hold_for_the_parameters() {
+    let s = scratch();
+    write(
+        &s.repo,
+        "local/pack.yaml",
+        "id: \"local\"\nname: \"Local\"\nparameters:\n  - { name: \"exceptions\", type: \"boolean\", default: true }\n  - { name: \"standard\", type: \"integer\", default: 17 }\n",
+    );
+    let conditioned = |slug: &str, when: &str| {
+        format!(
+            "---\nid: \"@acme/repo:local/{slug}\"\nstatement: \"{slug}.\"\nstrength: \"should\"\nwhen: {when}\n---\n## Rationale\nr\n## Compliant\n- c\n## Contradicting\n- x\n"
+        )
+    };
+    write(
+        &s.repo,
+        "local/tenets/throws.md",
+        &conditioned("throws", "{ exceptions: true }"),
+    );
+    write(
+        &s.repo,
+        "local/tenets/returns.md",
+        &conditioned("returns", "{ exceptions: false }"),
+    );
+    write(
+        &s.repo,
+        "local/tenets/concepts.md",
+        &conditioned("concepts", "{ standard: { min: 20 } }"),
+    );
+    let local = |r: &Rendered| -> Vec<String> {
+        ids(r)
+            .into_iter()
+            .filter(|id| id.starts_with("@acme/repo:local/"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let runner = selection(&[Kind::Code], &["runner"], &[]);
+    let r = rendered(&s, &runner);
+    assert_eq!(
+        local(&r),
+        ["@acme/repo:local/everywhere", "@acme/repo:local/throws"]
+    );
+    assert!(!r.index.contains("returns."), "{}", r.index);
+
+    reconfigure(&s, |c| {
+        c["tenets"]["sources"][1]["parameters"] = json!({ "exceptions": false, "standard": 23 });
+    });
+    let r = rendered(&s, &runner);
+    assert_eq!(
+        local(&r),
+        [
+            "@acme/repo:local/concepts",
+            "@acme/repo:local/everywhere",
+            "@acme/repo:local/returns"
+        ]
+    );
+    let values: Vec<(&str, &Scalar)> = r.record.packs[1]
+        .parameters
+        .iter()
+        .map(|p| (p.name.as_str(), &p.value))
+        .collect();
+    assert_eq!(
+        values,
+        [
+            ("exceptions", &Scalar::Bool(false)),
+            ("standard", &Scalar::Integer(23))
+        ]
     );
 }
