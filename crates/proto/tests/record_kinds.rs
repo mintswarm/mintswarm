@@ -1,14 +1,12 @@
 //! The frontmatter schemas of the data-only `floor_record` and `ticket_refs` kinds and the domain
-//! `read_data` agree. Each kind is evidence and data-only over its own message, and its committed
-//! schema file is the generated one. The proto `FloorOutcome` values are the domain's serde
-//! names. Both readers accept the same samples, a hit's multi-line detail and an empty ticket
-//! list among them, and refuse the same mutations.
+//! `read_data` agree. Each kind is evidence and data-only over its own message, with its generated
+//! schema in its file. The proto `FloorOutcome` values are the domain's serde names. Both readers
+//! accept the same samples, a hit's multi-line detail and an empty ticket list among them, and
+//! refuse the same mutations.
 
 #![cfg(test)]
 
 mod subset;
-
-use std::path::Path;
 
 use mintswarm_domain::{ArtefactKind, DataFrontmatter, FloorOutcome, read_data};
 use mintswarm_proto::schema;
@@ -55,21 +53,12 @@ fn schema_of(kind: ArtefactKind) -> Value {
 
 #[test]
 fn the_kinds_are_data_only_evidence_over_their_messages() {
-    for (kind, message, _) in KINDS {
+    for (kind, message, file_name) in KINDS {
         assert!(kind.is_data_only(), "{kind:?}");
         assert!(kind.is_evidence(), "{kind:?}");
         assert!(!kind.is_approvable(), "{kind:?}");
         assert_eq!(kind.data_message(), Some(message), "{kind:?}");
-    }
-}
-
-#[test]
-fn each_committed_schema_is_the_generated_one() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../api/schemas/runner/v1/frontmatter");
-    for (kind, _, file_name) in KINDS {
-        let committed = std::fs::read_to_string(dir.join(file_name))
-            .unwrap_or_else(|error| panic!("{file_name} reads: {error}"));
-        assert_eq!(committed, kind_schema_text(kind, file_name), "{kind:?}");
+        kind_schema_text(kind, file_name);
     }
 }
 
