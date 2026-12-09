@@ -48,8 +48,9 @@
 # analysis frontmatter's short_title, written only when the field or label is
 # empty, and the case-keeping fallback and sanitising rule); and the README's
 # msw-state section against tracker.state.options, whose checks run the shared
-# tracker-state.json cases as the Rust loader does; push.sh, land.py and
-# assign-approvers.py run from a copy of this directory whose work branch is
+# tracker-state.json cases as the Rust loader does; push.sh, land.py,
+# assign-approvers.py, common.sh and watch-plan-approvals.py run from a copy of
+# this directory whose project setup names acme/widgets and the work branch
 # develop; and a grep that no tool, gate or product source names master or
 # main as the factory's branch (skip without a git repository or crates/, as in
 # the Linux check, and the shared cases skip without crates/); publish.sh, the one
@@ -431,7 +432,9 @@ app_record = re.fullmatch(r"https://api\.github\.com/apps/([A-Za-z0-9-]+)", url)
 argv_credential = any(a.lower().startswith("authorization") for a in argv)
 authed = re.search(r"^Authorization: Bearer [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$", headers, re.M)
 
-if url == "https://api.github.com/repos/mintswarm/mintswarm/installation" and authed:
+# The Apps are installed on this repository and on acme/widgets, the dev-tools copy's setup.
+if url in ("https://api.github.com/repos/mintswarm/mintswarm/installation",
+           "https://api.github.com/repos/acme/widgets/installation") and authed:
     print(json.dumps({"id": 4242}))
 elif url == "https://api.github.com/app/installations/4242/access_tokens" and authed:
     print(json.dumps({"token": os.environ["MSW_STUB_MINTED"], "expires_at": "2026-11-22T13:00:00Z"}))
@@ -908,6 +911,8 @@ check "project-setup.py compiles" \
   "$PS" "$sandbox/project-setup.pyc"
 check "project-setup.py prints master, the work branch in the repository's own setup" \
   eq "$(python3 -I "$PS" work-branch)" master
+check "project-setup.py prints mintswarm/mintswarm, the repository in the repository's own setup" \
+  eq "$(python3 -I "$PS" repository)" mintswarm/mintswarm
 skip() { printf 'skip  %s\n' "$1"; }
 ps_dir="$sandbox/project-setup"
 mkdir -p "$ps_dir"
@@ -1007,26 +1012,34 @@ locations:
 memories: { backend: github-branch, repo: acme/first, branch: mintswarm-memories }
 decision_tracker: acme--first
 EOF
-ps_selected() {  # ps_selected: run the selection copy's work-branch from elsewhere; sets ps_rc and ps_out
+ps_selected() {  # ps_selected [SUBCOMMAND]: run the selection copy's SUBCOMMAND (default work-branch) from elsewhere; sets ps_rc and ps_out
   ps_rc=0
-  ps_out="$(cd "$sandbox" && python3 -I "$ps_sel/project-setup.py" work-branch 2>"$sandbox/ps.err")" || ps_rc=$?
+  ps_out="$(cd "$sandbox" && python3 -I "$ps_sel/project-setup.py" "${1:-work-branch}" 2>"$sandbox/ps.err")" || ps_rc=$?
 }
-ps_refused_at_repositories() {  # the selection copy exits 2 naming repositories
-  ps_selected
+ps_refused_at_repositories() {  # ps_refused_at_repositories [SUBCOMMAND]: the selection copy exits 2 naming repositories
+  ps_selected "$@"
   if [ "$ps_rc" -ne 2 ] || ! grep -qF "project-setup: repositories: " "$sandbox/ps.err"; then
     printf 'exit %d, printed %s\n' "$ps_rc" "$ps_out"; cat "$sandbox/ps.err"; return 1
   fi
 }
 check "project-setup.py refuses several repositories at repositories without an origin" ps_refused_at_repositories
+check "project-setup.py repository refuses several repositories at repositories without an origin" \
+  ps_refused_at_repositories repository
 git -C "$ps_sel" remote add origin https://github.com/Acme/Second.git
 ps_selected
 check "project-setup.py prints the work branch of the repository that is the checkout's origin" \
   eq "$ps_rc $ps_out" "0 develop"
+ps_selected repository
+check "project-setup.py repository prints the repository that is the checkout's origin, as the setup spells it" \
+  eq "$ps_rc $ps_out" "0 acme/second"
 git -C "$ps_sel" remote set-url origin git@github.com:acme/third.git
 check "project-setup.py refuses several repositories at repositories when none is the origin" ps_refused_at_repositories
+check "project-setup.py repository refuses several repositories at repositories when none is the origin" \
+  ps_refused_at_repositories repository
 check "project-setup.py exits 2 on a usage error" exits_2 python3 -I "$PS"
 rm -f "$ps_dir/project-setup.yaml"
 check "project-setup.py exits 2 without its setup file" exits_2 python3 -I "$ps_dir/project-setup.py" work-branch
+check "project-setup.py repository exits 2 without its setup file" exits_2 python3 -I "$ps_dir/project-setup.py" repository
 check "diff-check exits 2 without its setup file" exits_2 python3 -I "$ps_dir/project-setup.py" diff-check
 check "packs-check exits 2 without its setup file" exits_2 python3 -I "$ps_dir/project-setup.py" packs-check
 no_secret_redirections() {
@@ -5108,27 +5121,49 @@ if [ -n "$real_runner" ]; then
   unset MSW_FAKE_FACT_REAL
 fi
 
-# --- a work branch other than master ------------------------------------------
+# --- another repository and a work branch other than master ------------------
 
 # A copy of this directory and project-setup.py whose project-setup.yaml names
-# develop: push.sh, land.py and assign-approvers.py read the work branch from it.
+# acme/widgets and develop: push.sh, land.py, assign-approvers.py, common.sh and
+# watch-plan-approvals.py read the repository and the work branch from it.
 dev="$sandbox/dev-tools"
 mkdir -p "$dev"
 cp -R "$here" "$dev/github"
 cp "$here/../project-setup.py" "$dev/project-setup.py"
 cat > "$dev/project-setup.yaml" <<'EOF'
-project: mintswarm
+project: widgets
 repositories:
-  - { repo_key: mintswarm--mintswarm, repo: mintswarm/mintswarm, work_branch: develop }
+  - { repo_key: acme--widgets, repo: acme/widgets, work_branch: develop }
 trackers:
-  - { tracker_key: mintswarm--mintswarm, repo: mintswarm/mintswarm }
+  - { tracker_key: acme--widgets, repo: acme/widgets }
 locations:
-  definitions: { repo: mintswarm/mintswarm, ref: develop, path: .mintswarm }
-  settings: { repo: mintswarm/mintswarm, ref: develop, path: .mintswarm }
-memories: { backend: github-branch, repo: mintswarm/mintswarm, branch: mintswarm-memories }
-decision_tracker: mintswarm--mintswarm
+  definitions: { repo: acme/widgets, ref: develop, path: .mintswarm }
+  settings: { repo: acme/widgets, ref: develop, path: .mintswarm }
+memories: { backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }
+decision_tracker: acme--widgets
 EOF
 check "the copy's project-setup.py prints develop" eq "$(python3 -I "$dev/project-setup.py" work-branch)" develop
+check "the copy's project-setup.py prints acme/widgets" eq "$(python3 -I "$dev/project-setup.py" repository)" acme/widgets
+
+dev_common() {  # dev_common: source the copy's common.sh with this shell's MSW_REPO; print the repository and its URL
+  ( source "$dev/github/common.sh" && printf '%s %s\n' "$MSW_REPO" "$MSW_REPO_URL" )
+}
+check "the copy's common.sh acts on the setup's repository" \
+  eq "$( (unset MSW_REPO; dev_common) )" "acme/widgets https://github.com/acme/widgets.git"
+check "and on it with an empty MSW_REPO" \
+  eq "$( (MSW_REPO=''; dev_common) )" "acme/widgets https://github.com/acme/widgets.git"
+check "and keeps a non-empty MSW_REPO" eq "$( (MSW_REPO=x/y; dev_common) )" "x/y https://github.com/x/y.git"
+dev_common_without_setup() {  # with no setup and MSW_REPO unset, sourcing exits 1 naming the setup file
+  local rc=0
+  (unset MSW_REPO; dev_common) >"$sandbox/dev-common.out" 2>&1 || rc=$?
+  cat "$sandbox/dev-common.out"
+  eq "$rc" 1 && grep -qF "MSW_REPO is unset and the repository cannot be read from $dev/github/../project-setup.yaml" \
+    "$sandbox/dev-common.out"
+}
+mv "$dev/project-setup.yaml" "$dev/project-setup.yaml.away"
+check "the copy's common.sh exits 1 naming project-setup.yaml when MSW_REPO is unset and the setup is missing" \
+  dev_common_without_setup
+mv "$dev/project-setup.yaml.away" "$dev/project-setup.yaml"
 
 back="$PWD"
 dev_remote="$sandbox/dev-remote.git"
@@ -5177,13 +5212,23 @@ check "assign-approvers.py owners --branch diffs against origin/develop by defau
 cd "$back"
 
 DL="$dev/github/land.py"
-dev_land() {  # dev_land N: the copy's land.py N --sha $(sha_of N) --issue N --dry-run, its output in dev-land.out
-  ( cd "$land_repo" && env MSW_LAND_RETRY_DELAY=0 "$DL" "$1" --sha "$(sha_of "$1")" --issue "$1" --base "$land_base" --dry-run ) \
-    >"$sandbox/dev-land.out" 2>&1
+dev_land_run() {  # dev_land_run N [ARGS...]: the copy's land.py N --sha $(sha_of N) --base $land_base --dry-run ARGS
+  local n="$1"; shift
+  ( cd "$land_repo" && env MSW_LAND_RETRY_DELAY=0 "$DL" "$n" --sha "$(sha_of "$n")" --base "$land_base" --dry-run "$@" )
 }
-fixture 160 '.[0].base.ref = "develop"'
+dev_land() {  # dev_land N: the copy's land.py N --sha $(sha_of N) --issue N --dry-run, its output in dev-land.out
+  dev_land_run "$1" --issue "$1" >"$sandbox/dev-land.out" 2>&1
+}
+dev_gh_repos() {  # dev_gh_repos SINCE: the distinct GH_REPO values of the gh calls after the SINCEth, space-terminated
+  tail -n "+$(( $1 + 1 ))" "$MSW_STUB_STATE/gh-env.log" | jq -r '.GH_REPO // "(unset)"' | sort -u | tr '\n' ' '
+}
+DEV_HEAD='.[0].head.repo.full_name = "acme/widgets"'
+fixture 160 ".[0].base.ref = \"develop\" | $DEV_HEAD"
+dev_gh_before="$(gh_calls)"
 check "land.py with work branch develop passes a PR based on develop (--dry-run)" dev_land 160
-fixture 161
+check "and runs every gh call with GH_REPO=acme/widgets, the setup's repository" \
+  eq "$(dev_gh_repos "$dev_gh_before")" "acme/widgets "
+fixture 161 "$DEV_HEAD"
 dev_refused() {  # dev_refused TEXT N: the copy's land.py refuses N saying TEXT
   local rc=0
   dev_land "$2" || rc=$?
@@ -5191,8 +5236,60 @@ dev_refused() {  # dev_refused TEXT N: the copy's land.py refuses N saying TEXT
   eq "$rc" 1 && grep -qF -- "$1" "$sandbox/dev-land.out"
 }
 check "and refuses one based on master" dev_refused "the PR targets 'master', not develop" 161
-fixture 162 '.[0].base.ref = "develop" | .[0].mergeable_state = "dirty"'
+fixture 162 ".[0].base.ref = \"develop\" | .[0].mergeable_state = \"dirty\" | $DEV_HEAD"
 check "and names develop when the PR conflicts" dev_refused "the PR conflicts with develop" 162
+fixture 163 '.[0].base.ref = "develop"'
+check "and refuses a head in mintswarm/mintswarm, not the setup's repository" \
+  dev_refused "the head branch is in 'mintswarm/mintswarm', not acme/widgets" 163
+fixture 164 '.[0].base.ref = "develop" | .[0].head.repo.full_name = "Acme/Widgets"'
+check "and passes a head in Acme/Widgets, the same repository in another case (--dry-run)" dev_land 164
+dev_land_empty_repo() { ( export MSW_REPO=''; dev_land 160 ) || { cat "$sandbox/dev-land.out"; return 1; }; }
+dev_gh_before="$(gh_calls)"
+check "with an empty MSW_REPO the copy's land.py acts on the setup's repository (--dry-run)" dev_land_empty_repo
+check "and runs gh with GH_REPO=acme/widgets" eq "$(dev_gh_repos "$dev_gh_before")" "acme/widgets "
+dev_malformed() {  # dev_malformed COMMAND...: COMMAND with MSW_REPO=not-a-repo exits 2 before any gh or curl call
+  local gh_before curl_before rc=0
+  gh_before="$(gh_calls)" curl_before="$(curl_calls)"
+  ( export MSW_REPO=not-a-repo; "$@" ) >"$sandbox/dev-malformed.out" 2>&1 || rc=$?
+  cat "$sandbox/dev-malformed.out"
+  eq "$rc" 2 && grep -qF "MSW_REPO must be owner/name, not not-a-repo" "$sandbox/dev-malformed.out" \
+    && eq "$(gh_calls)" "$gh_before" && eq "$(curl_calls)" "$curl_before"
+}
+check "the copy's land.py refuses a malformed MSW_REPO with exit 2 before any gh call" \
+  dev_malformed dev_land_run 160 --issue 160
+# Glossary mode: the Source: line must cite a comment of the setup's repository, by zmij as admin.
+printf '{"zmij": "admin"}' > "$MSW_STUB_STATE/permissions.json"
+DEV_GLOSSARY='.base.ref = "develop" | .head.repo.full_name = "acme/widgets"'
+glossary_fixture 165 "map($DEV_GLOSSARY | .body |= sub(\"mintswarm/mintswarm\"; \"acme/widgets\"))"
+dev_glossary() {  # dev_glossary N: the copy's land.py N --glossary --dry-run passes
+  dev_land_run "$1" --glossary >"$sandbox/dev-land.out" 2>&1 || { cat "$sandbox/dev-land.out"; return 1; }
+}
+check "the copy's land.py --glossary passes a Source: comment of acme/widgets (--dry-run)" dev_glossary 165
+glossary_fixture 166 "map($DEV_GLOSSARY)"
+dev_glossary_refused() {  # dev_glossary_refused N: the copy's land.py N --glossary --dry-run refuses the Source: line
+  local rc=0
+  dev_land_run "$1" --glossary >"$sandbox/dev-land.out" 2>&1 || rc=$?
+  cat "$sandbox/dev-land.out"
+  eq "$rc" 1 && grep -qF "the PR body does not cite exactly one Source: comment of this repository" "$sandbox/dev-land.out"
+}
+check "and refuses one citing a comment of mintswarm/mintswarm" dev_glossary_refused 166
+rm -f "$MSW_STUB_STATE/permissions.json"
+
+# The copy's watcher records its decisions against the setup's repository.
+DW="$dev/github/watch-plan-approvals.py"
+wpa_seed 197 "awaiting approval" "$(wpa_package 197 10 00)" "$(wpa_comment 197 11 zmij 05 '/approve-plan')"
+dev_wpa_repo() {  # dev_wpa_repo: the copy's watcher over #197; the --repo of each fact call it made, space-terminated
+  local before rc=0
+  before="$(fact_calls)"
+  python3 -I "$DW" 197 --base "$real_base" >"$sandbox/dev-wpa.out" 2>&1 || rc=$?
+  [ "$rc" = 0 ] || { cat "$sandbox/dev-wpa.out"; return 1; }
+  fact_since "$before" | jq -r '.argv | .[index("--repo") + 1]' | tr '\n' ' '
+}
+check "the copy's watch-plan-approvals.py records fact decision --repo acme/widgets" \
+  eq "$( (unset MSW_REPO; dev_wpa_repo) )" "acme/widgets "
+check "and with an empty MSW_REPO" eq "$( (export MSW_REPO=''; dev_wpa_repo) )" "acme/widgets "
+check "the copy's watch-plan-approvals.py refuses a malformed MSW_REPO with exit 2 before any gh call" \
+  dev_malformed python3 -I "$DW" 197 --base "$real_base"
 
 # --- an App rename is a slug edit --------------------------------------------
 
