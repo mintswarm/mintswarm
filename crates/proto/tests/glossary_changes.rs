@@ -172,7 +172,11 @@ fn samples() -> Vec<Sample> {
     }];
     for field in LINE_FIELDS {
         let item = field != "term";
-        for (what, value) in [("empty", ""), ("a line feed", "a\nb"), ("a carriage return", "a\rb")] {
+        for (what, value) in [
+            ("empty", ""),
+            ("a line feed", "a\nb"),
+            ("a carriage return", "a\rb"),
+        ] {
             samples.push(Sample {
                 name: format!("{what} in {field}"),
                 value: mutated(field, Some(Value::from(value)), item),
@@ -420,8 +424,16 @@ fn the_entry_field_sets_are_one_set() {
         .into_iter()
         .map(str::to_owned)
         .collect();
-    assert_eq!(required(&generated_entry()), expected, "the generated schema");
-    assert_eq!(required(&glossary_def("Entry")), expected, "the glossary Entry");
+    assert_eq!(
+        required(&generated_entry()),
+        expected,
+        "the generated schema"
+    );
+    assert_eq!(
+        required(&glossary_def("Entry")),
+        expected,
+        "the glossary Entry"
+    );
 }
 
 #[test]

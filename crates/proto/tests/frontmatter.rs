@@ -1544,7 +1544,11 @@ fn read_either(kind: ArtefactKind, value: &Value) -> Result<(), FrontmatterError
 #[test]
 fn the_glossary_refs_and_symbols_line_break_flips() {
     let embedders = glossary_embedders();
-    assert_eq!(embedders.len(), 5, "analysis, design, plan and their data kinds");
+    assert_eq!(
+        embedders.len(),
+        5,
+        "analysis, design, plan and their data kinds"
+    );
     for (kind, sample, schema) in embedders {
         assert_eq!(problems(&sample, &schema), Vec::<String>::new(), "{kind:?}");
         assert_eq!(read_either(kind, &sample), Ok(()), "{kind:?}");
