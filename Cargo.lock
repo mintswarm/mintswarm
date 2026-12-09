@@ -1487,7 +1487,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-board"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "axum",
  "futures-util",
@@ -1508,7 +1508,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-config"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "mintswarm-domain",
  "schemars",
@@ -1520,7 +1520,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-core"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "chacha20poly1305",
  "deadpool-postgres",
@@ -1546,7 +1546,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-domain"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "prost-reflect",
  "protox",
@@ -1560,7 +1560,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-github"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1583,7 +1583,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-glossary"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "mintswarm-config",
  "mintswarm-domain",
@@ -1594,7 +1594,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-proto"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "jsonwebtoken",
  "mintswarm-domain",
@@ -1615,7 +1615,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-rules"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "minijinja",
  "mintswarm-config",
@@ -1632,7 +1632,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-runner"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1672,7 +1672,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-server"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "axum",
  "clap",
@@ -1697,7 +1697,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-tenets"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "mintswarm-config",
  "mintswarm-domain",
@@ -1712,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-xtask"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "lzma-rust2",
  "mintswarm-domain",
