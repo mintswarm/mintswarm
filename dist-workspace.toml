@@ -27,5 +27,7 @@ global-artifacts-jobs = ["./pack-tooling"]
 allow-dirty = ["ci"]
 
 [dist.github-custom-runners]
-x86_64-unknown-linux-gnu = "ubuntu-22.04"
-aarch64-unknown-linux-gnu = "ubuntu-22.04-arm"
+# Ubuntu 24.04: the statically linked onnxruntime needs its newer libstdc++, so the binaries need
+# glibc 2.39 or newer on the host
+x86_64-unknown-linux-gnu = "ubuntu-24.04"
+aarch64-unknown-linux-gnu = "ubuntu-24.04-arm"
