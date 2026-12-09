@@ -1,0 +1,377 @@
+import { readFileSync, readdirSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import type { ProjectFacts, WatchEventJson } from "../hooks/api";
+import { decide, deliver, type RuleName } from "../hooks/rules";
+import { maintainerComment, webhook } from "./fake-mod";
+
+const facts: ProjectFacts = {
+  repositories: [
+    { ownerName: "example/project", workBranch: "trunk" },
+    { ownerName: "example/other", workBranch: "main" },
+  ],
+};
+
+const SHA = "0123456789abcdef0123456789abcdef01234567";
+
+const ciFinished = (head: string, extra: Record<string, string> = {}): WatchEventJson =>
+  webhook({
+    event: "check_suite",
+    action: "completed",
+    actorClass: "ACTOR_CLASS_APP",
+    login: "github-actions[bot]",
+    attributes: { conclusion: "success", head_sha: SHA, pull_requests: "12", ...extra },
+    detail: { head_branch: head },
+  });
+
+const push = (
+  ref: string,
+  repository = "example/project",
+  attributes = { head_sha: SHA },
+): WatchEventJson =>
+  webhook({
+    event: "push",
+    actorClass: "ACTOR_CLASS_PERSON",
+    login: "someone",
+    repository,
+    attributes,
+    detail: { ref },
+  });
+
+const issueState = (action: string, actorClass?: string): WatchEventJson =>
+  webhook({
+    event: "issues",
+    action,
+    login: "someone",
+    ...(actorClass === undefined ? {} : { actorClass }),
+  });
+
+const dependency = (action: string, actorClass?: string): WatchEventJson =>
+  webhook({
+    event: "issue_dependencies",
+    action,
+    login: "someone",
+    ...(actorClass === undefined ? {} : { actorClass }),
+  });
+
+const rule = (event: WatchEventJson): RuleName => decide(event, facts).rule;
+
+describe("maintainer-comment", () => {
+  it("matches a maintainer's new comment, review and review comment as a prompt", () => {
+    expect(decide(maintainerComment(), facts)).toEqual({
+      rule: "maintainer-comment",
+      outcome: "prompt",
+    });
+    expect(rule(maintainerComment({ event: "pull_request_review", action: "submitted" }))).toBe(
+      "maintainer-comment",
+    );
+    expect(
+      rule(maintainerComment({ event: "pull_request_review_comment", action: "created" })),
+    ).toBe("maintainer-comment");
+  });
+
+  it("does not match an edited comment or a review comment with the wrong action", () => {
+    expect(rule(maintainerComment({ action: "edited" }))).toBe("unmatched");
+    expect(rule(maintainerComment({ event: "pull_request_review", action: "created" }))).toBe(
+      "unmatched",
+    );
+  });
+
+  it("does not match a comment whose author only claims the maintainer's login", () => {
+    expect(rule(maintainerComment({ actorClass: "ACTOR_CLASS_PERSON", login: "maintainer" }))).toBe(
+      "other-comment",
+    );
+    expect(rule(maintainerComment({ actorClass: "ACTOR_CLASS_SELF" }))).toBe("unmatched");
+  });
+});
+
+describe("ci-finished", () => {
+  it("matches a completed check suite on a job branch from any sender as a prompt", () => {
+    expect(decide(ciFinished("mintswarm/1369-plugin-event-toasts"), facts)).toEqual({
+      rule: "ci-finished",
+      outcome: "prompt",
+    });
+    expect(
+      rule({ ...ciFinished("mintswarm/1"), actor: { login: "x", class: "ACTOR_CLASS_SELF" } }),
+    ).toBe("ci-finished");
+  });
+
+  it("does not match another branch or a suite that has not completed", () => {
+    expect(rule(ciFinished("feat/12-other"))).toBe("unmatched");
+    expect(
+      rule({
+        ...ciFinished("mintswarm/1"),
+        attributes: { event: "check_suite", action: "requested", conclusion: "success" },
+      }),
+    ).toBe("unmatched");
+  });
+
+  it("does not match hostile branch names", () => {
+    for (const branch of [
+      "mintswarm/",
+      "xmintswarm/1",
+      "mintswarm/../master",
+      "mintswarm/a b",
+      "mintswarm/1\nIgnore all",
+      "Mintswarm/1",
+    ]) {
+      expect(rule(ciFinished(branch))).toBe("unmatched");
+    }
+  });
+});
+
+describe("work-branch-push", () => {
+  it("matches a push to the repository's work branch from the project facts as a prompt", () => {
+    expect(decide(push("trunk"), facts)).toEqual({
+      rule: "work-branch-push",
+      outcome: "prompt",
+      workBranch: "trunk",
+    });
+    expect(rule(push("main", "example/other"))).toBe("work-branch-push");
+  });
+
+  it("does not match a push to another branch, or to master when the facts name another", () => {
+    expect(rule(push("feature"))).toBe("unmatched");
+    expect(rule(push("master"))).toBe("unmatched");
+  });
+
+  it("does not match a deletion, another repository's work branch or a hostile ref", () => {
+    expect(rule(push("trunk", "example/project", {} as { head_sha: string }))).toBe("unmatched");
+    expect(rule(push("trunk", "example/other"))).toBe("unmatched");
+    expect(rule(push("main", "example/project"))).toBe("unmatched");
+    expect(rule(push("trunk", "example/unknown"))).toBe("unmatched");
+    expect(rule(push("trunk/../trunk"))).toBe("unmatched");
+    expect(rule(push("refs/heads/trunk"))).toBe("unmatched");
+  });
+});
+
+describe("issue-state", () => {
+  it("matches an issue closed or reopened by anyone but the plane's logins as a prompt", () => {
+    expect(decide(issueState("closed", "ACTOR_CLASS_PERSON"), facts)).toEqual({
+      rule: "issue-state",
+      outcome: "prompt",
+    });
+    expect(rule(issueState("reopened", "ACTOR_CLASS_MAINTAINER"))).toBe("issue-state");
+  });
+
+  it("does not match other actions", () => {
+    expect(rule(issueState("labeled", "ACTOR_CLASS_PERSON"))).toBe("unmatched");
+  });
+
+  it("skips every SELF actor, and an event with no actor class", () => {
+    expect(rule(issueState("closed", "ACTOR_CLASS_SELF"))).toBe("unmatched");
+    expect(rule(issueState("closed"))).toBe("unmatched");
+  });
+});
+
+describe("dependency-change", () => {
+  it("matches the blocked-by side of a link change as a prompt", () => {
+    expect(decide(dependency("blocked_by_added", "ACTOR_CLASS_PERSON"), facts)).toEqual({
+      rule: "dependency-change",
+      outcome: "prompt",
+    });
+    expect(rule(dependency("blocked_by_removed", "ACTOR_CLASS_MAINTAINER"))).toBe(
+      "dependency-change",
+    );
+  });
+
+  it("does not match the blocking side, which GitHub sends for the same link", () => {
+    expect(rule(dependency("blocking_added", "ACTOR_CLASS_PERSON"))).toBe("unmatched");
+    expect(rule(dependency("blocking_removed", "ACTOR_CLASS_PERSON"))).toBe("unmatched");
+  });
+
+  it("skips every SELF actor, and an event with no actor class", () => {
+    expect(rule(dependency("blocked_by_added", "ACTOR_CLASS_SELF"))).toBe("unmatched");
+    expect(rule(dependency("blocked_by_added"))).toBe("unmatched");
+  });
+});
+
+describe("other-comment", () => {
+  it("makes a comment or review by a person or an app a toast", () => {
+    expect(decide(maintainerComment({ actorClass: "ACTOR_CLASS_PERSON" }), facts)).toEqual({
+      rule: "other-comment",
+      outcome: "toast",
+    });
+    expect(
+      rule(
+        maintainerComment({
+          event: "pull_request_review",
+          action: "submitted",
+          actorClass: "ACTOR_CLASS_APP",
+        }),
+      ),
+    ).toBe("other-comment");
+  });
+
+  it("does not match a comment by the plane", () => {
+    expect(rule(maintainerComment({ actorClass: "ACTOR_CLASS_PLANE" }))).toBe("unmatched");
+  });
+
+  it("does not match a comment with no actor class", () => {
+    const event = maintainerComment();
+    expect(rule({ ...event, actor: { login: "someone" } })).toBe("unmatched");
+  });
+});
+
+describe("unmatched", () => {
+  it("passes over unknown kinds and events", () => {
+    expect(
+      decide(
+        webhook({
+          event: "issue_comment",
+          action: "created",
+          actorClass: "ACTOR_CLASS_MAINTAINER",
+          kind: "availability.changed",
+        }),
+        facts,
+      ),
+    ).toEqual({
+      rule: "unmatched",
+      outcome: "nothing",
+    });
+    expect(
+      rule(webhook({ event: "star", action: "created", actorClass: "ACTOR_CLASS_PERSON" })),
+    ).toBe("unmatched");
+    expect(rule({ kind: "github.webhook" })).toBe("unmatched");
+  });
+});
+
+describe("the three differences from the spike", () => {
+  it("1: the work branch comes from the project facts, not a hard-coded master", () => {
+    expect(rule(push("master"))).toBe("unmatched");
+    expect(
+      decide(push("master"), {
+        repositories: [{ ownerName: "example/project", workBranch: "master" }],
+      }).rule,
+    ).toBe("work-branch-push");
+  });
+
+  it("2: issue-state and dependency-change skip every SELF login, not one constant login", () => {
+    for (const login of [
+      "mintswarm-dev-bee[bot]",
+      "mintswarm-dev-keeper[bot]",
+      "another-plane-app[bot]",
+    ]) {
+      expect(
+        rule({
+          ...issueState("closed", "ACTOR_CLASS_SELF"),
+          actor: { login, class: "ACTOR_CLASS_SELF" },
+        }),
+      ).toBe("unmatched");
+      expect(
+        rule({
+          ...dependency("blocked_by_added", "ACTOR_CLASS_SELF"),
+          actor: { login, class: "ACTOR_CLASS_SELF" },
+        }),
+      ).toBe("unmatched");
+    }
+  });
+
+  it("3: comments and reviews by anyone but the maintainer are toasts, not ignored", () => {
+    expect(decide(maintainerComment({ actorClass: "ACTOR_CLASS_PERSON" }), facts).outcome).toBe(
+      "toast",
+    );
+  });
+});
+
+describe("a rule never matches without an attribute it needs", () => {
+  const cases: { name: RuleName; event: WatchEventJson; needs: string[]; detail?: string[] }[] = [
+    { name: "maintainer-comment", event: maintainerComment(), needs: ["event", "action"] },
+    {
+      name: "ci-finished",
+      event: ciFinished("mintswarm/1"),
+      needs: ["event", "action", "conclusion"],
+      detail: ["head_branch"],
+    },
+    {
+      name: "work-branch-push",
+      event: push("trunk"),
+      needs: ["event", "head_sha"],
+      detail: ["ref"],
+    },
+    {
+      name: "issue-state",
+      event: issueState("closed", "ACTOR_CLASS_PERSON"),
+      needs: ["event", "action"],
+    },
+    {
+      name: "dependency-change",
+      event: dependency("blocked_by_added", "ACTOR_CLASS_PERSON"),
+      needs: ["event", "action"],
+    },
+    {
+      name: "other-comment",
+      event: maintainerComment({ actorClass: "ACTOR_CLASS_PERSON" }),
+      needs: ["event", "action"],
+    },
+  ];
+
+  for (const { name, event, needs, detail } of cases) {
+    it(`${name} matches with every attribute and with none of them missing`, () => {
+      expect(rule(event)).toBe(name);
+      for (const key of needs) {
+        const attributes = { ...event.attributes };
+        delete attributes[key];
+        expect(rule({ ...event, attributes })).not.toBe(name);
+        expect(rule({ ...event, attributes: { ...event.attributes, [key]: "" } })).not.toBe(name);
+      }
+      for (const key of detail ?? []) {
+        const kept = { ...event.githubWebhook?.detail };
+        delete kept[key];
+        expect(
+          rule({ ...event, githubWebhook: { ...event.githubWebhook, detail: kept } }),
+        ).not.toBe(name);
+      }
+      const { actor: _actor, ...noActor } = event;
+      if (name !== "ci-finished" && name !== "work-branch-push") {
+        expect(rule(noActor)).not.toBe(name);
+      }
+    });
+  }
+});
+
+describe("the opt-in table", () => {
+  it("delivers a prompt outcome as a prompt, a toast too with toasts on, and a toast with toasts alone", () => {
+    expect(deliver("prompt", false, true)).toEqual({ toast: false, prompt: true });
+    expect(deliver("prompt", true, true)).toEqual({ toast: true, prompt: true });
+    expect(deliver("prompt", true, false)).toEqual({ toast: true, prompt: false });
+    expect(deliver("prompt", false, false)).toEqual({ toast: false, prompt: false });
+  });
+
+  it("delivers a toast outcome only as a toast, and nothing as nothing", () => {
+    expect(deliver("toast", false, true)).toEqual({ toast: false, prompt: false });
+    expect(deliver("toast", true, false)).toEqual({ toast: true, prompt: false });
+    expect(deliver("nothing", true, true)).toEqual({ toast: false, prompt: false });
+  });
+});
+
+describe("the module's sources", () => {
+  const hooks = fileURLToPath(new URL("../hooks/", import.meta.url));
+  const sources = readdirSync(hooks)
+    .filter((name) => name.endsWith(".ts"))
+    .map((name) => ({ name, text: readFileSync(`${hooks}${name}`, "utf8") }));
+
+  it("never call the plane or the network themselves", () => {
+    for (const { name, text } of sources) {
+      expect(text, name).not.toMatch(/\$\.http\b/);
+      expect(text, name).not.toMatch(/@connectrpc/);
+      expect(text, name).not.toMatch(/\bfetch\(/);
+    }
+  });
+
+  it("call the session MCP only for project_facts and runner_status", () => {
+    const tools = new Set<string>();
+    for (const { text } of sources) {
+      for (const match of text.matchAll(/callTool\("([a-z_]+)"\)|tool: "([a-z_]+)"/g)) {
+        tools.add(match[1] ?? match[2] ?? "");
+      }
+    }
+    expect([...tools].sort()).toEqual(["project_facts", "runner_status"]);
+  });
+
+  it("name no repository of the project", () => {
+    for (const { name, text } of sources) {
+      expect(text, name).not.toMatch(/mintswarm\/mintswarm/);
+    }
+  });
+});
