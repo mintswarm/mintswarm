@@ -17,8 +17,9 @@ use crate::related::RelatedItem;
 /// A decomposition's data keys.
 ///
 /// `children` is required: a missing or `null` value is refused, and an empty list reads, so
-/// that a `needs_input` decomposition without a sound split still saves. The generated schema
-/// cannot require a repeated field, so this is the one refusal only the domain makes.
+/// that a `needs_input` decomposition without a sound split still saves. Its proto field is
+/// `present`, so the generated schema refuses both too, and the rule table refuses them before
+/// serde reads the data.
 /// `related`, the related list as [`crate::design::DesignData`] holds it, may be absent or
 /// `null`, which reads as an empty list.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

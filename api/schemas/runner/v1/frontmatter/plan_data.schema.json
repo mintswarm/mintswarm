@@ -1,0 +1,206 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "footprint": {
+      "additionalProperties": false,
+      "properties": {
+        "estimated_lines": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "external_steps": {
+          "items": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "files": {
+          "items": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "gate_changes": {
+          "items": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "new_dependencies": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "manifest": {
+                "pattern": "^[^\r\n]*$",
+                "type": "string"
+              },
+              "name": {
+                "pattern": "^[^\r\n]*$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "manifest",
+              "name"
+            ],
+            "type": "object"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "new_files": {
+          "items": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "overridden_assumptions": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "assumption": {
+                "pattern": "^[^\r\n]*$",
+                "type": "string"
+              },
+              "reason": {
+                "pattern": "^[^\r\n]*$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "assumption",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "production_lines": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "estimated_lines",
+        "production_lines"
+      ],
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "glossary": {
+      "additionalProperties": false,
+      "properties": {
+        "remove": {
+          "items": {
+            "$ref": "../../../glossary/v1/glossary.schema.yaml#/$defs/Line"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "terms": {
+          "items": {
+            "$ref": "../../../glossary/v1/glossary.schema.yaml#/$defs/Entry"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "related": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "evidence": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "item": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "relation": {
+            "enum": [
+              "duplicate",
+              "overlaps",
+              "depends_on",
+              "blocks",
+              "contradicts",
+              "supersedes"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "evidence",
+          "item",
+          "relation"
+        ],
+        "type": "object"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "size": {
+      "additionalProperties": false,
+      "properties": {
+        "reasons": {
+          "items": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "value": {
+          "pattern": "^[^\r\n]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "type": [
+        "object",
+        "null"
+      ]
+    }
+  },
+  "type": "object"
+}

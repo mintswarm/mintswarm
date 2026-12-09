@@ -30,7 +30,10 @@
         "ARTEFACT_KIND_STEER",
         "ARTEFACT_KIND_REVIEW_RESULT",
         "ARTEFACT_KIND_FLOOR_RECORD",
-        "ARTEFACT_KIND_TICKET_REFS"
+        "ARTEFACT_KIND_TICKET_REFS",
+        "ARTEFACT_KIND_PLAN_DATA",
+        "ARTEFACT_KIND_ANALYSIS_DATA",
+        "ARTEFACT_KIND_DECOMPOSITION_DATA"
       ],
       "type": "string"
     },
@@ -70,7 +73,10 @@
               "ARTEFACT_KIND_STEER",
               "ARTEFACT_KIND_REVIEW_RESULT",
               "ARTEFACT_KIND_FLOOR_RECORD",
-              "ARTEFACT_KIND_TICKET_REFS"
+              "ARTEFACT_KIND_TICKET_REFS",
+              "ARTEFACT_KIND_PLAN_DATA",
+              "ARTEFACT_KIND_ANALYSIS_DATA",
+              "ARTEFACT_KIND_DECOMPOSITION_DATA"
             ],
             "type": "string"
           },

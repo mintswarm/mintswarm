@@ -1193,11 +1193,14 @@ mod tests {
             value.as_object_mut().expect("an object").remove("children");
         });
         assert!(
-            matches!(missing, Err(FrontmatterError::Data(_))),
+            matches!(missing, Err(FrontmatterError::Absent { .. })),
             "{missing:?}"
         );
         let null = decomposition(|value| value["children"] = Value::Null);
-        assert!(matches!(null, Err(FrontmatterError::Data(_))), "{null:?}");
+        assert!(
+            matches!(null, Err(FrontmatterError::Null { .. })),
+            "{null:?}"
+        );
     }
 
     #[test]

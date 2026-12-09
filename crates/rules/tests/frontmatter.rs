@@ -13,8 +13,11 @@
 //! `\r` is cleaned, a `pr_ref`, a `refusal` of each kind, a `steer` with and without an edit time,
 //! its multi-line text fenced with its backtick run, marker line and `\r` cleaned, and a
 //! `review_result` with and without findings, a `floor_record` with two hits, a detail's backtick
-//! run lengthening its fence and its `\r` cleaned, and a clean one with no hits, and a
-//! `ticket_refs` with and without tickets, partial and not.
+//! run lengthening its fence and its `\r` cleaned, and a clean one with no hits, a `ticket_refs`
+//! with and without tickets, partial and not, and the exact forms of a `plan_data`, an
+//! `analysis_data` and a `decomposition_data`, each full and with every list empty, with their
+//! absent optional keys as `None.` paragraphs, a backtick and a line break in an inert string
+//! made `'` and a space, and a `|` escaped only inside a related table cell.
 
 use mintswarm_domain::records::LayerStatus;
 use mintswarm_domain::{ArtefactKind, FrontmatterError, QuestionViolation};
@@ -1439,6 +1442,252 @@ fn a_review_result_without_findings_renders_none() {
             json!({ "verdict": "pass", "findings": [] }),
         ),
         "**Verdict:** pass\n\n**Findings:** None.\n"
+    );
+}
+
+/// The canonical human form of `data`, built without the reader's string rules.
+fn form(data: &mintswarm_domain::DataFrontmatter) -> String {
+    mintswarm_rules::frontmatter::human_form::render(data).expect("the document renders")
+}
+
+/// The related list of the prose data samples, a `|` and a backtick in its evidence.
+fn related_json() -> Value {
+    json!([
+        { "item": "#12", "relation": "overlaps", "evidence": "Part `a` | b." },
+        { "item": "acme/tools#4", "relation": "depends_on", "evidence": "Needs it." },
+    ])
+}
+
+/// The related paragraph of [`related_json`].
+const RELATED_FORM: &str = "**Related:**\n\n\
+    | Item | Relation | Evidence |\n\
+    | --- | --- | --- |\n\
+    | #12 | overlaps | Part 'a' \\| b. |\n\
+    | acme/tools#4 | depends_on | Needs it. |\n";
+
+/// The glossary changes of the prose data samples, one entry and one removal.
+fn glossary_json() -> Value {
+    json!({
+        "terms": [{ "term": "bee", "definition": "The App that writes `branches`.", "kind": "project" }],
+        "remove": ["steward"],
+    })
+}
+
+/// The glossary paragraph of [`glossary_json`].
+const GLOSSARY_FORM: &str = "**Glossary:**\n\n\
+    - adds or replaces bee: The App that writes 'branches'.\n\
+    - removes steward";
+
+#[test]
+fn a_full_analysis_data_renders_its_split_size_title_glossary_and_related() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::AnalysisData,
+            json!({
+                "related": related_json(),
+                "split": {
+                    "proposed": true,
+                    "reason": "components",
+                    "components": ["domain", "api"],
+                    "finding": "Two changes | `apart`.",
+                },
+                "size": { "value": "XL", "reasons": ["Three schemas.", "Three forms."] },
+                "short_title": "Prose data",
+                "glossary": glossary_json(),
+            }),
+        ),
+        format!(
+            "**Split:** yes, reason components, components domain, api\n\n\
+             **Finding:** Two changes | 'apart'.\n\n\
+             **Size:** XL\n\n\
+             - Three schemas.\n\
+             - Three forms.\n\n\
+             **Short title:** Prose data\n\n\
+             {GLOSSARY_FORM}\n\n\
+             {RELATED_FORM}"
+        )
+    );
+}
+
+#[test]
+fn an_analysis_data_with_every_list_empty_renders_none() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::AnalysisData,
+            json!({
+                "related": [],
+                "split": { "proposed": false, "reason": "none", "components": [], "finding": "" },
+                "size": { "value": "S", "reasons": ["One reader."] },
+                "short_title": "Prose data",
+                "glossary": { "terms": [], "remove": [] },
+            }),
+        ),
+        "**Split:** no, reason none, components none\n\n\
+         **Size:** S\n\n\
+         - One reader.\n\n\
+         **Short title:** Prose data\n\n\
+         **Glossary:** None.\n\n\
+         **Related:** None.\n"
+    );
+}
+
+#[test]
+fn a_full_plan_data_renders_its_footprint_size_glossary_and_related() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::PlanData,
+            json!({
+                "related": related_json(),
+                "footprint": {
+                    "files": ["crates/domain/src/plan.rs", "crates/domain/Cargo.toml"],
+                    "new_files": ["crates/domain/src/plan.rs"],
+                    "estimated_lines": 300,
+                    "production_lines": 200,
+                    "new_dependencies": [{ "name": "serde", "manifest": "crates/domain/Cargo.toml" }],
+                    "external_steps": ["Create the `bucket`."],
+                    "gate_changes": ["rust-test runs | more."],
+                    "overridden_assumptions": [{ "assumption": "Which reader?", "reason": "The domain owns it." }],
+                },
+                "size": { "value": "M", "reasons": ["One reader moves."] },
+                "glossary": glossary_json(),
+            }),
+        ),
+        format!(
+            "**Files:**\n\n\
+             - `crates/domain/src/plan.rs` (new)\n\
+             - `crates/domain/Cargo.toml`\n\n\
+             **Lines:** 300 estimated, 200 production\n\n\
+             **New dependencies:**\n\n\
+             - `serde` in `crates/domain/Cargo.toml`\n\n\
+             **External steps:**\n\n\
+             - Create the 'bucket'.\n\n\
+             **Gate changes:**\n\n\
+             - rust-test runs | more.\n\n\
+             **Overridden assumptions:**\n\n\
+             - Which reader?: The domain owns it.\n\n\
+             **Size:** M\n\n\
+             - One reader moves.\n\n\
+             {GLOSSARY_FORM}\n\n\
+             {RELATED_FORM}"
+        )
+    );
+}
+
+#[test]
+fn a_plan_data_with_every_list_empty_renders_none() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::PlanData,
+            json!({
+                "related": [],
+                "footprint": {
+                    "files": ["crates/domain/src/plan.rs"],
+                    "new_files": [],
+                    "estimated_lines": 10,
+                    "production_lines": 5,
+                    "new_dependencies": [],
+                    "external_steps": [],
+                    "gate_changes": [],
+                    "overridden_assumptions": [],
+                },
+                "size": { "value": "XS", "reasons": ["One line."] },
+                "glossary": { "terms": [], "remove": [] },
+            }),
+        ),
+        "**Files:**\n\n\
+         - `crates/domain/src/plan.rs`\n\n\
+         **Lines:** 10 estimated, 5 production\n\n\
+         **New dependencies:** None.\n\n\
+         **External steps:** None.\n\n\
+         **Gate changes:** None.\n\n\
+         **Overridden assumptions:** None.\n\n\
+         **Size:** XS\n\n\
+         - One line.\n\n\
+         **Glossary:** None.\n\n\
+         **Related:** None.\n"
+    );
+}
+
+#[test]
+fn absent_optional_keys_render_as_none_paragraphs() {
+    use mintswarm_domain::{AnalysisData, DataFrontmatter, PlanData};
+    assert_eq!(
+        form(&DataFrontmatter::AnalysisData(AnalysisData::default())),
+        "**Split:** None.\n\n\
+         **Size:** None.\n\n\
+         **Short title:** None.\n\n\
+         **Glossary:** None.\n\n\
+         **Related:** None.\n"
+    );
+    assert_eq!(
+        form(&DataFrontmatter::PlanData(PlanData::default())),
+        "**Footprint:** None.\n\n\
+         **Size:** None.\n\n\
+         **Glossary:** None.\n\n\
+         **Related:** None.\n"
+    );
+}
+
+#[test]
+fn a_line_break_in_an_inert_string_is_flattened() {
+    use mintswarm_domain::{AnalysisData, DataFrontmatter};
+    let analysis: AnalysisData = serde_json::from_value(json!({
+        "short_title": "Prose\ndata",
+        "related": [{ "item": "#1", "relation": "blocks", "evidence": "One\r\ntwo | three" }],
+    }))
+    .expect("the data deserialises");
+    assert_eq!(
+        form(&DataFrontmatter::AnalysisData(analysis)),
+        "**Split:** None.\n\n\
+         **Size:** None.\n\n\
+         **Short title:** Prose data\n\n\
+         **Glossary:** None.\n\n\
+         **Related:**\n\n\
+         | Item | Relation | Evidence |\n\
+         | --- | --- | --- |\n\
+         | #1 | blocks | One two \\| three |\n"
+    );
+}
+
+#[test]
+fn a_full_decomposition_data_renders_its_child_bullets_and_related() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::DecompositionData,
+            json!({
+                "children": [
+                    {
+                        "key": "data-only",
+                        "kind": "implementation",
+                        "title": "The `data` kinds",
+                        "components": ["api", "domain"],
+                        "depends_on": ["string-rules", "reader"],
+                        "external_waits": [12, 14],
+                        "existing": 7,
+                    },
+                    { "key": "docs", "kind": "plan", "title": "Docs | more" },
+                ],
+                "related": related_json(),
+            }),
+        ),
+        format!(
+            "**Children:**\n\n\
+             - `data-only` (implementation): The 'data' kinds; components: api, domain; \
+             after: `string-rules`, `reader`; waits on issues 12, 14; is issue 7\n\
+             - `docs` (plan): Docs | more\n\n\
+             {RELATED_FORM}"
+        )
+    );
+}
+
+#[test]
+fn a_decomposition_data_with_every_list_empty_renders_none() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::DecompositionData,
+            json!({ "children": [], "related": [] }),
+        ),
+        "**Children:** None.\n\n**Related:** None.\n"
     );
 }
 

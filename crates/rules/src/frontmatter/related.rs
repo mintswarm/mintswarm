@@ -29,6 +29,11 @@
 //! The item is written as the list holds it, `#N` or `owner/repo#N`; nothing here neutralises
 //! the reference it makes where the section is posted. A document whose kind carries no related
 //! list is refused with [`RenderError::NoRelated`].
+//!
+//! [`table`] writes the table alone, which the `plan_data`, `analysis_data` and
+//! `decomposition_data` canonical forms write too.
+
+use mintswarm_domain::RelatedItem;
 
 use super::{Document, RenderError};
 use crate::render::inert;
@@ -48,7 +53,14 @@ pub fn render(document: &Document) -> Result<String, RenderError> {
         out.push_str("None.\n");
         return Ok(out);
     }
-    out.push_str("| Item | Relation | Evidence |\n| --- | --- | --- |\n");
+    out.push_str(&table(related));
+    Ok(out)
+}
+
+/// The table of `related` as the contract above writes it: the header row, the separator and one
+/// row per item in order, each line ending with LF.
+pub fn table(related: &[RelatedItem]) -> String {
+    let mut out = String::from("| Item | Relation | Evidence |\n| --- | --- | --- |\n");
     for row in related {
         out.push_str(&format!(
             "| {} | {} | {} |\n",
@@ -57,7 +69,7 @@ pub fn render(document: &Document) -> Result<String, RenderError> {
             cell(&row.evidence)
         ));
     }
-    Ok(out)
+    out
 }
 
 /// `text` as a table cell: [`inert`], with each `|` escaped.

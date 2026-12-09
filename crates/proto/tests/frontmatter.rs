@@ -5,8 +5,9 @@
 //! header keys with their serde names and the kind's data keys, and the domain `Header` has the
 //! fields of `StageResult` but the saver-filled ones. The related list of an analysis, a design,
 //! a plan and a decomposition reads the same way in both, every relation included, and both
-//! refuse it on any other kind. The divergences the domain alone refuses
-//! are pinned here: a decomposition without `children`, a complete assessment or landing document
+//! refuse it on any other kind. Both readers refuse a decomposition without `children`, or with
+//! them `null`, since the field is `present`. The divergences the domain alone refuses
+//! are pinned here: a complete assessment or landing document
 //! without `envelope`, an envelope band that is none of the five band identifiers, and an
 //! analysis that is not failed without `split`, `size` or `short_title`, or whose size value, size
 //! reasons, proposed split or short title break the rules the schema cannot express, and a plan
@@ -28,6 +29,16 @@
 //! break in a point; the domain alone refuses an absent `verdict` or `points` on a reply that is
 //! not failed, a `clean` verdict with points, a `decline` verdict without one, and a blank or
 //! repeated point id.
+//!
+//! The data-only `plan_data`, `analysis_data` and `decomposition_data` kinds are evidence over the
+//! very `PlanData`, `AnalysisData` and `DecompositionData` messages of the `plan`, `analysis` and
+//! `decomposition` kinds, the one message of each shape, with the fields #886, #885 and #865 name,
+//! the default single-line string rule throughout and `present` on `children` alone. Each
+//! data-only schema's properties and required keys are its header schema's without the header
+//! keys, and the schema and `read_data` accept the same samples and refuse the same mutations; the
+//! domain alone refuses, as for a reply that is not failed, a missing `split`, `size`,
+//! `short_title`, `footprint` or `glossary`, a bad size name or reason count, a bad short title
+//! and a bad footprint path.
 
 #![cfg(test)]
 
@@ -35,7 +46,10 @@ mod subset;
 
 use std::collections::BTreeSet;
 
-use mintswarm_domain::{ArtefactKind, FrontmatterError, Header, KindFrontmatter, read_kind};
+use mintswarm_domain::artefact::{NullRule, StringRule, message_rules};
+use mintswarm_domain::{
+    ArtefactKind, FrontmatterError, Header, KindFrontmatter, read_data, read_kind,
+};
 use mintswarm_proto::prost_types::field_descriptor_proto::{Label, Type};
 use mintswarm_proto::prost_types::{DescriptorProto, FieldDescriptorProto, FileDescriptorProto};
 use mintswarm_proto::schema::{self, Error, SAVER_FIELDS, SINGLE_LINE, SchemaFile};
@@ -591,11 +605,10 @@ fn both_readers_accept_a_child_existing_issue() {
     }
 }
 
-/// A divergence between the two readers: the generated schema cannot require a repeated
-/// field, so it accepts a decomposition whose `children` is missing or `null`, and only the domain
-/// refuses both.
+/// The `children` field is `present`, so the generated schema refuses a decomposition whose
+/// `children` is missing or `null`, as the domain's rule table does.
 #[test]
-fn only_the_domain_refuses_a_decomposition_without_children() {
+fn both_readers_refuse_a_decomposition_without_children() {
     let (_, schema) = kinds()
         .into_iter()
         .find(|(kind, _)| *kind == ArtefactKind::Decomposition)
@@ -608,13 +621,17 @@ fn only_the_domain_refuses_a_decomposition_without_children() {
     let mut null = yaml(&minimal(ArtefactKind::Decomposition));
     null["children"] = Value::Null;
     for (name, value) in [("missing", missing), ("null", null)] {
-        assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{name}");
+        assert!(
+            !problems(&value, &schema).is_empty(),
+            "the schema accepts {name}"
+        );
+        let error = domain(ArtefactKind::Decomposition, &value).expect_err(name);
         assert!(
             matches!(
-                domain(ArtefactKind::Decomposition, &value),
-                Err(FrontmatterError::Data(_))
+                error,
+                FrontmatterError::Absent { .. } | FrontmatterError::Null { .. }
             ),
-            "{name}"
+            "{name} gave {error:?}"
         );
     }
 }
@@ -1776,6 +1793,411 @@ fn only_the_domain_refuses_the_external_triage_divergences() {
                 Err(FrontmatterError::Data(_))
             ),
             "{name}"
+        );
+    }
+}
+
+/// The data-only kinds of the prose kinds, each with the header kind whose data it is and the
+/// data message both name.
+const PROSE_DATA: [(ArtefactKind, ArtefactKind, &str); 3] = [
+    (
+        ArtefactKind::PlanData,
+        ArtefactKind::Plan,
+        "mintswarm.runner.v1.PlanData",
+    ),
+    (
+        ArtefactKind::AnalysisData,
+        ArtefactKind::Analysis,
+        "mintswarm.runner.v1.AnalysisData",
+    ),
+    (
+        ArtefactKind::DecompositionData,
+        ArtefactKind::Decomposition,
+        "mintswarm.runner.v1.DecompositionData",
+    ),
+];
+
+/// The generated schema of the data-only `kind`, checked to be its own file.
+fn data_schema(kind: ArtefactKind) -> Value {
+    let generated = schemas()
+        .into_iter()
+        .find(|generated| generated.kind == kind.as_str())
+        .unwrap_or_else(|| panic!("{kind:?} has a frontmatter schema"));
+    assert_eq!(
+        generated.file_name,
+        format!("{}.schema.json", kind.as_str())
+    );
+    serde_json::from_str(&generated.text).expect("the schema is JSON")
+}
+
+/// The generated schema of the header kind `kind`.
+fn header_schema(kind: ArtefactKind) -> Value {
+    kinds()
+        .into_iter()
+        .find(|(each, _)| *each == kind)
+        .map(|(_, schema)| schema)
+        .unwrap_or_else(|| panic!("{kind:?} has a schema"))
+}
+
+/// The field names of the proto message `name`.
+fn message_fields(name: &str) -> BTreeSet<String> {
+    pool()
+        .get_message_by_name(name)
+        .unwrap_or_else(|| panic!("{name} is defined"))
+        .fields()
+        .map(|field| field.name().to_owned())
+        .collect()
+}
+
+/// `names` as a set.
+fn name_set(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|&name| name.to_owned()).collect()
+}
+
+#[test]
+fn the_prose_data_kinds_are_evidence_over_the_header_kinds_messages() {
+    for (kind, header, message) in PROSE_DATA {
+        assert!(kind.is_data_only(), "{kind:?}");
+        assert!(kind.is_evidence(), "{kind:?}");
+        assert!(!kind.is_approvable(), "{kind:?}");
+        assert_eq!(kind.data_message(), Some(message), "{kind:?}");
+        assert_eq!(header.data_message(), Some(message), "{header:?}");
+        data_schema(kind);
+    }
+}
+
+#[test]
+fn each_prose_data_message_holds_the_fields_its_issue_names() {
+    let expected: [(&str, &[&str]); 6] = [
+        (
+            "mintswarm.runner.v1.PlanData",
+            &["related", "footprint", "size", "glossary"],
+        ),
+        (
+            "mintswarm.runner.v1.PlanFootprint",
+            &[
+                "files",
+                "new_files",
+                "estimated_lines",
+                "production_lines",
+                "new_dependencies",
+                "external_steps",
+                "gate_changes",
+                "overridden_assumptions",
+            ],
+        ),
+        (
+            "mintswarm.runner.v1.AnalysisData",
+            &["related", "split", "size", "short_title", "glossary"],
+        ),
+        (
+            "mintswarm.runner.v1.DecompositionData",
+            &["children", "related"],
+        ),
+        (
+            "mintswarm.runner.v1.DecompositionChild",
+            &[
+                "key",
+                "kind",
+                "title",
+                "components",
+                "depends_on",
+                "external_waits",
+                "existing",
+            ],
+        ),
+        ("mintswarm.runner.v1.SizeJudgement", &["value", "reasons"]),
+    ];
+    for (message, fields) in expected {
+        assert_eq!(message_fields(message), name_set(fields), "{message}");
+    }
+}
+
+/// The messages of the three prose data shapes, their nested ones included; the related list and
+/// the glossary changes are `DesignData`'s, embedded unchanged.
+const PROSE_MESSAGES: [&str; 9] = [
+    "mintswarm.runner.v1.PlanData",
+    "mintswarm.runner.v1.PlanFootprint",
+    "mintswarm.runner.v1.FootprintDependency",
+    "mintswarm.runner.v1.FootprintAssumption",
+    "mintswarm.runner.v1.SizeJudgement",
+    "mintswarm.runner.v1.AnalysisData",
+    "mintswarm.runner.v1.AnalysisSplit",
+    "mintswarm.runner.v1.DecompositionData",
+    "mintswarm.runner.v1.DecompositionChild",
+];
+
+#[test]
+fn the_prose_data_messages_keep_the_default_rules_but_present_children() {
+    for message in PROSE_MESSAGES {
+        let rules = message_rules(message).unwrap_or_else(|| panic!("{message} has rules"));
+        for field in rules.fields {
+            if let Some(rule) = field.string {
+                assert_eq!(rule, StringRule::SingleLine, "{message}.{}", field.name);
+            }
+            let expected =
+                if message == "mintswarm.runner.v1.DecompositionData" && field.name == "children" {
+                    NullRule::Present
+                } else {
+                    NullRule::Allowed
+                };
+            assert_eq!(field.null, expected, "{message}.{}", field.name);
+        }
+    }
+}
+
+#[test]
+fn each_prose_data_schema_is_its_header_schema_without_the_header() {
+    for (kind, header, _) in PROSE_DATA {
+        let data = data_schema(kind);
+        let mut properties = header_schema(header)["properties"]
+            .as_object()
+            .expect("properties")
+            .clone();
+        for key in HEADER {
+            properties.remove(key);
+        }
+        assert_eq!(data["properties"], Value::Object(properties), "{kind:?}");
+        let required: Vec<Value> = header_schema(header)["required"]
+            .as_array()
+            .expect("a required list")
+            .iter()
+            .filter(|key| !HEADER.iter().any(|header| *key == *header))
+            .cloned()
+            .collect();
+        let data_required = data
+            .get("required")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        assert_eq!(data_required, Value::Array(required), "{kind:?}");
+        assert_eq!(data["additionalProperties"], false, "{kind:?}");
+    }
+}
+
+/// The related list of the prose data samples.
+const RELATED: &str = "related:\n\
+    \x20 - { item: \"#12\", relation: overlaps, evidence: Part of it. }\n";
+
+/// A valid sample of the data-only `kind`: its header kind's minimal data with a related list.
+fn prose_data_sample(kind: ArtefactKind) -> Value {
+    let data = match kind {
+        ArtefactKind::PlanData => PLAN.to_owned(),
+        ArtefactKind::AnalysisData => ANALYSIS.to_owned(),
+        ArtefactKind::DecompositionData => "children:\n\
+               \x20 - { key: a, kind: implementation, title: \"A child\", components: [domain], \
+               depends_on: [], external_waits: [859], existing: 7 }\n\
+               \x20 - { key: b, kind: plan, title: \"B child\", depends_on: [a] }\n"
+            .to_owned(),
+        other => panic!("{other:?} is no prose data kind"),
+    };
+    yaml(&(data + RELATED))
+}
+
+#[test]
+fn both_readers_accept_the_prose_data_samples() {
+    for (kind, _, _) in PROSE_DATA {
+        let mut empty = prose_data_sample(kind);
+        empty["related"] = serde_json::json!([]);
+        if kind == ArtefactKind::DecompositionData {
+            empty["children"] = serde_json::json!([]);
+        }
+        for (name, sample) in [("full", prose_data_sample(kind)), ("empty lists", empty)] {
+            assert_eq!(
+                problems(&sample, &data_schema(kind)),
+                Vec::<String>::new(),
+                "{kind:?}: {name}"
+            );
+            let read =
+                read_data(kind, sample).unwrap_or_else(|error| panic!("{kind:?}: {name}: {error}"));
+            assert_eq!(read.kind(), kind);
+        }
+    }
+}
+
+/// A change to a prose data kind's sample.
+type ProseMutation = (ArtefactKind, &'static str, fn(&mut Value));
+
+/// The mutations both readers refuse.
+const PROSE_MUTATIONS: [ProseMutation; 19] = [
+    (ArtefactKind::PlanData, "an unknown key", |value| {
+        value["status"] = Value::from("complete");
+    }),
+    (
+        ArtefactKind::PlanData,
+        "an unknown footprint key",
+        |value| {
+            value["footprint"]["extra"] = Value::Bool(true);
+        },
+    ),
+    (ArtefactKind::PlanData, "a line break in a file", |value| {
+        value["footprint"]["files"][1] = Value::from("crates/a\nb.rs");
+    }),
+    (ArtefactKind::PlanData, "an unknown relation", |value| {
+        value["related"][0]["relation"] = Value::from("related");
+    }),
+    (ArtefactKind::PlanData, "a string line count", |value| {
+        value["footprint"]["estimated_lines"] = Value::from("300");
+    }),
+    (ArtefactKind::PlanData, "a fractional line count", |value| {
+        value["footprint"]["production_lines"] = Value::from(1.5);
+    }),
+    (ArtefactKind::AnalysisData, "an unknown key", |value| {
+        value["artefact"] = Value::from("analysis");
+    }),
+    (
+        ArtefactKind::AnalysisData,
+        "an unknown split key",
+        |value| {
+            value["split"]["extra"] = Value::Bool(true);
+        },
+    ),
+    (
+        ArtefactKind::AnalysisData,
+        "a line break in the finding",
+        |value| {
+            value["split"]["finding"] = Value::from("one\r\ntwo");
+        },
+    ),
+    (
+        ArtefactKind::AnalysisData,
+        "an unknown split reason",
+        |value| {
+            value["split"]["reason"] = Value::from("size");
+        },
+    ),
+    (
+        ArtefactKind::AnalysisData,
+        "a line break in the short title",
+        |value| {
+            value["short_title"] = Value::from("Command\nline");
+        },
+    ),
+    (ArtefactKind::DecompositionData, "an unknown key", |value| {
+        value["reason"] = Value::from("");
+    }),
+    (
+        ArtefactKind::DecompositionData,
+        "an unknown child key",
+        |value| {
+            value["children"][0]["problem"] = Value::from("A body");
+        },
+    ),
+    (
+        ArtefactKind::DecompositionData,
+        "a line break in a title",
+        |value| {
+            value["children"][0]["title"] = Value::from("A\nchild");
+        },
+    ),
+    (ArtefactKind::DecompositionData, "kind design", |value| {
+        value["children"][0]["kind"] = Value::from("design");
+    }),
+    (ArtefactKind::DecompositionData, "a string wait", |value| {
+        value["children"][0]["external_waits"] = serde_json::json!(["x"]);
+    }),
+    (ArtefactKind::DecompositionData, "existing 0", |value| {
+        value["children"][0]["existing"] = Value::from(0);
+    }),
+    (
+        ArtefactKind::DecompositionData,
+        "missing children",
+        |value| {
+            value.as_object_mut().expect("a mapping").remove("children");
+        },
+    ),
+    (ArtefactKind::DecompositionData, "null children", |value| {
+        value["children"] = Value::Null;
+    }),
+];
+
+#[test]
+fn both_readers_refuse_the_prose_data_mutations() {
+    for (kind, name, mutate) in PROSE_MUTATIONS {
+        let mut value = prose_data_sample(kind);
+        mutate(&mut value);
+        assert!(
+            !problems(&value, &data_schema(kind)).is_empty(),
+            "{kind:?}: the schema accepts {name}"
+        );
+        assert!(
+            read_data(kind, value).is_err(),
+            "{kind:?}: the domain accepts {name}"
+        );
+    }
+}
+
+/// The divergences of the prose data kinds: the schema cannot require a singular message or a
+/// proto3 `optional` field, reads the size value as a string, and cannot count the size reasons,
+/// check a short title's words or check a path; `read_data` alone refuses each of these, with the
+/// contract of a reply that is not failed.
+const PROSE_DIVERGENCES: [ProseMutation; 14] = [
+    (ArtefactKind::PlanData, "no footprint", |value| {
+        value
+            .as_object_mut()
+            .expect("a mapping")
+            .remove("footprint");
+    }),
+    (ArtefactKind::PlanData, "no size", |value| {
+        value.as_object_mut().expect("a mapping").remove("size");
+    }),
+    (ArtefactKind::PlanData, "no glossary", |value| {
+        value.as_object_mut().expect("a mapping").remove("glossary");
+    }),
+    (ArtefactKind::PlanData, "a lower-case size", |value| {
+        value["size"]["value"] = Value::from("m");
+    }),
+    (ArtefactKind::PlanData, "four size reasons", |value| {
+        value["size"]["reasons"] = serde_json::json!(["a", "b", "c", "d"]);
+    }),
+    (ArtefactKind::PlanData, "an absolute path", |value| {
+        value["footprint"]["files"][1] = Value::from("/etc/passwd");
+    }),
+    (ArtefactKind::AnalysisData, "no split", |value| {
+        value.as_object_mut().expect("a mapping").remove("split");
+    }),
+    (ArtefactKind::AnalysisData, "no size", |value| {
+        value.as_object_mut().expect("a mapping").remove("size");
+    }),
+    (ArtefactKind::AnalysisData, "no short title", |value| {
+        value
+            .as_object_mut()
+            .expect("a mapping")
+            .remove("short_title");
+    }),
+    (ArtefactKind::AnalysisData, "no glossary", |value| {
+        value.as_object_mut().expect("a mapping").remove("glossary");
+    }),
+    (ArtefactKind::AnalysisData, "an unknown size", |value| {
+        value["size"]["value"] = Value::from("5XL");
+    }),
+    (ArtefactKind::AnalysisData, "no size reasons", |value| {
+        value["size"]["reasons"] = serde_json::json!([]);
+    }),
+    (
+        ArtefactKind::AnalysisData,
+        "a one-word short title",
+        |value| {
+            value["short_title"] = Value::from("Command");
+        },
+    ),
+    (ArtefactKind::AnalysisData, "a blank size reason", |value| {
+        value["size"]["reasons"] = serde_json::json!(["a", " "]);
+    }),
+];
+
+#[test]
+fn only_read_data_refuses_the_prose_data_divergences() {
+    for (kind, name, mutate) in PROSE_DIVERGENCES {
+        let mut value = prose_data_sample(kind);
+        mutate(&mut value);
+        assert_eq!(
+            problems(&value, &data_schema(kind)),
+            Vec::<String>::new(),
+            "{kind:?}: the schema refuses {name}"
+        );
+        assert!(
+            matches!(read_data(kind, value), Err(FrontmatterError::Data(_))),
+            "{kind:?}: the domain accepts {name}"
         );
     }
 }
