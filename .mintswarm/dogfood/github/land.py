@@ -75,9 +75,12 @@ printed on stderr, and nothing is merged unless all of them hold:
   the check suite of each such run is among the commit's suites and holds at
   least one other run (a gate) by github-actions, since the gates workflow
   creates the gate runs only once gates-matrix has completed; every suite with
-  check runs is completed with conclusion success; every run is completed with
-  conclusion success. Only success passes: skipped, neutral and every other
-  conclusion refuse.
+  check runs is completed with conclusion success, or skipped outside the
+  gates workflow's suite; every run is completed with conclusion success, or
+  skipped when it is outside the gates workflow's suite, as GitHub itself
+  counts a skipped check as passing (a release workflow skips its build jobs
+  on a pull request). A skipped gate, neutral and every other conclusion
+  refuse.
 - commits/SHA/status: every status success, and no more than the 100 one page
   holds.
 - GraphQL pullRequest.reviewThreads, paged: no unresolved thread.
@@ -469,6 +472,7 @@ def check_runs(keeper: Keeper, sha: str, glossary: bool = False) -> list:
     ):
         reasons.append(f"no completed, successful {GLOSSARY_CHECK} check run by {ACTIONS_APP} on {sha}")
     matrices = [run for run in runs if run.get("name") == REQUIRED_CHECK and app_slug(run) == ACTIONS_APP]
+    gate_suites = {suite_id(run) for run in matrices}
     if not matrices:
         reasons.append(f"no {REQUIRED_CHECK} check run by {ACTIONS_APP} on {sha}")
     for matrix in matrices:
@@ -490,13 +494,17 @@ def check_runs(keeper: Keeper, sha: str, glossary: bool = False) -> list:
         label = f"the check suite {suite.get('id')} of {app_slug(suite)}"
         if suite.get("status") != "completed":
             reasons.append(f"{label} is {suite.get('status')}, not completed")
-        elif suite.get("conclusion") != "success":
+        elif suite.get("conclusion") != "success" and not (
+            suite.get("conclusion") == "skipped" and suite.get("id") not in gate_suites
+        ):
             reasons.append(f"{label} concluded {suite.get('conclusion')}, not success")
     for run in runs:
         name = run.get("name")
         if run.get("status") != "completed":
             reasons.append(f"the check run {name} is {run.get('status')}, not completed")
-        elif run.get("conclusion") != "success":
+        elif run.get("conclusion") != "success" and not (
+            run.get("conclusion") == "skipped" and suite_id(run) not in gate_suites
+        ):
             reasons.append(f"the check run {name} concluded {run.get('conclusion')}, not success")
     return reasons
 
