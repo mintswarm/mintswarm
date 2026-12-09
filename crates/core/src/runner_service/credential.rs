@@ -37,19 +37,19 @@ impl From<Result<TokenClient, MintError>> for BeeTokens {
 /// The answer to the credential request `request`, numbered `request_id` on its stream, for the
 /// project `record`, minted with `tokens`. The rules apply in this order:
 ///
-/// 1. A `repo_key` the record does not name is refused with `UNKNOWN_TARGET`.
-/// 2. Every `repo_key` the record names is refused with `POLICY`: minting for code repositories
-///    is not served yet, and a later authenticated server lifts this refusal alone.
-/// 3. A target that names no installation, or one that is not among the record's
+/// 1. A `repo_key` the record does not name is refused with `UNKNOWN_TARGET`; one it names
+///    resolves to that code repository's host, repository and installation, as the memory store
+///    resolves to its own.
+/// 2. A target that names no installation, or one that is not among the record's
 ///    installations on the target's host, is refused with `NO_INSTALLATION`.
-/// 4. An installation whose role is not `bee` (`keeper`, `sign-in` or none) is refused with
+/// 3. An installation whose role is not `bee` (`keeper`, `sign-in` or none) is refused with
 ///    `POLICY`.
-/// 5. Otherwise a token is minted from that installation for the target's repository only,
+/// 4. Otherwise a token is minted from that installation for the target's repository only,
 ///    with [`Permissions::for_binding`] of the intention.
-/// 6. No token client, or a mint that failed before GitHub was reached
+/// 5. No token client, or a mint that failed before GitHub was reached
 ///    ([`MintError::before_request`]), is refused with `UNAVAILABLE`; any other failed mint
 ///    with `HOST_REFUSED`.
-/// 7. A granted credential carries the token, its expiry and the permissions GitHub granted.
+/// 6. A granted credential carries the token, its expiry and the permissions GitHub granted.
 ///
 /// The request's fence and the bundle of a push are trusted and not checked. One `credential`
 /// span records the target, the intention and the outcome, `granted` or the refusal's reason,
@@ -98,20 +98,21 @@ async fn resolve_and_mint(
     let refuse = |reason, detail: &str| Err((reason, detail.to_owned()));
     let (host, repository, installation_id) = match &request.target {
         CredentialTarget::Repo(key) => {
-            if record
+            let Some(repo) = record
                 .repositories()
                 .iter()
-                .any(|repo| &repo.repo_key == key)
-            {
+                .find(|repo| &repo.repo_key == key)
+            else {
                 return refuse(
-                    CredentialDenialReason::Policy,
-                    "credentials for a code repository are not minted by this plane",
+                    CredentialDenialReason::UnknownTarget,
+                    "the project names no repository with that repo_key",
                 );
-            }
-            return refuse(
-                CredentialDenialReason::UnknownTarget,
-                "the project names no repository with that repo_key",
-            );
+            };
+            (
+                repo.host,
+                repo.repository.as_str(),
+                repo.installation_id.as_ref(),
+            )
         }
         CredentialTarget::MemoryStore => {
             let store = record.memories();

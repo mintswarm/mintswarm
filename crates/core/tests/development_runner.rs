@@ -222,6 +222,14 @@ fn project(store_installation: Option<i64>) -> ProjectRecord {
     ProjectRecord::new(project_parts(store_installation)).expect("a valid project record")
 }
 
+/// [`project`] with the bee's memory store, and its code repository naming the installation
+/// `code_installation`.
+fn project_with_code(code_installation: i64) -> ProjectRecord {
+    let mut parts = project_parts(Some(BEE));
+    parts.repositories[0].installation_id = Some(InstallationId(code_installation));
+    ProjectRecord::new(parts).expect("a valid project record")
+}
+
 /// A bee token client on the scripted GitHub `github`, one attempt per request.
 fn bee_client(github: &Responder) -> TokenClient {
     TokenClient::with_app_key(
@@ -245,12 +253,17 @@ fn ready(github: &Responder) -> BeeTokens {
 /// Scripts one access_tokens reply for `token` on the memory store's repository, granting
 /// `permission` and `metadata: read`.
 fn script_grant(github: &Responder, token: &str, permission: (&str, &str)) {
+    script_grant_on(github, STORE, token, permission);
+}
+
+/// [`script_grant`] on the repository `repository`.
+fn script_grant_on(github: &Responder, repository: &str, token: &str, permission: (&str, &str)) {
     let (name, level) = permission;
     github.reply(
         201,
         format!(
             r#"{{"token": "{token}", "expires_at": "{EXPIRES_AT}",
-                "repositories": [{{"full_name": "{STORE}"}}],
+                "repositories": [{{"full_name": "{repository}"}}],
                 "permissions": {{"{name}": "{level}", "metadata": "read"}}}}"#
         ),
     );
@@ -693,13 +706,76 @@ async fn keeper_or_no_role_installation_is_refused_with_policy() {
 }
 
 #[tokio::test]
-async fn a_known_repo_key_is_refused_with_policy() {
+async fn a_known_repo_key_is_granted_narrowed_to_the_code_repository_and_each_intention() {
+    let github = Responder::start().await;
+    let mut running = start(project_with_code(BEE), ready(&github)).await;
+    let mut stream = Stream::accepted(&mut running).await;
+    let key = RepoKey::new(repo_key(CODE)).unwrap();
+    let cases = [
+        ("fetch", fetch(), ("contents", "read")),
+        ("push", push(), ("contents", "write")),
+        ("open", open_pull_request(), ("pull_requests", "write")),
+    ];
+    for (index, (id, binding, permission)) in cases.into_iter().enumerate() {
+        let token = format!("ghs_Code{index}Value0123456789abcdef");
+        script_grant_on(&github, CODE, &token, permission);
+        let credential = match request(&mut stream, id, repo_target(key.as_str()), binding).await {
+            credential_response::Result::Credential(credential) => credential,
+            credential_response::Result::Denied(denied) => panic!("{id} refused: {denied:?}"),
+        };
+        assert_eq!(credential.token.expect("a token").value, token);
+        assert!(credential.expires_at.is_some());
+        let (name, level) = permission;
+        assert_eq!(
+            credential.permissions,
+            [format!("{name}: {level}"), "metadata: read".to_owned()]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+
+        let requests = github.requests();
+        let asked = requests.last().expect("GitHub was asked");
+        assert_eq!(asked.method, "POST");
+        assert_eq!(
+            asked.path,
+            format!("/app/installations/{BEE}/access_tokens")
+        );
+        let body: serde_json::Value = serde_json::from_str(&asked.body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"repositories": ["widgets"], "permissions": {name: level}}),
+            "{id}"
+        );
+    }
+    assert_eq!(github.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn a_repo_key_on_a_keeper_or_no_role_installation_is_refused_with_policy() {
+    for code_installation in [KEEPER, UNROLED] {
+        let github = Responder::start().await;
+        let mut running = start(project_with_code(code_installation), ready(&github)).await;
+        let mut stream = Stream::accepted(&mut running).await;
+        let target = repo_target(&repo_key(CODE));
+        let result = request(&mut stream, "r1", target, fetch()).await;
+        assert_eq!(
+            denied(result),
+            CredentialDenialReason::Policy,
+            "{code_installation}"
+        );
+        assert!(github.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_repo_key_without_an_installation_gives_no_installation() {
     let github = Responder::start().await;
     let mut running = start(project(Some(BEE)), ready(&github)).await;
     let mut stream = Stream::accepted(&mut running).await;
-    let key = RepoKey::new(repo_key(CODE)).unwrap();
-    let result = request(&mut stream, "r1", repo_target(key.as_str()), fetch()).await;
-    assert_eq!(denied(result), CredentialDenialReason::Policy);
+    let result = request(&mut stream, "r1", repo_target(&repo_key(CODE)), fetch()).await;
+    assert_eq!(denied(result), CredentialDenialReason::NoInstallation);
     assert!(github.requests().is_empty());
 }
 
