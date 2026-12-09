@@ -26,6 +26,15 @@
 # tip whatever HEAD's fork point. --server with --checkout or --work-dir is refused, since no server
 # subcommand takes either.
 #
+# With MSW_BIN_DIR set, for an early adopter, who runs the released binaries with no source to
+# build, the helper runs `$MSW_BIN_DIR/mintswarm-runner`, or with --server
+# `$MSW_BIN_DIR/mintswarm-server`, in place of <merge-base>/mintswarm-*, with the same arguments,
+# MSW_TOKEN and git variables; it still resolves the merge base, the work branch and --work-dir, and it builds, sweeps and installs
+# nothing and never takes the target lock. Without --checkout it takes no lock, creates nothing
+# under build/runner-at-base/ and prunes nothing; with --checkout it takes the merge base's lock
+# for `src` alone, prepares `src` as below and prunes as usual. An empty MSW_BIN_DIR, or a binary
+# there that is missing or not executable, exits 2 before any lock.
+#
 # Layout, under build/runner-at-base/ of the main checkout, the parent of `git rev-parse
 # --path-format=absolute --git-common-dir`, whichever worktree of it the working directory is in,
 # so a run from a job's linked worktree builds and reads nothing under that worktree:
@@ -91,7 +100,8 @@
 # stdout belongs to the tool alone: the output of git, rustup and cargo goes to stderr. Exits with
 # the tool's code, and 2 for any failure of the helper itself, with one `runner-at-base.sh: ` line
 # on stderr. build/ must be on a local filesystem, and must not be deleted while the helper runs.
-# Needs git and python3, yq without --base, and rustup and cargo to build.
+# Needs git and python3, yq without --base, and rustup and cargo to build, but not with
+# MSW_BIN_DIR.
 set -u
 
 # MSW_TOKEN is kept unexported and given to the tool alone: no build step, git or helper sees it.
@@ -174,6 +184,11 @@ build_cap="${MSW_RUNNER_AT_BASE_BUILD_CAP:-1800}"
 seconds MSW_RUNNER_AT_BASE_BACKSTOP "$backstop"
 seconds MSW_RUNNER_AT_BASE_RUSTUP_CAP "$rustup_cap"
 seconds MSW_RUNNER_AT_BASE_BUILD_CAP "$build_cap"
+bin_dir=0
+if [ -n "${MSW_BIN_DIR+set}" ]; then
+    bin_dir=1
+    [ -n "$MSW_BIN_DIR" ] || fail "MSW_BIN_DIR is empty"
+fi
 
 if [ -z "$base" ]; then
     here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || fail "cannot find the directory of runner-at-base.sh"
@@ -203,6 +218,10 @@ else
     package="mintswarm-runner"
 fi
 bin="$mbdir/$package"
+if [ "$bin_dir" = 1 ]; then
+    bin="$MSW_BIN_DIR/$package"
+    [ -f "$bin" ] && [ -x "$bin" ] || fail "$bin is not an executable file"
+fi
 target="$root/target/$package"
 stamp="$root/cargo-sweep/$package"
 
@@ -388,9 +407,11 @@ src_clean() {
     src_state normal
 }
 
-# ready: the binary is installed and, with --checkout, src is clean.
+# ready: the binary is installed, unless MSW_BIN_DIR names it, and, with --checkout, src is clean.
 ready() {
-    [ -f "$bin" ] && [ -x "$bin" ] || return 1
+    if [ "$bin_dir" = 0 ]; then
+        [ -f "$bin" ] && [ -x "$bin" ] || return 1
+    fi
     [ "$checkout" = 0 ] || src_clean
 }
 
@@ -412,11 +433,19 @@ remove_src() {
     return 0
 }
 
-mkdir -p "$root/locks" || fail "cannot create $root/locks"
-exec 9>>"$root/locks/$mb" || fail "cannot open the lock $mb"
-lock 9 "$mb" sh || exit 2
-mkdir -p "$mbdir" 9>&- || fail "cannot create $mbdir"
-touch "$mbdir/last-used" 9>&- 8>&- 7>&- || fail "cannot touch $mbdir/last-used"
+# With MSW_BIN_DIR and without --checkout, nothing under build/runner-at-base/ is needed: no lock,
+# and ready() holds at once, so the loop below never runs.
+uses_build=1
+if [ "$bin_dir" = 1 ] && [ "$checkout" = 0 ]; then
+    uses_build=0
+fi
+if [ "$uses_build" = 1 ]; then
+    mkdir -p "$root/locks" || fail "cannot create $root/locks"
+    exec 9>>"$root/locks/$mb" || fail "cannot open the lock $mb"
+    lock 9 "$mb" sh || exit 2
+    mkdir -p "$mbdir" 9>&- || fail "cannot create $mbdir"
+    touch "$mbdir/last-used" 9>&- 8>&- 7>&- || fail "cannot touch $mbdir/last-used"
+fi
 
 # A concurrent run may prune this merge base whenever its lock is free, so the binary, and with
 # --checkout src, are checked again each time the shared lock is retaken, for up to `passes` passes.
@@ -425,7 +454,7 @@ pass=0
 while ! ready; do
     if [ "$pass" -ge "$passes" ]; then
         # Name what is not ready: the binary, or with --checkout, src.
-        if [ -f "$bin" ] && [ -x "$bin" ]; then
+        if [ "$bin_dir" = 1 ] || { [ -f "$bin" ] && [ -x "$bin" ]; }; then
             fail "src not clean at $mb, $passes times"
         fi
         fail "$bin was removed before it could run, $passes times"
@@ -436,7 +465,8 @@ while ! ready; do
     # Another run may have built, or pruned this merge base, between the two locks.
     mkdir -p "$mbdir" 9>&- || fail "cannot create $mbdir"
     touch "$mbdir/last-used" 9>&- 8>&- 7>&- || fail "cannot touch $mbdir/last-used"
-    if [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
+    # With MSW_BIN_DIR nothing is ever built, swept or installed, and the target lock is never taken.
+    if [ "$bin_dir" = 0 ] && { [ ! -f "$bin" ] || [ ! -x "$bin" ]; }; then
         src_reusable || add_src
         bounded "$rustup_cap" "$src" rustup toolchain install >&2 || fail "rustup toolchain install failed"
 
@@ -505,7 +535,9 @@ while ! ready; do
     lock 9 "$mb" sh || exit 2
 done
 
-touch "$mbdir/last-used" 9>&- 8>&- 7>&- || fail "cannot touch $mbdir/last-used"
+if [ "$uses_build" = 1 ]; then
+    touch "$mbdir/last-used" 9>&- 8>&- 7>&- || fail "cannot touch $mbdir/last-used"
+fi
 if [ "$checkout" = 1 ]; then
     set -- "$@" --checkout "$src"
 fi
@@ -522,6 +554,9 @@ fi
     exec "$bin" ${work_dir[@]+"${work_dir[@]}"} tool "$tool" "$@"
 ) 9>&- 8>&- 7>&-
 code=$?
+if [ "$uses_build" = 0 ]; then
+    exit "$code"
+fi
 
 # Pruning, silent and best-effort: nothing more reaches stdout or stderr, and the code stays.
 exec >/dev/null 2>&1
