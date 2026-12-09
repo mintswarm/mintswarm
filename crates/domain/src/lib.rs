@@ -42,6 +42,7 @@ pub mod project;
 pub mod projection;
 pub mod question;
 pub mod queue;
+pub mod record_kinds;
 pub mod records;
 pub mod related;
 pub mod retry;
@@ -78,6 +79,7 @@ pub use question::{
     AssumptionsData, Question, QuestionKind, QuestionOption, QuestionShape, QuestionViolation,
     QuestionsData, Recommendation, Reference, ReferenceKind,
 };
+pub use record_kinds::{FloorHit, FloorOutcome, FloorRecordData, TicketRef, TicketRefsData};
 pub use related::{RelatedItem, Relation};
 pub use review::{
     AddressData, ExternalTriageData, ExternalTriagePoint, ExternalTriageVerdict, Finding,

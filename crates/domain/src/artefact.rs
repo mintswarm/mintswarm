@@ -128,8 +128,9 @@ mod tests {
 
     /// The frontmatter's `artefact` values, `decision`, and the data-only `result`, `questions`,
     /// `assumptions`, `access_request`, `gate_report`, `verdict`, `approval_record`,
-    /// `approval_package`, `candidate`, `pr_ref`, `refusal`, `steer` and `review_result`.
-    const NAMES: [&str; 26] = [
+    /// `approval_package`, `candidate`, `pr_ref`, `refusal`, `steer`, `review_result`,
+    /// `floor_record` and `ticket_refs`.
+    const NAMES: [&str; 28] = [
         "analysis",
         "design",
         "plan",
@@ -156,6 +157,8 @@ mod tests {
         "refusal",
         "steer",
         "review_result",
+        "floor_record",
+        "ticket_refs",
     ];
 
     #[test]
