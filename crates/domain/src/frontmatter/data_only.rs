@@ -15,9 +15,11 @@ use crate::action_result::ResultData;
 use crate::approval_data::{ApprovalPackageData, ApprovalRecordData};
 use crate::artefact::ArtefactKind;
 use crate::assessment::VerdictData;
+use crate::feedback_kinds::{ReviewResultData, SteerData};
 use crate::gate_report::GateReportData;
 use crate::landing_kinds::{CandidateData, PrRefData, RefusalData};
 use crate::question::{AssumptionsData, QuestionKind, QuestionsData};
+use crate::review::finding_ids_problem;
 
 /// A data-only kind's document, read as the type its data needs: one variant per data-only kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +46,10 @@ pub enum DataFrontmatter {
     PrRef(PrRefData),
     /// A `refusal`: why a pull request could not land.
     Refusal(RefusalData),
+    /// A `steer`: a person's feedback and where, when and by whom it was given.
+    Steer(SteerData),
+    /// A `review_result`: a review's verdict and the findings still open.
+    ReviewResult(ReviewResultData),
 }
 
 impl DataFrontmatter {
@@ -61,6 +67,8 @@ impl DataFrontmatter {
             Self::Candidate(_) => ArtefactKind::Candidate,
             Self::PrRef(_) => ArtefactKind::PrRef,
             Self::Refusal(_) => ArtefactKind::Refusal,
+            Self::Steer(_) => ArtefactKind::Steer,
+            Self::ReviewResult(_) => ArtefactKind::ReviewResult,
         }
     }
 }
@@ -76,12 +84,14 @@ impl DataFrontmatter {
 /// them, [`FrontmatterError::UnknownKey`] for the first key that is no field of the data type,
 /// then, for `questions` and `assumptions`, for the first key inside the list that is no field of
 /// a question or its parts, named by its path such as `$.questions[0].extra`, and
-/// [`FrontmatterError::Data`] when the data does not deserialise, or when an `assumptions` item's
-/// kind is not `assumption`. The deserialisation refuses, among others, an unknown key nested in a
-/// `verdict`'s envelope or doubts or in an `approval_package`'s bindings, a `verdict` band that is
-/// none of the five band identifiers, an `approval_record` mode that is none of the four
-/// approval modes, a `refusal` kind that is none of the three refusal kinds, and a `0` in a
-/// `candidate`'s `pr` or a `pr_ref`'s `number`.
+/// [`FrontmatterError::Data`] when the data does not deserialise, when an `assumptions` item's
+/// kind is not `assumption`, or when a `review_result` finding's id is blank or given twice. The
+/// deserialisation refuses, among others, an unknown key nested in a `verdict`'s envelope or
+/// doubts, in an `approval_package`'s bindings or in a `review_result`'s findings, a `verdict`
+/// band that is none of the five band identifiers, an `approval_record` mode that is none of the
+/// four approval modes, a `refusal` kind that is none of the three refusal kinds, a `0` in a
+/// `candidate`'s `pr` or a `pr_ref`'s `number`, a `review_result` verdict that is neither `pass`
+/// nor `changes_required`, and a `steer` kind or via that is none of its values.
 pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, FrontmatterError> {
     /// Reads a checked object as one data-only kind's variant.
     type Reader = fn(Map<String, Value>) -> Result<DataFrontmatter, FrontmatterError>;
@@ -124,6 +134,14 @@ pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, Fr
         ArtefactKind::Candidate => |object| read_object(object).map(DataFrontmatter::Candidate),
         ArtefactKind::PrRef => |object| read_object(object).map(DataFrontmatter::PrRef),
         ArtefactKind::Refusal => |object| read_object(object).map(DataFrontmatter::Refusal),
+        ArtefactKind::Steer => |object| read_object(object).map(DataFrontmatter::Steer),
+        ArtefactKind::ReviewResult => |object| {
+            let data: ReviewResultData = read_object(object)?;
+            match finding_ids_problem(&data.findings) {
+                Some(problem) => Err(FrontmatterError::Data(problem)),
+                None => Ok(DataFrontmatter::ReviewResult(data)),
+            }
+        },
         _ => return Err(FrontmatterError::NoDataReader { kind }),
     };
     let Value::Object(object) = value else {

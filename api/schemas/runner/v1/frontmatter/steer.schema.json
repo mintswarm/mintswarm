@@ -1,0 +1,53 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "author": {
+      "pattern": "^[^\\n]+$",
+      "type": "string"
+    },
+    "edited_at": {
+      "pattern": "^[^\\n]+$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "kind": {
+      "enum": [
+        "issue_comment",
+        "pr_comment",
+        "review",
+        "review_comment"
+      ],
+      "type": "string"
+    },
+    "text": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "time": {
+      "pattern": "^[^\\n]+$",
+      "type": "string"
+    },
+    "url": {
+      "pattern": "^[^\\n]+$",
+      "type": "string"
+    },
+    "via": {
+      "enum": [
+        "account",
+        "marker"
+      ],
+      "type": "string"
+    }
+  },
+  "required": [
+    "author",
+    "kind",
+    "text",
+    "time",
+    "url",
+    "via"
+  ],
+  "type": "object"
+}

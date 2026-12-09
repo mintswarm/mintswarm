@@ -10,11 +10,14 @@
 //! Every line ends with LF. Every string from the data is [`inert`] text, with these exceptions:
 //!
 //! - the strings of a `questions` and an `assumptions` are carried as their bullets carry them;
-//! - a gate's output in a `gate_report`, a `candidate`'s diff and a `refusal`'s content are written
-//!   as cleaned lines inside a fenced block;
+//! - a gate's output in a `gate_report`, a `candidate`'s diff, a `refusal`'s content and a
+//!   `steer`'s text are written as cleaned lines inside a fenced block;
 //! - a `verdict`'s envelope strings are carried as [`envelope::lines`] carries them, and its
 //!   revision, an `approval_record`'s subject, an `approval_package`'s digests, a `candidate`'s
-//!   commits and digests, and a `pr_ref`'s head and run are code spans;
+//!   commits and digests, a `pr_ref`'s head and run, and a `steer`'s time and edit time are code
+//!   spans;
+//! - a `review_result`'s findings are carried as [`findings::bullets`] carries them, the location
+//!   in a code span;
 //! - an `approval_package`'s text is written unchanged.
 //!
 //! A `result`:
@@ -171,21 +174,54 @@
 //! ```
 //! ````
 //!
+//! A `steer` is where it was given, by whom and why it counts, each a serde name but the author,
+//! such as `issue_comment` and `account`, then when, with `, edited `<edited_at>`` only when it
+//! was edited, then its URL, then the person's text, cleaned and fenced as a gate's output is, in
+//! a `text` block, so that a heading or marker line in it stays inert:
+//!
+//! ````text
+//! **Steer:** <kind> by <author>, via <via>
+//!
+//! **Given:** `<time>`, edited `<edited_at>`
+//!
+//! **Link:** <url>
+//!
+//! ```text
+//! <text>
+//! ```
+//! ````
+//!
+//! A `review_result` is its verdict's serde name, such as `changes_required`, then its findings
+//! as [`findings::bullets`] writes them:
+//!
+//! ```text
+//! **Verdict:** <verdict>
+//!
+//! **Findings:**
+//!
+//! - **<id>** · `<severity>` · `<location>`: <claim>
+//!   - Evidence: <evidence>
+//!   - Fix: <suggested_fix>
+//! ```
+//!
+//! With no findings, the last paragraph is `**Findings:** None.`.
+//!
 //! # Errors
 //!
 //! The form of a `questions` or an `assumptions` fails as [`RenderError::Question`] for the first
 //! question that breaks a bullet rule, as [`questions`] lists them, for example an id that is not
 //! `q<n>` for the n-th item; a `result`, an `access_request`, a `gate_report`, a `verdict`, an
-//! `approval_record`, an `approval_package`, a `candidate`, a `pr_ref` and a `refusal` always
-//! render.
+//! `approval_record`, an `approval_package`, a `candidate`, a `pr_ref`, a `refusal`, a `steer`
+//! and a `review_result` always render.
 
+use mintswarm_domain::records::{ReviewVerdict, SteerVia};
 use mintswarm_domain::{
     AccessRequestData, ApprovalPackageData, ApprovalRecordData, CandidateData, DataFrontmatter,
     GateReportData, GateReportStatus, GateReportVerdict, PrRefData, RefusalData, RefusalKind,
-    ResultData, ResultStatus, VerdictData,
+    ResultData, ResultStatus, ReviewResultData, SteerData, SteerSource, VerdictData,
 };
 
-use super::{RenderError, envelope, questions};
+use super::{RenderError, envelope, findings, questions};
 use crate::render::{fence_len, inert, is_removed, span};
 
 /// The canonical human form of `data`, as the contract above writes it.
@@ -207,6 +243,63 @@ pub fn render(data: &DataFrontmatter) -> Result<String, RenderError> {
         DataFrontmatter::Candidate(candidate) => Ok(candidate_form(candidate)),
         DataFrontmatter::PrRef(pr_ref) => Ok(pr_ref_form(pr_ref)),
         DataFrontmatter::Refusal(refusal) => Ok(refusal_form(refusal)),
+        DataFrontmatter::Steer(steer) => Ok(steer_form(steer)),
+        DataFrontmatter::ReviewResult(result) => Ok(review_result_form(result)),
+    }
+}
+
+/// The form of a `steer`.
+fn steer_form(steer: &SteerData) -> String {
+    let mut out = format!(
+        "**Steer:** {} by {}, via {}\n\n",
+        steer_source(steer.kind),
+        inert(&steer.author),
+        steer_via(steer.via)
+    );
+    out.push_str(&format!("**Given:** {}", span(&steer.time)));
+    if let Some(edited_at) = &steer.edited_at {
+        out.push_str(&format!(", edited {}", span(edited_at)));
+    }
+    out.push_str(&format!("\n\n**Link:** {}\n\n", inert(&steer.url)));
+    out.push_str(&fenced("text", &steer.text));
+    out
+}
+
+/// The serde name of `source`.
+const fn steer_source(source: SteerSource) -> &'static str {
+    match source {
+        SteerSource::IssueComment => "issue_comment",
+        SteerSource::PrComment => "pr_comment",
+        SteerSource::Review => "review",
+        SteerSource::ReviewComment => "review_comment",
+    }
+}
+
+/// The serde name of `via`.
+const fn steer_via(via: SteerVia) -> &'static str {
+    match via {
+        SteerVia::Account => "account",
+        SteerVia::Marker => "marker",
+    }
+}
+
+/// The form of a `review_result`.
+fn review_result_form(result: &ReviewResultData) -> String {
+    let mut out = format!("**Verdict:** {}\n\n", review_verdict(result.verdict));
+    if result.findings.is_empty() {
+        out.push_str("**Findings:** None.\n");
+        return out;
+    }
+    out.push_str("**Findings:**\n\n");
+    out.push_str(&findings::bullets(&result.findings));
+    out
+}
+
+/// The serde name of `verdict`.
+const fn review_verdict(verdict: ReviewVerdict) -> &'static str {
+    match verdict {
+        ReviewVerdict::Pass => "pass",
+        ReviewVerdict::ChangesRequired => "changes_required",
     }
 }
 
@@ -382,10 +475,9 @@ fn gate_report_form(data: &GateReportData) -> String {
     out
 }
 
-/// Text from outside, such as a gate's output, a diff or a refusal's content, as the lines a
-/// fenced block carries: split as [`str::lines`] splits it, each
-/// line keeping its tabs and losing `\r` and every other character [`is_removed`] names, joined
-/// by LF.
+/// Text from outside, such as a gate's output, a diff, a refusal's content or a steer's text, as
+/// the lines a fenced block carries: split as [`str::lines`] splits it, each line keeping its tabs
+/// and losing `\r` and every other character [`is_removed`] names, joined by LF.
 fn clean_output(output: &str) -> String {
     output
         .lines()

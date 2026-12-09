@@ -47,13 +47,19 @@ impl ReviewData {
         let Some(findings) = &self.findings else {
             return (!failed).then(|| "a review that is not failed needs findings".to_owned());
         };
-        if findings.iter().any(|finding| finding.id.trim().is_empty()) {
-            return Some("a finding has a blank id".to_owned());
-        }
-        repeated(findings.iter().map(|finding| finding.id.as_str()))
-            .first()
-            .map(|id| format!("the finding id {id:?} is given twice"))
+        finding_ids_problem(findings)
     }
+}
+
+/// Why the ids of `findings` are unusable: a blank id, or one given twice; `None` when they are
+/// usable. The review kind and the `review_result` kind both refuse what it names.
+pub fn finding_ids_problem(findings: &[Finding]) -> Option<String> {
+    if findings.iter().any(|finding| finding.id.trim().is_empty()) {
+        return Some("a finding has a blank id".to_owned());
+    }
+    repeated(findings.iter().map(|finding| finding.id.as_str()))
+        .first()
+        .map(|id| format!("the finding id {id:?} is given twice"))
 }
 
 /// One problem a review round raises; every field is required and on one line.

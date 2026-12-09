@@ -19,6 +19,7 @@ pub mod decomposition;
 pub mod design;
 pub mod digest;
 pub mod facts;
+pub mod feedback_kinds;
 pub mod field;
 pub mod frontmatter;
 pub mod gate_report;
@@ -64,6 +65,7 @@ pub use artefact::ArtefactKind;
 pub use assessment::{AssessmentData, AssessmentEnvelope, LandingData, VerdictData};
 pub use decomposition::{ChildKind, DecompositionChild, DecompositionData};
 pub use design::DesignData;
+pub use feedback_kinds::{ReviewResultData, SteerData, SteerSource};
 pub use frontmatter::{
     DataFrontmatter, Frontmatter, FrontmatterError, Header, KindFrontmatter, NoData, read_data,
     read_kind,
