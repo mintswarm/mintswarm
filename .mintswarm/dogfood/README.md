@@ -248,8 +248,9 @@ The build writes `build/mcp/session-plugin/listener.mjs`, beside the console MCP
 The plugin declares the session MCP as its `mintswarm-session` server and runs it from the checkout, as `node ${CLAUDE_PROJECT_DIR}/build/mcp/session-mcp/index.mjs`, so the build above must have written `build/mcp/session-mcp/index.mjs`. Installing the plugin is the install step of [#1370](https://github.com/mintswarm/mintswarm/issues/1370). Start the session at the root of the main checkout: anywhere else the server's guard fails and every tool answers with the guard line.
 
 1. Start the session and open `/mcp`. Claude Code names the server `plugin:mintswarm-session:mintswarm-session` and its tools `mcp__plugin_mintswarm-session_mintswarm-session__<tool>`.
-2. Approve the server if Claude Code asks you to, then check that `/mcp` shows it connected and that `runner_status` answers.
-3. After a rebuild of the bundle, reconnect the server from `/mcp`.
+2. Trust the folder when Claude Code first asks: the server needs no approval of its own beyond that. Check that `/mcp` shows it connected with its seven tools.
+3. Ask Claude to call the tool, for example "call the mintswarm-session runner_status tool", and check that it answers. `runner_status` is a tool of the server, not a slash command.
+4. After a rebuild of the bundle, reconnect the server from `/mcp`.
 
 ### Job agents
 
