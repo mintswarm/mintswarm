@@ -1,7 +1,7 @@
 //! `cargo xtask`: repository tasks. Every path a task reads or writes is a named argument,
-//! resolved against the working directory, except for `pack tooling`, whose command line the
-//! release fixes: its paths are fixed, relative to the working directory, which must be the
-//! repository root.
+//! resolved against the working directory, except for `pack tooling` and `pack plugin`, whose
+//! command lines the release fixes: their paths are fixed, relative to the working directory,
+//! which must be the repository root.
 //!
 //! - `schemas --api A` writes the schemas generated from Rust types under `A/schemas/` (the
 //!   tenet ones as YAML).
@@ -36,6 +36,11 @@
 //! - `pack tooling --check` writes nothing: it checks at HEAD that the list selects the adopter's
 //!   gates and glossary workflows and the yq action they use, that the glossary workflow takes
 //!   the workspace version's tag, and the shipped workflows against their rules.
+//! - `pack plugin` packs the plugin archive: the session plugin's files at HEAD under
+//!   `mintswarm-session/`, with the bundles `pnpm --dir mcp build` wrote under its `build/mcp/`,
+//!   beside `LICENSE.md` and the repository's marketplace with the plugin's source rewritten to
+//!   `./mintswarm-session`. It writes `build/dist/mintswarm-session-plugin.tar.xz` and its
+//!   `.sha256`, and nothing else.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -45,6 +50,7 @@ mod fetch;
 mod model_fetch;
 mod ort_fetch;
 mod pack;
+mod pack_plugin;
 mod schemas;
 mod tenet_imports;
 mod vendored;
@@ -60,6 +66,7 @@ const USAGE: &str = "usage: cargo xtask schemas --api <dir>
        cargo xtask model-fetch --pins <file> --dir <dir> [--record]
        cargo xtask pack tooling --version <X.Y.Z>
        cargo xtask pack tooling --check
+       cargo xtask pack plugin
 regenerate this repository's schemas with: cargo xtask schemas --api api";
 
 /// One task, with every path it reads or writes.
@@ -89,6 +96,8 @@ enum Task {
     PackTooling { version: String },
     /// Check the tooling archive's workflows at HEAD, writing nothing.
     PackToolingCheck,
+    /// Pack the plugin archive of HEAD and the built bundles.
+    PackPlugin,
 }
 
 /// The command line does not name one task with all its arguments.
@@ -222,6 +231,7 @@ fn parse(args: &[&str]) -> Result<Task, UsageError> {
                 }),
             }
         }
+        ["pack", "plugin"] => Ok(Task::PackPlugin),
         _ => Err(UsageError),
     }
 }
@@ -269,6 +279,7 @@ fn main() -> ExitCode {
             .and_then(|transport| model_fetch::run(&pins, &dir, record, &transport)),
         Task::PackTooling { version } => pack::tooling(Path::new("."), &version),
         Task::PackToolingCheck => pack::check(Path::new(".")),
+        Task::PackPlugin => pack_plugin::plugin(Path::new(".")),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -553,10 +564,16 @@ mod tests {
         assert_eq!(parse(&["pack", "tooling"]), Err(UsageError));
         assert_eq!(parse(&["pack", "tooling", "--version"]), Err(UsageError));
         assert_eq!(parse(&["pack"]), Err(UsageError));
+    }
+
+    #[test]
+    fn pack_plugin_takes_no_flags() {
+        assert_eq!(parse(&["pack", "plugin"]), Ok(Task::PackPlugin));
         assert_eq!(
             parse(&["pack", "plugin", "--version", "0.1.0"]),
             Err(UsageError)
         );
+        assert_eq!(parse(&["pack", "plugin", "--check"]), Err(UsageError));
     }
 
     #[test]
@@ -577,7 +594,6 @@ mod tests {
             parse(&["pack", "tooling", "--check", "--check"]),
             Err(UsageError)
         );
-        assert_eq!(parse(&["pack", "plugin", "--check"]), Err(UsageError));
     }
 
     #[test]
