@@ -1,7 +1,7 @@
 //! `pipelines`: the worked example of the pipeline definition language, read through
 //! `parse_yaml`, deserialises into `domain::pipeline` section by section and as a whole, and holds
 //! the forms the language spells. `read_definitions` and `read_packs` read directories into the
-//! loader's input, and the worked example passes the loader's phases 1 and 2.
+//! loader's input, and the worked example passes the loader's phases 1 to 3.
 
 #![cfg(test)]
 
@@ -15,9 +15,9 @@ use mintswarm_domain::pipeline::load::{
     load,
 };
 use mintswarm_domain::pipeline::{
-    Action, ActionImpl, Actions, Agent, CallSite, Chain, ChainEntry, CustomKind, Document,
-    EvidenceDecl, EvidenceSubject, FrontmatterDecl, Import, Name, Outcome, PackManifest, PackWord,
-    ParamDecl, ParamValue, Pipeline,
+    Action, ActionImpl, Actions, Agent, CallPath, CallSite, Chain, ChainEntry, CustomKind,
+    Document, EvidenceDecl, EvidenceSubject, FrontmatterDecl, Import, Name, Outcome, PackManifest,
+    PackWord, ParamDecl, ParamValue, Pipeline,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -401,7 +401,7 @@ fn pack_paths(text: &str) -> Vec<String> {
 }
 
 #[test]
-fn the_worked_example_passes_phases_1_and_2() {
+fn the_worked_example_passes_phases_1_to_3() {
     let project = DocumentSet {
         documents: vec![("pipelines/definitions.yaml".to_owned(), fixture())],
         listing: vec!["pipelines/definitions.yaml".to_owned()],
@@ -431,4 +431,16 @@ fn the_worked_example_passes_phases_1_and_2() {
             .iter()
             .any(|call| call.target == Target::Builtin && call.call == name("merge"))
     );
+    let table = format!("{:?}", ir.table);
+    assert!(!table.contains("ParamRef("), "{table}");
+    assert!(!table.contains("$param."), "{table}");
+    let approve = &ir.table.rows[&CallPath::parse("implementation/plan/approve_plan").unwrap()];
+    let Some(Action {
+        impl_: ActionImpl::Human { who, .. },
+        ..
+    }) = &approve.action
+    else {
+        panic!("`approve_plan` holds a human instance: {approve:?}");
+    };
+    assert_eq!(who.action, ParamValue::Value("approve_plan".to_owned()));
 }
