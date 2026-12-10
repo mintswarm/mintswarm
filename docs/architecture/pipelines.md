@@ -70,7 +70,7 @@ The document has these parts:
   ```
 
 - **One namespace.** Each category of named entries (agents, actions, kinds and pipelines) is one namespace, which the project and its imported pipeline packs share. A project entry with the same name as a pipeline pack's entry replaces it whole, and every pipeline pack call site that calls that name then calls the project's entry. A replaced entry is still type-checked at every call site that uses it: an override that changes a signature fails at load, and the error names the call sites. Imports and packs follow these rules:
-  - only imported pipeline packs join the namespace: a given pack that no import matches is ignored;
+  - only imported pipeline packs join the namespace: a given pack that no import matches is ignored, and phase 2 checks nothing in it;
   - the same name in the same category in two imported pipeline packs is a duplicate;
   - an import matches a given pack by three fields: the pack's owner, its `pack.yaml` `name` and its `version`, against the import's `pack` and the tag's version. The tag's pack word must equal the import's pack;
   - two identical given packs for one import, or two imports of one pack with different tags, are a load error (`duplicate_pack`), so at most one version of a pack joins;
@@ -149,11 +149,11 @@ No string reads as two forms:
 The pipeline language has one list of reserved words, kept in code in [`crates/domain/src/pipeline/reserved.rs`](../../crates/domain/src/pipeline/reserved.rs), its single source. The loader refuses each one at phase 2 ([The `check` tool](#the-check-tool)) as an entry name (an agent, a kind, an action or a pipeline) and as an `as:` name. The list holds:
 
 - **Control and state words:** `do_step`, `skip`, `skip_to`, `restart`, `exit`, `stop`, `rematch`, `reset` and `default`. `default` is a routing key and never an outcome.
-- **Built-in actions** ([Built-in actions](#built-in-actions)): `assign`, `await_children`, `build_package`, `check_external_steps`, `check_review`, `check_verdict`, `close_issue`, `commit`, `decomposition_floor`, `escalate`, `file_tickets`, `index_corpus`, `land_glossary`, `landing_floor`, `mark_pr_ready`, `merge`, `merge_work_branch`, `open_draft_pr`, `plan_floor`, `post_comment`, `post_review`, `propose_glossary`, `publish`, `push`, `record_decisions`, `release_assignments`, `request_review`, `resolve_threads` and `set_issue_type`.
+- **Built-in actions,** the catalogue of the [#952](https://github.com/mintswarm/mintswarm/issues/952) design, which includes `post_review` ([Built-in actions](#built-in-actions)): `assign`, `await_children`, `build_package`, `check_external_steps`, `check_review`, `check_verdict`, `close_issue`, `commit`, `decomposition_floor`, `escalate`, `file_tickets`, `index_corpus`, `land_glossary`, `landing_floor`, `mark_pr_ready`, `merge`, `merge_work_branch`, `open_draft_pr`, `plan_floor`, `post_comment`, `post_review`, `propose_glossary`, `publish`, `push`, `record_decisions`, `release_assignments`, `request_review`, `resolve_threads` and `set_issue_type`.
 - **Built-in kinds,** the data-only artefact kinds: `access_request`, `analysis_data`, `approval_package`, `approval_record`, `assumptions`, `candidate`, `decomposition_data`, `floor_record`, `gate_report`, `glossary_changes`, `plan_data`, `pr_ref`, `questions`, `refusal`, `result`, `review_result`, `steer`, `ticket_refs` and `verdict`.
 - **Providers** ([6.5](#65-binding-and-definite-assignment)): `issue`, `glossary`, `ancestor_decisions`, `tenets`, `memories`, `corpus_seed`, `memory_index`, `pr_diff`, `pr_delta`, `kept_rounds`, `comment`, `previous_run` and `origin_run`, and `refusal`, which shares its name with the built-in kind listed above.
 
-A built-in action, kind or provider that is planned joins the list when it is built.
+The other built-in actions and the `pr` provider that [#1418](https://github.com/mintswarm/mintswarm/issues/1418) plans join the list with #1418.
 
 The control expressions and the state action are spelled once:
 
