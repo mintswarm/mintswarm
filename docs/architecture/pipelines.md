@@ -22,7 +22,7 @@ The document has these parts:
 
 ## Documents and names
 
-- **Documents.** A document's top-level keys are `version`, `agents`, `artefacts`, `actions`, `pipelines` and `imports`. The document set is every `.yaml` file under `pipelines/` outside any `templates/` directory and outside `pipelines/overrides/`: the files there are templates and overrides ([Templates](#templates)), not pipeline documents. Names are unique across it, and a duplicate is a load error; a project entry that replaces a pipeline pack's entry is not a duplicate (see One namespace below). File order never matters, because names resolve late. Built-in kinds, providers and actions are only named in a document, never defined.
+- **Documents.** A document's top-level keys are `version`, `agents`, `artefacts`, `actions`, `pipelines` and `imports`. The document set is every `.yaml` file under `pipelines/` outside any `templates/` directory and outside `pipelines/overrides/`: the files there are templates and overrides ([Templates](#templates)), not pipeline documents. Names are unique within each category (agents, kinds, actions and pipelines), and a duplicate is a load error, one per definition; a project entry that replaces a pipeline pack's entry is not a duplicate (see One namespace below). File order never matters, because names resolve late. Built-in kinds, providers and actions are only named in a document, never defined.
 
   ```yaml
   version: 1
@@ -69,7 +69,12 @@ The document has these parts:
   files: [agents/analyse.md, templates/plan.md]
   ```
 
-- **One namespace.** Named entries (agents, actions, kinds and pipelines) share one namespace with the imported pipeline packs. A project entry with the same name as a pipeline pack's entry replaces it whole, and every pipeline pack call site that calls that name then calls the project's entry. A replaced entry is still type-checked at every call site that uses it: an override that changes a signature fails at load, and the error names the call sites.
+- **One namespace.** Each category of named entries (agents, actions, kinds and pipelines) is one namespace, which the project and its imported pipeline packs share. A project entry with the same name as a pipeline pack's entry replaces it whole, and every pipeline pack call site that calls that name then calls the project's entry. A replaced entry is still type-checked at every call site that uses it: an override that changes a signature fails at load, and the error names the call sites. Imports and packs follow these rules:
+  - only imported pipeline packs join the namespace: a given pack that no import matches is ignored;
+  - the same name in the same category in two imported pipeline packs is a duplicate;
+  - an import matches a given pack by three fields: the pack's owner, its `pack.yaml` `name` and its `version`, against the import's `pack` and the tag's version. The tag's pack word must equal the import's pack;
+  - two identical given packs for one import, or two imports of one pack with different tags, are a load error (`duplicate_pack`), so at most one version of a pack joins;
+  - a pipeline pack's document holds no `imports`.
 
 - **Names.** A name matches `[a-z][a-z0-9_]*` and is none of `true`, `false` and `null`, which the YAML reader turns into a boolean or a null as a value. The rule covers agents, actions, kinds, pipelines, call sites, `as:` names, outcomes, parameters, inputs and outputs. A name therefore never holds `:`, `/`, `.`, `@`, `$`, `{` or `}`.
 
@@ -141,7 +146,14 @@ No string reads as two forms:
 
 ## Reserved words
 
-`do_step`, `skip`, `skip_to`, `restart`, `exit`, `stop`, `rematch`, `reset` and `default` are reserved. They are refused as action names and as `as:` names. `default` is a routing key and never an outcome.
+The pipeline language has one list of reserved words, kept in code in [`crates/domain/src/pipeline/reserved.rs`](../../crates/domain/src/pipeline/reserved.rs), its single source. The loader refuses each one at phase 2 ([The `check` tool](#the-check-tool)) as an entry name (an agent, a kind, an action or a pipeline) and as an `as:` name. The list holds:
+
+- **Control and state words:** `do_step`, `skip`, `skip_to`, `restart`, `exit`, `stop`, `rematch`, `reset` and `default`. `default` is a routing key and never an outcome.
+- **Built-in actions** ([Built-in actions](#built-in-actions)): `assign`, `await_children`, `build_package`, `check_external_steps`, `check_review`, `check_verdict`, `close_issue`, `commit`, `decomposition_floor`, `escalate`, `file_tickets`, `index_corpus`, `land_glossary`, `landing_floor`, `mark_pr_ready`, `merge`, `merge_work_branch`, `open_draft_pr`, `plan_floor`, `post_comment`, `post_review`, `propose_glossary`, `publish`, `push`, `record_decisions`, `release_assignments`, `request_review`, `resolve_threads` and `set_issue_type`.
+- **Built-in kinds,** the data-only artefact kinds: `access_request`, `analysis_data`, `approval_package`, `approval_record`, `assumptions`, `candidate`, `decomposition_data`, `floor_record`, `gate_report`, `glossary_changes`, `plan_data`, `pr_ref`, `questions`, `refusal`, `result`, `review_result`, `steer`, `ticket_refs` and `verdict`.
+- **Providers** ([6.5](#65-binding-and-definite-assignment)): `issue`, `glossary`, `ancestor_decisions`, `tenets`, `memories`, `corpus_seed`, `memory_index`, `pr_diff`, `pr_delta`, `kept_rounds`, `comment`, `previous_run` and `origin_run`, and `refusal`, which shares its name with the built-in kind listed above.
+
+A built-in action, kind or provider that is planned joins the list when it is built.
 
 The control expressions and the state action are spelled once:
 
@@ -1078,7 +1090,7 @@ The checker is planned, with the language:
 - **The gate.** It backs the `pipelines-check` gate, which builds `mintswarm-runner` and runs the tool on this repository's `.mintswarm/` definitions.
 - **The phases.** Each phase stops with every error it found, and each error names the file, the entry and the call path:
   1. parse every document against the schema, refusing unknown keys;
-  2. resolve imports and names, and refuse a missing file or name;
+  2. resolve imports and names: refuse a reserved word as an entry name or an `as:` name ([Reserved words](#reserved-words)), merge each category into one namespace, match each import to the given packs as [One namespace](#documents-and-names) states (`missing_pack`, `duplicate_pack`, a tag naming another pack, and `imports` in a pack's document refused), and refuse a duplicate name, a missing name, a missing file and a pack's listed document that it does not hold;
   3. substitute load-time parameters and expand includes, refusing a cycle in the include graph;
   4. type check bindings against declared kinds, including the frontmatter-typed inputs of built-ins; providers against the closed list; cross-run refs against their candidate origins; calls against the built-in signatures; outcome keys against known outcomes; and a human action's `who` against the pinned `tracker.actions` names. Planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), it also checks:
      - the file position of `format_template`, resolved after parameter substitution ([References](#references)), with each template parsed ([Templates](#templates));
