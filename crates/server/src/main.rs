@@ -241,9 +241,10 @@ struct SplitArgs {
     /// The published analysis, whose frontmatter's split is read
     #[arg(long, value_name = "FILE")]
     analysis: PathBuf,
-    /// The analysis artefact's URL, a https://github.com/ URL
-    #[arg(long, value_name = "URL")]
-    analysis_url: String,
+    /// The analysis artefact's number on the issue, the third field of its binding line; the
+    /// comment's link is rendered from the repository, the issue and this number
+    #[arg(long, value_name = "N", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    analysis_artefact: u64,
 }
 
 impl From<ReclassifyCommon> for reclassify::Common {
@@ -946,7 +947,7 @@ fn run_reclassify(action: ReclassifyAction) -> ExitCode {
         ReclassifyAction::Split(args) => reclassify::Request::Split {
             common: args.common.into(),
             analysis: args.analysis,
-            analysis_url: args.analysis_url,
+            analysis_artefact: args.analysis_artefact,
         },
         ReclassifyAction::CheckParent(args) => reclassify::Request::CheckParent(args.into()),
     };

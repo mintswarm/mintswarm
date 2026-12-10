@@ -407,7 +407,7 @@ Times are the plane's: a signature's recorded time and a commit's first-seen tim
 ## Re-classifying a split issue as the keeper
 
 ```sh
-mintswarm-server reclassify split N --repo OWNER/NAME --setup FILE --analysis FILE --analysis-url URL --base COMMIT
+mintswarm-server reclassify split N --repo OWNER/NAME --setup FILE --analysis FILE --analysis-artefact N --base COMMIT
 mintswarm-server reclassify check-parent N --repo OWNER/NAME --setup FILE --base COMMIT
 ```
 
@@ -418,13 +418,13 @@ mintswarm-server reclassify check-parent N --repo OWNER/NAME --setup FILE --base
 - `--setup FILE`: the project setup file the project record is read from. It must name a settings location, and the tracker whose repository is `--repo`.
 - `--base COMMIT`: the full commit id of the settings location the mapping is read at.
 - `--analysis FILE` (`split` only): the published analysis. Its frontmatter's `split` is read through the frontmatter reader, which checks it; its prose is never read.
-- `--analysis-url URL` (`split` only): the analysis artefact's URL, which must start with `https://github.com/`.
+- `--analysis-artefact N` (`split` only): the analysis artefact's number on the issue, 1 or more, the third field of the binding line the publish helper printed for it. The comment's link to the analysis is rendered from `--repo`, `N` and this number.
 
 The issue types are the `kinds` of the mapping of the tracker on `--repo`, read at `--base` through the tracker mapping loader, from `mappings/<mapping-name>.yaml` when that commit holds `settings.yaml`, or split from `config.yaml` when it holds that file alone. Every file is read as the keeper through GitHub at that commit, never from a worktree, and only from the `--repo` repository. The mapping must read kinds from issue types, not labels, and name the types the subcommand needs: the implementation and plan types for `split`, the plan and design types for `check-parent`.
 
-`split` checks `--analysis-url` and reads the split before anything is sent. With `proposed: false` it prints `kind: implementation` and sends nothing. Otherwise it reads the issue's type:
+`split` reads the split before anything is sent. With `proposed: false` it prints `kind: implementation` and sends nothing. Otherwise it reads the issue's type:
 
-- the implementation type: it sets the issue's type to the plan type, checks that GitHub's answer names it, and posts one comment opened by `<!-- mintswarm: reclassified -->` with the old and new types, the reason, the components, the finding and the analysis URL. A type GitHub did not take posts no comment.
+- the implementation type: it sets the issue's type to the plan type, checks that GitHub's answer names it, and posts one comment opened by `<!-- mintswarm: reclassified -->` with the old and new types, the reason, the components, the finding and the link to the analysis artefact. A type GitHub did not take posts no comment.
 - the plan type already: it sets no type, and posts the comment only when no comment on the issue, by any author, holds the marker, so a re-run after a failed comment finishes the re-classification and a later re-run writes nothing.
 - any other type, or none: refused, and nothing is written.
 
@@ -442,7 +442,7 @@ package: Re-classified from <old> to <new>: <finding> (<the comment's URL>)
 The keeper's App config is found and checked as for [`comment`](#posting-a-comment-as-the-keeper), and refused in the same order. The tokens are minted in process from that config: `contents` and `metadata` read for the mapping read, and `issues` and `pull_requests` write with `metadata` read for the issue; an inherited `MSW_TOKEN` is never read. Neither the token, the App JWT nor any part of the private key appears on stdout or stderr. Exit codes:
 
 - `0`: done, or nothing left to do; the lines above are on stdout.
-- `2`: refused: a bad argument, including a `--base` that is not a full commit id or an `--analysis-url` that is not a GitHub URL; an analysis that cannot be read, is another kind's or holds no split; a setup file that cannot be read or loaded or names no settings location; a project with no tracker on `--repo`; a mapping that is refused, missing at `--base`, outside the `--repo` repository, in labels mode or naming no type the subcommand needs; for `split`, an issue that is neither the implementation nor the plan type; a keeper config refused as above, a key that cannot be read, or an HTTP client or runtime that cannot start.
+- `2`: refused: a bad argument, including a `--base` that is not a full commit id or an `--analysis-artefact` that is not a number of 1 or more; an analysis that cannot be read, is another kind's or holds no split; a setup file that cannot be read or loaded or names no settings location; a project with no tracker on `--repo`; a mapping that is refused, missing at `--base`, outside the `--repo` repository, in labels mode or naming no type the subcommand needs; for `split`, an issue that is neither the implementation nor the plan type; a keeper config refused as above, a key that cannot be read, or an HTTP client or runtime that cannot start.
 - `1`: a parent that is neither the plan nor the design type; a type GitHub did not take; any other failure while reaching GitHub or answered by it; or lines that could not be written to stdout.
 
 A mapping read that fails is classed by the keeper error behind it when there is one, such as a refused mint (`2`) or a commit GitHub does not show (`1`). Otherwise a location outside the repository, a revision that is not a full commit id or a path no read can take exit `2`, any other read error exits `1`, and any other refusal of the loader exits `2`. Every non-zero exit prints nothing on stdout and one `mintswarm-server reclassify: ` line on stderr.
