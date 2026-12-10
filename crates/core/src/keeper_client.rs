@@ -24,7 +24,16 @@
 //!
 //! For the waits on an issue's owner, [`KeeperClient::read_issue`] reads an issue, and the client
 //! is a tracker: [`Collaborators`] for the owner walk and [`Assignments`] for the assignment and
-//! its release, through the same GitHub helpers as the plane's tracker. Its own logins, whose
+//! its release, through the same GitHub helpers as the plane's tracker.
+//!
+//! For filing a decomposition's children it is the tracker the `file_tickets` built-in runs on:
+//! [`Issues`] (an issue read, a child created with its type and labels, read back and linked
+//! under its parent, and a type set), [`Links`] (links and dependencies read, an existing issue
+//! linked as a sub-issue, and a blocker added), [`ArtifactReads`] and the sweep's [`Listing`].
+//! The issue types come from the kinds [`KeeperClient::with_kinds`] gives; without them an issue
+//! read has no type and a create is refused before any request. Every one of these calls mints a
+//! token for [`write_permissions`](KeeperClient::write_permissions), which every filing write
+//! needs. Its own logins, whose
 //! assignments a release removes, are the keeper's bot login and the bot login of each bee
 //! config that loads.
 
@@ -36,19 +45,22 @@ use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{IssueNumber, RevId};
 use mintswarm_domain::project::Location;
 use mintswarm_domain::tracker::{
-    AssignmentReason, Assignments, Collaborators, Comment, Issue, Login, ParentIssue, RepoRole,
-    TrackerBase,
+    Artifact, ArtifactReads, AssignmentReason, Assignments, Collaborators, Comment, Cursor,
+    Dependency, Direction, Issue, IssueRead, IssueType, Issues, Link, Links, Login, ParentIssue,
+    RepoRole, SubItem, TrackerBase,
 };
 use mintswarm_domain::vcs::RepoPath;
 use mintswarm_github::{
     CheckRunError, ClientError, Clock, CommentClient, CommentError, ContentLimiter, GitHubReads,
-    GitHubRepoReads, IssueWrites, KeyStoreEnv, KeyStoreError, Kinds, Permissions, PullWriteError,
-    ReadError, RetryPolicy, Token, TokenClient, WriteError, is_commit_id, is_readable_path,
+    GitHubRepoReads, IssueList, IssueQuery, IssueWrites, KeyStoreEnv, KeyStoreError, Kinds,
+    NewIssue, Permissions, PullWriteError, ReadError, RetryPolicy, Token, TokenClient, WriteError,
+    is_commit_id, is_readable_path,
 };
 
 use crate::mint::{MintError, MintSource, keeper_token_client};
+use crate::state_sync::sweep::Listing;
 use crate::tracker::github::{
-    GitHubTrackerError, assign_missing, comment_key, release_own, write_issue_type,
+    GitHubTrackerError, assign_missing, comment_key, issue_type_name, release_own, write_issue_type,
 };
 use crate::watch::bee_configs;
 
@@ -253,6 +265,21 @@ impl KeeperClient {
             app_id: config.app_id,
             own_logins,
         })
+    }
+
+    /// The client with its reads mapping issue kinds by `kinds`, as the tracker mapping names
+    /// them, so an issue read has its type and a child is created with its kind's type.
+    pub fn with_kinds(mut self, kinds: Kinds) -> Result<Self, KeeperError> {
+        self.reads = GitHubReads::new(
+            &self.api_base,
+            &self.owner,
+            &self.repo,
+            kinds,
+            Vec::new(),
+            self.bot.clone(),
+        )?
+        .with_retry(self.retry);
+        Ok(self)
     }
 
     /// The permissions every keeper write mints: `issues` and `pull_requests` write, and
@@ -514,6 +541,200 @@ impl Assignments for KeeperClient {
     async fn release(&self, issue: IssueNumber) -> Result<(), Self::Error> {
         let token = self.write_token().await?;
         Ok(release_own(&self.reads, &self.writes, &token, issue, &self.own_logins).await?)
+    }
+}
+
+/// A tracker error as a keeper error.
+fn tracker(error: impl Into<GitHubTrackerError>) -> KeeperError {
+    KeeperError::Tracker(error.into())
+}
+
+impl KeeperClient {
+    /// The database id of `issue`, from one read of it.
+    async fn issue_id(&self, token: &Token, issue: IssueNumber) -> Result<u64, KeeperError> {
+        let reply = self
+            .reads
+            .read_issue_reply(token, issue.clone())
+            .await
+            .map_err(tracker)?;
+        reply
+            .get("id")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| KeeperError::Unexpected {
+                endpoint: format!("GET /repos/{}/{}/issues/{}", self.owner, self.repo, issue.0),
+            })
+    }
+}
+
+impl Issues for KeeperClient {
+    async fn fetch_ready(&self) -> Result<Vec<Issue>, Self::Error> {
+        Err(tracker(GitHubTrackerError::Unsupported {
+            operation: "fetch_ready",
+        }))
+    }
+
+    async fn read_issue(
+        &self,
+        issue: IssueNumber,
+        since: Option<Cursor>,
+    ) -> Result<IssueRead, Self::Error> {
+        let token = self.write_token().await?;
+        self.reads
+            .read_issue(&token, issue, since)
+            .await
+            .map_err(tracker)
+    }
+
+    /// Creates `item` as the keeper with its kind's type and its labels, probing the keeper's
+    /// own listing; checks GitHub's answer holds the type
+    /// ([`GitHubTrackerError::TypeNotSet`]) and every label sent
+    /// ([`GitHubTrackerError::LabelsNotSet`]), and only then links it under `parent`. A kind the
+    /// kinds name no type for, kinds read from labels, and an item without a kind are refused
+    /// before any request.
+    async fn create_sub_item(
+        &self,
+        parent: IssueNumber,
+        item: SubItem,
+    ) -> Result<Issue, Self::Error> {
+        let Some(kind) = item.issue_type else {
+            return Err(tracker(GitHubTrackerError::Unsupported {
+                operation: "create_sub_item without an issue type",
+            }));
+        };
+        let name = issue_type_name(self.reads.kinds(), kind).map_err(tracker)?;
+        let token = self.write_token().await?;
+        let new = NewIssue {
+            title: &item.title,
+            body: &item.body,
+            labels: &item.labels,
+            type_name: name,
+        };
+        let created = self
+            .writes
+            .create_issue(&token, &new, &self.bot)
+            .await
+            .map_err(tracker)?;
+        if created.type_name.as_deref() != Some(name) {
+            return Err(tracker(GitHubTrackerError::TypeNotSet {
+                expected: name.to_owned(),
+                found: created.type_name,
+            }));
+        }
+        let missing: Vec<String> = item
+            .labels
+            .iter()
+            .filter(|label| {
+                !created
+                    .labels
+                    .iter()
+                    .any(|held| held.eq_ignore_ascii_case(label))
+            })
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            return Err(tracker(GitHubTrackerError::LabelsNotSet {
+                issue: created.number,
+                missing,
+            }));
+        }
+        self.writes
+            .add_sub_issue(&token, parent, created.number.clone(), created.id)
+            .await
+            .map_err(tracker)?;
+        Ok(Issue {
+            number: created.number,
+            title: item.title,
+            body: item.body,
+            state: "open".to_owned(),
+            labels: created.labels,
+            issue_type: Some(kind),
+            author: self.bot.clone(),
+            author_is_bot: true,
+            url: created.url,
+            sub_issues: 0,
+            blocked_by: 0,
+        })
+    }
+
+    async fn set_issue_type(&self, issue: IssueNumber, kind: IssueType) -> Result<(), Self::Error> {
+        let name = issue_type_name(self.reads.kinds(), kind).map_err(tracker)?;
+        let token = self.write_token().await?;
+        write_issue_type(&self.writes, &token, issue, name)
+            .await
+            .map_err(KeeperError::Tracker)
+    }
+}
+
+impl Links for KeeperClient {
+    async fn read_links(&self, issue: IssueNumber) -> Result<Vec<Link>, Self::Error> {
+        let token = self.write_token().await?;
+        self.reads.read_links(&token, issue).await.map_err(tracker)
+    }
+
+    /// Links `child` under `parent` by its database id, never moving a child with another
+    /// parent; a link already there succeeds.
+    async fn link_sub_item(
+        &self,
+        parent: IssueNumber,
+        child: IssueNumber,
+    ) -> Result<(), Self::Error> {
+        let token = self.write_token().await?;
+        let id = self.issue_id(&token, child.clone()).await?;
+        self.writes
+            .add_sub_issue(&token, parent, child, id)
+            .await
+            .map_err(tracker)?;
+        Ok(())
+    }
+
+    /// Adds `blocker`, by its database id, as a blocker of `issue`; one already there succeeds.
+    async fn link_dependency(
+        &self,
+        issue: IssueNumber,
+        blocker: IssueNumber,
+    ) -> Result<(), Self::Error> {
+        let token = self.write_token().await?;
+        let id = self.issue_id(&token, blocker).await?;
+        self.writes
+            .add_blocked_by(&token, issue, id)
+            .await
+            .map_err(tracker)?;
+        Ok(())
+    }
+
+    async fn read_dependencies(
+        &self,
+        issue: IssueNumber,
+        direction: Direction,
+    ) -> Result<Vec<Dependency>, Self::Error> {
+        let token = self.write_token().await?;
+        self.reads
+            .read_dependencies(&token, issue, direction)
+            .await
+            .map_err(tracker)
+    }
+}
+
+impl ArtifactReads for KeeperClient {
+    async fn read_artifact(
+        &self,
+        issue: IssueNumber,
+        number: u64,
+    ) -> Result<Artifact, Self::Error> {
+        let token = self.write_token().await?;
+        self.reads
+            .read_artifact(&token, issue, number)
+            .await
+            .map_err(tracker)
+    }
+}
+
+impl Listing for KeeperClient {
+    type Error = KeeperError;
+
+    async fn list_issues(&self, query: &IssueQuery) -> Result<IssueList, Self::Error> {
+        let token = self.write_token().await?;
+        self.reads.list_issues(&token, query).await.map_err(tracker)
     }
 }
 
