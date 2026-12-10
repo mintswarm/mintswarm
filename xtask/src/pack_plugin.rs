@@ -375,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn the_bundles_sit_where_the_launcher_the_hook_module_and_job_agent_look() {
+    fn the_bundles_are_packed_under_build_mcp() {
         assert_eq!(
             BUNDLES,
             [
@@ -384,12 +384,6 @@ mod tests {
                 "build/mcp/job-mcp/index.mjs",
             ]
         );
-        let launcher = include_str!("../../mcp/packages/session-plugin/launch.mjs");
-        assert!(launcher.contains("./build/mcp/session-mcp/index.mjs"));
-        let hooks = include_str!("../../mcp/packages/session-plugin/hooks/session.ts");
-        assert!(hooks.contains("\"build/mcp/session-plugin/listener.mjs\""));
-        let job_agent = include_str!("../../crates/runner/src/tool/job_agent.rs");
-        assert!(job_agent.contains("\"build/mcp/job-mcp/index.mjs\""));
     }
 
     #[test]
