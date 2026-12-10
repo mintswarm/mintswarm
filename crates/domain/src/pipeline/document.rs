@@ -107,7 +107,7 @@ impl JsonSchema for Actions {
             "type": "object",
             "propertyNames": { "pattern": Name::pattern(), "not": { "enum": not_names } },
             "additionalProperties": action,
-            "description": "The actions, by name; a reserved word is never an action name.",
+            "description": "The actions, by name; the schema refuses the control words, and the loader refuses every reserved word.",
         })
     }
 }

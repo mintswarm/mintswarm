@@ -3,8 +3,7 @@
 //!
 //! A reserved word is a control or state word, or the name of a built-in action, a built-in kind
 //! or a provider. The loader refuses each one at phase 2 as an agent, kind, action or pipeline
-//! name and as an `as:` name. The built-in signature and provider tables are keyed by the same
-//! names, so the lists cannot drift.
+//! name and as an `as:` name.
 
 use std::collections::BTreeSet;
 
