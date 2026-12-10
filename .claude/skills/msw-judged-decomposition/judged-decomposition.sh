@@ -65,8 +65,15 @@ sha="$(printf '%s\n' "$decomposition_binding" | awk '{ print $2 }')"
     printf '%s\n\n' "$related"
     python3 -I "$MSW_GITHUB/watch-plan-approvals.py" --commands decomposition
 } >"$tmp/package.md"
-read -r package package_at < <(msw_comment_at "$issue" "$tmp/package.md")
-echo "package $package"
+# A rerun reuses the package and the record an earlier run posted, kept beside the children map.
+posted="$job/outputs/decomposition-approval.txt"
+if [[ -s "$posted" ]] && read -r package package_at < <(sed -n 1p "$posted") && [[ -n "$package_at" ]]; then
+    echo "package $package (posted before)"
+else
+    read -r package package_at < <(msw_comment_at "$issue" "$tmp/package.md")
+    printf '%s %s\n' "$package" "$package_at" >"$posted"
+    echo "package $package"
+fi
 ids="$(msw_check python3 -I "$(msw_helper preconditions.py)" identities)"
 {
     printf '<!-- mintswarm: decomposition approved -->\n<!-- mintswarm: steer -->\n'
@@ -75,8 +82,13 @@ ids="$(msw_check python3 -I "$(msw_helper preconditions.py)" identities)"
     printf -- '- Package: %s\n- Decomposition sha256: %s\n\n> Judged: %s, floor clean ([assessment](%s)).\n' \
         "$package" "$sha" "$confidence" "$assessed"
 } >"$tmp/record.md"
-read -r record record_at < <(msw_keeper_comment_at "$issue" "$tmp/record.md")
-echo "record $record"
+if read -r record record_at < <(sed -n 2p "$posted") && [[ -n "$record_at" ]]; then
+    echo "record $record (posted before)"
+else
+    read -r record record_at < <(msw_keeper_comment_at "$issue" "$tmp/record.md")
+    printf '%s %s\n' "$record" "$record_at" >>"$posted"
+    echo "record $record"
+fi
 python3 -I "$MSW_GITHUB/assign-approvers.py" release "$issue" plan | tail -1
 filed=0
 msw_mint '{"issues":"read"}' || msw_fail "cannot mint the read token file-children.py records its facts with"
