@@ -106,7 +106,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-frontmatter_runner=""   # the mintswarm-runner reclassify.py and msw-state.py read frontmatter with, when given
+frontmatter_runner=""   # the mintswarm-runner msw-state.py reads frontmatter with (through reclassify.py), when given
 if [ -n "${MSW_RUST_BIN:-}" ] && [ -f "$MSW_RUST_BIN" ] && [ -x "$MSW_RUST_BIN" ]; then
   frontmatter_runner="$(cd "$(dirname "$MSW_RUST_BIN")" && pwd)/$(basename "$MSW_RUST_BIN")"
 fi
@@ -3346,144 +3346,8 @@ check "reclassify.py compiles" \
   python3 -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' \
   "$C" "$sandbox/reclassify.pyc"
 rc() { MSW_RUST_BIN="$frontmatter_runner" python3 -I "$C" "$@"; }
-writes() { jq -c 'select(.cmd == "gh") | .argv | select(index("PATCH") or index("POST"))' "$argv_log" | wc -l | tr -d ' '; }
-issue_type() { jq -r --arg n "$1" '.[$n].type // "null"' "$MSW_STUB_STATE/issues.json"; }
-comments() { jq -r --arg n "$1" '.[$n].comments // [] | length' "$MSW_STUB_STATE/issues.json"; }
-comment_body() { jq -r --arg n "$1" '.[$n].comments[0].body' "$MSW_STUB_STATE/issues.json"; }
-if [ -n "$frontmatter_runner" ]; then
-  analysis() {  # analysis FILE SPLIT [STATUS]: an analysis whose frontmatter's split is SPLIT, a YAML flow mapping, with no data section in the prose
-    printf -- '---\nstatus: %s\nartefact: analysis\nreason: ""\nsplit: %s\nsize: {value: M, reasons: [One reason.]}\nshort_title: Split change\nglossary: {terms: [], remove: []}\n---\n# Analysis: x\n\n## Components\n\nagents, docs\n\n## Approaches\n\n```json\n{"not": "this"}\n```\n' \
-      "${3:-complete}" "$2" > "$1"
-  }
-  URL=https://github.com/mintswarm/mintswarm/issues/21#artifact-1
-  FINDING="It spans agents and docs."
-  analysis "$sandbox/split.md" '{proposed: true, reason: components, components: [agents, docs], finding: "It spans agents and docs."}'
-  analysis "$sandbox/nosplit.md" '{proposed: false, reason: none, components: [agents], finding: ""}'
-  analysis "$sandbox/refused.md" '{proposed: true, reason: none, components: [agents], finding: "A finding."}'
-  printf -- '---\nstatus: failed\nartefact: analysis\nreason: An input is missing.\n---\n# Analysis: x\n' > "$sandbox/missing.md"
-  printf -- '---\nstatus: complete\nartefact: design\nreason: ""\nglossary: {terms: [], remove: []}\n---\n# Design: x\n' > "$sandbox/design.md"
-  cat > "$sandbox/prose.md" <<'MD'
-# Analysis: x
-
-## Split
-
-```json
-{"split": {"proposed": true, "reason": "components", "components": ["agents"], "finding": "In the prose."}}
-```
-MD
-  analysis "$sandbox/decoy.md" '{proposed: false, reason: none, components: [agents], finding: ""}'
-  cat >> "$sandbox/decoy.md" <<'MD'
-
-## Split
-
-```json
-{"split": {"proposed": true, "reason": "other", "components": [], "finding": "decoy"}}
-```
-MD
-  epic_base="$(commit_config 'tracker: {kinds: {design: {issue_type: Design}, plan: {issue_type: Epic}, implementation: {issue_type: Task}}}')"
-
-  seed 21 '{"assignees": [], "events": [], "type": "Task"}'
-  before="$(writes)"
-  out="$(rc split 21 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" 2>/dev/null)" || out="(failed)"
-  check "split re-classifies a Task and prints kind, state, comment and package" eq "$out" "kind: plan
-state: Decomposing (re-classified as plan)
-comment: https://github.com/mintswarm/mintswarm/issues/21#issuecomment-100
-package: Re-classified from Task to Plan: $FINDING (https://github.com/mintswarm/mintswarm/issues/21#issuecomment-100)"
-  check "split PATCHes the issue through bot-gh.sh" \
-    gh_argv_seen '["api","--method","PATCH","repos/{owner}/{repo}/issues/21","--input","-"]'
-  check "split sends the plan type on stdin" present '{"type": "Plan"}' "$MSW_STUB_STATE/stdin-gh.log"
-  check "issue 21 is now a Plan" eq "$(issue_type 21)" "Plan"
-  check "split posts one comment and makes two writes in all" eq "$(comments 21) $(( $(writes) - before ))" "1 2"
-  check "the comment holds the marker" present "<!-- mintswarm: reclassified -->" <(comment_body 21)
-  check "the comment names the old and new types" present 'from `Task` to `Plan`' <(comment_body 21)
-  check "the comment holds the finding" present "$FINDING" <(comment_body 21)
-  check "the comment holds the analysis URL" present "$URL" <(comment_body 21)
-  check "the comment names the components" present '`agents`, `docs`' <(comment_body 21)
-
-  before="$(writes)"
-  out="$(rc split 21 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" 2>/dev/null)" || out="(failed)"
-  check "a re-run on the Plan issue prints the four lines with the existing comment's URL" eq "$out" "kind: plan
-state: Decomposing (re-classified as plan)
-comment: https://github.com/mintswarm/mintswarm/issues/21#issuecomment-100
-package: Re-classified from Task to Plan: $FINDING (https://github.com/mintswarm/mintswarm/issues/21#issuecomment-100)"
-  check "and sends no PATCH and no second comment" eq "$(( $(writes) - before )) $(comments 21)" "0 1"
-  check "it lists the issue's comments, all pages" \
-    gh_argv_seen '["api","--paginate","--slurp","repos/{owner}/{repo}/issues/21/comments"]'
-
-  seed 27 '{"assignees": [], "events": [], "type": "Task", "comment_failures": 1}'
-  comment_fails() {  # exit 1 when the comment POST fails, after the type has changed
-    local rc=0
-    rc split 27 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" >"$sandbox/rc.out" 2>&1 || rc=$?
-    cat "$sandbox/rc.out"
-    eq "$rc" 1
-  }
-  check "a failed comment POST fails split with 1" comment_fails
-  check "and leaves the issue a Plan with no comment" eq "$(issue_type 27) $(comments 27)" "Plan 0"
-  before="$(writes)"
-  out="$(rc split 27 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" 2>/dev/null)" || out="(failed)"
-  check "a re-run posts the missing comment and prints all four lines" eq "$out" "kind: plan
-state: Decomposing (re-classified as plan)
-comment: https://github.com/mintswarm/mintswarm/issues/27#issuecomment-100
-package: Re-classified from Task to Plan: $FINDING (https://github.com/mintswarm/mintswarm/issues/27#issuecomment-100)"
-  check "with exactly one comment, one write and no PATCH" eq "$(comments 27) $(( $(writes) - before ))" "1 1"
-  check "the late comment holds the marker and names Task to Plan" \
-    present 'from `Task` to `Plan`' <(comment_body 27)
-  check "and the marker" present "<!-- mintswarm: reclassified -->" <(comment_body 27)
-  before="$(writes)"
-  out="$(rc split 27 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" 2>/dev/null)" || out="(failed)"
-  check "a further re-run writes nothing and reuses the comment" \
-    eq "$(comments 27) $(( $(writes) - before )) $(sed -n 3p <<<"$out")" \
-    "1 0 comment: https://github.com/mintswarm/mintswarm/issues/27#issuecomment-100"
-
-  seed 22 '{"assignees": [], "events": [], "type": "Task"}'
-  before="$(writes)"
-  out="$(rc split 22 --analysis "$sandbox/nosplit.md" --analysis-url "$URL" --base "$real_base" 2>/dev/null)" || out="(failed)"
-  check "no proposed split prints kind: implementation" eq "$out" "kind: implementation"
-  check "and writes nothing" eq "$(( $(writes) - before ))" "0"
-  check "issue 22 stays a Task" eq "$(issue_type 22)" "Task"
-
-  out="$(rc split 22 --analysis "$sandbox/decoy.md" --analysis-url "$URL" --base "$real_base" 2>&1)" || out="(failed) $out"
-  check "a ## Split section in the prose is ignored" eq "$out" "kind: implementation"
-  check "a prose ## Split without frontmatter exits 2" exits_2 rc split 22 --analysis "$sandbox/prose.md" --analysis-url "$URL" --base "$real_base"
-  check "a failed analysis without split exits 2" exits_2 rc split 22 --analysis "$sandbox/missing.md" --analysis-url "$URL" --base "$real_base"
-  check "a split the frontmatter reader refuses exits 2" exits_2 rc split 22 --analysis "$sandbox/refused.md" --analysis-url "$URL" --base "$real_base"
-  check "a design's frontmatter exits 2" exits_2 rc split 22 --analysis "$sandbox/design.md" --analysis-url "$URL" --base "$real_base"
-  check "an unreadable analysis exits 2" exits_2 rc split 22 --analysis "$sandbox/absent.md" --analysis-url "$URL" --base "$real_base"
-  check "an analysis URL not on github.com exits 2" \
-    exits_2 rc split 22 --analysis "$sandbox/split.md" --analysis-url https://example.com/a --base "$real_base"
-  seed 23 '{"assignees": [], "events": [], "type": "Design"}'
-  before="$(writes)"
-  check "a Design issue with a proposed split exits 2" \
-    exits_2 rc split 23 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base"
-  check "and nothing is written for any of them" eq "$(( $(writes) - before )) $(issue_type 22) $(issue_type 23)" "0 Task Design"
-
-  seed 24 '{"assignees": [], "events": [], "type": "Task", "untypeable": true}'
-  split_untypeable() {  # exit 1 when GitHub does not take the type, with no comment
-    local rc=0
-    rc split 24 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" >"$sandbox/rc.out" 2>&1 || rc=$?
-    cat "$sandbox/rc.out"
-    eq "$rc" 1 && grep -qF "did not set #24's type to Plan" "$sandbox/rc.out"
-  }
-  check "an issue GitHub does not re-type fails split with 1" split_untypeable
-  check "and gets no comment" eq "$(comments 24)" "0"
-
-  seed 25 '{"assignees": [], "events": [], "type": "Task"}'
-  before="$(writes)"
-  out="$(rc split 25 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" --dry-run 2>/dev/null)" || out="(failed)"
-  check "split --dry-run prints kind, state and package" eq "$out" "kind: plan
-state: Decomposing (re-classified as plan)
-package: Re-classified from Task to Plan: $FINDING"
-  check "and writes nothing" eq "$(( $(writes) - before )) $(issue_type 25) $(comments 25)" "0 Task 0"
-
-  seed 26 '{"assignees": [], "events": [], "type": "Task"}'
-  rc split 26 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$epic_base" >/dev/null 2>&1 || true
-  check "the plan type comes from the config at the base and goes into the PATCH body" \
-    present '{"type": "Epic"}' "$MSW_STUB_STATE/stdin-gh.log"
-  check "and into the comment" present 'from `Task` to `Epic`' <(comment_body 26)
-  check "issue 26 is now an Epic" eq "$(issue_type 26)" "Epic"
-else
-  skip "reclassify.py split: no frontmatter runner (MSW_RUST_BIN)"
-fi
+check "reclassify.py has no split: split exits 2" \
+  exits_2 rc split 21 --analysis "$sandbox/split.md" --analysis-artefact 1 --base "$real_base"
 
 seed 31 '{"assignees": [], "events": [], "type": "Plan"}'
 seed 32 '{"assignees": [], "events": [], "type": "Design"}'
