@@ -1,16 +1,23 @@
 //! `pipelines`: the worked example of the pipeline definition language, read through
 //! `parse_yaml`, deserialises into `domain::pipeline` section by section and as a whole, and holds
-//! the forms the language spells.
+//! the forms the language spells. `read_definitions` and `read_packs` read directories into the
+//! loader's input, and the worked example passes the loader's phases 1 and 2.
 
 #![cfg(test)]
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 
-use mintswarm_config::parse_yaml;
+use mintswarm_config::{parse_yaml, read_definitions, read_packs};
+use mintswarm_domain::pipeline::load::{
+    DocumentSet, EntryCategory, LoadContext, LoadErrorCode, LoadInput, PackInput, Phase, Target,
+    load,
+};
 use mintswarm_domain::pipeline::{
     Action, ActionImpl, Actions, Agent, CallSite, Chain, ChainEntry, CustomKind, Document,
-    EvidenceDecl, EvidenceSubject, FrontmatterDecl, Import, Name, Outcome, PackManifest, ParamDecl,
-    ParamValue, Pipeline,
+    EvidenceDecl, EvidenceSubject, FrontmatterDecl, Import, Name, Outcome, PackManifest, PackWord,
+    ParamDecl, ParamValue, Pipeline,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -225,4 +232,203 @@ fn merge_triage_kind_and_evidence() {
     let review_cap = evidence("review_cap");
     assert_eq!(review_cap.subject, EvidenceSubject::Input(name("findings")));
     assert_eq!(pass(review_cap), ["accept"]);
+}
+
+/// A fresh directory for `test` under the test target's temporary directory.
+fn scratch(test: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("pipelines")
+        .join(test);
+    if dir.exists() {
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write(root: &Path, path: &str, text: &str) {
+    let file = root.join(path);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, text).unwrap();
+}
+
+#[test]
+fn read_definitions_selects_the_document_set() {
+    let dir = scratch("read_definitions");
+    write(&dir, "pipelines/a.yaml", "version: 1\n");
+    write(
+        &dir,
+        "pipelines/sub/b.yaml",
+        "version: 1\nagents: { analyst: {} }\n",
+    );
+    write(&dir, "pipelines/c.yml", "version: 1\n");
+    write(&dir, "pipelines/readme.md", "# Pipelines\n");
+    write(&dir, "other/d.yaml", "version: 1\n");
+    write(&dir, "pipelines.yaml", "version: 1\n");
+
+    let set = read_definitions(&dir).unwrap();
+    let paths: Vec<&str> = set
+        .documents
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .collect();
+    assert_eq!(paths, ["pipelines/a.yaml", "pipelines/sub/b.yaml"]);
+    assert_eq!(
+        set.documents[1].1["agents"]["analyst"],
+        serde_json::json!({})
+    );
+    assert_eq!(
+        set.listing,
+        [
+            "other/d.yaml",
+            "pipelines.yaml",
+            "pipelines/a.yaml",
+            "pipelines/c.yml",
+            "pipelines/readme.md",
+            "pipelines/sub/b.yaml",
+        ]
+    );
+}
+
+#[test]
+fn read_packs_reads_the_listed_documents() {
+    let dir = scratch("read_packs");
+    let pack = "acme/base";
+    write(
+        &dir,
+        &format!("{pack}/pack.yaml"),
+        "name: base\nversion: 1.0.0\nformat: 1\ndocuments: [definitions.yaml, gone.yaml, notes.md]\n",
+    );
+    write(&dir, &format!("{pack}/definitions.yaml"), "version: 1\n");
+    write(&dir, &format!("{pack}/extra.yaml"), "version: 1\n");
+    write(&dir, &format!("{pack}/notes.md"), "notes\n");
+    write(&dir, &format!("{pack}/agents/a.md"), "agent\n");
+
+    let packs = read_packs(&dir).unwrap();
+    assert_eq!(packs.len(), 1);
+    let read = &packs[0];
+    assert_eq!(read.owner, PackWord::parse("acme").unwrap());
+    assert_eq!(read.manifest["name"], "base");
+    let documents: Vec<&str> = read
+        .documents
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .collect();
+    assert_eq!(documents, ["definitions.yaml"]);
+    assert_eq!(
+        read.listing,
+        [
+            "agents/a.md",
+            "definitions.yaml",
+            "extra.yaml",
+            "notes.md",
+            "pack.yaml"
+        ]
+    );
+
+    let project = DocumentSet {
+        documents: vec![(
+            "pipelines/a.yaml".to_owned(),
+            parse_yaml(
+                "version: 1\nimports:\n  - { pack: \"@acme/base\", from: \"https://example.com/base\", tag: \"base/v1.0.0\" }\n",
+            )
+            .unwrap(),
+        )],
+        listing: vec!["pipelines/a.yaml".to_owned()],
+    };
+    let failure = load(
+        LoadInput {
+            project,
+            packs: packs.clone(),
+        },
+        &LoadContext::default(),
+    )
+    .expect_err("the missing documents fail the load");
+    assert_eq!(failure.phase, Phase::RESOLVE);
+    let missing: Vec<(&str, &str)> = failure
+        .errors
+        .iter()
+        .map(|error| {
+            assert_eq!(error.code, LoadErrorCode::MissingFile);
+            let entry = error.entry.as_ref().unwrap();
+            assert_eq!(entry.category, EntryCategory::Manifest);
+            (error.file.path.as_str(), entry.name.as_str())
+        })
+        .collect();
+    assert_eq!(
+        missing,
+        [("pack.yaml", "gone.yaml"), ("pack.yaml", "notes.md")]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_walk_skips_symbolic_links_and_nested_repositories() {
+    use std::os::unix::fs::symlink;
+
+    let dir = scratch("walk");
+    let root = dir.join("root");
+    write(&root, "pipelines/a.yaml", "version: 1\n");
+    write(&root, ".git/HEAD", "ref: refs/heads/master\n");
+    write(&root, "nested/.git", "gitdir: elsewhere\n");
+    write(&root, "nested/pipelines/b.yaml", "version: 1\n");
+    write(&root, "worktree/.git/HEAD", "ref: refs/heads/master\n");
+    write(&root, "worktree/c.yaml", "version: 1\n");
+    write(&dir, "outside/pipelines/d.yaml", "version: 1\n");
+    write(&dir, "outside.yaml", "version: 1\n");
+    symlink(dir.join("outside"), root.join("linked")).unwrap();
+    symlink(dir.join("outside.yaml"), root.join("pipelines/e.yaml")).unwrap();
+
+    let set = read_definitions(&root).unwrap();
+    assert_eq!(set.listing, ["pipelines/a.yaml"]);
+    let paths: Vec<&str> = set
+        .documents
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .collect();
+    assert_eq!(paths, ["pipelines/a.yaml"]);
+}
+
+/// Every `@mintswarm/pipeline/<path>` reference in the worked example, as a pack path.
+fn pack_paths(text: &str) -> Vec<String> {
+    const PREFIX: &str = "\"@mintswarm/pipeline/";
+    text.match_indices(PREFIX)
+        .map(|(at, _)| {
+            let rest = &text[at + PREFIX.len()..];
+            rest[..rest.find('"').unwrap()].to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn the_worked_example_passes_phases_1_and_2() {
+    let project = DocumentSet {
+        documents: vec![("pipelines/definitions.yaml".to_owned(), fixture())],
+        listing: vec!["pipelines/definitions.yaml".to_owned()],
+    };
+    let mut listing = vec!["pack.yaml".to_owned(), "definitions.yaml".to_owned()];
+    listing.extend(pack_paths(DEFINITIONS));
+    let pack = PackInput {
+        owner: PackWord::parse("mintswarm").unwrap(),
+        manifest: parse_yaml(PACK_YAML).unwrap(),
+        documents: vec![(
+            "definitions.yaml".to_owned(),
+            serde_json::json!({ "version": 1 }),
+        )],
+        listing,
+    };
+    let result = load(
+        LoadInput {
+            project,
+            packs: vec![pack],
+        },
+        &LoadContext::default(),
+    );
+    let ir = result.unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(ir.namespace.pipelines.len(), 7);
+    assert!(
+        ir.calls
+            .iter()
+            .any(|call| call.target == Target::Builtin && call.call == name("merge"))
+    );
 }

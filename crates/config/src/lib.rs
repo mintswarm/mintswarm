@@ -15,6 +15,9 @@
 //! document alone. A loaded project config gives each code repository's checked
 //! config as a [`RepoView`], and [`TrackerMapping`] types a mapping's sections.
 //!
+//! [`read_definitions`] and [`read_packs`] read a definitions directory and a directory of
+//! pipeline packs into the pipeline loader's input.
+//!
 //! YAML is read natively, with the same result as `yq -p=yaml -o=json .` (yq v4.45.1) gives for
 //! it, and the repository config is then checked as the dogfood floors check it.
 
@@ -24,6 +27,7 @@ mod documents;
 mod github;
 mod homes;
 mod mapping;
+mod pipelines;
 mod plane;
 mod probes;
 mod project_config;
@@ -54,6 +58,7 @@ pub use homes::{
     leaf_paths, normalise, split,
 };
 pub use mapping::TrackerMapping;
+pub use pipelines::{PipelinesReadError, read_definitions, read_packs};
 pub use plane::{
     DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_ASSIGNMENT_TIMEOUT,
     DEFAULT_GITHUB_STATUS_ENDPOINT, DEFAULT_GITHUB_STATUS_INTERVAL, DatabaseSettings,
