@@ -1,0 +1,160 @@
+//! Reads a definitions directory and a directory of pipeline packs into the pipeline loader's
+//! input, each YAML file through [`parse_yaml`].
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use mintswarm_domain::pipeline::load::{DocumentSet, PackInput, document_set};
+use mintswarm_domain::pipeline::{FormError, PackWord};
+use serde_json::Value;
+
+use crate::parse_yaml;
+
+/// The name of a git directory or file, which the walk never enters or lists.
+const GIT: &str = ".git";
+
+/// The file name of a pipeline pack's manifest.
+const MANIFEST: &str = "pack.yaml";
+
+/// A failure to read pipeline documents from disk.
+#[derive(Debug, thiserror::Error)]
+pub enum PipelinesReadError {
+    /// A file or directory could not be read.
+    #[error("cannot read {}: {source}", path.display())]
+    Io {
+        /// The path that could not be read.
+        path: PathBuf,
+        /// Why.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A file is not YAML that converts to JSON.
+    #[error("{} is not YAML: {source}", path.display())]
+    Yaml {
+        /// The file.
+        path: PathBuf,
+        /// Why.
+        #[source]
+        source: crate::Error,
+    },
+    /// An owner directory under the packs directory whose name is not a pack word.
+    #[error("{} does not name a pack owner: {source}", path.display())]
+    Owner {
+        /// The directory.
+        path: PathBuf,
+        /// Why.
+        #[source]
+        source: FormError,
+    },
+}
+
+fn io(path: &Path) -> impl FnOnce(std::io::Error) -> PipelinesReadError + '_ {
+    move |source| PipelinesReadError::Io {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+/// The entries of `dir` that the walk keeps, sorted by name: neither `.git` nor a symbolic link,
+/// each with its name and whether it is a directory.
+fn entries(dir: &Path) -> Result<Vec<(String, PathBuf, bool)>, PipelinesReadError> {
+    let mut kept = Vec::new();
+    for entry in fs::read_dir(dir).map_err(io(dir))? {
+        let entry = entry.map_err(io(dir))?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == GIT {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&path).map_err(io(&path))?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            kept.push((name, path, true));
+        } else if metadata.is_file() {
+            kept.push((name, path, false));
+        }
+    }
+    kept.sort();
+    Ok(kept)
+}
+
+/// Every regular file under `root`, as a relative `/` path, sorted. The walk follows no symbolic
+/// link, skips every entry named `.git`, and skips every directory below the root that holds a
+/// `.git` entry: a nested repository or a worktree.
+fn walk(root: &Path) -> Result<Vec<String>, PipelinesReadError> {
+    let mut listing = Vec::new();
+    let mut pending = vec![(root.to_owned(), String::new())];
+    while let Some((dir, prefix)) = pending.pop() {
+        for (name, path, is_dir) in entries(&dir)? {
+            let relative = format!("{prefix}{name}");
+            if !is_dir {
+                listing.push(relative);
+            } else if fs::symlink_metadata(path.join(GIT)).is_err() {
+                pending.push((path, format!("{relative}/")));
+            }
+        }
+    }
+    listing.sort();
+    Ok(listing)
+}
+
+fn read_yaml(path: &Path) -> Result<Value, PipelinesReadError> {
+    let text = fs::read_to_string(path).map_err(io(path))?;
+    parse_yaml(&text).map_err(|source| PipelinesReadError::Yaml {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+/// Reads a definitions directory: its listing, and each file of its document set
+/// ([`document_set`]).
+pub fn read_definitions(dir: &Path) -> Result<DocumentSet, PipelinesReadError> {
+    let listing = walk(dir)?;
+    let documents = document_set(&listing)
+        .into_iter()
+        .map(|path| Ok((path.clone(), read_yaml(&dir.join(&path))?)))
+        .collect::<Result<_, PipelinesReadError>>()?;
+    Ok(DocumentSet { documents, listing })
+}
+
+/// Reads every pipeline pack under `dir`, laid out as `<dir>/<owner>/<pack>/`: its `pack.yaml`,
+/// its listing, and each document its `documents` lists that is in the listing and ends in
+/// `.yaml`. The loader reports the other listed documents.
+pub fn read_packs(dir: &Path) -> Result<Vec<PackInput>, PipelinesReadError> {
+    let mut packs = Vec::new();
+    for (owner, owner_dir, is_dir) in entries(dir)? {
+        if !is_dir {
+            continue;
+        }
+        let owner = PackWord::parse(&owner).map_err(|source| PipelinesReadError::Owner {
+            path: owner_dir.clone(),
+            source,
+        })?;
+        for (_, pack_dir, is_dir) in entries(&owner_dir)? {
+            if !is_dir {
+                continue;
+            }
+            let manifest = read_yaml(&pack_dir.join(MANIFEST))?;
+            let listing = walk(&pack_dir)?;
+            let listed = manifest
+                .get("documents")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|path| path.ends_with(".yaml") && listing.iter().any(|file| file == path));
+            let documents = listed
+                .map(|path| Ok((path.to_owned(), read_yaml(&pack_dir.join(path))?)))
+                .collect::<Result<_, PipelinesReadError>>()?;
+            packs.push(PackInput {
+                owner: owner.clone(),
+                manifest,
+                documents,
+                listing,
+            });
+        }
+    }
+    Ok(packs)
+}

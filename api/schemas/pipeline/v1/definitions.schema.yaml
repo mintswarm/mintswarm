@@ -141,7 +141,7 @@ $defs:
   Actions:
     additionalProperties:
       $ref: "#/$defs/Action"
-    description: "The actions, by name; a reserved word is never an action name."
+    description: "The actions, by name; the schema refuses the control words, and the loader refuses every reserved word."
     propertyNames:
       not:
         enum:

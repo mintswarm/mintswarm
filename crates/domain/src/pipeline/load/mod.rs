@@ -1,0 +1,353 @@
+//! The pipeline loader: it checks a project's pipeline documents and their imported pipeline
+//! packs in numbered phases, each returning every error it finds, over one intermediate
+//! representation ([`Ir`]).
+//!
+//! The input is the project's documents and the given pipeline packs, each document already read
+//! into a `serde_json::Value` with the file listing beside it ([`LoadInput`]). The [`Driver`] runs
+//! the phases in number order, the report phase last, and stops after the first phase that found
+//! errors. Phase 1 deserialises each document entry by entry; phase 2 refuses reserved names,
+//! merges the project and its imported packs into one namespace per category, and resolves calls,
+//! agents, file references and imports.
+
+mod driver;
+mod parse;
+mod resolve;
+
+use std::fmt;
+
+use serde_json::Value;
+
+pub use driver::{
+    Check, Defined, Driver, GivenPack, Ir, Namespace, ParsedDocument, Phase, ResolvedCall, Target,
+};
+
+use super::document::{PackName, PackWord, SemVer};
+use super::refs::CallPath;
+
+/// Where a file comes from: the project's definitions location, or a given pipeline pack.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum Origin {
+    /// The project's definitions location.
+    Project,
+    /// A pipeline pack, at the version its `pack.yaml` gives.
+    Pack {
+        /// The pack, `@<owner>/<pack>`.
+        name: PackName,
+        /// Its release version.
+        version: SemVer,
+    },
+    /// A given pack whose `pack.yaml` gives no readable name or version: the owner and the
+    /// pack's index among the given packs.
+    UnreadPack {
+        /// The pack's owner.
+        owner: PackWord,
+        /// Its index in [`LoadInput::packs`].
+        index: usize,
+    },
+}
+
+/// A file: its origin and its path there, relative to the definitions location or the pack's
+/// root.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SourceFile {
+    /// Where it comes from.
+    pub origin: Origin,
+    /// Its `/`-separated path in its origin.
+    pub path: String,
+}
+
+impl SourceFile {
+    /// A file of the project's definitions location.
+    pub fn project(path: impl Into<String>) -> SourceFile {
+        SourceFile {
+            origin: Origin::Project,
+            path: path.into(),
+        }
+    }
+}
+
+impl fmt::Display for SourceFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.origin {
+            Origin::Project => f.write_str(&self.path),
+            Origin::Pack { name, version } => write!(f, "{name}@{version}/{}", self.path),
+            Origin::UnreadPack { owner, index } => {
+                write!(f, "@{owner}/<given pack {index}>/{}", self.path)
+            }
+        }
+    }
+}
+
+/// A set of documents, each a path and its value, with the listing of every file beside them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DocumentSet {
+    /// The documents, each its path and its value.
+    pub documents: Vec<(String, Value)>,
+    /// Every file's `/`-separated path.
+    pub listing: Vec<String>,
+}
+
+/// A given pipeline pack: its owner, its `pack.yaml`, its documents and its listing, paths
+/// relative to the pack's root.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackInput {
+    /// The pack's owner, the first word of `@<owner>/<pack>`.
+    pub owner: PackWord,
+    /// Its `pack.yaml`.
+    pub manifest: Value,
+    /// Its documents, each its path and its value.
+    pub documents: Vec<(String, Value)>,
+    /// Every file's `/`-separated path.
+    pub listing: Vec<String>,
+}
+
+/// The loader's input: the project's documents and the given pipeline packs.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LoadInput {
+    /// The project's documents.
+    pub project: DocumentSet,
+    /// The given pipeline packs; only those an import matches join the namespace.
+    pub packs: Vec<PackInput>,
+}
+
+/// What the loader reads besides its input. Later phases add fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LoadContext {}
+
+/// The stable code of a [`LoadError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LoadErrorCode {
+    /// A document that is not a mapping.
+    NotAMapping,
+    /// A top-level key outside the six.
+    UnknownKey,
+    /// A document without `version`.
+    MissingVersion,
+    /// A section, an entry or a `version` its type refuses.
+    InvalidEntry,
+    /// A reserved word as an entry name or an `as:` name.
+    ReservedName,
+    /// A name defined twice in one category.
+    DuplicateName,
+    /// A call or a reference to a name nothing defines.
+    MissingName,
+    /// A file reference absent from its listing.
+    MissingFile,
+    /// An import or a pack reference no given pack satisfies.
+    MissingPack,
+    /// Two given packs for one import, or two imports of one pack with different tags.
+    DuplicatePack,
+    /// An import whose tag names another pack.
+    TagMismatch,
+    /// An `imports` entry inside a pipeline pack's document.
+    PackImport,
+}
+
+impl LoadErrorCode {
+    /// The code as written in a report.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LoadErrorCode::NotAMapping => "not_a_mapping",
+            LoadErrorCode::UnknownKey => "unknown_key",
+            LoadErrorCode::MissingVersion => "missing_version",
+            LoadErrorCode::InvalidEntry => "invalid_entry",
+            LoadErrorCode::ReservedName => "reserved_name",
+            LoadErrorCode::DuplicateName => "duplicate_name",
+            LoadErrorCode::MissingName => "missing_name",
+            LoadErrorCode::MissingFile => "missing_file",
+            LoadErrorCode::MissingPack => "missing_pack",
+            LoadErrorCode::DuplicatePack => "duplicate_pack",
+            LoadErrorCode::TagMismatch => "tag_mismatch",
+            LoadErrorCode::PackImport => "pack_import",
+        }
+    }
+}
+
+impl fmt::Display for LoadErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The category of an entry an error names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum EntryCategory {
+    /// A document's `version`.
+    Version,
+    /// An agent, under `agents`.
+    Agent,
+    /// A custom kind, under `artefacts`.
+    Kind,
+    /// An action, under `actions`.
+    Action,
+    /// A pipeline, under `pipelines`.
+    Pipeline,
+    /// An entry under `imports`.
+    Import,
+    /// A top-level key.
+    Section,
+    /// A pack's `pack.yaml`, or one of its `documents`.
+    Manifest,
+}
+
+impl EntryCategory {
+    /// The category as written in a report.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EntryCategory::Version => "version",
+            EntryCategory::Agent => "agent",
+            EntryCategory::Kind => "kind",
+            EntryCategory::Action => "action",
+            EntryCategory::Pipeline => "pipeline",
+            EntryCategory::Import => "import",
+            EntryCategory::Section => "section",
+            EntryCategory::Manifest => "manifest",
+        }
+    }
+}
+
+/// An entry of a document: its category and its name as written.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EntryRef {
+    /// Its category.
+    pub category: EntryCategory,
+    /// Its name, key or path as written.
+    pub name: String,
+}
+
+impl EntryRef {
+    /// The entry `name` of `category`.
+    pub fn new(category: EntryCategory, name: impl Into<String>) -> EntryRef {
+        EntryRef {
+            category,
+            name: name.into(),
+        }
+    }
+}
+
+impl fmt::Display for EntryRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.category.as_str(), self.name)
+    }
+}
+
+/// One error a phase found: its code, the file, the entry and the call path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LoadError {
+    /// Its stable code.
+    pub code: LoadErrorCode,
+    /// The file it concerns.
+    pub file: SourceFile,
+    /// The entry it concerns, when one does.
+    pub entry: Option<EntryRef>,
+    /// The call path it concerns; empty where none applies.
+    pub call_path: CallPath,
+    /// The other places it concerns, such as the other definitions of a duplicate name.
+    pub related: Vec<(SourceFile, CallPath)>,
+    /// What is wrong.
+    pub message: String,
+}
+
+impl LoadError {
+    /// An error of `code` in `file`, with no entry, an empty call path and nothing related.
+    pub fn new(code: LoadErrorCode, file: SourceFile, message: impl Into<String>) -> LoadError {
+        LoadError {
+            code,
+            file,
+            entry: None,
+            call_path: CallPath(Vec::new()),
+            related: Vec::new(),
+            message: message.into(),
+        }
+    }
+
+    /// The error, naming `entry`.
+    pub fn with_entry(mut self, entry: EntryRef) -> LoadError {
+        self.entry = Some(entry);
+        self
+    }
+
+    /// The error, at `call_path`.
+    pub fn with_call_path(mut self, call_path: CallPath) -> LoadError {
+        self.call_path = call_path;
+        self
+    }
+
+    /// The error, with `related` places.
+    pub fn with_related(mut self, related: Vec<(SourceFile, CallPath)>) -> LoadError {
+        self.related = related;
+        self
+    }
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.file)?;
+        if let Some(entry) = &self.entry {
+            write!(f, ": {entry}")?;
+        }
+        if !self.call_path.0.is_empty() {
+            write!(f, ": at {}", self.call_path)?;
+        }
+        write!(f, ": {}: {}", self.code, self.message)?;
+        for (file, path) in &self.related {
+            if path.0.is_empty() {
+                write!(f, "; see {file}")?;
+            } else {
+                write!(f, "; see {file} at {path}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+/// A load that stopped: the phase that found errors, and every error it found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadFailure {
+    /// The phase that found the errors.
+    pub phase: Phase,
+    /// Every error it found.
+    pub errors: Vec<LoadError>,
+}
+
+impl fmt::Display for LoadFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "pipeline load failed in phase {} with {} error(s)",
+            self.phase,
+            self.errors.len()
+        )?;
+        for error in &self.errors {
+            write!(f, "\n- {error}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for LoadFailure {}
+
+/// Loads `input` through the standard phases ([`Driver::standard`]).
+pub fn load(input: LoadInput, context: &LoadContext) -> Result<Ir, LoadFailure> {
+    Driver::standard().run(input, context)
+}
+
+/// The document set of a definitions location: the paths of `listing` under `pipelines/` that
+/// end in `.yaml`, sorted.
+pub fn document_set(listing: &[String]) -> Vec<String> {
+    let mut paths: Vec<String> = listing
+        .iter()
+        .filter(|path| path.starts_with("pipelines/") && path.ends_with(".yaml"))
+        .cloned()
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}

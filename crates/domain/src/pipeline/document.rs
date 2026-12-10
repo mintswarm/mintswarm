@@ -15,8 +15,9 @@ use serde::{Deserialize, Serialize};
 use super::FormError;
 use super::action::{Action, WorkState};
 use super::agent::{Agent, CustomKind};
-use super::call::{CallSite, RESERVED};
+use super::call::CallSite;
 use super::refs::{PACK_WORD, SEGMENT, check_path};
+use super::reserved::CONTROL_WORDS;
 use super::scalar::{NOT_NAMES, Name};
 use super::trigger::Trigger;
 
@@ -79,24 +80,14 @@ pub struct Document {
     pub imports: Vec<Import>,
 }
 
-/// A document's `actions`: each action by its name, which is never a reserved word.
+/// A document's `actions`: each action by its name. The loader refuses a reserved word as an
+/// action name ([`super::reserved`]); the schema refuses the control words.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Actions(pub BTreeMap<Name, Action>);
 
 impl<'de> Deserialize<'de> for Actions {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let actions = BTreeMap::<Name, Action>::deserialize(deserializer)?;
-        if let Some(name) = actions
-            .keys()
-            .find(|name| RESERVED.contains(&name.as_str()))
-        {
-            return Err(de::Error::custom(FormError::new(
-                "action name",
-                name.to_string(),
-                "a reserved word is never an action name",
-            )));
-        }
-        Ok(Actions(actions))
+        BTreeMap::<Name, Action>::deserialize(deserializer).map(Actions)
     }
 }
 
@@ -107,12 +98,16 @@ impl JsonSchema for Actions {
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let action = generator.subschema_for::<Action>();
-        let not_names: Vec<&str> = NOT_NAMES.iter().chain(RESERVED.iter()).copied().collect();
+        let not_names: Vec<&str> = NOT_NAMES
+            .iter()
+            .chain(CONTROL_WORDS.iter())
+            .copied()
+            .collect();
         json_schema!({
             "type": "object",
             "propertyNames": { "pattern": Name::pattern(), "not": { "enum": not_names } },
             "additionalProperties": action,
-            "description": "The actions, by name; a reserved word is never an action name.",
+            "description": "The actions, by name; the schema refuses the control words, and the loader refuses every reserved word.",
         })
     }
 }
