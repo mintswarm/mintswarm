@@ -246,7 +246,14 @@ The build writes `build/mcp/session-plugin/listener.mjs`, beside the console MCP
 
 ### The session MCP
 
-The plugin declares the session MCP as its `mintswarm-session` server and runs it from the checkout, as `node ${CLAUDE_PROJECT_DIR}/build/mcp/session-mcp/index.mjs`, so the build above must have written `build/mcp/session-mcp/index.mjs`. Installing the plugin is the install step of [#1370](https://github.com/mintswarm/mintswarm/issues/1370). Start the session at the root of the main checkout: anywhere else the server's guard fails and every tool answers with the guard line.
+The plugin declares the session MCP as its `mintswarm-session` server, run as `node ${CLAUDE_PLUGIN_ROOT}/launch.mjs ${CLAUDE_PROJECT_DIR}/build/mcp/session-mcp/index.mjs`. The launcher runs the bundle under the plugin's own root when it is there, and otherwise falls back to the checkout's, so in a checkout the build above must have written `build/mcp/session-mcp/index.mjs`. Install the plugin from the checkout's marketplace, at the root of the main checkout:
+
+```sh
+claude plugin marketplace add .
+claude plugin install mintswarm-session@mintswarm --scope local
+```
+
+An early adopter installs it from the release's plugin archive instead, as section 7 of the early adopter guide (`docs/guides/early-adopter.md` in mintswarm's repository) describes.
 
 1. Start the session and open `/mcp`. Claude Code names the server `plugin:mintswarm-session:mintswarm-session` and its tools `mcp__plugin_mintswarm-session_mintswarm-session__<tool>`.
 2. Trust the folder when Claude Code first asks: the server needs no approval of its own beyond that. Check that `/mcp` shows it connected with its seven tools.
@@ -255,7 +262,7 @@ The plugin declares the session MCP as its `mintswarm-session` server and runs i
 
 ### Job agents
 
-A stage agent reaches the memory tools of its own job and step through a per-job agent, `.claude/agents/msw-job-<job id>--<stage>.md`, which `tool job-agent` writes in the main checkout only; it refuses a job worktree and any other directory. The file is git-ignored, and `tool render-agents` and `tool check sync` leave it alone. Render the committed agents with the Rust `tool render-agents` while a job is bound: `render-agents.py` would report the per-job files as orphans, or delete them.
+A stage agent reaches the memory tools of its own job and step through a per-job agent, `.claude/agents/msw-job-<job id>--<stage>.md`, which `tool job-agent` writes under the directory its `--worktree` names. The file is git-ignored, and `tool render-agents` and `tool check sync` leave it alone. Render the committed agents with the Rust `tool render-agents` while a job is bound: `render-agents.py` would report the per-job files as orphans, or delete them.
 
 1. Build the job MCP once, and again after it changes: `pnpm --dir mcp build` writes `build/mcp/job-mcp/index.mjs`.
 2. The runner directory is `build/runner/` of the main checkout, where the runner daemon runs and serves its job tools socket, `build/runner/run/tools.sock`.

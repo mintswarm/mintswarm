@@ -10,7 +10,7 @@ The harness-neutral source of every mintswarm stage agent: capabilities, model t
 - `fragments/memories.md` says when a stage agent with the job tools saves and recalls memories; the stages that read the code include it: `analyse`, `design`, `decompose`, `plan`, `implement` and `review`.
 - `.mintswarm/stages.md`, next to this directory, is different: it holds the rules every stage follows, and the definitions refer to it.
 - `.claude/agents/msw-<stage>.md` is generated from these files by `mintswarm-runner tool render-agents --worktree .`; its header still names `.mintswarm/dogfood/render-agents.py` as the generator. Never edit it by hand.
-- `.claude/agents/msw-job-<job id>--<step>.md` is a git-ignored per-job agent, which `mintswarm-runner tool job-agent` writes in the main checkout for one job and step; `render-agents` and its check leave it alone, so a stage name may not start with `job-`.
+- `.claude/agents/msw-job-<job id>--<step>.md` is a git-ignored per-job agent, which `mintswarm-runner tool job-agent` writes under its `--worktree` directory for one job and step; `render-agents` and its check leave it alone, so a stage name may not start with `job-`.
 
 ## Format
 
