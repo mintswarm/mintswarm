@@ -1299,12 +1299,3 @@ terms:
     kind: "domain"
     see: ["check run", "ruleset"]
     refs: ["https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets"]
-
-  - term: "display check"
-    definition: >-
-      A keeper check run named mintswarm/<name> that shows one stage's state and result on the
-      commit that stage judged, and that the factory's own merge guard and landing floor leave
-      out; a pipeline declares one with the check key of a call site.
-    kind: "project"
-    see: ["check run", "call site", "keeper", "required check"]
-    refs: ["docs/architecture/pipelines.md"]
