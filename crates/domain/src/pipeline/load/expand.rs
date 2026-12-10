@@ -107,7 +107,7 @@ fn holders(
     )
 }
 
-/// Refuses two sites of one call list with the same name, once per name, the others related.
+/// Refuses two sites of one call list with the same name, once per name, with the count.
 fn refuse_duplicate_sites(namespace: &Namespace, errors: &mut Vec<LoadError>) {
     let pipelines = namespace.pipelines.iter().map(|(name, defined)| {
         let entry = EntryRef::new(EntryCategory::Pipeline, name.as_str());
@@ -131,7 +131,6 @@ fn refuse_duplicate_sites(namespace: &Namespace, errors: &mut Vec<LoadError>) {
         }
         for (site, count) in by_name.into_iter().filter(|(_, count)| *count > 1) {
             let path = CallPath(vec![name.clone(), site.clone()]);
-            let related = (1..count).map(|_| (file.clone(), path.clone())).collect();
             errors.push(
                 LoadError::new(
                     LoadErrorCode::DuplicateCallPath,
@@ -142,8 +141,7 @@ fn refuse_duplicate_sites(namespace: &Namespace, errors: &mut Vec<LoadError>) {
                     ),
                 )
                 .with_entry(entry.clone())
-                .with_call_path(path)
-                .with_related(related),
+                .with_call_path(path),
             );
         }
     }
@@ -195,11 +193,19 @@ fn check_references(namespace: &Namespace, errors: &mut Vec<LoadError>) {
                     format!("`{name}` declares no parameter `{}`", found.reference.0),
                 )),
                 Some(ParamDecl::Action { .. }) => {
-                    let builtin_argument = matches!(
-                        &found.position,
-                        Position::Arg { call, .. } if !namespace.actions.contains_key(call)
-                    );
-                    if !builtin_argument {
+                    // A value for a namespace action's own `type: action` parameter is
+                    // check_values' to refuse, whatever the `$param` it names.
+                    let allowed_or_checked_there = match &found.position {
+                        Position::Arg { call, param } => match namespace.actions.get(call) {
+                            None => true,
+                            Some(called) => matches!(
+                                called.value.params.get(param),
+                                Some(ParamDecl::Action { .. })
+                            ),
+                        },
+                        _ => false,
+                    };
+                    if !allowed_or_checked_there {
                         errors.push(error(
                             LoadErrorCode::ParamForm,
                             format!(
@@ -327,6 +333,14 @@ fn refuse_cycles(namespace: &Namespace, errors: &mut Vec<LoadError>) {
 }
 
 /// The expansion of the pipelines: the rows built so far and the substitution errors.
+///
+/// It recurses through `row`, `held` and `expand_call`, one Rust frame group per level. Its
+/// depth is the sequence nesting depth, which is at most the number of namespace actions: the
+/// cycle pass runs first, so call-list descent is acyclic, and chain descent is cut at an action
+/// already on the stack. A held subtree is copied under every row that reaches it, so a shared
+/// sequence called from several sites is expanded once per site. Pipelines are written by the
+/// project and its packs, so nesting stays shallow and the copies small, and each row then
+/// holds everything later phases read about it without a lookup back through other rows.
 struct Expansion<'a> {
     namespace: &'a Namespace,
     rows: BTreeMap<CallPath, ExpandedCall>,

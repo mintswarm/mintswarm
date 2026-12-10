@@ -449,7 +449,7 @@ pub(super) fn visit_sites<'a>(
 }
 
 /// Calls `visit` with every call site of `chain`, under `prefix`.
-pub(super) fn visit_chain<'a>(
+fn visit_chain<'a>(
     file: &SourceFile,
     entry: &EntryRef,
     prefix: &CallPath,
@@ -464,7 +464,7 @@ pub(super) fn visit_chain<'a>(
 }
 
 /// Calls `visit` with `site` and every call site of its chains, under `prefix`.
-pub(super) fn visit_site<'a>(
+fn visit_site<'a>(
     file: &SourceFile,
     entry: &EntryRef,
     prefix: &CallPath,

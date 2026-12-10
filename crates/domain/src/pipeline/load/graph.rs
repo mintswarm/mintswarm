@@ -16,9 +16,8 @@ pub fn cycles<N: Ord + Clone, E: Clone>(
 ) -> Vec<Vec<(N, E)>> {
     let index: BTreeMap<N, usize> = nodes
         .into_iter()
-        .map(|node| (node, 0))
-        .collect::<BTreeMap<_, _>>()
-        .into_keys()
+        .collect::<BTreeSet<N>>()
+        .into_iter()
         .enumerate()
         .map(|(at, node)| (node, at))
         .collect();

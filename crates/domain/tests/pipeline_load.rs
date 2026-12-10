@@ -8,8 +8,9 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use mintswarm_domain::pipeline::load::{
-    Check, DocumentSet, Driver, Ir, LoadContext, LoadError, LoadErrorCode, LoadFailure, LoadInput,
-    Origin, PackInput, Phase, SourceFile, Target, cycles, document_set, load,
+    Check, DocumentSet, Driver, ExpandedCall, Ir, LoadContext, LoadError, LoadErrorCode,
+    LoadFailure, LoadInput, Origin, PackInput, Phase, SourceFile, Target, cycles, document_set,
+    load,
 };
 use mintswarm_domain::pipeline::reserved::{
     self, BUILTIN_ACTIONS, CONTROL_WORDS, PROVIDERS, Reserved,
@@ -88,9 +89,9 @@ type Summary = (String, String, Option<(String, String)>, String);
 /// An expected error, written as a [`Summary`] of string slices.
 type Expected<'a> = (&'a str, &'a str, Option<(&'a str, &'a str)>, &'a str);
 
-/// Each error as a [`Summary`].
+/// Each error as a [`Summary`]; two errors with one summary fail the test.
 fn summary(errors: &[LoadError]) -> BTreeSet<Summary> {
-    errors
+    let summaries: BTreeSet<Summary> = errors
         .iter()
         .map(|error| {
             (
@@ -103,7 +104,13 @@ fn summary(errors: &[LoadError]) -> BTreeSet<Summary> {
                 error.call_path.to_string(),
             )
         })
-        .collect()
+        .collect();
+    assert_eq!(
+        summaries.len(),
+        errors.len(),
+        "an error is reported more than once: {errors:#?}"
+    );
+    summaries
 }
 
 fn expected(items: &[Expected<'_>]) -> BTreeSet<Summary> {
@@ -1035,4 +1042,69 @@ fn cycles_finds_one_witness_per_component() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].len(), LENGTH as usize);
     assert_eq!(found[0][0].0, 0);
+}
+
+#[test]
+fn chain_calls_are_held_substituted_or_cut() {
+    let string = json!({ "type": "string" });
+    let mut s = declaring(sequence(json!([{ "call": "w" }])), json!({ "who": string }));
+    s["after"] = json!([{ "call": "ask", "params": { "who": "$param.who" } }]);
+    let mut w = worker();
+    w["after"] = json!([{ "call": "s", "params": { "who": "approve_plan" } }]);
+    let actions = json!({
+        "w": w,
+        "s": s,
+        "ask": declaring(human("$param.who", "Look"), json!({ "who": string })),
+    });
+    let limited = json!({
+        "issue": { "type": "Task" },
+        "limit": {
+            "per": "pr",
+            "group": "g",
+            "max": 1,
+            "exceeded": [{ "call": "ask", "params": { "who": "escalation" } }],
+        },
+    });
+    let pipelines = json!({
+        "p": {
+            "trigger": limited,
+            "calls": [{ "call": "s", "params": { "who": "approve_design" } }],
+        },
+    });
+    let ir = run(definitions(actions, pipelines), vec![]).unwrap_or_else(|f| panic!("{f}"));
+    let who_of = |call: &ExpandedCall| match &call.action {
+        Some(action) => match &action.impl_ {
+            ActionImpl::Human { who, .. } => who.action.clone(),
+            other => panic!("`{}` is a human action: {other:?}", call.path),
+        },
+        None => panic!("`{}` holds an instance", call.path),
+    };
+
+    // An action's `after` chain calling a namespace action: held, substituted.
+    let row = &ir.table.rows[&path("p/s")];
+    assert_eq!(row.held.len(), 1, "{:?}", row.held);
+    assert_eq!(row.held[0].path, path("p/s/ask"));
+    assert_eq!(row.held[0].entry.name, "s");
+    assert_eq!(
+        who_of(&row.held[0]),
+        ParamValue::Value("approve_design".to_owned())
+    );
+
+    // A chain calling back into the enclosing `s`: held, cut.
+    let inner = &ir.table.rows[&path("p/s/w")];
+    assert_eq!(inner.held.len(), 1, "{:?}", inner.held);
+    assert_eq!(inner.held[0].path, path("p/s/w/s"));
+    assert!(matches!(inner.held[0].target, Target::Defined(_)));
+    assert_eq!(inner.held[0].action, None);
+    assert!(inner.held[0].held.is_empty());
+
+    // The trigger's `limit.exceeded` chain: held under the pipeline.
+    let exceeded = &ir.table.held[&name("p")];
+    assert_eq!(exceeded.len(), 1, "{exceeded:?}");
+    assert_eq!(exceeded[0].path, path("p/ask"));
+    assert_eq!(
+        who_of(&exceeded[0]),
+        ParamValue::Value("escalation".to_owned())
+    );
+    assert_eq!(ir.table.held.len(), 1);
 }
