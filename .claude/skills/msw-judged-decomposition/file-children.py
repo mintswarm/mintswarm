@@ -14,15 +14,15 @@ created with every label in `tracker.ingest.trusted.labels` (none when the key i
 one `component:<name>` label per component, its issue type set by name from
 `tracker.kinds.<kind>.issue_type`, both read from `.mintswarm/config.yaml` at BASE,
 recorded in MAP_JSON (key to number) as soon as it is created, so a rerun files only the
-children still missing, and then added as a sub-issue of its parent. GitHub refuses that link
-for a few seconds after the child is created, so a refused link is tried again after 2, 4, 8, 16
-and 32 seconds; a rerun first links every filed child its parent does not list as a sub-issue. A child whose `existing` names an issue is not filed: it gets
+children still missing, and then added as a sub-issue of its parent; a rerun first links every
+filed child its parent does not list as a sub-issue. A child whose `existing` names an issue is not filed: it gets
 no check-parent and no sub-issue link, and its number is recorded in MAP_JSON under its key, so
 its blocked-by links, its own and those of the siblings that name it, are made on that issue.
 Then the blocked-by dependencies are added: each child is blocked by the siblings its
 `depends_on` names and by the issues its `external_waits` number.
 Every GitHub call
-goes through bot-gh.sh, and every script runs from the checkout this file sits in.
+goes through bot-gh.sh without MSW_TOKEN, so bot-gh.sh mints the bee's own token for it (the
+token in MSW_TOKEN is for the facts only), and every script runs from the checkout this file sits in.
 
 After its last tracker write, or when filing stops early (check-parent refusing or a call
 failing), it records the links made so far, one `link_changed` each, with
@@ -41,7 +41,6 @@ import os
 import re
 import subprocess
 import sys
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -53,11 +52,13 @@ ROOT = Path(__file__).resolve().parents[3]
 GITHUB = ROOT / ".mintswarm" / "dogfood" / "github"
 RUNNER_AT_BASE = ROOT / ".mintswarm" / "dogfood" / "runner-at-base.sh"
 NOT_RECORDED = 3
-LINK_WAITS = (2, 4, 8, 16, 32)
 
 
 def gh(*args: str, check: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run([str(GITHUB / "bot-gh.sh"), *args], capture_output=True, text=True, input="", check=check)
+    """bot-gh.sh ARGS, which mints the bee's token: MSW_TOKEN, the facts' read token, is not passed on."""
+    env = {name: value for name, value in os.environ.items() if name != "MSW_TOKEN"}
+    return subprocess.run([str(GITHUB / "bot-gh.sh"), *args], capture_output=True, text=True, input="", check=check,
+                          env=env)  # fmt: skip
 
 
 def base_config(base: str) -> dict:
@@ -216,15 +217,8 @@ def body(child: dict, section: str, parent: str, link: str, approval: str) -> st
 
 
 def link_sub_issue(parent: str, ident) -> None:
-    """Adds the issue with id IDENT as a sub-issue of PARENT, trying again while GitHub refuses a new issue."""
-    for wait in LINK_WAITS + (None,):
-        done = gh("api", "-X", "POST", f"repos/{{owner}}/{{repo}}/issues/{parent}/sub_issues",
-                  "-F", f"sub_issue_id={ident}", check=False)  # fmt: skip
-        if not done.returncode:
-            return
-        if wait is None:
-            raise subprocess.CalledProcessError(done.returncode, done.args, done.stdout, done.stderr)
-        time.sleep(wait)
+    """Adds the issue with id IDENT as a sub-issue of PARENT."""
+    gh("api", "-X", "POST", f"repos/{{owner}}/{{repo}}/issues/{parent}/sub_issues", "-F", f"sub_issue_id={ident}")
 
 
 def link_filed(children, numbers, parent, facts) -> None:

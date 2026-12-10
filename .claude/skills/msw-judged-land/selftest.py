@@ -1756,6 +1756,8 @@ def test_land_review_pages(tmp: Path):
 
 FAKE_BOT_GH = r"""#!/usr/bin/env bash
 # a fake bot-gh.sh for file-children.py: issues created as 11, 12, ...; ids are the number times 10
+# it refuses every call given MSW_TOKEN, the facts' read token, as GitHub refuses a write with it
+[ -z "${MSW_TOKEN:-}" ] || { echo "fake bot-gh.sh: given the read token in MSW_TOKEN" >&2; exit 1; }
 state="$(dirname "$0")/bot-gh.count"
 case "$*" in
 *"repos/{owner}/{repo}/issues -f"*)
@@ -1765,13 +1767,7 @@ case "$*" in
     printf '{"number": %s, "id": %s0, "created_at": "2026-12-03T10:0%s:00Z"}
 ' "$n" "$n" "$(( n - 10 ))" ;;
 *"--paginate repos/{owner}/{repo}/issues/1/sub_issues"*) printf '%s\n' ${MSW_STUB_LINKED:-} ;;
-*"-X POST repos/{owner}/{repo}/issues/1/sub_issues"*)
-    printf '%s\n' "$*" >> "$(dirname "$0")/bot-gh.linked"
-    refused="$(dirname "$0")/bot-gh.refused"
-    args="$*"
-    if [ -n "${MSW_STUB_LINK_REFUSE:-}" ] && [ "${args##*=}" = "${MSW_STUB_LINK_REFUSE}" ] && [ ! -e "$refused" ]; then
-        touch "$refused"; echo "not found" >&2; exit 1
-    fi ;;
+*"-X POST repos/{owner}/{repo}/issues/1/sub_issues"*) printf '%s\n' "$*" >> "$(dirname "$0")/bot-gh.linked" ;;
 *"--jq {id, created_at}"*) n="${2##*/}"; printf '{"id": %s0, "created_at": "2026-12-03T10:0%s:00Z"}\n' "$n" "$(( n - 10 ))" ;;
 *dependencies*) [ -z "${MSW_STUB_ALREADY:-}" ] || { echo "already added" >&2; exit 1; } ;;
 *"--jq .id"*) n="${3##*/}"; echo "${n}0" ;;
@@ -1938,7 +1934,7 @@ def test_file_children(tmp: Path):
     check("file-children an existing child is not filed and takes its blocked-by links on its issue", ok,
           f"exit {done.returncode}, map {numbers}, calls {got}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
-    # A link GitHub refuses right after the child is created is tried again, and the child is mapped first.
+    # Each child is mapped and linked on the bee's own token, never the read token in MSW_TOKEN.
     children = [
         {"key": "a", "kind": "implementation", "title": "A", "components": ["agents"]},
         {"key": "b", "kind": "implementation", "title": "B", "components": ["agents"], "depends_on": ["a"]},
@@ -1949,23 +1945,23 @@ def test_file_children(tmp: Path):
     text = '---\nstatus: complete\nartefact: decomposition\nreason: ""\nchildren:\n' + head + "---\n# Decomposition\n\n"
     text += "## Children\n\n" + "".join(f"### {child['key']}\n\n{section}" for child in children) + "## Coverage\n"
     decomposition = write(tmp, "linking.md", text)
-    for name in ("bot-gh.count", "bot-gh.created", "bot-gh.linked", "bot-gh.refused"):
+    for name in ("bot-gh.count", "bot-gh.created", "bot-gh.linked"):
         (github / name).unlink(missing_ok=True)
     mapfile = tmp / "linking-map.json"
     mapfile.unlink(missing_ok=True)
     (stub / "facts.jsonl").write_text("")
     env = dict(HERMETIC, MSW_STUB=str(stub), MSW_RUST_BIN=str(runner), MSW_REPO="Example/Repo",
-               MSW_TOKEN="stub-token", MSW_STUB_LINK_REFUSE="110", **real)  # fmt: skip
+               MSW_TOKEN="stub-token", **real)  # fmt: skip
     done = subprocess.run([sys.executable, "-I", str(script), "1", decomposition, str(mapfile), "L", "A", base],
                           capture_output=True, text=True, env=env)  # fmt: skip
     linked = (github / "bot-gh.linked").read_text().splitlines() if (github / "bot-gh.linked").exists() else []
     numbers = json.loads(mapfile.read_text()) if mapfile.exists() else None
     ok = done.returncode == 0 and numbers == {"a": "11", "b": "12"}
-    ok = ok and [line.rsplit("=", 1)[1] for line in linked] == ["110", "110", "120"]
-    check("file-children a sub-issue link GitHub refuses at first is tried again", ok,
+    ok = ok and [line.rsplit("=", 1)[1] for line in linked] == ["110", "120"]
+    check("file-children maps and links each child without passing on the read token", ok,
           f"exit {done.returncode}, map {numbers}, links {linked}, {done.stderr.strip()[-300:]}")  # fmt: skip
     # A rerun after a link failed: the mapped child is linked, never filed again, and the rest are filed.
-    for name in ("bot-gh.created", "bot-gh.linked", "bot-gh.refused"):
+    for name in ("bot-gh.created", "bot-gh.linked"):
         (github / name).unlink(missing_ok=True)
     (github / "bot-gh.count").write_text("11\n")
     mapfile.write_text(json.dumps({"a": "11"}))
