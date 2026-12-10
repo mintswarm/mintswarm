@@ -107,6 +107,7 @@ pub mod agent;
 pub mod call;
 pub mod document;
 pub mod interpolation;
+pub mod load;
 pub mod refs;
 pub mod reserved;
 pub mod scalar;

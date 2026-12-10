@@ -1,0 +1,234 @@
+//! The phase driver and the intermediate representation the checks annotate.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use super::{EntryRef, LoadContext, LoadError, LoadFailure, LoadInput, SourceFile, parse, resolve};
+use crate::pipeline::action::Action;
+use crate::pipeline::agent::{Agent, CustomKind};
+use crate::pipeline::document::{Import, PackManifest, PackWord, Pipeline};
+use crate::pipeline::refs::CallPath;
+use crate::pipeline::scalar::Name;
+
+/// A phase number, as `pipelines.md`'s "The `check` tool" numbers the phases. A check may be
+/// added under any number; the report phase always runs last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Phase(pub u32);
+
+impl Phase {
+    /// Phase 1: parse every document entry by entry.
+    pub const PARSE: Phase = Phase(1);
+    /// Phase 2: refuse reserved names, merge the namespace and resolve names, files and imports.
+    pub const RESOLVE: Phase = Phase(2);
+    /// Phase 10: the report, always last.
+    pub const REPORT: Phase = Phase(10);
+}
+
+impl fmt::Display for Phase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// A check: it reads and annotates the IR, and returns every error it finds.
+pub type Check = Box<dyn Fn(&mut Ir, &LoadContext) -> Vec<LoadError> + Send + Sync>;
+
+/// The phase driver: numbered phases, each a list of checks run in the order they were added.
+pub struct Driver {
+    phases: BTreeMap<Phase, Vec<Check>>,
+}
+
+impl Driver {
+    /// A driver with phases 1 to 10, every one empty.
+    pub fn new() -> Driver {
+        Driver {
+            phases: (1..=Phase::REPORT.0)
+                .map(|number| (Phase(number), Vec::new()))
+                .collect(),
+        }
+    }
+
+    /// The standard driver: phase 1's and phase 2's checks registered.
+    pub fn standard() -> Driver {
+        let mut driver = Driver::new();
+        driver.add_check(Phase::PARSE, Box::new(parse::parse));
+        driver.add_check(Phase::RESOLVE, Box::new(resolve::resolve));
+        driver
+    }
+
+    /// Adds `check` to the end of `phase`, creating the phase if it is new.
+    pub fn add_check(&mut self, phase: Phase, check: Check) {
+        self.phases.entry(phase).or_default().push(check);
+    }
+
+    /// Runs the phases in number order, the report phase last, running every check of a phase,
+    /// and stops after the first phase whose checks returned errors, with all of them.
+    pub fn run(&self, input: LoadInput, context: &LoadContext) -> Result<Ir, LoadFailure> {
+        let mut ir = Ir::new(input);
+        let ordered = self
+            .phases
+            .iter()
+            .filter(|(phase, _)| **phase != Phase::REPORT)
+            .chain(self.phases.get_key_value(&Phase::REPORT));
+        for (phase, checks) in ordered {
+            let errors: Vec<LoadError> = checks
+                .iter()
+                .flat_map(|check| check(&mut ir, context))
+                .collect();
+            if !errors.is_empty() {
+                return Err(LoadFailure {
+                    phase: *phase,
+                    errors,
+                });
+            }
+        }
+        Ok(ir)
+    }
+}
+
+impl Default for Driver {
+    fn default() -> Driver {
+        Driver::new()
+    }
+}
+
+impl fmt::Debug for Driver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map()
+            .entries(
+                self.phases
+                    .iter()
+                    .map(|(phase, checks)| (phase.0, checks.len())),
+            )
+            .finish()
+    }
+}
+
+/// The intermediate representation: the input, and what each phase has added to it.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Ir {
+    /// The loader's input.
+    pub input: LoadInput,
+    /// Every parsed document, the project's first, then each given pack's.
+    pub documents: Vec<ParsedDocument>,
+    /// Every given pack whose `pack.yaml` parsed, in input order, two versions of a pack and
+    /// identical inputs included.
+    pub packs: Vec<GivenPack>,
+    /// The merged namespace of the project and its imported packs.
+    pub namespace: Namespace,
+    /// Every resolved call, from call sites and from action-valued parameters.
+    pub calls: Vec<ResolvedCall>,
+}
+
+impl Ir {
+    /// The IR of `input`, with nothing added yet.
+    pub fn new(input: LoadInput) -> Ir {
+        Ir {
+            input,
+            documents: Vec::new(),
+            packs: Vec::new(),
+            namespace: Namespace::default(),
+            calls: Vec::new(),
+        }
+    }
+}
+
+/// A given pipeline pack whose `pack.yaml` parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GivenPack {
+    /// Its owner.
+    pub owner: PackWord,
+    /// Its `pack.yaml`.
+    pub file: SourceFile,
+    /// Its parsed `pack.yaml`.
+    pub manifest: PackManifest,
+    /// Its index in [`LoadInput::packs`].
+    pub input: usize,
+}
+
+/// A document parsed entry by entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ParsedDocument {
+    /// Its file.
+    pub file: SourceFile,
+    /// The index in [`LoadInput::packs`] of the pack it belongs to; `None` for a project
+    /// document.
+    pub pack: Option<usize>,
+    /// Its agents.
+    pub agents: BTreeMap<Name, Agent>,
+    /// Its custom kinds.
+    pub kinds: BTreeMap<Name, CustomKind>,
+    /// Its actions.
+    pub actions: BTreeMap<Name, Action>,
+    /// Its pipelines.
+    pub pipelines: BTreeMap<Name, Pipeline>,
+    /// Its imports.
+    pub imports: Vec<Import>,
+}
+
+impl ParsedDocument {
+    /// An empty document of `file`.
+    pub(super) fn empty(file: SourceFile, pack: Option<usize>) -> ParsedDocument {
+        ParsedDocument {
+            file,
+            pack,
+            agents: BTreeMap::new(),
+            kinds: BTreeMap::new(),
+            actions: BTreeMap::new(),
+            pipelines: BTreeMap::new(),
+            imports: Vec::new(),
+        }
+    }
+}
+
+/// An entry of the namespace: the file that defines it, and its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Defined<T> {
+    /// The file that defines it.
+    pub file: SourceFile,
+    /// Its definition.
+    pub value: T,
+}
+
+/// The namespace: one map per category, a project entry replacing a pack entry of its name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Namespace {
+    /// The agents.
+    pub agents: BTreeMap<Name, Defined<Agent>>,
+    /// The custom kinds.
+    pub kinds: BTreeMap<Name, Defined<CustomKind>>,
+    /// The actions.
+    pub actions: BTreeMap<Name, Defined<Action>>,
+    /// The pipelines.
+    pub pipelines: BTreeMap<Name, Defined<Pipeline>>,
+}
+
+/// What a call resolved to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Target {
+    /// A namespace action, defined in this file.
+    Defined(SourceFile),
+    /// A built-in action.
+    Builtin,
+}
+
+/// A call resolved: where it is written and what it calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ResolvedCall {
+    /// The file that holds the call.
+    pub file: SourceFile,
+    /// The pipeline or action that holds it.
+    pub entry: EntryRef,
+    /// The call path of its call site, from the holding entry's name.
+    pub call_path: CallPath,
+    /// The action it calls.
+    pub call: Name,
+    /// What that resolved to.
+    pub target: Target,
+}
