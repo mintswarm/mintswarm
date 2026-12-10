@@ -7,7 +7,8 @@
 //! and every position that takes more than one form reads its discriminant itself, with no
 //! untagged choice and no flattening. Kind, action and call names stay strings ([`Name`]): which
 //! kinds and actions exist is the loader's question, not the parser's, and so is the refusal of a
-//! reserved word ([`reserved`]) as an entry name or an `as:` name.
+//! reserved word ([`reserved`]) as an entry name or an `as:` name. [`builtins`] keys the
+//! built-in actions' signatures and the provider table by those reserved names.
 //!
 //! [`load`] is the pipeline loader: it checks a project's documents and their imported pipeline
 //! packs in numbered phases over one intermediate representation.
@@ -104,6 +105,7 @@ macro_rules! string_form {
 
 pub mod action;
 pub mod agent;
+pub mod builtins;
 pub mod call;
 pub mod document;
 pub mod interpolation;
