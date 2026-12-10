@@ -923,8 +923,7 @@ terms:
       The MCP server of a session that stands in for the control plane, in dogfooding or for an
       early adopter, shipped in the session plugin. It starts, stops and restarts the session's
       runner daemon and stops it when it exits, serves the project's facts, and offers the job
-      tools service to the session with no job bound. It works only in the main working tree of
-      a repository that holds a project setup file.
+      tools service to the session with no job bound.
     kind: "project"
     see: ["dogfooding", "early adopter", "runner", "session plugin", "job tools service"]
     not: ["job MCP"]
@@ -932,10 +931,10 @@ terms:
 
   - term: "session plugin"
     definition: >-
-      The Claude Code plugin a dogfooding or early adopter session installs at local scope in
-      the main working tree of a repository that holds a project setup file: it bundles the
-      session MCP, subscribes to the control plane's watch feed over gRPC, and by its own rules
-      turns each event into a toast, a prompt or nothing, according to that session's opt-ins.
+      The Claude Code plugin a dogfooding or early adopter session installs at local scope: it
+      bundles the session MCP, subscribes to the control plane's watch feed over gRPC, and by
+      its own rules turns each event into a toast, a prompt or nothing, according to that
+      session's opt-ins.
     kind: "project"
     see: ["session MCP", "watch feed", "toast", "dogfooding", "early adopter"]
     not: ["channel"]
@@ -1032,9 +1031,9 @@ terms:
 
   - term: "per-job agent"
     definition: >-
-      The git-ignored stage agent file .claude/agents/msw-job-<job id>--<step>.md in the main
-      checkout that tool job-agent renders for one job and step, whose inline mcpServers entry
-      launches the job MCP bound to them.
+      The git-ignored stage agent file .claude/agents/msw-job-<job id>--<step>.md, under the
+      directory tool job-agent is given, that it renders for one job and step, whose inline
+      mcpServers entry launches the job MCP bound to them.
     kind: "project"
     see: ["job MCP", "job tools service", "job"]
     refs: ["docs/architecture/job-tools.md", "https://github.com/mintswarm/mintswarm/issues/1106"]
@@ -1233,11 +1232,12 @@ terms:
   - term: "early adopter"
     definition: >-
       A project outside mintswarm that runs mintswarm's session process on its own repository,
-      as dogfooding does, from mintswarm's published releases rather than its source, without a
-      control plane of its own.
+      as dogfooding does, from mintswarm's published releases rather than its source, with one
+      mintswarm-server serve of its own as its minimal control plane: the webhook receiver, the
+      watch and the development runner.
     kind: "project"
     see: ["dogfooding", "session plugin"]
-    refs: ["https://github.com/mintswarm/mintswarm/issues/1524"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/1524", "docs/guides/early-adopter.md"]
 
   - term: "tooling archive"
     definition: >-
@@ -1268,3 +1268,13 @@ terms:
     kind: "project"
     see: ["early adopter", "gate", "tooling archive"]
     refs: ["packaging/release/github/workflows/mintswarm-gates.yml"]
+
+  - term: "plugin archive"
+    aliases: ["session plugin archive"]
+    definition: >-
+      The release asset mintswarm-session-plugin.tar.xz: for one tag, the session plugin with
+      its built bundles under mintswarm-session/, a marketplace file naming it, and LICENSE.md,
+      which an early adopter adds as a local marketplace and installs at local scope.
+    kind: "project"
+    see: ["session plugin", "tooling archive", "early adopter"]
+    refs: ["CONTRIBUTING.md#releases", "docs/guides/early-adopter.md"]
