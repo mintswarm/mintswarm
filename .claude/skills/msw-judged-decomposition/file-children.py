@@ -13,8 +13,10 @@ blocks shifted up two levels (`####` to `##`). Before each child it runs
 created with every label in `tracker.ingest.trusted.labels` (none when the key is absent) and
 one `component:<name>` label per component, its issue type set by name from
 `tracker.kinds.<kind>.issue_type`, both read from `.mintswarm/config.yaml` at BASE,
-added as a sub-issue of its parent, and recorded in MAP_JSON (key to number), so a rerun files
-only the children still missing. A child whose `existing` names an issue is not filed: it gets
+recorded in MAP_JSON (key to number) as soon as it is created, so a rerun files only the
+children still missing, and then added as a sub-issue of its parent. GitHub refuses that link
+for a few seconds after the child is created, so a refused link is tried again after 2, 4, 8, 16
+and 32 seconds; a rerun first links every filed child its parent does not list as a sub-issue. A child whose `existing` names an issue is not filed: it gets
 no check-parent and no sub-issue link, and its number is recorded in MAP_JSON under its key, so
 its blocked-by links, its own and those of the siblings that name it, are made on that issue.
 Then the blocked-by dependencies are added: each child is blocked by the siblings its
@@ -39,6 +41,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -50,6 +53,7 @@ ROOT = Path(__file__).resolve().parents[3]
 GITHUB = ROOT / ".mintswarm" / "dogfood" / "github"
 RUNNER_AT_BASE = ROOT / ".mintswarm" / "dogfood" / "runner-at-base.sh"
 NOT_RECORDED = 3
+LINK_WAITS = (2, 4, 8, 16, 32)
 
 
 def gh(*args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -211,8 +215,38 @@ def body(child: dict, section: str, parent: str, link: str, approval: str) -> st
     )
 
 
+def link_sub_issue(parent: str, ident) -> None:
+    """Adds the issue with id IDENT as a sub-issue of PARENT, trying again while GitHub refuses a new issue."""
+    for wait in LINK_WAITS + (None,):
+        done = gh("api", "-X", "POST", f"repos/{{owner}}/{{repo}}/issues/{parent}/sub_issues",
+                  "-F", f"sub_issue_id={ident}", check=False)  # fmt: skip
+        if not done.returncode:
+            return
+        if wait is None:
+            raise subprocess.CalledProcessError(done.returncode, done.args, done.stdout, done.stderr)
+        time.sleep(wait)
+
+
+def link_filed(children, numbers, parent, facts) -> None:
+    """Links each child an earlier run filed but did not link as a sub-issue of PARENT."""
+    filed = [c for c in children if c["key"] in numbers and not c.get("existing")]
+    if not filed:
+        return
+    listed = gh("api", "--paginate", f"repos/{{owner}}/{{repo}}/issues/{parent}/sub_issues", "--jq", ".[].number")
+    linked = set(listed.stdout.split())
+    for child in filed:
+        number = numbers[child["key"]]
+        if number in linked:
+            continue
+        found = json.loads(gh("api", f"repos/{{owner}}/{{repo}}/issues/{number}", "--jq", "{id, created_at}").stdout)
+        link_sub_issue(parent, found["id"])
+        facts.append(link_fact(parent, "sub_issue", number, nanos(found["created_at"])))
+        print(child["key"], number, "linked", flush=True)
+
+
 def file_all(children, bodies, numbers, types, labels, parent, mapfile, link, approval, base, facts) -> int:
     """Files the missing children and their dependencies, adding a link fact to FACTS as each link is made."""
+    link_filed(children, numbers, parent, facts)
     for child in children:
         key = child["key"]
         if key in numbers:
@@ -231,18 +265,11 @@ def file_all(children, bodies, numbers, types, labels, parent, mapfile, link, ap
         for label in labels + [f"component:{c}" for c in child.get("components") or []]:
             args += ["-f", f"labels[]={label}"]
         created = json.loads(gh(*args, "--jq", "{number, id, created_at}").stdout)
-        gh(
-            "api",
-            "-X",
-            "POST",
-            f"repos/{{owner}}/{{repo}}/issues/{parent}/sub_issues",
-            "-F",
-            f"sub_issue_id={created['id']}",
-        )
-        facts.append(link_fact(parent, "sub_issue", str(created["number"]), nanos(created["created_at"])))
         numbers[key] = str(created["number"])
         Path(mapfile).write_text(json.dumps(numbers))
         print(key, created["number"], flush=True)
+        link_sub_issue(parent, created["id"])
+        facts.append(link_fact(parent, "sub_issue", str(created["number"]), nanos(created["created_at"])))
     for child in children:
         blocked = numbers[child["key"]]
         blockers = [numbers[d] for d in child.get("depends_on") or []]

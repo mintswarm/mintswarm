@@ -1764,7 +1764,15 @@ case "$*" in
     [ "${MSW_STUB_CREATE_FAIL:-}" != "$n" ] || { echo "create fails" >&2; exit 1; }
     printf '{"number": %s, "id": %s0, "created_at": "2026-12-03T10:0%s:00Z"}
 ' "$n" "$n" "$(( n - 10 ))" ;;
-*sub_issues*) ;;
+*"--paginate repos/{owner}/{repo}/issues/1/sub_issues"*) printf '%s\n' ${MSW_STUB_LINKED:-} ;;
+*"-X POST repos/{owner}/{repo}/issues/1/sub_issues"*)
+    printf '%s\n' "$*" >> "$(dirname "$0")/bot-gh.linked"
+    refused="$(dirname "$0")/bot-gh.refused"
+    args="$*"
+    if [ -n "${MSW_STUB_LINK_REFUSE:-}" ] && [ "${args##*=}" = "${MSW_STUB_LINK_REFUSE}" ] && [ ! -e "$refused" ]; then
+        touch "$refused"; echo "not found" >&2; exit 1
+    fi ;;
+*"--jq {id, created_at}"*) n="${2##*/}"; printf '{"id": %s0, "created_at": "2026-12-03T10:0%s:00Z"}\n' "$n" "$(( n - 10 ))" ;;
 *dependencies*) [ -z "${MSW_STUB_ALREADY:-}" ] || { echo "already added" >&2; exit 1; } ;;
 *"--jq .id"*) n="${3##*/}"; echo "${n}0" ;;
 *) echo "fake bot-gh.sh: unstubbed $*" >&2; exit 1 ;;
@@ -1929,6 +1937,62 @@ def test_file_children(tmp: Path):
     ok = ok and created.count("repos/{owner}/{repo}/issues -f") == 2 and "key `x`" not in created
     check("file-children an existing child is not filed and takes its blocked-by links on its issue", ok,
           f"exit {done.returncode}, map {numbers}, calls {got}, {done.stderr.strip()[-300:]}")  # fmt: skip
+
+    # A link GitHub refuses right after the child is created is tried again, and the child is mapped first.
+    children = [
+        {"key": "a", "kind": "implementation", "title": "A", "components": ["agents"]},
+        {"key": "b", "kind": "implementation", "title": "B", "components": ["agents"], "depends_on": ["a"]},
+    ]
+    frontmatter = {"status": "complete", "artefact": "decomposition", "reason": "", "children": children}
+    (stub / "frontmatter.json").write_text(json.dumps(frontmatter) + "\n")
+    head = "".join(f"  - {json.dumps(child)}\n" for child in children)
+    text = '---\nstatus: complete\nartefact: decomposition\nreason: ""\nchildren:\n' + head + "---\n# Decomposition\n\n"
+    text += "## Children\n\n" + "".join(f"### {child['key']}\n\n{section}" for child in children) + "## Coverage\n"
+    decomposition = write(tmp, "linking.md", text)
+    for name in ("bot-gh.count", "bot-gh.created", "bot-gh.linked", "bot-gh.refused"):
+        (github / name).unlink(missing_ok=True)
+    mapfile = tmp / "linking-map.json"
+    mapfile.unlink(missing_ok=True)
+    (stub / "facts.jsonl").write_text("")
+    env = dict(HERMETIC, MSW_STUB=str(stub), MSW_RUST_BIN=str(runner), MSW_REPO="Example/Repo",
+               MSW_TOKEN="stub-token", MSW_STUB_LINK_REFUSE="110", **real)  # fmt: skip
+    done = subprocess.run([sys.executable, "-I", str(script), "1", decomposition, str(mapfile), "L", "A", base],
+                          capture_output=True, text=True, env=env)  # fmt: skip
+    linked = (github / "bot-gh.linked").read_text().splitlines() if (github / "bot-gh.linked").exists() else []
+    numbers = json.loads(mapfile.read_text()) if mapfile.exists() else None
+    ok = done.returncode == 0 and numbers == {"a": "11", "b": "12"}
+    ok = ok and [line.rsplit("=", 1)[1] for line in linked] == ["110", "110", "120"]
+    check("file-children a sub-issue link GitHub refuses at first is tried again", ok,
+          f"exit {done.returncode}, map {numbers}, links {linked}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    # A rerun after a link failed: the mapped child is linked, never filed again, and the rest are filed.
+    for name in ("bot-gh.created", "bot-gh.linked", "bot-gh.refused"):
+        (github / name).unlink(missing_ok=True)
+    (github / "bot-gh.count").write_text("11\n")
+    mapfile.write_text(json.dumps({"a": "11"}))
+    (stub / "facts.jsonl").write_text("")
+    env = dict(HERMETIC, MSW_STUB=str(stub), MSW_RUST_BIN=str(runner), MSW_REPO="Example/Repo",
+               MSW_TOKEN="stub-token", MSW_STUB_LINKED="", **real)  # fmt: skip
+    done = subprocess.run([sys.executable, "-I", str(script), "1", decomposition, str(mapfile), "L", "A", base],
+                          capture_output=True, text=True, env=env)  # fmt: skip
+    created = (github / "bot-gh.created").read_text() if (github / "bot-gh.created").exists() else ""
+    linked = (github / "bot-gh.linked").read_text().splitlines() if (github / "bot-gh.linked").exists() else []
+    calls = [json.loads(line) for line in (stub / "facts.jsonl").read_text().splitlines()]
+    got = [json.loads(c["argv"][8])["attributes"]["mintswarm.link.target"] for c in calls]
+    numbers = json.loads(mapfile.read_text())
+    ok = done.returncode == 0 and numbers == {"a": "11", "b": "12"} and created.count("issues -f") == 1
+    ok = ok and "key `a`" not in created and [line.rsplit("=", 1)[1] for line in linked] == ["110", "120"]
+    ok = ok and got[:2] == ["github.com/example/repo#11", "github.com/example/repo#12"]
+    check("file-children a rerun links a filed child it did not link, and never files it again", ok,
+          f"exit {done.returncode}, map {numbers}, links {linked}, facts {got}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    # A rerun finds the child already linked: no second link.
+    (github / "bot-gh.linked").unlink(missing_ok=True)
+    mapfile.write_text(json.dumps({"a": "11", "b": "12"}))
+    env["MSW_STUB_LINKED"] = "11 12"
+    done = subprocess.run([sys.executable, "-I", str(script), "1", decomposition, str(mapfile), "L", "A", base],
+                          capture_output=True, text=True, env=env)  # fmt: skip
+    check("file-children a rerun leaves the children already linked alone",
+          done.returncode == 0 and not (github / "bot-gh.linked").exists(),
+          f"exit {done.returncode}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
 
 def real_append(journal: Path, fact: dict):
