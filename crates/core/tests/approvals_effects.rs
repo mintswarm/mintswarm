@@ -319,6 +319,9 @@ fn kinds(writes: &[FakeWrite]) -> Vec<&'static str> {
             FakeWrite::EditComment { .. } => "EditComment",
             FakeWrite::UpdateArtifact { .. } => "UpdateArtifact",
             FakeWrite::Merge { .. } => "Merge",
+            FakeWrite::CreateIssue { .. } => "CreateIssue",
+            FakeWrite::LinkSubItem { .. } => "LinkSubItem",
+            FakeWrite::LinkBlockedBy { .. } => "LinkBlockedBy",
         })
         .collect()
 }

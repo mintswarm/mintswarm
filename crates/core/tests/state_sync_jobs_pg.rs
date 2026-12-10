@@ -222,6 +222,14 @@ impl Links for Hooked {
         self.inner.read_links(issue).await
     }
 
+    async fn link_sub_item(
+        &self,
+        parent: IssueNumber,
+        child: IssueNumber,
+    ) -> Result<(), Self::Error> {
+        self.inner.link_sub_item(parent, child).await
+    }
+
     async fn link_dependency(
         &self,
         issue: IssueNumber,
