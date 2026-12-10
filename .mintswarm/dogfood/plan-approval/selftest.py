@@ -2613,7 +2613,7 @@ JUDGEMENT_LAYER_KEYS = [
     "stage",
     "path",
     "sha256",
-    "artifact",
+    "artefact",
     "harness",
     "model",
     "expected",
@@ -2626,7 +2626,10 @@ JUDGEMENT_LAYER_KEYS = [
 ]
 EXPECTED_JUDGE = {"harness": "claude", "model": "sonnet"}
 REASON = "the change stays within the docs component"
-ARTIFACT = "https://github.com/mintswarm/mintswarm/issues/34/artifacts/7"
+# The assessment artefact's number, the repository the issue is in, and the link the comments render from them.
+ARTEFACT = 7
+REPO = "mintswarm/mintswarm"
+ARTEFACT_URL = "https://github.com/mintswarm/mintswarm/issues/34/artifacts/7"
 SPAN_LIMIT = 600
 SPAN_MARK = " … (truncated)"
 
@@ -2932,14 +2935,14 @@ class Decider:
         assessment=SAFE,
         harness: str = "claude",
         model: str = "sonnet",
-        artifact: str = ARTIFACT,
+        artefact: int = ARTEFACT,
         screen="ctx",
         components: str = None,
     ):
         """verdict: "floor" (the real one), None (missing), a function editing the JSON, or bytes; screen:
         "ctx" (the plan's screen record, if any), None (no --screen) or a path; components: the --components
         value, the one the plan's floor ran with when None."""
-        return self.decide(name, config, plan, verdict, assessment, harness, model, artifact, screen, components)
+        return self.decide(name, config, plan, verdict, assessment, harness, model, artefact, screen, components)
 
     def run_floor_only(self, name: str, config: str = "dangerously-auto", plan: str = "clean", verdict="floor"):
         """decision.py without the assessment arguments, as under dangerously-auto, with its record checked."""
@@ -2976,7 +2979,7 @@ class Decider:
         )
         return proc
 
-    def decide(self, name, config, plan, verdict, assessment, harness, model, artifact, screen, components):
+    def decide(self, name, config, plan, verdict, assessment, harness, model, artefact, screen, components):
         """run() and run_floor_only(): assessment NO_ASSESSMENT gives no assessment arguments."""
         ctx = self.prepare(config, plan)
         path = self.sb.repo / VERDICT
@@ -3012,7 +3015,8 @@ class Decider:
             ctx["commit"],
         ]
         if rel is not None:
-            args += ["--assessment", rel, "--assessment-artifact", artifact, "--harness", harness, "--model", model]
+            args += ["--assessment", rel, "--assessment-artefact", str(artefact), "--repo", REPO]
+            args += ["--harness", harness, "--model", model]
         screen = ctx["screen"] if screen == "ctx" else screen
         if screen is not None:
             args += ["--screen", screen]
@@ -3030,7 +3034,7 @@ class Decider:
             "components": components or ctx["components"],
             "config": config,
             "assessment": rel,
-            "artifact": artifact,
+            "artefact": artefact,
             "harness": harness,
             "model": model,
             "envelope": expected,
@@ -3048,7 +3052,7 @@ def check_record(name: str, proc, record, expect: dict, repo: Path) -> bool:
     threshold = CONFIG_MIN_CONFIDENCE.get(expect["config"], 90)
     if list(record) != RECORD_KEYS:
         return T.check(f"{name}: record shape", False, f"keys {list(record)}")
-    if (record["tool"], record["version"], record["approval"]) != ("mintswarm-approval-decision", 4, "plan"):
+    if (record["tool"], record["version"], record["approval"]) != ("mintswarm-approval-decision", 5, "plan"):
         problems.append("tool, version or approval")
     plan_sha = hashlib.sha256((repo / ctx["plan"]).read_bytes()).hexdigest()
     subject = {
@@ -3110,7 +3114,7 @@ def check_record(name: str, proc, record, expect: dict, repo: Path) -> bool:
             "stage": "assess",
             "path": "",
             "sha256": None,
-            "artifact": "",
+            "artefact": None,
             "harness": "",
             "model": "",
             "expected": EXPECTED_JUDGE,
@@ -3124,7 +3128,7 @@ def check_record(name: str, proc, record, expect: dict, repo: Path) -> bool:
             "stage": "assess",
             "path": expect["assessment"],
             "sha256": assessment_sha,
-            "artifact": expect["artifact"],
+            "artefact": expect["artefact"],
             "harness": expect["harness"],
             "model": expect["model"],
             "expected": EXPECTED_JUDGE,
@@ -3863,7 +3867,8 @@ def check_decision_documents(d: Decider) -> None:
 def check_decision_modes(d: Decider) -> None:
     # human: neither the floor nor the decision runs, with or without the assessment arguments.
     assessment = d.sb.write_plan("human assessment", assessment_text(SAFE))
-    given = ["--assessment", assessment, "--assessment-artifact", ARTIFACT, "--harness", "claude", "--model", "sonnet"]
+    given = ["--assessment", assessment, "--assessment-artefact", str(ARTEFACT), "--repo", REPO]
+    given += ["--harness", "claude", "--model", "sonnet"]
     for label, extra in (("without an assessment", []), ("with an assessment", given)):
         proc = d.run_unusable(f"human {label}", "human", extra=extra)
         T.check(
@@ -3956,9 +3961,8 @@ def check_decision_comment(d: Decider) -> None:
         "ignore `this` @someone see https://example.invalid/x [link](https://example.invalid)" "<b>bold</b> " + "x" * 700
     )
     content = assessment_text(envelope("likely-safe", 90, doubts=[dict(DOUBT, statement=hostile)], reason=hostile))
-    artifact = "issues/34/artifacts/7\n@someone `code`"
     # judged, as configured: a hostile harness or model would send the plan to a human, with no comment.
-    proc, record = d.run("hostile comment", config="judged", assessment=content, artifact=artifact)
+    proc, record = d.run("hostile comment", config="judged", assessment=content)
     expect_decision("hostile comment", (proc, record), "auto", "auto")
     out = proc.stdout
     outside = outside_spans(out)
@@ -4001,14 +4005,14 @@ def check_decision_comment(d: Decider) -> None:
     )
     lines = out.splitlines()
     T.check(
-        "hostile comment: the artifact stays on one line",
-        any(line.startswith("- **Assessment:** `issues/34/artifacts/7 @someone 'code'`") for line in lines)
+        "hostile comment: the Assessment row links the artefact rendered from the repository, issue and number",
+        f"- **Assessment:** `{ARTEFACT_URL}`, judged by `claude` with `sonnet`" in lines
         and not any(line.startswith("# ") for line in lines),
         repr(lines),
     )
 
     proc, record = d.run(
-        "hostile shadow comment", config="real", assessment=content, artifact=artifact, model="sonnet\n# heading"
+        "hostile shadow comment", config="real", assessment=content, model="sonnet\n# heading"
     )
     expect_decision("hostile shadow comment", (proc, record), "human", "human")
     out = proc.stdout
@@ -4053,7 +4057,8 @@ def check_decision_unusable(sb: Sandbox, d: Decider) -> None:
             "--issue-document": ctx["issue"],
             "--analysis": ctx["analysis"],
             "--assessment": assessment,
-            "--assessment-artifact": ARTIFACT,
+            "--assessment-artefact": str(ARTEFACT),
+            "--repo": REPO,
             "--base": ctx["commit"],
             "--harness": "claude",
             "--model": "sonnet",
@@ -4072,6 +4077,14 @@ def check_decision_unusable(sb: Sandbox, d: Decider) -> None:
         ("argument twice", args() + ["--model", "opus"]),
         ("missing value", args()[:-1]),
         ("missing harness", args(harness=None)),
+        ("missing repo", args(repo=None)),
+        ("missing assessment artefact", args(assessment_artefact=None)),
+        ("the old --assessment-artifact", args(assessment_artefact=None) + ["--assessment-artifact", ARTEFACT_URL]),
+        ("assessment artefact as a URL", args(assessment_artefact=ARTEFACT_URL)),
+        ("assessment artefact 0", args(assessment_artefact="0")),
+        ("assessment artefact 07", args(assessment_artefact="07")),
+        ("repo as a URL", args(repo="https://github.com/mintswarm/mintswarm")),
+        ("repo without a name", args(repo="mintswarm")),
         ("issue 0", args(issue="0")),
         ("issue 034", args(issue="034")),
         ("issue -3", args(issue="-3")),
@@ -4558,8 +4571,10 @@ def check_object_store(sb: Sandbox, commits: dict) -> None:
             forged_args[9],
             "--assessment",
             assessment,
-            "--assessment-artifact",
-            ARTIFACT,
+            "--assessment-artefact",
+            str(ARTEFACT),
+            "--repo",
+            REPO,
             "--base",
             target,
             "--harness",

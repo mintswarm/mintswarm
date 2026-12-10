@@ -19,12 +19,13 @@
 # learn: PLAN_URL, ASSESSMENT_URL, DECISION_URL, SHADOW_URL and TLDR_URL, each from the binding
 # line the publish helper prints, and keep the plan's, the analysis's and the decision's binding
 # lines whole as PLAN_BINDING, ANALYSIS_BINDING and DECISION_BINDING, for the package's binding
-# list. Every artefact is published before any comment is posted.
+# list. The plan decision takes the assessment artefact by its number, the binding line's third
+# field, never by its URL. Every artefact is published before any comment is posted.
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
 
 plan_decide() {
-    local issue="$1" slug="$2" assessment job worktree base components config harness model status=0 binding
+    local issue="$1" slug="$2" assessment job worktree base components config harness model status=0 binding number
     assessment="$(msw_abs "$3")"
     job="$(msw_job_dir "$issue" "$slug")"
     worktree="$(msw_worktree "$issue" "$slug")"
@@ -38,6 +39,7 @@ plan_decide() {
     binding="$(msw_publish "$issue" "$job/outputs/assessment.result.json")" ||
         msw_fail "the assessment artefact was not published"
     ASSESSMENT_URL="$(msw_binding_url "$binding")" || msw_fail "the publish helper printed no binding: $binding"
+    number="$(msw_binding_number "$binding")" || msw_fail "the publish helper printed no binding: $binding"
     # shellcheck disable=SC2034 # read by the sourcing script
     ANALYSIS_BINDING="$(msw_publish "$issue" "$job/inputs/artefacts/analysis.result.json")" ||
         msw_fail "the analysis artefact was not published"
@@ -49,7 +51,7 @@ plan_decide() {
     (cd "$worktree" && msw_tool --head "origin/$(msw_work_branch)" plan-decision --worktree . --issue "$issue" --components "$components" \
         --plan .mintswarm/job/inputs/artefacts/plan.md --issue-document .mintswarm/job/inputs/issue.md \
         --analysis .mintswarm/job/inputs/artefacts/analysis.md --assessment .mintswarm/job/outputs/assessment.md \
-        --assessment-artifact "$ASSESSMENT_URL" --screen .mintswarm/job/outputs/screen.json --base "$base" \
+        --assessment-artefact "$number" --repo "$MSW_REPO" --screen .mintswarm/job/outputs/screen.json --base "$base" \
         --harness "$harness" --model "$model" >.mintswarm/job/outputs/decision.out) || status=$?
     echo "plan decision exit $status"
     [ -f "$job/outputs/decision.json" ] || msw_fail "the plan decision wrote no decision.json"

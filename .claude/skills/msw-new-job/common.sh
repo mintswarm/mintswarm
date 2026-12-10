@@ -239,6 +239,17 @@ msw_binding_url() {
     esac
 }
 
+# msw_binding_number LINE: the artefact number, the third field, of a four-field binding line;
+# fails when the line does not have four fields or the third is not a positive integer.
+msw_binding_number() {
+    local number
+    number="$(printf '%s\n' "$1" | awk 'NF == 4 { print $3 }')"
+    case "$number" in
+    "" | 0* | *[!0-9]*) return 1 ;;
+    *) printf '%s\n' "$number" ;;
+    esac
+}
+
 # msw_binding_list LINE...: the binding list an approval package holds from its third line: the
 # opener, the kind, sha256 and artefact number of each binding line, and the closer; fails on a
 # line that does not have four fields.
