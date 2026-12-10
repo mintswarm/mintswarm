@@ -61,8 +61,8 @@
 # runner-at-base.sh run from the repository root of a copied tree for the
 # mint and the tool, README.md's requirement that every
 # artefact goes through it, and a scoped check that no publish call in the
-# skills or this directory, no jq artefact selector (but new-job.sh's pipeline
-# state) and no runner source outside tests names an artefact by a retired
+# skills or this directory, no jq artefact selector and no runner source
+# outside tests names an artefact by a retired
 # literal or writes one outside tool/artefact.rs (skipped without crates/runner
 # or .claude/skills). Secrets and the
 # manifest code must appear in no recorded argv, nothing may be left in TMPDIR, each create
@@ -5327,9 +5327,6 @@ selectors_compare_no_literal() {  # (b): no jq artefact selector compares a name
   for f in "$repo_top"/.claude/skills/*/*.sh "$here"/*.sh; do
     [ -f "$f" ] && [ "$f" != "$here/selftest.sh" ] || continue
     found="$(grep -nE '\.name (==|!=) *\\?"|\.name \| test\( *\\?"' "$f" || true)"
-    if [ "$f" = "$repo_top/.claude/skills/msw-new-job/new-job.sh" ]; then
-      found="$(printf '%s\n' "$found" | grep -vF ".name != \"$(printf '%s' "${retired[1]}")\"" || true)"
-    fi
     if [ -n "$found" ]; then printf '%s\n      in %s\n' "$found" "$f"; hits=1; fi
   done
   [ "$hits" = 0 ]
@@ -5351,7 +5348,7 @@ runner_writes_artefacts_once() {  # (c): crates/runner/src, outside tests
 }
 if [ -d "$repo_top/crates/runner/src" ] && [ -d "$repo_top/.claude/skills" ]; then
   check "no publish call in the skills or this directory passes --name or a retired artefact name" publish_calls_name_nothing
-  check "no jq artefact selector compares a name with a literal, but new-job.sh's pipeline state" selectors_compare_no_literal
+  check "no jq artefact selector compares a name with a literal" selectors_compare_no_literal
   check "only tool/artefact.rs writes artefacts in crates/runner, and only PIPELINE_STATE names one literally" \
     runner_writes_artefacts_once
 else

@@ -34,6 +34,9 @@ It checks, with no network and no credential:
   with the other rounds, and skips an address artefact without an `# Address round N:` title;
 - `address.sh`, which appends the `address-artefact` step's binding line to `address-bindings`,
   also when a later step fails;
+- `msw_parent_artefacts`, which hands a child job the artefacts its parent's keeper approval
+  records bind, read by number, on the rules crate's approval-record fixture, and ignores a record
+  by anyone else;
 - `judged-land.sh`'s landing record URL, read from the binding line landing-post keeps, in the
   keeper's review and steer, and its `no-landing-record` refusal without that file, before any
   fetch or tracker call;
@@ -1527,6 +1530,45 @@ def test_address_records_the_binding(tmp: Path):
           f"exit {done.returncode}, recorded {recorded!r}, {done.stderr.strip()[:300]}")  # fmt: skip
 
 
+def test_parent_artefacts(tmp: Path):
+    """msw_parent_artefacts reads the parent's artefacts by the numbers its keeper approval records bind, in the
+    record format the plane writes (the rules crate's approval-record fixture)."""
+    repo, _, stub = stubbed(tmp)
+    common = repo / ".claude" / "skills" / "msw-new-job" / "common.sh"
+    record = (ROOT / "crates" / "rules" / "tests" / "fixtures" / "approval-record" / "record.md").read_text()
+    for number, body in ((1, "# Analysis\n"), (2, "# Plan\n"), (3, '{"tool": "x"}\n'), (4, "# Stray\n")):
+        (stub / f"artifact-{number}.md").write_text(body)
+    stray = record.replace("plan 21c9", "plan 0000").replace(" 2\n", " 4\n", 1)
+    package = "<!-- mintswarm: plan approval package -->\n" + record[record.index("<!-- mintswarm: bindings") :]
+    comments = [
+        {"user": {"login": "keeper"}, "body": record},
+        {"user": {"login": "someone"}, "body": stray},
+        {"user": {"login": "keeper"}, "body": package.replace(" 2\n", " 4\n", 1)},
+        {"user": {"login": "Keeper"}, "body": record},
+    ]
+    write(stub, "comments.json", [comments])
+    out = tmp / "parent"
+    out.mkdir()
+    done, _ = stub_run(f'source "{common}" && msw_parent_artefacts 50 "{out}"', stub, tmp)
+    files = sorted(path.name for path in out.iterdir())
+    check("msw_parent_artefacts writes each artefact the keeper's approval records bind, by number, once",
+          done.returncode == 0 and files == ["analysis-1.md", "decision-3.json", "plan-2.md"]
+          and (out / "plan-2.md").read_text() == "# Plan\n" and (out / "decision-3.json").read_text() == '{"tool": "x"}\n',
+          f"exit {done.returncode}, files {files}, {done.stdout.strip()[:200]}, {done.stderr.strip()[:300]}")  # fmt: skip
+    write(stub, "comments.json", [[{"user": {"login": "someone"}, "body": record}]])
+    empty = tmp / "empty"
+    empty.mkdir()
+    done, _ = stub_run(f'source "{common}" && msw_parent_artefacts 50 "{empty}"', stub, tmp)
+    check("msw_parent_artefacts ignores a record not by the keeper and prints one line for a parent with none",
+          done.returncode == 0 and not any(empty.iterdir()) and len(done.stdout.strip().splitlines()) == 1,
+          f"exit {done.returncode}, {done.stdout.strip()[:200]}, {done.stderr.strip()[:300]}")  # fmt: skip
+    write(stub, "comments.json", [[]])
+    done, _ = stub_run(f'source "{common}" && msw_parent_artefacts 50 "{empty}"', stub, tmp)
+    check("msw_parent_artefacts hands nothing down from a parent with no comments",
+          done.returncode == 0 and not any(empty.iterdir()) and "no keeper approval record" in done.stdout,
+          f"exit {done.returncode}, {done.stdout.strip()[:200]}, {done.stderr.strip()[:300]}")  # fmt: skip
+
+
 def test_record_approval(tmp: Path):
     repo, job, stub = stubbed(tmp)
     script = repo / ".claude" / "skills" / "msw-record-approval" / "record-approval.sh"
@@ -2458,6 +2500,7 @@ def main() -> int:
             test_post_review,
             test_resolve_threads,
             test_address_records_the_binding,
+            test_parent_artefacts,
             test_record_approval,
             test_record_approval_shadow,
             test_record_approval_facts,
