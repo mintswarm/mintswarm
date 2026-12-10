@@ -416,6 +416,52 @@ string_form!(
     "A load-time value: a string or an action name, or `$param.<name>`."
 );
 
+/// A call site's load-time value as written: a string read as a [`ParamValue`], or any other
+/// value, kept as written so that phase 3 can refuse it at its call path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParamArg {
+    /// A string: `$param.<name>`, or the value itself.
+    Text(ParamValue),
+    /// Any value that is not a string, which phase 3 refuses.
+    Other(serde_json::Value),
+}
+
+impl<'de> Deserialize<'de> for ParamArg {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match serde_json::Value::deserialize(deserializer)? {
+            serde_json::Value::String(text) => ParamValue::parse(&text)
+                .map(ParamArg::Text)
+                .map_err(de::Error::custom),
+            other => Ok(ParamArg::Other(other)),
+        }
+    }
+}
+
+impl Serialize for ParamArg {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            ParamArg::Text(value) => value.serialize(serializer),
+            ParamArg::Other(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl JsonSchema for ParamArg {
+    fn schema_name() -> Cow<'static, str> {
+        "ParamArg".into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "A call site's load-time value as written. Phase 3 refuses any value that is not a string.",
+            "anyOf": [
+                generator.subschema_for::<ParamValue>(),
+                { "not": { "type": "string" } },
+            ],
+        })
+    }
+}
+
 /// `{ provided: <name> }`, optionally with `ref: <call path>:<output>` for `origin_run` and
 /// `previous_run`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]

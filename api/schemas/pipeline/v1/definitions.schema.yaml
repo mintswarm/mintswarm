@@ -243,7 +243,7 @@ $defs:
         description: Its load-time values.
         patternProperties:
           "^[a-z][a-z0-9_]*$":
-            $ref: "#/$defs/ParamValue"
+            $ref: "#/$defs/ParamArg"
         type: object
       rounds:
         description: "Its guard entries, one per restarting call site."
@@ -730,6 +730,12 @@ $defs:
     description: "A pack repository URL, starting with `https://`, `git+https://` or `git+ssh://`."
     pattern: "^(https://|git\\+https://|git\\+ssh://).+$"
     type: string
+  ParamArg:
+    anyOf:
+      - $ref: "#/$defs/ParamValue"
+      - not:
+          type: string
+    description: "A call site's load-time value as written. Phase 3 refuses any value that is not a string."
   ParamDecl:
     description: "A load-time parameter declaration, internally tagged on `type`."
     oneOf:

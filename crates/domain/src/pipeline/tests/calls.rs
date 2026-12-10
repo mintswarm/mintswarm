@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::pipeline::{
     Action, CallSite, Chain, ChainEntry, CustomKind, Duration, DurationUnit, InputBinding,
-    InputDecl, Name, Outcome, OutputDecl, Reset, RoundsEntry, StatusKey, TimeoutStep,
+    InputDecl, Name, Outcome, OutputDecl, ParamArg, Reset, RoundsEntry, StatusKey, TimeoutStep,
 };
 
 fn read<T: DeserializeOwned>(value: Value) -> T {
@@ -219,8 +219,11 @@ fn malformed_positions_refused() {
     refused::<OutputDecl>(json!({ "kind": "plan", "from": "plan" }));
 
     // Call arguments.
-    refused::<CallSite>(json!({ "call": "a", "params": { "n": 3 } }));
-    refused::<CallSite>(json!({ "call": "a", "params": { "n": { "x": "y" } } }));
+    for value in [json!(3), json!({ "x": "y" })] {
+        let site: CallSite = read(json!({ "call": "a", "params": { "n": value.clone() } }));
+        assert_eq!(site.params.get(&name("n")), Some(&ParamArg::Other(value)));
+    }
+    refused::<CallSite>(json!({ "call": "a", "params": { "n": "$bogus" } }));
     refused::<CallSite>(json!({ "call": "a", "with": { "n": ["a:b"] } }));
     refused::<CallSite>(json!({ "call": "a", "with": { "n": true } }));
     refused::<ChainEntry>(json!({ "check_verdict": { "assessment": "assess_plan" } }));

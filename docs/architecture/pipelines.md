@@ -118,7 +118,7 @@ Each reference form is spelled once:
   with: { findings: { ref: review_external:findings, path: findings } }
   ```
 
-- **Call path:** call-site names joined by `/`. In a cross-run ref it is relative, read from the origin pipeline's root: `plan:plan` names the output `plan` of the root call site `plan`, and `implement/write_code:handoff` names the output `handoff` of `write_code` inside the root call site `implement`. The absolute form starts with the pipeline name, as in `implementation/implement/write_code`. `/` separates segments, and only the last `:` comes before the output name.
+- **Call path:** call-site names joined by `/`. In a cross-run ref it is relative, read from the origin pipeline's root: `plan:plan` names the output `plan` of the root call site `plan`, and `implement/write_code:handoff` names the output `handoff` of `write_code` inside the root call site `implement`. The absolute form starts with the pipeline name, as in `implementation/implement/write_code`. `/` separates segments, and only the last `:` comes before the output name. The site names of one call list are unique, so every call path is; a repeated name is the load error `duplicate_call_path`.
 
 - **Pack reference:** `"@<owner>/<pack>/<path>"`, always quoted, because YAML reserves a leading `@`. A pipeline pack name is always exactly two segments, so the third segment starts the path inside the pipeline pack.
 
@@ -340,6 +340,9 @@ A review is a report `format_template`, a line `format_template` with `each`, an
   - A parameter of `type: string` takes only a scalar string.
   - A parameter of `type: action` takes a name that resolves to an action whose outputs include every declared output with its kind.
   - A `$param.<name>` of `type: action` may appear only as a built-in's action-valued argument.
+  - Every call-site value is a string, built-in calls included. A namespace action's `type: action` parameter takes only a literal action name, never a `$param.<name>`.
+- **Undeclared parameters.** A value given for a parameter the called action does not declare, a `$param.<name>` its action does not declare, and any `$param.<name>` in a pipeline are load errors.
+- **Expansion.** After substitution, the loader expands each pipeline into its call-path table: one row per call site of the pipeline's call list and, through each sequence it calls, of that sequence's call list, keyed by absolute call path and holding the called action with its call site's values substituted.
 
 A string parameter: `approve` declares `action`, and each call site names the tracker action it waits on.
 
@@ -1091,7 +1094,7 @@ The checker is planned, with the language:
 - **The phases.** Each phase stops with every error it found, and each error names the file, the entry and the call path:
   1. parse every document against the schema, refusing unknown keys;
   2. resolve imports and names: refuse a reserved word as an entry name or an `as:` name ([Reserved words](#reserved-words)), merge each category into one namespace, match each import to the given packs as [One namespace](#documents-and-names) states (`missing_pack`, `duplicate_pack`, a tag naming another pack, and `imports` in a pack's document refused), and refuse a duplicate name, a missing name, a missing file and a pack's listed document that it does not hold;
-  3. substitute load-time parameters and expand includes, refusing a cycle in the include graph;
+  3. substitute load-time parameters, expand sequence call sites into call paths and refuse a cycle in sequence nesting. Planned with [#1448](https://github.com/mintswarm/mintswarm/issues/1448), it also expands template includes, refusing a cycle in the include graph;
   4. type check bindings against declared kinds, including the frontmatter-typed inputs of built-ins; providers against the closed list; cross-run refs against their candidate origins; calls against the built-in signatures; outcome keys against known outcomes; and a human action's `who` against the pinned `tracker.actions` names. Planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), it also checks:
      - the file position of `format_template`, resolved after parameter substitution ([References](#references)), with each template parsed ([Templates](#templates));
      - each `format_template` binding's `path:` parsed, for its form only ([Values and paths](#values-and-paths));

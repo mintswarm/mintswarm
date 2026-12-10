@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 
 use crate::pipeline::{
     ArtefactRef, CallPath, CallSite, CrossRunRef, Duration, DurationUnit, ExitCode, ExitCodes,
-    FileRef, InputBinding, Interpolated, LocalRef, Name, Outcome, PackRef, ParamRef, ParamValue,
-    PlaceholderRef, Provider, Segment, SequenceInput,
+    FileRef, InputBinding, Interpolated, LocalRef, Name, Outcome, PackRef, ParamArg, ParamRef,
+    ParamValue, PlaceholderRef, Provider, Segment, SequenceInput,
 };
 
 fn read<T: DeserializeOwned>(value: Value) -> T {
@@ -167,7 +167,9 @@ fn param_reference_parses() {
     }));
     assert_eq!(
         site.params.get(&name("assessment")),
-        Some(&ParamValue::Param(ParamRef(name("assessment"))))
+        Some(&ParamArg::Text(ParamValue::Param(ParamRef(name(
+            "assessment"
+        )))))
     );
     let value: ParamValue = read(json!("approve_plan"));
     assert_eq!(value, ParamValue::Value("approve_plan".to_owned()));

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use super::expand::{self, CallTable};
 use super::{EntryRef, LoadContext, LoadError, LoadFailure, LoadInput, SourceFile, parse, resolve};
 use crate::pipeline::action::Action;
 use crate::pipeline::agent::{Agent, CustomKind};
@@ -20,6 +21,8 @@ impl Phase {
     pub const PARSE: Phase = Phase(1);
     /// Phase 2: refuse reserved names, merge the namespace and resolve names, files and imports.
     pub const RESOLVE: Phase = Phase(2);
+    /// Phase 3: check load-time values, refuse sequence-nesting cycles and expand call paths.
+    pub const EXPAND: Phase = Phase(3);
     /// Phase 10: the report, always last.
     pub const REPORT: Phase = Phase(10);
 }
@@ -48,11 +51,12 @@ impl Driver {
         }
     }
 
-    /// The standard driver: phase 1's and phase 2's checks registered.
+    /// The standard driver: the checks of phases 1 to 3 registered.
     pub fn standard() -> Driver {
         let mut driver = Driver::new();
         driver.add_check(Phase::PARSE, Box::new(parse::parse));
         driver.add_check(Phase::RESOLVE, Box::new(resolve::resolve));
+        driver.add_check(Phase::EXPAND, Box::new(expand::expand));
         driver
     }
 
@@ -119,6 +123,8 @@ pub struct Ir {
     pub namespace: Namespace,
     /// Every resolved call, from call sites and from action-valued parameters.
     pub calls: Vec<ResolvedCall>,
+    /// The call-path table, every `$param.<name>` substituted.
+    pub table: CallTable,
 }
 
 impl Ir {
@@ -130,6 +136,7 @@ impl Ir {
             packs: Vec::new(),
             namespace: Namespace::default(),
             calls: Vec::new(),
+            table: CallTable::default(),
         }
     }
 }

@@ -1,5 +1,6 @@
 //! The pipeline loader's front end: the phase driver, phase 1's entry-by-entry parse, phase 2's
-//! reserved names, namespace and resolution, the document set and the reserved-words list.
+//! reserved names, namespace and resolution, phase 3's load-time parameters, sequence-nesting
+//! cycles and call-path table, the document set and the reserved-words list.
 
 #![cfg(test)]
 
@@ -7,13 +8,17 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use mintswarm_domain::pipeline::load::{
-    Check, DocumentSet, Driver, Ir, LoadContext, LoadError, LoadErrorCode, LoadFailure, LoadInput,
-    Origin, PackInput, Phase, SourceFile, Target, document_set, load,
+    Check, DocumentSet, Driver, ExpandedCall, Ir, LoadContext, LoadError, LoadErrorCode,
+    LoadFailure, LoadInput, Origin, PackInput, Phase, SourceFile, Target, cycles, document_set,
+    load,
 };
 use mintswarm_domain::pipeline::reserved::{
     self, BUILTIN_ACTIONS, CONTROL_WORDS, PROVIDERS, Reserved,
 };
-use mintswarm_domain::pipeline::{CallPath, Name, PackWord};
+use mintswarm_domain::pipeline::{
+    ActionImpl, ArtefactRef, CallPath, InputBinding, Interpolated, Name, PackWord, ParamArg,
+    ParamValue, Segment,
+};
 use serde_json::{Value, json};
 
 fn name(text: &str) -> Name {
@@ -84,9 +89,9 @@ type Summary = (String, String, Option<(String, String)>, String);
 /// An expected error, written as a [`Summary`] of string slices.
 type Expected<'a> = (&'a str, &'a str, Option<(&'a str, &'a str)>, &'a str);
 
-/// Each error as a [`Summary`].
+/// Each error as a [`Summary`]; two errors with one summary fail the test.
 fn summary(errors: &[LoadError]) -> BTreeSet<Summary> {
-    errors
+    let summaries: BTreeSet<Summary> = errors
         .iter()
         .map(|error| {
             (
@@ -99,7 +104,13 @@ fn summary(errors: &[LoadError]) -> BTreeSet<Summary> {
                 error.call_path.to_string(),
             )
         })
-        .collect()
+        .collect();
+    assert_eq!(
+        summaries.len(),
+        errors.len(),
+        "an error is reported more than once: {errors:#?}"
+    );
+    summaries
 }
 
 fn expected(items: &[Expected<'_>]) -> BTreeSet<Summary> {
@@ -685,4 +696,415 @@ fn a_pack_no_import_matches_is_ignored_by_phase_2() {
     .expect("the unimported pack is not checked");
     assert!(!ir.namespace.actions.contains_key(&name("push")));
     assert!(ir.namespace.actions.contains_key(&name("own")));
+}
+
+/// A one-document project, `pipelines/a.yaml`, with the agent `g`, `actions` and `pipelines`.
+fn definitions(actions: Value, pipelines: Value) -> DocumentSet {
+    let document = json!({
+        "version": 1,
+        "agents": { "g": {} },
+        "actions": actions,
+        "pipelines": pipelines,
+    });
+    project(vec![("pipelines/a.yaml", document)], &[])
+}
+
+/// A pipeline triggered by a Task, running `calls`.
+fn pipeline(calls: Value) -> Value {
+    json!({ "trigger": trigger(), "calls": calls })
+}
+
+/// An agent action running `g`.
+fn worker() -> Value {
+    json!({ "impl": { "kind": "agent", "agent": "g" } })
+}
+
+/// A human action asking `who` with `prompt`.
+fn human(who: &str, prompt: &str) -> Value {
+    json!({ "impl": { "kind": "human", "who": { "action": who }, "prompt": prompt } })
+}
+
+/// `action` with the load-time parameters `params` declared.
+fn declaring(mut action: Value, params: Value) -> Value {
+    action["params"] = params;
+    action
+}
+
+/// The failure of a load of `actions` and `pipelines`, which must stop in phase 3.
+fn phase_3_failure(actions: Value, pipelines: Value) -> LoadFailure {
+    let failure = fail(definitions(actions, pipelines), vec![]);
+    assert_eq!(failure.phase, Phase::EXPAND, "{failure}");
+    failure
+}
+
+fn path(text: &str) -> CallPath {
+    CallPath::parse(text).unwrap()
+}
+
+const FILE: &str = "pipelines/a.yaml";
+
+#[test]
+fn no_param_reference_remains_after_phase_3() {
+    let string = json!({ "type": "string" });
+    let mut inner = declaring(
+        sequence(json!([
+            { "call": "work", "with": { "subject": "$param.source" } },
+            { "call": "ask", "params": { "who": "approve_plan", "topic": "$param.topic" } },
+            { "call": "work", "as": "composer", "with": { "text": { "template": "About {$param.topic}" } } },
+        ])),
+        json!({ "source": string, "topic": string }),
+    );
+    inner["after"] = json!([{ "call": "assign", "params": { "reason": "$param.topic" } }]);
+    let actions = json!({
+        "work": worker(),
+        "ask": declaring(
+            human("$param.who", "Look at {$param.topic} now"),
+            json!({ "who": string, "topic": string }),
+        ),
+        "inner": inner,
+    });
+    let pipelines = json!({
+        "p": pipeline(json!([
+            { "call": "inner", "params": { "source": "first:out", "topic": "plans" } },
+        ])),
+    });
+    let ir = run(definitions(actions, pipelines), vec![]).unwrap_or_else(|f| panic!("{f}"));
+    let table = format!("{:?}", ir.table);
+    assert!(!table.contains("ParamRef("), "{table}");
+    assert!(!table.contains("$param."), "{table}");
+    let rows: Vec<String> = ir.table.rows.keys().map(ToString::to_string).collect();
+    assert_eq!(
+        rows,
+        ["p/inner", "p/inner/ask", "p/inner/composer", "p/inner/work"]
+    );
+    let ask = ir.table.rows[&path("p/inner/ask")].action.as_ref().unwrap();
+    let ActionImpl::Human { who, prompt } = &ask.impl_ else {
+        panic!("`ask` is a human action");
+    };
+    assert_eq!(who.action, ParamValue::Value("approve_plan".to_owned()));
+    assert_eq!(
+        prompt,
+        &Interpolated(vec![Segment::Text("Look at plans now".to_owned())])
+    );
+    let work = &ir.table.rows[&path("p/inner/work")];
+    assert_eq!(
+        work.site.with[&name("subject")],
+        InputBinding::Artefact(ArtefactRef::parse("first:out").unwrap())
+    );
+    let composer = &ir.table.rows[&path("p/inner/composer")];
+    assert_eq!(
+        composer.site.with[&name("text")],
+        InputBinding::Template(Interpolated(vec![Segment::Text("About plans".to_owned())]))
+    );
+}
+
+#[test]
+fn a_wrong_form_or_missing_parameter_fails_phase_3_naming_the_call_path() {
+    let actions = json!({
+        "w": declaring(worker(), json!({ "topic": { "type": "string" } })),
+        "seq": sequence(json!([{ "call": "w" }])),
+    });
+    let pipelines = json!({
+        "p": pipeline(json!([
+            { "call": "w", "params": { "topic": { "x": "y" } } },
+            { "call": "seq" },
+        ])),
+    });
+    let failure = phase_3_failure(actions, pipelines);
+    assert_eq!(
+        summary(&failure.errors),
+        expected(&[
+            ("param_form", FILE, Some(("pipeline", "p")), "p/w"),
+            ("missing_param", FILE, Some(("action", "seq")), "seq/w"),
+        ])
+    );
+}
+
+#[test]
+fn a_sequence_nesting_cycle_fails_phase_3_listing_its_call_paths() {
+    let actions = json!({ "a": sequence(json!([{ "call": "a", "as": "again" }])) });
+    let pipelines = json!({ "p": pipeline(json!([{ "call": "a" }])) });
+    let failure = phase_3_failure(actions, pipelines);
+    assert_eq!(
+        summary(&failure.errors),
+        expected(&[("sequence_cycle", FILE, Some(("action", "a")), "a/again")])
+    );
+    assert_eq!(
+        failure.errors[0].related,
+        vec![(SourceFile::project(FILE), path("a/again"))]
+    );
+
+    let actions = json!({
+        "a": sequence(json!([{ "call": "b", "as": "to_b" }])),
+        "b": sequence(json!([{ "call": "a", "as": "to_a" }])),
+    });
+    let failure = phase_3_failure(actions, json!({}));
+    assert_eq!(
+        summary(&failure.errors),
+        expected(&[("sequence_cycle", FILE, Some(("action", "a")), "a/to_b/to_a")])
+    );
+    let error = &failure.errors[0];
+    assert_eq!(
+        error.related,
+        vec![
+            (SourceFile::project(FILE), path("a/to_b")),
+            (SourceFile::project(FILE), path("a/to_b/to_a")),
+        ]
+    );
+    assert!(error.message.contains("a/to_b, a/to_b/to_a"), "{error}");
+}
+
+#[test]
+fn an_action_called_from_two_sites_has_two_call_paths() {
+    let actions = json!({ "w": worker(), "s": sequence(json!([{ "call": "w" }])) });
+    let pipelines = json!({
+        "p": pipeline(json!([
+            { "call": "s", "as": "first" },
+            { "call": "s", "as": "second" },
+        ])),
+    });
+    let ir = run(definitions(actions, pipelines), vec![]).unwrap_or_else(|f| panic!("{f}"));
+    let rows: Vec<String> = ir.table.rows.keys().map(ToString::to_string).collect();
+    assert_eq!(rows, ["p/first", "p/first/w", "p/second", "p/second/w"]);
+    for (key, row) in &ir.table.rows {
+        assert_eq!(&row.path, key);
+    }
+    assert_eq!(
+        ir.table.rows[&path("p/second/w")].entry.name,
+        "s",
+        "the site is written in `s`"
+    );
+}
+
+#[test]
+fn two_sites_of_one_name_fail_phase_3() {
+    let actions = json!({
+        "w": worker(),
+        "s": sequence(json!([{ "call": "w" }, { "call": "w", "as": "x" }, { "call": "w" }])),
+    });
+    let pipelines = json!({ "p": pipeline(json!([{ "call": "w" }, { "call": "w" }])) });
+    let failure = phase_3_failure(actions, pipelines);
+    assert_eq!(
+        summary(&failure.errors),
+        expected(&[
+            ("duplicate_call_path", FILE, Some(("pipeline", "p")), "p/w"),
+            ("duplicate_call_path", FILE, Some(("action", "s")), "s/w"),
+        ])
+    );
+}
+
+#[test]
+fn a_value_for_an_undeclared_parameter_fails_phase_3() {
+    let actions = json!({ "w": worker() });
+    let pipelines = json!({
+        "p": pipeline(json!([{ "call": "w", "params": { "nope": "x" } }])),
+    });
+    let failure = phase_3_failure(actions, pipelines);
+    assert_eq!(
+        summary(&failure.errors),
+        expected(&[("unknown_param", FILE, Some(("pipeline", "p")), "p/w")])
+    );
+}
+
+#[test]
+fn an_undeclared_param_reference_fails_phase_3() {
+    let actions = json!({
+        "w": worker(),
+        "s": sequence(json!([{ "call": "w", "with": { "i": "$param.missing" } }])),
+    });
+    let pipelines = json!({
+        "p": pipeline(json!([{ "call": "assign", "params": { "reason": "$param.x" } }])),
+    });
+    let failure = phase_3_failure(actions, pipelines);
+    assert_eq!(
+        summary(&failure.errors),
+        expected(&[
+            ("unknown_param", FILE, Some(("action", "s")), "s/w"),
+            ("unknown_param", FILE, Some(("pipeline", "p")), "p/assign"),
+        ])
+    );
+}
+
+#[test]
+fn a_non_string_value_at_a_built_in_call_fails_phase_3() {
+    let pipelines = json!({
+        "p": pipeline(json!([{ "call": "assign", "params": { "reason": { "x": "y" } } }])),
+    });
+    let failure = phase_3_failure(json!({}), pipelines);
+    assert_eq!(
+        summary(&failure.errors),
+        expected(&[("param_form", FILE, Some(("pipeline", "p")), "p/assign")])
+    );
+}
+
+#[test]
+fn a_param_in_an_action_valued_position_outside_a_built_in_argument_fails_phase_3() {
+    let step = json!({ "step": { "type": "action", "outputs": {} } });
+    let fine = declaring(
+        sequence(json!([{ "call": "check_verdict", "params": { "assessment": "$param.step" } }])),
+        step.clone(),
+    );
+    let actions = json!({
+        "w": worker(),
+        "holder": declaring(sequence(json!([])), step.clone()),
+        "asks": declaring(human("$param.step", "Look"), step.clone()),
+        "binds": declaring(
+            sequence(json!([{ "call": "w", "with": { "i": "$param.step" } }])),
+            step.clone(),
+        ),
+        "prompts": declaring(human("approve_plan", "Look at {$param.step}"), step.clone()),
+        "passes": declaring(
+            sequence(json!([{ "call": "holder", "params": { "step": "$param.step" } }])),
+            step.clone(),
+        ),
+        "strings": declaring(
+            sequence(json!([{ "call": "holder", "params": { "step": "$param.name" } }])),
+            json!({ "name": { "type": "string" } }),
+        ),
+        "fine": fine.clone(),
+    });
+    let failure = phase_3_failure(actions, json!({}));
+    assert_eq!(
+        summary(&failure.errors),
+        expected(&[
+            ("param_form", FILE, Some(("action", "asks")), ""),
+            ("param_form", FILE, Some(("action", "binds")), "binds/w"),
+            ("param_form", FILE, Some(("action", "prompts")), ""),
+            (
+                "param_form",
+                FILE,
+                Some(("action", "passes")),
+                "passes/holder"
+            ),
+            (
+                "param_form",
+                FILE,
+                Some(("action", "strings")),
+                "strings/holder"
+            ),
+        ])
+    );
+
+    let actions = json!({ "w": worker(), "fine": fine });
+    let pipelines = json!({
+        "p": pipeline(json!([{ "call": "fine", "params": { "step": "w" } }])),
+    });
+    let ir = run(definitions(actions, pipelines), vec![]).unwrap_or_else(|f| panic!("{f}"));
+    let verdict = &ir.table.rows[&path("p/fine/check_verdict")];
+    assert_eq!(verdict.target, Target::Builtin);
+    assert_eq!(
+        verdict.site.params[&name("assessment")],
+        ParamArg::Text(ParamValue::Value("w".to_owned()))
+    );
+}
+
+#[test]
+fn a_substituted_with_value_that_does_not_parse_fails_phase_3() {
+    let actions = json!({
+        "w": worker(),
+        "s": declaring(
+            sequence(json!([{ "call": "w", "with": { "i": "$param.source" } }])),
+            json!({ "source": { "type": "string" } }),
+        ),
+    });
+    let pipelines = json!({
+        "p": pipeline(json!([{ "call": "s", "params": { "source": "not a binding" } }])),
+    });
+    let failure = phase_3_failure(actions, pipelines);
+    assert_eq!(
+        summary(&failure.errors),
+        expected(&[("param_form", FILE, Some(("action", "s")), "p/s/w")])
+    );
+}
+
+#[test]
+fn cycles_finds_one_witness_per_component() {
+    let edges = |node: &u32| -> Vec<(&str, u32)> {
+        match node {
+            1 => vec![("self", 1)],
+            2 => vec![("two_three", 3)],
+            3 => vec![("three_two", 2), ("three_four", 4)],
+            4 => vec![("four_five", 5)],
+            5 => vec![("outside", 99)],
+            _ => vec![],
+        }
+    };
+    assert_eq!(
+        cycles(1..=6, edges),
+        vec![vec![(1, "self")], vec![(2, "two_three"), (3, "three_two")],]
+    );
+
+    const LENGTH: u32 = 10_000;
+    let chain = |node: &u32| vec![((), node + 1)];
+    assert!(cycles(0..LENGTH, chain).is_empty());
+    let ring = |node: &u32| vec![((), (node + 1) % LENGTH)];
+    let found = cycles(0..LENGTH, ring);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].len(), LENGTH as usize);
+    assert_eq!(found[0][0].0, 0);
+}
+
+#[test]
+fn chain_calls_are_held_substituted_or_cut() {
+    let string = json!({ "type": "string" });
+    let mut s = declaring(sequence(json!([{ "call": "w" }])), json!({ "who": string }));
+    s["after"] = json!([{ "call": "ask", "params": { "who": "$param.who" } }]);
+    let mut w = worker();
+    w["after"] = json!([{ "call": "s", "params": { "who": "approve_plan" } }]);
+    let actions = json!({
+        "w": w,
+        "s": s,
+        "ask": declaring(human("$param.who", "Look"), json!({ "who": string })),
+    });
+    let limited = json!({
+        "issue": { "type": "Task" },
+        "limit": {
+            "per": "pr",
+            "group": "g",
+            "max": 1,
+            "exceeded": [{ "call": "ask", "params": { "who": "escalation" } }],
+        },
+    });
+    let pipelines = json!({
+        "p": {
+            "trigger": limited,
+            "calls": [{ "call": "s", "params": { "who": "approve_design" } }],
+        },
+    });
+    let ir = run(definitions(actions, pipelines), vec![]).unwrap_or_else(|f| panic!("{f}"));
+    let who_of = |call: &ExpandedCall| match &call.action {
+        Some(action) => match &action.impl_ {
+            ActionImpl::Human { who, .. } => who.action.clone(),
+            other => panic!("`{}` is a human action: {other:?}", call.path),
+        },
+        None => panic!("`{}` holds an instance", call.path),
+    };
+
+    // An action's `after` chain calling a namespace action: held, substituted.
+    let row = &ir.table.rows[&path("p/s")];
+    assert_eq!(row.held.len(), 1, "{:?}", row.held);
+    assert_eq!(row.held[0].path, path("p/s/ask"));
+    assert_eq!(row.held[0].entry.name, "s");
+    assert_eq!(
+        who_of(&row.held[0]),
+        ParamValue::Value("approve_design".to_owned())
+    );
+
+    // A chain calling back into the enclosing `s`: held, cut.
+    let inner = &ir.table.rows[&path("p/s/w")];
+    assert_eq!(inner.held.len(), 1, "{:?}", inner.held);
+    assert_eq!(inner.held[0].path, path("p/s/w/s"));
+    assert!(matches!(inner.held[0].target, Target::Defined(_)));
+    assert_eq!(inner.held[0].action, None);
+    assert!(inner.held[0].held.is_empty());
+
+    // The trigger's `limit.exceeded` chain: held under the pipeline.
+    let exceeded = &ir.table.held[&name("p")];
+    assert_eq!(exceeded.len(), 1, "{exceeded:?}");
+    assert_eq!(exceeded[0].path, path("p/ask"));
+    assert_eq!(
+        who_of(&exceeded[0]),
+        ParamValue::Value("escalation".to_owned())
+    );
+    assert_eq!(ir.table.held.len(), 1);
 }
