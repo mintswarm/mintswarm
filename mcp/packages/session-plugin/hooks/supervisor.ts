@@ -64,7 +64,7 @@ export interface SupervisorOptions {
   readonly interactive: boolean;
   /** The session's checkout root, whose runner daemon the listener reads. */
   readonly root: string;
-  /** The listener bundle, `<repository root>/build/mcp/session-plugin/listener.mjs`. */
+  /** The listener bundle, `build/mcp/session-plugin/listener.mjs` under the plugin or checkout root. */
   readonly listener: string;
   /** The plane's watch URL. */
   readonly plane: string;

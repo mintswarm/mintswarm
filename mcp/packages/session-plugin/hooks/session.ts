@@ -28,8 +28,21 @@ import { Supervisor } from "./supervisor";
 /** The plane's watch URL when no option and no manifest default can be read. */
 export const DEFAULT_PLANE = "http://127.0.0.1:8788";
 
-/** The listener bundle, under the session's repository root. */
+/** The listener bundle, under the plugin's root or the session's repository root. */
 export const LISTENER = "build/mcp/session-plugin/listener.mjs";
+
+/**
+ * The listener bundle: the one under the plugin's root when it is there, as in the plugin
+ * archive, and otherwise the one under the session's repository root, as in a mintswarm checkout.
+ */
+export async function listenerPath(
+  pluginRoot: string,
+  root: string,
+  exists: (path: string) => Promise<boolean>,
+): Promise<string> {
+  const own = `${pluginRoot}/${LISTENER}`;
+  return (await exists(own)) ? own : `${root}/${LISTENER}`;
+}
 
 // Module scope outlives `/clear` and `/branch`, which reset `$.state`: it holds the session's
 // supervisor, and with it the key the session last used.
@@ -163,12 +176,13 @@ async function start($: Engine, e: StartEvent): Promise<void> {
     $.plugin.name,
     manifest,
   );
+  const host = hostOf($);
   const current = new Supervisor({
-    host: hostOf($),
+    host,
     session,
     interactive: e.isInteractive === true,
     root,
-    listener: `${root}/${LISTENER}`,
+    listener: await listenerPath($.plugin.root, root, (path) => host.exists(path)),
     plane,
     env: await orNothing(() => $.env.get("MSW_SESSION_EVENTS")),
   });
