@@ -25,6 +25,7 @@ The release [`v0.1.0-rc.1`](https://github.com/mintswarm/mintswarm/releases/tag/
 | `mintswarm-glossary-<target>.tar.xz` | `mintswarm-glossary`, the glossary checker |
 | `mintswarm-tenets-<target>.tar.xz` | `mintswarm-tenets`, the tenet pack checker |
 | `mintswarm-tooling.tar.xz` | the session tooling: `tree/`, the files to copy into your repository, with `LICENSE.md` and the model pins `bge-small-en-v1.5.tsv` beside it |
+| `mintswarm-session-plugin.tar.xz` | the session plugin: `mintswarm-session/`, the plugin with its built bundles, a `.claude-plugin/marketplace.json` that names it, and `LICENSE.md`. Published from the first pre-release after `v0.1.0-rc.1`, which does not have it |
 | `sha256.sum`, `source.tar.gz`, `dist-manifest.json` | the combined checksums of the binary archives and the source, the source, and the release's manifest |
 
 `<target>` is `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`. Every archive has its own `<archive>.sha256` beside it. Each binary archive unpacks into one directory, `<package>-<target>/`, holding its binaries, a `README.md` and `LICENSE.md`. The tooling archive has no top-level directory.
@@ -39,10 +40,10 @@ The release [`v0.1.0-rc.1`](https://github.com/mintswarm/mintswarm/releases/tag/
 
 **What runs where:**
 
-- **On your host:** the binaries, from a version directory on `PATH`, and Claude Code, which runs the session.
+- **On your host:** the binaries, from a version directory on `PATH`, Claude Code, which runs the session, and the session plugin, installed from the plugin archive (section 7).
 - **In your repository:** the tooling, committed like any other file, and your own config, project setup file, glossary, gate setup action and `.claude/settings.json`, which no release ships.
 - **On GitHub Actions:** the two workflows, which produce the checks the keeper requires before it merges.
-- **Behind your tunnel:** `mintswarm-server serve`, which receives the keeper App's webhook into a local Postgres (section 7).
+- **Behind your tunnel:** `mintswarm-server serve`, your minimal control plane (section 7): the webhook receiver, which takes the keeper App's webhook into a local Postgres, the watch the session plugin reads, and the development runner, which hands your runner its project facts and mints its tokens.
 
 Set these once in the shell you install from; the later commands use them:
 
@@ -294,7 +295,7 @@ Make every commit on a `mintswarm/*` branch the bee's, then check that a bee tok
 **Not now:**
 
 - The keeper's webhook URL and secret are set in section 7, once the tunnel exists.
-- No envoy App is created: the envoy's only use here would be the memory store, whose tools wait on the session plugin (section 8).
+- No envoy App is created: the development runner of section 7 mints the runner's tokens as the bee, for the code repository and the memory store.
 
 ## 5. Project setup, config and gates
 
@@ -584,7 +585,7 @@ The `whitespace` gate needs python3, git and yq, which GitHub's `ubuntu-latest` 
 
 ## 7. Events
 
-**Waiting on the session plugin.** The steps below receive the keeper App's webhook into a local watch log. Events reach the session only once the children of [#1293](https://github.com/mintswarm/mintswarm/issues/1293) land: the session plugin's MCP, its events module and its support for any repository with a project setup file. Until then `serve` stores the events but no session reads them, and the session runs the session procedure's polling steps, such as step 14's poll for approvals. You can set this up now, or skip to section 8 and come back.
+One `mintswarm-server serve` is your minimal control plane. It is the webhook receiver, which stores the keeper App's webhook in a local watch log; the watch, which the session plugin reads to bring those events into the session; and the development runner, which hands the runner its project facts and mints its tokens as the bee. The steps below set up `serve`, join the runner to it, and install the session plugin.
 
 ### Postgres
 
@@ -617,7 +618,7 @@ printf '%s' "$secret" | .mintswarm/dogfood/github/key-store.sh put mintswarm-web
 
 ### The settings
 
-Write `~/.config/mintswarm/acme/widgets/serve.yaml`, with a loopback `listen`, the database and one project with the same values as your project setup file:
+Write `~/.config/mintswarm/acme/widgets/serve.yaml`, with a loopback `listen`, the database, one project with the same values as your project setup file and the bee's installation, and the development runner for that project:
 
 ```yaml
 listen: 127.0.0.1:8080
@@ -625,18 +626,25 @@ database:
   url: postgres://mintswarm@127.0.0.1:5432/mintswarm
 projects:
   - project_id: widgets
+    installations:
+      - { installation_id: 12345678, account: acme, role: bee }
     repositories:
-      - { repo_key: acme--widgets, repo: acme/widgets, work_branch: main }
+      - { repo_key: acme--widgets, repo: acme/widgets, work_branch: main, installation_id: 12345678 }
     trackers:
       - { tracker_key: acme--widgets, repo: acme/widgets, mapping: default }
     locations:
       definitions: { repo: acme/widgets, ref: main, path: .mintswarm }
       settings:    { repo: acme/widgets, ref: main, path: .mintswarm }
-    memories: { backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }
+    memories: { backend: github-branch, repo: acme/widgets, branch: mintswarm-memories, installation_id: 12345678 }
     decision_tracker: acme--widgets
+development_runner:
+  listen: 127.0.0.1:7443
+  project_id: widgets
 ```
 
-`serve` refuses a `listen` or `--watch-listen` that is not loopback. The database password comes from `MINTSWARM_DATABASE_PASSWORD_FILE` in the unit below, so it is not in the file. [The settings](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/crates/server/README.md#the-settings) in `crates/server/README.md` lists every key.
+Replace `12345678` with the bee's installation id: in the organisation's settings, GitHub Apps, the bee's **Configure** page, whose URL ends in `/installations/<id>`. `serve` mints bee tokens from that installation for the code repository and the memory store, with the bee's App config from `MSW_APP_CONFIG` in the unit below.
+
+`serve` refuses a `listen`, `--watch-listen` or `development_runner.listen` that is not loopback. The database password comes from `MINTSWARM_DATABASE_PASSWORD_FILE` in the unit below, so it is not in the file. [The settings](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/crates/server/README.md#the-settings) in `crates/server/README.md` lists every key.
 
 ### The systemd user unit
 
@@ -688,6 +696,50 @@ GitHub must reach `listen` over HTTPS. Point your own tunnel at it, such as `ngr
 
 GitHub sends a `ping` at once; the App's **Advanced**, **Recent Deliveries** shows it answered `202`. The bee keeps no webhook.
 
+### The runner directory
+
+The session runs its runner daemon in `build/runner` of your main checkout, joined to the development runner. Join it, then set its plane:
+
+```sh
+cd ~/src/widgets
+mintswarm-runner --work-dir build/runner join
+```
+
+In `build/runner/runner.yaml`, set:
+
+```yaml
+plane_address: http://127.0.0.1:7443
+```
+
+### The session plugin
+
+The session plugin brings the watch's events into the session and runs the session MCP, which starts and stops the runner daemon. Its archive needs a tag after `v0.1.0-rc.1`, which has none, and it must be the same tag as the binaries in `MSW_BIN_DIR`. Download and check it, then unpack it beside the binaries:
+
+```sh
+cd ~/.cache/mintswarm/$VERSION
+base=https://github.com/mintswarm/mintswarm/releases/download/$VERSION
+curl -fsSLO "$base/mintswarm-session-plugin.tar.xz" && curl -fsSLO "$base/mintswarm-session-plugin.tar.xz.sha256"
+sha256sum -c mintswarm-session-plugin.tar.xz.sha256
+mkdir -p "$MSW_BIN_DIR/plugin" && tar -xJf mintswarm-session-plugin.tar.xz -C "$MSW_BIN_DIR/plugin"
+```
+
+Add the unpacked directory as a marketplace, then install the plugin at local scope in your main checkout:
+
+```sh
+claude plugin marketplace add "$MSW_BIN_DIR/plugin"
+cd ~/src/widgets
+claude plugin install mintswarm-session@mintswarm --scope local
+```
+
+- **`plane_watch_url`** is the plugin's one option: the watch it reads. Set it in the plugin's options in `/plugin`, which stores it under `pluginConfigs`. Its default, `http://127.0.0.1:8788`, already matches the unit's `--watch-listen`.
+- **The job MCP.** The per-job agents (section 8) run the job MCP from `build/mcp/job-mcp/` of your main checkout. Link it to the plugin's bundle:
+
+  ```sh
+  mkdir -p build/mcp && ln -sfn "$MSW_BIN_DIR/plugin/mintswarm-session/build/mcp/job-mcp" build/mcp/job-mcp
+  ```
+
+- **The runner.** The session MCP starts `$MSW_BIN_DIR/mintswarm-runner`, so start `claude` from a shell that sourced the environment file.
+
 ## 8. Running the session
 
 Start Claude Code in your main checkout, on the work branch, from a shell that sourced the environment file:
@@ -719,7 +771,13 @@ The session follows the session procedure, "Session procedure" in `.mintswarm/do
 | the repository setting that deletes head branches (`CONTRIBUTING.md`) | the same setting on your repository (section 4) |
 | `crates/server/README.md`, `crates/runner/src/tool/field.rs`, `crates/rules/src/render/decision.rs`, `docs/architecture/metrics.md`, `docs/architecture/tracker-corpus.md` | not in your tree: read them at `https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/<path>` |
 
-The procedure's mints, comments and other server calls run `runner-at-base.sh --server --head origin/main …` with `--repo acme/widgets`. The memory tools and per-job agents (`tool job-agent`) need the session plugin's bundles, which no release ships until [#1539](https://github.com/mintswarm/mintswarm/issues/1539) lands; until then the session dispatches the plain `msw-<stage>` agents and keeps no memories.
+The procedure's mints, comments and other server calls run `runner-at-base.sh --server --head origin/main …` with `--repo acme/widgets`. The memory tools work once the session MCP's `runner_start` has run. Each stage is bound with
+
+```sh
+bash .mintswarm/dogfood/runner-at-base.sh --head origin/main --work-dir build/runner job-agent --worktree . --job <job id> --stage <stage>
+```
+
+and then `msw-job-<job id>--<stage>` is dispatched.
 
 The stage sources are mintswarm's, and some of their text speaks of its Rust stack. Your `AGENTS.md`, `CONTRIBUTING.md` and config steer the stages towards your own; adapting the stage text itself is yours to do, and an upgrade overwrites it (section 9).
 
@@ -730,5 +788,12 @@ Install a new tag's binaries and tooling together, never one without the other: 
 1. **Binaries.** Download and check the new tag's archives as in section 3, and unpack them into a new version directory, `~/.local/lib/mintswarm/<new tag>`. Move `MSW_BIN_DIR` and `PATH` in the environment file, and the `ExecStart` path of the systemd unit, to it; then `systemctl --user daemon-reload` and `systemctl --user restart mintswarm-serve`. Keep the old directory until the upgrade has landed, to go back to.
 2. **Tooling, in one PR.** On a topic branch, unpack the same tag's tooling and copy its `tree/.` over your checkout, then render the agents again with `mintswarm-runner tool render-agents --worktree .`. Review the diff: it overwrites any local edit you made to the shipped files, such as stage text you adapted. Merge the PR before the session runs on the new binaries.
 3. **The model.** Compare the new tooling's `bge-small-en-v1.5.tsv` with the old; fetch again only when it changed.
+4. **Plugin.** Move the plugin to the new tag's archive:
+   1. run `claude plugin marketplace remove mintswarm`;
+   2. download and check the new tag's plugin archive as in section 7, and unpack it into the new `$MSW_BIN_DIR/plugin`;
+   3. run `claude plugin marketplace add "$MSW_BIN_DIR/plugin"`;
+   4. in your main checkout, run `claude plugin install mintswarm-session@mintswarm --scope local`;
+   5. relink `build/mcp/job-mcp` to the new plugin's bundle, as in section 7;
+   6. restart the session.
 
 Your own files are never in the tooling, so an upgrade never overwrites them: the gate setup action, `.gitignore`, `.mintswarm/config.yaml`, the project setup file, the glossary, `.claude/settings.json` and `.github/CODEOWNERS`. After the copy, check that `.claude/settings.json` still lists every skill the new tooling has; regenerate it as in section 3 when a skill was added.
