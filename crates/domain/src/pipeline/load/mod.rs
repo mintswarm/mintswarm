@@ -7,9 +7,14 @@
 //! the phases in number order, the report phase last, and stops after the first phase that found
 //! errors. Phase 1 deserialises each document entry by entry; phase 2 refuses reserved names,
 //! merges the project and its imported packs into one namespace per category, and resolves calls,
-//! agents, file references and imports.
+//! agents, file references and imports; phase 3 checks every call site's load-time values,
+//! refuses a cycle in sequence nesting, and expands each pipeline into the call-path table
+//! ([`CallTable`]), every `$param.<name>` substituted.
 
 mod driver;
+mod expand;
+mod graph;
+mod params;
 mod parse;
 mod resolve;
 
@@ -20,6 +25,8 @@ use serde_json::Value;
 pub use driver::{
     Check, Defined, Driver, GivenPack, Ir, Namespace, ParsedDocument, Phase, ResolvedCall, Target,
 };
+pub use expand::{CallTable, ExpandedCall};
+pub use graph::cycles;
 
 use super::document::{PackName, PackWord, SemVer};
 use super::refs::CallPath;
@@ -144,6 +151,17 @@ pub enum LoadErrorCode {
     TagMismatch,
     /// An `imports` entry inside a pipeline pack's document.
     PackImport,
+    /// A declared load-time parameter a call site does not give.
+    MissingParam,
+    /// A value for a parameter the called action does not declare, or a `$param.<name>` its
+    /// holder does not declare.
+    UnknownParam,
+    /// A load-time value, or a `$param.<name>`, of a form its position refuses.
+    ParamForm,
+    /// Two call sites of one call list with the same name.
+    DuplicateCallPath,
+    /// A sequence that calls itself, directly or through other sequences.
+    SequenceCycle,
 }
 
 impl LoadErrorCode {
@@ -162,6 +180,11 @@ impl LoadErrorCode {
             LoadErrorCode::DuplicatePack => "duplicate_pack",
             LoadErrorCode::TagMismatch => "tag_mismatch",
             LoadErrorCode::PackImport => "pack_import",
+            LoadErrorCode::MissingParam => "missing_param",
+            LoadErrorCode::UnknownParam => "unknown_param",
+            LoadErrorCode::ParamForm => "param_form",
+            LoadErrorCode::DuplicateCallPath => "duplicate_call_path",
+            LoadErrorCode::SequenceCycle => "sequence_cycle",
         }
     }
 }
