@@ -133,7 +133,7 @@ export function createServer(options: ServerOptions): SessionServer {
   return { mcp: serve((name, raw) => callTool(options, runner, name, raw)), runner };
 }
 
-/** The server where the guard failed: it lists the tools, and every call answers `line`. */
+/** The server that cannot start the runner: it lists the tools, and every call answers `line`. */
 export function createRefusingServer(line: string): McpServer {
   return serve(() => Promise.resolve(failedResult(line)));
 }

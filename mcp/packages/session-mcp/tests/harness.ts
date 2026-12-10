@@ -61,6 +61,12 @@ export interface FakeOptions {
   readonly hangStatus?: boolean;
 }
 
+/** How a tree is laid out, and how its fake runner behaves. */
+export interface TreeOptions extends FakeOptions {
+  /** Puts the fake at `<root>/bin/mintswarm-runner`, for `MSW_BIN_DIR`, instead of the checkout's. */
+  readonly binDir?: boolean;
+}
+
 /** One start of the fake runner, as it recorded it. */
 export interface FakeStart {
   readonly pid: number;
@@ -75,7 +81,7 @@ export interface FakeCall {
   readonly step: string | null;
 }
 
-/** A temporary checkout with the fake runner as its built binary. */
+/** A temporary directory with the fake runner as its built binary. */
 export interface Tree {
   readonly root: string;
   readonly binary: string;
@@ -117,19 +123,19 @@ export function writeBinary(tree: Tree, options: FakeOptions): void {
 }
 
 /**
- * Makes a temporary main working tree: a `.git` directory, a `project-setup.yaml`, and the fake
- * runner as `build/target/debug/mintswarm-runner`. Its root is short, so the socket path fits.
+ * Makes a temporary directory with the fake runner as its built binary: the checkout's
+ * `build/target/debug/mintswarm-runner`, or `bin/mintswarm-runner` with `binDir`. It has no
+ * `.git` and no setup file. Its root is short, so the socket path fits.
  */
-export async function makeTree(options: FakeOptions = {}): Promise<Tree> {
+export async function makeTree(options: TreeOptions = {}): Promise<Tree> {
   const root = await mkdtemp(join(tmpdir(), "msw-sm-"));
-  mkdirSync(join(root, ".git"));
-  mkdirSync(join(root, ".mintswarm", "dogfood"), { recursive: true });
-  writeFileSync(join(root, ".mintswarm", "dogfood", "project-setup.yaml"), "work_branch: master\n");
-  mkdirSync(join(root, "build", "target", "debug"), { recursive: true });
+  const binDir =
+    options.binDir === true ? join(root, "bin") : join(root, "build", "target", "debug");
+  mkdirSync(binDir, { recursive: true });
   const runnerDir = join(root, "build", "runner");
   const tree: Tree = {
     root,
-    binary: join(root, "build", "target", "debug", "mintswarm-runner"),
+    binary: join(binDir, "mintswarm-runner"),
     runnerDir,
     socket: join(runnerDir, "run", "tools.sock"),
     state: join(root, "fake-state"),
@@ -276,9 +282,22 @@ export interface SpawnedBundle {
   call(name: string, args?: Record<string, unknown>): Promise<ToolAnswer>;
 }
 
-/** Spawns the bundle with `cwd`, and completes its `initialize`. */
-export async function spawnBundle(cwd: string): Promise<SpawnedBundle> {
-  const child = spawn(process.execPath, [BUNDLE], { cwd, stdio: ["pipe", "pipe", "inherit"] });
+/**
+ * Spawns the bundle with `cwd`, and completes its `initialize`. Its environment is the test's,
+ * without `MSW_BIN_DIR` unless `env` sets it, and then `env`; `args` follow the bundle's path.
+ */
+export async function spawnBundle(
+  cwd: string,
+  env: Readonly<Record<string, string>> = {},
+  args: readonly string[] = [],
+): Promise<SpawnedBundle> {
+  const inherited: NodeJS.ProcessEnv = { ...process.env };
+  delete inherited["MSW_BIN_DIR"];
+  const child = spawn(process.execPath, [BUNDLE, ...args], {
+    cwd,
+    env: { ...inherited, ...env },
+    stdio: ["pipe", "pipe", "inherit"],
+  });
   const exited = new Promise<number | string | null>((resolve) => {
     child.once("exit", (code, signal) => {
       resolve(code ?? signal);
