@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer};
 
 use super::FormError;
 use super::action::{OutcomeMap, StatusMap};
-use super::refs::{InputBinding, ParamValue};
+use super::refs::{InputBinding, ParamArg};
 use super::reserved::CONTROL_WORDS;
 use super::scalar::{Duration, NOT_NAMES, Name, Outcome};
 
@@ -31,7 +31,7 @@ pub struct CallSite {
     pub with: BTreeMap<Name, InputBinding>,
     /// Its load-time values.
     #[serde(default)]
-    pub params: BTreeMap<Name, ParamValue>,
+    pub params: BTreeMap<Name, ParamArg>,
     /// Its outcome map, which overrides the action's entry by entry.
     #[serde(default)]
     pub outcome: OutcomeMap,
@@ -85,7 +85,7 @@ struct EntryFields {
     #[serde(default)]
     with: Option<BTreeMap<Name, InputBinding>>,
     #[serde(default)]
-    params: Option<BTreeMap<Name, ParamValue>>,
+    params: Option<BTreeMap<Name, ParamArg>>,
     #[serde(default)]
     outcome: Option<OutcomeMap>,
     #[serde(default)]

@@ -5,11 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::driver::{Defined, Ir, Namespace, ParsedDocument, ResolvedCall, Target};
 use super::{EntryCategory, EntryRef, LoadContext, LoadError, LoadErrorCode, SourceFile};
-use crate::pipeline::action::{ActionImpl, ParamDecl};
+use crate::pipeline::action::{Action, ActionImpl, ParamDecl};
 use crate::pipeline::agent::FrontmatterDecl;
 use crate::pipeline::call::{CallSite, Chain, ChainEntry};
-use crate::pipeline::document::{Import, PackName, Tag};
-use crate::pipeline::refs::{CallPath, FileRef, ParamValue};
+use crate::pipeline::document::{Import, PackName, Pipeline, Tag};
+use crate::pipeline::refs::{CallPath, FileRef, ParamArg, ParamValue};
 use crate::pipeline::reserved::{self, BUILTIN_ACTIONS};
 use crate::pipeline::scalar::Name;
 
@@ -79,7 +79,8 @@ fn refuse_reserved(document: &ParsedDocument, errors: &mut Vec<LoadError>) {
             }
         }
     }
-    visit_sites(document, &mut |entry, path, site| {
+    let (pipelines, actions) = holders(document);
+    visit_sites(pipelines, actions, &mut |_, entry, path, site| {
         if let Some(as_) = &site.as_
             && reserved::is_reserved(as_.as_str())
         {
@@ -398,74 +399,115 @@ fn resolve_files(
     }
 }
 
-/// Calls `visit` with every call site of `document`, its holding entry and its call path: the
-/// holding entry's name, then the call-site names (`as:`, else `call`) down to the site.
-fn visit_sites<'a>(
-    document: &'a ParsedDocument,
-    visit: &mut impl FnMut(&EntryRef, &CallPath, &'a CallSite),
+/// A pipeline or an action to walk: its name, its definition and the file that holds it.
+pub(super) type Holder<'a, T> = (&'a Name, &'a T, &'a SourceFile);
+
+/// The pipelines and actions of `document`, as [`visit_sites`] walks them.
+fn holders(
+    document: &ParsedDocument,
+) -> (
+    impl Iterator<Item = Holder<'_, Pipeline>>,
+    impl Iterator<Item = Holder<'_, Action>>,
 ) {
-    for (name, pipeline) in &document.pipelines {
+    let file = &document.file;
+    (
+        document.pipelines.iter().map(move |(n, p)| (n, p, file)),
+        document.actions.iter().map(move |(n, a)| (n, a, file)),
+    )
+}
+
+/// Calls `visit` with every call site of `pipelines` and `actions`, the file and entry that hold
+/// it, and its call path: the holding entry's name, then the call-site names (`as:`, else `call`)
+/// down to the site.
+pub(super) fn visit_sites<'a>(
+    pipelines: impl IntoIterator<Item = Holder<'a, Pipeline>>,
+    actions: impl IntoIterator<Item = Holder<'a, Action>>,
+    visit: &mut impl FnMut(&SourceFile, &EntryRef, &CallPath, &'a CallSite),
+) {
+    for (name, pipeline, file) in pipelines {
         let entry = EntryRef::new(EntryCategory::Pipeline, name.as_str());
         let root = CallPath(vec![name.clone()]);
         for site in &pipeline.calls {
-            visit_site(&entry, &root, site, visit);
+            visit_site(file, &entry, &root, site, visit);
         }
         if let Some(limit) = &pipeline.trigger.limit {
-            visit_chain(&entry, &root, &limit.exceeded, visit);
+            visit_chain(file, &entry, &root, &limit.exceeded, visit);
         }
     }
-    for (name, action) in &document.actions {
+    for (name, action, file) in actions {
         let entry = EntryRef::new(EntryCategory::Action, name.as_str());
         let root = CallPath(vec![name.clone()]);
         if let ActionImpl::Sequence { calls } = &action.impl_ {
             for site in calls {
-                visit_site(&entry, &root, site, visit);
+                visit_site(file, &entry, &root, site, visit);
             }
         }
-        let chains = action
-            .outcome
-            .values()
-            .chain(action.on_status.values())
-            .chain([&action.before, &action.after, &action.rewind]);
-        for chain in chains {
-            visit_chain(&entry, &root, chain, visit);
+        for chain in action_chains(action) {
+            visit_chain(file, &entry, &root, chain, visit);
         }
     }
 }
 
-fn visit_chain<'a>(
+/// Calls `visit` with every call site of `chain`, under `prefix`.
+pub(super) fn visit_chain<'a>(
+    file: &SourceFile,
     entry: &EntryRef,
     prefix: &CallPath,
     chain: &'a Chain,
-    visit: &mut impl FnMut(&EntryRef, &CallPath, &'a CallSite),
+    visit: &mut impl FnMut(&SourceFile, &EntryRef, &CallPath, &'a CallSite),
 ) {
     for link in &chain.0 {
         if let ChainEntry::Call(site) = link {
-            visit_site(entry, prefix, site, visit);
+            visit_site(file, entry, prefix, site, visit);
         }
     }
 }
 
-fn visit_site<'a>(
+/// Calls `visit` with `site` and every call site of its chains, under `prefix`.
+pub(super) fn visit_site<'a>(
+    file: &SourceFile,
     entry: &EntryRef,
     prefix: &CallPath,
     site: &'a CallSite,
-    visit: &mut impl FnMut(&EntryRef, &CallPath, &'a CallSite),
+    visit: &mut impl FnMut(&SourceFile, &EntryRef, &CallPath, &'a CallSite),
 ) {
-    let mut path = prefix.clone();
-    path.0
-        .push(site.as_.clone().unwrap_or_else(|| site.call.clone()));
-    visit(entry, &path, site);
-    let chains = site
-        .outcome
+    let path = child_path(prefix, site);
+    visit(file, entry, &path, site);
+    for chain in site_chains(site) {
+        visit_chain(file, entry, &path, chain, visit);
+    }
+}
+
+/// The chains a call site holds: its outcome map, its status handlers, its `rounds` exceeded
+/// chains, its timeout steps and its hooks.
+pub(super) fn site_chains(site: &CallSite) -> impl Iterator<Item = &Chain> {
+    site.outcome
         .values()
         .chain(site.on_status.values())
         .chain(site.rounds.iter().map(|rounds| &rounds.exceeded))
         .chain(site.timeouts.iter().map(|step| &step.then))
-        .chain([&site.before, &site.after]);
-    for chain in chains {
-        visit_chain(entry, &path, chain, visit);
-    }
+        .chain([&site.before, &site.after])
+}
+
+/// The chains an action holds: its outcome map, its status handlers, its hooks and `rewind`.
+pub(super) fn action_chains(action: &Action) -> impl Iterator<Item = &Chain> {
+    action
+        .outcome
+        .values()
+        .chain(action.on_status.values())
+        .chain([&action.before, &action.after, &action.rewind])
+}
+
+/// `prefix`, then `site`'s name.
+pub(super) fn child_path(prefix: &CallPath, site: &CallSite) -> CallPath {
+    let mut path = prefix.clone();
+    path.0.push(site_name(site).clone());
+    path
+}
+
+/// A call site's name in its call list: its `as:`, else its `call`.
+pub(super) fn site_name(site: &CallSite) -> &Name {
+    site.as_.as_ref().unwrap_or(&site.call)
 }
 
 /// What `name` calls: a namespace action, else a built-in action.
@@ -489,11 +531,12 @@ fn resolve_calls(
     errors: &mut Vec<LoadError>,
 ) {
     let file = &document.file;
-    visit_sites(document, &mut |entry, path, site| {
+    let (pipelines, actions) = holders(document);
+    visit_sites(pipelines, actions, &mut |_, entry, path, site| {
         let mut called = vec![site.call.to_string()];
         if let Some(defined) = namespace.actions.get(&site.call) {
             for (param, value) in &site.params {
-                if let (Some(ParamDecl::Action { .. }), ParamValue::Value(value)) =
+                if let (Some(ParamDecl::Action { .. }), ParamArg::Text(ParamValue::Value(value))) =
                     (defined.value.params.get(param), value)
                 {
                     called.push(value.clone());
