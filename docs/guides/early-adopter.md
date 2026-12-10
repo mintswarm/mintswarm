@@ -142,7 +142,7 @@ The tooling ships no `.gitignore`. Add these lines to yours:
 .claude/settings.local.json
 ```
 
-`build/` holds the runner's work directory for the tracker corpus; `.mintswarm/worktrees/` the jobs' worktrees; `.mintswarm/job/` a job's inputs and outputs.
+`build/` holds the runner directories, for the tracker corpus (section 3) and the session's runner (section 7), and the job MCP link (section 7); `.mintswarm/worktrees/` the jobs' worktrees; `.mintswarm/job/` a job's inputs and outputs.
 
 ### Fetch the embedding model
 
@@ -698,17 +698,12 @@ GitHub sends a `ping` at once; the App's **Advanced**, **Recent Deliveries** sho
 
 ### The runner directory
 
-The session runs its runner daemon in `build/runner` of your main checkout, joined to the development runner. Join it, then set its plane:
+The session runs its runner daemon in `build/runner` of your main checkout, joined to the development runner. Join it, then write its plane into its `runner.yaml`, replacing the empty config `join` wrote:
 
 ```sh
 cd ~/src/widgets
 mintswarm-runner --work-dir build/runner join
-```
-
-In `build/runner/runner.yaml`, set:
-
-```yaml
-plane_address: http://127.0.0.1:7443
+printf 'plane_address: http://127.0.0.1:7443\n' > build/runner/runner.yaml
 ```
 
 ### The session plugin
@@ -777,7 +772,11 @@ The procedure's mints, comments and other server calls run `runner-at-base.sh --
 bash .mintswarm/dogfood/runner-at-base.sh --head origin/main --work-dir build/runner job-agent --worktree . --job <job id> --stage <stage>
 ```
 
-and then `msw-job-<job id>--<stage>` is dispatched.
+and then `msw-job-<job id>--<stage>` is dispatched. When the job ends, landed or closed, end it on the runner daemon and delete its per-job agents:
+
+```sh
+bash .mintswarm/dogfood/runner-at-base.sh --head origin/main --work-dir build/runner job-agent --worktree . --job <job id> --remove
+```
 
 The stage sources are mintswarm's, and some of their text speaks of its Rust stack. Your `AGENTS.md`, `CONTRIBUTING.md` and config steer the stages towards your own; adapting the stage text itself is yours to do, and an upgrade overwrites it (section 9).
 
