@@ -2,7 +2,8 @@
 //! answering with fixtures trimmed from live recordings of the keeper App changing
 //! `mintswarm-dev-bee`'s comment and artifact; only the refusal and the create's reply are
 //! hand-written, as neither was recorded. The link writes, a blocker and a sub-issue, answer with
-//! hand-written replies holding only the fields the writes read.
+//! hand-written replies holding only the fields the writes read, and so does an issue create and
+//! its probe's listing.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -15,8 +16,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{Artifact, Comment, Login};
 use mintswarm_github::{
-    Clock, ContentLimiter, Exhausted, Failure, IssueWrites, LinkWrite, Permissions, RetryPolicy,
-    Token, WriteError,
+    Clock, ContentLimiter, CreatedIssue, Exhausted, Failure, IssueWrites, LISTING_WAITS, LinkWrite,
+    NewIssue, Permissions, RetryPolicy, Token, WriteError,
 };
 use support::{Request, Responder};
 
@@ -714,4 +715,153 @@ async fn a_refused_link_is_refused() {
         })
     );
     assert_eq!(methods(&responder.requests()), ["POST", "POST"]);
+}
+
+const ISSUES_PATH: &str = "/repos/mintswarm/mintswarm/issues";
+const CREATOR: &str = "mintswarm-dev-keeper[bot]";
+const ISSUE_TITLE: &str = "feat(core): a child";
+const ISSUE_BODY: &str = "Child of #593, key `a`, after: none.\n\n## Problem\n\nIt is needed.\n";
+const CREATED_PROBE_PATH: &str = "/repos/mintswarm/mintswarm/issues?creator=mintswarm-dev-keeper%5Bbot%5D&state=all&sort=created&direction=desc&per_page=100&page=1";
+
+/// An issue as GitHub answers a create or lists it, with `title` and `body`.
+fn created_reply(number: u64, title: &str, body: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": number * 10, "number": number, "title": title, "body": body,
+        "html_url": format!("https://github.com/mintswarm/mintswarm/issues/{number}"),
+        "type": {"id": 3, "name": "Task"},
+        "labels": [{"id": 1, "name": "mintswarm"}, {"id": 2, "name": "component:core"}],
+    })
+}
+
+fn new_issue_labels() -> Vec<String> {
+    vec!["mintswarm".to_owned(), "component:core".to_owned()]
+}
+
+fn created_issue() -> CreatedIssue {
+    CreatedIssue {
+        number: IssueNumber(601),
+        id: 6010,
+        url: "https://github.com/mintswarm/mintswarm/issues/601".to_owned(),
+        type_name: Some("Task".to_owned()),
+        labels: new_issue_labels(),
+    }
+}
+
+/// Fast retries, and listing waits of a millisecond, so the probe's three reads take no time.
+fn creating(responder: &Responder) -> IssueWrites {
+    client(responder, fast_retries())
+        .0
+        .with_listing_waits(vec![Duration::from_millis(1), Duration::from_millis(1)])
+}
+
+async fn create(client: &IssueWrites) -> Result<CreatedIssue, WriteError> {
+    let labels = new_issue_labels();
+    let issue = NewIssue {
+        title: ISSUE_TITLE,
+        body: ISSUE_BODY,
+        labels: &labels,
+        type_name: "Task",
+    };
+    client
+        .create_issue(&token(), &issue, &Login(CREATOR.to_owned()))
+        .await
+}
+
+#[test]
+fn the_probe_reads_three_times_5_s_and_10_s_apart() {
+    assert_eq!(
+        LISTING_WAITS,
+        [Duration::from_secs(5), Duration::from_secs(10)]
+    );
+}
+
+#[tokio::test]
+async fn an_issue_is_created_with_its_type_and_labels() {
+    let responder = Responder::start().await;
+    responder.reply(201, created_reply(601, ISSUE_TITLE, ISSUE_BODY).to_string());
+    let client = creating(&responder);
+    assert_eq!(create(&client).await, Ok(created_issue()));
+    let requests = responder.requests();
+    assert_eq!(methods(&requests), ["POST"]);
+    assert_eq!(requests[0].path, ISSUES_PATH);
+    assert_eq!(
+        body(&requests[0]),
+        serde_json::json!({
+            "title": ISSUE_TITLE, "body": ISSUE_BODY,
+            "labels": ["mintswarm", "component:core"], "type": "Task",
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_lost_create_the_probe_finds_is_not_sent_again() {
+    let responder = Responder::start().await;
+    responder.drop_connection();
+    let other = created_reply(600, ISSUE_TITLE, "Another body.");
+    let found = created_reply(601, ISSUE_TITLE, ISSUE_BODY);
+    responder.reply(200, serde_json::json!([found, other]).to_string());
+    let client = creating(&responder);
+    assert_eq!(create(&client).await, Ok(created_issue()));
+    let requests = responder.requests();
+    assert_eq!(methods(&requests), ["POST", "GET"]);
+    assert_eq!(requests[1].path, CREATED_PROBE_PATH);
+}
+
+#[tokio::test]
+async fn a_lost_create_found_on_a_later_read_is_not_sent_again() {
+    let responder = Responder::start().await;
+    responder.drop_connection();
+    responder.reply(200, "[]");
+    responder.reply(
+        200,
+        serde_json::json!([created_reply(601, ISSUE_TITLE, ISSUE_BODY)]).to_string(),
+    );
+    let client = creating(&responder);
+    assert_eq!(create(&client).await, Ok(created_issue()));
+    assert_eq!(methods(&responder.requests()), ["POST", "GET", "GET"]);
+}
+
+#[tokio::test]
+async fn a_lost_create_never_found_gives_up_after_three_reads() {
+    let responder = Responder::start().await;
+    responder.drop_connection();
+    for _ in 0..3 {
+        responder.reply(200, "[]");
+    }
+    let client = creating(&responder);
+    let error = create(&client).await.unwrap_err();
+    assert!(
+        matches!(error, WriteError::Exhausted(Exhausted { attempts: 1, .. })),
+        "{error:?}"
+    );
+    let requests = responder.requests();
+    assert_eq!(methods(&requests), ["POST", "GET", "GET", "GET"]);
+    assert!(requests[1..].iter().all(|r| r.path == CREATED_PROBE_PATH));
+}
+
+#[tokio::test]
+async fn a_probe_that_finds_two_issues_gives_up_at_once() {
+    let responder = Responder::start().await;
+    responder.drop_connection();
+    let one = created_reply(601, ISSUE_TITLE, ISSUE_BODY);
+    let two = created_reply(602, ISSUE_TITLE, ISSUE_BODY);
+    responder.reply(200, serde_json::json!([one, two]).to_string());
+    let client = creating(&responder);
+    let error = create(&client).await.unwrap_err();
+    assert!(matches!(error, WriteError::Exhausted(_)), "{error:?}");
+    assert_eq!(methods(&responder.requests()), ["POST", "GET"]);
+}
+
+#[tokio::test]
+async fn a_refused_create_is_refused() {
+    let responder = Responder::start().await;
+    responder.reply(403, REFUSED);
+    let client = creating(&responder);
+    assert_eq!(
+        create(&client).await,
+        Err(WriteError::Refused {
+            endpoint: format!("POST {ISSUES_PATH}")
+        })
+    );
+    assert_eq!(methods(&responder.requests()), ["POST"]);
 }
