@@ -86,10 +86,11 @@ terms:
 
   - term: "keeper"
     definition: >-
-      The control plane's GitHub App identity (mintswarm-dev-keeper in development): the only one
-      that merges, and only at the head that was approved.
+      The control plane's GitHub App identity (mintswarm-dev-keeper in development): the only
+      one that merges, and only at the head that was approved, and the only writer of the
+      factory's check runs.
     kind: "project"
-    see: ["control plane"]
+    see: ["control plane", "check run"]
     not: ["bee"]
     refs: [".mintswarm/dogfood/github/README.md"]
     replaces: ["steward"]
@@ -1278,3 +1279,32 @@ terms:
     kind: "project"
     see: ["session plugin", "tooling archive", "early adopter"]
     refs: ["CONTRIBUTING.md#releases", "docs/guides/early-adopter.md"]
+
+  - term: "check run"
+    definition: >-
+      GitHub's result of one named check on one commit, made and updated only by the App that
+      created it: a status, a conclusion once completed (such as success, failure,
+      action_required, neutral or skipped), a title, a summary, optional text, line annotations
+      and up to three action buttons.
+    kind: "domain"
+    see: ["keeper", "required check"]
+    refs: ["https://docs.github.com/en/rest/checks/runs"]
+
+  - term: "required check"
+    aliases: ["required status check"]
+    definition: >-
+      A check that a ruleset or branch protection makes a pull request pass before it may merge
+      into the branches it covers, optionally tied to the App expected to post it; a missing or
+      pending required check blocks the merge, and skipped counts as passing.
+    kind: "domain"
+    see: ["check run", "ruleset"]
+    refs: ["https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets"]
+
+  - term: "display check"
+    definition: >-
+      A keeper check run named mintswarm/<name> that shows one stage's state and result on the
+      commit that stage judged, and that the factory's own merge guard and landing floor leave
+      out; a pipeline declares one with the check key of a call site.
+    kind: "project"
+    see: ["check run", "call site", "keeper", "required check"]
+    refs: ["docs/architecture/pipelines.md"]
