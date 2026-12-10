@@ -21,8 +21,9 @@ hosting = "github"
 pr-run-mode = "skip"
 # The steps run before 'dist build', relative to .github/workflows
 github-build-setup = "../build-setup.yml"
-# The tooling archive's job, .github/workflows/pack-tooling.yml, which the host job waits for
-global-artifacts-jobs = ["./pack-tooling"]
+# The tooling and plugin archives' jobs, .github/workflows/pack-tooling.yml and
+# .github/workflows/pack-plugin.yml, which the host job waits for
+global-artifacts-jobs = ["./pack-tooling", "./pack-plugin"]
 # release.yml carries hand edits (listed in its header) that dist generate must not overwrite
 allow-dirty = ["ci"]
 

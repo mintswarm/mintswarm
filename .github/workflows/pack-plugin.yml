@@ -1,0 +1,58 @@
+# Packs the plugin archive for a release: dist-workspace.toml lists this workflow under
+# global-artifacts-jobs, so release.yml calls it with dist's plan manifest and its host job
+# uploads the artefact it makes to the GitHub release, beside dist's own archives.
+#
+# The archive, mintswarm-session-plugin.tar.xz, and its .sha256 are the session plugin of the
+# tagged commit with the bundles `pnpm --dir mcp build` writes, packed by `cargo xtask pack
+# plugin`. The job packs and uploads only.
+name: Pack plugin
+
+on:
+  workflow_call:
+    inputs:
+      # dist passes its plan manifest to every global artefacts job; this one does not read it.
+      plan:
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  pack-plugin:
+    runs-on: "ubuntu-22.04"
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Node from web/.node-version
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: web/.node-version
+          package-manager-cache: false
+      - name: pnpm from web/package.json
+        uses: pnpm/action-setup@v6
+        with:
+          package_json_file: web/package.json
+      - name: "Install the pinned Rust toolchain"
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustc --version
+      - name: "Pack the plugin archive"
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash .mintswarm/dogfood/web-install.sh
+          pnpm --dir mcp build
+          cargo xtask pack plugin
+      - name: "Upload the plugin archive"
+        uses: actions/upload-artifact@v7
+        with:
+          name: artifacts-mintswarm-session-plugin
+          path: |
+            build/dist/mintswarm-session-plugin.tar.xz
+            build/dist/mintswarm-session-plugin.tar.xz.sha256
+          if-no-files-found: error
