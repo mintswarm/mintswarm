@@ -1,6 +1,7 @@
 //! The comments `decision.py` prints: the auto-approval comment and the shadow record, with
 //! their rows, as `comment`, `shadow_comment` and their helpers write them.
 
+use mintswarm_domain::hosting::artefact_url;
 use mintswarm_domain::records::{
     Band, Decision, DecisionRecord, Doubt, FloorLayer, Json, JudgementLayer, LandingJudgementLayer,
     LayerStatus, Verdict,
@@ -302,10 +303,27 @@ pub fn package_rows(screen: Option<&str>, footprint: Option<&Footprint>) -> Vec<
     rows
 }
 
-/// The auto-approval comment: `comment`. `glossary` is the glossary part,
+/// The link to the assessment artefact the judgement layer records, rendered from `repo`, the
+/// record's issue and the artefact's number; empty when the layer records none (`not-run`).
+pub fn assessment_link(record: &DecisionRecord, repo: &str) -> String {
+    record
+        .layers
+        .judgement
+        .artefact
+        .map(|number| artefact_url(repo, record.subject.issue.0, number))
+        .unwrap_or_default()
+}
+
+/// The auto-approval comment: `comment`. `repo` is the repository the issue is in, `owner/name`,
+/// which the assessment's link is rendered with. `glossary` is the glossary part,
 /// [`glossary_part`](super::glossary::glossary_part), a paragraph after the rows. With a `not-run`
 /// judgement, under `dangerously-auto`, one Assessment row says so in place of the judgement rows.
-pub fn comment(record: &DecisionRecord, packages: &[String], glossary: &[String]) -> String {
+pub fn comment(
+    record: &DecisionRecord,
+    repo: &str,
+    packages: &[String],
+    glossary: &[String],
+) -> String {
     let floor = &record.layers.floor;
     let judgement = &record.layers.judgement;
     let mut lines = vec![
@@ -336,7 +354,7 @@ pub fn comment(record: &DecisionRecord, packages: &[String], glossary: &[String]
         ));
         lines.push(format!(
             "- **Assessment:** {}, judged by {} with {}",
-            span(&judgement.artifact),
+            span(&assessment_link(record, repo)),
             span(&judgement.harness),
             span(&judgement.model)
         ));
@@ -369,9 +387,11 @@ pub fn footprint_brief(footprint: Option<&Footprint>) -> String {
     }
 }
 
-/// The shadow-record comment: `shadow_comment`.
+/// The shadow-record comment: `shadow_comment`. `repo` is the repository the issue is in,
+/// `owner/name`, which the assessment's link is rendered with.
 pub fn shadow_comment(
     record: &DecisionRecord,
+    repo: &str,
     footprint: Option<&Footprint>,
     packages: &[String],
 ) -> String {
@@ -391,7 +411,7 @@ pub fn shadow_comment(
         "{} with {}, {configured}; artifact {}",
         span(&judgement.harness),
         span(&judgement.model),
-        span(&judgement.artifact)
+        span(&assessment_link(record, repo))
     );
     let floor_detail = if is_usable(floor) {
         let clean: Vec<&str> = floor

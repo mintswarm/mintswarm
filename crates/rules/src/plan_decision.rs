@@ -48,8 +48,11 @@ pub struct Assessment<'a> {
     pub path: &'a str,
     /// The assessment.
     pub input: Input<'a>,
-    /// Where the assessment was published.
-    pub artifact: &'a str,
+    /// The assessment artefact's number on the issue, where it was published.
+    pub artefact: u64,
+    /// The repository the issue is in, `owner/name`, which the comments' link to the assessment
+    /// artefact is rendered with.
+    pub repo: &'a str,
     /// The harness assess ran on.
     pub harness: &'a str,
     /// The model assess ran on.
@@ -286,7 +289,7 @@ pub fn decide(inputs: &Inputs<'_>) -> Result<Decided, Unusable> {
         Some(assessment) => envelope::judgement_layer(
             assessment.input,
             assessment.path,
-            assessment.artifact,
+            assessment.artefact,
             assessment.harness,
             assessment.model,
             &view.expected_judge,
@@ -321,11 +324,12 @@ pub fn decide(inputs: &Inputs<'_>) -> Result<Decided, Unusable> {
         .map(|item| std::str::from_utf8(&item.bytes).unwrap_or_default());
     let footprint = evaluation.footprint.as_ref();
     let packages = package_rows(screen, footprint);
+    let repo = assessment.map_or("", |assessment| assessment.repo);
     let comment = if decision == Decision::Auto {
         let glossary = glossary::glossary_part(&bundle.plan.bytes, inputs.glossary);
-        Some(comment::comment(&record, &packages, &glossary))
+        Some(comment::comment(&record, repo, &packages, &glossary))
     } else if view.mode == Mode::Shadow {
-        Some(comment::shadow_comment(&record, footprint, &packages))
+        Some(comment::shadow_comment(&record, repo, footprint, &packages))
     } else {
         None
     };
