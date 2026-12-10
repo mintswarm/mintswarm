@@ -669,3 +669,20 @@ fn reserved_words_yield_each_name_once() {
     assert_eq!(reserved::reserved("verdict"), Some(Reserved::BuiltinKind));
     assert!(!reserved::is_reserved("analyse"));
 }
+
+#[test]
+fn a_pack_no_import_matches_is_ignored_by_phase_2() {
+    let own = json!({ "version": 1, "actions": { "own": sequence(json!([])) } });
+    let stray = json!({
+        "version": 1,
+        "imports": [import("@acme/more", "more/v1.0.0")],
+        "actions": { "push": sequence(json!([{ "call": "nope" }])) },
+    });
+    let ir = run(
+        project(vec![("pipelines/a.yaml", own)], &[]),
+        vec![pack("acme", "stray", "1.0.0", stray)],
+    )
+    .expect("the unimported pack is not checked");
+    assert!(!ir.namespace.actions.contains_key(&name("push")));
+    assert!(ir.namespace.actions.contains_key(&name("own")));
+}

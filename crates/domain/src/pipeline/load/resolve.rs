@@ -13,12 +13,11 @@ use crate::pipeline::refs::{CallPath, FileRef, ParamValue};
 use crate::pipeline::reserved::{self, BUILTIN_ACTIONS};
 use crate::pipeline::scalar::Name;
 
-/// Phase 2: fills `ir.namespace` and `ir.calls`, and returns every error it finds.
+/// Phase 2: fills `ir.namespace` and `ir.calls`, and returns every error it finds. Only the
+/// project's documents and those of the packs its imports match are checked: a given pack that
+/// no import matches is ignored.
 pub(super) fn resolve(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
     let mut errors = Vec::new();
-    for document in &ir.documents {
-        refuse_reserved(document, &mut errors);
-    }
     let imported = match_imports(ir, &mut errors);
     check_manifests(ir, &imported, &mut errors);
     let scope: Vec<&ParsedDocument> = ir
@@ -26,6 +25,10 @@ pub(super) fn resolve(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
         .iter()
         .filter(|document| document.pack.is_none_or(|pack| imported.contains(&pack)))
         .collect();
+    for document in &scope {
+        refuse_reserved(document, &mut errors);
+        refuse_pack_imports(document, &mut errors);
+    }
     let namespace = merge(&scope, &mut errors);
     let mut calls = Vec::new();
     for document in &scope {
@@ -107,22 +110,38 @@ impl ImportSite<'_> {
     }
 }
 
+/// Refuses every `imports` entry of an imported pack's document.
+fn refuse_pack_imports(document: &ParsedDocument, errors: &mut Vec<LoadError>) {
+    if document.pack.is_none() {
+        return;
+    }
+    for import in &document.imports {
+        let site = ImportSite {
+            file: &document.file,
+            import,
+        };
+        errors.push(site.error(
+            LoadErrorCode::PackImport,
+            "a pipeline pack's document holds no `imports`",
+        ));
+    }
+}
+
 /// Matches the project's imports to the given packs, and returns the indices in
 /// [`super::LoadInput::packs`] of the packs that join the namespace.
 fn match_imports(ir: &Ir, errors: &mut Vec<LoadError>) -> BTreeSet<usize> {
     let mut by_pack: BTreeMap<&PackName, Vec<ImportSite<'_>>> = BTreeMap::new();
-    for document in &ir.documents {
+    let project = ir
+        .documents
+        .iter()
+        .filter(|document| document.pack.is_none());
+    for document in project {
         for import in &document.imports {
             let site = ImportSite {
                 file: &document.file,
                 import,
             };
-            if document.pack.is_some() {
-                errors.push(site.error(
-                    LoadErrorCode::PackImport,
-                    "a pipeline pack's document holds no `imports`",
-                ));
-            } else if import.tag.pack != import.pack.pack {
+            if import.tag.pack != import.pack.pack {
                 errors.push(site.error(
                     LoadErrorCode::TagMismatch,
                     format!(
