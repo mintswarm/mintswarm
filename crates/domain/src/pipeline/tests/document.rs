@@ -321,11 +321,11 @@ fn discriminated_forms_read_and_refuse() {
 }
 
 #[test]
-fn a_reserved_word_is_never_an_action_name() {
+fn serde_reads_a_reserved_action_name_the_loader_refuses() {
     let action = json!({ "impl": { "kind": "agent", "agent": "analyst" } });
-    for word in crate::pipeline::RESERVED {
-        refused::<Actions>(json!({ word: action.clone() }));
-        refused::<Document>(json!({ "version": 1, "actions": { word: action.clone() } }));
+    for word in crate::pipeline::CONTROL_WORDS {
+        read::<Actions>(json!({ word: action.clone() }));
+        read::<Document>(json!({ "version": 1, "actions": { word: action.clone() } }));
     }
     read::<Actions>(json!({ "analyse": action }));
 }
@@ -496,7 +496,7 @@ fn schemas_generate() {
 
     let actions = schemars::schema_for!(Actions).to_value();
     let excluded = actions["propertyNames"]["not"]["enum"].as_array().unwrap();
-    for word in crate::pipeline::RESERVED {
+    for word in crate::pipeline::CONTROL_WORDS {
         assert!(excluded.contains(&json!(word)), "{word} is not excluded");
     }
 

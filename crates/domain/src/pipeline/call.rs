@@ -11,12 +11,8 @@ use serde::{Deserialize, Deserializer};
 use super::FormError;
 use super::action::{OutcomeMap, StatusMap};
 use super::refs::{InputBinding, ParamValue};
+use super::reserved::CONTROL_WORDS;
 use super::scalar::{Duration, NOT_NAMES, Name, Outcome};
-
-/// The reserved words: never an action name or an `as:` name. `default` is a routing key.
-pub const RESERVED: [&str; 9] = [
-    "do_step", "skip", "skip_to", "restart", "exit", "stop", "rematch", "reset", "default",
-];
 
 /// The control expressions written as a bare string.
 const BARE: [&str; 4] = ["do_step", "skip", "stop", "rematch"];
@@ -175,15 +171,6 @@ impl TryFrom<EntryFields> for CallSite {
                 "a call site holds at most one of `timeouts` and `timeout`",
             ));
         }
-        if let Some(name) = &fields.as_
-            && RESERVED.contains(&name.as_str())
-        {
-            return Err(FormError::new(
-                ENTRY,
-                name.to_string(),
-                "a reserved word is never an `as:` name",
-            ));
-        }
         Ok(CallSite {
             call,
             as_: fields.as_,
@@ -263,7 +250,7 @@ impl ChainEntry {
             "skip" => Ok(ChainEntry::Skip),
             "stop" => Ok(ChainEntry::Stop),
             "rematch" => Ok(ChainEntry::Rematch),
-            _ if RESERVED.contains(&text) => Err(FormError::new(
+            _ if CONTROL_WORDS.contains(&text) => Err(FormError::new(
                 ENTRY,
                 text,
                 "this reserved word is never a bare chain entry",
@@ -337,7 +324,11 @@ impl JsonSchema for ChainEntry {
         let call_site = generator.subschema_for::<CallSite>();
         let outcome = generator.subschema_for::<Outcome>();
         let reset = generator.subschema_for::<Reset>();
-        let not_calls: Vec<&str> = NOT_NAMES.iter().chain(RESERVED.iter()).copied().collect();
+        let not_calls: Vec<&str> = NOT_NAMES
+            .iter()
+            .chain(CONTROL_WORDS.iter())
+            .copied()
+            .collect();
         let one_key = |key: &str, value: &Schema| {
             json_schema!({
                 "type": "object",

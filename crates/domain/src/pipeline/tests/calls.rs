@@ -188,13 +188,12 @@ fn malformed_positions_refused() {
     refused::<ChainEntry>(json!({ "parallel": [] }));
     refused::<ChainEntry>(json!({ "exit": "default" }));
 
-    // A call site carrying both timeout forms, and a reserved `as:` name.
+    // A call site carrying both timeout forms.
     refused::<CallSite>(json!({
         "call": "approve",
         "timeouts": [{ "after": "2d", "then": ["escalate"] }],
         "timeout": "30m",
     }));
-    refused::<CallSite>(json!({ "call": "review", "as": "skip" }));
 
     // Input binding.
     refused::<InputBinding>(json!({ "ref": "a:b" }));

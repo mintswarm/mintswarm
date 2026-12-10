@@ -6,7 +6,11 @@
 //! checked newtype that refuses a malformed string, every structural type refuses unknown keys,
 //! and every position that takes more than one form reads its discriminant itself, with no
 //! untagged choice and no flattening. Kind, action and call names stay strings ([`Name`]): which
-//! kinds and actions exist is the loader's question, not the parser's.
+//! kinds and actions exist is the loader's question, not the parser's, and so is the refusal of a
+//! reserved word ([`reserved`]) as an entry name or an `as:` name.
+//!
+//! [`load`] is the pipeline loader: it checks a project's documents and their imported pipeline
+//! packs in numbered phases over one intermediate representation.
 
 use std::fmt;
 
@@ -104,6 +108,7 @@ pub mod call;
 pub mod document;
 pub mod interpolation;
 pub mod refs;
+pub mod reserved;
 pub mod scalar;
 pub mod trigger;
 
@@ -112,7 +117,7 @@ pub use action::{
     ParamDecl, StatusKey, StatusMap, Who, WorkState,
 };
 pub use agent::{Agent, CustomKind, FrontmatterDecl, KindFormat};
-pub use call::{CallSite, Chain, ChainEntry, RESERVED, Reset, RoundsEntry, TimeoutStep};
+pub use call::{CallSite, Chain, ChainEntry, Reset, RoundsEntry, TimeoutStep};
 pub use document::{
     Actions, Document, Import, PackManifest, PackName, PackPath, PackUrl, PackWord, Pipeline,
     SemVer, Tag, Version,
@@ -122,6 +127,7 @@ pub use refs::{
     ArtefactRef, CallPath, CrossRunRef, FileRef, InputBinding, LocalRef, PackRef, ParamRef,
     ParamValue, Provider, SequenceInput,
 };
+pub use reserved::CONTROL_WORDS;
 pub use scalar::{Duration, DurationUnit, ExitCode, ExitCodes, Name, Outcome, name_core};
 pub use trigger::{
     Author, Authors, CancelOn, CommentEvent, CommentIssue, CommentKind, CommentPr, CommentSubject,
