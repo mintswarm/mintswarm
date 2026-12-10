@@ -182,6 +182,13 @@ impl BuiltinSignature {
         }
     }
 
+    const fn with_inputs_of(self, param: &'static str) -> Self {
+        BuiltinSignature {
+            inputs: Inputs::OfParam(param),
+            ..self
+        }
+    }
+
     const fn with_outputs(self, outputs: &'static [OutputSig]) -> Self {
         BuiltinSignature { outputs, ..self }
     }
@@ -231,6 +238,14 @@ const fn output(name: &'static str, kind: ArtefactKind) -> OutputSig {
         name,
         kind,
         optional: false,
+    }
+}
+
+const fn optional_output(name: &'static str, kind: ArtefactKind) -> OutputSig {
+    OutputSig {
+        name,
+        kind,
+        optional: true,
     }
 }
 
@@ -284,14 +299,10 @@ pub const BUILTIN_SIGNATURES: [BuiltinSignature; 29] = [
             ],
         )])
         .with_outcomes(&["current", "stale"]),
-    BuiltinSignature {
-        inputs: Inputs::OfParam("assessment"),
-        outputs: &[OutputSig {
-            name: "verdict",
-            kind: K::Verdict,
-            optional: true,
-        }],
-        params: &[
+    sig("check_verdict")
+        .with_inputs_of("assessment")
+        .with_outputs(&[optional_output("verdict", K::Verdict)])
+        .with_params(&[
             param(
                 "assessment",
                 ParamType::Action {
@@ -301,11 +312,9 @@ pub const BUILTIN_SIGNATURES: [BuiltinSignature; 29] = [
             ),
             param("mode", ParamType::Mode, true),
             param("threshold", ParamType::Threshold, true),
-        ],
-        outcomes: &["above_threshold", "below_threshold"],
-        lifetime: Revision,
-        ..sig("check_verdict")
-    },
+        ])
+        .with_outcomes(&["above_threshold", "below_threshold"])
+        .with_lifetime(Revision),
     sig("close_issue").with_lifetime(Persistent),
     sig("commit"),
     sig("decomposition_floor")
