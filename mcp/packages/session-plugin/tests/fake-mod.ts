@@ -116,6 +116,8 @@ export class FakeHost implements Host {
   readonly answers: SubmitAnswer[] = [];
   versionText = "2.1.340";
   bundle = true;
+  /** Whether a path exists, path by path; when unset, `bundle` answers for every path. */
+  existsAt: ((path: string) => boolean) | undefined;
   openError: Error | undefined;
   /** A host member that throws a TypeError, as on a Claude Code that lacks the call. */
   missing: keyof Host | undefined;
@@ -205,7 +207,7 @@ export class FakeHost implements Host {
   exists(path: string): Promise<boolean> {
     this.use("exists");
     this.checked.push(path);
-    return Promise.resolve(this.bundle);
+    return Promise.resolve(this.existsAt?.(path) ?? this.bundle);
   }
 
   open(argv: readonly string[]): Promise<Child> {

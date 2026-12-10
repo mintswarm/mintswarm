@@ -17,12 +17,13 @@
 # - the root permissions are {} rather than contents: write;
 # - plan, build-local-artifacts, build-global-artifacts and announce each have contents: read;
 # - host alone has contents: write, and runs in the protected release environment;
-# - custom-pack-tooling calls ./.github/workflows/pack-tooling.yml, where dist 0.34.0 writes
-#   $/.github/workflows/pack-tooling.yml, which GitHub cannot resolve;
-# - custom-pack-tooling has contents: read and no secrets: inherit, because the tooling job
-#   needs no secret;
-# - host's if requires custom-pack-tooling to succeed, where dist also accepts it skipped, so a
-#   release never goes out without the tooling archive.
+# - custom-pack-tooling calls ./.github/workflows/pack-tooling.yml and custom-pack-plugin calls
+#   ./.github/workflows/pack-plugin.yml, where dist 0.34.0 writes $/.github/workflows/..., which
+#   GitHub cannot resolve;
+# - custom-pack-tooling and custom-pack-plugin have contents: read and no secrets: inherit,
+#   because neither job needs a secret;
+# - host's if requires custom-pack-tooling and custom-pack-plugin to succeed, where dist also
+#   accepts them skipped, so a release never goes out without the tooling or plugin archive.
 # The pull_request trigger is absent because dist-workspace.toml sets pr-run-mode = "skip", as
 # `dist generate` emits for that mode.
 # With allow-dirty = ["ci"], `dist generate` skips this file rather than overwriting it, so a dist
@@ -252,6 +253,16 @@ jobs:
       contents: read
     with:
       plan: ${{ needs.plan.outputs.val }}
+
+  custom-pack-plugin:
+    needs:
+      - plan
+      - build-local-artifacts
+    uses: ./.github/workflows/pack-plugin.yml
+    permissions:
+      contents: read
+    with:
+      plan: ${{ needs.plan.outputs.val }}
   # Determines if we should publish/announce
   host:
     needs:
@@ -259,8 +270,9 @@ jobs:
       - build-local-artifacts
       - build-global-artifacts
       - custom-pack-tooling
+      - custom-pack-plugin
     # Only run if we're "publishing", and only if plan, local and global didn't fail (skipped is fine)
-    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && needs.custom-pack-tooling.result == 'success' && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
+    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && needs.custom-pack-tooling.result == 'success' && needs.custom-pack-plugin.result == 'success' && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     runs-on: "ubuntu-22.04"

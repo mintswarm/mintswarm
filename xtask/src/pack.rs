@@ -50,13 +50,13 @@ use sha2::{Digest, Sha256};
 pub const LIST: &str = "packaging/release/tooling.txt";
 
 /// The directory the task writes into, relative to the repository root.
-pub const OUTPUT_DIR: &str = "build/dist";
+pub(crate) const OUTPUT_DIR: &str = "build/dist";
 
 /// The archive's file name.
 pub const ARCHIVE: &str = "mintswarm-tooling.tar.xz";
 
 /// The licence, packed at the archive's top level.
-const LICENSE: &str = "LICENSE.md";
+pub(crate) const LICENSE: &str = "LICENSE.md";
 
 /// The model pins file, packed at the archive's top level under its own name.
 const PINS: &str = "crates/runner/tests/fixtures/bge-small-en-v1.5.tsv";
@@ -391,7 +391,7 @@ pub fn select(entries: &[Entry], files: &[(String, String)]) -> Result<Vec<Selec
 /// The standard output of the git command `args` on `root`, with `input` on its standard input;
 /// any exit status but 0 is an error. The input is written from a second thread while the output
 /// is read, so neither pipe can fill and block the other.
-fn git(root: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn git(root: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
     let name = args.first().copied().unwrap_or_default();
     let mut command = git_command(root);
     command
@@ -426,12 +426,12 @@ fn git(root: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// The text of a git command's output.
-fn text(bytes: Vec<u8>, what: &str) -> Result<String, String> {
+pub(crate) fn text(bytes: Vec<u8>, what: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{what} is not UTF-8"))
 }
 
 /// The paths and modes of the regular files, symlinks and submodules of `commit`'s tree.
-fn tree(root: &Path, commit: &str) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn tree(root: &Path, commit: &str) -> Result<Vec<(String, String)>, String> {
     let listing = text(git(root, &["ls-tree", "-r", "-z", commit], &[])?, "ls-tree")?;
     listing
         .split('\0')
@@ -447,7 +447,7 @@ fn tree(root: &Path, commit: &str) -> Result<Vec<(String, String)>, String> {
 }
 
 /// The contents of `paths` at `commit`, in their order.
-fn contents(root: &Path, commit: &str, paths: &[&str]) -> Result<Vec<Vec<u8>>, String> {
+pub(crate) fn contents(root: &Path, commit: &str, paths: &[&str]) -> Result<Vec<Vec<u8>>, String> {
     let input: String = paths
         .iter()
         .map(|path| format!("{commit}:{path}\n"))
@@ -494,7 +494,7 @@ fn workspace_version(manifest: &[u8]) -> Result<String, String> {
 }
 
 /// A tar header for one entry, with the fixed owner and `mtime`.
-fn header(entry_type: tar::EntryType, mode: u32, size: u64, mtime: u64) -> tar::Header {
+pub(crate) fn header(entry_type: tar::EntryType, mode: u32, size: u64, mtime: u64) -> tar::Header {
     let mut header = tar::Header::new_gnu();
     header.set_entry_type(entry_type);
     header.set_mode(mode);
@@ -542,7 +542,7 @@ fn tar_bytes(
 }
 
 /// `bytes`, compressed as single-threaded xz with [`PRESET`] and a CRC64 check.
-fn xz(bytes: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn xz(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let io = |error: std::io::Error| format!("cannot compress the tar: {error}");
     let mut writer = XzWriter::new(Vec::new(), XzOptions::with_preset(PRESET)).map_err(io)?;
     writer.write_all(bytes).map_err(io)?;
@@ -550,7 +550,7 @@ fn xz(bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// Writes `bytes` to `dir/name` through a temporary file in `dir`, renamed into place.
-fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
     let scratch = dir.join(format!(".{name}.tmp"));
     let path = dir.join(name);
     fs::write(&scratch, bytes)
@@ -559,7 +559,7 @@ fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
 }
 
 /// HEAD's commit id in the repository at `root`.
-fn head(root: &Path) -> Result<String, String> {
+pub(crate) fn head(root: &Path) -> Result<String, String> {
     let commit = text(
         git(root, &["rev-parse", "--verify", "HEAD^{commit}"], &[])?,
         "HEAD",

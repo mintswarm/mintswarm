@@ -2,7 +2,6 @@
 import { constants } from "node:os";
 import { join } from "node:path";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { checkGuard } from "./guard.js";
 import type { RunnerTimeouts } from "./runner.js";
 import { createRefusingServer, createServer } from "./server.js";
 
@@ -19,22 +18,37 @@ const TIMEOUTS: RunnerTimeouts = {
 /** The signals that stop the daemon and then the server. */
 const SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP"] as const;
 
+/** The line every tool answers with when `MSW_BIN_DIR` is set but empty. */
+const EMPTY_BIN_DIR_LINE = "the session MCP cannot start the runner: MSW_BIN_DIR is empty";
+
+/**
+ * The runner binary: `$MSW_BIN_DIR/mintswarm-runner` when `MSW_BIN_DIR` is set and non-empty,
+ * the checkout's `build/target/debug/mintswarm-runner` under `root` when it is unset, and null
+ * when it is set but empty.
+ */
+function runnerBinary(root: string, binDir: string | undefined): string | null {
+  if (binDir === undefined) {
+    return join(root, "build", "target", "debug", "mintswarm-runner");
+  }
+  return binDir === "" ? null : join(binDir, "mintswarm-runner");
+}
+
 /**
  * Serves the session MCP on stdio from the working directory, the session's project directory.
- * Where the guard fails, every tool refuses and no daemon is started. Otherwise the daemon this
- * server starts is stopped when stdin closes, on a signal, and on any other exit.
+ * When `MSW_BIN_DIR` is set but empty, every tool refuses and no daemon is started. Otherwise the
+ * daemon this server starts is stopped when stdin closes, on a signal, and on any other exit.
  */
 async function main(): Promise<void> {
   const root = process.cwd();
-  const guard = await checkGuard(root);
-  if (!guard.ok) {
-    await createRefusingServer(guard.line).connect(new StdioServerTransport());
+  const binary = runnerBinary(root, process.env["MSW_BIN_DIR"]);
+  if (binary === null) {
+    await createRefusingServer(EMPTY_BIN_DIR_LINE).connect(new StdioServerTransport());
     return;
   }
   const runnerDir = join(root, "build", "runner");
   const { mcp, runner } = createServer({
     root,
-    binary: join(root, "build", "target", "debug", "mintswarm-runner"),
+    binary,
     runnerDir,
     socket: join(runnerDir, "run", "tools.sock"),
     ...TIMEOUTS,

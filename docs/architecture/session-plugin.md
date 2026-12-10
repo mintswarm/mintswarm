@@ -75,7 +75,7 @@ The module registers five hooks:
 
 **The plane's URL** is the plugin option as Claude Code exports it (`CLAUDE_PLUGIN_OPTION_PLANE_WATCH_URL`), else the option stored for the plugin in the `pluginConfigs` setting, else the manifest's default, else `http://127.0.0.1:8788`.
 
-**The listener** is opened as `node <root>/build/mcp/session-plugin/listener.mjs --root <root> --plane <url> [--after <cursor>]`, where the root is the session's repository root. A missing bundle, a refused `$.process.open` or a missing `node` is recorded in `lastError`, and no listener runs.
+**The listener** is opened as `node <bundle> --root <root> --plane <url> [--after <cursor>]`, where the root is the session's repository root. The bundle is `build/mcp/session-plugin/listener.mjs` under the plugin's own root when it is there, as in the plugin archive, and otherwise under the session's repository root. A missing bundle, a refused `$.process.open` or a missing `node` is recorded in `lastError`, and no listener runs.
 
 ## Settings and the store
 
@@ -157,7 +157,3 @@ The work branch comes from the facts, never from a constant; `issue-state` and `
 At `session.start`, every other session's entry untouched for longer than the stored `retention.max_age` is deleted, and a deleted entry's pending lines are logged and toasted first. Until a `server` line has stored the `plane` key, housekeeping waits; it runs when the first one arrives.
 
 **A new session key.** When `classic.SessionStart` brings a key other than the one in use, after `/clear` or `/branch`, the whole entry moves to the new key with its settings, cursor and pending lines, and the old key is deleted. An unchanged key leaves the entry as it is.
-
-## Containment
-
-Planned ([#1370](https://github.com/mintswarm/mintswarm/issues/1370)): the plugin works only in the main working tree of a repository with a project setup file, and a job worktree's session runs no listener.

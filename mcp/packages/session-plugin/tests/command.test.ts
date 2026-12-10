@@ -154,7 +154,9 @@ describe("the status", () => {
 
 describe("the wiring", () => {
   it("opens the repository's listener on its root and the manifest's URL", async () => {
-    const { hooks, host } = await started();
+    const { hooks, host } = await started((engine) => {
+      engine.host.existsAt = (path) => !path.startsWith("/plugin/");
+    });
     await hooks.command({ args: "prompts on" });
     expect(host.child().argv).toEqual([
       "node",
@@ -164,7 +166,10 @@ describe("the wiring", () => {
       "--plane",
       "http://127.0.0.1:9999",
     ]);
-    expect(host.checked).toEqual(["/repo/build/mcp/session-plugin/listener.mjs"]);
+    expect(host.checked).toEqual([
+      "/plugin/build/mcp/session-plugin/listener.mjs",
+      "/repo/build/mcp/session-plugin/listener.mjs",
+    ]);
   });
 
   it("applies MSW_SESSION_EVENTS at the start of a fresh session", async () => {

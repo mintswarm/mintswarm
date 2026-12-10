@@ -1,8 +1,8 @@
 //! `mintswarm-runner tool job-agent`, run as the built binary against a scripted
-//! `JobToolsService` on a Unix socket in a temporary runner directory, with a temporary main
-//! checkout built inline: binding writes the per-job agent after one `BindStage`, rebinding keeps
-//! an identical file, a refused checkout or name makes no call and writes nothing, and `--remove`
-//! ends the job and deletes only its own agents, even when `EndJob` fails.
+//! `JobToolsService` on a Unix socket in a temporary runner directory, with a temporary directory
+//! built inline: binding writes the per-job agent after one `BindStage`, in any directory,
+//! rebinding keeps an identical file, a refused name makes no call and writes nothing, and
+//! `--remove` ends the job and deletes only its own agents, even when `EndJob` fails.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -127,8 +127,6 @@ impl Fixture {
     /// A fixture whose service answers every call with `failure`, when given.
     fn with(failure: Option<Status>) -> Fixture {
         let main = TempDir::new().expect("the fixture is set up");
-        fs::create_dir(main.path().join(".git")).expect("the fixture is set up");
-        write(main.path(), ".mintswarm/dogfood/project-setup.yaml", "{}\n");
         write(main.path(), ".mintswarm/stages/plan.md", PLAN);
         write(main.path(), ".claude/agents/msw-plan.md", "committed\n");
         // macOS temporary directories are long, and a socket path holds at most 103 bytes.
@@ -179,7 +177,7 @@ impl Fixture {
         self.main.path().join(".claude/agents").join(name)
     }
 
-    /// `tool job-agent --worktree <main checkout>` with `args`, with the runner directory as the
+    /// `tool job-agent --worktree <the fixture's directory>` with `args`, with the runner directory as the
     /// work directory.
     fn run(&self, args: &[&str]) -> Output {
         self.run_in(self.main.path(), args)
@@ -322,41 +320,39 @@ fn names_outside_the_pattern_and_unknown_stages_are_refused_before_any_call() {
 }
 
 #[test]
-fn outside_the_main_checkout_it_refuses_and_writes_nothing() {
+fn in_any_directory_it_binds_and_writes() {
     let fixture = Fixture::new();
-    type Break = fn(&Path);
-    let cases: [(&str, Break); 4] = [
+    type Shape = fn(&Path);
+    let cases: [(&str, Shape); 3] = [
         ("a linked worktree's .git file", |dir| {
-            fs::remove_dir(dir.join(".git")).unwrap();
             fs::write(dir.join(".git"), "gitdir: /elsewhere\n").unwrap();
         }),
-        ("no .git", |dir| fs::remove_dir(dir.join(".git")).unwrap()),
         ("a .git symbolic link", |dir| {
             let target = dir.join("real-git");
-            fs::rename(dir.join(".git"), &target).unwrap();
+            fs::create_dir(&target).unwrap();
             std::os::unix::fs::symlink(&target, dir.join(".git")).unwrap();
         }),
-        ("no setup file", |dir| {
-            fs::remove_file(dir.join(".mintswarm/dogfood/project-setup.yaml")).unwrap()
-        }),
+        ("no .git and no setup file", |_| {}),
     ];
-    for (name, break_checkout) in cases {
-        let main = TempDir::new().unwrap();
-        fs::create_dir(main.path().join(".git")).unwrap();
-        write(main.path(), ".mintswarm/dogfood/project-setup.yaml", "{}\n");
-        write(main.path(), ".mintswarm/stages/plan.md", PLAN);
-        break_checkout(main.path());
-        for args in [
-            &["--job", "j", "--stage", "plan"][..],
-            &["--job", "j", "--remove"],
-        ] {
-            let output = fixture.run_in(main.path(), args);
-            assert_refused(&output);
-            assert_eq!(stdout(&output), "", "{name}");
-        }
-        assert!(!main.path().join(".claude").exists(), "{name}");
+    for (name, shape) in cases {
+        let dir = TempDir::new().unwrap();
+        write(dir.path(), ".mintswarm/stages/plan.md", PLAN);
+        shape(dir.path());
+        let output = fixture.run_in(dir.path(), &["--job", "j", "--stage", "plan"]);
+        assert_eq!(output.status.code(), Some(0), "{name}: {}", stderr(&output));
+        assert_eq!(
+            stdout(&output),
+            format!("pin {PIN}\nwrote .claude/agents/msw-job-j--plan.md\n"),
+            "{name}"
+        );
+        assert!(
+            dir.path()
+                .join(".claude/agents/msw-job-j--plan.md")
+                .is_file(),
+            "{name}"
+        );
     }
-    assert!(fixture.calls().is_empty());
+    assert_eq!(fixture.calls(), ["BindStage j plan"; 3]);
 }
 
 #[test]

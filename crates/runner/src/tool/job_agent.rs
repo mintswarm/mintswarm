@@ -2,11 +2,9 @@
 //! STAGE`, and `... --job JOB --remove`: binds a stage of a job on the runner daemon and writes
 //! the per-job agent bound to it, or ends the job and deletes its agents.
 //!
-//! The dogfood session runs it from the main checkout before each stage. `DIR` must be the main
-//! working tree of a mintswarm checkout: `DIR/.git` a directory, not a linked worktree's `.git`
-//! file or a symbolic link, and `DIR/.mintswarm/dogfood/project-setup.yaml` a regular file, both
-//! checked with `lstat`. The job tools socket is `RUNNER_DIR/run/tools.sock`
-//! ([`TOOLS_SOCKET`]).
+//! The dogfood session runs it from the main checkout before each stage. `DIR` is where
+//! `.mintswarm/stages/` names the stage and where `.claude/agents/` is written; it may be any
+//! directory. The job tools socket is `RUNNER_DIR/run/tools.sock` ([`TOOLS_SOCKET`]).
 //!
 //! `JOB` and `STAGE` must each match `[a-z0-9]+(-[a-z0-9]+)*` in full, so the agent's name
 //! `msw-job-JOB--STAGE` splits one way and stays a valid subagent name. `STAGE` must be a stage
@@ -25,7 +23,7 @@
 //!   `DIR/.claude/agents/`, printing `removed <path>` for each. When `EndJob` fails, the files
 //!   are still deleted, and it then exits 2 with the failure.
 //!
-//! A refused guard, argument, stage or rendering, a socket that is absent or answers with an
+//! A refused argument, stage or rendering, a socket that is absent or answers with an
 //! error, and a file that cannot be read, written or deleted are one `job-agent: ` line on
 //! stderr and exit 2; a refusal before the daemon is called makes no call and writes nothing.
 //! Paths on stdout are relative to `DIR`.
@@ -35,7 +33,6 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use hyper_util::rt::TokioIo;
-use mintswarm_config::SETUP_FILE;
 use mintswarm_proto::runner::local::v1::job_tools_service_client::JobToolsServiceClient;
 use mintswarm_proto::runner::local::v1::{BindStageRequest, EndJobRequest};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
@@ -57,7 +54,7 @@ pub const USAGE: &str = "usage: mintswarm-runner tool job-agent --worktree DIR -
 /// The generator a per-job agent's header names.
 pub const GENERATOR: &str = "mintswarm-runner tool job-agent";
 
-/// The job MCP's bundle, relative to the main checkout.
+/// The job MCP's bundle, relative to `DIR`.
 pub const JOB_MCP_BUNDLE: &str = "build/mcp/job-mcp/index.mjs";
 
 /// The program that runs the job MCP's bundle.
@@ -67,9 +64,6 @@ pub const NODE: &str = "node";
 /// project or user server, and any server of the session plugin.
 pub const SESSION_TOOL_PREFIXES: [&str; 2] =
     ["mcp__mintswarm-session", "mcp__plugin_mintswarm-session_"];
-
-/// The main checkout's `.git`, a directory there.
-const GIT_DIR: &str = ".git";
 
 /// What the tool is asked to do.
 #[derive(Debug, PartialEq, Eq)]
@@ -81,7 +75,7 @@ enum Action {
 }
 
 /// Runs the tool on `argv`, the arguments after `tool job-agent --worktree DIR` exactly as
-/// given, in the main checkout `worktree`, with the runner directory `work_dir`. Failures to
+/// given, in the directory `worktree`, with the runner directory `work_dir`. Failures to
 /// write either stream are ignored.
 pub fn run(
     argv: &[OsString],
@@ -95,10 +89,10 @@ pub fn run(
         return Err(Unusable::new(USAGE));
     };
     let socket = work_dir.join(TOOLS_SOCKET);
-    let outcome = guard(worktree).and_then(|()| match action {
+    let outcome = match action {
         Action::Bind { job, step } => bind(worktree, &socket, &job, &step, stdout),
         Action::Remove { job } => remove(worktree, &socket, &job, stdout),
-    });
+    };
     let _ = stdout.flush();
     if let Err(unusable) = &outcome {
         let _ = writeln!(stderr, "job-agent: {unusable}");
@@ -135,29 +129,6 @@ fn parse_args(argv: &[OsString]) -> Option<Action> {
     }
 }
 
-/// Refuses a `worktree` that is not the main working tree of a mintswarm checkout.
-fn guard(worktree: &Path) -> Result<(), Unusable> {
-    let refuse = |why: &str| {
-        Err(Unusable::new(format!(
-            "{} is not the main working tree of a mintswarm checkout: {why}; run it from the \
-             main checkout",
-            worktree.display()
-        )))
-    };
-    match std::fs::symlink_metadata(worktree.join(GIT_DIR)) {
-        Ok(metadata) if metadata.file_type().is_dir() => {}
-        Ok(_) => return refuse(&format!("its {GIT_DIR} is not a directory")),
-        Err(error) => {
-            return refuse(&format!("its {GIT_DIR}: {}", read_phrase(error.kind())));
-        }
-    }
-    match std::fs::symlink_metadata(worktree.join(SETUP_FILE)) {
-        Ok(metadata) if metadata.file_type().is_file() => Ok(()),
-        Ok(_) => refuse(&format!("its {SETUP_FILE} is not a regular file")),
-        Err(error) => refuse(&format!("its {SETUP_FILE}: {}", read_phrase(error.kind()))),
-    }
-}
-
 /// Whether `name` matches `[a-z0-9]+(-[a-z0-9]+)*` in full: a job id or step that keeps
 /// `msw-job-JOB--STEP` split one way.
 pub(crate) fn valid_name(name: &str) -> bool {
@@ -189,7 +160,7 @@ pub(crate) fn session_grant<'a>(tools: &[&'a str]) -> Option<&'a str> {
     })
 }
 
-/// The per-job agent's path relative to the main checkout.
+/// The per-job agent's path relative to `DIR`.
 fn agent_path(job: &str, step: &str) -> PathBuf {
     Path::new(AGENTS_DIR).join(format!("{}.md", job_agent_name(job, step)))
 }

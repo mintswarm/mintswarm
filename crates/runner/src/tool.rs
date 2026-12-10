@@ -139,11 +139,10 @@
 //! `inputs/artefacts/` with the record beside it, all or none. It is checked by `rust-test` rather
 //! than a self-test.
 //!
-//! [`job_agent`] has no Python counterpart: run by the dogfood session in the main checkout, it
-//! binds a stage of a job on the runner daemon over the job tools socket and writes the
-//! git-ignored per-job agent `.claude/agents/msw-job-<job>--<step>.md`, the stage's agent with
-//! the job MCP's tools and its inline `mcpServers` entry, or with `--remove` ends the job and
-//! deletes its agents. It is checked by `rust-test` rather than a self-test.
+//! [`job_agent`] has no Python counterpart: run by the dogfood session, it binds a stage of a job
+//! on the runner daemon over the job tools socket and writes the git-ignored per-job agent
+//! `.claude/agents/msw-job-<job>--<step>.md`, the stage's agent with the job MCP's tools and its
+//! inline `mcpServers` entry, or with `--remove` ends the job and deletes its agents. It is checked by `rust-test` rather than a self-test.
 //!
 //! [`atomic_write`] is the runner's one single-file atomic writer, which `save_output`,
 //! [`render_agents`], [`job_agent`] and [`step_record`] write through. [`step_record`] is the composites' driver

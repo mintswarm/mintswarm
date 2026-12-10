@@ -31,12 +31,15 @@ describe("plugin manifest", () => {
     expect(manifest).not.toHaveProperty("version");
   });
 
-  it("declares one MCP server, mintswarm-session, running the checkout's session MCP bundle", () => {
+  it("declares one MCP server, mintswarm-session, run by the launcher with the checkout's bundle", () => {
     const servers = asRecord(manifest["mcpServers"]);
     expect(Object.keys(servers)).toEqual(["mintswarm-session"]);
     const server = asRecord(servers["mintswarm-session"]);
     expect(server["command"]).toBe("node");
-    expect(server["args"]).toEqual(["${CLAUDE_PROJECT_DIR}/build/mcp/session-mcp/index.mjs"]);
+    expect(server["args"]).toEqual([
+      "${CLAUDE_PLUGIN_ROOT}/launch.mjs",
+      "${CLAUDE_PROJECT_DIR}/build/mcp/session-mcp/index.mjs",
+    ]);
   });
 
   it("has one user option, plane_watch_url, defaulting to the local plane", () => {
