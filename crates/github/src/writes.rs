@@ -1,6 +1,7 @@
 //! Writes to issue content as an App's installation, design §6.3–§6.4: a `+1` reaction on a
-//! comment, a comment's edited body, an artifact created or its body updated, an issue's
-//! assignees added or removed, an issue's type set, and an issue's links added: a blocker
+//! comment, a comment's edited body, an artifact created or its body updated, an issue created
+//! with its type and labels ([`IssueWrites::create_issue`]), an issue's assignees added or
+//! removed, an issue's type set, and an issue's links added: a blocker
 //! ([`IssueWrites::add_blocked_by`]) and a sub-issue ([`IssueWrites::add_sub_issue`]).
 //!
 //! Every write but a create is safe to repeat: GitHub answers a repeated `+1` with the reaction
@@ -12,6 +13,12 @@
 //! landed, the issue's artifacts are listed, and the one artifact with the name and the body sent
 //! is taken as the landed attempt instead of sending again. As each attempt of any write changes content, each
 //! attempt takes a grant from a [`ContentLimiter`] first.
+//!
+//! An issue is created with a probe as well: its creator's issues are listed newest first, and the
+//! one issue with the title and the body sent is taken as the landed attempt. GitHub's listing
+//! lags a few seconds behind a create, so the probe reads it again after each of the listing
+//! waits ([`LISTING_WAITS`] by default) before it answers that it cannot tell, and the create is
+//! then never sent again.
 //!
 //! A link is sent as a create with a probe too: a blocker probes the issue's blocked-by list for
 //! the blocker's id, and a sub-issue probes the child's parent for the parent's number. GitHub
@@ -26,6 +33,7 @@
 //! the item. It is told by its status alone; GitHub's wording is never read.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use reqwest::StatusCode;
 use serde_json::Value;
@@ -37,7 +45,7 @@ use mintswarm_domain::tracker::{Artifact, Comment, Login};
 use crate::assignees::assignee_logins;
 use crate::limit::ContentLimiter;
 use crate::reads::{MAX_PAGES, PER_PAGE, map_comment, str_at, text_at, u64_at};
-use crate::rest::{ClientError, Reply, Rest, check_names};
+use crate::rest::{ClientError, Reply, Rest, check_names, path_segment};
 use crate::retry::{Gate, Landing, Probe};
 use crate::secret::Token;
 use crate::token::Permissions;
@@ -98,6 +106,34 @@ pub enum LinkWrite {
     Present,
 }
 
+/// The waits between the reads of an issue create's probe: it reads its creator's listing, then
+/// again after 5 s and after 10 s more, three reads in all.
+pub const LISTING_WAITS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(10)];
+
+/// An issue to create: its title, body, labels and the name of its GitHub type.
+#[derive(Clone, Copy, Debug)]
+pub struct NewIssue<'a> {
+    pub title: &'a str,
+    pub body: &'a str,
+    pub labels: &'a [String],
+    /// The name of the issue's GitHub type.
+    pub type_name: &'a str,
+}
+
+/// An issue as GitHub answered its create, or as the probe found it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedIssue {
+    pub number: IssueNumber,
+    /// Its database id, which a sub-issue or a blocker link names.
+    pub id: u64,
+    /// Where people read it.
+    pub url: String,
+    /// The name of the type GitHub holds, `None` when it holds none.
+    pub type_name: Option<String>,
+    /// The names of the labels GitHub holds, in its order.
+    pub labels: Vec<String>,
+}
+
 /// The artifacts of one issue that carry one name, as a paged list found them.
 struct Named {
     /// The list's method and path, without its paging query.
@@ -116,6 +152,8 @@ pub struct IssueWrites {
     owner: String,
     repo: String,
     limiter: Arc<ContentLimiter>,
+    /// The waits between the reads of an issue create's probe.
+    listing_waits: Vec<Duration>,
 }
 
 impl IssueWrites {
@@ -134,6 +172,7 @@ impl IssueWrites {
             owner: owner.to_owned(),
             repo: repo.to_owned(),
             limiter,
+            listing_waits: LISTING_WAITS.to_vec(),
         })
     }
 
@@ -141,6 +180,14 @@ impl IssueWrites {
     #[must_use]
     pub fn with_retry(mut self, policy: RetryPolicy) -> Self {
         self.rest = self.rest.with_policy(policy);
+        self
+    }
+
+    /// The writes whose issue create probes its creator's listing once, then again after each of
+    /// `waits`, in place of [`LISTING_WAITS`].
+    #[must_use]
+    pub fn with_listing_waits(mut self, waits: Vec<Duration>) -> Self {
+        self.listing_waits = waits;
         self
     }
 
@@ -341,6 +388,93 @@ impl IssueWrites {
                 .and_then(Value::as_str)
                 .map(|found| Some(found.to_owned()))
                 .ok_or_else(|| unexpected(&reply)),
+        }
+    }
+
+    /// Creates the issue `issue` once, with its type and labels, as a create whose probe finds it
+    /// among the issues `creator` opened, and returns it as GitHub answers.
+    ///
+    /// The POST to `issues` sends the title, the body, the labels and the type's name. After an
+    /// attempt that may have landed, the probe lists
+    /// `issues?creator=<creator>&state=all&sort=created&direction=desc`, one page of
+    /// [`PER_PAGE`]: exactly one issue with the title and the body sent is the landed attempt,
+    /// and two or more, or a list that fails, cannot tell. While it finds none it reads the list
+    /// again after each listing wait, and after the last it cannot tell either, so the create is
+    /// never sent again and the call ends in [`WriteError::Exhausted`]. A 403 that is not a rate
+    /// limit is [`WriteError::Refused`]. Each attempt takes a grant.
+    ///
+    /// GitHub drops a type or a label it cannot set without an error, so the caller compares the
+    /// answer's [`CreatedIssue::type_name`] and [`CreatedIssue::labels`] with what it sent.
+    pub async fn create_issue(
+        &self,
+        token: &Token,
+        issue: &NewIssue<'_>,
+        creator: &Login,
+    ) -> Result<CreatedIssue, WriteError> {
+        let path = format!("{}/issues", self.repo_path());
+        let body = serde_json::json!({
+            "title": issue.title,
+            "body": issue.body,
+            "labels": issue.labels,
+            "type": issue.type_name,
+        });
+        let (title, text) = (issue.title, issue.body);
+        self.grant().await;
+        let probe: Probe<'_> =
+            Box::new(move || Box::pin(self.probe_issue(token, creator, title, text)));
+        // Every attempt is a content-creating request, so each takes a grant of its own.
+        let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
+        let created = self.rest.create(&path, token, &body, probe, gate).await;
+        let reply = self.success(created)?;
+        let value = json(&reply)?;
+        created_issue(&value).ok_or_else(|| unexpected(&reply))
+    }
+
+    /// Whether an earlier attempt to create the issue `title` with `body` landed among the issues
+    /// `creator` opened, as [`create_issue`](IssueWrites::create_issue) describes: one match is
+    /// landed, with that issue as the reply, and anything else cannot tell. Reads take no grant.
+    async fn probe_issue(
+        &self,
+        token: &Token,
+        creator: &Login,
+        title: &str,
+        body: &str,
+    ) -> Landing {
+        let path = format!(
+            "{}/issues?creator={}&state=all&sort=created&direction=desc&per_page={PER_PAGE}&page=1",
+            self.repo_path(),
+            path_segment(&creator.0)
+        );
+        let mut waits = self.listing_waits.iter();
+        loop {
+            let Ok(reply) = self.success(self.rest.get(&path, token, None).await) else {
+                return Landing::Unknown;
+            };
+            let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&reply.body) else {
+                return Landing::Unknown;
+            };
+            let found: Vec<&Value> = items
+                .iter()
+                .filter(|item| item.get("pull_request").is_none_or(Value::is_null))
+                .filter(|item| {
+                    item.get("title").and_then(Value::as_str) == Some(title)
+                        && item.get("body").and_then(Value::as_str) == Some(body)
+                })
+                .collect();
+            match found.as_slice() {
+                [] => {}
+                [entry] => {
+                    return match serde_json::to_vec(entry) {
+                        Ok(body) => Landing::Landed(Reply { body, ..reply }),
+                        Err(_) => Landing::Unknown,
+                    };
+                }
+                _ => return Landing::Unknown,
+            }
+            let Some(wait) = waits.next() else {
+                return Landing::Unknown;
+            };
+            tokio::time::sleep(*wait).await;
         }
     }
 
@@ -624,6 +758,31 @@ fn artifact_of(value: &Value, reply: &Reply) -> Result<Artifact, WriteError> {
     Ok(Artifact {
         name: str_at(value, "name", &reply.endpoint).map_err(bad)?,
         body: text_at(value, "body", &reply.endpoint).map_err(bad)?,
+    })
+}
+
+/// The issue a create answers with, or a listing entry: its number, id, URL, type and labels;
+/// `None` when any of them is missing or of another shape.
+fn created_issue(value: &Value) -> Option<CreatedIssue> {
+    let type_name = match value.get("type") {
+        None | Some(Value::Null) => None,
+        Some(kind) => Some(kind.get("name")?.as_str()?.to_owned()),
+    };
+    let labels = value
+        .get("labels")?
+        .as_array()?
+        .iter()
+        .map(|label| match label {
+            Value::String(name) => Some(name.clone()),
+            other => other.get("name")?.as_str().map(str::to_owned),
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(CreatedIssue {
+        number: IssueNumber(value.get("number")?.as_u64()?),
+        id: value.get("id")?.as_u64()?,
+        url: value.get("html_url")?.as_str()?.to_owned(),
+        type_name,
+        labels,
     })
 }
 

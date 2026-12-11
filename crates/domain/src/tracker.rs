@@ -288,6 +288,9 @@ pub trait Issues: TrackerBase {
         since: Option<Cursor>,
     ) -> impl Future<Output = Result<IssueRead, Self::Error>> + Send;
 
+    /// Files `item` as a new issue with its type and labels, checks the tracker holds both, and
+    /// links it as a sub-issue of `parent`; returns the issue as filed. A type or labels the
+    /// tracker did not take fail the call after the issue was created, before the link.
     fn create_sub_item(
         &self,
         parent: IssueNumber,
@@ -308,7 +311,15 @@ pub trait Links: TrackerBase {
         issue: IssueNumber,
     ) -> impl Future<Output = Result<Vec<Link>, Self::Error>> + Send;
 
-    /// Record that `issue` is blocked by `blocker`.
+    /// Link the existing issue `child` as a sub-issue of `parent`, never moving a child that has
+    /// another parent; a link that is already there succeeds.
+    fn link_sub_item(
+        &self,
+        parent: IssueNumber,
+        child: IssueNumber,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Record that `issue` is blocked by `blocker`; a dependency that is already there succeeds.
     fn link_dependency(
         &self,
         issue: IssueNumber,

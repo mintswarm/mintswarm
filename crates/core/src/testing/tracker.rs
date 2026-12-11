@@ -7,8 +7,8 @@
 //! [`ThreadWrites`] and [`Merges`]), and refuses
 //! what it does: an option the role's map does not list, a status the repository does not have, a
 //! comment without a key line (whatever its mark; the note marker is not needed), a CODEOWNERS read
-//! at a revision that is not a full commit id, and the operations the GitHub tracker does not
-//! support yet. Assignments are released by [`releasable`], as on GitHub, with the own logins
+//! at a revision that is not a full commit id, and `fetch_ready` and `set_issue_type`, which it
+//! does not support. Assignments are released by [`releasable`], as on GitHub, with the own logins
 //! [`FakeTracker::with_own_logins`] gives; none by default. A test may also make it refuse a
 //! comment's reactions and edits, or an artifact's updates, as GitHub refuses a change the
 //! installation may not make. Artifact reads are counted per artifact, and a test may make one
@@ -31,8 +31,21 @@
 //!
 //! It also implements the sweep's [`Listing`]: each listing is recorded, and answered with the
 //! seeded issues that match its state, labels and creator, dated with the fake's current time.
-//! It ignores `since`, since an [`Issue`] carries no update time. A test may make the following
+//! An [`Issue`] carries no update time, so `since` leaves out only the issues the fake knows an
+//! update time for: those it filed, stamped with its current time, and those
+//! [`FakeTracker::set_updated`] dates; it keeps every other seeded issue. A test may make the following
 //! listings fail with [`FakeTracker::fail_listings`].
+//!
+//! It files and links issues as the keeper does a decomposition's children:
+//! [`Issues::create_sub_item`] files an issue under the next free number, authored by the filer
+//! [`FakeTracker::with_filer`] names (the bot by default), and links it under its parent;
+//! [`Links::link_sub_item`] and [`Links::link_dependency`] link existing issues. Links are kept
+//! in both directions, so [`Links::read_links`], [`Links::read_dependencies`] and
+//! [`Collaborators::read_parent`] see them, and a link that is already there succeeds with no
+//! write recorded. A test may make the n-th filing write fail with [`FakeTracker::fail_write`],
+//! after the writes before it landed (a create counts as a create and then a link), and keep each
+//! filed issue out of the next listings with [`FakeTracker::lag_listings`], as GitHub's listing
+//! lags behind a create while reads of the issue see it at once.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard};
@@ -60,6 +73,9 @@ use mintswarm_github::{
 use crate::state_sync::sweep::Listing;
 use crate::tracker::github::comment_key;
 use crate::tracker::{ReadFailure, ReadFailureKind};
+
+/// The repository the fake's dependencies name, in `owner/name` form.
+pub const FAKE_REPOSITORY: &str = "o/r";
 
 /// The time a new fake stamps on comments until [`FakeTracker::set_now`] changes it.
 const START: &str = "2026-01-01T00:00:00Z";
@@ -100,6 +116,25 @@ pub enum FakeWrite {
     },
     /// [`ThreadWrites::reply_and_resolve`].
     ResolveThread { thread: String, body: String },
+    /// The issue [`Issues::create_sub_item`] filed, with what it was filed with.
+    CreateIssue {
+        parent: IssueNumber,
+        issue: IssueNumber,
+        title: String,
+        body: String,
+        labels: Vec<String>,
+        issue_type: Option<IssueType>,
+    },
+    /// A sub-issue link, by [`Issues::create_sub_item`] or [`Links::link_sub_item`].
+    LinkSubItem {
+        parent: IssueNumber,
+        child: IssueNumber,
+    },
+    /// [`Links::link_dependency`]: `issue` is blocked by `blocker`.
+    LinkBlockedBy {
+        issue: IssueNumber,
+        blocker: IssueNumber,
+    },
     /// [`Merges::merge`], recorded on every call whatever its outcome, with the token it was
     /// given. The token's `Debug` is redacted.
     Merge {
@@ -221,6 +256,13 @@ pub enum FakeTrackerError {
     /// The test made listings fail.
     #[error("the listing failed")]
     ListingFailed,
+    /// The test made this filing write fail with [`FakeTracker::fail_write`]; nothing of it was
+    /// written.
+    #[error("filing write {0} failed")]
+    WriteFailed(usize),
+    /// The child already has another parent; nothing was written.
+    #[error("#{0} already has another parent", child.0)]
+    OtherParent { child: IssueNumber },
     /// The test made the artifact's reads fail with [`FakeTracker::fail_artifact_reads`].
     #[error("artifact {number} on issue #{0} cannot be read", issue.0)]
     ArtifactReadFailed { issue: IssueNumber, number: u64 },
@@ -320,6 +362,20 @@ struct State {
     listings: Vec<IssueQuery>,
     /// Whether listings fail.
     fail_listings: bool,
+    /// The login the issues the fake files are authored by; the bot when unset.
+    filer: Option<Login>,
+    /// The repository a dependency names, in `owner/name` form.
+    repository: String,
+    /// How many filing writes were tried, failed ones included.
+    filing_writes: usize,
+    /// The filing write that fails, counted from 1.
+    fail_write: Option<usize>,
+    /// How many listings leave out each issue the fake files.
+    lag: usize,
+    /// The filed issues listings still leave out, each with the listings left.
+    lagging: HashMap<IssueNumber, usize>,
+    /// The update time of the issues the fake filed or a test dated, RFC 3339.
+    updated: HashMap<IssueNumber, String>,
 }
 
 impl State {
@@ -481,6 +537,41 @@ impl State {
         }
     }
 
+    /// Counts one filing write, failing it when it is the one the test made fail.
+    fn filing_write(&mut self) -> Result<(), FakeTrackerError> {
+        self.filing_writes += 1;
+        if self.fail_write == Some(self.filing_writes) {
+            return Err(FakeTrackerError::WriteFailed(self.filing_writes));
+        }
+        Ok(())
+    }
+
+    /// The parent `child`'s links name, if any.
+    fn parent_of(&self, child: &IssueNumber) -> Option<IssueNumber> {
+        self.links.get(child).and_then(|links| {
+            links
+                .iter()
+                .find(|link| link.kind == LinkKind::Parent)
+                .map(|link| IssueNumber(link.number))
+        })
+    }
+
+    /// Links `child` under `parent` in both directions and records the write.
+    fn link_sub_item(&mut self, parent: &IssueNumber, child: &IssueNumber) {
+        self.links.entry(parent.clone()).or_default().push(Link {
+            kind: LinkKind::SubItem,
+            number: child.0,
+        });
+        self.links.entry(child.clone()).or_default().push(Link {
+            kind: LinkKind::Parent,
+            number: parent.0,
+        });
+        self.writes.push(FakeWrite::LinkSubItem {
+            parent: parent.clone(),
+            child: child.clone(),
+        });
+    }
+
     fn dependencies(&mut self, direction: Direction) -> &mut HashMap<IssueNumber, Vec<Dependency>> {
         match direction {
             Direction::BlockedBy => &mut self.blocked_by,
@@ -549,6 +640,13 @@ impl FakeTracker {
                 dependency_reads: 0,
                 listings: Vec::new(),
                 fail_listings: false,
+                filer: None,
+                repository: FAKE_REPOSITORY.to_owned(),
+                filing_writes: 0,
+                fail_write: None,
+                lag: 0,
+                lagging: HashMap::new(),
+                updated: HashMap::new(),
             }),
         }
     }
@@ -908,6 +1006,34 @@ impl FakeTracker {
         self.state().fail_listings = true;
     }
 
+    /// The tracker filing issues authored by `login`, as the keeper's bot files them.
+    #[must_use]
+    pub fn with_filer(self, login: Login) -> Self {
+        self.state().filer = Some(login);
+        self
+    }
+
+    /// Makes the `n`-th filing write from now on, counted from 1 over creates, sub-issue links
+    /// and dependency links, fail with [`FakeTrackerError::WriteFailed`], after the writes before
+    /// it landed. A create counts as a create and then a link, so its link can fail and leave the
+    /// issue filed but unlinked.
+    pub fn fail_write(&self, n: usize) {
+        let mut state = self.state();
+        state.fail_write = Some(state.filing_writes + n);
+    }
+
+    /// Dates `issue`'s last update at `time`, RFC 3339, so a listing with a later `since` leaves
+    /// it out.
+    pub fn set_updated(&self, issue: &IssueNumber, time: &str) {
+        self.state().updated.insert(issue.clone(), time.to_owned());
+    }
+
+    /// Keeps each issue the fake files from now on out of the next `n` listings, while reads of
+    /// the issue and its links see it at once.
+    pub fn lag_listings(&self, n: usize) {
+        self.state().lag = n;
+    }
+
     /// The raw option name a role's field holds on `issue`.
     pub fn field(&self, issue: &IssueNumber, field: &FieldSource) -> Option<String> {
         self.state()
@@ -952,18 +1078,32 @@ impl Listing for FakeTracker {
     type Error = FakeTrackerError;
 
     /// The seeded issues open, or of any state, carrying every one of the query's labels
-    /// (compared ASCII case-insensitively) and opened by its creator, by number; `since` is
-    /// ignored.
+    /// (compared ASCII case-insensitively) and opened by its creator, by number. With `since`, an
+    /// issue whose update time the fake knows is listed only when it is at or after `since`.
     async fn list_issues(&self, query: &IssueQuery) -> Result<IssueList, Self::Error> {
         let mut state = self.state();
         state.listings.push(query.clone());
         if state.fail_listings {
             return Err(FakeTrackerError::ListingFailed);
         }
+        let hidden: HashSet<IssueNumber> = state.lagging.keys().cloned().collect();
+        state.lagging.retain(|_, left| {
+            *left -= 1;
+            *left > 0
+        });
         let mut issues: Vec<Issue> = state
             .issues
             .values()
             .map(|(issue, _)| issue)
+            .filter(|issue| !hidden.contains(&issue.number))
+            .filter(|issue| {
+                let updated = state.updated.get(&issue.number);
+                query
+                    .since
+                    .as_ref()
+                    .zip(updated)
+                    .is_none_or(|(since, updated)| updated >= since)
+            })
             .filter(|issue| {
                 query.state == IssueState::All || issue.state.eq_ignore_ascii_case("open")
             })
@@ -1032,14 +1172,51 @@ impl Issues for FakeTracker {
         })
     }
 
+    /// Files `item` under the next free number, authored by the filer, then links it under
+    /// `parent`: two filing writes.
     async fn create_sub_item(
         &self,
-        _parent: IssueNumber,
-        _item: SubItem,
+        parent: IssueNumber,
+        item: SubItem,
     ) -> Result<Issue, Self::Error> {
-        Err(FakeTrackerError::Unsupported {
-            operation: "create_sub_item",
-        })
+        let mut state = self.state();
+        state.issue(&parent)?;
+        state.filing_write()?;
+        let number = IssueNumber(state.issues.keys().map(|n| n.0).max().unwrap_or(0) + 1);
+        let author = state.filer.clone().unwrap_or_else(|| self.bot.clone());
+        let issue = Issue {
+            number: number.clone(),
+            title: item.title.clone(),
+            body: item.body.clone(),
+            state: "open".to_owned(),
+            labels: item.labels.clone(),
+            issue_type: item.issue_type,
+            author_is_bot: is_bot(&author.0, None),
+            author,
+            url: format!("fake://issues/{}", number.0),
+            sub_issues: 0,
+            blocked_by: 0,
+        };
+        state
+            .issues
+            .insert(number.clone(), (issue.clone(), Vec::new()));
+        let now = state.now.clone();
+        state.updated.insert(number.clone(), now);
+        if state.lag > 0 {
+            let lag = state.lag;
+            state.lagging.insert(number.clone(), lag);
+        }
+        state.writes.push(FakeWrite::CreateIssue {
+            parent: parent.clone(),
+            issue: number.clone(),
+            title: item.title,
+            body: item.body,
+            labels: item.labels,
+            issue_type: item.issue_type,
+        });
+        state.filing_write()?;
+        state.link_sub_item(&parent, &number);
+        Ok(issue)
     }
 
     async fn set_issue_type(
@@ -1060,14 +1237,69 @@ impl Links for FakeTracker {
         Ok(state.links.get(&issue).cloned().unwrap_or_default())
     }
 
+    /// Links `child` under `parent`; one already there succeeds with no write, and a child with
+    /// another parent is refused.
+    async fn link_sub_item(
+        &self,
+        parent: IssueNumber,
+        child: IssueNumber,
+    ) -> Result<(), Self::Error> {
+        let mut state = self.state();
+        state.issue(&parent)?;
+        state.issue(&child)?;
+        match state.parent_of(&child) {
+            Some(found) if found == parent => return Ok(()),
+            Some(_) => return Err(FakeTrackerError::OtherParent { child }),
+            None => {}
+        }
+        state.filing_write()?;
+        state.link_sub_item(&parent, &child);
+        Ok(())
+    }
+
+    /// Records that `issue` is blocked by `blocker`, in both directions; one already there
+    /// succeeds with no write.
     async fn link_dependency(
         &self,
-        _issue: IssueNumber,
-        _blocker: IssueNumber,
+        issue: IssueNumber,
+        blocker: IssueNumber,
     ) -> Result<(), Self::Error> {
-        Err(FakeTrackerError::Unsupported {
-            operation: "link_dependency",
-        })
+        let mut state = self.state();
+        state.issue(&issue)?;
+        let open = state.issue(&blocker)?.0.state.eq_ignore_ascii_case("open");
+        let repository = state.repository.clone();
+        let listed = state.blocked_by.get(&issue).is_some_and(|found| {
+            found
+                .iter()
+                .any(|d| d.number == blocker && d.repository.eq_ignore_ascii_case(&repository))
+        });
+        if listed {
+            return Ok(());
+        }
+        state.filing_write()?;
+        let issue_open = state.issue(&issue)?.0.state.eq_ignore_ascii_case("open");
+        state
+            .blocked_by
+            .entry(issue.clone())
+            .or_default()
+            .push(Dependency {
+                repository: repository.clone(),
+                number: blocker.clone(),
+                open,
+            });
+        state
+            .blocking
+            .entry(blocker.clone())
+            .or_default()
+            .push(Dependency {
+                repository,
+                number: issue.clone(),
+                open: issue_open,
+            });
+        state
+            .writes
+            .push(FakeWrite::LinkBlockedBy { issue, blocker });
+        Ok(())
     }
 
     async fn read_dependencies(

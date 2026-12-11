@@ -41,10 +41,14 @@ use mintswarm_domain::{
 use serde_json::Value;
 
 use crate::binding::digest;
+use crate::children::{
+    ChildSection, child_sections, cycle_reasons, key_reasons, section_reasons, sibling_reasons,
+    unique_keys, wait_reasons,
+};
 use crate::exit::{Outcome, Unusable, Verdict};
 use crate::frontmatter;
 use crate::json::{self, Style};
-use crate::markdown::{document_lines, headings_to, issue_body, py_strip, section};
+use crate::markdown::{document_lines, issue_body, py_strip, section};
 use crate::plan_floor::documents::{is_separator, table_cells};
 use crate::plan_floor::{Item, rule, verdict_name};
 use crate::py::repr_str;
@@ -364,35 +368,6 @@ fn read_children(
     Ok(children)
 }
 
-/// The keys of `children` in order, each once.
-fn unique_keys(children: &[DecompositionChild]) -> Vec<&str> {
-    let mut keys: Vec<&str> = Vec::new();
-    for child in children {
-        if !keys.contains(&child.key.as_str()) {
-            keys.push(&child.key);
-        }
-    }
-    keys
-}
-
-fn key_reasons(children: &[DecompositionChild]) -> Vec<String> {
-    let mut reasons = Vec::new();
-    let mut repeated: Vec<&str> = Vec::new();
-    for (index, child) in children.iter().enumerate() {
-        let key = child.key.as_str();
-        if key.is_empty() {
-            reasons.push(format!("child {}: the key is empty", index + 1));
-        } else if children[..index].iter().any(|c| c.key == key) && !repeated.contains(&key) {
-            repeated.push(key);
-            reasons.push(format!(
-                "the key {} is used by more than one child",
-                repr_str(key)
-            ));
-        }
-    }
-    reasons
-}
-
 fn component_reasons(children: &[DecompositionChild]) -> Vec<String> {
     let mut reasons = Vec::new();
     for c in children {
@@ -440,165 +415,7 @@ fn known_reasons(children: &[DecompositionChild], components: &[String]) -> Vec<
     reasons
 }
 
-fn sibling_reasons(children: &[DecompositionChild]) -> Vec<String> {
-    let mut reasons = Vec::new();
-    for c in children {
-        for dep in &c.depends_on {
-            if !children.iter().any(|sibling| &sibling.key == dep) {
-                reasons.push(format!(
-                    "child {}: depends_on names {}, which is not a sibling",
-                    repr_str(&c.key),
-                    repr_str(dep)
-                ));
-            }
-        }
-    }
-    reasons
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Colour {
-    White,
-    Grey,
-    Black,
-}
-
-/// One reason per back edge found by a three-colour depth-first search over the sibling edges,
-/// children and edges in document order, duplicate edges kept. An edge goes to the first child
-/// with the key it names.
-fn cycle_reasons(children: &[DecompositionChild]) -> Vec<String> {
-    let index = |key: &str| children.iter().position(|c| c.key == key);
-    let edges: Vec<Vec<usize>> = children
-        .iter()
-        .map(|c| c.depends_on.iter().filter_map(|dep| index(dep)).collect())
-        .collect();
-    let mut colour = vec![Colour::White; children.len()];
-    let mut path = Vec::new();
-    let mut reasons = Vec::new();
-
-    fn visit(
-        node: usize,
-        children: &[DecompositionChild],
-        edges: &[Vec<usize>],
-        colour: &mut [Colour],
-        path: &mut Vec<usize>,
-        reasons: &mut Vec<String>,
-    ) {
-        colour[node] = Colour::Grey;
-        path.push(node);
-        for &dep in &edges[node] {
-            match colour[dep] {
-                Colour::Grey => {
-                    let from = path.iter().position(|n| *n == dep).unwrap_or(0);
-                    let cycle: Vec<&str> = path[from..]
-                        .iter()
-                        .chain(std::iter::once(&dep))
-                        .map(|n| children[*n].key.as_str())
-                        .collect();
-                    reasons.push(format!(
-                        "the dependencies form a cycle: {}",
-                        cycle.join(", ")
-                    ));
-                }
-                Colour::White => visit(dep, children, edges, colour, path, reasons),
-                Colour::Black => {}
-            }
-        }
-        path.pop();
-        colour[node] = Colour::Black;
-    }
-
-    for node in 0..children.len() {
-        if colour[node] == Colour::White {
-            visit(node, children, &edges, &mut colour, &mut path, &mut reasons);
-        }
-    }
-    reasons
-}
-
-fn wait_reasons(children: &[DecompositionChild]) -> Vec<String> {
-    children
-        .iter()
-        .flat_map(|c| {
-            c.external_waits
-                .iter()
-                .filter(|wait| **wait == 0)
-                .map(move |wait| {
-                    format!(
-                        "child {}: external wait {wait} is not a positive issue number",
-                        repr_str(&c.key)
-                    )
-                })
-        })
-        .collect()
-}
-
 // --- the child sections -------------------------------------------------------
-
-/// A `### <name>` section under `## Children`: the lines after its heading up to the next `###`
-/// heading or the end of `## Children`, and its `####` subsections.
-struct ChildSection<'a> {
-    name: &'a str,
-    body: &'a [&'a str],
-    /// The index in `body` and the title of each `####` heading, in order.
-    subsections: Vec<(usize, &'a str)>,
-}
-
-/// The `### ` sections under `## Children`, in document order, or the `child-sections` reason
-/// when the document has no single `## Children` section.
-fn child_sections<'a>(lines: &'a [&'a str]) -> Result<Vec<ChildSection<'a>>, String> {
-    let body = section(lines, "Children", &[1, 2])
-        .map_err(|error| error.message("the decomposition", "Children"))?
-        .body;
-    let marks = headings_to(body, 4);
-    let starts: Vec<usize> = marks
-        .iter()
-        .filter(|(_, level)| *level == 3)
-        .map(|(index, _)| *index)
-        .collect();
-    let mut found = Vec::new();
-    for (n, &start) in starts.iter().enumerate() {
-        let end = starts.get(n + 1).copied().unwrap_or(body.len());
-        let subsections = marks
-            .iter()
-            .filter(|(index, level)| *level == 4 && *index > start && *index < end)
-            .map(|(index, _)| (index - start - 1, py_strip(&body[*index][5..])))
-            .collect();
-        found.push(ChildSection {
-            name: py_strip(&body[start][4..]),
-            body: &body[start + 1..end],
-            subsections,
-        });
-    }
-    Ok(found)
-}
-
-fn section_reasons(children: &[DecompositionChild], sections: &[ChildSection<'_>]) -> Vec<String> {
-    let keys = unique_keys(children);
-    let mut reasons = Vec::new();
-    for key in &keys {
-        match sections.iter().filter(|s| s.name == *key).count() {
-            0 => reasons.push(format!(
-                "child {}: no '### {key}' section under '## Children'",
-                repr_str(key)
-            )),
-            1 => {}
-            count => reasons.push(format!(
-                "child {}: {count} '### {key}' sections under '## Children'",
-                repr_str(key)
-            )),
-        }
-    }
-    for found in sections {
-        if !keys.contains(&found.name) {
-            reasons.push(format!(
-                "the decomposition: '### {}' under '## Children' names no child",
-                found.name
-            ));
-        }
-    }
-    reasons
-}
 
 fn layout_reasons(children: &[DecompositionChild], sections: &[ChildSection<'_>]) -> Vec<String> {
     let keys = unique_keys(children);

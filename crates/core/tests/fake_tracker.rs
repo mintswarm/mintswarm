@@ -303,34 +303,16 @@ async fn an_unknown_issue_is_no_such_issue() {
 #[tokio::test]
 async fn unsupported_operations_are_refused() {
     let fake = fake();
-    let item = SubItem {
-        title: "A child".into(),
-        body: String::new(),
-        labels: Vec::new(),
-        issue_type: None,
-    };
     let errors = [
         fake.fetch_ready().await.map(|_| ()).unwrap_err(),
-        fake.create_sub_item(ISSUE, item)
-            .await
-            .map(|_| ())
-            .unwrap_err(),
         fake.set_issue_type(ISSUE, IssueType::Plan)
-            .await
-            .unwrap_err(),
-        fake.link_dependency(ISSUE, IssueNumber(8))
             .await
             .unwrap_err(),
     ];
     assert_eq!(
         errors,
-        [
-            "fetch_ready",
-            "create_sub_item",
-            "set_issue_type",
-            "link_dependency"
-        ]
-        .map(|operation| FakeTrackerError::Unsupported { operation })
+        ["fetch_ready", "set_issue_type"]
+            .map(|operation| FakeTrackerError::Unsupported { operation })
     );
     assert!(fake.writes().is_empty());
 }
@@ -1169,4 +1151,177 @@ async fn listing_filters_by_state_labels_and_creator_and_records_queries() {
     let mut recorded = queries.to_vec();
     recorded.push(queries[0].clone());
     assert_eq!(tracker.listings(), recorded);
+}
+
+const FILER: &str = "acme-keeper[bot]";
+
+fn child(title: &str) -> SubItem {
+    SubItem {
+        title: title.into(),
+        body: format!("{title} body."),
+        labels: vec!["mintswarm".into(), "component:core".into()],
+        issue_type: Some(IssueType::Implementation),
+    }
+}
+
+fn filing() -> FakeTracker {
+    let fake = fake().with_filer(Login(FILER.into()));
+    fake.add_issue(issue(12));
+    fake
+}
+
+fn by_filer() -> IssueQuery {
+    IssueQuery {
+        state: IssueState::All,
+        since: None,
+        labels: Vec::new(),
+        creator: Some(Login(FILER.into())),
+    }
+}
+
+#[tokio::test]
+async fn a_sub_item_is_filed_under_the_next_number_by_the_filer_and_linked() {
+    let fake = filing();
+    let filed = fake.create_sub_item(ISSUE, child("A")).await.unwrap();
+    assert_eq!(filed.number, IssueNumber(13));
+    assert_eq!(filed.author, Login(FILER.into()));
+    assert_eq!(filed.issue_type, Some(IssueType::Implementation));
+    assert_eq!(
+        fake.writes(),
+        [
+            FakeWrite::CreateIssue {
+                parent: ISSUE,
+                issue: IssueNumber(13),
+                title: "A".into(),
+                body: "A body.".into(),
+                labels: vec!["mintswarm".into(), "component:core".into()],
+                issue_type: Some(IssueType::Implementation),
+            },
+            FakeWrite::LinkSubItem {
+                parent: ISSUE,
+                child: IssueNumber(13),
+            },
+        ]
+    );
+    assert_eq!(
+        fake.read_links(ISSUE).await.unwrap(),
+        [Link {
+            kind: LinkKind::SubItem,
+            number: 13
+        }]
+    );
+    assert_eq!(
+        fake.read_parent(IssueNumber(13))
+            .await
+            .unwrap()
+            .map(|p| p.number),
+        Some(ISSUE)
+    );
+    let listed = fake.list_issues(&by_filer()).await.unwrap();
+    assert_eq!(listed.issues, [filed]);
+}
+
+#[tokio::test]
+async fn links_already_there_record_no_write_and_another_parent_is_refused() {
+    let fake = filing();
+    fake.add_issue(issue(20));
+    fake.link_sub_item(ISSUE, IssueNumber(20)).await.unwrap();
+    fake.link_sub_item(ISSUE, IssueNumber(20)).await.unwrap();
+    fake.link_dependency(IssueNumber(20), IssueNumber(12))
+        .await
+        .unwrap();
+    fake.link_dependency(IssueNumber(20), IssueNumber(12))
+        .await
+        .unwrap();
+    assert_eq!(
+        fake.writes(),
+        [
+            FakeWrite::LinkSubItem {
+                parent: ISSUE,
+                child: IssueNumber(20)
+            },
+            FakeWrite::LinkBlockedBy {
+                issue: IssueNumber(20),
+                blocker: IssueNumber(12)
+            },
+        ]
+    );
+    assert_eq!(
+        fake.link_sub_item(IssueNumber(12), IssueNumber(20)).await,
+        Err(FakeTrackerError::OtherParent {
+            child: IssueNumber(20)
+        })
+    );
+    let blocked = fake
+        .read_dependencies(IssueNumber(20), Direction::BlockedBy)
+        .await
+        .unwrap();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].number, IssueNumber(12));
+    let blocking = fake
+        .read_dependencies(IssueNumber(12), Direction::Blocking)
+        .await
+        .unwrap();
+    assert_eq!(blocking[0].number, IssueNumber(20));
+}
+
+#[tokio::test]
+async fn a_failed_link_after_a_create_leaves_the_issue_unlinked() {
+    let fake = filing();
+    fake.fail_write(2);
+    assert_eq!(
+        fake.create_sub_item(ISSUE, child("A")).await,
+        Err(FakeTrackerError::WriteFailed(2))
+    );
+    assert!(fake.read_links(ISSUE).await.unwrap().is_empty());
+    assert_eq!(fake.writes().len(), 1);
+    // The failure is one write; the next goes through.
+    fake.link_sub_item(ISSUE, IssueNumber(13)).await.unwrap();
+    assert_eq!(fake.read_links(ISSUE).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_lagging_listing_leaves_a_filed_issue_out_while_reads_see_it() {
+    let fake = filing();
+    fake.lag_listings(2);
+    let filed = fake.create_sub_item(ISSUE, child("A")).await.unwrap();
+    for _ in 0..2 {
+        assert!(
+            fake.list_issues(&by_filer())
+                .await
+                .unwrap()
+                .issues
+                .is_empty()
+        );
+    }
+    assert!(fake.read_issue(IssueNumber(13), None).await.is_ok());
+    assert_eq!(fake.list_issues(&by_filer()).await.unwrap().issues, [filed]);
+}
+
+#[tokio::test]
+async fn a_listing_since_leaves_out_issues_updated_before_it() {
+    let fake = filing();
+    fake.set_now("2026-12-10T11:00:00Z");
+    let filed = fake.create_sub_item(ISSUE, child("A")).await.unwrap();
+    fake.add_issue(Issue {
+        author: Login(FILER.into()),
+        ..issue(30)
+    });
+    fake.set_updated(&IssueNumber(30), "2026-12-01T00:00:00Z");
+    let since = |time: &str| IssueQuery {
+        since: Some(time.into()),
+        ..by_filer()
+    };
+    let listed = fake
+        .list_issues(&since("2026-12-10T10:00:00Z"))
+        .await
+        .unwrap();
+    assert_eq!(listed.issues, std::slice::from_ref(&filed));
+    let all = fake.list_issues(&by_filer()).await.unwrap();
+    assert_eq!(all.issues.len(), 2);
+    let later = fake
+        .list_issues(&since("2026-12-10T12:00:00Z"))
+        .await
+        .unwrap();
+    assert!(later.issues.is_empty());
 }

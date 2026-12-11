@@ -3,7 +3,9 @@
 //! [`projects`] routes a repository to the project that names it and reconciles the projects of
 //! `mintswarm.yaml` into the database.
 //! [`keeper_client`] is the keeper's client for the tools that act as the keeper: comments posted
-//! once, and files read at a commit through the tracker. [`reclassify`] re-types a split
+//! once, files read at a commit through the tracker, and the tracker a decomposition's children
+//! are filed on. [`file_tickets`] is the plane's built-in `file_tickets`, which files an approved
+//! decomposition's children as the keeper. [`reclassify`] re-types a split
 //! implementation issue as a plan, and checks a parent's type, as the keeper. [`github_status`] stores the GitHub
 //! component states the status poll reads, and the outages it finds. [`job_log`] is the job log:
 //! the append-only log of job events, sequenced across the whole log, deduplicated on the
@@ -27,6 +29,7 @@ pub mod blob;
 pub mod cla;
 pub mod executor;
 pub mod field_maps;
+pub mod file_tickets;
 pub mod github_status;
 pub mod item_dag;
 pub mod job_log;

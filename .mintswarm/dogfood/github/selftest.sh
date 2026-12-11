@@ -85,7 +85,7 @@
 # keys; root and append --issue, which read the tracker, stay faked. The other
 # cases run as without MSW_IMPL.
 #
-# reclassify.py split and msw-state.py short-title read and set read the
+# msw-state.py short-title read and set, through reclassify.py, read the
 # analysis frontmatter through mintswarm-runner tool frontmatter show. They get
 # MSW_RUST_BIN, when it names an executable file, per call as the frontmatter
 # runner, kept apart from the fake fact runner; the analyses in their cases hold
@@ -3227,22 +3227,9 @@ check "reclassify.py compiles" \
   python3 -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' \
   "$C" "$sandbox/reclassify.pyc"
 rc() { MSW_RUST_BIN="$frontmatter_runner" python3 -I "$C" "$@"; }
-check "reclassify.py has no split: split exits 2" \
+check "reclassify.py runs no subcommand: split exits 2" \
   exits_2 rc split 21 --analysis "$sandbox/split.md" --analysis-artefact 1 --base "$real_base"
-
-seed 31 '{"assignees": [], "events": [], "type": "Plan"}'
-seed 32 '{"assignees": [], "events": [], "type": "Design"}'
-seed 33 '{"assignees": [], "events": [], "type": "Task"}'
-seed 34 '{"assignees": [], "events": []}'
-check "check-parent accepts a Plan parent" rc check-parent 31 --base "$real_base"
-check "check-parent accepts a Design parent" rc check-parent 32 --base "$real_base"
-check "check-parent refuses a Task parent with 1" fails_saying \
-  "refusing to file children under #33: type Task is neither Plan nor Design" rc check-parent 33 --base "$real_base"
-check "check-parent refuses an untyped parent" fails_saying \
-  "refusing to file children under #34: type none is neither Plan nor Design" rc check-parent 34 --base "$real_base"
-refused_with_1() { local rc=0; rc check-parent 33 --base "$real_base" >/dev/null 2>&1 || rc=$?; eq "$rc" 1; }
-check "the refusal exits 1" refused_with_1
-check "check-parent with a bad number exits 2" exits_2 rc check-parent 0 --base "$real_base"
+check "reclassify.py runs no subcommand: check-parent exits 2" exits_2 rc check-parent 31 --base "$real_base"
 
 # --- the fact seam ------------------------------------------------------------
 

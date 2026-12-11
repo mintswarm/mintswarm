@@ -242,7 +242,7 @@ A pipeline is a top-level sequence with a trigger: an entry under `pipelines` ha
 
 ### Built-in actions
 
-The built-in catalogue is closed in code. The signatures of the built-ins in the catalogue today, and the provider table, are kept in [`crates/domain/src/pipeline/builtins.rs`](../../crates/domain/src/pipeline/builtins.rs). The table lists the built-ins that join them with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), as does the planned `pr` provider: the GitHub label, check-run, PR, review and comment actions, the formatting built-in and the CLA record built-ins. Each is usable by any pipeline; the external-contribution pipelines are the first that use them. The other built-ins (`merge`, `publish`, `open_draft_pr`, `assign`, `escalate`, `check_verdict`, `check_review`, `file_tickets`, `await_children` and `land_glossary`) are described where this document uses them. A built-in acts on the run's subject, the work item's issue or the PR of a PR-subject run, unless an input names the PR. Every one returns [6.1](#61-actions-and-results)'s result.
+The built-in catalogue is closed in code. The signatures of the built-ins in the catalogue today, and the provider table, are kept in [`crates/domain/src/pipeline/builtins.rs`](../../crates/domain/src/pipeline/builtins.rs). The table lists the built-ins that join them with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), as does the planned `pr` provider: the GitHub label, check-run, PR, review and comment actions, the formatting built-in and the CLA record built-ins. Each is usable by any pipeline; the external-contribution pipelines are the first that use them. `file_tickets` is described below the table. The other built-ins (`merge`, `publish`, `open_draft_pr`, `assign`, `escalate`, `check_verdict`, `check_review`, `await_children` and `land_glossary`) are described where this document uses them. A built-in acts on the run's subject, the work item's issue or the PR of a PR-subject run, unless an input names the PR. Every one returns [6.1](#61-actions-and-results)'s result.
 
 | Built-in | Params | Inputs | Outputs | Outcomes | Identity | Lifetime |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -282,6 +282,11 @@ The built-in catalogue is closed in code. The signatures of the built-ins in the
   - Each text in `lines` becomes a line comment. Its position (`path`, `line`, `side`) is read in data from the finding at the text's index in the `findings` artefact (`findings[i]`), never from the text. An index with no finding makes `post_review` `failed`.
   - It posts a line comment only where that position is in the PR's diff at `pr.head.sha`. A finding outside the diff appears only in the report.
   - The event is `REQUEST_CHANGES` when an open finding's severity is at or above `pipeline.clear`, read at the base, and `COMMENT` otherwise, also with no findings; the outcome names the event. `APPROVE` cannot be expressed. Before a `COMMENT` review, the keeper dismisses its own earlier `REQUEST_CHANGES` reviews on the PR. `post_review` renders nothing.
+- **`file_tickets`** files the children of the approved `decomposition` (a `decomposition_data` artefact) as tracker issues, as the keeper ([`crates/core/src/file_tickets.rs`](../../crates/core/src/file_tickets.rs)). It is built; its dispatch from a pipeline is planned with the job queue ([#753](https://github.com/mintswarm/mintswarm/issues/753)), and until then `mintswarm-server tool file-tickets` runs it for one parent.
+  - Before any write it refuses a decomposition whose keys, sibling dependencies, external waits or `### <key>` sections do not hold, a parent that is neither a plan nor a design issue, and an approval record that is not the keeper's `decomposition approved` record binding the decomposition's sha256.
+  - Each child is filed with its title, a body that opens with ``Child of #P, key `k`, after: …`` and the record's approval sentence and goes on with its `### <key>` section, its kind's issue type, and the trusted and component labels. It is linked as a sub-issue of the parent and blocked by its `depends_on` siblings and `external_waits` issues. A child with `existing` is filed as none, and its blocked-by links go on that issue.
+  - It is idempotent: it finds the children an earlier round filed by their first body line, among the parent's sub-issues and the keeper's issues updated since the approval record, reading the keeper's listing up to three times, 5 s and 10 s apart, while a child is unaccounted for, since GitHub's listing lags behind a create. It files, links and edges only what is missing. Two issues for one key, or a found child whose type or labels differ, are refused for a person.
+  - Its `tickets` output lists every child that has an issue, in decomposition order, whichever round filed it or when it is `existing`. It returns `done` when every child has its issue and links, and `partial` when a tracker write failed part-way, with what it did before; `partial: restart` runs it again.
 - **`post_comment`** keeps its `body` and template bindings, and outputs the `comment_ref` it wrote.
   - Its `key` param adds the marker line `<!-- mintswarm: <key> -->` in code, never in a template. With a key, it edits the identity's existing comment that carries the marker on the subject, or posts one when there is none. An equal body writes nothing. Without a key, it posts as today.
   - Its identity is fixed in code: the bee on the factory's own subjects, and the keeper on a PR from a fork.
@@ -633,9 +638,13 @@ The rules below are normative for the types, the loader and the engine.
 - **An entry is a chain** of:
   - calls, each a call site with its own routing;
   - state actions (`reset`), which are conditional on the chain's transfer ([6.4](#64-loops-and-termination));
-  - at most one control expression, last.
-- **An action's own map** may call actions, and may use `skip` and `stop`. `restart`, `skip_to` and `exit` appear only on call sites. The loader refuses unknown outcome keys.
-- **Exhaustive sequence outcomes.** Every call site of a sequence routes each of the sequence's outcomes other than `done`. `[]` acknowledges an outcome explicitly.
+  - at most one control expression, last. The loader refuses a control expression before a chain's last entry (`control_not_last`).
+- **An action's own map** may call actions, and may use `skip` and `stop`. `restart`, `skip_to` and `exit` appear only on call sites, and the loader refuses them in an action's own chains at any depth (`positional_in_action`). The loader refuses unknown outcome keys.
+- **Positions.** A chain written on the call site at index `i` of a call list (its `outcome`, `on_status`, hooks and `timeouts`) has its root at `i`. A `rounds` entry's `exceeded` chain has its root at its `from`. The chains of a call site written in a chain inherit its root, at any depth. An action's own chains and a trigger's limit chain, and every chain below them, have no call list.
+  - A `restart` or `skip_to` target, a `rounds` entry's `from`, and a `reset`'s `call` and `rounds` each name a call site of the call list that holds the root (`unknown_position`).
+  - A `restart` goes backwards, to the root or a call site before it; a `skip_to` goes strictly forwards (`wrong_direction`).
+  - Where a chain has no call list, positions are not checked; below a root that does not resolve, only the unknown `from` is reported.
+- **Exhaustive sequence outcomes.** Every call site of a sequence routes each of the sequence's outcomes other than `done`, by the switch above: a call-site or action `default` routes it, and `[]` acknowledges it explicitly. The loader refuses an outcome left unrouted at its call path (`unrouted_outcome`).
 - **Hook order:**
   1. the call site's `before`;
   2. the action's `before`;
@@ -672,7 +681,12 @@ The rules below are normative for the types, the loader and the engine.
 - A control expression unwinds to the root of its chain and acts at that position.
   - In an ordinary chain, the root is the call site whose routing started the chain.
   - In an `exceeded` chain, including the chains of human calls made from it, the root is the call site that issued the guarded transfer, not the guarded call ([6.4](#64-loops-and-termination)).
-- `{ reset: { call, rounds } }` is a state action, not a control expression. It zeroes one counter, and takes effect only as [6.4](#64-loops-and-termination) states.
+- `{ reset: { call, rounds } }` is a state action, not a control expression. It zeroes one counter, and takes effect only as [6.4](#64-loops-and-termination) states. The loader refuses a `reset` in a chain whose last entry is not a `restart`, or that has no call list (`misplaced_reset`).
+- **The `do_step` check** is per call site (`misplaced_do_step`):
+  - Where it is written, `do_step` is legal only as an entry of an outcome chain, under an outcome or `default`, of a call site that calls a human action, or of a human action's own map. `on_status`, hooks, timeouts, `rewind`, an `exceeded` chain written directly and any other action's map refuse it.
+  - At each call path, a human call whose resolved outcome routing holds `do_step`, from the call site, the action or either `default`, must be reached from an `exceeded` chain: in one, or below one through the chains of call sites, built-in calls included, and the own chains of the called actions.
+  - A held sequence's call list is a frame of its own, so a human call there is not reached from the `exceeded` chain that called the sequence.
+  - A human action that nothing calls has no call site at which its `do_step` could act, so its own map is not refused.
 - A `restart` that would cross an irreversible effect ([6.7](#67-effects-scopes-and-rewind)) is refused.
   - The refusal becomes the status `failed` on the call site whose routing issued the restart.
   - That call site's `on_status`, or the escalation, handles it.
@@ -708,7 +722,7 @@ The rules below are normative for the types, the loader and the engine.
   2. Between two counters on the same guarded call, the one whose `from` comes later in the sequence ranks higher, because its loop encloses the other.
 - **Resets** are legal only in a chain that ends in a backward transfer whose consumed counter ranks strictly above every counter the chain resets. The loader builds the reset graph over this rank and refuses a cycle.
 - **The invocation graph** is acyclic. It is built after load-time parameters are substituted, and covers sequence calls, hooks, outcome chains, status chains, timeout chains, rewind chains, `exceeded` chains and built-in action parameters.
-- **`do_step`** is legal only as an outcome of a human action reached from an `exceeded` chain; the loader refuses it anywhere else. A person's `do_step` is the only way past a bound.
+- **`do_step`** is legal only as an outcome of a human action reached from an `exceeded` chain; the loader refuses it anywhere else, call site by call site, as [6.3](#63-control-expressions) states. A person's `do_step` is the only way past a bound.
 
 **The pipeline pack's loops pass these rules.** `implement_stage` calls `write_code` (position 1), `run_gates` (2), `push` (3), `check_review` (4) and `review_code` (5):
 
@@ -1025,7 +1039,8 @@ external_pr:                           # planned (#1418)
   - The engine counts it across the pipelines that share a `group`.
   - It counts admitted runs, never webhook deliveries or retries.
   - An event that finds the limit reached admits no run. The `exceeded` chain then runs as a plane job outside any run and any frame.
-  - That chain may only call actions, such as `escalate` or `post_comment`. The loader refuses a control expression in it.
+  - That chain may only call actions, such as `escalate` or `post_comment`. The loader refuses a control expression in it, and in everything it reaches: the chains of its calls and the own chains of the actions they call (`limit_control`).
+  - A sequence it calls has a frame of its own. In that sequence's call list, at any depth, `skip`, `skip_to`, `restart` and `exit` act in the sequence's frame and stay legal, while `stop` and `rematch` are refused, because there is no run to act on.
 - **`concurrency: { per: work_item | pr, group: <name>, cancel_on: [head_moved, closed] }`.** `per: work_item` scopes ownership to the work item, which is the issue that opened the PR. The engine is planned to apply these rules:
   - The work item's implementation run, its recovery runs and its comment-triggered runs share ownership. A run takes it when admitted and releases it when it ends, and the lease epoch fences every write of the run.
   - A run suspended at a human call or at `await_children` yields ownership to comment-triggered runs only. PR-triggered runs still wait, so a recovery run never moves a head under a pending PR approval.
@@ -1113,7 +1128,7 @@ The checker is planned, with the language:
      - `item` and `index` refused under `with` on a `format_template` call with `each`;
      - `{ provided: pr }` only in pipelines with a PR-subject trigger;
      - `{ provided: origin_run }` refused there ([6.5](#65-binding-and-definite-assignment));
-  5. check routing: exhaustive sequence outcomes, positions only on call sites, the legality of `do_step` and `reset`, and no control expression in a trigger's `exceeded` chain;
+  5. check routing: exhaustive sequence outcomes, positions only on call sites of the root's call list and in their direction, `restart`, `skip_to` and `exit` only on call sites, a control expression only last, the legality of `reset` and of `do_step` per call site, and no control expression in a trigger's `exceeded` chain or below it ([6.2](#62-routing), [6.3](#63-control-expressions), [6.8](#68-triggers)). The resolved routing of every call path, each outcome and status with the call site, action or `default` it comes from, is kept for the later phases and the program;
   6. check termination: guards on backward transfers, counter rank and the reset graph, the shape of `exceeded` chains, and the acyclic invocation graph;
   7. check definite assignment and revision position, including cross-run refs in each candidate origin;
   8. check well-formedness: every node is reachable; every human action has a way out, at least one known outcome whose routing leaves the wait other than by a backward transfer to the same call (falling through, `skip`, `skip_to`, `exit` or `stop`), and timeouts are optional; every required sequence output is produced; and triggers are unambiguous. Planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), it also checks:

@@ -22,18 +22,86 @@
 //!   against its definition, in its holder's frame, and its own chains and call list are not
 //!   walked again;
 //! - a trigger's `limit.exceeded` call has an empty frame.
+//!
+//! Each occurrence also carries its reach and its limit level, which phase 5 reads:
+//!
+//! - a row is [`Reach::Ordinary`]; the calls of a site's `rounds` `exceeded` chains are
+//!   [`Reach::Exceeded`]; the calls of every other chain, of a built-in chain call's chains and of
+//!   an action instance's own chains take their holder's reach; the sites of a held sequence's
+//!   call list, a frame of their own, are [`Reach::Ordinary`] again;
+//! - a row is [`LimitLevel::Outside`]; the calls of a trigger's `limit.exceeded` chain are
+//!   [`LimitLevel::Chain`], which the calls of their chains and of their own chains keep; the
+//!   sites of a held sequence's call list under [`LimitLevel::Chain`] or [`LimitLevel::Sequence`]
+//!   are [`LimitLevel::Sequence`], which everything below them keeps.
 
 use std::collections::BTreeMap;
 
 use super::driver::{Ir, Namespace};
 use super::expand::ExpandedCall;
-use super::resolve::{action_chains, child_path, site_chains};
+use super::resolve::{action_chains, child_path};
 use super::{EntryCategory, EntryRef, SourceFile};
 use crate::pipeline::action::{Action, ActionImpl, InputDecl};
 use crate::pipeline::builtins::{self, BuiltinSignature};
 use crate::pipeline::call::{CallSite, Chain, ChainEntry};
 use crate::pipeline::refs::CallPath;
 use crate::pipeline::scalar::Name;
+
+/// Whether an occurrence is reached from a `rounds` entry's `exceeded` chain in its frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Reach {
+    /// Not reached from an `exceeded` chain.
+    Ordinary,
+    /// In an `exceeded` chain, or below one through call-site chains, built-in chain calls and
+    /// the own chains of called actions.
+    Exceeded,
+}
+
+/// Where an occurrence sits relative to a trigger's `limit.exceeded` chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LimitLevel {
+    /// Not under a limit chain.
+    Outside,
+    /// In a limit chain, or below it through call-site chains, built-in chain calls and the own
+    /// chains of called actions.
+    Chain,
+    /// In the call list of a sequence called from a limit chain, or below it, at any depth.
+    Sequence,
+}
+
+/// The reach and limit level of an occurrence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Tags {
+    reach: Reach,
+    limit: LimitLevel,
+}
+
+impl Tags {
+    /// The tags of a row of a pipeline's call list.
+    const ROW: Tags = Tags {
+        reach: Reach::Ordinary,
+        limit: LimitLevel::Outside,
+    };
+
+    /// The tags of the calls in a `rounds` entry's `exceeded` chain.
+    fn exceeded(self) -> Tags {
+        Tags {
+            reach: Reach::Exceeded,
+            ..self
+        }
+    }
+
+    /// The tags of the sites of a held sequence's call list.
+    fn call_list(self) -> Tags {
+        let limit = match self.limit {
+            LimitLevel::Outside => LimitLevel::Outside,
+            LimitLevel::Chain | LimitLevel::Sequence => LimitLevel::Sequence,
+        };
+        Tags {
+            reach: Reach::Ordinary,
+            limit,
+        }
+    }
+}
 
 /// What an occurrence calls.
 #[derive(Debug, Clone, Copy)]
@@ -98,6 +166,10 @@ pub(super) struct Occurrence<'a> {
     pub called: Called<'a>,
     /// The frame its references read.
     pub frame: Frame<'a>,
+    /// Whether it is reached from an `exceeded` chain in its frame.
+    pub reach: Reach,
+    /// Where it sits relative to a trigger's limit chain.
+    pub limit: LimitLevel,
 }
 
 /// Every occurrence of `ir.table`, pipeline by pipeline.
@@ -115,7 +187,7 @@ pub(super) fn occurrences(ir: &Ir) -> Vec<Occurrence<'_>> {
         };
         for site in &pipeline.calls {
             if let Some(row) = ir.table.rows.get(&child_path(&root, site)) {
-                walk.expanded(name, row, frame);
+                walk.expanded(name, row, frame, Tags::ROW);
             }
         }
         if let Some(limit) = &pipeline.trigger.limit {
@@ -127,7 +199,11 @@ pub(super) fn occurrences(ir: &Ir) -> Vec<Occurrence<'_>> {
                 entry: &entry,
                 prefix: &root,
             };
-            walk.chain(&place, &limit.exceeded, held, Frame::default());
+            let tags = Tags {
+                limit: LimitLevel::Chain,
+                ..Tags::ROW
+            };
+            walk.chain(&place, &limit.exceeded, held, Frame::default(), tags);
         }
     }
     walk.found
@@ -152,8 +228,15 @@ impl<'a> Walk<'a> {
         &self.ir.namespace
     }
 
-    /// Visits an expanded call, a row or a held call, in `frame`, and everything below it.
-    fn expanded(&mut self, pipeline: &'a Name, call: &'a ExpandedCall, frame: Frame<'a>) {
+    /// Visits an expanded call, a row or a held call, in `frame` with `tags`, and everything
+    /// below it.
+    fn expanded(
+        &mut self,
+        pipeline: &'a Name,
+        call: &'a ExpandedCall,
+        frame: Frame<'a>,
+        tags: Tags,
+    ) {
         let called = match (&call.action, builtins::signature(call.site.call.as_str())) {
             (Some(instance), _) => Called::Instance(instance),
             (None, _) if self.namespace().actions.contains_key(&call.site.call) => {
@@ -170,6 +253,8 @@ impl<'a> Walk<'a> {
             site: &call.site,
             called,
             frame,
+            reach: tags.reach,
+            limit: tags.limit,
         });
         if matches!(called, Called::Definition(_)) {
             return;
@@ -180,9 +265,7 @@ impl<'a> Walk<'a> {
             entry: &call.entry,
             prefix: &call.path,
         };
-        for chain in site_chains(&call.site) {
-            self.chain(&place, chain, &call.held, frame);
-        }
+        self.site(&place, &call.site, &call.held, frame, tags);
         let Some(instance) = &call.action else {
             return;
         };
@@ -196,28 +279,57 @@ impl<'a> Walk<'a> {
             prefix: &call.path,
         };
         for chain in action_chains(instance) {
-            self.chain(&own_place, chain, &call.held, own);
+            self.chain(&own_place, chain, &call.held, own, tags);
         }
         if let ActionImpl::Sequence { calls } = &instance.impl_ {
             for site in calls {
                 let path = child_path(&call.path, site);
                 if let Some(row) = self.ir.table.rows.get(&path) {
-                    self.expanded(pipeline, row, own);
+                    self.expanded(pipeline, row, own, tags.call_list());
                 } else if let Some(held) = find(&call.held, &path, site) {
-                    self.expanded(pipeline, held, own);
+                    self.expanded(pipeline, held, own, tags.call_list());
                 }
             }
         }
     }
 
-    /// Visits the calls of `chain` at `place`, in `frame`: a namespace call as the held call of
-    /// `held` with its path and site, a built-in call as it stands.
+    /// Visits the chains of `site` at `place`, in `frame`: its `rounds` entries' `exceeded`
+    /// chains reached from an `exceeded` chain, the others with `tags`.
+    fn site(
+        &mut self,
+        place: &Place<'_, 'a>,
+        site: &'a CallSite,
+        held: &'a [ExpandedCall],
+        frame: Frame<'a>,
+        tags: Tags,
+    ) {
+        let ordinary = |chain| (chain, tags);
+        let chains = site
+            .outcome
+            .values()
+            .chain(site.on_status.values())
+            .map(ordinary)
+            .chain(
+                site.rounds
+                    .iter()
+                    .map(|rounds| (&rounds.exceeded, tags.exceeded())),
+            )
+            .chain(site.timeouts.iter().map(|step| &step.then).map(ordinary))
+            .chain([&site.before, &site.after].map(ordinary));
+        for (chain, tags) in chains {
+            self.chain(place, chain, held, frame, tags);
+        }
+    }
+
+    /// Visits the calls of `chain` at `place`, in `frame` with `tags`: a namespace call as the
+    /// held call of `held` with its path and site, a built-in call as it stands.
     fn chain(
         &mut self,
         place: &Place<'_, 'a>,
         chain: &'a Chain,
         held: &'a [ExpandedCall],
         frame: Frame<'a>,
+        tags: Tags,
     ) {
         for link in &chain.0 {
             let ChainEntry::Call(site) = link else {
@@ -225,7 +337,7 @@ impl<'a> Walk<'a> {
             };
             let path = child_path(place.prefix, site);
             if let Some(call) = find(held, &path, site) {
-                self.expanded(place.pipeline, call, frame);
+                self.expanded(place.pipeline, call, frame, tags);
                 continue;
             }
             let called = match self.namespace().actions.get(&site.call) {
@@ -243,15 +355,15 @@ impl<'a> Walk<'a> {
                 site,
                 called,
                 frame,
+                reach: tags.reach,
+                limit: tags.limit,
             });
             if matches!(called, Called::Builtin(_)) {
                 let below = Place {
                     prefix: &path,
                     ..*place
                 };
-                for chain in site_chains(site) {
-                    self.chain(&below, chain, held, frame);
-                }
+                self.site(&below, site, held, frame, tags);
             }
         }
     }
@@ -414,5 +526,76 @@ mod tests {
             assert_eq!(inputs(&found.frame), None, "{trigger_call}");
         }
         assert!(found.iter().all(|o| o.pipeline == &name("p")));
+    }
+
+    #[test]
+    fn an_exceeded_chain_tags_its_calls_and_a_held_sequence_resets_the_reach() {
+        let actions = json!({
+            "w": worker(),
+            "r": worker(),
+            "inner": { "impl": { "kind": "sequence", "calls": [{ "call": "w" }] } },
+        });
+        let pipelines = json!({
+            "p": {
+                "trigger": { "issue": { "type": "Task" } },
+                "calls": [
+                    { "call": "w", "rounds": [{ "from": "r", "max": 1, "exceeded": [
+                        { "call": "r", "after": ["post_comment"] },
+                        "inner",
+                    ] }] },
+                    { "call": "r", "outcome": { "done": [{ "restart": "w" }] } },
+                ],
+            },
+        });
+        let ir = ir(actions, pipelines);
+        let found = occurrences(&ir);
+        let reach = |at_path: &str| {
+            let matching: Vec<_> = found.iter().filter(|o| o.path == path(at_path)).collect();
+            matching.iter().map(|o| o.reach).collect::<Vec<_>>()
+        };
+        assert_eq!(reach("p/w"), [Reach::Ordinary]);
+        assert!(reach("p/r").contains(&Reach::Ordinary), "the row");
+        assert_eq!(reach("p/w/r"), [Reach::Exceeded]);
+        assert_eq!(reach("p/w/r/post_comment"), [Reach::Exceeded]);
+        assert_eq!(reach("p/w/inner"), [Reach::Exceeded]);
+        assert_eq!(
+            reach("p/w/inner/w"),
+            [Reach::Ordinary],
+            "the held sequence's frame"
+        );
+        assert!(found.iter().all(|o| o.limit == LimitLevel::Outside));
+    }
+
+    #[test]
+    fn a_limit_chain_tags_its_calls_and_a_called_sequence_s_sites() {
+        let actions = json!({
+            "w": worker(),
+            "inner": { "impl": { "kind": "sequence", "calls": [
+                { "call": "w", "after": ["post_comment"] },
+            ] } },
+        });
+        let limited = json!({
+            "issue": { "type": "Task" },
+            "limit": { "per": "pr", "group": "g", "max": 1, "exceeded": [
+                { "call": "escalate", "after": ["post_comment"] },
+                "inner",
+            ] },
+        });
+        let pipelines = json!({ "p": { "trigger": limited, "calls": [{ "call": "w" }] } });
+        let ir = ir(actions, pipelines);
+        let found = occurrences(&ir);
+        assert_eq!(at(&found, "p/w").limit, LimitLevel::Outside);
+        assert_eq!(at(&found, "p/escalate").limit, LimitLevel::Chain);
+        assert_eq!(
+            at(&found, "p/escalate/post_comment").limit,
+            LimitLevel::Chain
+        );
+        assert_eq!(at(&found, "p/inner").limit, LimitLevel::Chain);
+        assert_eq!(at(&found, "p/inner/w").limit, LimitLevel::Sequence);
+        assert_eq!(
+            at(&found, "p/inner/w/post_comment").limit,
+            LimitLevel::Sequence
+        );
+        assert!(found.iter().all(|o| o.reach == Reach::Ordinary));
     }
 }

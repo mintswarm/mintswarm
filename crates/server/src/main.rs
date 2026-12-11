@@ -29,6 +29,7 @@ use mintswarm_server::serve::{self, ServeSettings};
 use mintswarm_server::setup;
 use mintswarm_server::setup_memories;
 use mintswarm_server::token;
+use mintswarm_server::tool::file_tickets;
 use mintswarm_server::webhooks::{
     self, DEFAULT_IN_FLIGHT, DEFAULT_QUEUED, DEFAULT_READ_TIMEOUT, DEFAULT_SECRET_ENV, DeliveryLog,
     Limits, PATH, Receiver, SecretSource, Stopped,
@@ -116,6 +117,15 @@ struct ToolArgs {
 /// The `tool` subcommands, each named after the plane job or built-in it runs.
 #[derive(Debug, Subcommand)]
 enum ToolAction {
+    /// Run the file_tickets built-in for parent N as the keeper, with the config MSW_KEEPER_CONFIG
+    /// names: file the children of the decomposition the approval record at --record-url binds,
+    /// each with its type and labels, as a sub-issue of N, with the blocked-by links it names,
+    /// and print a `ticket` line per child, a `fact` line per link added and `outcome: done` or
+    /// `outcome: partial`. Exit 0 for done, 3 for partial (run it again), 1 for a parent that is
+    /// neither a plan nor a design issue or a failure reaching GitHub before any write, 2 for a
+    /// bad argument, setup, config, artefact, record or decomposition, or a refusal before GitHub
+    /// is reached
+    FileTickets(FileTicketsArgs),
     /// Land pull request PR as the keeper, with the config MSW_KEEPER_CONFIG names, through the
     /// keeper's land operation: at the head --sha the maintainer approved, on its approval steer,
     /// or with --glossary a glossary PR on the source it cites. Answered bot review threads are
@@ -126,6 +136,30 @@ enum ToolAction {
     /// tracker.actions.merge.apps does not name the keeper, or a refusal before GitHub is
     /// reached
     Land(LandArgs),
+}
+
+/// The `tool file-tickets` options.
+#[derive(Debug, Args)]
+struct FileTicketsArgs {
+    /// The repository the parent is in
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: String,
+    /// The project setup file the project record is read from
+    #[arg(long, value_name = "FILE")]
+    setup: PathBuf,
+    /// The settings commit the project config is read at, a full commit id
+    #[arg(long, value_name = "COMMIT")]
+    base: String,
+    /// The approval record's URL, https://github.com/OWNER/NAME/issues/N#issuecomment-ID
+    #[arg(long, value_name = "URL")]
+    record_url: String,
+    /// The decomposition artefact's number on N; needed when the record binds only its digest,
+    /// and checked against its binding list otherwise
+    #[arg(long, value_name = "NUMBER", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    artefact: Option<u64>,
+    /// The parent issue number
+    #[arg(value_name = "N", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    issue: u64,
 }
 
 /// The `tool land` options.
@@ -945,9 +979,45 @@ fn main() -> ExitCode {
         Command::Reclassify(ReclassifyArgs { action }) => run_reclassify(action),
         Command::Cla(ClaArgs { action }) => run_cla(action),
         Command::Tool(ToolArgs {
+            action: ToolAction::FileTickets(args),
+        }) => run_file_tickets(args),
+        Command::Tool(ToolArgs {
             action: ToolAction::Land(args),
         }) => run_land(args),
     }
+}
+
+/// Runs `tool file-tickets` against GitHub's API with the process's environment and a real
+/// pause: exit 0 for done and 3 for partial, with its lines on stdout, or one line on stderr and
+/// exit 2 or 1 as the subcommand's help says.
+fn run_file_tickets(args: FileTicketsArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server tool file-tickets: cannot start the runtime");
+        return ExitCode::from(file_tickets::REFUSED);
+    };
+    let request = file_tickets::Request {
+        repo: args.repo,
+        setup: args.setup,
+        base: args.base,
+        issue: args.issue,
+        record_url: args.record_url,
+        artefact: args.artefact,
+    };
+    let source = MintSource {
+        api_base: GITHUB_API.to_owned(),
+        retry: RetryPolicy::default(),
+        tools: Tools::default(),
+    };
+    let code = runtime.block_on(file_tickets::run(
+        &request,
+        &source,
+        |name| std::env::var_os(name),
+        KeyStoreEnv::from_process(),
+        tokio::time::sleep,
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    ));
+    ExitCode::from(code)
 }
 
 /// Runs a `cla` subcommand on the database of the settings at `--config`: exit 0 when done, with
