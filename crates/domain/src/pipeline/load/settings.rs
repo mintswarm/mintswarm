@@ -12,6 +12,7 @@
 
 use serde_json::Value;
 
+use super::walk::Occurrence;
 use super::{EntryRef, SourceFile};
 use crate::pipeline::builtins::ParamType;
 use crate::pipeline::call::CallSite;
@@ -50,6 +51,21 @@ pub struct VerdictCall {
     pub mode: Option<Resolved<Mode>>,
     /// The resolved threshold; `None` when the site gives none.
     pub threshold: Option<Resolved<u32>>,
+}
+
+impl VerdictCall {
+    /// The call of the occurrence `o`, with nothing resolved yet.
+    pub(super) fn new(o: &Occurrence<'_>) -> VerdictCall {
+        VerdictCall {
+            pipeline: o.pipeline.clone(),
+            path: o.path.clone(),
+            site: o.site.clone(),
+            file: o.file.clone(),
+            entry: o.entry.clone(),
+            mode: None,
+            threshold: None,
+        }
+    }
 }
 
 /// A resolved mode or threshold argument.
