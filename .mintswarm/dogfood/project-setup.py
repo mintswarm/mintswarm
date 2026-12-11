@@ -60,7 +60,7 @@ the current directory, the repository root; common.sh wraps work-branch as
 msw_work_branch; and the Python tools load this script by path with
 importlib.util, without writing bytecode, and call work_branch() or
 repository(), which raise SetupError naming the key path on any failure.
-common.sh, land.py and watch-plan-approvals.py act on repository() unless
+common.sh and watch-plan-approvals.py act on repository() unless
 MSW_REPO is set. load_setup() returns the checked document.
 
 work-branch and repository exit 0 with the value on stdout. diff-check and
