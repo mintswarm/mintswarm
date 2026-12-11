@@ -369,9 +369,7 @@ def parse_args(argv: list) -> dict:
     if args["--base"].startswith("-"):
         raise InputError(f"--base must not start with '-': {args['--base']!r}")
     if "--assessment-artefact" in args and not re.fullmatch(r"[1-9][0-9]*", args["--assessment-artefact"]):
-        raise InputError(
-            f"--assessment-artefact must be a positive decimal integer: {args['--assessment-artefact']!r}"
-        )
+        raise InputError(f"--assessment-artefact must be a positive decimal integer: {args['--assessment-artefact']!r}")
     if "--repo" in args and not REPO.fullmatch(args["--repo"]):
         raise InputError(f"--repo must be OWNER/NAME: {args['--repo']!r}")
     return {
