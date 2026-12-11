@@ -306,29 +306,23 @@ fn fixpoint_break(name: &str) -> Option<String> {
     };
     let causes = [Cause::Sweep, empty, changed];
     let blocker_counts = [0, 1, 2, 3, open_blockers(&[], 1)];
-    let facts = |current, closed, open_blockers, has_sub_issues| Facts {
+    let facts = |current, closed, open_blockers| Facts {
         closed,
         open_blockers,
-        has_sub_issues,
         current,
     };
     for closed in [false, true] {
         for blockers in blocker_counts {
-            for has_sub_issues in [false, true] {
-                for cause in &causes {
-                    let Some(next) =
-                        decide(facts(name, closed, blockers, has_sub_issues), cause).next
-                    else {
-                        continue;
-                    };
-                    let again = decide(facts(next, closed, blockers, has_sub_issues), cause);
-                    if let Some(after) = again.next {
-                        return Some(format!(
-                            "the state rule moves `{name}` to `{next}` and then to `{after}` \
-                             (closed {closed}, blockers {blockers}, sub-issues \
-                             {has_sub_issues}, {cause:?})"
-                        ));
-                    }
+            for cause in &causes {
+                let Some(next) = decide(facts(name, closed, blockers), cause).next else {
+                    continue;
+                };
+                let again = decide(facts(next, closed, blockers), cause);
+                if let Some(after) = again.next {
+                    return Some(format!(
+                        "the state rule moves `{name}` to `{next}` and then to `{after}` \
+                         (closed {closed}, blockers {blockers}, {cause:?})"
+                    ));
                 }
             }
         }

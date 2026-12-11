@@ -322,7 +322,6 @@ where
         let facts = Facts {
             closed,
             open_blockers: open,
-            has_sub_issues: read.issue.sub_issues > 0,
             current: &current,
         };
         let decision = decide(facts, cause);
