@@ -9,7 +9,8 @@
 //! action's own chains and a limit chain, and every chain below them, have no call list. It
 //! refuses:
 //!
-//! - a control expression before the last entry of its chain (`control_not_last`);
+//! - a control expression before the last entry of its chain (`control_not_last`), except in a
+//!   limit chain and below it, where every control expression is refused anyway;
 //! - a `restart`, `skip_to`, `rounds` `from` or `reset` naming no call site of the call list that
 //!   holds the root (`unknown_position`), a `restart` after the root or a `skip_to` at or before
 //!   it (`wrong_direction`);
@@ -471,11 +472,16 @@ impl Checker<'_> {
     /// human call site or action, `limit` when it is a trigger's limit chain itself.
     fn chain(&mut self, scope: &Scope<'_>, chain: &Chain, slot: Slot, human: bool, limit: bool) {
         let entries = &chain.0;
+        // Below a limit chain every control expression is refused wherever it stands, so its
+        // place is not a second cause.
         let early = entries
             .iter()
             .take(entries.len().saturating_sub(1))
             .find_map(control);
-        if let Some(word) = early {
+        if let Some(word) = early
+            && !limit
+            && !matches!(scope.within, Within::Limit)
+        {
             self.written(
                 scope,
                 LoadErrorCode::ControlNotLast,
@@ -711,7 +717,10 @@ impl Checker<'_> {
                  call actions"
             ),
         };
-        let level = format!("{:?}", o.limit);
+        let level = match o.limit {
+            LimitLevel::Sequence => "sequence",
+            LimitLevel::Chain | LimitLevel::Outside => "chain",
+        };
         let site = o.site;
         let site_words: Vec<&str> = site
             .outcome
@@ -728,7 +737,7 @@ impl Checker<'_> {
                 o.file,
                 &o.entry,
                 LoadErrorCode::LimitControl,
-                vec![o.path.to_string(), level.clone(), word.to_owned()],
+                vec![o.path.to_string(), level.to_owned(), word.to_owned()],
                 message(word),
             );
         }
@@ -760,5 +769,116 @@ impl Checker<'_> {
                 message(word),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::pipeline::load::{DocumentSet, Driver, LoadInput, Phase};
+
+    #[test]
+    fn every_walk_occurrence_has_its_routing() {
+        let mut loops = json!({
+            "impl": { "kind": "sequence", "calls": [{ "call": "w", "as": "again" }] },
+        });
+        loops["before"] = json!([{ "call": "loops" }]);
+        let actions = json!({
+            "w": { "impl": { "kind": "agent", "agent": "g" }, "outcomes": ["ok", "bad"] },
+            "s": { "impl": { "kind": "sequence", "calls": [
+                { "call": "w", "outcome": { "bad": [{ "exit": "x" }] } },
+            ] } },
+            "holder": {
+                "impl": { "kind": "agent", "agent": "g" },
+                "after": [{ "call": "s", "outcome": { "x": [] } }],
+            },
+            "loops": loops,
+        });
+        let pipelines = json!({
+            "p": {
+                "trigger": {
+                    "issue": { "type": "Task" },
+                    "limit": { "per": "pr", "group": "g", "max": 1, "exceeded": [
+                        "w",
+                        "escalate",
+                        { "call": "s", "outcome": { "x": [] } },
+                    ] },
+                },
+                "calls": [
+                    { "call": "w", "after": [{ "call": "merge_work_branch" }], "rounds": [
+                        { "from": "r", "max": 1, "exceeded": [{ "call": "s", "outcome": { "x": [] } }] },
+                    ] },
+                    { "call": "w", "as": "r", "outcome": { "bad": [{ "restart": "w" }] } },
+                    { "call": "holder" },
+                    { "call": "loops" },
+                ],
+            },
+        });
+        let document = json!({
+            "version": 1,
+            "agents": { "g": {} },
+            "actions": actions,
+            "pipelines": pipelines,
+        });
+        let input = LoadInput {
+            project: DocumentSet {
+                documents: vec![("pipelines/a.yaml".to_owned(), document)],
+                listing: vec!["pipelines/a.yaml".to_owned()],
+            },
+            packs: Vec::new(),
+        };
+        let ir = Driver::through(Phase::ROUTING)
+            .run(input, &LoadContext::default())
+            .unwrap_or_else(|failure| panic!("{failure}"));
+        let found = walk::occurrences(&ir);
+        assert!(found.len() > 10, "{found:#?}");
+        let statuses = BTreeSet::from([StatusKey::Failed, StatusKey::CannotProceed]);
+        for o in &found {
+            let routed = ir
+                .routing
+                .get(&o.path, o.site, o.reach, o.limit)
+                .unwrap_or_else(|| panic!("no routing at {}: {o:#?}", o.path));
+            let expected: BTreeSet<String> = match o.called {
+                Called::Builtin(signature) => {
+                    signature.outcomes.iter().map(|o| (*o).to_owned()).collect()
+                }
+                Called::Instance(action) | Called::Definition(action) => known_outcomes(action),
+                Called::Unknown => panic!("an unknown call at {}", o.path),
+            };
+            let got: BTreeSet<String> = routed
+                .routing
+                .outcomes
+                .keys()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(got, expected, "{}", o.path);
+            let caught: BTreeSet<StatusKey> = routed.routing.statuses.keys().copied().collect();
+            assert_eq!(caught, statuses, "{}", o.path);
+        }
+        let kinds = |pick: fn(&Occurrence<'_>) -> bool| found.iter().any(pick);
+        assert!(
+            kinds(|o| matches!(o.called, Called::Builtin(_))),
+            "a built-in"
+        );
+        assert!(
+            kinds(|o| matches!(o.called, Called::Definition(_))),
+            "a cut call"
+        );
+        assert!(
+            kinds(|o| o.reach == Reach::Exceeded),
+            "an exceeded chain call"
+        );
+        assert!(
+            kinds(|o| o.limit == LimitLevel::Chain),
+            "a limit chain call"
+        );
+        assert!(
+            kinds(|o| o.limit == LimitLevel::Sequence),
+            "a limit sequence site"
+        );
     }
 }

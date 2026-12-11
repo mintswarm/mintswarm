@@ -420,7 +420,8 @@ fn a_control_expression_in_a_limit_chain_fails() {
     let pipelines = json!({
         "p1": limited(calls.clone(), json!(["escalate", "stop"])),
         "p2": limited(calls.clone(), json!([{ "call": "w", "outcome": { "done": ["stop"] } }])),
-        "p3": limited(calls, json!(["own"])),
+        "p3": limited(calls.clone(), json!(["own"])),
+        "p4": limited(calls, json!(["stop", "w"])),
     });
     let errors = phase_5_errors(actions, pipelines);
     assert_eq!(
@@ -429,6 +430,7 @@ fn a_control_expression_in_a_limit_chain_fails() {
             ("limit_control", "pipeline p1", "p1"),
             ("limit_control", "pipeline p2", "p2/w"),
             ("limit_control", "action own", "p3/own"),
+            ("limit_control", "pipeline p4", "p4"),
         ])
     );
 }
@@ -486,7 +488,7 @@ fn outcomes(call: &RoutedCall) -> Vec<String> {
 }
 
 #[test]
-fn every_occurrence_has_its_routing() {
+fn the_routing_table_holds_each_kind_of_call() {
     let mut loops = sequence(json!([{ "call": "w", "as": "again" }]));
     loops["before"] = json!([{ "call": "loops" }]);
     let mut holder = agent();
@@ -545,13 +547,10 @@ fn every_occurrence_has_its_routing() {
     // A row and a limit chain call of one site share the path, under two limit levels.
     let entries = &ir.routing.calls[&path("p/w")];
     assert_eq!(entries.len(), 2, "{entries:#?}");
-    let levels: BTreeSet<_> = entries
-        .iter()
-        .map(|call| format!("{:?}", call.limit))
-        .collect();
+    let levels: BTreeSet<LimitLevel> = entries.iter().map(|call| call.limit).collect();
     assert_eq!(
         levels,
-        BTreeSet::from(["Chain".to_owned(), "Outside".to_owned()])
+        BTreeSet::from([LimitLevel::Outside, LimitLevel::Chain])
     );
     for limit in [LimitLevel::Outside, LimitLevel::Chain] {
         let found = entries.iter().find(|call| call.limit == limit).unwrap();
