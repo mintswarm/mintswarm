@@ -30,8 +30,13 @@
 //!    [`Reason::NotMergeable`]; neither merged anything. A failure that may have landed is
 //!    answered by reading the pull request back. A merge counts only when the pull request then
 //!    reads merged.
+//!
+//! [`keeper_tracker`] builds the GitHub tracker the operation runs on as the keeper, checking the
+//! keeper's App config before anything is minted.
 
+use std::ffi::OsString;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
@@ -40,7 +45,11 @@ use mintswarm_domain::tracker::{
     MergeOutcome, Merges, PullDetail, Reviews, ThreadWrites, TrackerBase,
 };
 use mintswarm_domain::vcs::BranchName;
-use mintswarm_github::Token;
+use mintswarm_github::{
+    AppConfig, BEE_CONFIG_VAR, ClientError, Clock, CommentClient, ContentLimiter, FieldClient,
+    GitHubReads, IssueWrites, KeyStoreEnv, KeyStoreError, Kinds, MergeClient, PullWrites,
+    StatusClient, Token, TokenClient,
+};
 
 use super::checks::glossary::{self, GLOSSARY_BRANCH_PREFIX, SourceKind};
 use super::checks::steers::{self, SteerFacts};
@@ -48,7 +57,11 @@ use super::checks::{
     BRANCH_PREFIX, Reason, Reasons, Refusal, check_pull, check_runs, check_statuses, check_threads,
 };
 use super::threads::{Answered, Resolution, resolve_answered};
-use crate::tracker::github::{GitHubTracker, GitHubTrackerError, InstallationTokens};
+use crate::mint::{MintError, MintSource, keeper_token_client};
+use crate::tracker::github::{
+    GitHubClients, GitHubTracker, GitHubTrackerError, InstallationTokens,
+};
+use crate::watch::bee_configs;
 
 /// How many times a pull request whose mergeability GitHub has not worked out is read again.
 pub const MERGEABLE_RETRIES: usize = 5;
@@ -482,4 +495,90 @@ where
         return Err(LandError::NotMerged { pr: request.pr.0 });
     }
     Ok(Outcome::Merged(Box::new(merged)))
+}
+
+/// The GitHub tracker [`land`] runs on as the keeper, with the logins its guards name.
+#[derive(Debug)]
+pub struct KeeperTracker {
+    /// The tracker, minting each call's token from the keeper's checked App config.
+    pub tracker: GitHubTracker<TokenClient>,
+    /// The keeper's App slug.
+    pub slug: String,
+    /// The keeper's bot login.
+    pub keeper: Login,
+    /// The bee's bot login, from the first bee config that loads.
+    pub bee: Login,
+}
+
+/// Why no [`KeeperTracker`] could be built. Each is found before any request.
+#[derive(Debug, thiserror::Error)]
+pub enum KeeperTrackerError {
+    /// The key store's environment or the keeper's App config was refused.
+    #[error(transparent)]
+    Mint(#[from] MintError),
+    /// A client could not be built.
+    #[error(transparent)]
+    Client(#[from] ClientError),
+    /// No bee config loads, so the bee's login is not known.
+    #[error("no bee App config loads (set {BEE_CONFIG_VAR} or write the default one)")]
+    NoBee,
+}
+
+/// The keeper's GitHub tracker for `owner/repo`, on GitHub at `source`: the keeper's App config
+/// is checked as [`KeeperClient::new`](crate::keeper_client::KeeperClient::new) checks it, with
+/// `lookup` reading the environment and `key_env` the key store's, and nothing is minted until
+/// a call needs a token.
+///
+/// # Errors
+///
+/// [`KeeperTrackerError`], before any request.
+pub fn keeper_tracker(
+    owner: &str,
+    repo: &str,
+    source: &MintSource,
+    lookup: impl Fn(&str) -> Option<OsString>,
+    key_env: Result<KeyStoreEnv, KeyStoreError>,
+) -> Result<KeeperTracker, KeeperTrackerError> {
+    let env = key_env.map_err(MintError::from)?;
+    let home = env.home.clone();
+    let (tokens, config) = keeper_token_client(source, &lookup, Ok(env))?;
+    let bee = bee_configs(&lookup, &home)
+        .first()
+        .map(AppConfig::bot_login)
+        .ok_or(KeeperTrackerError::NoBee)?;
+    let keeper = config.bot_login();
+    let api = source.api_base.as_str();
+    let clock = Clock::system();
+    let limiter = Arc::new(ContentLimiter::new(clock.clone()));
+    let clients = GitHubClients {
+        reads: GitHubReads::new(
+            api,
+            owner,
+            repo,
+            Kinds::issue_types([]),
+            Vec::new(),
+            keeper.clone(),
+        )?
+        .with_retry(source.retry),
+        fields: FieldClient::new(api, owner, repo)?.with_retry(source.retry),
+        statuses: StatusClient::new(api, owner, repo)?.with_retry(source.retry),
+        comments: CommentClient::new(
+            api,
+            owner,
+            repo,
+            keeper.clone(),
+            Arc::clone(&limiter),
+            clock,
+        )?
+        .with_retry(source.retry),
+        writes: IssueWrites::new(api, owner, repo, Arc::clone(&limiter))?.with_retry(source.retry),
+        merges: MergeClient::new(api, owner, repo)?.with_retry(source.retry),
+        pulls: PullWrites::new(api, owner, repo, limiter)?.with_retry(source.retry),
+    };
+    Ok(KeeperTracker {
+        tracker: GitHubTracker::new(api, owner, repo, tokens, clients),
+        slug: config.slug.clone(),
+        keeper,
+        bee,
+    })
 }

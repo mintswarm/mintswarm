@@ -21,6 +21,7 @@ use mintswarm_server::check_run;
 use mintswarm_server::cla;
 use mintswarm_server::comment;
 use mintswarm_server::label;
+use mintswarm_server::land;
 use mintswarm_server::pr;
 use mintswarm_server::reclassify;
 use mintswarm_server::review;
@@ -101,6 +102,70 @@ enum Command {
     /// Move the plane's CLA records between its database and the files `tool cla check` reads
     /// and prints
     Cla(ClaArgs),
+    /// Run one of the plane's jobs or built-ins for one subject, as the plane runs it
+    Tool(ToolArgs),
+}
+
+/// The `tool` options.
+#[derive(Debug, Args)]
+struct ToolArgs {
+    #[command(subcommand)]
+    action: ToolAction,
+}
+
+/// The `tool` subcommands, each named after the plane job or built-in it runs.
+#[derive(Debug, Subcommand)]
+enum ToolAction {
+    /// Land pull request PR as the keeper, with the config MSW_KEEPER_CONFIG names, through the
+    /// keeper's land operation: at the head --sha the maintainer approved, on its approval steer,
+    /// or with --glossary a glossary PR on the source it cites. Answered bot review threads are
+    /// resolved first, every fact is read again right before the squash merge, and with
+    /// --dry-run nothing is written. Exit 0 when merged or when a dry run passed, 1 when refused,
+    /// when the merge call is refused or for a failure reaching GitHub, 2 for a bad argument,
+    /// setup, keeper or bee config, a --base whose .mintswarm/config.yaml does not read or whose
+    /// tracker.actions.merge.apps does not name the keeper, or a refusal before GitHub is
+    /// reached
+    Land(LandArgs),
+}
+
+/// The `tool land` options.
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("subject").required(true).args(["issue", "glossary"])))]
+struct LandArgs {
+    /// The pull request number
+    #[arg(value_name = "PR", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    pr: u64,
+    /// The repository the pull request is in
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: String,
+    /// The project setup file the repository's work branch is read from
+    #[arg(long, value_name = "FILE")]
+    setup: PathBuf,
+    /// The revision of the working directory's repository whose .mintswarm/config.yaml gives
+    /// tracker.actions.merge.apps, such as origin/WORK, WORK being the work branch
+    #[arg(long, value_name = "REF", allow_hyphen_values = true)]
+    base: String,
+    /// The head commit the maintainer approved, 40 lowercase hex characters
+    #[arg(long, value_name = "SHA")]
+    sha: String,
+    /// The issue the pull request is for
+    #[arg(long, value_name = "N", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    issue: Option<u64>,
+    /// An address artefact of the issue, by number, whose fixed findings' threads are resolved
+    #[arg(long = "address-artefact", value_name = "N", requires = "issue")]
+    address_artefact: Vec<u64>,
+    /// A review artefact of the issue, by number; the latest passing one accepts open disputes
+    #[arg(long = "review-artefact", value_name = "N", requires = "issue")]
+    review_artefact: Vec<u64>,
+    /// Land a glossary PR on its cited source, with no approval steer
+    #[arg(long)]
+    glossary: bool,
+    /// Check everything, write nothing
+    #[arg(long)]
+    dry_run: bool,
+    /// Seconds between reads of a pull request whose mergeability GitHub has not worked out
+    #[arg(long, value_name = "SECONDS", default_value_t = 3.0)]
+    retry_delay: f64,
 }
 
 /// The `cla` options.
@@ -879,6 +944,9 @@ fn main() -> ExitCode {
         }) => run_project_setup_memories(args),
         Command::Reclassify(ReclassifyArgs { action }) => run_reclassify(action),
         Command::Cla(ClaArgs { action }) => run_cla(action),
+        Command::Tool(ToolArgs {
+            action: ToolAction::Land(args),
+        }) => run_land(args),
     }
 }
 
@@ -929,6 +997,43 @@ fn run_cla(action: ClaAction) -> ExitCode {
     let code = runtime.block_on(cla::run(
         &request,
         &database,
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    ));
+    ExitCode::from(code)
+}
+
+/// Runs `tool land` against GitHub's API with the process's environment, in the current
+/// directory: exit 0, 1 or 2 as the subcommand's help says.
+fn run_land(args: LandArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server tool land: cannot start the runtime");
+        return ExitCode::from(land::REFUSED);
+    };
+    let request = land::Request {
+        pr: args.pr,
+        repo: args.repo,
+        setup: args.setup,
+        base: args.base,
+        sha: args.sha,
+        issue: args.issue,
+        address: args.address_artefact,
+        review: args.review_artefact,
+        glossary: args.glossary,
+        dry_run: args.dry_run,
+        retry_delay: args.retry_delay,
+        work_dir: PathBuf::from("."),
+    };
+    let source = MintSource {
+        api_base: GITHUB_API.to_owned(),
+        retry: RetryPolicy::default(),
+        tools: Tools::default(),
+    };
+    let code = runtime.block_on(land::run(
+        &request,
+        &source,
+        |name| std::env::var_os(name),
+        KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
         &mut std::io::stderr().lock(),
     ));

@@ -21,7 +21,8 @@
 //! and its two rulesets as the envoy's signed-in user, which the `project setup memories`
 //! subcommand does. [`cla`] moves the plane's CLA records between its database and the files
 //! `tool cla check` reads and prints, which the `cla rows`, `cla record` and `cla mark-evidence`
-//! subcommands do.
+//! subcommands do. [`land`] lands a pull request as the keeper through the keeper's land
+//! operation, which the `tool land` subcommand does.
 
 pub mod assign;
 pub mod check;
@@ -29,6 +30,7 @@ pub mod check_run;
 pub mod cla;
 pub mod comment;
 pub mod label;
+pub mod land;
 pub mod pr;
 pub mod reclassify;
 pub mod review;
