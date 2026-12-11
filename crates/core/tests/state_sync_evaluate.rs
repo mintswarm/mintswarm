@@ -202,14 +202,14 @@ fn plane(fake: FakeTracker, status: StatusMode) -> Plane {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let sink_lines = Arc::clone(&lines);
     let blobs = Arc::new(MemoryBlobs::new());
-    let evaluator = Evaluator::new(Arc::clone(&fake), blobs, settings(status)).with_sink(Arc::new(
-        move |line: &str| {
+    let evaluator = Evaluator::new(Arc::clone(&fake), blobs, settings(status))
+        .with_approvals()
+        .with_sink(Arc::new(move |line: &str| {
             sink_lines
                 .lock()
                 .unwrap()
                 .push(serde_json::from_str(line).unwrap());
-        },
-    ));
+        }));
     Plane {
         fake,
         evaluator,

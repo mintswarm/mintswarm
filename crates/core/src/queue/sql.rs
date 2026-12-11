@@ -392,6 +392,11 @@ pub(super) const COALESCE_MERGE: &str = concat!(
      WHERE id = $1"
 );
 
+/// Raises job `$1`'s priority to `$2` when that is higher, never lowering it: the step a
+/// coalesce that raises its holder runs after [`COALESCE_MERGE`], in the same transaction.
+pub(super) const RAISE_PRIORITY: &str =
+    "UPDATE mintswarm.jobs SET priority = greatest(priority, $2) WHERE id = $1";
+
 /// The carry rule on job `$1`, which a completion re-opened: its payload becomes `$2`, the
 /// handler's base, with every key of the payload whose value differs from the same key's in
 /// `$3`, the payload the attempt took, set over it. With no such key the payload is `$2`. A
@@ -790,6 +795,7 @@ pub(super) const ALL: &[&str] = &[
     REPEAT_EXHAUSTED,
     COALESCE_FIND,
     COALESCE_MERGE,
+    RAISE_PRIORITY,
     CARRY,
     JOB_EXISTS,
     REPEAT_EXHAUSTED_KIND,

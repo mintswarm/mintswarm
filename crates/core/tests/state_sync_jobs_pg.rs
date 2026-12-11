@@ -2,7 +2,8 @@
 //! real plane executors on a real database over the in-memory tracker: per-number exclusivity
 //! across instances, a delivery during a lease, a close and a dependency change within one
 //! delivery, fan-out under retries and the settle repeat, the sweep and its commit, a dropped
-//! instance's evaluation retried, and a project an instance does not serve.
+//! instance's evaluation retried, a project an instance does not serve, and the sweep's lower
+//! priority, which a triggered hand-off raises.
 //!
 //! Every wait polls with a bounded deadline; the timings are short, with margins for a loaded
 //! machine. Runs only with `--features pg-tests` and a local Postgres or container image.
@@ -24,7 +25,9 @@ use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, PlaneJob
 use mintswarm_core::migrations;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::Settings;
-use mintswarm_core::state_sync::queue::{EvaluateHandler, Evaluator, StateSync};
+use mintswarm_core::state_sync::queue::{
+    Entry, EvaluateHandler, Evaluator, SWEEP_PRIORITY, StateSync, TRIGGERED_PRIORITY, plan_evaluate,
+};
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::state_sync::store::{CheckpointStore, PgCheckpoints};
 use mintswarm_core::state_sync::sweep::{
@@ -32,7 +35,7 @@ use mintswarm_core::state_sync::sweep::{
 };
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError};
-use mintswarm_core::watch::WEBHOOK_KIND;
+use mintswarm_core::watch::{Normalised, WEBHOOK_KIND};
 use mintswarm_domain::field::{FieldError, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
 use mintswarm_domain::queue::Retries;
@@ -43,8 +46,10 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_github::{IssueList, IssueQuery};
 use mintswarm_proto::job::kind::Kind;
-use mintswarm_proto::job::queue::{Coalesced, RetrySettings};
-use mintswarm_proto::job::v1::JobKind;
+use mintswarm_proto::job::queue::{
+    Coalesced, Holder, JobQueue, JobScope, RetrySettings, ServiceScope, TakeFilter,
+};
+use mintswarm_proto::job::v1::{Executor, JobKind};
 use mintswarm_proto::watch::v1::{
     GitHubWebhook, IssueDependency, ItemKind, ItemRef, Subject, WatchEvent, watch_event,
 };
@@ -489,6 +494,14 @@ fn commented(number: u64) -> WatchEvent {
     webhook("issue_comment", "created", REPO, number, None)
 }
 
+/// `event` as the ingest hands it off, with an empty raw payload.
+fn delivery(event: WatchEvent) -> Normalised {
+    Normalised {
+        event,
+        payload: b"{}".to_vec(),
+    }
+}
+
 fn added(blocker: u64) -> Cause {
     Cause::Triggered {
         blocker_changes: vec![BlockerChange {
@@ -592,7 +605,9 @@ impl World {
             served.project.clone(),
             served.repository.to_owned(),
             &field_source(),
+            Login("keeper[bot]".to_owned()),
         )
+        .with_approvals()
     }
 
     /// The evaluators of `served`, writing their lines to the world's and counting each
@@ -606,6 +621,7 @@ impl World {
             blobs,
             settings(served.repository),
         )
+        .with_approvals()
         .with_sink(Arc::new(move |line: &str| {
             let line: Value = serde_json::from_str(line).expect("a line is JSON");
             if line["evaluator"] == "state_sync"
@@ -707,6 +723,16 @@ impl World {
             .get(0)
     }
 
+    /// The priority of job `id`.
+    async fn priority(&self, id: &mintswarm_domain::ids::JobId) -> i32 {
+        let key: i64 = id.0.parse().expect("a job id is a number");
+        self.admin
+            .query_one("SELECT priority FROM mintswarm.jobs WHERE id = $1", &[&key])
+            .await
+            .expect("the job is on the queue")
+            .get(0)
+    }
+
     /// How many jobs of `kind` are on the queue.
     async fn jobs(&self, kind: &str) -> i64 {
         self.count(
@@ -754,7 +780,7 @@ async fn two_instances_never_evaluate_one_number_at_once() {
     let hand_offs = [world.hand_off(&world.p), world.hand_off(&world.p)];
     for round in 0..12 {
         hand_offs[round % 2]
-            .on_delivery(&linked(7, 3))
+            .on_delivery(&delivery(linked(7, 3)))
             .await
             .expect("the hand-off plans");
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -834,7 +860,7 @@ async fn a_close_and_a_dependency_change_each_apply_within_one_delivery() {
     let hand_off = world.hand_off(&world.p);
 
     hand_off
-        .on_delivery(&closed(3))
+        .on_delivery(&delivery(closed(3)))
         .await
         .expect("the hand-off plans");
     until("the close and its fan-out", async || {
@@ -846,7 +872,7 @@ async fn a_close_and_a_dependency_change_each_apply_within_one_delivery() {
     assert_eq!(fake.status(&IssueNumber(5)).as_deref(), Some("Todo"));
 
     hand_off
-        .on_delivery(&linked(8, 9))
+        .on_delivery(&delivery(linked(8, 9)))
         .await
         .expect("the hand-off plans");
     until("the dependency change", async || {
@@ -872,7 +898,7 @@ async fn a_retried_fan_out_still_gives_the_blocked_issue_its_cause() {
     let _executor = world.executor(&[&world.p], SETTLE);
     world
         .hand_off(&world.p)
-        .on_delivery(&closed(3))
+        .on_delivery(&delivery(closed(3)))
         .await
         .expect("the hand-off plans");
     until("the failed attempt", async || {
@@ -916,7 +942,7 @@ async fn a_failed_fan_out_reaches_the_settle_repeat_at_its_due_time() {
     let _executor = world.executor(&[&world.p], settle);
     let hand_off = world.hand_off(&world.p);
     hand_off
-        .on_delivery(&closed(3))
+        .on_delivery(&delivery(closed(3)))
         .await
         .expect("the hand-off plans");
     until("the failed fan-out", async || {
@@ -930,7 +956,7 @@ async fn a_failed_fan_out_reaches_the_settle_repeat_at_its_due_time() {
 
     // A comment before the repeat is due runs approvals, without reading the blocked issues.
     hand_off
-        .on_delivery(&commented(3))
+        .on_delivery(&delivery(commented(3)))
         .await
         .expect("the hand-off plans");
     until("the comment's run", async || {
@@ -970,7 +996,7 @@ async fn a_dependency_change_during_the_settle_wait_reads_the_blocked_issues_at_
     let _executor = world.executor(&[&world.p], settle);
     let hand_off = world.hand_off(&world.p);
     hand_off
-        .on_delivery(&closed(3))
+        .on_delivery(&delivery(closed(3)))
         .await
         .expect("the hand-off plans");
     until("the failed fan-out", async || {
@@ -981,7 +1007,7 @@ async fn a_dependency_change_during_the_settle_wait_reads_the_blocked_issues_at_
     })
     .await;
     hand_off
-        .on_delivery(&linked(3, 10))
+        .on_delivery(&delivery(linked(3, 10)))
         .await
         .expect("the hand-off plans");
     until("the fresh run's fan-out", async || {
@@ -1139,7 +1165,7 @@ async fn a_settle_repeat_runs_once_its_delay_after_the_first_run() {
     let _executor = world.executor(&[&world.p], settle);
     let hand_off = world.hand_off(&world.p);
     hand_off
-        .on_delivery(&linked(6, 4))
+        .on_delivery(&delivery(linked(6, 4)))
         .await
         .expect("the hand-off plans");
     until("the first run", async || world.lines_of(6).len() == 1).await;
@@ -1147,7 +1173,7 @@ async fn a_settle_repeat_runs_once_its_delay_after_the_first_run() {
 
     tokio::time::sleep(Duration::from_millis(300)).await;
     hand_off
-        .on_delivery(&commented(6))
+        .on_delivery(&delivery(commented(6)))
         .await
         .expect("the hand-off plans");
     until("the comment's run", async || {
@@ -1175,4 +1201,83 @@ async fn a_settle_repeat_runs_once_its_delay_after_the_first_run() {
     .await;
     tokio::time::sleep(settle).await;
     assert_eq!(world.lines_of(6).len(), 2, "the repeat is never repeated");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The sweep's lower priority.
+
+/// Plans `entry` for `number` of the world's first project at `priority`.
+async fn plan_at(world: &World, number: u64, entry: &Entry, priority: i32) -> Coalesced {
+    plan_evaluate(
+        &world.queue,
+        &world.p.project,
+        IssueNumber(number),
+        entry,
+        priority,
+    )
+    .await
+    .expect("the evaluation is planned")
+}
+
+#[tokio::test]
+async fn a_triggered_hand_off_raises_a_sweep_planned_evaluation() {
+    let world = world().await;
+    let swept = plan_at(&world, 7, &Entry::of(Cause::Sweep), SWEEP_PRIORITY).await;
+    assert!(matches!(swept, Coalesced::Inserted(_)), "{swept:?}");
+    assert_eq!(world.priority(swept.job()).await, SWEEP_PRIORITY);
+
+    world
+        .hand_off(&world.p)
+        .on_delivery(&delivery(linked(7, 3)))
+        .await
+        .expect("the hand-off plans");
+    assert_eq!(world.priority(swept.job()).await, TRIGGERED_PRIORITY);
+    assert_eq!(world.jobs("JOB_KIND_EVALUATE").await, 1);
+}
+
+#[tokio::test]
+async fn a_sweep_never_lowers_a_triggered_evaluation() {
+    let world = world().await;
+    let triggered = plan_at(&world, 7, &Entry::triggered(Vec::new()), TRIGGERED_PRIORITY).await;
+    let swept = plan_at(&world, 7, &Entry::of(Cause::Sweep), SWEEP_PRIORITY).await;
+    assert!(matches!(swept, Coalesced::Merged(_)), "{swept:?}");
+    assert_eq!(swept.job(), triggered.job());
+    assert_eq!(world.priority(triggered.job()).await, TRIGGERED_PRIORITY);
+}
+
+#[tokio::test]
+async fn a_triggered_evaluation_is_taken_ahead_of_a_sweep_backlog() {
+    let world = world().await;
+    for number in 1..=5 {
+        plan_at(&world, number, &Entry::of(Cause::Sweep), SWEEP_PRIORITY).await;
+    }
+    world
+        .hand_off(&world.p)
+        .enqueue(IssueNumber(9), added(3))
+        .await
+        .expect("the hand-off plans");
+    let taken = world
+        .queue
+        .take(
+            TakeFilter {
+                executor: Executor::Plane,
+                runner: None,
+                kinds: Some(vec![Kind::Job(JobKind::Evaluate)]),
+                limit: 1,
+                retries: retries(),
+            },
+            Holder::Plane("test".to_owned()),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("the take answers");
+    assert_eq!(taken.len(), 1);
+    assert_eq!(
+        taken[0].job.scope,
+        JobScope::Service(ServiceScope {
+            project: world.p.project.clone(),
+            issue: Some(IssueNumber(9)),
+        })
+    );
+    assert_eq!(taken[0].job.priority, TRIGGERED_PRIORITY);
 }
