@@ -34,7 +34,10 @@ pub enum InputType {
     /// Any artefact kind, written `any`.
     Any,
     /// Any artefact kind whose frontmatter is this data-only kind's
-    /// [`data_message`](ArtefactKind::data_message), written `any<plan_data>`.
+    /// [`data_message`](ArtefactKind::data_message), written `any<plan_data>`: the kind itself, a
+    /// custom kind whose `builtin` frontmatter names it, and a kind whose frontmatter message has
+    /// a top-level field, not repeated, of that message, as `plan_data` and `design_data` hold
+    /// `glossary_changes`.
     AnyData(ArtefactKind),
 }
 

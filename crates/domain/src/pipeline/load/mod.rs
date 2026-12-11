@@ -9,15 +9,22 @@
 //! merges the project and its imported packs into one namespace per category, and resolves calls,
 //! agents, file references and imports; phase 3 checks every call site's load-time values,
 //! refuses a cycle in sequence nesting, and expands each pipeline into the call-path table
-//! ([`CallTable`]), every `$param.<name>` substituted.
+//! ([`CallTable`]), every `$param.<name>` substituted; phase 4 type-checks every call occurrence
+//! of the table against the namespace, the built-in signatures and the context's tracker action
+//! names.
 
 mod driver;
 mod expand;
 mod graph;
+mod kinds;
+mod origins;
 mod params;
 mod parse;
 mod resolve;
+mod typecheck;
+mod walk;
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use serde_json::Value;
@@ -118,10 +125,26 @@ pub struct LoadInput {
     pub packs: Vec<PackInput>,
 }
 
-/// What the loader reads besides its input. Later phases add fields.
+/// What the loader reads besides its input. Later phases add fields; `crates/config` builds it
+/// from a project's config.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct LoadContext {}
+pub struct LoadContext {
+    /// The names of the project's tracker actions, the keys of `tracker.actions`, which a human
+    /// action's `who` names.
+    pub tracker_actions: BTreeSet<String>,
+}
+
+impl LoadContext {
+    /// The context with `names` as its tracker action names, in place of those it held.
+    pub fn with_tracker_actions(
+        mut self,
+        names: impl IntoIterator<Item = impl Into<String>>,
+    ) -> LoadContext {
+        self.tracker_actions = names.into_iter().map(Into::into).collect();
+        self
+    }
+}
 
 /// The stable code of a [`LoadError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -162,6 +185,30 @@ pub enum LoadErrorCode {
     DuplicateCallPath,
     /// A sequence that calls itself, directly or through other sequences.
     SequenceCycle,
+    /// A bound source whose kind the input does not accept.
+    KindMismatch,
+    /// A declared kind name that resolves to no kind, or a `builtin` frontmatter that names no
+    /// built-in data-only kind.
+    UnknownKind,
+    /// A `{ provided: <name> }` that names no provider.
+    UnknownProvider,
+    /// A `ref` on a provider that takes none, or none on one that needs it.
+    ProviderRef,
+    /// An artefact reference or a `$in.<name>` that names nothing its frame defines.
+    UnknownReference,
+    /// A required input a call site leaves unbound.
+    MissingInput,
+    /// A binding for an input the called action does not declare.
+    UnknownInput,
+    /// An action named by a `type: action` value that lacks a required output or its kind.
+    ActionOutputs,
+    /// An outcome key the called action cannot return.
+    UnknownOutcome,
+    /// A human action's `who` that names no tracker action of the context.
+    UnknownTrackerAction,
+    /// A cross-run ref that a candidate origin pipeline lacks or types otherwise, or that has no
+    /// candidate origin.
+    CrossRunRef,
 }
 
 impl LoadErrorCode {
@@ -185,6 +232,17 @@ impl LoadErrorCode {
             LoadErrorCode::ParamForm => "param_form",
             LoadErrorCode::DuplicateCallPath => "duplicate_call_path",
             LoadErrorCode::SequenceCycle => "sequence_cycle",
+            LoadErrorCode::KindMismatch => "kind_mismatch",
+            LoadErrorCode::UnknownKind => "unknown_kind",
+            LoadErrorCode::UnknownProvider => "unknown_provider",
+            LoadErrorCode::ProviderRef => "provider_ref",
+            LoadErrorCode::UnknownReference => "unknown_reference",
+            LoadErrorCode::MissingInput => "missing_input",
+            LoadErrorCode::UnknownInput => "unknown_input",
+            LoadErrorCode::ActionOutputs => "action_outputs",
+            LoadErrorCode::UnknownOutcome => "unknown_outcome",
+            LoadErrorCode::UnknownTrackerAction => "unknown_tracker_action",
+            LoadErrorCode::CrossRunRef => "cross_run_ref",
         }
     }
 }

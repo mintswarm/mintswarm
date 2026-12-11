@@ -539,8 +539,9 @@ $defs:
     oneOf:
       - additionalProperties: false
         description: |-
-          `{ builtin: <data message> }`: a built-in data message checks the frontmatter. Whether the
-          message exists is the loader's question.
+          `{ builtin: <data-only kind> }`: the data message of the built-in data-only kind it names,
+          such as `plan_data`, checks the frontmatter. Phase 4 refuses any other name as
+          `unknown_kind`.
         properties:
           builtin:
             $ref: "#/$defs/Name"

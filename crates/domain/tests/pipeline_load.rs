@@ -1,6 +1,7 @@
 //! The pipeline loader's front end: the phase driver, phase 1's entry-by-entry parse, phase 2's
 //! reserved names, namespace and resolution, phase 3's load-time parameters, sequence-nesting
-//! cycles and call-path table, the document set and the reserved-words list.
+//! cycles and call-path table, the document set and the reserved-words list. The loads here run
+//! through phase 3 only ([`Driver::through`]); `pipeline_typecheck.rs` covers phase 4.
 
 #![cfg(test)]
 
@@ -10,7 +11,6 @@ use std::sync::{Arc, Mutex};
 use mintswarm_domain::pipeline::load::{
     Check, DocumentSet, Driver, ExpandedCall, Ir, LoadContext, LoadError, LoadErrorCode,
     LoadFailure, LoadInput, Origin, PackInput, Phase, SourceFile, Target, cycles, document_set,
-    load,
 };
 use mintswarm_domain::pipeline::reserved::{
     self, BUILTIN_ACTIONS, CONTROL_WORDS, PROVIDERS, Reserved,
@@ -65,8 +65,9 @@ fn import(pack: &str, tag: &str) -> Value {
     json!({ "pack": pack, "from": "https://example.com/packs", "tag": tag })
 }
 
+/// Loads `project` with `packs` through phase 3.
 fn run(project: DocumentSet, packs: Vec<PackInput>) -> Result<Ir, LoadFailure> {
-    load(LoadInput { project, packs }, &LoadContext::default())
+    Driver::through(Phase::EXPAND).run(LoadInput { project, packs }, &LoadContext::default())
 }
 
 fn fail(project: DocumentSet, packs: Vec<PackInput>) -> LoadFailure {
@@ -408,6 +409,34 @@ fn built_in_names_are_refused_as_entry_names() {
 }
 
 #[test]
+fn a_provided_kind_is_refused_as_a_kind_and_an_action_name() {
+    let document = json!({
+        "version": 1,
+        "artefacts": { "decisions": {} },
+        "actions": { "decisions": sequence(json!([])) },
+    });
+    let failure = fail(project(vec![("pipelines/a.yaml", document)], &[]), vec![]);
+    assert_eq!(failure.phase, Phase::RESOLVE);
+    assert_eq!(
+        summary(&failure.errors),
+        expected(&[
+            (
+                "reserved_name",
+                "pipelines/a.yaml",
+                Some(("kind", "decisions")),
+                ""
+            ),
+            (
+                "reserved_name",
+                "pipelines/a.yaml",
+                Some(("action", "decisions")),
+                ""
+            ),
+        ])
+    );
+}
+
+#[test]
 fn a_reserved_as_name_fails_phase_2() {
     let document = json!({
         "version": 1,
@@ -678,6 +707,15 @@ fn reserved_words_yield_each_name_once() {
     assert_eq!(reserved::reserved("skip"), Some(Reserved::Control));
     assert_eq!(reserved::reserved("pr_diff"), Some(Reserved::Provider));
     assert_eq!(reserved::reserved("verdict"), Some(Reserved::BuiltinKind));
+    assert_eq!(
+        reserved::reserved("decisions"),
+        Some(Reserved::ProvidedKind)
+    );
+    assert_eq!(
+        reserved::reserved("design_data"),
+        Some(Reserved::BuiltinKind)
+    );
+    assert!(words.contains(&"decisions"));
     assert!(!reserved::is_reserved("analyse"));
 }
 

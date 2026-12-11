@@ -40,8 +40,9 @@ pub enum KindFormat {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FrontmatterDecl {
-    /// `{ builtin: <data message> }`: a built-in data message checks the frontmatter. Whether the
-    /// message exists is the loader's question.
+    /// `{ builtin: <data-only kind> }`: the data message of the built-in data-only kind it names,
+    /// such as `plan_data`, checks the frontmatter. Phase 4 refuses any other name as
+    /// `unknown_kind`.
     Builtin(Name),
     /// `{ schema: <file reference> }`: a JSON Schema 2020-12 file checks the frontmatter. It is a
     /// file position, resolved like `fragments`, `template` and `instructions`.
