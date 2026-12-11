@@ -2,7 +2,8 @@
 # serve: the control plane, `mintswarm-server serve`, which receives the GitHub
 #   Apps' webhooks, appends each verified delivery to build/webhooks/webhooks.jsonl
 #   and ingests it into the watch log in the compose postgres.
-# ngrok: an ngrok agent forwarding the reserved domain to serve.
+# ngrok: an ngrok agent forwarding its endpoint to serve, through the traffic policy
+#   that rewrites the public path prefix away.
 # Start, stop and tail them as crates/server/README.md says, under "Running it with
 # compose": `docker compose up -d --build --remove-orphans serve ngrok`,
 # `docker compose logs -f serve ngrok` and `docker compose stop serve ngrok`.
@@ -61,10 +62,12 @@ services:
     image: ngrok/ngrok:3.39.13-alpine
     restart: unless-stopped
     depends_on: [serve]
-    secrets: [ngrok.yml, ngrok-domain]
+    secrets: [ngrok.yml, ngrok-domain, ngrok-policy.yml]
     entrypoint: ["/bin/sh", "-c"]
     command:
-      - exec ngrok http --config /run/secrets/ngrok.yml --url "$$(cat /run/secrets/ngrok-domain)" serve:8787
+      - >-
+        exec ngrok http --config /run/secrets/ngrok.yml --url "$$(cat /run/secrets/ngrok-domain)"
+        --traffic-policy-file /run/secrets/ngrok-policy.yml serve:8787
 
   postgres:
     # The version the test harness defaults to, crates/core/src/testing/pg/discovery.rs.
@@ -87,5 +90,9 @@ secrets:
   # ngrok's own config, which holds the auth token.
   ngrok.yml:
     file: ${NGROK_CONFIG:-${HOME}/Library/Application Support/ngrok/ngrok.yml}
+  # The endpoint the agent holds, such as https://msw.wip.internal.
   ngrok-domain:
     file: ${HOME}/.config/mintswarm/ngrok-domain
+  # The traffic policy, such as the url-rewrite that strips the public path prefix.
+  ngrok-policy.yml:
+    file: ${HOME}/.config/mintswarm/ngrok-policy.yml

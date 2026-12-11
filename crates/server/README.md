@@ -148,7 +148,7 @@ Each also has a `_FILE` form, such as `MINTSWARM_DATABASE_PASSWORD_FILE`, that n
 
 ### Running it with compose
 
-The root `compose.yaml` runs `serve` as the service `serve`, against the compose `postgres`, and an ngrok agent forwarding the reserved domain to it as the service `ngrok`. Both restart unless stopped, so they come back after a crash, a lost leader lock, a Docker restart or the machine waking. Docker with Compose v2.24 or later and BuildKit is needed.
+The root `compose.yaml` runs `serve` as the service `serve`, against the compose `postgres`, and an ngrok agent forwarding its endpoint to it as the service `ngrok`. Both restart unless stopped, so they come back after a crash, a lost leader lock, a Docker restart or the machine waking. Docker with Compose v2.24 or later and BuildKit is needed.
 
 - **The command.** `serve` runs with `--config /home/msw/.config/mintswarm/serve.yaml`, `--watch-listen 0.0.0.0:8788`, `--log /var/log/mintswarm/webhooks.jsonl`, `--secret-env MSW_KEEPER_WEBHOOK_SECRET` and the keeper's and the bee's bot logins as `--self-login`. Compose sets `listen` and the database through `MINTSWARM_LISTEN=0.0.0.0:8787` and `MINTSWARM_DATABASE_URL`, which names the compose `postgres`.
 - **Ports.** The watch, `8788`, and the development runner, `7443`, are published on the host's `127.0.0.1` only, since nothing checks who calls them. `listen`, `8787`, is not published: only ngrok reaches it. Through the tunnel, `/healthz` and `/readyz` are reachable along with the webhook paths; they tell only whether `serve` is live and ready.
@@ -158,7 +158,21 @@ It reads these on the host at run time; none is copied into the repository or an
 
 - `~/.config/mintswarm/compose/`, mounted read-only as the container's `~/.config/mintswarm`: the settings, the App configs and the App keys (see below).
 - `~/.config/mintswarm/webhook-secret`, read as an env file: its line `MSW_KEEPER_WEBHOOK_SECRET=<value>` sets the variable `serve` reads with `--secret-env MSW_KEEPER_WEBHOOK_SECRET`. As with any environment variable, anyone who can run `docker inspect` on the machine can see it.
-- `~/.config/mintswarm/ngrok-domain`: the reserved domain, mounted into the ngrok container.
+- `~/.config/mintswarm/ngrok-domain`: the endpoint URL the agent holds, such as a reserved domain or an internal endpoint like `https://msw.wip.internal`, mounted into the ngrok container.
+- `~/.config/mintswarm/ngrok-policy.yml`: the agent's [traffic policy](https://ngrok.com/docs/traffic-policy/), mounted into the ngrok container. When the webhooks arrive under a path prefix, such as `https://wip.bandf.team/msw/github/webhook/keeper`, its `url-rewrite` strips the prefix so that `serve` sees `/github/webhook/keeper`:
+
+  ```yaml
+  on_http_request:
+    - expressions:
+        - "req.url.path.startsWith('/msw/')"
+      actions:
+        - type: url-rewrite
+          config:
+            from: "^([^:]+://[^/]+)/msw(/.*)$"
+            to: "$1$2"
+  ```
+
+  With no prefix, the file holds an empty policy, `{}`.
 - ngrok's own `ngrok.yml`, which holds the auth token, mounted read-only into the ngrok container. Its default path is the macOS one, `~/Library/Application Support/ngrok/ngrok.yml`; elsewhere set `NGROK_CONFIG` to its path, such as `~/.config/ngrok/ngrok.yml` on Linux.
 
 Set `~/.config/mintswarm/compose/` up once:
@@ -197,7 +211,7 @@ docker compose run --rm --no-deps --entrypoint stat serve -c '%u %a %n' \
 
 On a Linux host, `build/webhooks` must also be writable by that uid, and `ngrok.yml` readable by uid 1000, which the ngrok agent runs as.
 
-Only one agent can hold the reserved domain, and only one receiver should write the log, so first stop any receiver or ngrok agent already running for it, such as an earlier `webhooks` service; `--remove-orphans` removes that service's container. Then, from the repository root:
+Only one agent can hold the endpoint, and only one receiver should write the log, so first stop any receiver or ngrok agent already running for it, such as an earlier `webhooks` service; `--remove-orphans` removes that service's container. Then, from the repository root:
 
 ```sh
 mkdir -p build/webhooks
