@@ -350,6 +350,9 @@ struct ServeArgs {
     retention_events: u64,
     #[command(flatten)]
     receiver: ReceiverArgs,
+    /// The file each verified delivery is also appended to, as one JSON line, as webhooks does
+    #[arg(long)]
+    log: Option<PathBuf>,
 }
 
 /// Reads `<n>s`, `<n>m`, `<n>h` or `<n>d`.
@@ -1322,7 +1325,7 @@ fn runtime() -> Result<tokio::runtime::Runtime, MainError> {
 
 /// Loads the settings and runs the plane until SIGINT (Ctrl-C) or SIGTERM, or until it fails or
 /// loses the leader lock. The signals are watched before it listens, so a stop always takes the
-/// graceful path.
+/// graceful path. The runtime then gets [`RUNTIME_STOP`] to end its blocking tasks.
 fn run_serve(args: &ServeArgs) -> Result<(), MainError> {
     let retention = Retention::new(args.retention_age, args.retention_events)?;
     let settings = ServeSettings {
@@ -1331,9 +1334,11 @@ fn run_serve(args: &ServeArgs) -> Result<(), MainError> {
         secret: args.receiver.secret_source(),
         limits: args.receiver.limits(),
         self_logins: args.self_logins.iter().cloned().map(Login).collect(),
+        log: args.log.clone(),
     };
     let config = load_config(&args.config)?;
-    runtime()?.block_on(async {
+    let runtime = runtime()?;
+    let result = runtime.block_on(async {
         let mut stop = Stop::watch()?;
         let stopped = async move {
             stop.next().await;
@@ -1341,8 +1346,15 @@ fn run_serve(args: &ServeArgs) -> Result<(), MainError> {
         };
         serve::run(config, settings, stopped).await?;
         Ok(())
-    })
+    });
+    // A delivery log writer stuck on the disk past the stop's bound must not hold the exit.
+    runtime.shutdown_timeout(RUNTIME_STOP);
+    result
 }
+
+/// How long `serve` waits for blocking tasks, such as a stalled delivery log writer, once it has
+/// stopped.
+const RUNTIME_STOP: Duration = Duration::from_secs(1);
 
 /// Runs `migrate`: bare, it applies the embedded migrations to the database of the settings
 /// and prints how many it applied; `new` mints a migration and prints its path.

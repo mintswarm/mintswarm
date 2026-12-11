@@ -30,7 +30,8 @@ use mintswarm_proto::watch::v1::{
     subscribe_request, subscribe_response,
 };
 use mintswarm_server::serve::{
-    Lost, Report, ServeError, ServeSettings, check_development_runner, development_listen, host, host_when_open, router, routes, run, spawn_trust,
+    Lost, Report, ServeError, ServeSettings, check_development_runner, development_listen, host,
+    host_when_open, router, routes, run, spawn_trust,
 };
 use mintswarm_server::webhooks::{Limits, Receiver, Secret, SecretSource, bind};
 use sha2::Sha256;
@@ -840,6 +841,7 @@ async fn run_refuses_projects_that_share_a_repository_before_binding() {
         },
         limits: Limits::default(),
         self_logins: Vec::new(),
+        log: None,
     };
     let result = run(config, settings, std::future::pending()).await;
     let Err(ServeError::Projects(shared)) = &result else {
