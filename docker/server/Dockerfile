@@ -1,6 +1,8 @@
 # syntax=docker/dockerfile:1
-# The webhook receiver, `mintswarm-server webhooks`, built from the workspace.
-# Build from the repository root: docker build -f docker/webhooks/Dockerfile .
+# The development server, `mintswarm-server`, built from the workspace, for `serve`
+# and its other subcommands. Its entrypoint is the bare binary: the subcommand is
+# the command's first word.
+# Build from the repository root: docker build -f docker/server/Dockerfile .
 # The Rust toolchain comes from rust-toolchain.toml alone, through rustup.
 
 ARG BASE=debian:trixie-slim
@@ -23,12 +25,16 @@ RUN --mount=type=cache,target=/src/build \
  && cp build/target/release/mintswarm-server /usr/local/bin/mintswarm-server
 
 FROM ${BASE}
+# HOME holds ~/.config, owned by msw and readable by any uid, so a config
+# directory mounted at ~/.config/mintswarm is found whatever uid runs the image.
+ENV HOME=/home/msw
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --uid 1000 --user-group --no-create-home --shell /usr/sbin/nologin msw \
- && mkdir -p /var/log/mintswarm \
- && chown msw:msw /var/log/mintswarm
+ && mkdir -p /var/log/mintswarm /home/msw/.config \
+ && chown msw:msw /var/log/mintswarm /home/msw /home/msw/.config \
+ && chmod 755 /home/msw /home/msw/.config
 COPY --from=builder /usr/local/bin/mintswarm-server /usr/local/bin/mintswarm-server
 USER msw
-ENTRYPOINT ["mintswarm-server", "webhooks"]
+ENTRYPOINT ["mintswarm-server"]

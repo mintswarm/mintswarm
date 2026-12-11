@@ -433,6 +433,8 @@ pipeline:
           'dockerignore includes crates'
           'dockerignore includes xtask'
           'dockerignore includes api/proto'
+          'dockerignore includes api/schemas/glossary/v1/glossary.schema.yaml'
+          'dockerignore includes .mintswarm/stages/landing.md'
           > build/sync-check.expected &&
           set -o pipefail &&
           build/target/debug/mintswarm-runner tool check sync --stages .mintswarm/stages.md --stage-dir .mintswarm/stages --agents .claude/agents --runner-sources crates/runner --cargo-toml Cargo.toml --toolchain rust-toolchain.toml --dockerignore .dockerignore

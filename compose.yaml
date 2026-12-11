@@ -1,27 +1,48 @@
 # Development compose file, run from the repository root.
-# webhooks: the GitHub App webhook receiver, `mintswarm-server webhooks`.
-# ngrok: an ngrok agent forwarding the reserved domain to the receiver.
-# Start, stop and tail them as crates/server/README.md says.
+# serve: the control plane, `mintswarm-server serve`, which receives the GitHub
+#   Apps' webhooks, appends each verified delivery to build/webhooks/webhooks.jsonl
+#   and ingests it into the watch log in the compose postgres.
+# ngrok: an ngrok agent forwarding the reserved domain to serve.
+# Start, stop and tail them as crates/server/README.md says, under "Running it with
+# compose": `docker compose up -d --build --remove-orphans serve ngrok`,
+# `docker compose logs -f serve ngrok` and `docker compose stop serve ngrok`.
 # postgres: the development database; start it with `docker compose up -d postgres`.
 #
-# No secret is in this file or an image: each is read from the host at run time.
+# No secret or key is in this file or an image: each is read from the host at run
+# time. serve reads its settings, the App configs and the App keys, through the
+# `file` key store, from ~/.config/mintswarm/compose/, mounted read-only.
 # The postgres credentials below are not secrets: they are for local use only.
 
 services:
-  webhooks:
+  serve:
     build:
       context: .
-      dockerfile: docker/webhooks/Dockerfile
+      dockerfile: docker/server/Dockerfile
     restart: unless-stopped
-    # Above twice --read-timeout (20 s by default), so a stop lets the queue drain.
-    stop_grace_period: 30s
+    depends_on: [postgres]
+    # The owner of the mounted keys/, which the file key store checks.
+    user: "${MSW_UID:-1000}:${MSW_GID:-1000}"
+    # A stop takes at most four times --read-timeout plus 4 s, 44 s by default:
+    # the requests in progress, the drain into the store and the delivery log, and
+    # the development runner.
+    stop_grace_period: 60s
     command:
-      - --listen
-      - 0.0.0.0:8787
+      - serve
+      - --config
+      - /home/msw/.config/mintswarm/serve.yaml
+      - --watch-listen
+      - 0.0.0.0:8788
       - --log
       - /var/log/mintswarm/webhooks.jsonl
       - --secret-env
       - MSW_KEEPER_WEBHOOK_SECRET
+      - --self-login
+      - mintswarm-dev-keeper[bot]
+      - --self-login
+      - mintswarm-dev-bee[bot]
+    environment:
+      MINTSWARM_LISTEN: 0.0.0.0:8787
+      MINTSWARM_DATABASE_URL: postgres://mintswarm:mintswarm@postgres:5432/mintswarm
     # Its line MSW_KEEPER_WEBHOOK_SECRET=<value> sets the variable --secret-env names.
     # Optional, so the project loads for those who only run postgres.
     env_file:
@@ -29,15 +50,21 @@ services:
         required: false
     volumes:
       - ./build/webhooks:/var/log/mintswarm
+      - ${HOME}/.config/mintswarm/compose:/home/msw/.config/mintswarm:ro
+    # The watch and the development runner, on the host's loopback only: nothing
+    # checks who calls them. listen, 8787, is reached only through ngrok.
+    ports:
+      - 127.0.0.1:8788:8788
+      - 127.0.0.1:7443:7443
 
   ngrok:
     image: ngrok/ngrok:3.39.13-alpine
     restart: unless-stopped
-    depends_on: [webhooks]
+    depends_on: [serve]
     secrets: [ngrok.yml, ngrok-domain]
     entrypoint: ["/bin/sh", "-c"]
     command:
-      - exec ngrok http --config /run/secrets/ngrok.yml --url "$$(cat /run/secrets/ngrok-domain)" webhooks:8787
+      - exec ngrok http --config /run/secrets/ngrok.yml --url "$$(cat /run/secrets/ngrok-domain)" serve:8787
 
   postgres:
     # The version the test harness defaults to, crates/core/src/testing/pg/discovery.rs.
