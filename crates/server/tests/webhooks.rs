@@ -1296,9 +1296,9 @@ async fn stop_log_lets_the_writer_finish_with_every_accepted_delivery_written() 
 }
 
 #[tokio::test]
-async fn ended_resolves_with_the_reason_when_the_log_writer_panics() {
+async fn ended_resolves_with_the_reason_and_a_stopped_log_queue_refuses_with_500() {
     let log = DeliveryLog::with_writer(PathBuf::from("deliveries.jsonl"), Panics);
-    let (receiver, _deliveries, mut writer) = Receiver::logged(secret(), Limits::default(), log);
+    let (receiver, mut deliveries, mut writer) = Receiver::logged(secret(), Limits::default(), log);
     assert_eq!(
         send(&receiver, signed("push", "d-1", b"{}")).await,
         StatusCode::ACCEPTED
@@ -1314,5 +1314,15 @@ async fn ended_resolves_with_the_reason_when_the_log_writer_panics() {
             }
         ),
         "{ended:?}"
+    );
+    assert_eq!(
+        send(&receiver, signed("push", "d-2", b"{}")).await,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "a stopped log queue refuses the delivery while ingest is open"
+    );
+    assert_eq!(
+        drained(&mut deliveries).await,
+        ["d-1"],
+        "ingest did not gain the refused delivery"
     );
 }
