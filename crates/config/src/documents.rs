@@ -113,6 +113,10 @@ pub struct SettingsDocument {
     /// The settings for outside contributions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contributions: Option<SettingsContributions>,
+    /// The approval knobs, each a mode and a threshold that `check_verdict` call sites name by
+    /// `$setting.approval.<knob>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<Value>,
 }
 
 /// A component's settings, keyed by the name its repository file declares.

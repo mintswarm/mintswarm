@@ -253,6 +253,7 @@ pub const HOMES: &[Home] = &[
     row("tracker.actions", RS),
     row("metrics.activity", S),
     row("contributions.cla", S),
+    row("approval", S),
     row("tracker.kinds", M),
     row("tracker.components", M),
     row("tracker.state", M),

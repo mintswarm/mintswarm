@@ -7,7 +7,8 @@
 //! the per-repository view, with the tracker's mapping and the record's kind, and the typed
 //! mapping sections in both state forms. Also `load_formatters`, which reads only the document
 //! that homes `pipeline.gates.format`, at the definitions location, and
-//! `LoadContext::from_config`, whose tracker action names are the config's `tracker.actions`.
+//! `LoadContext::from_config`, whose tracker action names are the config's `tracker.actions` and
+//! whose settings tree is `settings.yaml`, its `approval` knobs included, which the config checks.
 
 #![cfg(test)]
 
@@ -2103,4 +2104,76 @@ fn from_config_yields_the_tracker_action_names_of_the_conformance_config() {
         "{written:?}"
     );
     assert_eq!(LoadContext::from_config(&config).tracker_actions, written);
+}
+
+const APPROVAL: &str = "approval:\n  plan:\n    mode: judged\n    threshold: 80\n";
+
+#[test]
+fn settings_approval_knob_loads_into_the_load_context() {
+    let project = one_repo();
+    let settings = format!("{SETTINGS}{APPROVAL}");
+    let reader = documents(&project, &[("a", REPOSITORY)], &settings);
+    let config = load(&reader, &project).expect("an approval knob loads");
+    let context = LoadContext::from_config(&config);
+    assert_eq!(
+        context.settings["approval"]["plan"],
+        json!({ "mode": "judged", "threshold": 80 })
+    );
+    assert_eq!(
+        context.settings["pipeline"]["landing"]["mode"],
+        json!("human")
+    );
+}
+
+#[test]
+fn definitions_holding_approval_names_settings() {
+    let project = one_repo();
+    let mut reader = documents(&project, &[("a", REPOSITORY)], SETTINGS);
+    reader.put(
+        project.definitions(),
+        DEFINITIONS_PIN,
+        "definitions.yaml",
+        APPROVAL,
+    );
+    let error = load(&reader, &project).expect_err("a misplaced key is refused");
+    let ProjectConfigError::Misplaced { key, home, .. } = &error else {
+        panic!("not Misplaced: {error}");
+    };
+    assert_eq!(key, "approval");
+    assert_eq!(*home, DocumentKind::Settings);
+    let text = error.to_string();
+    assert!(text.contains("settings.yaml"), "{text}");
+}
+
+#[test]
+fn approval_knob_with_a_bad_mode_threshold_or_key_is_refused() {
+    let project = one_repo();
+    for (approval, at) in [
+        (
+            "approval:\n  plan: { mode: always, threshold: 80 }\n",
+            "approval.plan.mode",
+        ),
+        (
+            "approval:\n  plan: { mode: judged, threshold: 101 }\n",
+            "approval.plan.threshold",
+        ),
+        (
+            "approval:\n  plan: { mode: judged }\n",
+            "approval.plan.threshold",
+        ),
+        (
+            "approval:\n  plan: { mode: judged, threshold: 80, extra: 1 }\n",
+            "approval.plan.extra",
+        ),
+        (
+            "approval:\n  Plan: { mode: judged, threshold: 80 }\n",
+            "approval.Plan",
+        ),
+    ] {
+        let settings = format!("{SETTINGS}{approval}");
+        let reader = documents(&project, &[("a", REPOSITORY)], &settings);
+        let error = load(&reader, &project).expect_err(approval);
+        let text = error.to_string();
+        assert!(text.contains(at), "{approval}: {text}");
+    }
 }
