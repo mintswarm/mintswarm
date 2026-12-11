@@ -3,14 +3,18 @@
 //! only last, `reset` only before a backward transfer, `do_step` only as an outcome of a human
 //! call reached from an `exceeded` chain, no control expression below a trigger's limit chain,
 //! and every call occurrence's routing resolved into the routing table.
+//!
+//! These tests load through `Driver::through(Phase::ROUTING)`, so that later phases never judge
+//! them: passing cases such as `a_reset_before_a_restart_backwards_passes` hold unguarded
+//! restarts on purpose.
 
 #![cfg(test)]
 
 use std::collections::BTreeSet;
 
 use mintswarm_domain::pipeline::load::{
-    DocumentSet, Ir, LimitLevel, LoadContext, LoadError, LoadFailure, LoadInput, Phase, Reach,
-    RouteSource, RoutedCall, SourceFile, load,
+    DocumentSet, Driver, Ir, LimitLevel, LoadContext, LoadError, LoadFailure, LoadInput, Phase,
+    Reach, RouteSource, RoutedCall, SourceFile,
 };
 use mintswarm_domain::pipeline::{CallPath, Outcome, StatusKey};
 use serde_json::{Value, json};
@@ -37,8 +41,9 @@ fn definitions(actions: Value, pipelines: Value) -> DocumentSet {
     }
 }
 
+/// Loads `actions` and `pipelines` through phase 5.
 fn run(actions: Value, pipelines: Value) -> Result<Ir, LoadFailure> {
-    load(
+    Driver::through(Phase::ROUTING).run(
         LoadInput {
             project: definitions(actions, pipelines),
             packs: Vec::new(),
