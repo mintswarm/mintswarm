@@ -1,0 +1,485 @@
+//! The keeper's land operation, design §8: it lands one factory pull request at the head the
+//! maintainer approved, or a glossary PR on the source it cites, by squash-merging it as the
+//! keeper once every guard holds, and re-reading every fact just before the merge.
+//!
+//! [`land`] reads the facts through the tracker and decides with the shared guards of
+//! [`checks`](super::checks), in this order:
+//!
+//! 1. The pull request is read, again up to [`MERGEABLE_RETRIES`] times while GitHub has not
+//!    worked out whether an open one is mergeable, [`Request::retry_delay`] apart.
+//! 2. Outside glossary mode, a `mintswarm/*` head that is not `mintswarm/<issue>-…` refuses
+//!    [`Reason::ForeignIssue`] at once, before any other read.
+//! 3. The pull request guard ([`check_pull`]), with `mintswarm-glossary/*` heads in glossary
+//!    mode, and the approved head: a head other than [`Request::sha`] refuses
+//!    [`Reason::HeadNotApproved`].
+//! 4. Only when those pass, outside glossary mode, the answered bot threads are resolved
+//!    ([`resolve_answered`]); a dry run writes nothing and counts them as resolved. After a
+//!    write, the pull request is read again as in step 1, and that read is the one checked and
+//!    compared before the merge, so a `blocked` turning `clean` refuses nothing. Resolutions
+//!    stay when a later guard refuses.
+//! 5. The check runs and suites ([`check_runs`]), the statuses ([`check_statuses`]), the
+//!    threads ([`check_threads`]), and the approval steer ([`steers`](super::checks::steers)) or,
+//!    in glossary mode, the glossary conditions ([`glossary`](super::checks::glossary)) and no
+//!    steer.
+//! 6. A dry run stops here. Otherwise every fact is read again, and the pull request's state,
+//!    draft flag, title, base, head ref, head sha, head repository, labels (sorted),
+//!    `mergeable` and `mergeable_state` must not have changed ([`Reason::ChangedDuringChecks`]),
+//!    and every guard must still hold, since GitHub does not re-check a bypass actor's merge.
+//! 7. The squash merge, pinned to the sha and titled `TITLE (#PR)`, with the keeper's merge
+//!    token. A head that moved refuses [`Reason::HeadNotApproved`], and a merge GitHub refuses
+//!    [`Reason::NotMergeable`]; neither merged anything. A failure that may have landed is
+//!    answered by reading the pull request back. A merge counts only when the pull request then
+//!    reads merged.
+
+use std::future::Future;
+use std::time::Duration;
+
+use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
+use mintswarm_domain::tracker::{
+    ArtifactReads, ChangedFile, CodeOwners, Collaborators, CommentReads, Issues, Login,
+    MergeOutcome, Merges, PullDetail, Reviews, ThreadWrites, TrackerBase,
+};
+use mintswarm_domain::vcs::BranchName;
+use mintswarm_github::Token;
+
+use super::checks::glossary::{self, GLOSSARY_BRANCH_PREFIX, SourceKind};
+use super::checks::steers::{self, SteerFacts};
+use super::checks::{
+    BRANCH_PREFIX, Reason, Reasons, Refusal, check_pull, check_runs, check_statuses, check_threads,
+};
+use super::threads::{Answered, Resolution, resolve_answered};
+use crate::tracker::github::{GitHubTracker, GitHubTrackerError, InstallationTokens};
+
+/// How many times a pull request whose mergeability GitHub has not worked out is read again.
+pub const MERGEABLE_RETRIES: usize = 5;
+
+/// What is landed: a factory pull request for an issue, or a glossary PR.
+#[derive(Clone, Debug)]
+pub enum Mode<'a> {
+    /// A factory pull request for `issue`, landing on an approval steer.
+    Issue {
+        /// The issue the pull request is for.
+        issue: IssueNumber,
+        /// The issue's address artefacts, by number.
+        address: &'a [u64],
+        /// The issue's review artefacts, by number.
+        review: &'a [u64],
+    },
+    /// A glossary PR, landing on the source it cites.
+    Glossary,
+}
+
+/// What [`land`] is asked to do.
+#[derive(Clone, Debug)]
+pub struct Request<'a> {
+    /// The repository, as `owner/name`.
+    pub repo: &'a str,
+    /// The work branch the pull request must target.
+    pub base: &'a BranchName,
+    /// The pull request.
+    pub pr: PrNumber,
+    /// The head the maintainer approved.
+    pub sha: &'a RevId,
+    /// What is landed.
+    pub mode: Mode<'a>,
+    /// The keeper's bot login.
+    pub keeper: &'a Login,
+    /// The bee's bot login.
+    pub bee: &'a Login,
+    /// Whether to check everything and write nothing.
+    pub dry_run: bool,
+    /// The wait between reads of a pull request whose mergeability is not known yet.
+    pub retry_delay: Duration,
+}
+
+/// How a landing ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// A guard refused; nothing was merged.
+    Refused(Vec<Refusal>),
+    /// A dry run passed every guard; nothing was merged.
+    Passed,
+    /// The pull request was merged, as it reads back.
+    Merged(Box<PullDetail>),
+}
+
+/// What [`land`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    /// How it ended.
+    pub outcome: Outcome,
+    /// The threads it resolved, or a dry run would have.
+    pub resolved: Vec<Answered>,
+    /// One line per artefact the thread resolution skipped.
+    pub skipped: Vec<String>,
+}
+
+/// Why [`land`] could not finish.
+#[derive(Debug, thiserror::Error)]
+pub enum LandError<E: std::error::Error + 'static> {
+    /// A tracker read or write failed.
+    #[error(transparent)]
+    Tracker(E),
+    /// The merge failed in a way that is no refusal and did not land; nothing was merged.
+    #[error("the merge failed; nothing was merged: {0}")]
+    Merge(#[source] E),
+    /// The merge answered, or may have landed, but the pull request does not read merged.
+    #[error("the merge call answered, but #{pr} is not merged")]
+    NotMerged {
+        /// The pull request.
+        pr: u64,
+    },
+}
+
+/// Where the merge's token comes from.
+pub trait MergeTokens<T: Merges>: Send + Sync {
+    /// A token to merge with.
+    fn merge_token(&self) -> impl Future<Output = Result<T::MergeToken, T::Error>> + Send;
+}
+
+/// A merge token the caller already holds.
+#[derive(Clone, Debug)]
+pub struct HeldToken(pub Token);
+
+impl<T: Merges<MergeToken = Token>> MergeTokens<T> for HeldToken {
+    async fn merge_token(&self) -> Result<Token, T::Error> {
+        Ok(self.0.clone())
+    }
+}
+
+/// The merge token of `tracker`, minted when the merge is made.
+#[derive(Debug)]
+pub struct TrackerToken<'a, I: InstallationTokens>(pub &'a GitHubTracker<I>);
+
+impl<I: InstallationTokens> MergeTokens<GitHubTracker<I>> for TrackerToken<'_, I> {
+    async fn merge_token(&self) -> Result<Token, GitHubTrackerError> {
+        self.0.merge_token().await
+    }
+}
+
+/// The capabilities [`land`] reads and writes through.
+pub trait LandTracker:
+    Issues
+    + Reviews
+    + CommentReads
+    + ThreadWrites
+    + Collaborators
+    + CodeOwners
+    + ArtifactReads
+    + Merges
+    + TrackerBase
+{
+}
+
+impl<T> LandTracker for T where
+    T: Issues
+        + Reviews
+        + CommentReads
+        + ThreadWrites
+        + Collaborators
+        + CodeOwners
+        + ArtifactReads
+        + Merges
+        + TrackerBase
+{
+}
+
+/// The fields of a pull request that must not change between the checks and the merge.
+fn snapshot(pull: &PullDetail) -> Vec<(&'static str, String)> {
+    let mut labels = pull.labels.clone();
+    labels.sort();
+    vec![
+        ("state", pull.state.clone()),
+        ("draft", pull.draft.to_string()),
+        ("title", pull.title.clone()),
+        ("base", pull.base.0.clone()),
+        ("head_ref", pull.branch.0.clone()),
+        ("head_sha", pull.head.0.clone()),
+        (
+            "head_repo",
+            pull.head_repo.clone().unwrap_or_else(|| "none".to_owned()),
+        ),
+        ("labels", format!("{labels:?}")),
+        ("mergeable", format!("{:?}", pull.mergeable)),
+        ("mergeable_state", format!("{:?}", pull.mergeable_state)),
+    ]
+}
+
+/// The issue a body closes: a line that, trimmed, is exactly `Closes #<issue>`.
+pub fn closes(body: &str, issue: &IssueNumber) -> bool {
+    let line = format!("Closes #{}", issue.0);
+    body.lines().any(|candidate| candidate.trim() == line)
+}
+
+/// The pull request, read again while GitHub has not worked out whether an open one is
+/// mergeable, up to [`MERGEABLE_RETRIES`] times, `delay` apart.
+async fn settled<T: Reviews>(
+    tracker: &T,
+    pr: &PrNumber,
+    delay: Duration,
+) -> Result<PullDetail, T::Error> {
+    let mut pull = tracker.read_pull(pr.clone()).await?;
+    for _ in 0..MERGEABLE_RETRIES {
+        if pull.mergeable.is_some() || pull.state != "open" {
+            break;
+        }
+        tokio::time::sleep(delay).await;
+        pull = tracker.read_pull(pr.clone()).await?;
+    }
+    Ok(pull)
+}
+
+/// The pull request guard and the approved head.
+fn check_head(request: &Request<'_>, pull: &PullDetail, reasons: &mut Reasons) {
+    let prefix = match request.mode {
+        Mode::Issue { .. } => BRANCH_PREFIX,
+        Mode::Glossary => GLOSSARY_BRANCH_PREFIX,
+    };
+    check_pull(request.repo, request.base, pull, prefix, reasons);
+    if &pull.head != request.sha {
+        reasons.refuse(
+            Reason::HeadNotApproved,
+            format!(
+                "the head is {}, not the approved {}: it moved since the approval",
+                pull.head.0, request.sha.0
+            ),
+        );
+    }
+}
+
+/// Guard 5 onwards: the checks, statuses and threads at the approved head, and the approval
+/// steer or the glossary conditions. `resolved` names threads a dry run counts as resolved.
+async fn check_rest<T: LandTracker>(
+    tracker: &T,
+    request: &Request<'_>,
+    pull: &PullDetail,
+    resolved: &[Answered],
+    reasons: &mut Reasons,
+) -> Result<(), T::Error> {
+    let glossary = matches!(request.mode, Mode::Glossary);
+    let runs = tracker.read_check_runs(request.sha.clone()).await?;
+    let suites = tracker.read_check_suites(request.sha.clone()).await?;
+    check_runs(&runs, &suites, glossary, reasons);
+    check_statuses(&tracker.read_statuses(request.sha.clone()).await?, reasons);
+    let mut threads = tracker.read_review_threads(request.pr.clone()).await?;
+    for thread in &mut threads {
+        if resolved.iter().any(|answer| answer.thread == thread.id) {
+            thread.resolved = true;
+        }
+    }
+    check_threads(&threads, reasons);
+    let comments = tracker
+        .read_issue(IssueNumber(request.pr.0), None)
+        .await?
+        .comments;
+    let inline = tracker.read_review_comments(request.pr.clone()).await?;
+    let reviews = tracker.read_reviews(request.pr.clone()).await?;
+    let facts = SteerFacts {
+        comments: &comments,
+        inline: &inline,
+        reviews: &reviews,
+    };
+    if glossary {
+        let files: Vec<ChangedFile> = tracker.read_changed_files(request.pr.clone()).await?;
+        check_glossary(tracker, request, pull, &files, reasons).await?;
+        steers::check_no_steer(&facts, request.keeper, reasons);
+    } else {
+        steers::check_approval(&facts, request.sha, request.keeper, reasons);
+    }
+    Ok(())
+}
+
+/// The glossary workflow's conditions: the opener, files and marker, and the cited source.
+async fn check_glossary<T: LandTracker>(
+    tracker: &T,
+    request: &Request<'_>,
+    pull: &PullDetail,
+    files: &[ChangedFile],
+    reasons: &mut Reasons,
+) -> Result<(), T::Error> {
+    glossary::check_opening(pull, request.bee, files, reasons);
+    let Some(id) = glossary::source_id(pull, request.repo, reasons) else {
+        return Ok(());
+    };
+    let Ok(Some(comment)) = tracker.read_comment(id).await else {
+        reasons.refuse(
+            Reason::SourceUnreadable,
+            format!("the source comment {id} cannot be read"),
+        );
+        return Ok(());
+    };
+    let kind = glossary::source_kind(&comment, request.keeper);
+    let role = match &kind {
+        SourceKind::Person(login) => Some(tracker.read_permission(login.clone()).await.ok()),
+        _ => None,
+    };
+    glossary::check_source(id, &comment, &kind, role, pull, request.keeper, reasons);
+    Ok(())
+}
+
+/// Lands `request.pr` as the module doc describes, merging with a token from `tokens`.
+///
+/// # Errors
+///
+/// [`LandError::Tracker`] when a read, a thread write or the merge token fails,
+/// [`LandError::Merge`] when the merge fails and cannot have landed, and
+/// [`LandError::NotMerged`] when the pull request does not read merged after a merge that
+/// answered or may have landed. A guard's refusal is no error: it is [`Outcome::Refused`].
+pub async fn land<T, M>(
+    tracker: &T,
+    tokens: &M,
+    request: &Request<'_>,
+) -> Result<Report, LandError<T::Error>>
+where
+    T: LandTracker,
+    M: MergeTokens<T>,
+{
+    let mut report = Report {
+        outcome: Outcome::Passed,
+        resolved: Vec::new(),
+        skipped: Vec::new(),
+    };
+    let tracker_error = LandError::Tracker;
+    let mut pull = settled(tracker, &request.pr, request.retry_delay)
+        .await
+        .map_err(tracker_error)?;
+    if let Mode::Issue { issue, .. } = &request.mode {
+        let own = format!("{BRANCH_PREFIX}{}-", issue.0);
+        if pull.branch.0.starts_with(BRANCH_PREFIX) && !pull.branch.0.starts_with(&own) {
+            report.outcome = Outcome::Refused(vec![Refusal {
+                reason: Reason::ForeignIssue,
+                detail: format!(
+                    "the head branch '{}' is not {own}...: the PR is not for #{}",
+                    pull.branch.0, issue.0
+                ),
+            }]);
+            return Ok(report);
+        }
+    }
+    let mut reasons = Reasons::default();
+    check_head(request, &pull, &mut reasons);
+    if let (
+        true,
+        Mode::Issue {
+            issue,
+            address,
+            review,
+        },
+    ) = (reasons.is_empty(), &request.mode)
+    {
+        let resolution = Resolution {
+            repo: request.repo,
+            issue: issue.clone(),
+            pr: request.pr.clone(),
+            sha: request.sha,
+            bee: request.bee,
+            address,
+            review,
+            dry_run: request.dry_run,
+        };
+        report.resolved = resolve_answered(tracker, &resolution, &mut report.skipped)
+            .await
+            .map_err(tracker_error)?;
+        if !request.dry_run && !report.resolved.is_empty() {
+            pull = settled(tracker, &request.pr, request.retry_delay)
+                .await
+                .map_err(tracker_error)?;
+            reasons = Reasons::default();
+            check_head(request, &pull, &mut reasons);
+        }
+    }
+    let counted: &[Answered] = if request.dry_run {
+        &report.resolved
+    } else {
+        &[]
+    };
+    check_rest(tracker, request, &pull, counted, &mut reasons)
+        .await
+        .map_err(tracker_error)?;
+    if !reasons.is_empty() {
+        report.outcome = Outcome::Refused(reasons.into_refusals());
+        return Ok(report);
+    }
+    if request.dry_run {
+        return Ok(report);
+    }
+    let reasons = recheck(tracker, request, &pull)
+        .await
+        .map_err(tracker_error)?;
+    if !reasons.is_empty() {
+        report.outcome = Outcome::Refused(reasons.into_refusals());
+        return Ok(report);
+    }
+    report.outcome = merge(tracker, tokens, request, &pull.title).await?;
+    Ok(report)
+}
+
+/// Every fact read again right before the merge, with the snapshot of `before` compared.
+async fn recheck<T: LandTracker>(
+    tracker: &T,
+    request: &Request<'_>,
+    before: &PullDetail,
+) -> Result<Reasons, T::Error> {
+    let after = tracker.read_pull(request.pr.clone()).await?;
+    let mut reasons = Reasons::default();
+    check_head(request, &after, &mut reasons);
+    for ((field, old), (_, new)) in snapshot(before).into_iter().zip(snapshot(&after)) {
+        if old != new {
+            reasons.refuse(
+                Reason::ChangedDuringChecks,
+                format!("the PR's {field} changed during the checks, from {old} to {new}"),
+            );
+        }
+    }
+    check_rest(tracker, request, &after, &[], &mut reasons).await?;
+    Ok(reasons)
+}
+
+/// The squash merge and its read-back.
+async fn merge<T, M>(
+    tracker: &T,
+    tokens: &M,
+    request: &Request<'_>,
+    title: &str,
+) -> Result<Outcome, LandError<T::Error>>
+where
+    T: LandTracker,
+    M: MergeTokens<T>,
+{
+    let token = tokens.merge_token().await.map_err(LandError::Tracker)?;
+    let title = format!("{title} (#{})", request.pr.0);
+    let refused = |reason, detail: String| Outcome::Refused(vec![Refusal { reason, detail }]);
+    match tracker
+        .merge(&token, request.pr.clone(), request.sha.clone(), title)
+        .await
+    {
+        Ok(MergeOutcome::Merged(_)) => {}
+        Ok(MergeOutcome::HeadMoved) => {
+            return Ok(refused(
+                Reason::HeadNotApproved,
+                format!(
+                    "GitHub refused the merge: the head is no longer {}; nothing was merged",
+                    request.sha.0
+                ),
+            ));
+        }
+        Ok(MergeOutcome::NotMergeable) => {
+            return Ok(refused(
+                Reason::NotMergeable,
+                "GitHub refused the merge (the keeper may be off the bypass list); nothing was \
+                 merged"
+                    .to_owned(),
+            ));
+        }
+        Err(error) if T::may_have_landed(&error) => {}
+        Err(error) => return Err(LandError::Merge(error)),
+    }
+    let merged = tracker
+        .read_pull(request.pr.clone())
+        .await
+        .map_err(LandError::Tracker)?;
+    if !merged.merged {
+        return Err(LandError::NotMerged { pr: request.pr.0 });
+    }
+    Ok(Outcome::Merged(Box::new(merged)))
+}
