@@ -1140,12 +1140,15 @@ async fn stop_logged(receiver: &Receiver, writer: Writer) {
 
 /// A gated log over a shared buffer, the buffer, and the channels that see the writer start
 /// and release it.
-fn gated_log() -> (
+type GatedLog = (
     DeliveryLog,
     Arc<Mutex<Vec<u8>>>,
     mpsc::Receiver<()>,
     mpsc::Sender<()>,
-) {
+);
+
+/// A [`GatedLog`].
+fn gated_log() -> GatedLog {
     let buffer = Arc::new(Mutex::new(Vec::new()));
     let (started_tx, started) = mpsc::channel();
     let (release, release_rx) = mpsc::channel();

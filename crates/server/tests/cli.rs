@@ -119,6 +119,251 @@ fn serve_waiting_for_the_database_stops_on_sigterm() {
     assert_eq!(code(status), Some(0), "a stop exits 0");
 }
 
+/// The webhook secret the `serve` runs below read from `MSW_WEBHOOK_SECRET`.
+const SECRET: &str = "it's a secret to everybody";
+
+/// A `serve` command run in `dir` that reads no real configuration: `HOME` is `dir`, the App
+/// config variables and the overrides are removed, the secret is set, and `--read-timeout 1`
+/// keeps a stop within seconds.
+fn isolated_serve(dir: &std::path::Path) -> Command {
+    let mut command = in_dir(dir);
+    command
+        .env("HOME", dir)
+        .env_remove("MSW_KEEPER_CONFIG")
+        .env_remove("MSW_APP_CONFIG")
+        .env("MSW_WEBHOOK_SECRET", SECRET)
+        .args(["serve", "--read-timeout", "1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    command
+}
+
+/// A port nothing listens on, free on every address.
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("0.0.0.0:0").expect("a free port");
+    listener.local_addr().expect("bound").port()
+}
+
+/// Reads `child`'s stderr on a thread, sending each line as it comes.
+fn stderr_lines(child: &mut Child) -> std::sync::mpsc::Receiver<String> {
+    let stderr = BufReader::new(child.stderr.take().expect("stderr is piped"));
+    let (lines, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in stderr.lines() {
+            let Ok(line) = line else { break };
+            if lines.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    received
+}
+
+/// Waits up to [`HANG_GUARD`] for a line of `lines` that contains each of `wanted`, and gives
+/// every line read.
+fn wait_for_lines(lines: &std::sync::mpsc::Receiver<String>, wanted: &[&str]) -> Vec<String> {
+    let start = Instant::now();
+    let mut seen = Vec::new();
+    while !wanted
+        .iter()
+        .all(|want| seen.iter().any(|line: &String| line.contains(want)))
+    {
+        let left = HANG_GUARD.saturating_sub(start.elapsed());
+        match lines.recv_timeout(left) {
+            Ok(line) => seen.push(line),
+            Err(_) => panic!("serve did not print {wanted:?}: {seen:?}"),
+        }
+    }
+    seen
+}
+
+/// Sends SIGTERM to `child` and checks that it exits 0 within [`HANG_GUARD`].
+fn stop_cleanly(child: &mut Child) {
+    send_signal(child, "-TERM");
+    let status = wait_bounded(child, HANG_GUARD).expect("serve stops");
+    assert_eq!(code(status), Some(0), "a stop exits 0");
+}
+
+/// A project with one code repository, under `projects:`, for `development_runner`.
+const WIDGETS: &str = "projects:
+  - project_id: widgets
+    repositories:
+      - repo_key: acme--widgets
+        repo: acme/widgets
+        work_branch: main
+    trackers:
+      - tracker_key: acme--widgets
+        repo: acme/widgets
+        mapping: default
+    locations:
+      definitions:
+        repo: acme/widgets
+        ref: main
+        path: .mintswarm
+      settings:
+        repo: acme/settings
+        ref: mintswarm-settings
+        path: ''
+    decision_tracker: acme--widgets
+";
+
+#[test]
+fn serve_listens_on_any_address() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let (listen, watch, runner) = (free_port(), free_port(), free_port());
+    let config = dir.path().join("mintswarm.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "listen: 0.0.0.0:{listen}\ndatabase:\n  url: postgres://mintswarm@127.0.0.1:{}/mintswarm\n\
+             {WIDGETS}development_runner:\n  listen: 0.0.0.0:{runner}\n  project_id: widgets\n",
+            closed_port()
+        ),
+    )
+    .expect("the settings are written");
+    let mut child = isolated_serve(dir.path())
+        .args(["--watch-listen", &format!("0.0.0.0:{watch}")])
+        .spawn()
+        .expect("mintswarm-server starts");
+    let lines = stderr_lines(&mut child);
+    let seen = wait_for_lines(
+        &lines,
+        &[
+            &format!("listening on http://0.0.0.0:{listen}"),
+            &format!("serving the watch on http://0.0.0.0:{watch}"),
+            &format!("serving the development RunnerService on http://0.0.0.0:{runner}"),
+        ],
+    );
+    for port in [listen, watch, runner] {
+        assert!(
+            TcpStream::connect(("127.0.0.1", port)).is_ok(),
+            "something listens on {port}: {seen:?}"
+        );
+    }
+    stop_cleanly(&mut child);
+}
+
+/// Posts a signed `ping` with the delivery id `delivery` to the keeper's path on `port`, and
+/// gives the status line.
+fn post_ping(port: u16, delivery: &str) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+
+    let body = br#"{"zen":"Keep it simple.","hook_id":1}"#;
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(SECRET.as_bytes()).expect("any key length");
+    mac.update(body);
+    let hex: String = mac
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("serve accepts");
+    write!(
+        stream,
+        "POST /github/webhook/keeper HTTP/1.1\r\nhost: test\r\nx-github-event: ping\r\n\
+         x-github-delivery: {delivery}\r\nx-hub-signature-256: sha256={hex}\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    )
+    .expect("the head is sent");
+    stream.write_all(body).expect("the body is sent");
+    let mut status = String::new();
+    BufReader::new(stream)
+        .read_line(&mut status)
+        .expect("the status line reads");
+    status
+}
+
+/// Runs `serve` on a free loopback port in `dir`, with `args`, posts one signed `ping` with the
+/// delivery id `delivery`, and stops it cleanly.
+fn serve_one_ping(dir: &std::path::Path, args: &[&std::ffi::OsStr], delivery: &str) {
+    let port = free_port();
+    write_config(dir, &format!("127.0.0.1:{port}"));
+    let mut child = isolated_serve(dir)
+        .args(["--watch-listen", "127.0.0.1:0"])
+        .args(args)
+        .spawn()
+        .expect("mintswarm-server starts");
+    let lines = stderr_lines(&mut child);
+    wait_for_lines(&lines, &["listening on", "serving the watch on"]);
+    let status = post_ping(port, delivery);
+    assert!(status.contains(" 202 "), "{status}");
+    stop_cleanly(&mut child);
+}
+
+#[test]
+fn serve_with_log_appends_each_verified_delivery() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let log = dir.path().join("deliveries.jsonl");
+    serve_one_ping(
+        dir.path(),
+        &["--log".as_ref(), log.as_os_str()],
+        "ping-delivery",
+    );
+    let text = std::fs::read_to_string(&log).expect("the log is written");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    let line = lines[0];
+    let value: serde_json::Value = serde_json::from_str(line).expect("the line is JSON");
+    assert_eq!(value["delivery"], "ping-delivery", "{line}");
+    assert_eq!(value["event"], "ping", "{line}");
+    let positions: Vec<usize> = [
+        "received_at",
+        "delivery",
+        "event",
+        "action",
+        "installation",
+        "repository",
+        "payload",
+    ]
+    .iter()
+    .map(|key| {
+        line.find(&format!("\"{key}\":"))
+            .unwrap_or_else(|| panic!("{key} is in {line}"))
+    })
+    .collect();
+    assert!(
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "the keys are in the README's order: {line}"
+    );
+}
+
+#[test]
+fn serve_without_log_writes_nothing() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    serve_one_ping(dir.path(), &[], "ping-delivery");
+    let names: Vec<std::ffi::OsString> = std::fs::read_dir(dir.path())
+        .expect("the directory reads")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    assert_eq!(names, ["mintswarm.yaml"], "only the settings are there");
+}
+
+#[test]
+fn serve_with_a_log_in_a_missing_directory_fails_before_listening() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let port = free_port();
+    write_config(dir.path(), &format!("127.0.0.1:{port}"));
+    let log = dir.path().join("missing").join("deliveries.jsonl");
+    let mut child = isolated_serve(dir.path())
+        .args(["--watch-listen", "127.0.0.1:0", "--log"])
+        .arg(&log)
+        .spawn()
+        .expect("mintswarm-server starts");
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    let status = wait_bounded(&mut child, HANG_GUARD).expect("serve exits without hanging");
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut stderr, &mut text).expect("stderr reads");
+    assert_eq!(code(status), Some(FAILURE), "{text}");
+    assert!(!text.contains("listening on"), "{text}");
+    assert!(
+        TcpStream::connect(("127.0.0.1", port)).is_err(),
+        "nothing listens on {port}"
+    );
+    assert!(!log.exists(), "no log is created");
+}
+
 /// Runs `serve` in a fresh directory with a loopback `listen`, the secret set and `args`, and
 /// gives its exit code and stderr, once it exits within [`HANG_GUARD`].
 fn serve_with(args: &[&str]) -> (Option<i32>, String) {
@@ -173,6 +418,7 @@ fn serve_help_lists_the_watch_options_and_one_config() {
         "[default: 7d]",
         "[default: 10000]",
         "--config",
+        "--log",
     ] {
         assert!(help.contains(wanted), "serve --help lists {wanted}: {help}");
     }
