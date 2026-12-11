@@ -1,7 +1,8 @@
 //! The keeper's land operation against the fake tracker: every case the retired Python landing
 //! script's selftest checked, the cases of `resolve-threads.sh`, and the thread resolution the
 //! maintainer's decision on #876 adds. Cases check reason classes and the writes the fake
-//! recorded, never wording.
+//! recorded, never another program's wording; they also pin the operation's own detail sentences
+//! where a sentence carries a count, such as how many threads are unresolved.
 //!
 //! Where each retired case went:
 //!
@@ -74,7 +75,8 @@ const APPROVED: &str = "2026-11-23T12:00:00Z";
 const LATER: &str = "2026-11-23T12:05:00Z";
 const STEER: &str = "<!-- mintswarm: steer -->";
 const APPROVAL: &str = "<!-- mintswarm: steer approval -->";
-const RECORD: &str = include_str!("../../rules/tests/fixtures/approval-record/record.md");
+/// The record `tool approval-record` prints, a copy of the rules crate's approval-record fixture.
+const RECORD: &str = include_str!("fixtures/approval-record/record.md");
 
 fn sha() -> RevId {
     RevId("a".repeat(40))
@@ -1976,6 +1978,18 @@ async fn a_later_passing_review_round_accepts_the_open_disputes_and_the_pr_lands
     );
     assert_eq!(resolved[1], ("T2".to_owned(), accepted.clone()));
     assert_eq!(resolved[2], ("T3".to_owned(), accepted));
+}
+
+#[tokio::test]
+async fn a_review_round_without_a_findings_list_accepts_nothing_and_is_skipped() {
+    let no_findings = review_round(2, false).replace("findings: []\n", "");
+    let spec = with_threads(Vec::new(), vec![22], vec![(22, no_findings)]);
+    let (result, fake) = run_spec(&spec).await;
+    let report = result.unwrap();
+    assert!(resolutions(&fake).is_empty());
+    assert!(report.resolved.is_empty());
+    assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
+    assert!(matches!(report.outcome, Outcome::Refused(_)));
 }
 
 #[tokio::test]
