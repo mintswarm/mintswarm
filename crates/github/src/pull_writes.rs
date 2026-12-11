@@ -201,7 +201,8 @@ impl PullWrites {
             "variables": { "thread": thread_id, "body": body },
         });
         self.grant().await;
-        let probe: Probe<'_> = Box::new(move || Box::pin(self.thread_probe(token, thread_id, body)));
+        let probe: Probe<'_> =
+            Box::new(move || Box::pin(self.thread_probe(token, thread_id, body)));
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
         let sent = self
             .rest
@@ -213,7 +214,8 @@ impl PullWrites {
         };
         match graphql_reply(&reply) {
             GraphQlReply::Data(data) => {
-                if data.pointer("/resolveReviewThread/thread/isResolved") == Some(&Value::Bool(true))
+                if data.pointer("/resolveReviewThread/thread/isResolved")
+                    == Some(&Value::Bool(true))
                 {
                     Ok(())
                 } else {
@@ -260,7 +262,10 @@ impl PullWrites {
             .and_then(|nodes| nodes.last())
             .and_then(|node| node.get("body"))
             .and_then(Value::as_str);
-        match (last.is_some_and(|last| last.trim() == body.trim()), resolved) {
+        match (
+            last.is_some_and(|last| last.trim() == body.trim()),
+            resolved,
+        ) {
             (true, true) => Landing::Landed(Reply {
                 body: br#"{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}"#
                     .to_vec(),

@@ -113,7 +113,10 @@ async fn graphql_refusals_are_classed() {
 #[tokio::test]
 async fn a_refused_status_is_classed_as_every_pull_request_write() {
     let responder = Responder::start().await;
-    responder.reply(403, r#"{"message": "Resource not accessible by integration"}"#);
+    responder.reply(
+        403,
+        r#"{"message": "Resource not accessible by integration"}"#,
+    );
     let done = client(&responder, 1)
         .reply_and_resolve(&token(), THREAD, BODY)
         .await;
