@@ -35,7 +35,7 @@
 //! The data-only `plan_data`, `analysis_data`, `decomposition_data` and `design_data` kinds are
 //! evidence over the very `PlanData`, `AnalysisData`, `DecompositionData` and `DesignData` messages
 //! of the `plan`, `analysis`, `decomposition` and `design` kinds, the one message of each shape,
-//! with the fields #886, #885 and #865 name,
+//! the first three with the fields #886, #885 and #865 name,
 //! the default single-line string rule throughout, apart from the glossary changes, which follow
 //! the `GlossaryEntry` and `GlossaryChanges` rules, and `present` on `children` alone. Each
 //! data-only schema's properties and required keys are its header schema's without the header
