@@ -1132,9 +1132,9 @@ pub fn spawn_executor<R: ReconcileReads + 'static, H: PinHost + 'static>(
 /// Runs the plane of `config` with the watch of `settings` until `stop` resolves.
 ///
 /// In order, it checks the development runner setting with [`check_development_runner`] before
-/// anything connects, builds the [`ProjectRoutes`] of
-/// `config.projects`, refusing a repository two projects name, builds the client of GitHub's
-/// status page from `config.github_status`, loads the webhook secret, binds both addresses and,
+/// anything connects, builds the [`ProjectRoutes`] of `config.projects`, refusing a repository
+/// two projects name, builds the client of GitHub's status page from `config.github_status`,
+/// loads the webhook secret, opens the delivery log when one is set, binds both addresses and,
 /// when [`development_listen`] gives one, the development runner's, printing one line on stderr
 /// for each address bound, serves the development `RunnerService` there, serves [`routes`] on
 /// the listen address, spawns the host task, which waits for the watch log and then runs
@@ -1150,8 +1150,8 @@ pub fn spawn_executor<R: ReconcileReads + 'static, H: PinHost + 'static>(
 /// The development `RunnerService` mints on `config.github.api` too, and derives the remotes it
 /// tells runners on `config.github.git`, the host the registry reads runners' remotes on.
 ///
-/// With [`ServeSettings::log`], it opens the delivery log before anything connects or binds,
-/// failing with [`ServeError::DeliveryLog`], and says on stderr that it appends to it.
+/// A delivery log that cannot be opened fails it with [`ServeError::DeliveryLog`]; once bound,
+/// it says on stderr that it appends to the log.
 ///
 /// A stop at any point returns `Ok` once the servers, the host task and the log writer have
 /// stopped, within twice [`Limits::stop_deadline`] plus [`STOP_MARGIN`], and then the development
@@ -1163,22 +1163,20 @@ pub async fn run(
     settings: ServeSettings,
     stop: impl Future<Output = ()> + Send,
 ) -> Result<(), ServeError> {
-    let log = match &settings.log {
-        Some(path) => Some(DeliveryLog::open(path).map_err(ServeError::DeliveryLog)?),
-        None => None,
-    };
-    run_with_log(config, settings, log, stop).await
+    let path = settings.log.clone();
+    let open_log = move || path.as_deref().map(DeliveryLog::open).transpose();
+    run_with_log(config, settings, open_log, stop).await
 }
 
-/// [`run`] with the delivery log already opened, or `None` for none; `settings.log` is not read.
+/// [`run`] with the delivery log `open_log` gives, `None` for none; `settings.log` is not read.
 async fn run_with_log(
     config: PlaneConfig,
     settings: ServeSettings,
-    log: Option<DeliveryLog>,
+    open_log: impl FnOnce() -> Result<Option<DeliveryLog>, webhooks::LogError>,
     stop: impl Future<Output = ()> + Send,
 ) -> Result<(), ServeError> {
     let mut development = None;
-    let result = serve_plane(config, settings, log, stop, &mut development).await;
+    let result = serve_plane(config, settings, open_log, stop, &mut development).await;
     if let Some(development) = development {
         development.stop().await;
     }
@@ -1190,7 +1188,7 @@ async fn run_with_log(
 async fn serve_plane(
     config: PlaneConfig,
     settings: ServeSettings,
-    log: Option<DeliveryLog>,
+    open_log: impl FnOnce() -> Result<Option<DeliveryLog>, webhooks::LogError>,
     stop: impl Future<Output = ()> + Send,
     development: &mut Option<DevelopmentTask>,
 ) -> Result<(), ServeError> {
@@ -1202,6 +1200,7 @@ async fn serve_plane(
     let secret = webhooks::load_secret(&settings.secret, |var| std::env::var_os(var))
         .await
         .map_err(ServeError::Secret)?;
+    let log = open_log().map_err(ServeError::DeliveryLog)?;
     let open = plane::open_watch_log(&database, OPEN_INTERVAL, |error| {
         write_report(&Report::StoreWaiting(chain(error)));
     })?;
@@ -1992,7 +1991,7 @@ mod tests {
         let running = tokio::spawn(run_with_log(
             config,
             settings,
-            Some(log),
+            move || Ok(Some(log)),
             std::future::pending(),
         ));
         let status = post_raw(
