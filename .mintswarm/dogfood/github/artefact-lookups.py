@@ -14,8 +14,9 @@ directory by default) and reports each line that breaks one of two rules, one
   `artifacts/[0-9]+`), a shell `${url##*/artifacts/}` strip, `split`,
   `rsplit`, `partition`, `split_once`, `strip_prefix`, `removeprefix`,
   `capture` or `trim_start_matches` with `artifacts/` in its argument,
-  `replace` or `replaceAll` whose first argument (a string, an f-string or a
-  concatenation) ends in `artifacts/` and a closing quote and whose second is
+  `replace` or `replaceAll` whose first argument (a string, an f-string, a
+  template literal, a concatenation or a Rust `&format!(...)`) ends in
+  `artifacts/` and a closing quote, perhaps followed by `)`, and whose second is
   an empty string (a replace whose replacement holds `artifacts/` builds a
   URL and is not reported), `index`, `rindex`, `find`, `rfind`, `indexOf` or
   `lastIndexOf` with `artifacts/` in its argument and followed by `+`, a sed
@@ -59,7 +60,8 @@ pipeline-state.py find does, by design) is not seen, because the file itself
 lists nothing; nor is a URL split with no `artifacts/` literal in its argument,
 such as `url.rsplit("/", 1)[-1]`, or a sed strip that uses the `/` delimiter
 with an escaped `\\/` (as in `s/.*\\/artifacts\\///`), because it holds no
-literal `artifacts/`.
+literal `artifacts/`. Nor is a replace whose first argument holds a comma, such
+as `url.replace(f"{fmt(a, b)}/artifacts/", "")`.
 
 Exits 0 when nothing is found; 1 when a line or a stale entry is reported; 2
 for a usage error, a git failure or an unclosed `#[cfg(test)]` skip. Standard
@@ -96,8 +98,8 @@ URL_NUMBER = re.compile(
             r"\b(?:split|rsplit|partition|rpartition|split_once|rsplit_once|strip_prefix|removeprefix|capture"
             r"|trim_start_matches)"
             r"\s*\([^)]*" + AFTER,
-            # a replace of a first argument ending in artifacts/ and a quote by nothing
-            r"\breplace(?:All)?\(\s*[^,)]*" + AFTER + r"[\"'`]\s*,\s*(?:\"\"|''|``)",
+            # a replace of a first argument ending in artifacts/, a quote and perhaps a `)` by nothing
+            r"\breplace(?:All)?\(\s*[^,)]*" + AFTER + r"[\"'`]\)?\s*,\s*(?:\"\"|''|``)",
             # a slice from the index of artifacts/ on
             r"\b(?:r?index|r?find|indexOf|lastIndexOf)\(\s*[\"'][^\"']*" + AFTER + r"[\"']\s*\)\s*\+",
             # a sed substitution of everything up to artifacts/ by nothing

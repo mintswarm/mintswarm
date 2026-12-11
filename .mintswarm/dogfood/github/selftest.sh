@@ -5510,6 +5510,14 @@ PY
 cat >"$gaps/concat.py" <<'PY'
 number = url.replace(prefix + "/artifacts/", "")
 PY
+cat >"$gaps/strip-format.rs" <<'RS'
+pub fn number(url: &str, base: &str) -> String {
+    url.replace(&format!("{base}/artifacts/"), "")
+}
+RS
+cat >"$gaps/strip-template.js" <<'JS'
+const number = url.replace(`${base}/artifacts/`, ``);
+JS
 cat >"$gaps/build.py" <<'PY'
 link = url.replace("/pull/", "/artifacts/")
 PY
@@ -5518,14 +5526,14 @@ gh api "repos/o/r/issues/$issue/artifacts?per_page=100" --jq '.[].number' | sed 
 SH
 git -C "$gaps" add arms.rs strip-sed.sh strip-awk.sh strip-replace.py strip-index.py strip-trim.rs strip-rindex.py \
   strip-rfind.py strip-indexof.ts strip-lastindexof.ts strip-replaceall.ts byname.rs reversed.py fstr.py concat.py \
-  build.py build.sh
+  strip-format.rs strip-template.js build.py build.sh
 al_gaps() {  # one url-number hit per strip form and in arms.rs, one name-lookup in byname.rs and reversed.py
   local rc=0
   al --root "$gaps" >"$sandbox/al.out" 2>&1 || rc=$?
   cat "$sandbox/al.out"
   eq "$rc" 1 || return 1
   eq "$(sed -nE 's/^([^:]+):[0-9]+: ([a-z-]+): .*/\1 \2/p' "$sandbox/al.out" | LC_ALL=C sort | tr '\n' '|')" \
-    "arms.rs url-number|byname.rs name-lookup|concat.py url-number|fstr.py url-number|reversed.py name-lookup|strip-awk.sh url-number|strip-index.py url-number|strip-indexof.ts url-number|strip-lastindexof.ts url-number|strip-replace.py url-number|strip-replaceall.ts url-number|strip-rfind.py url-number|strip-rindex.py url-number|strip-sed.sh url-number|strip-trim.rs url-number|"
+    "arms.rs url-number|byname.rs name-lookup|concat.py url-number|fstr.py url-number|reversed.py name-lookup|strip-awk.sh url-number|strip-format.rs url-number|strip-index.py url-number|strip-indexof.ts url-number|strip-lastindexof.ts url-number|strip-replace.py url-number|strip-replaceall.ts url-number|strip-rfind.py url-number|strip-rindex.py url-number|strip-sed.sh url-number|strip-template.js url-number|strip-trim.rs url-number|"
 }
 check "artefact-lookups.py finds a comma-ended #[cfg(test)] arm, each URL strip and a bare name comparison" al_gaps
 check "artefact-lookups.py reports the production arm after a #[cfg(test)] match arm" \
