@@ -35,15 +35,19 @@ agents:
 artefacts:
   analysis:
     format: markdown
+    frontmatter: { builtin: analysis_data }
     template: "@mintswarm/pipeline/templates/analysis.md"
   design:
     format: markdown
+    frontmatter: { builtin: design_data }
     template: "@mintswarm/pipeline/templates/design.md"
   plan:
     format: markdown
+    frontmatter: { builtin: plan_data }
     template: "@mintswarm/pipeline/templates/plan.md"
   decomposition:
     format: markdown
+    frontmatter: { builtin: decomposition_data }
     template: "@mintswarm/pipeline/templates/decomposition.md"
   handoff:
     format: markdown
@@ -60,6 +64,9 @@ artefacts:
     outcome: verdict                               # the frontmatter field carrying the outcome
     template: "@mintswarm/pipeline/templates/merge_triage.md"
     instructions: "@mintswarm/pipeline/fragments/merge-triage-output.md"
+  # Stand-ins for the merge triage's inputs until the pipeline pack defines them.
+  conflict_resolutions: { format: markdown }
+  work_branch_delta: { format: markdown }
 
 # ── Actions ─────────────────────────────────────────────────────────────────────────────────
 actions:
@@ -125,7 +132,7 @@ actions:
     impl: { kind: agent, agent: reviewer }
     inputs:
       issue: issue
-      subject: { kind: [plan, pr_diff] }
+      subject: { kind: [plan, pr_diff, pr_delta] }
       plan: { kind: plan, optional: true }
     outputs: { findings: review_result }
     outcomes: [no_findings, change_request]
