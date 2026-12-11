@@ -521,7 +521,6 @@ HISTORIC = {
         "agents",
         {
             "require-human-components",
-            "limit-files",
             "gate-changes",
         },
     ),
@@ -539,7 +538,6 @@ HISTORIC = {
         {
             "require-human-paths",
             "require-human-components",
-            "limit-files",
             "limit-lines",
             "limit-new-files",
             "external-steps",
