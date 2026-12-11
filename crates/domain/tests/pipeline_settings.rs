@@ -383,3 +383,48 @@ fn a_digit_string_read_through_a_setting_path_fails_as_param_type() {
     assert_eq!(errors[0].code.as_str(), "param_type");
     assert_eq!(errors[0].call_path, path("p/cv"));
 }
+
+/// A human action `ask` whose `after` chain runs `first`, then calls `ask` again giving `again`.
+fn self_calling(first: Value, again: Value) -> Value {
+    json!({
+        "impl": { "kind": "human", "who": { "action": "approve_pr" }, "prompt": "Look" },
+        "params": { "m": { "type": "string" } },
+        "after": [first, { "call": "ask", "params": { "m": again } }],
+    })
+}
+
+#[test]
+fn a_setting_given_at_a_cut_call_is_checked_against_the_settings() {
+    let pipelines = json!({
+        "p": pipeline(json!([{ "call": "ask", "params": { "m": "judged" } }])),
+    });
+    let check = verdict("cv", json!({ "mode": "$param.m" }));
+    let absent =
+        json!({ "ask": self_calling(check.clone(), json!("$setting.approval.absent.mode")) });
+    let errors = fails_in(Phase::TYPECHECK, run(absent, pipelines.clone()));
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(errors[0].code.as_str(), "unknown_setting");
+    assert_eq!(errors[0].call_path, path("p/ask/ask"));
+    assert!(
+        errors[0].message.contains("approval.absent.mode"),
+        "{}",
+        errors[0]
+    );
+
+    let wrong =
+        json!({ "ask": self_calling(check.clone(), json!("$setting.approval.plan.threshold")) });
+    let errors = fails_in(Phase::TYPECHECK, run(wrong, pipelines.clone()));
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(errors[0].code.as_str(), "param_type");
+    assert_eq!(errors[0].call_path, path("p/ask/ask"));
+
+    let held = json!({ "ask": self_calling(check, json!("$setting.approval.plan.mode")) });
+    loads(held, pipelines.clone());
+
+    let escalate = json!({ "call": "escalate", "params": { "reason": "$param.m" } });
+    let misplaced = json!({ "ask": self_calling(escalate, json!("$setting.approval.plan.mode")) });
+    let errors = fails_in(Phase::TYPECHECK, run(misplaced, pipelines));
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(errors[0].code.as_str(), "param_form");
+    assert_eq!(errors[0].call_path, path("p/ask/ask"));
+}

@@ -1,13 +1,15 @@
 //! The `$param.<name>` positions of an action or a pipeline, walked once: listed for phase 3's
 //! declaration checks, and replaced by a call site's values when phase 3 substitutes an action.
 //! A `$setting.<path>` value is carried on only into call-site arguments; [`text_params`] gives
-//! the parameters through which one would reach a text slot instead.
+//! the parameters through which one would reach a text slot instead, and [`builtin_reach`] the
+//! built-in parameter types each parameter reaches.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::driver::Namespace;
 use super::resolve::child_path;
 use crate::pipeline::action::{Action, ActionImpl};
+use crate::pipeline::builtins::{self, ParamType};
 use crate::pipeline::call::{CallSite, Chain, ChainEntry};
 use crate::pipeline::document::Pipeline;
 use crate::pipeline::interpolation::{Interpolated, PlaceholderRef, Segment};
@@ -204,6 +206,61 @@ pub(super) fn text_params(namespace: &Namespace) -> BTreeMap<Name, BTreeSet<Name
                         .entry((*name).clone())
                         .or_default()
                         .insert(one.reference.0.clone());
+                }
+            }
+        }
+        if !added {
+            return found;
+        }
+    }
+}
+
+/// The built-in parameter types each namespace action parameter reaches: where it is given as a
+/// built-in call's argument, or to a namespace action's parameter that reaches one, followed to a
+/// fixed point. A `$setting` given at a call that phase 3 cut is checked against these types.
+pub(super) fn builtin_reach(
+    namespace: &Namespace,
+) -> BTreeMap<Name, BTreeMap<Name, Vec<ParamType>>> {
+    let uses: BTreeMap<&Name, Vec<ParamUse>> = namespace
+        .actions
+        .iter()
+        .map(|(name, defined)| (name, action_refs(&defined.value)))
+        .collect();
+    let mut found: BTreeMap<Name, BTreeMap<Name, Vec<ParamType>>> = BTreeMap::new();
+    loop {
+        let mut added = false;
+        for (name, refs) in &uses {
+            for one in refs {
+                let Position::Arg { call, param } = &one.position else {
+                    continue;
+                };
+                let reached: Vec<ParamType> = if namespace.actions.contains_key(call) {
+                    found
+                        .get(call)
+                        .and_then(|params| params.get(param))
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    builtins::signature(call.as_str())
+                        .and_then(|signature| {
+                            signature
+                                .params
+                                .iter()
+                                .find(|sig| sig.name == param.as_str())
+                        })
+                        .map(|sig| vec![sig.ty])
+                        .unwrap_or_default()
+                };
+                let types = found
+                    .entry((*name).clone())
+                    .or_default()
+                    .entry(one.reference.0.clone())
+                    .or_default();
+                for ty in reached {
+                    if !types.contains(&ty) {
+                        types.push(ty);
+                        added = true;
+                    }
                 }
             }
         }

@@ -13,7 +13,9 @@
 //! assessment's inputs; each `type: action` value's outputs; each outcome key against the called
 //! action's known outcomes; and a human action's substituted `who`. A call phase 3 cut is checked
 //! against its definition, its `$param` `who` taken from the cut site's own values. Each call of a
-//! built-in that takes a mode or a threshold is kept in `ir.verdicts`, both resolved.
+//! built-in that takes a mode or a threshold is kept in `ir.verdicts`, both resolved, and each
+//! `$setting` a cut call gives is checked against the built-in parameter types its parameter
+//! reaches, directly or by forwarding.
 //!
 //! Findings fold into errors: a `kind_mismatch` on its code, called action, input and declared
 //! kinds, naming each call path with the kind bound there; any other finding on its code, called
@@ -26,6 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::driver::{Ir, Namespace};
 use super::kinds::{KindResolver, Source, Wanted, data_only, sources_text};
 use super::origins::Origins;
+use super::params;
 use super::resolve::{site_chains, site_name};
 use super::settings::{self, Argument, Problem, VerdictCall};
 use super::walk::{self, Called, Occurrence};
@@ -54,6 +57,7 @@ pub(super) fn typecheck(ir: &mut Ir, context: &LoadContext) -> Vec<LoadError> {
             context,
             findings: Vec::new(),
             verdicts: Vec::new(),
+            reach: params::builtin_reach(&ir.namespace),
         };
         checker.definitions(&found);
         for occurrence in &found {
@@ -246,6 +250,8 @@ struct Checker<'a> {
     context: &'a LoadContext,
     findings: Vec<Finding>,
     verdicts: Vec<VerdictCall>,
+    /// The built-in parameter types each namespace action parameter reaches.
+    reach: BTreeMap<Name, BTreeMap<Name, Vec<ParamType>>>,
 }
 
 impl Checker<'_> {
@@ -395,6 +401,8 @@ impl Checker<'_> {
                 }
                 if matches!(o.called, Called::Instance(_)) {
                     self.sequence_outputs(o, action);
+                } else {
+                    self.cut_settings(o);
                 }
                 self.outcomes(o, &known_outcomes(action));
                 self.who(o, action);
@@ -541,7 +549,7 @@ impl Checker<'_> {
             if let Some(verdict) = &mut verdict {
                 self.setting_arg(o, sig, arg, verdict);
             } else if let ParamArg::Setting(reference) = arg {
-                self.setting_misplaced(o, sig, reference);
+                self.setting_misplaced(o, sig.name, reference);
             }
         }
         if let Some(verdict) = verdict {
@@ -549,10 +557,10 @@ impl Checker<'_> {
         }
     }
 
-    /// Refuses the `$setting` `reference` at the parameter `sig`, which is neither a mode nor a
-    /// threshold.
-    fn setting_misplaced(&mut self, o: &Occurrence<'_>, sig: &ParamSig, reference: &SettingRef) {
-        let (call, param, text) = (o.site.call.as_str(), sig.name, reference.to_string());
+    /// Refuses the `$setting` `reference` at the parameter `param`, which is neither a mode nor a
+    /// threshold, and reaches none.
+    fn setting_misplaced(&mut self, o: &Occurrence<'_>, param: &str, reference: &SettingRef) {
+        let (call, text) = (o.site.call.as_str(), reference.to_string());
         self.at(
             o,
             LoadErrorCode::ParamForm,
@@ -565,9 +573,8 @@ impl Checker<'_> {
         );
     }
 
-    /// Resolves the argument `arg` of the parameter `sig` of a call kept as `verdict`: a mode or
-    /// a threshold into `verdict`, an absent path as `unknown_setting`, a value of the wrong type
-    /// as `param_type`, and a `$setting` at any other parameter as `param_form`.
+    /// Resolves the argument `arg` of the built-in parameter `sig` of a call kept as `verdict`,
+    /// a mode or a threshold, into `verdict`.
     fn setting_arg(
         &mut self,
         o: &Occurrence<'_>,
@@ -575,12 +582,29 @@ impl Checker<'_> {
         arg: &ParamArg,
         verdict: &mut VerdictCall,
     ) {
-        let (call, param) = (o.site.call.as_str(), sig.name);
-        let Some(resolved) = settings::argument(&self.context.settings, sig.ty, arg) else {
+        match self.resolve(o, sig.name, sig.ty, arg) {
+            Some(Argument::Mode(mode)) => verdict.mode = Some(mode),
+            Some(Argument::Threshold(threshold)) => verdict.threshold = Some(threshold),
+            None => {}
+        }
+    }
+
+    /// The argument `arg` of the parameter `param`, typed `ty`, resolved against the settings:
+    /// an absent path is `unknown_setting`, a value of the wrong type `param_type`, and a
+    /// `$setting` at a type that is neither a mode nor a threshold `param_form`.
+    fn resolve(
+        &mut self,
+        o: &Occurrence<'_>,
+        param: &str,
+        ty: ParamType,
+        arg: &ParamArg,
+    ) -> Option<Argument> {
+        let call = o.site.call.as_str();
+        let Some(resolved) = settings::argument(&self.context.settings, ty, arg) else {
             if let ParamArg::Setting(reference) = arg {
-                self.setting_misplaced(o, sig, reference);
+                self.setting_misplaced(o, param, reference);
             }
-            return;
+            return None;
         };
         let written = match arg {
             ParamArg::Text(value) => value.to_string(),
@@ -588,8 +612,7 @@ impl Checker<'_> {
             ParamArg::Other(value) => value.to_string(),
         };
         match resolved {
-            Ok(Argument::Mode(mode)) => verdict.mode = Some(mode),
-            Ok(Argument::Threshold(threshold)) => verdict.threshold = Some(threshold),
+            Ok(argument) => return Some(argument),
             Err(Problem::Absent(path)) => self.at(
                 o,
                 LoadErrorCode::UnknownSetting,
@@ -606,6 +629,30 @@ impl Checker<'_> {
                 format!("the `{param}` of `{call}` is `{written}`, and {why}"),
                 None,
             ),
+        }
+        None
+    }
+
+    /// Checks each `$setting` given at a call phase 3 cut, whose instance is never walked,
+    /// against every built-in parameter type its parameter reaches.
+    fn cut_settings(&mut self, o: &Occurrence<'_>) {
+        for (param, arg) in &o.site.params {
+            let ParamArg::Setting(reference) = arg else {
+                continue;
+            };
+            let reached = self
+                .reach
+                .get(&o.site.call)
+                .and_then(|params| params.get(param))
+                .cloned()
+                .unwrap_or_default();
+            for ty in reached {
+                if matches!(ty, ParamType::Mode | ParamType::Threshold) {
+                    self.resolve(o, param.as_str(), ty, arg);
+                } else {
+                    self.setting_misplaced(o, param.as_str(), reference);
+                }
+            }
         }
     }
 
