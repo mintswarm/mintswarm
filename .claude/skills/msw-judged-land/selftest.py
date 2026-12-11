@@ -21,7 +21,8 @@ It checks, with no network and no credential:
 - the own-helpers runs: a copy of the skills in a temporary repository A, run by absolute path
   from a decoy directory B whose helpers print a marker, refuses with A's code and never runs B's;
 - the coverage of the session procedures and the scripts the skills replace;
-- `post-review.sh`'s round check and its `no-result-record` refusal; a full run that exits 0 and
+- `post-review.sh`'s round check and its `no-result-record` refusal; the review binding line it
+  appends to the job's `review-bindings`, once per run; a full run that exits 0 and
   runs, in order, `tool job-inputs`, the publish, `fmt-review.py`'s `tool frontmatter show` and
   `render`, the posts and `tool keep-round`, and posts nothing for a round a review already names;
   and `fmt-review.py`'s summary, findings section and inline comments, which come from the
@@ -1427,7 +1428,13 @@ def test_post_review(tmp: Path):
     os.chmod(runner, 0o755)
     os.chmod(write(repo / ".mintswarm" / "dogfood" / "github", "bot-gh.sh", FAKE_POST_GH), 0o755)
     state = {"XDG_STATE_HOME": str(tmp / "state"), "MSW_RUST_BIN": runner}
+    bindings = job / "review-bindings"
+    bindings.unlink(missing_ok=True)
+    binding = f"review {STUB_SHA} 9 https://example.invalid/artefact/1"
     done, log = stub_run(f'bash "{script}" 1 x 2', stub, tmp, **state)
+    lines = bindings.read_text().splitlines() if bindings.exists() else []
+    check("post-review records the published review's binding line in review-bindings, once",
+          done.returncode == 0 and lines == [binding], f"exit {done.returncode}, review-bindings {lines!r}")  # fmt: skip
     want = [
         "job-inputs review.result.json",
         "publish 1 review.result.json",
@@ -1446,6 +1453,9 @@ def test_post_review(tmp: Path):
     check("post-review posts a round a review already names only once",
           done.returncode == 0 and "frontmatter show" not in log and "already has review round 2" in done.stdout,
           f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
+    lines = bindings.read_text().splitlines() if bindings.exists() else []
+    check("post-review appends to review-bindings on a second run, keeping the first line",
+          lines == [binding, binding], f"review-bindings {lines!r}")  # fmt: skip
     record.unlink()
     done, log = stub_run(f'bash "{script}" 1 x 2', stub, tmp)
     check("post-review of a review without its result record refuses no-result-record",
