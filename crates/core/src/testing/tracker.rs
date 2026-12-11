@@ -25,7 +25,9 @@
 //!
 //! It also implements the sweep's [`Listing`]: each listing is recorded, and answered with the
 //! seeded issues that match its state, labels and creator, dated with the fake's current time.
-//! It ignores `since`, since an [`Issue`] carries no update time. A test may make the following
+//! An [`Issue`] carries no update time, so `since` leaves out only the issues the fake knows an
+//! update time for: those it filed, stamped with its current time, and those
+//! [`FakeTracker::set_updated`] dates; it keeps every other seeded issue. A test may make the following
 //! listings fail with [`FakeTracker::fail_listings`].
 //!
 //! It files and links issues as the keeper does a decomposition's children:
@@ -302,6 +304,8 @@ struct State {
     lag: usize,
     /// The filed issues listings still leave out, each with the listings left.
     lagging: HashMap<IssueNumber, usize>,
+    /// The update time of the issues the fake filed or a test dated, RFC 3339.
+    updated: HashMap<IssueNumber, String>,
 }
 
 impl State {
@@ -515,6 +519,7 @@ impl FakeTracker {
                 fail_write: None,
                 lag: 0,
                 lagging: HashMap::new(),
+                updated: HashMap::new(),
             }),
         }
     }
@@ -862,6 +867,12 @@ impl FakeTracker {
         state.fail_write = Some(state.filing_writes + n);
     }
 
+    /// Dates `issue`'s last update at `time`, RFC 3339, so a listing with a later `since` leaves
+    /// it out.
+    pub fn set_updated(&self, issue: &IssueNumber, time: &str) {
+        self.state().updated.insert(issue.clone(), time.to_owned());
+    }
+
     /// Keeps each issue the fake files from now on out of the next `n` listings, while reads of
     /// the issue and its links see it at once.
     pub fn lag_listings(&self, n: usize) {
@@ -912,8 +923,8 @@ impl Listing for FakeTracker {
     type Error = FakeTrackerError;
 
     /// The seeded issues open, or of any state, carrying every one of the query's labels
-    /// (compared ASCII case-insensitively) and opened by its creator, by number; `since` is
-    /// ignored.
+    /// (compared ASCII case-insensitively) and opened by its creator, by number. With `since`, an
+    /// issue whose update time the fake knows is listed only when it is at or after `since`.
     async fn list_issues(&self, query: &IssueQuery) -> Result<IssueList, Self::Error> {
         let mut state = self.state();
         state.listings.push(query.clone());
@@ -930,6 +941,14 @@ impl Listing for FakeTracker {
             .values()
             .map(|(issue, _)| issue)
             .filter(|issue| !hidden.contains(&issue.number))
+            .filter(|issue| {
+                let updated = state.updated.get(&issue.number);
+                query
+                    .since
+                    .as_ref()
+                    .zip(updated)
+                    .is_none_or(|(since, updated)| updated >= since)
+            })
             .filter(|issue| {
                 query.state == IssueState::All || issue.state.eq_ignore_ascii_case("open")
             })
@@ -1025,6 +1044,8 @@ impl Issues for FakeTracker {
         state
             .issues
             .insert(number.clone(), (issue.clone(), Vec::new()));
+        let now = state.now.clone();
+        state.updated.insert(number.clone(), now);
         if state.lag > 0 {
             let lag = state.lag;
             state.lagging.insert(number.clone(), lag);

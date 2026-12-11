@@ -26,7 +26,8 @@
 //!    to be a `decomposition approved` record and to bind the decomposition's sha256;
 //! 4. it renders the children with the record's approval sentence;
 //! 5. it finds the children an earlier round filed, by the key line their body opens with, among
-//!    the parent's sub-issues and the filer's issues of any state. GitHub's listing lags behind a
+//!    the parent's sub-issues and the filer's issues of any state updated since the approval
+//!    record was posted, which every child is filed after. GitHub's listing lags behind a
 //!    create, so while a child is still unaccounted for it reads the listing again, three reads in
 //!    all, [`LISTING_WAITS`] apart, through the injected pause. Two issues for one key, and a found
 //!    child whose type or labels are not the rendered ones, are refused;
@@ -397,7 +398,8 @@ where
     let rendered = children::render(&decomposition.text, &inputs(&sentence))
         .map_err(|refused| unusable(format!("the decomposition: {refused}")))?;
     // 5. What earlier rounds filed.
-    let (mut tickets, mut linked) = discover(tracker, input, &rendered, &pause).await?;
+    let since = record.created_at.clone();
+    let (mut tickets, mut linked) = discover(tracker, input, &rendered, &since, &pause).await?;
     // 6 and 7. The writes.
     let mut links = Vec::new();
     let error = write(
@@ -420,11 +422,13 @@ where
 }
 
 /// The tickets earlier rounds filed or the decomposition names, by child, and the parent's
-/// sub-issues, read before any write.
+/// sub-issues, read before any write. The filer's listing is bounded to the issues updated at or
+/// after `since`, the approval record's creation time.
 async fn discover<T, P, F>(
     tracker: &T,
     input: &FileTickets<'_>,
     rendered: &[RenderedChild],
+    since: &str,
     pause: &P,
 ) -> Result<(Vec<Option<Ticket>>, Vec<u64>), FileTicketsError<<T as TrackerBase>::Error>>
 where
@@ -458,9 +462,11 @@ where
             .issue;
         keep(issue, &mut keyed);
     }
+    // Every child is filed after the approval record, and an issue's update time is never
+    // before its creation, so the filer's issues updated before the record are none of them.
     let query = IssueQuery {
         state: IssueState::All,
-        since: None,
+        since: Some(since.to_owned()),
         labels: Vec::new(),
         creator: Some(input.filer.clone()),
     };

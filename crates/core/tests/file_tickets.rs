@@ -111,6 +111,8 @@ fn record(body: &str, author: &str) -> Comment {
 /// the keeper's record binding it, the external wait and the existing child.
 fn seeded_with(kind: Option<IssueType>, text: &str) -> FakeTracker {
     let fake = FakeTracker::new(Login(KEEPER.into())).with_filer(Login(KEEPER.into()));
+    // The children are filed after the record, posted at 10:01.
+    fake.set_now("2026-12-10T11:00:00Z");
     fake.add_issue(issue(PARENT.0, kind, "owner"));
     fake.add_issue(issue(WAIT, Some(IssueType::Implementation), "owner"));
     fake.add_issue(issue(EXISTING, Some(IssueType::Implementation), "owner"));
@@ -612,4 +614,27 @@ async fn refuses_two_issues_for_one_key_or_a_found_child_that_differs() {
         "{result:?}"
     );
     assert_eq!(fake.writes().len(), before);
+}
+
+#[tokio::test]
+async fn the_listing_reads_only_issues_updated_since_the_record() {
+    let fake = seeded();
+    // An issue the keeper filed for `d` long before this approval, last updated before it.
+    let mut stale = issue(90, Some(IssueType::Implementation), KEEPER);
+    stale.body = "Child of #50, key `d`, after: `b`, `c`. Old. Decomposition: x\n".into();
+    stale.labels = vec!["mintswarm".into(), "component:core".into()];
+    fake.add_issue(stale);
+    fake.set_updated(&IssueNumber(90), "2026-12-01T00:00:00Z");
+    let (result, _) = round(&fake, &approved(&decomposition())).await;
+    let filed = result.unwrap();
+    assert_eq!(filed.outcome, FileTicketsOutcome::Done);
+    let d = filed.children.iter().find(|c| c.key == "d").unwrap();
+    assert_eq!(d.state, TicketState::Filed);
+    assert_ne!(d.child.issue, IssueNumber(90));
+    assert_eq!(creates(&fake).len(), 5);
+    assert!(
+        fake.listings()
+            .iter()
+            .all(|query| query.since.as_deref() == Some("2026-12-10T10:01:00Z"))
+    );
 }

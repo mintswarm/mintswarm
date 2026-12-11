@@ -1289,3 +1289,31 @@ async fn a_lagging_listing_leaves_a_filed_issue_out_while_reads_see_it() {
     assert!(fake.read_issue(IssueNumber(13), None).await.is_ok());
     assert_eq!(fake.list_issues(&by_filer()).await.unwrap().issues, [filed]);
 }
+
+#[tokio::test]
+async fn a_listing_since_leaves_out_issues_updated_before_it() {
+    let fake = filing();
+    fake.set_now("2026-12-10T11:00:00Z");
+    let filed = fake.create_sub_item(ISSUE, child("A")).await.unwrap();
+    fake.add_issue(Issue {
+        author: Login(FILER.into()),
+        ..issue(30)
+    });
+    fake.set_updated(&IssueNumber(30), "2026-12-01T00:00:00Z");
+    let since = |time: &str| IssueQuery {
+        since: Some(time.into()),
+        ..by_filer()
+    };
+    let listed = fake
+        .list_issues(&since("2026-12-10T10:00:00Z"))
+        .await
+        .unwrap();
+    assert_eq!(listed.issues, std::slice::from_ref(&filed));
+    let all = fake.list_issues(&by_filer()).await.unwrap();
+    assert_eq!(all.issues.len(), 2);
+    let later = fake
+        .list_issues(&since("2026-12-10T12:00:00Z"))
+        .await
+        .unwrap();
+    assert!(later.issues.is_empty());
+}
