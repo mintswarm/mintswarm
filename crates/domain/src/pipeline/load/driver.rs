@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use super::expand::{self, CallTable};
+use super::settings::VerdictCall;
 use super::{
     EntryRef, LoadContext, LoadError, LoadFailure, LoadInput, SourceFile, parse, resolve, typecheck,
 };
@@ -143,6 +144,9 @@ pub struct Ir {
     pub calls: Vec<ResolvedCall>,
     /// The call-path table, every `$param.<name>` substituted.
     pub table: CallTable,
+    /// Every call of a built-in that takes a mode or a threshold, with both resolved, one per
+    /// occurrence phase 4 walks.
+    pub verdicts: Vec<VerdictCall>,
 }
 
 impl Ir {
@@ -155,6 +159,7 @@ impl Ir {
             namespace: Namespace::default(),
             calls: Vec::new(),
             table: CallTable::default(),
+            verdicts: Vec::new(),
         }
     }
 }

@@ -10,8 +10,8 @@
 //! agents, file references and imports; phase 3 checks every call site's load-time values,
 //! refuses a cycle in sequence nesting, and expands each pipeline into the call-path table
 //! ([`CallTable`]), every `$param.<name>` substituted; phase 4 type-checks every call occurrence
-//! of the table against the namespace, the built-in signatures and the context's tracker action
-//! names.
+//! of the table against the namespace, the built-in signatures, the context's tracker action
+//! names and its factory settings, and resolves each built-in's mode and threshold arguments.
 
 mod driver;
 mod expand;
@@ -21,6 +21,7 @@ mod origins;
 mod params;
 mod parse;
 mod resolve;
+mod settings;
 mod typecheck;
 mod walk;
 
@@ -34,6 +35,7 @@ pub use driver::{
 };
 pub use expand::{CallTable, ExpandedCall};
 pub use graph::cycles;
+pub use settings::{Resolved, VerdictCall};
 
 use super::document::{PackName, PackWord, SemVer};
 use super::refs::CallPath;
@@ -133,6 +135,9 @@ pub struct LoadContext {
     /// The names of the project's tracker actions, the keys of `tracker.actions`, which a human
     /// action's `who` names.
     pub tracker_actions: BTreeSet<String>,
+    /// The factory settings tree, `settings.yaml` as read, which a `$setting.<path>` argument
+    /// names; null when none is given.
+    pub settings: Value,
 }
 
 impl LoadContext {
@@ -142,6 +147,12 @@ impl LoadContext {
         names: impl IntoIterator<Item = impl Into<String>>,
     ) -> LoadContext {
         self.tracker_actions = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// The context with `settings` as its factory settings tree, in place of the one it held.
+    pub fn with_settings(mut self, settings: Value) -> LoadContext {
+        self.settings = settings;
         self
     }
 }
@@ -209,6 +220,11 @@ pub enum LoadErrorCode {
     /// A cross-run ref that a candidate origin pipeline lacks or types otherwise, or that has no
     /// candidate origin.
     CrossRunRef,
+    /// A `$setting.<path>` argument whose path the context's settings do not hold.
+    UnknownSetting,
+    /// A mode or threshold argument, literal or read through a `$setting.<path>`, whose value is
+    /// not of the parameter's type.
+    ParamType,
 }
 
 impl LoadErrorCode {
@@ -243,6 +259,8 @@ impl LoadErrorCode {
             LoadErrorCode::UnknownOutcome => "unknown_outcome",
             LoadErrorCode::UnknownTrackerAction => "unknown_tracker_action",
             LoadErrorCode::CrossRunRef => "cross_run_ref",
+            LoadErrorCode::UnknownSetting => "unknown_setting",
+            LoadErrorCode::ParamType => "param_type",
         }
     }
 }
