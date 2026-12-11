@@ -21,8 +21,8 @@
 //! - a `plan_data`'s file and new-file paths, and each dependency's name and manifest, are code
 //!   spans;
 //! - a `decomposition_data`'s child keys and after-keys are code spans;
-//! - the related table cells of a `plan_data`, an `analysis_data` and a `decomposition_data` are
-//!   [`inert`] with each `|` escaped as `\|`, as [`related::table`] writes them, and the item is
+//! - the related table cells of a `plan_data`, an `analysis_data`, a `decomposition_data` and a
+//!   `design_data` are [`inert`] with each `|` escaped as `\|`, as [`related::table`] writes them, and the item is
 //!   written as the list holds it, as the related renderer's contract says, so a `#N` item stays
 //!   a reference;
 //! - an `approval_package`'s text is written unchanged.
@@ -242,8 +242,8 @@
 //!
 //! With no tickets, the first paragraph is `**Tickets:** None.`.
 //!
-//! A `plan_data`, an `analysis_data` and a `decomposition_data` write each optional key that is
-//! absent as its paragraph `**<Label>:** None.`, in its place, never leaving it out: `**Split:**
+//! A `plan_data`, an `analysis_data`, a `decomposition_data` and a `design_data` write each
+//! optional key that is absent as its paragraph `**<Label>:** None.`, in its place, never leaving it out: `**Split:**
 //! None.`, `**Size:** None.`, `**Short title:** None.`, `**Footprint:** None.`, standing in for
 //! the footprint's paragraphs, and `**Glossary:** None.`. Their glossary paragraph has one bullet
 //! per entry, then one per removal, and is `**Glossary:** None.` when both lists are empty; their
@@ -319,6 +319,17 @@
 //! **Related:** None.
 //! ```
 //!
+//! A `design_data` is the glossary and the related items as an `analysis_data` writes them:
+//!
+//! ```text
+//! **Glossary:**
+//!
+//! - adds or replaces <term>: <definition>
+//! - removes <term>
+//!
+//! **Related:** None.
+//! ```
+//!
 //! A `glossary_changes` is the glossary paragraph a `plan_data` and an `analysis_data` write: one
 //! bullet per entry, in the order the changes list them, then one per removal, or
 //! `**Glossary:** None.` when both lists are empty. The definition, which may span lines, is
@@ -338,13 +349,13 @@
 //! `q<n>` for the n-th item; a `result`, an `access_request`, a `gate_report`, a `verdict`, an
 //! `approval_record`, an `approval_package`, a `candidate`, a `pr_ref`, a `refusal`, a `steer`,
 //! a `review_result`, a `floor_record`, a `ticket_refs`, a `plan_data`, an `analysis_data`, a
-//! `decomposition_data` and a `glossary_changes` always render.
+//! `decomposition_data`, a `glossary_changes` and a `design_data` always render.
 
 use mintswarm_domain::glossary::Changes;
 use mintswarm_domain::records::{ReviewVerdict, SteerVia};
 use mintswarm_domain::{
     AccessRequestData, AnalysisData, ApprovalPackageData, ApprovalRecordData, CandidateData,
-    DataFrontmatter, DecompositionChild, DecompositionData, FloorOutcome, FloorRecordData,
+    DataFrontmatter, DecompositionChild, DecompositionData, DesignData, FloorOutcome, FloorRecordData,
     Footprint, GateReportData, GateReportStatus, GateReportVerdict, PlanData, PrRefData,
     RefusalData, RefusalKind, RelatedItem, ResultData, ResultStatus, ReviewResultData,
     SizeJudgement, SteerData, SteerSource, TicketRefsData, VerdictData,
@@ -358,8 +369,8 @@ use crate::render::{fence_len, inert, is_removed, span};
 /// # Errors
 ///
 /// [`RenderError::Question`] for the first question of a `questions` or an `assumptions` that
-/// breaks a bullet rule; the other kinds, `plan_data`, `analysis_data`, `decomposition_data` and
-/// `glossary_changes` among them, always render.
+/// breaks a bullet rule; the other kinds, `plan_data`, `analysis_data`, `decomposition_data`,
+/// `glossary_changes` and `design_data` among them, always render.
 pub fn render(data: &DataFrontmatter) -> Result<String, RenderError> {
     match data {
         DataFrontmatter::Result(result) => Ok(result_form(result)),
@@ -385,6 +396,7 @@ pub fn render(data: &DataFrontmatter) -> Result<String, RenderError> {
         DataFrontmatter::GlossaryChanges(changes) => {
             Ok(paragraphs(&[glossary_paragraph(Some(changes))]))
         }
+        DataFrontmatter::DesignData(design) => Ok(design_data_form(design)),
     }
 }
 
@@ -446,6 +458,14 @@ fn plan_data_form(plan: &PlanData) -> String {
     out.push(glossary_paragraph(plan.glossary.as_ref()));
     out.push(related_paragraph(&plan.related));
     paragraphs(&out)
+}
+
+/// The form of a `design_data`.
+fn design_data_form(design: &DesignData) -> String {
+    paragraphs(&[
+        glossary_paragraph(design.glossary.as_ref()),
+        related_paragraph(&design.related),
+    ])
 }
 
 /// The paragraphs of a plan's footprint.

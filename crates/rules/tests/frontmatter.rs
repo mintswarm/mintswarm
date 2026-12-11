@@ -18,7 +18,8 @@
 //! `analysis_data` and a `decomposition_data`, each full and with every list empty, with their
 //! absent optional keys as `None.` paragraphs, a backtick and a line break in an inert string
 //! made `'` and a space, and a `|` escaped only inside a related table cell, and the exact forms
-//! of a `glossary_changes` with an entry and a removal, with a multi-line definition and empty.
+//! of a `glossary_changes` with an entry and a removal, with a multi-line definition and empty,
+//! and of a `design_data`, full and with every list empty.
 
 use mintswarm_domain::records::LayerStatus;
 use mintswarm_domain::{ArtefactKind, FrontmatterError, QuestionViolation};
@@ -1796,5 +1797,27 @@ fn an_empty_glossary_changes_renders_none() {
             json!({ "terms": [], "remove": [] }),
         ),
         "**Glossary:** None.\n"
+    );
+}
+
+#[test]
+fn a_full_design_data_renders_its_glossary_and_related() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::DesignData,
+            json!({ "related": related_json(), "glossary": glossary_json() }),
+        ),
+        format!("{GLOSSARY_FORM}\n\n{RELATED_FORM}")
+    );
+}
+
+#[test]
+fn a_design_data_with_every_list_empty_renders_none() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::DesignData,
+            json!({ "related": [], "glossary": { "terms": [], "remove": [] } }),
+        ),
+        "**Glossary:** None.\n\n**Related:** None.\n"
     );
 }

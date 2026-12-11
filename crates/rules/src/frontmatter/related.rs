@@ -30,8 +30,8 @@
 //! the reference it makes where the section is posted. A document whose kind carries no related
 //! list is refused with [`RenderError::NoRelated`].
 //!
-//! [`table`] writes the table alone, which the `plan_data`, `analysis_data` and
-//! `decomposition_data` canonical forms write too.
+//! [`table`] writes the table alone, which the `plan_data`, `analysis_data`,
+//! `decomposition_data` and `design_data` canonical forms write too.
 
 use mintswarm_domain::RelatedItem;
 
