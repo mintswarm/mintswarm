@@ -330,8 +330,8 @@
 //! **Related:** None.
 //! ```
 //!
-//! A `glossary_changes` is the glossary paragraph a `plan_data` and an `analysis_data` write: one
-//! bullet per entry, in the order the changes list them, then one per removal, or
+//! A `glossary_changes` is the glossary paragraph a `plan_data`, an `analysis_data` and a
+//! `design_data` write: one bullet per entry, in the order the changes list them, then one per removal, or
 //! `**Glossary:** None.` when both lists are empty. The definition, which may span lines, is
 //! [`inert`] text on one line:
 //!
