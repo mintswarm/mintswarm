@@ -1,11 +1,18 @@
-//! Opening a pull request and labelling it, as an App installation, with a token the caller
-//! passes in.
+//! Opening a pull request, labelling it, and answering and resolving its review threads, as an
+//! App installation, with a token the caller passes in.
 //!
 //! Opening is a create: repeating one that landed would be refused, since GitHub keeps one open
 //! pull request per head and base. So it is sent as [`Retrying::create`](crate::retry) with a
 //! probe that lists the open pull requests from the head into the base: one there means an
 //! earlier attempt landed, and its reply is returned. Adding labels is safe to repeat, since a
 //! label already on the item stays there once.
+//!
+//! [`PullWrites::reply_and_resolve`] replies in a review thread and resolves it with one GraphQL
+//! request of two mutations, and checks that GitHub's answer shows the thread resolved. A reply
+//! repeated after it landed would post a second one, so it is sent as a create whose probe reads
+//! the thread: resolved with its last comment the reply is landed, its last comment another is
+//! not landed, and the reply posted but the thread open cannot be told apart from a race, so the
+//! call ends there.
 
 use std::sync::Arc;
 
@@ -18,14 +25,30 @@ use mintswarm_domain::vcs::BranchName;
 
 use crate::labels::{labels_path, post_labels};
 use crate::limit::ContentLimiter;
-use crate::rest::{ClientError, Reply, Rest, check_names, path_segment};
+use crate::reads::{GraphQlReply, graphql_reply};
+use crate::rest::{ClientError, GRAPHQL_PATH, Reply, Rest, check_names, path_segment};
 use crate::retry::{Gate, Landing, Probe};
 use crate::secret::Token;
 use crate::token::Permissions;
 
+/// The mutation that replies in a review thread and then resolves it.
+const REPLY_AND_RESOLVE: &str = concat!(
+    "mutation($thread: ID!, $body: String!) {",
+    " addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $thread, body: $body})",
+    " { comment { id } }",
+    " resolveReviewThread(input: {threadId: $thread}) { thread { isResolved } } }",
+);
+
+/// The query a reply's probe reads the thread with: whether it is resolved, and its last
+/// comment's body.
+const THREAD_PROBE: &str = concat!(
+    "query($thread: ID!) { node(id: $thread) { ... on PullRequestReviewThread {",
+    " isResolved comments(last: 1) { nodes { body } } } } }",
+);
+
 /// Why a pull request or workflow-run call failed: opening, labelling, closing or reopening a
-/// pull request, submitting or dismissing a review, or listing or approving workflow runs. No
-/// variant carries a token or a body.
+/// pull request, answering a review thread, submitting or dismissing a review, or listing or
+/// approving workflow runs. No variant carries a token or a body.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum PullWriteError {
     /// A revision that is not a full commit id, refused before any request.
@@ -158,6 +181,94 @@ impl PullWrites {
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
         let sent = post_labels(&self.rest, &path, token, labels, gate).await;
         self.success(sent).map(|_| ())
+    }
+
+    /// Replies `body` in the review thread `thread_id` (GraphQL's node id) and resolves the
+    /// thread, in one GraphQL request.
+    ///
+    /// GitHub's answer must show the thread resolved, or the call is
+    /// [`PullWriteError::Unexpected`]. A refused status is classed as every pull request write's
+    /// is, a GraphQL error of type `FORBIDDEN` is [`PullWriteError::Refused`], one of type
+    /// `NOT_FOUND` is [`PullWriteError::NotFound`], and any other [`PullWriteError::Unexpected`].
+    pub async fn reply_and_resolve(
+        &self,
+        token: &Token,
+        thread_id: &str,
+        body: &str,
+    ) -> Result<(), PullWriteError> {
+        let request = serde_json::json!({
+            "query": REPLY_AND_RESOLVE,
+            "variables": { "thread": thread_id, "body": body },
+        });
+        self.grant().await;
+        let probe: Probe<'_> = Box::new(move || Box::pin(self.thread_probe(token, thread_id, body)));
+        let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
+        let sent = self
+            .rest
+            .create(GRAPHQL_PATH, token, &request, probe, gate)
+            .await;
+        let reply = self.success(sent)?;
+        let unexpected = || PullWriteError::Unexpected {
+            endpoint: reply.endpoint.clone(),
+        };
+        match graphql_reply(&reply) {
+            GraphQlReply::Data(data) => {
+                if data.pointer("/resolveReviewThread/thread/isResolved") == Some(&Value::Bool(true))
+                {
+                    Ok(())
+                } else {
+                    Err(unexpected())
+                }
+            }
+            GraphQlReply::Errors(types) if types.iter().any(|kind| kind == "FORBIDDEN") => {
+                Err(PullWriteError::Refused {
+                    endpoint: reply.endpoint.clone(),
+                })
+            }
+            GraphQlReply::Errors(types) if types.iter().any(|kind| kind == "NOT_FOUND") => {
+                Err(PullWriteError::NotFound {
+                    endpoint: reply.endpoint.clone(),
+                })
+            }
+            GraphQlReply::Refused | GraphQlReply::Errors(_) | GraphQlReply::Unexpected => {
+                Err(unexpected())
+            }
+        }
+    }
+
+    /// Whether an earlier attempt of a reply landed: the thread resolved with `body` as its
+    /// last comment is landed, answered as a resolved thread; a last comment that is not `body`
+    /// is not landed; and anything else, a failed read included, cannot tell.
+    async fn thread_probe(&self, token: &Token, thread_id: &str, body: &str) -> Landing {
+        let query = serde_json::json!({
+            "query": THREAD_PROBE,
+            "variables": { "thread": thread_id },
+        });
+        // A query changes nothing on GitHub.
+        let Ok(reply) = self.rest.post_idempotent(GRAPHQL_PATH, token, &query).await else {
+            return Landing::Unknown;
+        };
+        let GraphQlReply::Data(data) = graphql_reply(&reply) else {
+            return Landing::Unknown;
+        };
+        let Some(resolved) = data.pointer("/node/isResolved").and_then(Value::as_bool) else {
+            return Landing::Unknown;
+        };
+        let last = data
+            .pointer("/node/comments/nodes")
+            .and_then(Value::as_array)
+            .and_then(|nodes| nodes.last())
+            .and_then(|node| node.get("body"))
+            .and_then(Value::as_str);
+        match (last.is_some_and(|last| last.trim() == body.trim()), resolved) {
+            (true, true) => Landing::Landed(Reply {
+                body: br#"{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}"#
+                    .to_vec(),
+                ..reply
+            }),
+            (false, _) => Landing::NotLanded,
+            (true, false) => Landing::Unknown,
+        }
     }
 
     /// Waits until the limiter grants one request.

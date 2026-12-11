@@ -71,6 +71,7 @@ fn review(id: u64, state: &str) -> Review {
         commit: Some(RevId(COMMIT.to_owned())),
         url: URL.to_owned(),
         author_is_bot: false,
+        body: BODY.to_owned(),
     }
 }
 
