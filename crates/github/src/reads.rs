@@ -379,6 +379,21 @@ impl GitHubReads {
         })
     }
 
+    /// The issue or pull request comment `id` of the repository, from `issues/comments/{id}`;
+    /// `None` on a 404, when there is no such comment.
+    pub async fn read_issue_comment(
+        &self,
+        token: &Token,
+        id: u64,
+    ) -> Result<Option<Comment>, ReadError> {
+        let path = format!("{}/issues/comments/{id}", self.repo_path());
+        match self.get(token, &path).await {
+            Ok(body) => map_comment(&body, &format!("GET {path}")).map(Some),
+            Err(ReadError::NotFound { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The issues that block `issue`, or that it blocks, from `dependencies/blocked_by` or
     /// `dependencies/blocking`. A dependency may be in another repository.
     pub async fn read_dependencies(

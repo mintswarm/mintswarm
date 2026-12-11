@@ -49,9 +49,8 @@ Each fact has one writer, so no event is recorded twice under different ids; a w
 - **`tool field state set`:** `state_changed`, from the value it replaced to the value written, when the write changed the state.
 - **`tool pr open` and `tool ship`:** `pr_opened`, authored by the factory, for the issue the PR is for.
 - **`tool fact request`, `decision` and `root`:** the writers the scripts call. `request` writes `decision_requested` and the `wait_started` it opens; `decision` writes `decision_taken`, with the judge's latest `confidence_scored` for a plan, decomposition or landing approval, and the human `wait` span from the request; `root` writes the item's root span, with a parent link. A decision with no started run goes on a placeholder run, `unrecorded-<stage>`, with the gap `run_unrecorded`, and one with no recorded request carries the gap `request_unrecorded`.
-- **`land.py`:** `pr_merged`, and the root of an implementation issue its PR closes (`merged`, landed by the PR).
 - **`watch-plan-approvals.py`:** the plan's `decision_taken` for each `/approve-plan` and hand-set approval it reports, by a human.
-- **`land.sh`:** the landing's `decision_taken` from the maintainer's approving review; **`judged-land.sh`:** the same from the keeper's review, by a delegated actor.
+- **`land.sh` and `judged-land.sh`:** once `mintswarm-server tool land` merged the PR, `pr_merged` at its `merged_at`, and the root of an implementation issue the PR closes (`merged`, landed by the PR); then the landing's `decision_taken`, `land.sh`'s from the maintainer's approving review and `judged-land.sh`'s from the keeper's review, by a delegated actor.
 - **`judged-plan.sh`:** the plan's `decision_taken` from the keeper's record, by a delegated actor.
 - **`plan-package.sh` and `pr-ready.sh`:** the plan's and the landing's `decision_requested`, at their packages.
 - **`package-request.sh`:** the `decision_requested` of a design or decomposition package the session posted by hand.

@@ -22,7 +22,8 @@
 //! subcommand does. [`cla`] moves the plane's CLA records between its database and the files
 //! `tool cla check` reads and prints, which the `cla rows`, `cla record` and `cla mark-evidence`
 //! subcommands do. [`tool`] runs the plane's jobs and built-ins for one subject, as the keeper
-//! where they write: `tool file-tickets` files an approved decomposition's children.
+//! where they write: `tool file-tickets` files an approved decomposition's children, and `tool
+//! land`, through [`land`], lands a pull request through the keeper's land operation.
 
 pub mod assign;
 pub mod check;
@@ -30,6 +31,7 @@ pub mod check_run;
 pub mod cla;
 pub mod comment;
 pub mod label;
+pub mod land;
 pub mod pr;
 pub mod reclassify;
 pub mod review;

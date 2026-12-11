@@ -31,7 +31,6 @@ keep.sh msw-post-review
 plan-record.sh msw-plan-package
 package.py msw-plan-package
 finish.sh msw-land
-resolve-threads.sh msw-land
 preconditions.py msw-judged-land"
 
 # msw_refuse CODE MESSAGE: the refusal line, the message (and MSW_REFUSE_HINT when set), exit 1.
@@ -343,6 +342,58 @@ msw_comment_at() {
 
 msw_keeper_comment_at() {
     msw_keeper api -X POST "repos/{owner}/{repo}/issues/$1/comments" -F "body=@$2" --jq '.html_url + " " + .created_at'
+}
+
+# msw_server SUBCOMMAND ARGS...: `mintswarm-server SUBCOMMAND ARGS` through runner-at-base.sh, built
+# at the work branch's tip and run from the main checkout, as the keeper's subcommands run.
+msw_server() {
+    (cd "$MSW_ROOT" && bash "$MSW_DOGFOOD/runner-at-base.sh" --server --head "origin/$MSW_WORK_BRANCH" "$@")
+}
+
+# msw_land PR SHA ISSUE SLUG: lands the job's PR at SHA as the keeper with `mintswarm-server tool
+# land`, built at the work branch's tip and run from the main checkout, with --base origin/<work
+# branch> and the project setup file beside this directory's dogfood scripts. It passes the number
+# of each address and review binding line of the job's .mintswarm/job/address-bindings and
+# review-bindings, so the land operation resolves the bot threads those rounds answered. Its
+# output passes through. Once merged it records pr_merged at the merge's merged_at and, when the
+# subcommand prints `closes: #ISSUE`, the item root; each failure sets MSW_FACT_FAILED. Returns
+# the subcommand's exit code.
+msw_land() {
+    local pr="$1" sha="$2" issue="$3" slug="$4" job kind line number out status=0 merged_at nanos fact
+    local -a artefacts=()
+    job="$(msw_job_dir "$issue" "$slug")"
+    for kind in address review; do
+        [ -f "$job/$kind-bindings" ] || continue
+        while IFS= read -r line; do
+            [ "${line%% *}" = "$kind" ] || continue
+            number="$(msw_binding_number "$line")" || continue
+            artefacts+=("--$kind-artefact" "$number")
+        done <"$job/$kind-bindings"
+    done
+    out="$(mktemp)"
+    msw_server tool land "$pr" --repo "$MSW_REPO" --setup "$MSW_DOGFOOD/project-setup.yaml" \
+        --base "origin/$MSW_WORK_BRANCH" --sha "$sha" --issue "$issue" ${artefacts[@]+"${artefacts[@]}"} \
+        >"$out" || status=$?
+    cat "$out"
+    if [ "$status" -ne 0 ]; then
+        rm -f "$out"
+        return "$status"
+    fi
+    merged_at="$(sed -n 's/^merged_at: //p' "$out")"
+    if nanos="$(python3 -I -c 'import datetime, sys
+moment = datetime.datetime.strptime(sys.argv[1], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+print(int(moment.timestamp()) * 1_000_000_000)' "$merged_at" 2>/dev/null)"; then
+        fact="$(printf '{"kind":"pr_merged","time":%s,"attributes":{"mintswarm.provenance":"live","mintswarm.provenance.source":"tool","mintswarm.pr.number":%s,"mintswarm.pr.authored_by":"factory"}}' "$nanos" "$pr")"
+        msw_fact append --issue "$issue" --json "$fact"
+    else
+        printf 'fact not recorded: append pr_merged: #%s has no merged_at\n' "$pr" >&2
+        MSW_FACT_FAILED=1
+    fi
+    if grep -qxF "closes: #$issue" "$out"; then
+        msw_fact root --issue "$issue" --outcome merged --landed-by "$pr" --end "$merged_at" --require-kind implementation
+    fi
+    rm -f "$out"
+    return 0
 }
 
 # msw_fact SUBCOMMAND ARGS...: records a fact with `mintswarm-runner tool fact`, then

@@ -1,6 +1,6 @@
 # mintswarm-server
 
-The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log and serves that log to watch clients; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; `tool` runs the plane's jobs and built-ins for one subject, `tool file-tickets` filing an approved decomposition's children as the keeper; `cla rows`, `cla record` and `cla mark-evidence` move the plane's CLA records between its database and the files `tool cla check` reads and prints; `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents; and `project setup memories` creates the memory store branch as the bee and protects it with two rulesets made as the envoy's signed-in user.
+The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log and serves that log to watch clients; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; `tool` runs the plane's jobs and built-ins for one subject, `tool file-tickets` filing an approved decomposition's children as the keeper and `tool land` landing a pull request as the keeper through the keeper's land operation; `cla rows`, `cla record` and `cla mark-evidence` move the plane's CLA records between its database and the files `tool cla check` reads and prints; `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents; and `project setup memories` creates the memory store branch as the bee and protects it with two rulesets made as the envoy's signed-in user.
 
 ## Running the control plane
 
@@ -554,6 +554,26 @@ The keeper's App config is found and checked as for [`comment`](#posting-a-comme
 - `2`: refused before any write: a bad argument; an unusable setup file or project config; an artefact, record or decomposition that is refused (another digest, no decomposition approval by the keeper, an unknown sibling, a cycle, a missing section); two issues for one key, or a found child whose type or labels differ; or a keeper config refused before any request. A project config read that fails is classed as `reclassify` classes its mapping read.
 
 Every exit but `0` and `3` prints nothing on stdout and one `mintswarm-server tool file-tickets: ` line on stderr.
+
+### Landing a pull request as the keeper: `tool land`
+
+```sh
+mintswarm-server tool land PR --repo OWNER/NAME --setup FILE --base REF --sha SHA --issue N \
+  [--address-artefact N]... [--review-artefact N]... [--dry-run] [--retry-delay SECONDS]
+mintswarm-server tool land PR --repo OWNER/NAME --setup FILE --base REF --sha SHA --glossary [--dry-run]
+```
+
+It runs the keeper's land operation (`mintswarm_core::keeper::land`) on pull request `PR` of `OWNER/NAME`, as the keeper of the config `MSW_KEEPER_CONFIG` names, minting a token for each kind of call: an issues-read token for the comment and artefact reads, a read-only token for the pull request, check, review and permission reads, a token with the merge's permissions (`pull_requests` and `contents` write, `metadata` read) for thread replies and resolutions, since GitHub lets only an account with write access resolve a conversation, and the merge token for the merge. A thread whose reply is already posted is only resolved, so a rerun never posts a second reply. Before anything is minted it reads the work branch of `OWNER/NAME` from the project setup file, refuses the keeper's config as the other keeper subcommands do, needs a bee config, and reads `tracker.actions.merge.apps` from `.mintswarm/config.yaml` at `--base` with `git show` in the current directory: the keeper's slug must be among them.
+
+The operation lands the pull request at `--sha`, the head the maintainer approved, on the keeper's approval steer, or with `--glossary` a glossary PR on the source comment it cites. Before the thread check it resolves the bee's review threads that an address artefact given with `--address-artefact` answered `fixed`, and those the latest passing review round given with `--review-artefact` accepted; `--dry-run` writes nothing and counts them resolved. It requires the CI aggregate check `gates` on the head, every check run and suite and status passed, no unresolved thread, and the approval steer or the glossary conditions. Right before the squash merge it reads every fact again and refuses when any changed. While GitHub has not worked out whether the pull request is mergeable it reads it again up to 5 times, `--retry-delay` seconds apart (3 by default).
+
+On a merge it prints `merged #PR at SHA`, then `merge_commit_sha:`, `merged_by:`, `merged_at:` and `closes:` (`#N` when a line of the body, trimmed, is exactly `Closes #N`, else `none`); a passing dry run prints one line saying nothing was merged. Each thread resolved prints a `resolved:` line, or `would resolve:` in a dry run. Each refusal is one `mintswarm-server tool land: refused: ` line on stderr, followed by one saying the pull request was not merged. No token is ever printed.
+
+Exit codes:
+
+- `0`: merged, or a dry run passed.
+- `1`: a guard refused, GitHub refused the merge call (the keeper removed from the ruleset's bypass list, the kill switch, among them), or reaching GitHub failed.
+- `2`: a bad argument, an unusable setup file, a refused keeper config or no bee config, a `--base` whose `.mintswarm/config.yaml` cannot be read or does not load, a keeper slug not in its merge.apps, or any other refusal before GitHub is reached. Nothing is minted.
 
 ## Proposing the settings location and writing the default repository settings
 

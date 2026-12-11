@@ -6,8 +6,8 @@
 # downloads the binary for the runner's architecture from the mintswarm release whose tag
 # cargo xtask pack tooling writes into RELEASE_TAG below, and verifies the archive's SHA-256 before
 # it unpacks it. It runs on every PR; on any other PR its first step finds nothing to check and
-# every later step is skipped, so the job still succeeds. A change to land.py's check rules must
-# update it in the same PR.
+# every later step is skipped, so the job still succeeds. A change to the check rules of the
+# keeper's land operation (crates/core/src/keeper/checks.rs) must update it in the same PR.
 name: mintswarm-glossary
 
 on:

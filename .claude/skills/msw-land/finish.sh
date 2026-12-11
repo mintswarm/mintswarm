@@ -35,5 +35,5 @@ if [ "$(git -C "$main" symbolic-ref --short -q HEAD || true)" = "$MSW_WORK_BRANC
 else
     echo "the main checkout is not on $MSW_WORK_BRANCH; not fast-forwarded"
 fi
-msw_pipeline_state "$issue" "Done; merged (PR #${pr:-?})" "Merged by the keeper (land.py); PR released; worktree removed"
+msw_pipeline_state "$issue" "Done; merged (PR #${pr:-?})" "Merged by the keeper (tool land); PR released; worktree removed"
 msw_state "$issue" "done"

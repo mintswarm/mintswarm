@@ -318,6 +318,7 @@ fn kinds(writes: &[FakeWrite]) -> Vec<&'static str> {
             FakeWrite::React { .. } => "React",
             FakeWrite::EditComment { .. } => "EditComment",
             FakeWrite::UpdateArtifact { .. } => "UpdateArtifact",
+            FakeWrite::ResolveThread { .. } => "ResolveThread",
             FakeWrite::Merge { .. } => "Merge",
             FakeWrite::CreateIssue { .. } => "CreateIssue",
             FakeWrite::LinkSubItem { .. } => "LinkSubItem",

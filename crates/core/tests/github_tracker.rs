@@ -21,13 +21,14 @@ use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, RepoReadError}
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     ArtifactReads, AssignmentReason, Assignments, CodeOwners, Collaborators, CommentEdits,
-    Comments, Cursor, Fields, IssueType, Issues, Links, Login, MergeOutcome, Merged, Merges,
-    ParentIssue, Reactions, RepoRole, RequestedReviewers, ReviewThread, Reviews, Statuses, SubItem,
+    CommentReads, Comments, Cursor, Fields, IssueType, Issues, Links, Login, MergeOutcome, Merged,
+    Merges, ParentIssue, Reactions, RepoRole, RequestedReviewers, ReviewThread, Reviews, Statuses,
+    SubItem, ThreadWrites,
 };
 use mintswarm_domain::vcs::RepoPath;
 use mintswarm_github::{
     Clock, CommentClient, CommentError, ContentLimiter, FieldClient, GitHubReads, IssueQuery,
-    IssueState, IssueWrites, Kinds, MergeClient, NOTE_MARKER, Permissions, RetryPolicy,
+    IssueState, IssueWrites, Kinds, MergeClient, NOTE_MARKER, Permissions, PullWrites, RetryPolicy,
     StatusClient, Token, TokenError, WriteError,
 };
 use mintswarm_rules::render::decision::refusal;
@@ -235,10 +236,13 @@ fn tracker_with(
         )
         .unwrap()
         .with_retry(comments),
-        writes: IssueWrites::new(base, "acme", "widgets", limiter)
+        writes: IssueWrites::new(base, "acme", "widgets", Arc::clone(&limiter))
             .unwrap()
             .with_retry(single_attempt()),
         merges: MergeClient::new(base, "acme", "widgets")
+            .unwrap()
+            .with_retry(single_attempt()),
+        pulls: PullWrites::new(base, "acme", "widgets", limiter)
             .unwrap()
             .with_retry(single_attempt()),
     };
@@ -941,14 +945,20 @@ async fn reads_review_threads_across_graphql_pages() {
             ReviewThread {
                 id: "PRRT_kwDOAbCdEs5AAAAB".into(),
                 resolved: true,
+                first_author: None,
+                first_body: None,
             },
             ReviewThread {
                 id: "PRRT_kwDOAbCdEs5AAAAC".into(),
                 resolved: false,
+                first_author: None,
+                first_body: None,
             },
             ReviewThread {
                 id: "PRRT_kwDOAbCdEs5AAAAD".into(),
                 resolved: true,
+                first_author: None,
+                first_body: None,
             },
         ]
     );
@@ -1535,5 +1545,49 @@ async fn reads_an_artifact_by_its_number() {
         &requests[0],
         "GET",
         "/repos/acme/widgets/issues/7/artifacts/2",
+    );
+}
+
+#[tokio::test]
+async fn issue_and_comment_reads_ask_for_issues_read_and_a_thread_write_for_the_merge_set() {
+    let responder = Responder::start().await;
+    responder.reply(200, ISSUE_JSON);
+    responder.reply(200, COMMENTS_JSON);
+    responder.reply(404, r#"{"message":"Not Found"}"#);
+    // The thread write reads the thread first, then sends the reply and the resolve.
+    responder.reply(
+        200,
+        r#"{"data":{"node":{"isResolved":false,"comments":{"nodes":[{"body":"**F1 · major**"}]}}}}"#,
+    );
+    responder.reply(
+        200,
+        r#"{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}"#,
+    );
+    let (tracker, asked) = recording_tracker(&responder);
+    tracker.read_issue(ISSUE, None).await.unwrap();
+    assert_eq!(tracker.read_comment(404).await.unwrap(), None);
+    tracker
+        .reply_and_resolve("PRRT_1".to_owned(), "Fixed.".to_owned())
+        .await
+        .unwrap();
+    let issues = GitHubTracker::<FixedTokens>::issue_read_permissions();
+    let threads = GitHubTracker::<FixedTokens>::thread_permissions();
+    let asked = asked.lock().expect("poisoned").clone();
+    assert_eq!(asked, [issues.clone(), issues.clone(), threads.clone()]);
+    assert_eq!(issues, Permissions::read(["issues", "metadata"]));
+    assert_eq!(
+        threads,
+        Permissions::write(["pull_requests", "contents"]).and(Permissions::read(["metadata"]))
+    );
+    let requests = responder.requests();
+    assert_eq!(
+        summary(&requests),
+        [
+            "GET /repos/acme/widgets/issues/7".to_owned(),
+            "GET /repos/acme/widgets/issues/7/comments?per_page=100&page=1".to_owned(),
+            "GET /repos/acme/widgets/issues/comments/404".to_owned(),
+            "POST /graphql".to_owned(),
+            "POST /graphql".to_owned(),
+        ]
     );
 }

@@ -104,6 +104,11 @@ async fn the_pull_carries_its_own_fields() {
         Some(RevId("fedcba9876543210fedcba9876543210fedcba98".into()))
     );
     assert_eq!(pull.changed_files, 3);
+    assert_eq!(pull.author, Some(Login("mintswarm-dev-bee[bot]".into())));
+    assert_eq!(pull.body, "Closes #180.");
+    assert_eq!(pull.created_at, "2026-11-24T08:00:00Z");
+    assert_eq!(pull.merged_at, None);
+    assert_eq!(pull.merged_by, None);
     let requests = responder.requests();
     assert_eq!(paths(&requests), [PULL_PATH]);
     assert_gets_with_the_token(&requests);
@@ -150,6 +155,7 @@ async fn reviews_carry_state_commit_and_bot_author() {
         reviews[0].submitted_at.as_deref(),
         Some("2026-11-25T10:00:00Z")
     );
+    assert_eq!(reviews[0].body, "Looks right.");
     assert_eq!(
         reviews[0].url,
         "https://github.com/acme/widgets/pull/400#pullrequestreview-77"
@@ -258,14 +264,20 @@ async fn review_threads_are_read_across_graphql_pages() {
             ReviewThread {
                 id: "PRRT_kwDOAbCdEs5AAAAB".into(),
                 resolved: true,
+                first_author: None,
+                first_body: None,
             },
             ReviewThread {
                 id: "PRRT_kwDOAbCdEs5AAAAC".into(),
                 resolved: false,
+                first_author: None,
+                first_body: None,
             },
             ReviewThread {
                 id: "PRRT_kwDOAbCdEs5AAAAD".into(),
                 resolved: true,
+                first_author: None,
+                first_body: None,
             },
         ]
     );
@@ -292,6 +304,81 @@ async fn review_threads_are_read_across_graphql_pages() {
         bodies[1]["variables"]["after"],
         "Y3Vyc29yOnYyOpK0MjAyNi0xMS0yNVQxMDowNTowMFo"
     );
+}
+
+#[tokio::test]
+async fn a_thread_carries_its_first_comments_author_and_body() {
+    let responder = Responder::start().await;
+    let page = serde_json::json!({ "data": { "repository": { "pullRequest": { "reviewThreads": {
+        "nodes": [
+            { "id": "PRRT_app", "isResolved": false, "comments": { "nodes": [
+                { "body": "**F1 · major** (round 2)", "author": { "login": "mintswarm-dev-bee" } },
+            ] } },
+            { "id": "PRRT_ghost", "isResolved": true, "comments": { "nodes": [
+                { "body": "Gone.", "author": null },
+            ] } },
+            { "id": "PRRT_empty", "isResolved": false, "comments": { "nodes": [] } },
+        ],
+        "pageInfo": { "hasNextPage": false, "endCursor": null },
+    } } } } });
+    responder.reply(200, page.to_string());
+    let threads = client(&responder)
+        .read_review_threads(&token(), PR)
+        .await
+        .unwrap();
+    assert_eq!(
+        threads,
+        [
+            ReviewThread {
+                id: "PRRT_app".into(),
+                resolved: false,
+                // GraphQL gives an App's login without the `[bot]` suffix.
+                first_author: Some(Login("mintswarm-dev-bee".into())),
+                first_body: Some("**F1 · major** (round 2)".into()),
+            },
+            ReviewThread {
+                id: "PRRT_ghost".into(),
+                resolved: true,
+                first_author: None,
+                first_body: Some("Gone.".into()),
+            },
+            ReviewThread {
+                id: "PRRT_empty".into(),
+                resolved: false,
+                first_author: None,
+                first_body: None,
+            },
+        ]
+    );
+    let body: Value = serde_json::from_str(&responder.requests()[0].body).unwrap();
+    assert!(
+        body["query"]
+            .as_str()
+            .unwrap()
+            .contains("comments(first: 1) { nodes { body author { login } } }")
+    );
+}
+
+#[tokio::test]
+async fn a_merged_pull_carries_when_and_by_whom() {
+    let responder = Responder::start().await;
+    let mut pull: Value = serde_json::from_str(&recorded("pull")).unwrap();
+    pull["merged"] = Value::Bool(true);
+    pull["merged_at"] = "2026-11-26T09:00:00Z".into();
+    pull["merged_by"] = serde_json::json!({ "login": "mintswarm-dev-keeper[bot]", "type": "Bot" });
+    pull["user"] = Value::Null;
+    pull["body"] = Value::Null;
+    responder.reply(200, pull.to_string());
+    let pull = client(&responder).read_pull(&token(), PR).await.unwrap();
+    assert!(pull.merged);
+    assert_eq!(pull.merged_at.as_deref(), Some("2026-11-26T09:00:00Z"));
+    assert_eq!(
+        pull.merged_by,
+        Some(Login("mintswarm-dev-keeper[bot]".into()))
+    );
+    // A deleted opener has no login, and a null body reads as empty.
+    assert_eq!(pull.author, None);
+    assert_eq!(pull.body, "");
 }
 
 #[tokio::test]
@@ -786,6 +873,38 @@ async fn a_diff_reads_each_files_patch() {
         [format!(
             "/repos/acme/widgets/compare/feature%2Fgears...{HEAD}"
         )]
+    );
+    assert_gets_with_the_token(&requests);
+}
+
+#[tokio::test]
+async fn a_comment_is_read_by_its_id_and_a_missing_one_is_none() {
+    let responder = Responder::start().await;
+    let comment = serde_json::json!({
+        "id": 9001,
+        "html_url": "https://github.com/acme/widgets/issues/7#issuecomment-9001",
+        "user": { "login": "mintswarm-dev-keeper[bot]", "type": "Bot" },
+        "body": "<!-- mintswarm: plan approved -->",
+        "created_at": "2026-11-24T07:00:00Z",
+        "updated_at": "2026-11-24T07:00:00Z",
+    });
+    responder.reply(200, comment.to_string());
+    responder.reply(404, r#"{"message": "Not Found"}"#);
+    let reads = client(&responder);
+    let found = reads.read_issue_comment(&token(), 9001).await.unwrap();
+    let found = found.expect("the comment");
+    assert_eq!(found.id, 9001);
+    assert_eq!(found.author, Login("mintswarm-dev-keeper[bot]".into()));
+    assert!(found.author_is_bot);
+    assert_eq!(found.created_at, "2026-11-24T07:00:00Z");
+    assert_eq!(reads.read_issue_comment(&token(), 9002).await, Ok(None));
+    let requests = responder.requests();
+    assert_eq!(
+        paths(&requests),
+        [
+            "/repos/acme/widgets/issues/comments/9001",
+            "/repos/acme/widgets/issues/comments/9002",
+        ]
     );
     assert_gets_with_the_token(&requests);
 }

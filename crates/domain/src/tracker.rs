@@ -542,6 +542,9 @@ pub struct Review {
     /// Whether the author is a bot: a `Bot` account, or a login ending in `[bot]`.
     #[serde(default)]
     pub author_is_bot: bool,
+    /// The review's body; empty when it has none.
+    #[serde(default)]
+    pub body: String,
 }
 
 /// A comment on a pull request's diff, part of a review.
@@ -567,6 +570,14 @@ pub struct ReviewThread {
     /// The host's id of the thread.
     pub id: String,
     pub resolved: bool,
+    /// The login of the author of the thread's first comment, as the host's thread read names
+    /// it: GitHub's GraphQL gives an App's login without the `[bot]` suffix. `None` when the
+    /// thread has no comment or its author was deleted.
+    #[serde(default)]
+    pub first_author: Option<Login>,
+    /// The body of the thread's first comment; `None` when it has no comment.
+    #[serde(default)]
+    pub first_body: Option<String>,
 }
 
 /// The people and teams a pull request's review is requested from and not yet given by.
@@ -656,6 +667,17 @@ pub struct PullDetail {
     pub merge_commit: Option<RevId>,
     /// How many files it changes, as the host counts them.
     pub changed_files: u64,
+    /// The login that opened it; `None` when the account was deleted.
+    pub author: Option<Login>,
+    /// Its body; empty when it has none.
+    pub body: String,
+    /// When it was opened, as the host stamps it (`YYYY-MM-DDTHH:MM:SSZ` on GitHub); empty
+    /// when the read gives none.
+    pub created_at: String,
+    /// When it was merged; `None` unless it was.
+    pub merged_at: Option<String>,
+    /// The login that merged it; `None` unless it was merged.
+    pub merged_by: Option<Login>,
 }
 
 /// A pull request merged, with its merge commit.
@@ -833,6 +855,49 @@ pub trait Merges: TrackerBase {
     /// Whether a merge that failed with `error` may have landed all the same, so the caller
     /// must read the pull request back to learn whether it merged.
     fn may_have_landed(error: &Self::Error) -> bool;
+}
+
+/// Reading one issue or pull request comment by its id.
+///
+/// It is not part of [`Tracker`]: only the plane reads a comment it was pointed at, so a
+/// [`Tracker`] bound alone does not give it.
+///
+/// ```compile_fail
+/// use mintswarm_domain::tracker::{CommentReads, Tracker};
+///
+/// fn comment<T: Tracker>(tracker: &T) {
+///     let _ = tracker.read_comment(1);
+/// }
+/// ```
+pub trait CommentReads: TrackerBase {
+    /// The issue or pull request comment `id` of the repository; `None` when there is no such
+    /// comment.
+    fn read_comment(
+        &self,
+        id: u64,
+    ) -> impl Future<Output = Result<Option<Comment>, Self::Error>> + Send;
+}
+
+/// Answering and resolving a pull request's review threads.
+///
+/// It is not part of [`Tracker`], and the runner never implements it: only the plane resolves
+/// a thread, so a [`Tracker`] bound alone does not give it.
+///
+/// ```compile_fail
+/// use mintswarm_domain::tracker::{ThreadWrites, Tracker};
+///
+/// fn resolve<T: Tracker>(tracker: &T) {
+///     let _ = tracker.reply_and_resolve("PRRT_1".to_owned(), "Fixed.".to_owned());
+/// }
+/// ```
+pub trait ThreadWrites: TrackerBase {
+    /// Replies `body` in the review thread `thread_id` (the host's id, as
+    /// [`ReviewThread::id`]), then resolves it.
+    fn reply_and_resolve(
+        &self,
+        thread_id: String,
+        body: String,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
 /// The code host. It declares no merge: the runner never merges.

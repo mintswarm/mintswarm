@@ -4,7 +4,8 @@
 #   review once (skipped when a review already names the round), posts its PATH:LINE findings
 #   inline, and keeps the round. Pass --no-address for the last round before landing. Before
 #   publishing, lays the review and its result record out under inputs/artefacts with tool
-#   job-inputs, for the next address round.
+#   job-inputs, for the next address round. The review artefact's binding line is appended to the
+#   job's .mintswarm/job/review-bindings, so the keeper's land operation reads the round by number.
 # Refuses round-mismatch unless outputs/review.md is that round; no-result-record without
 #   outputs/review.result.json; no-job-dir; pr-not-found.
 set -euo pipefail
@@ -37,6 +38,7 @@ msw_fetch
 binding="$(msw_publish "$issue" "$job/outputs/review.result.json")" ||
     msw_fail "the review artefact was not published"
 url="$(msw_binding_url "$binding")" || msw_fail "the publish helper printed no binding: $binding"
+printf '%s\n' "$binding" >>"$job/review-bindings"
 echo "artefact $binding"
 posted="$(msw_gh api --paginate "repos/{owner}/{repo}/pulls/$pr/reviews?per_page=100" \
     --jq ".[] | select(.body | contains(\"Review round $round\")) | .id" | wc -l | tr -d ' ')"

@@ -287,6 +287,11 @@ fn pull() -> PullDetail {
         merged: false,
         merge_commit: None,
         changed_files: 2,
+        author: None,
+        body: String::new(),
+        created_at: "2026-01-01T00:00:00Z".to_owned(),
+        merged_at: None,
+        merged_by: None,
     }
 }
 

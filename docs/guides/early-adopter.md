@@ -21,7 +21,7 @@ The release [`v0.1.0-rc.1`](https://github.com/mintswarm/mintswarm/releases/tag/
 | Asset | Holds |
 | --- | --- |
 | `mintswarm-runner-<target>.tar.xz` | `mintswarm-runner`, with `msw-vcs` and `msw-tracker` beside it |
-| `mintswarm-server-<target>.tar.xz` | `mintswarm-server`: token minting, keeper comments and `serve`, the webhook receiver |
+| `mintswarm-server-<target>.tar.xz` | `mintswarm-server`: token minting, keeper comments, `tool land`, which lands a PR as the keeper, and `serve`, the webhook receiver |
 | `mintswarm-glossary-<target>.tar.xz` | `mintswarm-glossary`, the glossary checker |
 | `mintswarm-tenets-<target>.tar.xz` | `mintswarm-tenets`, the tenet pack checker |
 | `mintswarm-tooling.tar.xz` | the session tooling: `tree/`, the files to copy into your repository, with `LICENSE.md` and the model pins `bge-small-en-v1.5.tsv` beside it |
@@ -275,9 +275,9 @@ The shell scripts read `MSW_REPO`, `MSW_APP_CONFIG` and `MSW_KEEPER_CONFIG`. `mi
 
 These need the organisation's admin rights, so no script runs them. The "Keeper" and "Setup" sections of the [GitHub README](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/.mintswarm/dogfood/github/README.md#keeper) give the API form of each ruleset.
 
-1. **The work branch's ruleset.** In the repository's settings, Rules, Rulesets, have a ruleset that targets `main` and requires a pull request. Add the keeper to its bypass list, set to "For pull requests only": that is what lets `land.py` merge. Removing it again is the kill switch.
-2. **Pull requests.** Allow squash merging, which `land.py` uses, and turn on automatic deletion of head branches.
-3. **`mintswarm-glossary-branches`.** A ruleset that targets `refs/heads/mintswarm-glossary/**`, with the rules creation, update, deletion and non_fast_forward, and the bee as its only bypass actor, set to "Always". `land.py --glossary` trusts a glossary PR because only the bee can write its branch. Never add the keeper.
+1. **The work branch's ruleset.** In the repository's settings, Rules, Rulesets, have a ruleset that targets `main` and requires a pull request. Add the keeper to its bypass list, set to "For pull requests only": that is what lets the keeper's `mintswarm-server tool land` merge. Removing it again is the kill switch.
+2. **Pull requests.** Allow squash merging, which `mintswarm-server tool land` uses, and turn on automatic deletion of head branches.
+3. **`mintswarm-glossary-branches`.** A ruleset that targets `refs/heads/mintswarm-glossary/**`, with the rules creation, update, deletion and non_fast_forward, and the bee as its only bypass actor, set to "Always". `mintswarm-server tool land --glossary` trusts a glossary PR because only the bee can write its branch. Never add the keeper.
 4. **The `mintswarm/**` ruleset.** A ruleset that targets `refs/heads/mintswarm/**` in the same way, with the bee as its only bypass actor, so that only the bee writes factory branches. Never add the keeper: it lands PRs and never writes branches.
 5. **Code owners.** `request-review.py` and `assign-approvers.py` choose reviewers from CODEOWNERS and exit 2 when a changed path has no user code owner. Commit a `.github/CODEOWNERS` that covers every path, such as `* @alice`.
 
@@ -334,7 +334,7 @@ decision_tracker: acme--widgets
 - **Replace `shared`** with the files any component may touch.
 - **Replace each mintswarm value:**
   - `tracker.ingest.trusted.authors`: your maintainers' logins;
-  - `tracker.actions.merge.apps`: your keeper's slug. `land.py` acts only as a keeper whose slug is listed there;
+  - `tracker.actions.merge.apps`: your keeper's slug. `mintswarm-server tool land` acts only as a keeper whose slug is listed there;
   - `pipeline.reviewers`: your default reviewers;
   - `pipeline.non_production`, `pipeline.plan.approval.require_human.paths` and `pipeline.landing.require_human.paths`: globs for your own tests, lockfiles and sensitive paths.
 - **Drop** `contributions` and `tenets`: they are mintswarm's CLA and its own tenet packs.
@@ -508,7 +508,7 @@ Gates are the commands that check a change, run locally by the gates stage and o
 
 Give no `crates` and no `crate_inputs`: those select mintswarm's Rust gates through its Cargo workspace, and the shipped workflow ignores them. Selection is by path alone. `run_all` lists the files whose change runs every gate, such as your build files and lockfiles, and `toolchain` the probe commands whose output keys the local gate result cache, such as `node --version`.
 
-Keep one gate without `paths`, such as `whitespace` above, which runs `git diff --check` against the work branch with the shipped `project-setup.py`. A gate without `paths` runs on every PR, so `gates-matrix` always has a gate to run beside it, which the keeper requires (section 6).
+Keep one gate without `paths`, such as `whitespace` above, which runs `git diff --check` against the work branch with the shipped `project-setup.py`. A gate without `paths` runs on every PR, so every change is checked by at least one gate. The keeper requires only the `gates` aggregate (section 6), which succeeds also when no gate was selected.
 
 ### Glossary
 
@@ -554,13 +554,13 @@ Its one job, `glossary`, runs on every PR. On a PR that is not from a `mintswarm
 
 ### The checks the keeper requires
 
-`land.py` merges only when the PR's head commit has:
+The keeper's land operation, `mintswarm-server tool land`, merges only when the PR's head commit has:
 
-- a `gates-matrix` check run by `github-actions`;
-- at least one gate check run in the same check suite, which is why one gate must have no `paths`;
-- for a glossary PR (`land.py --glossary`), a `glossary` check run by `github-actions`.
+- the CI aggregate check, a `gates` check run by `github-actions`, which succeeds only when every gate CI selected for the change passed; the keeper requires no check per gate and reads no gate selection;
+- every run in the `gates` run's check suite made by `github-actions`;
+- for a glossary PR (`tool land --glossary`), a `glossary` check run by `github-actions`.
 
-Each of these must end in `success`. `land.py` refuses `skipped`, `neutral` and every other conclusion for them, and refuses while any check is pending or failing.
+Each of these must end in `success`, and so must every other check run, check suite and status on the head. It refuses `neutral` and every other conclusion, and refuses while any check is pending or failing. A `skipped` run or suite passes only outside the `gates` run's suite, as GitHub counts a skipped check as passing.
 
 ### The gate setup action
 

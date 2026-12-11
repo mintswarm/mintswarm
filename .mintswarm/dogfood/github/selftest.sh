@@ -34,11 +34,8 @@
 # credential helper; bot-gh.sh; keeper-gh.sh, which always mints the keeper's
 # token and refuses the bee's config; reviewer resolution; assignment and release of
 # approvers; re-classification of a split issue, read from the analysis
-# frontmatter, and the parent check before children are filed; landing a PR as the keeper with land.py, on the keeper's
-# approval steer (a bee one never counts) or, for a glossary PR, a person's or
-# the keeper's plan or design record as its source, run inside a
-# sandbox repository whose config at --base gives merge.apps, and each of its
-# refusals; an App rename that is only a slug edit in the sandbox configs; msw-state.py in field and labels mode (exact bodies, no-op re-runs,
+# frontmatter, and the parent check before children are filed; an App rename
+# that is only a slug edit in the sandbox configs; msw-state.py in field and labels mode (exact bodies, no-op re-runs,
 # unavailable fields, ignored writes, a single label swapped in one PUT, label
 # names in any case) and the issue status it maps to (reset after GitHub moves
 # it, none and status: off leave it alone); field ids resolved by name into the
@@ -48,7 +45,7 @@
 # analysis frontmatter's short_title, written only when the field or label is
 # empty, and the case-keeping fallback and sanitising rule); and the README's
 # msw-state section against tracker.state.options, whose checks run the shared
-# tracker-state.json cases as the Rust loader does; push.sh, land.py,
+# tracker-state.json cases as the Rust loader does; push.sh,
 # assign-approvers.py, common.sh and watch-plan-approvals.py run from a copy of
 # this directory whose project setup names acme/widgets and the work branch
 # develop; and a grep that no tool, gate or product source names master or
@@ -77,7 +74,7 @@
 # listening line appears, and a run in which the listener was gone first is
 # repeated, at most 3 attempts.
 #
-# The facts land.py and watch-plan-approvals.py record go through the seam
+# The facts watch-plan-approvals.py records go through the seam
 # (../README.md, "Running a ported tool"): MSW_RUST_BIN is a fake runner that
 # logs each call as a JSON line, its argv and whether MSW_TOKEN was set, and can
 # be made to fail its Nth call, and MINTSWARM_JOURNAL a sandbox directory. With
@@ -477,38 +474,18 @@ cat > "$stubs/gh" <<'EOF'
 # Issues, their assignees, events, type and comments are kept in issues.json in
 # the stub state: {"<n>": {"assignees": [...], "events": [...], "unassignable":
 # [...], "type": "<name>" or null, "comments": [...], "untypeable": bool,
-# "comment_failures": n, "comment_reads": [[...], ...], "user": {"login": ...,
+# "comment_failures": n, "user": {"login": ...,
 # "type": ...} or null, "parent": <n>}}; the issue GET carries its "user", and
 # issues/<n>/parent serves the parent's number and user, or answers HTTP 404
 # when the issue has no "parent"; a PATCH of the issue
 # sets its type unless it is untypeable; a comment POST fails while
-# comment_failures is above 0, counting it down; a GET of the comments serves
-# one list of comment_reads per read, the last repeating, when it is set,
-# counted in comments-reads.json; a PR's reviews and inline review comments,
-# served for pulls/<n>/reviews and pulls/<n>/comments, in reviews.json and
-# review-comments.json: {"<n>": [...]} or {"<n>": {"reads": [[...], ...]}},
-# one list per read, the last repeating, counted in reviews-reads.json and
-# review-comments-reads.json. A collaborator's permission,
+# comment_failures is above 0, counting it down; a PR's reviews and inline
+# review comments, served for pulls/<n>/reviews and pulls/<n>/comments, in
+# reviews.json and review-comments.json: {"<n>": [...]}. A collaborator's permission,
 # collaborators/<login>/permission, comes from permissions.json,
 # {"<login, lower case>": "<role_name>"}, write when the login is not there,
 # and HTTP 404 for the role "404"; role_name is the role and permission is
 # admin, write, read or none, as GitHub maps the role.
-# For land.py: pulls/<n> from pulls.json, {"<n>": [read 1, read 2, ...]}, the
-# last read repeating, counted in pulls-reads.json; check runs, check suites
-# and statuses per commit in commits.json, {"<sha>": {"check_runs": [...],
-# "check_suites": [...], "statuses": [...], "status_total": n}} or
-# {"<sha>": {"reads": [{...}, ...]}}, one per read of each of check-runs,
-# check-suites and status, the last repeating, counted per "<sha>/<kind>" in
-# commits-reads.json, check runs and suites two to a page; review threads for
-# "api graphql" with no body on stdin in threads.json,
-# {"<n>": [isResolved, ...]} or {"<n>": {"reads": [[isResolved, ...], ...]}},
-# one list per read of the first page, the last repeating, counted in
-# threads-reads.json, two to a page with the index as cursor; and PUT
-# pulls/<n>/merge, recorded in merges.json and answered 405 while merges.json
-# has "merge_refused": true, after which pulls/<n> answers merged, by
-# mintswarm-dev-keeper[bot]. For land.py --glossary: pulls/<n>/files from
-# pull-files.json, {"<n>": [...]}, and issues/comments/<id> from
-# issue-comments.json, {"<id>": {...}}, HTTP 404 for an id not there.
 # For msw-state.py an issue also keeps "fields" (its issue-field values, served
 # and POSTed at issues/<n>/issue-field-values; a POST replaces the value of each
 # field id given, named as the organisation's field table names it, unless
@@ -554,96 +531,7 @@ if argv[:1] == ["api"] and any(re.fullmatch(r"repos/[^/]+/[^/]+/pulls/\d+/(revie
     name = "reviews" if kind == "reviews" else "review-comments"
     store = os.path.join(STATE, name + ".json")
     reviews = (json.load(open(store)) if os.path.exists(store) else {}).get(n, [])
-    if isinstance(reviews, dict):
-        reads_path = os.path.join(STATE, name + "-reads.json")
-        reads = json.load(open(reads_path)) if os.path.exists(reads_path) else {}
-        seen = reads.get(n, 0)
-        reads[n] = seen + 1
-        json.dump(reads, open(reads_path, "w"))
-        reviews = reviews["reads"][min(seen, len(reviews["reads"]) - 1)]
     print(json.dumps([reviews] if "--slurp" in argv else reviews))
-elif argv[:2] == ["api", "graphql"] and not data:
-    store = os.path.join(STATE, "threads.json")
-    n = (opt(argv, "-F") or "number=0").split("=", 1)[1]
-    after = [a.split("=", 1)[1] for i, a in enumerate(argv) if argv[i - 1] == "-f" and a.startswith("after=")]
-    start = int(after[0]) if after else 0
-    threads = (json.load(open(store)) if os.path.exists(store) else {}).get(n)
-    if isinstance(threads, dict):
-        reads_path = os.path.join(STATE, "threads-reads.json")
-        reads = json.load(open(reads_path)) if os.path.exists(reads_path) else {}
-        seen = reads.get(n, 0) - (0 if start == 0 else 1)
-        if start == 0:
-            reads[n] = seen + 1
-            json.dump(reads, open(reads_path, "w"))
-        threads = threads["reads"][min(seen, len(threads["reads"]) - 1)]
-    if threads is None:
-        print(json.dumps({"data": {"repository": {"pullRequest": None}}}))
-        sys.exit(0)
-    page = threads[start:start + 2]
-    more = start + 2 < len(threads)
-    print(json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": {
-        "nodes": [{"isResolved": r} for r in page],
-        "pageInfo": {"hasNextPage": more, "endCursor": str(start + 2) if more else None}}}}}}))
-elif argv[:1] == ["api"] and any(re.fullmatch(r"repos/[^/]+/[^/]+/pulls/\d+/files", a) for a in argv):
-    n = re.search(r"/pulls/(\d+)/files", next(a for a in argv if a.startswith("repos/"))).group(1)
-    store = os.path.join(STATE, "pull-files.json")
-    files = (json.load(open(store)) if os.path.exists(store) else {}).get(n, [])
-    print(json.dumps([files] if "--slurp" in argv else files))
-elif argv[:1] == ["api"] and any(re.fullmatch(r"repos/[^/]+/[^/]+/issues/comments/\d+", a) for a in argv):
-    cid = re.search(r"/issues/comments/(\d+)$", next(a for a in argv if a.startswith("repos/"))).group(1)
-    store = os.path.join(STATE, "issue-comments.json")
-    comments = json.load(open(store)) if os.path.exists(store) else {}
-    if cid not in comments:
-        print("gh: Not Found (HTTP 404)", file=sys.stderr)
-        sys.exit(1)
-    print(json.dumps(comments[cid]))
-elif argv[:1] == ["api"] and any(re.fullmatch(r"repos/[^/]+/[^/]+/pulls/\d+/merge", a) for a in argv):
-    store = os.path.join(STATE, "merges.json")
-    merges = json.load(open(store)) if os.path.exists(store) else {}
-    n = re.search(r"/pulls/(\d+)/", next(a for a in argv if a.startswith("repos/"))).group(1)
-    merges.setdefault("calls", []).append({"pr": n, "method": opt(argv, "--method"), "body": json.loads(data or "null")})
-    if merges.get("merge_refused"):
-        json.dump(merges, open(store, "w"))
-        print("gh: Repository rule violations found (HTTP 405)", file=sys.stderr)
-        sys.exit(1)
-    merges.setdefault("merged", []).append(n)
-    json.dump(merges, open(store, "w"))
-    print(json.dumps({"sha": "f" * 40, "merged": True, "message": "Pull Request successfully merged"}))
-elif argv[:1] == ["api"] and any(re.fullmatch(r"repos/[^/]+/[^/]+/pulls/\d+", a) for a in argv):
-    n = re.search(r"/pulls/(\d+)$", next(a for a in argv if a.startswith("repos/"))).group(1)
-    reads_path = os.path.join(STATE, "pulls-reads.json")
-    reads = json.load(open(reads_path)) if os.path.exists(reads_path) else {}
-    seen = reads.get(n, 0)
-    reads[n] = seen + 1
-    json.dump(reads, open(reads_path, "w"))
-    versions = json.load(open(os.path.join(STATE, "pulls.json")))[n]
-    pr = dict(versions[min(seen, len(versions) - 1)])
-    merges_path = os.path.join(STATE, "merges.json")
-    if os.path.exists(merges_path) and n in json.load(open(merges_path)).get("merged", []):
-        pr.update({"state": "closed", "merged": True, "merge_commit_sha": "f" * 40, "merged_at": "2026-11-23T12:30:00Z",
-                   "merged_by": {"login": "mintswarm-dev-keeper[bot]"}})
-    print(json.dumps(pr))
-elif argv[:1] == ["api"] and any(re.fullmatch(r"repos/[^/]+/[^/]+/commits/[0-9a-f]+/(check-runs|check-suites|status)(\?.*)?", a) for a in argv):
-    sha, kind = re.search(r"/commits/([0-9a-f]+)/(check-runs|check-suites|status)", next(a for a in argv if a.startswith("repos/"))).groups()
-    store = os.path.join(STATE, "commits.json")
-    commit = (json.load(open(store)) if os.path.exists(store) else {}).get(sha, {})
-    if "reads" in commit:
-        reads_path = os.path.join(STATE, "commits-reads.json")
-        reads = json.load(open(reads_path)) if os.path.exists(reads_path) else {}
-        seen = reads.get(sha + "/" + kind, 0)
-        reads[sha + "/" + kind] = seen + 1
-        json.dump(reads, open(reads_path, "w"))
-        commit = commit["reads"][min(seen, len(commit["reads"]) - 1)]
-    if kind == "status":
-        statuses = commit.get("statuses", [])
-        print(json.dumps({"state": "success", "total_count": commit.get("status_total", len(statuses)),
-                          "statuses": statuses}))
-    else:
-        key = kind.replace("-", "_")
-        items = commit.get(key, [])
-        pages = [{"total_count": len(items), key: items[i:i + 2]} for i in range(0, len(items), 2)]
-        pages = pages or [{"total_count": 0, key: []}]
-        print(json.dumps(pages if "--slurp" in argv else pages[0]))
 elif argv[:1] == ["api"] and any(a.endswith("/requested_reviewers") for a in argv):
     reviewers = json.loads(data)["reviewers"]
     print(json.dumps({"number": 7, "requested_reviewers": [{"login": r} for r in reviewers]}))
@@ -769,13 +657,6 @@ elif argv[:1] == ["api"] and any(re.fullmatch(r"repos/[^/]+/[^/]+/issues/\d+(/as
         out = comment
     elif tail == "/comments":
         comments = item["comments"]
-        if "comment_reads" in item:
-            reads_path = os.path.join(STATE, "comments-reads.json")
-            reads = json.load(open(reads_path)) if os.path.exists(reads_path) else {}
-            seen = reads.get(n, 0)
-            reads[n] = seen + 1
-            json.dump(reads, open(reads_path, "w"))
-            comments = item["comment_reads"][min(seen, len(item["comment_reads"]) - 1)]
         out = [comments] if "--slurp" in argv else comments
     elif tail == "/events":
         out = [item["events"]] if "--slurp" in argv else item["events"]
@@ -3352,7 +3233,7 @@ check "reclassify.py runs no subcommand: check-parent exits 2" exits_2 rc check-
 
 # --- the fact seam ------------------------------------------------------------
 
-# Every fact call of land.py and the watcher goes to this fake runner, which logs it to $fact_log. In
+# Every fact call of the watcher goes to this fake runner, which logs it to $fact_log. In
 # MSW_IMPL=rust, a call made with MSW_FAKE_FACT_REAL set and needing no tracker read goes on to it.
 fact_log="$sandbox/fact-calls.jsonl"
 fact_journal="$sandbox/fact-journal"
@@ -3398,580 +3279,6 @@ seed_confidence() {
       attributes: {"mintswarm.provenance": "live", "mintswarm.provenance.source": "session", "mintswarm.judge": $judge,
         "mintswarm.confidence.value": 0.82, "mintswarm.confidence.band": "likely-safe", "mintswarm.confidence.threshold": 0.75}}')"
 }
-
-# --- land.py -----------------------------------------------------------------
-
-L="$here/land.py"
-check "land.py compiles" \
-  python3 -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' \
-  "$L" "$sandbox/land.pyc"
-sha_of() { printf '%040x' "$1"; }
-OTHER_SHA="$(sha_of 4095)"
-for f in pulls commits threads issues merges reviews review-comments; do
-  [ -f "$MSW_STUB_STATE/$f.json" ] || printf '{}\n' > "$MSW_STUB_STATE/$f.json"
-done
-stub_update() {  # stub_update FILE JQ ARGS...: rewrite FILE.json in the gh stub's state with JQ
-  local f="$MSW_STUB_STATE/$1.json" filter="$2"; shift 2
-  jq "$@" "$filter" "$f" > "$f.new" && mv "$f.new" "$f"
-}
-fixture() {  # fixture N [PULL_JQ [COMMIT_JQ [THREADS_JSON [COMMENTS_JQ]]]]: PR N, ready to land at $(sha_of N)
-  local n="$1" sha
-  sha="$(sha_of "$1")"
-  stub_update pulls ".[\$n] = ([{number: (\$n | tonumber), title: \"feat(agents): land \(\$n)\", state: \"open\",
-      draft: false, base: {ref: \"master\"}, labels: [{name: \"mintswarm\"}],
-      head: {ref: \"mintswarm/\(\$n)-land\", sha: \$sha, repo: {full_name: \"mintswarm/mintswarm\"}},
-      mergeable: true, mergeable_state: \"blocked\", merged: false}] | ${2:-.})" --arg n "$n" --arg sha "$sha"
-  stub_update commits ".[\$sha] = ({check_runs: ([\"gates-matrix\", \"gates (ubuntu)\", \"gates (macos)\"]
-        | map({name: ., status: \"completed\", conclusion: \"success\", app: {slug: \"github-actions\"}, check_suite: {id: 7}})),
-      check_suites: [
-        {id: 7, app: {slug: \"github-actions\"}, status: \"completed\", conclusion: \"success\", latest_check_runs_count: 3},
-        {id: 8, app: {slug: \"some-app\"}, status: \"queued\", conclusion: null, latest_check_runs_count: 0},
-        {id: 9, app: {slug: \"github-actions\"}, status: \"completed\", conclusion: \"skipped\", latest_check_runs_count: 0}],
-      statuses: [{context: \"ci/legacy\", state: \"success\"}]} | ${3:-.})" --arg sha "$sha"
-  stub_update threads '.[$n] = $t' --arg n "$n" --argjson t "${4:-[true, true, true]}"
-  stub_update issues ".[\$n] = {assignees: [], events: [], unassignable: [], type: null,
-      comments: ([{id: 500, created_at: \"2026-11-23T12:00:00Z\", user: {login: \"mintswarm-dev-keeper[bot]\"}, html_url: \"https://github.com/x\",
-        body: \"<!-- mintswarm: steer -->\n<!-- mintswarm: steer approval -->\nApproved head: \(\$sha)\nTime: 2026-11-23T12:00:00Z\n\nThe maintainer approved this PR in the session:\n\n> I approve PR #\(\$n)\n\"}] | ${5:-.})}" \
-    --arg n "$n" --arg sha "$sha"
-}
-# land.py reads merge.apps from the repository it runs in: every run is inside this sandbox repository,
-# with --base one of its commits, so no case reads the real checkout's config.
-land_repo="$sandbox/land-repo"
-git init -q -b master "$land_repo"
-git -C "$land_repo" config user.name Maintainer
-git -C "$land_repo" config user.email maintainer@example.com
-land_config() {  # land_config YAML: commit YAML as the land repository's .mintswarm/config.yaml; prints the commit
-  mkdir -p "$land_repo/.mintswarm"
-  printf '%s\n' "$1" > "$land_repo/.mintswarm/config.yaml"
-  git -C "$land_repo" add .mintswarm/config.yaml
-  git -C "$land_repo" commit -q -m config
-  git -C "$land_repo" rev-parse HEAD
-}
-land_apps() { land_config "tracker: {actions: {merge: {people: none, apps: $1}}}"; }  # land_apps APPS: a config with merge.apps APPS
-land_base="$(land_apps '[mintswarm-dev-keeper]')"
-land_at="$land_base"
-land() {  # land N ARGS...: land.py N ARGS --base $land_at, with --issue N unless ARGS name --issue or --glossary
-  local arg issue=(--issue "$1")
-  for arg in "$@"; do case "$arg" in --issue|--glossary) issue=() ;; esac; done
-  ( cd "$land_repo" && env MSW_LAND_RETRY_DELAY=0 "$L" "$@" ${issue[@]+"${issue[@]}"} --base "$land_at" )
-}
-at_base() { local base="$1"; shift; ( land_at="$base"; "$@" ); }  # at_base REV COMMAND...: COMMAND with land.py's --base REV
-merge_calls() { jq --arg n "$1" '[.calls // [] | .[] | select(.pr == $n)] | length' "$MSW_STUB_STATE/merges.json"; }
-mints() { jq -r 'select(.cmd == "curl") | .argv | select(index("https://api.github.com/app/installations/4242/access_tokens")) | "x"' "$argv_log" | wc -l | tr -d ' '; }
-refused_land() {  # refused_land TEXT N [ARGS...]: land.py N --sha $(sha_of N) exits 1 saying TEXT, with no merge call for N
-  local text="$1" n="$2" rc=0; shift 2
-  land "$n" --sha "$(sha_of "$n")" "$@" >"$sandbox/land.out" 2>&1 || rc=$?
-  cat "$sandbox/land.out"
-  eq "$rc" 1 || return 1
-  grep -qF -- "$text" "$sandbox/land.out" || { echo "no line: $text"; return 1; }
-  eq "$(merge_calls "$n")" 0
-}
-
-# A PR that passes every check is merged as the keeper, at the approved head.
-fixture 90
-land_argv_start="$(wc -l < "$argv_log" | tr -d ' ')"
-land_gh_start="$(gh_calls)"
-land_mints_before="$(mints)"
-land_merged() {
-  MSW_TOKEN="$DUMMY" land 90 --sha "$(sha_of 90)" > "$sandbox/land90.out" 2>&1 || { cat "$sandbox/land90.out"; return 1; }
-  cat "$sandbox/land90.out"
-  grep -qxF "merged #90 at $(sha_of 90)" "$sandbox/land90.out" || return 1
-  grep -qxF "merge_commit_sha: $(printf 'f%.0s' $(seq 40))" "$sandbox/land90.out" || return 1
-  grep -qxF "merged_by: mintswarm-dev-keeper[bot]" "$sandbox/land90.out"
-}
-check "land.py merges a PR that passes every check and prints the merge commit and merged_by" land_merged
-check "with one PUT to pulls/90/merge" eq "$(merge_calls 90)" 1
-check "whose body is squash at the approved sha, titled with the PR title and number" \
-  eq "$(jq -cS '.calls[-1] | [.method, .body]' "$MSW_STUB_STATE/merges.json")" \
-     "$(jq -cnS --arg sha "$(sha_of 90)" '["PUT", {merge_method: "squash", sha: $sha, commit_title: "feat(agents): land 90 (#90)"}]')"
-check "it read pulls/90 three times (settled, again right before the PUT, after it)" \
-  eq "$(jq -r '.["90"]' "$MSW_STUB_STATE/pulls-reads.json")" 3
-check "it asked for the commit's check suites" \
-  sh -c 'jq -e "select(.cmd == \"gh\") | .argv | select(index(\"--paginate\") and index(\"--slurp\")) | .[-1] | select(test(\"commits/$2/check-suites\"))" "$1" >/dev/null' \
-  sh "$argv_log" "$(sha_of 90)"
-
-check "exactly one access token was minted" eq "$(( $(mints) - land_mints_before ))" 1
-land_argv() { tail -n "+$((land_argv_start + 1))" "$argv_log"; }
-check "it asked for contents and pull_requests write, checks, statuses, metadata and issues read" \
-  eq "$(land_argv | jq -r 'select(.cmd == "curl") | .argv | index("-d") as $i | if $i then .[$i + 1] else empty end' | jq -cS .permissions)" \
-     '{"checks":"read","contents":"write","issues":"read","metadata":"read","pull_requests":"write","statuses":"read"}'
-check "it read the keeper's key, and only from the recorded keychain store, with no other security call" \
-  eq "$(land_argv | jq -c 'select(.cmd == "security") | .argv' | sort -u)" \
-     "[\"find-generic-password\",\"-s\",\"mintswarm-dev-keeper-private-key\",\"-a\",\"$CLIENT_ID\",\"-w\"]"
-land_gh_env() { tail -n "+$((land_gh_start + 1))" "$MSW_STUB_STATE/gh-env.log"; }
-check "every gh call ran with the minted keeper token, not the caller's MSW_TOKEN" \
-  eq "$(land_gh_env | jq -r '[.GH_TOKEN == $t, .MSW_TOKEN == null] | @text' --arg t "$MINTED" | sort -u)" "[true,true]"
-check "the token is in no argv" absent "$MINTED" "$argv_log"
-check "and not in land.py's output" absent "$MINTED" "$sandbox/land90.out"
-check "the check runs and review threads were read over more than one page" \
-  sh -c 'jq -e "select(.cmd == \"gh\") | .argv | select(index(\"--paginate\") and index(\"--slurp\")) | .[-1] | select(test(\"check-runs[?]filter=latest\"))" "$1" >/dev/null \
-         && jq -e "select(.cmd == \"gh\") | .argv | select(index(\"after=2\"))" "$1" >/dev/null' sh "$argv_log"
-
-# land.py's facts: pr_merged, and the item root of a Closes #N PR, through the seam with the keeper's token.
-land_fact_merged() {  # land_fact_merged N BODY [RC [FAIL]]: land.py N exits RC (0) for a PR with BODY, the fake failing call FAIL
-  local before rc=0
-  fixture "$1"
-  stub_update pulls '.[$n][0].body = $b' --arg n "$1" --arg b "$2"
-  before="$(fact_calls)"
-  ( export MSW_FAKE_FACT_FAIL="${4:-0}"; MSW_TOKEN="$DUMMY" land "$1" --sha "$(sha_of "$1")" ) > "$sandbox/land-fact.out" 2>&1 || rc=$?
-  cat "$sandbox/land-fact.out"
-  fact_since "$before" > "$sandbox/land-facts.jsonl"
-  eq "$rc" "${3:-0}"
-}
-land_fact_argv() { jq -c ".argv[${2:-0}:]" "$sandbox/land-facts.jsonl" | sed -n "${1}p"; }  # land_fact_argv LINE [FROM]
-check "land.py records pr_merged and the root of a Closes #391 PR" land_fact_merged 391 "$(printf 'Implements it.\n\nCloses #391')"
-check "with two calls through the seam, each with the keeper's token" \
-  eq "$(jq -c '[.argv[4], .token]' "$sandbox/land-facts.jsonl" | tr '\n' ' ')" '["append",true] ["root",true] '
-land_commit="$(git -C "$land_repo" rev-parse "$land_base")"
-check "the append names the issue and the commit of --base" \
-  eq "$(jq -c '.argv[0:11]' "$sandbox/land-facts.jsonl" | head -n 1)" \
-     "$(jq -nc --arg c "$land_commit" '["tool","fact","--worktree",".","append","--repo","mintswarm/mintswarm","--issue","391","--base",$c]')"
-check "and holds a pr_merged by the factory at merged_at" \
-  eq "$(jq -c '.argv[12] | fromjson' "$sandbox/land-facts.jsonl" | head -n 1 | jq -cS .)" \
-     "$(jq -ncS '{kind: "pr_merged", time: 1795437000000000000, attributes: {"mintswarm.provenance": "live",
-        "mintswarm.provenance.source": "tool", "mintswarm.pr.number": 391, "mintswarm.pr.authored_by": "factory"}}')"
-check "the root is merged, landed by the PR, ending at merged_at, for an implementation issue" \
-  eq "$(jq -c '.argv[11:]' "$sandbox/land-facts.jsonl" | sed -n 2p)" \
-     '["--outcome","merged","--landed-by","391","--end","2026-11-23T12:30:00Z","--require-kind","implementation"]'
-check "a Refs #392 PR records pr_merged and no root" land_fact_merged 392 "$(printf 'Part of it.\n\nRefs #392')"
-check "one call only" eq "$(jq -c '.argv[4]' "$sandbox/land-facts.jsonl" | tr '\n' ' ')" '"append" '
-fixture 393
-land_dry_before="$(fact_calls)"
-check "--dry-run records nothing" land 393 --sha "$(sha_of 393)" --dry-run
-check "no fact call in --dry-run" eq "$(fact_calls)" "$land_dry_before"
-check "a failing first call: land.py still makes the second and exits 3" \
-  land_fact_merged 394 "$(printf 'x\n\nCloses #394')" 3 "$(( $(fact_calls) + 1 ))"
-check "both calls were made" eq "$(jq -c '.argv[4]' "$sandbox/land-facts.jsonl" | tr '\n' ' ')" '"append" "root" '
-check "the first failure is reported" grep -qF "land.py: fact not recorded: append" "$sandbox/land-fact.out"
-check "and the merge went through" eq "$(merge_calls 394)" 1
-fixture 395
-land_mismatch_before="$(fact_calls)"
-check "a head that names another issue is refused before any other check, with no merge call" \
-  refused_land "is not mintswarm/396-...: the PR is not for #396" 395 --issue 396
-check "and no fact call" eq "$(fact_calls)" "$land_mismatch_before"
-check "without --issue, outside --glossary, land.py exits 2" \
-  exits_2 sh -c 'cd "$1" && MSW_LAND_RETRY_DELAY=0 "$2" 395 --sha "$3" --base "$4"' sh "$land_repo" "$L" "$(sha_of 395)" "$land_base"
-land_glossary_before="$(fact_calls)"
-
-# --- land.py --glossary ------------------------------------------------------
-[ -f "$MSW_STUB_STATE/pull-files.json" ] || printf '{}\n' > "$MSW_STUB_STATE/pull-files.json"
-# The source's author_association says CONTRIBUTOR, as GitHub shows a member whose organisation
-# membership is private: land.py trusts the author's permission on the repository, not that field.
-printf '%s\n' '{"777": {"id": 777, "user": {"login": "zmij", "type": "User"}, "author_association": "CONTRIBUTOR",
-  "created_at": "2026-11-23T11:00:00Z", "body": "add the term"},
- "778": {"id": 778, "user": {"login": "mintswarm-dev-bee[bot]", "type": "Bot"}, "author_association": "NONE",
-  "created_at": "2026-11-23T11:00:00Z", "body": "relayed"},
- "779": {"id": 779, "user": {"login": "writer", "type": "User"}, "author_association": "MEMBER",
-  "created_at": "2026-11-23T11:00:00Z", "body": "add the term"},
- "780": {"id": 780, "user": {"login": "Keeper-Of-Terms", "type": "User"}, "author_association": "CONTRIBUTOR",
-  "created_at": "2026-11-23T11:00:00Z", "body": "add the term"},
- "781": {"id": 781, "user": {"login": "gone", "type": "User"}, "author_association": "OWNER",
-  "created_at": "2026-11-23T11:00:00Z", "body": "add the term"}}' > "$MSW_STUB_STATE/issue-comments.json"
-printf '%s\n' '{"zmij": "admin", "keeper-of-terms": "maintain", "gone": "404"}' > "$MSW_STUB_STATE/permissions.json"
-# Approval records as the session posts them with mintswarm-server comment (README.md, step 14), and their near misses.
-gl_hex="$(printf '%064d' 0 | tr 0 b)"
-gl_record() {  # gl_record KIND MARKER_KIND DIGEST_KIND: an approval record's body
-  printf '<!-- mintswarm: %s approved -->\n<!-- mintswarm: steer -->\n**%s approved** by `zmij` at `2026-11-23T10:59:00Z`.\n\n- Package: https://github.com/mintswarm/mintswarm/issues/7#issuecomment-700\n%s\n\nApproved in the session.\n' \
-    "$2" "$1" "${3:+- $3 sha256: $gl_hex}"
-}
-gl_comment() {  # gl_comment ID LOGIN BODY [CREATED]: one source comment, as JSON
-  jq -nc --argjson id "$1" --arg login "$2" --arg body "$3" --arg t "${4:-2026-11-23T11:00:00Z}" \
-    '{($id | tostring): {id: $id, user: {login: $login, type: (if ($login | endswith("[bot]")) then "Bot" else "User" end)},
-      author_association: "NONE", created_at: $t, body: $body}}'
-}
-K_BOT="mintswarm-dev-keeper[bot]"
-# The record tool approval-record prints and the plane posts, byte for byte: its binding list and fenced note.
-approval_record="$here/../../../crates/rules/tests/fixtures/approval-record/record.md"
-for c in \
-  "$(gl_comment 790 "$K_BOT" "$(cat "$approval_record")")" \
-  "$(gl_comment 782 "$K_BOT" "$(gl_record Plan plan Plan)")" \
-  "$(gl_comment 783 "$K_BOT" "$(gl_record Design design Design)")" \
-  "$(gl_comment 784 'mintswarm-dev-bee[bot]' "$(gl_record Plan plan Plan)")" \
-  "$(gl_comment 785 "$K_BOT" "$(gl_record Decomposition decomposition Decomposition)")" \
-  "$(gl_comment 786 "$K_BOT" "$(gl_record Plan plan '')")" \
-  "$(gl_comment 787 "$K_BOT" "$(gl_record Plan plan Design)")" \
-  "$(gl_comment 788 "$K_BOT" "$(printf '<!-- mintswarm: steer -->\nThe maintainer approved the plan.\n- Plan sha256: %s\n' "$gl_hex")")" \
-  "$(gl_comment 789 "$K_BOT" "$(gl_record Plan plan Plan)" 2026-11-23T12:30:00Z)"; do
-  jq --argjson c "$c" '. + $c' "$MSW_STUB_STATE/issue-comments.json" > "$sandbox/ic.json" && mv "$sandbox/ic.json" "$MSW_STUB_STATE/issue-comments.json"
-done
-gl_source() { printf 'map(.body |= sub("issuecomment-777"; "issuecomment-%s"))' "$1"; }  # gl_source ID: the PR cites comment ID
-# A glossary PR's commit carries the gates workflow's gates-matrix and its one entry, no gates: glossary PR,
-# with no gate, and the glossary workflow's run in its own suite.
-GLOSSARY_RUNS='.check_runs = ([["gates-matrix", 7], ["no gates: glossary PR", 7], ["glossary", 11]]
-    | map({name: .[0], status: "completed", conclusion: "success", app: {slug: "github-actions"}, check_suite: {id: .[1]}}))
-  | .check_suites[0].latest_check_runs_count = 2
-  | .check_suites += [{id: 11, app: {slug: "github-actions"}, status: "completed", conclusion: "success", latest_check_runs_count: 1}]'
-GLOSSARY_RUN='.check_runs[] | select(.name == "glossary")'
-glossary_fixture() {  # glossary_fixture N [PULL_JQ [FILES_JSON [COMMENTS_JQ [COMMIT_JQ]]]]: glossary PR N, with no approval steer
-  local n="$1"
-  fixture "$n" "map(. + {user: {login: \"mintswarm-dev-bee[bot]\"}, created_at: \"2026-11-23T12:00:00Z\",
-      labels: [{name: \"mintswarm\"}, {name: \"mintswarm:glossary\"}],
-      body: \"<!-- mintswarm: glossary -->\nGlossary changes.\n\nSource: https://github.com/mintswarm/mintswarm/issues/7#issuecomment-777\n\"}
-    | .head.ref = \"mintswarm-glossary/$n\") | ${2:-.}" "$GLOSSARY_RUNS | ${5:-.}" '[]' "${4:-[]}"
-  local files='[{"filename": ".mintswarm/glossary.yaml", "status": "modified"}]'
-  stub_update pull-files '.[$n] = $f' --arg n "$n" --argjson f "${3:-$files}"
-}
-glossary_merged() {  # glossary_merged N: land.py N --glossary merges it
-  local n="$1"
-  land "$n" --sha "$(sha_of "$n")" --glossary > "$sandbox/land$n.out" 2>&1 || { cat "$sandbox/land$n.out"; return 1; }
-  grep -qxF "merged #$n at $(sha_of "$n")" "$sandbox/land$n.out"
-}
-glossary_fixture 170
-check "land.py --glossary merges a glossary PR with no approval steer" glossary_merged 170
-check "with one PUT to pulls/170/merge" eq "$(merge_calls 170)" 1
-glossary_fixture 171
-check "without --glossary the same PR needs an approval steer" \
-  refused_land "no approval steer by mintswarm-dev-keeper[bot] names the head" 171
-glossary_fixture 172 '.' '[{"filename": ".mintswarm/glossary.yaml"}, {"filename": "AGENTS.md"}]'
-check "--glossary refuses a PR that changes a file outside the glossary" \
-  refused_land "the PR changes 'AGENTS.md', which is not a glossary file" 172 --glossary
-glossary_fixture 173 '.' '[{"filename": ".mintswarm/glossary.yaml", "previous_filename": "docs/terms.md"}]'
-check "--glossary refuses a rename from outside the glossary" \
-  refused_land "the PR changes 'docs/terms.md', which is not a glossary file" 173 --glossary
-glossary_fixture 174 'map(.body |= sub("issuecomment-777"; "issuecomment-778"))'
-check "--glossary refuses a source that a bot wrote" \
-  refused_land "the source comment 778 was written by a bot that is not the keeper" 174 --glossary
-glossary_fixture 175 '.' '' '[{id: 600, created_at: "2026-11-23T13:00:00Z", user: {login: "zmij", type: "User"}, body: "wait"}]'
-check "--glossary refuses a PR a person commented on" \
-  refused_land "a steer by zmij is on the PR" 175 --glossary
-glossary_fixture 177 'map(.labels = [{name: "mintswarm"}])'
-check "--glossary lands a PR without the mintswarm:glossary label: the label is decoration" glossary_merged 177
-check "with one PUT to pulls/177/merge" eq "$(merge_calls 177)" 1
-glossary_fixture 178 'map(.head.ref = "mintswarm/glossary-178")'
-check "--glossary refuses a mintswarm/* head" \
-  refused_land "the head branch 'mintswarm/glossary-178' is not a mintswarm-glossary/* branch" 178 --glossary
-glossary_fixture 179
-check "without --glossary a mintswarm-glossary/* head is refused" \
-  refused_land "the head branch 'mintswarm-glossary/179' is not a mintswarm/* branch" 179
-glossary_fixture 180 '.' '' '[]' '.check_runs |= map(select(.name != "glossary")) | .check_suites |= map(select(.id != 11))'
-check "--glossary refuses a PR with no glossary run" \
-  refused_land "no completed, successful glossary check run by github-actions" 180 --glossary
-glossary_fixture 181 '.' '' '[]' "($GLOSSARY_RUN).conclusion = \"failure\" | (.check_suites[] | select(.id == 11)).conclusion = \"failure\""
-check "--glossary refuses a glossary run that failed" \
-  refused_land "the check run glossary concluded failure, not success" 181 --glossary
-check "and says no glossary run succeeded" present "no completed, successful glossary check run" "$sandbox/land.out"
-glossary_fixture 182 '.' '' '[]' "($GLOSSARY_RUN).app.slug = \"impostor\""
-check "--glossary refuses a glossary run by another App" \
-  refused_land "no completed, successful glossary check run by github-actions" 182 --glossary
-glossary_fixture 183 '.' '' '[]' '.check_runs |= map(select(.check_suite.id != 7)) | .check_suites |= map(select(.id != 7))'
-check "--glossary refuses a PR with no gates-matrix run" \
-  refused_land "no gates-matrix check run by github-actions" 183 --glossary
-fixture 184 . '.check_runs += [{name: "glossary", status: "completed", conclusion: "success", app: {slug: "github-actions"}, check_suite: {id: 12}}]
-  | .check_suites += [{id: 12, app: {slug: "github-actions"}, status: "completed", conclusion: "success", latest_check_runs_count: 1}]'
-check "without --glossary a PR carrying the glossary workflow's bailed-out run lands (--dry-run)" land 184 --sha "$(sha_of 184)" --dry-run
-glossary_fixture 185 'map(.body |= sub("issuecomment-777"; "issuecomment-779"))'
-check "--glossary refuses a source by a person with write permission, though a member" \
-  refused_land "the source comment 779 is by 'writer', whose permission on the repository is 'write', not admin or maintain" 185 --glossary
-glossary_fixture 186 'map(.body |= sub("issuecomment-777"; "issuecomment-780"))'
-check "--glossary lands on a source by a person with maintain permission" glossary_merged 186
-check "having read the permission of the comment's login, as it is" \
-  gh_argv_seen '["api","repos/{owner}/{repo}/collaborators/Keeper-Of-Terms/permission"]'
-glossary_fixture 187 'map(.body |= sub("issuecomment-777"; "issuecomment-781"))'
-check "--glossary refuses a source whose author's permission answers 404" \
-  refused_land "the permission of 'gone', who wrote the source comment 781, cannot be read" 187 --glossary
-glossary_fixture 188 "$(gl_source 782)"
-gl_perm_reads() { jq -c 'select(.cmd == "gh") | .argv | select(any(.[]; test("collaborators/mintswarm-dev-keeper")))' "$argv_log" | wc -l | tr -d ' '; }
-check "--glossary lands on the keeper's plan approval record with its digest line" glossary_merged 188
-check "with no permission read for the keeper" eq "$(gl_perm_reads)" 0
-glossary_fixture 189 "$(gl_source 783)"
-check "--glossary lands on the keeper's design approval record with its digest line" glossary_merged 189
-glossary_fixture 190 "$(gl_source 784)"
-check "--glossary refuses the same record posted by the bee" \
-  refused_land "the source comment 784 was written by a bot that is not the keeper" 190 --glossary
-glossary_fixture 191 "$(gl_source 785)"
-check "--glossary refuses the keeper's decomposition approval record" \
-  refused_land "the source comment 785 by mintswarm-dev-keeper[bot] is not a plan or design approval record" 191 --glossary
-glossary_fixture 192 "$(gl_source 786)"
-check "--glossary refuses a keeper plan record without the digest line" \
-  refused_land "the source comment 786 by mintswarm-dev-keeper[bot] is not a plan or design approval record" 192 --glossary
-glossary_fixture 193 "$(gl_source 787)"
-check "--glossary refuses a keeper plan record whose digest line is a design's" \
-  refused_land "the source comment 787 by mintswarm-dev-keeper[bot] is not a plan or design approval record" 193 --glossary
-glossary_fixture 194 "$(gl_source 788)"
-check "--glossary refuses a keeper comment that is not a record" \
-  refused_land "the source comment 788 by mintswarm-dev-keeper[bot] is not a plan or design approval record" 194 --glossary
-glossary_fixture 195 "$(gl_source 789)"
-check "--glossary refuses a keeper record created after the PR" \
-  refused_land "the source comment 789 was not written before the PR" 195 --glossary
-glossary_fixture 196 "$(gl_source 790)"
-check "--glossary lands on the keeper's record as tool approval-record prints it" glossary_merged 196
-check "and none of the keeper sources had a permission read" eq "$(gl_perm_reads)" 0
-rm -f "$MSW_STUB_STATE/permissions.json"
-
-fixture 91
-land_dry() {
-  land 91 --sha "$(sha_of 91)" --dry-run > "$sandbox/land91.out" 2>&1 || { cat "$sandbox/land91.out"; return 1; }
-  grep -qF "passes every check; nothing merged (--dry-run)" "$sandbox/land91.out"
-}
-check "--dry-run passes every check" land_dry
-check "and sends no PUT" eq "$(merge_calls 91)" 0
-fixture 113 '[(.[0] | .mergeable = null), (.[0] | .mergeable = null), .[0]]'
-check "a mergeable that GitHub works out on the third read passes (--dry-run)" land 113 --sha "$(sha_of 113)" --dry-run
-
-# Each refusal merges nothing.
-fixture 92 ".[0].head.sha = \"$OTHER_SHA\""
-check "refused: the head moved since the approval" refused_land "it moved since the approval" 92
-fixture 93 . '.check_runs[1].conclusion = "failure"'
-check "refused: a failing check run" refused_land "the check run gates (ubuntu) concluded failure, not success" 93
-fixture 94 . '.check_runs[2] |= (.status = "in_progress" | .conclusion = null)'
-check "refused: a pending check run" refused_land "the check run gates (macos) is in_progress, not completed" 94
-fixture 95 . '.statuses[0].state = "failure"'
-check "refused: a failing status" refused_land "the status ci/legacy is failure, not success" 95
-fixture 96 . '.statuses[0].state = "pending"'
-check "refused: a pending status" refused_land "the status ci/legacy is pending, not success" 96
-fixture 114 . '.status_total = 101'
-check "refused: more statuses than one page holds" refused_land "more than one page of 100" 114
-fixture 97 . '.check_runs |= map(select(.name != "gates-matrix"))'
-check "refused: no gates-matrix check run" refused_land "no gates-matrix check run by github-actions" 97
-fixture 117 . '.check_runs |= map(select(.name == "gates-matrix")) | .check_suites[0] |= (.status = "in_progress" | .conclusion = null | .latest_check_runs_count = 1)'
-check "refused: only gates-matrix has run, the gate runs not created yet" \
-  refused_land "the check suite 7 of github-actions is in_progress, not completed" 117
-check "which also says the gates have not run" present "has no gate check run yet: the gates have not run" "$sandbox/land.out"
-fixture 118 . '.check_runs |= map(select(.name == "gates-matrix")) | .check_suites[0].latest_check_runs_count = 1'
-check "refused: gates-matrix alone, even in a completed suite" refused_land "has no gate check run yet: the gates have not run" 118
-fixture 119 . '.check_suites[0] |= (.status = "completed" | .conclusion = "failure")'
-check "refused: a check suite that concluded failure" refused_land "the check suite 7 of github-actions concluded failure, not success" 119
-fixture 120 . '.check_suites |= map(select(.id != 7))'
-check "refused: the gates-matrix run's check suite is missing" refused_land "the check suite 7 of gates-matrix is not among the check suites" 120
-fixture 140 . '.check_runs |= map(del(.check_suite)) | .check_runs[1].app.slug = "impostor"'
-check "refused: a gates-matrix run with no check suite" refused_land "the check suite None of gates-matrix is not among" 140
-check "with no gate lookup among runs that have no suite either" absent "in check suite None" "$sandbox/land.out"
-fixture 121 . '.check_suites += [{id: 10, app: {slug: "other-ci"}, status: "in_progress", conclusion: null, latest_check_runs_count: 1}]'
-check "refused: another App's check suite still running" refused_land "the check suite 10 of other-ci is in_progress, not completed" 121
-fixture 122 . '.check_runs[0].app.slug = "impostor"'
-check "refused: a gates-matrix run created by another App" refused_land "no gates-matrix check run by github-actions" 122
-fixture 123 . '.check_runs[1].app.slug = "impostor"'
-check "refused: a gate run in the gates suite created by another App" \
-  refused_land "the check run gates (ubuntu) in check suite 7 is by 'impostor', not github-actions" 123
-fixture 124 . '.check_runs[2].conclusion = "skipped"'
-check "refused: a skipped gate run in the gates workflow's suite" refused_land "the check run gates (macos) concluded skipped, not success" 124
-fixture 125 . '.check_runs[2].conclusion = "neutral"'
-check "refused: a neutral check run" refused_land "the check run gates (macos) concluded neutral, not success" 125
-fixture 410 . '.check_runs += [{name: "host", status: "completed", conclusion: "skipped", app: {slug: "github-actions"}, check_suite: {id: 11}}]
-  | .check_suites += [{id: 11, app: {slug: "github-actions"}, status: "completed", conclusion: "success", latest_check_runs_count: 2}]'
-check "a skipped run outside the gates workflow's suite passes, as GitHub counts it (--dry-run)" land 410 --sha "$(sha_of 410)" --dry-run
-fixture 411 . '.check_suites += [{id: 11, app: {slug: "github-actions"}, status: "completed", conclusion: "skipped", latest_check_runs_count: 1}]'
-check "a skipped check suite other than the gates workflow's passes (--dry-run)" land 411 --sha "$(sha_of 411)" --dry-run
-fixture 412 . '.check_suites |= map(if .id == 7 then .conclusion = "skipped" else . end)'
-check "refused: the gates workflow's suite concluded skipped" refused_land "the check suite 7 of github-actions concluded skipped, not success" 412
-fixture 98 . . '[true, true, false]'
-check "refused: an unresolved review thread, on the second page" refused_land "1 review thread(s) unresolved" 98
-fixture 99 '.[0].mergeable_state = "dirty"'
-check "refused: the PR conflicts" refused_land "the PR conflicts with master" 99
-fixture 100 '.[0].mergeable = null'
-check "refused: mergeable is still null after the retries" refused_land "has not worked out whether the PR is mergeable" 100
-check "after reading pulls/100 six times" eq "$(jq -r '.["100"]' "$MSW_STUB_STATE/pulls-reads.json")" 6
-fixture 101 '.[0].draft = true'
-check "refused: a draft" refused_land "the PR is a draft" 101
-fixture 102 '.[0].state = "closed"'
-check "refused: a closed PR" refused_land "the PR is closed, not open" 102
-fixture 103 '.[0].base.ref = "release"'
-check "refused: a base other than master" refused_land "the PR targets 'release', not master" 103
-fixture 104 '.[0].head.ref = "feat/104-land"'
-check "refused: a head that is not a mintswarm/* branch" refused_land "is not a mintswarm/* branch" 104
-fixture 105 '.[0].head.repo.full_name = "someone/mintswarm"'
-check "refused: a head in a fork" refused_land "the head branch is in 'someone/mintswarm', not mintswarm/mintswarm" 105
-fixture 106 '.[0].labels += [{name: "hold"}]'
-check "refused: the hold label" refused_land "the PR carries the hold label" 106
-fixture 107 . . '[true, true, true]' '[]'
-check "refused: no approval steer" refused_land "no approval steer by mintswarm-dev-keeper[bot] names the head" 107
-fixture 108 . . '[true, true, true]' ".[0].body |= sub(\"Approved head: [0-9a-f]+\"; \"Approved head: $OTHER_SHA\")"
-check "refused: a steer naming another sha" refused_land "no approval steer by mintswarm-dev-keeper[bot] names the head" 108
-fixture 109 . . '[true, true, true]' '.[0].user.login = "zmij"'
-check "refused: a steer by another author" refused_land "no approval steer by mintswarm-dev-keeper[bot] names the head" 109
-fixture 115 . . '[true, true, true]' '.[0].body |= sub("<!-- mintswarm: steer -->"; "<!-- mintswarm: steer --> approved")'
-check "refused: a steer without the exact marker line" refused_land "no approval steer by mintswarm-dev-keeper[bot] names the head" 115
-fixture 126 . . '[true, true, true]' '.[0].body |= sub("<!-- mintswarm: steer approval -->\n"; "")'
-check "refused: a steer without the approval marker line" refused_land "no approval steer by mintswarm-dev-keeper[bot] names the head" 126
-fixture 127 . . '[true, true, true]' '.[0].body |= "Round 2 summary, relaying the stage:\n\n" + . + "\nEnd of the stage output.\n"'
-check "refused: the approval lines embedded in a longer bot comment" refused_land "no approval steer by mintswarm-dev-keeper[bot] names the head" 127
-fixture 128 . . '[true, true, true]' '.[0].body |= sub("Approved head: "; "Time: 2026-11-23T12:00:00Z\nApproved head: ")'
-check "refused: the approved-head line not third" refused_land "no approval steer by mintswarm-dev-keeper[bot] names the head" 128
-fixture 129 . . '[true, true, true]' '. + [{id: 501, created_at: "2026-11-23T12:05:00Z", user: {login: "mintswarm-dev-keeper[bot]"},
-  body: "<!-- mintswarm: steer -->\nThe maintainer asked to wait for the rebase first.\n"}]'
-check "refused: a later steer withdraws the approval" refused_land "a later steer by mintswarm-dev-keeper[bot] withdraws the approval" 129
-fixture 130 . . '[true, true, true]' '[{id: 499, created_at: "2026-11-23T11:00:00Z", user: {login: "mintswarm-dev-keeper[bot]"},
-  body: "<!-- mintswarm: steer -->\nThe maintainer asked for a rebase.\n"}] + . + [{id: 502, created_at: "2026-11-23T12:10:00Z",
-  user: {login: "mintswarm-dev-keeper[bot]"}, body: "Round summary.\n\n<!-- mintswarm: steer -->\n"}]'
-check "refused: a later bot comment with the steer marker on a later line withdraws the approval" \
-  refused_land "a later steer by mintswarm-dev-keeper[bot] withdraws the approval" 130
-fixture 136 . . '[true, true, true]' '. + [{id: 504, created_at: "2026-11-23T12:05:00Z", user: {login: "zmij", type: "User"},
-  body: "wait"}]'
-check "refused: a later comment by a person withdraws the approval" refused_land "a later steer by zmij withdraws the approval" 136
-fixture 137 . . '[true, true, true]' '[{id: 499, created_at: "2026-11-23T11:00:00Z", user: {login: "mintswarm-dev-keeper[bot]"},
-  body: "<!-- mintswarm: steer -->\nThe maintainer asked for a rebase.\n"}] + . + [
-  {id: 505, created_at: "2026-11-23T12:10:00Z", user: {login: "mintswarm-dev-bee[bot]"}, body: "Round summary.\n"},
-  {id: 506, created_at: "2026-11-23T12:11:00Z", user: {login: "github-actions[bot]"}, body: "<!-- mintswarm: steer -->\n"},
-  {id: 507, created_at: "2026-11-23T12:12:00Z", user: {login: "some-app", type: "Bot"}, body: "<!-- mintswarm: steer -->\n"}]'
-check "an approval after an earlier steer, followed by bot comments that are not steers, passes (--dry-run)" \
-  land 137 --sha "$(sha_of 137)" --dry-run
-fixture 138 . . '[true, true, true]' '. + [{id: 508, created_at: "2026-11-23T12:05:00Z", user: {login: "mintswarm-dev-keeper[bot]"},
-  body: "Relayed decision:\n  <!-- mintswarm: steer -->  \nHold this one.\n"}]'
-check "refused: a later steer whose marker line has surrounding whitespace withdraws the approval" \
-  refused_land "a later steer by mintswarm-dev-keeper[bot] withdraws the approval" 138
-fixture 131 . . '[true, true, true]' '[{id: 503, created_at: "2026-11-23T13:00:00Z", user: {login: "mintswarm-dev-keeper[bot]"},
-  body: "<!-- mintswarm: steer -->\nThe maintainer asked to wait.\n"}] + .'
-check "refused: the latest steer by created_at wins, whatever the comment order" \
-  refused_land "a later steer by mintswarm-dev-keeper[bot] withdraws the approval" 131
-fixture 155
-check "an approval steer by the keeper lands (--dry-run)" land 155 --sha "$(sha_of 155)" --dry-run
-fixture 156 . . '[true, true, true]' '.[0].user.login = "mintswarm-dev-bee[bot]"'
-check "refused: an approval steer by the bee does not count" \
-  refused_land "no approval steer by mintswarm-dev-keeper[bot] names the head" 156
-fixture 157 . . '[true, true, true]' '. + [{id: 510, created_at: "2026-11-23T12:05:00Z", user: {login: "mintswarm-dev-bee[bot]"},
-  body: "<!-- mintswarm: steer -->\nThe maintainer asked to wait.\n"}]'
-check "a later bee comment with the steer marker is not a steer and does not withdraw the approval (--dry-run)" \
-  land 157 --sha "$(sha_of 157)" --dry-run
-
-fixture 141
-stub_update reviews '.["141"] = [{id: 9001, user: {login: "zmij", type: "User"}, state: "CHANGES_REQUESTED",
-  submitted_at: "2026-11-23T12:05:00Z", body: "Not like this."}]'
-check "refused: a later review by a person requesting changes withdraws the approval" \
-  refused_land "a later review by zmij (CHANGES_REQUESTED) withdraws the approval" 141
-fixture 142
-stub_update reviews '.["142"] = [{id: 9002, user: {login: "zmij", type: "User"}, state: "COMMENTED",
-  submitted_at: "2026-11-23T12:05:00Z", body: "Hold on."}]'
-check "refused: a later comment-only review by a person withdraws the approval" \
-  refused_land "a later review by zmij (COMMENTED) withdraws the approval" 142
-fixture 143
-stub_update reviews '.["143"] = [
-  {id: 9003, user: {login: "zmij", type: "User"}, state: "APPROVED", submitted_at: "2026-11-23T11:00:00Z", body: ""},
-  {id: 9004, user: {login: "zmij", type: "User"}, state: "PENDING", body: "draft"},
-  {id: 9005, user: {login: "mintswarm-dev-bee[bot]", type: "Bot"}, state: "COMMENTED", submitted_at: "2026-11-23T12:05:00Z",
-    body: "Review round summary."},
-  {id: 9006, user: {login: "copilot[bot]", type: "Bot"}, state: "COMMENTED", submitted_at: "2026-11-23T12:06:00Z",
-    body: "<!-- mintswarm: steer -->"}]'
-check "an earlier review, a pending review and later bot reviews that are not steers pass (--dry-run)" \
-  land 143 --sha "$(sha_of 143)" --dry-run
-fixture 144 . . '[true, true, true]' '[{id: 498, created_at: "2026-11-23T11:00:00Z", updated_at: "2026-11-23T12:05:00Z",
-  user: {login: "zmij", type: "User"}, body: "wait"}] + .'
-check "refused: an earlier comment edited after the approval withdraws it" \
-  refused_land "a steer by zmij edited after the approval withdraws the approval" 144
-fixture 145 . . '[true, true, true]' '[{id: 497, created_at: "2026-11-23T11:00:00Z", updated_at: "2026-11-23T11:30:00Z",
-  user: {login: "zmij", type: "User"}, body: "looks good"}] + .'
-check "an earlier comment edited before the approval passes (--dry-run)" land 145 --sha "$(sha_of 145)" --dry-run
-fixture 147
-stub_update review-comments '.["147"] = [{id: 9101, user: {login: "zmij", type: "User"}, created_at: "2026-11-23T11:00:00Z",
-  updated_at: "2026-11-23T12:05:00Z", body: "Not this way."}]'
-check "refused: an earlier inline review comment edited after the approval withdraws it" \
-  refused_land "an inline review comment by zmij edited after the approval withdraws the approval" 147
-check "having read pulls/147/comments over every page" \
-  sh -c 'jq -e "select(.cmd == \"gh\") | .argv | select(index(\"--paginate\") and index(\"--slurp\")) | .[-1] | select(test(\"pulls/147/comments\"))" "$1" >/dev/null' \
-  sh "$argv_log"
-fixture 148
-stub_update review-comments '.["148"] = [{id: 9102, user: {login: "zmij", type: "User"}, created_at: "2026-11-23T12:05:00Z",
-  updated_at: "2026-11-23T12:05:00Z", body: "One more thing."}]'
-check "refused: a later inline review comment withdraws the approval" \
-  refused_land "a later inline review comment by zmij withdraws the approval" 148
-fixture 149
-stub_update review-comments '.["149"] = [
-  {id: 9103, user: {login: "zmij", type: "User"}, created_at: "2026-11-23T11:00:00Z", updated_at: "2026-11-23T11:30:00Z", body: "nit"},
-  {id: 9104, user: {login: "copilot[bot]", type: "Bot"}, created_at: "2026-11-23T12:05:00Z", updated_at: "2026-11-23T12:06:00Z",
-    body: "<!-- mintswarm: steer -->"}]'
-check "an inline comment edited before the approval and a later bot one that is not a steer pass (--dry-run)" \
-  land 149 --sha "$(sha_of 149)" --dry-run
-
-# Right before the merge, pulls/N and the threads are read again.
-fixture 132 '[.[0], (.[0] | .labels += [{name: "hold"}])]'
-check "refused: the hold label added during the checks" refused_land "the PR carries the hold label" 132
-check "which says the labels changed" present "the PR's labels changed during the checks" "$sandbox/land.out"
-fixture 133 . . '{"reads": [[true, true, true], [true, true, false]]}'
-check "refused: a review thread opened during the checks" refused_land "1 review thread(s) unresolved" 133
-fixture 134 '[.[0], (.[0] | .mergeable_state = "dirty")]'
-check "refused: a conflict that appeared during the checks" refused_land "the PR conflicts with master" 134
-fixture 135 '[.[0], (.[0] | .title = "feat(agents): something else")]'
-check "refused: the title changed during the checks" refused_land "the PR's title changed during the checks" 135
-fixture 139
-stub_update issues '.["139"].comment_reads = [.["139"].comments, (.["139"].comments + [{id: 509, created_at: "2026-11-23T12:05:00Z",
-  user: {login: "zmij", type: "User"}, body: "wait, not yet"}])]'
-check "refused: a steer posted during the checks withdraws the approval" \
-  refused_land "a later steer by zmij withdraws the approval" 139
-check "after reading the comments twice" eq "$(jq -r '.["139"]' "$MSW_STUB_STATE/comments-reads.json")" 2
-fixture 146
-stub_update reviews '.["146"] = {reads: [[], [{id: 9007, user: {login: "zmij", type: "User"}, state: "CHANGES_REQUESTED",
-  submitted_at: "2026-11-23T12:05:00Z", body: "Stop."}]]}'
-check "refused: a review submitted during the checks withdraws the approval" \
-  refused_land "a later review by zmij (CHANGES_REQUESTED) withdraws the approval" 146
-check "after reading the reviews twice" eq "$(jq -r '.["146"]' "$MSW_STUB_STATE/reviews-reads.json")" 2
-fixture 150
-stub_update review-comments '.["150"] = {reads: [[], [{id: 9105, user: {login: "zmij", type: "User"},
-  created_at: "2026-11-23T12:05:00Z", updated_at: "2026-11-23T12:05:00Z", body: "Stop."}]]}'
-check "refused: an inline review comment posted during the checks withdraws the approval" \
-  refused_land "a later inline review comment by zmij withdraws the approval" 150
-check "after reading the inline review comments twice" \
-  eq "$(jq -r '.["150"]' "$MSW_STUB_STATE/review-comments-reads.json")" 2
-fixture 151 . '{reads: [., (.check_runs[1] |= (.status = "in_progress" | .conclusion = null))]}'
-check "refused: a check run re-run during the checks" refused_land "the check run gates (ubuntu) is in_progress, not completed" 151
-check "after reading the check runs twice" \
-  eq "$(jq -r --arg k "$(sha_of 151)/check-runs" '.[$k]' "$MSW_STUB_STATE/commits-reads.json")" 2
-fixture 152 . '{reads: [., (.check_suites[0] |= (.status = "in_progress" | .conclusion = null))]}'
-check "refused: a check suite re-run during the checks" \
-  refused_land "the check suite 7 of github-actions is in_progress, not completed" 152
-fixture 153 . '{reads: [., (.statuses[0].state = "failure")]}'
-check "refused: a status that failed during the checks" refused_land "the status ci/legacy is failure, not success" 153
-check "after reading the statuses twice" \
-  eq "$(jq -r --arg k "$(sha_of 153)/status" '.[$k]' "$MSW_STUB_STATE/commits-reads.json")" 2
-fixture 116 '.[0].mergeable = false | .[0].mergeable_state = "unknown"'
-check "refused: GitHub reports the PR not mergeable" refused_land "GitHub reports the PR not mergeable" 116
-
-check "a refusal says the PR was not merged" present "#116 was not merged" "$sandbox/land.out"
-
-# Only the keeper: a keeper config that is the bee's, or whose slug is not in merge.apps at --base, is
-# refused before anything is minted.
-with_cfg() { local cfg="$1"; shift; ( export MSW_KEEPER_CONFIG="$cfg"; "$@" ); }
-with_bee() { local cfg="$1"; shift; ( export MSW_APP_CONFIG="$cfg"; "$@" ); }
-fixture 110
-mints_before="$(mints)"
-check "refused: a keeper config that is the bee's config file" \
-  with_cfg "$MSW_APP_CONFIG" refused_land "is the bee's config: land.py acts only as the keeper" 110
-jq '.slug = "mintswarm-dev-bee"' "$keeper_cfg" > "$sandbox/keeper-bee-slug.json"
-check "refused: a keeper config naming the bee's slug" \
-  with_cfg "$sandbox/keeper-bee-slug.json" refused_land "names the App 'mintswarm-dev-bee', which is the bee's" 110
-jq '.slug = "acme-keeper"' "$keeper_cfg" > "$sandbox/keeper-other-slug.json"
-check "refused: a keeper slug that is not in merge.apps at --base" \
-  with_cfg "$sandbox/keeper-other-slug.json" refused_land "names the App 'acme-keeper', which is not in tracker.actions.merge.apps" 110
-jq '.slug = "acme keeper"' "$keeper_cfg" > "$sandbox/keeper-bad-slug.json"
-check "refused: a keeper config with a malformed slug" \
-  with_cfg "$sandbox/keeper-bad-slug.json" refused_land "has no usable slug" 110
-jq 'del(.keychain_service)' "$keeper_cfg" > "$sandbox/keeper-no-service.json"
-check "refused: a keeper config with no keychain_service" \
-  with_cfg "$sandbox/keeper-no-service.json" refused_land "names no keychain_service" 110
-check "refused: no keeper config" with_cfg "$sandbox/no-keeper.json" refused_land "no keeper config at" 110
-check "refused: no bee config" with_bee "$sandbox/no-bee.json" refused_land "no bee config at $sandbox/no-bee.json" 110
-check "refused: a bee config with a malformed slug" with_bee "$ident/slug-4.json" refused_land "has no usable slug" 110
-no_apps_base="$(land_config 'tracker: {actions: {merge: {people: none}}}')"
-check "refused: a config at --base with no merge.apps" \
-  at_base "$no_apps_base" refused_land "tracker.actions.merge.apps in .mintswarm/config.yaml at $no_apps_base is not a list of slugs" 110
-check "refused: a --base that does not exist" at_base nowhere refused_land "cannot read .mintswarm/config.yaml at 'nowhere'" 110
-check "and none of them minted a token" eq "$(mints)" "$mints_before"
-check "no --base is bad usage" exits_2 sh -c 'cd "$1" && "$2" 110 --sha "$3"' sh "$land_repo" "$L" "$(sha_of 110)"
-check "a sha that is not 40 lowercase hex characters is bad usage" exits_2 land 110 --sha "$(sha_of 110 | tr a-f A-F)A"
-check "a short sha is bad usage" exits_2 land 110 --sha abc1234
-check "a PR number of 0 is bad usage" exits_2 land 0 --sha "$(sha_of 110)"
-check "no --sha is bad usage" exits_2 land 110
-check "and none of them minted a token either" eq "$(mints)" "$mints_before"
-fixture 111
-acme_keeper_base="$(land_apps '[mintswarm-dev-keeper, acme-keeper]')"
-check "steers are read by the keeper config's login" \
-  with_cfg "$sandbox/keeper-other-slug.json" at_base "$acme_keeper_base" \
-  refused_land "no approval steer by acme-keeper[bot] names the head" 111
-
-# The kill switch: without the bypass GitHub refuses the merge, and land.py exits 1.
-fixture 112
-stub_update merges '.merge_refused = true'
-kill_switch() {
-  local rc=0
-  land 112 --sha "$(sha_of 112)" > "$sandbox/land.out" 2>&1 || rc=$?
-  cat "$sandbox/land.out"
-  eq "$rc" 1 && grep -qF "nothing was merged" "$sandbox/land.out"
-}
-check "refused merge call (the bypass removed): land.py exits 1, saying nothing was merged" kill_switch
-check "after one merge call, and #112 is not merged" \
-  eq "$(merge_calls 112) $(jq -r '.merged // [] | index("112")' "$MSW_STUB_STATE/merges.json")" "1 null"
-stub_update merges 'del(.merge_refused)'
-check "TMPDIR is empty after land.py" tmp_empty
-
-check "land.py --glossary records no fact" eq "$(fact_calls)" "$land_glossary_before"
 
 # --- msw-state.py ------------------------------------------------------------
 
@@ -4606,6 +3913,7 @@ check "an answer marker from anyone but the bot does not answer, and the bot's o
 refuse #81 comment 11 by mallory: mallory is not a trusted approver"
 check "the owner is read from the issue through bot-gh.sh" gh_argv_seen '["api","repos/{owner}/{repo}/issues/81"]'
 # The record tool approval-record prints, answering comment 71 with the answer marker the plane writes.
+approval_record="$here/../../../crates/rules/tests/fixtures/approval-record/record.md"
 wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 71 zmij 05 '/approve-plan')" \
   "$(wpa_comment 81 72 'mintswarm-dev-keeper[bot]' 06 "$(cat "$approval_record")" 06 Bot)" \
   "$(wpa_comment 81 73 zmij 07 '/approve-plan')"
@@ -4982,7 +4290,7 @@ fi
 # --- another repository and a work branch other than master ------------------
 
 # A copy of this directory and project-setup.py whose project-setup.yaml names
-# acme/widgets and develop: push.sh, land.py, assign-approvers.py, common.sh and
+# acme/widgets and develop: push.sh, assign-approvers.py, common.sh and
 # watch-plan-approvals.py read the repository and the work branch from it.
 dev="$sandbox/dev-tools"
 mkdir -p "$dev"
@@ -5069,42 +4377,6 @@ check "assign-approvers.py owners --branch diffs against origin/develop by defau
   eq "$(python3 -I "$dev/github/assign-approvers.py" owners --branch mintswarm/1-dev 2>/dev/null)" alice
 cd "$back"
 
-DL="$dev/github/land.py"
-dev_land_run() {  # dev_land_run N [ARGS...]: the copy's land.py N --sha $(sha_of N) --base $land_base --dry-run ARGS
-  local n="$1"; shift
-  ( cd "$land_repo" && env MSW_LAND_RETRY_DELAY=0 "$DL" "$n" --sha "$(sha_of "$n")" --base "$land_base" --dry-run "$@" )
-}
-dev_land() {  # dev_land N: the copy's land.py N --sha $(sha_of N) --issue N --dry-run, its output in dev-land.out
-  dev_land_run "$1" --issue "$1" >"$sandbox/dev-land.out" 2>&1
-}
-dev_gh_repos() {  # dev_gh_repos SINCE: the distinct GH_REPO values of the gh calls after the SINCEth, space-terminated
-  tail -n "+$(( $1 + 1 ))" "$MSW_STUB_STATE/gh-env.log" | jq -r '.GH_REPO // "(unset)"' | sort -u | tr '\n' ' '
-}
-DEV_HEAD='.[0].head.repo.full_name = "acme/widgets"'
-fixture 160 ".[0].base.ref = \"develop\" | $DEV_HEAD"
-dev_gh_before="$(gh_calls)"
-check "land.py with work branch develop passes a PR based on develop (--dry-run)" dev_land 160
-check "and runs every gh call with GH_REPO=acme/widgets, the setup's repository" \
-  eq "$(dev_gh_repos "$dev_gh_before")" "acme/widgets "
-fixture 161 "$DEV_HEAD"
-dev_refused() {  # dev_refused TEXT N: the copy's land.py refuses N saying TEXT
-  local rc=0
-  dev_land "$2" || rc=$?
-  cat "$sandbox/dev-land.out"
-  eq "$rc" 1 && grep -qF -- "$1" "$sandbox/dev-land.out"
-}
-check "and refuses one based on master" dev_refused "the PR targets 'master', not develop" 161
-fixture 162 ".[0].base.ref = \"develop\" | .[0].mergeable_state = \"dirty\" | $DEV_HEAD"
-check "and names develop when the PR conflicts" dev_refused "the PR conflicts with develop" 162
-fixture 163 '.[0].base.ref = "develop"'
-check "and refuses a head in mintswarm/mintswarm, not the setup's repository" \
-  dev_refused "the head branch is in 'mintswarm/mintswarm', not acme/widgets" 163
-fixture 164 '.[0].base.ref = "develop" | .[0].head.repo.full_name = "Acme/Widgets"'
-check "and passes a head in Acme/Widgets, the same repository in another case (--dry-run)" dev_land 164
-dev_land_empty_repo() { ( export MSW_REPO=''; dev_land 160 ) || { cat "$sandbox/dev-land.out"; return 1; }; }
-dev_gh_before="$(gh_calls)"
-check "with an empty MSW_REPO the copy's land.py acts on the setup's repository (--dry-run)" dev_land_empty_repo
-check "and runs gh with GH_REPO=acme/widgets" eq "$(dev_gh_repos "$dev_gh_before")" "acme/widgets "
 dev_malformed() {  # dev_malformed COMMAND...: COMMAND with MSW_REPO=not-a-repo exits 2 before any gh or curl call
   local gh_before curl_before rc=0
   gh_before="$(gh_calls)" curl_before="$(curl_calls)"
@@ -5113,26 +4385,6 @@ dev_malformed() {  # dev_malformed COMMAND...: COMMAND with MSW_REPO=not-a-repo 
   eq "$rc" 2 && grep -qF "MSW_REPO must be owner/name, not not-a-repo" "$sandbox/dev-malformed.out" \
     && eq "$(gh_calls)" "$gh_before" && eq "$(curl_calls)" "$curl_before"
 }
-check "the copy's land.py refuses a malformed MSW_REPO with exit 2 before any gh call" \
-  dev_malformed dev_land_run 160 --issue 160
-# Glossary mode: the Source: line must cite a comment of the setup's repository, by zmij as admin.
-printf '{"zmij": "admin"}' > "$MSW_STUB_STATE/permissions.json"
-DEV_GLOSSARY='.base.ref = "develop" | .head.repo.full_name = "acme/widgets"'
-glossary_fixture 165 "map($DEV_GLOSSARY | .body |= sub(\"mintswarm/mintswarm\"; \"acme/widgets\"))"
-dev_glossary() {  # dev_glossary N: the copy's land.py N --glossary --dry-run passes
-  dev_land_run "$1" --glossary >"$sandbox/dev-land.out" 2>&1 || { cat "$sandbox/dev-land.out"; return 1; }
-}
-check "the copy's land.py --glossary passes a Source: comment of acme/widgets (--dry-run)" dev_glossary 165
-glossary_fixture 166 "map($DEV_GLOSSARY)"
-dev_glossary_refused() {  # dev_glossary_refused N: the copy's land.py N --glossary --dry-run refuses the Source: line
-  local rc=0
-  dev_land_run "$1" --glossary >"$sandbox/dev-land.out" 2>&1 || rc=$?
-  cat "$sandbox/dev-land.out"
-  eq "$rc" 1 && grep -qF "the PR body does not cite exactly one Source: comment of this repository" "$sandbox/dev-land.out"
-}
-check "and refuses one citing a comment of mintswarm/mintswarm" dev_glossary_refused 166
-rm -f "$MSW_STUB_STATE/permissions.json"
-
 # The copy's watcher records its decisions against the setup's repository.
 DW="$dev/github/watch-plan-approvals.py"
 wpa_seed 197 "awaiting approval" "$(wpa_package 197 10 00)" "$(wpa_comment 197 11 zmij 05 '/approve-plan')"
@@ -5151,8 +4403,7 @@ check "the copy's watch-plan-approvals.py refuses a malformed MSW_REPO with exit
 
 # --- an App rename is a slug edit --------------------------------------------
 
-# Both Apps are renamed: only the slugs in the sandbox configs change, and the keeper's entry in the
-# fixture merge.apps, in a new commit of the land repository. No code changes.
+# Both Apps are renamed: only the slugs in the sandbox configs change. No code changes.
 rn="$sandbox/rename"
 mkdir -p "$rn"
 jq '.slug = "acme-bee"' "$MSW_APP_CONFIG" > "$rn/bee-app.json"
@@ -5176,12 +4427,6 @@ refuses "push.sh refuses the renamed bot's commit under the old config" \
 check "push.sh pushes the renamed bot's commit with the renamed config" \
   renamed env MSW_TOKEN="$DUMMY" MSW_PUSH_URL="$url" "$P" mintswarm/8-rename
 refuses "and refuses a commit by the old login with it" renamed env MSW_TOKEN="$DUMMY" MSW_PUSH_URL="$url" "$P" mintswarm/2-y
-rn_base="$(land_apps '[acme-keeper]')"
-fixture 154 . . '[true, true, true]' '.[0].user.login = "acme-keeper[bot]"'
-check "land.py refuses the renamed keeper at a base whose merge.apps still names the old one" \
-  renamed refused_land "names the App 'acme-keeper', which is not in tracker.actions.merge.apps" 154
-check "and passes with --base the commit that renames it in merge.apps, reading the renamed keeper's steer (--dry-run)" \
-  renamed at_base "$rn_base" land 154 --sha "$(sha_of 154)" --dry-run
 seed 18 '{"assignees": ["alice"], "events": [{"event": "assigned", "actor": {"login": "acme-bee[bot]"}, "assignee": {"login": "alice"}}]}'
 check "assign-approvers.py releases what the renamed bot assigned, and only with the renamed config" \
   eq "$(aa release 18 plan --dry-run 2>/dev/null)|$(renamed aa release 18 plan --dry-run 2>/dev/null)" "nothing to release|alice"

@@ -79,6 +79,7 @@ fn review(name: &str) -> Review {
         commit: Some(RevId(HEAD40.to_owned())),
         url: "https://github.com/o/r/pull/9#pullrequestreview-1".to_owned(),
         author_is_bot: false,
+        body: String::new(),
     }
 }
 

@@ -1,8 +1,8 @@
 //! The check of the adopter's workflows, the sources of `.github/workflows/mintswarm-gates.yml`
 //! and `.github/workflows/mintswarm-glossary.yml` in the tooling archive. Nothing runs them in
-//! this repository, so this check is the guard on what `land.py` relies on: every job ends in
-//! `success` or fails, never `skipped`, the gates job stands for every gate, and the glossary job
-//! checks only a glossary PR, verifying the released checker before it runs it.
+//! this repository, so this check is the guard on what the keeper's land operation relies on:
+//! every job ends in `success` or fails, never `skipped`, the gates job stands for every gate, and
+//! the glossary job checks only a glossary PR, verifying the released checker before it runs it.
 //!
 //! The check parses each workflow as YAML and checks its structure, then runs the scripts that
 //! decide a result, the gates job's aggregate, the glossary job's branch step and its path

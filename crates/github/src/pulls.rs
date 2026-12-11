@@ -30,7 +30,8 @@ const THREADS_QUERY: &str = concat!(
     "query($owner: String!, $name: String!, $number: Int!, $after: String) {",
     " repository(owner: $owner, name: $name) { pullRequest(number: $number) {",
     " reviewThreads(first: 100, after: $after) {",
-    " nodes { id isResolved } pageInfo { hasNextPage endCursor } } } } }",
+    " nodes { id isResolved comments(first: 1) { nodes { body author { login } } } }",
+    " pageInfo { hasNextPage endCursor } } } } }",
 );
 
 /// The most files GitHub lists for one pull request.
@@ -143,7 +144,8 @@ impl GitHubReads {
     }
 
     /// Pull request `pr`'s own fields: its head and base, state, labels, whether it can be
-    /// merged or was, and how many files it changes.
+    /// merged or was, how many files it changes, its opener, body and creation time, and when
+    /// and by whom it was merged.
     pub async fn read_pull(&self, token: &Token, pr: PrNumber) -> Result<PullDetail, ReadError> {
         let path = self.pull_path(&pr);
         let pull = self.get(token, &path).await?;
@@ -206,7 +208,8 @@ impl GitHubReads {
         })
     }
 
-    /// Every review thread of pull request `pr` and whether it is resolved, through GraphQL,
+    /// Every review thread of pull request `pr`, whether it is resolved, and its first comment's
+    /// author and body, through GraphQL,
     /// following `endCursor` page by page. A thread list that goes on after page [`MAX_PAGES`]
     /// is [`ReadError::TooManyPages`], a reply with `errors` is [`ReadError::GraphQl`], and one
     /// without the repository or the pull request is [`ReadError::NotFound`].
@@ -250,13 +253,7 @@ impl GitHubReads {
                 .and_then(Value::as_array)
                 .ok_or_else(|| unexpected(endpoint))?
             {
-                threads.push(ReviewThread {
-                    id: str_at(node, "id", endpoint)?,
-                    resolved: node
-                        .get("isResolved")
-                        .and_then(Value::as_bool)
-                        .ok_or_else(|| unexpected(endpoint))?,
-                });
+                threads.push(map_thread(node, endpoint)?);
             }
             let info = page.get("pageInfo").ok_or_else(|| unexpected(endpoint))?;
             let more = info
@@ -453,6 +450,45 @@ fn map_pull_summary(body: &Value, endpoint: &str) -> Result<PullSummary, ReadErr
     })
 }
 
+/// One review thread node: its id, whether it is resolved, and its first comment's body and
+/// author. GraphQL gives an App's login without the `[bot]` suffix, and `null` for a deleted
+/// author.
+fn map_thread(node: &Value, endpoint: &str) -> Result<ReviewThread, ReadError> {
+    let first = match node.pointer("/comments/nodes") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(nodes)) => nodes.first(),
+        Some(_) => return Err(unexpected(endpoint)),
+    };
+    let (first_author, first_body) = match first {
+        None => (None, None),
+        Some(comment) => {
+            let author = match comment.get("author") {
+                None | Some(Value::Null) => None,
+                Some(author) => Some(Login(str_at(author, "login", endpoint)?)),
+            };
+            (author, Some(text_at(comment, "body", endpoint)?))
+        }
+    };
+    Ok(ReviewThread {
+        id: str_at(node, "id", endpoint)?,
+        resolved: node
+            .get("isResolved")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| unexpected(endpoint))?,
+        first_author,
+        first_body,
+    })
+}
+
+/// The login of the user object at `key`; `None` for a missing or `null` user, as a deleted
+/// account reads.
+fn opt_login_at(body: &Value, key: &str, endpoint: &str) -> Result<Option<Login>, ReadError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(user) => Ok(Some(Login(str_at(user, "login", endpoint)?))),
+    }
+}
+
 /// Whether the author at `key` is a bot; a missing author is not.
 fn author_is_bot(body: &Value, key: &str) -> bool {
     body.get(key).is_some_and(user_is_bot)
@@ -500,6 +536,11 @@ fn map_pull(body: &Value, endpoint: &str) -> Result<PullDetail, ReadError> {
             .ok_or_else(bad)?,
         merge_commit: opt_str_at(body, "merge_commit_sha", endpoint)?.map(RevId),
         changed_files: u64_at(body, "changed_files", endpoint)?,
+        author: opt_login_at(body, "user", endpoint)?,
+        body: text_at(body, "body", endpoint)?,
+        created_at: text_at(body, "created_at", endpoint)?,
+        merged_at: opt_utc_at(body, "merged_at", endpoint)?,
+        merged_by: opt_login_at(body, "merged_by", endpoint)?,
     })
 }
 
@@ -513,6 +554,7 @@ pub(crate) fn map_review(body: &Value, endpoint: &str) -> Result<Review, ReadErr
         commit: opt_str_at(body, "commit_id", endpoint)?.map(RevId),
         url: text_at(body, "html_url", endpoint)?,
         author_is_bot: author_is_bot(body, "user"),
+        body: text_at(body, "body", endpoint)?,
     })
 }
 
