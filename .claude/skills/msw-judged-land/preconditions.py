@@ -117,8 +117,17 @@ PROTECTED = (
     ".mintswarm/dogfood/project-setup.py",
     ".mintswarm/dogfood/project-setup.yaml",
     # keeper, bee and approval scripts
+    # the keeper's land operation and what it trusts: its token kinds, keeper config checks,
+    # GitHub reads, thread writes and the squash merge, and the subcommand's argument wiring
     "crates/core/src/keeper/",
+    "crates/core/src/tracker/github.rs",
+    "crates/core/src/mint.rs",
+    "crates/github/src/pulls.rs",
+    "crates/github/src/reads.rs",
+    "crates/github/src/pull_writes.rs",
+    "crates/github/src/merges.rs",
     "crates/server/src/land.rs",
+    "crates/server/src/main.rs",
     ".mintswarm/dogfood/github/keeper-gh.sh",
     ".mintswarm/dogfood/github/bot-gh.sh",
     ".mintswarm/dogfood/github/common.sh",
