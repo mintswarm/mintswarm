@@ -61,7 +61,7 @@ case "$state" in
 "APPROVED CLEAN draft=false" | "REVIEW_REQUIRED BLOCKED draft=false" | "REVIEW_REQUIRED CLEAN draft=false") ;;
 *) msw_refuse not-mergeable "PR #$pr is $state" ;;
 esac
-bash "$(msw_helper resolve-threads.sh)" fixed "$issue" "$pr" "$head"
+bash "$(msw_helper resolve-threads.sh)" fixed "$issue" "$slug" "$pr" "$head"
 review="$(msw_keeper api -X POST "repos/{owner}/{repo}/pulls/$pr/reviews" -f event=APPROVE -f commit_id="$head" \
     -f body="Judged landing approval under the maintainer's standing judged-80 policy: $record" \
     --jq '"\(.state) \(.html_url) \(.submitted_at) \(.user.login)"')"

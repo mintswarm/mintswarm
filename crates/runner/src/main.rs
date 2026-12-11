@@ -127,7 +127,7 @@ enum Tool {
     #[command(
         name = "plan-decision",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool plan-decision --worktree DIR --issue N --components NAMES --plan PATH --issue-document PATH --analysis PATH --assessment PATH --assessment-artifact REF --base REF --harness NAME --model NAME [--screen PATH]"
+        override_usage = "mintswarm-runner tool plan-decision --worktree DIR --issue N --components NAMES --plan PATH --issue-document PATH --analysis PATH --assessment PATH --assessment-artefact N --repo OWNER/NAME --base REF --harness NAME --model NAME [--screen PATH]"
     )]
     PlanDecision {
         /// The arguments of `decision.py`, checked by the tool itself

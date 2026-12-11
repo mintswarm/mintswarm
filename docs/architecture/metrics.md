@@ -57,7 +57,7 @@ Each fact has one writer, so no event is recorded twice under different ids; a w
 - **`package-request.sh`:** the `decision_requested` of a design or decomposition package the session posted by hand.
 - **`record-approval.sh`:** the `decision_taken` of a bare `approve` comment on a plan, and of every design or decomposition approval comment, with the root of a decomposed issue (`decomposed`).
 - **`judged-decomposition.sh`:** the decomposition's `decision_requested`, its `decision_taken` by a delegated actor and the decomposed root, ending at the decision.
-- **`file-children.py`:** `link_changed` for each sub-issue and each blocked-by dependency it adds.
+- **`judged-decomposition.sh` and the session:** `link_changed` for each sub-issue and each blocked-by dependency `mintswarm-server tool file-tickets` adds, from the `fact` lines it prints, recorded with `tool fact append` on the parent or the blocked issue.
 - **`tool related write`:** `link_changed` for each blocked-by link and each sub-issue it adds after an approval, on the blocked issue or the parent; a link that was already there records nothing.
 - **`msw-state.py set` and `push.sh`:** nothing; `tool field state set` and `tool pr open` or `tool ship` record those facts.
 

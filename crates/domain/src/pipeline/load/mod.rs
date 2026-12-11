@@ -11,7 +11,9 @@
 //! refuses a cycle in sequence nesting, and expands each pipeline into the call-path table
 //! ([`CallTable`]), every `$param.<name>` substituted; phase 4 type-checks every call occurrence
 //! of the table against the namespace, the built-in signatures, the context's tracker action
-//! names and its factory settings, and resolves each built-in's mode and threshold arguments.
+//! names and its factory settings, and resolves each built-in's mode and threshold arguments;
+//! phase 5 checks routing and resolves every call occurrence's routing per outcome and status
+//! into the routing table ([`RoutingTable`]).
 
 mod driver;
 mod expand;
@@ -21,6 +23,7 @@ mod origins;
 mod params;
 mod parse;
 mod resolve;
+mod routing;
 mod settings;
 mod typecheck;
 mod walk;
@@ -35,7 +38,9 @@ pub use driver::{
 };
 pub use expand::{CallTable, ExpandedCall};
 pub use graph::cycles;
+pub use routing::{Route, RouteSource, RoutedCall, Routing, RoutingTable};
 pub use settings::{Resolved, VerdictCall};
+pub use walk::{LimitLevel, Reach};
 
 use super::document::{PackName, PackWord, SemVer};
 use super::refs::CallPath;
@@ -225,6 +230,22 @@ pub enum LoadErrorCode {
     /// A mode or threshold argument, literal or read through a `$setting.<path>`, whose value is
     /// not of the parameter's type.
     ParamType,
+    /// An outcome of a called sequence that its call site leaves unrouted.
+    UnroutedOutcome,
+    /// A `restart`, `skip_to`, `rounds` `from` or `reset` naming no call site of its call list.
+    UnknownPosition,
+    /// A `restart` to a later call site, or a `skip_to` to the same or an earlier one.
+    WrongDirection,
+    /// A `restart`, `skip_to` or `exit` in an action's own chains.
+    PositionalInAction,
+    /// A control expression before the last entry of its chain.
+    ControlNotLast,
+    /// A `reset` in a chain that does not end in a backward transfer.
+    MisplacedReset,
+    /// A `do_step` other than as an outcome of a human action reached from an `exceeded` chain.
+    MisplacedDoStep,
+    /// A control expression in a trigger's `limit.exceeded` chain or below it.
+    LimitControl,
 }
 
 impl LoadErrorCode {
@@ -261,6 +282,14 @@ impl LoadErrorCode {
             LoadErrorCode::CrossRunRef => "cross_run_ref",
             LoadErrorCode::UnknownSetting => "unknown_setting",
             LoadErrorCode::ParamType => "param_type",
+            LoadErrorCode::UnroutedOutcome => "unrouted_outcome",
+            LoadErrorCode::UnknownPosition => "unknown_position",
+            LoadErrorCode::WrongDirection => "wrong_direction",
+            LoadErrorCode::PositionalInAction => "positional_in_action",
+            LoadErrorCode::ControlNotLast => "control_not_last",
+            LoadErrorCode::MisplacedReset => "misplaced_reset",
+            LoadErrorCode::MisplacedDoStep => "misplaced_do_step",
+            LoadErrorCode::LimitControl => "limit_control",
         }
     }
 }
@@ -433,7 +462,7 @@ impl fmt::Display for LoadFailure {
 
 impl std::error::Error for LoadFailure {}
 
-/// Loads `input` through the standard phases ([`Driver::standard`]).
+/// Loads `input` through the standard phases ([`Driver::standard`]), phases 1 to 5.
 pub fn load(input: LoadInput, context: &LoadContext) -> Result<Ir, LoadFailure> {
     Driver::standard().run(input, context)
 }

@@ -25,6 +25,9 @@
 //!   bundle.
 //! - [`decomposition_floor`]: the decomposition floor, `decomposition-approval/floor.py`'s
 //!   structure rules over a sha256-bound decomposition, issue document and base config.
+//! - [`children`]: a decomposition's children as tracker issues, the key, sibling, cycle and
+//!   section checks the decomposition floor shares, the renderer of each child's title, body,
+//!   type and labels, and the approval sentence its key line reads from the record.
 //! - [`landing_floor`]: the landing floor, `landing/floor.py`'s rules over a sha256-bound input
 //!   bundle, with the line-limit evidence.
 //! - [`plan_decision`]: the plan-approval decision, `plan-approval/decision.py`'s two layers and
@@ -71,6 +74,7 @@
 pub mod activity;
 pub mod approver;
 pub mod binding;
+pub mod children;
 pub mod cla;
 pub mod command;
 pub mod decomposition_floor;

@@ -9,8 +9,8 @@
 use std::collections::BTreeSet;
 
 use mintswarm_domain::pipeline::load::{
-    DocumentSet, Ir, LoadContext, LoadError, LoadFailure, LoadInput, Origin, PackInput, Phase,
-    SourceFile, load,
+    DocumentSet, Driver, Ir, LoadContext, LoadError, LoadFailure, LoadInput, Origin, PackInput,
+    Phase, SourceFile,
 };
 use mintswarm_domain::pipeline::{CallPath, PackWord};
 use serde_json::{Value, json};
@@ -43,12 +43,13 @@ fn plain_kinds() -> Value {
     json!({ "plan": {}, "design": {}, "analysis": {} })
 }
 
+/// Loads through phase 4, so that no later phase judges these documents.
 fn run(
     project: DocumentSet,
     packs: Vec<PackInput>,
     context: &LoadContext,
 ) -> Result<Ir, LoadFailure> {
-    load(LoadInput { project, packs }, context)
+    Driver::through(Phase::TYPECHECK).run(LoadInput { project, packs }, context)
 }
 
 /// Loads `kinds`, `actions` and `pipelines`, which must succeed.

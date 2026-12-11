@@ -26,12 +26,17 @@ It checks, with no network and no credential:
   `render`, the posts and `tool keep-round`, and posts nothing for a round a review already names;
   and `fmt-review.py`'s summary, findings section and inline comments, which come from the
   frontmatter's findings alone, a fenced findings list in the prose never posted;
-- `resolve-threads.sh fixed`, which finds each address artefact by its rendered name (a stubbed
-  `tool artefact-name` in the renderer's form, asked for each round from 1 to the number of
-  listed artefacts + 1, a missing round skipped), resolves a
+- `resolve-threads.sh fixed`, which reads each address artefact by the number of the binding line
+  `address.sh` recorded in the job's `address-bindings` (each number once, a number with no
+  artefact skipped, no file a single line and every thread open), resolves a
   thread whose finding an address round's frontmatter `responses` marks fixed, leaves the others
   open, leaves every thread of a round whose frontmatter does not read open while it carries on
   with the other rounds, and skips an address artefact without an `# Address round N:` title;
+- `address.sh`, which appends the `address-artefact` step's binding line to `address-bindings`,
+  also when a later step fails;
+- `msw_parent_artefacts`, which hands a child job the artefacts its parent's keeper approval
+  records bind, read by number, on the rules crate's approval-record fixture, and ignores a record
+  by anyone else;
 - `judged-land.sh`'s landing record URL, read from the binding line landing-post keeps, in the
   keeper's review and steer, and its `no-landing-record` refusal without that file, before any
   fetch or tracker call;
@@ -39,9 +44,10 @@ It checks, with no network and no credential:
   each `tool fact` call as a JSON line and can be made to fail its Nth call: `package-request.sh`,
   `pr-ready.sh`, `record-approval.sh` (with the watcher's exit 3 and 1 through the real
   `preconditions.py`), `land.sh` (with `land.py`'s exit 3 and 1 through the real `finish.sh`) and
-  `file-children.py` through the seam, on a decomposition whose children are in its frontmatter,
-  with a sibling dependency and an external wait, its issue bodies holding the keyed sections
-  with their headings shifted up two levels; the package bodies of `plan-package.sh` and
+  `judged-decomposition.sh`, whose stubbed `mintswarm-server tool file-tickets` call is checked
+  for its arguments, each `fact` line it prints recorded with `tool fact append`, a `partial`
+  exit 3 run again for three rounds in all, and any other exit or a third partial leaving the
+  issue escalated; the package bodies of `plan-package.sh` and
   `judged-decomposition.sh` hold the related list `tool frontmatter render --key related` prints,
   which the stubbed `msw_tool` answers with the real binary when it has one, else with a fixed
   table; those package bodies also open with the digest line and, from the third line, the
@@ -55,14 +61,11 @@ It checks, with no network and no credential:
 - a scan of every tracked file under `.claude/` but this one for home and scratch paths, personal
   tokens, digit runs, GitHub node ids and CODEOWNERS logins.
 
-With MSW_IMPL=rust and MSW_RUST_BIN a mintswarm-runner binary, it runs only the fact cases, the
-`file-children.py` cases, and the band and decomposition-precondition cases, which then read the
-frontmatter through that binary. It passes `fact request` and `fact decision` to that binary on a
+With MSW_IMPL=rust and MSW_RUST_BIN a mintswarm-runner binary, it runs only the fact cases and the
+band and decomposition-precondition cases, which then read the frontmatter through that binary. It passes `fact request` and `fact decision` to that binary on a
 temporary MINTSWARM_JOURNAL seeded with real `stage_run_started` and `confidence_scored` lines,
 then reads each line's eventName and attribute keys; `root` and `append --issue`, which read the
-tracker, stay logged only. `file-children.py` reads the frontmatter through that binary's
-`tool frontmatter show`; without MSW_IMPL=rust, the fake runner answers it from a JSON file, and a
-fake `frontmatter show` answers the band, plan-precondition and decomposition-precondition cases
+tracker, stay logged only. Without MSW_IMPL=rust, a fake `frontmatter show` answers the band, plan-precondition and decomposition-precondition cases
 from the document's JSON frontmatter, refusing one without an envelope on a complete assessment or
 landing, with an unknown band, or a complete plan without a footprint.
 
@@ -151,7 +154,6 @@ REPLACED = {
     "commit.sh": "msw-commit/commit.sh",
     "pr-ready.sh": "msw-pr-ready/pr-ready.sh",
     "judged-decomp.sh": "msw-judged-decomposition/judged-decomposition.sh",
-    "file-children.py": "msw-judged-decomposition/file-children.py",
 }
 SOURCE_LINE = 'source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"'
 HERMETIC = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
@@ -225,6 +227,11 @@ def floor(*hits: str, reasons: dict = None) -> dict:
 
 def judgement(confidence=92, triggers=()) -> dict:
     return {"status": "usable", "problems": [], "confidence": confidence, "hard_triggers": list(triggers)}
+
+
+def plan_judgement(confidence=92) -> dict:
+    """A plan decision record's judgement layer: the assessment artefact by its number."""
+    return dict(judgement(confidence), artefact=7)
 
 
 def landing_record(hits=(), confidence=92, triggers=(), tool=P.LANDING_TOOL, head=HEAD) -> dict:
@@ -344,6 +351,7 @@ def plan_cases(tmp: Path):
         base=BASE,
         reasons=None,
         records=written,
+        version=5,
     ):
         text = plan_text() if text is None else text
         plan = write(tmp, "plan.md", text)
@@ -355,9 +363,9 @@ def plan_cases(tmp: Path):
         digest = sha or hashlib.sha256(text.encode()).hexdigest()
         rec = {
             "tool": P.PLAN_TOOL,
-            "version": 4,
+            "version": version,
             "subject": {"plan": {"sha256": digest}, "base": {"commit": BASE}},
-            "layers": {"floor": floor(*hits, reasons=reasons), "judgement": judgement(confidence)},
+            "layers": {"floor": floor(*hits, reasons=reasons), "judgement": plan_judgement(confidence)},
         }
         argv = ["plan", "--record", write(tmp, "decision.json", rec), "--plan", plan, "--analysis", analysis]
         argv += ["--base", base, "--qa", write(tmp, "qa.json", [list(comments)]), "--keeper", keeper]
@@ -368,6 +376,7 @@ def plan_cases(tmp: Path):
 
     record = f"<!-- mintswarm: steer -->\n**Q&A record**\n\n| {question} | a | **a** |\n"
     case("waived require-human hit passes")
+    case("a version 4 plan decision record refuses", "record-tool", version=4)
     asked = {"blocking-questions": [f"plan: blocking question (must_decide): {question}"]}
     case("keeper Q&A record answers", hits=("blocking-questions",), reasons=asked, comments=[qa(keeper, record)])
     case(
@@ -1045,6 +1054,25 @@ msw_stub_save() {
     fi
     printf '{"outputs": [{"path": "%s"}]}\n' "$2" >"${2%.md}.result.json"
 }
+# msw_stub_tickets [--head REF] tool file-tickets ARGS...: mintswarm-server's tool, the server
+# binary built at REF: logs `file-tickets ARGS`, prints a ticket line, a fact line on issue 1 and
+# the outcome line of round N (counted in $MSW_STUB/tickets-rounds), and exits with the Nth word of
+# $MSW_STUB_TICKETS (0 when unset or past its end): 3 prints `outcome: partial`.
+msw_stub_tickets() {
+    local n code
+    if [ "${1:-}" = --head ]; then shift 2; fi
+    [ "${1:-} ${2:-}" = "tool file-tickets" ] || msw_fail "unstubbed mintswarm-server $*"
+    shift 2
+    msw_stub_log "file-tickets $*"
+    n=$(($(cat "$MSW_STUB/tickets-rounds" 2>/dev/null || echo 0) + 1))
+    echo "$n" >"$MSW_STUB/tickets-rounds"
+    read -r -a codes <<<"${MSW_STUB_TICKETS:-0}"
+    code="${codes[$((n - 1))]:-0}"
+    printf 'ticket a #1%s https://example.invalid/issues/1%s filed\n' "$n" "$n"
+    printf 'fact 1 {"kind":"link_changed","round":%s}\n' "$n"
+    if [ "$code" = 3 ]; then echo "outcome: partial"; else echo "outcome: done"; fi
+    return "$code"
+}
 # msw_tool --head REF TOOL [--worktree DIR] ARGS...: a worker tool without --worktree or a
 # path-only tool with one fails the case; the --worktree is then dropped but for fact:
 # save-output ARGS...: msw_stub_save; job-inputs RECORD: logs the record's name,
@@ -1053,6 +1081,10 @@ msw_stub_save() {
 # as for a frontmatter that does not read;
 # frontmatter render ARGS...: that binary's output with $MSW_STUB_REAL, else a fixed related table;
 # artefact-name --kind K --issue N --round R: the name in the renderer's form, `<Kind> N rR`;
+# address N ARGS...: logs `address N` and prints the step lines, the address-artefact step's binding
+# line naming artefact 1N, failing the step after it with exit 2 when $MSW_STUB_ADDRESS_FAIL is set,
+# or failing before it with no binding line when $MSW_STUB_ADDRESS_EARLY is set;
+# new-packages ARGS...: nothing;
 # approval-record ARGS...: logs `approval-record ARGS`, its package file's first line and whether
 # MSW_TOKEN was set, then prints the fixture record the plane's test pins, or, with
 # $MSW_STUB_BINDING set, names a changed artefact on stderr and exits 1;
@@ -1061,6 +1093,10 @@ msw_stub_save() {
 # that binary too.
 msw_tool() {
     local n
+    if [ "${1:-}" = --server ]; then
+        msw_stub_tickets "${@:2}"
+        return
+    fi
     if [ "${1:-}" = --head ]; then shift 2; fi
     # as the binary: a worker tool needs --worktree right after its name, a path-only tool refuses
     # it; then it goes, but for fact, which keeps its own for the fact log to check
@@ -1080,6 +1116,20 @@ msw_tool() {
         return
     fi
     if [ "${1:-}" = decomposition-floor ]; then return "${MSW_STUB_FLOOR:-0}"; fi
+    if [ "${1:-}" = address ]; then
+        msw_stub_log "address $2"
+        if [ -n "${MSW_STUB_ADDRESS_EARLY:-}" ]; then
+            echo "step commit: done"
+            echo "step push: failed" >&2
+            return 2
+        fi
+        printf 'step commit: done\nstep push: pushed\nstep address-artefact: address %s 1%s https://example.invalid/a\n' \
+            "$MSW_STUB_SHA" "$2"
+        [ -z "${MSW_STUB_ADDRESS_FAIL:-}" ] || { echo "step review-inputs: failed" >&2; return 2; }
+        echo "step state: in review"
+        return
+    fi
+    if [ "${1:-}" = new-packages ]; then return; fi
     if [ "${1:-}" = approval-record ]; then
         local arg previous=""
         msw_stub_log "approval-record ${*:2}"
@@ -1426,13 +1476,10 @@ def test_post_review(tmp: Path):
 
 
 def test_resolve_threads(tmp: Path):
-    """resolve-threads.sh fixed finds each address artefact by its rendered name and reads its responses."""
-    repo, _, stub = stubbed(tmp)
+    """resolve-threads.sh fixed reads each address artefact by the number address.sh recorded and reads its
+    responses."""
+    repo, job, stub = stubbed(tmp)
     script = repo / ".claude" / "skills" / "msw-land" / "resolve-threads.sh"
-    # The listing as the script's --jq prints it: number, tab, name; the other artefacts are no
-    # address rounds, and none is named by a parsed name.
-    listing = ["10\tPipeline state", "11\tAddress 1 r1", "12\tAddress 1 r2", "13\tReview 1 r1"]
-    (stub / "artifacts").write_text("\n".join(listing) + "\n")
     for number in (11, 12):
         (stub / f"artifact-{number}.md").write_text(f"# Address round {number - 10}: x\n")
     (stub / "frontmatter").mkdir()
@@ -1443,22 +1490,36 @@ def test_resolve_threads(tmp: Path):
     write(stub / "frontmatter", "address-1.json", {"artefact": "address", "responses": responses})
     threads = ["T1\tF1\t1", "T2\tF2\t1", "T3\tF3\t1"]
     (stub / "threads").write_text("\n".join(threads) + "\n")
-    done, log = stub_run(f'bash "{script}" fixed 1 5 abcdef0', stub, tmp)
+    bindings = job / "address-bindings"
+    done, log = stub_run(f'bash "{script}" fixed 1 x 5 abcdef0', stub, tmp)
+    check("resolve-threads without recorded address rounds prints one line and leaves every thread open",
+          done.returncode == 0 and "resolve " not in log and len(done.stdout.strip().splitlines()) == 1
+          and "address-bindings" in done.stdout,
+          f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
+    bindings.write_text("")
+    done, log = stub_run(f'bash "{script}" fixed 1 x 5 abcdef0', stub, tmp)
+    check("resolve-threads with an empty address-bindings prints the same line and leaves every thread open",
+          done.returncode == 0 and "resolve " not in log and len(done.stdout.strip().splitlines()) == 1
+          and "address-bindings" in done.stdout,
+          f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
+    sha = "a" * 64
+    lines = [f"address {sha} 11 https://example.invalid/a11", f"address {sha} 11 https://example.invalid/a11"]
+    bindings.write_text("\n".join(lines) + "\n")
+    done, log = stub_run(f'bash "{script}" fixed 1 x 5 abcdef0', stub, tmp)
     resolved = [line for line in log.splitlines() if line.startswith("resolve ")]
-    names = [line for line in log.splitlines() if line.startswith("artefact-name ")]
-    check("resolve-threads resolves only the fixed finding's thread",
+    check("resolve-threads resolves only the fixed finding's thread, reading a recorded round once",
           done.returncode == 0 and resolved == ["resolve T1"]
           and "F2 (round 1) left open (disputed)" in done.stdout and "F3 (round 1) left open (no response)" in done.stdout,
           f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
-    check("resolve-threads renders an address name for each round from 1 to the artefacts listed + 1",
-          names == [f"artefact-name address 1 {k}" for k in range(1, 6)],
-          f"log {log!r}")  # fmt: skip
+    check("resolve-threads lists no artefacts and renders no artefact name",
+          "artefact-name" not in log, f"log {log!r}")  # fmt: skip
     # Round 1's frontmatter does not read; round 2's marks F4 fixed.
     (stub / "frontmatter" / "address-1.json").unlink()
     write(stub / "frontmatter", "address-2.json",
           {"artefact": "address", "responses": [{"finding": "F4", "response": "fixed", "detail": "Fixed."}]})  # fmt: skip
     (stub / "threads").write_text("\n".join(threads + ["T4\tF4\t2"]) + "\n")
-    done, log = stub_run(f'bash "{script}" fixed 1 5 abcdef0', stub, tmp)
+    bindings.write_text("\n".join(lines + [f"address {sha} 12 https://example.invalid/a12"]) + "\n")
+    done, log = stub_run(f'bash "{script}" fixed 1 x 5 abcdef0', stub, tmp)
     resolved = [line for line in log.splitlines() if line.startswith("resolve ")]
     left = [f"F{n} (round 1) left open (no response)" for n in (1, 2, 3)]
     check("resolve-threads leaves an unreadable round's threads open and resolves the other rounds",
@@ -1466,19 +1527,82 @@ def test_resolve_threads(tmp: Path):
           f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
     # Round 1's document has no address title: it is skipped, and round 2 is still resolved.
     (stub / "artifact-11.md").write_text("# Something else\n")
-    done, log = stub_run(f'bash "{script}" fixed 1 5 abcdef0', stub, tmp)
+    done, log = stub_run(f'bash "{script}" fixed 1 x 5 abcdef0', stub, tmp)
     resolved = [line for line in log.splitlines() if line.startswith("resolve ")]
     check("resolve-threads skips an address artefact without its title and resolves the other rounds",
           done.returncode == 0 and resolved == ["resolve T4"] and "has no '# Address round N:' title" in done.stderr,
           f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
-    # Round 1's artefact is gone: the gap is skipped and round 2 is still read and resolved.
-    gap = ["10\tPipeline state", "12\tAddress 1 r2", "13\tReview 1 r1"]
-    (stub / "artifacts").write_text("\n".join(gap) + "\n")
-    done, log = stub_run(f'bash "{script}" fixed 1 5 abcdef0', stub, tmp)
+    # A recorded number no artefact answers to is skipped, and round 2 is still read and resolved.
+    (stub / "artifact-11.md").unlink()
+    done, log = stub_run(f'bash "{script}" fixed 1 x 5 abcdef0', stub, tmp)
     resolved = [line for line in log.splitlines() if line.startswith("resolve ")]
-    check("resolve-threads skips a missing address round and resolves the rounds after it",
-          done.returncode == 0 and resolved == ["resolve T4"],
+    check("resolve-threads skips a recorded number with no artefact and resolves the rounds after it",
+          done.returncode == 0 and resolved == ["resolve T4"] and "address artefact 11 cannot be read" in done.stderr,
           f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
+
+
+def test_address_records_the_binding(tmp: Path):
+    """address.sh appends the address-artefact step's binding line to the job's address-bindings, also when a
+    later step fails."""
+    repo, job, stub = stubbed(tmp)
+    script = repo / ".claude" / "skills" / "msw-address" / "address.sh"
+    address = write(tmp, "address.md", "# Address round 1: x\n")
+    sha = STUB_SHA
+    done, log = stub_run(f'bash "{script}" 1 x 1 "x" "{address}"', stub, tmp)
+    bindings = job / "address-bindings"
+    recorded = bindings.read_text() if bindings.exists() else ""
+    check("address.sh records the address artefact's binding line and still prints tool address's lines",
+          done.returncode == 0 and recorded == f"address {sha} 11 https://example.invalid/a\n"
+          and "step address-artefact: address" in done.stdout,
+          f"exit {done.returncode}, recorded {recorded!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
+    done, log = stub_run(f'bash "{script}" 1 x 2 "x" "{address}"', stub, tmp, MSW_STUB_ADDRESS_FAIL="1")
+    recorded = bindings.read_text() if bindings.exists() else ""
+    check("address.sh records the binding line when a later step fails, and fails",
+          done.returncode != 0 and recorded.splitlines() == [f"address {sha} 1{k} https://example.invalid/a" for k in (1, 2)],
+          f"exit {done.returncode}, recorded {recorded!r}, {done.stderr.strip()[:300]}")  # fmt: skip
+    done, log = stub_run(f'bash "{script}" 1 x 3 "x" "{address}"', stub, tmp, MSW_STUB_ADDRESS_EARLY="1")
+    after = bindings.read_text() if bindings.exists() else ""
+    check("address.sh appends nothing when tool address printed no binding line",
+          done.returncode != 0 and after == recorded, f"exit {done.returncode}, recorded {after!r}")  # fmt: skip
+
+
+def test_parent_artefacts(tmp: Path):
+    """msw_parent_artefacts reads the parent's artefacts by the numbers its keeper approval records bind, in the
+    record format the plane writes (the rules crate's approval-record fixture)."""
+    repo, _, stub = stubbed(tmp)
+    common = repo / ".claude" / "skills" / "msw-new-job" / "common.sh"
+    record = (ROOT / "crates" / "rules" / "tests" / "fixtures" / "approval-record" / "record.md").read_text()
+    for number, body in ((1, "# Analysis\n"), (2, "# Plan\n"), (3, '{"tool": "x"}\n'), (4, "# Stray\n")):
+        (stub / f"artifact-{number}.md").write_text(body)
+    stray = record.replace("plan 21c9", "plan 0000").replace(" 2\n", " 4\n", 1)
+    package = "<!-- mintswarm: plan approval package -->\n" + record[record.index("<!-- mintswarm: bindings") :]
+    comments = [
+        {"user": {"login": "keeper"}, "body": record},
+        {"user": {"login": "someone"}, "body": stray},
+        {"user": {"login": "keeper"}, "body": package.replace(" 2\n", " 4\n", 1)},
+        {"user": {"login": "Keeper"}, "body": record},
+    ]
+    write(stub, "comments.json", [comments])
+    out = tmp / "parent"
+    out.mkdir()
+    done, _ = stub_run(f'source "{common}" && msw_parent_artefacts 50 "{out}"', stub, tmp)
+    files = sorted(path.name for path in out.iterdir())
+    check("msw_parent_artefacts writes each artefact the keeper's approval records bind, by number, once",
+          done.returncode == 0 and files == ["analysis-1.md", "decision-3.json", "plan-2.md"]
+          and (out / "plan-2.md").read_text() == "# Plan\n" and (out / "decision-3.json").read_text() == '{"tool": "x"}\n',
+          f"exit {done.returncode}, files {files}, {done.stdout.strip()[:200]}, {done.stderr.strip()[:300]}")  # fmt: skip
+    write(stub, "comments.json", [[{"user": {"login": "someone"}, "body": record}]])
+    empty = tmp / "empty"
+    empty.mkdir()
+    done, _ = stub_run(f'source "{common}" && msw_parent_artefacts 50 "{empty}"', stub, tmp)
+    check("msw_parent_artefacts ignores a record not by the keeper and prints one line for a parent with none",
+          done.returncode == 0 and not any(empty.iterdir()) and len(done.stdout.strip().splitlines()) == 1,
+          f"exit {done.returncode}, {done.stdout.strip()[:200]}, {done.stderr.strip()[:300]}")  # fmt: skip
+    write(stub, "comments.json", [[]])
+    done, _ = stub_run(f'source "{common}" && msw_parent_artefacts 50 "{empty}"', stub, tmp)
+    check("msw_parent_artefacts hands nothing down from a parent with no comments",
+          done.returncode == 0 and not any(empty.iterdir()) and "no keeper approval record" in done.stdout,
+          f"exit {done.returncode}, {done.stdout.strip()[:200]}, {done.stderr.strip()[:300]}")  # fmt: skip
 
 
 def test_record_approval(tmp: Path):
@@ -1754,247 +1878,6 @@ def test_land_review_pages(tmp: Path):
               f"exit {done.returncode}, calls {calls}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
 
-FAKE_BOT_GH = r"""#!/usr/bin/env bash
-# a fake bot-gh.sh for file-children.py: issues created as 11, 12, ...; ids are the number times 10
-state="$(dirname "$0")/bot-gh.count"
-case "$*" in
-*"repos/{owner}/{repo}/issues -f"*)
-    n=$(( $(cat "$state" 2>/dev/null || echo 10) + 1 )); echo "$n" > "$state"
-    printf '%s\n' "$*" >> "$(dirname "$0")/bot-gh.created"
-    [ "${MSW_STUB_CREATE_FAIL:-}" != "$n" ] || { echo "create fails" >&2; exit 1; }
-    printf '{"number": %s, "id": %s0, "created_at": "2026-12-03T10:0%s:00Z"}
-' "$n" "$n" "$(( n - 10 ))" ;;
-*"--paginate repos/{owner}/{repo}/issues/1/sub_issues"*) printf '%s\n' ${MSW_STUB_LINKED:-} ;;
-*"-X POST repos/{owner}/{repo}/issues/1/sub_issues"*)
-    printf '%s\n' "$*" >> "$(dirname "$0")/bot-gh.linked"
-    refused="$(dirname "$0")/bot-gh.refused"
-    args="$*"
-    if [ -n "${MSW_STUB_LINK_REFUSE:-}" ] && [ "${args##*=}" = "${MSW_STUB_LINK_REFUSE}" ] && [ ! -e "$refused" ]; then
-        touch "$refused"; echo "not found" >&2; exit 1
-    fi ;;
-*"--jq {id, created_at}"*) n="${2##*/}"; printf '{"id": %s0, "created_at": "2026-12-03T10:0%s:00Z"}\n' "$n" "$(( n - 10 ))" ;;
-*dependencies*) [ -z "${MSW_STUB_ALREADY:-}" ] || { echo "already added" >&2; exit 1; } ;;
-*"--jq .id"*) n="${3##*/}"; echo "${n}0" ;;
-*) echo "fake bot-gh.sh: unstubbed $*" >&2; exit 1 ;;
-esac
-"""
-FAKE_RUNNER = r"""#!/usr/bin/env bash
-# as the binary: a path-only tool given --worktree exits 2
-if [ "${2:-}" = frontmatter ] && [ "${3:-}" = --worktree ]; then
-    echo "fake runner: tool frontmatter refuses --worktree" >&2
-    exit 2
-fi
-# tool frontmatter show: the real binary's answer with $MSW_STUB_REAL, else $MSW_STUB/frontmatter.json
-if [ "${2:-}" = frontmatter ]; then
-    if [ -n "${MSW_STUB_REAL:-}" ]; then exec "$MSW_STUB_REAL" "$@"; fi
-    cat "${MSW_STUB:?}/frontmatter.json"
-    exit 0
-fi
-log="${MSW_STUB:?}/facts.jsonl"
-python3 -I -c 'import json, os, sys; a = sys.argv[3:]; w = a[1] if a[:1] == ["--worktree"] else ""; a = a[2:] if w else a; print(json.dumps({"argv": a, "worktree": w, "token": os.environ.get("MSW_TOKEN", "")}))' "$@" >>"$log"
-[ "${MSW_STUB_FACT_FAIL:-0}" != "$(( $(wc -l <"$log") ))" ] || exit 2
-"""
-
-
-def test_file_children(tmp: Path):
-    repo, _, stub = stubbed(tmp)
-    github = repo / ".mintswarm" / "dogfood" / "github"
-    (github / "bot-gh.sh").write_text(FAKE_BOT_GH)
-    (github / "bot-gh.sh").chmod(0o755)
-    (github / "reclassify.py").write_text("")
-    runner = tmp / "fake-runner"
-    runner.write_text(FAKE_RUNNER)
-    runner.chmod(0o755)
-    config = "tracker:\n  kinds:\n    source: issue_types\n    implementation: {issue_type: Task}\n"
-    config += "  ingest: {trusted: {labels: [acme-trusted]}}\n"
-    (repo / ".mintswarm" / "config.yaml").write_text(config)
-    git(repo, "add", ".mintswarm/config.yaml")
-    git(repo, "-c", "user.name=selftest", "-c", "user.email=selftest", "commit", "-q", "-m", "config")
-    base = git(repo, "rev-parse", "HEAD").strip()
-    children = [
-        {"key": "a", "kind": "implementation", "title": "A", "components": ["agents"], "external_waits": [7]},
-        {"key": "b", "kind": "implementation", "title": "B", "components": ["agents"], "depends_on": ["a"]},
-    ]
-    frontmatter = {"status": "complete", "artefact": "decomposition", "reason": "", "children": children}
-    (stub / "frontmatter.json").write_text(json.dumps(frontmatter) + "\n")
-    section = (
-        "#### Problem\n\nIt is needed.\n\n#### Suggested approach\n\n- Do it.\n\n##### Detail\n\n"
-        "```text\n#### fenced\n```\n\n#### Non-goals\n\n- None.\n\n#### Acceptance criteria\n\n1. It is done.\n\n"
-    )
-    head = "".join(f"  - {json.dumps(child)}\n" for child in children)
-    text = (
-        '---\nstatus: complete\nartefact: decomposition\nreason: ""\nchildren:\n'
-        + head
-        + "---\n# Decomposition\n\n## Children\n\n### a\n\n"
-        + section
-        + "### b\n\n"
-        + section
-        + "## Coverage\n"
-    )
-    decomposition = write(tmp, "decomposition.md", text)
-    real = {"MSW_STUB_REAL": REAL["MSW_STUB_REAL"]} if REAL else {}
-    script = repo / ".claude" / "skills" / "msw-judged-decomposition" / "file-children.py"
-    for fail, already, name in (
-        ("0", "", "records a sub_issue per child and a blocked_by per dependency"),
-        ("1", "", "a failing first call: every call runs, and it exits 3"),
-        ("0", "1", "an already added dependency records no blocked_by"),
-    ):
-        (github / "bot-gh.count").unlink(missing_ok=True)
-        mapfile = tmp / "map.json"
-        mapfile.unlink(missing_ok=True)
-        (stub / "facts.jsonl").write_text("")
-        env = dict(HERMETIC, MSW_STUB=str(stub), MSW_RUST_BIN=str(runner), MSW_REPO="Example/Repo",
-                   MSW_TOKEN="stub-token", MSW_STUB_FACT_FAIL=fail, MSW_STUB_ALREADY=already, **real)  # fmt: skip
-        (github / "bot-gh.created").unlink(missing_ok=True)
-        done = subprocess.run([sys.executable, "-I", str(script), "1", decomposition, str(mapfile), "L", "A", base],
-                              capture_output=True, text=True, env=env)  # fmt: skip
-        calls = [json.loads(line) for line in (stub / "facts.jsonl").read_text().splitlines()]
-        got = [(c["argv"][4], json.loads(c["argv"][8])["attributes"]["mintswarm.link.kind"],
-                json.loads(c["argv"][8])["attributes"]["mintswarm.link.target"]) for c in calls]  # fmt: skip
-        want = [("1", "sub_issue", "github.com/example/repo#11"), ("1", "sub_issue", "github.com/example/repo#12")]
-        if not already:
-            want.append(("11", "blocked_by", "github.com/example/repo#7"))
-            want.append(("12", "blocked_by", "github.com/example/repo#11"))
-        here = os.path.realpath(repo)
-        ok = got == want and all(c["token"] == "stub-token" and c["argv"][6] == base for c in calls)
-        ok = ok and all(os.path.realpath(c["worktree"]) == here for c in calls)
-        ok = ok and done.returncode == (3 if fail == "1" else 0)
-        check(f"file-children {name}", ok, f"exit {done.returncode}, calls {got}, {done.stderr.strip()[-600:]}")
-    created = (github / "bot-gh.created").read_text()
-    check(
-        "file-children bodies: the Child of line, then the keyed section with its headings shifted up two levels",
-        "body=Child of #1, key `a`, after: none." in created
-        and "body=Child of #1, key `b`, after: `a`." in created
-        and "\n\n## Problem\n\nIt is needed." in created
-        and "\n### Detail\n" in created
-        and "\n#### fenced\n" in created
-        and "\n## Acceptance criteria\n\n1. It is done." in created
-        and "### a" not in created,
-        created[-600:],
-    )
-    check(
-        "file-children labels each child with the config's trusted labels, never a built-in one",
-        created.count("repos/{owner}/{repo}/issues -f") == 2
-        and created.count(" -f labels[]=acme-trusted -f labels[]=component:agents --jq") == 2
-        and "labels[]=mintswarm" not in created,
-        created[-600:],
-    )
-    # A call failing partway: the sub-issue already filed is still recorded, and it exits 1.
-    (github / "bot-gh.count").unlink(missing_ok=True)
-    (tmp / "map.json").unlink(missing_ok=True)
-    (stub / "facts.jsonl").write_text("")
-    env = dict(HERMETIC, MSW_STUB=str(stub), MSW_RUST_BIN=str(runner), MSW_REPO="Example/Repo",
-               MSW_TOKEN="stub-token", MSW_STUB_CREATE_FAIL="12", **real)  # fmt: skip
-    done = subprocess.run([sys.executable, "-I", str(script), "1", decomposition, str(tmp / "map.json"), "L", "A", base],
-                          capture_output=True, text=True, env=env)  # fmt: skip
-    calls = [json.loads(line) for line in (stub / "facts.jsonl").read_text().splitlines()]
-    got = [json.loads(c["argv"][8])["attributes"]["mintswarm.link.target"] for c in calls]
-    check("file-children a call failing partway still records the links made, then exits 1",
-          done.returncode == 1 and got == ["github.com/example/repo#11"],
-          f"exit {done.returncode}, calls {got}, {done.stderr.strip()[-300:]}")  # fmt: skip
-    # An existing child: not filed and no sub-issue, its number mapped, its links made on it.
-    children = [
-        {"key": "a", "kind": "implementation", "title": "A", "components": ["agents"]},
-        {
-            "key": "x",
-            "kind": "implementation",
-            "title": "X",
-            "components": ["agents"],
-            "existing": 40,
-            "depends_on": ["a"],
-            "external_waits": [7],
-        },
-        {"key": "b", "kind": "implementation", "title": "B", "components": ["agents"], "depends_on": ["x"]},
-    ]
-    frontmatter = {"status": "complete", "artefact": "decomposition", "reason": "", "children": children}
-    (stub / "frontmatter.json").write_text(json.dumps(frontmatter) + "\n")
-    head = "".join(f"  - {json.dumps(child)}\n" for child in children)
-    text = '---\nstatus: complete\nartefact: decomposition\nreason: ""\nchildren:\n' + head + "---\n# Decomposition\n\n"
-    text += "## Children\n\n" + "".join(f"### {child['key']}\n\n{section}" for child in children) + "## Coverage\n"
-    decomposition = write(tmp, "existing.md", text)
-    for name in ("bot-gh.count", "bot-gh.created"):
-        (github / name).unlink(missing_ok=True)
-    mapfile = tmp / "existing-map.json"
-    mapfile.unlink(missing_ok=True)
-    (stub / "facts.jsonl").write_text("")
-    env = dict(HERMETIC, MSW_STUB=str(stub), MSW_RUST_BIN=str(runner), MSW_REPO="Example/Repo",
-               MSW_TOKEN="stub-token", **real)  # fmt: skip
-    done = subprocess.run([sys.executable, "-I", str(script), "1", decomposition, str(mapfile), "L", "A", base],
-                          capture_output=True, text=True, env=env)  # fmt: skip
-    calls = [json.loads(line) for line in (stub / "facts.jsonl").read_text().splitlines()]
-    got = [(c["argv"][4], json.loads(c["argv"][8])["attributes"]["mintswarm.link.kind"],
-            json.loads(c["argv"][8])["attributes"]["mintswarm.link.target"]) for c in calls]  # fmt: skip
-    want = [
-        ("1", "sub_issue", "github.com/example/repo#11"),
-        ("1", "sub_issue", "github.com/example/repo#12"),
-        ("40", "blocked_by", "github.com/example/repo#11"),
-        ("40", "blocked_by", "github.com/example/repo#7"),
-        ("12", "blocked_by", "github.com/example/repo#40"),
-    ]
-    created = (github / "bot-gh.created").read_text()
-    numbers = json.loads(mapfile.read_text()) if mapfile.exists() else None
-    ok = done.returncode == 0 and got == want and numbers == {"a": "11", "x": "40", "b": "12"}
-    ok = ok and created.count("repos/{owner}/{repo}/issues -f") == 2 and "key `x`" not in created
-    check("file-children an existing child is not filed and takes its blocked-by links on its issue", ok,
-          f"exit {done.returncode}, map {numbers}, calls {got}, {done.stderr.strip()[-300:]}")  # fmt: skip
-
-    # A link GitHub refuses right after the child is created is tried again, and the child is mapped first.
-    children = [
-        {"key": "a", "kind": "implementation", "title": "A", "components": ["agents"]},
-        {"key": "b", "kind": "implementation", "title": "B", "components": ["agents"], "depends_on": ["a"]},
-    ]
-    frontmatter = {"status": "complete", "artefact": "decomposition", "reason": "", "children": children}
-    (stub / "frontmatter.json").write_text(json.dumps(frontmatter) + "\n")
-    head = "".join(f"  - {json.dumps(child)}\n" for child in children)
-    text = '---\nstatus: complete\nartefact: decomposition\nreason: ""\nchildren:\n' + head + "---\n# Decomposition\n\n"
-    text += "## Children\n\n" + "".join(f"### {child['key']}\n\n{section}" for child in children) + "## Coverage\n"
-    decomposition = write(tmp, "linking.md", text)
-    for name in ("bot-gh.count", "bot-gh.created", "bot-gh.linked", "bot-gh.refused"):
-        (github / name).unlink(missing_ok=True)
-    mapfile = tmp / "linking-map.json"
-    mapfile.unlink(missing_ok=True)
-    (stub / "facts.jsonl").write_text("")
-    env = dict(HERMETIC, MSW_STUB=str(stub), MSW_RUST_BIN=str(runner), MSW_REPO="Example/Repo",
-               MSW_TOKEN="stub-token", MSW_STUB_LINK_REFUSE="110", **real)  # fmt: skip
-    done = subprocess.run([sys.executable, "-I", str(script), "1", decomposition, str(mapfile), "L", "A", base],
-                          capture_output=True, text=True, env=env)  # fmt: skip
-    linked = (github / "bot-gh.linked").read_text().splitlines() if (github / "bot-gh.linked").exists() else []
-    numbers = json.loads(mapfile.read_text()) if mapfile.exists() else None
-    ok = done.returncode == 0 and numbers == {"a": "11", "b": "12"}
-    ok = ok and [line.rsplit("=", 1)[1] for line in linked] == ["110", "110", "120"]
-    check("file-children a sub-issue link GitHub refuses at first is tried again", ok,
-          f"exit {done.returncode}, map {numbers}, links {linked}, {done.stderr.strip()[-300:]}")  # fmt: skip
-    # A rerun after a link failed: the mapped child is linked, never filed again, and the rest are filed.
-    for name in ("bot-gh.created", "bot-gh.linked", "bot-gh.refused"):
-        (github / name).unlink(missing_ok=True)
-    (github / "bot-gh.count").write_text("11\n")
-    mapfile.write_text(json.dumps({"a": "11"}))
-    (stub / "facts.jsonl").write_text("")
-    env = dict(HERMETIC, MSW_STUB=str(stub), MSW_RUST_BIN=str(runner), MSW_REPO="Example/Repo",
-               MSW_TOKEN="stub-token", MSW_STUB_LINKED="", **real)  # fmt: skip
-    done = subprocess.run([sys.executable, "-I", str(script), "1", decomposition, str(mapfile), "L", "A", base],
-                          capture_output=True, text=True, env=env)  # fmt: skip
-    created = (github / "bot-gh.created").read_text() if (github / "bot-gh.created").exists() else ""
-    linked = (github / "bot-gh.linked").read_text().splitlines() if (github / "bot-gh.linked").exists() else []
-    calls = [json.loads(line) for line in (stub / "facts.jsonl").read_text().splitlines()]
-    got = [json.loads(c["argv"][8])["attributes"]["mintswarm.link.target"] for c in calls]
-    numbers = json.loads(mapfile.read_text())
-    ok = done.returncode == 0 and numbers == {"a": "11", "b": "12"} and created.count("issues -f") == 1
-    ok = ok and "key `a`" not in created and [line.rsplit("=", 1)[1] for line in linked] == ["110", "120"]
-    ok = ok and got[:2] == ["github.com/example/repo#11", "github.com/example/repo#12"]
-    check("file-children a rerun links a filed child it did not link, and never files it again", ok,
-          f"exit {done.returncode}, map {numbers}, links {linked}, facts {got}, {done.stderr.strip()[-300:]}")  # fmt: skip
-    # A rerun finds the child already linked: no second link.
-    (github / "bot-gh.linked").unlink(missing_ok=True)
-    mapfile.write_text(json.dumps({"a": "11", "b": "12"}))
-    env["MSW_STUB_LINKED"] = "11 12"
-    done = subprocess.run([sys.executable, "-I", str(script), "1", decomposition, str(mapfile), "L", "A", base],
-                          capture_output=True, text=True, env=env)  # fmt: skip
-    check("file-children a rerun leaves the children already linked alone",
-          done.returncode == 0 and not (github / "bot-gh.linked").exists(),
-          f"exit {done.returncode}, {done.stderr.strip()[-300:]}")  # fmt: skip
-
-
 def real_append(journal: Path, fact: dict):
     subprocess.run([REAL["MSW_STUB_REAL"], "tool", "fact", "append", "--json", json.dumps(fact)],
                    env={**HERMETIC, "MINTSWARM_JOURNAL": str(journal)}, check=True, capture_output=True)  # fmt: skip
@@ -2116,11 +1999,11 @@ def plan_job(tmp: Path) -> tuple:
     (job / "outputs" / "assessment.md").write_text(ASSESSMENT)
     rec = {
         "tool": P.PLAN_TOOL,
-        "version": 4,
+        "version": 5,
         "mode": "judged",
         "decision": "human",
         "subject": {"plan": {"sha256": hashlib.sha256(text.encode()).hexdigest()}, "base": {"commit": BASE}},
-        "layers": {"floor": floor("require-human-paths"), "judgement": judgement(92)},
+        "layers": {"floor": floor("require-human-paths"), "judgement": plan_judgement(92)},
     }
     write(stub, "decision.json", rec)
     write(job / "outputs", "floor-run1.json", floor())
@@ -2192,43 +2075,72 @@ def test_judged_plan_facts(tmp: Path):
 
 
 def test_judged_decomposition_facts(tmp: Path):
-    for filed, name in (("0", "filed"), ("3", "filed, a link not recorded")):
-        sub = tmp / f"filed-{filed}"
+    """judged-decomposition.sh files through `mintswarm-server tool file-tickets`, records each `fact`
+    line, runs a partial round again up to three rounds, and escalates any other exit."""
+    cases = (
+        ("0", 1, 0, None, "filed"),
+        ("3 0", 2, 0, None, "partial, then done"),
+        ("3 3 3", 3, 2, None, "three partial rounds"),
+        ("1", 1, 2, None, "a parent refused"),
+        ("0", 1, 1, "fact-not-recorded", "filed, a link not recorded"),
+    )
+    for n, (codes, rounds, code, refusal, name) in enumerate(cases):
+        sub = tmp / f"case-{n}"
         sub.mkdir()
         repo, job, stub = stubbed(sub)
         (job / "inputs" / "artefacts").mkdir()
         (job / "inputs" / "artefacts" / "decomposition.md").write_text(decomposition_text(related=[]))
         write(job / "inputs" / "artefacts", "analysis.result.json", {"status": "complete"})
         (job / "inputs" / "issue.md").write_text("# x\n")
-        children = repo / ".claude" / "skills" / "msw-judged-decomposition" / "file-children.py"
-        children.write_text("import os\nimport sys\n\nprint('filed', os.environ.get('MSW_TOKEN'))\n"
-                            "sys.exit(int(os.environ.get('MSW_STUB_FILE', '0')))\n")  # fmt: skip
         assessment = write(sub, "assessment.md", ASSESSMENT)
         script = repo / ".claude" / "skills" / "msw-judged-decomposition" / "judged-decomposition.sh"
-        done, log = stub_run(
-            f'bash "{script}" 1 x "{assessment}"', stub, sub, MSW_STUB_FILE=filed, MSW_RUST_BIN=show_binary(sub)
-        )
+        env = {"MSW_STUB_TICKETS": codes, "MSW_RUST_BIN": show_binary(sub)}
+        if refusal:
+            env["MSW_STUB_FACT_FAIL"] = "1"
+        done, log = stub_run(f'bash "{script}" 1 x "{assessment}"', stub, sub, **env)
         calls = facts(stub)
-        item = ["--repo", "example/repo", "--issue", "1", "--kind", "decomposition_approval", "--stage", "decompose"]
-        want = [
-            ["request"] + item + ["--url", "https://example.invalid/comment", "--time", "2026-12-03T10:00:00Z"],
-            ["decision"] + item + ["--url", "https://example.invalid/record", "--request-url",
-                                   "https://example.invalid/comment", "--time", "2026-12-03T11:00:00Z",
-                                   "--actor-kind", "delegated", "--actor", "keeper", "--verdict", "approved"],
-            ["root", "--repo", "example/repo", "--base", git(repo, "rev-parse", "HEAD").strip(), "--issue", "1",
-             "--outcome", "decomposed", "--end", "2026-12-03T11:00:00Z"],
+        base = git(repo, "rev-parse", "HEAD").strip()
+        setup = str(repo.resolve() / ".mintswarm" / "dogfood" / "project-setup.yaml")
+        tool = f"file-tickets 1 --repo example/repo --setup {setup} --base {base} "
+        tool += "--record-url https://example.invalid/record --artefact 9"
+        ran = [line for line in log.splitlines() if line.startswith("file-tickets ")]
+        appends = [
+            ["append", "--repo", "example/repo", "--base", base, "--issue", "1", "--json",
+             f'{{"kind":"link_changed","round":{r}}}']
+            for r in range(1, rounds + 1)
         ]  # fmt: skip
-        ok = calls == want and "filed stub-token" in done.stdout and log.endswith("state 1 implementing\n")
-        posted = (stub / "comments.md").read_text()
-        ok = ok and f"confidence of at least 80.\n\n{STUB_RELATED}\n\n## Commands" in posted
-        ok = ok and posted.startswith(package_head("decomposition", ("decomposition", "analysis")))
-        ok = ok and f"- Decomposition sha256: {STUB_SHA}\n" in log
-        if filed == "0":
-            ok = ok and done.returncode == 0
+        ok = ran == [tool] * rounds and calls[:rounds] == appends and done.returncode == code
+        if code == 0 or refusal:
+            item = [
+                "--repo",
+                "example/repo",
+                "--issue",
+                "1",
+                "--kind",
+                "decomposition_approval",
+                "--stage",
+                "decompose",
+            ]
+            want = appends + [
+                ["request"] + item + ["--url", "https://example.invalid/comment", "--time", "2026-12-03T10:00:00Z"],
+                ["decision"] + item + ["--url", "https://example.invalid/record", "--request-url",
+                                       "https://example.invalid/comment", "--time", "2026-12-03T11:00:00Z",
+                                       "--actor-kind", "delegated", "--actor", "keeper", "--verdict", "approved"],
+                ["root", "--repo", "example/repo", "--base", base, "--issue", "1",
+                 "--outcome", "decomposed", "--end", "2026-12-03T11:00:00Z"],
+            ]  # fmt: skip
+            ok = ok and calls == want and log.endswith("state 1 implementing\n")
+            posted = (stub / "comments.md").read_text()
+            ok = ok and f"confidence of at least 80.\n\n{STUB_RELATED}\n\n## Commands" in posted
+            ok = ok and posted.startswith(package_head("decomposition", ("decomposition", "analysis")))
+            ok = ok and f"- Decomposition sha256: {STUB_SHA}\n" in log
+            ok = ok and "MSW_TOKEN" not in log
         else:
-            ok = ok and done.returncode == 1 and refused(done) == "fact-not-recorded"
-        check(f"judged-decomposition {name}: request, delegated decision and decomposed root", ok,
-              f"exit {done.returncode}, calls {calls}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+            ok = ok and calls == appends and "state 1 escalated" in log and "implementing" not in log
+        if refusal:
+            ok = ok and refused(done) == refusal
+        check(f"judged-decomposition {name}", ok,
+              f"exit {done.returncode}, calls {calls}, log {log[-300:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
 
 def test_judged_decomposition_related_stop(tmp: Path):
@@ -2392,7 +2304,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         if REAL:
-            for test in (test_real_facts, test_file_children, test_band, test_decomposition):
+            for test in (test_real_facts, test_band, test_decomposition):
                 sub = tmp / test.__name__
                 sub.mkdir()
                 test(sub)
@@ -2411,6 +2323,8 @@ def main() -> int:
             test_save_output,
             test_post_review,
             test_resolve_threads,
+            test_address_records_the_binding,
+            test_parent_artefacts,
             test_record_approval,
             test_record_approval_shadow,
             test_record_approval_facts,
@@ -2419,7 +2333,6 @@ def main() -> int:
             test_pr_ready,
             test_land_facts,
             test_land_review_pages,
-            test_file_children,
             test_plan_package_facts,
             test_plan_package_needs_the_analysis_record,
             test_judged_plan_facts,

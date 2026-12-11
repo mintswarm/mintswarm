@@ -10,6 +10,8 @@
 //!   naming the verdict and leaves no file;
 //! - `the_floor_records_the_config_source_path`: with both locations at `factory`, the floor
 //!   reads `factory/config.yaml` and records that path.
+//! - `the_decision_takes_the_assessment_artefact_by_number`: the record keeps the number, and an
+//!   artefact URL, the old `--assessment-artifact` or a bad `--repo` exits 2 with no record.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -151,8 +153,10 @@ impl Sandbox {
             "analysis.md",
             "--assessment",
             "assessment.md",
-            "--assessment-artifact",
-            "https://example.invalid/a",
+            "--assessment-artefact",
+            "3",
+            "--repo",
+            "acme/widgets",
             "--base",
             &self.base,
             "--harness",
@@ -397,4 +401,63 @@ fn no_setup_file_is_unusable() {
     assert!(stderr.starts_with("plan-floor: "), "{stderr}");
     assert!(floor.stdout.is_empty());
     assert!(!sandbox.outputs().join("floor.json").exists());
+}
+
+/// The decision records the assessment artefact's number; an artefact given as a URL, under the
+/// old `--assessment-artifact` name, or with a `--repo` that is not `owner/name`, exits 2 with one
+/// stderr line and no record.
+#[test]
+fn the_decision_takes_the_assessment_artefact_by_number() {
+    let sandbox = Sandbox::new();
+    let path = env::var_os("PATH").unwrap_or_default();
+    let floor = sandbox.run("plan-floor", &sandbox.floor_args(), &path);
+    assert!(matches!(floor.status.code(), Some(0 | 1)));
+    let decision = sandbox.run("plan-decision", &sandbox.decision_args(), &path);
+    assert!(
+        matches!(decision.status.code(), Some(0 | 1)),
+        "{}",
+        String::from_utf8_lossy(&decision.stderr)
+    );
+    let record: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(sandbox.outputs().join("decision.json")).expect("the record"),
+    )
+    .expect("the record is JSON");
+    assert_eq!(record["version"], 5);
+    assert_eq!(record["layers"]["judgement"]["artefact"], 3);
+    assert!(record["layers"]["judgement"].get("artifact").is_none());
+
+    let with = |name: &str, value: &str| {
+        let mut args = sandbox.decision_args();
+        let at = args
+            .iter()
+            .position(|arg| arg == name)
+            .expect("the argument");
+        args[at + 1] = value.to_owned();
+        args
+    };
+    let mut renamed = sandbox.decision_args();
+    let at = renamed
+        .iter()
+        .position(|arg| arg == "--assessment-artefact")
+        .expect("the argument");
+    renamed[at] = "--assessment-artifact".to_owned();
+    for args in [
+        with(
+            "--assessment-artefact",
+            "https://github.com/acme/widgets/issues/186/artifacts/3",
+        ),
+        with("--assessment-artefact", "0"),
+        with("--repo", "https://github.com/acme/widgets"),
+        renamed,
+    ] {
+        let refused = sandbox.run("plan-decision", &args, &path);
+        assert_eq!(refused.status.code(), Some(2), "{args:?}");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+        assert!(stderr.starts_with("plan-decision: "), "{stderr}");
+        assert!(
+            !sandbox.outputs().join("decision.json").exists(),
+            "{args:?}"
+        );
+    }
 }

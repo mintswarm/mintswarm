@@ -5,9 +5,10 @@
 //! Both take the issue types from the `kinds` of the mapping of the project's tracker on
 //! `--repo`, read at the `--base` commit through
 //! [`mapping_kinds`](mintswarm_core::reclassify::mapping_kinds); the project record comes from the
-//! project setup file `--setup`. `split` checks `--analysis-url` and reads the analysis's split
-//! before anything is sent: with `proposed: false` it prints `kind: implementation` and sends
-//! nothing. The flow itself is [`mintswarm_core::reclassify`]'s.
+//! project setup file `--setup`. `split` reads the analysis's split before anything is sent: with
+//! `proposed: false` it prints `kind: implementation` and sends nothing. Its comment links the
+//! analysis artefact by the number `--analysis-artefact` gives, rendered with `--repo` and the
+//! issue by [`artefact_url`]. The flow itself is [`mintswarm_core::reclassify`]'s.
 //!
 //! Exit 0 on success or a no-op. Exit 1 for a parent that is neither type, a type GitHub did not
 //! take, and any failure while reaching GitHub or answered by it. Exit 2 for a bad argument, an
@@ -29,7 +30,7 @@ use mintswarm_core::mint::MintSource;
 use mintswarm_core::reclassify::{
     self, ReclassifyError, SplitError, check_parent, mapping_kinds, report,
 };
-use mintswarm_domain::hosting::RepoReadError;
+use mintswarm_domain::hosting::{RepoReadError, artefact_url};
 use mintswarm_domain::ids::{IssueNumber, RevId};
 use mintswarm_domain::project::{ProjectRecord, ProjectRecordError};
 use mintswarm_github::{KeyStoreEnv, KeyStoreError, is_commit_id};
@@ -44,9 +45,6 @@ pub const FAILED: u8 = 1;
 
 /// The command's name in its stderr lines.
 const NAME: &str = "reclassify";
-
-/// The prefix `--analysis-url` must start with.
-const GITHUB_URL: &str = "https://github.com/";
 
 /// What both subcommands are given.
 #[derive(Clone, Debug)]
@@ -70,8 +68,8 @@ pub enum Request {
         common: Common,
         /// The published analysis.
         analysis: PathBuf,
-        /// The analysis artefact's URL.
-        analysis_url: String,
+        /// The analysis artefact's number on the issue.
+        analysis_artefact: u64,
     },
     /// Check the parent's type.
     CheckParent(Common),
@@ -84,8 +82,6 @@ enum CommandError {
     Repo(String),
     #[error("--base must be a full commit id, not '{0}'")]
     Base(String),
-    #[error("--analysis-url must be a {GITHUB_URL} URL, not '{0}'")]
-    AnalysisUrl(String),
     #[error("cannot read the analysis {}", path.display())]
     ReadAnalysis {
         path: PathBuf,
@@ -125,7 +121,6 @@ impl CommandError {
         match self {
             Self::Repo(_)
             | Self::Base(_)
-            | Self::AnalysisUrl(_)
             | Self::ReadAnalysis { .. }
             | Self::Split(_)
             | Self::ReadSetup { .. }
@@ -229,12 +224,9 @@ async fn act(
     let split = match request {
         Request::Split {
             analysis,
-            analysis_url,
+            analysis_artefact,
             ..
         } => {
-            if !analysis_url.starts_with(GITHUB_URL) {
-                return Err(CommandError::AnalysisUrl(analysis_url.clone()));
-            }
             let text =
                 std::fs::read_to_string(analysis).map_err(|source| CommandError::ReadAnalysis {
                     path: analysis.clone(),
@@ -244,7 +236,10 @@ async fn act(
             if !split.proposed {
                 return Ok("kind: implementation\n".to_owned());
             }
-            Some((split, analysis_url.as_str()))
+            Some((
+                split,
+                artefact_url(&common.repo, common.issue, *analysis_artefact),
+            ))
         }
         Request::CheckParent(_) => None,
     };
@@ -253,7 +248,7 @@ async fn act(
     let kinds = mapping_kinds(&keeper, &record, &common.repo, &base).await?;
     match split {
         Some((split, url)) => {
-            let done = reclassify::split(&keeper, issue, &split, url, &kinds).await?;
+            let done = reclassify::split(&keeper, issue, &split, &url, &kinds).await?;
             Ok(report(
                 &done.old,
                 &done.new,
@@ -344,7 +339,6 @@ mod tests {
         let cases = [
             (CommandError::Repo("widgets".to_owned()), REFUSED),
             (CommandError::Base("HEAD".to_owned()), REFUSED),
-            (CommandError::AnalysisUrl("http://x".to_owned()), REFUSED),
             (
                 CommandError::ReadAnalysis {
                     path: path(),

@@ -739,6 +739,14 @@ impl Links for ConflictingField {
         self.0.read_links(issue).await
     }
 
+    async fn link_sub_item(
+        &self,
+        parent: IssueNumber,
+        child: IssueNumber,
+    ) -> Result<(), Self::Error> {
+        self.0.link_sub_item(parent, child).await
+    }
+
     async fn link_dependency(
         &self,
         issue: IssueNumber,

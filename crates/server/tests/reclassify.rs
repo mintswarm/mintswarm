@@ -25,6 +25,8 @@ const REPO: &str = "octo/widgets";
 const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
 const ISSUE_PATH: &str = "/repos/octo/widgets/issues/7";
 const COMMENTS_PATH: &str = "/repos/octo/widgets/issues/7/comments";
+/// The analysis artefact's number, and the link the comment renders from it.
+const ANALYSIS_ARTEFACT: u64 = 2;
 const ANALYSIS_URL: &str = "https://github.com/octo/widgets/issues/7/artifacts/2";
 const PREFIX: &str = "mintswarm-server reclassify: ";
 const FINDING: &str = "the change spans two independent components";
@@ -223,7 +225,7 @@ fn split_request(home: &Home, proposed: bool) -> reclassify::Request {
     reclassify::Request::Split {
         common: common(home, 7, REPO),
         analysis: path,
-        analysis_url: ANALYSIS_URL.to_owned(),
+        analysis_artefact: ANALYSIS_ARTEFACT,
     }
 }
 
@@ -470,17 +472,12 @@ async fn bad_arguments_and_analyses_are_refused_before_any_request() {
     };
     let cases = [
         reclassify::Request::Split {
-            common: common.clone(),
-            analysis: analysis.clone(),
-            analysis_url: "http://example.com/a".to_owned(),
-        },
-        reclassify::Request::Split {
             common: Common {
                 base: "HEAD".to_owned(),
                 ..common.clone()
             },
             analysis: analysis.clone(),
-            analysis_url: ANALYSIS_URL.to_owned(),
+            analysis_artefact: ANALYSIS_ARTEFACT,
         },
         reclassify::Request::Split {
             common: Common {
@@ -488,12 +485,12 @@ async fn bad_arguments_and_analyses_are_refused_before_any_request() {
                 ..common.clone()
             },
             analysis: analysis.clone(),
-            analysis_url: ANALYSIS_URL.to_owned(),
+            analysis_artefact: ANALYSIS_ARTEFACT,
         },
         reclassify::Request::Split {
             common: common.clone(),
             analysis: home.path().join("missing.md"),
-            analysis_url: ANALYSIS_URL.to_owned(),
+            analysis_artefact: ANALYSIS_ARTEFACT,
         },
         reclassify::Request::CheckParent(Common {
             setup: home.path().join("missing.yaml"),
@@ -512,7 +509,7 @@ async fn bad_arguments_and_analyses_are_refused_before_any_request() {
         &reclassify::Request::Split {
             common,
             analysis,
-            analysis_url: ANALYSIS_URL.to_owned(),
+            analysis_artefact: ANALYSIS_ARTEFACT,
         },
     )
     .await;
@@ -606,4 +603,38 @@ async fn a_settings_location_in_another_repository_exits_2_and_reads_no_contents
         "{:?}",
         outcome.summary()
     );
+}
+
+/// `reclassify split` on the built binary: an artefact URL or a number below 1 is a usage
+/// error, exit 2, before anything is read or sent.
+#[test]
+fn split_takes_the_analysis_artefact_as_a_number_only() {
+    const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-server");
+    let common = [
+        "reclassify",
+        "split",
+        "7",
+        "--repo",
+        REPO,
+        "--setup",
+        "/nowhere/setup.yaml",
+        "--analysis",
+        "/nowhere/analysis.md",
+        "--base",
+        BASE,
+    ];
+    for extra in [
+        &["--analysis-url", ANALYSIS_URL][..],
+        &["--analysis-artefact", "0"][..],
+        &["--analysis-artefact", ANALYSIS_URL][..],
+        &[][..],
+    ] {
+        let output = std::process::Command::new(BIN)
+            .args(common)
+            .args(extra)
+            .output()
+            .expect("mintswarm-server runs");
+        assert_eq!(output.status.code(), Some(2), "{extra:?}");
+        assert!(output.stdout.is_empty(), "{extra:?}");
+    }
 }

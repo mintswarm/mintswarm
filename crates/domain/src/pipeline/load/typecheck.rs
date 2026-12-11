@@ -71,20 +71,20 @@ pub(super) fn typecheck(ir: &mut Ir, context: &LoadContext) -> Vec<LoadError> {
 
 /// One finding: its code, the key it folds on, where it is, and what is wrong.
 #[derive(Debug, Clone)]
-struct Finding {
-    code: LoadErrorCode,
-    key: Vec<String>,
-    file: SourceFile,
-    entry: EntryRef,
-    path: CallPath,
+pub(super) struct Finding {
+    pub(super) code: LoadErrorCode,
+    pub(super) key: Vec<String>,
+    pub(super) file: SourceFile,
+    pub(super) entry: EntryRef,
+    pub(super) path: CallPath,
     /// What is wrong, without the call paths.
-    message: String,
+    pub(super) message: String,
     /// For a `kind_mismatch`, the kind bound at `path`.
-    bound: Option<String>,
+    pub(super) bound: Option<String>,
 }
 
 /// The findings folded into errors, in the order their first finding was found.
-fn fold(findings: Vec<Finding>) -> Vec<LoadError> {
+pub(super) fn fold(findings: Vec<Finding>) -> Vec<LoadError> {
     let mut order: Vec<(LoadErrorCode, Vec<String>)> = Vec::new();
     let mut groups: BTreeMap<(&'static str, Vec<String>), Vec<Finding>> = BTreeMap::new();
     for finding in findings {
@@ -204,7 +204,7 @@ fn exits(site: &CallSite, found: &mut BTreeSet<String>) {
 /// The outcomes `action` can return and a call site may route: a sequence's `exit`s and `done`;
 /// any other action's declared outcomes, its own outcome-map keys and a command's exit-code
 /// outcomes, or only `done` when it has none.
-fn known_outcomes(action: &Action) -> BTreeSet<String> {
+pub(super) fn known_outcomes(action: &Action) -> BTreeSet<String> {
     let mut known = BTreeSet::new();
     if let ActionImpl::Sequence { calls } = &action.impl_ {
         for site in calls {

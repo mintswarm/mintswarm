@@ -241,12 +241,13 @@ fn replace_lone_surrogates(text: &str) -> String {
     out
 }
 
-/// The judgement layer for the assessment `input` at `path`, published as `artifact` and judged
-/// by `harness` with `model`, against the `expected` judge: `judgement_layer`.
+/// The judgement layer for the assessment `input` at `path`, published as artefact number
+/// `artefact` on the issue and judged by `harness` with `model`, against the `expected` judge:
+/// `judgement_layer`.
 pub(crate) fn judgement_layer(
     input: Input<'_>,
     path: &str,
-    artifact: &str,
+    artefact: u64,
     harness: &str,
     model: &str,
     expected: &ExpectedJudge,
@@ -257,7 +258,7 @@ pub(crate) fn judgement_layer(
         stage: "assess".to_owned(),
         path: path.to_owned(),
         sha256: None,
-        artifact: artifact.to_owned(),
+        artefact: Some(artefact),
         harness: harness.to_owned(),
         model: model.to_owned(),
         expected: expected.clone(),
@@ -308,7 +309,7 @@ pub(crate) fn not_run_layer(expected: &ExpectedJudge) -> JudgementLayer {
         stage: "assess".to_owned(),
         path: String::new(),
         sha256: None,
-        artifact: String::new(),
+        artefact: None,
         harness: String::new(),
         model: String::new(),
         expected: expected.clone(),

@@ -44,7 +44,9 @@
 //! [`CommentClient::post_keyed`]. [`IssueWrites`] reacts `+1` to a comment, edits a comment,
 //! creates an artifact, updates one, publishes one by name with
 //! [`IssueWrites::create_or_update_artifact`] (update the one artifact with the name, or create
-//! it), adds and removes an issue's assignees, and adds a blocker or a sub-issue to an issue,
+//! it), creates an issue with its type and labels once, probing its creator's listing with
+//! [`IssueWrites::create_issue`], adds and removes an issue's assignees, and adds a blocker or a
+//! sub-issue to an issue,
 //! answering a link already there as [`LinkWrite::Present`] and never reparenting a sub-issue,
 //! each attempt budgeted by the same limiter. An
 //! artifact name that is blank or holds a colon or a comma is [`WriteError::InvalidName`] before
@@ -215,4 +217,4 @@ pub use user_token::{
     OwnMembership, PollSleep, REFRESH_TIMEOUT, UserTokenClient, UserTokenError, UserTokens,
 };
 pub use workflow_runs::{WaitingRun, WorkflowRuns};
-pub use writes::{IssueWrites, LinkWrite, WriteError};
+pub use writes::{CreatedIssue, IssueWrites, LISTING_WAITS, LinkWrite, NewIssue, WriteError};
