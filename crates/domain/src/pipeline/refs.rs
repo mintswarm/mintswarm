@@ -1,5 +1,6 @@
-//! The reference forms: artefact references, sequence inputs, `$param.` references, call paths,
-//! cross-run refs, pack and local file references, and the input bindings built from them.
+//! The reference forms: artefact references, sequence inputs, `$param.` references, `$setting.`
+//! references, call paths, cross-run refs, pack and local file references, and the input bindings
+//! built from them.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -122,6 +123,61 @@ impl fmt::Display for ParamRef {
 string_form!(
     ParamRef,
     "A load-time parameter reference, `$param.<name>`."
+);
+
+/// `$setting.<path>`: a path in the factory settings, given as a built-in call-site argument and
+/// resolved against the settings. The path is one or more `.`-separated mapping keys, each of
+/// ASCII letters, digits, `_` and `-`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct SettingRef(pub Vec<String>);
+
+impl SettingRef {
+    const PREFIX: &str = "$setting.";
+
+    /// Parses a setting reference.
+    pub fn parse(text: &str) -> Result<SettingRef, FormError> {
+        const FORM: &str = "setting reference";
+        let Some(path) = text.strip_prefix(Self::PREFIX) else {
+            return Err(FormError::new(FORM, text, "it must start with `$setting.`"));
+        };
+        let keys: Vec<String> = path.split('.').map(str::to_owned).collect();
+        let valid = |key: &String| {
+            !key.is_empty()
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        };
+        if !keys.iter().all(valid) {
+            return Err(FormError::new(
+                FORM,
+                text,
+                "its path is one or more `.`-separated keys of ASCII letters, digits, `_` and `-`",
+            ));
+        }
+        Ok(SettingRef(keys))
+    }
+
+    /// The schema `pattern`.
+    pub fn pattern() -> String {
+        "^\\$setting\\.[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*$".to_owned()
+    }
+
+    /// The path below the settings root, its keys joined by `.`.
+    pub fn path(&self) -> String {
+        self.0.join(".")
+    }
+}
+
+impl fmt::Display for SettingRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}", Self::PREFIX, self.path())
+    }
+}
+
+string_form!(
+    SettingRef,
+    "A setting reference, `$setting.<path>`: `.`-separated keys of the factory settings."
 );
 
 /// Call-site names joined by `/`, read from the origin pipeline's root.
@@ -416,19 +472,28 @@ string_form!(
     "A load-time value: a string or an action name, or `$param.<name>`."
 );
 
-/// A call site's load-time value as written: a string read as a [`ParamValue`], or any other
-/// value, kept as written so that phase 3 can refuse it at its call path.
+/// A call site's load-time value as written: a `$setting.<path>` reference, any other string read
+/// as a [`ParamValue`], or any other value, kept as written so that phase 3 can admit it where a
+/// built-in takes an integer threshold and refuse it elsewhere at its call path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParamArg {
     /// A string: `$param.<name>`, or the value itself.
     Text(ParamValue),
-    /// Any value that is not a string, which phase 3 refuses.
+    /// `$setting.<path>`, which only a built-in's mode or threshold parameter takes.
+    Setting(SettingRef),
+    /// Any value that is not a string, which phase 3 admits only as a non-negative integer at a
+    /// built-in's threshold parameter.
     Other(serde_json::Value),
 }
 
 impl<'de> Deserialize<'de> for ParamArg {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         match serde_json::Value::deserialize(deserializer)? {
+            serde_json::Value::String(text) if text.starts_with("$setting") => {
+                SettingRef::parse(&text)
+                    .map(ParamArg::Setting)
+                    .map_err(de::Error::custom)
+            }
             serde_json::Value::String(text) => ParamValue::parse(&text)
                 .map(ParamArg::Text)
                 .map_err(de::Error::custom),
@@ -441,6 +506,7 @@ impl Serialize for ParamArg {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             ParamArg::Text(value) => value.serialize(serializer),
+            ParamArg::Setting(reference) => reference.serialize(serializer),
             ParamArg::Other(value) => value.serialize(serializer),
         }
     }
@@ -453,9 +519,10 @@ impl JsonSchema for ParamArg {
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "A call site's load-time value as written. Phase 3 refuses any value that is not a string.",
+            "description": "A call site's load-time value as written: a load-time value, a `$setting.<path>` reference, or any other value. Phase 3 refuses any value that is not a string, except an integer at a built-in threshold parameter.",
             "anyOf": [
                 generator.subschema_for::<ParamValue>(),
+                generator.subschema_for::<SettingRef>(),
                 { "not": { "type": "string" } },
             ],
         })
