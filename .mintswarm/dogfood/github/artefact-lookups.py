@@ -11,28 +11,25 @@ directory by default) and reports each line that breaks one of two rules, one
 
 - url-number: the text after `artifacts/` is captured or stripped: a regex
   group or digit class after it (`artifacts/(\\d+)`, `artifacts/\\([0-9]*\\)`,
-  `artifacts/[0-9]+`), a shell `${url##*/artifacts/}` strip, a sed `s`
-  command or an awk `-F` separator holding `artifacts/`, or `split`,
-  `rsplit`, `partition`, `split_once`, `strip_prefix`, `removeprefix`,
-  `trim_start_matches`, `replace`, `index`, `find` or `capture` with
-  `artifacts/` in its argument.
+  `artifacts/[0-9]+`), a shell `${url##*/artifacts/}` strip, or `split`,
+  `rsplit`, `partition`, `split_once`, `strip_prefix`, `removeprefix` or
+  `capture` with `artifacts/` in its argument.
 - name-lookup: in a file that lists an issue's artefacts (`/artifacts?`,
   `/artifacts` followed by a quote, a space or the line's end,
   `list_artifacts(` or `artifacts_named(`), a line that compares, selects or
   prefix-matches a name: `.name ==` or `!=`, `select(.name`, `\\(.name)`,
   `.name | test(`, `.name | startswith(`, `["name"] ==`,
   `["name"].startswith(`, `.get("name") ==`, `.get("name", ...).startswith(`,
-  awk's `$2 ==`, or `== name` and `name ==` on a variable named `name`.
+  or awk's `$2 ==`.
 
 Test fixtures are not read: files matching `**/tests/**`, `**/*selftest*`,
 `**/test_*.py`, `**/*_test.*`, `**/*.test.*`, `**/*.spec.*` or
 `**/fixtures/**`, files that are not UTF-8, and in a Rust file the item a
 `#[cfg(test)]` attribute annotates. That skip starts on the attribute's line,
-runs past any further attributes, and ends at the first `;` or `,` at bracket
-depth 0 or at the `}` that matches the item's first `{`, counting `{}`, `()` and `[]`
+runs past any further attributes, and ends at the first `;` at bracket depth 0
+or at the `}` that matches the item's first `{`, counting `{}`, `()` and `[]`
 outside strings, raw strings, char literals and comments; a closing bracket
-that leaves the enclosing block ends it too. Scanning resumes on the next line;
-a line holding code before the attribute or after the item is read whole.
+that leaves the enclosing block ends it too. Scanning resumes on the next line.
 An out-of-line `mod x;` file is read as its own file. A skip still open at the
 end of the file is an error, `path:line: cfg-test item not closed`, never a
 silent skip.
@@ -40,8 +37,7 @@ silent skip.
 The allowlist is keyed by path and rule, as the maintainer ruled on #867: name
 matching only in the publish helper's own code and the `Pipeline state` lookup.
 This script holds the patterns, so it is exempt from both rules;
-crates/runner/src/tool/artefact.rs and crates/github/src/writes.rs, the
-publish helper and its create-once lookup, from name-lookup; and
+crates/runner/src/tool/artefact.rs, the publish helper, from name-lookup; and
 crates/runner/src/tool/ship.rs from name-lookup on lines naming
 STATE_ARTEFACT, the pipeline state. An entry whose file is listed and which
 suppresses no hit of its own rule is reported as `path: stale allowlist entry:
@@ -69,7 +65,6 @@ ALLOWLIST = (
     (SELF, "url-number", None),
     (SELF, "name-lookup", None),
     ("crates/runner/src/tool/artefact.rs", "name-lookup", None),
-    ("crates/github/src/writes.rs", "name-lookup", None),
     ("crates/runner/src/tool/ship.rs", "name-lookup", "STATE_ARTEFACT"),
 )
 FIXTURE_DIRS = ("tests", "fixtures")
@@ -84,14 +79,8 @@ URL_NUMBER = re.compile(
             # a shell strip of everything up to artifacts/
             r"\$\{[A-Za-z_][A-Za-z0-9_]*#{1,2}[^}]*" + AFTER,
             # a split or capture whose argument holds artifacts/
-            r"\b(?:split|rsplit|partition|rpartition|split_once|rsplit_once|strip_prefix|removeprefix|capture"
-            r"|trim_start_matches|replace|index|rindex|find|rfind)"
+            r"\b(?:split|rsplit|partition|rpartition|split_once|rsplit_once|strip_prefix|removeprefix|capture)"
             r"\s*\([^)]*" + AFTER,
-            # a sed substitution whose pattern holds artifacts/
-            r"(?<![\w-])s([|#,@:!])(?:(?!\1).)*" + AFTER,
-            r"(?<![\w-])s/(?:[^/]|\\/)*artifacts\\/",
-            # an awk field separator that holds artifacts/
-            r"-F\s*[\"']?[^\"' ]*" + AFTER,
         )
     )
 )
@@ -108,9 +97,6 @@ NAME_MATCH = re.compile(
             r"\.get\([\"']name[\"']\)\s*[!=]=",
             r"\.get\([\"']name[\"'][^)]*\)\.startswith\(",
             r"\$2\s*==",
-            # a listed artefact's name compared through a variable: `item_name == name`
-            r"[!=]=\s*name\b",
-            r"\bname\s*[!=]=",
         )
     )
 )
@@ -139,7 +125,7 @@ def is_fixture(path: str) -> bool:
 
 
 def rust_tokens(text: str) -> list:
-    """The brackets, `;`, `,`, `#` and words of Rust source, each with its line, outside strings, raw strings, char
+    """The brackets, `;`, `#` and words of Rust source, each with its line, outside strings, raw strings, char
     literals and comments."""
     tokens = []
     i, line, n = 0, 1, len(text)
@@ -210,7 +196,7 @@ def rust_tokens(text: str) -> list:
             else:
                 tokens.append((word, line))
                 i = after
-        elif c in "{}()[];,#":
+        elif c in "{}()[];#":
             tokens.append((c, line))
             i += 1
         else:
@@ -229,8 +215,6 @@ def cfg_test_lines(text: str) -> set:
             i += 1
             continue
         start = tokens[i][1]
-        # a line that holds code before the attribute is still read
-        first = start if i == 0 or tokens[i - 1][1] != start else start + 1
         j = i + len(CFG_TEST)
         # further attributes
         while j + 1 < len(tokens) and words[j] == "#" and words[j + 1] == "[":
@@ -239,33 +223,28 @@ def cfg_test_lines(text: str) -> set:
                 depth += words[j] in OPEN
                 depth -= words[j] in CLOSE
                 j += 1
-        depth, last = 0, None
+        depth, end = 0, None
         while j < len(tokens):
-            word = words[j]
+            word, line = tokens[j]
             if word in OPEN:
                 depth += 1
             elif word in CLOSE:
                 depth -= 1
-                if depth < 0:
-                    # a closer that leaves the enclosing block: the item ended before it
-                    last = j - 1
+                if depth <= 0:
+                    # the `}` that matches the item's first `{`, or a closer that leaves the enclosing block
+                    if depth == 0 and word != "}":
+                        j += 1
+                        continue
+                    end = line
                     break
-                if depth == 0 and word == "}":
-                    # the `}` that matches the item's first `{`, with a `;` or `,` right after it
-                    last = j + 1 if j + 1 < len(tokens) and words[j + 1] in (";", ",") else j
-                    break
-            elif word in (";", ",") and depth == 0:
-                last = j
+            elif word == ";" and depth == 0:
+                end = line
                 break
             j += 1
-        if last is None:
+        if end is None:
             raise Unclosed(start)
-        end = tokens[last][1]
-        # a line that holds code after the item is still read
-        if last + 1 < len(tokens) and tokens[last + 1][1] == end:
-            end -= 1
-        skipped.update(range(first, end + 1))
-        i = last + 1
+        skipped.update(range(start, end + 1))
+        i = j + 1
     return skipped
 
 

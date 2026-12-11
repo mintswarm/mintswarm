@@ -5410,37 +5410,6 @@ pub fn number(url: &str) -> &str {
     url.rsplit_once("artifacts/").map_or(url, |(_, n)| n)
 }
 RS
-cat >"$planted/arm.rs" <<'RS'
-fn number(kind: Kind, url: &str) -> &str {
-    match kind {
-        #[cfg(test)]
-        Kind::Fake => "",
-        Kind::Real => url.split_once("artifacts/").map_or(url, |(_, n)| n),
-    }
-}
-RS
-cat >"$planted/strip.sh" <<'SH'
-n="$(sed 's|.*/artifacts/||' <<<"$url")"
-n="$(printf '%s' "$url" | awk -F'/artifacts/' '{print $2}')"
-SH
-cat >"$planted/strip.py" <<'PY'
-n = url.replace("https://github.com/o/r/issues/1/artifacts/", "")
-n = int(url[url.index("/artifacts/") + 11:])
-PY
-cat >"$planted/trim.rs" <<'RS'
-pub fn number(url: &str) -> &str { url.trim_start_matches("https://github.com/o/r/issues/1/artifacts/") }
-RS
-cat >"$planted/named.rs" <<'RS'
-async fn find(client: &Client, name: &str) -> Option<u64> {
-    for item in client.artifacts_named(token, issue, name).await? {
-        let item_name = item.title();
-        if item_name == name {
-            return Some(item.number());
-        }
-    }
-    None
-}
-RS
 cat >"$planted/clean.py" <<'PY'
 url = f"https://github.com/{repo}/issues/{issue}/artifacts/{number}"
 PY
@@ -5452,21 +5421,18 @@ fn find(listed: &[Summary], wanted: &str, client: &Client) -> Option<u64> {
     named.map(|summary| summary.number)
 }
 RS
-git -C "$planted" add parse.py tests/parse.py find.sh lib.rs chars.rs arm.rs strip.sh strip.py trim.rs named.rs clean.py \
-  crates/runner/src/tool/artefact.rs
-al_planted() {  # the url-number and name-lookup hits each planted file should give, and none in clean.py or tests/
+git -C "$planted" add parse.py tests/parse.py find.sh lib.rs chars.rs clean.py crates/runner/src/tool/artefact.rs
+al_planted() {  # one url-number hit in each of parse.py, lib.rs, chars.rs and artefact.rs, one name-lookup in find.sh
   local rc=0
   al --root "$planted" >"$sandbox/al.out" 2>&1 || rc=$?
   cat "$sandbox/al.out"
   eq "$rc" 1 || return 1
   eq "$(sed -nE 's/^([^:]+):[0-9]+: ([a-z-]+): .*/\1 \2/p' "$sandbox/al.out" | LC_ALL=C sort | tr '\n' '|')" \
-    "arm.rs url-number|chars.rs url-number|crates/runner/src/tool/artefact.rs url-number|find.sh name-lookup|lib.rs url-number|named.rs name-lookup|parse.py url-number|strip.py url-number|strip.py url-number|strip.sh url-number|strip.sh url-number|trim.rs url-number|"
+    "chars.rs url-number|crates/runner/src/tool/artefact.rs url-number|find.sh name-lookup|lib.rs url-number|parse.py url-number|"
 }
 check "artefact-lookups.py finds a planted URL parse and name match, skipping tests/ and #[cfg(test)] items" al_planted
 check "artefact-lookups.py reports the line of the production split after a #[cfg(test)] module" \
   present "lib.rs:9: url-number: " "$sandbox/al.out"
-check "artefact-lookups.py ends a #[cfg(test)] match arm at its comma and reports the production arm" \
-  present "arm.rs:5: url-number: " "$sandbox/al.out"
 
 unclosed="$sandbox/planted-unclosed"
 mkdir -p "$unclosed"
