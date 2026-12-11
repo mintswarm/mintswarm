@@ -2,10 +2,11 @@
 # judged-land.sh ISSUE SLUG : lands a job's PR under the maintainer's standing judged-80 policy,
 #   only when preconditions.py landing passes: first the landing record alone, offline (a usable
 #   floor whose hits are waived, confidence of at least 80, no unwaived hard trigger), then the
-#   record bound to the PR head, green checks and no protected changed path. Then the fixed
-#   threads resolved, the keeper's APPROVE review and approval steer, land.py and finish.sh.
-#   land.py gets --issue and records pr_merged and the item root; its exit 3 (merged, a fact not
-#   recorded) counts as merged. Last, the keeper's review as the landing's decision_taken, by a
+#   record bound to the PR head, green checks and no protected changed path. Then the keeper's
+#   APPROVE review and approval steer, `mintswarm-server tool land` through msw_land, which
+#   resolves the answered bot threads, and finish.sh. msw_land passes the job's address and review
+#   artefact numbers and, once merged, records pr_merged and the item root. Last, the keeper's
+#   review as the landing's decision_taken, by a
 #   delegated actor. The landing record's URL in the review and the steer comes from the binding
 #   line landing-post.sh keeps in outputs/landing-record.binding, never from an artefact name.
 # Refuses factory-branch first; no-job-dir; no-landing-record, offline before any tracker call, when
@@ -61,7 +62,6 @@ case "$state" in
 "APPROVED CLEAN draft=false" | "REVIEW_REQUIRED BLOCKED draft=false" | "REVIEW_REQUIRED CLEAN draft=false") ;;
 *) msw_refuse not-mergeable "PR #$pr is $state" ;;
 esac
-bash "$(msw_helper resolve-threads.sh)" fixed "$issue" "$slug" "$pr" "$head"
 review="$(msw_keeper api -X POST "repos/{owner}/{repo}/pulls/$pr/reviews" -f event=APPROVE -f commit_id="$head" \
     -f body="Judged landing approval under the maintainer's standing judged-80 policy: $record" \
     --jq '"\(.state) \(.html_url) \(.submitted_at) \(.user.login)"')"
@@ -72,13 +72,7 @@ echo "$review_state"
     printf "> Approved by the keeper under the maintainer's standing judged-80 policy (landing record: %s).\n" "$record"
 } >"$tmp/approve.md"
 echo "steer $(msw_keeper_comment "$pr" "$tmp/approve.md")"
-land_exit=0
-python3 -I "$MSW_GITHUB/land.py" "$pr" --sha "$head" --base "origin/$MSW_WORK_BRANCH" --issue "$issue" || land_exit=$?
-case "$land_exit" in
-0) ;;
-3) MSW_FACT_FAILED=1 ;;
-*) msw_fail "land.py did not merge PR #$pr" ;;
-esac
+msw_land "$pr" "$head" "$issue" "$slug" || msw_fail "tool land did not merge PR #$pr"
 bash "$(msw_helper finish.sh)" "$issue" "$slug"
 msw_fact decision --issue "$issue" --kind landing_approval --stage landing --stage review --stage address \
     --url "$review_url" --time "$review_at" --actor-kind delegated --actor "$reviewer" --verdict approved

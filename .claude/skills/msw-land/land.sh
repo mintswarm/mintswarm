@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# land.sh PR : lands a job's PR the maintainer approved on GitHub: requires APPROVED and CLEAN and
-#   not a draft, posts the keeper's approval steer quoting the review time, runs land.py, then
-#   finish.sh for the job its head branch mintswarm/<issue>-<slug> names (Session procedure, step 13).
-#   land.py gets --issue and records pr_merged and the item root; its exit 3 (merged, a fact not
-#   recorded) counts as merged. Last, the latest APPROVED review across every page of the PR's
-#   reviews as the landing's decision_taken.
-# land.sh --glossary PR : lands a green glossary PR with land.py --glossary and no steer (step 18).
+# land.sh PR : lands a job's PR the maintainer approved on GitHub: requires APPROVED, CLEAN or
+#   BLOCKED (the keeper's land operation resolves the answered threads that keep it blocked), and
+#   not a draft, posts the keeper's approval steer quoting the review time, runs `mintswarm-server
+#   tool land` through msw_land, then finish.sh for the job its head branch
+#   mintswarm/<issue>-<slug> names (Session procedure, step 13). msw_land passes the job's address
+#   and review artefact numbers and, once merged, records pr_merged and the item root. Last, the
+#   latest APPROVED review across every page of the PR's reviews as the landing's decision_taken.
+# land.sh --glossary PR : lands a green glossary PR with `mintswarm-server tool land --glossary`
+#   and no steer (step 18).
 # Refuses factory-branch first; pr-not-approved; checks-not-green; fact-not-recorded after
 #   finish.sh when a fact was not recorded.
 set -euo pipefail
@@ -32,8 +34,9 @@ if [ "$glossary" = 1 ]; then
     0:pass | 0:pass,skipping | 0:skipping,pass) ;;
     *) msw_refuse checks-not-green "PR #$pr checks are not all green (${buckets:-none})" ;;
     esac
-    python3 -I "$MSW_GITHUB/land.py" "$pr" --sha "$head" --base "origin/$MSW_WORK_BRANCH" --glossary ||
-        msw_fail "land.py did not merge PR #$pr"
+    msw_server tool land "$pr" --repo "$MSW_REPO" --setup "$MSW_DOGFOOD/project-setup.yaml" \
+        --base "origin/$MSW_WORK_BRANCH" --sha "$head" --glossary ||
+        msw_fail "tool land did not merge PR #$pr"
     exit 0
 fi
 
@@ -47,10 +50,13 @@ issue="${job%%-*}" slug="${job#*-}"
 state=""
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
     state="$(msw_gh pr view "$pr" --json reviewDecision,mergeStateStatus,isDraft --jq '"\(.reviewDecision) \(.mergeStateStatus) draft=\(.isDraft)"')"
-    [ "$state" = "APPROVED CLEAN draft=false" ] && break
+    case "$state" in "APPROVED CLEAN draft=false" | "APPROVED BLOCKED draft=false") break ;; esac
     sleep 5
 done
-[ "$state" = "APPROVED CLEAN draft=false" ] || msw_refuse pr-not-approved "PR #$pr is $state, not APPROVED CLEAN"
+case "$state" in
+"APPROVED CLEAN draft=false" | "APPROVED BLOCKED draft=false") ;;
+*) msw_refuse pr-not-approved "PR #$pr is $state, not APPROVED CLEAN or BLOCKED" ;;
+esac
 at="$(msw_gh pr view "$pr" --json reviews --jq '[.reviews[] | select(.state == "APPROVED") | .submittedAt] | last')"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -59,13 +65,7 @@ trap 'rm -rf "$tmp"' EXIT
     printf '> Approved by the maintainer in GitHub (review, %s).\n' "$at"
 } >"$tmp/approve.md"
 echo "steer $(msw_keeper_comment "$pr" "$tmp/approve.md")"
-land_exit=0
-python3 -I "$MSW_GITHUB/land.py" "$pr" --sha "$head" --base "origin/$MSW_WORK_BRANCH" --issue "$issue" || land_exit=$?
-case "$land_exit" in
-0) ;;
-3) MSW_FACT_FAILED=1 ;;
-*) msw_fail "land.py did not merge PR #$pr" ;;
-esac
+msw_land "$pr" "$head" "$issue" "$slug" || msw_fail "tool land did not merge PR #$pr"
 bash "$(msw_helper finish.sh)" "$issue" "$slug"
 # Every page of the reviews, slurped (gh refuses --slurp with --jq): the latest APPROVED one by submitted_at.
 if msw_gh api --paginate --slurp "repos/{owner}/{repo}/pulls/$pr/reviews?per_page=100" >"$tmp/reviews.json"; then

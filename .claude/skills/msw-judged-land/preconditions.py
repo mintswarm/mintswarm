@@ -117,7 +117,8 @@ PROTECTED = (
     ".mintswarm/dogfood/project-setup.py",
     ".mintswarm/dogfood/project-setup.yaml",
     # keeper, bee and approval scripts
-    ".mintswarm/dogfood/github/land.py",
+    "crates/core/src/keeper/",
+    "crates/server/src/land.rs",
     ".mintswarm/dogfood/github/keeper-gh.sh",
     ".mintswarm/dogfood/github/bot-gh.sh",
     ".mintswarm/dogfood/github/common.sh",

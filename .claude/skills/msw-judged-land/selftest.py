@@ -26,12 +26,6 @@ It checks, with no network and no credential:
   `render`, the posts and `tool keep-round`, and posts nothing for a round a review already names;
   and `fmt-review.py`'s summary, findings section and inline comments, which come from the
   frontmatter's findings alone, a fenced findings list in the prose never posted;
-- `resolve-threads.sh fixed`, which reads each address artefact by the number of the binding line
-  `address.sh` recorded in the job's `address-bindings` (each number once, a number with no
-  artefact skipped, no file a single line and every thread open), resolves a
-  thread whose finding an address round's frontmatter `responses` marks fixed, leaves the others
-  open, leaves every thread of a round whose frontmatter does not read open while it carries on
-  with the other rounds, and skips an address artefact without an `# Address round N:` title;
 - `address.sh`, which appends the `address-artefact` step's binding line to `address-bindings`,
   also when a later step fails;
 - `msw_parent_artefacts`, which hands a child job the artefacts its parent's keeper approval
@@ -43,7 +37,9 @@ It checks, with no network and no credential:
 - the facts the skills record, through the real `msw_fact` and a stubbed `msw_tool` that logs
   each `tool fact` call as a JSON line and can be made to fail its Nth call: `package-request.sh`,
   `pr-ready.sh`, `record-approval.sh` (with the watcher's exit 3 and 1 through the real
-  `preconditions.py`), `land.sh` (with `land.py`'s exit 3 and 1 through the real `finish.sh`) and
+  `preconditions.py`), `land.sh` and `judged-land.sh` (with a stubbed `mintswarm-server tool land`
+  that merges or refuses, a fact call failing, through the real `msw_land` and `finish.sh`, the
+  job's address and review artefact numbers passed to it) and
   `file-children.py` through the seam, on a decomposition whose children are in its frontmatter,
   with a sibling dependency and an external wait, its issue bodies holding the keyed sections
   with their headings shifted up two levels; the package bodies of `plan-package.sh` and
@@ -150,8 +146,8 @@ REPLACED = {
     "conf.py": "msw-plan-package/package.py",
     "hits.py": "msw-plan-package/package.py",
     "tldr.py": "msw-plan-package/package.py",
-    "resolve-fixed.sh": "msw-land/resolve-threads.sh",
-    "resolve-accepted.sh": "msw-land/resolve-threads.sh",
+    "resolve-fixed.sh": "msw-land/land.sh",
+    "resolve-accepted.sh": "msw-land/land.sh",
     "merge.sh": "msw-land/land.sh",
     "commit.sh": "msw-commit/commit.sh",
     "pr-ready.sh": "msw-pr-ready/pr-ready.sh",
@@ -1036,6 +1032,16 @@ msw_keeper() {
     esac
 }
 msw_mint() { [ -z "${MSW_STUB_MINT_FAIL:-}" ] || return "$MSW_STUB_MINT_FAIL"; msw_token=stub-token; }
+# msw_server ARGS: `mintswarm-server ARGS`, logged and echoed. For `tool land`, $MSW_STUB_LAND 0
+# (the default) merges, printing the merge lines with `closes: #1`, and anything else refuses with
+# that exit code.
+msw_server() {
+    msw_stub_log "server $*"
+    echo "server $*"
+    [ "${MSW_STUB_LAND:-0}" = 0 ] || { echo "mintswarm-server tool land: refused: stub" >&2; return "$MSW_STUB_LAND"; }
+    printf 'merged #5 at %s\nmerge_commit_sha: %s\nmerged_by: keeper[bot]\nmerged_at: 2026-12-03T14:00:00Z\ncloses: #1\n' \
+        "$(printf '%040d' 5)" "$(printf '%040d' 6)"
+}
 # msw_stub_save [--text] --round N INPUT OUTPUT: tool save-output. With --text, INPUT without its
 # fence lines; a transcript (first byte `{`) as a fixed document; anything else refused, as the
 # tool refuses it. A record goes beside OUTPUT. $MSW_STUB_SAVE_FAIL, when set, is its exit code.
@@ -1187,6 +1193,7 @@ msw_gh() {
     *"--json reviews"*) echo 2026-12-03T12:00:00Z ;;
     "pr list"*) echo 5 ;;
     "pr ready"*) msw_stub_log "ready $3" ;;
+    "pr checks"*"--jq"*) echo pass ;;
     "pr checks"*) echo '[{"bucket": "pass", "name": "gates"}]' ;;
     *"/artifacts?"*) cat "$MSW_STUB/artifacts" 2>/dev/null || true ;;
     *"/artifacts/"*)
@@ -1195,14 +1202,6 @@ msw_gh() {
         number="${number##*/artifacts/}"
         cat "$MSW_STUB/artifact-${number%% *}.md" 2>/dev/null || true
         ;;
-    *resolveReviewThread*)
-        local arg
-        for arg in "$@"; do
-            case "$arg" in t=*) msw_stub_log "resolve ${arg#t=}" ;; esac
-        done
-        echo true
-        ;;
-    *reviewThreads*) cat "$MSW_STUB/threads" 2>/dev/null || true ;;
     *artifacts* | *graphql*) ;;
     *--slurp*) cat "$MSW_STUB/comments.json" ;;
     *collaborators*) echo admin ;;
@@ -1242,7 +1241,6 @@ FAKE_GITHUB = {
     "        print(os.environ['MSW_STUB_WATCH_LINE'])\n"
     "        sys.exit(int(os.environ['MSW_STUB_WATCH']))\n"
     "    sys.exit('WATCHER-RAN')\n",
-    "land.py": "import os\nimport sys\n\nprint('land.py', *sys.argv[1:])\nsys.exit(int(os.environ.get('MSW_STUB_LAND', '0')))\n",
     "request-review.py": "import sys\n\nprint('review requested', *sys.argv[1:])\n",
     "ancestor-decisions.py": "BEE_CUTOVER = '2026-01-01T00:00:00Z'\n",
     # `msw-state.py short-title read ANALYSIS` in its documented form: `short title: NAME` from the
@@ -1449,76 +1447,10 @@ def test_post_review(tmp: Path):
           rendered.strip() in posted["body"] and "A longer note." in posted["body"], posted["body"][:400])  # fmt: skip
     check("fmt-review posts no fenced findings list from the prose",
           "F9" not in posted["body"] and len(bodies) == 1 and "F9" not in bodies[0], posted["body"][:400])  # fmt: skip
-    check("fmt-review's inline comment keeps the form resolve-threads.sh matches",
+    check("fmt-review's inline comment keeps the form the keeper's thread rule matches (finding, then round)",
           bodies[0].startswith("🟠 **F1 · major** (round 2): It breaks.")
           and posted["comments"][0]["path"] == "crates/a.rs" and posted["comments"][0]["line"] == 12,
           str(posted["comments"])[:300])  # fmt: skip
-
-
-def test_resolve_threads(tmp: Path):
-    """resolve-threads.sh fixed reads each address artefact by the number address.sh recorded and reads its
-    responses."""
-    repo, job, stub = stubbed(tmp)
-    script = repo / ".claude" / "skills" / "msw-land" / "resolve-threads.sh"
-    for number in (11, 12):
-        (stub / f"artifact-{number}.md").write_text(f"# Address round {number - 10}: x\n")
-    (stub / "frontmatter").mkdir()
-    responses = [
-        {"finding": "F1", "response": "fixed", "commit": "abc1234", "detail": "Fixed."},
-        {"finding": "F2", "response": "disputed", "detail": "It holds."},
-    ]
-    write(stub / "frontmatter", "address-1.json", {"artefact": "address", "responses": responses})
-    threads = ["T1\tF1\t1", "T2\tF2\t1", "T3\tF3\t1"]
-    (stub / "threads").write_text("\n".join(threads) + "\n")
-    bindings = job / "address-bindings"
-    done, log = stub_run(f'bash "{script}" fixed 1 x 5 abcdef0', stub, tmp)
-    check("resolve-threads without recorded address rounds prints one line and leaves every thread open",
-          done.returncode == 0 and "resolve " not in log and len(done.stdout.strip().splitlines()) == 1
-          and "address-bindings" in done.stdout,
-          f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
-    bindings.write_text("")
-    done, log = stub_run(f'bash "{script}" fixed 1 x 5 abcdef0', stub, tmp)
-    check("resolve-threads with an empty address-bindings prints the same line and leaves every thread open",
-          done.returncode == 0 and "resolve " not in log and len(done.stdout.strip().splitlines()) == 1
-          and "address-bindings" in done.stdout,
-          f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
-    sha = "a" * 64
-    lines = [f"address {sha} 11 https://example.invalid/a11", f"address {sha} 11 https://example.invalid/a11"]
-    bindings.write_text("\n".join(lines) + "\n")
-    done, log = stub_run(f'bash "{script}" fixed 1 x 5 abcdef0', stub, tmp)
-    resolved = [line for line in log.splitlines() if line.startswith("resolve ")]
-    check("resolve-threads resolves only the fixed finding's thread, reading a recorded round once",
-          done.returncode == 0 and resolved == ["resolve T1"]
-          and "F2 (round 1) left open (disputed)" in done.stdout and "F3 (round 1) left open (no response)" in done.stdout,
-          f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
-    check("resolve-threads lists no artefacts and renders no artefact name",
-          "artefact-name" not in log, f"log {log!r}")  # fmt: skip
-    # Round 1's frontmatter does not read; round 2's marks F4 fixed.
-    (stub / "frontmatter" / "address-1.json").unlink()
-    write(stub / "frontmatter", "address-2.json",
-          {"artefact": "address", "responses": [{"finding": "F4", "response": "fixed", "detail": "Fixed."}]})  # fmt: skip
-    (stub / "threads").write_text("\n".join(threads + ["T4\tF4\t2"]) + "\n")
-    bindings.write_text("\n".join(lines + [f"address {sha} 12 https://example.invalid/a12"]) + "\n")
-    done, log = stub_run(f'bash "{script}" fixed 1 x 5 abcdef0', stub, tmp)
-    resolved = [line for line in log.splitlines() if line.startswith("resolve ")]
-    left = [f"F{n} (round 1) left open (no response)" for n in (1, 2, 3)]
-    check("resolve-threads leaves an unreadable round's threads open and resolves the other rounds",
-          done.returncode == 0 and resolved == ["resolve T4"] and all(line in done.stdout for line in left),
-          f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
-    # Round 1's document has no address title: it is skipped, and round 2 is still resolved.
-    (stub / "artifact-11.md").write_text("# Something else\n")
-    done, log = stub_run(f'bash "{script}" fixed 1 x 5 abcdef0', stub, tmp)
-    resolved = [line for line in log.splitlines() if line.startswith("resolve ")]
-    check("resolve-threads skips an address artefact without its title and resolves the other rounds",
-          done.returncode == 0 and resolved == ["resolve T4"] and "has no '# Address round N:' title" in done.stderr,
-          f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
-    # A recorded number no artefact answers to is skipped, and round 2 is still read and resolved.
-    (stub / "artifact-11.md").unlink()
-    done, log = stub_run(f'bash "{script}" fixed 1 x 5 abcdef0', stub, tmp)
-    resolved = [line for line in log.splitlines() if line.startswith("resolve ")]
-    check("resolve-threads skips a recorded number with no artefact and resolves the rounds after it",
-          done.returncode == 0 and resolved == ["resolve T4"] and "address artefact 11 cannot be read" in done.stderr,
-          f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
 
 
 def test_address_records_the_binding(tmp: Path):
@@ -1797,29 +1729,72 @@ def test_pr_ready(tmp: Path):
           f"exit {done.returncode}, calls {facts(stub)}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
 
 
+# The pr_merged fact msw_land records for the stubbed merge at 2026-12-03T14:00:00Z.
+PR_MERGED = {
+    "kind": "pr_merged",
+    "time": 1_796_306_400_000_000_000,
+    "attributes": {
+        "mintswarm.provenance": "live",
+        "mintswarm.provenance.source": "tool",
+        "mintswarm.pr.number": 5,
+        "mintswarm.pr.authored_by": "factory",
+    },
+}
+
+
+def merge_facts(calls: list) -> bool:
+    """Whether the first two calls are msw_land's: pr_merged appended, then the root of #1."""
+    if len(calls) < 2 or calls[0][:1] != ["append"] or calls[1][:1] != ["root"]:
+        return False
+    fact = json.loads(flag(calls[0], "--json") or "null")
+    root = calls[1]
+    return (
+        fact == PR_MERGED
+        and flag(calls[0], "--issue") == "1"
+        and flag(root, "--landed-by") == "5"
+        and flag(root, "--end") == "2026-12-03T14:00:00Z"
+        and flag(root, "--outcome") == "merged"
+        and flag(root, "--require-kind") == "implementation"
+    )
+
+
 def test_land_facts(tmp: Path):
-    for land, name in (("0", "merged"), ("3", "merged, a fact not recorded"), ("1", "not merged")):
-        sub = tmp / f"land-{land}"
+    for case, name in (("0", "merged"), ("fact", "merged, a fact not recorded"), ("1", "not merged")):
+        sub = tmp / f"land-{case}"
         sub.mkdir()
         repo, job, stub = stubbed(sub)
+        (job / "address-bindings").write_text(f"address {STUB_SHA} 11 https://example.invalid/a11\n")
+        (job / "review-bindings").write_text(f"review {STUB_SHA} 12 https://example.invalid/r12\n")
         script = repo / ".claude" / "skills" / "msw-land" / "land.sh"
-        done, log = stub_run(f'bash "{script}" 5', stub, sub, MSW_STUB_LAND=land)
+        env = {"MSW_STUB_LAND": "1"} if case == "1" else {"MSW_STUB_FACT_FAIL": "1"} if case == "fact" else {}
+        done, log = stub_run(f'bash "{script}" 5', stub, sub, **env)
         calls = facts(stub)
-        if land == "1":
+        if case == "1":
             ok = done.returncode == 2 and calls == [] and "state 1 done" not in log and job.exists()
         else:
             want = ["decision", "--repo", "example/repo", "--issue", "1", "--kind", "landing_approval"]
             want += ["--stage", "landing", "--stage", "review", "--stage", "address"]
             want += ["--url", "https://example.invalid/review", "--time", "2026-12-03T12:00:00Z"]
             want += ["--actor-kind", "human", "--actor", "owner", "--verdict", "approved"]
-            ok = calls == [want] and log.endswith("state 1 done\n") and not job.exists()
-            ok = ok and "--issue 1" in done.stdout
-            if land == "3":
+            ok = merge_facts(calls) and calls[2:] == [want] and log.endswith("state 1 done\n") and not job.exists()
+            ok = ok and "--issue 1 --address-artefact 11 --review-artefact 12" in done.stdout
+            if case == "fact":
                 ok = ok and done.returncode == 1 and refused(done) == "fact-not-recorded"
             else:
                 ok = ok and done.returncode == 0
-        check(f"land.sh with land.py {name}", ok,
+        check(f"land.sh with tool land {name}", ok,
               f"exit {done.returncode}, calls {calls}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+
+
+def test_land_glossary(tmp: Path):
+    """land.sh --glossary runs tool land --glossary with no steer and records no fact."""
+    repo, _, stub = stubbed(tmp)
+    script = repo / ".claude" / "skills" / "msw-land" / "land.sh"
+    done, log = stub_run(f'bash "{script}" --glossary 5', stub, tmp)
+    ok = done.returncode == 0 and facts(stub) == [] and "record" not in log.splitlines()
+    ok = ok and "tool land 5 --repo example/repo" in log and log.rstrip().endswith("--glossary")
+    check("land.sh --glossary runs tool land --glossary with no steer and no fact", ok,
+          f"exit {done.returncode}, log {log[-300:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
 
 def review(state: str, number: int, at: str, login: str = "owner") -> dict:
@@ -1848,10 +1823,11 @@ def test_land_review_pages(tmp: Path):
             want += ["--stage", "landing", "--stage", "review", "--stage", "address"]
             want += ["--url", "https://example.invalid/review-3", "--time", "2026-12-04T09:00:00Z"]
             want += ["--actor-kind", "human", "--actor", "owner", "--verdict", "approved"]
-            ok = done.returncode == 0 and calls == [want]
+            ok = done.returncode == 0 and merge_facts(calls) and calls[2:] == [want]
         else:
             line = "fact not recorded: decision landing_approval: no APPROVED review of PR #5 read"
-            ok = done.returncode == 1 and refused(done) == "fact-not-recorded" and calls == []
+            ok = done.returncode == 1 and refused(done) == "fact-not-recorded" and merge_facts(calls)
+            ok = ok and calls[2:] == []
             ok = ok and line in done.stderr
         ok = ok and log.endswith("state 1 done\n")
         check(f"land.sh reviews {name}", ok,
@@ -2368,7 +2344,7 @@ def test_judged_decomposition_needs_the_analysis_record(tmp: Path):
 
 
 def test_judged_land_facts(tmp: Path):
-    for land, name in (("0", "merged"), ("3", "merged, a fact not recorded"), ("1", "not merged")):
+    for land, name in (("0", "merged"), ("fact", "merged, a fact not recorded"), ("1", "not merged")):
         sub = tmp / f"land-{land}"
         sub.mkdir()
         repo, job, stub = stubbed(sub)
@@ -2385,7 +2361,8 @@ def test_judged_land_facts(tmp: Path):
         record_url = "https://example.invalid/issues/1/artifacts/7"
         (job / "outputs" / "landing-record.binding").write_text(f"decision {'0' * 64} 7 {record_url}\n")
         script = repo / ".claude" / "skills" / "msw-judged-land" / "judged-land.sh"
-        done, log = stub_run(f'bash "{script}" 1 x', stub, sub, MSW_STUB_LAND=land)
+        env = {"MSW_STUB_LAND": "1"} if land == "1" else {"MSW_STUB_FACT_FAIL": "1"} if land == "fact" else {}
+        done, log = stub_run(f'bash "{script}" 1 x', stub, sub, **env)
         calls = facts(stub)
         if land == "1":
             ok = done.returncode == 2 and calls == [] and "state 1 done" not in log and job.exists()
@@ -2394,9 +2371,9 @@ def test_judged_land_facts(tmp: Path):
             want += ["--stage", "landing", "--stage", "review", "--stage", "address"]
             want += ["--url", "https://example.invalid/keeper-review", "--time", "2026-12-03T13:00:00Z"]
             want += ["--actor-kind", "delegated", "--actor", "keeper[bot]", "--verdict", "approved"]
-            ok = calls == [want] and log.endswith("state 1 done\n") and not job.exists()
-            ok = ok and "--issue 1" in done.stdout
-            if land == "3":
+            ok = merge_facts(calls) and calls[2:] == [want] and log.endswith("state 1 done\n") and not job.exists()
+            ok = ok and "--issue 1" in done.stdout and "resolve" not in log
+            if land == "fact":
                 ok = ok and done.returncode == 1 and refused(done) == "fact-not-recorded"
             else:
                 ok = ok and done.returncode == 0
@@ -2404,7 +2381,7 @@ def test_judged_land_facts(tmp: Path):
                 (line for line in log.splitlines() if line.startswith("keeper ") and "APPROVE" in line), ""
             )
             ok = ok and record_url in review_line and f"(landing record: {record_url})." in log
-        check(f"judged-land.sh with land.py {name}", ok,
+        check(f"judged-land.sh with tool land {name}", ok,
               f"exit {done.returncode}, calls {calls}, log {log[-200:]!r}, {done.stderr.strip()[-400:]}")  # fmt: skip
 
 
@@ -2514,7 +2491,6 @@ def main() -> int:
             test_split_read,
             test_save_output,
             test_post_review,
-            test_resolve_threads,
             test_address_records_the_binding,
             test_parent_artefacts,
             test_record_approval,
@@ -2524,6 +2500,7 @@ def main() -> int:
             test_package_request,
             test_pr_ready,
             test_land_facts,
+            test_land_glossary,
             test_land_review_pages,
             test_file_children,
             test_plan_package_facts,

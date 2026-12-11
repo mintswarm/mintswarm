@@ -7,7 +7,7 @@
 #   --force-with-lease=<sha the branch has on GitHub>. A rerun resumes at the failed step.
 #   tool address's output is printed as it runs, and the binding line its `address-artefact` step
 #   prints is appended to the job's .mintswarm/job/address-bindings, also when a later step fails,
-#   so resolve-threads.sh reads the round's artefact by number.
+#   so the keeper's land operation reads the round's artefact by number.
 # Refuses no-job-dir.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
