@@ -4679,6 +4679,111 @@ al_unclosed() {  # exit 2, naming the attribute's line
 }
 check "artefact-lookups.py refuses an unclosed #[cfg(test)] item with exit 2" al_unclosed
 
+# The gaps of #1604: a #[cfg(test)] match arm ends at its comma, each strip of the text up to
+# artifacts/ is a url-number hit, and a bare `name` compared in a file that lists artefacts is a
+# name-lookup hit. One file per form, so the sorted hit list shows each one.
+gaps="$sandbox/planted-gaps"
+mkdir -p "$gaps"
+git -C "$gaps" init -q
+cat >"$gaps/arms.rs" <<'RS'
+pub fn number(kind: Kind, url: &str) -> Option<&str> {
+    match kind {
+        #[cfg(test)]
+        Kind::Test => None,
+        Kind::Live => url.split_once("artifacts/").map(|(_, n)| n),
+    }
+}
+RS
+cat >"$gaps/strip-sed.sh" <<'SH'
+number=$(printf '%s' "$url" | sed 's|.*/artifacts/||')
+SH
+cat >"$gaps/strip-awk.sh" <<'SH'
+number=$(printf '%s' "$url" | awk -F'/artifacts/' '{print $2}')
+SH
+cat >"$gaps/strip-replace.py" <<'PY'
+number = url.replace("https://github.com/o/r/issues/1/artifacts/", "")
+PY
+cat >"$gaps/strip-index.py" <<'PY'
+number = url[url.index("/artifacts/") + 11:]
+PY
+cat >"$gaps/strip-trim.rs" <<'RS'
+pub fn number(url: &str) -> &str {
+    url.trim_start_matches("https://github.com/o/r/issues/1/artifacts/")
+}
+RS
+cat >"$gaps/strip-rindex.py" <<'PY'
+number = url[url.rindex("/artifacts/") + 11:]
+PY
+cat >"$gaps/strip-rfind.py" <<'PY'
+number = url[url.rfind("/artifacts/") + 11:]
+PY
+cat >"$gaps/strip-indexof.ts" <<'TS'
+const number = url.slice(url.indexOf("/artifacts/") + 11);
+TS
+cat >"$gaps/strip-lastindexof.ts" <<'TS'
+const number = url.slice(url.lastIndexOf("/artifacts/") + 11);
+TS
+cat >"$gaps/strip-replaceall.ts" <<'TS'
+const number = url.replaceAll("https://github.com/o/r/issues/1/artifacts/", "");
+TS
+cat >"$gaps/byname.rs" <<'RS'
+pub fn find(client: &Client, name: &str) -> Option<u64> {
+    for item in client.list_artifacts(token, issue) {
+        let item_name = item.name.as_str();
+        if item_name == name {
+            return Some(item.number);
+        }
+    }
+    None
+}
+RS
+cat >"$gaps/reversed.py" <<'PY'
+listing = gh(f"repos/o/r/issues/{issue}/artifacts?per_page=100")
+for item in listing:
+    name = item["title"]
+    if name != wanted:
+        continue
+for filename in files:
+    if filename == wanted:
+        pass
+if __name__ == "__main__":
+    main()
+PY
+cat >"$gaps/fstr.py" <<'PY'
+number = url.replace(f"{base}/artifacts/", "")
+PY
+cat >"$gaps/concat.py" <<'PY'
+number = url.replace(prefix + "/artifacts/", "")
+PY
+cat >"$gaps/strip-format.rs" <<'RS'
+pub fn number(url: &str, base: &str) -> String {
+    url.replace(&format!("{base}/artifacts/"), "")
+}
+RS
+cat >"$gaps/strip-template.js" <<'JS'
+const number = url.replace(`${base}/artifacts/`, ``);
+JS
+cat >"$gaps/build.py" <<'PY'
+link = url.replace("/pull/", "/artifacts/")
+PY
+cat >"$gaps/build.sh" <<'SH'
+gh api "repos/o/r/issues/$issue/artifacts?per_page=100" --jq '.[].number' | sed "s|^|https://github.com/o/r/issues/$issue/artifacts/|"
+SH
+git -C "$gaps" add arms.rs strip-sed.sh strip-awk.sh strip-replace.py strip-index.py strip-trim.rs strip-rindex.py \
+  strip-rfind.py strip-indexof.ts strip-lastindexof.ts strip-replaceall.ts byname.rs reversed.py fstr.py concat.py \
+  strip-format.rs strip-template.js build.py build.sh
+al_gaps() {  # one url-number hit per strip form and in arms.rs, one name-lookup in byname.rs and reversed.py
+  local rc=0
+  al --root "$gaps" >"$sandbox/al.out" 2>&1 || rc=$?
+  cat "$sandbox/al.out"
+  eq "$rc" 1 || return 1
+  eq "$(sed -nE 's/^([^:]+):[0-9]+: ([a-z-]+): .*/\1 \2/p' "$sandbox/al.out" | LC_ALL=C sort | tr '\n' '|')" \
+    "arms.rs url-number|byname.rs name-lookup|concat.py url-number|fstr.py url-number|reversed.py name-lookup|strip-awk.sh url-number|strip-format.rs url-number|strip-index.py url-number|strip-indexof.ts url-number|strip-lastindexof.ts url-number|strip-replace.py url-number|strip-replaceall.ts url-number|strip-rfind.py url-number|strip-rindex.py url-number|strip-sed.sh url-number|strip-template.js url-number|strip-trim.rs url-number|"
+}
+check "artefact-lookups.py finds a comma-ended #[cfg(test)] arm, each URL strip and a bare name comparison" al_gaps
+check "artefact-lookups.py reports the production arm after a #[cfg(test)] match arm" \
+  present "arms.rs:5: url-number: " "$sandbox/al.out"
+
 # The options each script criterion 1 of #867 names accepts, read from the script itself: its
 # docstring's usage lines, any USAGE constant, its add_argument calls and its own option tables
 # (ARGS, REQUIRED, OPTIONAL, ASSESSMENT); never an argument list it builds for another tool. None
@@ -4739,14 +4844,32 @@ check "a script whose add_argument takes --analysis-url fails the check" \
 
 # The session procedure passes numbers to these scripts: no artefact URL argument to reclassify or
 # plan-decision, and step 5.1's reclassify split takes the analysis artefact's number.
-readme_passes_numbers() {
-  local found
-  found="$(grep -nE -e '--analysis-url' -e '--assessment-artifact' "$here/README.md" || true)"
-  found="$found$(grep -nE '(reclassify|plan-decision)[^|]*html_url' "$here/README.md" || true)"
+# A README that cannot be read (grep exit 2) fails the check too.
+readme_passes_numbers() {  # readme_passes_numbers [README]: README.md by default
+  local readme="${1:-$here/README.md}" found="" part rc
+  rc=0; part="$(grep -nE -e '--analysis-url' -e '--assessment-artifact' -- "$readme")" || rc=$?
+  [ "$rc" -le 1 ] || { printf 'cannot read %s\n' "$readme"; return 2; }
+  found="$part"
+  rc=0; part="$(grep -nE '(reclassify|plan-decision)[^|]*html_url' -- "$readme")" || rc=$?
+  [ "$rc" -le 1 ] || { printf 'cannot read %s\n' "$readme"; return 2; }
+  found="$found$part"
   [ -z "$found" ] || { printf '%s\n' "$found"; return 1; }
-  grep -qE 'reclassify split <issue> .*--analysis-artefact <number' "$here/README.md"
+  rc=0; grep -qE 'reclassify split <issue> .*--analysis-artefact <number' -- "$readme" || rc=$?
+  [ "$rc" -le 1 ] || { printf 'cannot read %s\n' "$readme"; return 2; }
+  [ "$rc" -eq 0 ]
 }
 check "README.md passes artefact numbers, not URLs, to reclassify and plan-decision" readme_passes_numbers
+check "the README check fails on a missing README" \
+  fails_saying "cannot read" readme_passes_numbers "$sandbox/no-such-README.md"
+if [ "$(id -u)" != 0 ]; then
+  cp "$here/README.md" "$sandbox/unreadable-README.md"
+  chmod 000 "$sandbox/unreadable-README.md"
+  check "the README check fails on an unreadable README" \
+    fails_saying "cannot read" readme_passes_numbers "$sandbox/unreadable-README.md"
+  chmod 600 "$sandbox/unreadable-README.md"
+else
+  skip "the README check on an unreadable README: chmod 000 does not deny reading to root"
+fi
 
 # --- summary -----------------------------------------------------------------
 
