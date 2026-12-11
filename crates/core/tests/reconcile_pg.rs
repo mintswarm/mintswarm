@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_config::{Trust, TrustMatch};
+use mintswarm_config::{ActionTable, Trust, TrustMatch};
 use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
 use mintswarm_core::executor::replan::Replan;
 use mintswarm_core::executor::{Done, PlaneJobHandler};
@@ -74,6 +74,8 @@ fn settings(r#match: TrustMatch) -> AdmissionSettings {
         trust: trust(r#match),
         kinds: Kinds::issue_types([]),
         grace: Duration::from_secs(600),
+        state: None,
+        actions: ActionTable::default(),
         commit: RevId(COMMIT.to_owned()),
     }
 }

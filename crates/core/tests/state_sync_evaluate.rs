@@ -555,10 +555,7 @@ async fn a_blocked_parent_with_sub_issues_and_no_open_blocker_is_released() {
     let settings = settings(StatusMode::Off);
     let evaluation = evaluate(&fake, &settings, IssueNumber(9), &Cause::Sweep).await;
     assert_eq!(evaluation.outcome, Outcome::Written);
-    assert_eq!(
-        set_fields(&fake.writes(), 9),
-        vec![Some(QUEUED.to_owned())]
-    );
+    assert_eq!(set_fields(&fake.writes(), 9), vec![Some(QUEUED.to_owned())]);
 }
 
 #[tokio::test]
