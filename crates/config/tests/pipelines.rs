@@ -1,9 +1,10 @@
 //! `pipelines`: the worked example of the pipeline definition language, read through
 //! `parse_yaml`, deserialises into `domain::pipeline` section by section and as a whole, and holds
 //! the forms the language spells. `read_definitions` and `read_packs` read directories into the
-//! loader's input, and the worked example passes the loader's phases 1 to 4 under the tracker
+//! loader's input, and the worked example passes the loader's phases 1 to 5 under the tracker
 //! action names of the conformance config, its `origin_run` refs read in the `implementation`
-//! pipeline, the one candidate origin.
+//! pipeline, the one candidate origin. The adversarial fixtures under
+//! `fixtures/pipelines/adversarial/` each fail the phase they were written for.
 
 #![cfg(test)]
 
@@ -13,8 +14,8 @@ use std::path::{Path, PathBuf};
 
 use mintswarm_config::{parse_yaml, read_definitions, read_packs};
 use mintswarm_domain::pipeline::load::{
-    DocumentSet, EntryCategory, Ir, LoadContext, LoadErrorCode, LoadFailure, LoadInput, PackInput,
-    Phase, Target, load,
+    DocumentSet, EntryCategory, Ir, LimitLevel, LoadContext, LoadErrorCode, LoadFailure, LoadInput,
+    PackInput, Phase, Reach, RouteSource, SourceFile, Target, load,
 };
 use mintswarm_domain::pipeline::{
     Action, ActionImpl, Actions, Agent, CallPath, CallSite, Chain, ChainEntry, CustomKind,
@@ -26,6 +27,8 @@ use serde_json::Value;
 
 const DEFINITIONS: &str = include_str!("fixtures/pipelines/definitions.yaml");
 const PACK_YAML: &str = include_str!("fixtures/pipelines/pack.yaml");
+const DO_STEP_OUTSIDE_HUMAN: &str =
+    include_str!("fixtures/pipelines/adversarial/do-step-outside-human.yaml");
 
 fn fixture() -> Value {
     parse_yaml(DEFINITIONS).expect("the worked example is YAML")
@@ -446,7 +449,7 @@ fn load_worked_example(definitions: &str) -> Result<Ir, LoadFailure> {
 }
 
 #[test]
-fn the_worked_example_passes_phases_1_to_4() {
+fn the_worked_example_passes_phases_1_to_5() {
     let result = load_worked_example(DEFINITIONS);
     let ir = result.unwrap_or_else(|failure| panic!("{failure}"));
     assert_eq!(ir.namespace.pipelines.len(), 7);
@@ -467,6 +470,55 @@ fn the_worked_example_passes_phases_1_to_4() {
         panic!("`approve_plan` holds a human instance: {approve:?}");
     };
     assert_eq!(who.action, ParamValue::Value("approve_plan".to_owned()));
+
+    let review_cap = CallPath::parse("implementation/implement/write_code/review_cap").unwrap();
+    let [cap] = ir.routing.calls[&review_cap].as_slice() else {
+        panic!(
+            "one `review_cap` entry: {:?}",
+            ir.routing.calls[&review_cap]
+        );
+    };
+    assert_eq!(cap.reach, Reach::Exceeded);
+    assert_eq!(cap.limit, LimitLevel::Outside);
+    let continues = &cap.routing.outcomes[&Outcome::parse("continue").unwrap()];
+    assert_eq!(continues.source, RouteSource::Action);
+    assert_eq!(continues.chain, Chain(vec![ChainEntry::DoStep]));
+
+    let draft = CallPath::parse("implementation/implement/push/open_draft_pr").unwrap();
+    let branch_gone = Outcome::parse("branch_gone").unwrap();
+    for call in &ir.routing.calls[&draft] {
+        let route = &call.routing.outcomes[&branch_gone];
+        assert_eq!(route.source, RouteSource::Site);
+        assert_eq!(route.chain, Chain(vec![ChainEntry::Stop]));
+    }
+}
+
+#[test]
+fn the_do_step_outside_human_fixture_fails_phase_5() {
+    const FILE: &str = "pipelines/do-step-outside-human.yaml";
+    let project = DocumentSet {
+        documents: vec![(
+            FILE.to_owned(),
+            parse_yaml(DO_STEP_OUTSIDE_HUMAN).expect("the fixture is YAML"),
+        )],
+        listing: vec![FILE.to_owned()],
+    };
+    let failure = load(
+        LoadInput {
+            project,
+            packs: Vec::new(),
+        },
+        &LoadContext::default(),
+    )
+    .expect_err("the fixture fails the load");
+    assert_eq!(failure.phase, Phase::ROUTING, "{failure}");
+    assert_eq!(failure.errors.len(), 1, "{failure}");
+    let error = &failure.errors[0];
+    assert_eq!(error.code, LoadErrorCode::MisplacedDoStep);
+    assert_eq!(error.file, SourceFile::project(FILE));
+    let entry = error.entry.as_ref().expect("the error names its entry");
+    assert_eq!(entry.to_string(), "pipeline p");
+    assert_eq!(error.call_path, CallPath::parse("p/write/retry").unwrap());
 }
 
 #[test]
