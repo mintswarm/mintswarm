@@ -1711,10 +1711,6 @@ fn check_agents(
     Ok(())
 }
 
-/// The old mode names, refused with the name that replaced each.
-const RENAMED_MODES: [(&str, Mode); 2] =
-    [("always", Mode::Human), ("never", Mode::DangerouslyAuto)];
-
 fn mode(value: Option<&Value>, path: &Path) -> Result<Mode, Error> {
     let name = value.and_then(Value::as_str);
     if let Some(mode) = name.and_then(|name| Mode::ALL.into_iter().find(|mode| mode.name() == name))
@@ -1723,7 +1719,7 @@ fn mode(value: Option<&Value>, path: &Path) -> Result<Mode, Error> {
     }
     let names = Mode::ALL.map(Mode::name).join(", ");
     let found = value.map_or_else(|| "absent".to_owned(), Value::to_string);
-    let renamed = name.and_then(|name| RENAMED_MODES.iter().find(|(old, _)| *old == name));
+    let renamed = name.and_then(|name| Mode::RENAMED.iter().find(|(old, _)| *old == name));
     Err(Error::schema(
         path,
         match renamed {

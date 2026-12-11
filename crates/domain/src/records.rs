@@ -183,6 +183,10 @@ impl Mode {
         Mode::DangerouslyAuto,
     ];
 
+    /// The old mode names, each with the mode that replaced it, which a refusal names.
+    pub const RENAMED: [(&'static str, Mode); 2] =
+        [("always", Mode::Human), ("never", Mode::DangerouslyAuto)];
+
     /// The mode's name, as the config and the records write it.
     pub const fn name(self) -> &'static str {
         match self {
