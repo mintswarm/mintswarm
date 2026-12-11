@@ -17,9 +17,10 @@
 //!
 //! An artefact's title is the first line after its frontmatter block. An artefact that cannot
 //! be read, has no such title, or whose frontmatter does not read is skipped with one line on
-//! stderr, and its threads stay open; so is a review round whose frontmatter holds no `findings`
-//! list, since only a present, empty list makes a round clean. [`answered`] is the pure rule; [`resolve_answered`] reads
-//! the artefacts by number, each once, and writes the replies unless it is a dry run.
+//! stderr, and its threads stay open; so is a review round whose frontmatter holds no
+//! `findings` list, since only a present, empty list makes a round clean. [`answered`] is the
+//! pure rule; [`resolve_answered`] reads the artefacts by number, each once, and writes the
+//! replies unless it is a dry run.
 
 use std::collections::BTreeSet;
 
