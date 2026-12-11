@@ -20,9 +20,11 @@
 //!   channel and the marks hold at a stop is dropped: the next start's sweep lists every issue
 //!   updated since the last checkpoint.
 //! - [`plan_issues`] plans one `evaluate` job per issue with the sweep cause at
-//!   [`TRIGGERED_PRIORITY`], for a running `serve` that has loaded the project to evaluate.
+//!   [`TRIGGERED_PRIORITY`], for a running `serve` that has loaded the project to evaluate, and
+//!   [`run_one_shot`] is the `state-sync` subcommand around it.
 
 use std::collections::{BTreeSet, HashMap};
+use std::io::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -597,4 +599,92 @@ pub async fn plan_issues(
         planned.push((issue.clone(), coalesced));
     }
     Ok(planned)
+}
+
+/// The `state-sync` subcommand's exit code for a refusal before the database: a bad argument,
+/// unusable settings or a repository no project names.
+pub const REFUSED: u8 = 2;
+
+/// The `state-sync` subcommand's exit code for a database failure.
+pub const FAILED: u8 = 1;
+
+/// How often [`run_one_shot`] reads whether the queue's schema is ready.
+const OPEN_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Runs `state-sync` for `issues` of the repository `repo` (`owner/name`) on the plane of
+/// `config`: finds the project that names `repo`, opens the job queue on its database and plans
+/// each issue's `evaluate` job with [`plan_issues`], writing `planned evaluate:<project>:<n>
+/// <job id>` per issue to `stdout`. Gives 0 when done, [`REFUSED`] for a refusal before the
+/// database and [`FAILED`] for a database failure, each with one
+/// `mintswarm-server state-sync: ` line on `stderr`.
+pub async fn run_one_shot(
+    config: &mintswarm_config::PlaneConfig,
+    repo: &str,
+    issues: &[u64],
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> u8 {
+    let mut fail = |code: u8, error: &str| {
+        // Nothing more can be done when stderr fails too; the exit code still says it.
+        let _ = writeln!(stderr, "mintswarm-server state-sync: {error}");
+        code
+    };
+    if issues.contains(&0) {
+        return fail(REFUSED, "an issue number must be at least 1");
+    }
+    let routes = match mintswarm_core::projects::ProjectRoutes::new(&config.projects) {
+        Ok(routes) => routes,
+        Err(error) => return fail(REFUSED, &error.to_string()),
+    };
+    let project = match routes.route(mintswarm_domain::hosting::Host::Github, repo) {
+        mintswarm_core::projects::Route::Project(project) => project.clone(),
+        _ => {
+            return fail(
+                REFUSED,
+                &format!("no project names the repository {repo:?}"),
+            );
+        }
+    };
+    let database = match mintswarm_core::plane::database_config(&config.database) {
+        Ok(database) => database,
+        Err(error) => return fail(REFUSED, &error.to_string()),
+    };
+    let queue = match open_queue(&database).await {
+        Ok(queue) => queue,
+        Err(error) => return fail(FAILED, &error),
+    };
+    let issues: Vec<IssueNumber> = issues.iter().copied().map(IssueNumber).collect();
+    match plan_issues(&queue, &project, &issues).await {
+        Ok(planned) => {
+            for (issue, coalesced) in planned {
+                let line = format!(
+                    "planned evaluate:{}:{} {}",
+                    project.0,
+                    issue.0,
+                    coalesced.job().0
+                );
+                if writeln!(stdout, "{line}").is_err() {
+                    return fail(FAILED, "stdout cannot be written");
+                }
+            }
+            0
+        }
+        Err(error) => fail(FAILED, &crate::serve::chain(&error)),
+    }
+}
+
+/// The job queue on `database`, once its schema is ready, or the first reason it is not.
+async fn open_queue(database: &mintswarm_core::plane::Config) -> Result<PgJobQueue, String> {
+    let (failed, first) = tokio::sync::oneshot::channel();
+    let failed = Mutex::new(Some(failed));
+    let open = mintswarm_core::plane::open_job_queue(database, OPEN_INTERVAL, move |error| {
+        if let Some(failed) = failed.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let _ = failed.send(crate::serve::chain(error));
+        }
+    })
+    .map_err(|error| crate::serve::chain(&error))?;
+    tokio::select! {
+        queue = open => Ok(queue),
+        Ok(error) = first => Err(error),
+    }
 }
