@@ -6,9 +6,10 @@ use std::fmt;
 use super::expand::{self, CallTable};
 use super::routing::RoutingTable;
 use super::settings::VerdictCall;
+use super::termination::LoopTable;
 use super::{
     EntryRef, LoadContext, LoadError, LoadFailure, LoadInput, SourceFile, parse, resolve, routing,
-    typecheck,
+    termination, typecheck,
 };
 use crate::pipeline::action::Action;
 use crate::pipeline::agent::{Agent, CustomKind};
@@ -32,6 +33,9 @@ impl Phase {
     pub const TYPECHECK: Phase = Phase(4);
     /// Phase 5: check routing and resolve each call occurrence's routing.
     pub const ROUTING: Phase = Phase(5);
+    /// Phase 6: check guards, counter rank, the shape of `exceeded` chains and the invocation
+    /// graph, and record each call list's counters and ranks.
+    pub const TERMINATION: Phase = Phase(6);
     /// Phase 10: the report, always last.
     pub const REPORT: Phase = Phase(10);
 }
@@ -60,20 +64,21 @@ impl Driver {
         }
     }
 
-    /// The standard driver: the checks of phases 1 to 5 registered.
+    /// The standard driver: the checks of phases 1 to 6 registered.
     pub fn standard() -> Driver {
         Driver::through(Phase::REPORT)
     }
 
-    /// A driver with the standard checks of the phases 1 to 5 up to `last`, `last` included, and
+    /// A driver with the standard checks of the phases 1 to 6 up to `last`, `last` included, and
     /// the later phases empty.
     pub fn through(last: Phase) -> Driver {
-        let standard: [(Phase, fn() -> Check); 5] = [
+        let standard: [(Phase, fn() -> Check); 6] = [
             (Phase::PARSE, || Box::new(parse::parse)),
             (Phase::RESOLVE, || Box::new(resolve::resolve)),
             (Phase::EXPAND, || Box::new(expand::expand)),
             (Phase::TYPECHECK, || Box::new(typecheck::typecheck)),
             (Phase::ROUTING, || Box::new(routing::routing)),
+            (Phase::TERMINATION, || Box::new(termination::termination)),
         ];
         let mut driver = Driver::new();
         for (phase, check) in standard {
@@ -154,6 +159,8 @@ pub struct Ir {
     pub verdicts: Vec<VerdictCall>,
     /// Every call occurrence's resolved routing, by call path.
     pub routing: RoutingTable,
+    /// Every call list's loop counters, ranked, and its guarded backward transfers.
+    pub loops: LoopTable,
 }
 
 impl Ir {
@@ -168,6 +175,7 @@ impl Ir {
             table: CallTable::default(),
             verdicts: Vec::new(),
             routing: RoutingTable::default(),
+            loops: LoopTable::default(),
         }
     }
 }
