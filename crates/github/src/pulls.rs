@@ -538,7 +538,7 @@ fn map_pull(body: &Value, endpoint: &str) -> Result<PullDetail, ReadError> {
         changed_files: u64_at(body, "changed_files", endpoint)?,
         author: opt_login_at(body, "user", endpoint)?,
         body: text_at(body, "body", endpoint)?,
-        created_at: str_at(body, "created_at", endpoint)?,
+        created_at: text_at(body, "created_at", endpoint)?,
         merged_at: opt_utc_at(body, "merged_at", endpoint)?,
         merged_by: opt_login_at(body, "merged_by", endpoint)?,
     })

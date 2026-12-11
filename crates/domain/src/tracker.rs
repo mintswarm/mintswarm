@@ -660,7 +660,8 @@ pub struct PullDetail {
     pub author: Option<Login>,
     /// Its body; empty when it has none.
     pub body: String,
-    /// When it was opened, as the host stamps it (`YYYY-MM-DDTHH:MM:SSZ` on GitHub).
+    /// When it was opened, as the host stamps it (`YYYY-MM-DDTHH:MM:SSZ` on GitHub); empty
+    /// when the read gives none.
     pub created_at: String,
     /// When it was merged; `None` unless it was.
     pub merged_at: Option<String>,
