@@ -616,6 +616,29 @@ async fn every_config_refusal_exits_2_with_nothing_minted() {
     home.put_config("bee-app.json", 1, "acme bee", "Iv23liBeeTokenTest");
     let server = Responder::start().await;
     assert_refused_early(&run(&home, &server, &request(&home, &repository)).await);
+    // A bee config MSW_APP_CONFIG names that does not load, though the default one would.
+    let home = Home::new();
+    home.put_keeper();
+    let server = Responder::start().await;
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let missing = home.path().join("no-bee.json");
+    let code = land::run(
+        &request(&home, &repository),
+        &source(&home, &server),
+        |name: &str| (name == "MSW_APP_CONFIG").then(|| missing.clone().into_os_string()),
+        home.key_env(),
+        &mut stdout,
+        &mut stderr,
+    )
+    .await;
+    assert_eq!(code, REFUSED);
+    assert!(stdout.is_empty());
+    assert!(
+        String::from_utf8(stderr)
+            .unwrap()
+            .contains("bee App config")
+    );
+    assert!(server.requests().is_empty());
     // A config with no merge.apps, and a --base naming no revision.
     let home = Home::new();
     home.put_keeper();
@@ -674,4 +697,52 @@ fn the_binary_refuses_bad_usage_with_exit_2_and_leaves_tmpdir_empty() {
         assert!(output.stdout.is_empty(), "{args:?}");
     }
     assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn a_landing_with_artefacts_mints_no_issues_write_token() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let server = Responder::start().await;
+    let address = "---\nstatus: complete\nartefact: address\nquestions: []\nreason: ''\n\
+        responses:\n  - { finding: F1, response: fixed, commit: abc1234, detail: Fixed. }\n\
+        ---\n# Address round 1: land\n";
+    script_mint(&server, READ_TOKEN);
+    server.reply(200, pull(false));
+    script_mint(&server, ISSUES_TOKEN);
+    server.reply(
+        200,
+        serde_json::json!({"artifact": {"name": "address 1", "body": address}}).to_string(),
+    );
+    server.reply(200, NO_THREADS);
+    script_checks(&server, false, SHA);
+    let request = land::Request {
+        address: vec![3],
+        dry_run: true,
+        ..request(&home, &repository)
+    };
+    let outcome = run(&home, &server, &request).await;
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    assert!(
+        outcome
+            .summary()
+            .contains(&format!("GET /repos/{REPO}/issues/{PR}/artifacts/3")),
+        "{:?}",
+        outcome.summary()
+    );
+    let mints: Vec<serde_json::Value> = outcome
+        .requests
+        .iter()
+        .filter(|request| request.path.ends_with("/access_tokens"))
+        .map(|request| serde_json::from_str(&request.body).unwrap())
+        .collect();
+    assert_eq!(mints.len(), 2);
+    for mint in &mints {
+        assert_ne!(mint["permissions"]["issues"], "write", "{mint}");
+    }
+    assert_eq!(
+        mints[1]["permissions"],
+        serde_json::json!({"issues": "read", "metadata": "read"})
+    );
 }

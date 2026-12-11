@@ -12,9 +12,10 @@
 //!
 //! Every issue call asks its [`InstallationTokens`] for one installation token, writing issues
 //! and reading the repository's metadata, and opens a fresh pass of the client it uses, so each
-//! call reads GitHub again. An issue read and a comment read ask instead for an issues-read
-//! token, [`GitHubTracker::issue_read_permissions`], and the pull request, check and CODEOWNERS
-//! reads for a read-only token, [`GitHubTracker::read_permissions`]. A thread's reply and
+//! call reads GitHub again. An issue read, a comment read and an artefact read ask instead for an
+//! issues-read token, [`GitHubTracker::issue_read_permissions`], and the pull request, check,
+//! CODEOWNERS and collaborator permission reads for a read-only token,
+//! [`GitHubTracker::read_permissions`]. A thread's reply and
 //! resolution asks for a pull request write token, [`GitHubTracker::thread_permissions`]. A
 //! merge asks for no token: it uses the one its caller passes in, and the tracker mints none;
 //! [`GitHubTracker::merge_token`] mints one for a caller that has none.
@@ -609,7 +610,10 @@ impl<T: InstallationTokens> ArtifactReads for GitHubTracker<T> {
         issue: IssueNumber,
         number: u64,
     ) -> Result<Artifact, Self::Error> {
-        let token = self.token().await?;
+        let token = self
+            .tokens
+            .token(&self.owner, &self.repo, &Self::issue_read_permissions())
+            .await?;
         Ok(self
             .clients
             .reads
@@ -656,7 +660,7 @@ impl<T: InstallationTokens> CommentEdits for GitHubTracker<T> {
 
 impl<T: InstallationTokens> Collaborators for GitHubTracker<T> {
     async fn read_permission(&self, login: Login) -> Result<RepoRole, Self::Error> {
-        let token = self.token().await?;
+        let token = self.read_token().await?;
         Ok(self.clients.reads.read_permission(&token, &login).await?)
     }
 

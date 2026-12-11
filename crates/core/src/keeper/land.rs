@@ -45,9 +45,9 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
-    BEE_CONFIG_VAR, ClientError, Clock, CommentClient, ContentLimiter, FieldClient, GitHubReads,
-    IssueWrites, KeyStoreEnv, KeyStoreError, Kinds, MergeClient, PullWrites, StatusClient, Token,
-    TokenClient, valid_slug,
+    AppConfig, BEE_CONFIG_VAR, ClientError, Clock, CommentClient, ConfigError, ContentLimiter,
+    FieldClient, GitHubReads, IssueWrites, KeyStoreEnv, KeyStoreError, Kinds, MergeClient,
+    PullWrites, StatusClient, Token, TokenClient, valid_slug,
 };
 
 use super::checks::glossary::{self, GLOSSARY_BRANCH_PREFIX, SourceKind};
@@ -521,6 +521,15 @@ pub enum KeeperTrackerError {
     /// No bee config loads, so the bee's login is not known.
     #[error("no bee App config loads (set {BEE_CONFIG_VAR} or write the default one)")]
     NoBee,
+    /// The bee config `MSW_APP_CONFIG` names does not load.
+    #[error("cannot use the bee App config {}", path.display())]
+    BeeConfig {
+        /// The path `MSW_APP_CONFIG` names.
+        path: std::path::PathBuf,
+        /// Why.
+        #[source]
+        source: ConfigError,
+    },
     /// The bee's config has a slug its bot login cannot be derived from.
     #[error("the bee App config has no usable slug '{slug}'")]
     BeeSlug {
@@ -529,7 +538,8 @@ pub enum KeeperTrackerError {
     },
 }
 
-/// The keeper's GitHub tracker for `owner/repo`, on GitHub at `source`: the keeper's App config
+/// The keeper's GitHub tracker for `owner/repo`, on GitHub at `source`. The bee's config is the
+/// one `MSW_APP_CONFIG` names, which must then load, else the default one; the keeper's App config
 /// is checked as [`KeeperClient::new`](crate::keeper_client::KeeperClient::new) checks it, with
 /// `lookup` reading the environment and `key_env` the key store's, and nothing is minted until
 /// a call needs a token.
@@ -547,7 +557,17 @@ pub fn keeper_tracker(
     let env = key_env.map_err(MintError::from)?;
     let home = env.home.clone();
     let (tokens, config) = keeper_token_client(source, &lookup, Ok(env))?;
-    let bees = bee_configs(&lookup, &home);
+    // A bee config named by the environment must load; only without one is the default used.
+    let named = lookup(BEE_CONFIG_VAR)
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from);
+    let bees = match named {
+        Some(path) => vec![
+            AppConfig::load(&path)
+                .map_err(|source| KeeperTrackerError::BeeConfig { path, source })?,
+        ],
+        None => bee_configs(&lookup, &home),
+    };
     let bee = bees.first().ok_or(KeeperTrackerError::NoBee)?;
     if !valid_slug(&bee.slug) {
         return Err(KeeperTrackerError::BeeSlug {
