@@ -88,6 +88,7 @@ async fn start_host(store: &Arc<MemoryWatchLog>) -> Host {
         deliveries,
         listener,
         retention,
+        None,
         |_| {},
     ));
     Host {

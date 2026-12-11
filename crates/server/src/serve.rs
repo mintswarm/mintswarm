@@ -18,6 +18,13 @@
 //! runs `reconcile` jobs through a second keeper token client ([`keeper_tokens`]) and completes
 //! `replan` jobs, and the instance's assigner loop, which assigns runner jobs to runners.
 //!
+//! State-sync runs from the same process ([`crate::state_sync`]): each project's trust loop
+//! sends the project's id once its settings load, and the executor's task, once the queue
+//! opens, builds the project's evaluators, plans its start sweep and runs its `evaluate`,
+//! `sweep` and `sweep_commit` jobs. The host hands every delivery it stores for a project to
+//! the [`DeliveryRelay`], off the ingest path, and a delivery reported lost marks every loaded
+//! project for a sweep. Approvals stay off.
+//!
 //! When the settings hold `development_runner`, [`run`] also serves the relaxed development
 //! `RunnerService` of [`mintswarm_core::runner_service`] for its project, on its own listener,
 //! on every instance from the start; it reads no database and writes nothing. It is refused at
@@ -74,8 +81,8 @@ use mintswarm_core::registry::PgRegistry;
 use mintswarm_core::runner_service::{self, BeeTokens, DevelopmentRunnerService};
 use mintswarm_core::watch::{
     GitHubTrustSource, Ingest, IngestError, ProjectAdmission, ProjectSenders, Retention, Senders,
-    TrustReport, WatchLog, WatchService, follow_head, keeper_config, prune_periodically,
-    serve_grpc, trust_loop,
+    TrustReport, TrustSource, WatchLog, WatchService, follow_head, keeper_config,
+    prune_periodically, serve_grpc, trust_loop,
 };
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::ProjectId;
@@ -90,10 +97,13 @@ use mintswarm_proto::job::queue::{AssignSettings, RetrySettings};
 use mintswarm_proto::job::v1::JobKind;
 use serde::Serialize;
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::Instant;
 
+use crate::state_sync::{
+    DeliveryRelay, GitHubBuilder, LoadSetup, RELAY_CAPACITY, RelayDrain, Tables, load_projects,
+};
 use crate::webhooks::{
     self, App, Deliveries, Delivery, DeliveryLog, Limits, Receiver, SecretSource, Writer,
     format_rfc3339_utc,
@@ -277,6 +287,17 @@ pub enum Report {
     RunnerTokensUnavailable(String),
     /// The delivery log's writer had not drained its queue when the stop's bound passed.
     LogWriterTimeout,
+    /// A project's state-sync reported an event.
+    StateSync {
+        /// The project's id.
+        project: String,
+        /// What happened: `loaded`, `off` (no evaluator), `hand_off_failed` (a delivery could
+        /// not be planned, so the project is marked for a sweep) or `sweep_failed` (a sweep
+        /// could not be planned, and is tried again).
+        event: &'static str,
+        /// Why, for every event but `loaded`.
+        error: Option<String>,
+    },
 }
 
 impl Report {
@@ -428,6 +449,16 @@ struct QueueLine<'a> {
     error: &'a str,
 }
 
+/// A state-sync line.
+#[derive(Serialize)]
+struct StateSyncLine<'a> {
+    at: String,
+    project: &'a str,
+    state_sync: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
+}
+
 /// A trust line.
 #[derive(Serialize)]
 struct TrustLine<'a> {
@@ -546,6 +577,16 @@ impl Report {
                 at: format_rfc3339_utc(SystemTime::now()),
                 delivery_log: "writer_timeout",
             }),
+            Self::StateSync {
+                project,
+                event,
+                error,
+            } => serde_json::to_string(&StateSyncLine {
+                at: format_rfc3339_utc(SystemTime::now()),
+                project,
+                state_sync: event,
+                error: error.as_deref(),
+            }),
         };
         line.expect("a struct of strings always serialises")
     }
@@ -557,7 +598,7 @@ fn write_report(report: &Report) {
 }
 
 /// `error` and its sources, joined by `: `.
-fn chain(error: &dyn Error) -> String {
+pub(crate) fn chain(error: &dyn Error) -> String {
     let mut text = error.to_string();
     let mut source = error.source();
     while let Some(next) = source {
@@ -675,19 +716,22 @@ impl Drop for DevelopmentTask {
 }
 
 /// The host task over a store still opening: it races `open` against the queue's close. When
-/// the store opens first it runs [`host`]; when the queue closes first it reports every queued
-/// delivery as undrained and ends, since nothing waits on a store.
+/// the store opens first it runs [`host`] with `relay`; when the queue closes first it reports
+/// every queued delivery as undrained, marking every loaded project on `relay` for a sweep, and
+/// ends, since nothing waits on a store.
 pub async fn host_when_open<S: WatchLog + 'static>(
     open: impl Future<Output = S>,
     senders: ProjectSenders,
     mut deliveries: Deliveries,
     watch_listener: TcpListener,
     retention: Retention,
+    relay: Option<DeliveryRelay>,
     report: impl Fn(&Report) + Send + Sync + 'static,
 ) -> Result<(), ServeError> {
     let store = tokio::select! {
         store = open => store,
         _ = deliveries.closing() => {
+            let report = marking(report, relay);
             while let Some(delivery) = deliveries.recv().await {
                 report(&lost(&delivery, Lost::Undrained));
             }
@@ -700,13 +744,31 @@ pub async fn host_when_open<S: WatchLog + 'static>(
         deliveries,
         watch_listener,
         retention,
+        relay,
         report,
     )
     .await
 }
 
+/// `report`, which also marks every loaded project on `relay` for a sweep when it reports a
+/// lost delivery.
+fn marking(
+    report: impl Fn(&Report) + Send + Sync + 'static,
+    relay: Option<DeliveryRelay>,
+) -> impl Fn(&Report) + Send + Sync + 'static {
+    move |line: &Report| {
+        if let (Some(relay), Report::Lost { .. }) = (&relay, line) {
+            relay.mark_loaded();
+        }
+        report(line);
+    }
+}
+
 /// Runs the watch over `store`: ingest of `deliveries` until the queue is closed and drained,
 /// pruning to `retention`, the head follower, and the watch service on `watch_listener`.
+///
+/// With `relay`, each delivery stored or found a duplicate for a project goes to the relay's
+/// hand-off, and each delivery reported lost marks every loaded project for a sweep.
 ///
 /// Each delivery not stored is reported, and once the drain deadline has passed every one left
 /// is reported as undrained. It then stops the follower and the pruning, which ends the open
@@ -721,9 +783,11 @@ pub async fn host<S: WatchLog + 'static>(
     mut deliveries: Deliveries,
     watch_listener: TcpListener,
     retention: Retention,
+    relay: Option<DeliveryRelay>,
     report: impl Fn(&Report) + Send + Sync + 'static,
 ) -> Result<(), ServeError> {
-    let report = Arc::new(report);
+    let hand_off = relay.as_ref().map(DeliveryRelay::hand_off);
+    let report = Arc::new(marking(report, relay));
     let (head, watched) = watch::channel(None);
     let head = Arc::new(head);
     let service = WatchService::new(Arc::clone(&store), retention.clone(), watched);
@@ -749,7 +813,10 @@ pub async fn host<S: WatchLog + 'static>(
             }
         },
     ));
-    let ingest = Ingest::new(store, head, senders);
+    let mut ingest = Ingest::new(store, head, senders);
+    if let Some(hand_off) = hand_off {
+        ingest = ingest.with_hand_off(hand_off);
+    }
     let result = drain(
         &ingest,
         &mut deliveries,
@@ -862,8 +929,8 @@ async fn drain<S: WatchLog, E: Error + Send + Sync + 'static>(
 
 /// Starts one trust loop per record of `projects`, each reading the project's trust from the
 /// head of its first code repository's work branch on the API at `api_base` as the keeper App,
-/// and setting its entries in `senders` and `admission` once it loads. The loops run until the
-/// returned set is dropped.
+/// setting its entries in `senders` and `admission` once it loads, and then sending the project's
+/// id on `loaded` ([`trust_task`]). The loops run until the returned set is dropped.
 ///
 /// With no project it does nothing. The keeper's configuration is found with [`keeper_config`],
 /// through `lookup` and the home of `key_env`. When `key_env` failed, the configuration is
@@ -877,6 +944,7 @@ pub fn spawn_trust(
     projects: &[ProjectRecord],
     senders: &ProjectSenders,
     admission: &ProjectAdmission,
+    loaded: &mpsc::UnboundedSender<ProjectId>,
     lookup: impl Fn(&str) -> Option<OsString>,
     key_env: Result<KeyStoreEnv, KeyStoreError>,
     report: impl Fn(&Report) + Clone + Send + Sync + 'static,
@@ -925,28 +993,46 @@ pub fn spawn_trust(
                 continue;
             }
         };
-        let project = project.id().clone();
-        let senders = senders.clone();
-        let admission = admission.clone();
-        let report = report.clone();
-        loops.spawn(async move {
-            trust_loop(source, &project, &senders, &admission, |trust| {
-                report(&match trust {
-                    TrustReport::Failing { class, error } => Report::TrustFailing {
-                        project: id.clone(),
-                        class,
-                        error,
-                    },
-                    TrustReport::Loaded { authors } => Report::TrustLoaded {
-                        project: id.clone(),
-                        authors,
-                    },
-                });
-            })
-            .await;
-        });
+        loops.spawn(trust_task(
+            source,
+            project.id().clone(),
+            senders.clone(),
+            admission.clone(),
+            loaded.clone(),
+            report.clone(),
+        ));
     }
     loops
+}
+
+/// One project's trust task: [`trust_loop`] over `source`, whose reports become
+/// [`Report::TrustFailing`] and [`Report::TrustLoaded`], and then the project's id sent on
+/// `loaded`, for state-sync to build the project from the settings `admission` now holds.
+pub async fn trust_task(
+    source: impl TrustSource,
+    project: ProjectId,
+    senders: ProjectSenders,
+    admission: ProjectAdmission,
+    loaded: mpsc::UnboundedSender<ProjectId>,
+    report: impl Fn(&Report),
+) {
+    let id = project.0.clone();
+    trust_loop(source, &project, &senders, &admission, |trust| {
+        report(&match trust {
+            TrustReport::Failing { class, error } => Report::TrustFailing {
+                project: id.clone(),
+                class,
+                error,
+            },
+            TrustReport::Loaded { authors } => Report::TrustLoaded {
+                project: id.clone(),
+                authors,
+            },
+        });
+    })
+    .await;
+    // A closed channel means nothing builds state-sync any more; the trust still holds.
+    let _ = loaded.send(project);
 }
 
 /// The keeper App's installation-token client on the API at `api_base`, with its bot login. Its
@@ -965,7 +1051,7 @@ pub fn keeper_tokens(
 
 /// The GitHub repository whose issues `project` tracks: the locator of its decision tracker,
 /// a tracker with the tracking role, when that tracker is on GitHub.
-fn tracked_repository(project: &ProjectRecord) -> Option<String> {
+pub(crate) fn tracked_repository(project: &ProjectRecord) -> Option<String> {
     project
         .trackers()
         .iter()
@@ -999,8 +1085,39 @@ pub struct PinSetup<H> {
     pub projects: Vec<ProjectRecord>,
 }
 
+/// What the plane executor's state-sync handlers and loader need beside the job queue: the
+/// tables they share with the relay, the relay and its drain, the loaded-project channel, each
+/// project's settings and tracked repository, and the keeper.
+#[derive(Debug)]
+pub struct StateSyncSetup {
+    /// The tables the handlers read and the loader fills.
+    pub tables: Tables<
+        mintswarm_core::tracker::github::GitHubTracker<Arc<TokenClient>>,
+        PgBlobs,
+        mintswarm_core::state_sync::store::PgCheckpoints,
+    >,
+    /// The relay the host hands deliveries to.
+    pub relay: DeliveryRelay,
+    /// The relay's drain.
+    pub drain: RelayDrain,
+    /// The id of each project whose trust has loaded.
+    pub loaded: mpsc::UnboundedReceiver<ProjectId>,
+    /// Each project's loaded admission settings.
+    pub admission: ProjectAdmission,
+    /// The repository whose issues each project tracks, `owner/name`.
+    pub repositories: HashMap<ProjectId, String>,
+    /// The keeper's token client and bot login; `None` when they cannot be had, and no project
+    /// loads.
+    pub keeper: Option<(Arc<TokenClient>, Login)>,
+    /// The plane's own logins.
+    pub self_logins: Vec<Login>,
+    /// The API the keeper's trackers call.
+    pub api_base: String,
+}
+
 /// What the plane executor's handlers need beside the job queue and its settings: the status
-/// page client of `github_status_poll`, the setup of `reconcile` and the setup of `pin`.
+/// page client of `github_status_poll`, the setup of `reconcile`, the setup of `pin` and the
+/// setup of state-sync.
 #[derive(Debug)]
 pub struct HandlerSetup<R, H> {
     /// The client `github_status_poll` reads GitHub's status page with.
@@ -1009,6 +1126,8 @@ pub struct HandlerSetup<R, H> {
     pub reconcile: ReconcileSetup<R>,
     /// The setup of the `pin` handler.
     pub pins: PinSetup<H>,
+    /// The setup of state-sync.
+    pub state_sync: StateSyncSetup,
 }
 
 /// Spawns the task that waits for `open`, the job queue, and then runs the instance's
@@ -1019,7 +1138,10 @@ pub struct HandlerSetup<R, H> {
 /// `github_status.interval`, the `replan` stub handler, when `handlers.reconcile.reads` is set, the
 /// `reconcile` handler over the queue's database, and, when `handlers.pins.host` is set, the `pin`
 /// handler, which reads through that host and keeps its pins, blobs and job-log events in the
-/// queue's database. It plans the four repeating jobs, and uses the default retry settings and the
+/// queue's database. It registers the `evaluate`, `sweep` and `sweep_commit` handlers over
+/// `handlers.state_sync`'s tables, runs the relay's drain, and, with the keeper, the loader that
+/// builds each project's state-sync with a [`GitHubBuilder`] as its trust loads, each evaluation
+/// line going to stderr. It plans the four repeating jobs, and uses the default retry settings and the
 /// default timings, listening on `database`. Its registry reads remotes on the git host `git`. Without reads `reconcile` is not registered, and
 /// without a host `pin` is not, so their jobs wait untaken and burn no attempt. Beside it, it runs
 /// the instance's [`Assigner`] every [`ASSIGN_TICK`] and on each notification, with
@@ -1039,6 +1161,7 @@ pub fn spawn_executor<R: ReconcileReads + 'static, H: PinHost + 'static>(
         status_page,
         reconcile,
         pins,
+        state_sync,
     } = handlers;
     let report = Arc::new(report);
     let mut task = JoinSet::new();
@@ -1060,6 +1183,7 @@ pub fn spawn_executor<R: ReconcileReads + 'static, H: PinHost + 'static>(
         );
         let mut handlers = Handlers::new();
         handlers.insert(Kind::Job(JobKind::Replan), Arc::new(Replan));
+        let _state_sync = start_state_sync(state_sync, &queue, &mut handlers, &report);
         if let Some(reads) = reconcile.reads {
             handlers.insert(
                 Kind::Job(JobKind::Reconcile),
@@ -1127,6 +1251,46 @@ pub fn spawn_executor<R: ReconcileReads + 'static, H: PinHost + 'static>(
         std::future::pending::<()>().await;
     });
     task
+}
+
+/// Registers state-sync's handlers in `handlers`, and starts the relay's drain and, with the
+/// keeper, the loader, on `queue`; dropping the returned set stops them.
+fn start_state_sync(
+    setup: StateSyncSetup,
+    queue: &PgJobQueue,
+    handlers: &mut Handlers,
+    report: &Arc<impl Fn(&Report) + Send + Sync + 'static>,
+) -> JoinSet<()> {
+    setup.tables.register(handlers, queue);
+    let mut tasks = JoinSet::new();
+    tasks.spawn({
+        let queue = queue.clone();
+        let report = Arc::clone(report);
+        async move {
+            setup
+                .drain
+                .run(queue, move |line: &Report| report(line))
+                .await
+        }
+    });
+    if let Some((tokens, keeper)) = setup.keeper {
+        let builder =
+            GitHubBuilder::new(&setup.api_base, tokens, keeper, &setup.self_logins, queue);
+        let load = LoadSetup {
+            builder,
+            queue: queue.clone(),
+            admission: setup.admission,
+            repositories: setup.repositories,
+            tables: setup.tables,
+            relay: setup.relay,
+            sink: Arc::new(|line: &str| eprintln!("{line}")),
+        };
+        let report = Arc::clone(report);
+        tasks.spawn(async move {
+            load_projects(setup.loaded, load, move |line: &Report| report(line)).await;
+        });
+    }
+    tasks
 }
 
 /// Runs the plane of `config` with the watch of `settings` until `stop` resolves.
@@ -1257,17 +1421,23 @@ async fn serve_plane(
             })
             .into_future(),
     );
+    let self_logins = settings.self_logins.clone();
     let senders = ProjectSenders::new(
         Senders::new(&Trust::default(), settings.self_logins),
         project_routes,
     );
     // Held until `run` returns, which aborts the loops still retrying.
     let admission = ProjectAdmission::default();
+    // Made before the trust loops, so an id sent before the job queue opens waits here.
+    let (loaded, loaded_ids) = mpsc::unbounded_channel();
+    let tables = Tables::default();
+    let (relay, drain) = DeliveryRelay::new(tables.hand_offs.clone(), RELAY_CAPACITY);
     let _trust = spawn_trust(
         &config.github.api,
         &config.projects,
         &senders,
         &admission,
+        &loaded,
         |var| std::env::var_os(var),
         KeyStoreEnv::from_process(),
         write_report,
@@ -1291,6 +1461,24 @@ async fn serve_plane(
             bot.clone(),
         ))
     });
+    let repositories: HashMap<ProjectId, String> = config
+        .projects
+        .iter()
+        .filter_map(|project| {
+            tracked_repository(project).map(|repository| (project.id().clone(), repository))
+        })
+        .collect();
+    let state_sync = StateSyncSetup {
+        tables,
+        relay: relay.clone(),
+        drain,
+        loaded: loaded_ids,
+        admission: admission.clone(),
+        repositories: repositories.clone(),
+        keeper: keeper.clone(),
+        self_logins,
+        api_base: config.github.api.clone(),
+    };
     let pins = PinSetup {
         host: keeper
             .map(|(tokens, bot)| Arc::new(GitHubPinHost::new(&config.github.api, tokens, bot))),
@@ -1299,13 +1487,7 @@ async fn serve_plane(
     let reconcile = ReconcileSetup {
         admission: admission.clone(),
         senders: senders.clone(),
-        projects: config
-            .projects
-            .iter()
-            .filter_map(|project| {
-                tracked_repository(project).map(|repository| (project.id().clone(), repository))
-            })
-            .collect(),
+        projects: repositories,
         reads,
     };
     // Held until `run` returns, which aborts the executor and its running jobs.
@@ -1319,6 +1501,7 @@ async fn serve_plane(
             status_page,
             reconcile,
             pins,
+            state_sync,
         },
         write_report,
     );
@@ -1328,6 +1511,7 @@ async fn serve_plane(
         deliveries,
         watch_listener,
         settings.retention,
+        Some(relay),
         write_report,
     ));
 
@@ -1694,6 +1878,7 @@ mod tests {
                 deliveries,
                 listener,
                 retention,
+                None,
                 |_| {},
             )
             .await;
@@ -1866,6 +2051,7 @@ mod tests {
             deliveries,
             listener,
             retention,
+            None,
             move |report: &Report| {
                 seen.lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -2039,6 +2225,56 @@ mod tests {
                     authors: 2,
                 },
                 serde_json::json!({ "project": "widgets", "trust": "loaded", "authors": 2 }),
+            ),
+        ];
+        for (report, expected) in cases {
+            let line = report.line();
+            assert!(!line.contains('\n'), "{line}");
+            let mut value: serde_json::Value = serde_json::from_str(&line).expect("JSON");
+            let at = value
+                .as_object_mut()
+                .and_then(|object| object.remove("at"))
+                .expect("an at key");
+            assert!(at.is_string(), "{line}");
+            assert_eq!(value, expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn each_state_sync_report_is_one_json_line_with_its_keys() {
+        let report = |event, error: Option<&str>| Report::StateSync {
+            project: "widgets".to_owned(),
+            event,
+            error: error.map(str::to_owned),
+        };
+        let cases = [
+            (
+                report("loaded", None),
+                serde_json::json!({ "project": "widgets", "state_sync": "loaded" }),
+            ),
+            (
+                report("off", Some("tracker.state is absent")),
+                serde_json::json!({
+                    "project": "widgets",
+                    "state_sync": "off",
+                    "error": "tracker.state is absent",
+                }),
+            ),
+            (
+                report("hand_off_failed", Some("the queue failed")),
+                serde_json::json!({
+                    "project": "widgets",
+                    "state_sync": "hand_off_failed",
+                    "error": "the queue failed",
+                }),
+            ),
+            (
+                report("sweep_failed", Some("the queue failed")),
+                serde_json::json!({
+                    "project": "widgets",
+                    "state_sync": "sweep_failed",
+                    "error": "the queue failed",
+                }),
             ),
         ];
         for (report, expected) in cases {
