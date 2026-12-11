@@ -1146,3 +1146,54 @@ fn chain_calls_are_held_substituted_or_cut() {
     );
     assert_eq!(ir.table.held.len(), 1);
 }
+
+#[test]
+fn calls_in_a_built_in_chain_call_s_chains_are_held_substituted_or_cut() {
+    let string = json!({ "type": "string" });
+    let mut seq = declaring(
+        sequence(json!([{ "call": "ask", "params": { "who": "$param.who" } }])),
+        json!({ "who": string }),
+    );
+    seq["inputs"] = json!({});
+    let mut w = worker();
+    w["after"] = json!([{
+        "call": "publish",
+        "with": { "artefact": { "template": "Done" } },
+        "outcome": { "default": [{ "call": "seq", "params": { "who": "approve_plan" } }] },
+    }]);
+    let mut a = worker();
+    a["after"] = json!([{
+        "call": "publish",
+        "with": { "artefact": { "template": "Again" } },
+        "outcome": { "default": [{ "call": "a" }] },
+    }]);
+    let actions = json!({
+        "w": w,
+        "a": a,
+        "seq": seq,
+        "ask": declaring(human("$param.who", "Look"), json!({ "who": string })),
+    });
+    let pipelines = json!({ "p": pipeline(json!([{ "call": "w" }, { "call": "a" }])) });
+    let ir = run(definitions(actions, pipelines), vec![]).unwrap_or_else(|f| panic!("{f}"));
+
+    // A built-in hook routing to a sequence: held below the built-in, substituted.
+    let row = &ir.table.rows[&path("p/w")];
+    assert_eq!(row.held.len(), 1, "{:?}", row.held);
+    let held = &row.held[0];
+    assert_eq!(held.path, path("p/w/publish/seq"));
+    assert!(held.action.is_some(), "{held:?}");
+    assert_eq!(held.held.len(), 1, "{:?}", held.held);
+    let ask = &held.held[0];
+    assert_eq!(ask.path, path("p/w/publish/seq/ask"));
+    let Some(ActionImpl::Human { who, .. }) = ask.action.as_ref().map(|a| &a.impl_) else {
+        panic!("`ask` holds a human instance: {ask:?}");
+    };
+    assert_eq!(who.action, ParamValue::Value("approve_plan".to_owned()));
+
+    // A built-in in `a`'s own hook calling `a` again: held, cut.
+    let row = &ir.table.rows[&path("p/a")];
+    assert_eq!(row.held.len(), 1, "{:?}", row.held);
+    assert_eq!(row.held[0].path, path("p/a/publish/a"));
+    assert_eq!(row.held[0].action, None);
+    assert!(row.held[0].held.is_empty());
+}

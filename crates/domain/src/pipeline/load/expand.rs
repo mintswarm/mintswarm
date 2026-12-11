@@ -335,10 +335,12 @@ fn refuse_cycles(namespace: &Namespace, errors: &mut Vec<LoadError>) {
 
 /// The expansion of the pipelines: the rows built so far and the substitution errors.
 ///
-/// It recurses through `row`, `held` and `expand_call`, one Rust frame group per level. Its
-/// depth is the sequence nesting depth, which is at most the number of namespace actions: the
-/// cycle pass runs first, so call-list descent is acyclic, and chain descent is cut at an action
-/// already on the stack. A held subtree is copied under every row that reaches it, so a shared
+/// It recurses through `row`, `held` and `expand_call`, one Rust frame group per level, and
+/// `chain` also recurses into itself through the chains of each built-in call in a chain. Its
+/// depth is the sequence nesting depth, which is at most the number of namespace actions, plus
+/// the depth to which a document nests built-in chain calls: the cycle pass runs first, so
+/// call-list descent is acyclic, and chain descent, below a built-in call too, is cut at an
+/// action already on the stack. A held subtree is copied under every row that reaches it, so a shared
 /// sequence called from several sites is expanded once per site. Pipelines are written by the
 /// project and its packs, so nesting stays shallow and the copies small, and each row then
 /// holds everything later phases read about it without a lookup back through other rows.
