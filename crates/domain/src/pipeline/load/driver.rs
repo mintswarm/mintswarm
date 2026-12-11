@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use super::expand::{self, CallTable};
-use super::{EntryRef, LoadContext, LoadError, LoadFailure, LoadInput, SourceFile, parse, resolve};
+use super::{
+    EntryRef, LoadContext, LoadError, LoadFailure, LoadInput, SourceFile, parse, resolve, typecheck,
+};
 use crate::pipeline::action::Action;
 use crate::pipeline::agent::{Agent, CustomKind};
 use crate::pipeline::document::{Import, PackManifest, PackWord, Pipeline};
@@ -23,6 +25,8 @@ impl Phase {
     pub const RESOLVE: Phase = Phase(2);
     /// Phase 3: check load-time values, refuse sequence-nesting cycles and expand call paths.
     pub const EXPAND: Phase = Phase(3);
+    /// Phase 4: type-check bindings, providers, cross-run refs, calls, outcomes and `who`.
+    pub const TYPECHECK: Phase = Phase(4);
     /// Phase 10: the report, always last.
     pub const REPORT: Phase = Phase(10);
 }
@@ -51,12 +55,26 @@ impl Driver {
         }
     }
 
-    /// The standard driver: the checks of phases 1 to 3 registered.
+    /// The standard driver: the checks of phases 1 to 4 registered.
     pub fn standard() -> Driver {
+        Driver::through(Phase::REPORT)
+    }
+
+    /// A driver with the standard checks of the phases up to `last`, `last` included, and the
+    /// later phases empty.
+    pub fn through(last: Phase) -> Driver {
+        let standard: [(Phase, fn() -> Check); 4] = [
+            (Phase::PARSE, || Box::new(parse::parse)),
+            (Phase::RESOLVE, || Box::new(resolve::resolve)),
+            (Phase::EXPAND, || Box::new(expand::expand)),
+            (Phase::TYPECHECK, || Box::new(typecheck::typecheck)),
+        ];
         let mut driver = Driver::new();
-        driver.add_check(Phase::PARSE, Box::new(parse::parse));
-        driver.add_check(Phase::RESOLVE, Box::new(resolve::resolve));
-        driver.add_check(Phase::EXPAND, Box::new(expand::expand));
+        for (phase, check) in standard {
+            if phase <= last {
+                driver.add_check(phase, check());
+            }
+        }
         driver
     }
 

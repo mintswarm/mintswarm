@@ -1,7 +1,9 @@
 //! `pipelines`: the worked example of the pipeline definition language, read through
 //! `parse_yaml`, deserialises into `domain::pipeline` section by section and as a whole, and holds
 //! the forms the language spells. `read_definitions` and `read_packs` read directories into the
-//! loader's input, and the worked example passes the loader's phases 1 to 3.
+//! loader's input, and the worked example passes the loader's phases 1 to 4 under the tracker
+//! action names of the conformance config, its `origin_run` refs read in the `implementation`
+//! pipeline, the one candidate origin.
 
 #![cfg(test)]
 
@@ -11,8 +13,8 @@ use std::path::{Path, PathBuf};
 
 use mintswarm_config::{parse_yaml, read_definitions, read_packs};
 use mintswarm_domain::pipeline::load::{
-    DocumentSet, EntryCategory, LoadContext, LoadErrorCode, LoadInput, PackInput, Phase, Target,
-    load,
+    DocumentSet, EntryCategory, Ir, LoadContext, LoadErrorCode, LoadFailure, LoadInput, PackInput,
+    Phase, Target, load,
 };
 use mintswarm_domain::pipeline::{
     Action, ActionImpl, Actions, Agent, CallPath, CallSite, Chain, ChainEntry, CustomKind,
@@ -50,7 +52,7 @@ fn agents_deserialise() {
 #[test]
 fn artefacts_deserialise() {
     let artefacts: BTreeMap<Name, CustomKind> = section("artefacts");
-    assert_eq!(artefacts.len(), 8);
+    assert_eq!(artefacts.len(), 10);
 }
 
 #[test]
@@ -400,14 +402,31 @@ fn pack_paths(text: &str) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn the_worked_example_passes_phases_1_to_3() {
+/// Today's `.mintswarm/config.yaml`, as the conformance snapshot holds it.
+const CONFIG_YAML: &str = include_str!("conformance/repo-config.yaml");
+
+/// The context of the worked example: the tracker action names the conformance config writes
+/// under `tracker.actions`, as `LoadContext::from_config` yields them from it.
+fn worked_example_context() -> LoadContext {
+    let config = parse_yaml(CONFIG_YAML).expect("the conformance config is YAML");
+    let actions = config["tracker"]["actions"]
+        .as_object()
+        .expect("the config writes tracker.actions");
+    LoadContext::default().with_tracker_actions(actions.keys().cloned())
+}
+
+/// Loads the worked example `definitions`, with a pack `@mintswarm/pipeline` that holds every
+/// file it references and an empty document.
+fn load_worked_example(definitions: &str) -> Result<Ir, LoadFailure> {
     let project = DocumentSet {
-        documents: vec![("pipelines/definitions.yaml".to_owned(), fixture())],
+        documents: vec![(
+            "pipelines/definitions.yaml".to_owned(),
+            parse_yaml(definitions).expect("the worked example is YAML"),
+        )],
         listing: vec!["pipelines/definitions.yaml".to_owned()],
     };
     let mut listing = vec!["pack.yaml".to_owned(), "definitions.yaml".to_owned()];
-    listing.extend(pack_paths(DEFINITIONS));
+    listing.extend(pack_paths(definitions));
     let pack = PackInput {
         owner: PackWord::parse("mintswarm").unwrap(),
         manifest: parse_yaml(PACK_YAML).unwrap(),
@@ -417,13 +436,18 @@ fn the_worked_example_passes_phases_1_to_3() {
         )],
         listing,
     };
-    let result = load(
+    load(
         LoadInput {
             project,
             packs: vec![pack],
         },
-        &LoadContext::default(),
-    );
+        &worked_example_context(),
+    )
+}
+
+#[test]
+fn the_worked_example_passes_phases_1_to_4() {
+    let result = load_worked_example(DEFINITIONS);
     let ir = result.unwrap_or_else(|failure| panic!("{failure}"));
     assert_eq!(ir.namespace.pipelines.len(), 7);
     assert!(
@@ -443,4 +467,27 @@ fn the_worked_example_passes_phases_1_to_3() {
         panic!("`approve_plan` holds a human instance: {approve:?}");
     };
     assert_eq!(who.action, ParamValue::Value("approve_plan".to_owned()));
+}
+
+#[test]
+fn the_implementation_pipeline_is_the_origin_run_candidate_through_push_after_hook() {
+    const FROM: &str = "plan: { provided: origin_run, ref: plan:plan }";
+    let first = DEFINITIONS
+        .find(FROM)
+        .expect("the worked example binds an origin_run ref");
+    let mut changed = DEFINITIONS.to_owned();
+    changed.replace_range(
+        first..first + FROM.len(),
+        "plan: { provided: origin_run, ref: plan:nope }",
+    );
+    let failure = load_worked_example(&changed).expect_err("the ref names no output");
+    assert_eq!(failure.phase, Phase(4), "{failure}");
+    assert_eq!(failure.errors.len(), 1, "{failure}");
+    let error = &failure.errors[0];
+    assert_eq!(error.code, LoadErrorCode::CrossRunRef);
+    assert_eq!(
+        error.call_path,
+        CallPath::parse("fix_checks/implement").unwrap()
+    );
+    assert!(error.message.contains("`implementation`"), "{error}");
 }

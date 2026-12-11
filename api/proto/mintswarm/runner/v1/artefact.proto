@@ -310,6 +310,13 @@ enum ArtefactKind {
     (artefact_data) = "mintswarm.runner.v1.GlossaryChanges",
     (artefact_data_only) = true
   ];
+  // A design's data alone, the `DesignData` a `design` carries in its
+  // frontmatter: the related items and the glossary changes.
+  ARTEFACT_KIND_DESIGN_DATA = 33 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.DesignData",
+    (artefact_data_only) = true
+  ];
 }
 
 // What a decomposition child becomes when it is filed.

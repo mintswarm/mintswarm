@@ -1,12 +1,13 @@
 //! The reserved words of the pipeline language: the one list of the names no entry and no `as:`
 //! name may take.
 //!
-//! A reserved word is a control or state word, or the name of a built-in action, a built-in kind
-//! or a provider. The loader refuses each one at phase 2 as an agent, kind, action or pipeline
+//! A reserved word is a control or state word, or the name of a built-in action, a built-in kind,
+//! a provider or a provided kind. The loader refuses each one at phase 2 as an agent, kind, action or pipeline
 //! name and as an `as:` name.
 
 use std::collections::BTreeSet;
 
+use super::builtins;
 use crate::artefact::ArtefactKind;
 
 /// The control and state words. `default` is a routing key.
@@ -84,10 +85,12 @@ pub enum Reserved {
     BuiltinKind,
     /// A provider's name.
     Provider,
+    /// The name of a kind a provider supplies and no artefact kind registers, such as `decisions`.
+    ProvidedKind,
 }
 
 /// The first list that holds `name`, checked in the order control words, built-in actions,
-/// built-in kinds and providers; `None` when no list holds it.
+/// built-in kinds, providers and provided kinds; `None` when no list holds it.
 pub fn reserved(name: &str) -> Option<Reserved> {
     if CONTROL_WORDS.contains(&name) {
         Some(Reserved::Control)
@@ -97,6 +100,8 @@ pub fn reserved(name: &str) -> Option<Reserved> {
         Some(Reserved::BuiltinKind)
     } else if PROVIDERS.contains(&name) {
         Some(Reserved::Provider)
+    } else if builtins::provided_kinds().any(|kind| kind == name) {
+        Some(Reserved::ProvidedKind)
     } else {
         None
     }
@@ -115,6 +120,7 @@ pub fn reserved_words() -> impl Iterator<Item = &'static str> {
         .chain(PROVIDERS.iter())
         .copied()
         .chain(builtin_kinds().map(|kind| kind.as_str()))
+        .chain(builtins::provided_kinds())
         .collect();
     words.into_iter()
 }
