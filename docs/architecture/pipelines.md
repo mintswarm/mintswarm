@@ -732,8 +732,9 @@ The rules below are normative for the types, the loader and the engine.
   - **`skip` accepts the loop.** Control resumes at the call site after `from`. The pass is not raised, no counter changes, the held resets are dropped, and the loop's latest revisions stay current.
   - **`do_step`** is legal only as a person's choice. It applies the held resets and runs the guarded call once more. It raises the pass, with the guarded call as the target, and raises no counter.
   - **`{ restart: <call> }`** must target another call, under its own `rounds` entry, whose counter it consumes; a `restart` of the guarded call itself is refused. The held resets are dropped. Resets written inside the `exceeded` chain are conditional on its own transfer, like any chain's.
-  - **`exit` and `stop`** leave the frame, and the held resets are dropped.
-- **Every backward transfer needs a matching `rounds` entry**, whether it comes from an outcome map, `on_status`, a hook, a timeout chain or an `exceeded` chain. An unguarded backward transfer is a load error.
+  - **`exit` and `stop`** leave the frame, and the held resets are dropped. `rematch` leaves the frame too, and a fall-through is a forward move, like `skip`.
+  - **The `exceeded` transfers form a graph** over the counters of a call list: an edge runs from a counter to the counter consumed by each guarded `restart` written in its `exceeded` chain, at any depth through the chains of the calls made there. The loader refuses a cycle in it (`exceeded_reentry`). A self-edge is a `restart` of the guarded call from its own `exceeded` chain; a longer cycle is a ring of `exceeded` chains, each restarting the next exhausted loop, which would never end without a person. An inner loop's `exceeded` chain that restarts an outer loop is legal.
+- **Every backward transfer needs a matching `rounds` entry**, whether it comes from an outcome map, `on_status`, a hook, a timeout chain or an `exceeded` chain: the `restart` target needs a `rounds` entry whose `from` is the chain's root. The loader refuses an unguarded backward transfer (`unguarded_transfer`). It consumes no counter, so it gives no follow-on error, such as a rank check of its chain's resets.
 - **Counters are frame-local.**
   - Each entry into a sequence starts its counters at zero.
   - Inside a frame, only a guarded transfer that goes ahead raises a counter, and only a reset that applies zeroes one.
@@ -741,8 +742,8 @@ The rules below are normative for the types, the loader and the engine.
 - **Rank.** Within a frame, counters are totally ordered:
   1. A counter whose guarded call comes earlier in the sequence ranks higher, because its loop encloses more of the sequence.
   2. Between two counters on the same guarded call, the one whose `from` comes later in the sequence ranks higher, because its loop encloses the other.
-- **Resets** are legal only in a chain that ends in a backward transfer whose consumed counter ranks strictly above every counter the chain resets. The loader builds the reset graph over this rank and refuses a cycle.
-- **The invocation graph** is acyclic. It is built after load-time parameters are substituted, and covers sequence calls, hooks, outcome chains, status chains, timeout chains, rewind chains, `exceeded` chains and built-in action parameters.
+- **Resets** are legal only in a chain that ends in a backward transfer whose consumed counter ranks strictly above every counter the chain resets (`reset_rank`). This strict-rank check is the refusal of a cycle in the reset graph, since a strict total order admits no cycle. A `reset` that names no counter of the call list is `unknown_counter`.
+- **The invocation graph** is acyclic. It is built after load-time parameters are substituted, and has a node per action. An action has an edge to every action it calls: in its call list, and in its hooks, outcome chains, status chains, timeout chains, rewind chains and `exceeded` chains. It also has an edge to every action named by a literal given to a `type: action` parameter or to a built-in's action parameter, such as `check_verdict`'s `assessment`. A `$param.<name>` given to a built-in's action parameter has an edge to every literal that can reach that parameter through call sites, directly or passed on through other actions' parameters, followed to a fixed point. The loader refuses each cycle once (`invocation_cycle`), naming every call path on it from its first action.
 - **`do_step`** is legal only as an outcome of a human action reached from an `exceeded` chain; the loader refuses it anywhere else, call site by call site, as [6.3](#63-control-expressions) states. A person's `do_step` is the only way past a bound.
 
 **The pipeline pack's loops pass these rules.** `implement_stage` calls `write_code` (position 1), `run_gates` (2), `push` (3), `check_review` (4) and `review_code` (5):
@@ -811,7 +812,7 @@ If every job's executor returns, every automatic execution reaches completion, f
 - **The `exceeded` chain ends in one of four ways**, so it never re-enters the loop automatically:
   - a forward move (`skip` resumes after `from`);
   - leaving the frame (`exit`, `stop`);
-  - another guarded transfer, which lowers a budget;
+  - another guarded transfer, which either lowers a budget or is cancelled into another `exceeded` chain; the exceeded-transfer graph is acyclic, so those hand-offs are bounded;
   - `do_step`, which only a person issues.
 - **Forward moves** are bounded by the sequence's length.
 - **Frame depth** is bounded, because the invocation graph is acyclic.
@@ -1150,7 +1151,7 @@ The checker is planned, with the language:
      - `{ provided: pr }` only in pipelines with a PR-subject trigger;
      - `{ provided: origin_run }` refused there ([6.5](#65-binding-and-definite-assignment));
   5. check routing: exhaustive sequence outcomes, positions only on call sites of the root's call list and in their direction, `restart`, `skip_to` and `exit` only on call sites, a control expression only last, the legality of `reset` and of `do_step` per call site, and no control expression in a trigger's `exceeded` chain or below it ([6.2](#62-routing), [6.3](#63-control-expressions), [6.8](#68-triggers)). The resolved routing of every call path, each outcome and status with the call site, action or `default` it comes from, is kept for the later phases and the program;
-  6. check termination: guards on backward transfers, counter rank and the reset graph, the shape of `exceeded` chains, and the acyclic invocation graph;
+  6. check termination: guards on backward transfers (`unguarded_transfer`), counter rank and the reset graph (`unknown_counter`, `reset_rank`), the shape of `exceeded` chains (`exceeded_reentry`), and the acyclic invocation graph (`invocation_cycle`). Each call list's counters, with their guards and ranks, and its guarded transfers are kept in the intermediate representation;
   7. check definite assignment and revision position, including cross-run refs in each candidate origin;
   8. check well-formedness: every node is reachable; every human action has a way out, at least one known outcome whose routing leaves the wait other than by a backward transfer to the same call (falling through, `skip`, `skip_to`, `exit` or `stop`), and timeouts are optional; every required sequence output is produced; and triggers are unambiguous. Planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), it also checks:
      - **lifecycle pairs:** no `pr` trigger mixes lifecycle and refusal events, and `per: pr` and `cancel_on` appear only where they are legal ([6.8](#68-triggers));

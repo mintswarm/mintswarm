@@ -1,0 +1,32 @@
+# Design §6.4, "A construction that conditional resets bound": A, B, C and D, where C resets
+# `(b, d)` and restarts A. Every load rule passes, since C's chain consumes `(a, c)`, which ranks
+# above `(b, d)`. Once `(a, c)` reaches its `max`, C's restart is cancelled and its reset is held,
+# then dropped when A's `exceeded` chain ends in `skip`, so `(b, d)` runs out after its `max`
+# restarts of B and B's `exceeded` chain exits.
+version: 1
+
+agents:
+  coder: {}
+
+actions:
+  a:
+    impl: { kind: agent, agent: coder }
+  b:
+    impl: { kind: agent, agent: coder }
+  c:
+    impl: { kind: agent, agent: coder }
+  d:
+    impl: { kind: agent, agent: coder }
+
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    calls:
+      - call: a
+        rounds: [{ from: c, max: 3, exceeded: [skip] }]
+      - call: b
+        rounds: [{ from: d, max: 2, exceeded: [{ exit: x }] }]
+      - call: c
+        outcome: { done: [{ reset: { call: b, rounds: d } }, { restart: a }] }
+      - call: d
+        outcome: { done: [{ restart: b }] }

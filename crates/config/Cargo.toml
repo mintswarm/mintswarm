@@ -18,5 +18,9 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 yaml-rust2 = { workspace = true }
 
+[dev-dependencies]
+# The pipeline tests run the counter simulation, `pipeline::testing`.
+mintswarm-domain = { path = "../domain", features = ["test-fixtures"] }
+
 [lints]
 workspace = true

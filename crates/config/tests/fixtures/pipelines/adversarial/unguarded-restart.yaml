@@ -1,0 +1,22 @@
+# Design §16, "unguarded restarts": `check`'s `fail` restarts `write`, which has no `rounds` entry
+# `from: check`, so nothing bounds the loop. Phase 6 refuses it at `p/check`.
+version: 1
+
+agents:
+  coder: {}
+
+actions:
+  write:
+    impl: { kind: agent, agent: coder }
+  check:
+    impl: { kind: agent, agent: coder }
+    outcomes: [pass, fail]
+
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    calls:
+      - call: write
+      - call: check
+        outcome:
+          fail: [{ restart: write }]

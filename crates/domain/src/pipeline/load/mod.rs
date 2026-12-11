@@ -13,7 +13,9 @@
 //! of the table against the namespace, the built-in signatures, the context's tracker action
 //! names and its factory settings, and resolves each built-in's mode and threshold arguments;
 //! phase 5 checks routing and resolves every call occurrence's routing per outcome and status
-//! into the routing table ([`RoutingTable`]).
+//! into the routing table ([`RoutingTable`]); phase 6 checks termination: a guard on every
+//! backward transfer, counter rank, the shape of `exceeded` chains and an acyclic invocation
+//! graph, and records each call list's counters and ranks in the loop table ([`LoopTable`]).
 
 mod driver;
 mod expand;
@@ -25,6 +27,7 @@ mod parse;
 mod resolve;
 mod routing;
 mod settings;
+mod termination;
 mod typecheck;
 mod walk;
 
@@ -40,6 +43,7 @@ pub use expand::{CallTable, ExpandedCall};
 pub use graph::cycles;
 pub use routing::{Route, RouteSource, RoutedCall, Routing, RoutingTable};
 pub use settings::{Resolved, VerdictCall};
+pub use termination::{CallListLoops, Counter, LoopTable, Transfer};
 pub use walk::{LimitLevel, Reach};
 
 use super::document::{PackName, PackWord, SemVer};
@@ -246,6 +250,16 @@ pub enum LoadErrorCode {
     MisplacedDoStep,
     /// A control expression in a trigger's `limit.exceeded` chain or below it.
     LimitControl,
+    /// A backward transfer whose target has no `rounds` entry `from` the transfer's root.
+    UnguardedTransfer,
+    /// A `reset` naming a counter that no `rounds` entry of the call list defines.
+    UnknownCounter,
+    /// A `reset` of a counter ranked equal to or above the counter its chain's transfer consumes.
+    ResetRank,
+    /// `exceeded` chains whose guarded transfers re-enter their own loop, directly or in a ring.
+    ExceededReentry,
+    /// An action that runs itself, through calls or action-valued parameters.
+    InvocationCycle,
 }
 
 impl LoadErrorCode {
@@ -290,6 +304,11 @@ impl LoadErrorCode {
             LoadErrorCode::MisplacedReset => "misplaced_reset",
             LoadErrorCode::MisplacedDoStep => "misplaced_do_step",
             LoadErrorCode::LimitControl => "limit_control",
+            LoadErrorCode::UnguardedTransfer => "unguarded_transfer",
+            LoadErrorCode::UnknownCounter => "unknown_counter",
+            LoadErrorCode::ResetRank => "reset_rank",
+            LoadErrorCode::ExceededReentry => "exceeded_reentry",
+            LoadErrorCode::InvocationCycle => "invocation_cycle",
         }
     }
 }
@@ -462,7 +481,7 @@ impl fmt::Display for LoadFailure {
 
 impl std::error::Error for LoadFailure {}
 
-/// Loads `input` through the standard phases ([`Driver::standard`]), phases 1 to 5.
+/// Loads `input` through the standard phases ([`Driver::standard`]), phases 1 to 6.
 pub fn load(input: LoadInput, context: &LoadContext) -> Result<Ir, LoadFailure> {
     Driver::standard().run(input, context)
 }
