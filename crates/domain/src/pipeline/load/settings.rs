@@ -4,11 +4,11 @@
 //!
 //! Phase 4's inputs include the context's settings tree,
 //! [`LoadContext::settings`](super::LoadContext::settings), which `crates/config` copies from
-//! `settings.yaml`. A
-//! reference's path walks its mapping keys; a path no mapping holds is absent. Call-site text and
-//! values read through a path are typed apart: at the call site a mode is one of the four mode
-//! names and a threshold an integer, or a string of ASCII digits that a `$param` carried, from 0
-//! to 100; through a path a mode is a mode name and a threshold an integer from 0 to 100 only.
+//! `settings.yaml`. A reference's path walks its mapping keys; a path no mapping holds is absent.
+//! Call-site text and values read through a path are typed apart: at the call site a mode is one
+//! of the four mode names and a threshold an integer or a string of ASCII digits, the form a
+//! `$param` carries, from 0 to 100; through a path a mode is a mode name and a threshold an
+//! integer from 0 to 100 only.
 
 use serde_json::Value;
 
