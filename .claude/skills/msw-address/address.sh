@@ -38,6 +38,7 @@ code=0
 msw_mint "{$perms}" && (cd "$worktree" && MSW_TOKEN="$msw_token" msw_tool --head "origin/$(msw_work_branch)" address --worktree . "$round" --repo "$MSW_REPO" \
     --issue "$issue" --branch "mintswarm/$issue-$slug" --work-branch "$MSW_WORK_BRANCH" --title "$title" \
     --address "$address" ${extra[@]+"${extra[@]}"}) | tee "$out" || code=$?
-sed -n 's/^step address-artefact: //p' "$out" | awk 'NF == 4' >>"$job/address-bindings"
+bound="$(sed -n 's/^step address-artefact: //p' "$out" | awk 'NF == 4')"
+[ -z "$bound" ] || printf '%s\n' "$bound" >>"$job/address-bindings"
 [ "$code" -eq 0 ] || msw_fail "tool address exited $code; rerun the skill to resume at the failed step"
 bash "$(msw_helper deps.sh)" "$issue" "$slug"

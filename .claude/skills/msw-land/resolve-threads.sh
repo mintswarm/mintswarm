@@ -4,7 +4,8 @@
 #   marks `fixed` in the `responses` of its frontmatter, read with `tool frontmatter show`, citing
 #   SHA. The address artefacts are read by number: the third field of each `address` binding line
 #   address.sh appends to the job's .mintswarm/job/address-bindings, each number once, never by
-#   name or URL. A job without that file prints one line and leaves every thread open; a number
+#   name or URL. A job without that file, or with no address binding line in it, prints one line
+#   and leaves every thread open; a number
 #   no artefact answers to is skipped with one line on stderr. Each round N is read from the
 #   document's `# Address round N:` title, the first line after its frontmatter. A document without
 #   that title is skipped with one line on stderr. A round whose frontmatter does not read has no
@@ -49,6 +50,10 @@ fixed)
         [ "${line%% *}" = address ] || continue
         msw_binding_number "$line" || echo "not a binding line in $bindings: $line" >&2
     done <"$bindings" | sort -nu >"$tmp/numbers"
+    if [ ! -s "$tmp/numbers" ]; then
+        echo "no address round recorded in $bindings; every thread stays open"
+        exit 0
+    fi
     while IFS= read -r number; do
         if ! msw_gh api "repos/{owner}/{repo}/issues/$issue/artifacts/$number" --jq .artifact.body >"$tmp/artefact.md" ||
             [ ! -s "$tmp/artefact.md" ]; then

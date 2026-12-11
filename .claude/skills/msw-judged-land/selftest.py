@@ -1066,7 +1066,8 @@ msw_stub_save() {
 # frontmatter render ARGS...: that binary's output with $MSW_STUB_REAL, else a fixed related table;
 # artefact-name --kind K --issue N --round R: the name in the renderer's form, `<Kind> N rR`;
 # address N ARGS...: logs `address N` and prints the step lines, the address-artefact step's binding
-# line naming artefact 1N, failing the step after it with exit 2 when $MSW_STUB_ADDRESS_FAIL is set;
+# line naming artefact 1N, failing the step after it with exit 2 when $MSW_STUB_ADDRESS_FAIL is set,
+# or failing before it with no binding line when $MSW_STUB_ADDRESS_EARLY is set;
 # new-packages ARGS...: nothing;
 # approval-record ARGS...: logs `approval-record ARGS`, its package file's first line and whether
 # MSW_TOKEN was set, then prints the fixture record the plane's test pins, or, with
@@ -1097,6 +1098,11 @@ msw_tool() {
     if [ "${1:-}" = decomposition-floor ]; then return "${MSW_STUB_FLOOR:-0}"; fi
     if [ "${1:-}" = address ]; then
         msw_stub_log "address $2"
+        if [ -n "${MSW_STUB_ADDRESS_EARLY:-}" ]; then
+            echo "step commit: done"
+            echo "step push: failed" >&2
+            return 2
+        fi
         printf 'step commit: done\nstep push: pushed\nstep address-artefact: address %s 1%s https://example.invalid/a\n' \
             "$MSW_STUB_SHA" "$2"
         [ -z "${MSW_STUB_ADDRESS_FAIL:-}" ] || { echo "step review-inputs: failed" >&2; return 2; }
@@ -1470,6 +1476,12 @@ def test_resolve_threads(tmp: Path):
           done.returncode == 0 and "resolve " not in log and len(done.stdout.strip().splitlines()) == 1
           and "address-bindings" in done.stdout,
           f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
+    bindings.write_text("")
+    done, log = stub_run(f'bash "{script}" fixed 1 x 5 abcdef0', stub, tmp)
+    check("resolve-threads with an empty address-bindings prints the same line and leaves every thread open",
+          done.returncode == 0 and "resolve " not in log and len(done.stdout.strip().splitlines()) == 1
+          and "address-bindings" in done.stdout,
+          f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
     sha = "a" * 64
     lines = [f"address {sha} 11 https://example.invalid/a11", f"address {sha} 11 https://example.invalid/a11"]
     bindings.write_text("\n".join(lines) + "\n")
@@ -1528,6 +1540,10 @@ def test_address_records_the_binding(tmp: Path):
     check("address.sh records the binding line when a later step fails, and fails",
           done.returncode != 0 and recorded.splitlines() == [f"address {sha} 1{k} https://example.invalid/a" for k in (1, 2)],
           f"exit {done.returncode}, recorded {recorded!r}, {done.stderr.strip()[:300]}")  # fmt: skip
+    done, log = stub_run(f'bash "{script}" 1 x 3 "x" "{address}"', stub, tmp, MSW_STUB_ADDRESS_EARLY="1")
+    after = bindings.read_text() if bindings.exists() else ""
+    check("address.sh appends nothing when tool address printed no binding line",
+          done.returncode != 0 and after == recorded, f"exit {done.returncode}, recorded {after!r}")  # fmt: skip
 
 
 def test_parent_artefacts(tmp: Path):
