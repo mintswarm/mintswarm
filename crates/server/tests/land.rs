@@ -36,6 +36,7 @@ const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 const READ_TOKEN: &str = "ghs_ReadT0kenForTheKeeper0123456789";
 const ISSUES_TOKEN: &str = "ghs_IssuesT0kenForTheKeeper012345678";
 const MERGE_TOKEN: &str = "ghs_MergeT0kenForTheKeeper0123456789";
+const THREAD_TOKEN: &str = "ghs_ThreadT0kenForTheKeeper012345678";
 const MERGE_COMMIT: &str = "6dcb09b5b57875f334f61aebed695e2e4193db5e";
 const PREFIX: &str = "mintswarm-server tool land: ";
 
@@ -202,6 +203,7 @@ async fn run(home: &Home, server: &Responder, request: &land::Request) -> Outcom
         READ_TOKEN.to_owned(),
         ISSUES_TOKEN.to_owned(),
         MERGE_TOKEN.to_owned(),
+        THREAD_TOKEN.to_owned(),
         pem.clone(),
     ];
     needles.extend(windows(&pem_body(private_key())));
@@ -744,5 +746,67 @@ async fn a_landing_with_artefacts_mints_no_issues_write_token() {
     assert_eq!(
         mints[1]["permissions"],
         serde_json::json!({"issues": "read", "metadata": "read"})
+    );
+}
+
+#[tokio::test]
+async fn a_thread_write_refused_forbidden_exits_1_merging_nothing() {
+    // The keeper resolves the bee's thread of a fixed finding with the merge's permission set;
+    // GitHub refusing it FORBIDDEN stops the landing before any check or merge.
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let server = Responder::start().await;
+    let address = "---\nstatus: complete\nartefact: address\nquestions: []\nreason: ''\n\
+        responses:\n  - { finding: F1, response: fixed, commit: abc1234, detail: Fixed. }\n\
+        ---\n# Address round 1: land\n";
+    let threads = serde_json::json!({"data": {"repository": {"pullRequest": {"reviewThreads": {
+        "nodes": [{"id": "PRRT_1", "isResolved": false, "comments": {"nodes": [
+            {"body": "🟠 **F1 · major** (round 1): It breaks.", "author": {"login": BEE_SLUG}},
+        ]}}],
+        "pageInfo": {"hasNextPage": false, "endCursor": null},
+    }}}}});
+    script_mint(&server, READ_TOKEN);
+    server.reply(200, pull(false));
+    script_mint(&server, ISSUES_TOKEN);
+    server.reply(
+        200,
+        serde_json::json!({"artifact": {"name": "address 1", "body": address}}).to_string(),
+    );
+    server.reply(200, threads.to_string());
+    script_mint(&server, THREAD_TOKEN);
+    server.reply(
+        200,
+        r#"{"data": {"node": {"isResolved": false, "comments": {"nodes": [{"body": "**F1 · major**"}]}}}}"#,
+    );
+    server.reply(
+        200,
+        r#"{"data": null, "errors": [{"type": "FORBIDDEN", "message": "Resource not accessible by integration"}]}"#,
+    );
+    let request = land::Request {
+        address: vec![3],
+        ..request(&home, &repository)
+    };
+    let outcome = run(&home, &server, &request).await;
+    assert_eq!(outcome.code, FAILED, "stderr {:?}", outcome.stderr);
+    assert_eq!(outcome.stdout, "");
+    assert!(outcome.puts().is_empty());
+    assert_eq!(outcome.mutations(), 1);
+    let last = outcome.requests.last().unwrap();
+    assert!(
+        last.body.contains("resolveReviewThread"),
+        "the landing went on after the refused write: {:?}",
+        outcome.summary()
+    );
+    let mints: Vec<serde_json::Value> = outcome
+        .requests
+        .iter()
+        .filter(|request| request.path.ends_with("/access_tokens"))
+        .map(|request| serde_json::from_str(&request.body).unwrap())
+        .collect();
+    assert_eq!(mints.len(), 3);
+    assert_eq!(
+        mints[2]["permissions"],
+        serde_json::json!({"pull_requests": "write", "contents": "write", "metadata": "read"})
     );
 }

@@ -9,10 +9,13 @@
 //!
 //! [`PullWrites::reply_and_resolve`] replies in a review thread and resolves it with one GraphQL
 //! request of two mutations, and checks that GitHub's answer shows the thread resolved. A reply
-//! repeated after it landed would post a second one, so it is sent as a create whose probe reads
-//! the thread: resolved with its last comment the reply is landed, its last comment another is
-//! not landed, and the reply posted but the thread open cannot be told apart from a race, so the
-//! call ends there.
+//! repeated after it landed would post a second one, so the call reads the thread first: one
+//! resolved with the reply as its last comment is done and nothing is sent, and one whose last
+//! comment is the reply but that is still open, as a rerun after a refused resolve finds it, is
+//! only resolved. Otherwise both mutations are sent as a create whose probe reads the thread the
+//! same way: resolved with the reply last is landed, another last comment is not landed, and the
+//! reply posted but the thread open cannot be told apart from a race, so the call ends there and
+//! a rerun only resolves.
 
 use std::sync::Arc;
 
@@ -36,6 +39,12 @@ const REPLY_AND_RESOLVE: &str = concat!(
     "mutation($thread: ID!, $body: String!) {",
     " addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $thread, body: $body})",
     " { comment { id } }",
+    " resolveReviewThread(input: {threadId: $thread}) { thread { isResolved } } }",
+);
+
+/// The mutation that resolves a review thread whose reply is already posted.
+const RESOLVE: &str = concat!(
+    "mutation($thread: ID!) {",
     " resolveReviewThread(input: {threadId: $thread}) { thread { isResolved } } }",
 );
 
@@ -184,7 +193,9 @@ impl PullWrites {
     }
 
     /// Replies `body` in the review thread `thread_id` (GraphQL's node id) and resolves the
-    /// thread, in one GraphQL request.
+    /// thread, in one GraphQL request, after one read of the thread: a thread already resolved
+    /// with `body` as its last comment sends nothing more, and one whose last comment is `body`
+    /// but that is still open is only resolved, so a rerun never posts a second reply.
     ///
     /// GitHub's answer must show the thread resolved, or the call is
     /// [`PullWriteError::Unexpected`]. A refused status is classed as every pull request write's
@@ -196,18 +207,35 @@ impl PullWrites {
         thread_id: &str,
         body: &str,
     ) -> Result<(), PullWriteError> {
-        let request = serde_json::json!({
-            "query": REPLY_AND_RESOLVE,
-            "variables": { "thread": thread_id, "body": body },
-        });
-        self.grant().await;
-        let probe: Probe<'_> =
-            Box::new(move || Box::pin(self.thread_probe(token, thread_id, body)));
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
-        let sent = self
-            .rest
-            .create(GRAPHQL_PATH, token, &request, probe, gate)
-            .await;
+        let sent = match self.thread_state(token, thread_id, body).await {
+            // The reply is there and the thread resolved: an earlier run did it all.
+            Some((true, true)) => return Ok(()),
+            // The reply is there but the thread is open: resolve it only.
+            Some((true, false)) => {
+                let request = serde_json::json!({
+                    "query": RESOLVE,
+                    "variables": { "thread": thread_id },
+                });
+                self.grant().await;
+                // Idempotent: resolving a resolved thread leaves it resolved.
+                self.rest
+                    .post_idempotent_gated(GRAPHQL_PATH, token, &request, gate)
+                    .await
+            }
+            _ => {
+                let request = serde_json::json!({
+                    "query": REPLY_AND_RESOLVE,
+                    "variables": { "thread": thread_id, "body": body },
+                });
+                self.grant().await;
+                let probe: Probe<'_> =
+                    Box::new(move || Box::pin(self.thread_probe(token, thread_id, body)));
+                self.rest
+                    .create(GRAPHQL_PATH, token, &request, probe, gate)
+                    .await
+            }
+        };
         let reply = self.success(sent)?;
         let unexpected = || PullWriteError::Unexpected {
             endpoint: reply.endpoint.clone(),
@@ -238,41 +266,60 @@ impl PullWrites {
         }
     }
 
-    /// Whether an earlier attempt of a reply landed: the thread resolved with `body` as its
-    /// last comment is landed, answered as a resolved thread; a last comment that is not `body`
-    /// is not landed; and anything else, a failed read included, cannot tell.
-    async fn thread_probe(&self, token: &Token, thread_id: &str, body: &str) -> Landing {
+    /// The thread as one read shows it: whether its last comment is `body`, and whether it is
+    /// resolved; `None` when the read fails or cannot be read.
+    async fn thread_state(
+        &self,
+        token: &Token,
+        thread_id: &str,
+        body: &str,
+    ) -> Option<(bool, bool)> {
         let query = serde_json::json!({
             "query": THREAD_PROBE,
             "variables": { "thread": thread_id },
         });
         // A query changes nothing on GitHub.
-        let Ok(reply) = self.rest.post_idempotent(GRAPHQL_PATH, token, &query).await else {
-            return Landing::Unknown;
-        };
+        let reply = self
+            .rest
+            .post_idempotent(GRAPHQL_PATH, token, &query)
+            .await
+            .ok()?;
         let GraphQlReply::Data(data) = graphql_reply(&reply) else {
-            return Landing::Unknown;
+            return None;
         };
-        let Some(resolved) = data.pointer("/node/isResolved").and_then(Value::as_bool) else {
-            return Landing::Unknown;
-        };
+        let resolved = data.pointer("/node/isResolved").and_then(Value::as_bool)?;
         let last = data
             .pointer("/node/comments/nodes")
             .and_then(Value::as_array)
             .and_then(|nodes| nodes.last())
             .and_then(|node| node.get("body"))
             .and_then(Value::as_str);
-        match (
+        Some((
             last.is_some_and(|last| last.trim() == body.trim()),
             resolved,
-        ) {
-            (true, true) => Landing::Landed(Reply {
+        ))
+    }
+
+    /// Whether an earlier attempt of a reply landed: the thread resolved with `body` as its
+    /// last comment is landed, answered as a resolved thread; a last comment that is not `body`
+    /// is not landed; and anything else, a failed read included, cannot tell.
+    async fn thread_probe(&self, token: &Token, thread_id: &str, body: &str) -> Landing {
+        match self.thread_state(token, thread_id, body).await {
+            Some((true, true)) => Landing::Landed(Reply {
+                endpoint: format!("POST {GRAPHQL_PATH}"),
+                status: StatusCode::OK,
+                etag: None,
+                rate_limited: false,
+                retry_after: None,
+                reset_wait: None,
+                next_page: None,
+                date: None,
                 body: br#"{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}"#
                     .to_vec(),
-                ..reply
+                after_ambiguous: false,
             }),
-            (false, _) => Landing::NotLanded,
-            (true, false) => Landing::Unknown,
+            Some((false, _)) => Landing::NotLanded,
+            Some((true, false)) | None => Landing::Unknown,
         }
     }
 

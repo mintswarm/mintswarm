@@ -19,6 +19,16 @@ const BODY: &str = "Fixed in 0123456789abcdef0123456789abcdef01234567 (address r
 const RESOLVED: &str = r#"{"data": {"addPullRequestReviewThreadReply": {"comment": {"id": "PRRC_1"}},
     "resolveReviewThread": {"thread": {"isResolved": true}}}}"#;
 
+/// The thread as the call's first read finds it: open, its last comment the finding.
+const OPEN: &str = r#"{"data": {"node": {"isResolved": false, "comments": {"nodes": [{"body": "**F1 · major** (round 2)"}]}}}}"#;
+
+/// The thread with `BODY` as its last comment, resolved or not.
+fn answered(resolved: bool) -> String {
+    format!(
+        r#"{{"data": {{"node": {{"isResolved": {resolved}, "comments": {{"nodes": [{{"body": "{BODY}"}}]}}}}}}}}"#
+    )
+}
+
 fn token() -> Token {
     Token::new(TOKEN.to_owned(), 0)
 }
@@ -48,20 +58,23 @@ fn is_mutation(request: &Request) -> bool {
 #[tokio::test]
 async fn one_request_replies_and_resolves() {
     let responder = Responder::start().await;
+    responder.reply(200, OPEN);
     responder.reply(200, RESOLVED);
     let done = client(&responder, 1)
         .reply_and_resolve(&token(), THREAD, BODY)
         .await;
     assert_eq!(done, Ok(()));
     let requests = responder.requests();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].method, "POST");
-    assert_eq!(requests[0].path, "/graphql");
+    assert_eq!(requests.len(), 2);
+    // The first is the read of the thread, the second the one request of both mutations.
+    assert!(!is_mutation(&requests[0]));
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[1].path, "/graphql");
     assert_eq!(
-        requests[0].header("authorization"),
+        requests[1].header("authorization"),
         Some(format!("Bearer {TOKEN}").as_str())
     );
-    let sent = body_of(&requests[0]);
+    let sent = body_of(&requests[1]);
     let query = sent["query"].as_str().unwrap();
     assert!(query.contains("addPullRequestReviewThreadReply"), "{query}");
     assert!(query.contains("resolveReviewThread"), "{query}");
@@ -72,6 +85,7 @@ async fn one_request_replies_and_resolves() {
 #[tokio::test]
 async fn an_answer_without_the_thread_resolved_is_unexpected() {
     let responder = Responder::start().await;
+    responder.reply(200, OPEN);
     responder.reply(
         200,
         r#"{"data": {"resolveReviewThread": {"thread": {"isResolved": false}}}}"#,
@@ -89,6 +103,7 @@ async fn an_answer_without_the_thread_resolved_is_unexpected() {
 async fn graphql_refusals_are_classed() {
     for (kind, refused) in [("FORBIDDEN", true), ("NOT_FOUND", false)] {
         let responder = Responder::start().await;
+        responder.reply(200, OPEN);
         responder.reply(
             200,
             format!(r#"{{"data": null, "errors": [{{"type": "{kind}", "message": "no"}}]}}"#),
@@ -113,6 +128,7 @@ async fn graphql_refusals_are_classed() {
 #[tokio::test]
 async fn a_refused_status_is_classed_as_every_pull_request_write() {
     let responder = Responder::start().await;
+    responder.reply(200, OPEN);
     responder.reply(
         403,
         r#"{"message": "Resource not accessible by integration"}"#,
@@ -129,27 +145,25 @@ async fn a_refused_status_is_classed_as_every_pull_request_write() {
 #[tokio::test]
 async fn an_ambiguous_attempt_that_landed_is_not_sent_again() {
     let responder = Responder::start().await;
+    responder.reply(200, OPEN);
     responder.reply(502, "{}");
-    responder.reply(
-        200,
-        format!(
-            r#"{{"data": {{"node": {{"isResolved": true, "comments": {{"nodes": [{{"body": "{BODY}"}}]}}}}}}}}"#
-        ),
-    );
+    responder.reply(200, answered(true));
     let done = client(&responder, 2)
         .reply_and_resolve(&token(), THREAD, BODY)
         .await;
     assert_eq!(done, Ok(()));
     let requests = responder.requests();
-    assert_eq!(requests.len(), 2);
-    assert!(is_mutation(&requests[0]));
-    assert!(!is_mutation(&requests[1]));
-    assert_eq!(body_of(&requests[1])["variables"]["thread"], THREAD);
+    assert_eq!(requests.len(), 3);
+    assert!(!is_mutation(&requests[0]));
+    assert!(is_mutation(&requests[1]));
+    assert!(!is_mutation(&requests[2]));
+    assert_eq!(body_of(&requests[2])["variables"]["thread"], THREAD);
 }
 
 #[tokio::test]
 async fn an_ambiguous_attempt_that_did_not_land_is_sent_again() {
     let responder = Responder::start().await;
+    responder.reply(200, OPEN);
     responder.reply(502, "{}");
     responder.reply(
         200,
@@ -166,4 +180,41 @@ async fn an_ambiguous_attempt_that_did_not_land_is_sent_again() {
         .filter(|request| is_mutation(request))
         .count();
     assert_eq!(mutations, 2);
+}
+
+#[tokio::test]
+async fn a_rerun_after_the_reply_landed_only_resolves() {
+    // The reply landed but the resolve was refused: a rerun resolves and posts no second reply.
+    let responder = Responder::start().await;
+    responder.reply(200, answered(false));
+    responder.reply(
+        200,
+        r#"{"data": {"resolveReviewThread": {"thread": {"isResolved": true}}}}"#,
+    );
+    let done = client(&responder, 1)
+        .reply_and_resolve(&token(), THREAD, BODY)
+        .await;
+    assert_eq!(done, Ok(()));
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 2);
+    let query = body_of(&requests[1])["query"].as_str().unwrap().to_owned();
+    assert!(query.contains("resolveReviewThread"), "{query}");
+    assert!(
+        !query.contains("addPullRequestReviewThreadReply"),
+        "{query}"
+    );
+    assert_eq!(body_of(&requests[1])["variables"]["thread"], THREAD);
+}
+
+#[tokio::test]
+async fn a_rerun_after_both_landed_sends_nothing() {
+    let responder = Responder::start().await;
+    responder.reply(200, answered(true));
+    let done = client(&responder, 1)
+        .reply_and_resolve(&token(), THREAD, BODY)
+        .await;
+    assert_eq!(done, Ok(()));
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(!is_mutation(&requests[0]));
 }

@@ -26,7 +26,8 @@
 //! A test may script a pull request's reads to change from one read to the next with
 //! [`FakeTracker::script_reads`]: each scripted read answers what is seeded, then applies the
 //! next queued change, as a host changing between the plane's reads would. A thread's reply and
-//! resolution is recorded, and resolves the seeded thread. A test may make one login's
+//! resolution is recorded, and resolves the seeded thread, unless the test made it refuse that
+//! thread with [`FakeTracker::refuse_thread`]. A test may make one login's
 //! permission read fail with [`FakeTracker::fail_permission`].
 //!
 //! It also implements the sweep's [`Listing`]: each listing is recorded, and answered with the
@@ -347,6 +348,8 @@ struct State {
     changes: HashMap<(ReadKind, PrNumber), VecDeque<FakeChange>>,
     /// The logins whose permission reads fail.
     failing_permissions: HashSet<Login>,
+    /// The review threads whose reply and resolution GitHub refuses.
+    refused_threads: HashSet<String>,
     now: String,
     next_comment: u64,
     writes: Vec<FakeWrite>,
@@ -631,6 +634,7 @@ impl FakeTracker {
                 merges: HashMap::new(),
                 changes: HashMap::new(),
                 failing_permissions: HashSet::new(),
+                refused_threads: HashSet::new(),
                 now: START.to_owned(),
                 next_comment: 1,
                 writes: Vec::new(),
@@ -949,6 +953,13 @@ impl FakeTracker {
     /// Makes every permission read of `login` fail with [`FakeTrackerError::PermissionFailed`].
     pub fn fail_permission(&self, login: Login) {
         self.state().failing_permissions.insert(login);
+    }
+
+    /// Makes every reply and resolution of the review thread `thread_id` fail with
+    /// [`FakeTrackerError::Refused`], writing nothing, as GitHub refuses a token that may not
+    /// resolve it.
+    pub fn refuse_thread(&self, thread_id: &str) {
+        self.state().refused_threads.insert(thread_id.to_owned());
     }
 
     /// `pr`'s review threads, as seeded, scripted and resolved.
@@ -1751,6 +1762,9 @@ impl ThreadWrites for FakeTracker {
     /// thread that was not seeded is [`FakeTrackerError::NoSuchThread`].
     async fn reply_and_resolve(&self, thread_id: String, body: String) -> Result<(), Self::Error> {
         let mut state = self.state();
+        if state.refused_threads.contains(&thread_id) {
+            return Err(FakeTrackerError::Refused);
+        }
         let thread = state
             .review_threads
             .values_mut()

@@ -15,10 +15,11 @@
 //! call reads GitHub again. An issue read, a comment read and an artefact read ask instead for an
 //! issues-read token, [`GitHubTracker::issue_read_permissions`], and the pull request, check,
 //! CODEOWNERS and collaborator permission reads for a read-only token,
-//! [`GitHubTracker::read_permissions`]. A thread's reply and
-//! resolution asks for a pull request write token, [`GitHubTracker::thread_permissions`]. A
-//! merge asks for no token: it uses the one its caller passes in, and the tracker mints none;
-//! [`GitHubTracker::merge_token`] mints one for a caller that has none.
+//! [`GitHubTracker::read_permissions`]. A thread's reply and resolution asks for the merge's
+//! permission set, [`GitHubTracker::thread_permissions`], since resolving a conversation needs
+//! write access to the repository. A merge asks for no token: it uses the one its caller passes
+//! in, and the tracker mints none; [`GitHubTracker::merge_token`] mints one for a caller that
+//! has none.
 //!
 //! A field-mode role is configured by its name only (design §7, "Field ids"). The tracker keeps
 //! the ids it learned for the process, keyed by the field's name, and resolves an id it does not
@@ -266,9 +267,13 @@ impl<T: InstallationTokens> GitHubTracker<T> {
     }
 
     /// The permissions of the token a review thread's reply and resolution asks for: writing
-    /// pull requests, and reading the repository's metadata.
+    /// pull requests and contents, and reading the repository's metadata, the merge token's set.
+    /// GitHub lets only an account with write access to the repository resolve a conversation,
+    /// which for an App is `contents` write: a token with `pull_requests` write alone is refused
+    /// `FORBIDDEN` by `resolveReviewThread`. The keeper already holds `contents` write to merge,
+    /// so the set stays within its grant.
     pub fn thread_permissions() -> Permissions {
-        Permissions::write(["pull_requests"]).and(Permissions::read(["metadata"]))
+        Permissions::write(["pull_requests", "contents"]).and(Permissions::read(["metadata"]))
     }
 
     /// A token for a merge, with [`Permissions::merge`] only, for a caller that holds none.

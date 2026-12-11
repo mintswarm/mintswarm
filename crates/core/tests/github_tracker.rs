@@ -1549,11 +1549,16 @@ async fn reads_an_artifact_by_its_number() {
 }
 
 #[tokio::test]
-async fn issue_and_comment_reads_ask_for_issues_read_and_a_thread_write_for_pull_requests_write() {
+async fn issue_and_comment_reads_ask_for_issues_read_and_a_thread_write_for_the_merge_set() {
     let responder = Responder::start().await;
     responder.reply(200, ISSUE_JSON);
     responder.reply(200, COMMENTS_JSON);
     responder.reply(404, r#"{"message":"Not Found"}"#);
+    // The thread write reads the thread first, then sends the reply and the resolve.
+    responder.reply(
+        200,
+        r#"{"data":{"node":{"isResolved":false,"comments":{"nodes":[{"body":"**F1 · major**"}]}}}}"#,
+    );
     responder.reply(
         200,
         r#"{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}"#,
@@ -1572,7 +1577,7 @@ async fn issue_and_comment_reads_ask_for_issues_read_and_a_thread_write_for_pull
     assert_eq!(issues, Permissions::read(["issues", "metadata"]));
     assert_eq!(
         threads,
-        Permissions::write(["pull_requests"]).and(Permissions::read(["metadata"]))
+        Permissions::write(["pull_requests", "contents"]).and(Permissions::read(["metadata"]))
     );
     let requests = responder.requests();
     assert_eq!(
@@ -1581,6 +1586,7 @@ async fn issue_and_comment_reads_ask_for_issues_read_and_a_thread_write_for_pull
             "GET /repos/acme/widgets/issues/7".to_owned(),
             "GET /repos/acme/widgets/issues/7/comments?per_page=100&page=1".to_owned(),
             "GET /repos/acme/widgets/issues/comments/404".to_owned(),
+            "POST /graphql".to_owned(),
             "POST /graphql".to_owned(),
         ]
     );

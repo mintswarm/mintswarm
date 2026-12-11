@@ -2024,6 +2024,52 @@ async fn only_the_bees_threads_are_resolved() {
 }
 
 #[tokio::test]
+async fn a_refused_thread_write_fails_the_landing_and_writes_nothing_after_it() {
+    // GitHub refuses the keeper's resolve of the first answered thread: the landing stops with
+    // the tracker's error, before the next thread, any check or the merge.
+    let spec = with_threads(
+        vec![11],
+        vec![22],
+        vec![(11, ADDRESS_1.to_owned()), (22, review_round(2, false))],
+    );
+    let fake = seed(&spec);
+    fake.refuse_thread("T1");
+    let base = BranchName(spec.base.clone());
+    let keeper = login(KEEPER);
+    let bee = login(BEE);
+    let head = sha();
+    let (address, review) = (vec![11], vec![22]);
+    let request = Request {
+        repo: &spec.repo,
+        base: &base,
+        pr: spec.pull.number.clone(),
+        sha: &head,
+        mode: Mode::Issue {
+            issue: IssueNumber(PR),
+            address: &address,
+            review: &review,
+        },
+        keeper: &keeper,
+        bee: &bee,
+        dry_run: false,
+        retry_delay: Duration::ZERO,
+    };
+    let tokens = HeldToken(Token::new(MERGE_TOKEN.to_owned(), u64::MAX));
+    let result = land(&fake, &tokens, &request).await;
+    assert!(
+        matches!(result, Err(LandError::Tracker(FakeTrackerError::Refused))),
+        "{result:?}"
+    );
+    assert!(fake.writes().is_empty(), "{:?}", fake.writes());
+    assert!(!fake.pull(&PrNumber(PR)).unwrap().merged);
+    assert!(
+        fake.threads(&PrNumber(PR))
+            .iter()
+            .all(|thread| !thread.resolved)
+    );
+}
+
+#[tokio::test]
 async fn a_dry_run_writes_no_thread_and_counts_the_answered_ones_resolved() {
     let mut spec = with_threads(
         vec![11],
