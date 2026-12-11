@@ -5355,6 +5355,167 @@ else
   skip "the literal-name checks need crates/runner/src and .claude/skills"
 fi
 
+# --- artefact-lookups.py and the scripts' artefact options ------------------------
+#
+# Artefacts are located by number only. artefact-lookups.py scans every tracked file of this
+# repository; planted repositories show it finds a URL parse and a name match, skips test fixtures
+# and Rust #[cfg(test)] items, and refuses an unclosed one. The planted texts are written here, in a
+# selftest, which the scanner does not read.
+
+AL="$here/artefact-lookups.py"
+al() { python3 -I "$AL" "$@"; }
+check "artefact-lookups.py compiles" \
+  python3 -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' \
+  "$AL" "$sandbox/artefact-lookups.pyc"
+al_repo_clean() {  # the tracked files of this repository: no hit, no stale allowlist entry, exit 0
+  local rc=0
+  al --root "$repo_top" >"$sandbox/al.out" 2>&1 || rc=$?
+  cat "$sandbox/al.out"
+  eq "$rc" 0 && ! grep -q 'stale allowlist entry' "$sandbox/al.out"
+}
+if git -C "$repo_top" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  check "artefact-lookups.py finds no artefact lookup by URL or name in the tracked files" al_repo_clean
+else
+  skip "artefact-lookups.py over the repository: not a git checkout"
+fi
+check "artefact-lookups.py with an unknown argument exits 2" exits_2 al --nope
+check "artefact-lookups.py outside a git repository exits 2" exits_2 al --root "$sandbox/no-such-repo"
+
+planted="$sandbox/planted-lookups"
+mkdir -p "$planted/tests" "$planted/crates/runner/src/tool"
+git -C "$planted" init -q
+cat >"$planted/parse.py" <<'PY'
+import re
+number = re.search(r"/artifacts/(\d+)", url).group(1)
+PY
+cp "$planted/parse.py" "$planted/tests/parse.py"
+cat >"$planted/find.sh" <<'SH'
+gh api "repos/o/r/issues/1/artifacts?per_page=100" --jq '.[] | select(.name == "Plan 1 r1") | .number'
+SH
+cat >"$planted/lib.rs" <<'RS'
+#[cfg(test)] mod x;
+#[cfg(test)]
+mod tests {
+    fn number(url: &str) -> Option<&str> {
+        url.split_once("artifacts/").map(|(_, n)| n)
+    }
+}
+pub fn number(url: &str) -> Option<&str> {
+    url.split_once("artifacts/").map(|(_, n)| n)
+}
+RS
+cat >"$planted/chars.rs" <<'RS'
+#[cfg(test)] const C: char = '{';
+pub fn number(url: &str) -> &str {
+    url.rsplit_once("artifacts/").map_or(url, |(_, n)| n)
+}
+RS
+cat >"$planted/clean.py" <<'PY'
+url = f"https://github.com/{repo}/issues/{issue}/artifacts/{number}"
+PY
+cat >"$planted/crates/runner/src/tool/artefact.rs" <<'RS'
+fn find(listed: &[Summary], wanted: &str, client: &Client) -> Option<u64> {
+    let listed = client.list_artifacts(token, issue);
+    let named = listed.iter().find(|summary| summary.name == wanted);
+    let number = url.strip_prefix("https://github.com/o/r/issues/1/artifacts/");
+    named.map(|summary| summary.number)
+}
+RS
+git -C "$planted" add parse.py tests/parse.py find.sh lib.rs chars.rs clean.py crates/runner/src/tool/artefact.rs
+al_planted() {  # one url-number hit in each of parse.py, lib.rs, chars.rs and artefact.rs, one name-lookup in find.sh
+  local rc=0
+  al --root "$planted" >"$sandbox/al.out" 2>&1 || rc=$?
+  cat "$sandbox/al.out"
+  eq "$rc" 1 || return 1
+  eq "$(sed -nE 's/^([^:]+):[0-9]+: ([a-z-]+): .*/\1 \2/p' "$sandbox/al.out" | LC_ALL=C sort | tr '\n' '|')" \
+    "chars.rs url-number|crates/runner/src/tool/artefact.rs url-number|find.sh name-lookup|lib.rs url-number|parse.py url-number|"
+}
+check "artefact-lookups.py finds a planted URL parse and name match, skipping tests/ and #[cfg(test)] items" al_planted
+check "artefact-lookups.py reports the line of the production split after a #[cfg(test)] module" \
+  present "lib.rs:9: url-number: " "$sandbox/al.out"
+
+unclosed="$sandbox/planted-unclosed"
+mkdir -p "$unclosed"
+git -C "$unclosed" init -q
+printf '#[cfg(test)] mod x {\n    fn f() {}\n' >"$unclosed/open.rs"
+git -C "$unclosed" add open.rs
+al_unclosed() {  # exit 2, naming the attribute's line
+  local rc=0
+  al --root "$unclosed" >"$sandbox/al.out" 2>&1 || rc=$?
+  cat "$sandbox/al.out"
+  eq "$rc" 2 && eq "$(cat "$sandbox/al.out")" "open.rs:1: cfg-test item not closed"
+}
+check "artefact-lookups.py refuses an unclosed #[cfg(test)] item with exit 2" al_unclosed
+
+# The options each script criterion 1 of #867 names accepts, read from the script itself: its
+# docstring's usage lines, any USAGE constant, its add_argument calls and its own option tables
+# (ARGS, REQUIRED, OPTIONAL, ASSESSMENT); never an argument list it builds for another tool. None
+# takes an artefact URL or name, and an artefact option takes a number N.
+script_options_ok() {  # script_options_ok SCRIPT...: prints each offending option
+  python3 -I - "$@" <<'PY'
+import ast
+import re
+import sys
+
+OPTION = re.compile(r"(--[a-z][a-z0-9-]*)(?:[ =]+([A-Za-z/_<>.-]+))?")
+TABLES = {"ARGS", "REQUIRED", "OPTIONAL", "ASSESSMENT"}
+BAD = re.compile(r"--(?:[a-z0-9-]+-)?(?:url|artifact|name)$")
+found = 0
+for path in sys.argv[1:]:
+    tree = ast.parse(open(path, encoding="utf-8").read())
+    seen = []  # (option, value or None)
+    doc = ast.get_docstring(tree, clean=False) or ""
+    usage, started = [], False
+    for line in doc.splitlines()[1:]:
+        if line.startswith("    "):
+            usage.append(line)
+            started = True
+        elif started and line.strip():
+            break
+    texts = usage[:]
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+            if name == "USAGE" and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                texts.append(node.value.value)
+            elif name in TABLES and isinstance(node.value, (ast.Tuple, ast.List)):
+                seen += [(e.value, None) for e in node.value.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+    for text in texts:
+        seen += [(m.group(1), m.group(2)) for m in OPTION.finditer(text)]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "add_argument":
+            kinds = {k.arg: k.value for k in node.keywords}
+            typed = isinstance(kinds.get("type"), ast.Name) and kinds["type"].id == "int"
+            for arg in node.args:
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.startswith("--"):
+                    seen.append((arg.value, "N" if typed else "TEXT"))
+    for option, value in seen:
+        if BAD.search(option) or (option.endswith("-artefact") and value not in (None, "N")):
+            print(f"{path}: {option} {value or ''}".rstrip())
+            found = 1
+sys.exit(found)
+PY
+}
+criterion_scripts=(github/watch-plan-approvals.py github/reclassify.py plan-approval/decision.py plan-approval/floor.py
+  landing/decision.py landing/floor.py decomposition-approval/floor.py)
+check "none of the seven scripts accepts an artefact URL or name, and an artefact option takes a number" \
+  script_options_ok "${criterion_scripts[@]/#/$here/../}"
+check "watch-plan-approvals.py's options alone pass the check" script_options_ok "$here/watch-plan-approvals.py"
+printf 'import argparse\n\np = argparse.ArgumentParser()\np.add_argument("--analysis-url")\n' >"$sandbox/url-option.py"
+check "a script whose add_argument takes --analysis-url fails the check" \
+  fails_saying "--analysis-url" script_options_ok "$sandbox/url-option.py"
+
+# The session procedure passes numbers to these scripts: no artefact URL argument to reclassify or
+# plan-decision, and step 5.1's reclassify split takes the analysis artefact's number.
+readme_passes_numbers() {
+  local found
+  found="$(grep -nE -e '--analysis-url' -e '--assessment-artifact' "$here/README.md" || true)"
+  found="$found$(grep -nE '(reclassify|plan-decision)[^|]*html_url' "$here/README.md" || true)"
+  [ -z "$found" ] || { printf '%s\n' "$found"; return 1; }
+  grep -qE 'reclassify split <issue> .*--analysis-artefact <number' "$here/README.md"
+}
+check "README.md passes artefact numbers, not URLs, to reclassify and plan-decision" readme_passes_numbers
+
 # --- summary -----------------------------------------------------------------
 
 check "every curl call starts with -q, so ~/.curlrc is ignored" \
