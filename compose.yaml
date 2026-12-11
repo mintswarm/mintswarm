@@ -22,9 +22,9 @@ services:
     depends_on: [postgres]
     # The owner of the mounted keys/, which the file key store checks.
     user: "${MSW_UID:-1000}:${MSW_GID:-1000}"
-    # A stop takes at most four times --read-timeout plus 4 s, 44 s by default:
-    # the requests in progress, the drain into the store and the delivery log, and
-    # the development runner.
+    # A stop takes at most four times --read-timeout plus 5 s, 45 s by default:
+    # the requests in progress, the drain into the store and the delivery log, the
+    # development runner, and 1 s for a log writer that does not drain in time.
     stop_grace_period: 60s
     command:
       - serve
