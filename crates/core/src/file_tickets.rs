@@ -58,6 +58,7 @@ use mintswarm_rules::binding::digest;
 use mintswarm_rules::children::{self, Inputs, RenderedChild, approval_sentence, filed_key};
 use mintswarm_rules::command::PackageKind;
 use mintswarm_rules::output::canonical;
+use mintswarm_rules::pr_labels;
 use mintswarm_rules::render::decision::{self, Bound, Marker, Ruling};
 
 use crate::state_sync::sweep::Listing;
@@ -186,6 +187,15 @@ pub async fn approved_decomposition<T: ArtifactReads>(
         sha256,
         url: format!("{issue_url}/artifacts/{number}"),
     })
+}
+
+/// The component label pattern of a loaded repository `config`, as the pull request labelling
+/// rule reads it: `tracker.components.label` in labels mode, `component:{name}` otherwise; why it
+/// is unusable otherwise.
+pub fn component_label_pattern(config: &mintswarm_config::RepoConfig) -> Result<String, String> {
+    pr_labels::view_of(config)
+        .map(|view| view.label)
+        .map_err(|error| error.to_string())
 }
 
 /// What a round of [`file_tickets`] is given.

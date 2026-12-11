@@ -1,6 +1,6 @@
 # mintswarm-server
 
-The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log and serves that log to watch clients; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; `cla rows`, `cla record` and `cla mark-evidence` move the plane's CLA records between its database and the files `tool cla check` reads and prints; `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents; and `project setup memories` creates the memory store branch as the bee and protects it with two rulesets made as the envoy's signed-in user.
+The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log and serves that log to watch clients; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; `tool` runs the plane's jobs and built-ins for one subject, `tool file-tickets` filing an approved decomposition's children as the keeper; `cla rows`, `cla record` and `cla mark-evidence` move the plane's CLA records between its database and the files `tool cla check` reads and prints; `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents; and `project setup memories` creates the memory store branch as the bee and protects it with two rulesets made as the envoy's signed-in user.
 
 ## Running the control plane
 
@@ -446,6 +446,48 @@ The keeper's App config is found and checked as for [`comment`](#posting-a-comme
 - `1`: a parent that is neither the plan nor the design type; a type GitHub did not take; any other failure while reaching GitHub or answered by it; or lines that could not be written to stdout.
 
 A mapping read that fails is classed by the keeper error behind it when there is one, such as a refused mint (`2`) or a commit GitHub does not show (`1`). Otherwise a location outside the repository, a revision that is not a full commit id or a path no read can take exit `2`, any other read error exits `1`, and any other refusal of the loader exits `2`. Every non-zero exit prints nothing on stdout and one `mintswarm-server reclassify: ` line on stderr.
+
+## Running a plane job: `tool`
+
+`mintswarm-server tool` is the plane's own tool group. Each entry runs one plane job or built-in for one subject, named after it, by calling the same code the plane runs, as `mintswarm-runner tool` does for the runner's tools. The dogfood session reaches a plane job through it, never through a code path of its own.
+
+### Filing a decomposition's children: `tool file-tickets`
+
+```sh
+mintswarm-server tool file-tickets N --repo OWNER/NAME --setup FILE --base COMMIT --record-url URL [--artefact NUMBER]
+```
+
+It runs the `file_tickets` built-in (`crates/core/src/file_tickets.rs`) for parent issue `N`, as the keeper: each child of the approved decomposition is filed with its issue type and labels, linked as a sub-issue of `N`, and given a blocked-by link for each sibling its `depends_on` names and each issue its `external_waits` numbers. A child with `existing` is filed as none and not linked; its blocked-by links go on that issue.
+
+- `N`: the parent's number, 1 or more. It must be a plan or a design issue.
+- `--repo OWNER/NAME`: the repository the parent is in.
+- `--setup FILE`: the project setup file the project record is read from.
+- `--base COMMIT`: the full commit id the project config is read at. Its intake trust gives the labels every child carries (`tracker.ingest.trusted.labels`), and the repository's view the issue types (`tracker.kinds`) and the component label pattern (`tracker.components.label` in labels mode, `component:{name}` otherwise).
+- `--record-url URL`: the approval record, `https://github.com/OWNER/NAME/issues/N#issuecomment-ID`. It must be the keeper's `decomposition approved` record on `N`.
+- `--artefact NUMBER`: the decomposition artefact's number on `N`. A record with a binding list names it, and `--artefact` must then agree; a record that binds only its digest needs it.
+
+The artefact is read from `N` and put in canonical form, and refused unless its sha256 is the one the record binds. Each child's issue is titled with the child's `title`, and its body opens with ``Child of #N, key `k`, after: …`` and the approval sentence: `The maintainer approved the decomposition (<the approving comment>).` for a record that names the approving comment, else the record's ruling sentence with the record's URL. The body goes on with the child's `### <key>` section, its headings shifted up two levels.
+
+Re-running is safe: the built-in finds the children an earlier run filed by that first line, among `N`'s sub-issues and the keeper's own issues, and files, links and edges only what is missing. GitHub's issue listing lags a few seconds behind a create, so while a child is unaccounted for it reads the listing again after 5 s and 10 s. Two issues for one key, and a found child whose type or labels are not the rendered ones, are refused for a person to fix.
+
+It prints one line per child with an issue, then one line per link it added, then the outcome:
+
+```text
+ticket <key> #<n> <url> filed|found|existing
+fact <issue> <the link_changed fact as compact JSON>
+outcome: done|partial
+```
+
+Each `fact` line is the `link_changed` fact the session records on `<issue>` with `tool fact append`: `sub_issue` on the parent, `blocked_by` on the blocked issue, with the time the link was added.
+
+The keeper's App config is found and checked as for [`comment`](#posting-a-comment-as-the-keeper). The tokens are minted in process from that config, `issues` and `pull_requests` write with `metadata` read for every read and write of the issues, and an inherited `MSW_TOKEN` is never read. Neither the token, the App JWT nor any part of the private key appears on stdout or stderr. Exit codes:
+
+- `0`: `outcome: done`.
+- `3`: `outcome: partial`: a tracker write failed part-way. The lines are on stdout, and one `mintswarm-server tool file-tickets: ` line on stderr names the failure; run it again.
+- `1`: a parent that is neither a plan nor a design issue, or a failure while reaching GitHub or answered by it before any write.
+- `2`: refused before any write: a bad argument; an unusable setup file or project config; an artefact, record or decomposition that is refused (another digest, no decomposition approval by the keeper, an unknown sibling, a cycle, a missing section); two issues for one key, or a found child whose type or labels differ; or a keeper config refused before any request. A project config read that fails is classed as `reclassify` classes its mapping read.
+
+Every exit but `0` and `3` prints nothing on stdout and one `mintswarm-server tool file-tickets: ` line on stderr.
 
 ## Proposing the settings location and writing the default repository settings
 
