@@ -9,7 +9,7 @@
 //!    worked out whether an open one is mergeable, [`Request::retry_delay`] apart.
 //! 2. Outside glossary mode, a `mintswarm/*` head that is not `mintswarm/<issue>-…` refuses
 //!    [`Reason::ForeignIssue`] at once, before any other read.
-//! 3. The pull request guard ([`check_pull`]), with `mintswarm-glossary/*` heads in glossary
+//! 3. The pull request guard, shared with [`evaluate`](super::checks::evaluate), with `mintswarm-glossary/*` heads in glossary
 //!    mode, and the approved head: a head other than [`Request::sha`] refuses
 //!    [`Reason::HeadNotApproved`].
 //! 4. Only when those pass, outside glossary mode, the answered bot threads are resolved
@@ -17,10 +17,9 @@
 //!    write, the pull request is read again as in step 1, and that read is the one checked and
 //!    compared before the merge, so a `blocked` turning `clean` refuses nothing. Resolutions
 //!    stay when a later guard refuses.
-//! 5. The check runs and suites ([`check_runs`]), the statuses ([`check_statuses`]), the
-//!    threads ([`check_threads`]), and the approval steer ([`steers`](super::checks::steers)) or,
-//!    in glossary mode, the glossary conditions ([`glossary`](super::checks::glossary)) and no
-//!    steer.
+//! 5. The check runs and suites, the statuses and the threads, as
+//!    [`evaluate`](super::checks::evaluate) checks them, and the approval steer ([`steers`])
+//!    or, in glossary mode, the glossary conditions ([`glossary`]) and no steer.
 //! 6. A dry run stops here. Otherwise every fact is read again, and the pull request's state,
 //!    draft flag, title, base, head ref, head sha, head repository, labels (sorted),
 //!    `mergeable` and `mergeable_state` must not have changed ([`Reason::ChangedDuringChecks`]),
@@ -46,9 +45,9 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
-    AppConfig, BEE_CONFIG_VAR, ClientError, Clock, CommentClient, ContentLimiter, FieldClient,
-    GitHubReads, IssueWrites, KeyStoreEnv, KeyStoreError, Kinds, MergeClient, PullWrites,
-    StatusClient, Token, TokenClient,
+    BEE_CONFIG_VAR, ClientError, Clock, CommentClient, ContentLimiter, FieldClient, GitHubReads,
+    IssueWrites, KeyStoreEnv, KeyStoreError, Kinds, MergeClient, PullWrites, StatusClient, Token,
+    TokenClient, valid_slug,
 };
 
 use super::checks::glossary::{self, GLOSSARY_BRANCH_PREFIX, SourceKind};
@@ -522,6 +521,12 @@ pub enum KeeperTrackerError {
     /// No bee config loads, so the bee's login is not known.
     #[error("no bee App config loads (set {BEE_CONFIG_VAR} or write the default one)")]
     NoBee,
+    /// The bee's config has a slug its bot login cannot be derived from.
+    #[error("the bee App config has no usable slug '{slug}'")]
+    BeeSlug {
+        /// The slug.
+        slug: String,
+    },
 }
 
 /// The keeper's GitHub tracker for `owner/repo`, on GitHub at `source`: the keeper's App config
@@ -542,10 +547,14 @@ pub fn keeper_tracker(
     let env = key_env.map_err(MintError::from)?;
     let home = env.home.clone();
     let (tokens, config) = keeper_token_client(source, &lookup, Ok(env))?;
-    let bee = bee_configs(&lookup, &home)
-        .first()
-        .map(AppConfig::bot_login)
-        .ok_or(KeeperTrackerError::NoBee)?;
+    let bees = bee_configs(&lookup, &home);
+    let bee = bees.first().ok_or(KeeperTrackerError::NoBee)?;
+    if !valid_slug(&bee.slug) {
+        return Err(KeeperTrackerError::BeeSlug {
+            slug: bee.slug.clone(),
+        });
+    }
+    let bee = bee.bot_login();
     let keeper = config.bot_login();
     let api = source.api_base.as_str();
     let clock = Clock::system();

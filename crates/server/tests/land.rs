@@ -4,7 +4,7 @@
 //! no mutation, a refusal prints one `refused:` line per refusal, and every usage and config
 //! refusal exits 2 with nothing sent. No token or key reaches the output.
 //!
-//! These carry the token and config cases of the retired `land.py` selftest: the bee's file or
+//! These carry the token and config cases of the retired Python landing script's selftest: the bee's file or
 //! slug as the keeper's config, a slug not in merge.apps at `--base`, a malformed slug, no
 //! keeper config, no bee config, a config with no merge.apps, a `--base` naming no revision,
 //! no `--base`, a bad or short sha, PR 0, no `--sha`, no `--issue` outside `--glossary`, an
@@ -601,6 +601,21 @@ async fn every_config_refusal_exits_2_with_nothing_minted() {
     let outcome = run(&home, &server, &request(&home, &repository)).await;
     assert_refused_early(&outcome);
     assert!(outcome.stderr.contains("bee"), "{}", outcome.stderr);
+    // A keeper config with no keychain_service, and a bee config with a malformed slug.
+    let home = Home::new();
+    home.put_keeper();
+    let keeper = home.config("keeper-app.json");
+    let mut config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&keeper).unwrap()).unwrap();
+    config.as_object_mut().unwrap().remove("keychain_service");
+    std::fs::write(&keeper, config.to_string()).unwrap();
+    let server = Responder::start().await;
+    assert_refused_early(&run(&home, &server, &request(&home, &repository)).await);
+    let home = Home::new();
+    home.put_keeper();
+    home.put_config("bee-app.json", 1, "acme bee", "Iv23liBeeTokenTest");
+    let server = Responder::start().await;
+    assert_refused_early(&run(&home, &server, &request(&home, &repository)).await);
     // A config with no merge.apps, and a --base naming no revision.
     let home = Home::new();
     home.put_keeper();

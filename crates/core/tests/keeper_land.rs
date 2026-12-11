@@ -1,14 +1,15 @@
-//! The keeper's land operation against the fake tracker: every case the retired `land.py`
-//! selftest checked, the cases of `resolve-threads.sh`, and the thread resolution the
+//! The keeper's land operation against the fake tracker: every case the retired Python landing
+//! script's selftest checked, the cases of `resolve-threads.sh`, and the thread resolution the
 //! maintainer's decision on #876 adds. Cases check reason classes and the writes the fake
 //! recorded, never wording.
 //!
 //! Where each retired case went:
 //!
-//! - The `land.py` and `land.py --glossary` sections of `.mintswarm/dogfood/github/selftest.sh`:
-//!   each `check "..."` that ran `land.py` on a fixture is the row of [`land_py_cases`] or
-//!   [`glossary_cases`] whose name is the check's name (its `refused: ` prefix dropped), or the
-//!   test named after it below. The pull-read counts ("after reading pulls/100 six times", "it
+//! - The landing script's two sections of `.mintswarm/dogfood/github/selftest.sh`, plain and
+//!   `--glossary`: each `check "..."` that ran the script on a fixture is the row of
+//!   [`land_py_cases`] or [`glossary_cases`] whose name is the check's name (its `refused: `
+//!   prefix dropped, and the script's name written `the land operation`), or the test named
+//!   after it below. The pull-read counts ("after reading pulls/100 six times", "it
 //!   read pulls/90 three times", the comments, reviews, inline comments, check runs and statuses
 //!   read twice) are the scripted reads of [`changes_during_the_checks_refuse`], which apply only
 //!   when the operation reads again. "the check runs and review threads were read over more
@@ -18,7 +19,7 @@
 //!   for, the keeper's key and store, every gh call with the keeper's token, the token in no argv
 //!   or output, each keeper and bee config refusal, merge.apps at `--base`, a `--base` naming no
 //!   revision, no `--base`, a bad or short sha, PR 0, no `--sha`, without `--issue` outside
-//!   `--glossary`, "and none of them minted a token", "TMPDIR is empty after land.py", "steers
+//!   `--glossary`, "and none of them minted a token", "TMPDIR is empty after" the script, "steers
 //!   are read by the keeper config's login" and the kill switch's exit) are in
 //!   `crates/server/tests/land.rs`, which runs `mintswarm-server tool land` against the scripted
 //!   GitHub; the kill switch's refusal is [`the_kill_switch_refuses_and_merges_nothing`] here.
@@ -553,11 +554,11 @@ fn run_mut(spec: &mut Spec, id: u64) -> &mut CheckRun {
         .expect("the run exists")
 }
 
-/// The `land.py` section's cases, each named as its selftest check.
+/// The landing script's plain section's cases, each named as its selftest check.
 fn land_py_cases() -> Vec<Case> {
     vec![
         (
-            "land.py merges a PR that passes every check and prints the merge commit and merged_by",
+            "the land operation merges a PR that passes every check and prints the merge commit and merged_by",
             passing,
             Expect::Merged,
         ),
@@ -1235,11 +1236,11 @@ async fn land_py_refusals_and_landings() {
     }
 }
 
-/// The `land.py --glossary` section's cases, each named as its selftest check.
+/// The landing script's `--glossary` section's cases, each named as its selftest check.
 fn glossary_cases() -> Vec<Case> {
     vec![
         (
-            "land.py --glossary merges a glossary PR with no approval steer",
+            "the land operation --glossary merges a glossary PR with no approval steer",
             glossary,
             Expect::Merged,
         ),

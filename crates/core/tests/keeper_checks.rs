@@ -265,7 +265,7 @@ fn run_mut(world: &mut World, id: u64) -> &mut CheckRun {
         .expect("the run exists")
 }
 
-/// The old relayed approval steer, as `land.py` read it.
+/// The old relayed approval steer, as the land operation reads it.
 fn old_steer(sha: &RevId) -> String {
     format!(
         "{STEER_MARKER}\n{APPROVAL_MARKER}\nApproved head: {}",
