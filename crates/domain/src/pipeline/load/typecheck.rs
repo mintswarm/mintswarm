@@ -14,8 +14,8 @@
 //! action's known outcomes; and a human action's substituted `who`. A call phase 3 cut is checked
 //! against its definition, its `$param` `who` taken from the cut site's own values. Each call of a
 //! built-in that takes a mode or a threshold is kept in `ir.verdicts`, both resolved, and each
-//! `$setting` a cut call gives is checked against the built-in parameter types its parameter
-//! reaches, directly or by forwarding.
+//! value a cut call gives, literal or `$setting`, is checked against the built-in parameter types
+//! its parameter reaches, directly or by forwarding.
 //!
 //! Findings fold into errors: a `kind_mismatch` on its code, called action, input and declared
 //! kinds, naming each call path with the kind bound there; any other finding on its code, called
@@ -633,13 +633,14 @@ impl Checker<'_> {
         None
     }
 
-    /// Checks each `$setting` given at a call phase 3 cut, whose instance is never walked,
-    /// against every built-in parameter type its parameter reaches.
+    /// Checks each value given at a call phase 3 cut, whose instance is never walked, against
+    /// every built-in parameter type its parameter reaches: a literal or a `$setting` against a
+    /// mode or threshold, and a `$setting` at any other type refused.
     fn cut_settings(&mut self, o: &Occurrence<'_>) {
         for (param, arg) in &o.site.params {
-            let ParamArg::Setting(reference) = arg else {
+            if matches!(arg, ParamArg::Text(ParamValue::Param(_))) {
                 continue;
-            };
+            }
             let reached = self
                 .reach
                 .get(&o.site.call)
@@ -649,7 +650,7 @@ impl Checker<'_> {
             for ty in reached {
                 if matches!(ty, ParamType::Mode | ParamType::Threshold) {
                     self.resolve(o, param.as_str(), ty, arg);
-                } else {
+                } else if let ParamArg::Setting(reference) = arg {
                     self.setting_misplaced(o, param.as_str(), reference);
                 }
             }

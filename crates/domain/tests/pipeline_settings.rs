@@ -418,8 +418,25 @@ fn a_setting_given_at_a_cut_call_is_checked_against_the_settings() {
     assert_eq!(errors[0].code.as_str(), "param_type");
     assert_eq!(errors[0].call_path, path("p/ask/ask"));
 
-    let held = json!({ "ask": self_calling(check, json!("$setting.approval.plan.mode")) });
+    let held = json!({ "ask": self_calling(check.clone(), json!("$setting.approval.plan.mode")) });
     loads(held, pipelines.clone());
+
+    for literal in ["always", "150"] {
+        let wrong = json!({ "ask": self_calling(check.clone(), json!(literal)) });
+        let errors = fails_in(Phase::TYPECHECK, run(wrong, pipelines.clone()));
+        assert_eq!(errors.len(), 1, "{literal}: {errors:#?}");
+        assert_eq!(errors[0].code.as_str(), "param_type", "{literal}");
+        assert_eq!(errors[0].call_path, path("p/ask/ask"), "{literal}");
+    }
+    let threshold = verdict("cv", json!({ "threshold": "$param.m" }));
+    let wrong = json!({ "ask": self_calling(threshold, json!("150")) });
+    let given_80 = json!({
+        "p": pipeline(json!([{ "call": "ask", "params": { "m": "80" } }])),
+    });
+    let errors = fails_in(Phase::TYPECHECK, run(wrong, given_80));
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(errors[0].code.as_str(), "param_type");
+    assert_eq!(errors[0].call_path, path("p/ask/ask"));
 
     let escalate = json!({ "call": "escalate", "params": { "reason": "$param.m" } });
     let misplaced = json!({ "ask": self_calling(escalate, json!("$setting.approval.plan.mode")) });
