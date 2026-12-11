@@ -1988,18 +1988,25 @@ mod tests {
             log: None,
         };
         let log = DeliveryLog::with_writer("panics.jsonl".into(), Panicking);
-        let running = tokio::spawn(run_with_log(
+        let mut running = tokio::spawn(run_with_log(
             config,
             settings,
             move || Ok(Some(log)),
             std::future::pending(),
         ));
-        let status = post_raw(
-            ([127, 0, 0, 1], port).into(),
-            secret.as_encoded_bytes(),
-            br#"{"zen":"ok"}"#,
-        )
-        .await;
+        let posted = tokio::time::timeout(
+            Duration::from_secs(20),
+            post_raw(
+                ([127, 0, 0, 1], port).into(),
+                secret.as_encoded_bytes(),
+                br#"{"zen":"ok"}"#,
+            ),
+        );
+        // serve ending before it answers, such as when the port was taken, fails the test.
+        let status = tokio::select! {
+            posted = posted => posted.expect("serve answers within 20 seconds"),
+            ended = &mut running => panic!("serve ended before it answered: {ended:?}"),
+        };
         assert!(status.contains("202"), "{status}");
         let result = tokio::time::timeout(Duration::from_secs(20), running)
             .await
