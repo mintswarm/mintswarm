@@ -239,6 +239,51 @@ msw_binding_url() {
     esac
 }
 
+# msw_binding_number LINE: the artefact number, the third field, of a four-field binding line;
+# fails when the line does not have four fields or the third is not a positive integer.
+msw_binding_number() {
+    local number
+    number="$(printf '%s\n' "$1" | awk 'NF == 4 { print $3 }')"
+    case "$number" in
+    "" | 0* | *[!0-9]*) return 1 ;;
+    *) printf '%s\n' "$number" ;;
+    esac
+}
+
+# msw_parent_artefacts PARENT DIR: hands a child job its parent's approved, bound artefacts. It reads
+# PARENT's comments whose author is the keeper (preconditions.py identities) and whose first line
+# is `<!-- mintswarm: <kind> approved -->`, takes the entries between `<!-- mintswarm: bindings`
+# and `-->` in each (kind, sha256 and artefact number, as the approval record writes them), and
+# writes each distinct entry's artefact, read by its number, to DIR/<kind>-<number>.md, or
+# DIR/decision-<number>.json for a decision. A parent with no such entry prints one line.
+msw_parent_artefacts() {
+    local parent="$1" dir="$2" identities keeper entries kind number ext
+    identities="$(msw_check python3 -I "$(msw_helper preconditions.py)" identities)"
+    keeper="$(sed -n 2p <<<"$identities")"
+    [ -n "$keeper" ] || msw_fail "preconditions.py identities printed no keeper login"
+    entries="$(msw_gh api --paginate --slurp "repos/{owner}/{repo}/issues/$parent/comments?per_page=100" |
+        jq -r --arg keeper "$keeper" '.[][]
+            | select((.user.login // "" | ascii_downcase) == ($keeper | ascii_downcase))
+            | (.body // "") | split("\n")
+            | select(.[0] | test("^<!-- mintswarm: [a-z][a-z-]* approved -->$"))
+            | (index("<!-- mintswarm: bindings")) as $open | select($open != null) | .[$open + 1:]
+            | (index("-->")) as $close | select($close != null) | .[:$close][]')" ||
+        msw_fail "cannot read the approval records on #$parent"
+    entries="$(awk 'NF == 3' <<<"$entries" | sort -u)"
+    if [ -z "$entries" ]; then
+        echo "#$parent: no keeper approval record binds an artefact, so no parent artefact is handed down"
+        return 0
+    fi
+    while read -r kind _ number; do
+        case "$kind" in '' | *[!a-z-]*) msw_fail "#$parent: an approval record binds an unusable kind '$kind'" ;; esac
+        case "$number" in '' | 0* | *[!0-9]*) msw_fail "#$parent: an approval record binds an unusable artefact number '$number'" ;; esac
+        ext=md
+        [ "$kind" != decision ] || ext=json
+        msw_gh api "repos/{owner}/{repo}/issues/$parent/artifacts/$number" --jq .artifact.body >"$dir/$kind-$number.$ext" ||
+            msw_fail "cannot read artefact $number of #$parent"
+    done <<<"$entries"
+}
+
 # msw_binding_list LINE...: the binding list an approval package holds from its third line: the
 # opener, the kind, sha256 and artefact number of each binding line, and the closer; fails on a
 # line that does not have four fields.

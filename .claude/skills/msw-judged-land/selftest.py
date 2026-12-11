@@ -26,12 +26,17 @@ It checks, with no network and no credential:
   `render`, the posts and `tool keep-round`, and posts nothing for a round a review already names;
   and `fmt-review.py`'s summary, findings section and inline comments, which come from the
   frontmatter's findings alone, a fenced findings list in the prose never posted;
-- `resolve-threads.sh fixed`, which finds each address artefact by its rendered name (a stubbed
-  `tool artefact-name` in the renderer's form, asked for each round from 1 to the number of
-  listed artefacts + 1, a missing round skipped), resolves a
+- `resolve-threads.sh fixed`, which reads each address artefact by the number of the binding line
+  `address.sh` recorded in the job's `address-bindings` (each number once, a number with no
+  artefact skipped, no file a single line and every thread open), resolves a
   thread whose finding an address round's frontmatter `responses` marks fixed, leaves the others
   open, leaves every thread of a round whose frontmatter does not read open while it carries on
   with the other rounds, and skips an address artefact without an `# Address round N:` title;
+- `address.sh`, which appends the `address-artefact` step's binding line to `address-bindings`,
+  also when a later step fails;
+- `msw_parent_artefacts`, which hands a child job the artefacts its parent's keeper approval
+  records bind, read by number, on the rules crate's approval-record fixture, and ignores a record
+  by anyone else;
 - `judged-land.sh`'s landing record URL, read from the binding line landing-post keeps, in the
   keeper's review and steer, and its `no-landing-record` refusal without that file, before any
   fetch or tracker call;
@@ -227,6 +232,11 @@ def judgement(confidence=92, triggers=()) -> dict:
     return {"status": "usable", "problems": [], "confidence": confidence, "hard_triggers": list(triggers)}
 
 
+def plan_judgement(confidence=92) -> dict:
+    """A plan decision record's judgement layer: the assessment artefact by its number."""
+    return dict(judgement(confidence), artefact=7)
+
+
 def landing_record(hits=(), confidence=92, triggers=(), tool=P.LANDING_TOOL, head=HEAD) -> dict:
     return {
         "tool": tool,
@@ -344,6 +354,7 @@ def plan_cases(tmp: Path):
         base=BASE,
         reasons=None,
         records=written,
+        version=5,
     ):
         text = plan_text() if text is None else text
         plan = write(tmp, "plan.md", text)
@@ -355,9 +366,9 @@ def plan_cases(tmp: Path):
         digest = sha or hashlib.sha256(text.encode()).hexdigest()
         rec = {
             "tool": P.PLAN_TOOL,
-            "version": 4,
+            "version": version,
             "subject": {"plan": {"sha256": digest}, "base": {"commit": BASE}},
-            "layers": {"floor": floor(*hits, reasons=reasons), "judgement": judgement(confidence)},
+            "layers": {"floor": floor(*hits, reasons=reasons), "judgement": plan_judgement(confidence)},
         }
         argv = ["plan", "--record", write(tmp, "decision.json", rec), "--plan", plan, "--analysis", analysis]
         argv += ["--base", base, "--qa", write(tmp, "qa.json", [list(comments)]), "--keeper", keeper]
@@ -368,6 +379,7 @@ def plan_cases(tmp: Path):
 
     record = f"<!-- mintswarm: steer -->\n**Q&A record**\n\n| {question} | a | **a** |\n"
     case("waived require-human hit passes")
+    case("a version 4 plan decision record refuses", "record-tool", version=4)
     asked = {"blocking-questions": [f"plan: blocking question (must_decide): {question}"]}
     case("keeper Q&A record answers", hits=("blocking-questions",), reasons=asked, comments=[qa(keeper, record)])
     case(
@@ -1053,6 +1065,10 @@ msw_stub_save() {
 # as for a frontmatter that does not read;
 # frontmatter render ARGS...: that binary's output with $MSW_STUB_REAL, else a fixed related table;
 # artefact-name --kind K --issue N --round R: the name in the renderer's form, `<Kind> N rR`;
+# address N ARGS...: logs `address N` and prints the step lines, the address-artefact step's binding
+# line naming artefact 1N, failing the step after it with exit 2 when $MSW_STUB_ADDRESS_FAIL is set,
+# or failing before it with no binding line when $MSW_STUB_ADDRESS_EARLY is set;
+# new-packages ARGS...: nothing;
 # approval-record ARGS...: logs `approval-record ARGS`, its package file's first line and whether
 # MSW_TOKEN was set, then prints the fixture record the plane's test pins, or, with
 # $MSW_STUB_BINDING set, names a changed artefact on stderr and exits 1;
@@ -1080,6 +1096,20 @@ msw_tool() {
         return
     fi
     if [ "${1:-}" = decomposition-floor ]; then return "${MSW_STUB_FLOOR:-0}"; fi
+    if [ "${1:-}" = address ]; then
+        msw_stub_log "address $2"
+        if [ -n "${MSW_STUB_ADDRESS_EARLY:-}" ]; then
+            echo "step commit: done"
+            echo "step push: failed" >&2
+            return 2
+        fi
+        printf 'step commit: done\nstep push: pushed\nstep address-artefact: address %s 1%s https://example.invalid/a\n' \
+            "$MSW_STUB_SHA" "$2"
+        [ -z "${MSW_STUB_ADDRESS_FAIL:-}" ] || { echo "step review-inputs: failed" >&2; return 2; }
+        echo "step state: in review"
+        return
+    fi
+    if [ "${1:-}" = new-packages ]; then return; fi
     if [ "${1:-}" = approval-record ]; then
         local arg previous=""
         msw_stub_log "approval-record ${*:2}"
@@ -1426,13 +1456,10 @@ def test_post_review(tmp: Path):
 
 
 def test_resolve_threads(tmp: Path):
-    """resolve-threads.sh fixed finds each address artefact by its rendered name and reads its responses."""
-    repo, _, stub = stubbed(tmp)
+    """resolve-threads.sh fixed reads each address artefact by the number address.sh recorded and reads its
+    responses."""
+    repo, job, stub = stubbed(tmp)
     script = repo / ".claude" / "skills" / "msw-land" / "resolve-threads.sh"
-    # The listing as the script's --jq prints it: number, tab, name; the other artefacts are no
-    # address rounds, and none is named by a parsed name.
-    listing = ["10\tPipeline state", "11\tAddress 1 r1", "12\tAddress 1 r2", "13\tReview 1 r1"]
-    (stub / "artifacts").write_text("\n".join(listing) + "\n")
     for number in (11, 12):
         (stub / f"artifact-{number}.md").write_text(f"# Address round {number - 10}: x\n")
     (stub / "frontmatter").mkdir()
@@ -1443,22 +1470,36 @@ def test_resolve_threads(tmp: Path):
     write(stub / "frontmatter", "address-1.json", {"artefact": "address", "responses": responses})
     threads = ["T1\tF1\t1", "T2\tF2\t1", "T3\tF3\t1"]
     (stub / "threads").write_text("\n".join(threads) + "\n")
-    done, log = stub_run(f'bash "{script}" fixed 1 5 abcdef0', stub, tmp)
+    bindings = job / "address-bindings"
+    done, log = stub_run(f'bash "{script}" fixed 1 x 5 abcdef0', stub, tmp)
+    check("resolve-threads without recorded address rounds prints one line and leaves every thread open",
+          done.returncode == 0 and "resolve " not in log and len(done.stdout.strip().splitlines()) == 1
+          and "address-bindings" in done.stdout,
+          f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
+    bindings.write_text("")
+    done, log = stub_run(f'bash "{script}" fixed 1 x 5 abcdef0', stub, tmp)
+    check("resolve-threads with an empty address-bindings prints the same line and leaves every thread open",
+          done.returncode == 0 and "resolve " not in log and len(done.stdout.strip().splitlines()) == 1
+          and "address-bindings" in done.stdout,
+          f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
+    sha = "a" * 64
+    lines = [f"address {sha} 11 https://example.invalid/a11", f"address {sha} 11 https://example.invalid/a11"]
+    bindings.write_text("\n".join(lines) + "\n")
+    done, log = stub_run(f'bash "{script}" fixed 1 x 5 abcdef0', stub, tmp)
     resolved = [line for line in log.splitlines() if line.startswith("resolve ")]
-    names = [line for line in log.splitlines() if line.startswith("artefact-name ")]
-    check("resolve-threads resolves only the fixed finding's thread",
+    check("resolve-threads resolves only the fixed finding's thread, reading a recorded round once",
           done.returncode == 0 and resolved == ["resolve T1"]
           and "F2 (round 1) left open (disputed)" in done.stdout and "F3 (round 1) left open (no response)" in done.stdout,
           f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
-    check("resolve-threads renders an address name for each round from 1 to the artefacts listed + 1",
-          names == [f"artefact-name address 1 {k}" for k in range(1, 6)],
-          f"log {log!r}")  # fmt: skip
+    check("resolve-threads lists no artefacts and renders no artefact name",
+          "artefact-name" not in log, f"log {log!r}")  # fmt: skip
     # Round 1's frontmatter does not read; round 2's marks F4 fixed.
     (stub / "frontmatter" / "address-1.json").unlink()
     write(stub / "frontmatter", "address-2.json",
           {"artefact": "address", "responses": [{"finding": "F4", "response": "fixed", "detail": "Fixed."}]})  # fmt: skip
     (stub / "threads").write_text("\n".join(threads + ["T4\tF4\t2"]) + "\n")
-    done, log = stub_run(f'bash "{script}" fixed 1 5 abcdef0', stub, tmp)
+    bindings.write_text("\n".join(lines + [f"address {sha} 12 https://example.invalid/a12"]) + "\n")
+    done, log = stub_run(f'bash "{script}" fixed 1 x 5 abcdef0', stub, tmp)
     resolved = [line for line in log.splitlines() if line.startswith("resolve ")]
     left = [f"F{n} (round 1) left open (no response)" for n in (1, 2, 3)]
     check("resolve-threads leaves an unreadable round's threads open and resolves the other rounds",
@@ -1466,19 +1507,82 @@ def test_resolve_threads(tmp: Path):
           f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
     # Round 1's document has no address title: it is skipped, and round 2 is still resolved.
     (stub / "artifact-11.md").write_text("# Something else\n")
-    done, log = stub_run(f'bash "{script}" fixed 1 5 abcdef0', stub, tmp)
+    done, log = stub_run(f'bash "{script}" fixed 1 x 5 abcdef0', stub, tmp)
     resolved = [line for line in log.splitlines() if line.startswith("resolve ")]
     check("resolve-threads skips an address artefact without its title and resolves the other rounds",
           done.returncode == 0 and resolved == ["resolve T4"] and "has no '# Address round N:' title" in done.stderr,
           f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
-    # Round 1's artefact is gone: the gap is skipped and round 2 is still read and resolved.
-    gap = ["10\tPipeline state", "12\tAddress 1 r2", "13\tReview 1 r1"]
-    (stub / "artifacts").write_text("\n".join(gap) + "\n")
-    done, log = stub_run(f'bash "{script}" fixed 1 5 abcdef0', stub, tmp)
+    # A recorded number no artefact answers to is skipped, and round 2 is still read and resolved.
+    (stub / "artifact-11.md").unlink()
+    done, log = stub_run(f'bash "{script}" fixed 1 x 5 abcdef0', stub, tmp)
     resolved = [line for line in log.splitlines() if line.startswith("resolve ")]
-    check("resolve-threads skips a missing address round and resolves the rounds after it",
-          done.returncode == 0 and resolved == ["resolve T4"],
+    check("resolve-threads skips a recorded number with no artefact and resolves the rounds after it",
+          done.returncode == 0 and resolved == ["resolve T4"] and "address artefact 11 cannot be read" in done.stderr,
           f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
+
+
+def test_address_records_the_binding(tmp: Path):
+    """address.sh appends the address-artefact step's binding line to the job's address-bindings, also when a
+    later step fails."""
+    repo, job, stub = stubbed(tmp)
+    script = repo / ".claude" / "skills" / "msw-address" / "address.sh"
+    address = write(tmp, "address.md", "# Address round 1: x\n")
+    sha = STUB_SHA
+    done, log = stub_run(f'bash "{script}" 1 x 1 "x" "{address}"', stub, tmp)
+    bindings = job / "address-bindings"
+    recorded = bindings.read_text() if bindings.exists() else ""
+    check("address.sh records the address artefact's binding line and still prints tool address's lines",
+          done.returncode == 0 and recorded == f"address {sha} 11 https://example.invalid/a\n"
+          and "step address-artefact: address" in done.stdout,
+          f"exit {done.returncode}, recorded {recorded!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
+    done, log = stub_run(f'bash "{script}" 1 x 2 "x" "{address}"', stub, tmp, MSW_STUB_ADDRESS_FAIL="1")
+    recorded = bindings.read_text() if bindings.exists() else ""
+    check("address.sh records the binding line when a later step fails, and fails",
+          done.returncode != 0 and recorded.splitlines() == [f"address {sha} 1{k} https://example.invalid/a" for k in (1, 2)],
+          f"exit {done.returncode}, recorded {recorded!r}, {done.stderr.strip()[:300]}")  # fmt: skip
+    done, log = stub_run(f'bash "{script}" 1 x 3 "x" "{address}"', stub, tmp, MSW_STUB_ADDRESS_EARLY="1")
+    after = bindings.read_text() if bindings.exists() else ""
+    check("address.sh appends nothing when tool address printed no binding line",
+          done.returncode != 0 and after == recorded, f"exit {done.returncode}, recorded {after!r}")  # fmt: skip
+
+
+def test_parent_artefacts(tmp: Path):
+    """msw_parent_artefacts reads the parent's artefacts by the numbers its keeper approval records bind, in the
+    record format the plane writes (the rules crate's approval-record fixture)."""
+    repo, _, stub = stubbed(tmp)
+    common = repo / ".claude" / "skills" / "msw-new-job" / "common.sh"
+    record = (ROOT / "crates" / "rules" / "tests" / "fixtures" / "approval-record" / "record.md").read_text()
+    for number, body in ((1, "# Analysis\n"), (2, "# Plan\n"), (3, '{"tool": "x"}\n'), (4, "# Stray\n")):
+        (stub / f"artifact-{number}.md").write_text(body)
+    stray = record.replace("plan 21c9", "plan 0000").replace(" 2\n", " 4\n", 1)
+    package = "<!-- mintswarm: plan approval package -->\n" + record[record.index("<!-- mintswarm: bindings") :]
+    comments = [
+        {"user": {"login": "keeper"}, "body": record},
+        {"user": {"login": "someone"}, "body": stray},
+        {"user": {"login": "keeper"}, "body": package.replace(" 2\n", " 4\n", 1)},
+        {"user": {"login": "Keeper"}, "body": record},
+    ]
+    write(stub, "comments.json", [comments])
+    out = tmp / "parent"
+    out.mkdir()
+    done, _ = stub_run(f'source "{common}" && msw_parent_artefacts 50 "{out}"', stub, tmp)
+    files = sorted(path.name for path in out.iterdir())
+    check("msw_parent_artefacts writes each artefact the keeper's approval records bind, by number, once",
+          done.returncode == 0 and files == ["analysis-1.md", "decision-3.json", "plan-2.md"]
+          and (out / "plan-2.md").read_text() == "# Plan\n" and (out / "decision-3.json").read_text() == '{"tool": "x"}\n',
+          f"exit {done.returncode}, files {files}, {done.stdout.strip()[:200]}, {done.stderr.strip()[:300]}")  # fmt: skip
+    write(stub, "comments.json", [[{"user": {"login": "someone"}, "body": record}]])
+    empty = tmp / "empty"
+    empty.mkdir()
+    done, _ = stub_run(f'source "{common}" && msw_parent_artefacts 50 "{empty}"', stub, tmp)
+    check("msw_parent_artefacts ignores a record not by the keeper and prints one line for a parent with none",
+          done.returncode == 0 and not any(empty.iterdir()) and len(done.stdout.strip().splitlines()) == 1,
+          f"exit {done.returncode}, {done.stdout.strip()[:200]}, {done.stderr.strip()[:300]}")  # fmt: skip
+    write(stub, "comments.json", [[]])
+    done, _ = stub_run(f'source "{common}" && msw_parent_artefacts 50 "{empty}"', stub, tmp)
+    check("msw_parent_artefacts hands nothing down from a parent with no comments",
+          done.returncode == 0 and not any(empty.iterdir()) and "no keeper approval record" in done.stdout,
+          f"exit {done.returncode}, {done.stdout.strip()[:200]}, {done.stderr.strip()[:300]}")  # fmt: skip
 
 
 def test_record_approval(tmp: Path):
@@ -2116,11 +2220,11 @@ def plan_job(tmp: Path) -> tuple:
     (job / "outputs" / "assessment.md").write_text(ASSESSMENT)
     rec = {
         "tool": P.PLAN_TOOL,
-        "version": 4,
+        "version": 5,
         "mode": "judged",
         "decision": "human",
         "subject": {"plan": {"sha256": hashlib.sha256(text.encode()).hexdigest()}, "base": {"commit": BASE}},
-        "layers": {"floor": floor("require-human-paths"), "judgement": judgement(92)},
+        "layers": {"floor": floor("require-human-paths"), "judgement": plan_judgement(92)},
     }
     write(stub, "decision.json", rec)
     write(job / "outputs", "floor-run1.json", floor())
@@ -2411,6 +2515,8 @@ def main() -> int:
             test_save_output,
             test_post_review,
             test_resolve_threads,
+            test_address_records_the_binding,
+            test_parent_artefacts,
             test_record_approval,
             test_record_approval_shadow,
             test_record_approval_facts,

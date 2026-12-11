@@ -6,17 +6,20 @@
 //! [`super::plan_floor`] does, reads the floor verdict and the assessment, applies
 //! [`mintswarm_rules::plan_decision::decide`], writes `decision.json` atomically, prints the
 //! `decision:` line to stderr, after a `warning: ` line for each mode the config
-//! sets to `dangerously-auto`, and the comment, when there is one, to stdout. The four assessment
+//! sets to `dangerously-auto`, and the comment, when there is one, to stdout. The five assessment
 //! arguments are given together or not at all: required under `shadow` and `judged`, refused
-//! under `dangerously-auto`, which runs no assessment. The glossary files
+//! under `dangerously-auto`, which runs no assessment. `--assessment-artefact` is the assessment
+//! artefact's number on the issue, a positive decimal integer, and `--repo` the repository the
+//! issue is in, `owner/name`; the comments' link to the assessment is rendered from the two and
+//! the issue, and the record keeps the number. The glossary files
 //! the auto-approval comment lists the plan's changes against are read from the same store at
 //! the base ([`glossary_files`]); a store that cannot read them leaves the comment saying so.
 //! The arguments, files, stdout and exit codes follow `decision.py`; an unusable run's stderr is
 //! one `plan-decision: ` line in Rust's wording, and it runs no `yq` and no Python.
 //!
 //! Intended differences from `decision.py`, besides those of [`super::plan_args`]: an `--issue`
-//! past `u64::MAX`, which matches `[1-9][0-9]*` and which Python's `int()` takes, is refused, exit
-//! 2 with `--issue must be a positive decimal integer: <value>`.
+//! or an `--assessment-artefact` past `u64::MAX`, which matches `[1-9][0-9]*` and which Python's
+//! `int()` takes, is refused, exit 2 with `<name> must be a positive decimal integer: <value>`.
 
 use std::ffi::OsString;
 use std::io::{ErrorKind, Write};
@@ -34,8 +37,8 @@ use crate::exec::git::{Documents, FreshStore, glossary_files, plan_floor_bundle}
 /// The usage line, appended to the argument refusals.
 pub const USAGE: &str = "usage: mintswarm-runner tool plan-decision --worktree DIR --issue N --components NAMES \
                          --plan PATH --issue-document PATH --analysis PATH [--assessment PATH \
-                         --assessment-artifact REF --harness NAME --model NAME] --base REF \
-                         [--screen PATH]";
+                         --assessment-artefact N --repo OWNER/NAME --harness NAME --model NAME] \
+                         --base REF [--screen PATH]";
 
 /// The record, relative to the job's worktree.
 pub const RECORD: &str = ".mintswarm/job/outputs/decision.json";
@@ -52,7 +55,8 @@ const SPEC: Spec = Spec {
     ],
     optional: &[
         "--assessment",
-        "--assessment-artifact",
+        "--assessment-artefact",
+        "--repo",
         "--harness",
         "--model",
         "--screen",
@@ -62,9 +66,10 @@ const SPEC: Spec = Spec {
 };
 
 /// The assessment arguments, given together or not at all, in the order a missing one is named.
-const ASSESSMENT: [&str; 4] = [
+const ASSESSMENT: [&str; 5] = [
     "--assessment",
-    "--assessment-artifact",
+    "--assessment-artefact",
+    "--repo",
     "--harness",
     "--model",
 ];
@@ -127,6 +132,18 @@ fn decision(argv: &[OsString], cwd: &Path) -> Result<Report, Unusable> {
             missing.join(", ")
         )));
     }
+    let artefact = args
+        .get("--assessment-artefact")
+        .map(artefact_number)
+        .transpose()?;
+    if let Some(repo) = args.get("--repo")
+        && !is_repo(repo)
+    {
+        return Err(Unusable::new(format!(
+            "--repo must be OWNER/NAME: {}",
+            mintswarm_rules::py::repr_str(repo)
+        )));
+    }
     let components = args.components();
     let documents = Documents {
         plan: args.required("--plan").to_owned(),
@@ -156,15 +173,16 @@ fn decision(argv: &[OsString], cwd: &Path) -> Result<Report, Unusable> {
         bundle: &bundle,
         issue,
         verdict: as_input(&verdict),
-        assessment: assessment_path
-            .zip(assessment.as_ref())
-            .map(|(path, read)| Assessment {
+        assessment: assessment_path.zip(assessment.as_ref()).zip(artefact).map(
+            |((path, read), artefact)| Assessment {
                 path,
                 input: as_input(read),
-                artifact: args.required("--assessment-artifact"),
+                artefact,
+                repo: args.required("--repo"),
                 harness: args.required("--harness"),
                 model: args.required("--model"),
-            }),
+            },
+        ),
         glossary: glossary.as_deref(),
     })?;
     write_both(&[(cwd.join(RECORD), decided.text())])
@@ -196,6 +214,30 @@ fn decision(argv: &[OsString], cwd: &Path) -> Result<Report, Unusable> {
         decided.comment().map(str::to_owned),
         decided.outcome(),
     ))
+}
+
+/// The assessment artefact's number `text` gives: a positive decimal integer, as `decision.py`'s
+/// `[1-9][0-9]*`, that fits a `u64`.
+fn artefact_number(text: &str) -> Result<u64, Unusable> {
+    let digits = text.bytes().all(|b| b.is_ascii_digit()) && !text.starts_with('0');
+    text.parse::<u64>().ok().filter(|_| digits).ok_or_else(|| {
+        Unusable::new(format!(
+            "--assessment-artefact must be a positive decimal integer: {}",
+            mintswarm_rules::py::repr_str(text)
+        ))
+    })
+}
+
+/// Whether `text` is a repository `owner/name`, as `decision.py`'s `REPO` reads it: two
+/// non-empty segments of ASCII letters, digits, `-`, `_` and `.`.
+fn is_repo(text: &str) -> bool {
+    let segment = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    text.split_once('/')
+        .is_some_and(|(owner, name)| segment(owner) && segment(name))
 }
 
 /// A file the decision reads, as `decision.py` reads it: missing when it does not exist,
@@ -260,8 +302,10 @@ mod tests {
             "analysis.md",
             "--assessment",
             "assessment.md",
-            "--assessment-artifact",
-            "https://example.invalid/a",
+            "--assessment-artefact",
+            "3",
+            "--repo",
+            "octo/widgets",
             "--base",
             "HEAD",
             "--harness",
@@ -284,5 +328,46 @@ mod tests {
             format!("plan-decision: --issue must be a positive decimal integer: '{issue}'\n")
         );
         assert!(stdout.is_empty());
+    }
+
+    #[test]
+    fn an_artefact_number_is_a_positive_decimal_integer() {
+        assert_eq!(artefact_number("7").ok(), Some(7));
+        for text in [
+            "0",
+            "07",
+            "-1",
+            "+1",
+            "",
+            "1.0",
+            "99999999999999999999",
+            "https://github.com/o/r/issues/7/artifacts/3",
+        ] {
+            let error = artefact_number(text).expect_err(text);
+            assert!(
+                error
+                    .message()
+                    .starts_with("--assessment-artefact must be a positive decimal integer: "),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_repository_is_owner_and_name() {
+        for text in ["o/r", "Octo-1/wid_gets.rs"] {
+            assert!(is_repo(text), "{text}");
+        }
+        for text in [
+            "",
+            "o",
+            "o/",
+            "/r",
+            "o/r/x",
+            "o r/x",
+            "https://github.com/o/r",
+        ] {
+            assert!(!is_repo(text), "{text}");
+        }
     }
 }

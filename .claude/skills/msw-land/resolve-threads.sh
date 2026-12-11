@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# resolve-threads.sh fixed ISSUE PR SHA : for every address artefact of the issue, replies to and
-#   resolves each unresolved bot review thread of address round N whose finding that round marks
-#   `fixed` in the `responses` of its frontmatter, read with `tool frontmatter show`, citing SHA.
-#   Each address artefact is found by its rendered name (`tool artefact-name --kind address`, K from
-#   1 to the number of the issue's artefacts + 1, as the publisher counts rounds, matched against
-#   one listing of them, a K no artefact carries skipped), never by parsing a name; its round N is
-#   read from the document's `# Address round N:` title, the first line after its frontmatter. A
-#   document without that title is skipped with one line on stderr. A round whose frontmatter does
-#   not read has no responses: its threads stay open.
+# resolve-threads.sh fixed ISSUE SLUG PR SHA : for every address artefact the job recorded, replies
+#   to and resolves each unresolved bot review thread of address round N whose finding that round
+#   marks `fixed` in the `responses` of its frontmatter, read with `tool frontmatter show`, citing
+#   SHA. The address artefacts are read by number: the third field of each `address` binding line
+#   address.sh appends to the job's .mintswarm/job/address-bindings, each number once, never by
+#   name or URL. A job without that file, or with no address binding line in it, prints one line
+#   and leaves every thread open; a number
+#   no artefact answers to is skipped with one line on stderr. Each round N is read from the
+#   document's `# Address round N:` title, the first line after its frontmatter. A document without
+#   that title is skipped with one line on stderr. A round whose frontmatter does not read has no
+#   responses: its threads stay open.
 # resolve-threads.sh accepted PR ROUND URL : after review round ROUND passed with no findings,
 #   replies to and resolves every unresolved bot review thread, each a dispute the round accepted.
 # The msw-land skill owns it; land and judged-land call it.
@@ -35,25 +37,35 @@ resolve() {
 
 case "${1:-}" in
 fixed)
-    [ "$#" -eq 4 ] || msw_fail "usage: resolve-threads.sh fixed ISSUE PR SHA"
-    issue="$2" pr="$3" sha="$4"
+    [ "$#" -eq 5 ] || msw_fail "usage: resolve-threads.sh fixed ISSUE SLUG PR SHA"
+    issue="$2" slug="$3" pr="$4" sha="$5"
+    bindings="$(msw_job_dir "$issue" "$slug")/address-bindings"
+    if [ ! -f "$bindings" ]; then
+        echo "no address round recorded in $bindings; every thread stays open"
+        exit 0
+    fi
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
-    msw_gh api --paginate "repos/{owner}/{repo}/issues/$issue/artifacts?per_page=100" \
-        --jq '.[] | "\(.number)\t\(.name)"' >"$tmp/listed"
-    last=$(($(wc -l <"$tmp/listed") + 1))
-    for ((k = 1; k <= last; k++)); do
-        wanted="$(msw_artefact_name address "$issue" "$k")" ||
-            msw_fail "tool artefact-name failed for address round $k"
-        number="$(awk -F'\t' -v wanted="$wanted" '$2 == wanted { print $1; exit }' "$tmp/listed")"
-        [ -n "$number" ] || continue
-        msw_gh api "repos/{owner}/{repo}/issues/$issue/artifacts/$number" --jq .artifact.body >"$tmp/artefact.md"
+    while IFS= read -r line; do
+        [ "${line%% *}" = address ] || continue
+        msw_binding_number "$line" || echo "not a binding line in $bindings: $line" >&2
+    done <"$bindings" | sort -nu >"$tmp/numbers"
+    if [ ! -s "$tmp/numbers" ]; then
+        echo "no address round recorded in $bindings; every thread stays open"
+        exit 0
+    fi
+    while IFS= read -r number; do
+        if ! msw_gh api "repos/{owner}/{repo}/issues/$issue/artifacts/$number" --jq .artifact.body >"$tmp/artefact.md" ||
+            [ ! -s "$tmp/artefact.md" ]; then
+            echo "address artefact $number cannot be read; skipped" >&2
+            continue
+        fi
         # The title is the first line after the frontmatter block (line 1 `---` up to the next
         # line that is exactly `---`).
         title="$(awk 'NR == 1 && $0 == "---" { fm = 1; next } fm == 1 { if ($0 == "---") fm = 2; next } { print; exit }' "$tmp/artefact.md")"
         round="$(printf '%s\n' "$title" | sed -n 's/^# Address round \([1-9][0-9]*\):.*/\1/p')"
         if [ -z "$round" ]; then
-            echo "artefact $number ($wanted) has no '# Address round N:' title; skipped" >&2
+            echo "artefact $number has no '# Address round N:' title; skipped" >&2
             continue
         fi
         mv "$tmp/artefact.md" "$tmp/address-$round.md"
@@ -61,7 +73,7 @@ fixed)
             echo "address round $round: its frontmatter does not read, so it has no responses" >&2
             printf '{}\n' >"$tmp/address-$round.json"
         fi
-    done
+    done <"$tmp/numbers"
     threads "$pr" >"$tmp/threads"
     while IFS=$'\t' read -r thread finding round; do
         [ -n "$finding" ] && [ -n "$round" ] && [ -f "$tmp/address-$round.json" ] || continue
@@ -83,5 +95,5 @@ accepted)
         echo "${finding:-thread} resolved: $(resolve "$thread" "Dispute accepted: review round $round ([review]($url)) passed without raising it again.")"
     done
     ;;
-*) msw_fail "usage: resolve-threads.sh fixed ISSUE PR SHA | accepted PR ROUND URL" ;;
+*) msw_fail "usage: resolve-threads.sh fixed ISSUE SLUG PR SHA | accepted PR ROUND URL" ;;
 esac

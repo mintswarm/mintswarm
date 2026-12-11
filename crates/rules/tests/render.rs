@@ -19,6 +19,9 @@ use mintswarm_rules::render::comment::{comment, package_rows, shadow_comment};
 use mintswarm_rules::render::{SPAN_LIMIT, SPAN_MARK, is_removed, span};
 use serde_json::Value;
 
+/// The repository the session jobs ran in.
+const REPO: &str = "mintswarm/mintswarm";
+
 fn fixture(name: &str) -> Vec<Value> {
     let path: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
@@ -72,7 +75,7 @@ fn session_bodies(job: &Value) -> (String, String) {
     let plan = text(job, "plan");
     let footprint = footprint::read(plan).ok();
     let packages = package_rows(None, footprint.as_ref());
-    let comment = shadow_comment(&record, footprint.as_ref(), &packages);
+    let comment = shadow_comment(&record, REPO, footprint.as_ref(), &packages);
     let shadow = shadow_record(
         &comment,
         &Artifacts {
@@ -444,7 +447,7 @@ fn dangerously_auto_record() -> DecisionRecord {
     judgement.status = LayerStatus::NotRun;
     judgement.path = String::new();
     judgement.sha256 = None;
-    judgement.artifact = String::new();
+    judgement.artefact = None;
     judgement.harness = String::new();
     judgement.model = String::new();
     judgement.as_configured = false;
@@ -522,7 +525,7 @@ fn a_dangerously_auto_package_states_the_mode_and_the_judgement_not_run() {
 #[test]
 fn a_dangerously_auto_comment_says_no_assessment_ran() {
     let record = dangerously_auto_record();
-    let body = comment(&record, &[], &[]);
+    let body = comment(&record, REPO, &[], &[]);
     let lines: Vec<&str> = body.lines().collect();
     assert_eq!(lines[0], "### Plan approved without a human");
     assert!(
@@ -539,4 +542,56 @@ fn a_dangerously_auto_comment_says_no_assessment_ran() {
     );
     assert!(!body.contains("- **Confidence:**"), "{body}");
     assert!(!body.contains("- **Hard triggers:**"), "{body}");
+}
+
+/// The first session job's record under `judged`, decided `auto`, its assessment published as
+/// artefact `number`.
+fn judged_auto_record(number: u64) -> DecisionRecord {
+    let job = &fixture("plan_session.jsonl")[0];
+    let mut record: DecisionRecord =
+        serde_json::from_str(text(job, "decision")).expect("a decision record");
+    record.mode = Mode::Judged;
+    record.decision = Decision::Auto;
+    record.judged_decision = Decision::Auto;
+    record.layers.judgement.artefact = Some(number);
+    record
+}
+
+#[test]
+fn an_auto_comment_links_the_assessment_artefact_by_its_number() {
+    let record = judged_auto_record(9);
+    let body = comment(&record, "octo/widgets", &[], &[]);
+    let row = body
+        .lines()
+        .find(|line| line.starts_with("- **Assessment:** "))
+        .expect("an Assessment row");
+    assert_eq!(
+        row,
+        "- **Assessment:** `https://github.com/octo/widgets/issues/181/artifacts/9`, judged by \
+         `claude` with `sonnet`",
+        "{body}"
+    );
+}
+
+#[test]
+fn a_shadow_comment_links_the_assessment_artefact_by_its_number() {
+    let mut record = judged_auto_record(12);
+    record.mode = Mode::Shadow;
+    record.decision = Decision::Human;
+    let body = shadow_comment(&record, "octo/widgets", None, &[]);
+    let row = body
+        .lines()
+        .find(|line| line.starts_with("- **Assess:** "))
+        .expect("an Assess row");
+    assert!(
+        row.ends_with("; artifact `https://github.com/octo/widgets/issues/181/artifacts/12`"),
+        "{row}"
+    );
+}
+
+#[test]
+fn a_not_run_judgement_renders_no_assessment_link() {
+    let record = dangerously_auto_record();
+    let body = comment(&record, REPO, &[], &[]);
+    assert!(!body.contains("/artifacts/"), "{body}");
 }

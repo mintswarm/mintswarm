@@ -135,7 +135,7 @@ PROTECTED = (
 LANDING_TOOL = "mintswarm-landing-decision"
 LANDING_VERSIONS = (5,)
 PLAN_TOOL = "mintswarm-approval-decision"
-PLAN_VERSIONS = (4,)
+PLAN_VERSIONS = (5,)
 STEER = "<!-- mintswarm: steer -->"
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 # The relations that stop an item at its first approval: a person decides them in every mode.
