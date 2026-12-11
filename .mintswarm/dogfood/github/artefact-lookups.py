@@ -11,25 +11,31 @@ directory by default) and reports each line that breaks one of two rules, one
 
 - url-number: the text after `artifacts/` is captured or stripped: a regex
   group or digit class after it (`artifacts/(\\d+)`, `artifacts/\\([0-9]*\\)`,
-  `artifacts/[0-9]+`), a shell `${url##*/artifacts/}` strip, or `split`,
-  `rsplit`, `partition`, `split_once`, `strip_prefix`, `removeprefix` or
-  `capture` with `artifacts/` in its argument.
+  `artifacts/[0-9]+`), a shell `${url##*/artifacts/}` strip, `split`,
+  `rsplit`, `partition`, `split_once`, `strip_prefix`, `removeprefix`,
+  `capture`, `replace`, `replaceAll` or `trim_start_matches` with `artifacts/`
+  in its argument, `index`, `rindex`, `find`, `rfind`, `indexOf` or
+  `lastIndexOf` with `artifacts/` in its argument and followed by `+`, a sed
+  `s<d>...artifacts/<d><d>` substitution by nothing, or an awk
+  `-F...artifacts/` field separator.
 - name-lookup: in a file that lists an issue's artefacts (`/artifacts?`,
   `/artifacts` followed by a quote, a space or the line's end,
   `list_artifacts(` or `artifacts_named(`), a line that compares, selects or
   prefix-matches a name: `.name ==` or `!=`, `select(.name`, `\\(.name)`,
   `.name | test(`, `.name | startswith(`, `["name"] ==`,
   `["name"].startswith(`, `.get("name") ==`, `.get("name", ...).startswith(`,
-  or awk's `$2 ==`.
+  awk's `$2 ==`, or `==` or `!=` with a bare `name` on either side.
 
 Test fixtures are not read: files matching `**/tests/**`, `**/*selftest*`,
 `**/test_*.py`, `**/*_test.*`, `**/*.test.*`, `**/*.spec.*` or
 `**/fixtures/**`, files that are not UTF-8, and in a Rust file the item a
 `#[cfg(test)]` attribute annotates. That skip starts on the attribute's line,
-runs past any further attributes, and ends at the first `;` at bracket depth 0
-or at the `}` that matches the item's first `{`, counting `{}`, `()` and `[]`
-outside strings, raw strings, char literals and comments; a closing bracket
-that leaves the enclosing block ends it too. Scanning resumes on the next line.
+runs past any further attributes, and ends at the first `;` or `,` at bracket
+depth 0 or at the `}` that matches the item's first `{`, counting `{}`, `()`
+and `[]` outside strings, raw strings, char literals and comments; a closing
+bracket that leaves the enclosing block ends it too. Scanning resumes on the
+next line. `<>` are not counted, so a comma inside generics or a where clause
+ends the skip early: that can only over-report, never hide a hit.
 An out-of-line `mod x;` file is read as its own file. A skip still open at the
 end of the file is an error, `path:line: cfg-test item not closed`, never a
 silent skip.
@@ -37,7 +43,9 @@ silent skip.
 The allowlist is keyed by path and rule, as the maintainer ruled on #867: name
 matching only in the publish helper's own code and the `Pipeline state` lookup.
 This script holds the patterns, so it is exempt from both rules;
-crates/runner/src/tool/artefact.rs, the publish helper, from name-lookup; and
+crates/runner/src/tool/artefact.rs, the publish helper, and
+crates/github/src/writes.rs, the publish helper's artefact writes, from
+name-lookup; and
 crates/runner/src/tool/ship.rs from name-lookup on lines naming
 STATE_ARTEFACT, the pipeline state. An entry whose file is listed and which
 suppresses no hit of its own rule is reported as `path: stale allowlist entry:
@@ -46,7 +54,9 @@ rule`; a tree without the file, such as a planted one, has nothing to report.
 Blind spots: a name match over a listing read from stdin or a file (as
 pipeline-state.py find does, by design) is not seen, because the file itself
 lists nothing; nor is a URL split with no `artifacts/` literal in its argument,
-such as `url.rsplit("/", 1)[-1]`.
+such as `url.rsplit("/", 1)[-1]`, or a sed strip that uses the `/` delimiter
+with an escaped `\\/` (as in `s/.*\\/artifacts\\///`), because it holds no
+literal `artifacts/`.
 
 Exits 0 when nothing is found; 1 when a line or a stale entry is reported; 2
 for a usage error, a git failure or an unclosed `#[cfg(test)]` skip. Standard
@@ -65,6 +75,7 @@ ALLOWLIST = (
     (SELF, "url-number", None),
     (SELF, "name-lookup", None),
     ("crates/runner/src/tool/artefact.rs", "name-lookup", None),
+    ("crates/github/src/writes.rs", "name-lookup", None),
     ("crates/runner/src/tool/ship.rs", "name-lookup", "STATE_ARTEFACT"),
 )
 FIXTURE_DIRS = ("tests", "fixtures")
@@ -79,8 +90,15 @@ URL_NUMBER = re.compile(
             # a shell strip of everything up to artifacts/
             r"\$\{[A-Za-z_][A-Za-z0-9_]*#{1,2}[^}]*" + AFTER,
             # a split or capture whose argument holds artifacts/
-            r"\b(?:split|rsplit|partition|rpartition|split_once|rsplit_once|strip_prefix|removeprefix|capture)"
+            r"\b(?:split|rsplit|partition|rpartition|split_once|rsplit_once|strip_prefix|removeprefix|capture"
+            r"|replace|replaceAll|trim_start_matches)"
             r"\s*\([^)]*" + AFTER,
+            # a slice from the index of artifacts/ on
+            r"\b(?:r?index|r?find|indexOf|lastIndexOf)\(\s*[\"'][^\"']*" + AFTER + r"[\"']\s*\)\s*\+",
+            # a sed substitution of everything up to artifacts/ by nothing
+            r"\bsed\b.*\bs([^\w\s])[^\n]*" + AFTER + r"\1\1",
+            # an awk field separator holding artifacts/
+            r"\bawk\b.*-F\s*[\"']?[^\"'\s]*" + AFTER,
         )
     )
 )
@@ -97,6 +115,8 @@ NAME_MATCH = re.compile(
             r"\.get\([\"']name[\"']\)\s*[!=]=",
             r"\.get\([\"']name[\"'][^)]*\)\.startswith\(",
             r"\$2\s*==",
+            r"(?<![\w.])name\s*[!=]=",
+            r"[!=]=\s*name\b",
         )
     )
 )
@@ -125,7 +145,7 @@ def is_fixture(path: str) -> bool:
 
 
 def rust_tokens(text: str) -> list:
-    """The brackets, `;`, `#` and words of Rust source, each with its line, outside strings, raw strings, char
+    """The brackets, `;`, `,`, `#` and words of Rust source, each with its line, outside strings, raw strings, char
     literals and comments."""
     tokens = []
     i, line, n = 0, 1, len(text)
@@ -196,7 +216,7 @@ def rust_tokens(text: str) -> list:
             else:
                 tokens.append((word, line))
                 i = after
-        elif c in "{}()[];#":
+        elif c in "{}()[];#,":
             tokens.append((c, line))
             i += 1
         else:
@@ -237,7 +257,7 @@ def cfg_test_lines(text: str) -> set:
                         continue
                     end = line
                     break
-            elif word == ";" and depth == 0:
+            elif word in (";", ",") and depth == 0:
                 end = line
                 break
             j += 1
