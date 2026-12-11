@@ -10,9 +10,9 @@ mintswarm-server serve --config mintswarm.yaml
 
 `--config` defaults to `mintswarm.yaml` in the current directory; `mintswarm-server serve --help` lists the other options and their defaults. On start, `serve`:
 
-1. loads the settings and refuses a `listen`, `--watch-listen` or `development_runner.listen` address that is not loopback (see below), a `development_runner` project with no code repository, a zero retention bound, and two projects that name one repository, in any role, with an error naming both, then builds the client of GitHub's status page with the `github_status` settings;
-2. loads the webhook secret, as `webhooks` does (see [The webhook secret](#the-webhook-secret));
-3. binds `listen` and `--watch-listen`, and prints `mintswarm-server serve: listening on http://<addr>` and `mintswarm-server serve: serving the watch on http://<addr>` on stderr; with `development_runner` set, it also binds its `listen`, prints `mintswarm-server serve: serving the development RunnerService on http://<addr>` and serves it there (see [The development runner](#the-development-runner)), and without it binds nothing more;
+1. loads the settings and refuses a `development_runner` project with no code repository, a zero retention bound, and two projects that name one repository, in any role, with an error naming both, then builds the client of GitHub's status page with the `github_status` settings;
+2. loads the webhook secret, as `webhooks` does (see [The webhook secret](#the-webhook-secret)), and with `--log` opens the delivery log, as `webhooks` does: in append mode, created if absent, in a directory that must exist;
+3. binds `listen` and `--watch-listen`, and prints `mintswarm-server serve: listening on http://<addr>` and `mintswarm-server serve: serving the watch on http://<addr>` on stderr, and with `--log` `mintswarm-server serve: appending deliveries to <path>`; with `development_runner` set, it also binds its `listen`, prints `mintswarm-server serve: serving the development RunnerService on http://<addr>` and serves it there (see [The development runner](#the-development-runner)), and without it binds nothing more;
 4. starts receiving webhooks on `listen`, and waits for the watch log's tables, trying every second, then ingests, prunes and serves the watch (see [Webhooks and the watch](#webhooks-and-the-watch));
 5. takes the leader lock, a Postgres session advisory lock held on a connection of its own;
 6. applies the database migrations, as `migrate` does;
@@ -27,16 +27,12 @@ The plane's database must be Postgres 16 or later: the assigner reads runner-sup
 
 Only one instance leads at a time. A second `serve` against the same database is a standby: it tries for the lock every second and answers `/readyz` with `503` until the leader's database session ends, then takes over and goes through steps 6 to 8. A standby still takes part in steps 3 and 4: it receives webhooks, and ingests and serves the watch once the leader's migrations have made the watch log's tables. Until they exist, verified deliveries wait in the receiver's queue and watch calls wait for the listener to start serving. While the database cannot be reached, `serve` keeps trying every second instead of exiting. A leader whose lock session ends or stops answering exits 1, so it must run under a supervisor that restarts it, such as compose with a restart policy; it comes back as a standby.
 
-It runs until Ctrl-C (SIGINT) or SIGTERM, standby or leader. It then stops serving HTTP, waiting for the requests in progress for at most twice `--read-timeout`; closes the receiver's queue and drains it into the watch log, for at most twice `--read-timeout` again, after which every delivery still queued is reported on stderr as not stored; stops the watch listener, ending open `Subscribe` streams with `UNAVAILABLE`, within 2 seconds more; releases the lock; with `development_runner` set, stops the development `RunnerService`, ending open `Connect` streams with `UNAVAILABLE` and dropping credential requests still being minted, within 2 seconds more, after which whatever still runs is aborted; and exits 0. A stop therefore takes at most four times `--read-timeout` plus 2 seconds, 42 seconds by default, and 2 seconds more with `development_runner` set. It exits 1 on a settings error, a status-page client that cannot be built, a missing or empty webhook secret, a refused address, watch address or development runner address or project, projects that share a repository, a zero retention bound, a failed migration or reconciliation, a lost lock, a watch log recreated under it, or a watch listener that fails.
+It runs until Ctrl-C (SIGINT) or SIGTERM, standby or leader. It then stops serving HTTP, waiting for the requests in progress for at most twice `--read-timeout`; closes the receiver's queue and drains it into the watch log, for at most twice `--read-timeout` again, after which every delivery still queued is reported on stderr as not stored; with `--log`, stops the delivery log's writer within the same bound, once it has written what it holds, and a writer still writing then is reported as `{"at":"…","delivery_log":"writer_timeout"}`, fails the stop and gets 1 second more before the process exits; stops the watch listener, ending open `Subscribe` streams with `UNAVAILABLE`, within 2 seconds more; releases the lock; with `development_runner` set, stops the development `RunnerService`, ending open `Connect` streams with `UNAVAILABLE` and dropping credential requests still being minted, within 2 seconds more, after which whatever still runs is aborted; and exits 0. A stop therefore takes at most four times `--read-timeout` plus 2 seconds, 42 seconds by default, and 2 seconds more with `development_runner` set. It exits 1 on a settings error, a status-page client that cannot be built, a missing or empty webhook secret, a development runner project that is unknown or has no code repository, a delivery log that cannot be opened, a log writer that ends or does not drain in time, projects that share a repository, a zero retention bound, a failed migration or reconciliation, a lost lock, a watch log recreated under it, or a watch listener that fails.
 
 ### Health
 
 - `GET /healthz` answers `200` while the process runs.
 - `GET /readyz` answers `200` when this instance holds the leader lock, the database answers and every migration is applied. Otherwise it answers `503` with a one-line body naming the failing checks, such as `not ready: leader, migrations`. The database and migration checks run every 2 seconds in the background, each bounded by 2 seconds, so the answer is at most a few seconds old and a hung database never holds a request.
-
-### Listening only on loopback
-
-No auth provider exists yet, so nothing could check who calls the plane. `serve` therefore refuses a `listen` address that is not loopback, such as `0.0.0.0:8080`, with `no auth provider is configured, so serve listens only on a loopback address`, and exits 1 before connecting to anything. It refuses a `--watch-listen` address that is not loopback the same way, with a message naming loopback, and there is no override. A `development_runner.listen` address that is not loopback is refused the same way, with an error naming the address, and there is no override either.
 
 ### The development runner
 
@@ -44,7 +40,7 @@ No auth provider exists yet, so nothing could check who calls the plane. `serve`
 
 - **Its project.** `Register` and `HelloAccepted` carry the project's code repositories, each with its remote `https://<git>/<owner/name>.git`, on the git host `github.git` (`github.com` by default), and its work branch, and its memory store's remote and branch. A project with no code repository is refused at start, with an error naming it.
 - **Credentials.** A credential request for the memory store is answered with a bee installation token from the memory store's installation, for the store's repository only and narrowed to the request's intention; a request for a code repository is answered the same way, from that repository's installation and for that repository only. The bee's App config is the one `token` uses as the bee (`MSW_APP_CONFIG`, or else `~/.config/mintswarm/bee-app.json`), with its key in the key store it names. When its token client cannot be set up, one JSON line says why, such as `{"at":"…","development_runner":"tokens_unavailable","error":"…"}`, `serve` keeps running, and every credential request is refused with `UNAVAILABLE`.
-- **Exposure.** Any local process that reaches the address can mint tokens for the project's code repositories and its memory store, `contents: write` and `pull_requests: write` among them, so it is for a development machine only.
+- **Exposure.** Nothing checks who calls the address: anything that reaches it can mint tokens for the project's code repositories and its memory store, `contents: write` and `pull_requests: write` among them. It is for a development machine only, so publish it on `127.0.0.1` only.
 
 ### Webhooks and the watch
 
@@ -57,6 +53,7 @@ No auth provider exists yet, so nothing could check who calls the plane. `serve`
   - **The keeper's config.** It is the file `MSW_KEEPER_CONFIG` names, or else `~/.config/mintswarm/keeper-app.json`, with its key in the key store it names. A config that is missing or has no usable slug (empty, or other than ASCII letters, digits and `-`), or that is the bee's, by path (`MSW_APP_CONFIG` or `~/.config/mintswarm/bee-app.json`), by slug, or by the bee's app id or client id, is refused.
   - **Retries.** A rate limit, a transport error, a token request whose retries ran out or a 5xx answer to it is retried after the larger of the host's `retry_after` and 30 seconds; any other error, such as a missing or invalid config, after 10 minutes. Each change of error class is one JSON line on stderr, such as `{"at":"…","project":"mintswarm","trust":"failing","class":"config_missing","error":"…"}`, and a success one `loaded` line with the number of trusted authors.
   - **The SELF-only fallback.** Until a project's read succeeds, its events are classed as if it had no trusted author, and the other projects' events are classed and ingested as usual. A project with no code repository has no read: one `failing` line of class `no_repository` is written, and it stays SELF-only. When the keeper's config is refused or cannot be loaded, or the key store or token client cannot be set up, one `unavailable` line is written and every project stays SELF-only; `serve` keeps running.
+- **The delivery log.** With `--log <path>`, each delivery `serve` accepts is also appended to that file, beside ingest, one line per delivery in the form of [The log](#the-log), as `webhooks` writes it; without it, nothing is written. A delivery is answered `202` only once both the ingest queue and the log's queue have taken it, and when either is full it gets `429` and neither gains it. So while the store cannot keep up, such as while the database is down or the leader's migrations have not run, `serve` answers `429` after `--max-queued` deliveries and the log stops taking deliveries with it. A log write that fails is reported on stderr as for `webhooks` (see [Receiving webhooks](#receiving-webhooks)), and a log writer that ends, such as by panicking, stops `serve` with exit 1.
 - **The watch listener.** `--watch-listen` serves the watch service, `mintswarm.watch.v1.WatchService`, as gRPC over cleartext HTTP/2, with HTTP/2 keepalive pings every 20 seconds and a 20-second timeout. gRPC is not served on `listen`.
 - **Pruning.** The log is pruned to `--retention-age` and `--retention-events` at start and every 10 minutes. Both bounds must be positive, and there is no unlimited form.
 - **Store reports.** A failed prune, the head reads starting to fail or recovering, and the watch log not opening yet are each one JSON line on stderr, such as `{"at":"…","watch_log":"waiting_to_open","error":"…"}`. A watch log recreated under a running `serve` ends it with exit 1, so its supervisor restarts it on the new store.
@@ -125,7 +122,7 @@ github_status:                  # optional: how the plane polls GitHub's status 
 queue:                          # optional: the job queue's settings
   assignment_timeout: 120       # optional: whole seconds a runner has to claim an assigned job before it may move, from 1 to 86400 (one day), 120 by default
 development_runner:             # optional, absent by default: serve the relaxed development RunnerService
-  listen: 127.0.0.1:7443        # required: its address and port, loopback only
+  listen: 127.0.0.1:7443        # required: its address and port
   project_id: mintswarm         # required: one of projects, with at least one code repository
 github:                         # optional: where the plane reaches GitHub, each key GitHub's own value by default
   api: https://api.github.com   # optional: the REST base, an absolute http or https URL, any trailing / trimmed
@@ -148,6 +145,75 @@ These variables override keys of the file, and a key given only by its variable 
 | `MINTSWARM_DATABASE_PASSWORD` | `database.password` |
 
 Each also has a `_FILE` form, such as `MINTSWARM_DATABASE_PASSWORD_FILE`, that names a file holding the value, for secrets mounted as files. One trailing newline is removed from the file's text. Setting both forms of one variable, an empty value, or a file that cannot be read or is empty is an error that names the variable. The database URL and password are never printed, in errors either.
+
+### Running it with compose
+
+The root `compose.yaml` runs `serve` as the service `serve`, against the compose `postgres`, and an ngrok agent forwarding the reserved domain to it as the service `ngrok`. Both restart unless stopped, so they come back after a crash, a lost leader lock, a Docker restart or the machine waking. Docker with Compose v2.24 or later and BuildKit is needed.
+
+- **The command.** `serve` runs with `--config /home/msw/.config/mintswarm/serve.yaml`, `--watch-listen 0.0.0.0:8788`, `--log /var/log/mintswarm/webhooks.jsonl`, `--secret-env MSW_KEEPER_WEBHOOK_SECRET` and the keeper's and the bee's bot logins as `--self-login`. Compose sets `listen` and the database through `MINTSWARM_LISTEN=0.0.0.0:8787` and `MINTSWARM_DATABASE_URL`, which names the compose `postgres`.
+- **Ports.** The watch, `8788`, and the development runner, `7443`, are published on the host's `127.0.0.1` only, since nothing checks who calls them. `listen`, `8787`, is not published: only ngrok reaches it. Through the tunnel, `/healthz` and `/readyz` are reachable along with the webhook paths; they tell only whether `serve` is live and ready.
+- **The delivery log.** It is `build/webhooks/webhooks.jsonl` on the host, mounted into the container (see [Webhooks and the watch](#webhooks-and-the-watch)).
+
+It reads these on the host at run time; none is copied into the repository or an image:
+
+- `~/.config/mintswarm/compose/`, mounted read-only as the container's `~/.config/mintswarm`: the settings, the App configs and the App keys (see below).
+- `~/.config/mintswarm/webhook-secret`, read as an env file: its line `MSW_KEEPER_WEBHOOK_SECRET=<value>` sets the variable `serve` reads with `--secret-env MSW_KEEPER_WEBHOOK_SECRET`. As with any environment variable, anyone who can run `docker inspect` on the machine can see it.
+- `~/.config/mintswarm/ngrok-domain`: the reserved domain, mounted into the ngrok container.
+- ngrok's own `ngrok.yml`, which holds the auth token, mounted read-only into the ngrok container. Its default path is the macOS one, `~/Library/Application Support/ngrok/ngrok.yml`; elsewhere set `NGROK_CONFIG` to its path, such as `~/.config/ngrok/ngrok.yml` on Linux.
+
+Set `~/.config/mintswarm/compose/` up once:
+
+- `keeper-app.json` and `bee-app.json`: copies of the keeper's and the bee's App configs that name the `file` key store, such as `jq '.key_store = "file"' ~/.config/mintswarm/keeper-app.json > ~/.config/mintswarm/compose/keeper-app.json`. Compose sets neither `MSW_KEEPER_CONFIG` nor `MSW_APP_CONFIG`, so `serve` reads them at their default paths: the keeper's for the trust read, the bee's for the development runner.
+- `keys/<keychain_service>@<client_id>`: each App's private key, PEM, named by its App config's `keychain_service` and `client_id`, written with `.mintswarm/dogfood/github/key-store.sh get <keychain_service> <client_id> > keys/<keychain_service>@<client_id>`.
+- `serve.yaml`, the settings, with no `listen` or `database`, which compose sets:
+
+  ```yaml
+  # listen and database come from compose: MINTSWARM_LISTEN and MINTSWARM_DATABASE_URL.
+  projects:
+    - project_id: acme
+      installations:
+        - { installation_id: 11111111, account: acme, role: bee }
+        - { installation_id: 22222222, account: acme, role: keeper }
+      repositories:
+        - { repo_key: acme--widgets, repo: acme/widgets, work_branch: main, installation_id: 11111111 }
+      trackers:
+        - { tracker_key: acme--widgets, repo: acme/widgets, mapping: default }
+      locations:
+        definitions: { repo: acme/widgets, ref: main, path: .mintswarm }
+        settings:    { repo: acme/widgets, ref: mintswarm-settings, path: '' }
+      memories: { backend: github-branch, repo: acme/widgets, branch: mintswarm-memories, installation_id: 11111111 }
+      decision_tracker: acme--widgets
+  development_runner:
+    listen: 0.0.0.0:7443
+    project_id: acme
+  ```
+
+The `file` key store refuses a key unless `keys/` and the key are owned by the uid `serve` runs as and have no group or other permission bits (`700` and `600`); otherwise `serve` keeps running and receiving, but reports `"trust":"unavailable"` and `"development_runner":"tokens_unavailable"`. `serve` runs as uid and gid 1000 unless `MSW_UID` and `MSW_GID` say otherwise. On Docker Desktop for macOS the bind mount was seen to show the files as uid 1000 with their `600` and `700` kept. On other hosts, set `MSW_UID` and `MSW_GID` to the files' owner, or `chown` them to 1000. Check what the container sees with:
+
+```sh
+docker compose run --rm --no-deps --entrypoint stat serve -c '%u %a %n' \
+  /home/msw/.config/mintswarm/keys /home/msw/.config/mintswarm/keys/*
+```
+
+On a Linux host, `build/webhooks` must also be writable by that uid, and `ngrok.yml` readable by uid 1000, which the ngrok agent runs as.
+
+Only one agent can hold the reserved domain, and only one receiver should write the log, so first stop any receiver or ngrok agent already running for it, such as an earlier `webhooks` service; `--remove-orphans` removes that service's container. Then, from the repository root:
+
+```sh
+mkdir -p build/webhooks
+docker compose up -d --build --remove-orphans serve ngrok
+```
+
+After the first start, `docker compose logs serve` shows a `"trust":"loaded"` line for each project, and no `"trust":"unavailable"` or `tokens_unavailable` line. Tail the delivery log, or the services' own output, with:
+
+```sh
+tail -n 0 -F build/webhooks/webhooks.jsonl
+docker compose logs -f serve ngrok
+```
+
+`docker compose logs ngrok` shows the tunnel online with the domain's forwarding address.
+
+Stop them with `docker compose stop serve ngrok`. It sends SIGTERM, so `serve` stops as described above, draining its queues into the store and the log; a stop takes at most four times `--read-timeout` plus 4 seconds, 44 seconds by default, and `compose.yaml` gives it 60 seconds before a SIGKILL. To start a new log, move the file and run `docker compose restart serve`.
 
 ## Applying the migrations
 
@@ -578,36 +644,6 @@ The secret is never logged. Either form works; the key store is safer, since an 
 
 One trailing newline is removed from the value; an empty value is refused. Generate a secret with, for example, `openssl rand -hex 32`.
 
-### Running it with compose
-
-The root `compose.yaml` runs the receiver as the service `webhooks` and an ngrok agent forwarding the reserved domain to it as the service `ngrok`. Both restart unless stopped, so they come back after a crash, a Docker restart or the machine waking. The receiver publishes no port; only ngrok reaches it. Docker with Compose v2.24 or later and BuildKit is needed.
-
-It reads three files on the host at run time; none is copied into the repository or an image:
-
-- `~/.config/mintswarm/webhook-secret`, read as an env file: its line `MSW_KEEPER_WEBHOOK_SECRET=<value>` sets the variable the receiver reads with `--secret-env MSW_KEEPER_WEBHOOK_SECRET`. As with any environment variable, anyone who can run `docker inspect` on the machine can see it.
-- `~/.config/mintswarm/ngrok-domain`: the reserved domain, mounted into the ngrok container.
-- ngrok's own `ngrok.yml`, which holds the auth token, mounted read-only into the ngrok container. Its default path is the macOS one, `~/Library/Application Support/ngrok/ngrok.yml`; elsewhere set `NGROK_CONFIG` to its path, such as `~/.config/ngrok/ngrok.yml` on Linux.
-
-Both the receiver and the ngrok agent run as uid 1000. Docker Desktop on macOS maps ownership; on a Linux host, `build/webhooks` must be writable and `ngrok.yml` readable by that uid.
-
-Only one agent can hold the reserved domain, so first stop any receiver or ngrok agent already running for it. Then, from the repository root:
-
-```sh
-mkdir -p build/webhooks
-docker compose up -d --build webhooks ngrok
-```
-
-The delivery log is `build/webhooks/webhooks.jsonl` on the host, mounted into the receiver. Tail it, or the services' own output, with:
-
-```sh
-tail -n 0 -F build/webhooks/webhooks.jsonl
-docker compose logs -f webhooks ngrok
-```
-
-`docker compose logs ngrok` shows the tunnel online with the domain's forwarding address.
-
-Stop them with `docker compose stop webhooks ngrok`. It sends SIGTERM, so the receiver stops as described above and drains its queue; `compose.yaml` gives it 30 seconds before a SIGKILL, more than twice `--read-timeout`. To start a new log, move the file and run `docker compose restart webhooks`.
-
 ## Forwarding to a local receiver
 
 GitHub must reach the receiver over HTTPS. Use one of these forwarders.
@@ -626,7 +662,7 @@ GitHub must reach the receiver over HTTPS. Use one of these forwarders.
   ngrok http 127.0.0.1:8787
   ```
 
-  The webhook URL is the `https://…` forwarding address it prints, followed by `/github/webhook/keeper`. Without a reserved domain the address changes on every start, and the App's webhook URL must be updated. With a reserved domain, compose runs the agent and the receiver together; see [Running it with compose](#running-it-with-compose).
+  The webhook URL is the `https://…` forwarding address it prints, followed by `/github/webhook/keeper`. Without a reserved domain the address changes on every start, and the App's webhook URL must be updated. With a reserved domain, compose runs the agent and serve together; see [Running it with compose](#running-it-with-compose).
 
 ## Setting up the GitHub App
 
