@@ -19,7 +19,7 @@
 //! response and a blank verification criterion. The glossary changes of an analysis, a design
 //! and a plan read the same way in both, their entries inlined from the `GlossaryEntry` message;
 //! the schema and the domain both refuse a line break in an entry's `refs` or `symbols`, which the
-//! glossary schema's `Entry` allows, and each of the five kinds that embed the changes flips there.
+//! glossary schema's `Entry` allows, and each of the six kinds that embed the changes flips there.
 //! The domain alone refuses the key absent or `null` on a reply that is not failed, a line break
 //! in a `definition`, and a carriage return in a `term`, an alias or a `remove` item, which the
 //! `line` rule allows, since a stage result's values never span lines. A merge
@@ -32,15 +32,16 @@
 //! not failed, a `clean` verdict with points, a `decline` verdict without one, and a blank or
 //! repeated point id.
 //!
-//! The data-only `plan_data`, `analysis_data` and `decomposition_data` kinds are evidence over the
-//! very `PlanData`, `AnalysisData` and `DecompositionData` messages of the `plan`, `analysis` and
-//! `decomposition` kinds, the one message of each shape, with the fields #886, #885 and #865 name,
+//! The data-only `plan_data`, `analysis_data`, `decomposition_data` and `design_data` kinds are
+//! evidence over the very `PlanData`, `AnalysisData`, `DecompositionData` and `DesignData` messages
+//! of the `plan`, `analysis`, `decomposition` and `design` kinds, the one message of each shape,
+//! the first three with the fields #886, #885 and #865 name,
 //! the default single-line string rule throughout, apart from the glossary changes, which follow
 //! the `GlossaryEntry` and `GlossaryChanges` rules, and `present` on `children` alone. Each
 //! data-only schema's properties and required keys are its header schema's without the header
 //! keys, and the schema and `read_data` accept the same samples and refuse the same mutations; the
 //! domain alone refuses, as for a reply that is not failed, a missing `split`, `size`,
-//! `short_title`, `footprint` or `glossary`, a bad size name or reason count, a bad short title
+//! `short_title`, `footprint` or `glossary`, a design's `glossary` among them, a bad size name or reason count, a bad short title
 //! and a bad footprint path.
 
 #![cfg(test)]
@@ -1523,7 +1524,11 @@ fn glossary_embedders() -> Vec<(ArtefactKind, Value, Value)> {
         .into_iter()
         .map(|(kind, schema)| (kind, with_changes(kind), schema))
         .collect();
-    for kind in [ArtefactKind::AnalysisData, ArtefactKind::PlanData] {
+    for kind in [
+        ArtefactKind::AnalysisData,
+        ArtefactKind::PlanData,
+        ArtefactKind::DesignData,
+    ] {
         let mut sample = prose_data_sample(kind);
         sample["glossary"] = changes.clone();
         embedders.push((kind, sample, data_schema(kind)));
@@ -1560,7 +1565,7 @@ fn each_glossary_embedder_holds_the_glossary_changes_schema() {
     let embedders = glossary_embedders();
     assert_eq!(
         embedders.len(),
-        5,
+        6,
         "analysis, design, plan and their data kinds"
     );
     for (kind, _, schema) in embedders {
@@ -1579,7 +1584,7 @@ fn the_glossary_refs_and_symbols_line_break_flips() {
     let embedders = glossary_embedders();
     assert_eq!(
         embedders.len(),
-        5,
+        6,
         "analysis, design, plan and their data kinds"
     );
     for (kind, sample, schema) in embedders {
@@ -1862,7 +1867,7 @@ fn only_the_domain_refuses_the_external_triage_divergences() {
 
 /// The data-only kinds of the prose kinds, each with the header kind whose data it is and the
 /// data message both name.
-const PROSE_DATA: [(ArtefactKind, ArtefactKind, &str); 3] = [
+const PROSE_DATA: [(ArtefactKind, ArtefactKind, &str); 4] = [
     (
         ArtefactKind::PlanData,
         ArtefactKind::Plan,
@@ -1877,6 +1882,11 @@ const PROSE_DATA: [(ArtefactKind, ArtefactKind, &str); 3] = [
         ArtefactKind::DecompositionData,
         ArtefactKind::Decomposition,
         "mintswarm.runner.v1.DecompositionData",
+    ),
+    (
+        ArtefactKind::DesignData,
+        ArtefactKind::Design,
+        "mintswarm.runner.v1.DesignData",
     ),
 ];
 
@@ -2046,6 +2056,7 @@ fn prose_data_sample(kind: ArtefactKind) -> Value {
     let data = match kind {
         ArtefactKind::PlanData => PLAN.to_owned(),
         ArtefactKind::AnalysisData => ANALYSIS.to_owned(),
+        ArtefactKind::DesignData => DESIGN.to_owned(),
         ArtefactKind::DecompositionData => "children:\n\
                \x20 - { key: a, kind: implementation, title: \"A child\", components: [domain], \
                depends_on: [], external_waits: [859], existing: 7 }\n\
@@ -2193,7 +2204,7 @@ fn both_readers_refuse_the_prose_data_mutations() {
 /// proto3 `optional` field, reads the size value as a string, and cannot count the size reasons,
 /// check a short title's words or check a path; `read_data` alone refuses each of these, with the
 /// contract of a reply that is not failed.
-const PROSE_DIVERGENCES: [ProseMutation; 14] = [
+const PROSE_DIVERGENCES: [ProseMutation; 15] = [
     (ArtefactKind::PlanData, "no footprint", |value| {
         value
             .as_object_mut()
@@ -2245,6 +2256,9 @@ const PROSE_DIVERGENCES: [ProseMutation; 14] = [
     ),
     (ArtefactKind::AnalysisData, "a blank size reason", |value| {
         value["size"]["reasons"] = serde_json::json!(["a", " "]);
+    }),
+    (ArtefactKind::DesignData, "no glossary", |value| {
+        value.as_object_mut().expect("a mapping").remove("glossary");
     }),
 ];
 

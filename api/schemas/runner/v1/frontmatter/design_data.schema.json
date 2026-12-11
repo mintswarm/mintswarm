@@ -1,0 +1,135 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "glossary": {
+      "additionalProperties": false,
+      "properties": {
+        "remove": {
+          "items": {
+            "pattern": "^[^\\n]+$",
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "terms": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "aliases": {
+                "items": {
+                  "pattern": "^[^\\n]+$",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "definition": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "domain",
+                  "project"
+                ],
+                "type": "string"
+              },
+              "not": {
+                "items": {
+                  "pattern": "^[^\\n]+$",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "refs": {
+                "items": {
+                  "pattern": "^[^\r\n]*$",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "replaces": {
+                "items": {
+                  "pattern": "^[^\\n]+$",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "see": {
+                "items": {
+                  "pattern": "^[^\\n]+$",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "symbols": {
+                "items": {
+                  "pattern": "^[^\r\n]*$",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "term": {
+                "pattern": "^[^\\n]+$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "definition",
+              "kind",
+              "term"
+            ],
+            "type": "object"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "related": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "evidence": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "item": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "relation": {
+            "enum": [
+              "duplicate",
+              "overlaps",
+              "depends_on",
+              "blocks",
+              "contradicts",
+              "supersedes"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "evidence",
+          "item",
+          "relation"
+        ],
+        "type": "object"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    }
+  },
+  "type": "object"
+}

@@ -61,8 +61,8 @@
 # runner-at-base.sh run from the repository root of a copied tree for the
 # mint and the tool, README.md's requirement that every
 # artefact goes through it, and a scoped check that no publish call in the
-# skills or this directory, no jq artefact selector (but new-job.sh's pipeline
-# state) and no runner source outside tests names an artefact by a retired
+# skills or this directory, no jq artefact selector and no runner source
+# outside tests names an artefact by a retired
 # literal or writes one outside tool/artefact.rs (skipped without crates/runner
 # or .claude/skills). Secrets and the
 # manifest code must appear in no recorded argv, nothing may be left in TMPDIR, each create
@@ -88,7 +88,7 @@
 # keys; root and append --issue, which read the tracker, stay faked. The other
 # cases run as without MSW_IMPL.
 #
-# reclassify.py split and msw-state.py short-title read and set read the
+# msw-state.py short-title read and set, through reclassify.py, read the
 # analysis frontmatter through mintswarm-runner tool frontmatter show. They get
 # MSW_RUST_BIN, when it names an executable file, per call as the frontmatter
 # runner, kept apart from the fake fact runner; the analyses in their cases hold
@@ -106,7 +106,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-frontmatter_runner=""   # the mintswarm-runner reclassify.py and msw-state.py read frontmatter with, when given
+frontmatter_runner=""   # the mintswarm-runner msw-state.py reads frontmatter with (through reclassify.py), when given
 if [ -n "${MSW_RUST_BIN:-}" ] && [ -f "$MSW_RUST_BIN" ] && [ -x "$MSW_RUST_BIN" ]; then
   frontmatter_runner="$(cd "$(dirname "$MSW_RUST_BIN")" && pwd)/$(basename "$MSW_RUST_BIN")"
 fi
@@ -3346,144 +3346,9 @@ check "reclassify.py compiles" \
   python3 -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' \
   "$C" "$sandbox/reclassify.pyc"
 rc() { MSW_RUST_BIN="$frontmatter_runner" python3 -I "$C" "$@"; }
-writes() { jq -c 'select(.cmd == "gh") | .argv | select(index("PATCH") or index("POST"))' "$argv_log" | wc -l | tr -d ' '; }
-issue_type() { jq -r --arg n "$1" '.[$n].type // "null"' "$MSW_STUB_STATE/issues.json"; }
-comments() { jq -r --arg n "$1" '.[$n].comments // [] | length' "$MSW_STUB_STATE/issues.json"; }
-comment_body() { jq -r --arg n "$1" '.[$n].comments[0].body' "$MSW_STUB_STATE/issues.json"; }
-if [ -n "$frontmatter_runner" ]; then
-  analysis() {  # analysis FILE SPLIT [STATUS]: an analysis whose frontmatter's split is SPLIT, a YAML flow mapping, with no data section in the prose
-    printf -- '---\nstatus: %s\nartefact: analysis\nreason: ""\nsplit: %s\nsize: {value: M, reasons: [One reason.]}\nshort_title: Split change\nglossary: {terms: [], remove: []}\n---\n# Analysis: x\n\n## Components\n\nagents, docs\n\n## Approaches\n\n```json\n{"not": "this"}\n```\n' \
-      "${3:-complete}" "$2" > "$1"
-  }
-  URL=https://github.com/mintswarm/mintswarm/issues/21#artifact-1
-  FINDING="It spans agents and docs."
-  analysis "$sandbox/split.md" '{proposed: true, reason: components, components: [agents, docs], finding: "It spans agents and docs."}'
-  analysis "$sandbox/nosplit.md" '{proposed: false, reason: none, components: [agents], finding: ""}'
-  analysis "$sandbox/refused.md" '{proposed: true, reason: none, components: [agents], finding: "A finding."}'
-  printf -- '---\nstatus: failed\nartefact: analysis\nreason: An input is missing.\n---\n# Analysis: x\n' > "$sandbox/missing.md"
-  printf -- '---\nstatus: complete\nartefact: design\nreason: ""\nglossary: {terms: [], remove: []}\n---\n# Design: x\n' > "$sandbox/design.md"
-  cat > "$sandbox/prose.md" <<'MD'
-# Analysis: x
-
-## Split
-
-```json
-{"split": {"proposed": true, "reason": "components", "components": ["agents"], "finding": "In the prose."}}
-```
-MD
-  analysis "$sandbox/decoy.md" '{proposed: false, reason: none, components: [agents], finding: ""}'
-  cat >> "$sandbox/decoy.md" <<'MD'
-
-## Split
-
-```json
-{"split": {"proposed": true, "reason": "other", "components": [], "finding": "decoy"}}
-```
-MD
-  epic_base="$(commit_config 'tracker: {kinds: {design: {issue_type: Design}, plan: {issue_type: Epic}, implementation: {issue_type: Task}}}')"
-
-  seed 21 '{"assignees": [], "events": [], "type": "Task"}'
-  before="$(writes)"
-  out="$(rc split 21 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" 2>/dev/null)" || out="(failed)"
-  check "split re-classifies a Task and prints kind, state, comment and package" eq "$out" "kind: plan
-state: Decomposing (re-classified as plan)
-comment: https://github.com/mintswarm/mintswarm/issues/21#issuecomment-100
-package: Re-classified from Task to Plan: $FINDING (https://github.com/mintswarm/mintswarm/issues/21#issuecomment-100)"
-  check "split PATCHes the issue through bot-gh.sh" \
-    gh_argv_seen '["api","--method","PATCH","repos/{owner}/{repo}/issues/21","--input","-"]'
-  check "split sends the plan type on stdin" present '{"type": "Plan"}' "$MSW_STUB_STATE/stdin-gh.log"
-  check "issue 21 is now a Plan" eq "$(issue_type 21)" "Plan"
-  check "split posts one comment and makes two writes in all" eq "$(comments 21) $(( $(writes) - before ))" "1 2"
-  check "the comment holds the marker" present "<!-- mintswarm: reclassified -->" <(comment_body 21)
-  check "the comment names the old and new types" present 'from `Task` to `Plan`' <(comment_body 21)
-  check "the comment holds the finding" present "$FINDING" <(comment_body 21)
-  check "the comment holds the analysis URL" present "$URL" <(comment_body 21)
-  check "the comment names the components" present '`agents`, `docs`' <(comment_body 21)
-
-  before="$(writes)"
-  out="$(rc split 21 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" 2>/dev/null)" || out="(failed)"
-  check "a re-run on the Plan issue prints the four lines with the existing comment's URL" eq "$out" "kind: plan
-state: Decomposing (re-classified as plan)
-comment: https://github.com/mintswarm/mintswarm/issues/21#issuecomment-100
-package: Re-classified from Task to Plan: $FINDING (https://github.com/mintswarm/mintswarm/issues/21#issuecomment-100)"
-  check "and sends no PATCH and no second comment" eq "$(( $(writes) - before )) $(comments 21)" "0 1"
-  check "it lists the issue's comments, all pages" \
-    gh_argv_seen '["api","--paginate","--slurp","repos/{owner}/{repo}/issues/21/comments"]'
-
-  seed 27 '{"assignees": [], "events": [], "type": "Task", "comment_failures": 1}'
-  comment_fails() {  # exit 1 when the comment POST fails, after the type has changed
-    local rc=0
-    rc split 27 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" >"$sandbox/rc.out" 2>&1 || rc=$?
-    cat "$sandbox/rc.out"
-    eq "$rc" 1
-  }
-  check "a failed comment POST fails split with 1" comment_fails
-  check "and leaves the issue a Plan with no comment" eq "$(issue_type 27) $(comments 27)" "Plan 0"
-  before="$(writes)"
-  out="$(rc split 27 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" 2>/dev/null)" || out="(failed)"
-  check "a re-run posts the missing comment and prints all four lines" eq "$out" "kind: plan
-state: Decomposing (re-classified as plan)
-comment: https://github.com/mintswarm/mintswarm/issues/27#issuecomment-100
-package: Re-classified from Task to Plan: $FINDING (https://github.com/mintswarm/mintswarm/issues/27#issuecomment-100)"
-  check "with exactly one comment, one write and no PATCH" eq "$(comments 27) $(( $(writes) - before ))" "1 1"
-  check "the late comment holds the marker and names Task to Plan" \
-    present 'from `Task` to `Plan`' <(comment_body 27)
-  check "and the marker" present "<!-- mintswarm: reclassified -->" <(comment_body 27)
-  before="$(writes)"
-  out="$(rc split 27 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" 2>/dev/null)" || out="(failed)"
-  check "a further re-run writes nothing and reuses the comment" \
-    eq "$(comments 27) $(( $(writes) - before )) $(sed -n 3p <<<"$out")" \
-    "1 0 comment: https://github.com/mintswarm/mintswarm/issues/27#issuecomment-100"
-
-  seed 22 '{"assignees": [], "events": [], "type": "Task"}'
-  before="$(writes)"
-  out="$(rc split 22 --analysis "$sandbox/nosplit.md" --analysis-url "$URL" --base "$real_base" 2>/dev/null)" || out="(failed)"
-  check "no proposed split prints kind: implementation" eq "$out" "kind: implementation"
-  check "and writes nothing" eq "$(( $(writes) - before ))" "0"
-  check "issue 22 stays a Task" eq "$(issue_type 22)" "Task"
-
-  out="$(rc split 22 --analysis "$sandbox/decoy.md" --analysis-url "$URL" --base "$real_base" 2>&1)" || out="(failed) $out"
-  check "a ## Split section in the prose is ignored" eq "$out" "kind: implementation"
-  check "a prose ## Split without frontmatter exits 2" exits_2 rc split 22 --analysis "$sandbox/prose.md" --analysis-url "$URL" --base "$real_base"
-  check "a failed analysis without split exits 2" exits_2 rc split 22 --analysis "$sandbox/missing.md" --analysis-url "$URL" --base "$real_base"
-  check "a split the frontmatter reader refuses exits 2" exits_2 rc split 22 --analysis "$sandbox/refused.md" --analysis-url "$URL" --base "$real_base"
-  check "a design's frontmatter exits 2" exits_2 rc split 22 --analysis "$sandbox/design.md" --analysis-url "$URL" --base "$real_base"
-  check "an unreadable analysis exits 2" exits_2 rc split 22 --analysis "$sandbox/absent.md" --analysis-url "$URL" --base "$real_base"
-  check "an analysis URL not on github.com exits 2" \
-    exits_2 rc split 22 --analysis "$sandbox/split.md" --analysis-url https://example.com/a --base "$real_base"
-  seed 23 '{"assignees": [], "events": [], "type": "Design"}'
-  before="$(writes)"
-  check "a Design issue with a proposed split exits 2" \
-    exits_2 rc split 23 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base"
-  check "and nothing is written for any of them" eq "$(( $(writes) - before )) $(issue_type 22) $(issue_type 23)" "0 Task Design"
-
-  seed 24 '{"assignees": [], "events": [], "type": "Task", "untypeable": true}'
-  split_untypeable() {  # exit 1 when GitHub does not take the type, with no comment
-    local rc=0
-    rc split 24 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" >"$sandbox/rc.out" 2>&1 || rc=$?
-    cat "$sandbox/rc.out"
-    eq "$rc" 1 && grep -qF "did not set #24's type to Plan" "$sandbox/rc.out"
-  }
-  check "an issue GitHub does not re-type fails split with 1" split_untypeable
-  check "and gets no comment" eq "$(comments 24)" "0"
-
-  seed 25 '{"assignees": [], "events": [], "type": "Task"}'
-  before="$(writes)"
-  out="$(rc split 25 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" --dry-run 2>/dev/null)" || out="(failed)"
-  check "split --dry-run prints kind, state and package" eq "$out" "kind: plan
-state: Decomposing (re-classified as plan)
-package: Re-classified from Task to Plan: $FINDING"
-  check "and writes nothing" eq "$(( $(writes) - before )) $(issue_type 25) $(comments 25)" "0 Task 0"
-
-  seed 26 '{"assignees": [], "events": [], "type": "Task"}'
-  rc split 26 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$epic_base" >/dev/null 2>&1 || true
-  check "the plan type comes from the config at the base and goes into the PATCH body" \
-    present '{"type": "Epic"}' "$MSW_STUB_STATE/stdin-gh.log"
-  check "and into the comment" present 'from `Task` to `Epic`' <(comment_body 26)
-  check "issue 26 is now an Epic" eq "$(issue_type 26)" "Epic"
-else
-  skip "reclassify.py split: no frontmatter runner (MSW_RUST_BIN)"
-fi
+check "reclassify.py runs no subcommand: split exits 2" \
+  exits_2 rc split 21 --analysis "$sandbox/split.md" --analysis-artefact 1 --base "$real_base"
+check "reclassify.py runs no subcommand: check-parent exits 2" exits_2 rc check-parent 31 --base "$real_base"
 
 # --- the fact seam ------------------------------------------------------------
 
@@ -5449,9 +5314,6 @@ selectors_compare_no_literal() {  # (b): no jq artefact selector compares a name
   for f in "$repo_top"/.claude/skills/*/*.sh "$here"/*.sh; do
     [ -f "$f" ] && [ "$f" != "$here/selftest.sh" ] || continue
     found="$(grep -nE '\.name (==|!=) *\\?"|\.name \| test\( *\\?"' "$f" || true)"
-    if [ "$f" = "$repo_top/.claude/skills/msw-new-job/new-job.sh" ]; then
-      found="$(printf '%s\n' "$found" | grep -vF ".name != \"$(printf '%s' "${retired[1]}")\"" || true)"
-    fi
     if [ -n "$found" ]; then printf '%s\n      in %s\n' "$found" "$f"; hits=1; fi
   done
   [ "$hits" = 0 ]
@@ -5473,12 +5335,173 @@ runner_writes_artefacts_once() {  # (c): crates/runner/src, outside tests
 }
 if [ -d "$repo_top/crates/runner/src" ] && [ -d "$repo_top/.claude/skills" ]; then
   check "no publish call in the skills or this directory passes --name or a retired artefact name" publish_calls_name_nothing
-  check "no jq artefact selector compares a name with a literal, but new-job.sh's pipeline state" selectors_compare_no_literal
+  check "no jq artefact selector compares a name with a literal" selectors_compare_no_literal
   check "only tool/artefact.rs writes artefacts in crates/runner, and only PIPELINE_STATE names one literally" \
     runner_writes_artefacts_once
 else
   skip "the literal-name checks need crates/runner/src and .claude/skills"
 fi
+
+# --- artefact-lookups.py and the scripts' artefact options ------------------------
+#
+# Artefacts are located by number only. artefact-lookups.py scans every tracked file of this
+# repository; planted repositories show it finds a URL parse and a name match, skips test fixtures
+# and Rust #[cfg(test)] items, and refuses an unclosed one. The planted texts are written here, in a
+# selftest, which the scanner does not read.
+
+AL="$here/artefact-lookups.py"
+al() { python3 -I "$AL" "$@"; }
+check "artefact-lookups.py compiles" \
+  python3 -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' \
+  "$AL" "$sandbox/artefact-lookups.pyc"
+al_repo_clean() {  # the tracked files of this repository: no hit, no stale allowlist entry, exit 0
+  local rc=0
+  al --root "$repo_top" >"$sandbox/al.out" 2>&1 || rc=$?
+  cat "$sandbox/al.out"
+  eq "$rc" 0 && ! grep -q 'stale allowlist entry' "$sandbox/al.out"
+}
+if git -C "$repo_top" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  check "artefact-lookups.py finds no artefact lookup by URL or name in the tracked files" al_repo_clean
+else
+  skip "artefact-lookups.py over the repository: not a git checkout"
+fi
+check "artefact-lookups.py with an unknown argument exits 2" exits_2 al --nope
+check "artefact-lookups.py outside a git repository exits 2" exits_2 al --root "$sandbox/no-such-repo"
+
+planted="$sandbox/planted-lookups"
+mkdir -p "$planted/tests" "$planted/crates/runner/src/tool"
+git -C "$planted" init -q
+cat >"$planted/parse.py" <<'PY'
+import re
+number = re.search(r"/artifacts/(\d+)", url).group(1)
+PY
+cp "$planted/parse.py" "$planted/tests/parse.py"
+cat >"$planted/find.sh" <<'SH'
+gh api "repos/o/r/issues/1/artifacts?per_page=100" --jq '.[] | select(.name == "Plan 1 r1") | .number'
+SH
+cat >"$planted/lib.rs" <<'RS'
+#[cfg(test)] mod x;
+#[cfg(test)]
+mod tests {
+    fn number(url: &str) -> Option<&str> {
+        url.split_once("artifacts/").map(|(_, n)| n)
+    }
+}
+pub fn number(url: &str) -> Option<&str> {
+    url.split_once("artifacts/").map(|(_, n)| n)
+}
+RS
+cat >"$planted/chars.rs" <<'RS'
+#[cfg(test)] const C: char = '{';
+pub fn number(url: &str) -> &str {
+    url.rsplit_once("artifacts/").map_or(url, |(_, n)| n)
+}
+RS
+cat >"$planted/clean.py" <<'PY'
+url = f"https://github.com/{repo}/issues/{issue}/artifacts/{number}"
+PY
+cat >"$planted/crates/runner/src/tool/artefact.rs" <<'RS'
+fn find(listed: &[Summary], wanted: &str, client: &Client) -> Option<u64> {
+    let listed = client.list_artifacts(token, issue);
+    let named = listed.iter().find(|summary| summary.name == wanted);
+    let number = url.strip_prefix("https://github.com/o/r/issues/1/artifacts/");
+    named.map(|summary| summary.number)
+}
+RS
+git -C "$planted" add parse.py tests/parse.py find.sh lib.rs chars.rs clean.py crates/runner/src/tool/artefact.rs
+al_planted() {  # one url-number hit in each of parse.py, lib.rs, chars.rs and artefact.rs, one name-lookup in find.sh
+  local rc=0
+  al --root "$planted" >"$sandbox/al.out" 2>&1 || rc=$?
+  cat "$sandbox/al.out"
+  eq "$rc" 1 || return 1
+  eq "$(sed -nE 's/^([^:]+):[0-9]+: ([a-z-]+): .*/\1 \2/p' "$sandbox/al.out" | LC_ALL=C sort | tr '\n' '|')" \
+    "chars.rs url-number|crates/runner/src/tool/artefact.rs url-number|find.sh name-lookup|lib.rs url-number|parse.py url-number|"
+}
+check "artefact-lookups.py finds a planted URL parse and name match, skipping tests/ and #[cfg(test)] items" al_planted
+check "artefact-lookups.py reports the line of the production split after a #[cfg(test)] module" \
+  present "lib.rs:9: url-number: " "$sandbox/al.out"
+
+unclosed="$sandbox/planted-unclosed"
+mkdir -p "$unclosed"
+git -C "$unclosed" init -q
+printf '#[cfg(test)] mod x {\n    fn f() {}\n' >"$unclosed/open.rs"
+git -C "$unclosed" add open.rs
+al_unclosed() {  # exit 2, naming the attribute's line
+  local rc=0
+  al --root "$unclosed" >"$sandbox/al.out" 2>&1 || rc=$?
+  cat "$sandbox/al.out"
+  eq "$rc" 2 && eq "$(cat "$sandbox/al.out")" "open.rs:1: cfg-test item not closed"
+}
+check "artefact-lookups.py refuses an unclosed #[cfg(test)] item with exit 2" al_unclosed
+
+# The options each script criterion 1 of #867 names accepts, read from the script itself: its
+# docstring's usage lines, any USAGE constant, its add_argument calls and its own option tables
+# (ARGS, REQUIRED, OPTIONAL, ASSESSMENT); never an argument list it builds for another tool. None
+# takes an artefact URL or name, and an artefact option takes a number N.
+script_options_ok() {  # script_options_ok SCRIPT...: prints each offending option
+  python3 -I - "$@" <<'PY'
+import ast
+import re
+import sys
+
+OPTION = re.compile(r"(--[a-z][a-z0-9-]*)(?:[ =]+([A-Za-z/_<>.-]+))?")
+TABLES = {"ARGS", "REQUIRED", "OPTIONAL", "ASSESSMENT"}
+BAD = re.compile(r"--(?:[a-z0-9-]+-)?(?:url|artifact|name)$")
+found = 0
+for path in sys.argv[1:]:
+    tree = ast.parse(open(path, encoding="utf-8").read())
+    seen = []  # (option, value or None)
+    doc = ast.get_docstring(tree, clean=False) or ""
+    usage, started = [], False
+    for line in doc.splitlines()[1:]:
+        if line.startswith("    "):
+            usage.append(line)
+            started = True
+        elif started and line.strip():
+            break
+    texts = usage[:]
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+            if name == "USAGE" and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                texts.append(node.value.value)
+            elif name in TABLES and isinstance(node.value, (ast.Tuple, ast.List)):
+                seen += [(e.value, None) for e in node.value.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+    for text in texts:
+        seen += [(m.group(1), m.group(2)) for m in OPTION.finditer(text)]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "add_argument":
+            kinds = {k.arg: k.value for k in node.keywords}
+            typed = isinstance(kinds.get("type"), ast.Name) and kinds["type"].id == "int"
+            for arg in node.args:
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.startswith("--"):
+                    seen.append((arg.value, "N" if typed else "TEXT"))
+    for option, value in seen:
+        if BAD.search(option) or (option.endswith("-artefact") and value not in (None, "N")):
+            print(f"{path}: {option} {value or ''}".rstrip())
+            found = 1
+sys.exit(found)
+PY
+}
+criterion_scripts=(github/watch-plan-approvals.py github/reclassify.py plan-approval/decision.py plan-approval/floor.py
+  landing/decision.py landing/floor.py decomposition-approval/floor.py)
+check "none of the seven scripts accepts an artefact URL or name, and an artefact option takes a number" \
+  script_options_ok "${criterion_scripts[@]/#/$here/../}"
+check "watch-plan-approvals.py's options alone pass the check" script_options_ok "$here/watch-plan-approvals.py"
+printf 'import argparse\n\np = argparse.ArgumentParser()\np.add_argument("--analysis-url")\n' >"$sandbox/url-option.py"
+check "a script whose add_argument takes --analysis-url fails the check" \
+  fails_saying "--analysis-url" script_options_ok "$sandbox/url-option.py"
+
+# The session procedure passes numbers to these scripts: no artefact URL argument to reclassify or
+# plan-decision, and step 5.1's reclassify split takes the analysis artefact's number.
+readme_passes_numbers() {
+  local found
+  found="$(grep -nE -e '--analysis-url' -e '--assessment-artifact' "$here/README.md" || true)"
+  found="$found$(grep -nE '(reclassify|plan-decision)[^|]*html_url' "$here/README.md" || true)"
+  [ -z "$found" ] || { printf '%s\n' "$found"; return 1; }
+  grep -qE 'reclassify split <issue> .*--analysis-artefact <number' "$here/README.md"
+}
+check "README.md passes artefact numbers, not URLs, to reclassify and plan-decision" readme_passes_numbers
 
 # --- summary -----------------------------------------------------------------
 

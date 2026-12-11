@@ -58,7 +58,7 @@ pub use homes::{
     leaf_paths, normalise, split,
 };
 pub use mapping::TrackerMapping;
-pub use pipelines::{PipelinesReadError, read_definitions, read_packs};
+pub use pipelines::{LoadContextFromConfig, PipelinesReadError, read_definitions, read_packs};
 pub use plane::{
     DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_ASSIGNMENT_TIMEOUT,
     DEFAULT_GITHUB_STATUS_ENDPOINT, DEFAULT_GITHUB_STATUS_INTERVAL, DatabaseSettings,

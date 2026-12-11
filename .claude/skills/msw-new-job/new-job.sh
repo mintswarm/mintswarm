@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # new-job.sh ISSUE SLUG KIND : starts a job: the worktree and branch mintswarm/<issue>-<slug> from
-#   origin/<work branch>, inputs/issue.md, the parent's issue and artefacts, inputs/vcs.json, the
+#   origin/<work branch>, inputs/issue.md, the parent's issue and the artefacts its keeper approval
+#   records bind (msw_parent_artefacts, by number), inputs/vcs.json, the
 #   Pipeline state artefact, the `analysing` state and the ancestor decisions. Copies the main
 #   checkout's build/ort and build/models into the worktree when it has them, so the job's runner
 #   builds and tests need no fetch.
@@ -89,12 +90,7 @@ if [ -n "$parent" ]; then
     if [ -n "$steer" ]; then
         printf '\n\n## Maintainer decisions on #%s\n\n%s\n' "$parent" "$steer" >>"$dir/issue-$parent.md"
     fi
-    msw_gh api --paginate "repos/{owner}/{repo}/issues/$parent/artifacts?per_page=100" \
-        --jq '.[] | select(.name != "Pipeline state") | "\(.number)\t\(.name)"' |
-        while IFS=$'\t' read -r number name; do
-            file="$(printf '%s' "$name" | tr 'A-Z ' 'a-z-' | tr -cd 'a-z0-9-')"
-            msw_gh api "repos/{owner}/{repo}/issues/$parent/artifacts/$number" --jq .artifact.body >"$dir/$file.md"
-        done
+    msw_parent_artefacts "$parent" "$dir"
 fi
 
 base="$(git -C "$worktree" rev-parse HEAD)"

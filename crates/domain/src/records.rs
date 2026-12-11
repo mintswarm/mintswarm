@@ -298,7 +298,9 @@ pub struct JudgementLayer {
     pub stage: String,
     pub path: String,
     pub sha256: Option<String>,
-    pub artifact: String,
+    /// The assessment artefact's number on the issue, where it was published; `None` when no
+    /// assessment ran (`not-run`).
+    pub artefact: Option<u64>,
     pub harness: String,
     pub model: String,
     pub expected: ExpectedJudge,
@@ -381,7 +383,7 @@ pub struct MaintainerDecision {
 
 impl DecisionRecord {
     pub const TOOL: &'static str = "mintswarm-approval-decision";
-    pub const VERSION: u32 = 4;
+    pub const VERSION: u32 = 5;
 }
 
 /// The kind of a kept round.

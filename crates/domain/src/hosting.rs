@@ -107,6 +107,13 @@ impl fmt::Display for GitHost {
     }
 }
 
+/// The display link of artefact `number` on issue `issue` of the repository `repo`
+/// (`owner/name`) on [`DEFAULT_GIT_HOST`]. It is rendered from the three values; nothing reads
+/// an artefact's number back out of it.
+pub fn artefact_url(repo: &str, issue: u64, number: u64) -> String {
+    format!("https://{DEFAULT_GIT_HOST}/{repo}/issues/{issue}/artifacts/{number}")
+}
+
 /// Whether `label` is a DNS label: 1 to 63 ASCII letters, digits and hyphens, with no hyphen
 /// first or last.
 fn is_dns_label(label: &str) -> bool {
@@ -311,7 +318,15 @@ pub trait RepoReads: Send + Sync {
 mod tests {
     use std::time::Duration;
 
-    use super::{GitHost, Host, RemoteRepository, RepoReadError};
+    use super::{GitHost, Host, RemoteRepository, RepoReadError, artefact_url};
+
+    #[test]
+    fn an_artefact_link_is_rendered_from_repository_issue_and_number() {
+        assert_eq!(
+            artefact_url("o/r", 7, 3),
+            "https://github.com/o/r/issues/7/artifacts/3"
+        );
+    }
 
     fn parse(remote: &str) -> Option<RemoteRepository> {
         RemoteRepository::parse(remote, &GitHost::default())

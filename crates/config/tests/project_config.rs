@@ -6,7 +6,8 @@
 //! documents, which name App roles, and the slug-to-role pairs of the transitional split; and
 //! the per-repository view, with the tracker's mapping and the record's kind, and the typed
 //! mapping sections in both state forms. Also `load_formatters`, which reads only the document
-//! that homes `pipeline.gates.format`, at the definitions location.
+//! that homes `pipeline.gates.format`, at the definitions location, and
+//! `LoadContext::from_config`, whose tracker action names are the config's `tracker.actions`.
 
 #![cfg(test)]
 
@@ -17,8 +18,8 @@ use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 
 use mintswarm_config::{
-    Action, Document, DocumentKind, HomeError, IntakeTrust, LocationKind, LocationReader,
-    MappingDocument, People, Pins, ProjectConfig, ProjectConfigError, RECORD_HOMES,
+    Action, Document, DocumentKind, HomeError, IntakeTrust, LoadContextFromConfig, LocationKind,
+    LocationReader, MappingDocument, People, Pins, ProjectConfig, ProjectConfigError, RECORD_HOMES,
     REQUIRED_OPTIONS, RepoConfig, RoleActionTable, SINGLE_FILES, STAGE_FILES, STAGES_FILE,
     TENETS_FILE, TrackerMapping, TrustPermission, UnmappedApp, leaf_paths, load_formatters,
     load_project_config, load_project_setup, load_repo_config, load_tracker_mapping, normalise,
@@ -27,6 +28,7 @@ use mintswarm_config::{
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{MappingName, RepoKey, RevId, TrackerKey};
+use mintswarm_domain::pipeline::load::LoadContext;
 use mintswarm_domain::project::{AppRole, Location, ProjectRecord};
 use mintswarm_domain::vcs::RepoPath;
 use serde_json::{Map, Value, json};
@@ -2075,4 +2077,30 @@ fn formatters_without_a_definitions_document_are_missing_definitions() {
         }
     );
     assert_settings_unread(&reader);
+}
+
+#[test]
+fn from_config_yields_the_tracker_action_names_of_the_conformance_config() {
+    let project = one_repo();
+    let mut reader = FakeReader::default();
+    reader.put(
+        project.definitions(),
+        DEFINITIONS_PIN,
+        "config.yaml",
+        CONFIG_YAML,
+    );
+    reader.put(project.settings(), SETTINGS_PIN, "config.yaml", CONFIG_YAML);
+    let config = load_with(&reader, &project, Some(&keeper_pairs())).expect("config.yaml loads");
+    let file = parse_yaml(CONFIG_YAML).expect("the config is YAML");
+    let written: BTreeSet<String> = file["tracker"]["actions"]
+        .as_object()
+        .expect("the config writes tracker.actions")
+        .keys()
+        .cloned()
+        .collect();
+    assert!(
+        written.contains("approve_pr") && written.contains("merge"),
+        "{written:?}"
+    );
+    assert_eq!(LoadContext::from_config(&config).tracker_actions, written);
 }

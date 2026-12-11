@@ -76,6 +76,7 @@ The table maps every entry under `github/` to the subcommand that replaces it, w
 | `ancestor-decisions.py assemble` | `mintswarm-runner tool ancestor-decisions assemble` (#948, landed in #1082) | no |
 | `ancestor-decisions.py fetch` | a runner tool by #949, under #839 | no |
 | `ancestor-decisions-selftest.py` | retires with `ancestor-decisions.py`, once #949 lands and the session has switched both modes | no |
+| `artefact-lookups.py` | not a plane stand-in: a repository check that artefacts are located by number, run by `selftest.sh` (github-selftest) | — |
 | `assign-approvers.py assign … pr`, `release … pr`, `owners` | #358, which also routes `mintswarm-server assign pr\|merge` through its choice | no |
 | `assign-approvers.py assign … plan`, `release … plan` (plan, design and decomposition waits) | the waits of #567 (landed in #760), wired into `mintswarm-server serve` by #570 | no |
 | `assign-approvers.py assign … needs_input`, `assign … external_steps`, `release … needs_input`, `release … external_steps` | `mintswarm-server assign\|release` (#1094) | yes |
@@ -97,8 +98,7 @@ The table maps every entry under `github/` to the subcommand that replaces it, w
 | `msw-state.py verdict set\|get`, `fields resolve` | #1097 (verdicts, after #900's mapping) | no |
 | `push.sh` | `mintswarm-runner tool push` (#940, landed in #1057) | yes |
 | `README.md` | not a plane stand-in: documentation | — |
-| `reclassify.py split` | `mintswarm-server reclassify split` (#1096) | yes |
-| `reclassify.py check-parent` | `mintswarm-server reclassify check-parent` (#1096); the children are filed by `mintswarm-server tool file-tickets`, which applies the same rule before any write | yes |
+| `reclassify.py` | not a plane stand-in: the frontmatter reader `msw-state.py` loads; `split` and `check-parent` are `mintswarm-server reclassify split\|check-parent` (#1096), and the children are filed by `mintswarm-server tool file-tickets` | — |
 | `request-review.py` | #1095 (review requests) | no |
 | `selftest.sh` | not a plane stand-in: the directory's self-test | — |
 | `store-credentials.sh create`, `bot-id` | #675 and #750 | no |

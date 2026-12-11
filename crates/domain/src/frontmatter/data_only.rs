@@ -17,6 +17,7 @@ use crate::approval_data::{ApprovalPackageData, ApprovalRecordData};
 use crate::artefact::ArtefactKind;
 use crate::assessment::VerdictData;
 use crate::decomposition::DecompositionData;
+use crate::design::DesignData;
 use crate::feedback_kinds::{ReviewResultData, SteerData};
 use crate::gate_report::GateReportData;
 use crate::glossary::Changes;
@@ -68,6 +69,8 @@ pub enum DataFrontmatter {
     DecompositionData(DecompositionData),
     /// A `glossary_changes`: the glossary entries to add or replace and the terms to remove.
     GlossaryChanges(Changes),
+    /// A `design_data`: a design's related items and glossary changes.
+    DesignData(DesignData),
 }
 
 impl DataFrontmatter {
@@ -93,6 +96,7 @@ impl DataFrontmatter {
             Self::AnalysisData(_) => ArtefactKind::AnalysisData,
             Self::DecompositionData(_) => ArtefactKind::DecompositionData,
             Self::GlossaryChanges(_) => ArtefactKind::GlossaryChanges,
+            Self::DesignData(_) => ArtefactKind::DesignData,
         }
     }
 }
@@ -110,14 +114,15 @@ impl DataFrontmatter {
 /// a question or its parts, named by its path such as `$.questions[0].extra`, and
 /// [`FrontmatterError::Data`] when the data does not deserialise, when an `assumptions` item's
 /// kind is not `assumption`, when a `review_result` finding's id is blank or given twice, or when
-/// a `plan_data` or an `analysis_data` breaks what [`PlanData::problem`] or
-/// [`AnalysisData::problem`] refuses for a reply that is not `failed`: a missing footprint, split,
-/// size, short title or glossary, a bad size name or reason count, a bad short title or a bad
+/// a `plan_data`, an `analysis_data` or a `design_data` breaks what [`PlanData::problem`],
+/// [`AnalysisData::problem`] or [`DesignData::problem`] refuses for a reply that is not `failed`:
+/// a missing footprint, split, size, short title or glossary, a bad size name or reason count, a bad short title or a bad
 /// footprint path among them, or a `glossary_changes` that [`Changes::problem`] refuses, an entry
 /// with an empty definition. The deserialisation refuses, among others, an unknown key nested in
 /// a `verdict`'s envelope or doubts, in an `approval_package`'s bindings, in a `review_result`'s
 /// findings, in a `plan_data`'s footprint, in an `analysis_data`'s split, in a
-/// `decomposition_data`'s children or in a `glossary_changes` entry, a `glossary_changes` entry
+/// `decomposition_data`'s children, in a `design_data`'s related items or in a
+/// `glossary_changes` entry, a `glossary_changes` entry
 /// without its `term`, `definition` or `kind`, or with a `kind` that is neither `domain` nor
 /// `project`, a `verdict` band that is none of the five band identifiers, an
 /// `approval_record` mode that is none of the four approval modes, a `refusal` kind that is none
@@ -200,6 +205,13 @@ pub fn read_data(kind: ArtefactKind, value: Value) -> Result<DataFrontmatter, Fr
             match data.problem() {
                 Some(problem) => Err(FrontmatterError::Data(problem)),
                 None => Ok(DataFrontmatter::GlossaryChanges(data)),
+            }
+        },
+        ArtefactKind::DesignData => |object| {
+            let data: DesignData = read_object(object)?;
+            match data.problem(false) {
+                Some(problem) => Err(FrontmatterError::Data(problem)),
+                None => Ok(DataFrontmatter::DesignData(data)),
             }
         },
         _ => return Err(FrontmatterError::NoDataReader { kind }),

@@ -2,23 +2,24 @@
 """Decide whether a plan needs a human, from the floor verdict and the assessment.
 
     decision.py --issue N --components NAMES --plan PATH --issue-document PATH
-                --analysis PATH [--assessment PATH --assessment-artifact REF
-                --harness NAME --model NAME] --base REF [--screen PATH]
+                --analysis PATH [--assessment PATH --assessment-artefact N
+                --repo OWNER/NAME --harness NAME --model NAME] --base REF
+                [--screen PATH]
 
 Dogfooding stand-in for the control plane's plan-approval decision, which
 combines the two layers of plan approval in code: the deterministic floor
 (floor.py) and the judgement of the assess stage. Paths are relative to the
 working directory, which is the worktree root. Every argument but --screen
-and the four assessment arguments (--assessment, --assessment-artifact,
---harness and --model) is required; the assessment arguments are given
+and the five assessment arguments (--assessment, --assessment-artefact,
+--repo, --harness and --model) is required; the assessment arguments are given
 together or not at all: under the base config's mode `shadow` or `judged`
 they are required, and under `dangerously-auto`, which runs no assessment,
 they are refused. Under mode `human` neither the floor nor the decision
 runs, and any run is unusable input (`mode human: the floor does not run`).
 Each argument is given at most once, as `--name value`; anything else,
-an empty value or a value that is an argument name is unusable input. N is a
-positive decimal integer, the issue's number, and REF given to --base must
-not start with `-`. The first action is to delete any stale
+an empty value or a value that is an argument name is unusable input. N given
+to --issue is a positive decimal integer, the issue's number, and REF given
+to --base must not start with `-`. The first action is to delete any stale
 .mintswarm/job/outputs/decision.json; when that fails, the input is
 unusable.
 
@@ -56,8 +57,13 @@ floor.py's: ref names are resolved in the job repository, the store is
 out of the stages' reach by convention only, and a forged object in the
 history makes every run exit 2.
 - The floor verdict, .mintswarm/job/outputs/floor.json, from floor.py.
-- PATH given to --assessment, the assess stage's assessment.md, and REF
-  given to --assessment-artifact, where it was published.
+- PATH given to --assessment, the assess stage's assessment.md, and N given
+  to --assessment-artefact, the number of the artefact it was published as
+  on the issue (the third field of the publish helper's binding line), a
+  positive decimal integer. OWNER/NAME given to --repo is the repository
+  the issue is in, two segments of ASCII letters, digits, `-`, `_` and `.`;
+  the comments' link to the assessment, artefact_url, is rendered from the
+  repository, the issue and the number, and the record keeps the number.
 - --harness and --model, what the session actually ran assess on. They are
   compared with `pipeline.assess.agent` over `pipeline.agent` in the base
   config; a mismatch is recorded, and under `judged` it gives `human`.
@@ -125,13 +131,13 @@ exactly when the floor layer is usable and clean.
 `decision` follows the mode: `shadow` gives `human`, and `judged` and
 `dangerously-auto` give `judged_decision`. Under `shadow` and `judged` both
 layers are read and recorded; under `dangerously-auto` the judgement layer
-is `not-run` (not_run_layer): empty `path`, `artifact`, `harness` and
-`model`, null `sha256`, `confidence` and `band`, empty lists, `expected`
+is `not-run` (not_run_layer): empty `path`, `harness` and `model`, null
+`artefact`, `sha256`, `confidence` and `band`, empty lists, `expected`
 as configured and `as_configured` false.
 
 The record is .mintswarm/job/outputs/decision.json, written to a temporary
 file and renamed onto it, with these keys in this order: `tool`
-(`mintswarm-approval-decision`), `version` (4), `approval` (`plan`),
+(`mintswarm-approval-decision`), `version` (5), `approval` (`plan`),
 `subject` ({`issue`, `components`, `plan` {`path`, `sha256`}, `base`
 {`ref`, `commit`}}), `mode`, `min_confidence`, `layers`, `judged_decision`,
 `decision` and `reasons` (the mode's rule, each layer's outcome, with
@@ -143,7 +149,8 @@ the authority triggers listed, or, when none is listed, a confidence below
 `status` (`usable` or `unusable`; the judgement's may also be `not-run`), `problems`, `path`, `sha256` (of the
 verdict's bytes), `verdict`, `rules` (the verdict's rule objects,
 unchanged) and `not_evaluated`. `layers.judgement` holds `status`,
-`problems`, `stage` (`assess`), `path`, `sha256`, `artifact`, `harness`,
+`problems`, `stage` (`assess`), `path`, `sha256`, `artefact` (the number),
+`harness`,
 `model`, `expected` ({`harness`, `model`}), `as_configured`, `confidence`,
 `band` (the identifier), `hard_triggers`, `doubts` and `reasons`. A field that cannot be filled, including the content of an
 unusable layer, is null, or [] for a list.
@@ -242,7 +249,7 @@ RECORD = Path(".mintswarm/job/outputs/decision.json")
 VERDICT = Path(".mintswarm/job/outputs/floor.json")
 FLOOR = Path(__file__).resolve().parent / "floor.py"
 TOOL = "mintswarm-approval-decision"
-VERSION = 4
+VERSION = 5
 FLOOR_TOOL = "mintswarm-plan-floor"
 FLOOR_VERSION = 4
 FLOOR_KEYS = [
@@ -291,14 +298,18 @@ REQUIRED = (
     "--base",
 )
 # Given together or not at all: required under shadow and judged, refused under dangerously-auto.
-ASSESSMENT = ("--assessment", "--assessment-artifact", "--harness", "--model")
+ASSESSMENT = ("--assessment", "--assessment-artefact", "--repo", "--harness", "--model")
 OPTIONAL = ASSESSMENT + ("--screen",)
 ARGS = REQUIRED + OPTIONAL
 USAGE = (
     "usage: decision.py --issue N --components NAMES --plan PATH --issue-document PATH "
-    "--analysis PATH [--assessment PATH --assessment-artifact REF --harness NAME --model NAME] "
-    "--base REF [--screen PATH]"
+    "--analysis PATH [--assessment PATH --assessment-artefact N --repo OWNER/NAME --harness NAME "
+    "--model NAME] --base REF [--screen PATH]"
 )
+# A repository, owner/name, as --repo takes it.
+REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+GIT_HOST = "github.com"
+
 MODE_REASONS = {
     "shadow": "mode shadow: every plan goes to a human; judged_decision is recorded for comparison",
     "judged": "mode judged: the decision is judged_decision",
@@ -357,6 +368,10 @@ def parse_args(argv: list) -> dict:
         raise InputError(f"--issue must be a positive decimal integer: {args['--issue']!r}")
     if args["--base"].startswith("-"):
         raise InputError(f"--base must not start with '-': {args['--base']!r}")
+    if "--assessment-artefact" in args and not re.fullmatch(r"[1-9][0-9]*", args["--assessment-artefact"]):
+        raise InputError(f"--assessment-artefact must be a positive decimal integer: {args['--assessment-artefact']!r}")
+    if "--repo" in args and not REPO.fullmatch(args["--repo"]):
+        raise InputError(f"--repo must be OWNER/NAME: {args['--repo']!r}")
     return {
         "issue": int(args["--issue"]),
         "components": args["--components"].split(","),
@@ -364,7 +379,8 @@ def parse_args(argv: list) -> dict:
         "issue_document": args["--issue-document"],
         "analysis": args["--analysis"],
         "assessment": args.get("--assessment"),
-        "artifact": args.get("--assessment-artifact"),
+        "artefact": int(args["--assessment-artefact"]) if "--assessment-artefact" in args else None,
+        "repo": args.get("--repo"),
         "base": args["--base"],
         "harness": args.get("--harness"),
         "model": args.get("--model"),
@@ -635,7 +651,7 @@ def not_run_layer(expected: dict) -> dict:
         "stage": "assess",
         "path": "",
         "sha256": None,
-        "artifact": "",
+        "artefact": None,
         "harness": "",
         "model": "",
         "expected": expected,
@@ -655,7 +671,7 @@ def judgement_layer(args: dict, expected: dict) -> dict:
         "stage": "assess",
         "path": args["assessment"],
         "sha256": None,
-        "artifact": args["artifact"],
+        "artefact": args["artefact"],
         "harness": args["harness"],
         "model": args["model"],
         "expected": expected,
@@ -1049,7 +1065,19 @@ def glossary_part(plan: bytes, files) -> list:
     return [GLOSSARY_HEADING, "", *adds, *changed, *removes]
 
 
-def comment(record: dict, packages: list = (), glossary: list = ()) -> str:
+def artefact_url(repo: str, issue: int, number: int) -> str:
+    """The display link of artefact `number` on issue `issue` of `repo`, as crates/domain's artefact_url
+    renders it; nothing reads a number back out of it."""
+    return f"https://{GIT_HOST}/{repo}/issues/{issue}/artifacts/{number}"
+
+
+def assessment_link(record: dict, repo) -> str:
+    """The link to the assessment artefact the judgement layer records; empty when it records none."""
+    number = record["layers"]["judgement"]["artefact"]
+    return "" if number is None else artefact_url(repo, record["subject"]["issue"], number)
+
+
+def comment(record: dict, repo, packages: list = (), glossary: list = ()) -> str:
     floor_ = record["layers"]["floor"]
     judgement = record["layers"]["judgement"]
     lines = [
@@ -1060,7 +1088,7 @@ def comment(record: dict, packages: list = (), glossary: list = ()) -> str:
         f"- **Mode:** `{record['mode']}`, base commit `{record['subject']['base']['commit']}`",
         f"- **Floor:** {floor_line(floor_)}",
         *packages,
-        *assessment_rows(record),
+        *assessment_rows(record, repo),
         "",
         *glossary,
         "",
@@ -1073,7 +1101,7 @@ def comment(record: dict, packages: list = (), glossary: list = ()) -> str:
     return "\n".join(lines) + "\n"
 
 
-def assessment_rows(record: dict) -> list:
+def assessment_rows(record: dict, repo) -> list:
     """The judgement rows and the Assessment row of the auto-approval comment; with a not-run judgement, one
     Assessment row saying so."""
     judgement = record["layers"]["judgement"]
@@ -1081,7 +1109,7 @@ def assessment_rows(record: dict) -> list:
         return [f"- **Assessment:** not run: mode `{record['mode']}` approves on a clean floor alone."]
     return [
         *judgement_rows(judgement, record["min_confidence"]),
-        f"- **Assessment:** {span(judgement['artifact'])}, judged by "
+        f"- **Assessment:** {span(assessment_link(record, repo))}, judged by "
         f"{span(judgement['harness'])} with {span(judgement['model'])}",
     ]
 
@@ -1100,7 +1128,7 @@ def problems_line(layer: dict) -> str:
     return "; ".join(layer["problems"])  # fixed strings from this script
 
 
-def shadow_comment(record: dict, footprint, packages: list = ()) -> str:
+def shadow_comment(record: dict, repo, footprint, packages: list = ()) -> str:
     floor_ = record["layers"]["floor"]
     judgement = record["layers"]["judgement"]
     subject = record["subject"]
@@ -1114,7 +1142,7 @@ def shadow_comment(record: dict, footprint, packages: list = ()) -> str:
     )
     assess = (
         f"{span(judgement['harness'])} with {span(judgement['model'])}, {configured}; "
-        f"artifact {span(judgement['artifact'])}"
+        f"artifact {span(assessment_link(record, repo))}"
     )
     if floor_["status"] == "usable":
         clean = [r["rule"] for r in floor_["rules"] if r["result"] == "clean"]
@@ -1246,9 +1274,9 @@ def run(argv: list) -> int:
     }
     packages = package_rows(None if screen is None else screen.decode("utf-8"), footprint)
     if decision == "auto":
-        text = comment(record, packages, glossary_part(plan, glossary))
+        text = comment(record, args["repo"], packages, glossary_part(plan, glossary))
     elif mode == "shadow":
-        text = shadow_comment(record, footprint, packages)
+        text = shadow_comment(record, args["repo"], footprint, packages)
     else:
         text = None
     write_record(record)

@@ -34,7 +34,8 @@
         "ARTEFACT_KIND_PLAN_DATA",
         "ARTEFACT_KIND_ANALYSIS_DATA",
         "ARTEFACT_KIND_DECOMPOSITION_DATA",
-        "ARTEFACT_KIND_GLOSSARY_CHANGES"
+        "ARTEFACT_KIND_GLOSSARY_CHANGES",
+        "ARTEFACT_KIND_DESIGN_DATA"
       ],
       "type": "string"
     },
@@ -78,7 +79,8 @@
               "ARTEFACT_KIND_PLAN_DATA",
               "ARTEFACT_KIND_ANALYSIS_DATA",
               "ARTEFACT_KIND_DECOMPOSITION_DATA",
-              "ARTEFACT_KIND_GLOSSARY_CHANGES"
+              "ARTEFACT_KIND_GLOSSARY_CHANGES",
+              "ARTEFACT_KIND_DESIGN_DATA"
             ],
             "type": "string"
           },
