@@ -8,11 +8,13 @@
 #   reuses its round), the verdict, the package with the decomposition's sha256 from its binding
 #   line, the binding list of the decomposition's and the analysis's binding lines and the related
 #   list rendered by `tool frontmatter render --key related`, the keeper's
-#   `decomposition approved` record, the release, the children (check-parent before each) and
-#   `implementing` (Session procedure, step 11). file-children.py gets a bee token with issues read
-#   for its link_changed facts, and its exit 3 (filed, a fact not recorded) counts as filed. Last,
-#   the package's decision_requested, the record's decision_taken by a delegated actor and the
-#   root of the decomposed issue, ending at the record's created_at.
+#   `decomposition approved` record, the release, the children and `implementing` (Session
+#   procedure, step 11). The children are filed by `mintswarm-server tool file-tickets`, the plane's
+#   file_tickets built-in, as the keeper; each `fact` line it prints is recorded with `tool fact
+#   append`, whatever its exit. Its exit 3 (partial) runs it again, three rounds in all; any other
+#   non-zero exit, or a third partial, leaves the issue escalated. Last, the package's
+#   decision_requested, the record's decision_taken by a delegated actor and the root of the
+#   decomposed issue, ending at the record's created_at.
 # Refuses factory-branch first; no-job-dir; document-invalid; on a failed check passes its refusal
 #   code through, having published nothing; fact-not-recorded at the end when a fact was not
 #   recorded.
@@ -90,18 +92,25 @@ else
     echo "record $record"
 fi
 python3 -I "$MSW_GITHUB/assign-approvers.py" release "$issue" plan | tail -1
-filed=0
-msw_mint '{"issues":"read"}' || msw_fail "cannot mint the read token file-children.py records its facts with"
-MSW_TOKEN="$msw_token" python3 -I "$MSW_SKILLS/msw-judged-decomposition/file-children.py" "$issue" "$decomposition" \
-    "$job/outputs/children-map.json" "$link" "$record" "$work" || filed=$?
-case "$filed" in
-0) ;;
-3) MSW_FACT_FAILED=1 ;;
-*)
+artefact="$(printf '%s\n' "$decomposition_binding" | awk '{ print $3 }')"
+round=1
+while :; do
+    filed=0
+    output="$(msw_tool --server --head "origin/$MSW_WORK_BRANCH" tool file-tickets "$issue" --repo "$MSW_REPO" \
+        --setup "$MSW_DOGFOOD/project-setup.yaml" --base "$work" --record-url "$record" --artefact "$artefact")" ||
+        filed=$?
+    printf '%s\n' "$output"
+    while read -r kind target fact; do
+        [ "$kind" = fact ] || continue
+        msw_fact append --issue "$target" --json "$fact"
+    done <<<"$output"
+    if [ "$filed" != 3 ] || [ "$round" -ge 3 ]; then break; fi
+    round=$((round + 1))
+done
+if [ "$filed" != 0 ]; then
     msw_state "$issue" escalated
-    msw_fail "filing stopped; #$issue is escalated until a person looks (step 11, item 6)"
-    ;;
-esac
+    msw_fail "filing stopped with exit $filed after $round round(s); #$issue is escalated until a person looks (step 11, item 6)"
+fi
 msw_pipeline_state "$issue" "Decomposed (tracked through its children)" "Decomposition approved under the judged-80 policy; children filed"
 msw_state "$issue" implementing
 msw_fact request --issue "$issue" --kind decomposition_approval --stage decompose --url "$package" --time "$package_at"
