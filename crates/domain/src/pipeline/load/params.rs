@@ -1,10 +1,15 @@
 //! The `$param.<name>` positions of an action or a pipeline, walked once: listed for phase 3's
 //! declaration checks, and replaced by a call site's values when phase 3 substitutes an action.
+//! A `$setting.<path>` value is carried on only into call-site arguments; [`text_params`] gives
+//! the parameters through which one would reach a text slot instead, and [`builtin_reach`] the
+//! built-in parameter types each parameter reaches.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use super::driver::Namespace;
 use super::resolve::child_path;
 use crate::pipeline::action::{Action, ActionImpl};
+use crate::pipeline::builtins::{self, ParamType};
 use crate::pipeline::call::{CallSite, Chain, ChainEntry};
 use crate::pipeline::document::Pipeline;
 use crate::pipeline::interpolation::{Interpolated, PlaceholderRef, Segment};
@@ -176,13 +181,103 @@ pub(super) fn pipeline_refs(pipeline: &Pipeline) -> Vec<ParamUse> {
     uses
 }
 
-/// `action` with each `$param.<name>` replaced by its value in `values`: a call-site value or
-/// `who.action` by the value, a placeholder by literal text, and a `with` binding by the value
-/// read as a string binding. Each error is the path below the action of the site that holds
-/// it, and what is wrong.
+/// The parameters of each namespace action through which a value reaches a text slot: a `who`,
+/// a placeholder or a `with` binding, where it stands directly or where it is given to a
+/// namespace action's parameter that reaches one, followed to a fixed point.
+pub(super) fn text_params(namespace: &Namespace) -> BTreeMap<Name, BTreeSet<Name>> {
+    let uses: BTreeMap<&Name, Vec<ParamUse>> = namespace
+        .actions
+        .iter()
+        .map(|(name, defined)| (name, action_refs(&defined.value)))
+        .collect();
+    let mut found: BTreeMap<Name, BTreeSet<Name>> = BTreeMap::new();
+    loop {
+        let mut added = false;
+        for (name, refs) in &uses {
+            for one in refs {
+                let reaches = match &one.position {
+                    Position::Who | Position::Placeholder | Position::Binding => true,
+                    Position::Arg { call, param } => {
+                        found.get(call).is_some_and(|params| params.contains(param))
+                    }
+                };
+                if reaches {
+                    added |= found
+                        .entry((*name).clone())
+                        .or_default()
+                        .insert(one.reference.0.clone());
+                }
+            }
+        }
+        if !added {
+            return found;
+        }
+    }
+}
+
+/// The built-in parameter types each namespace action parameter reaches: where it is given as a
+/// built-in call's argument, or to a namespace action's parameter that reaches one, followed to a
+/// fixed point. A `$setting` given at a call that phase 3 cut is checked against these types.
+pub(super) fn builtin_reach(
+    namespace: &Namespace,
+) -> BTreeMap<Name, BTreeMap<Name, Vec<ParamType>>> {
+    let uses: BTreeMap<&Name, Vec<ParamUse>> = namespace
+        .actions
+        .iter()
+        .map(|(name, defined)| (name, action_refs(&defined.value)))
+        .collect();
+    let mut found: BTreeMap<Name, BTreeMap<Name, Vec<ParamType>>> = BTreeMap::new();
+    loop {
+        let mut added = false;
+        for (name, refs) in &uses {
+            for one in refs {
+                let Position::Arg { call, param } = &one.position else {
+                    continue;
+                };
+                let reached: Vec<ParamType> = if namespace.actions.contains_key(call) {
+                    found
+                        .get(call)
+                        .and_then(|params| params.get(param))
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    builtins::signature(call.as_str())
+                        .and_then(|signature| {
+                            signature
+                                .params
+                                .iter()
+                                .find(|sig| sig.name == param.as_str())
+                        })
+                        .map(|sig| vec![sig.ty])
+                        .unwrap_or_default()
+                };
+                let types = found
+                    .entry((*name).clone())
+                    .or_default()
+                    .entry(one.reference.0.clone())
+                    .or_default();
+                for ty in reached {
+                    if !types.contains(&ty) {
+                        types.push(ty);
+                        added = true;
+                    }
+                }
+            }
+        }
+        if !added {
+            return found;
+        }
+    }
+}
+
+/// `action` with each `$param.<name>` replaced by its value in `values`: a call-site value by
+/// the value as given, `$setting.<path>` included, `who.action` by the value, a placeholder by
+/// literal text, and a `with` binding by the value read as a string binding. A `$setting` given
+/// for a `$param` in `who`, a placeholder or a binding is an error. Each error is the path below
+/// the action of the site that holds it, and what is wrong.
 pub(super) fn substitute(
     action: &Action,
-    values: &BTreeMap<Name, String>,
+    values: &BTreeMap<Name, ParamArg>,
 ) -> Result<Action, Vec<(CallPath, String)>> {
     let mut instance = action.clone();
     let mut errors = Vec::new();
@@ -198,22 +293,39 @@ pub(super) fn substitute(
     }
 }
 
-fn value_of<'v>(
-    values: &'v BTreeMap<Name, String>,
+/// The value given for `reference`, as a call-site argument takes it.
+fn arg_of<'v>(
+    values: &'v BTreeMap<Name, ParamArg>,
     reference: &ParamRef,
-) -> Result<&'v str, String> {
+) -> Result<&'v ParamArg, String> {
     values
         .get(&reference.0)
-        .map(String::as_str)
         .ok_or_else(|| format!("`{reference}` is given no value"))
 }
 
-fn substitute_slot(slot: Slot<'_>, values: &BTreeMap<Name, String>) -> Result<(), String> {
+/// The text given for `reference`, as a text slot takes it; a `$setting` is refused.
+fn value_of<'v>(
+    values: &'v BTreeMap<Name, ParamArg>,
+    reference: &ParamRef,
+) -> Result<&'v str, String> {
+    match arg_of(values, reference)? {
+        ParamArg::Text(ParamValue::Value(text)) => Ok(text),
+        ParamArg::Setting(setting) => Err(format!(
+            "`{reference}` is given `{setting}`, which only a built-in's mode or threshold \
+             argument takes, never a text position"
+        )),
+        other => Err(format!(
+            "`{reference}` is given {}, which is no text",
+            serde_json::to_string(other).unwrap_or_default()
+        )),
+    }
+}
+
+fn substitute_slot(slot: Slot<'_>, values: &BTreeMap<Name, ParamArg>) -> Result<(), String> {
     match slot {
         Slot::Arg { value, .. } => {
             if let ParamArg::Text(ParamValue::Param(reference)) = value {
-                let text = value_of(values, reference)?.to_owned();
-                *value = ParamArg::Text(ParamValue::Value(text));
+                *value = arg_of(values, reference)?.clone();
             }
         }
         Slot::Who(value) => {
@@ -238,7 +350,10 @@ fn substitute_slot(slot: Slot<'_>, values: &BTreeMap<Name, String>) -> Result<()
 }
 
 /// Replaces each `{$param.<name>}` placeholder of `text` by its value as literal text.
-fn substitute_text(text: &mut Interpolated, values: &BTreeMap<Name, String>) -> Result<(), String> {
+fn substitute_text(
+    text: &mut Interpolated,
+    values: &BTreeMap<Name, ParamArg>,
+) -> Result<(), String> {
     let mut segments: Vec<Segment> = Vec::with_capacity(text.0.len());
     for segment in std::mem::take(&mut text.0) {
         let segment = match segment {

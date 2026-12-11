@@ -734,9 +734,10 @@ $defs:
   ParamArg:
     anyOf:
       - $ref: "#/$defs/ParamValue"
+      - $ref: "#/$defs/SettingRef"
       - not:
           type: string
-    description: "A call site's load-time value as written. Phase 3 refuses any value that is not a string."
+    description: "A call site's load-time value as written: a load-time value, a `$setting.<path>` reference, or any other value. Phase 3 refuses any value that is not a string, except an integer at a built-in threshold parameter."
   ParamDecl:
     description: "A load-time parameter declaration, internally tagged on `type`."
     oneOf:
@@ -939,6 +940,10 @@ $defs:
   SequenceInput:
     description: "A sequence input, `$in.<name>`."
     pattern: "^\\$in\\.[a-z][a-z0-9_]*$"
+    type: string
+  SettingRef:
+    description: "A setting reference, `$setting.<path>`: `.`-separated keys of the factory settings."
+    pattern: "^\\$setting\\.[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*$"
     type: string
   Tag:
     description: "A release tag, `<pack>/vX.Y.Z`."

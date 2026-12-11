@@ -13,12 +13,13 @@ use serde_json::Value;
 use crate::{ProjectConfig, parse_yaml};
 
 /// The one builder of the pipeline loader's [`LoadContext`] from a parsed project config, which
-/// the pin and the `check` tool use; the `$setting` references and the agent capabilities extend
-/// it with what they read from the config.
+/// the pin and the `check` tool use; the agent capabilities extend it with what they read from
+/// the config.
 pub trait LoadContextFromConfig {
     /// The context of `config`: its tracker action names are the keys of `tracker.actions` as
     /// the config writes them, the union of the `actions` of `settings.yaml` and of each present
-    /// repository settings document, which the split divides `tracker.actions` between.
+    /// repository settings document, which the split divides `tracker.actions` between; its
+    /// settings tree, which `$setting.<path>` references name, is `settings.yaml` as read.
     fn from_config(config: &ProjectConfig) -> LoadContext;
 }
 
@@ -36,7 +37,9 @@ impl LoadContextFromConfig for LoadContext {
                 add(document.value().get("actions"));
             }
         }
-        LoadContext::default().with_tracker_actions(names)
+        LoadContext::default()
+            .with_tracker_actions(names)
+            .with_settings(config.settings().value().clone())
     }
 }
 

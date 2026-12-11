@@ -101,6 +101,10 @@
 //! `cla` module checks as described on [`Cla`]; whether its document holds the newest sign-off
 //! line is left to `mintswarm-runner tool check config`, which reads the file.
 //!
+//! The `approval` check is the loader's own as well: each `approval.<knob>`, a knob named by the
+//! pipeline name rule, holds exactly `mode`, one of the four approval modes, and `threshold`, an
+//! integer from 0 to 100, which a `check_verdict` call site's `$setting.<path>` names.
+//!
 //! Five section checks are public on their own, [`check_ingest`], [`check_plan_approval`],
 //! [`check_landing`], [`check_review`] and [`check_report`]. Each takes the whole config value
 //! and checks only its own section and, for `pipeline.plan`, `pipeline.landing` and
@@ -120,6 +124,7 @@ pub use mintswarm_domain::records::Mode;
 use mintswarm_domain::field::{
     FieldMap, FieldMapError, FieldMapSpec, FieldSource, LabelPattern, OptionSpec, SourceSpec,
 };
+use mintswarm_domain::pipeline::Name;
 use mintswarm_domain::project::AppRole;
 use mintswarm_domain::queue::Retries;
 use mintswarm_domain::role::{Role, RoleDescriptor, roles};
@@ -347,7 +352,7 @@ const DEFAULT_GATE_TIMEOUT_S: u64 = 1800;
 /// The report formats with a built-in converter, besides `ctrf`.
 const BUILT_IN_FORMATS: [&str; 1] = ["junit"];
 /// The top-level keys of the config.
-pub(crate) const TOP_KEYS: [&str; 7] = [
+pub(crate) const TOP_KEYS: [&str; 8] = [
     "tracker",
     "components",
     "shared",
@@ -355,6 +360,7 @@ pub(crate) const TOP_KEYS: [&str; 7] = [
     "metrics",
     "contributions",
     "tenets",
+    "approval",
 ];
 /// The keys of a `components.<name>` entry.
 pub(crate) const COMPONENT_KEYS: [&str; 5] =
@@ -517,6 +523,7 @@ impl RepoConfig {
         let activity_rules = check_metrics(top.get("metrics"), &root.key("metrics"))?;
         let cla = check_contributions(top.get("contributions"), &root.key("contributions"))?;
         let tenets = check_tenets(top.get("tenets"), &root.key("tenets"))?;
+        check_approval(top.get("approval"), &root.key("approval"))?;
 
         Ok(RepoConfig {
             value,
@@ -1711,10 +1718,6 @@ fn check_agents(
     Ok(())
 }
 
-/// The old mode names, refused with the name that replaced each.
-const RENAMED_MODES: [(&str, Mode); 2] =
-    [("always", Mode::Human), ("never", Mode::DangerouslyAuto)];
-
 fn mode(value: Option<&Value>, path: &Path) -> Result<Mode, Error> {
     let name = value.and_then(Value::as_str);
     if let Some(mode) = name.and_then(|name| Mode::ALL.into_iter().find(|mode| mode.name() == name))
@@ -1723,7 +1726,7 @@ fn mode(value: Option<&Value>, path: &Path) -> Result<Mode, Error> {
     }
     let names = Mode::ALL.map(Mode::name).join(", ");
     let found = value.map_or_else(|| "absent".to_owned(), Value::to_string);
-    let renamed = name.and_then(|name| RENAMED_MODES.iter().find(|(old, _)| *old == name));
+    let renamed = name.and_then(|name| Mode::RENAMED.iter().find(|(old, _)| *old == name));
     Err(Error::schema(
         path,
         match renamed {
@@ -1734,6 +1737,30 @@ fn mode(value: Option<&Value>, path: &Path) -> Result<Mode, Error> {
             None => format!("must be one of {names}, not {found}"),
         },
     ))
+}
+
+/// `approval`, absent or null reading as empty: each knob, named by the pipeline name rule,
+/// holds exactly `mode`, an approval mode, and `threshold`, an integer from 0 to 100.
+fn check_approval(value: Option<&Value>, path: &Path) -> Result<(), Error> {
+    let knobs = match value {
+        None | Some(Value::Null) => return Ok(()),
+        Some(value) => mapping(value, path)?,
+    };
+    for (knob, entry) in knobs {
+        let knob_path = path.key(knob);
+        if let Err(error) = Name::parse(knob) {
+            return Err(Error::schema(&knob_path, error.reason));
+        }
+        let entry = mapping(entry, &knob_path)?;
+        known(entry, &knob_path, &["mode", "threshold"])?;
+        mode(entry.get("mode"), &knob_path.key("mode"))?;
+        let threshold_path = knob_path.key("threshold");
+        let threshold = entry
+            .get("threshold")
+            .ok_or_else(|| Error::schema(&threshold_path, "is missing"))?;
+        bounded(threshold, &threshold_path, 0, Some(100))?;
+    }
+    Ok(())
 }
 
 /// `require_human`, absent or null reading as empty, with its components defined.

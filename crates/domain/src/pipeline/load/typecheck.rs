@@ -7,10 +7,15 @@
 //! that no occurrence calls must have a literal `who` among the context's names. Per occurrence:
 //! each `with` binding against the called action's inputs, its source typed by its reference,
 //! its frame or its provider; each required input left unbound; a sequence instance's outputs'
-//! `from`; a built-in's load-time parameters; `check_verdict`'s flat `with` against its
+//! `from`; a built-in's load-time parameters, a mode or threshold argument as a literal of its
+//! type or a `$setting.<path>` the context's settings hold with a value of its type, and no
+//! `$setting` at any other built-in parameter; `check_verdict`'s flat `with` against its
 //! assessment's inputs; each `type: action` value's outputs; each outcome key against the called
 //! action's known outcomes; and a human action's substituted `who`. A call phase 3 cut is checked
-//! against its definition, its `$param` `who` taken from the cut site's own values.
+//! against its definition, its `$param` `who` taken from the cut site's own values. Each call of a
+//! built-in that takes a mode or a threshold is kept in `ir.verdicts`, both resolved, and each
+//! value a cut call gives, literal or `$setting`, is checked against the built-in parameter types
+//! its parameter reaches, directly or by forwarding.
 //!
 //! Findings fold into errors: a `kind_mismatch` on its code, called action, input and declared
 //! kinds, naming each call path with the kind bound there; any other finding on its code, called
@@ -23,35 +28,45 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::driver::{Ir, Namespace};
 use super::kinds::{KindResolver, Source, Wanted, data_only, sources_text};
 use super::origins::Origins;
+use super::params;
 use super::resolve::{site_chains, site_name};
+use super::settings::{self, Argument, Problem, VerdictCall};
 use super::walk::{self, Called, Occurrence};
 use super::{EntryCategory, EntryRef, LoadContext, LoadError, LoadErrorCode, SourceFile};
 use crate::pipeline::action::{Action, ActionImpl, InputDecl, Kinds, ParamDecl};
 use crate::pipeline::agent::FrontmatterDecl;
 use crate::pipeline::builtins::{
-    self, BuiltinSignature, InputSig, Inputs, ParamType, ProviderKind,
+    self, BuiltinSignature, InputSig, Inputs, ParamSig, ParamType, ProviderKind,
 };
 use crate::pipeline::call::{CallSite, ChainEntry};
-use crate::pipeline::refs::{CallPath, CrossRunRef, InputBinding, ParamArg, ParamValue};
+use crate::pipeline::refs::{
+    CallPath, CrossRunRef, InputBinding, ParamArg, ParamValue, SettingRef,
+};
 use crate::pipeline::scalar::Name;
 
 /// Phase 4: returns every error the type check finds, folded.
 pub(super) fn typecheck(ir: &mut Ir, context: &LoadContext) -> Vec<LoadError> {
-    let ir = &*ir;
-    let found = walk::occurrences(ir);
-    let mut checker = Checker {
-        ir,
-        namespace: &ir.namespace,
-        kinds: KindResolver::new(&ir.namespace),
-        origins: Origins::new(ir, &found),
-        context,
-        findings: Vec::new(),
+    let (findings, verdicts) = {
+        let ir = &*ir;
+        let found = walk::occurrences(ir);
+        let mut checker = Checker {
+            ir,
+            namespace: &ir.namespace,
+            kinds: KindResolver::new(&ir.namespace),
+            origins: Origins::new(ir, &found),
+            context,
+            findings: Vec::new(),
+            verdicts: Vec::new(),
+            reach: params::builtin_reach(&ir.namespace),
+        };
+        checker.definitions(&found);
+        for occurrence in &found {
+            checker.occurrence(occurrence);
+        }
+        (checker.findings, checker.verdicts)
     };
-    checker.definitions(&found);
-    for occurrence in &found {
-        checker.occurrence(occurrence);
-    }
-    fold(checker.findings)
+    ir.verdicts = verdicts;
+    fold(findings)
 }
 
 /// One finding: its code, the key it folds on, where it is, and what is wrong.
@@ -234,6 +249,9 @@ struct Checker<'a> {
     origins: Origins,
     context: &'a LoadContext,
     findings: Vec<Finding>,
+    verdicts: Vec<VerdictCall>,
+    /// The built-in parameter types each namespace action parameter reaches.
+    reach: BTreeMap<Name, BTreeMap<Name, Vec<ParamType>>>,
 }
 
 impl Checker<'_> {
@@ -383,6 +401,8 @@ impl Checker<'_> {
                 }
                 if matches!(o.called, Called::Instance(_)) {
                     self.sequence_outputs(o, action);
+                } else {
+                    self.cut_settings(o);
                 }
                 self.outcomes(o, &known_outcomes(action));
                 self.who(o, action);
@@ -480,11 +500,19 @@ impl Checker<'_> {
     }
 
     /// Checks a built-in call's load-time parameters: each required one given, none undeclared,
-    /// and each action-valued one naming a namespace action with the outputs it must have.
+    /// each action-valued one naming a namespace action with the outputs it must have, each mode
+    /// or threshold resolved, and no `$setting` at any other parameter. A call of a built-in that
+    /// takes a mode or a threshold is kept with both resolved.
     fn builtin_params(&mut self, o: &Occurrence<'_>, signature: &BuiltinSignature) {
         let call = signature.name;
+        let mut verdict = signature
+            .params
+            .iter()
+            .any(|sig| matches!(sig.ty, ParamType::Mode | ParamType::Threshold))
+            .then(|| VerdictCall::new(o));
         for param in signature.params {
-            if !param.optional && literal(o.site, param.name).is_none() {
+            let given = o.site.params.keys().any(|name| name.as_str() == param.name);
+            if !param.optional && !given {
                 self.at(
                     o,
                     LoadErrorCode::MissingParam,
@@ -516,6 +544,115 @@ impl Checker<'_> {
                     .map(|(output, kind)| ((*output).to_owned(), Source::builtin(*kind)))
                     .collect();
                 self.action_outputs(o, sig.name, named, &required, true);
+            }
+            let arg = &o.site.params[param];
+            if let Some(verdict) = &mut verdict {
+                self.setting_arg(o, sig, arg, verdict);
+            } else if let ParamArg::Setting(reference) = arg {
+                self.setting_misplaced(o, sig.name, reference);
+            }
+        }
+        if let Some(verdict) = verdict {
+            self.verdicts.push(verdict);
+        }
+    }
+
+    /// Refuses the `$setting` `reference` at the parameter `param`, which is neither a mode nor a
+    /// threshold, and reaches none.
+    fn setting_misplaced(&mut self, o: &Occurrence<'_>, param: &str, reference: &SettingRef) {
+        let (call, text) = (o.site.call.as_str(), reference.to_string());
+        self.at(
+            o,
+            LoadErrorCode::ParamForm,
+            &[call, param, &text],
+            format!(
+                "the `{param}` of `{call}` is `{text}`, but only a mode or threshold argument \
+                 takes a `$setting`"
+            ),
+            None,
+        );
+    }
+
+    /// Resolves the argument `arg` of the built-in parameter `sig` of a call kept as `verdict`,
+    /// a mode or a threshold, into `verdict`.
+    fn setting_arg(
+        &mut self,
+        o: &Occurrence<'_>,
+        sig: &ParamSig,
+        arg: &ParamArg,
+        verdict: &mut VerdictCall,
+    ) {
+        match self.resolve(o, sig.name, sig.ty, arg) {
+            Some(Argument::Mode(mode)) => verdict.mode = Some(mode),
+            Some(Argument::Threshold(threshold)) => verdict.threshold = Some(threshold),
+            None => {}
+        }
+    }
+
+    /// The argument `arg` of the parameter `param`, typed `ty`, resolved against the settings:
+    /// an absent path is `unknown_setting`, a value of the wrong type `param_type`, and a
+    /// `$setting` at a type that is neither a mode nor a threshold `param_form`.
+    fn resolve(
+        &mut self,
+        o: &Occurrence<'_>,
+        param: &str,
+        ty: ParamType,
+        arg: &ParamArg,
+    ) -> Option<Argument> {
+        let call = o.site.call.as_str();
+        let Some(resolved) = settings::argument(&self.context.settings, ty, arg) else {
+            if let ParamArg::Setting(reference) = arg {
+                self.setting_misplaced(o, param, reference);
+            }
+            return None;
+        };
+        let written = match arg {
+            ParamArg::Text(value) => value.to_string(),
+            ParamArg::Setting(reference) => reference.to_string(),
+            ParamArg::Other(value) => value.to_string(),
+        };
+        match resolved {
+            Ok(argument) => return Some(argument),
+            Err(Problem::Absent(path)) => self.at(
+                o,
+                LoadErrorCode::UnknownSetting,
+                &[call, param, &path],
+                format!(
+                    "the `{param}` of `{call}` is `{written}`, but the settings hold no `{path}`"
+                ),
+                None,
+            ),
+            Err(Problem::WrongType(why)) => self.at(
+                o,
+                LoadErrorCode::ParamType,
+                &[call, param, &written],
+                format!("the `{param}` of `{call}` is `{written}`, and {why}"),
+                None,
+            ),
+        }
+        None
+    }
+
+    /// Checks each value given at a call phase 3 cut, whose instance is never walked, against
+    /// every built-in parameter type its parameter reaches: a literal or a `$setting` against a
+    /// mode or threshold, and a `$setting` at any other type refused.
+    fn cut_settings(&mut self, o: &Occurrence<'_>) {
+        for (param, arg) in &o.site.params {
+            if matches!(arg, ParamArg::Text(ParamValue::Param(_))) {
+                continue;
+            }
+            let reached = self
+                .reach
+                .get(&o.site.call)
+                .and_then(|params| params.get(param))
+                .cloned()
+                .unwrap_or_default();
+            for ty in reached {
+                if matches!(ty, ParamType::Mode | ParamType::Threshold) {
+                    self.resolve(o, param.as_str(), ty, arg);
+                } else if let ParamArg::Setting(reference) = arg {
+                    self.setting_misplaced(o, param.as_str(), reference);
+                }
             }
         }
     }

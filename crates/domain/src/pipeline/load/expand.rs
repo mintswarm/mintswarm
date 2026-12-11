@@ -1,6 +1,8 @@
 //! Phase 3: every call site's load-time values checked against the declarations, sequence
 //! nesting refused when it holds a cycle, and each pipeline expanded into the call-path table,
-//! one substituted row per call-list site.
+//! one substituted row per call-list site. An integer is admitted only at a built-in's threshold
+//! parameter, and a `$setting.<path>` is carried through `$param` into call-site arguments and
+//! refused wherever it would reach a text slot.
 
 use std::collections::BTreeMap;
 
@@ -11,6 +13,7 @@ use super::params::{self, Position};
 use super::resolve::{Holder, action_chains, child_path, site_chains, site_name, visit_sites};
 use super::{EntryCategory, EntryRef, LoadContext, LoadError, LoadErrorCode, SourceFile, graph};
 use crate::pipeline::action::{Action, ActionImpl, ParamDecl};
+use crate::pipeline::builtins::{self, ParamType};
 use crate::pipeline::call::{CallSite, Chain, ChainEntry};
 use crate::pipeline::document::Pipeline;
 use crate::pipeline::refs::{CallPath, ParamArg, ParamValue};
@@ -235,9 +238,23 @@ fn json_type(value: &Value) -> &'static str {
     }
 }
 
-/// Checks every call site's values: each a string, and for a namespace action every declared
-/// parameter given, none undeclared, and a `type: action` parameter given a literal name.
+/// Whether `call` is a built-in whose parameter `param` is a threshold.
+fn builtin_threshold(namespace: &Namespace, call: &Name, param: &Name) -> bool {
+    !namespace.actions.contains_key(call)
+        && builtins::signature(call.as_str()).is_some_and(|signature| {
+            signature
+                .params
+                .iter()
+                .any(|sig| sig.name == param.as_str() && sig.ty == ParamType::Threshold)
+        })
+}
+
+/// Checks every call site's values: each a string, a `$setting.<path>`, or a non-negative
+/// integer at a built-in's threshold parameter; and for a namespace action every declared
+/// parameter given, none undeclared, a `type: action` parameter given a literal name, and no
+/// `$setting` given to a parameter that reaches a text slot.
 fn check_values(namespace: &Namespace, errors: &mut Vec<LoadError>) {
+    let text = params::text_params(namespace);
     let (pipelines, actions) = holders(namespace);
     visit_sites(pipelines, actions, &mut |file, entry, path, site| {
         let error = |code, message: String| {
@@ -247,11 +264,14 @@ fn check_values(namespace: &Namespace, errors: &mut Vec<LoadError>) {
         };
         let call = &site.call;
         for (param, value) in &site.params {
-            if let ParamArg::Other(value) = value {
+            if let ParamArg::Other(value) = value
+                && !(value.as_u64().is_some() && builtin_threshold(namespace, call, param))
+            {
                 errors.push(error(
                     LoadErrorCode::ParamForm,
                     format!(
-                        "the value of `{param}` is {}, but a load-time value is a string",
+                        "the value of `{param}` is {}, but a load-time value is a string, or an \
+                         integer at a built-in's threshold",
                         json_type(value)
                     ),
                 ));
@@ -279,6 +299,26 @@ fn check_values(namespace: &Namespace, errors: &mut Vec<LoadError>) {
                         format!(
                             "`{param}` of `{call}` is a `type: action` parameter, which takes a \
                              literal action name, never `{reference}`"
+                        ),
+                    ))
+                }
+                (Some(ParamDecl::Action { .. }), ParamArg::Setting(reference)) => {
+                    errors.push(error(
+                        LoadErrorCode::ParamForm,
+                        format!(
+                            "`{param}` of `{call}` is a `type: action` parameter, which takes a \
+                             literal action name, never `{reference}`"
+                        ),
+                    ))
+                }
+                (Some(ParamDecl::String {}), ParamArg::Setting(reference))
+                    if text.get(call).is_some_and(|params| params.contains(param)) =>
+                {
+                    errors.push(error(
+                        LoadErrorCode::ParamForm,
+                        format!(
+                            "`{param}` of `{call}` reaches a `who`, a placeholder or a `with` \
+                             binding, so it takes text, never `{reference}`"
                         ),
                     ))
                 }
@@ -358,13 +398,16 @@ impl Expansion<'_> {
             return (Target::Builtin, None);
         };
         let target = Target::Defined(defined.file.clone());
-        let values: BTreeMap<Name, String> = site
+        let values: BTreeMap<Name, ParamArg> = site
             .params
             .iter()
-            .filter_map(|(param, value)| match value {
-                ParamArg::Text(ParamValue::Value(text)) => Some((param.clone(), text.clone())),
-                _ => None,
+            .filter(|(_, value)| {
+                matches!(
+                    value,
+                    ParamArg::Text(ParamValue::Value(_)) | ParamArg::Setting(_)
+                )
             })
+            .map(|(param, value)| (param.clone(), value.clone()))
             .collect();
         match params::substitute(&defined.value, &values) {
             Ok(action) => (target, Some(action)),

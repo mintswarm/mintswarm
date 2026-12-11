@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::pipeline::{
     ArtefactRef, CallPath, CallSite, CrossRunRef, Duration, DurationUnit, ExitCode, ExitCodes,
     FileRef, InputBinding, Interpolated, LocalRef, Name, Outcome, PackRef, ParamArg, ParamRef,
-    ParamValue, PlaceholderRef, Provider, Segment, SequenceInput,
+    ParamValue, PlaceholderRef, Provider, Segment, SequenceInput, SettingRef,
 };
 
 fn read<T: DeserializeOwned>(value: Value) -> T {
@@ -187,6 +187,47 @@ fn param_reference_malformed_refused() {
 }
 
 #[test]
+fn setting_reference_parses() {
+    let setting: SettingRef = read(json!("$setting.pipeline.merge-triage.agent"));
+    assert_eq!(setting.0, ["pipeline", "merge-triage", "agent"]);
+    assert_eq!(setting.to_string(), "$setting.pipeline.merge-triage.agent");
+    let site: CallSite = read(json!({
+        "call": "check_verdict",
+        "params": { "mode": "$setting.approval.plan.mode", "threshold": 80 },
+    }));
+    let mode = SettingRef::parse("$setting.approval.plan.mode").unwrap();
+    assert_eq!(
+        site.params.get(&name("mode")),
+        Some(&ParamArg::Setting(mode.clone()))
+    );
+    assert_eq!(
+        site.params.get(&name("threshold")),
+        Some(&ParamArg::Other(json!(80)))
+    );
+    assert_eq!(
+        serde_json::to_value(ParamArg::Setting(mode)).unwrap(),
+        json!("$setting.approval.plan.mode")
+    );
+}
+
+#[test]
+fn setting_reference_malformed_refused() {
+    for bad in [
+        "$setting.",
+        "$setting.a..b",
+        "$setting.a b",
+        "$setting",
+        "setting.a",
+    ] {
+        refused::<SettingRef>(json!(bad));
+    }
+    for bad in ["$setting.", "$setting.a..b", "$setting.a b", "$settings.a"] {
+        refused::<ParamArg>(json!(bad));
+    }
+    refused::<ParamValue>(json!("$setting.x"));
+}
+
+#[test]
 fn duration_parses() {
     for (text, amount, unit) in [
         ("30m", 30, DurationUnit::Minutes),
@@ -265,6 +306,10 @@ fn patterns_read_as_written() {
     assert_eq!(ArtefactRef::pattern(), format!("^{n}:{n}$"));
     assert_eq!(SequenceInput::pattern(), format!("^\\$in\\.{n}$"));
     assert_eq!(ParamRef::pattern(), format!("^\\$param\\.{n}$"));
+    assert_eq!(
+        SettingRef::pattern(),
+        "^\\$setting\\.[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*$"
+    );
     assert_eq!(CallPath::pattern(), format!("^{n}(/{n})*$"));
     assert_eq!(CrossRunRef::pattern(), format!("^{n}(/{n})*:{n}$"));
     assert_eq!(Duration::pattern(), "^[1-9][0-9]*[mhd]$");

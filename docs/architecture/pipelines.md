@@ -137,7 +137,7 @@ No string reads as two forms:
 - a pack reference starts with `@`, which no other form can hold, because names never hold `@` and a local reference never starts with it;
 - an artefact reference holds exactly one `:` and no `@` or `/`, because names hold neither;
 - a call path with an output appears only under a `ref` beside `provided`, read in the origin run, where `/` separates segments and the one `:` precedes the output. Under a `ref` with no `provided` (planned, `format_template` only), the value is an artefact reference or `$in.<name>`, read in the current sequence. So `plan:plan` reads by whether `provided` stands beside it;
-- `$in.` and `$param.` are prefixes no name can take, because a name never holds `$` or `.`;
+- `$in.`, `$param.` and `$setting.` are prefixes no name can take, because a name never holds `$` or `.`;
 - a local reference never starts with `@` and appears only in file positions (`fragments`, `template`, `instructions`, `frontmatter.schema`, and, planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), `format_template`'s `params.template`).
 
 **Parameters in file positions** (planned). A string parameter substituted into a file position, such as a sequence's `params: { template: $param.template }` on a `format_template` call, resolves as a file reference after parameter substitution, and the checker resolves it per call site.
@@ -181,7 +181,7 @@ Every position that takes more than one form names what tells its forms apart, s
 | Output declaration | A string is a kind. A mapping has `kind` and at most one of `optional` and `required_when`, plus `from` (an artefact reference) on a sequence's outputs. |
 | Kind `frontmatter` | A mapping with exactly one key, `builtin` (a built-in data-only kind) or `schema` (a file reference). |
 | Evidence `subject` | A string names one of the action's inputs. A mapping is a provider `{ provided: <name> }`. |
-| Call arguments, built-ins included | `params` holds only load-time values (strings and action names), and `with` holds only input bindings. The one-key shorthand `{ <action>: { … } }` is refused. |
+| Call arguments, built-ins included | `params` holds only load-time values (strings, action names, `$setting.<path>` references, and an integer at a built-in's threshold parameter), and `with` holds only input bindings. The one-key shorthand `{ <action>: { … } }` is refused. |
 | Trigger | Exactly one of `issue`, `comment` and `pr`, beside optional `limit` and `concurrency`. A `comment` trigger's subject is exactly one of the keys `issue` and `pr` (planned, [#1418](https://github.com/mintswarm/mintswarm/issues/1418); [6.8](#68-triggers)). |
 | `comment.kind` (planned) | The bare string `review` or `any` is that kind. A mapping has exactly the key `command`, whose value is the command word. |
 | `comment.author` (planned) | A mapping with the key `action` names a `tracker.actions` entry. The bare string `any` or `pr_author` is that author. A list holds any of these forms, and is told apart from them by being a sequence. |
@@ -341,12 +341,12 @@ A review is a report `format_template`, a line `format_template` with `each`, an
 ## Load-time parameters
 
 - **Declaration.** An action declares its load-time parameters under `params`, each as `{ type: string }` or `{ type: action, outputs: { <name>: <kind>, … } }`.
-- **Values.** A call site gives values under `params`: a string, or an action name. Inside the action, `$param.<name>` stands for the value, and the loader substitutes every `$param.<name>` before any check.
+- **Values.** A call site gives values under `params`: a string, an action name, a `$setting.<path>` reference, or, at a built-in's threshold parameter, an integer. Inside the action, `$param.<name>` stands for the value, and the loader substitutes every `$param.<name>` before any check.
 - **The type check.**
-  - A parameter of `type: string` takes only a scalar string.
+  - A parameter of `type: string` takes only a scalar string, or a `$setting.<path>` it carries on into call-site arguments only. A `$setting` given to a parameter that reaches a `who`, a placeholder or a `with` binding, directly or by being passed on to another action's parameter that does, is a `param_form` error in phase 3, and so is one given to a `type: action` parameter.
   - A parameter of `type: action` takes a name that resolves to an action whose outputs include every declared output with its kind.
   - A `$param.<name>` of `type: action` may appear only as a built-in's action-valued argument.
-  - Every call-site value is a string, built-in calls included. A namespace action's `type: action` parameter takes only a literal action name, never a `$param.<name>`.
+  - Every call-site value is a string, built-in calls included, except an integer at a built-in's threshold parameter. A namespace action's `type: action` parameter takes only a literal action name, never a `$param.<name>`.
 - **Undeclared parameters.** A value given for a parameter the called action does not declare, a `$param.<name>` its action does not declare, and any `$param.<name>` in a pipeline are load errors.
 - **Expansion.** After substitution, the loader expands each pipeline into its call-path table: one row per call site of the pipeline's call list and, through each sequence it calls, of that sequence's call list, keyed by absolute call path and holding the called action with its call site's values substituted.
 
@@ -396,6 +396,27 @@ gated_plan:
     analysis: $in.analysis
     plan: write_plan:plan
     floor: plan_floor:record
+```
+
+`check_verdict` takes its approval mode and threshold as the call-site arguments `mode` and `threshold`, both optional. It reads no settings keyed by its call path: what it reads is what its arguments give. Each argument is a literal or a `$setting.<path>` reference:
+
+- **A literal.** `mode` is one of `human`, `shadow`, `judged` and `dangerously-auto`. `threshold` is an integer from 0 to 100, written as an integer or as a string of digits, the form a `$param` carries.
+- **A reference.** `$setting.<path>` names a path in the factory settings, `settings.yaml`. The path is one or more `.`-separated mapping keys, each of ASCII letters, digits, `_` and `-`, with no list index, so `$setting.pipeline.landing.mode` names `pipeline.landing.mode`. The value read through the path must be of the argument's type: a mode name for `mode`, and for `threshold` an integer from 0 to 100, never a string of digits. The loader checks the path and the value against the settings it is given, and the pin resolves them against the pinned settings commit.
+
+The settings' `approval` family holds approval knobs for these references. A knob is a name the project chooses under the pipeline name rule, not a call path, a stage or a job kind, and holds exactly a `mode` and a `threshold`. Several call sites may share one knob:
+
+```yaml
+# settings.yaml
+approval:
+  plan: { mode: judged, threshold: 80 }
+```
+
+```yaml
+- call: check_verdict
+  params:
+    assessment: assess_plan
+    mode: $setting.approval.plan.mode
+    threshold: $setting.approval.plan.threshold
 ```
 
 ## Interpolation
@@ -612,7 +633,7 @@ The rules below are normative for the types, the loader and the engine.
   - `outcomes`: names beyond its own routing keys;
   - optionally `evidence: { subject, pass }`: the input or provider its result judges, and the outcomes that make that result review evidence ([6.6](#66-passes-revisions-and-evidence));
   - `before` and `after` hooks, an outcome map, `on_status` and `rewind`.
-- **Load-time parameters** (`params`) are strings, or actions for built-ins only: an action-valued parameter ends only in a built-in's argument. They are distinct from inputs, which are artefacts.
+- **Load-time parameters** (`params`) are strings, or actions for built-ins only: an action-valued parameter ends only in a built-in's argument. A built-in's mode or threshold argument may also be a `$setting.<path>` reference, and a threshold an integer ([Load-time parameters](#load-time-parameters)). They are distinct from inputs, which are artefacts.
 - **Known outcomes** are the action's own outcome-map keys plus its declared `outcomes`, and for a `command` the outcomes of its `exit_codes`.
   - An action that has none of these has only `done`.
   - `default` is a reserved routing key, never an outcome.
@@ -1119,8 +1140,8 @@ The checker is planned, with the language:
 - **The phases.** Each phase stops with every error it found, and each error names the file, the entry and the call path:
   1. parse every document against the schema, refusing unknown keys;
   2. resolve imports and names: refuse a reserved word as an entry name or an `as:` name ([Reserved words](#reserved-words)), merge each category into one namespace, match each import to the given packs as [One namespace](#documents-and-names) states (`missing_pack`, `duplicate_pack`, a tag naming another pack, and `imports` in a pack's document refused), and refuse a duplicate name, a missing name, a missing file and a pack's listed document that it does not hold;
-  3. substitute load-time parameters, expand sequence call sites into call paths and refuse a cycle in sequence nesting. Planned with [#1448](https://github.com/mintswarm/mintswarm/issues/1448), it also expands template includes, refusing a cycle in the include graph;
-  4. type check bindings against declared kinds, including the frontmatter-typed inputs of built-ins ([6.5](#65-binding-and-definite-assignment)); providers against the closed list; cross-run refs against their candidate origins; calls against the built-in signatures, `check_verdict`'s flat `with` against its assessment's inputs included; `type: action` values against their declared outputs; outcome keys against known outcomes; and a human action's `who` against the pinned `tracker.actions` names. The loader reads those names from its context, which `LoadContext::from_config` in `crates/config` builds from the config's `tracker.actions`. Every declared kind name, and every custom kind's `builtin`, must resolve, whether or not the action is called, and a human action that nothing calls must have a literal `who` among the names. A project entry that replaces a pack entry is checked at every call path that calls it, and equal findings fold into one error: a kind mismatch on the action, the input and its declared kinds, naming each call path with the kind bound there, and any other finding on the action, the input or output and the offending value, naming each call path. Planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), it also checks:
+  3. substitute load-time parameters, expand sequence call sites into call paths and refuse a cycle in sequence nesting. An integer is admitted only at a built-in's threshold parameter, and a `$setting.<path>` that would reach a `who`, a placeholder or a `with` binding is refused ([Load-time parameters](#load-time-parameters)). Planned with [#1448](https://github.com/mintswarm/mintswarm/issues/1448), it also expands template includes, refusing a cycle in the include graph;
+  4. type check bindings against declared kinds, including the frontmatter-typed inputs of built-ins ([6.5](#65-binding-and-definite-assignment)); providers against the closed list; cross-run refs against their candidate origins; calls against the built-in signatures, `check_verdict`'s flat `with` against its assessment's inputs included; `type: action` values against their declared outputs; outcome keys against known outcomes; a human action's `who` against the pinned `tracker.actions` names; and each built-in mode or threshold argument against the factory settings. The loader reads those names and settings from its context, which `LoadContext::from_config` in `crates/config` builds from the config's `tracker.actions` and copies from `settings.yaml`. A `$setting.<path>` the settings do not hold is `unknown_setting`, a mode or threshold argument of another type, literal or read through a path, is `param_type`, and a `$setting` at any other built-in parameter is `param_form`. A literal or a `$setting` given at a call that phase 3 cut is checked the same way against every built-in parameter its parameter reaches, directly or passed on through other actions' parameters. Each call of a built-in that takes a mode or a threshold keeps both resolved, with their references, in the intermediate representation, keyed by call path and site. Every declared kind name, and every custom kind's `builtin`, must resolve, whether or not the action is called, and a human action that nothing calls must have a literal `who` among the names. A project entry that replaces a pack entry is checked at every call path that calls it, and equal findings fold into one error: a kind mismatch on the action, the input and its declared kinds, naming each call path with the kind bound there, and any other finding on the action, the input or output and the offending value, naming each call path. Planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), it also checks:
      - the file position of `format_template`, resolved after parameter substitution ([References](#references)), with each template parsed ([Templates](#templates));
      - each `format_template` binding's `path:` parsed, for its form only ([Values and paths](#values-and-paths));
      - `set_check_run` names starting `mintswarm/`;

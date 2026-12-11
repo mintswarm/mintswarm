@@ -128,7 +128,7 @@ pub use document::{
 pub use interpolation::{Interpolated, PlaceholderRef, Segment};
 pub use refs::{
     ArtefactRef, CallPath, CrossRunRef, FileRef, InputBinding, LocalRef, PackRef, ParamArg,
-    ParamRef, ParamValue, Provider, SequenceInput,
+    ParamRef, ParamValue, Provider, SequenceInput, SettingRef,
 };
 pub use reserved::CONTROL_WORDS;
 pub use scalar::{Duration, DurationUnit, ExitCode, ExitCodes, Name, Outcome, name_core};
