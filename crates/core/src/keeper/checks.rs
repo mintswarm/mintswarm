@@ -1,6 +1,12 @@
-//! Whether a factory pull request is ready to merge, design §8: every guard `land.py` makes,
-//! the linked issue, re-requested reviewers, and the approvals' cover of the CODEOWNERS
-//! approval groups.
+//! Whether a factory pull request is ready to merge, design §8: the pull request, check, status
+//! and thread guards the keeper's land operation makes, the linked issue, re-requested
+//! reviewers, and the approvals' cover of the CODEOWNERS approval groups.
+//!
+//! The pull request, check and status guards are shared with the land operation
+//! ([`keeper::land`](crate::keeper::land)), which adds its own approval rules: the approval
+//! steer ([`steers`]) or, for a glossary PR, the glossary workflow's conditions ([`glossary`]).
+//! Each shared guard records a detail sentence beside its [`Reason`], which the land operation
+//! prints and [`evaluate`] drops.
 //!
 //! [`evaluate`] is pure: the caller reads every fact from the tracker and passes it in
 //! [`Facts`]; nothing here reads, posts or merges. The [`Outcome`] carries every failing guard
@@ -21,10 +27,13 @@ use mintswarm_domain::vcs::BranchName;
 use mintswarm_rules::approver::Cover;
 
 mod approvals;
+pub mod glossary;
+pub mod steers;
 
-/// The check run whose suite holds the gate runs: the gates workflow's matrix job.
-pub const GATES_MATRIX: &str = "gates-matrix";
-/// The App that must have made the gates-matrix run and every gate run of its suite.
+/// The CI aggregate check: the gates workflow's run that succeeds only when every gate CI
+/// selected for the change passed.
+pub const GATES_CHECK: &str = "gates";
+/// The App that must have made the gates run and every run of its suite.
 pub const ACTIONS_APP: &str = "github-actions";
 /// The prefix of every factory branch.
 pub const BRANCH_PREFIX: &str = "mintswarm/";
@@ -121,18 +130,19 @@ pub enum Reason {
     Conflict,
     /// The checks were read at a commit other than the head.
     ChecksNotAtHead,
-    /// No gates-matrix check run by `github-actions`.
-    NoGatesMatrix,
-    /// The gates-matrix run's check suite is not among the commit's suites.
+    /// No `gates` check run by `github-actions`: the CI aggregate check is missing.
+    NoGatesCheck,
+    /// The gates run's check suite is not among the commit's suites.
     SuiteMissing,
-    /// The gates-matrix suite holds no gate run yet: the gates have not run.
-    GatesNotRun,
-    /// A run in the gates-matrix suite was made by another App.
+    /// A run in the gates run's suite was made by another App.
     ForeignGateRun,
-    /// A check suite with runs has not completed with `success`.
+    /// A check suite with runs has not completed with `success` (or `skipped`, outside the
+    /// gates suite).
     SuiteNotSucceeded,
-    /// A check run has not completed with `success`.
+    /// A check run has not completed with `success` (or `skipped`, outside the gates suite).
     RunNotSucceeded,
+    /// A glossary PR's head has no completed, successful `glossary` run by `github-actions`.
+    NoGlossaryCheck,
     /// There are more statuses than one page shows.
     TooManyStatuses,
     /// A commit status is not `success`.
@@ -147,6 +157,49 @@ pub enum Reason {
     NotCovered,
     /// An approval was not shown to keep the approved shape (changed, or not yet compared).
     ShapeChanged,
+    /// The head is not the sha the maintainer approved: it moved since the approval.
+    HeadNotApproved,
+    /// The `mintswarm/*` head branch names another issue than the one given.
+    ForeignIssue,
+    /// No approval steer by the keeper names the approved head.
+    NoApprovalSteer,
+    /// A steer after the approval steer withdraws it.
+    ApprovalWithdrawn,
+    /// A glossary PR was not opened by the bee.
+    NotOpenedByBee,
+    /// A glossary PR changes no file.
+    NoChangedFiles,
+    /// A glossary PR changes a file outside the glossary.
+    NonGlossaryFile,
+    /// A glossary PR's body does not open with the glossary marker.
+    NoGlossaryMarker,
+    /// A glossary PR's body does not cite exactly one source comment of the repository.
+    SourceNotSingle,
+    /// A glossary PR's source comment cannot be read.
+    SourceUnreadable,
+    /// A glossary PR's source comment by the keeper is not a plan or design approval record.
+    SourceNotRecord,
+    /// A glossary PR's source comment was written by a bot other than the keeper.
+    SourceByBot,
+    /// A glossary PR's source comment is by a person without admin or maintain permission, or
+    /// whose permission cannot be read.
+    SourceNotPermitted,
+    /// A glossary PR's source comment was not written before the PR.
+    SourceNotBefore,
+    /// A steer is on a glossary PR, which takes it out of the glossary workflow.
+    SteerOnGlossaryPr,
+    /// A field of the pull request changed between the checks and the merge.
+    ChangedDuringChecks,
+}
+
+/// One failing guard: its class and a sentence naming what failed, the run, status, steer
+/// author or file among them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// The guard's class.
+    pub reason: Reason,
+    /// What failed, as one sentence without a closing full stop.
+    pub detail: String,
 }
 
 /// A person's Approve command comment on the pull request: it approves nothing, and the reply
@@ -187,14 +240,17 @@ pub fn linked_issue(branch: &BranchName) -> Option<IssueNumber> {
     number.parse().ok().map(IssueNumber)
 }
 
-/// The reasons found so far, each class kept once.
-#[derive(Default)]
-struct Reasons(Vec<Reason>);
+/// The reasons found so far, each class kept once, and every refusal with its detail.
+#[derive(Debug, Default)]
+pub(crate) struct Reasons {
+    reasons: Vec<Reason>,
+    refusals: Vec<Refusal>,
+}
 
 impl Reasons {
     fn push(&mut self, reason: Reason) {
-        if !self.0.contains(&reason) {
-            self.0.push(reason);
+        if !self.reasons.contains(&reason) {
+            self.reasons.push(reason);
         }
     }
 
@@ -202,6 +258,25 @@ impl Reasons {
         if failed {
             self.push(reason);
         }
+    }
+
+    /// Records `reason` once, and the refusal with its detail every time.
+    pub(crate) fn refuse(&mut self, reason: Reason, detail: impl Into<String>) {
+        self.push(reason);
+        self.refusals.push(Refusal {
+            reason,
+            detail: detail.into(),
+        });
+    }
+
+    /// Every refusal recorded, in order.
+    pub(crate) fn into_refusals(self) -> Vec<Refusal> {
+        self.refusals
+    }
+
+    /// Whether nothing was refused.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.reasons.is_empty()
     }
 }
 
@@ -211,21 +286,27 @@ impl Reasons {
 ///
 /// 1. The linked issue exists, is trusted and is `awaiting merge`.
 /// 2. The pull request is open, not a draft, on the base, from a `mintswarm/*` branch in this
-///    repository, and has no `hold` label.
+///    repository (compared ignoring ASCII case), and has no `hold` label in any case.
 /// 3. It is mergeable and does not conflict.
 /// 4. The checks were read at the head.
-/// 5. A gates-matrix run by `github-actions` has its suite and at least one gate run, every
-///    gate run of that suite is by `github-actions`, and every suite with runs and every run
-///    completed with `success`.
+/// 5. A `gates` run by `github-actions`, the CI aggregate check, has its suite among the
+///    commit's, every run of that suite is by `github-actions`, and every suite with runs and
+///    every run completed with `success`; a `skipped` one passes only outside the gates suite.
 /// 6. One page shows every status, and every status is `success`.
 /// 7. No review thread is unresolved and no review is requested again.
 /// 8. The approvals that count cover every approval group.
 pub fn evaluate(facts: &Facts<'_>) -> Outcome {
     let mut reasons = Reasons::default();
     check_linked(facts, &mut reasons);
-    check_pull(facts, &mut reasons);
+    check_pull(
+        facts.repo,
+        facts.base,
+        facts.pull,
+        BRANCH_PREFIX,
+        &mut reasons,
+    );
     reasons.push_if(facts.checks_at != &facts.pull.head, Reason::ChecksNotAtHead);
-    check_runs(facts.runs, facts.suites, &mut reasons);
+    check_runs(facts.runs, facts.suites, false, &mut reasons);
     check_statuses(facts.statuses, &mut reasons);
     check_reviews(facts, &mut reasons);
     let collected = approvals::collect(facts);
@@ -235,8 +316,8 @@ pub fn evaluate(facts: &Facts<'_>) -> Outcome {
         reasons.push_if(collected.shape_dropped, Reason::ShapeChanged);
     }
     Outcome {
-        merge_ready: reasons.0.is_empty(),
-        reasons: reasons.0,
+        merge_ready: reasons.reasons.is_empty(),
+        reasons: reasons.reasons,
         head: facts.pull.head.clone(),
         approvals: collected.approvals,
         cover: collected.cover,
@@ -259,36 +340,77 @@ fn check_linked(facts: &Facts<'_>, reasons: &mut Reasons) {
     );
 }
 
-/// Guards 2 and 3: the pull request's own fields and its mergeability, as `land.py`'s
-/// `check_pull`.
-fn check_pull(facts: &Facts<'_>, reasons: &mut Reasons) {
-    let pull = facts.pull;
-    reasons.push_if(pull.state != "open", Reason::NotOpen);
-    reasons.push_if(pull.draft, Reason::Draft);
-    reasons.push_if(&pull.base != facts.base, Reason::WrongBase);
-    reasons.push_if(
-        !pull.branch.0.starts_with(BRANCH_PREFIX),
-        Reason::NotFactoryBranch,
-    );
-    reasons.push_if(
-        pull.head_repo.as_deref() != Some(facts.repo),
-        Reason::ForkHead,
-    );
-    reasons.push_if(
-        pull.labels
-            .iter()
-            .any(|label| label.eq_ignore_ascii_case(HOLD_LABEL)),
-        Reason::Hold,
-    );
+/// Guards 2 and 3: the pull request's own fields and its mergeability: open, not a draft, on
+/// `base`, from a branch under `prefix` whose repository is `repo` (ignoring ASCII case), no
+/// `hold` label in any case, mergeable and not conflicting.
+pub(crate) fn check_pull(
+    repo: &str,
+    base: &BranchName,
+    pull: &PullDetail,
+    prefix: &str,
+    reasons: &mut Reasons,
+) {
+    if pull.state != "open" {
+        reasons.refuse(
+            Reason::NotOpen,
+            format!("the PR is {}, not open", pull.state),
+        );
+    }
+    if pull.draft {
+        reasons.refuse(Reason::Draft, "the PR is a draft");
+    }
+    if &pull.base != base {
+        reasons.refuse(
+            Reason::WrongBase,
+            format!("the PR targets '{}', not {}", pull.base.0, base.0),
+        );
+    }
+    if !pull.branch.0.starts_with(prefix) {
+        reasons.refuse(
+            Reason::NotFactoryBranch,
+            format!(
+                "the head branch '{}' is not a {prefix}* branch",
+                pull.branch.0
+            ),
+        );
+    }
+    if !pull
+        .head_repo
+        .as_deref()
+        .is_some_and(|head| head.eq_ignore_ascii_case(repo))
+    {
+        reasons.refuse(
+            Reason::ForkHead,
+            format!(
+                "the head branch is in {}, not {repo}",
+                pull.head_repo.as_deref().unwrap_or("a deleted repository")
+            ),
+        );
+    }
+    if pull
+        .labels
+        .iter()
+        .any(|label| label.eq_ignore_ascii_case(HOLD_LABEL))
+    {
+        reasons.refuse(
+            Reason::Hold,
+            format!("the PR carries the {HOLD_LABEL} label"),
+        );
+    }
     match pull.mergeable {
-        None => reasons.push(Reason::MergeabilityUnknown),
-        Some(false) => reasons.push(Reason::NotMergeable),
+        None => reasons.refuse(
+            Reason::MergeabilityUnknown,
+            "GitHub has not worked out whether the PR is mergeable",
+        ),
+        Some(false) => reasons.refuse(Reason::NotMergeable, "GitHub reports the PR not mergeable"),
         Some(true) => {}
     }
-    reasons.push_if(
-        pull.mergeable_state.as_deref() == Some("dirty"),
-        Reason::Conflict,
-    );
+    if pull.mergeable_state.as_deref() == Some("dirty") {
+        reasons.refuse(
+            Reason::Conflict,
+            format!("the PR conflicts with {}", base.0),
+        );
+    }
 }
 
 /// Whether a run, suite or status ended well: completed with `success`.
@@ -296,69 +418,172 @@ fn succeeded(status: Option<&str>, conclusion: Option<&str>) -> bool {
     status == Some("completed") && conclusion == Some("success")
 }
 
-/// Guard 5: the check runs and suites, as `land.py`'s `check_runs`.
-fn check_runs(runs: &[CheckRun], suites: &[CheckSuite], reasons: &mut Reasons) {
-    let matrices: Vec<&CheckRun> = runs
+/// Guard 5: the check runs and suites. The `gates` aggregate by `github-actions` must be there,
+/// its suite among the commit's with every run of it by `github-actions`; every suite with runs
+/// and every run must have completed with `success`, a `skipped` one passing only outside the
+/// gates suite. With `glossary`, a completed, successful `glossary` run by `github-actions` is
+/// needed too.
+pub(crate) fn check_runs(
+    runs: &[CheckRun],
+    suites: &[CheckSuite],
+    glossary: bool,
+    reasons: &mut Reasons,
+) {
+    let by_actions = |run: &&CheckRun| run.app.as_deref() == Some(ACTIONS_APP);
+    if glossary
+        && !runs.iter().filter(by_actions).any(|run| {
+            run.name == glossary::GLOSSARY_CHECK
+                && succeeded(Some(&run.status), run.conclusion.as_deref())
+        })
+    {
+        reasons.refuse(
+            Reason::NoGlossaryCheck,
+            format!(
+                "no completed, successful {} check run by {ACTIONS_APP}",
+                glossary::GLOSSARY_CHECK
+            ),
+        );
+    }
+    let gates: Vec<&CheckRun> = runs
         .iter()
-        .filter(|run| run.name == GATES_MATRIX && run.app.as_deref() == Some(ACTIONS_APP))
+        .filter(by_actions)
+        .filter(|run| run.name == GATES_CHECK)
         .collect();
-    reasons.push_if(matrices.is_empty(), Reason::NoGatesMatrix);
-    for matrix in matrices {
-        let Some(suite) = matrix
+    if gates.is_empty() {
+        reasons.refuse(
+            Reason::NoGatesCheck,
+            format!("no {GATES_CHECK} check run by {ACTIONS_APP}"),
+        );
+    }
+    let gate_suites: Vec<Option<u64>> = gates.iter().map(|run| run.suite).collect();
+    for gate in &gates {
+        let Some(suite) = gate
             .suite
             .filter(|id| suites.iter().any(|suite| suite.id == *id))
         else {
-            reasons.push(Reason::SuiteMissing);
+            reasons.refuse(
+                Reason::SuiteMissing,
+                format!(
+                    "the check suite {} of {GATES_CHECK} is not among the commit's check suites",
+                    gate.suite
+                        .map_or_else(|| "none".to_owned(), |id| id.to_string())
+                ),
+            );
             continue;
         };
-        let mut gates = runs
+        for run in runs
             .iter()
-            .filter(|run| !std::ptr::eq(*run, matrix) && run.suite == Some(suite))
-            .peekable();
-        reasons.push_if(gates.peek().is_none(), Reason::GatesNotRun);
-        if gates.any(|gate| gate.app.as_deref() != Some(ACTIONS_APP)) {
-            reasons.push(Reason::ForeignGateRun);
+            .filter(|run| run.suite == Some(suite) && run.app.as_deref() != Some(ACTIONS_APP))
+        {
+            reasons.refuse(
+                Reason::ForeignGateRun,
+                format!(
+                    "the check run {} in check suite {suite} is by {}, not {ACTIONS_APP}",
+                    run.name,
+                    run.app.as_deref().unwrap_or("no App")
+                ),
+            );
         }
     }
-    reasons.push_if(
-        suites.iter().any(|suite| {
-            suite.latest_check_runs_count > 0
-                && !succeeded(suite.status.as_deref(), suite.conclusion.as_deref())
-        }),
-        Reason::SuiteNotSucceeded,
-    );
-    reasons.push_if(
-        runs.iter()
-            .any(|run| !succeeded(Some(&run.status), run.conclusion.as_deref())),
-        Reason::RunNotSucceeded,
-    );
+    let skipped_outside = |conclusion: Option<&str>, suite: Option<u64>| {
+        conclusion == Some("skipped") && !gate_suites.contains(&suite)
+    };
+    for suite in suites
+        .iter()
+        .filter(|suite| suite.latest_check_runs_count > 0)
+    {
+        let label = format!(
+            "the check suite {} of {}",
+            suite.id,
+            suite.app.as_deref().unwrap_or("no App")
+        );
+        if suite.status.as_deref() != Some("completed") {
+            reasons.refuse(
+                Reason::SuiteNotSucceeded,
+                format!(
+                    "{label} is {}, not completed",
+                    suite.status.as_deref().unwrap_or("of no status")
+                ),
+            );
+        } else if !succeeded(suite.status.as_deref(), suite.conclusion.as_deref())
+            && !skipped_outside(suite.conclusion.as_deref(), Some(suite.id))
+        {
+            reasons.refuse(
+                Reason::SuiteNotSucceeded,
+                format!(
+                    "{label} concluded {}, not success",
+                    suite.conclusion.as_deref().unwrap_or("nothing")
+                ),
+            );
+        }
+    }
+    for run in runs {
+        if run.status != "completed" {
+            reasons.refuse(
+                Reason::RunNotSucceeded,
+                format!(
+                    "the check run {} is {}, not completed",
+                    run.name, run.status
+                ),
+            );
+        } else if !succeeded(Some(&run.status), run.conclusion.as_deref())
+            && !skipped_outside(run.conclusion.as_deref(), run.suite)
+        {
+            reasons.refuse(
+                Reason::RunNotSucceeded,
+                format!(
+                    "the check run {} concluded {}, not success",
+                    run.name,
+                    run.conclusion.as_deref().unwrap_or("nothing")
+                ),
+            );
+        }
+    }
 }
 
-/// Guard 6: the commit statuses, as `land.py`'s `check_statuses`.
-fn check_statuses(combined: &CombinedStatus, reasons: &mut Reasons) {
+/// Guard 6: the commit statuses: one page shows them all, and every one is `success`.
+pub(crate) fn check_statuses(combined: &CombinedStatus, reasons: &mut Reasons) {
     let listed = u64::try_from(combined.statuses.len()).unwrap_or(u64::MAX);
-    reasons.push_if(
-        combined.total_count > STATUS_PAGE || combined.total_count > listed,
-        Reason::TooManyStatuses,
-    );
-    reasons.push_if(
-        combined
-            .statuses
-            .iter()
-            .any(|status| status.conclusion.as_deref() != Some("success")),
-        Reason::StatusNotSucceeded,
-    );
+    if combined.total_count > STATUS_PAGE || combined.total_count > listed {
+        reasons.refuse(
+            Reason::TooManyStatuses,
+            format!(
+                "the commit has {} statuses, more than one page of {STATUS_PAGE} shows",
+                combined.total_count
+            ),
+        );
+    }
+    for status in &combined.statuses {
+        if status.conclusion.as_deref() != Some("success") {
+            reasons.refuse(
+                Reason::StatusNotSucceeded,
+                format!(
+                    "the status {} is {}, not success",
+                    status.name,
+                    status.conclusion.as_deref().unwrap_or("pending")
+                ),
+            );
+        }
+    }
 }
 
-/// Guard 7: unresolved threads, as `land.py`'s `check_threads`, and re-requested reviewers.
+/// The thread guard: no review thread is unresolved.
+pub(crate) fn check_threads(threads: &[ReviewThread], reasons: &mut Reasons) {
+    let open = threads.iter().filter(|thread| !thread.resolved).count();
+    if open > 0 {
+        reasons.refuse(
+            Reason::UnresolvedThreads,
+            format!("{open} review thread(s) unresolved"),
+        );
+    }
+}
+
+/// Guard 7: unresolved threads and re-requested reviewers.
 ///
 /// A requested user is pending again when they have an earlier `APPROVED` or
 /// `CHANGES_REQUESTED` review; a first request, and any team request, does not block.
 fn check_reviews(facts: &Facts<'_>, reasons: &mut Reasons) {
-    reasons.push_if(
-        facts.threads.iter().any(|thread| !thread.resolved),
-        Reason::UnresolvedThreads,
-    );
+    check_threads(facts.threads, reasons);
     let rerequested = facts.requested.users.iter().any(|user| {
         facts.reviews.iter().any(|review| {
             review.author.0.eq_ignore_ascii_case(&user.0)

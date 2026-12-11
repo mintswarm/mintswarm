@@ -1,6 +1,7 @@
-//! The keeper's merge-ready check against `land.py`'s refusals and the approval rule of the
-//! 2026-11-27 answers: one passing world, changed one thing per case. Cases check reason
-//! classes only, never wording.
+//! The keeper's merge-ready check against the land operation's shared refusals and the approval
+//! rule of the 2026-11-27 answers: one passing world, changed one thing per case. The check
+//! guard requires the CI aggregate check `gates` by `github-actions`, as #725's design section 11
+//! amends #741, and reads no gate selection. Cases check reason classes only, never wording.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -74,6 +75,7 @@ fn review(id: u64, author: &str, state: &str, at: &str, commit: RevId) -> Review
         commit: Some(commit),
         url: format!("{PR_URL}#pullrequestreview-{id}"),
         author_is_bot: author.ends_with("[bot]"),
+        body: String::new(),
     }
 }
 
@@ -151,6 +153,11 @@ fn passing() -> World {
             merged: false,
             merge_commit: None,
             changed_files: 5,
+            author: None,
+            body: String::new(),
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            merged_at: None,
+            merged_by: None,
         },
         issue: Some(Issue {
             number: IssueNumber(568),
@@ -180,13 +187,15 @@ fn passing() -> World {
         threads: vec![ReviewThread {
             id: "T1".to_owned(),
             resolved: true,
+            first_author: None,
+            first_body: None,
         }],
         requested: RequestedReviewers::default(),
         checks_at: head(),
         runs: vec![
-            run(1, "gates-matrix", Some(7)),
-            run(2, "gates (ubuntu)", Some(7)),
-            run(3, "gates (macos)", Some(7)),
+            run(1, "gates", Some(7)),
+            run(2, "gates-matrix", Some(7)),
+            run(3, "rust-lint", Some(7)),
         ],
         suites: vec![suite(7, "github-actions", 3)],
         statuses: CombinedStatus {
@@ -322,32 +331,32 @@ fn land_py_refusals() {
             &[Reason::TooManyStatuses],
         ),
         (
-            "no gates-matrix check run",
-            |w| w.runs.retain(|run| run.name != "gates-matrix"),
-            &[Reason::NoGatesMatrix],
+            "no gates check run (formerly: no gates-matrix check run)",
+            |w| w.runs.retain(|run| run.name != "gates"),
+            &[Reason::NoGatesCheck],
         ),
         (
-            "a gates-matrix run created by another App",
+            "a gates run created by another App (formerly: a gates-matrix run by another App)",
             |w| run_mut(w, 1).app = Some("impostor".to_owned()),
-            &[Reason::NoGatesMatrix],
+            &[Reason::NoGatesCheck],
         ),
         (
             "only gates-matrix has run, its suite still running",
             |w| {
-                w.runs.retain(|run| run.id == 1);
+                w.runs.retain(|run| run.id == 2);
                 w.suites[0].status = Some("in_progress".to_owned());
                 w.suites[0].conclusion = None;
                 w.suites[0].latest_check_runs_count = 1;
             },
-            &[Reason::GatesNotRun, Reason::SuiteNotSucceeded],
+            &[Reason::NoGatesCheck, Reason::SuiteNotSucceeded],
         ),
         (
             "gates-matrix alone, even in a completed suite",
             |w| {
-                w.runs.retain(|run| run.id == 1);
+                w.runs.retain(|run| run.id == 2);
                 w.suites[0].latest_check_runs_count = 1;
             },
-            &[Reason::GatesNotRun],
+            &[Reason::NoGatesCheck],
         ),
         (
             "a check suite that concluded failure",
@@ -355,12 +364,12 @@ fn land_py_refusals() {
             &[Reason::SuiteNotSucceeded],
         ),
         (
-            "the gates-matrix run's check suite is missing",
+            "the gates run's check suite is missing",
             |w| w.suites[0].id = 8,
             &[Reason::SuiteMissing],
         ),
         (
-            "a gates-matrix run with no check suite",
+            "a gates run with no check suite",
             |w| run_mut(w, 1).suite = None,
             &[Reason::SuiteMissing],
         ),
@@ -381,7 +390,7 @@ fn land_py_refusals() {
         ),
         (
             "a gate run in the gates suite created by another App",
-            |w| run_mut(w, 2).app = Some("impostor".to_owned()),
+            |w| run_mut(w, 3).app = Some("impostor".to_owned()),
             &[Reason::ForeignGateRun],
         ),
         (
@@ -390,6 +399,8 @@ fn land_py_refusals() {
                 w.threads.push(ReviewThread {
                     id: "T2".to_owned(),
                     resolved: false,
+                    first_author: None,
+                    first_body: None,
                 })
             },
             &[Reason::UnresolvedThreads],
@@ -439,6 +450,16 @@ fn land_py_refusals() {
             "the hold label",
             |w| w.pull.labels.push("hold".to_owned()),
             &[Reason::Hold],
+        ),
+        (
+            "the hold label in upper case",
+            |w| w.pull.labels.push("HOLD".to_owned()),
+            &[Reason::Hold],
+        ),
+        (
+            "the gates suite concluded skipped",
+            |w| w.suites[0].conclusion = Some("skipped".to_owned()),
+            &[Reason::SuiteNotSucceeded],
         ),
         (
             "no approval at all",
@@ -871,4 +892,47 @@ fn other_commands_and_near_misses_yield_no_hint() {
     });
     assert_ready(&outcome);
     assert!(outcome.hints.is_empty());
+}
+
+#[test]
+fn the_gates_aggregate_alone_lands_an_empty_gate_selection() {
+    // #741 c2 and c9: no selection is read, so a head where CI chose no gate lands on `gates`.
+    assert_ready(&outcome(|w| {
+        w.runs.retain(|run| run.name == "gates");
+        w.suites[0].latest_check_runs_count = 1;
+    }));
+}
+
+#[test]
+fn an_extra_successful_run_neither_refuses_nor_is_required() {
+    // #741 c1, c3 and c8: no check per gate is required, and any other successful run passes.
+    assert_ready(&outcome(|w| {
+        w.runs.push(run(4, "docs-links", Some(7)));
+        w.suites[0].latest_check_runs_count = 4;
+    }));
+    assert_ready(&outcome(|w| w.runs.retain(|run| run.name != "rust-lint")));
+}
+
+#[test]
+fn a_skipped_run_or_suite_passes_only_outside_the_gates_suite() {
+    assert_ready(&outcome(|w| {
+        let mut release = run(5, "release build", Some(9));
+        release.conclusion = Some("skipped".to_owned());
+        w.runs.push(release);
+        let mut other = suite(9, "github-actions", 1);
+        other.conclusion = Some("skipped".to_owned());
+        w.suites.push(other);
+    }));
+    assert_refused(
+        &outcome(|w| run_mut(w, 3).conclusion = Some("skipped".to_owned())),
+        &[Reason::RunNotSucceeded],
+    );
+}
+
+#[test]
+fn the_head_repository_is_compared_ignoring_ascii_case() {
+    assert_ready(&outcome(|w| {
+        w.repo = "acme/widgets".to_owned();
+        w.pull.head_repo = Some("Acme/Widgets".to_owned());
+    }));
 }
