@@ -136,7 +136,7 @@ Checks:
 - per-component limits, at `component-limits` (docs lines 400, web lines
   500 and files 12, cli lines 400): a docs plan of 350 lines is clean, of
   401 a hit naming the override, a tooling plan one line over the flat
-  lines limit a hit, and the docs plan's files limit stays 10; with several
+  lines limit a hit, and the docs plan's files limit stays the flat one; with several
   components each key takes the largest override: `docs,web` and `web,docs`
   are clean at 500 lines and a hit at 501 naming web's override, `docs,web`
   is clean at 12 files, `docs,tooling` keeps the flat files limit, and the
@@ -471,10 +471,10 @@ EXPECTED_APPROVAL = {
             "Makefile",
         ],
     },
-    "limits": {"files": 10, "lines": 500, "new_files": 3},
+    "limits": {"files": 25, "lines": 500, "new_files": 3},
     "limits_by_component": {
-        "domain": {"lines": 2000, "files": 15, "new_files": 12},
-        "runner": {"lines": 2000, "files": 15, "new_files": 12},
+        "domain": {"lines": 2000, "files": 25, "new_files": 12},
+        "runner": {"lines": 2000, "files": 25, "new_files": 12},
     },
 }
 EXPECTED_NON_PRODUCTION = [
@@ -521,7 +521,6 @@ HISTORIC = {
         "agents",
         {
             "require-human-components",
-            "limit-files",
             "gate-changes",
         },
     ),
@@ -539,7 +538,6 @@ HISTORIC = {
         {
             "require-human-paths",
             "require-human-components",
-            "limit-files",
             "limit-lines",
             "limit-new-files",
             "external-steps",
@@ -1668,10 +1666,10 @@ def check_component_limits(r: Runner, limits: dict) -> None:
     )
     expect_hit(
         r,
-        "docs and tooling, flat files at 11",
-        base(files=[f"docs/limit-{i}.md" for i in range(10)] + tooling),
+        f"docs and tooling, flat files at {n + 1}",
+        base(files=[f"docs/limit-{i}.md" for i in range(n)] + tooling),
         "limit-files",
-        reasons=[f"files is 11, over the limit of {n}"],
+        reasons=[f"files is {n + 1}, over the limit of {n}"],
         components="docs,tooling",
         config=config,
     )
