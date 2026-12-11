@@ -1,7 +1,6 @@
 //! `mintswarm-server serve`: the control plane's process.
 //!
-//! It refuses a listen or watch address that is not loopback, loads the webhook secret, binds
-//! both sockets and serves [`routes`], the health routes and the webhook receiver, on the
+//! It loads the webhook secret, binds both sockets and serves [`routes`], the health routes and the webhook receiver, on the
 //! listen address. It then spawns the host task, which opens the watch log, ingests the
 //! receiver's deliveries into it, prunes it, follows its head and serves the watch service on
 //! the watch address, and only after that starts the plane under its leader lock. So every
@@ -20,10 +19,9 @@
 //! `replan` jobs, and the instance's assigner loop, which assigns runner jobs to runners.
 //!
 //! When the settings hold `development_runner`, [`run`] also serves the relaxed development
-//! `RunnerService` of [`mintswarm_core::runner_service`] for its project, on its own loopback
-//! listener, on every instance from the start; it reads no database and writes nothing. It is
-//! refused at start, before anything connects or binds, when its address is not loopback
-//! ([`ServeError::RunnerNotLoopback`]) or its project has no code repository
+//! `RunnerService` of [`mintswarm_core::runner_service`] for its project, on its own listener,
+//! on every instance from the start; it reads no database and writes nothing. It is refused at
+//! start, before anything connects or binds, when its project has no code repository
 //! ([`ServeError::RunnerProject`]). The bee's token client is built once; when it cannot be,
 //! [`Report::RunnerTokensUnavailable`] says why and every credential request is refused with
 //! `UNAVAILABLE`.
@@ -111,17 +109,6 @@ const STOP_MARGIN: Duration = Duration::from_secs(2);
 /// Why `serve` could not run or stopped with an error.
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
-    /// The listen address is not loopback, and nothing could check who calls it.
-    #[error("no auth provider is configured, so serve listens only on a loopback address")]
-    NoAuthProvider,
-    /// The watch address is not loopback.
-    #[error("the watch listener {0} is not a loopback address; it listens only on loopback")]
-    WatchNotLoopback(SocketAddr),
-    /// The development runner's address is not loopback.
-    #[error(
-        "the development runner listener {0} is not a loopback address; it listens only on loopback"
-    )]
-    RunnerNotLoopback(SocketAddr),
     /// The development runner's project is not among the projects, or has no code repository
     /// to tell a runner.
     #[error("the development runner's project {} has no code repository", .0.0)]
@@ -172,7 +159,7 @@ pub enum ServeError {
 /// bounds and the plane's own logins.
 #[derive(Debug, Clone)]
 pub struct ServeSettings {
-    /// The watch listener's address, loopback only.
+    /// The watch listener's address.
     pub watch_listen: SocketAddr,
     /// The watch log's retention.
     pub retention: Retention,
@@ -595,25 +582,6 @@ async fn readyz(State(readiness): State<watch::Receiver<Readiness>>) -> (StatusC
     }
 }
 
-/// Refuses every address that is not loopback: no auth provider exists yet, so nothing could
-/// check who calls the plane.
-pub fn check_listen(addr: SocketAddr) -> Result<(), ServeError> {
-    if addr.ip().is_loopback() {
-        Ok(())
-    } else {
-        Err(ServeError::NoAuthProvider)
-    }
-}
-
-/// Refuses a watch address that is not loopback, with no override.
-pub fn check_watch_listen(addr: SocketAddr) -> Result<(), ServeError> {
-    if addr.ip().is_loopback() {
-        Ok(())
-    } else {
-        Err(ServeError::WatchNotLoopback(addr))
-    }
-}
-
 /// The address of the development `RunnerService`: `development_runner.listen` when the
 /// setting is present, `None` when it is absent and no `RunnerService` is served. [`run`] decides
 /// here alone whether to serve it.
@@ -637,14 +605,9 @@ fn development_project(config: &PlaneConfig) -> Option<Result<&ProjectRecord, Se
     )
 }
 
-/// Refuses a development runner setting whose address is not loopback, with no override, or
-/// whose project is not among the projects or has no code repository. An absent setting passes.
+/// Refuses a development runner setting whose project is not among the projects or has no code
+/// repository. An absent setting passes.
 pub fn check_development_runner(config: &PlaneConfig) -> Result<(), ServeError> {
-    if let Some(addr) = development_listen(config)
-        && !addr.ip().is_loopback()
-    {
-        return Err(ServeError::RunnerNotLoopback(addr));
-    }
     development_project(config).transpose()?;
     Ok(())
 }
@@ -1139,8 +1102,8 @@ pub fn spawn_executor<R: ReconcileReads + 'static, H: PinHost + 'static>(
 
 /// Runs the plane of `config` with the watch of `settings` until `stop` resolves.
 ///
-/// In order, it checks the listen and watch addresses and the development runner setting with
-/// [`check_development_runner`] before anything connects, builds the [`ProjectRoutes`] of
+/// In order, it checks the development runner setting with [`check_development_runner`] before
+/// anything connects, builds the [`ProjectRoutes`] of
 /// `config.projects`, refusing a repository two projects name, builds the client of GitHub's
 /// status page from `config.github_status`, loads the webhook secret, binds both addresses and,
 /// when [`development_listen`] gives one, the development runner's, printing one line on stderr
@@ -1184,8 +1147,6 @@ async fn serve_plane(
     stop: impl Future<Output = ()> + Send,
     development: &mut Option<DevelopmentTask>,
 ) -> Result<(), ServeError> {
-    check_listen(config.listen)?;
-    check_watch_listen(settings.watch_listen)?;
     check_development_runner(&config)?;
     let project_routes = ProjectRoutes::new(&config.projects).map_err(ServeError::Projects)?;
     let status_page = StatusPageClient::new(config.github_status.endpoint.clone())

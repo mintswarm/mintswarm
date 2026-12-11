@@ -95,27 +95,6 @@ fn serve_and_migrate_without_a_config_file_fail_as_a_run() {
 }
 
 #[test]
-fn serve_refuses_a_non_loopback_address() {
-    let dir = tempfile::TempDir::new().expect("a temporary directory");
-    let config = write_config(dir.path(), "0.0.0.0:0");
-    let mut child = in_dir(dir.path())
-        .arg("serve")
-        .arg("--config")
-        .arg(&config)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("mintswarm-server starts");
-    let mut stderr = child.stderr.take().expect("stderr is piped");
-    let status = wait_bounded(&mut child, HANG_GUARD).expect("serve exits without hanging");
-    assert_eq!(code(status), Some(FAILURE));
-    let mut text = String::new();
-    std::io::Read::read_to_string(&mut stderr, &mut text).expect("stderr reads");
-    assert!(text.contains("no auth provider is configured"), "{text}");
-}
-
-#[test]
 fn serve_waiting_for_the_database_stops_on_sigterm() {
     let dir = tempfile::TempDir::new().expect("a temporary directory");
     write_config(dir.path(), "127.0.0.1:0");
@@ -159,20 +138,6 @@ fn serve_with(args: &[&str]) -> (Option<i32>, String) {
     let mut text = String::new();
     std::io::Read::read_to_string(&mut stderr, &mut text).expect("stderr reads");
     (code(status), text)
-}
-
-#[test]
-fn serve_refuses_a_watch_address_that_is_not_loopback() {
-    for host in ["0.0.0.0", "192.0.2.1"] {
-        let port = closed_port();
-        let (code, stderr) = serve_with(&["--watch-listen", &format!("{host}:{port}")]);
-        assert_eq!(code, Some(FAILURE), "{host}: {stderr}");
-        assert!(stderr.contains("loopback"), "{host}: {stderr}");
-        assert!(
-            TcpStream::connect(("127.0.0.1", port)).is_err(),
-            "{host}: nothing listens on {port}"
-        );
-    }
 }
 
 #[test]

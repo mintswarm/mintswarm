@@ -335,7 +335,7 @@ struct ServeArgs {
     /// The plane's settings file
     #[arg(long, default_value = DEFAULT_CONFIG)]
     config: PathBuf,
-    /// The loopback address the watch service listens on, as gRPC
+    /// The address the watch service listens on, as gRPC
     #[arg(long, default_value = "127.0.0.1:8788")]
     watch_listen: SocketAddr,
     /// A login of the plane's own, whose events are classed SELF; may be repeated
