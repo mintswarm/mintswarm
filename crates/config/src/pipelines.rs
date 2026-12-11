@@ -1,14 +1,44 @@
 //! Reads a definitions directory and a directory of pipeline packs into the pipeline loader's
-//! input, each YAML file through [`parse_yaml`].
+//! input, each YAML file through [`parse_yaml`], and builds the loader's context from a project's
+//! config ([`LoadContextFromConfig`]).
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use mintswarm_domain::pipeline::load::{DocumentSet, PackInput, document_set};
+use mintswarm_domain::pipeline::load::{DocumentSet, LoadContext, PackInput, document_set};
 use mintswarm_domain::pipeline::{FormError, PackWord};
 use serde_json::Value;
 
-use crate::parse_yaml;
+use crate::{ProjectConfig, parse_yaml};
+
+/// The one builder of the pipeline loader's [`LoadContext`] from a parsed project config, which
+/// the pin and the `check` tool use; the `$setting` references and the agent capabilities extend
+/// it with what they read from the config.
+pub trait LoadContextFromConfig {
+    /// The context of `config`: its tracker action names are the keys of `tracker.actions` as
+    /// the config writes them, the union of the `actions` of `settings.yaml` and of each present
+    /// repository settings document, which the split divides `tracker.actions` between.
+    fn from_config(config: &ProjectConfig) -> LoadContext;
+}
+
+impl LoadContextFromConfig for LoadContext {
+    fn from_config(config: &ProjectConfig) -> LoadContext {
+        let mut names = BTreeSet::new();
+        let mut add = |block: Option<&Value>| {
+            if let Some(Value::Object(actions)) = block {
+                names.extend(actions.keys().cloned());
+            }
+        };
+        add(config.settings().value().get("actions"));
+        for (_, settings) in config.repository_settings_documents() {
+            if let Some(document) = &settings.document {
+                add(document.value().get("actions"));
+            }
+        }
+        LoadContext::default().with_tracker_actions(names)
+    }
+}
 
 /// The name of a git directory or file, which the walk never enters or lists.
 const GIT: &str = ".git";
