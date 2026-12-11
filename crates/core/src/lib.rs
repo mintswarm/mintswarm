@@ -11,7 +11,7 @@
 //! [`assigner`] runs the assigner pass on every instance, and [`runner_link`] answers a runner's
 //! `Hello`, `Claim` and `Heartbeat` from the job queue and stores an observer's events and blobs
 //! through the job log and the blob store. [`runner_service`] holds the plane's
-//! `RunnerService`: the relaxed development service `serve` hosts behind its loopback
+//! `RunnerService`: the relaxed development service `serve` hosts behind its
 //! `development_runner` setting, and the credential handler that mints bee tokens narrowed to an
 //! intention. [`registry`] keeps the registered runners, their
 //! registration tokens, their revocation and their capability history. [`pins`] pins a work

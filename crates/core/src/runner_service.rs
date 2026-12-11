@@ -1,6 +1,6 @@
 //! The plane's `RunnerService`: the record-to-wire mapping of a project's repositories and
 //! memory store, the credential handler, and the relaxed development service that `serve` hosts
-//! behind the loopback `development_runner` setting.
+//! behind its `development_runner` setting.
 //!
 //! # The development service
 //!

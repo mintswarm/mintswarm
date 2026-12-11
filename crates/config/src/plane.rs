@@ -1,7 +1,7 @@
 //! The control plane's settings, `mintswarm.yaml`: the address `mintswarm-server serve` listens
 //! on, the database it keeps its state in, the projects it serves, how it polls GitHub's
 //! status page, the job queue's assignment timeout, the development runner setting, which
-//! names the loopback address and the project of the relaxed development `RunnerService`, and
+//! names the address and the project of the relaxed development `RunnerService`, and
 //! the GitHub host settings: the REST base, the sign-in pages and the git host.
 //!
 //! A fixed set of environment variables overrides keys of the file, each also in a `_FILE` form
@@ -99,7 +99,7 @@ pub struct PlaneConfig {
 /// `development_runner`: the relaxed development `RunnerService`'s address and project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevelopmentRunner {
-    /// `listen`: the address the service listens on. `serve` refuses one that is not loopback.
+    /// `listen`: the address the service listens on.
     pub listen: SocketAddr,
     /// `project_id`: the project whose repositories and memory store the service answers with,
     /// one of `projects`.

@@ -18,7 +18,7 @@
 //! answering for that git host, trusting its `github.ca_file` for it when one is set
 //! ([`GitHostSettings::from_config`]).
 //!
-//! While the plane's authentication is relaxed behind its loopback development flag, the
+//! While the plane's authentication is relaxed behind its development flag, the
 //! handshake is sent with empty values: `Register` and `Authenticate` at their defaults, and
 //! `Connect` without a bearer unless `Authenticate` returns an access token. The plane ignores
 //! them, and the runner needs no change when authentication becomes real.
