@@ -14,9 +14,10 @@ directory by default) and reports each line that breaks one of two rules, one
   `artifacts/[0-9]+`), a shell `${url##*/artifacts/}` strip, `split`,
   `rsplit`, `partition`, `split_once`, `strip_prefix`, `removeprefix`,
   `capture` or `trim_start_matches` with `artifacts/` in its argument,
-  `replace` or `replaceAll` of a string ending in `artifacts/` by an empty
-  string (a replace whose replacement holds `artifacts/` builds a URL and is
-  not reported), `index`, `rindex`, `find`, `rfind`, `indexOf` or
+  `replace` or `replaceAll` whose first argument (a string, an f-string or a
+  concatenation) ends in `artifacts/` and a closing quote and whose second is
+  an empty string (a replace whose replacement holds `artifacts/` builds a
+  URL and is not reported), `index`, `rindex`, `find`, `rfind`, `indexOf` or
   `lastIndexOf` with `artifacts/` in its argument and followed by `+`, a sed
   `s<d>...artifacts/<d><d>` substitution by nothing, or an awk
   `-F...artifacts/` field separator.
@@ -95,8 +96,8 @@ URL_NUMBER = re.compile(
             r"\b(?:split|rsplit|partition|rpartition|split_once|rsplit_once|strip_prefix|removeprefix|capture"
             r"|trim_start_matches)"
             r"\s*\([^)]*" + AFTER,
-            # a replace of a string ending in artifacts/ by nothing
-            r"\breplace(?:All)?\(\s*[\"'][^\"']*" + AFTER + r"[\"']\s*,\s*(?:\"\"|'')",
+            # a replace of a first argument ending in artifacts/ and a quote by nothing
+            r"\breplace(?:All)?\(\s*[^,)]*" + AFTER + r"[\"'`]\s*,\s*(?:\"\"|''|``)",
             # a slice from the index of artifacts/ on
             r"\b(?:r?index|r?find|indexOf|lastIndexOf)\(\s*[\"'][^\"']*" + AFTER + r"[\"']\s*\)\s*\+",
             # a sed substitution of everything up to artifacts/ by nothing
