@@ -3,7 +3,8 @@
 # it as .github/workflows/mintswarm-gates.yml; it never runs in the mintswarm repository. It is the
 # stack-neutral twin of mintswarm's own gates.yml, keeping its gate-match route, its job names and
 # its checks, without the Rust route, the toolchains and the push and schedule triggers. A change
-# to land.py's check rules must update it in the same PR.
+# to the check rules of the keeper's land operation (crates/core/src/keeper/checks.rs) must
+# update it in the same PR.
 #
 # Every PR runs only the gates its change can affect: gate-match.py, taken from the PR's base
 # commit so that the change never decides its own selection, matches the paths changed since the
