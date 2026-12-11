@@ -1,0 +1,43 @@
+# Design §16, the §6.4 counter-example, "A reset the loader refuses": `run_gates`' `fail` consumes
+# the lower-ranked `(write_code, run_gates)` while resetting the higher-ranked
+# `(write_code, review_code)`, so a gate failure would undo the review bound for ever. Phase 6
+# refuses it at `p/run_gates`.
+version: 1
+
+agents:
+  coder: {}
+  reviewer: {}
+
+actions:
+  write_code:
+    impl: { kind: agent, agent: coder }
+  run_gates:
+    impl: { kind: agent, agent: coder }
+    outcomes: [pass, fail]
+  review:
+    impl: { kind: agent, agent: reviewer }
+    outcomes: [no_findings, change_request]
+
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    calls:
+      - call: write_code
+        rounds:
+          - from: run_gates
+            max: 2
+            exceeded: [{ exit: gates_exhausted }]
+          - from: review_code
+            max: 4
+            exceeded: [stop]
+      - call: run_gates
+        outcome:
+          fail:
+            - reset: { call: write_code, rounds: review_code }
+            - restart: write_code
+      - call: review
+        as: review_code
+        outcome:
+          change_request:
+            - reset: { call: write_code, rounds: run_gates }
+            - restart: write_code

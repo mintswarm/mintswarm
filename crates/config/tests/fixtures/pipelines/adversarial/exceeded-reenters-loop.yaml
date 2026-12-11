@@ -1,0 +1,31 @@
+# Design §16, "an `exceeded` chain that re-enters its loop": at the bound, `write`'s `exceeded`
+# chain calls `note`, whose `done` restarts `write` from `check` again, consuming the very counter
+# that ran out, so the loop never ends without a person. Phase 6 refuses it at `p/write`.
+version: 1
+
+agents:
+  coder: {}
+
+actions:
+  write:
+    impl: { kind: agent, agent: coder }
+  check:
+    impl: { kind: agent, agent: coder }
+    outcomes: [pass, fail]
+  note:
+    impl: { kind: agent, agent: coder }
+
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    calls:
+      - call: write
+        rounds:
+          - from: check
+            max: 2
+            exceeded:
+              - call: note
+                outcome: { done: [{ restart: write }] }
+      - call: check
+        outcome:
+          fail: [{ restart: write }]
