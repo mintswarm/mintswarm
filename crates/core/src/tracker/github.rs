@@ -1,6 +1,7 @@
 //! The GitHub tracker: the capability traits the plane uses ([`Issues`], [`Links`], [`Fields`],
 //! [`Statuses`], [`Comments`], [`Assignments`], [`Reactions`], [`CommentEdits`],
-//! [`ArtifactReads`], [`Collaborators`], [`Reviews`], [`CodeOwners`] and [`Merges`]) over the
+//! [`ArtifactReads`], [`Collaborators`], [`Reviews`], [`CodeOwners`], [`CommentReads`],
+//! [`ThreadWrites`] and [`Merges`]) over the
 //! `mintswarm-github` clients, design §9, and the sweep's [`Listing`] of issues.
 //!
 //! A comment is posted as a keyed comment, keyed by its [`comment_key`]: a record's or answer's
@@ -11,9 +12,12 @@
 //!
 //! Every issue call asks its [`InstallationTokens`] for one installation token, writing issues
 //! and reading the repository's metadata, and opens a fresh pass of the client it uses, so each
-//! call reads GitHub again. The pull request, check and CODEOWNERS reads ask instead for a
-//! read-only token, [`GitHubTracker::read_permissions`]. A merge asks for no token: it uses the
-//! one its caller passes in, and the tracker mints none.
+//! call reads GitHub again. An issue read and a comment read ask instead for an issues-read
+//! token, [`GitHubTracker::issue_read_permissions`], and the pull request, check and CODEOWNERS
+//! reads for a read-only token, [`GitHubTracker::read_permissions`]. A thread's reply and
+//! resolution asks for a pull request write token, [`GitHubTracker::thread_permissions`]. A
+//! merge asks for no token: it uses the one its caller passes in, and the tracker mints none;
+//! [`GitHubTracker::merge_token`] mints one for a caller that has none.
 //!
 //! A field-mode role is configured by its name only (design §7, "Field ids"). The tracker keeps
 //! the ids it learned for the process, keyed by the field's name, and resolves an id it does not
@@ -45,11 +49,12 @@ use mintswarm_domain::tracker::{
     MergeOutcome, Merges, ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers, Review,
     ReviewComment, ReviewThread, Reviews, Statuses, SubItem, TrackerBase,
 };
+use mintswarm_domain::tracker::{CommentReads, ThreadWrites};
 use mintswarm_github::{
     CommentClient, CommentError, FieldClient, FieldPass, GitHubFieldCatalogue, GitHubReads,
     IssueList, IssueQuery, IssueWrites, MergeClient, MergeError, NOTE_MARKER, Permissions,
-    ReadError, STEER_MARKER, StatusClient, StatusError, Token, TokenClient, TokenError, WriteError,
-    releasable,
+    PullWriteError, PullWrites, ReadError, STEER_MARKER, StatusClient, StatusError, Token,
+    TokenClient, TokenError, WriteError, releasable,
 };
 use mintswarm_rules::render::decision::{Marker, answer_of};
 
@@ -100,6 +105,9 @@ pub struct GitHubClients {
     pub writes: IssueWrites,
     /// Merges, each with the token its caller passes in.
     pub merges: MergeClient,
+    /// Review thread replies and resolutions. It must share the
+    /// [`ContentLimiter`](mintswarm_github::ContentLimiter) of `comments`.
+    pub pulls: PullWrites,
 }
 
 /// Why a tracker call failed. Each client's error is kept as it is, so its rate-limit and
@@ -126,6 +134,9 @@ pub enum GitHubTrackerError {
     /// commit id and nothing was sent.
     #[error(transparent)]
     RepoRead(#[from] RepoReadError),
+    /// A review thread's reply or resolution failed.
+    #[error(transparent)]
+    PullWrite(#[from] PullWriteError),
     /// A merge failed in a way that is no refusal; see [`Merges::may_have_landed`].
     #[error(transparent)]
     Merge(#[from] MergeError),
@@ -237,6 +248,26 @@ impl<T: InstallationTokens> GitHubTracker<T> {
         ])
     }
 
+    /// The permissions of the token an issue read and a comment read ask for: reading issues
+    /// and the repository's metadata.
+    pub fn issue_read_permissions() -> Permissions {
+        Permissions::read(["issues", "metadata"])
+    }
+
+    /// The permissions of the token a review thread's reply and resolution asks for: writing
+    /// pull requests, and reading the repository's metadata.
+    pub fn thread_permissions() -> Permissions {
+        Permissions::write(["pull_requests"]).and(Permissions::read(["metadata"]))
+    }
+
+    /// A token for a merge, with [`Permissions::merge`] only, for a caller that holds none.
+    pub async fn merge_token(&self) -> Result<Token, GitHubTrackerError> {
+        Ok(self
+            .tokens
+            .token(&self.owner, &self.repo, &Permissions::merge())
+            .await?)
+    }
+
     async fn token(&self) -> Result<Token, TokenError> {
         self.tokens
             .token(&self.owner, &self.repo, &Self::permissions())
@@ -344,7 +375,10 @@ impl<T: InstallationTokens> Issues for GitHubTracker<T> {
         issue: IssueNumber,
         since: Option<Cursor>,
     ) -> Result<IssueRead, Self::Error> {
-        let token = self.token().await?;
+        let token = self
+            .tokens
+            .token(&self.owner, &self.repo, &Self::issue_read_permissions())
+            .await?;
         Ok(self.clients.reads.read_issue(&token, issue, since).await?)
     }
 
@@ -675,6 +709,30 @@ impl<T: InstallationTokens> CodeOwners for GitHubTracker<T> {
     async fn read_changed_files(&self, pr: PrNumber) -> Result<Vec<ChangedFile>, Self::Error> {
         let token = self.read_token().await?;
         Ok(self.clients.reads.read_changed_files(&token, pr).await?)
+    }
+}
+
+impl<T: InstallationTokens> CommentReads for GitHubTracker<T> {
+    async fn read_comment(&self, id: u64) -> Result<Option<Comment>, Self::Error> {
+        let token = self
+            .tokens
+            .token(&self.owner, &self.repo, &Self::issue_read_permissions())
+            .await?;
+        Ok(self.clients.reads.read_issue_comment(&token, id).await?)
+    }
+}
+
+impl<T: InstallationTokens> ThreadWrites for GitHubTracker<T> {
+    async fn reply_and_resolve(&self, thread_id: String, body: String) -> Result<(), Self::Error> {
+        let token = self
+            .tokens
+            .token(&self.owner, &self.repo, &Self::thread_permissions())
+            .await?;
+        Ok(self
+            .clients
+            .pulls
+            .reply_and_resolve(&token, &thread_id, &body)
+            .await?)
     }
 }
 

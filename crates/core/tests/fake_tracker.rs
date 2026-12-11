@@ -511,6 +511,11 @@ fn pull() -> PullDetail {
         merged: false,
         merge_commit: None,
         changed_files: 1,
+        author: None,
+        body: String::new(),
+        created_at: "2026-01-01T00:00:00Z".to_owned(),
+        merged_at: None,
+        merged_by: None,
     }
 }
 
@@ -536,6 +541,7 @@ async fn seeded_pr_reads_come_back() {
         commit: Some(head.clone()),
         url: String::new(),
         author_is_bot: false,
+        body: "Looks right.".into(),
     }];
     let comments = vec![ReviewComment {
         id: 901,
@@ -550,6 +556,8 @@ async fn seeded_pr_reads_come_back() {
     let threads = vec![ReviewThread {
         id: "PRRT_1".into(),
         resolved: false,
+        first_author: None,
+        first_body: None,
     }];
     let requested = RequestedReviewers {
         users: vec![Login("maintainer".into())],

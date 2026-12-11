@@ -3,7 +3,8 @@
 //!
 //! [`FakeTracker`] implements the capability traits the GitHub tracker does ([`Issues`], [`Links`],
 //! [`Fields`], [`Statuses`], [`Comments`], [`Assignments`], [`Reactions`], [`CommentEdits`],
-//! [`ArtifactReads`], [`Collaborators`], [`Reviews`], [`CodeOwners`] and [`Merges`]), and refuses
+//! [`ArtifactReads`], [`Collaborators`], [`Reviews`], [`CodeOwners`], [`CommentReads`],
+//! [`ThreadWrites`] and [`Merges`]), and refuses
 //! what it does: an option the role's map does not list, a status the repository does not have, a
 //! comment without a key line (whatever its mark; the note marker is not needed), a CODEOWNERS read
 //! at a revision that is not a full commit id, and the operations the GitHub tracker does not
@@ -22,6 +23,11 @@
 //! current head, which [`FakeTracker::move_head`] moves, so a test can move it between a check
 //! and a merge. A merge is answered from the pull request's state, or from a script the test
 //! queued with [`FakeTracker::script_merge`], and every merge call is recorded with its token.
+//! A test may script a pull request's reads to change from one read to the next with
+//! [`FakeTracker::script_reads`]: each scripted read answers what is seeded, then applies the
+//! next queued change, as a host changing between the plane's reads would. A thread's reply and
+//! resolution is recorded, and resolves the seeded thread. A test may make one login's
+//! permission read fail with [`FakeTracker::fail_permission`].
 //!
 //! It also implements the sweep's [`Listing`]: each listing is recorded, and answered with the
 //! seeded issues that match its state, labels and creator, dated with the fake's current time.
@@ -45,6 +51,7 @@ use mintswarm_domain::tracker::{
     Reviews, Statuses, SubItem, TrackerBase, is_bot,
 };
 use mintswarm_domain::tracker::{ArtifactReads, AssignmentReason, Assignments};
+use mintswarm_domain::tracker::{CommentReads, ThreadWrites};
 use mintswarm_domain::vcs::RepoPath;
 use mintswarm_github::{
     AssignedEvent, IssueList, IssueQuery, IssueState, Token, is_commit_id, releasable,
@@ -91,6 +98,8 @@ pub enum FakeWrite {
         number: u64,
         body: String,
     },
+    /// [`ThreadWrites::reply_and_resolve`].
+    ResolveThread { thread: String, body: String },
     /// [`Merges::merge`], recorded on every call whatever its outcome, with the token it was
     /// given. The token's `Debug` is redacted.
     Merge {
@@ -121,6 +130,56 @@ pub enum FakeMerge {
     /// The merge fails with [`FakeTrackerError::MergeLost`], may have landed, and did: the pull
     /// request is merged and closed with this merge commit.
     LostButMerged(Merged),
+}
+
+/// A change a scripted read applies after it answers: the seeded value it replaces, for the
+/// pull request the script was queued on, or the commit for runs, suites and statuses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FakeChange {
+    /// The pull request's own fields, after [`Reviews::read_pull`].
+    Pull(Box<PullDetail>),
+    /// The pull request's conversation comments, after [`Issues::read_issue`] of its number.
+    Comments(Vec<Comment>),
+    /// Its review comments, after [`Reviews::read_review_comments`].
+    ReviewComments(Vec<ReviewComment>),
+    /// Its reviews, after [`Reviews::read_reviews`].
+    Reviews(Vec<Review>),
+    /// Its review threads, after [`Reviews::read_review_threads`].
+    Threads(Vec<ReviewThread>),
+    /// The check runs on a commit, after [`Reviews::read_check_runs`] of it.
+    Runs(RevId, Vec<CheckRun>),
+    /// The check suites on a commit, after [`Reviews::read_check_suites`] of it.
+    Suites(RevId, Vec<CheckSuite>),
+    /// The statuses on a commit, after [`Reviews::read_statuses`] of it.
+    Statuses(RevId, CombinedStatus),
+}
+
+/// Which read a [`FakeChange`] waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ReadKind {
+    Pull,
+    Comments,
+    ReviewComments,
+    Reviews,
+    Threads,
+    Runs,
+    Suites,
+    Statuses,
+}
+
+impl FakeChange {
+    fn kind(&self) -> ReadKind {
+        match self {
+            Self::Pull(_) => ReadKind::Pull,
+            Self::Comments(_) => ReadKind::Comments,
+            Self::ReviewComments(_) => ReadKind::ReviewComments,
+            Self::Reviews(_) => ReadKind::Reviews,
+            Self::Threads(_) => ReadKind::Threads,
+            Self::Runs(..) => ReadKind::Runs,
+            Self::Suites(..) => ReadKind::Suites,
+            Self::Statuses(..) => ReadKind::Statuses,
+        }
+    }
 }
 
 /// Why a fake tracker call failed.
@@ -165,6 +224,12 @@ pub enum FakeTrackerError {
     /// The test made the artifact's reads fail with [`FakeTracker::fail_artifact_reads`].
     #[error("artifact {number} on issue #{0} cannot be read", issue.0)]
     ArtifactReadFailed { issue: IssueNumber, number: u64 },
+    /// The test made the login's permission read fail with [`FakeTracker::fail_permission`].
+    #[error("the permission of {0} cannot be read", login.0)]
+    PermissionFailed { login: Login },
+    /// No seeded review thread has this id; nothing was written.
+    #[error("no review thread {thread}")]
+    NoSuchThread { thread: String },
     /// The test made the issue's reads hit a rate limit, with the host's wait.
     #[error("issue #{0} is rate limited", issue.0)]
     RateLimited {
@@ -235,6 +300,11 @@ struct State {
     files: HashMap<(RevId, String), String>,
     /// The scripted merges of each pull request, answered first to last.
     merges: HashMap<PrNumber, Vec<FakeMerge>>,
+    /// The scripted read changes, by the read that applies them and the pull request they
+    /// were queued on; runs, suites and statuses are keyed by the pull request too.
+    changes: HashMap<(ReadKind, PrNumber), VecDeque<FakeChange>>,
+    /// The logins whose permission reads fail.
+    failing_permissions: HashSet<Login>,
     now: String,
     next_comment: u64,
     writes: Vec<FakeWrite>,
@@ -356,6 +426,61 @@ impl State {
         }
     }
 
+    /// Applies the next change queued for `kind`'s read: of `pr`, or for a commit read, of
+    /// whichever pull request queued a change for that commit.
+    fn apply_next(&mut self, kind: ReadKind, pr: Option<&PrNumber>, sha: Option<&RevId>) {
+        let key = match pr {
+            Some(pr) => Some((kind, pr.clone())),
+            None => self
+                .changes
+                .iter()
+                .find(|((queued, _), queue)| {
+                    *queued == kind
+                        && queue.front().is_some_and(|change| match change {
+                            FakeChange::Runs(at, _)
+                            | FakeChange::Suites(at, _)
+                            | FakeChange::Statuses(at, _) => Some(at) == sha,
+                            _ => false,
+                        })
+                })
+                .map(|(key, _)| key.clone()),
+        };
+        let Some(key) = key else { return };
+        let Some(change) = self.changes.get_mut(&key).and_then(VecDeque::pop_front) else {
+            return;
+        };
+        let pr = key.1;
+        match change {
+            FakeChange::Pull(pull) => {
+                self.pulls.insert(pr, *pull);
+            }
+            FakeChange::Comments(comments) => {
+                let issue = IssueNumber(pr.0);
+                if let Some((_, seeded)) = self.issues.get_mut(&issue) {
+                    *seeded = comments;
+                }
+            }
+            FakeChange::ReviewComments(comments) => {
+                self.review_comments.insert(pr, comments);
+            }
+            FakeChange::Reviews(reviews) => {
+                self.reviews.insert(pr, reviews);
+            }
+            FakeChange::Threads(threads) => {
+                self.review_threads.insert(pr, threads);
+            }
+            FakeChange::Runs(sha, runs) => {
+                self.check_runs.insert(sha, runs);
+            }
+            FakeChange::Suites(sha, suites) => {
+                self.check_suites.insert(sha, suites);
+            }
+            FakeChange::Statuses(sha, status) => {
+                self.commit_statuses.insert(sha, status);
+            }
+        }
+    }
+
     fn dependencies(&mut self, direction: Direction) -> &mut HashMap<IssueNumber, Vec<Dependency>> {
         match direction {
             Direction::BlockedBy => &mut self.blocked_by,
@@ -413,6 +538,8 @@ impl FakeTracker {
                 commit_statuses: HashMap::new(),
                 files: HashMap::new(),
                 merges: HashMap::new(),
+                changes: HashMap::new(),
+                failing_permissions: HashSet::new(),
                 now: START.to_owned(),
                 next_comment: 1,
                 writes: Vec::new(),
@@ -707,6 +834,34 @@ impl FakeTracker {
             .push(merge);
     }
 
+    /// Queues `changes` to `pr`'s reads: each change waits for the read of its kind, which
+    /// answers what is seeded and then applies it, replacing the seeded value. Changes of one
+    /// kind apply one per read, first to last; the changes are not recorded as writes.
+    pub fn script_reads(&self, pr: &PrNumber, changes: Vec<FakeChange>) {
+        let mut state = self.state();
+        for change in changes {
+            state
+                .changes
+                .entry((change.kind(), pr.clone()))
+                .or_default()
+                .push_back(change);
+        }
+    }
+
+    /// Makes every permission read of `login` fail with [`FakeTrackerError::PermissionFailed`].
+    pub fn fail_permission(&self, login: Login) {
+        self.state().failing_permissions.insert(login);
+    }
+
+    /// `pr`'s review threads, as seeded, scripted and resolved.
+    pub fn threads(&self, pr: &PrNumber) -> Vec<ReviewThread> {
+        self.state()
+            .review_threads
+            .get(pr)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// The pull request `pr` as seeded, moved or merged.
     pub fn pull(&self, pr: &PrNumber) -> Option<PullDetail> {
         self.state().pulls.get(pr).cloned()
@@ -852,7 +1007,8 @@ impl Issues for FakeTracker {
     ) -> Result<IssueRead, Self::Error> {
         let mut state = self.state();
         state.issue_reads += 1;
-        let (read, comments) = state.issue(&issue)?;
+        let (read, comments) = state.issue(&issue)?.clone();
+        state.apply_next(ReadKind::Comments, Some(&PrNumber(issue.0)), None);
         let comments: Vec<Comment> = comments
             .iter()
             .filter(|comment| {
@@ -870,7 +1026,7 @@ impl Issues for FakeTracker {
             .or(since)
             .unwrap_or_else(|| Cursor(state.now.clone()));
         Ok(IssueRead {
-            issue: read.clone(),
+            issue: read,
             comments,
             cursor,
         })
@@ -1139,6 +1295,9 @@ impl Collaborators for FakeTracker {
     async fn read_permission(&self, login: Login) -> Result<RepoRole, Self::Error> {
         let mut state = self.state();
         state.permission_reads += 1;
+        if state.failing_permissions.contains(&login) {
+            return Err(FakeTrackerError::PermissionFailed { login });
+        }
         Ok(state
             .roles
             .get(&login)
@@ -1245,22 +1404,31 @@ impl Fields for FakeTracker {
 
 impl Reviews for FakeTracker {
     async fn read_pull(&self, pr: PrNumber) -> Result<PullDetail, Self::Error> {
-        self.state().pull(&pr).cloned()
+        let mut state = self.state();
+        let pull = state.pull(&pr).cloned()?;
+        state.apply_next(ReadKind::Pull, Some(&pr), None);
+        Ok(pull)
     }
 
     async fn read_reviews(&self, pr: PrNumber) -> Result<Vec<Review>, Self::Error> {
-        let state = self.state();
-        state.pr_list(&pr, &state.reviews)
+        let mut state = self.state();
+        let reviews = state.pr_list(&pr, &state.reviews)?;
+        state.apply_next(ReadKind::Reviews, Some(&pr), None);
+        Ok(reviews)
     }
 
     async fn read_review_comments(&self, pr: PrNumber) -> Result<Vec<ReviewComment>, Self::Error> {
-        let state = self.state();
-        state.pr_list(&pr, &state.review_comments)
+        let mut state = self.state();
+        let comments = state.pr_list(&pr, &state.review_comments)?;
+        state.apply_next(ReadKind::ReviewComments, Some(&pr), None);
+        Ok(comments)
     }
 
     async fn read_review_threads(&self, pr: PrNumber) -> Result<Vec<ReviewThread>, Self::Error> {
-        let state = self.state();
-        state.pr_list(&pr, &state.review_threads)
+        let mut state = self.state();
+        let threads = state.pr_list(&pr, &state.review_threads)?;
+        state.apply_next(ReadKind::Threads, Some(&pr), None);
+        Ok(threads)
     }
 
     async fn read_requested_reviewers(
@@ -1277,27 +1445,23 @@ impl Reviews for FakeTracker {
     }
 
     async fn read_check_runs(&self, sha: RevId) -> Result<Vec<CheckRun>, Self::Error> {
-        Ok(self
-            .state()
-            .check_runs
-            .get(&sha)
-            .cloned()
-            .unwrap_or_default())
+        let mut state = self.state();
+        let runs = state.check_runs.get(&sha).cloned().unwrap_or_default();
+        state.apply_next(ReadKind::Runs, None, Some(&sha));
+        Ok(runs)
     }
 
     async fn read_check_suites(&self, sha: RevId) -> Result<Vec<CheckSuite>, Self::Error> {
-        Ok(self
-            .state()
-            .check_suites
-            .get(&sha)
-            .cloned()
-            .unwrap_or_default())
+        let mut state = self.state();
+        let suites = state.check_suites.get(&sha).cloned().unwrap_or_default();
+        state.apply_next(ReadKind::Suites, None, Some(&sha));
+        Ok(suites)
     }
 
     /// The seeded statuses; a commit with none seeded is `pending` with no entries.
     async fn read_statuses(&self, sha: RevId) -> Result<CombinedStatus, Self::Error> {
-        Ok(self
-            .state()
+        let mut state = self.state();
+        let status = state
             .commit_statuses
             .get(&sha)
             .cloned()
@@ -1305,7 +1469,9 @@ impl Reviews for FakeTracker {
                 state: "pending".into(),
                 total_count: 0,
                 statuses: Vec::new(),
-            }))
+            });
+        state.apply_next(ReadKind::Statuses, None, Some(&sha));
+        Ok(status)
     }
 }
 
@@ -1332,6 +1498,41 @@ impl CodeOwners for FakeTracker {
     async fn read_changed_files(&self, pr: PrNumber) -> Result<Vec<ChangedFile>, Self::Error> {
         let state = self.state();
         state.pr_list(&pr, &state.changed_files)
+    }
+}
+
+impl CommentReads for FakeTracker {
+    /// The seeded or posted comment `id` on any issue; `None` when there is none.
+    async fn read_comment(&self, id: u64) -> Result<Option<Comment>, Self::Error> {
+        Ok(self
+            .state()
+            .issues
+            .values()
+            .flat_map(|(_, comments)| comments.iter())
+            .find(|comment| comment.id == id)
+            .cloned())
+    }
+}
+
+impl ThreadWrites for FakeTracker {
+    /// Resolves the seeded thread `thread_id` of any pull request and records the write; a
+    /// thread that was not seeded is [`FakeTrackerError::NoSuchThread`].
+    async fn reply_and_resolve(&self, thread_id: String, body: String) -> Result<(), Self::Error> {
+        let mut state = self.state();
+        let thread = state
+            .review_threads
+            .values_mut()
+            .flat_map(|threads| threads.iter_mut())
+            .find(|thread| thread.id == thread_id)
+            .ok_or_else(|| FakeTrackerError::NoSuchThread {
+                thread: thread_id.clone(),
+            })?;
+        thread.resolved = true;
+        state.writes.push(FakeWrite::ResolveThread {
+            thread: thread_id,
+            body,
+        });
+        Ok(())
     }
 }
 
