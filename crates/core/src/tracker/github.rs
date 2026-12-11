@@ -27,8 +27,10 @@
 //! set with one PATCH and checked against GitHub's answer. A kind the mapping does not name, and
 //! kinds read from labels, are refused before any request.
 //!
-//! Filing sub-issues, linking dependencies and listing ready issues are not supported yet: they
-//! return [`GitHubTrackerError::Unsupported`] and send nothing.
+//! Filing sub-issues, linking an existing sub-issue or a dependency, and listing ready issues are
+//! not supported: they return [`GitHubTrackerError::Unsupported`] and send nothing. The keeper
+//! files a decomposition's children through
+//! [`KeeperClient`](crate::keeper_client::KeeperClient) instead.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -146,6 +148,14 @@ pub enum GitHubTrackerError {
         expected: String,
         /// The type GitHub's answer names, `None` when it names none.
         found: Option<String>,
+    },
+    /// GitHub's answer to an issue create lacks labels that were sent: it dropped them.
+    #[error("GitHub did not set the labels {missing:?} on #{}", issue.0)]
+    LabelsNotSet {
+        /// The issue created.
+        issue: IssueNumber,
+        /// The labels sent that its answer does not hold.
+        missing: Vec<String>,
     },
     /// The tracker's kinds name no type for the kind; nothing was sent.
     #[error("the tracker's kinds name no type for the {kind:?} kind")]
@@ -371,6 +381,16 @@ impl<T: InstallationTokens> Links for GitHubTracker<T> {
     async fn read_links(&self, issue: IssueNumber) -> Result<Vec<Link>, Self::Error> {
         let token = self.token().await?;
         Ok(self.clients.reads.read_links(&token, issue).await?)
+    }
+
+    async fn link_sub_item(
+        &self,
+        _parent: IssueNumber,
+        _child: IssueNumber,
+    ) -> Result<(), Self::Error> {
+        Err(GitHubTrackerError::Unsupported {
+            operation: "link_sub_item",
+        })
     }
 
     async fn link_dependency(

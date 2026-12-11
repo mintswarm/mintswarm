@@ -485,6 +485,10 @@ async fn unsupported_operations_send_nothing() {
             .map(|_| ())
             .unwrap_err(),
         tracker
+            .link_sub_item(ISSUE, IssueNumber(8))
+            .await
+            .unwrap_err(),
+        tracker
             .link_dependency(ISSUE, IssueNumber(8))
             .await
             .unwrap_err(),
@@ -498,7 +502,12 @@ async fn unsupported_operations_send_nothing() {
         .collect();
     assert_eq!(
         operations,
-        ["fetch_ready", "create_sub_item", "link_dependency"]
+        [
+            "fetch_ready",
+            "create_sub_item",
+            "link_sub_item",
+            "link_dependency"
+        ]
     );
     assert!(responder.requests().is_empty());
 }
