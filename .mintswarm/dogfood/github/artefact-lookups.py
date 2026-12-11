@@ -13,8 +13,10 @@ directory by default) and reports each line that breaks one of two rules, one
   group or digit class after it (`artifacts/(\\d+)`, `artifacts/\\([0-9]*\\)`,
   `artifacts/[0-9]+`), a shell `${url##*/artifacts/}` strip, `split`,
   `rsplit`, `partition`, `split_once`, `strip_prefix`, `removeprefix`,
-  `capture`, `replace`, `replaceAll` or `trim_start_matches` with `artifacts/`
-  in its argument, `index`, `rindex`, `find`, `rfind`, `indexOf` or
+  `capture` or `trim_start_matches` with `artifacts/` in its argument,
+  `replace` or `replaceAll` of a string ending in `artifacts/` by an empty
+  string (a replace whose replacement holds `artifacts/` builds a URL and is
+  not reported), `index`, `rindex`, `find`, `rfind`, `indexOf` or
   `lastIndexOf` with `artifacts/` in its argument and followed by `+`, a sed
   `s<d>...artifacts/<d><d>` substitution by nothing, or an awk
   `-F...artifacts/` field separator.
@@ -91,8 +93,10 @@ URL_NUMBER = re.compile(
             r"\$\{[A-Za-z_][A-Za-z0-9_]*#{1,2}[^}]*" + AFTER,
             # a split or capture whose argument holds artifacts/
             r"\b(?:split|rsplit|partition|rpartition|split_once|rsplit_once|strip_prefix|removeprefix|capture"
-            r"|replace|replaceAll|trim_start_matches)"
+            r"|trim_start_matches)"
             r"\s*\([^)]*" + AFTER,
+            # a replace of a string ending in artifacts/ by nothing
+            r"\breplace(?:All)?\(\s*[\"'][^\"']*" + AFTER + r"[\"']\s*,\s*(?:\"\"|'')",
             # a slice from the index of artifacts/ on
             r"\b(?:r?index|r?find|indexOf|lastIndexOf)\(\s*[\"'][^\"']*" + AFTER + r"[\"']\s*\)\s*\+",
             # a sed substitution of everything up to artifacts/ by nothing

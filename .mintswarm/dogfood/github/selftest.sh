@@ -5504,11 +5504,14 @@ for filename in files:
 if __name__ == "__main__":
     main()
 PY
+cat >"$gaps/build.py" <<'PY'
+link = url.replace("/pull/", "/artifacts/")
+PY
 cat >"$gaps/build.sh" <<'SH'
 gh api "repos/o/r/issues/$issue/artifacts?per_page=100" --jq '.[].number' | sed "s|^|https://github.com/o/r/issues/$issue/artifacts/|"
 SH
 git -C "$gaps" add arms.rs strip-sed.sh strip-awk.sh strip-replace.py strip-index.py strip-trim.rs strip-rindex.py \
-  strip-rfind.py strip-indexof.ts strip-lastindexof.ts strip-replaceall.ts byname.rs reversed.py build.sh
+  strip-rfind.py strip-indexof.ts strip-lastindexof.ts strip-replaceall.ts byname.rs reversed.py build.py build.sh
 al_gaps() {  # one url-number hit per strip form and in arms.rs, one name-lookup in byname.rs and reversed.py
   local rc=0
   al --root "$gaps" >"$sandbox/al.out" 2>&1 || rc=$?
