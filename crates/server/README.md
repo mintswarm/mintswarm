@@ -468,7 +468,7 @@ It runs the `file_tickets` built-in (`crates/core/src/file_tickets.rs`) for pare
 
 The artefact is read from `N` and put in canonical form, and refused unless its sha256 is the one the record binds. Each child's issue is titled with the child's `title`, and its body opens with ``Child of #N, key `k`, after: …`` and the approval sentence: `The maintainer approved the decomposition (<the approving comment>).` for a record that names the approving comment, else the record's ruling sentence with the record's URL. The body goes on with the child's `### <key>` section, its headings shifted up two levels.
 
-Re-running is safe: the built-in finds the children an earlier run filed by that first line, among `N`'s sub-issues and the keeper's own issues, and files, links and edges only what is missing. GitHub's issue listing lags a few seconds behind a create, so while a child is unaccounted for it reads the listing again after 5 s and 10 s. Two issues for one key, and a found child whose type or labels are not the rendered ones, are refused for a person to fix.
+Re-running is safe: the built-in finds the children an earlier run filed by that first line, among `N`'s sub-issues and the keeper's own issues updated since the approval record, and files, links and edges only what is missing. GitHub's issue listing lags a few seconds behind a create, so while a child is unaccounted for it reads the listing again after 5 s and 10 s. Two issues for one key, and a found child whose type or labels are not the rendered ones, are refused for a person to fix.
 
 It prints one line per child with an issue, then one line per link it added, then the outcome:
 
