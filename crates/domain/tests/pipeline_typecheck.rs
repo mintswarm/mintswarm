@@ -565,3 +565,27 @@ fn a_cross_run_ref_with_no_candidate_origin_fails_phase_4() {
         errors[0].message
     );
 }
+
+#[test]
+fn a_sequence_reached_only_through_a_built_in_chain_is_checked_in_full() {
+    let actions = json!({
+        "make": agent(json!({}), json!({ "out": "design" })),
+        "use": agent(json!({ "x": "plan" }), json!({})),
+        "seq": sequence(json!([{ "call": "make" }, { "call": "use", "with": { "x": "make:out" } }])),
+    });
+    let pipelines = json!({
+        "p": pipeline(json!([{
+            "call": "push",
+            "after": [{
+                "call": "publish",
+                "with": { "artefact": { "template": "Done" } },
+                "outcome": { "default": [{ "call": "seq" }] },
+            }],
+        }])),
+    });
+    let errors = phase_4_errors(plain_kinds(), actions, pipelines);
+    assert_eq!(
+        summary(&errors),
+        expected(&[("kind_mismatch", "action seq", "p/push/publish/seq/use")])
+    );
+}

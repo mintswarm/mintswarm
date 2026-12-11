@@ -4,13 +4,17 @@
 //! It visits, pipeline by pipeline, each row of [`CallTable`](super::CallTable), the calls of its
 //! call site's chains and of its action instance's own chains, built-in calls included, which
 //! phase 3 does not hold, the held calls and the sites of a held sequence, and the calls of the
-//! trigger's `limit.exceeded` chain. A namespace call in a chain is the held call of its holder
-//! with the same path and site.
+//! trigger's `limit.exceeded` chain. A namespace call in a chain, a built-in chain call's own
+//! chains included, is the held call of its holder with the same path and site, which phase 3
+//! expanded in place.
 //!
 //! The frames:
 //!
 //! - a row, and the calls of its site's chains, read the enclosing call list: the pipeline's
 //!   calls with no inputs, or the parent sequence instance's calls and inputs;
+//! - the calls in a built-in chain call's own chains read the frame of that built-in call;
+//! - a held call's site reads its holder's frame, and its instance's own chains and call list
+//!   read the instance's frame, wherever the call is held;
 //! - an action instance's own chains read the action's inputs and, for a sequence, its own call
 //!   list;
 //! - the sites of a held sequence call read that held instance's call list and inputs;
@@ -246,7 +250,7 @@ impl<'a> Walk<'a> {
                     ..*place
                 };
                 for chain in site_chains(site) {
-                    self.chain(&below, chain, &[], frame);
+                    self.chain(&below, chain, held, frame);
                 }
             }
         }

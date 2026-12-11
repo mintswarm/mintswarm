@@ -44,8 +44,9 @@ pub struct ExpandedCall {
     /// The called action's substituted instance; `None` for a built-in, and for a call cut
     /// because its action is already being expanded around it.
     pub action: Option<Action>,
-    /// The namespace-action calls of this call's chains and of its action's chains, and, for a
-    /// held call of a sequence, the sites of its call list.
+    /// The namespace-action calls of this call's chains and of its action's chains, those in the
+    /// chains of a built-in call of these chains included, and, for a held call of a sequence,
+    /// the sites of its call list.
     pub held: Vec<ExpandedCall>,
 }
 
@@ -412,7 +413,8 @@ impl Expansion<'_> {
         );
     }
 
-    /// The held calls of `chain`: those of its calls whose target is a namespace action.
+    /// The held calls of `chain`: those of its calls whose target is a namespace action, and,
+    /// below each built-in call in it, the held calls of that call's own chains.
     fn chain(
         &mut self,
         file: &SourceFile,
@@ -423,10 +425,16 @@ impl Expansion<'_> {
     ) -> Vec<ExpandedCall> {
         let mut held = Vec::new();
         for link in &chain.0 {
-            if let ChainEntry::Call(site) = link
-                && self.namespace.actions.contains_key(&site.call)
-            {
+            let ChainEntry::Call(site) = link else {
+                continue;
+            };
+            if self.namespace.actions.contains_key(&site.call) {
                 held.push(self.held(file, entry, prefix, site, stack));
+            } else {
+                let path = child_path(prefix, site);
+                for below in site_chains(site) {
+                    held.extend(self.chain(file, entry, &path, below, stack));
+                }
             }
         }
         held
