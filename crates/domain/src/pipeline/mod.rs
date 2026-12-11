@@ -11,7 +11,8 @@
 //! built-in actions' signatures and the provider table by those reserved names.
 //!
 //! [`load`] is the pipeline loader: it checks a project's documents and their imported pipeline
-//! packs in numbered phases over one intermediate representation.
+//! packs in numbered phases over one intermediate representation. [`testing`], behind the
+//! `test-fixtures` feature, simulates a call list's loop counters for tests.
 
 use std::fmt;
 
@@ -113,6 +114,8 @@ pub mod load;
 pub mod refs;
 pub mod reserved;
 pub mod scalar;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod testing;
 pub mod trigger;
 
 pub use action::{
