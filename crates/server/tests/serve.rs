@@ -1,7 +1,6 @@
-//! Drives the health routes of `serve` in-process, its refusal of a listen address that is
-//! not loopback or of projects sharing a repository, and its watch: `serve::routes` served by
-//! axum and `serve::host` over a `MemoryWatchLog` or a scripted store, each on its own loopback
-//! socket, with a gRPC client. With `--features pg-tests`, the built binary's `serve` reconciles
+//! Drives the health routes of `serve` in-process, its refusal of projects sharing a
+//! repository, and its watch: `serve::routes` served by axum and `serve::host` over a
+//! `MemoryWatchLog` or a scripted store, each on its own loopback socket, with a gRPC client. With `--features pg-tests`, the built binary's `serve` reconciles
 //! a `mintswarm.yaml` in the project record's shape into a test database.
 
 use std::future::IntoFuture;
@@ -31,8 +30,8 @@ use mintswarm_proto::watch::v1::{
     subscribe_request, subscribe_response,
 };
 use mintswarm_server::serve::{
-    Lost, Report, ServeError, ServeSettings, check_development_runner, check_listen,
-    development_listen, host, host_when_open, router, routes, run, spawn_trust,
+    Lost, Report, ServeError, ServeSettings, check_development_runner, development_listen, host,
+    host_when_open, router, routes, run, spawn_trust,
 };
 use mintswarm_server::webhooks::{Limits, Receiver, Secret, SecretSource, bind};
 use sha2::Sha256;
@@ -111,44 +110,6 @@ async fn readyz_answers_503_naming_each_failing_check() {
     }
 }
 
-#[test]
-fn only_loopback_addresses_are_accepted() {
-    for addr in ["0.0.0.0:0", "[::]:0", "203.0.113.1:0"] {
-        let addr: SocketAddr = addr.parse().expect("an address");
-        assert!(
-            matches!(check_listen(addr), Err(ServeError::NoAuthProvider)),
-            "{addr} is refused"
-        );
-    }
-    for addr in ["127.0.0.1:0", "[::1]:0"] {
-        let addr: SocketAddr = addr.parse().expect("an address");
-        assert!(check_listen(addr).is_ok(), "{addr} is accepted");
-    }
-}
-
-#[tokio::test]
-async fn run_refuses_a_non_loopback_address_before_connecting() {
-    let config = load_plane_config(
-        "listen: 0.0.0.0:0\ndatabase:\n  url: postgres://127.0.0.1:1/mintswarm\n",
-        |_| None,
-    )
-    .expect("the settings load");
-    let settings = ServeSettings {
-        watch_listen: "127.0.0.1:0".parse().expect("an address"),
-        retention: retention(),
-        secret: SecretSource::Env {
-            var: "MSW_TEST_UNSET_SECRET".to_owned(),
-        },
-        limits: Limits::default(),
-        self_logins: Vec::new(),
-    };
-    let result = run(config, settings, std::future::pending()).await;
-    assert!(
-        matches!(result, Err(ServeError::NoAuthProvider)),
-        "{result:?}"
-    );
-}
-
 /// A minimal project entry `widgets` with one code repository, under `projects:`.
 const WIDGETS: &str = "projects:
   - project_id: widgets
@@ -196,37 +157,6 @@ fn no_development_listener_when_the_setting_is_unset() {
         Some("127.0.0.1:7443".parse().expect("an address"))
     );
     assert!(check_development_runner(&set).is_ok());
-}
-
-#[tokio::test]
-async fn run_refuses_a_non_loopback_development_runner_before_connecting() {
-    for addr in ["0.0.0.0:7443", "[::]:7443", "203.0.113.1:7443"] {
-        let config = widgets_config(&format!(
-            "development_runner:\n  listen: \"{addr}\"\n  project_id: widgets\n"
-        ));
-        let settings = ServeSettings {
-            watch_listen: "127.0.0.1:0".parse().expect("an address"),
-            retention: retention(),
-            secret: SecretSource::Env {
-                var: "MSW_TEST_UNSET_SECRET".to_owned(),
-            },
-            limits: Limits::default(),
-            self_logins: Vec::new(),
-        };
-        let result = timeout(
-            Duration::from_secs(5),
-            run(config, settings, std::future::pending()),
-        )
-        .await
-        .expect("serve refuses at once");
-        let error = result.expect_err("serve refuses to start");
-        let expected: SocketAddr = addr.parse().expect("an address");
-        assert!(
-            matches!(error, ServeError::RunnerNotLoopback(given) if given == expected),
-            "{error:?}"
-        );
-        assert!(error.to_string().contains(&expected.to_string()), "{error}");
-    }
 }
 
 #[test]
@@ -911,6 +841,7 @@ async fn run_refuses_projects_that_share_a_repository_before_binding() {
         },
         limits: Limits::default(),
         self_logins: Vec::new(),
+        log: None,
     };
     let result = run(config, settings, std::future::pending()).await;
     let Err(ServeError::Projects(shared)) = &result else {

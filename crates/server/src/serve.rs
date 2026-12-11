@@ -1,7 +1,6 @@
 //! `mintswarm-server serve`: the control plane's process.
 //!
-//! It refuses a listen or watch address that is not loopback, loads the webhook secret, binds
-//! both sockets and serves [`routes`], the health routes and the webhook receiver, on the
+//! It loads the webhook secret, binds both sockets and serves [`routes`], the health routes and the webhook receiver, on the
 //! listen address. It then spawns the host task, which opens the watch log, ingests the
 //! receiver's deliveries into it, prunes it, follows its head and serves the watch service on
 //! the watch address, and only after that starts the plane under its leader lock. So every
@@ -20,18 +19,22 @@
 //! `replan` jobs, and the instance's assigner loop, which assigns runner jobs to runners.
 //!
 //! When the settings hold `development_runner`, [`run`] also serves the relaxed development
-//! `RunnerService` of [`mintswarm_core::runner_service`] for its project, on its own loopback
-//! listener, on every instance from the start; it reads no database and writes nothing. It is
-//! refused at start, before anything connects or binds, when its address is not loopback
-//! ([`ServeError::RunnerNotLoopback`]) or its project has no code repository
+//! `RunnerService` of [`mintswarm_core::runner_service`] for its project, on its own listener,
+//! on every instance from the start; it reads no database and writes nothing. It is refused at
+//! start, before anything connects or binds, when its project has no code repository
 //! ([`ServeError::RunnerProject`]). The bee's token client is built once; when it cannot be,
 //! [`Report::RunnerTokensUnavailable`] says why and every credential request is refused with
 //! `UNAVAILABLE`.
 //!
+//! With [`ServeSettings::log`], each delivery the receiver accepts also goes to the delivery log
+//! file, on a queue of its own that a writer task drains, as `webhooks` writes it; a delivery is
+//! accepted only when both queues take it. A writer that ends while `serve` runs stops it with
+//! [`ServeError::LogWriter`].
+//!
 //! A stop shuts the health and webhook server down within [`Limits::stop_deadline`], closes
-//! the receiver's queue, and gives the host task one more [`Limits::stop_deadline`], plus
-//! [`STOP_MARGIN`], to drain the queue into the store, report what is left and stop the watch
-//! listener.
+//! the receiver's queue, and gives the host task, and the log writer, one more
+//! [`Limits::stop_deadline`], plus [`STOP_MARGIN`], to drain the queue into the store and the
+//! log, report what is left and stop the watch listener.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -40,6 +43,7 @@ use std::ffi::OsString;
 use std::future::{Future, IntoFuture};
 use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -91,7 +95,8 @@ use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use crate::webhooks::{
-    self, App, Deliveries, Delivery, Limits, Receiver, SecretSource, format_rfc3339_utc,
+    self, App, Deliveries, Delivery, DeliveryLog, Limits, Receiver, SecretSource, Writer,
+    format_rfc3339_utc,
 };
 
 /// How often the host reads the store's head, to see what other instances ingested.
@@ -111,17 +116,6 @@ const STOP_MARGIN: Duration = Duration::from_secs(2);
 /// Why `serve` could not run or stopped with an error.
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
-    /// The listen address is not loopback, and nothing could check who calls it.
-    #[error("no auth provider is configured, so serve listens only on a loopback address")]
-    NoAuthProvider,
-    /// The watch address is not loopback.
-    #[error("the watch listener {0} is not a loopback address; it listens only on loopback")]
-    WatchNotLoopback(SocketAddr),
-    /// The development runner's address is not loopback.
-    #[error(
-        "the development runner listener {0} is not a loopback address; it listens only on loopback"
-    )]
-    RunnerNotLoopback(SocketAddr),
     /// The development runner's project is not among the projects, or has no code repository
     /// to tell a runner.
     #[error("the development runner's project {} has no code repository", .0.0)]
@@ -135,6 +129,13 @@ pub enum ServeError {
     /// The webhook secret could not be loaded.
     #[error(transparent)]
     Secret(webhooks::SecretError),
+    /// The delivery log could not be opened.
+    #[error(transparent)]
+    DeliveryLog(webhooks::LogError),
+    /// The delivery log's writer ended while `serve` ran, or did not drain its queue in time on
+    /// a stop; deliveries answered `202` may be missing from the log.
+    #[error(transparent)]
+    LogWriter(webhooks::ServeError),
     /// The client of GitHub's status page could not be built.
     #[error("cannot build the GitHub status page client")]
     StatusPage(#[source] ClientError),
@@ -172,7 +173,7 @@ pub enum ServeError {
 /// bounds and the plane's own logins.
 #[derive(Debug, Clone)]
 pub struct ServeSettings {
-    /// The watch listener's address, loopback only.
+    /// The watch listener's address.
     pub watch_listen: SocketAddr,
     /// The watch log's retention.
     pub retention: Retention,
@@ -182,6 +183,8 @@ pub struct ServeSettings {
     pub limits: Limits,
     /// The plane's own logins, classed SELF.
     pub self_logins: Vec<Login>,
+    /// The delivery log file each accepted delivery is also appended to, if any.
+    pub log: Option<PathBuf>,
 }
 
 /// Why a delivery answered `202` was not stored.
@@ -272,6 +275,8 @@ pub enum Report {
     /// The development runner has no bee token client, for this reason, so it refuses every
     /// credential request with `UNAVAILABLE`.
     RunnerTokensUnavailable(String),
+    /// The delivery log's writer had not drained its queue when the stop's bound passed.
+    LogWriterTimeout,
 }
 
 impl Report {
@@ -408,6 +413,13 @@ struct RunnerLine<'a> {
     error: &'a str,
 }
 
+/// A delivery log line.
+#[derive(Serialize)]
+struct DeliveryLogLine {
+    at: String,
+    delivery_log: &'static str,
+}
+
 /// A job queue line.
 #[derive(Serialize)]
 struct QueueLine<'a> {
@@ -530,6 +542,10 @@ impl Report {
                 development_runner: "tokens_unavailable",
                 error,
             }),
+            Self::LogWriterTimeout => serde_json::to_string(&DeliveryLogLine {
+                at: format_rfc3339_utc(SystemTime::now()),
+                delivery_log: "writer_timeout",
+            }),
         };
         line.expect("a struct of strings always serialises")
     }
@@ -595,25 +611,6 @@ async fn readyz(State(readiness): State<watch::Receiver<Readiness>>) -> (StatusC
     }
 }
 
-/// Refuses every address that is not loopback: no auth provider exists yet, so nothing could
-/// check who calls the plane.
-pub fn check_listen(addr: SocketAddr) -> Result<(), ServeError> {
-    if addr.ip().is_loopback() {
-        Ok(())
-    } else {
-        Err(ServeError::NoAuthProvider)
-    }
-}
-
-/// Refuses a watch address that is not loopback, with no override.
-pub fn check_watch_listen(addr: SocketAddr) -> Result<(), ServeError> {
-    if addr.ip().is_loopback() {
-        Ok(())
-    } else {
-        Err(ServeError::WatchNotLoopback(addr))
-    }
-}
-
 /// The address of the development `RunnerService`: `development_runner.listen` when the
 /// setting is present, `None` when it is absent and no `RunnerService` is served. [`run`] decides
 /// here alone whether to serve it.
@@ -637,14 +634,9 @@ fn development_project(config: &PlaneConfig) -> Option<Result<&ProjectRecord, Se
     )
 }
 
-/// Refuses a development runner setting whose address is not loopback, with no override, or
-/// whose project is not among the projects or has no code repository. An absent setting passes.
+/// Refuses a development runner setting whose project is not among the projects or has no code
+/// repository. An absent setting passes.
 pub fn check_development_runner(config: &PlaneConfig) -> Result<(), ServeError> {
-    if let Some(addr) = development_listen(config)
-        && !addr.ip().is_loopback()
-    {
-        return Err(ServeError::RunnerNotLoopback(addr));
-    }
     development_project(config).transpose()?;
     Ok(())
 }
@@ -1139,10 +1131,10 @@ pub fn spawn_executor<R: ReconcileReads + 'static, H: PinHost + 'static>(
 
 /// Runs the plane of `config` with the watch of `settings` until `stop` resolves.
 ///
-/// In order, it checks the listen and watch addresses and the development runner setting with
-/// [`check_development_runner`] before anything connects, builds the [`ProjectRoutes`] of
-/// `config.projects`, refusing a repository two projects name, builds the client of GitHub's
-/// status page from `config.github_status`, loads the webhook secret, binds both addresses and,
+/// In order, it checks the development runner setting with [`check_development_runner`] before
+/// anything connects, builds the [`ProjectRoutes`] of `config.projects`, refusing a repository
+/// two projects name, builds the client of GitHub's status page from `config.github_status`,
+/// loads the webhook secret, opens the delivery log when one is set, binds both addresses and,
 /// when [`development_listen`] gives one, the development runner's, printing one line on stderr
 /// for each address bound, serves the development `RunnerService` there, serves [`routes`] on
 /// the listen address, spawns the host task, which waits for the watch log and then runs
@@ -1158,18 +1150,33 @@ pub fn spawn_executor<R: ReconcileReads + 'static, H: PinHost + 'static>(
 /// The development `RunnerService` mints on `config.github.api` too, and derives the remotes it
 /// tells runners on `config.github.git`, the host the registry reads runners' remotes on.
 ///
-/// A stop at any point returns `Ok` once the servers and the host task have stopped, within
-/// twice [`Limits::stop_deadline`] plus [`STOP_MARGIN`], and then the development
+/// A delivery log that cannot be opened fails it with [`ServeError::DeliveryLog`]; once bound,
+/// it says on stderr that it appends to the log.
+///
+/// A stop at any point returns `Ok` once the servers, the host task and the log writer have
+/// stopped, within twice [`Limits::stop_deadline`] plus [`STOP_MARGIN`], and then the development
 /// `RunnerService`, whose open `Connect` streams end with `UNAVAILABLE`, within [`RUNNER_STOP`]
-/// more. An error from the start, the server or the host task, or a lost lock once leader, stops
-/// them the same way and returns the error.
+/// more. An error from the start, the server, the host task or the log writer, or a lost lock
+/// once leader, stops them the same way and returns the error.
 pub async fn run(
     config: PlaneConfig,
     settings: ServeSettings,
     stop: impl Future<Output = ()> + Send,
 ) -> Result<(), ServeError> {
+    let path = settings.log.clone();
+    let open_log = move || path.as_deref().map(DeliveryLog::open).transpose();
+    run_with_log(config, settings, open_log, stop).await
+}
+
+/// [`run`] with the delivery log `open_log` gives, `None` for none; `settings.log` is not read.
+async fn run_with_log(
+    config: PlaneConfig,
+    settings: ServeSettings,
+    open_log: impl FnOnce() -> Result<Option<DeliveryLog>, webhooks::LogError>,
+    stop: impl Future<Output = ()> + Send,
+) -> Result<(), ServeError> {
     let mut development = None;
-    let result = serve_plane(config, settings, stop, &mut development).await;
+    let result = serve_plane(config, settings, open_log, stop, &mut development).await;
     if let Some(development) = development {
         development.stop().await;
     }
@@ -1181,11 +1188,10 @@ pub async fn run(
 async fn serve_plane(
     config: PlaneConfig,
     settings: ServeSettings,
+    open_log: impl FnOnce() -> Result<Option<DeliveryLog>, webhooks::LogError>,
     stop: impl Future<Output = ()> + Send,
     development: &mut Option<DevelopmentTask>,
 ) -> Result<(), ServeError> {
-    check_listen(config.listen)?;
-    check_watch_listen(settings.watch_listen)?;
     check_development_runner(&config)?;
     let project_routes = ProjectRoutes::new(&config.projects).map_err(ServeError::Projects)?;
     let status_page = StatusPageClient::new(config.github_status.endpoint.clone())
@@ -1194,6 +1200,7 @@ async fn serve_plane(
     let secret = webhooks::load_secret(&settings.secret, |var| std::env::var_os(var))
         .await
         .map_err(ServeError::Secret)?;
+    let log = open_log().map_err(ServeError::DeliveryLog)?;
     let open = plane::open_watch_log(&database, OPEN_INTERVAL, |error| {
         write_report(&Report::StoreWaiting(chain(error)));
     })?;
@@ -1214,6 +1221,12 @@ async fn serve_plane(
     let watch_addr = watch_listener.local_addr().unwrap_or(settings.watch_listen);
     eprintln!("mintswarm-server serve: listening on http://{addr}");
     eprintln!("mintswarm-server serve: serving the watch on http://{watch_addr}");
+    if let Some(log) = &log {
+        eprintln!(
+            "mintswarm-server serve: appending deliveries to {}",
+            log.path().display()
+        );
+    }
     // Stopped by `run` once the rest of the plane has stopped, on every exit below.
     *development = match (development_listener, development_project(&config)) {
         (Some(listener), Some(project)) => Some(spawn_development_runner(
@@ -1225,7 +1238,16 @@ async fn serve_plane(
         _ => None,
     };
 
-    let (receiver, deliveries) = Receiver::channel(secret, settings.limits);
+    let (receiver, deliveries, mut writer) = match log {
+        Some(log) => {
+            let (receiver, deliveries, writer) = Receiver::logged(secret, settings.limits, log);
+            (receiver, deliveries, Some(writer))
+        }
+        None => {
+            let (receiver, deliveries) = Receiver::channel(secret, settings.limits);
+            (receiver, deliveries, None)
+        }
+    };
     let (readiness_tx, readiness) = watch::channel(Readiness::default());
     let (shutdown, shutdown_rx) = oneshot::channel::<()>();
     let mut server = tokio::spawn(
@@ -1317,39 +1339,116 @@ async fn serve_plane(
         Intervals::default(),
     );
     let started = tokio::select! {
-        started = start => started,
-        () = &mut stop => {
-            return finish(Task::Running(server), shutdown, &receiver, Task::Running(host), None, Ok(())).await;
-        }
-        served = &mut server => {
-            return finish(Task::Finished(served), shutdown, &receiver, Task::Running(host), None, Ok(())).await;
-        }
-        hosted = &mut host => {
-            return finish(Task::Running(server), shutdown, &receiver, Task::Finished(hosted), None, Ok(())).await;
-        }
+        started = start => Ok(started),
+        () = &mut stop => Err(Early::Stop),
+        served = &mut server => Err(Early::Server(served)),
+        hosted = &mut host => Err(Early::Host(hosted)),
+        ended = log_ended(&mut writer) => Err(Early::Log(ended)),
     };
     let mut leader = match started {
-        Ok(leader) => leader,
-        Err(error) => {
+        Ok(Ok(leader)) => leader,
+        Ok(Err(error)) => {
             let result = Err(ServeError::from(error));
             return finish(
                 Task::Running(server),
                 shutdown,
                 &receiver,
                 Task::Running(host),
+                Log::of(writer, None),
                 None,
                 result,
             )
             .await;
         }
+        Err(early) => {
+            let (server, host, ended, result) = early.split(server, host);
+            let log = Log::of(writer, ended);
+            return finish(server, shutdown, &receiver, host, log, None, result).await;
+        }
     };
-    let (server, host, result) = tokio::select! {
-        () = &mut stop => (Task::Running(server), Task::Running(host), Ok(())),
-        () = leader.lost() => (Task::Running(server), Task::Running(host), Err(ServeError::LeaderLost)),
-        served = &mut server => (Task::Finished(served), Task::Running(host), Ok(())),
-        hosted = &mut host => (Task::Running(server), Task::Finished(hosted), Ok(())),
+    let ended = tokio::select! {
+        () = &mut stop => Early::Stop,
+        () = leader.lost() => Early::LeaderLost,
+        served = &mut server => Early::Server(served),
+        hosted = &mut host => Early::Host(hosted),
+        ended = log_ended(&mut writer) => Early::Log(ended),
     };
-    finish(server, shutdown, &receiver, host, Some(leader), result).await
+    let (server, host, ended, result) = ended.split(server, host);
+    finish(
+        server,
+        shutdown,
+        &receiver,
+        host,
+        Log::of(writer, ended),
+        Some(leader),
+        result,
+    )
+    .await
+}
+
+/// What ended `serve`'s wait before [`finish`]: the stop, a lost lock, or a task that ended.
+enum Early {
+    Stop,
+    LeaderLost,
+    Server(Result<io::Result<()>, JoinError>),
+    Host(Result<Result<(), ServeError>, JoinError>),
+    Log(webhooks::ServeError),
+}
+
+/// The server and host tasks, the log writer's end and the result [`finish`] gets.
+type Split = (
+    Task<io::Result<()>>,
+    Task<Result<(), ServeError>>,
+    Option<webhooks::ServeError>,
+    Result<(), ServeError>,
+);
+
+impl Early {
+    /// What [`finish`] gets after this end, with the `server` and `host` tasks: the one that
+    /// ended as finished, the log writer's end, and `Err(LeaderLost)` for a lost lock.
+    fn split(
+        self,
+        server: JoinHandle<io::Result<()>>,
+        host: JoinHandle<Result<(), ServeError>>,
+    ) -> Split {
+        let (server, host) = (Task::Running(server), Task::Running(host));
+        match self {
+            Self::Stop => (server, host, None, Ok(())),
+            Self::LeaderLost => (server, host, None, Err(ServeError::LeaderLost)),
+            Self::Server(served) => (Task::Finished(served), host, None, Ok(())),
+            Self::Host(hosted) => (server, Task::Finished(hosted), None, Ok(())),
+            Self::Log(ended) => (server, host, Some(ended), Ok(())),
+        }
+    }
+}
+
+/// Resolves once the log writer has ended, with why; never without a log.
+async fn log_ended(writer: &mut Option<Writer>) -> webhooks::ServeError {
+    match writer {
+        Some(writer) => writer.ended().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The delivery log's writer as [`finish`] gets it.
+enum Log {
+    /// `serve` runs without a delivery log.
+    Off,
+    /// The writer still runs.
+    Running(Writer),
+    /// The writer ended while `serve` ran, for this reason.
+    Ended(webhooks::ServeError),
+}
+
+impl Log {
+    /// The log of `writer`, which has ended when `ended` gives why.
+    fn of(writer: Option<Writer>, ended: Option<webhooks::ServeError>) -> Self {
+        match (ended, writer) {
+            (Some(ended), _) => Self::Ended(ended),
+            (None, Some(writer)) => Self::Running(writer),
+            (None, None) => Self::Off,
+        }
+    }
 }
 
 /// Where the plane's mints go: `config.github.api`, with the default retry and key-store
@@ -1405,15 +1504,18 @@ enum Task<T> {
 }
 
 /// The one exit of [`run`]. It sends `shutdown`, waits for a running server within
-/// [`Limits::stop_deadline`], closes the queue, and waits for a running host task within one
-/// more plus [`STOP_MARGIN`], aborting it if it is still running. It then drops `leader`, and
-/// gives `result`, else the server's error, else the host's. A task that had already finished
-/// ended early, which is an error.
+/// [`Limits::stop_deadline`], closes the queue, and waits for a running host task, and for a
+/// running log writer after sending it its stop item, within one more plus [`STOP_MARGIN`]. A
+/// host task still running then is aborted; a log writer still running is reported as
+/// [`Report::LogWriterTimeout`] and fails the stop with [`ServeError::LogWriter`]. It then drops
+/// `leader`, and gives `result`, else the log writer's error, else the server's, else the host's.
+/// A task that had already finished ended early, which is an error.
 async fn finish(
     server: Task<io::Result<()>>,
     shutdown: oneshot::Sender<()>,
     receiver: &Receiver,
     host: Task<Result<(), ServeError>>,
+    log: Log,
     leader: Option<Leader>,
     result: Result<(), ServeError>,
 ) -> Result<(), ServeError> {
@@ -1429,24 +1531,48 @@ async fn finish(
         Task::Finished(served) => Err(server_error(served)),
     };
     receiver.close_queue();
-    let hosted = match host {
-        Task::Running(mut handle) => {
-            match tokio::time::timeout(deadline + STOP_MARGIN, &mut handle).await {
+    let bound = Instant::now() + deadline + STOP_MARGIN;
+    let hosted = async {
+        match host {
+            Task::Running(mut handle) => match tokio::time::timeout_at(bound, &mut handle).await {
                 Ok(hosted) => host_result(hosted),
                 Err(_) => {
                     handle.abort();
                     Ok(())
                 }
+            },
+            Task::Finished(Ok(Ok(()))) => Err(ServeError::Watch {
+                reason: "the host task ended early",
+                source: None,
+            }),
+            Task::Finished(hosted) => host_result(hosted),
+        }
+    };
+    let logged = async {
+        match log {
+            Log::Off => Ok(()),
+            Log::Ended(error) => Err(ServeError::LogWriter(error)),
+            Log::Running(writer) => {
+                let drained = tokio::time::timeout_at(bound, async {
+                    receiver.stop_log().await;
+                    writer.finished().await
+                })
+                .await;
+                match drained {
+                    Ok(finished) => finished.map_err(ServeError::LogWriter),
+                    Err(_) => {
+                        write_report(&Report::LogWriterTimeout);
+                        Err(ServeError::LogWriter(webhooks::ServeError::Writer {
+                            reason: "it did not drain its queue in time",
+                        }))
+                    }
+                }
             }
         }
-        Task::Finished(Ok(Ok(()))) => Err(ServeError::Watch {
-            reason: "the host task ended early",
-            source: None,
-        }),
-        Task::Finished(hosted) => host_result(hosted),
     };
+    let (hosted, logged) = tokio::join!(hosted, logged);
     drop(leader);
-    result.and(served).and(hosted)
+    result.and(logged).and(served).and(hosted)
 }
 
 /// The result of a host task that was joined.
@@ -1501,9 +1627,10 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        Lost, Report, STOP_MARGIN, ServeError, Task, finish, host, host_when_open, mint_source,
+        Log, Lost, Report, STOP_MARGIN, ServeError, ServeSettings, Task, finish, host,
+        host_when_open, mint_source, run_with_log,
     };
-    use crate::webhooks::{Limits, Receiver, Secret};
+    use crate::webhooks::{self, DeliveryLog, Limits, Receiver, Secret, SecretSource};
 
     /// A minimal `mintswarm.yaml` with `extra` appended.
     fn plane_config(extra: &str) -> mintswarm_config::PlaneConfig {
@@ -1586,6 +1713,7 @@ mod tests {
             shutdown,
             &receiver,
             Task::Running(host),
+            Log::Off,
             None,
             Err(ServeError::LeaderLost),
         )
@@ -1604,6 +1732,7 @@ mod tests {
             shutdown,
             &receiver,
             Task::Running(host),
+            Log::Off,
             None,
             Ok(()),
         )
@@ -1631,6 +1760,7 @@ mod tests {
             shutdown,
             &receiver,
             Task::Finished(Ok(Err(ServeError::StoreRecreated))),
+            Log::Off,
             None,
             Ok(()),
         )
@@ -1758,6 +1888,7 @@ mod tests {
             shutdown,
             &receiver,
             Task::Running(hosting),
+            Log::Off,
             None,
             Ok(()),
         )
@@ -1777,6 +1908,109 @@ mod tests {
             })
             .collect();
         assert_eq!(undrained, [Some("d-1".to_owned()), Some("d-2".to_owned())]);
+    }
+
+    /// A writer that panics on its first write.
+    struct Panicking;
+
+    impl io::Write for Panicking {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            panic!("the test's log writer panics");
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Posts `body` as a `ping`, signed with `secret`, to `addr` over plain HTTP/1.1, retrying the
+    /// connection until the server listens. The answer is read but not checked: the server may
+    /// end before it gives one.
+    async fn post_raw(addr: std::net::SocketAddr, secret: &[u8], body: &[u8]) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("any key length");
+        mac.update(body);
+        let hex: String = mac
+            .finalize()
+            .into_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let mut stream = loop {
+            match tokio::net::TcpStream::connect(addr).await {
+                Ok(stream) => break stream,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+        let head = format!(
+            "POST /github/webhook/keeper HTTP/1.1\r\nhost: test\r\nx-github-event: ping\r\n\
+             x-github-delivery: d-1\r\nx-hub-signature-256: sha256={hex}\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        if stream.write_all(head.as_bytes()).await.is_ok() && stream.write_all(body).await.is_ok() {
+            let mut answer = Vec::new();
+            let _ = stream.read_to_end(&mut answer).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_log_writer_that_ends_stops_serve_without_a_stop_signal() {
+        // A variable every test process has, so the secret needs no variable of its own.
+        let secret = std::env::var_os("PATH").expect("PATH is set");
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port")
+            .port();
+        let config = mintswarm_config::load_plane_config(
+            &format!("listen: 127.0.0.1:{port}\ndatabase:\n  url: postgres://127.0.0.1:1/m\n"),
+            |_| None,
+        )
+        .expect("the config loads");
+        let settings = ServeSettings {
+            watch_listen: "127.0.0.1:0".parse().expect("an address"),
+            retention: Retention::new(Duration::from_secs(60), 10).expect("valid"),
+            secret: SecretSource::Env {
+                var: "PATH".to_owned(),
+            },
+            limits: Limits {
+                read_timeout: Duration::from_secs(1),
+                ..Limits::default()
+            },
+            self_logins: Vec::new(),
+            log: None,
+        };
+        let log = DeliveryLog::with_writer("panics.jsonl".into(), Panicking);
+        let running = tokio::spawn(run_with_log(
+            config,
+            settings,
+            move || Ok(Some(log)),
+            std::future::pending(),
+        ));
+        // The delivery makes the writer panic, and serve may end before its answer arrives, so
+        // only serve's own end is checked: an error other than LogWriter, such as a port taken
+        // before serve bound it, or no end within the bound, fails the test.
+        let posting = tokio::spawn(async move {
+            post_raw(
+                ([127, 0, 0, 1], port).into(),
+                secret.as_encoded_bytes(),
+                br#"{"zen":"ok"}"#,
+            )
+            .await;
+        });
+        let result = tokio::time::timeout(Duration::from_secs(20), running)
+            .await
+            .expect("serve stops on its own within 20 seconds")
+            .expect("the task does not panic");
+        posting.abort();
+        assert!(
+            matches!(
+                result,
+                Err(ServeError::LogWriter(webhooks::ServeError::Writer { .. }))
+            ),
+            "{result:?}"
+        );
     }
 
     #[test]

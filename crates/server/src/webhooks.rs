@@ -11,7 +11,9 @@
 //!
 //! The queue has two sinks. [`Receiver::start`] drains it to the log file on a task of its own,
 //! for the `webhooks` subcommand; `serve` takes the [`Deliveries`] of [`Receiver::channel`] and
-//! drains them into the watch log.
+//! drains them into the watch log. `serve --log` uses [`Receiver::logged`], which adds a second
+//! queue drained to the log file as [`Receiver::start`] drains its one: a delivery is answered
+//! `202` only once both queues have taken it, and when either is full neither gains it.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -553,6 +555,8 @@ impl Closing {
 pub struct Receiver {
     secret: Arc<Secret>,
     queue: mpsc::Sender<Item>,
+    /// The queue to the log writer of [`Receiver::logged`], beside `queue`.
+    log: Option<mpsc::Sender<Item>>,
     closing: Arc<Closing>,
     gate: Gate,
     limits: Limits,
@@ -622,9 +626,9 @@ struct Gate {
 }
 
 /// The task that drains the queue to the log. It ends once the queue is empty and either every
-/// [`Receiver`] clone is dropped or [`serve`] has closed the queue. If it panics, the queue
-/// closes with it: what it still held is lost, and later verified deliveries get `500` and a
-/// stderr line; [`Writer::finished`] then fails.
+/// [`Receiver`] clone is dropped or its stop item has come, from [`serve`] or
+/// [`Receiver::stop_log`]. If it panics, the queue closes with it: what it still held is lost,
+/// and later verified deliveries get `500` and a stderr line; [`Writer::finished`] then fails.
 #[derive(Debug)]
 pub struct Writer(JoinHandle<()>);
 
@@ -633,14 +637,49 @@ impl Writer {
     /// [`ServeError::Writer`] when the writer ended without draining it, as when it panicked:
     /// the deliveries it still held were answered `202` but may not be in the log.
     pub async fn finished(self) -> Result<(), ServeError> {
-        self.0.await.map_err(|error| ServeError::Writer {
-            reason: if error.is_panic() {
-                "it panicked"
-            } else {
-                "it was cancelled"
-            },
-        })
+        self.0.await.map_err(writer_failed)
     }
+
+    /// Resolves once the writer has ended, for whatever reason, with the [`ServeError::Writer`]
+    /// that says why: before a stop, its end is always a failure. Cancelling it is safe, but once
+    /// it has resolved neither it nor [`Writer::finished`] may be called again.
+    pub async fn ended(&mut self) -> ServeError {
+        match (&mut self.0).await {
+            Ok(()) => ServeError::Writer {
+                reason: "it ended without being stopped",
+            },
+            Err(error) => writer_failed(error),
+        }
+    }
+}
+
+/// The [`ServeError::Writer`] of a writer task that failed.
+fn writer_failed(error: tokio::task::JoinError) -> ServeError {
+    ServeError::Writer {
+        reason: if error.is_panic() {
+            "it panicked"
+        } else {
+            "it was cancelled"
+        },
+    }
+}
+
+/// Starts the blocking task that drains `deliveries` to `log`, reporting each line it cannot
+/// append on stderr.
+fn spawn_writer(mut deliveries: Deliveries, log: DeliveryLog) -> Writer {
+    Writer(tokio::task::spawn_blocking(move || {
+        while let Some(delivery) = deliveries.blocking_recv() {
+            let line = delivery_line(
+                &format_rfc3339_utc(delivery.received_at),
+                delivery.delivery.as_deref(),
+                delivery.event.as_deref(),
+                &delivery.body,
+            );
+            if let Err(error) = log.append(&line) {
+                report_queued(&delivery, Outcome::Error(&error.to_string()));
+            }
+        }
+    }))
 }
 
 impl Receiver {
@@ -656,6 +695,7 @@ impl Receiver {
         let receiver = Self {
             secret: Arc::new(secret),
             queue,
+            log: None,
             closing: Arc::clone(&closing),
             gate: Gate {
                 permits: Arc::new(Semaphore::new(limits.in_flight.max(1))),
@@ -674,21 +714,32 @@ impl Receiver {
     /// Starts the writer that drains the queue to `log`, and returns a receiver that checks
     /// signatures with `secret` within `limits`. Call it inside a Tokio runtime.
     pub fn start(secret: Secret, log: DeliveryLog, limits: Limits) -> (Self, Writer) {
-        let (receiver, mut deliveries) = Self::channel(secret, limits);
-        let writer = tokio::task::spawn_blocking(move || {
-            while let Some(delivery) = deliveries.blocking_recv() {
-                let line = delivery_line(
-                    &format_rfc3339_utc(delivery.received_at),
-                    delivery.delivery.as_deref(),
-                    delivery.event.as_deref(),
-                    &delivery.body,
-                );
-                if let Err(error) = log.append(&line) {
-                    report_queued(&delivery, Outcome::Error(&error.to_string()));
-                }
-            }
-        });
-        (receiver, Writer(writer))
+        let (receiver, deliveries) = Self::channel(secret, limits);
+        (receiver, spawn_writer(deliveries, log))
+    }
+
+    /// [`Receiver::channel`] with a second queue, of the same bound, that a writer started here
+    /// drains to `log` as [`Receiver::start`]'s does. Each verified delivery goes to both queues,
+    /// or to neither. [`Receiver::stop_log`] stops the writer. Call it inside a Tokio runtime.
+    pub fn logged(secret: Secret, limits: Limits, log: DeliveryLog) -> (Self, Deliveries, Writer) {
+        let (mut receiver, deliveries) = Self::channel(secret, limits);
+        let (queue, drain) = mpsc::channel::<Item>(limits.queued.max(1));
+        let logged = Deliveries {
+            queue: drain,
+            mark: deliveries.mark.clone(),
+            closing: Arc::clone(&deliveries.closing),
+        };
+        receiver.log = Some(queue);
+        (receiver, deliveries, spawn_writer(logged, log))
+    }
+
+    /// Tells the writer of [`Receiver::logged`] to stop taking deliveries once it has written
+    /// those already queued, waiting for room on its queue as [`serve`] does. Call it after
+    /// [`Receiver::close_queue`]. Without a log, or once the writer has ended, it does nothing.
+    pub async fn stop_log(&self) {
+        if let Some(log) = &self.log {
+            let _ = log.send(Item::Stop).await;
+        }
     }
 
     /// Closes the queue without blocking: the mark is set, once, to the drain deadline, now
@@ -752,7 +803,8 @@ async fn limit_in_flight(State(gate): State<Gate>, request: Request, next: Next)
 
 /// Checks the signature, queues a verified delivery from `app`, and answers at once: `202`
 /// when queued, `401` for a missing or bad signature, `429` when the queue is full and `500`
-/// once it is closed. An event `app` is not expected to send gets a stderr line too. Only the
+/// once it is closed. With the log queue of [`Receiver::logged`], a place is reserved on both
+/// queues before either gains the delivery, so a full or closed log queue refuses it too. An event `app` is not expected to send gets a stderr line too. Only the
 /// HMAC runs here; the sink parses the body.
 async fn receive(
     State(receiver): State<Receiver>,
@@ -787,22 +839,31 @@ async fn receive(
         report_queued(&queued, Outcome::Error("the receiver is stopping"));
         return StatusCode::INTERNAL_SERVER_ERROR;
     }
-    let (item, outcome, status) = match receiver.queue.try_send(Item::Delivery(queued)) {
-        Ok(()) => return StatusCode::ACCEPTED,
-        Err(TrySendError::Full(item)) => (
-            item,
+    let reserved = receiver.queue.try_reserve().and_then(|ingest| {
+        let log = match &receiver.log {
+            Some(log) => Some(log.try_reserve()?),
+            None => None,
+        };
+        Ok((ingest, log))
+    });
+    let (outcome, status) = match reserved {
+        Ok((ingest, log)) => {
+            if let Some(log) = log {
+                log.send(Item::Delivery(queued.clone()));
+            }
+            ingest.send(Item::Delivery(queued));
+            return StatusCode::ACCEPTED;
+        }
+        Err(TrySendError::Full(())) => (
             Outcome::Rejected("queue_full"),
             StatusCode::TOO_MANY_REQUESTS,
         ),
-        Err(TrySendError::Closed(item)) => (
-            item,
+        Err(TrySendError::Closed(())) => (
             Outcome::Error("the log writer has stopped"),
             StatusCode::INTERNAL_SERVER_ERROR,
         ),
     };
-    if let Item::Delivery(queued) = &item {
-        report_queued(queued, outcome);
-    }
+    report_queued(&queued, outcome);
     status
 }
 

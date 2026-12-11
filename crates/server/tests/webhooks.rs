@@ -11,10 +11,10 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Request, StatusCode};
 use hmac::{Hmac, KeyInit, Mac};
 use mintswarm_server::webhooks::{
-    APP_LEVEL, App, BODY_LIMIT, DEFAULT_READ_TIMEOUT, DeliveryLog, Limits, PATH, Receiver, Secret,
-    SecretError, SecretSource, ServeError, Stopped, Verdict, Writer, bind, delivery_line,
-    format_rfc3339_utc, load_secret, log_line, parse_signature, router, serve, unexpected_line,
-    verify,
+    APP_LEVEL, App, BODY_LIMIT, DEFAULT_READ_TIMEOUT, Deliveries, DeliveryLog, Limits, PATH,
+    Receiver, Secret, SecretError, SecretSource, ServeError, Stopped, Verdict, Writer, bind,
+    delivery_line, format_rfc3339_utc, load_secret, log_line, parse_signature, router, serve,
+    unexpected_line, verify,
 };
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -1113,5 +1113,216 @@ async fn an_unexpected_event_is_accepted_with_a_warning_line() {
             "delivery": "d-1",
             "event": "issues",
         })
+    );
+}
+
+/// Every delivery id left on `deliveries`, after closing the queue.
+async fn drained(deliveries: &mut Deliveries) -> Vec<String> {
+    deliveries.close_queue();
+    let mut ids = Vec::new();
+    while let Some(delivery) = deliveries.recv().await {
+        ids.push(delivery.delivery.unwrap_or_default());
+    }
+    ids
+}
+
+/// Closes the queue, stops the log writer and waits for it to drain.
+async fn stop_logged(receiver: &Receiver, writer: Writer) {
+    receiver.close_queue();
+    tokio::time::timeout(BOUNDED_WAIT, async {
+        receiver.stop_log().await;
+        writer.finished().await
+    })
+    .await
+    .expect("the writer stops in time")
+    .expect("the writer drains its queue");
+}
+
+/// A gated log over a shared buffer, the buffer, and the channels that see the writer start
+/// and release it.
+type GatedLog = (
+    DeliveryLog,
+    Arc<Mutex<Vec<u8>>>,
+    mpsc::Receiver<()>,
+    mpsc::Sender<()>,
+);
+
+/// A [`GatedLog`].
+fn gated_log() -> GatedLog {
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let (started_tx, started) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let log = DeliveryLog::with_writer(
+        PathBuf::from("deliveries.jsonl"),
+        Gated {
+            buffer: Arc::clone(&buffer),
+            started: Some(started_tx),
+            release: release_rx,
+        },
+    );
+    (log, buffer, started, release)
+}
+
+#[tokio::test]
+async fn a_logged_receiver_writes_each_delivery_once_to_the_log_and_once_to_its_queue() {
+    let dir = TempDir::new().expect("a temporary directory");
+    let path = dir.path().join("deliveries.jsonl");
+    let log = DeliveryLog::open(&path).expect("the log opens");
+    let (receiver, mut deliveries, writer) = Receiver::logged(secret(), Limits::default(), log);
+    let bodies: [(&str, &[u8]); 2] = [
+        (
+            "d-1",
+            br#"{"action":"opened","repository":{"full_name":"a/b"}}"#,
+        ),
+        ("d-2", b"not json"),
+    ];
+    for (delivery, body) in bodies {
+        assert_eq!(
+            send(&receiver, signed("issues", delivery, body)).await,
+            StatusCode::ACCEPTED
+        );
+    }
+    stop_logged(&receiver, writer).await;
+    assert_eq!(drained(&mut deliveries).await, ["d-1", "d-2"]);
+    let text = std::fs::read_to_string(&path).expect("the log is readable");
+    let written: Vec<&str> = text.split_inclusive('\n').collect();
+    assert_eq!(written.len(), 2, "{text}");
+    for ((delivery, body), line) in bodies.iter().zip(written) {
+        let value: Value = serde_json::from_str(line).expect("each line is JSON");
+        let received_at = value["received_at"].as_str().expect("a received_at string");
+        let expected = delivery_line(received_at, Some(delivery), Some("issues"), body);
+        assert_eq!(
+            line.as_bytes(),
+            expected,
+            "the line is in delivery_line's form"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_full_log_queue_refuses_a_delivery_that_neither_queue_gains() {
+    let (log, buffer, started, release) = gated_log();
+    let limits = Limits {
+        queued: 1,
+        ..Limits::default()
+    };
+    let (receiver, mut deliveries, writer) = Receiver::logged(secret(), limits, log);
+    assert_eq!(
+        send(&receiver, signed("push", "d-1", b"{}")).await,
+        StatusCode::ACCEPTED
+    );
+    tokio::task::spawn_blocking(move || started.recv())
+        .await
+        .expect("the wait ends")
+        .expect("the writer starts on the first delivery");
+    let first = deliveries.recv().await.expect("d-1 is queued for ingest");
+    assert_eq!(first.delivery.as_deref(), Some("d-1"));
+    assert_eq!(
+        send(&receiver, signed("push", "d-2", b"{}")).await,
+        StatusCode::ACCEPTED,
+        "d-2 fills the log queue while the writer holds d-1"
+    );
+    let second = deliveries.recv().await.expect("d-2 is queued for ingest");
+    assert_eq!(second.delivery.as_deref(), Some("d-2"));
+    assert_eq!(
+        send(&receiver, signed("push", "d-3", b"{}")).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a full log queue refuses the delivery"
+    );
+    release.send(()).expect("the writer waits for the release");
+    stop_logged(&receiver, writer).await;
+    assert!(
+        drained(&mut deliveries).await.is_empty(),
+        "ingest did not gain d-3"
+    );
+    assert_eq!(logged_deliveries(&buffer), [json!("d-1"), json!("d-2")]);
+}
+
+#[tokio::test]
+async fn a_full_ingest_queue_refuses_a_delivery_the_log_does_not_gain() {
+    let dir = TempDir::new().expect("a temporary directory");
+    let path = dir.path().join("deliveries.jsonl");
+    let log = DeliveryLog::open(&path).expect("the log opens");
+    let limits = Limits {
+        queued: 1,
+        ..Limits::default()
+    };
+    let (receiver, mut deliveries, writer) = Receiver::logged(secret(), limits, log);
+    assert_eq!(
+        send(&receiver, signed("push", "d-1", b"{}")).await,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        send(&receiver, signed("push", "d-2", b"{}")).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the undrained ingest queue refuses the delivery"
+    );
+    stop_logged(&receiver, writer).await;
+    assert_eq!(drained(&mut deliveries).await, ["d-1"]);
+    let logged: Vec<Value> = lines(&path)
+        .into_iter()
+        .map(|line| line["delivery"].clone())
+        .collect();
+    assert_eq!(logged, [json!("d-1")]);
+}
+
+#[tokio::test]
+async fn stop_log_lets_the_writer_finish_with_every_accepted_delivery_written() {
+    let dir = TempDir::new().expect("a temporary directory");
+    let path = dir.path().join("deliveries.jsonl");
+    let log = DeliveryLog::open(&path).expect("the log opens");
+    let (receiver, _deliveries, writer) = Receiver::logged(secret(), Limits::default(), log);
+    // A clone held as a server's connections hold one: the stop item ends the writer anyway.
+    let _held = receiver.clone();
+    let ids: Vec<String> = (1..=5).map(|n| format!("d-{n}")).collect();
+    for id in &ids {
+        assert_eq!(
+            send(&receiver, signed("push", id, b"{}")).await,
+            StatusCode::ACCEPTED
+        );
+    }
+    stop_logged(&receiver, writer).await;
+    assert_eq!(
+        send(&receiver, signed("push", "d-late", b"{}")).await,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "a closed queue refuses later deliveries"
+    );
+    let logged: Vec<Value> = lines(&path)
+        .into_iter()
+        .map(|line| line["delivery"].clone())
+        .collect();
+    let expected: Vec<Value> = ids.iter().map(|id| json!(id)).collect();
+    assert_eq!(logged, expected);
+}
+
+#[tokio::test]
+async fn ended_resolves_with_the_reason_and_a_stopped_log_queue_refuses_with_500() {
+    let log = DeliveryLog::with_writer(PathBuf::from("deliveries.jsonl"), Panics);
+    let (receiver, mut deliveries, mut writer) = Receiver::logged(secret(), Limits::default(), log);
+    assert_eq!(
+        send(&receiver, signed("push", "d-1", b"{}")).await,
+        StatusCode::ACCEPTED
+    );
+    let ended = tokio::time::timeout(BOUNDED_WAIT, writer.ended())
+        .await
+        .expect("the writer's end is seen");
+    assert!(
+        matches!(
+            ended,
+            ServeError::Writer {
+                reason: "it panicked"
+            }
+        ),
+        "{ended:?}"
+    );
+    assert_eq!(
+        send(&receiver, signed("push", "d-2", b"{}")).await,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "a stopped log queue refuses the delivery while ingest is open"
+    );
+    assert_eq!(
+        drained(&mut deliveries).await,
+        ["d-1"],
+        "ingest did not gain the refused delivery"
     );
 }

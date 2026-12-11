@@ -1,7 +1,8 @@
 # Docker build context filter: an allowlist. Every image builds from the
 # repository root, and only what the Rust workspace build needs enters the
-# context, so build/, .mintswarm/, web/ and .git never do. The sync-check gate
-# fails when a workspace member in Cargo.toml is missing from the allowlist.
+# context, so build/, web/ and .git never do, and of api/schemas/ and .mintswarm/
+# only the files a crate embeds. The sync-check gate fails when a workspace member
+# in Cargo.toml is missing from the allowlist.
 *
 !Cargo.toml
 !Cargo.lock
@@ -10,6 +11,8 @@
 !crates/
 !xtask/
 !api/proto/
+!api/schemas/glossary/v1/glossary.schema.yaml
+!.mintswarm/stages/landing.md
 **/build
 **/target
 **/node_modules

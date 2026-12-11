@@ -146,7 +146,7 @@
 //!
 //! # Development mode
 //!
-//! [`FakePlane::development`] mirrors the plane's loopback development flag,
+//! [`FakePlane::development`] mirrors the plane's development flag,
 //! under which authentication is relaxed and its messages are sent but
 //! ignored:
 //!
