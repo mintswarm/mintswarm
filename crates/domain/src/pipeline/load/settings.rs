@@ -223,11 +223,17 @@ mod tests {
         let threshold = |arg| argument(&settings, ParamType::Threshold, &arg).unwrap();
         assert!(matches!(
             mode(setting("$setting.a.mode")),
-            Ok(Argument::Mode(Resolved { value: Mode::Shadow, setting: Some(_) }))
+            Ok(Argument::Mode(Resolved {
+                value: Mode::Shadow,
+                setting: Some(_)
+            }))
         ));
         assert!(matches!(
             mode(text("dangerously-auto")),
-            Ok(Argument::Mode(Resolved { value: Mode::DangerouslyAuto, setting: None }))
+            Ok(Argument::Mode(Resolved {
+                value: Mode::DangerouslyAuto,
+                setting: None
+            }))
         ));
         assert!(matches!(
             threshold(setting("$setting.a.threshold")),
@@ -235,7 +241,10 @@ mod tests {
         ));
         assert!(matches!(
             threshold(text("75")),
-            Ok(Argument::Threshold(Resolved { value: 75, setting: None }))
+            Ok(Argument::Threshold(Resolved {
+                value: 75,
+                setting: None
+            }))
         ));
         assert!(matches!(
             threshold(ParamArg::Other(json!(0))),

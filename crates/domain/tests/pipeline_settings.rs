@@ -102,7 +102,9 @@ fn mode_of(call: &VerdictCall) -> Option<(Mode, Option<SettingRef>)> {
 }
 
 fn threshold_of(call: &VerdictCall) -> Option<(u32, Option<SettingRef>)> {
-    call.threshold.as_ref().map(|t| (t.value, t.setting.clone()))
+    call.threshold
+        .as_ref()
+        .map(|t| (t.value, t.setting.clone()))
 }
 
 #[test]

@@ -212,7 +212,13 @@ fn setting_reference_parses() {
 
 #[test]
 fn setting_reference_malformed_refused() {
-    for bad in ["$setting.", "$setting.a..b", "$setting.a b", "$setting", "setting.a"] {
+    for bad in [
+        "$setting.",
+        "$setting.a..b",
+        "$setting.a b",
+        "$setting",
+        "setting.a",
+    ] {
         refused::<SettingRef>(json!(bad));
     }
     for bad in ["$setting.", "$setting.a..b", "$setting.a b", "$settings.a"] {
