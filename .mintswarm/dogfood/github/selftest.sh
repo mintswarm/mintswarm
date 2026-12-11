@@ -3485,20 +3485,6 @@ else
   skip "reclassify.py split: no frontmatter runner (MSW_RUST_BIN)"
 fi
 
-seed 31 '{"assignees": [], "events": [], "type": "Plan"}'
-seed 32 '{"assignees": [], "events": [], "type": "Design"}'
-seed 33 '{"assignees": [], "events": [], "type": "Task"}'
-seed 34 '{"assignees": [], "events": []}'
-check "check-parent accepts a Plan parent" rc check-parent 31 --base "$real_base"
-check "check-parent accepts a Design parent" rc check-parent 32 --base "$real_base"
-check "check-parent refuses a Task parent with 1" fails_saying \
-  "refusing to file children under #33: type Task is neither Plan nor Design" rc check-parent 33 --base "$real_base"
-check "check-parent refuses an untyped parent" fails_saying \
-  "refusing to file children under #34: type none is neither Plan nor Design" rc check-parent 34 --base "$real_base"
-refused_with_1() { local rc=0; rc check-parent 33 --base "$real_base" >/dev/null 2>&1 || rc=$?; eq "$rc" 1; }
-check "the refusal exits 1" refused_with_1
-check "check-parent with a bad number exits 2" exits_2 rc check-parent 0 --base "$real_base"
-
 # --- the fact seam ------------------------------------------------------------
 
 # Every fact call of land.py and the watcher goes to this fake runner, which logs it to $fact_log. In

@@ -2,12 +2,11 @@
 """Re-classify an implementation issue as a plan when its analysis splits it.
 
     reclassify.py split ISSUE --analysis PATH --analysis-url URL [--base origin/<work branch>] [--dry-run]
-    reclassify.py check-parent PARENT [--base origin/<work branch>]
 
 Dogfooding stand-in for the runner's re-classification before decomposition.
 Every GitHub call goes through bot-gh.sh, so as the bee, the runner App.
 
-Both subcommands read .mintswarm/config.yaml at the base ref (--base, resolved
+It reads .mintswarm/config.yaml at the base ref (--base, resolved
 with `git rev-parse --verify` in the current directory), never the worktree's
 copy: `git show COMMIT:.mintswarm/config.yaml` piped to
 `yq -o=json . /dev/stdin`. The issue types are tracker.kinds:
@@ -57,10 +56,6 @@ After a re-classification it prints, one per line:
 
 With --dry-run split reads the issue, prints the lines without the comment's
 URL and writes nothing.
-
-check-parent reads the parent and exits 0 when its type is the plan or the
-design type; otherwise it exits 1 with
-`refusing to file children under #N: type <name or none> is neither Plan nor Design`.
 
 Exits 0 on success or a no-op; 1 on a refusal, or when git, yq or a request
 fails or GitHub does not do what was asked; 2 on bad arguments, analysis or
@@ -293,20 +288,6 @@ def report(old: str, new: str, split: dict, link) -> None:
     print(f"package: Re-classified from {old} to {new}: {split['finding']} ({link})")
 
 
-def check_parent(number: int, base: str) -> int:
-    types = issue_types(base)
-    current = type_of(gh([f"repos/{{owner}}/{{repo}}/issues/{number}"]))
-    if current in (types["plan"], types["design"]):
-        print(f"#{number} is a {current} issue: children may be filed under it")
-        return 0
-    print(
-        f"refusing to file children under #{number}: type {current or 'none'} is neither"
-        f" {types['plan']} nor {types['design']}",
-        file=sys.stderr,
-    )
-    return 1
-
-
 def default_base() -> str:
     """origin/ and the work branch, read by ../project-setup.py loaded by path; RuntimeError when it cannot be."""
     sys.dont_write_bytecode = True  # leave no __pycache__ next to project-setup.py
@@ -323,7 +304,7 @@ def default_base() -> str:
 
 
 def main(argv: list) -> int:
-    parser = argparse.ArgumentParser(description="Re-classify a split issue as a plan, or check a parent's type.")
+    parser = argparse.ArgumentParser(description="Re-classify a split issue as a plan.")
     sub = parser.add_subparsers(dest="action", required=True)
     s = sub.add_parser("split", help="re-classify an implementation issue whose analysis proposes a split")
     s.add_argument("number", type=int, help="issue number")
@@ -331,9 +312,6 @@ def main(argv: list) -> int:
     s.add_argument("--analysis-url", required=True, help="the analysis artifact's html_url")
     s.add_argument("--base", default=None, help="ref to read the config at (default origin/<work branch>)")
     s.add_argument("--dry-run", action="store_true", help="print the lines, change nothing")
-    c = sub.add_parser("check-parent", help="refuse a parent that is neither a plan nor a design issue")
-    c.add_argument("number", type=int, help="parent issue number")
-    c.add_argument("--base", default=None, help="ref to read the config at (default origin/<work branch>)")
     args = parser.parse_args(argv)
 
     try:
@@ -341,9 +319,7 @@ def main(argv: list) -> int:
             args.base = default_base()
         if args.number <= 0:
             raise UsageError("the issue number must be positive")
-        if args.action == "split":
-            return split_issue(args.number, args.analysis, args.analysis_url, args.base, args.dry_run)
-        return check_parent(args.number, args.base)
+        return split_issue(args.number, args.analysis, args.analysis_url, args.base, args.dry_run)
     except UsageError as err:
         print(f"reclassify.py: {err}", file=sys.stderr)
         return 2
