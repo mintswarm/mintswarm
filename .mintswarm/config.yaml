@@ -85,12 +85,15 @@ tracker:
   # people: issue_owner (the issue's owner, with write access, not a bot; the approve_plan,
   # approve_design and approve_decomposition rows), codeowners (approve_pr) or none (any row).
   # apps: App slugs, without "[bot]"; empty in every row but merge, so no App approves.
+  # required_checks: optional, and only in the merge row: the names of the keeper checks (check
+  # runs by the merge row's apps) that must succeed for a merge; the merge guard skips the
+  # other keeper checks and the keeper's check suites.
   actions:
     approve_plan:          { people: issue_owner, apps: [] }
     approve_design:        { people: issue_owner, apps: [] }
     approve_decomposition: { people: issue_owner, apps: [] }
     approve_pr:            { people: codeowners,  apps: [] }
-    merge:                 { people: none,        apps: [mintswarm-dev-keeper] }
+    merge:                 { people: none,        apps: [mintswarm-dev-keeper], required_checks: [mintswarm/cla] }
 
 # A component may list reviewers: GitHub logins, bare (no "@"), requested on PRs that
 # change its paths, for example `reviewers: [alice]`. Without them, pipeline.reviewers.
