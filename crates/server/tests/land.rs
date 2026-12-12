@@ -404,6 +404,14 @@ async fn a_landing_on_develop_sends_one_squash_put_with_the_keepers_merge_token(
         mint_bodies[1]["permissions"],
         serde_json::json!({"issues": "read", "metadata": "read"})
     );
+    // A plain landing never asks for the review token's permission set.
+    let review_set = serde_json::json!({"pull_requests": "write", "metadata": "read"});
+    assert!(
+        mint_bodies
+            .iter()
+            .all(|mint| mint["permissions"] != review_set),
+        "{mint_bodies:?}"
+    );
 }
 
 #[tokio::test]
@@ -946,7 +954,7 @@ fn writes(outcome: &Outcome) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn judged_approves_steers_and_merges_in_order_with_the_review_token_in_the_keeper_grant() {
+async fn judged_mints_the_review_token_within_the_keeper_grant() {
     let home = Home::new();
     home.put_keeper();
     let repository = repository();
@@ -1124,6 +1132,51 @@ async fn judged_reads_the_policy_at_base_only() {
     let home = Home::new();
     home.put_keeper();
     let repository = repository();
+    // The base holds threshold 80 with no waivers; a later commit and the worktree loosen it to
+    // threshold 0, waiving the hit rule and the trigger. A record that only the loosened policy
+    // passes is refused with nothing written, and passes once the base itself loosens it.
+    let strict = commit(
+        repository.dir.path(),
+        &REPO_CONFIG
+            .replace(
+                "waived_floor_rules: [require-human-paths, require-human-components]",
+                "waived_floor_rules: []",
+            )
+            .replace(
+                "waived_hard_triggers: [credentials]",
+                "waived_hard_triggers: []",
+            ),
+    );
+    let loose_config = REPO_CONFIG.replace("    threshold: 80\n", "    threshold: 0\n");
+    let loose = commit(repository.dir.path(), &loose_config);
+    std::fs::write(
+        repository.dir.path().join(".mintswarm").join("config.yaml"),
+        &loose_config,
+    )
+    .unwrap();
+    let record = landing_record(&["require-human-paths"], 70, &["credentials"]);
+    for (base, code) in [(strict, FAILED), (loose, 0)] {
+        let server = Responder::start().await;
+        script_judged_checks(&server, &record);
+        let request = land::Request {
+            base,
+            dry_run: true,
+            ..judged_request(&home, &repository)
+        };
+        let outcome = run(&home, &server, &request).await;
+        assert_eq!(outcome.code, code, "stderr {:?}", outcome.stderr);
+        assert_eq!(writes(&outcome), Vec::<String>::new());
+        if code == FAILED {
+            assert_eq!(
+                outcome.stderr.matches("refused: ").count(),
+                3,
+                "{}",
+                outcome.stderr
+            );
+        }
+    }
+    // A config at the base that gives no judged policy is refused before GitHub, whatever the
+    // worktree holds.
     // A commit whose landing knob is in shadow mode, one with no knob, and one with no protected
     // path: each refused before GitHub, though the worktree holds the judged config.
     let shadow = commit(
