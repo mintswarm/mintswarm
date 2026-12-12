@@ -371,6 +371,47 @@ describe("the pane", () => {
     );
   });
 
+  it("sets the status line after an add, updates it after a replace and a remove, and clears it when nothing waits", async () => {
+    const { hooks, host } = await started();
+    expect(host.statuses).toEqual([undefined]);
+    await hooks.tool(ADD_TOOL, { url: PLAN, why: "plan approval" });
+    expect(host.statuses.at(-1)).toBe("mintswarm: 1 waiting on you, /msw-attention");
+    await hooks.tool(ADD_TOOL, { url: PR, why: "ready PR" });
+    expect(host.statuses.at(-1)).toBe("mintswarm: 2 waiting on you, /msw-attention");
+    const set = host.statuses.length;
+    await hooks.tool(ADD_TOOL, { url: PR, why: "escalated" });
+    expect(host.statuses.length).toBe(set + 1);
+    expect(host.statuses.at(-1)).toBe("mintswarm: 2 waiting on you, /msw-attention");
+    await hooks.tool(REMOVE_TOOL, { url: PLAN });
+    expect(host.statuses.at(-1)).toBe("mintswarm: 1 waiting on you, /msw-attention");
+    await hooks.tool(REMOVE_TOOL, { url: PR });
+    expect(host.statuses.at(-1)).toBeUndefined();
+  });
+
+  it("sets the status line at the start from a stored list, and clears it when the session ends", async () => {
+    const { hooks, host } = await started((engine) => {
+      engine.host.store.set(KEY, {
+        ...emptyEntry(engine.host.time),
+        attention: [{ url: PLAN, why: "plan approval", at: 1 }],
+      });
+    });
+    expect(host.statuses).toEqual(["mintswarm: 1 waiting on you, /msw-attention"]);
+    await hooks.end({ reason: "clear" });
+    expect(host.statuses.at(-1)).toBe("mintswarm: 1 waiting on you, /msw-attention");
+    await hooks.end({ reason: "exit" });
+    expect(host.statuses.at(-1)).toBeUndefined();
+  });
+
+  it("records a status line the host refuses", async () => {
+    const { hooks, entry } = await started((engine) => {
+      engine.host.missing = "status";
+    });
+    expect(entry()?.lastError).toBe("the status line could not be set: $.status is not a function");
+    await hooks.tool(ADD_TOOL, { url: PLAN, why: "plan approval" });
+    expect(entry()?.attention?.map((item) => item.url)).toEqual([PLAN]);
+    expect(entry()?.lastError).toBe("the status line could not be set: $.status is not a function");
+  });
+
   it("draws the unread line when the stored entry cannot be read", async () => {
     const { hooks } = await started((engine) => {
       engine.host.storeGet = () => Promise.reject(new Error("store locked"));

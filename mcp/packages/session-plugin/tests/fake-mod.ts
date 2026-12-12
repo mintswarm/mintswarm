@@ -111,6 +111,8 @@ export class FakeHost implements Host {
   readonly held: Promise<void>[] = [];
   /** How many times the pane was asked to draw again. */
   redraws = 0;
+  /** Every status line set, in order; `undefined` clears it. */
+  readonly statuses: (string | undefined)[] = [];
   /** The paths `exists` was asked about. */
   readonly checked: string[] = [];
   /**
@@ -251,6 +253,11 @@ export class FakeHost implements Host {
     this.calls.push("redraw");
     this.redraws += 1;
     return Promise.resolve();
+  }
+
+  status(text: string | undefined): void {
+    this.use("status");
+    this.statuses.push(text);
   }
 
   /** The last child opened. */
@@ -411,6 +418,9 @@ export class FakeEngine {
           return host.redraw();
         },
         resolve: () => fakeElements(),
+        status: (text) => {
+          host.status(text);
+        },
       },
       clock: { after: (ms, callback) => host.after(ms, callback) },
     };

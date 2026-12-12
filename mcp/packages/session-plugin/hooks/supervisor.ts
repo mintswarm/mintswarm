@@ -32,6 +32,7 @@ import {
   type LineState,
   type Setting,
 } from "./entry";
+import { statusLine } from "./attention";
 import { TOAST_PREFIX, batchText } from "./render";
 
 /** The oldest Claude Code the module was checked against: `$.process.open` and command origins. */
@@ -344,7 +345,10 @@ export class Supervisor {
     return this.loaded;
   }
 
-  /** Draws the attention pane again; a refused redraw is recorded in `lastError`. */
+  /**
+   * Draws the attention pane again and sets the status line to the count of items waiting, or
+   * clears it when none waits; a refused redraw or status is recorded in `lastError`.
+   */
   redraw(): void {
     let drawn: Promise<void>;
     try {
@@ -355,6 +359,16 @@ export class Supervisor {
     drawn.catch((error: unknown) => {
       this.record(`the attention pane could not be drawn again: ${messageOf(error)}`);
     });
+    this.showStatus(statusLine(this.items().length));
+  }
+
+  /** Sets the plugin's status line, its only one; a refusal is recorded in `lastError`. */
+  private showStatus(text: string | undefined): void {
+    try {
+      this.host.status(text);
+    } catch (error) {
+      this.record(`the status line could not be set: ${messageOf(error)}`);
+    }
   }
 
   /** The session's attention list, newest last. */
@@ -438,6 +452,7 @@ export class Supervisor {
     this.gone = true;
     this.stopListener();
     this.status = "off";
+    this.showStatus(undefined);
   }
 
   /**

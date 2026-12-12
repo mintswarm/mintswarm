@@ -108,6 +108,11 @@ function waiting(count: number): string {
   return count === 1 ? "1 item waits" : `${String(count)} items wait`;
 }
 
+/** The plugin's status line while `count` items wait, or nothing to clear it. */
+export function statusLine(count: number): string | undefined {
+  return count === 0 ? undefined : `mintswarm: ${String(count)} waiting on you, /${COMMAND}`;
+}
+
 /** What `attention_add` answers. */
 export function addedText(url: string, replaced: boolean, count: number): string {
   return `${url} ${replaced ? "was replaced on" : "was added to"} the attention list; ${waiting(count)}.`;

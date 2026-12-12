@@ -148,6 +148,8 @@ export interface Host {
   hold(work: Promise<void>): void;
   /** Draws the module's pane again; rejects when the host refused. */
   redraw(): Promise<void>;
+  /** Pins `text` as the plugin's status line under the prompt; `undefined` removes it. */
+  status(text: string | undefined): void;
 }
 
 /** The handle `$.process.open` answers. */
@@ -236,6 +238,7 @@ export interface Engine {
     log(text: string): unknown;
     open(pane: { id: string; title: string }): Promise<unknown>;
     invalidate(event: "ui.render"): unknown;
+    status(text: string | undefined): unknown;
     resolve(e: RenderEvent): Elements;
   };
   readonly clock: { after(ms: number, callback: () => void): Timer };

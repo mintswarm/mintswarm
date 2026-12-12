@@ -186,6 +186,9 @@ function hostOf($: Engine): Host {
     redraw: async () => {
       await $.ui.invalidate("ui.render");
     },
+    status: (text) => {
+      $.ui.status(text);
+    },
   };
 }
 
