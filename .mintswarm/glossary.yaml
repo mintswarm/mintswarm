@@ -875,10 +875,11 @@ terms:
 
   - term: "address round"
     definition: >-
-      The implement stage's answer to a review round, giving each open finding a response:
-      fixed, disputed with its reasoning, or left with a reason.
+      The implement stage's answer to a review round, a failed gate round or a human review,
+      giving each open finding a response (fixed, disputed with its reasoning, or left with a
+      reason) and fixing the gate failures.
     kind: "project"
-    see: ["review round", "finding"]
+    see: ["review round", "finding", "gate round"]
     refs: [".mintswarm/stages/implement.md"]
 
   - term: "handoff"
@@ -1359,3 +1360,81 @@ terms:
     kind: "project"
     see: ["call site", "check run", "keeper"]
     refs: ["docs/architecture/pipelines.md"]
+
+  - term: "fact"
+    definition: >-
+      A record of one thing that happened to a work item: a span, such as a stage run, turn,
+      tool call, phase or wait, or a log record, such as a decision taken or a PR merged,
+      written to the fact journal in OTLP form with its provenance, live or reconstructed. Every
+      metric is derived from facts.
+    kind: "project"
+    see: ["fact journal", "stage run"]
+    refs: ["docs/architecture/metrics.md", "crates/domain/src/facts.rs"]
+    symbols: ["Fact", "FactKind"]
+
+  - term: "fact journal"
+    aliases: ["journal"]
+    definition: >-
+      The append-only store of facts: one file of OTLP/JSON lines per UTC day of the write,
+      appended under a lock through the runner's journal module, and read with deduplication by
+      id.
+    kind: "project"
+    see: ["fact"]
+    refs: ["docs/architecture/metrics.md#the-journal", "crates/runner/src/journal.rs"]
+
+  - term: "stage run"
+    definition: >-
+      One run of a stage's agent for a work item, recorded as a span with its stage, round,
+      trigger, model, tokens by class and outcome; the core fact.
+    kind: "project"
+    see: ["stage", "stage round", "fact"]
+    refs: ["docs/architecture/metrics.md#run-harvest"]
+    symbols: ["StageRun"]
+
+  - term: "figure"
+    definition: >-
+      One derived metric value in a report: a value, a numerator and a denominator, each of
+      which may be unknown and is then never shown as 0, with its coverage and the time of the
+      newest fact it rests on, from which its age is shown.
+    kind: "project"
+    see: ["coverage", "fact"]
+    refs: ["docs/architecture/metrics.md"]
+    symbols: ["Figure"]
+
+  - term: "coverage"
+    definition: >-
+      What a figure's facts leave out: the share of its contributing facts that were
+      reconstructed rather than recorded live, and the gaps those facts and the figure declare.
+    kind: "project"
+    see: ["figure", "fact"]
+
+  - term: "in flight"
+    definition: >-
+      The state of a work item whose root span has not been written yet, or one of whose
+      parents' has not; a report shows it as still in progress, never as an error.
+    kind: "project"
+    see: ["fact", "work item"]
+    refs: ["docs/architecture/metrics.md"]
+
+  - term: "pipeline decision"
+    definition: >-
+      A decision the pipeline asks for, taken by a human, a judge, a rule or a delegated actor:
+      a design, plan, decomposition or landing approval, a question round answered, or the
+      answer to a round-cap stop; recorded as a decision_requested and a decision_taken fact.
+    kind: "project"
+    see: ["intervention"]
+    not: ["decision"]
+
+  - term: "intervention"
+    definition: >-
+      A human correction the pipeline did not ask for: an overruled assumption, a steer, or a
+      human review that comments or asks for changes.
+    kind: "project"
+    see: ["steer", "pipeline decision"]
+
+  - term: "gate round"
+    definition: >-
+      One run of a change's gates, with a verdict and the gates that failed; a failed gate round
+      sends the change back for an address round.
+    kind: "project"
+    see: ["gate", "address round"]
