@@ -508,6 +508,32 @@ async fn no_token_when_not_merge_ready() {
 }
 
 #[tokio::test]
+async fn a_bot_approval_alone_puts_no_approval_in_play() {
+    let mut world = passing();
+    world.reviews = vec![review(1, KEEPER, "APPROVED", APPROVED_AT, head())];
+    world.roles = BTreeMap::new();
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    let report = run_merge(&fake, &tokens, &world).await.unwrap();
+    let Outcome::NotReady { reasons, refused } = &report.outcome else {
+        panic!("not ready: {report:?}");
+    };
+    assert!(!reasons.is_empty());
+    assert!(!refused);
+    assert_eq!(refusals(&fake, &head()), 0, "{:?}", fake.writes());
+    assert_untouched(&fake, &tokens);
+
+    world.reviews.push(review(2, OWNER, "APPROVED", LATER, sha('b')));
+    let fake = fake_of(&world);
+    let report = run_merge(&fake, &tokens, &world).await.unwrap();
+    assert!(
+        matches!(report.outcome, Outcome::NotReady { refused: true, .. }),
+        "{report:?}"
+    );
+    assert_eq!(refusals(&fake, &head()), 1, "{:?}", fake.writes());
+}
+
+#[tokio::test]
 async fn changes_requested_after_reads_refuses_before_record() {
     let world = passing();
     let fake = fake_of(&world);
