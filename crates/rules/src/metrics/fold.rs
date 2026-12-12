@@ -11,7 +11,7 @@
 //! Write order is journal order: day file by day, then line by line. The ledger keeps each fact
 //! at the position of its first copy.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use mintswarm_domain::facts::Fact;
 use mintswarm_domain::facts::catalogue::ProvenanceKind;
@@ -50,10 +50,11 @@ impl Ledger {
 
     /// The keys of the items the facts are about, in the order first seen.
     pub fn items(&self) -> Vec<&ItemKey> {
+        let mut seen: HashSet<&ItemKey> = HashSet::new();
         let mut keys: Vec<&ItemKey> = Vec::new();
         for fact in &self.facts {
             let key = fact.item().key();
-            if !keys.contains(&key) {
+            if seen.insert(key) {
                 keys.push(key);
             }
         }

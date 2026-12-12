@@ -21,7 +21,7 @@
 //! rather than 0. Nothing here reads the journal or the clock; the caller passes the facts and
 //! the report's time.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use mintswarm_domain::facts::catalogue::{DecisionVerdict, GateVerdict, Stage, Trigger};
 use mintswarm_domain::facts::ids::ItemKey;
@@ -121,18 +121,18 @@ pub fn report(ledger: &Ledger, window: &Window, by: By) -> Report {
         .iter()
         .map(|definition| {
             let attribution = definition.attribution();
-            let placed: Vec<(Group, Contribution<'_>)> = definition
-                .contributions(ledger)
-                .into_iter()
-                .filter_map(|contribution| {
-                    let at = attribution.instant(contribution.fact)?;
-                    window
-                        .contains(at)
-                        .then(|| (Group::of(by, contribution.fact, at), contribution))
-                })
-                .collect();
-            groups.extend(placed.iter().map(|(group, _)| group.clone()));
-            (*definition, definition.recorded(ledger), placed)
+            let mut buckets: BTreeMap<Group, Vec<Contribution<'_>>> = BTreeMap::new();
+            for contribution in definition.contributions(ledger) {
+                let Some(at) = attribution.instant(contribution.fact) else {
+                    continue;
+                };
+                if window.contains(at) {
+                    let group = Group::of(by, contribution.fact, at);
+                    buckets.entry(group).or_default().push(contribution);
+                }
+            }
+            groups.extend(buckets.keys().cloned());
+            (*definition, definition.recorded(ledger), buckets)
         })
         .collect();
     let mut rows = Vec::new();
@@ -150,23 +150,24 @@ pub fn report(ledger: &Ledger, window: &Window, by: By) -> Report {
                 value,
             });
         };
-        for (definition, recorded, placed) in &table {
-            let mine: Vec<&Contribution<'_>> = placed
-                .iter()
-                .filter(|(g, _)| *g == group)
-                .map(|(_, contribution)| contribution)
-                .collect();
+        for (definition, recorded, buckets) in &table {
+            let mine: Vec<&Contribution<'_>> = buckets
+                .get(&group)
+                .map(|b| b.iter().collect())
+                .unwrap_or_default();
             if definition.per_stage() {
-                for stage in Stage::ALL {
-                    let of_stage: Vec<_> = mine
-                        .iter()
-                        .copied()
-                        .filter(|c| c.stage == Some(*stage))
-                        .collect();
-                    if !of_stage.is_empty() {
-                        let value = Figure::of(definition.shape(), &of_stage);
-                        push(Some(*stage), *definition, value);
+                let mut by_stage: BTreeMap<usize, Vec<&Contribution<'_>>> = BTreeMap::new();
+                for contribution in mine {
+                    if let Some(at) = contribution
+                        .stage
+                        .and_then(|s| Stage::ALL.iter().position(|x| *x == s))
+                    {
+                        by_stage.entry(at).or_default().push(contribution);
                     }
+                }
+                for (at, of_stage) in by_stage {
+                    let value = Figure::of(definition.shape(), &of_stage);
+                    push(Some(Stage::ALL[at]), *definition, value);
                 }
             } else if *recorded {
                 push(None, *definition, Figure::of(definition.shape(), &mine));

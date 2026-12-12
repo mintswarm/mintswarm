@@ -5,7 +5,7 @@
 //! fact of reads unknown, with the gap `never_recorded`, until its writers run, and a sum over
 //! an optional stage result key is unknown when a contributing run lacks the key.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use mintswarm_domain::facts::catalogue::{
     DecisionKind, DecisionVerdict, GateVerdict, Stage, StageResult, Trigger,
@@ -288,7 +288,6 @@ impl Definition for RoundsToClean {
             runs.sort_by_key(|(_, run)| run.end);
             for (index, (fact, run)) in runs.iter().enumerate() {
                 let counts = Severity::ALL.map(|s| s.of(&run.attributes.result));
-                let earlier = runs[..index].iter().map(|(fact, _)| *fact).collect();
                 let numerator = if counts.contains(&None) {
                     Err(MISSING_KEY)
                 } else if counts.iter().all(|c| *c == Some(0)) {
@@ -297,7 +296,7 @@ impl Definition for RoundsToClean {
                     continue;
                 };
                 out.push(Contribution {
-                    also: earlier,
+                    also: runs[..index].iter().map(|(fact, _)| *fact).collect(),
                     ..Contribution::one(fact, numerator)
                 });
                 break;
@@ -448,7 +447,7 @@ fn landed<'a>(
             marked.entry(key).or_default().push(fact);
         }
     }
-    let landed: Vec<ItemKey> = items(ledger)
+    let landed: HashSet<ItemKey> = items(ledger)
         .into_iter()
         .filter(|(_, status)| matches!(status, Status::Landed { .. }))
         .map(|(key, _)| key)
