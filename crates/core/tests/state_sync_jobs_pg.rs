@@ -453,6 +453,9 @@ fn seed(fake: &FakeTracker, number: u64, open: bool, value: &str, blockers: &[(u
         state_reason: None,
         sub_issues: 0,
         blocked_by: listed.len() as u64,
+        assignees: Vec::new(),
+        updated_at: None,
+        closed_at: None,
     });
     fake.set_dependencies(&IssueNumber(number), Direction::BlockedBy, listed);
     fake.put_field(&IssueNumber(number), field_source(), value);

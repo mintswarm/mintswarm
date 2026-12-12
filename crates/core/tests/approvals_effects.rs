@@ -204,6 +204,9 @@ fn open_issue(number: u64) -> Issue {
         state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
+        assignees: Vec::new(),
+        updated_at: None,
+        closed_at: None,
     }
 }
 
@@ -634,6 +637,9 @@ fn issue_without_artifacts(number: u64, value: &str) -> FakeTracker {
         state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
+        assignees: Vec::new(),
+        updated_at: None,
+        closed_at: None,
     });
     for comment in seeded.comments(&IssueNumber(number)) {
         fake.add_comment(&IssueNumber(number), comment);

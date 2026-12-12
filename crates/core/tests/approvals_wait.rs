@@ -233,6 +233,9 @@ fn issue_record(number: u64) -> Issue {
         state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
+        assignees: Vec::new(),
+        updated_at: None,
+        closed_at: None,
     }
 }
 

@@ -153,6 +153,7 @@ fn admission_settings() -> AdmissionSettings {
                 },
             ),
         commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        short_title: None,
     }
 }
 
@@ -172,6 +173,9 @@ fn seed_issue(fake: &FakeTracker, number: u64, value: &str) {
         state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
+        assignees: Vec::new(),
+        updated_at: None,
+        closed_at: None,
     });
     fake.put_field(&IssueNumber(number), field_source(), value);
     fake.set_role(login(MAINTAINER), RepoRole::Write);
@@ -241,6 +245,9 @@ fn seed_ready_pull(fake: &FakeTracker, pr: u64, issue: u64) -> RevId {
         state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
+        assignees: Vec::new(),
+        updated_at: None,
+        closed_at: None,
     });
     fake.add_pull(PullDetail {
         number: number.clone(),

@@ -33,6 +33,7 @@ use std::time::Duration;
 use mintswarm_config::{
     ActionTable, CONFIG_FILE, DEFINITIONS_DIR, StateSettings, Trust, load_repo_config,
 };
+use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::hosting::{RepoReadError, RepoReads};
 use mintswarm_domain::ids::{ProjectId, RevId};
 use mintswarm_domain::tracker::Login;
@@ -69,6 +70,8 @@ pub struct AdmissionSettings {
     pub grace: Duration,
     /// `tracker.state`, `None` when it is absent.
     pub state: Option<StateSettings>,
+    /// Where `tracker.short_title` lives on the tracker, `None` when the block is absent.
+    pub short_title: Option<FieldSource>,
     /// `tracker.actions`.
     pub actions: ActionTable,
     /// The work-branch commit the config was read at.
@@ -121,6 +124,7 @@ pub async fn load_admission(
         kinds: config.kinds().clone(),
         grace: config.deadmission_grace(),
         state: config.state().cloned(),
+        short_title: config.short_title().cloned(),
         actions: config.actions().clone(),
         commit: head,
     })

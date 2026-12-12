@@ -2153,6 +2153,14 @@ const ITEM_DAG_ISSUE_TYPE_UP: &str =
 const ITEM_DAG_ISSUE_TYPE_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261212141759_item_dag_issue_type.down.sql");
 
+/// The migration that adds the tracker fields to the work-item DAG's rows.
+const ITEM_DAG_TRACKER_FIELDS_UP: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261212162324_item_dag_tracker_fields.up.sql"
+);
+const ITEM_DAG_TRACKER_FIELDS_DOWN: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261212162324_item_dag_tracker_fields.down.sql"
+);
+
 /// The version of an embedded file: the leading 14 digits of its file name.
 fn version_of_file(path: &str) -> &str {
     let file = path.rsplit('/').next().unwrap_or(path);
@@ -2250,6 +2258,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     assert!(!before.is_empty(), "the applier created the schema");
     run_migration(
         &admin,
+        ITEM_DAG_TRACKER_FIELDS_DOWN,
+        "the DAG tracker fields' down migration",
+    )
+    .await;
+    run_migration(
+        &admin,
         ITEM_DAG_ISSUE_TYPE_DOWN,
         "the DAG issue type's down migration",
     )
@@ -2329,6 +2343,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
         &admin,
         ITEM_DAG_ISSUE_TYPE_UP,
         "the DAG issue type's up migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        ITEM_DAG_TRACKER_FIELDS_UP,
+        "the DAG tracker fields' up migration",
     )
     .await;
     assert_eq!(catalog(&admin).await, before);

@@ -33,6 +33,26 @@ async fn stubs_and_demoted_rows_hold_no_issue_type() {
 }
 
 #[tokio::test]
+async fn tracker_fields_read_back() {
+    spec::tracker_fields_read_back(memory).await;
+}
+
+#[tokio::test]
+async fn tracker_marks_stamp_keep_and_clear() {
+    spec::tracker_marks_stamp_keep_and_clear(memory).await;
+}
+
+#[tokio::test]
+async fn stubs_and_demoted_rows_hold_no_tracker_fields() {
+    spec::stubs_and_demoted_rows_hold_no_tracker_fields(memory).await;
+}
+
+#[tokio::test]
+async fn a_tracker_only_update_raises_row_version() {
+    spec::a_tracker_only_update_raises_row_version(memory).await;
+}
+
+#[tokio::test]
 async fn item_of_an_absent_key_is_none() {
     spec::item_of_an_absent_key_is_none(memory).await;
 }

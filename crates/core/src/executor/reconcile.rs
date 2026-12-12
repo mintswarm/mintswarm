@@ -9,17 +9,25 @@
 //!    as transient, waiting at least [`TRANSIENT_RETRY_MIN`], before any read or write, so a
 //!    project is never judged without them (D4).
 //! 2. **Reads, outside any lock.** For a number in the project's repository: the issue itself,
-//!    then its blockers and its parent, and the parent's state when the DAG has no row for it.
-//!    An issue the tracker does not find is `gone`. For a number in another repository, which
-//!    the project's tracker cannot read, the state comes from the blockers read of the
-//!    lowest-keyed row it blocks. A rate limit fails the attempt as
+//!    without its comments, then its blockers and its parent, and the parent's state when the
+//!    DAG has no row for it. An issue the tracker does not find is `gone`. When a
+//!    `tracker.state` or `tracker.short_title` role is in field mode and the row is predicted
+//!    full, by the same judge the write uses over the lock-free rows, the field-mode roles are
+//!    read by name in one read; a field-class finding keeps the values the row holds, and is
+//!    logged. For a number in another repository, which the project's tracker cannot read, the
+//!    state comes from the blockers read of the lowest-keyed row it blocks. A rate limit fails the attempt as
 //!    `ATTEMPT_OUTCOME_KIND_THROTTLED`, with the host's wait; any other error fails it.
 //! 3. **Write, under the lock.** One `LockedTx` of the job queue: it re-reads the row and its
-//!    parent, resolves the owner (D5), judges trust, applies [`diff`], writes the row, its edges
-//!    and stubs and its bookkeeping, refreshes the stubs in other repositories the blockers read
-//!    shows changed, and coalesces one `replan` per number the change concerns. The DAG write,
-//!    the `replan` upserts and `NOTIFY msw_jobs` commit together, and an error rolls all of them
-//!    back (D7).
+//!    parent, resolves the owner (D5), judges trust and whether the row is full, applies
+//!    [`diff`], writes the row with its tracker fields, its edges and stubs and its bookkeeping,
+//!    refreshes the stubs in other repositories the blockers read shows changed, and coalesces
+//!    one `replan` per number the change concerns. A full row whose field-mode roles were not
+//!    read before the lock, because the prediction said otherwise, fails the attempt, which is
+//!    retried. The DAG write, the `replan` upserts and `NOTIFY msw_jobs` commit together, and an
+//!    error rolls all of them back (D7).
+//!
+//! The tracker fields plan no `replan`: a change in them alone raises the row's version only.
+//! `msw_state_since` and `waiting_since` are stamped by the rules of `tracker_marks`.
 //!
 //! A run that finds nothing changed only stamps the row's `reconciled_at` and enqueues nothing.
 //! A job that runs out of retries is re-opened [`PENDING_RETRY`] later, since no escalation can
@@ -30,14 +38,17 @@ pub mod github;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead, FieldSource, read_labels};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
 use mintswarm_domain::item_dag::{
     self, Depth, Edge, EdgeKind, ItemKey, ItemProvenance, ItemState, Observed, ObservedIssue,
-    ReplanCause, RowWrite, Surface, diff,
+    ReplanCause, RowWrite, Surface, TrackerFields, diff,
 };
 use mintswarm_domain::queue::RetryClass;
+use mintswarm_domain::retry::Failure;
+use mintswarm_domain::time::parse_utc_seconds;
 use mintswarm_domain::tracker::{
     Collaborators, Dependency, Direction, Issue, Issues, Links, Login, ParentIssue,
 };
@@ -93,6 +104,27 @@ pub trait ReconcileReads: Send + Sync {
         settings: &AdmissionSettings,
         issue: IssueNumber,
     ) -> impl Future<Output = Result<Option<ParentIssue>, Self::Error>> + Send;
+
+    /// The raw values of the organisation issue fields `names` on the issue, one per name and
+    /// in order, each `None` when unset; one read of its field values.
+    fn read_named_fields(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        issue: IssueNumber,
+        names: &[String],
+    ) -> impl Future<Output = Result<Vec<Option<String>>, FieldError>> + Send;
+}
+
+/// A tracker's read of organisation issue fields by name, for [`TrackerReads`].
+pub trait NamedFieldReads: Send + Sync {
+    /// The raw values of the fields `names` on `issue`, one per name and in order, each `None`
+    /// when unset.
+    fn read_named_fields(
+        &self,
+        issue: IssueNumber,
+        names: &[String],
+    ) -> impl Future<Output = Result<Vec<Option<String>>, FieldError>> + Send;
 }
 
 /// [`ReconcileReads`] over one repository's tracker, whatever repository and settings the run
@@ -111,7 +143,7 @@ impl<T> TrackerReads<T> {
 
 impl<T> ReconcileReads for TrackerReads<T>
 where
-    T: Issues + Links + Collaborators,
+    T: Issues + Links + Collaborators + NamedFieldReads,
     T::Error: ReadFailure,
 {
     type Error = T::Error;
@@ -143,6 +175,16 @@ where
         issue: IssueNumber,
     ) -> Result<Option<ParentIssue>, T::Error> {
         self.tracker.read_parent(issue).await
+    }
+
+    async fn read_named_fields(
+        &self,
+        _repository: &str,
+        _settings: &AdmissionSettings,
+        issue: IssueNumber,
+        names: &[String],
+    ) -> Result<Vec<Option<String>>, FieldError> {
+        self.tracker.read_named_fields(issue, names).await
     }
 }
 
@@ -281,29 +323,56 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
             .read_parent(own, settings, key.issue().clone())
             .await
             .map_err(|error| failure(&error))?;
+        let parent_row = match &parent {
+            Some(parent) => {
+                let parent_key = ItemKey::new(key.project().clone(), own, parent.number.clone());
+                self.dag.item(&parent_key).await.map_err(dag_failure)?
+            }
+            None => None,
+        };
         let mut parent_state = None;
-        if let Some(parent) = &parent {
-            let parent_key = ItemKey::new(key.project().clone(), own, parent.number.clone());
-            if self
-                .dag
-                .item(&parent_key)
-                .await
-                .map_err(dag_failure)?
-                .is_none()
-            {
-                parent_state = Some(
-                    match self
-                        .reads
-                        .read_issue(own, settings, parent.number.clone())
-                        .await
-                    {
-                        Ok(read) => issue_state(&read),
-                        Err(error) if error.read_failure() == ReadFailureKind::NotFound => {
-                            ItemState::Gone
-                        }
-                        Err(error) => return Err(failure(&error)),
-                    },
-                );
+        if let (Some(parent), None) = (&parent, &parent_row) {
+            parent_state = Some(
+                match self
+                    .reads
+                    .read_issue(own, settings, parent.number.clone())
+                    .await
+                {
+                    Ok(read) => issue_state(&read),
+                    Err(error) if error.read_failure() == ReadFailureKind::NotFound => {
+                        ItemState::Gone
+                    }
+                    Err(error) => return Err(failure(&error)),
+                },
+            );
+        }
+        let names = field_names(settings);
+        let mut fields = None;
+        if !names.is_empty() {
+            let current = self.dag.item(key).await.map_err(dag_failure)?;
+            let predicted = self.judge(
+                own,
+                settings,
+                &issue,
+                parent.as_ref(),
+                parent_row.as_ref(),
+                current.as_ref(),
+            );
+            if predicted.full {
+                let read = self
+                    .reads
+                    .read_named_fields(own, settings, key.issue().clone(), &names)
+                    .await;
+                let outcome = match read {
+                    Ok(values) => FieldValues::Read(values),
+                    Err(error) => field_outcome(&error)?,
+                };
+                if let FieldValues::Kept(finding) = outcome {
+                    tracing::warn!(target: "reconcile", repository = own, issue = key.issue().0,
+                        finding = finding.as_str(),
+                        "the field read found drift, so the row keeps its stored field values");
+                }
+                fields = Some(outcome);
             }
         }
         Ok(Read::Full(Box::new(FullRead {
@@ -311,6 +380,7 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
             blockers,
             parent,
             parent_state,
+            fields,
         })))
     }
 
@@ -371,11 +441,23 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                     Some(parent_key) => items.item(parent_key).await?,
                     None => None,
                 };
-                let provenance =
-                    self.provenance(own, &full.issue, full.parent.as_ref(), parent_row.as_ref());
-                let trusted = settings
-                    .trust
-                    .trusts_owner(&full.issue.labels, provenance.owner.as_ref());
+                let Judged {
+                    provenance,
+                    trusted,
+                    full: makes_full,
+                } = self.judge(
+                    own,
+                    settings,
+                    &full.issue,
+                    full.parent.as_ref(),
+                    parent_row.as_ref(),
+                    current.as_ref(),
+                );
+                check_fields(
+                    makes_full,
+                    !field_names(settings).is_empty(),
+                    full.fields.as_ref(),
+                )?;
                 for dependency in &full.blockers {
                     let blocker = dependency_key(key.project(), dependency);
                     let state = ItemState::from_open(dependency.open);
@@ -400,6 +482,14 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                     unread_blockers: full.issue.blocked_by.saturating_sub(listed),
                     blockers: full.blockers,
                     parent: parent_key.clone(),
+                    tracker: tracker_fields(
+                        settings,
+                        &full.issue,
+                        full.fields.as_ref(),
+                        current
+                            .as_ref()
+                            .and_then(|stored| stored.item.row.tracker.as_ref()),
+                    ),
                 });
                 Some(observed)
             }
@@ -421,6 +511,9 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                 &observed,
                 has_queue_item,
             );
+            let (msw_state_since, waiting_since) =
+                tracker_marks(current.as_ref().map(|stored| &stored.item.row), &change.row)
+                    .unwrap_or_default();
             if let Some(stored) = &current {
                 let mark = mark(&stored.item.row, &change.row);
                 let judged_with =
@@ -434,6 +527,8 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                     bookkeeping: Bookkeeping {
                         judged_with,
                         inadmissible_since: mark,
+                        msw_state_since,
+                        waiting_since,
                     },
                 };
                 items.write(write).await?;
@@ -475,6 +570,8 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                 write.bookkeeping = Bookkeeping {
                     judged_with: Some(settings.commit.0.clone()),
                     inadmissible_since: Mark::Keep,
+                    msw_state_since,
+                    waiting_since,
                 };
                 items.write(write).await?;
                 targets.add(key, change.causes);
@@ -526,6 +623,29 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
             PgJobQueue::coalesce_in(tx, replan_job(&target, &causes)).await?;
         }
         Ok(count)
+    }
+
+    /// The one judge of a full read, over the rows the caller read (lock-free before the lock,
+    /// locked under it): the provenance, the trust answer, and whether the read makes a full row.
+    fn judge(
+        &self,
+        own: &str,
+        settings: &AdmissionSettings,
+        issue: &Issue,
+        parent: Option<&ParentIssue>,
+        parent_row: Option<&StoredItem>,
+        current: Option<&StoredItem>,
+    ) -> Judged {
+        let provenance = self.provenance(own, issue, parent, parent_row);
+        let trusted = settings
+            .trust
+            .trusts_owner(&issue.labels, provenance.owner.as_ref());
+        let full = item_dag::makes_full_row(trusted, current.map(|stored| &stored.item));
+        Judged {
+            provenance,
+            trusted,
+            full,
+        }
     }
 
     /// The provenance of `issue`, read in the project's repository `own`, with its owner under
@@ -598,6 +718,26 @@ struct FullRead {
     parent: Option<ParentIssue>,
     /// The parent's state, read when the DAG held no row for it.
     parent_state: Option<ItemState>,
+    /// The field-mode roles' read: `None` when they were not read.
+    fields: Option<FieldValues>,
+}
+
+/// What a read of the field-mode roles gave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FieldValues {
+    /// The values, one per [`field_names`] entry, each `None` when unset.
+    Read(Vec<Option<String>>),
+    /// A field-class finding: the read counts as made, and the row keeps the values it holds.
+    /// A 403 refusal and a deleted field give the same finding, so neither overwrites them.
+    Kept(FieldFinding),
+}
+
+/// What [`Reconcile::judge`] decides of a full read.
+struct Judged {
+    provenance: ItemProvenance,
+    trusted: bool,
+    /// Whether the read makes a full row ([`item_dag::makes_full_row`]).
+    full: bool,
 }
 
 /// What the reads outside the lock found.
@@ -633,6 +773,9 @@ enum WriteError {
     Dag(#[from] TrackedItemsError),
     #[error(transparent)]
     Queue(#[from] PgJobQueueError),
+    /// The row is full under the lock, but its field-mode roles were not read before it.
+    #[error("the field-mode roles of a full row were not read before the lock")]
+    FieldsUnread,
 }
 
 impl From<TxError> for WriteError {
@@ -646,6 +789,7 @@ impl TxFailure for WriteError {
         match self {
             Self::Dag(error) => error.keeps_session(),
             Self::Queue(error) => error.keeps_session(),
+            Self::FieldsUnread => true,
         }
     }
 }
@@ -693,6 +837,158 @@ fn mark(before: &item_dag::ItemRow, row: &RowWrite) -> Mark {
     } else {
         Mark::Keep
     }
+}
+
+/// The sources of the roles a full row keeps: `tracker.state` and `tracker.short_title`, in
+/// that order, each `None` when its block is absent.
+fn roles(settings: &AdmissionSettings) -> [Option<&FieldSource>; 2] {
+    [
+        settings.state.as_ref().map(|state| &state.source),
+        settings.short_title.as_ref(),
+    ]
+}
+
+/// The field names of the roles in field mode, in [`roles`] order.
+fn field_names(settings: &AdmissionSettings) -> Vec<String> {
+    roles(settings)
+        .into_iter()
+        .flatten()
+        .filter_map(|source| match source {
+            FieldSource::Field { name } => Some(name.clone()),
+            FieldSource::Labels { .. } => None,
+        })
+        .collect()
+}
+
+/// The values of `msw-state` and the short title, in that order: a labels-mode role from the
+/// issue's labels (a conflict reading as unset), and a field-mode role from `fields`, one entry
+/// per [`field_names`] entry, or after a field-class finding from `stored`, the row's tracker
+/// fields (NULL when it has none); `None` when the role is absent or unread.
+fn role_values(
+    settings: &AdmissionSettings,
+    issue: &Issue,
+    fields: Option<&FieldValues>,
+    stored: Option<&TrackerFields>,
+) -> [Option<String>; 2] {
+    let labels: Vec<&str> = issue.labels.iter().map(String::as_str).collect();
+    let stored_values = [
+        stored.and_then(|fields| fields.msw_state.clone()),
+        stored.and_then(|fields| fields.short_title.clone()),
+    ];
+    let mut field_index = 0;
+    let mut role_index = 0;
+    roles(settings).map(|role| {
+        let kept = stored_values[role_index].clone();
+        role_index += 1;
+        match role {
+            None => None,
+            Some(FieldSource::Labels { label }) => match read_labels(label, &labels) {
+                FieldRead::Value(value) => Some(value.name),
+                FieldRead::Unset | FieldRead::Conflict(_) => None,
+            },
+            Some(FieldSource::Field { .. }) => {
+                let value = match fields {
+                    Some(FieldValues::Read(values)) => values.get(field_index).cloned().flatten(),
+                    Some(FieldValues::Kept(_)) => kept,
+                    None => None,
+                };
+                field_index += 1;
+                value
+            }
+        }
+    })
+}
+
+/// The tracker fields of a full read of `issue`, with the roles' values from [`role_values`]
+/// over `fields` and the row's `stored` tracker fields.
+fn tracker_fields(
+    settings: &AdmissionSettings,
+    issue: &Issue,
+    fields: Option<&FieldValues>,
+    stored: Option<&TrackerFields>,
+) -> TrackerFields {
+    let [msw_state, short_title] = role_values(settings, issue, fields, stored);
+    TrackerFields {
+        title: issue.title.clone(),
+        short_title,
+        msw_state,
+        assignees: issue.assignees.clone(),
+        updated_at: issue.updated_at.as_deref().and_then(utc_time),
+        closed_at: issue.closed_at.as_deref().and_then(utc_time),
+    }
+}
+
+/// An RFC 3339 `YYYY-MM-DDTHH:MM:SSZ` time as a [`SystemTime`]; `None` in any other form.
+fn utc_time(text: &str) -> Option<SystemTime> {
+    parse_utc_seconds(text).map(|seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+}
+
+/// What a failed read of the field-mode roles gives: a field-class finding keeps the row's
+/// stored values ([`FieldValues::Kept`]), and the read counts as made; a rate limit whose
+/// retries ran out fails the attempt as `ATTEMPT_OUTCOME_KIND_THROTTLED` with its wait;
+/// anything else fails it.
+fn field_outcome(error: &FieldError) -> Result<FieldValues, AttemptFailure> {
+    match error {
+        FieldError::Field(finding) => Ok(FieldValues::Kept(*finding)),
+        FieldError::Exhausted(exhausted) => match exhausted.last {
+            Failure::RateLimited { wait } => Err(AttemptFailure {
+                outcome: AttemptOutcomeKind::Throttled,
+                retry_after: wait,
+                class: RetryClass::Retryable,
+            }),
+            _ => Err(AttemptFailure::failed()),
+        },
+        FieldError::Transport(_) => Err(AttemptFailure::failed()),
+    }
+}
+
+/// Refuses a full row (`full`) with a field-mode role (`field_mode`) whose roles were not read
+/// before the lock (`fields` is `None`); values read as unset, or kept after a finding, never
+/// refuse it.
+fn check_fields(
+    full: bool,
+    field_mode: bool,
+    fields: Option<&FieldValues>,
+) -> Result<(), WriteError> {
+    if full && field_mode && fields.is_none() {
+        Err(WriteError::FieldsUnread)
+    } else {
+        Ok(())
+    }
+}
+
+/// The `msw_state_since` and `waiting_since` marks of a write of `row` over `before` (`None`
+/// for a new row); `None` for an `Unchanged` write, which writes no marks. For each stamp, the
+/// first rule that holds decides:
+///
+/// 1. A written row without tracker fields (a stub, or a demotion) clears both;
+///    `waiting_since` is cleared too when no person is assigned.
+/// 2. A row that had no tracker fields before (a new row, a promoted stub, or a full row from
+///    before the tracker fields) is stamped now; so is a changed value: `msw-state` for
+///    `msw_state_since`, and whether a person is assigned for `waiting_since`.
+/// 3. Otherwise the stamp is kept.
+fn tracker_marks(before: Option<&item_dag::ItemRow>, row: &RowWrite) -> Option<(Mark, Mark)> {
+    let after = match row {
+        RowWrite::Unchanged => return None,
+        RowWrite::Insert(after) | RowWrite::Update(after) => after.tracker.as_ref(),
+        RowWrite::Demote { .. } => None,
+    };
+    let Some(after) = after else {
+        return Some((Mark::Clear, Mark::Clear));
+    };
+    let before = before.and_then(|row| row.tracker.as_ref());
+    let msw_state_since = match before {
+        Some(before) if before.msw_state == after.msw_state => Mark::Keep,
+        _ => Mark::Now,
+    };
+    let waiting_since = if !after.person_assigned() {
+        Mark::Clear
+    } else if before.is_some_and(TrackerFields::person_assigned) {
+        Mark::Keep
+    } else {
+        Mark::Now
+    };
+    Some((msw_state_since, waiting_since))
 }
 
 /// Whether the row is full after `row` is written over `stored`.
@@ -756,6 +1052,8 @@ fn dag_failure(_error: TrackedItemsError) -> AttemptFailure {
 #[cfg(test)]
 mod tests {
     use mintswarm_domain::item_dag::{ItemRow, ItemState};
+    use mintswarm_domain::retry::Exhausted;
+    use mintswarm_domain::tracker::Assignee;
 
     use super::*;
 
@@ -771,6 +1069,7 @@ mod tests {
             unread_blockers: 0,
             admissible,
             admitted,
+            tracker: None,
         }
     }
 
@@ -805,5 +1104,175 @@ mod tests {
         let failed = failure(&Limited);
         assert_eq!(failed.outcome, AttemptOutcomeKind::Throttled);
         assert_eq!(failed.retry_after, Some(Duration::from_secs(120)));
+    }
+
+    fn assignee(login: &str, bot: bool) -> Assignee {
+        Assignee {
+            login: Login(login.to_owned()),
+            bot,
+        }
+    }
+
+    /// A full row with tracker fields: `msw-state` `state` and `assignees`.
+    fn tracked(state: Option<&str>, assignees: Vec<Assignee>) -> ItemRow {
+        ItemRow {
+            tracker: Some(TrackerFields {
+                title: "Title".to_owned(),
+                short_title: None,
+                msw_state: state.map(str::to_owned),
+                assignees,
+                updated_at: None,
+                closed_at: None,
+            }),
+            ..row(true, false)
+        }
+    }
+
+    fn person() -> Vec<Assignee> {
+        vec![assignee("zmij", false)]
+    }
+
+    fn stub_row() -> ItemRow {
+        ItemRow {
+            depth: Depth::Stub,
+            ..row(false, false)
+        }
+    }
+
+    #[test]
+    fn tracker_marks_follow_the_rules_in_order() {
+        use Mark::{Clear, Keep, Now};
+        let before = tracked(Some("queued"), person());
+        let retitled = ItemRow {
+            tracker: before.tracker.clone().map(|fields| TrackerFields {
+                title: "Retitled".to_owned(),
+                ..fields
+            }),
+            ..before.clone()
+        };
+        /// A case: what it is, the stored row, the write, and the marks expected.
+        type Case<'a> = (&'a str, Option<&'a ItemRow>, RowWrite, Option<(Mark, Mark)>);
+        let cases: [Case<'_>; 10] = [
+            (
+                "a stub write",
+                None,
+                RowWrite::Insert(stub_row()),
+                Some((Clear, Clear)),
+            ),
+            (
+                "a demotion",
+                Some(&before),
+                RowWrite::Demote {
+                    state: ItemState::Open,
+                },
+                Some((Clear, Clear)),
+            ),
+            (
+                "a new full row with a person",
+                None,
+                RowWrite::Insert(tracked(None, person())),
+                Some((Now, Now)),
+            ),
+            (
+                "a new full row with only a bot",
+                None,
+                RowWrite::Insert(tracked(Some("queued"), vec![assignee("bee[bot]", true)])),
+                Some((Now, Clear)),
+            ),
+            (
+                "a full row from before the tracker fields",
+                Some(&row(true, false)),
+                RowWrite::Update(tracked(Some("queued"), person())),
+                Some((Now, Now)),
+            ),
+            (
+                "a changed msw-state",
+                Some(&before),
+                RowWrite::Update(tracked(Some("planning"), person())),
+                Some((Now, Keep)),
+            ),
+            (
+                "a title-only change",
+                Some(&before),
+                RowWrite::Update(retitled.clone()),
+                Some((Keep, Keep)),
+            ),
+            (
+                "a second person added",
+                Some(&before),
+                RowWrite::Update(tracked(
+                    Some("queued"),
+                    vec![assignee("alice", false), assignee("zmij", false)],
+                )),
+                Some((Keep, Keep)),
+            ),
+            (
+                "the last person removed",
+                Some(&before),
+                RowWrite::Update(tracked(Some("queued"), vec![assignee("bee[bot]", true)])),
+                Some((Keep, Clear)),
+            ),
+            (
+                "an unchanged write",
+                Some(&before),
+                RowWrite::Unchanged,
+                None,
+            ),
+        ];
+        for (what, before, write, expected) in cases {
+            assert_eq!(tracker_marks(before, &write), expected, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_field_finding_keeps_the_stored_values_and_other_field_errors_fail() {
+        assert_eq!(
+            field_outcome(&FieldError::Field(FieldFinding::FieldMissing)),
+            Ok(FieldValues::Kept(FieldFinding::FieldMissing))
+        );
+        let limited = FieldError::Exhausted(Exhausted {
+            endpoint: "GET /repos/o/r/issues/1/issue-field-values".to_owned(),
+            attempts: 3,
+            last: Failure::RateLimited {
+                wait: Some(Duration::from_secs(90)),
+            },
+        });
+        let failed = field_outcome(&limited).expect_err("a rate limit fails");
+        assert_eq!(failed.outcome, AttemptOutcomeKind::Throttled);
+        assert_eq!(failed.retry_after, Some(Duration::from_secs(90)));
+        assert_eq!(failed.class, RetryClass::Retryable);
+        let timed_out = FieldError::Exhausted(Exhausted {
+            endpoint: "GET /repos/o/r/issues/1/issue-field-values".to_owned(),
+            attempts: 3,
+            last: Failure::Timeout,
+        });
+        for error in [timed_out, FieldError::Transport("refused".to_owned())] {
+            let failed = field_outcome(&error).expect_err("the attempt fails");
+            assert_eq!(failed.outcome, AttemptOutcomeKind::Failed, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_full_row_with_unread_field_roles_is_refused() {
+        assert!(matches!(
+            check_fields(true, true, None),
+            Err(WriteError::FieldsUnread)
+        ));
+        assert!(check_fields(true, true, Some(&FieldValues::Read(vec![None, None]))).is_ok());
+        assert!(
+            check_fields(
+                true,
+                true,
+                Some(&FieldValues::Kept(FieldFinding::FieldMissing))
+            )
+            .is_ok()
+        );
+        assert!(check_fields(false, true, None).is_ok());
+        assert!(check_fields(true, false, None).is_ok());
+    }
+
+    #[test]
+    fn unread_fields_keep_the_session_for_a_rollback() {
+        assert!(WriteError::FieldsUnread.keeps_session());
     }
 }

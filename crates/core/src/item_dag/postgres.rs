@@ -10,14 +10,15 @@
 //!   closes it, so no transaction is left open on a pooled connection.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Object, Pool};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
 use mintswarm_domain::item_dag::{
     Depth, EdgeKind, ItemKey, ItemProvenance, ItemRow, ItemState, NodeKind, RowWrite, Surface,
+    TrackerFields,
 };
-use mintswarm_domain::tracker::Login;
+use mintswarm_domain::tracker::{Assignee, Login};
 use tokio_postgres::Row;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -145,6 +146,25 @@ async fn read_item(
             })
         })
         .transpose()?;
+    let title: Option<String> = get(&row, 16)?;
+    let tracker = title
+        .map(|title| {
+            let assignees: Option<&str> = get(&row, 20)?;
+            let assignees: Vec<Assignee> = match assignees {
+                Some(text) => serde_json::from_str(text)
+                    .map_err(|_| TrackedItemsError::OutOfRange(format!("assignees {text}")))?,
+                None => Vec::new(),
+            };
+            Ok::<_, TrackedItemsError>(TrackerFields {
+                title,
+                short_title: get(&row, 17)?,
+                msw_state: get(&row, 18)?,
+                assignees,
+                updated_at: get(&row, 22)?,
+                closed_at: get(&row, 23)?,
+            })
+        })
+        .transpose()?;
     let unread: i32 = get(&row, 9)?;
     let item_row = ItemRow {
         key: key.clone(),
@@ -160,10 +180,13 @@ async fn read_item(
             .map_err(|_| TrackedItemsError::OutOfRange(format!("unread_blockers {unread}")))?,
         admissible: get(&row, 10)?,
         admitted: get(&row, 11)?,
+        tracker,
     };
     Ok(Some(StoredItem {
         item: with_edges(item_row, outgoing, incoming),
         inadmissible_since: get(&row, 12)?,
+        msw_state_since: get(&row, 19)?,
+        waiting_since: get(&row, 21)?,
         judged_with: get(&row, 13)?,
         reconciled_at: get(&row, 14)?,
         version: RowVersion(get(&row, 15)?),
@@ -193,11 +216,23 @@ struct RowParams<'a> {
     unread: i32,
     admissible: bool,
     admitted: bool,
+    title: Option<&'a str>,
+    short_title: Option<&'a str>,
+    msw_state: Option<&'a str>,
+    /// The assignees as JSON text, bound as `$21::text::jsonb`.
+    assignees: Option<String>,
+    updated_at: Option<SystemTime>,
+    closed_at: Option<SystemTime>,
 }
 
 impl<'a> RowParams<'a> {
     fn of(row: &'a ItemRow) -> Result<Self, TrackedItemsError> {
         let provenance = row.provenance.as_ref();
+        let tracker = row.tracker.as_ref();
+        let assignees = tracker
+            .map(|tracker| serde_json::to_string(&tracker.assignees))
+            .transpose()
+            .map_err(|error| TrackedItemsError::Invalid(format!("assignees: {error}")))?;
         Ok(Self {
             depth: row.depth.as_str(),
             state: row.state.as_str(),
@@ -213,6 +248,12 @@ impl<'a> RowParams<'a> {
             unread: unread_integer(row.unread_blockers)?,
             admissible: row.admissible,
             admitted: row.admitted,
+            title: tracker.map(|t| t.title.as_str()),
+            short_title: tracker.and_then(|t| t.short_title.as_deref()),
+            msw_state: tracker.and_then(|t| t.msw_state.as_deref()),
+            assignees,
+            updated_at: tracker.and_then(|t| t.updated_at),
+            closed_at: tracker.and_then(|t| t.closed_at),
         })
     }
 }
@@ -238,6 +279,8 @@ impl<'a> PgTrackedItems<'a> {
         let issue = issue_bigint(&key)?;
         let at: [&(dyn ToSql + Sync); 3] = [&project, &repository, &issue];
         let mark = write.bookkeeping.inadmissible_since.as_str();
+        let msw_state_mark = write.bookkeeping.msw_state_since.as_str();
+        let waiting_mark = write.bookkeeping.waiting_since.as_str();
         let judged_with = &write.bookkeeping.judged_with;
 
         let mut version = match &write.row {
@@ -264,6 +307,14 @@ impl<'a> PgTrackedItems<'a> {
                             &p.admitted,
                             &mark,
                             judged_with,
+                            &p.title,
+                            &p.short_title,
+                            &p.msw_state,
+                            &p.assignees,
+                            &p.updated_at,
+                            &p.closed_at,
+                            &msw_state_mark,
+                            &waiting_mark,
                         ],
                     )
                     .await?;
@@ -304,6 +355,14 @@ impl<'a> PgTrackedItems<'a> {
                                 &p.admitted,
                                 &mark,
                                 judged_with,
+                                &p.title,
+                                &p.short_title,
+                                &p.msw_state,
+                                &p.assignees,
+                                &p.updated_at,
+                                &p.closed_at,
+                                &msw_state_mark,
+                                &waiting_mark,
                                 &expected.0,
                             ],
                         )

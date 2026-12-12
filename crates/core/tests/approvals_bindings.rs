@@ -200,6 +200,9 @@ fn world(value: &str) -> FakeTracker {
         state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
+        assignees: Vec::new(),
+        updated_at: None,
+        closed_at: None,
     });
     fake.put_field(&issue(), field_source(), value);
     fake.put_status(&issue(), WAITING);

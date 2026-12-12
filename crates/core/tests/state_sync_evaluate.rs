@@ -102,6 +102,9 @@ fn issue(number: u64, open: bool, blocked_by: u64, sub_issues: u64) -> Issue {
         state_reason: None,
         sub_issues,
         blocked_by,
+        assignees: Vec::new(),
+        updated_at: None,
+        closed_at: None,
     }
 }
 

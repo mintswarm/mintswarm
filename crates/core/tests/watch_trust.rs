@@ -56,8 +56,8 @@ pipeline:
     footprint: { lines_factor: 1.5 }
 ";
 
-/// [`CONFIG`] with `tracker.kinds`, `tracker.state` in labels mode and a 45-second
-/// de-admission grace.
+/// [`CONFIG`] with `tracker.kinds`, `tracker.state` in labels mode, `tracker.short_title` in
+/// field mode and a 45-second de-admission grace.
 const ADMISSION_CONFIG: &str = "tracker:
   kinds:
     source: issue_types
@@ -79,6 +79,10 @@ const ADMISSION_CONFIG: &str = "tracker:
       - { name: awaiting merge }
       - { name: escalated }
       - { name: done }
+  short_title:
+    source: field
+    field: msw-short-title
+    label: \"t:{option}\"
   ingest:
     trusted:
       authors: [alice]
@@ -376,7 +380,8 @@ async fn a_trusted_author_on_the_work_branch_is_a_maintainer() {
 }
 
 #[tokio::test]
-async fn the_settings_hold_trust_kinds_grace_state_actions_and_the_commit_they_were_read_at() {
+async fn the_settings_hold_trust_kinds_grace_state_short_title_actions_and_the_commit_they_were_read_at()
+ {
     let github = ScriptedGitHub::start(config_at_head(ADMISSION_CONFIG)).await;
     let tokens = Arc::new(FixedTokens::default());
     let source = trunk_source(&github, &tokens);
@@ -393,6 +398,12 @@ async fn the_settings_hold_trust_kinds_grace_state_actions_and_the_commit_they_w
         }
     );
     assert!(state.option("queued").is_some());
+    assert_eq!(
+        settings.short_title,
+        Some(FieldSource::Field {
+            name: "msw-short-title".to_owned()
+        })
+    );
     assert_eq!(settings.actions, ActionTable::default());
     assert_eq!(settings.commit, RevId(HEAD.to_owned()));
     // One read of the work branch's head and one of the config at that very commit.
@@ -536,6 +547,7 @@ fn trusting(name: &str) -> AdmissionSettings {
         state: None,
         actions: ActionTable::default(),
         commit: RevId(HEAD.to_owned()),
+        short_title: None,
     }
 }
 

@@ -73,7 +73,7 @@ use mintswarm_domain::tracker::{
     PullDetail, Reactions, RepoRole, RequestedReviewers, Review, ReviewComment, ReviewThread,
     Reviews, Statuses, SubItem, TrackerBase, is_bot,
 };
-use mintswarm_domain::tracker::{ArtifactReads, AssignmentReason, Assignments};
+use mintswarm_domain::tracker::{ArtifactReads, Assignee, AssignmentReason, Assignments};
 use mintswarm_domain::tracker::{CommentReads, ReviewApprovals, ThreadWrites};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
@@ -81,6 +81,7 @@ use mintswarm_github::{
     releasable,
 };
 
+use crate::executor::reconcile::NamedFieldReads;
 use crate::keeper::land::MergeTokens;
 use crate::state_sync::sweep::Listing;
 use crate::tracker::github::comment_key;
@@ -384,6 +385,8 @@ struct State {
     parent_reads: usize,
     /// How many times [`Issues::read_issue`] was called.
     issue_reads: usize,
+    /// How many times [`NamedFieldReads::read_named_fields`] was called.
+    named_field_reads: usize,
     /// How many times [`Links::read_dependencies`] was called.
     dependency_reads: usize,
     /// Every listing asked for, in order.
@@ -426,6 +429,25 @@ impl State {
             .ok_or_else(|| FakeTrackerError::NoSuchIssue {
                 issue: issue.clone(),
             })
+    }
+
+    /// `issue` with its assignees from the fake's assignee state, sorted by login and each
+    /// once, with the bot flags [`is_bot`] gives the logins alone, as `map_issue` maps them.
+    fn with_assignees(&self, mut issue: Issue) -> Issue {
+        let mut assignees: Vec<Assignee> = self
+            .assignees
+            .get(&issue.number)
+            .into_iter()
+            .flatten()
+            .map(|login| Assignee {
+                bot: is_bot(&login.0, None),
+                login: login.clone(),
+            })
+            .collect();
+        assignees.sort();
+        assignees.dedup_by(|later, earlier| later.login == earlier.login);
+        issue.assignees = assignees;
+        issue
     }
 
     /// The issue's field checks: it must be readable and seeded, and carry no injected error.
@@ -670,6 +692,7 @@ impl FakeTracker {
                 permission_reads: 0,
                 parent_reads: 0,
                 issue_reads: 0,
+                named_field_reads: 0,
                 dependency_reads: 0,
                 listings: Vec::new(),
                 fail_listings: false,
@@ -832,6 +855,14 @@ impl FakeTracker {
         let assignees = state.assignees.entry(issue.clone()).or_default();
         if !assignees.contains(&login) {
             assignees.push(login);
+        }
+    }
+
+    /// Removes `login` from `issue`'s assignees, as a person unassigning it would, without
+    /// recording a write.
+    pub fn remove_assignee(&self, issue: &IssueNumber, login: &Login) {
+        if let Some(assignees) = self.state().assignees.get_mut(issue) {
+            assignees.retain(|assigned| assigned != login);
         }
     }
 
@@ -1056,6 +1087,11 @@ impl FakeTracker {
         self.state().issue_reads
     }
 
+    /// How many times [`NamedFieldReads::read_named_fields`] was called.
+    pub fn named_field_reads(&self) -> usize {
+        self.state().named_field_reads
+    }
+
     /// How many times [`Links::read_dependencies`] was called.
     pub fn dependency_reads(&self) -> usize {
         self.state().dependency_reads
@@ -1162,7 +1198,7 @@ impl Listing for FakeTracker {
             *left -= 1;
             *left > 0
         });
-        let mut issues: Vec<Issue> = state
+        let issues: Vec<Issue> = state
             .issues
             .values()
             .map(|(issue, _)| issue)
@@ -1193,6 +1229,10 @@ impl Listing for FakeTracker {
                     .is_none_or(|creator| creator.0.eq_ignore_ascii_case(&issue.author.0))
             })
             .cloned()
+            .collect();
+        let mut issues: Vec<Issue> = issues
+            .into_iter()
+            .map(|issue| state.with_assignees(issue))
             .collect();
         issues.sort_by_key(|issue| issue.number.0);
         Ok(IssueList {
@@ -1245,6 +1285,7 @@ impl Issues for FakeTracker {
         let mut state = self.state();
         state.issue_reads += 1;
         let (read, comments) = state.issue(&issue)?.clone();
+        let read = state.with_assignees(read);
         state.apply_next(ReadKind::Comments, Some(&PrNumber(issue.0)), None);
         let comments: Vec<Comment> = comments
             .iter()
@@ -1295,6 +1336,9 @@ impl Issues for FakeTracker {
             state_reason: None,
             sub_issues: 0,
             blocked_by: 0,
+            assignees: Vec::new(),
+            updated_at: None,
+            closed_at: None,
         };
         state
             .issues
@@ -1657,6 +1701,28 @@ impl Collaborators for FakeTracker {
             author: Some(parent.author.clone()),
             author_is_bot: parent.author_is_bot,
         }))
+    }
+}
+
+impl NamedFieldReads for FakeTracker {
+    /// The seeded value of each field-mode role named in `names`, `None` when unset, with no
+    /// option check, as `read_named` reads them on GitHub; the issue's field checks and an
+    /// injected field error come first.
+    async fn read_named_fields(
+        &self,
+        issue: IssueNumber,
+        names: &[String],
+    ) -> Result<Vec<Option<String>>, FieldError> {
+        let mut state = self.state();
+        state.named_field_reads += 1;
+        state.field_check(&issue)?;
+        Ok(names
+            .iter()
+            .map(|name| {
+                let source = FieldSource::Field { name: name.clone() };
+                state.fields.get(&(issue.clone(), source)).cloned()
+            })
+            .collect())
     }
 }
 
