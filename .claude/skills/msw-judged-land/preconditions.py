@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The fail-closed checks the judged and approval session skills run before they act.
+"""The fail-closed checks the judged session skills run before they act.
 
     preconditions.py plan --record F --plan F --analysis F --base SHA --qa F --keeper LOGIN --bee LOGIN --cutover TIME --protected F
     preconditions.py decomposition --decomposition F --assessment F --floor-exit N
