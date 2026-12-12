@@ -63,6 +63,7 @@ Ported tools:
 | `readiness` | `readiness/check.py` | `mintswarm-runner tool readiness` | `rust-test` |
 | `guideline-pack` | `packs/pack.py check`, `packs/pack.py render` | `mintswarm-runner tool guideline-pack check`, `mintswarm-runner tool guideline-pack render` | `rust-test` |
 | `fact` | none | `mintswarm-runner tool fact append`, `mintswarm-runner tool fact end`, `mintswarm-runner tool fact request`, `mintswarm-runner tool fact decision`, `mintswarm-runner tool fact root` | `rust-test` |
+| `metrics` | none | `mintswarm-runner tool metrics report` | `rust-test` |
 | `job-inputs` | none | `mintswarm-runner tool job-inputs` | `rust-test` |
 
 `save-output.py` keeps its operands but holds no rules of its own: it runs `$MSW_RUST_BIN tool save-output`, or `runner-at-base.sh save-output` beside it when `MSW_RUST_BIN` is unset, and passes stdout, stderr and the exit code through. Its self-test therefore needs `MSW_RUST_BIN` under both settings of `MSW_IMPL`.
