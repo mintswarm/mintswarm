@@ -38,7 +38,10 @@
 //!
 //! An `on_status` handler that ends in no control expression passes the status up, and so does
 //! an uncaught status, so neither path goes on. A timeout chain that ends in no control expression
-//! lets the wait go on.
+//! lets the wait go on. An `open_draft_pr` call reaches once both `before` hooks have fallen
+//! through. An action instance's `rewind` chain runs as an own chain: its frame can be abandoned
+//! at any position, so it reads with an empty must-set and every reference backward, and its
+//! control expressions and reaching points add nothing to the frame.
 //!
 //! A binding reads the frame its chain reads. A reference to an output of an earlier position,
 //! or of the reader's root from its `after` hooks, its outcome chains or an `exceeded` chain
@@ -49,7 +52,11 @@
 //! (`unproduced_input`). A `$in.<name>` of an optional input binds only an optional input, and a
 //! provider is present. Each placeholder of a template binding is read as a binding of the input
 //! the template binds, and a placeholder that names nothing is `unknown_reference`. An output's
-//! `required_when` that names no input of its action is `unknown_required_when`.
+//! `required_when` that names no input of its action is `unknown_required_when`. The direct calls
+//! of a trigger's limit chain read a frame that holds nothing, so their placeholders that name
+//! anything are `unknown_reference` and their cross-run refs are judged with the others. A
+//! placeholder of a human action's `prompt` that names no input of the action, or names a call
+//! site's output, is `unknown_reference`, once per definition.
 //!
 //! A cross-run ref is judged in each candidate origin of phase 4 that reaches its provider: an
 //! `open_draft_pr` call for `origin_run`, a `rematch` for `previous_run`. A trigger's limit chain
@@ -83,7 +90,9 @@ use crate::pipeline::scalar::{Name, Outcome};
 #[non_exhaustive]
 pub struct AssignmentTable {
     /// Each frame instance, by its absolute call path: a pipeline's name, or a sequence call's
-    /// path.
+    /// path. Held instances of one sequence at one path, such as two chain calls of it under one
+    /// root, share an entry that joins them: an exit's sets hold what every instance reaching
+    /// that exit assigns, and the reads and reaching flags are those of any.
     pub frames: BTreeMap<CallPath, FrameAssignment>,
 }
 
@@ -99,6 +108,32 @@ pub struct FrameAssignment {
     pub reaches_rematch: bool,
     /// Every artefact reference a binding or a template placeholder of the frame reads.
     pub reads: Vec<BindingRead>,
+}
+
+impl FrameAssignment {
+    /// Joins `other`, another instance at the same call path, into `self`: an exit's assigned
+    /// sets are intersected where both reach it and kept where one does, the reaching flags are
+    /// joined, and the reads are merged.
+    fn join(&mut self, other: FrameAssignment) {
+        for (outcome, set) in other.exits {
+            match self.exits.get_mut(&outcome) {
+                Some(mine) => {
+                    mine.produced.retain(|output| set.produced.contains(output));
+                    mine.declared.retain(|name| set.declared.contains(name));
+                }
+                None => {
+                    self.exits.insert(outcome, set);
+                }
+            }
+        }
+        self.reaches_open_draft_pr |= other.reaches_open_draft_pr;
+        self.reaches_rematch |= other.reaches_rematch;
+        for read in other.reads {
+            if !self.reads.contains(&read) {
+                self.reads.push(read);
+            }
+        }
+    }
 }
 
 /// The outputs assigned on every path to one exit of a frame.
@@ -264,6 +299,7 @@ enum Own<'o> {
     After,
     Outcome(&'o Outcome),
     Status,
+    Rewind,
 }
 
 /// What a call calls.
@@ -313,6 +349,7 @@ pub(super) fn assignment(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
             table: AssignmentTable::default(),
         };
         analyser.required_when();
+        analyser.prompts();
         let mut roots = BTreeMap::new();
         for (name, defined) in &ir.namespace.pipelines {
             let root = CallPath(vec![name.clone()]);
@@ -326,6 +363,10 @@ pub(super) fn assignment(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
             roots.insert(name.clone(), id);
             if let Some(held) = ir.table.held.get(name) {
                 analyser.limit_sequences(held);
+            }
+            if let Some(limit) = &defined.value.trigger.limit {
+                let held = ir.table.held.get(name).map_or(&[][..], Vec::as_slice);
+                analyser.limit_bindings(name, &defined.file, &limit.exceeded, held);
             }
         }
         analyser.cross_run(&roots);
@@ -410,6 +451,97 @@ impl<'a> Analyser<'a> {
                     .with_entry(EntryRef::new(EntryCategory::Action, name.as_str())),
                 );
             }
+        }
+    }
+
+    /// Refuses, once per definition, a placeholder of a human action's `prompt` that names
+    /// nothing its frame holds: an input the action does not declare, or an artefact reference,
+    /// since an action's own frame holds no call list.
+    fn prompts(&mut self) {
+        let ir = self.ir;
+        for (name, defined) in &ir.namespace.actions {
+            let ActionImpl::Human { prompt, .. } = &defined.value.impl_ else {
+                continue;
+            };
+            for segment in &prompt.0 {
+                let named = match segment {
+                    Segment::Placeholder(PlaceholderRef::Input(input)) => {
+                        if defined.value.inputs.contains_key(&input.0) {
+                            continue;
+                        }
+                        format!("`{{{input}}}` names no input of `{name}`")
+                    }
+                    Segment::Placeholder(PlaceholderRef::Artefact(reference)) => format!(
+                        "`{{{reference}}}` names a call site's output, but a prompt reads only \
+                         `{name}`'s inputs"
+                    ),
+                    Segment::Placeholder(PlaceholderRef::Param(_)) | Segment::Text(_) => continue,
+                };
+                self.error(
+                    LoadError::new(
+                        LoadErrorCode::UnknownReference,
+                        defined.file.clone(),
+                        format!("the prompt's placeholder {named}"),
+                    )
+                    .with_entry(EntryRef::new(EntryCategory::Action, name.as_str())),
+                );
+            }
+        }
+    }
+
+    /// Checks the bindings of the direct calls of the pipeline `name`'s limit chain `chain`,
+    /// whose frame holds nothing: their cross-run refs are judged with the others, and their
+    /// placeholders that name anything are refused.
+    fn limit_bindings(
+        &mut self,
+        name: &Name,
+        file: &SourceFile,
+        chain: &'a Chain,
+        held: &'a [ExpandedCall],
+    ) {
+        let root = CallPath(vec![name.clone()]);
+        let entry = EntryRef::new(EntryCategory::Pipeline, name.as_str());
+        let empty = State::default();
+        let mut fx = FrameCx {
+            path: root.clone(),
+            calls: &[],
+            inputs: None,
+            sites: Vec::new(),
+            checking: true,
+            gotos: Vec::new(),
+            exits: BTreeMap::new(),
+            reads: Vec::new(),
+            points: [Vec::new(), Vec::new()],
+            restarts: Vec::new(),
+        };
+        let cx = Cx {
+            root: 0,
+            guarded: None,
+            read: Reading {
+                path: &root,
+                calls: &[],
+                inputs: None,
+                state: &empty,
+                anchor: Anchor {
+                    index: 0,
+                    after: false,
+                },
+            },
+            flow: &empty,
+            place: Place {
+                file,
+                entry: &entry,
+                prefix: &root,
+                held,
+            },
+        };
+        for link in &chain.0 {
+            let ChainEntry::Call(site) = link else {
+                continue;
+            };
+            let path = child_path(&root, site);
+            let callee = self.callee(site, find(held, &path, site));
+            self.bindings(&mut fx, &cx, site, &path, callee);
         }
     }
 
@@ -551,15 +683,18 @@ impl<'a> Analyser<'a> {
                 (outcome.clone(), set)
             })
             .collect();
-        self.table.frames.insert(
-            fx.path.clone(),
-            FrameAssignment {
-                exits,
-                reaches_open_draft_pr: !fx.points[Reaching::OpenDraftPr as usize].is_empty(),
-                reaches_rematch: !fx.points[Reaching::Rematch as usize].is_empty(),
-                reads: fx.reads,
-            },
-        );
+        let assignment = FrameAssignment {
+            exits,
+            reaches_open_draft_pr: !fx.points[Reaching::OpenDraftPr as usize].is_empty(),
+            reaches_rematch: !fx.points[Reaching::Rematch as usize].is_empty(),
+            reads: fx.reads,
+        };
+        match self.table.frames.get_mut(&fx.path) {
+            Some(shared) => shared.join(assignment),
+            None => {
+                self.table.frames.insert(fx.path.clone(), assignment);
+            }
+        }
         self.frames.push(Analysed {
             path: fx.path,
             exits: fx.exits,
@@ -691,9 +826,6 @@ impl<'a> Analyser<'a> {
             held: expanded.map_or(cx.place.held, |call| &call.held),
         };
         let at = Cx { place, ..*cx };
-        if matches!(callee, Callee::Builtin(signature) if signature.name == "open_draft_pr") {
-            self.point(fx, Reaching::OpenDraftPr, cx.flow, None);
-        }
         self.bindings(fx, &at, site, path, callee);
         let routing = self
             .ir
@@ -739,6 +871,9 @@ impl<'a> Analyser<'a> {
                 }
             }
         }
+        if let Some(action) = instance {
+            self.rewind(fx, &at, path, expanded, child, action);
+        }
         for step in &site.timeouts {
             self.chain(fx, &at, &step.then);
         }
@@ -759,6 +894,9 @@ impl<'a> Analyser<'a> {
             )
         {
             return Vec::new();
+        }
+        if matches!(callee, Callee::Builtin(signature) if signature.name == "open_draft_pr") {
+            self.point(fx, Reaching::OpenDraftPr, cx.flow, None);
         }
         let Some(routing) = routing else {
             return vec![cx.flow.clone()];
@@ -919,7 +1057,7 @@ impl<'a> Analyser<'a> {
                     after: true,
                 },
             ),
-            Own::Status => {
+            Own::Status | Own::Rewind => {
                 let mut state = joined();
                 state.must.clear();
                 (
@@ -952,6 +1090,42 @@ impl<'a> Analyser<'a> {
             },
         };
         self.chain(fx, &own_cx, chain)
+    }
+
+    /// Runs the `rewind` chain of `action`, the instance at `path`, as an own chain. Its frame
+    /// can be abandoned at any position, so it reads with no must-set and every reference
+    /// backward; its control expressions and reaching points add nothing to `fx`.
+    fn rewind(
+        &mut self,
+        fx: &mut FrameCx<'a>,
+        cx: &Cx<'_, 'a>,
+        path: &CallPath,
+        expanded: Option<&'a ExpandedCall>,
+        child: Option<usize>,
+        action: &'a Action,
+    ) {
+        if action.rewind.0.is_empty() {
+            return;
+        }
+        let gotos = fx.gotos.len();
+        let exits = fx.exits.clone();
+        let points = fx.points.clone();
+        let flow = cx.flow;
+        let instance = Some(action);
+        self.own(
+            fx,
+            cx,
+            path,
+            expanded,
+            instance,
+            child,
+            Own::Rewind,
+            flow,
+            &action.rewind,
+        );
+        fx.gotos.truncate(gotos);
+        fx.exits = exits;
+        fx.points = points;
     }
 
     /// Runs `chain` in `cx`; whether it falls through.
