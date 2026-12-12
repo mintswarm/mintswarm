@@ -5,11 +5,15 @@
 
 It checks, with no network and no credential:
 
-- `preconditions.py` (loaded by path from this directory): every case of the landing, plan,
-  approval and decomposition checks, each refusal by its `refused:` code alone, never its wording,
+- `preconditions.py` (loaded by path from this directory): every case of the plan, approval and
+  decomposition checks, its retired `landing` subcommand refused as usage, each refusal by its `refused:` code alone, never its wording,
   with the `related-stop` refusal of a plan or a decomposition whose related list holds a
   `duplicate` or `contradicts` row, with or without its question; and `maintainer.py`'s output
   form;
+- the protected-path parity: every entry of the retired `PROTECTED` list, as written, upper-cased,
+  under a prefix and as the old side of a rename, refused `protected-path` by `preconditions.py
+  plan` with the globs of `pipeline.landing.protected_paths` in the live `.mintswarm/config.yaml`,
+  read through `yq`;
 - `package.py band` and `preconditions.py decomposition` on assessments whose envelope is in their
   frontmatter, read through `tool frontmatter show`: an envelope without `hard_triggers`, a
   frontmatter the tool refuses and a document with no frontmatter;
@@ -32,14 +36,15 @@ It checks, with no network and no credential:
 - `msw_parent_artefacts`, which hands a child job the artefacts its parent's keeper approval
   records bind, read by number, on the rules crate's approval-record fixture, and ignores a record
   by anyone else;
-- `judged-land.sh`'s landing record URL, read from the binding line landing-post keeps, in the
-  keeper's review and steer, and its `no-landing-record` refusal without that file, before any
-  fetch or tracker call;
+- `judged-land.sh`'s landing record number, read from the binding line landing-post keeps and
+  passed as `tool land --judged`, and its `no-landing-record` refusal without that file, before
+  any fetch or tracker call;
 - the facts the skills record, through the real `msw_fact` and a stubbed `msw_tool` that logs
   each `tool fact` call as a JSON line and can be made to fail its Nth call: `package-request.sh`,
   `pr-ready.sh`, `record-approval.sh` (with the watcher's exit 3 and 1 through the real
   `preconditions.py`), `land.sh` and `judged-land.sh` (with a stubbed `mintswarm-server tool land`
-  that merges or refuses, a fact call failing, through the real `msw_land` and `finish.sh`, the
+  that merges or refuses, with `--judged` printing the keeper's approval lines first, a fact call
+  failing, through the real `msw_land` and `finish.sh`, the
   job's address and review artefact numbers passed to it) and
   `judged-decomposition.sh`, whose stubbed `mintswarm-server tool file-tickets` call is checked
   for its arguments, each `fact` line it prints recorded with `tool fact append`, a `partial`
@@ -231,59 +236,67 @@ def plan_judgement(confidence=92) -> dict:
     return dict(judgement(confidence), artefact=7)
 
 
-def landing_record(hits=(), confidence=92, triggers=(), tool=P.LANDING_TOOL, head=HEAD) -> dict:
-    return {
-        "tool": tool,
-        "version": 5,
-        "subject": {"head": {"commit": head}},
-        "layers": {"floor": floor(*hits), "judgement": judgement(confidence, triggers)},
-    }
+# The retired `PROTECTED` list of `preconditions.py`, frozen: an entry ending in `/` protected
+# everything under it. `test_protected_parity` checks the globs of `pipeline.landing.protected_paths`
+# still cover each.
+OLD_PROTECTED = (
+    ".claude/skills/",
+    ".claude/settings.json",
+    ".mintswarm/config.yaml",
+    ".mintswarm/stages.md",
+    ".mintswarm/stages/",
+    ".claude/agents/",
+    ".mintswarm/dogfood/render-agents.py",
+    ".mintswarm/dogfood/landing/",
+    ".mintswarm/dogfood/plan-approval/",
+    ".mintswarm/dogfood/decomposition-approval/",
+    ".mintswarm/dogfood/dependencies/",
+    ".mintswarm/dogfood/save-output.py",
+    ".mintswarm/dogfood/runner-at-base.sh",
+    ".mintswarm/dogfood/project-setup.py",
+    ".mintswarm/dogfood/project-setup.yaml",
+    "crates/core/src/keeper/",
+    "crates/core/src/tracker/github.rs",
+    "crates/core/src/mint.rs",
+    "crates/core/src/watch/trust.rs",
+    "crates/github/src/token.rs",
+    "crates/github/src/pulls.rs",
+    "crates/github/src/reads.rs",
+    "crates/github/src/pull_writes.rs",
+    "crates/github/src/merges.rs",
+    "crates/server/src/land.rs",
+    "crates/server/src/main.rs",
+    ".mintswarm/dogfood/github/keeper-gh.sh",
+    ".mintswarm/dogfood/github/bot-gh.sh",
+    ".mintswarm/dogfood/github/common.sh",
+    ".mintswarm/dogfood/github/key-store.sh",
+    ".mintswarm/dogfood/github/assign-approvers.py",
+    ".mintswarm/dogfood/github/watch-plan-approvals.py",
+    ".mintswarm/dogfood/github/ancestor-decisions.py",
+    ".mintswarm/dogfood/github/reclassify.py",
+    ".github/CODEOWNERS",
+    ".github/workflows/",
+    "AGENTS.md",
+    "CLAUDE.md",
+)
 
 
-def test_landing(tmp: Path):
-    checks = write(tmp, "checks.json", [{"bucket": "pass", "name": "a"}, {"bucket": "skipping", "name": "b"}])
-    changed = write(tmp, "changed", "crates/runner/src/lib.rs\n")
+def live_protected(tmp: Path) -> str:
+    """A file of the globs of `pipeline.landing.protected_paths` in the live `.mintswarm/config.yaml`,
+    one per line, read through `yq` as judged-plan.sh reads it at the job base."""
+    config = ROOT / ".mintswarm" / "config.yaml"
+    done = subprocess.run(["yq", ".pipeline.landing.protected_paths // [] | .[]", str(config)],
+                          capture_output=True, text=True, check=True)  # fmt: skip
+    return write(tmp, "protected", done.stdout)
 
-    def full(name, rec, refusal=None, checks_file=checks, exit_="0", changed_file=changed, head=HEAD):
-        record = write(tmp, "landing.json", rec)
-        argv = ["landing", "--record", record, "--checks", checks_file, "--checks-exit", exit_]
-        expect(f"landing {name}", argv + ["--changed", changed_file, "--head", head], refusal)
 
-    def only(name, rec, refusal=None):
-        expect(
-            f"landing --record-only {name}",
-            ["landing", "--record", write(tmp, "only.json", rec), "--record-only"],
-            refusal,
-        )
-
-    full("clean record passes", landing_record())
-    full("waived require-human-components passes", landing_record(hits=("require-human-components",)))
-    full("waived credentials trigger passes", landing_record(triggers=("credentials",)))
-    for hit in ("undeclared-files", "protected", "checks", "review", "steers"):
-        full(f"{hit} hit refuses", landing_record(hits=(hit,)), "floor-hit")
-    for trigger in ("outside-footprint", "weakens-safeguard", "made-up-trigger"):
-        full(f"{trigger} trigger refuses", landing_record(triggers=(trigger,)), "hard-trigger")
-    for confidence in (79, None, True):
-        full(f"confidence {confidence!r} refuses", landing_record(confidence=confidence), "low-confidence")
-    full("another head refuses", landing_record(head="c" * 40), "head-mismatch")
-    full("another tool refuses", landing_record(tool="mintswarm-landing-floor"), "record-tool")
-    full("no checks refuse", landing_record(), "checks-not-green", checks_file=write(tmp, "none.json", []))
-    for bucket in ("pending", "fail"):
-        bad = write(tmp, f"{bucket}.json", [{"bucket": "pass", "name": "a"}, {"bucket": bucket, "name": "b"}])
-        full(f"a {bucket} check refuses", landing_record(), "checks-not-green", checks_file=bad)
-    full("a non-zero checks status refuses", landing_record(), "checks-not-green", exit_="8")
-    full("no changed path refuses", landing_record(), "no-changes", changed_file=write(tmp, "empty", ""))
-    for entry in P.PROTECTED:
-        path = entry + "x.txt" if entry.endswith("/") else entry
-        full(
-            f"a change to {path} refuses", landing_record(), "protected-path", changed_file=write(tmp, "p", path + "\n")
-        )
-    full("unreadable record refuses", "{not json", "unreadable-input")
-    only("clean record passes", landing_record())
-    only("79 refuses", landing_record(confidence=79), "low-confidence")
-    only("hit refuses", landing_record(hits=("steers",)), "floor-hit")
-    only("trigger refuses", landing_record(triggers=("weakens-safeguard",)), "hard-trigger")
-    expect("landing usage", ["landing", "--record"], "usage")
+def test_landing_retired(tmp: Path):
+    expect("preconditions.py landing refuses usage", ["landing", "--record", write(tmp, "r.json", {})], "usage")
+    expect(
+        "preconditions.py landing --record-only refuses usage",
+        ["landing", "--record", write(tmp, "r.json", {}), "--record-only"],
+        "usage",
+    )
 
 
 def related_rows(*rows) -> list:
@@ -329,6 +342,7 @@ def test_plan(tmp: Path):
 
 
 def plan_cases(tmp: Path):
+    protected = live_protected(tmp)
     question = "Which store keeps the keys?"
     long_ = "Which store keeps the keys " + "and which of the rotation schedules applies to each of them " * 4 + "?"
     keeper, bee, cutover = "keeper-app[bot]", "bee-app[bot]", "2026-12-01T00:00:00Z"
@@ -366,7 +380,8 @@ def plan_cases(tmp: Path):
         }
         argv = ["plan", "--record", write(tmp, "decision.json", rec), "--plan", plan, "--analysis", analysis]
         argv += ["--base", base, "--qa", write(tmp, "qa.json", [list(comments)]), "--keeper", keeper]
-        expect(f"plan {name}", argv + ["--bee", bee, "--cutover", cutover], refusal)
+        argv += ["--bee", bee, "--cutover", cutover, "--protected", protected]
+        expect(f"plan {name}", argv, refusal)
 
     def qa(author, body, created="2026-12-02T10:00:00Z"):
         return {"user": {"login": author}, "body": body, "created_at": created}
@@ -465,6 +480,15 @@ def plan_cases(tmp: Path):
     case("another base refuses", "base-mismatch", base="c" * 40)
     case("confidence 79 refuses", "low-confidence", confidence=79)
     case("a protected footprint file refuses", "protected-path", text=plan_text([".claude/skills/msw-land/land.sh"]))
+    case(
+        "an upper-cased protected footprint file refuses",
+        "protected-path",
+        text=plan_text([".CLAUDE/SKILLS/msw-land/land.sh"]),
+    )
+    saved = Path(protected).read_text()
+    Path(protected).write_text("")
+    case("no protected glob refuses", "unreadable-input")
+    Path(protected).write_text(saved)
     no_footprint = plan_text().replace('"footprint"', '"unused"')
     case("a plan the tool refuses", "unreadable-input", text=no_footprint)
     # A duplicate or contradicts row goes to a person, whether or not its question is answered.
@@ -493,6 +517,35 @@ def plan_cases(tmp: Path):
     case("an empty related list passes", text=plan_text(related=[]))
     case("an overlaps row passes", text=plan_text(related=related_rows(("#12", "overlaps"))))
     case("a plan whose frontmatter does not read refuses", "unreadable-input", text="# Plan: x\n")
+
+
+def test_protected_parity(tmp: Path):
+    """Every entry of the retired PROTECTED list, through `preconditions.py plan` with the live
+    protected globs: as written, upper-cased, a file directly under a prefix and one two levels
+    down, and the old side of a rename, each refused `protected-path`."""
+    protected = live_protected(tmp)
+    with show_with(show_binary(tmp)):
+        for entry in OLD_PROTECTED:
+            paths = [entry + "x.txt", entry + "a/b/x.txt"] if entry.endswith("/") else [entry]
+            paths += [path.upper() for path in paths]
+            # A rename lists its old side among the plan's files: the moved-out path alone.
+            for path in paths:
+                text = plan_text([path])
+                plan = write(tmp, "plan.md", text)
+                rec = {
+                    "tool": P.PLAN_TOOL,
+                    "version": 5,
+                    "subject": {
+                        "plan": {"sha256": hashlib.sha256(text.encode()).hexdigest()},
+                        "base": {"commit": BASE},
+                    },
+                    "layers": {"floor": floor(), "judgement": plan_judgement(92)},
+                }
+                argv = ["plan", "--record", write(tmp, "decision.json", rec), "--plan", plan]
+                argv += ["--analysis", write(tmp, "analysis.md", "# Analysis\n"), "--base", BASE]
+                argv += ["--qa", write(tmp, "qa.json", [[]]), "--keeper", "k", "--bee", "b"]
+                argv += ["--cutover", "2026-12-01T00:00:00Z", "--protected", protected]
+                expect(f"protected parity {path} refuses", argv, "protected-path")
 
 
 def test_approval(tmp: Path):
@@ -783,31 +836,6 @@ def test_setup_repository(tmp: Path):
     )
 
 
-def test_rename(tmp: Path):
-    repo = repository(tmp / "rename")
-    git(repo, "mv", ".claude/skills/msw-judged-land/preconditions.py", "p.py")
-    git(repo, "-c", "user.name=selftest", "-c", "user.email=selftest", "commit", "-q", "-m", "rename")
-    common = repo / ".claude" / "skills" / "msw-new-job" / "common.sh"
-    done = bash(f'set -euo pipefail; source "{common}"; msw_changed_paths HEAD~1 HEAD', tmp)
-    changed = write(tmp, "renamed", done.stdout)
-    checks = write(tmp, "checks.json", [{"bucket": "pass", "name": "a"}])
-    record = write(tmp, "landing.json", landing_record())
-    argv = [
-        "landing",
-        "--record",
-        record,
-        "--checks",
-        checks,
-        "--checks-exit",
-        "0",
-        "--changed",
-        changed,
-        "--head",
-        HEAD,
-    ]
-    expect("landing a rename out of a protected path refuses", argv, "protected-path")
-
-
 def frontmatter(text: str) -> dict:
     match = re.match(r"^---\n(.*?)\n---\n", text, re.S)
     fields = {}
@@ -925,15 +953,11 @@ def python_relative(path: Path) -> list:
     tree = ast.parse(path.read_text())
     docstrings = {id(n.body[0].value) for n in ast.walk(tree) if isinstance(n, (ast.Module, ast.FunctionDef))
                   and n.body and isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant)}  # fmt: skip
-    protected = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "PROTECTED" for t in node.targets):
-            protected |= {id(n) for n in ast.walk(node.value)}
     # A constant joined onto a path with `/`, as in ROOT / ".mintswarm/...", is anchored.
     joined = {id(n.right) for n in ast.walk(tree) if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Div)}
     found = []
     for node in ast.walk(tree):
-        skip = docstrings | protected | joined
+        skip = docstrings | joined
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in skip:
             if node.value.startswith((".claude/skills", ".mintswarm/")):
                 found.append(node.value)
@@ -967,11 +991,10 @@ def test_own_helpers(tmp: Path):
     git(a, "checkout", "-q", "feat/1-x")
     outputs = a / ".mintswarm" / "worktrees" / "mintswarm-1-x" / ".mintswarm" / "job" / "outputs"
     outputs.mkdir(parents=True)
-    (outputs / "landing.json").write_text(json.dumps(landing_record(confidence=79)))
     decoy_run(
-        "judged-land reaches A's preconditions.py",
+        "judged-land reaches A's common.sh",
         f'bash "{skills}/msw-judged-land/judged-land.sh" 1 x',
-        "low-confidence",
+        "no-landing-record",
     )
     finish = f'set -euo pipefail; source "{skills}/msw-new-job/common.sh"; bash "$(msw_helper finish.sh)" 2 y'
     decoy_run("finish.sh refuses no-job-dir", finish, "no-job-dir")
@@ -1032,10 +1055,19 @@ msw_keeper() {
 msw_mint() { [ -z "${MSW_STUB_MINT_FAIL:-}" ] || return "$MSW_STUB_MINT_FAIL"; msw_token=stub-token; }
 # msw_server ARGS: `mintswarm-server ARGS`, logged and echoed. For `tool land`, $MSW_STUB_LAND 0
 # (the default) merges, printing the merge lines with `closes: #1`, and anything else refuses with
-# that exit code.
+# that exit code. With `--judged`, the keeper's approval lines come first, also before a refusal
+# when $MSW_STUB_APPROVED is set.
 msw_server() {
     msw_stub_log "server $*"
     echo "server $*"
+    case " $* " in
+    *" --judged "*)
+        if [ "${MSW_STUB_LAND:-0}" = 0 ] || [ -n "${MSW_STUB_APPROVED:-}" ]; then
+            printf 'approved: https://example.invalid/keeper-review\napproved_at: 2026-12-03T13:00:00Z\n'
+            printf 'approved_by: keeper[bot]\nsteer: https://example.invalid/keeper-steer\n'
+        fi
+        ;;
+    esac
     [ "${MSW_STUB_LAND:-0}" = 0 ] || { echo "mintswarm-server tool land: refused: stub" >&2; return "$MSW_STUB_LAND"; }
     printf 'merged #5 at %s\nmerge_commit_sha: %s\nmerged_by: keeper[bot]\nmerged_at: 2026-12-03T14:00:00Z\ncloses: #1\n' \
         "$(printf '%040d' 5)" "$(printf '%040d' 6)"
@@ -1977,6 +2009,16 @@ def plan_job(tmp: Path) -> tuple:
     """A stubbed copy with the plan-record stand-in, a plan, an analysis and an assessment for #1 x."""
     repo, job, stub = stubbed(tmp)
     (repo / ".claude" / "skills" / "msw-plan-package" / "plan-record.sh").write_text(PLAN_RECORD)
+    # The job base holds the live config, whose protected globs judged-plan.sh reads, and the
+    # checkout the plan floor that preconditions.py matches them with, and the errors it loads.
+    shutil.copy(ROOT / ".mintswarm" / "config.yaml", repo / ".mintswarm" / "config.yaml")
+    (repo / ".mintswarm" / "dogfood" / "plan-approval").mkdir(parents=True)
+    for rel in ("plan-approval/floor.py", "errors.py"):
+        shutil.copy(ROOT / ".mintswarm" / "dogfood" / rel, repo / ".mintswarm" / "dogfood" / rel)
+    git(repo, "add", ".mintswarm/config.yaml")
+    git(repo, "-c", "user.name=selftest", "-c", "user.email=selftest", "commit", "-q", "-m", "config")
+    base = git(repo, "rev-parse", "HEAD").strip()
+    write(job / "inputs", "vcs.json", {"base": base})
     (job / "inputs" / "artefacts").mkdir()
     text = plan_text()
     (job / "inputs" / "artefacts" / "plan.md").write_text(text)
@@ -1988,7 +2030,7 @@ def plan_job(tmp: Path) -> tuple:
         "version": 5,
         "mode": "judged",
         "decision": "human",
-        "subject": {"plan": {"sha256": hashlib.sha256(text.encode()).hexdigest()}, "base": {"commit": BASE}},
+        "subject": {"plan": {"sha256": hashlib.sha256(text.encode()).hexdigest()}, "base": {"commit": base}},
         "layers": {"floor": floor("require-human-paths"), "judgement": plan_judgement(92)},
     }
     write(stub, "decision.json", rec)
@@ -2162,7 +2204,13 @@ def test_judged_decomposition_needs_the_analysis_record(tmp: Path):
 
 
 def test_judged_land_facts(tmp: Path):
-    for land, name in (("0", "merged"), ("fact", "merged, a fact not recorded"), ("1", "not merged")):
+    cases = (
+        ("0", "merged"),
+        ("fact", "merged, a fact not recorded"),
+        ("1", "not merged"),
+        ("approved", "approved, not merged"),
+    )
+    for land, name in cases:
         sub = tmp / f"land-{land}"
         sub.mkdir()
         repo, job, stub = stubbed(sub)
@@ -2175,42 +2223,50 @@ def test_judged_land_facts(tmp: Path):
         head = git(repo, "rev-parse", "HEAD").strip()
         git(repo, "checkout", "-q", "feat/1-x")
         (stub / "head").write_text(head + "\n")
-        write(job / "outputs", "landing.json", landing_record(hits=("require-human-paths",), head=head))
         record_url = "https://example.invalid/issues/1/artifacts/7"
         (job / "outputs" / "landing-record.binding").write_text(f"decision {'0' * 64} 7 {record_url}\n")
         script = repo / ".claude" / "skills" / "msw-judged-land" / "judged-land.sh"
-        env = {"MSW_STUB_LAND": "1"} if land == "1" else {"MSW_STUB_FACT_FAIL": "1"} if land == "fact" else {}
+        env = {
+            "1": {"MSW_STUB_LAND": "1"},
+            "approved": {"MSW_STUB_LAND": "1", "MSW_STUB_APPROVED": "1"},
+            "fact": {"MSW_STUB_FACT_FAIL": "1"},
+        }.get(land, {})
         done, log = stub_run(f'bash "{script}" 1 x', stub, sub, **env)
         calls = facts(stub)
+        want = ["decision", "--repo", "example/repo", "--issue", "1", "--kind", "landing_approval"]
+        want += ["--stage", "landing", "--stage", "review", "--stage", "address"]
+        want += ["--url", "https://example.invalid/keeper-review", "--time", "2026-12-03T13:00:00Z"]
+        want += ["--actor-kind", "delegated", "--actor", "keeper[bot]", "--verdict", "approved"]
+        call = f"tool land 5 --repo example/repo --setup "
+        ok = call in log and f"--sha {head} --issue 1 --judged 7" in log
+        ok = ok and not any(line.startswith(("keeper ", "record")) for line in log.splitlines())
         if land == "1":
-            ok = done.returncode == 2 and calls == [] and "state 1 done" not in log and job.exists()
+            ok = ok and done.returncode == 1 and calls == [] and "state 1 done" not in log and job.exists()
+        elif land == "approved":
+            ok = ok and done.returncode == 1 and calls == [want] and "state 1 done" not in log and job.exists()
         else:
-            want = ["decision", "--repo", "example/repo", "--issue", "1", "--kind", "landing_approval"]
-            want += ["--stage", "landing", "--stage", "review", "--stage", "address"]
-            want += ["--url", "https://example.invalid/keeper-review", "--time", "2026-12-03T13:00:00Z"]
-            want += ["--actor-kind", "delegated", "--actor", "keeper[bot]", "--verdict", "approved"]
-            ok = merge_facts(calls) and calls[2:] == [want] and log.endswith("state 1 done\n") and not job.exists()
-            ok = ok and "--issue 1" in done.stdout and "resolve" not in log
+            ok = ok and merge_facts(calls) and calls[2:] == [want] and log.endswith("state 1 done\n")
+            ok = ok and not job.exists() and "approved: https://example.invalid/keeper-review" in done.stdout
             if land == "fact":
                 ok = ok and done.returncode == 1 and refused(done) == "fact-not-recorded"
             else:
                 ok = ok and done.returncode == 0
-            review_line = next(
-                (line for line in log.splitlines() if line.startswith("keeper ") and "APPROVE" in line), ""
-            )
-            ok = ok and record_url in review_line and f"(landing record: {record_url})." in log
-        check(f"judged-land.sh with tool land {name}", ok,
-              f"exit {done.returncode}, calls {calls}, log {log[-200:]!r}, {done.stderr.strip()[-400:]}")  # fmt: skip
+        check(f"judged-land.sh with tool land --judged {name}", ok,
+              f"exit {done.returncode}, calls {calls}, log {log[-300:]!r}, {done.stderr.strip()[-400:]}")  # fmt: skip
 
 
 def test_judged_land_needs_the_landing_record_binding(tmp: Path):
-    """Without outputs/landing-record.binding, or with one holding no URL, judged-land refuses
-    no-landing-record before any fetch or tracker call."""
-    for content, name in ((None, "missing"), ("decision 0123 7\n", "without a URL")):
+    """Without outputs/landing-record.binding, or with one holding no artefact number, judged-land
+    refuses no-landing-record before any fetch or tracker call."""
+    cases = (
+        (None, "missing"),
+        ("decision 0123 7\n", "of three fields"),
+        ("decision 0123 seven https://example.invalid/a\n", "without a number"),
+    )
+    for content, name in cases:
         sub = tmp / name.replace(" ", "-")
         sub.mkdir()
         repo, job, stub = stubbed(sub)
-        write(job / "outputs", "landing.json", landing_record(hits=("require-human-paths",)))
         if content is not None:
             (job / "outputs" / "landing-record.binding").write_text(content)
         script = repo / ".claude" / "skills" / "msw-judged-land" / "judged-land.sh"
@@ -2297,13 +2353,20 @@ def main() -> int:
                 test(sub)
             print(f"{'FAIL' if failures else 'ok'}: {len(failures)} failed")
             return 1 if failures else 0
-        for test in (test_landing, test_plan, test_approval, test_decomposition, test_band, test_maintainer):
+        for test in (
+            test_landing_retired,
+            test_plan,
+            test_protected_parity,
+            test_approval,
+            test_decomposition,
+            test_band,
+            test_maintainer,
+        ):
             sub = tmp / test.__name__
             sub.mkdir()
             test(sub)
         test_factory_branch(tmp)
         test_setup_repository(tmp)
-        test_rename(tmp)
         test_own_helpers(tmp)
         for test in (
             test_split_read,
