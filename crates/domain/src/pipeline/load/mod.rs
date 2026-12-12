@@ -15,7 +15,10 @@
 //! phase 5 checks routing and resolves every call occurrence's routing per outcome and status
 //! into the routing table ([`RoutingTable`]); phase 6 checks termination: a guard on every
 //! backward transfer, counter rank, the shape of `exceeded` chains and an acyclic invocation
-//! graph, and records each call list's counters and ranks in the loop table ([`LoopTable`]).
+//! graph, and records each call list's counters and ranks in the loop table ([`LoopTable`]); the
+//! report phase, phase 10, resolves the lifecycle state of every non-sequence call occurrence,
+//! refusing one that resolves to none, and records each pipeline's [`LoadReport`]: the safeguards
+//! it leaves out, its `dangerously-auto` call sites and its states by call path.
 
 mod driver;
 mod expand;
@@ -24,6 +27,7 @@ mod kinds;
 mod origins;
 mod params;
 mod parse;
+mod report;
 mod resolve;
 mod routing;
 mod settings;
@@ -41,6 +45,7 @@ pub use driver::{
 };
 pub use expand::{CallTable, ExpandedCall};
 pub use graph::cycles;
+pub use report::{AutoCall, LeftOut, LoadReport, Safeguard, StatedCall};
 pub use routing::{Route, RouteSource, RoutedCall, Routing, RoutingTable};
 pub use settings::{Resolved, VerdictCall};
 pub use termination::{CallListLoops, Counter, LoopTable, Transfer};
@@ -260,6 +265,9 @@ pub enum LoadErrorCode {
     ExceededReentry,
     /// An action that runs itself, through calls or action-valued parameters.
     InvocationCycle,
+    /// A non-sequence action that resolves to no lifecycle state: it declares none, and neither
+    /// does an enclosing sequence nor the pipeline.
+    NoState,
 }
 
 impl LoadErrorCode {
@@ -309,6 +317,7 @@ impl LoadErrorCode {
             LoadErrorCode::ResetRank => "reset_rank",
             LoadErrorCode::ExceededReentry => "exceeded_reentry",
             LoadErrorCode::InvocationCycle => "invocation_cycle",
+            LoadErrorCode::NoState => "no_state",
         }
     }
 }
@@ -481,7 +490,8 @@ impl fmt::Display for LoadFailure {
 
 impl std::error::Error for LoadFailure {}
 
-/// Loads `input` through the standard phases ([`Driver::standard`]), phases 1 to 6.
+/// Loads `input` through the standard phases ([`Driver::standard`]), phases 1 to 6 and the
+/// report.
 pub fn load(input: LoadInput, context: &LoadContext) -> Result<Ir, LoadFailure> {
     Driver::standard().run(input, context)
 }
