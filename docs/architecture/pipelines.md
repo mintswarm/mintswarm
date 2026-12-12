@@ -1180,9 +1180,9 @@ The checker is planned, with the language:
      - **`dangerously-auto`:** every `check_verdict` call whose mode, literal or read through a `$setting` reference, resolves to `dangerously-auto`, listed by call path.
 
   The output is the compiled program, which `compile` in `domain::pipeline::load` builds once every phase passes. It holds:
-  - one entry per call path, listing each occurrence there with its substituted call site (its bindings and timeouts), reach and limit level, resolved routing, guards with their counters and ranks, lifecycle state and substituted action instance;
+  - one entry per call path, listing each occurrence there with its substituted call site (its bindings and timeouts), reach and limit level, resolved routing and substituted action instance, and, once per call list it runs in, its guards with their counters and ranks and its lifecycle state. Two sequences that meet at one path, a call-list row and a chain call, can hold an identical site, which is one occurrence whose counters and enclosing state differ between the two call lists;
   - each `check_verdict` occurrence's resolved mode and threshold, with the `$setting` references they were read through, where the site gives them;
-  - each call list's sites, in order, and its ranked counters;
+  - each call list's sites, in order, and its ranked counters, keyed by its path and the sequence call site that expands it;
   - every action, agent and custom kind of the namespace, by name;
   - each pipeline's trigger and state;
   - each pipeline's load report.

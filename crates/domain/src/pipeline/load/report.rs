@@ -163,7 +163,7 @@ pub(super) fn report(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
 
 /// What an occurrence's state resolves to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Resolution {
+pub(super) enum Resolution {
     /// A call of a sequence, or of an unknown name: it has no state of its own.
     Skipped,
     /// Its state.
@@ -173,7 +173,7 @@ enum Resolution {
 }
 
 impl Resolution {
-    fn state(self) -> Option<WorkState> {
+    pub(super) fn state(self) -> Option<WorkState> {
         match self {
             Resolution::State(state) => Some(state),
             Resolution::Skipped | Resolution::Missing => None,
@@ -188,7 +188,7 @@ fn work(state: LifecycleState) -> WorkState {
 
 /// `o`'s state: its action's own, else a built-in's fixed state or a human action's default,
 /// else its enclosing state.
-fn resolve(o: &Occurrence<'_>) -> Resolution {
+pub(super) fn resolve(o: &Occurrence<'_>) -> Resolution {
     let own = match o.called {
         Called::Unknown => return Resolution::Skipped,
         Called::Builtin(signature) => signature.fixed_state.map(work),

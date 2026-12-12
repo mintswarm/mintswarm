@@ -5,9 +5,9 @@
 //!
 //! - **`calls`:** one [`ProgramEntry`] per call path of the routing table, with each occurrence
 //!   at that path: its substituted call site (bindings, `rounds`, `timeouts`, `timeout`), its
-//!   reach and limit level, its resolved routing, its guards with their counters and ranks, its
-//!   lifecycle state, its substituted action instance and, for `check_verdict`, its resolved mode
-//!   and threshold;
+//!   reach and limit level, its resolved routing, its substituted action instance and, for
+//!   `check_verdict`, its resolved mode and threshold, and, once per call list it runs in, its
+//!   guards with their counters and ranks and its lifecycle state ([`ProgramPlace`]);
 //! - **`frames`:** each pipeline's and each sequence call's call list, a sequence called from a
 //!   chain included, with the sequence call site that expands it, its sites in order and its
 //!   counters by rank, one per call site at each path;
@@ -15,6 +15,13 @@
 //! - **`actions`**, **`agents`** and **`kinds`:** every namespace definition of each category, by
 //!   name, as written;
 //! - **`reports`:** each pipeline's [`LoadReport`].
+//!
+//! An occurrence is one site, reach and limit level at a path, but two sequences that meet at one
+//! path, a call-list row and a chain call, can hold an identical site. What the site, its called
+//! action and its arguments decide (routing, the action instance, the verdict) is the same in
+//! both; restart and skip targets are names that each frame resolves against its own sites. What
+//! the holding call list decides, the counters behind its guards and the enclosing sequence's
+//! state, is kept per call list, keyed by the frame that holds the occurrence.
 //!
 //! Source file paths, pack origins and the imports that resolved them stay out, so moving a
 //! definition between files leaves the bytes unchanged. The bytes are the program's JSON in the
@@ -28,12 +35,13 @@ use serde::Serialize;
 
 use super::driver::{Defined, Ir};
 use super::expand::ExpandedCall;
+use super::report;
 use super::report::LoadReport;
 use super::resolve::site_name;
 use super::routing::Routing;
 use super::settings::Resolved;
 use super::termination::{CallListLoops, Counter};
-use super::walk::{LimitLevel, Reach};
+use super::walk::{self, LimitLevel, Occurrence, Reach, Slot};
 use super::{EntryCategory, EntryRef};
 use crate::digest::{canonical_json, sha256_hex};
 use crate::pipeline::action::{Action, ActionImpl, WorkState};
@@ -88,16 +96,39 @@ pub struct ProgramCall {
     pub limit: LimitLevel,
     /// Its resolved routing.
     pub routing: Routing,
-    /// Its guards, one per `rounds` entry with a counter of the call list that holds it, whether
-    /// that list is a pipeline's, a sequence row's or a sequence called from a chain; empty for a
-    /// call in a chain.
-    pub guards: Vec<ProgramGuard>,
-    /// Its resolved lifecycle state; `None` for a sequence call.
-    pub state: Option<WorkState>,
+    /// What depends on the call list it runs in, once per such list, sorted by their canonical
+    /// bytes.
+    pub places: Vec<ProgramPlace>,
     /// The called action's substituted instance; `None` for a built-in and for a cut call.
     pub action: Option<Action>,
     /// The resolved mode and threshold of a `check_verdict` call; `None` for any other call.
     pub verdict: Option<ProgramVerdict>,
+}
+
+/// The frame an occurrence runs in: the call list that holds it, directly as a site or through a
+/// chain of a site, as its path and its sequence call site.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct ProgramFrameKey {
+    /// The path of the frame in [`CompiledProgram::frames`].
+    pub path: CallPath,
+    /// The frame's [`ProgramFrame::call`]; `None` for a pipeline's call list.
+    pub call: Option<CallSite>,
+}
+
+/// What an occurrence holds in one frame it runs in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct ProgramPlace {
+    /// The frame; `None` for a call of a trigger's `limit.exceeded` chain, which runs in no call
+    /// list.
+    pub frame: Option<ProgramFrameKey>,
+    /// Its guards, one per `rounds` entry with a counter of that frame, when it is a site of the
+    /// frame's call list; empty for a call in a chain.
+    pub guards: Vec<ProgramGuard>,
+    /// Its resolved lifecycle state there: its own, else the nearest enclosing sequence's, else
+    /// the pipeline's; `None` for a sequence call.
+    pub state: Option<WorkState>,
 }
 
 /// A guard of a call-list site: a `rounds` entry with its counter.
@@ -225,33 +256,53 @@ impl CompiledProgram {
         for at in frames.values_mut() {
             sort_canonical(at);
         }
-        let guards_of = |path: &CallPath, site: &CallSite| {
-            let (_, parent) = path.0.split_last()?;
-            let parent = CallPath(parent.to_vec());
-            let holding = frames
-                .get(&parent)?
+        let found = walk::occurrences(ir);
+        type Places<'a> = Vec<(&'a CallSite, Reach, LimitLevel, Vec<ProgramPlace>)>;
+        let mut places: BTreeMap<&CallPath, Places<'_>> = BTreeMap::new();
+        for (index, o) in found.iter().enumerate() {
+            let frame = frame_key(&found, index);
+            let guards = match (&o.slot, &frame) {
+                (Slot::CallList, Some(key)) => frame_holder(key)
+                    .and_then(|holder| ir.loops.get(&holder))
+                    .map(|loops| guards(loops, o.site))
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let place = ProgramPlace {
+                frame,
+                guards,
+                state: report::resolve(o).state(),
+            };
+            let at = places.entry(&o.path).or_default();
+            let entry = at
                 .iter()
-                .find(|frame| frame.sites.contains(site))?;
-            ir.loops
-                .get(&frame_holder(&parent, holding)?)
-                .map(|loops| guards(loops, site))
-        };
+                .position(|(site, reach, limit, _)| {
+                    *site == o.site && *reach == o.reach && *limit == o.limit
+                })
+                .unwrap_or_else(|| {
+                    at.push((o.site, o.reach, o.limit, Vec::new()));
+                    at.len() - 1
+                });
+            if !at[entry].3.contains(&place) {
+                at[entry].3.push(place);
+            }
+        }
 
         let mut calls = BTreeMap::new();
         for (path, routed) in &ir.routing.calls {
             let mut occurrences: Vec<ProgramCall> = routed
                 .iter()
                 .map(|call| {
-                    let guards = guards_of(path, &call.site).unwrap_or_default();
-                    let state = path.0.first().and_then(|pipeline| {
-                        ir.reports.get(pipeline)?.states.iter().find_map(|stated| {
-                            (stated.path == *path
-                                && stated.site == call.site
-                                && stated.reach == call.reach
-                                && stated.limit == call.limit)
-                                .then_some(stated.state)
+                    let mut places: Vec<ProgramPlace> = places
+                        .get(path)
+                        .into_iter()
+                        .flatten()
+                        .find(|(site, reach, limit, _)| {
+                            **site == call.site && *reach == call.reach && *limit == call.limit
                         })
-                    });
+                        .map(|(_, _, _, places)| places.clone())
+                        .unwrap_or_default();
+                    sort_canonical(&mut places);
                     let verdict = ir
                         .verdicts
                         .iter()
@@ -265,8 +316,7 @@ impl CompiledProgram {
                         reach: call.reach,
                         limit: call.limit,
                         routing: call.routing.clone(),
-                        guards,
-                        state,
+                        places,
                         action: instance(path, &call.site),
                         verdict,
                     }
@@ -343,14 +393,27 @@ fn guards(loops: &CallListLoops, site: &CallSite) -> Vec<ProgramGuard> {
         .collect()
 }
 
-/// The pipeline or sequence action whose call list `frame`, at `path`, is.
-fn frame_holder(path: &CallPath, frame: &ProgramFrame) -> Option<EntryRef> {
-    match &frame.call {
-        Some(call) => Some(EntryRef::new(EntryCategory::Action, call.call.as_str())),
-        None => Some(EntryRef::new(
-            EntryCategory::Pipeline,
-            path.0.first()?.as_str(),
-        )),
+/// The pipeline or sequence action whose call list the frame `key` is.
+fn frame_holder(key: &ProgramFrameKey) -> Option<EntryRef> {
+    Some(match &key.call {
+        Some(call) => EntryRef::new(EntryCategory::Action, call.call.as_str()),
+        None => EntryRef::new(EntryCategory::Pipeline, key.path.0.first()?.as_str()),
+    })
+}
+
+/// The frame the walk's occurrence at `index` runs in: the call list that holds it, or that holds
+/// the nearest occurrence above it in a call list; `None` below a trigger's limit chain only.
+fn frame_key(found: &[Occurrence<'_>], index: usize) -> Option<ProgramFrameKey> {
+    let o = &found[index];
+    match o.slot {
+        Slot::CallList => {
+            let (_, parent) = o.path.0.split_last()?;
+            Some(ProgramFrameKey {
+                path: CallPath(parent.to_vec()),
+                call: o.holder.map(|holder| found[holder].site.clone()),
+            })
+        }
+        _ => frame_key(found, o.holder?),
     }
 }
 

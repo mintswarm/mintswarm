@@ -20,7 +20,8 @@
 //! has one entry per call path with each occurrence's routing, guards, bindings, timeouts, state
 //! and action, `check_verdict` entries hold their resolved mode and threshold, and a sequence
 //! called from a chain has its frame, its guarded site's counter and rank, and the IR's view,
-//! also where a row and a hook call of different sequences meet at one call path.
+//! also where a row and a hook call of different sequences meet at one call path, and where those
+//! sequences share a guarded site, which keeps each call list's guard and state.
 
 #![cfg(test)]
 
@@ -31,8 +32,8 @@ use std::path::{Path, PathBuf};
 use mintswarm_config::{parse_yaml, read_definitions, read_packs};
 use mintswarm_domain::pipeline::load::{
     CompiledProgram, Direction, DocumentSet, Driver, EntryCategory, EntryRef, Ir, LimitLevel,
-    LoadContext, LoadError, LoadErrorCode, LoadFailure, LoadInput, PackInput, Phase, Reach,
-    RouteSource, Safeguard, SourceFile, Target, compile, load,
+    LoadContext, LoadError, LoadErrorCode, LoadFailure, LoadInput, PackInput, Phase, ProgramCall,
+    Reach, RouteSource, Safeguard, SourceFile, Target, compile, load,
 };
 use mintswarm_domain::pipeline::testing::{Ending, EventKind, FrameView, Run, Script, simulate};
 use mintswarm_domain::pipeline::{
@@ -1200,6 +1201,9 @@ fn every_call_path_has_one_entry_with_its_routing_guards_bindings_timeouts_and_s
     for (at, row) in &ir.table.rows {
         let loops = ir.loops.get(&row.entry).expect("every call list has loops");
         let name = row.site.as_.as_ref().unwrap_or(&row.site.call);
+        let (_, parent) = at.0.split_last().expect("a row's path has its pipeline");
+        let parent = CallPath(parent.to_vec());
+        let holding = (parent.0.len() > 1).then(|| &ir.table.rows[&parent].site);
         for occurrence in program.calls[at]
             .occurrences
             .iter()
@@ -1220,18 +1224,17 @@ fn every_call_path_has_one_entry_with_its_routing_guards_bindings_timeouts_and_s
                     ))
                 })
                 .collect();
-            let got: Vec<(Name, u32, usize, usize)> = occurrence
-                .guards
-                .iter()
-                .map(|g| (g.from.clone(), g.max, g.counter, g.rank))
-                .collect();
+            let got = guards_in(occurrence, &parent, holding);
             assert_eq!(got, expected, "{at}");
             guarded += got.len();
             if matches!(
                 row.action.as_ref().map(|a| &a.impl_),
                 Some(ActionImpl::Sequence { .. })
             ) {
-                assert_eq!(occurrence.state, None, "a sequence call has no state: {at}");
+                assert!(
+                    occurrence.places.iter().all(|place| place.state.is_none()),
+                    "a sequence call has no state: {at}"
+                );
             }
         }
     }
@@ -1245,12 +1248,13 @@ fn every_call_path_has_one_entry_with_its_routing_guards_bindings_timeouts_and_s
                     o.site == stated.site
                         && o.reach == stated.reach
                         && o.limit == stated.limit
-                        && o.state == Some(stated.state)
+                        && o.places.iter().any(|p| p.state == Some(stated.state))
                 })
                 .count();
             assert_eq!(matching, 1, "{pipeline}: {}", stated.path);
         }
     }
+    every_place_names_a_frame(&program);
     let verdicts: Vec<_> = program
         .calls
         .values()
@@ -1371,15 +1375,15 @@ fn a_chain_called_sequence_has_its_frame_and_guards() {
     let index = loops
         .counter(&name("y"), &name("z"))
         .expect("the counter (y, z)");
+    every_place_names_a_frame(&program);
+    let call = frame
+        .call
+        .as_ref()
+        .expect("the sequence frame has its call");
     let guarded: Vec<_> = program.calls[&path("p/a/s/y")]
         .occurrences
         .iter()
-        .map(|o| {
-            o.guards
-                .iter()
-                .map(|g| (g.from.clone(), g.max, g.counter, g.rank))
-                .collect::<Vec<_>>()
-        })
+        .map(|o| guards_in(o, &at, Some(call)))
         .collect();
     assert!(!guarded.is_empty());
     for guards in guarded {
@@ -1458,20 +1462,6 @@ fn a_row_and_a_hook_call_of_different_sequences_at_one_path_keep_both_frames() {
         let index = loops
             .counter(&name(guarded), &name(from))
             .expect("the guarded site has a counter");
-        let occurrences = &program.calls[&below(&at, guarded)].occurrences;
-        assert!(!occurrences.is_empty(), "{sequence}");
-        for occurrence in occurrences {
-            let guards: Vec<_> = occurrence
-                .guards
-                .iter()
-                .map(|g| (g.from.clone(), g.max, g.counter, g.rank))
-                .collect();
-            assert_eq!(
-                guards,
-                [(name(from), max, index, loops.counters[index].rank)],
-                "{sequence}'s guarded site {guarded}"
-            );
-        }
         let frame = frames
             .iter()
             .find(|frame| {
@@ -1483,6 +1473,15 @@ fn a_row_and_a_hook_call_of_different_sequences_at_one_path_keep_both_frames() {
             .expect("the frame of the sequence");
         assert_eq!(frame.counters, loops.counters, "{sequence}");
         let call = frame.call.as_ref().expect("its call");
+        let occurrences = &program.calls[&below(&at, guarded)].occurrences;
+        assert!(!occurrences.is_empty(), "{sequence}");
+        for occurrence in occurrences {
+            assert_eq!(
+                guards_in(occurrence, &at, Some(call)),
+                [(name(from), max, index, loops.counters[index].rank)],
+                "{sequence}'s guarded site {guarded}"
+            );
+        }
         assert_eq!(
             FrameView::from_program_at(&program, &at, call).unwrap_or_else(|e| panic!("{e}")),
             FrameView::from_ir_at(&ir, &at, call).unwrap_or_else(|e| panic!("{e}")),
@@ -1508,4 +1507,151 @@ fn below(path: &CallPath, name: &str) -> CallPath {
     let mut path = path.clone();
     path.0.push(Name::parse(name).unwrap());
     path
+}
+
+/// The guards of `occurrence` in the frame at `frame` expanded by `call`, as (from, max, counter,
+/// rank); a missing place fails.
+fn guards_in(
+    occurrence: &ProgramCall,
+    frame: &CallPath,
+    call: Option<&CallSite>,
+) -> Vec<(Name, u32, usize, usize)> {
+    let place = occurrence
+        .places
+        .iter()
+        .find(|place| {
+            place
+                .frame
+                .as_ref()
+                .is_some_and(|key| key.path == *frame && key.call.as_ref() == call)
+        })
+        .unwrap_or_else(|| panic!("no place in the frame at {frame}: {:#?}", occurrence.places));
+    place
+        .guards
+        .iter()
+        .map(|g| (g.from.clone(), g.max, g.counter, g.rank))
+        .collect()
+}
+
+/// Every place of every occurrence names a frame the program holds.
+fn every_place_names_a_frame(program: &CompiledProgram) {
+    for (at, entry) in &program.calls {
+        for occurrence in &entry.occurrences {
+            for key in occurrence
+                .places
+                .iter()
+                .filter_map(|place| place.frame.as_ref())
+            {
+                assert!(
+                    program
+                        .frames
+                        .get(&key.path)
+                        .into_iter()
+                        .flatten()
+                        .any(|frame| frame.call == key.call),
+                    "{at}: no frame at {} for {:?}",
+                    key.path,
+                    key.call
+                );
+            }
+        }
+    }
+}
+
+/// [`COLLIDING_SEQUENCES`]' shape, with `inner3` in place of `inner2`: it holds `inner1`'s
+/// guarded site `y` unchanged behind another guarded site, so `y`'s counter has another index
+/// and rank there, and it declares its own state.
+const SHARED_GUARDED_SITE: &str = r#"
+version: 1
+agents:
+  w: {}
+actions:
+  a: { impl: { kind: agent, agent: w }, outcomes: [done, again] }
+  inner1:
+    impl:
+      kind: sequence
+      calls:
+        - { call: a, as: x }
+        - { call: a, as: y, rounds: [{ from: z, max: 2, exceeded: [skip] }] }
+        - { call: a, as: z, outcome: { again: [{ restart: y }] } }
+  inner3:
+    state: in review
+    impl:
+      kind: sequence
+      calls:
+        - { call: a, as: w, rounds: [{ from: v, max: 1, exceeded: [skip] }] }
+        - { call: a, as: v, outcome: { again: [{ restart: w }] } }
+        - { call: a, as: y, rounds: [{ from: z, max: 2, exceeded: [skip] }] }
+        - { call: a, as: z, outcome: { again: [{ restart: y }] } }
+  outer:
+    impl: { kind: sequence, calls: [{ call: inner1, as: s }] }
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: outer
+        after: [{ call: inner3, as: s }]
+"#;
+
+#[test]
+fn a_site_shared_by_two_sequences_at_one_path_keeps_each_frames_guard_and_state() {
+    let program = compile_fixture("shared.yaml", SHARED_GUARDED_SITE)
+        .unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let ir = load(
+        fixture_input("shared.yaml", SHARED_GUARDED_SITE),
+        &LoadContext::default(),
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+    every_place_names_a_frame(&program);
+    let at = path("p/outer/s");
+    let y = &program.calls[&below(&at, "y")].occurrences;
+    assert_eq!(y.len(), 1, "the shared site is one occurrence: {y:#?}");
+    let occurrence = &y[0];
+    assert_eq!(occurrence.places.len(), 2, "{:#?}", occurrence.places);
+    let mut indices = Vec::new();
+    for (sequence, state) in [("inner1", "implementing"), ("inner3", "in review")] {
+        let loops = ir
+            .loops
+            .get(&EntryRef::new(EntryCategory::Action, sequence))
+            .expect("the sequence has loops");
+        let index = loops
+            .counter(&name("y"), &name("z"))
+            .expect("the counter (y, z)");
+        indices.push(index);
+        let call = program.frames[&at]
+            .iter()
+            .filter_map(|frame| frame.call.as_ref())
+            .find(|call| call.call == name(sequence))
+            .expect("the sequence's frame");
+        assert_eq!(
+            guards_in(occurrence, &at, Some(call)),
+            [(name("z"), 2, index, loops.counters[index].rank)],
+            "{sequence}"
+        );
+        let place = occurrence
+            .places
+            .iter()
+            .find(|place| {
+                place
+                    .frame
+                    .as_ref()
+                    .is_some_and(|key| key.call.as_ref() == Some(call))
+            })
+            .expect("the place");
+        assert_eq!(
+            place.state.map(|s| s.state().as_str()),
+            Some(state),
+            "{sequence}"
+        );
+        assert_eq!(
+            FrameView::from_program_at(&program, &at, call).unwrap_or_else(|e| panic!("{e}")),
+            FrameView::from_ir_at(&ir, &at, call).unwrap_or_else(|e| panic!("{e}")),
+            "{sequence}"
+        );
+    }
+    assert_ne!(
+        indices[0], indices[1],
+        "the two frames rank y's counter differently"
+    );
 }
