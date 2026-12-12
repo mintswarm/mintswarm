@@ -27,6 +27,8 @@ struct Node {
     version: RowVersion,
     judged_with: Option<String>,
     inadmissible_since: Option<SystemTime>,
+    msw_state_since: Option<SystemTime>,
+    waiting_since: Option<SystemTime>,
     reconciled_at: SystemTime,
 }
 
@@ -69,6 +71,8 @@ impl State {
             version: node.version,
             judged_with: node.judged_with.clone(),
             inadmissible_since: node.inadmissible_since,
+            msw_state_since: node.msw_state_since,
+            waiting_since: node.waiting_since,
             reconciled_at: node.reconciled_at,
         })
     }
@@ -113,6 +117,8 @@ impl State {
                         version: RowVersion::FIRST,
                         judged_with: write.bookkeeping.judged_with.clone(),
                         inadmissible_since: mark(write.bookkeeping.inadmissible_since, None),
+                        msw_state_since: mark(write.bookkeeping.msw_state_since, None),
+                        waiting_since: mark(write.bookkeeping.waiting_since, None),
                         reconciled_at: now,
                     },
                 );
@@ -133,6 +139,10 @@ impl State {
                             write.bookkeeping.inadmissible_since,
                             node.inadmissible_since,
                         );
+                        node.msw_state_since =
+                            mark(write.bookkeeping.msw_state_since, node.msw_state_since);
+                        node.waiting_since =
+                            mark(write.bookkeeping.waiting_since, node.waiting_since);
                         node.version = node.version.next();
                         node.reconciled_at = now;
                     }
@@ -161,6 +171,8 @@ impl State {
                 node.version = node.version.next();
                 node.judged_with = None;
                 node.inadmissible_since = None;
+                node.msw_state_since = None;
+                node.waiting_since = None;
                 node.reconciled_at = now;
                 version = Some(node.version);
             } else {
@@ -185,6 +197,8 @@ impl State {
                             version: RowVersion::FIRST,
                             judged_with: None,
                             inadmissible_since: None,
+                            msw_state_since: None,
+                            waiting_since: None,
                             reconciled_at: now,
                         },
                     );

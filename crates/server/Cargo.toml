@@ -38,6 +38,8 @@ mintswarm-domain = { path = "../domain" }
 mintswarm-github = { path = "../github" }
 mintswarm-proto = { path = "../proto" }
 mintswarm-rules = { path = "../rules" }
+# The Control API's OpenAPI document.
+mintswarm-transcode = { path = "../transcode" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

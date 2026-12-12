@@ -2,10 +2,10 @@
 
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
-    Artifacts, Assignments, CodeOwners, Collaborators, CommentEdits, Comments, Dependency,
-    Direction, Fields, Issue, IssueType, Issues, KindSource, Kinds, LinkKind, Links, Login, Merges,
-    PullLinks, Reactions, Reviews, Statuses, Tracker, TrackerBase, is_bot, is_keeper_app,
-    skips_keeper_check,
+    Artifacts, Assignee, Assignments, CodeOwners, Collaborators, CommentEdits, Comments,
+    Dependency, Direction, Fields, Issue, IssueType, Issues, KindSource, Kinds, LinkKind, Links,
+    Login, Merges, PullLinks, Reactions, Reviews, Statuses, Tracker, TrackerBase, is_bot,
+    is_keeper_app, skips_keeper_check,
 };
 
 // Checked at compile time: any type with every capability is a `Tracker`, and a `Tracker` has
@@ -90,6 +90,9 @@ fn issue_carries_sub_issue_and_blocked_by_totals() {
         state_reason: None,
         sub_issues: 3,
         blocked_by: 1,
+        assignees: Vec::new(),
+        updated_at: None,
+        closed_at: None,
     };
     let json = serde_json::to_value(&issue).unwrap();
     assert_eq!(json["sub_issues"], 3);
@@ -115,6 +118,9 @@ fn an_issue_without_the_bot_flag_reads_as_no_bot() {
         state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
+        assignees: Vec::new(),
+        updated_at: None,
+        closed_at: None,
     })
     .unwrap();
     json.as_object_mut().unwrap().remove("author_is_bot");
@@ -138,12 +144,51 @@ fn an_issue_without_a_type_name_reads_as_none() {
         state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
+        assignees: Vec::new(),
+        updated_at: None,
+        closed_at: None,
     })
     .unwrap();
     assert_eq!(json["type_name"], "Goal");
     json.as_object_mut().unwrap().remove("type_name");
     let back: Issue = serde_json::from_value(json).unwrap();
     assert_eq!(back.type_name, None);
+}
+
+#[test]
+fn an_issue_without_assignees_or_times_reads_them_as_empty() {
+    let mut json = serde_json::to_value(Issue {
+        number: IssueNumber(5),
+        title: "Title".into(),
+        body: String::new(),
+        state: "open".into(),
+        labels: Vec::new(),
+        issue_type: None,
+        type_name: None,
+        author: Login("someone".into()),
+        author_is_bot: false,
+        url: "https://example.com/owner/name/issues/5".into(),
+        sub_issues: 0,
+        blocked_by: 0,
+        assignees: vec![Assignee {
+            login: Login("someone".into()),
+            bot: false,
+        }],
+        updated_at: Some("2026-12-01T10:00:00Z".into()),
+        closed_at: Some("2026-12-02T10:00:00Z".into()),
+        state_reason: None,
+    })
+    .unwrap();
+    assert_eq!(json["assignees"][0]["login"], "someone");
+    assert_eq!(json["updated_at"], "2026-12-01T10:00:00Z");
+    let fields = json.as_object_mut().unwrap();
+    for key in ["assignees", "updated_at", "closed_at"] {
+        fields.remove(key);
+    }
+    let back: Issue = serde_json::from_value(json).unwrap();
+    assert!(back.assignees.is_empty());
+    assert_eq!(back.updated_at, None);
+    assert_eq!(back.closed_at, None);
 }
 
 #[test]

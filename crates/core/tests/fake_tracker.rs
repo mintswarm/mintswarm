@@ -11,11 +11,11 @@ use mintswarm_domain::field::{
 use mintswarm_domain::hosting::CodeOwnersFile;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
-    Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CheckRun, CheckState,
-    CheckSuite, CodeOwners, Collaborators, CombinedStatus, Comment, CommentEdits, Comments, Cursor,
-    Dependency, Direction, Fields, Issue, IssueType, Issues, Link, LinkKind, Links, Login,
-    MergeOutcome, Merged, Merges, ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers,
-    Review, ReviewComment, ReviewThread, Reviews, Statuses, SubItem,
+    Artifact, ArtifactReads, Assignee, AssignmentReason, Assignments, ChangedFile, CheckRun,
+    CheckState, CheckSuite, CodeOwners, Collaborators, CombinedStatus, Comment, CommentEdits,
+    Comments, Cursor, Dependency, Direction, Fields, Issue, IssueType, Issues, Link, LinkKind,
+    Links, Login, MergeOutcome, Merged, Merges, ParentIssue, PullDetail, Reactions, RepoRole,
+    RequestedReviewers, Review, ReviewComment, ReviewThread, Reviews, Statuses, SubItem,
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{AssignedEvent, IssueList, IssueQuery, IssueState, NOTE_MARKER, Token};
@@ -40,6 +40,9 @@ fn issue(number: u64) -> Issue {
         state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
+        assignees: Vec::new(),
+        updated_at: None,
+        closed_at: None,
     }
 }
 
@@ -1326,4 +1329,40 @@ async fn a_listing_since_leaves_out_issues_updated_before_it() {
         .await
         .unwrap();
     assert!(later.issues.is_empty());
+}
+
+#[tokio::test]
+async fn issue_reads_and_listings_carry_the_assignees_sorted_once_with_bot_flags() {
+    let fake = fake();
+    fake.seed_assignee(&ISSUE, Login("zmij".into()));
+    fake.seed_assignee(&ISSUE, Login("helper[bot]".into()));
+    fake.seed_assignee(&ISSUE, Login("zmij".into()));
+    fake.seed_assignee(&ISSUE, Login("alice".into()));
+    let expected = vec![
+        Assignee {
+            login: Login("alice".into()),
+            bot: false,
+        },
+        Assignee {
+            login: Login("helper[bot]".into()),
+            bot: true,
+        },
+        Assignee {
+            login: Login("zmij".into()),
+            bot: false,
+        },
+    ];
+    let read = fake.read_issue(ISSUE, None).await.unwrap();
+    assert_eq!(read.issue.assignees, expected);
+    let listed = fake
+        .list_issues(&IssueQuery {
+            state: IssueState::All,
+            since: None,
+            labels: Vec::new(),
+            creator: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed.issues.len(), 1);
+    assert_eq!(listed.issues[0].assignees, expected);
 }

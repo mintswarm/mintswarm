@@ -622,8 +622,8 @@ struct WebhooksArgs {
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("files").required(true).multiple(true)))]
 #[command(group(
-    ArgGroup::new("schemas")
-        .args(["stage_result_schema", "frontmatter_schemas", "data_schemas"])
+    ArgGroup::new("generated")
+        .args(["stage_result_schema", "frontmatter_schemas", "data_schemas", "openapi"])
         .multiple(true)
 ))]
 struct CheckArgs {
@@ -650,12 +650,17 @@ struct CheckArgs {
     /// the descriptors generate, and no others
     #[arg(long, value_name = "DIR", group = "files")]
     data_schemas: Option<PathBuf>,
-    /// Write the stage-result schema to its file and the frontmatter and data-shape schemas into
-    /// their directories, creating directories and removing stray `*.schema.json`, instead of
+    /// The Control API's OpenAPI directory, whose `mintswarm.control.v1.openapi.json` must be the
+    /// document the descriptors generate, and which holds no other `*.json`
+    #[arg(long, value_name = "DIR", group = "files")]
+    openapi: Option<PathBuf>,
+    /// Write the stage-result schema to its file, the frontmatter and data-shape schemas into
+    /// their directories and the OpenAPI document into its directory, creating directories and
+    /// removing stray `*.schema.json` and, in the OpenAPI directory, stray `*.json`, instead of
     /// checking them; checks nothing else
     #[arg(
         long,
-        requires = "schemas",
+        requires = "generated",
         conflicts_with_all = ["config", "keeper_manifest", "authentication", "metrics"]
     )]
     write: bool,
@@ -1667,6 +1672,7 @@ fn run_check(args: CheckArgs) -> ExitCode {
         stage_result_schema: args.stage_result_schema,
         frontmatter_schemas: args.frontmatter_schemas,
         data_schemas: args.data_schemas,
+        openapi: args.openapi,
     };
     match check::run(&paths, args.write) {
         Ok(findings) if findings.is_empty() => ExitCode::SUCCESS,
