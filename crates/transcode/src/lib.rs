@@ -117,7 +117,7 @@ impl Transcoder {
     /// [`Error::Build`] when the library refuses the descriptors or the
     /// configuration, or the OpenAPI document cannot be configured.
     pub fn service(self, routes: Routes) -> Result<TranscodeService, Error> {
-        let document = openapi(&self.pool, &self.info)?;
+        let document = openapi(&self.pool, &self.info, &[] as &[&str])?;
         let body = serde_json::to_string_pretty(&document).map_err(build_error)?;
         let route = ExtraRoute::new(Method::GET, OPENAPI_PATH, Arc::new(OpenApiRoute { body }));
 
@@ -163,23 +163,34 @@ impl TranscodeService {
     }
 }
 
-/// The OpenAPI document of every annotated RPC in `pool`, titled as `info`
-/// says; built from the descriptors alone, with nothing served.
+/// The OpenAPI document of the annotated RPCs of `services` in `pool`, titled
+/// as `info` says; built from the descriptors alone, with nothing served.
+///
+/// Each of `services` is a full service name, such as
+/// `mintswarm.control.v1.ObserveService`; an empty list selects every
+/// annotated RPC in `pool`.
 ///
 /// # Errors
 ///
-/// [`Error::Build`] when the library does not take the title and version.
-pub fn openapi(pool: &DescriptorPool, info: &ApiInfo) -> Result<serde_json::Value, Error> {
+/// [`Error::Build`] when the library does not take the title and version, or
+/// one of `services` is no service of `pool`.
+pub fn openapi(
+    pool: &DescriptorPool,
+    info: &ApiInfo,
+    services: &[impl AsRef<str>],
+) -> Result<serde_json::Value, Error> {
     let config: OpenApiConfig = serde_json::from_value(serde_json::json!({
         "title": info.title,
         "version": info.version,
     }))
     .map_err(build_error)?;
+    let selection =
+        RpcSelection::new(pool, services.iter().map(AsRef::as_ref)).map_err(build_error)?;
     Ok(structured_proxy::openapi::generate(
         pool,
         &config,
         &[],
-        &RpcSelection::default(),
+        &selection,
     ))
 }
 

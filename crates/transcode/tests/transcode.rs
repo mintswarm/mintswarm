@@ -325,12 +325,39 @@ async fn forwarded_header_reaches_the_service() -> TestResult {
 #[test]
 fn openapi_lists_annotated_routes() -> TestResult {
     let pool = mintswarm_proto::descriptor_pool()?;
-    let document = openapi(pool, &ApiInfo::new(TITLE, "1.2.3"))?;
+    let document = openapi(pool, &ApiInfo::new(TITLE, "1.2.3"), &[] as &[&str])?;
     assert!(
         document["paths"]["/v1/projects/{project}/items/{number}"]["get"].is_object(),
         "{document}"
     );
     assert_eq!(document["info"]["title"], TITLE);
     assert_eq!(document["info"]["version"], "1.2.3");
+    Ok(())
+}
+
+#[test]
+fn openapi_selects_services() -> TestResult {
+    let pool = mintswarm_proto::descriptor_pool()?;
+    let info = ApiInfo::new(TITLE, "1");
+    let document = openapi(pool, &info, &["mintswarm.control.v1.ObserveService"])?;
+    let paths = document["paths"].as_object().ok_or("no paths")?;
+    assert!(
+        paths.contains_key("/v1/projects/{project}/items/{number}"),
+        "{document}"
+    );
+    assert!(
+        paths.keys().all(|path| !path.starts_with("/v1/auth/")),
+        "{document}"
+    );
+    let tags = document["tags"].as_array().ok_or("no tags")?;
+    assert!(!tags.is_empty(), "{document}");
+    assert!(
+        tags.iter().all(|tag| tag["name"] == "ObserveService"),
+        "{document}"
+    );
+    assert!(matches!(
+        openapi(pool, &info, &["mintswarm.control.v1.NoSuchService"]),
+        Err(mintswarm_transcode::Error::Build(_))
+    ));
     Ok(())
 }
