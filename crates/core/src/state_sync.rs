@@ -2,9 +2,10 @@
 //!
 //! The evaluations run as service jobs on the Postgres job queue, with no state in memory:
 //!
-//! - [`trigger`] reduces a normalised delivery to the issues it concerns, including the write
-//!   that sets an issue to `queued`, and [`queue`]'s [`StateSync`] hand-off coalesces one
-//!   `evaluate` job per number of a project.
+//! - [`queue`]'s [`StateSync`] hand-off plans each target of
+//!   [`item_dag::trigger::reduce`](crate::item_dag::trigger::reduce), including the write that
+//!   sets an issue to `queued`, as a pair (a `reconcile` and the `evaluate` it blocks) or as a
+//!   `reconcile` alone.
 //! - [`queue`]'s [`EvaluateHandler`] runs each `evaluate` job with the project's [`Evaluator`]:
 //!   [`evaluate`] evaluates one issue from fresh reads under the [`rule`], and [`report`] posts
 //!   the blocker notes of active issues. A fresh triggered evaluation repeats once, a settle
@@ -34,7 +35,6 @@ pub mod report;
 pub mod rule;
 pub mod store;
 pub mod sweep;
-pub mod trigger;
 
 pub use evaluate::{Evaluation, Outcome, Settings};
 pub use queue::{EvaluateHandler, Evaluator, StateSync};

@@ -348,22 +348,58 @@ impl PgJobQueue {
     /// takes `job`'s priority when that is higher, in the same locked transaction, so no take
     /// falls between the merge and the raise. An inserted job has `job`'s priority already, and
     /// an unchanged holder, cancelled or refused, is left alone. The generic contract, under
-    /// which the holder's priority stays, is unchanged: only `state_sync`'s evaluations call
-    /// this.
+    /// which the holder's priority stays, is unchanged: only the service jobs that a later,
+    /// more urgent planner may merge into, such as state-sync's evaluations, call this.
     pub(crate) async fn coalesce_raising(&self, job: NewJob) -> Result<Coalesced, PgJobQueueError> {
         if job.coalesce_key.is_none() {
             return Err(PgJobQueueError::NoCoalesceKey(job.kind));
         }
-        let priority = job.priority;
-        self.locked(async |tx| {
-            let coalesced = Self::coalesce_in(tx, job).await?;
-            if let Coalesced::Merged(id) | Coalesced::Rerun(id) = &coalesced {
-                tx.execute(sql::RAISE_PRIORITY, &[&job_key(id)?, &priority])
-                    .await?;
+        self.locked(async |tx| Self::coalesce_raising_in(tx, job).await)
+            .await
+    }
+
+    /// Coalesces `blocker` and, when given, `blocked`, each as [`PgJobQueue::coalesce_raising`]
+    /// does, and adds the edge "`blocked` blocked by `blocker`" with
+    /// [`BlockReason::Pipeline`], all in one locked transaction. The edge is added only when
+    /// neither coalesce gave [`Coalesced::Unchanged`], and an edge already there stays the one
+    /// edge. Both jobs need a coalesce key.
+    pub(crate) async fn coalesce_pair(
+        &self,
+        blocker: NewJob,
+        blocked: Option<NewJob>,
+    ) -> Result<(Coalesced, Option<Coalesced>), PgJobQueueError> {
+        for job in std::iter::once(&blocker).chain(blocked.as_ref()) {
+            if job.coalesce_key.is_none() {
+                return Err(PgJobQueueError::NoCoalesceKey(job.kind));
             }
-            Ok(coalesced)
+        }
+        self.locked(async |tx| {
+            let first = Self::coalesce_raising_in(tx, blocker).await?;
+            let Some(blocked) = blocked else {
+                return Ok((first, None));
+            };
+            let second = Self::coalesce_raising_in(tx, blocked).await?;
+            let unchanged = |coalesced: &Coalesced| matches!(coalesced, Coalesced::Unchanged(_));
+            if !unchanged(&first) && !unchanged(&second) {
+                link_in(
+                    tx,
+                    job_key(second.job())?,
+                    job_key(first.job())?,
+                    BlockReason::Pipeline,
+                )
+                .await?;
+            }
+            Ok((first, Some(second)))
         })
         .await
+    }
+
+    /// [`PgJobQueue::coalesce_raising`] in the caller's locked transaction `tx`.
+    async fn coalesce_raising_in(tx: &LockedTx, job: NewJob) -> Result<Coalesced, PgJobQueueError> {
+        let priority = job.priority;
+        let coalesced = Self::coalesce_in(tx, job).await?;
+        raise_in(tx, &coalesced, priority).await?;
+        Ok(coalesced)
     }
 
     /// Whether the number of `key` has a work item on the queue, read in the caller's locked
@@ -679,6 +715,21 @@ async fn edge_end(
             Ok(get::<bool>(&row, 0)?.then_some(key))
         }
     }
+}
+
+/// Raises the job a coalesce merged into, waiting or leased, to `priority` when that is higher,
+/// in the open transaction. An inserted job has its priority already, and an unchanged holder,
+/// cancelled or refused, is left alone.
+async fn raise_in(
+    tx: &LockedTx,
+    coalesced: &Coalesced,
+    priority: i32,
+) -> Result<(), PgJobQueueError> {
+    if let Coalesced::Merged(id) | Coalesced::Rerun(id) = coalesced {
+        tx.execute(sql::RAISE_PRIORITY, &[&job_key(id)?, &priority])
+            .await?;
+    }
+    Ok(())
 }
 
 /// Adds the edge "`blocked` blocked by `blocker`" in the open transaction, refusing a cycle.

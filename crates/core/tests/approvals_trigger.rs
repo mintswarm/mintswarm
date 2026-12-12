@@ -9,10 +9,10 @@ use std::path::PathBuf;
 
 use mintswarm_config::load_repo_config;
 use mintswarm_core::approvals::trigger::{ApprovalCause, Sender, reduce};
+use mintswarm_core::item_dag::trigger::{Target, reduce as state_sync_reduce};
 use mintswarm_core::keeper::checks::HOLD_LABEL;
 use mintswarm_core::state_sync::queue::Entry;
-use mintswarm_core::state_sync::trigger::reduce as state_sync_reduce;
-use mintswarm_core::watch::{Senders, WEBHOOK_KIND, normalise, untrusted};
+use mintswarm_core::watch::{Normalised, Senders, WEBHOOK_KIND, normalise, untrusted};
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::Login;
 use mintswarm_proto::prost_types::Timestamp;
@@ -557,7 +557,14 @@ fn a_merge_keeps_the_later_label_sender() {
 #[test]
 fn a_closed_issue_merges_both_causes_into_one_entry() {
     let event = delivery("issues", "closed", ItemKind::Issue, 7).event();
-    let mut entries = state_sync_reduce(&event, REPO);
+    let wrapped = Normalised {
+        event: event.clone(),
+        payload: b"{}".to_vec(),
+    };
+    let mut entries: Vec<(IssueNumber, Entry)> = state_sync_reduce(&wrapped, REPO, None)
+        .into_iter()
+        .filter_map(|target: Target| Some((target.item.issue().clone(), target.entry?)))
+        .collect();
     entries.extend(reduce(&event, REPO, Some(LABEL)));
     assert_eq!(entries.len(), 2);
     let mut merged = entries[0].1.clone();
