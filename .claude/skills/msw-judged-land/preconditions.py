@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """The fail-closed checks the judged and approval session skills run before they act.
 
-    preconditions.py landing --record F [--record-only | --checks F --checks-exit N --changed F --head SHA]
-    preconditions.py plan --record F --plan F --analysis F --base SHA --qa F --keeper LOGIN --bee LOGIN --cutover TIME
+    preconditions.py plan --record F --plan F --analysis F --base SHA --qa F --keeper LOGIN --bee LOGIN --cutover TIME --protected F
     preconditions.py approval --issue N --hand-set --sha SHA --watch F --watch-exit N
     preconditions.py approval --kind plan|design|decomposition --comment-json F --package-json F --owner LOGIN --permission P
     preconditions.py decomposition --decomposition F --assessment F --floor-exit N
     preconditions.py identities
 
-The msw-judged-land skill owns this file; msw-judged-plan, msw-judged-land, msw-judged-decomposition
-and msw-record-approval call it from here, so the policy has one copy.
+The msw-judged-land skill owns this file; msw-judged-plan, msw-judged-decomposition and
+msw-record-approval call it from here, so the policy has one copy. Landing is not checked here:
+msw-judged-land runs `mintswarm-server tool land --judged`, which reads its policy from the
+base config.
 
 Each subcommand exits 0 with what its caller needs on stdout; 1 with one `refused: <code>` line
 and a human message on stderr; 2 with `refused: usage`. Any input it cannot read refuses
@@ -20,16 +21,15 @@ The policy is the maintainer's standing judged-80 policy: threshold 80, the `cre
 trigger waived, and the floor rules `require-human-paths` and `require-human-components` waived;
 for plans, a `blocking-questions` hit counts as answered when a Q&A record holds the exact text
 of every `must_decide` and `recommended` question the hit's reasons name, the full text taken from
-the analysis or the plan (its result record, else its frontmatter), never the floor's cut reason. No waiver covers a change to a PROTECTED path:
-those are the files the judged paths run or trust, and every change to them goes to the
-maintainer. No waiver covers a `duplicate` or `contradicts` row in a plan's or a decomposition's
+the analysis or the plan (its result record, else its frontmatter), never the floor's cut reason. No waiver covers a protected path
+in a plan's footprint: the globs of `pipeline.landing.protected_paths` in the base config, which
+the caller writes to the `--protected` file one per line and which are matched case-insensitively
+with `matching` of `.mintswarm/dogfood/plan-approval/floor.py`; those are the files the judged
+paths run or trust, and every change to them goes to the maintainer. No waiver covers a `duplicate` or `contradicts` row in a plan's or a decomposition's
 `related` list either, whether or not a question names it: such a row goes to a person in every
 mode, and refuses `related-stop`.
 
-`landing` checks the landing decision record (`landing/decision.py`); `--record-only` checks it
-alone, offline. The full form also binds the record to the PR head and requires green checks
-(`bot-gh.sh pr checks --json bucket,name` and its exit status) and a non-empty changed-path list
-(`git diff --no-renames --name-only`) with no protected path. `plan` checks the plan approval
+`plan` checks the plan approval
 decision record against the plan, the job base, the plan's related list and the issue's comments. `approval` checks a
 tracker approval: for a plan set by hand, the `hand-set` line `watch-plan-approvals.py` printed,
 with its exit 0 or 3 (lines printed, a fact not recorded) and any other exit refused;
@@ -57,11 +57,11 @@ ROOT = Path(__file__).resolve().parents[3]
 ASSIGN_APPROVERS = ROOT / ".mintswarm/dogfood/github/assign-approvers.py"
 WATCH_PLAN_APPROVALS = ROOT / ".mintswarm/dogfood/github/watch-plan-approvals.py"
 ANCESTOR_DECISIONS = ROOT / ".mintswarm/dogfood/github/ancestor-decisions.py"
+PLAN_FLOOR = ROOT / ".mintswarm/dogfood/plan-approval/floor.py"
 
 CODES = (
     # record and binding
     "record-tool",
-    "head-mismatch",
     "digest-mismatch",
     "base-mismatch",
     # floor and judgement
@@ -69,9 +69,7 @@ CODES = (
     "floor-failed",
     "low-confidence",
     "hard-trigger",
-    # checks and changes
-    "checks-not-green",
-    "no-changes",
+    # changes
     "protected-path",
     # plan Q&A
     "unanswered-question",
@@ -95,62 +93,9 @@ CODES = (
 THRESHOLD = 80
 WAIVED_TRIGGERS = ("credentials",)
 WAIVED_FLOOR_RULES = ("require-human-paths", "require-human-components")
-# The files the judged paths run or trust: an entry ending in `/` protects everything under it.
-PROTECTED = (
-    # skills and config
-    ".claude/skills/",
-    ".claude/settings.json",
-    ".mintswarm/config.yaml",
-    # judges' instructions
-    ".mintswarm/stages.md",
-    ".mintswarm/stages/",
-    ".claude/agents/",
-    ".mintswarm/dogfood/render-agents.py",
-    # floors, decisions and what they read
-    ".mintswarm/dogfood/landing/",
-    ".mintswarm/dogfood/plan-approval/",
-    ".mintswarm/dogfood/decomposition-approval/",
-    ".mintswarm/dogfood/dependencies/",
-    ".mintswarm/dogfood/save-output.py",
-    # dogfood tooling
-    ".mintswarm/dogfood/runner-at-base.sh",
-    ".mintswarm/dogfood/project-setup.py",
-    ".mintswarm/dogfood/project-setup.yaml",
-    # keeper, bee and approval scripts
-    # the keeper's land operation and what it trusts: its token kinds and the permission sets
-    # they mint (the merge's among them), the keeper and bee config checks, GitHub reads, thread
-    # writes and the squash merge, and the subcommand's argument wiring
-    "crates/core/src/keeper/",
-    "crates/core/src/tracker/github.rs",
-    "crates/core/src/mint.rs",
-    "crates/core/src/watch/trust.rs",
-    "crates/github/src/token.rs",
-    "crates/github/src/pulls.rs",
-    "crates/github/src/reads.rs",
-    "crates/github/src/pull_writes.rs",
-    "crates/github/src/merges.rs",
-    "crates/server/src/land.rs",
-    "crates/server/src/main.rs",
-    ".mintswarm/dogfood/github/keeper-gh.sh",
-    ".mintswarm/dogfood/github/bot-gh.sh",
-    ".mintswarm/dogfood/github/common.sh",
-    ".mintswarm/dogfood/github/key-store.sh",
-    ".mintswarm/dogfood/github/assign-approvers.py",
-    ".mintswarm/dogfood/github/watch-plan-approvals.py",
-    ".mintswarm/dogfood/github/ancestor-decisions.py",
-    ".mintswarm/dogfood/github/reclassify.py",
-    # repository and agent instructions
-    ".github/CODEOWNERS",
-    ".github/workflows/",
-    "AGENTS.md",
-    "CLAUDE.md",
-)
-LANDING_TOOL = "mintswarm-landing-decision"
-LANDING_VERSIONS = (5,)
 PLAN_TOOL = "mintswarm-approval-decision"
 PLAN_VERSIONS = (5,)
 STEER = "<!-- mintswarm: steer -->"
-SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 # The relations that stop an item at its first approval: a person decides them in every mode.
 STOP_RELATIONS = ("duplicate", "contradicts")
 QUESTION = re.compile(r"(analysis|plan): blocking question \((must_decide|recommended)\): (.+)")
@@ -184,12 +129,19 @@ def strict_json(path: str):
     return json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=pairs, parse_constant=constant)
 
 
-def protected(path: str) -> bool:
-    return any(path == entry or (entry.endswith("/") and path.startswith(entry)) for entry in PROTECTED)
+def protected_globs(path: str) -> list:
+    """The protected globs in PATH, one per line; a file that holds none raises ValueError, which
+    refuses `unreadable-input`."""
+    globs = [line.strip() for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
+    if not globs:
+        raise ValueError(f"{path} holds no protected glob")
+    return globs
 
 
-def check_protected(paths: list, what: str):
-    hits = [p for p in paths if protected(p)]
+def check_protected(paths: list, globs: list, what: str):
+    sys.dont_write_bytecode = True  # leave no __pycache__ next to the plan floor
+    matching = load("msw_plan_floor", PLAN_FLOOR).matching
+    hits = [p for p in paths if matching(globs, p, ci=True)]
     if hits:
         refuse(
             "protected-path", f"{what} touches protected paths, which always go to the maintainer: {', '.join(hits)}"
@@ -234,30 +186,6 @@ def record(path: str, tool: str, versions: tuple) -> dict:
     if not isinstance(data, dict) or data.get("tool") != tool or data.get("version") not in versions:
         refuse("record-tool", f"{path} is not a {tool} record of version {versions}")
     return data
-
-
-def landing(args: dict) -> str:
-    rec = record(args["--record"], LANDING_TOOL, LANDING_VERSIONS)
-    hits = [h for h in floor_hits(rec["layers"]["floor"]) if h not in WAIVED_FLOOR_RULES]
-    if hits:
-        refuse("floor-hit", f"landing floor hits outside the waived {WAIVED_FLOOR_RULES}: {', '.join(map(str, hits))}")
-    check_judgement(rec["layers"]["judgement"])
-    if "--record-only" in args:
-        return ""
-    head = args["--head"]
-    if not SHA.fullmatch(head) or rec["subject"]["head"]["commit"] != head:
-        refuse("head-mismatch", f"the landing record judged {rec['subject']['head']['commit']}, not {head}")
-    checks = strict_json(args["--checks"])
-    if args["--checks-exit"] != "0" or not isinstance(checks, list) or not checks:
-        refuse("checks-not-green", "the PR's checks are missing or could not be read")
-    buckets = [c.get("bucket") if isinstance(c, dict) else None for c in checks]
-    if any(b not in ("pass", "skipping") for b in buckets) or "pass" not in buckets:
-        refuse("checks-not-green", f"not every check passed: {sorted(set(map(str, buckets)))}")
-    changed = [line for line in Path(args["--changed"]).read_text(encoding="utf-8").splitlines() if line]
-    if not changed:
-        refuse("no-changes", "the change lists no changed path")
-    check_protected(changed, "the change")
-    return ""
 
 
 def flat(text: str) -> str:
@@ -415,7 +343,7 @@ def plan(args: dict) -> str:
         if not questions or open_:
             refuse("unanswered-question", f"no Q&A record answers: {open_ or 'the blocking questions'}")
     check_judgement(rec["layers"]["judgement"])
-    check_protected(footprint_files(args["--plan"]), "the plan's footprint")
+    check_protected(footprint_files(args["--plan"]), protected_globs(args["--protected"]), "the plan's footprint")
     return ""
 
 
@@ -504,12 +432,12 @@ class Usage(Exception):
 
 # Each subcommand's forms: (required flags with values, optional flags with values, switches).
 FORMS = {
-    "landing": [
-        (("--record",), (), ("--record-only",)),
-        (("--record", "--checks", "--checks-exit", "--changed", "--head"), (), ()),
-    ],
     "plan": [
-        (("--record", "--plan", "--analysis", "--base", "--qa", "--keeper", "--bee", "--cutover"), (), ()),
+        (
+            ("--record", "--plan", "--analysis", "--base", "--qa", "--keeper", "--bee", "--cutover", "--protected"),
+            (),
+            (),
+        ),
     ],
     "approval": [
         (("--issue", "--sha", "--watch", "--watch-exit"), (), ("--hand-set",)),
@@ -518,7 +446,7 @@ FORMS = {
     "decomposition": [(("--decomposition", "--assessment", "--floor-exit"), (), ())],
     "identities": [((), (), ())],
 }
-RUN = {"landing": landing, "plan": plan, "approval": approval, "decomposition": decomposition, "identities": identities}
+RUN = {"plan": plan, "approval": approval, "decomposition": decomposition, "identities": identities}
 
 
 def parse(argv: list) -> tuple:

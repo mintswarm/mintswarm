@@ -477,6 +477,10 @@ def parse_args(argv: list) -> dict:
 # --- base-ref configuration ---------------------------------------------
 
 
+# The pipeline.landing keys of the keeper's judged landing, which the floor does not use.
+JUDGED_KEYS = ("waived_floor_rules", "waived_hard_triggers", "protected_paths")
+
+
 def validate_landing(config: dict, components: dict) -> dict:
     pipeline = config.get("pipeline")
     if not isinstance(pipeline, dict) or "landing" not in pipeline:
@@ -486,7 +490,7 @@ def validate_landing(config: dict, components: dict) -> dict:
         landing = {}
     if not isinstance(landing, dict):
         raise InputError("config: pipeline.landing must be a mapping")
-    unknown = sorted(set(landing) - {"agent", "mode", "require_human", "footprint", "min_confidence"})
+    unknown = sorted(set(landing) - {"agent", "mode", "require_human", "footprint", "min_confidence", *JUDGED_KEYS})
     if unknown:
         raise InputError(f"config: unknown keys in pipeline.landing: {', '.join(unknown)}")
     mode = landing.get("mode")
@@ -523,6 +527,10 @@ def validate_landing(config: dict, components: dict) -> dict:
         raise InputError(
             f"config: pipeline.landing.footprint.lines_factor must be a number of 1 or more, not {factor!r}"
         )
+    # The keeper's judged landing reads these (mintswarm-server tool land --judged); the floor
+    # only checks that each is a list of strings, as the Rust loader holds them.
+    for key in JUDGED_KEYS:
+        P.string_list(landing.get(key), f"pipeline.landing.{key}")
     threshold = landing.get("min_confidence", DEFAULT_MIN_CONFIDENCE)
     if type(threshold) is not int or not MIN_CONFIDENCE <= threshold <= 100:
         raise InputError(

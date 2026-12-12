@@ -900,6 +900,31 @@ pub trait ThreadWrites: TrackerBase {
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
+/// Approving a pull request at a commit: the keeper's review when a judged landing's checks all
+/// hold.
+///
+/// It is not part of [`Tracker`], and the runner never implements it: only the plane approves a
+/// pull request, so a [`Tracker`] bound alone does not give it.
+///
+/// ```compile_fail
+/// use mintswarm_domain::ids::{PrNumber, RevId};
+/// use mintswarm_domain::tracker::{ReviewApprovals, Tracker};
+///
+/// fn approve<T: Tracker>(tracker: &T) {
+///     let _ = tracker.approve(PrNumber(1), RevId("a".repeat(40)), "Approved.".to_owned());
+/// }
+/// ```
+pub trait ReviewApprovals: TrackerBase {
+    /// Submits a review of `pr` that approves it at `sha`, with `body`, as the tracker's own
+    /// login; returns the review the host made.
+    fn approve(
+        &self,
+        pr: PrNumber,
+        sha: RevId,
+        body: String,
+    ) -> impl Future<Output = Result<Review, Self::Error>> + Send;
+}
+
 /// The code host. It declares no merge: the runner never merges.
 pub trait CodeHost: Send + Sync {
     type Error: std::error::Error + Send + Sync + 'static;
