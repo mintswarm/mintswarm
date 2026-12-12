@@ -19,7 +19,10 @@
 //! phase 7 checks definite assignment and revision position over the resolved routing, every
 //! binding and template placeholder against the outputs assigned on the paths to its reader and
 //! every cross-run ref in each candidate origin that reaches its provider, and records each frame
-//! instance's per-exit assigned sets in the assignment table ([`AssignmentTable`]).
+//! instance's per-exit assigned sets in the assignment table ([`AssignmentTable`]); the report phase,
+//! phase 10, resolves the lifecycle state of every non-sequence call occurrence, refusing one
+//! that resolves to none, and records each pipeline's [`LoadReport`]: the safeguards it leaves
+//! out, its `dangerously-auto` call sites and its states by call path.
 
 mod assignment;
 mod driver;
@@ -29,6 +32,7 @@ mod kinds;
 mod origins;
 mod params;
 mod parse;
+mod report;
 mod resolve;
 mod routing;
 mod settings;
@@ -47,6 +51,7 @@ pub use driver::{
 };
 pub use expand::{CallTable, ExpandedCall};
 pub use graph::cycles;
+pub use report::{AutoCall, LeftOut, LoadReport, Safeguard, StatedCall};
 pub use routing::{Route, RouteSource, RoutedCall, Routing, RoutingTable};
 pub use settings::{Resolved, VerdictCall};
 pub use termination::{CallListLoops, Counter, LoopTable, Transfer};
@@ -275,6 +280,9 @@ pub enum LoadErrorCode {
     /// A cross-run ref that may be unassigned on some path of a candidate origin to its
     /// provider point.
     CrossRunUnassigned,
+    /// A non-sequence action that resolves to no lifecycle state: it declares none, and neither
+    /// does an enclosing sequence nor the pipeline.
+    NoState,
 }
 
 impl LoadErrorCode {
@@ -328,6 +336,7 @@ impl LoadErrorCode {
             LoadErrorCode::UnproducedInput => "unproduced_input",
             LoadErrorCode::UnknownRequiredWhen => "unknown_required_when",
             LoadErrorCode::CrossRunUnassigned => "cross_run_unassigned",
+            LoadErrorCode::NoState => "no_state",
         }
     }
 }
@@ -500,7 +509,8 @@ impl fmt::Display for LoadFailure {
 
 impl std::error::Error for LoadFailure {}
 
-/// Loads `input` through the standard phases ([`Driver::standard`]), phases 1 to 7.
+/// Loads `input` through the standard phases ([`Driver::standard`]), phases 1 to 7 and the
+/// report.
 pub fn load(input: LoadInput, context: &LoadContext) -> Result<Ir, LoadFailure> {
     Driver::standard().run(input, context)
 }

@@ -5,12 +5,13 @@ use std::fmt;
 
 use super::assignment::AssignmentTable;
 use super::expand::{self, CallTable};
+use super::report::LoadReport;
 use super::routing::RoutingTable;
 use super::settings::VerdictCall;
 use super::termination::LoopTable;
 use super::{
     EntryRef, LoadContext, LoadError, LoadFailure, LoadInput, SourceFile, assignment, parse,
-    resolve, routing, termination, typecheck,
+    report, resolve, routing, termination, typecheck,
 };
 use crate::pipeline::action::Action;
 use crate::pipeline::agent::{Agent, CustomKind};
@@ -68,15 +69,15 @@ impl Driver {
         }
     }
 
-    /// The standard driver: the checks of phases 1 to 7 registered.
+    /// The standard driver: the checks of phases 1 to 7 and the report registered.
     pub fn standard() -> Driver {
         Driver::through(Phase::REPORT)
     }
 
-    /// A driver with the standard checks of the phases 1 to 7 up to `last`, `last` included, and
-    /// the later phases empty.
+    /// A driver with the standard checks of phases 1 to 7 and the report up to `last`, `last`
+    /// included, and the later phases empty.
     pub fn through(last: Phase) -> Driver {
-        let standard: [(Phase, fn() -> Check); 7] = [
+        let standard: [(Phase, fn() -> Check); 8] = [
             (Phase::PARSE, || Box::new(parse::parse)),
             (Phase::RESOLVE, || Box::new(resolve::resolve)),
             (Phase::EXPAND, || Box::new(expand::expand)),
@@ -84,6 +85,7 @@ impl Driver {
             (Phase::ROUTING, || Box::new(routing::routing)),
             (Phase::TERMINATION, || Box::new(termination::termination)),
             (Phase::ASSIGNMENT, || Box::new(assignment::assignment)),
+            (Phase::REPORT, || Box::new(report::report)),
         ];
         let mut driver = Driver::new();
         for (phase, check) in standard {
@@ -168,6 +170,8 @@ pub struct Ir {
     pub loops: LoopTable,
     /// Every frame instance's per-exit assigned sets, reaching points and reads.
     pub assignment: AssignmentTable,
+    /// Each pipeline's load report, by pipeline name; filled by the report phase.
+    pub reports: BTreeMap<Name, LoadReport>,
 }
 
 impl Ir {
@@ -184,6 +188,7 @@ impl Ir {
             routing: RoutingTable::default(),
             loops: LoopTable::default(),
             assignment: AssignmentTable::default(),
+            reports: BTreeMap::new(),
         }
     }
 }
