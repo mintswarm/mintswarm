@@ -18,6 +18,8 @@ bash ${CLAUDE_SKILL_DIR}/land.sh PR | --glossary PR
 
 `land.sh --glossary PR` requires green checks and runs `mintswarm-server tool land --glossary` with no steer (step 18). Proposing a glossary PR stays the documented `tool glossary propose` command.
 
+**Attention list:** once the PR has landed and `finish.sh` has released it, call `mcp__mintswarm-session__attention_remove` with the PR's full URL (Session procedure, step 21, in `.mintswarm/dogfood/github/README.md`).
+
 **Refusals:** `factory-branch`, `pr-not-approved`, `checks-not-green`, `no-job-dir`, `fact-not-recorded`. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
 
 The command names the script beside this skill through `${CLAUDE_SKILL_DIR}`, so the copy that runs is the one Claude Code loaded this skill from, whatever the shell's directory; the script resolves its helpers from its own location. It refuses with `refused: factory-branch` before any write when its checkout is on a `mintswarm/*` or `mintswarm-glossary/*` branch, which catches an accidental run of a job's copy but not an edited copy: every change to `.claude/skills/` stays with the maintainer through review. A failed or interrupted run is resumed by invoking the skill again.
