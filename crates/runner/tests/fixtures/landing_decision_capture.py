@@ -241,7 +241,7 @@ def environment(tmp: Path) -> dict:
     return env
 
 
-def git(env: dict, *args: str, data: bytes = b"", extra: dict = None) -> str:
+def git(env: dict, *args: str, data: bytes = b"", extra: dict | None = None) -> str:
     proc = subprocess.run(["git", *args], input=data, env={**env, **(extra or {})}, capture_output=True)
     if proc.returncode != 0:
         raise RuntimeError(f"git {args[0]} failed: {proc.stderr.decode('utf-8', errors='replace').strip()}")
