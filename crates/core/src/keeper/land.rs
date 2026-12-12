@@ -30,9 +30,8 @@
 //!    [`Reason::NotMergeable`]; neither merged anything. A failure that may have landed is
 //!    answered by reading the pull request back. A merge counts only when the pull request then
 //!    reads merged.
-//! 8. The head branch is read through the repository reads ([`head_branch`]), each read with its
-//!    own read-only repository token, and the merged outcome says what was found
-//!    ([`HeadBranch`]). A branch still there is read again up to [`HEAD_BRANCH_RETRIES`] times,
+//! 8. The head branch is read through the repository reads, with the tracker's read-only
+//!    repository token, and the merged outcome says what was found ([`HeadBranch`]). A branch still there is read again up to [`HEAD_BRANCH_RETRIES`] times,
 //!    [`Request::retry_delay`] apart, while GitHub deletes it after the merge, and is then
 //!    [`HeadBranch::Kept`]. A head read that finds nothing counts as deleted only when the pull
 //!    request's base branch then reads and the head still does not: a missing branch and a read
