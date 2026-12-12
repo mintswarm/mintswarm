@@ -173,7 +173,7 @@ export function paneTree(
   view: PaneView,
   dismiss: (url: string) => unknown,
 ): RenderNode {
-  const { Box, Text, Button } = elements;
+  const { Box, Text, Link, Button } = elements;
   if (view.kind !== "items") {
     const line = view.kind === "unread" ? UNREAD : NOT_STARTED;
     return Box({
@@ -195,7 +195,7 @@ export function paneTree(
         gap: 1,
         children: [
           Text({ wrap: "truncate", children: `${oneLine(item.why)}:` }),
-          Text({ children: oneLine(item.url) }),
+          Link({ href: item.url, children: oneLine(item.url) }),
           Button({
             key: item.url,
             onPress: () => dismiss(item.url),

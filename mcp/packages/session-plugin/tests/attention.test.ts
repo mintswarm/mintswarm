@@ -259,8 +259,12 @@ describe("the pane", () => {
     await hooks.tool(ADD_TOOL, { url: PR, why: "ready PR" });
     const tree = await hooks.render(PANE_EVENT);
     expect(texts(tree)).toEqual(["plan approval:", PLAN, "Dismiss", "ready PR:", PR, "Dismiss"]);
-    const urls = elements(tree, "Text").filter((text) => text.props["children"] === PLAN);
-    expect(urls.map((text) => text.props["wrap"])).toEqual([undefined]);
+    const links = elements(tree, "Link");
+    expect(links.map((link) => [link.props["href"], link.props["children"]])).toEqual([
+      [PLAN, PLAN],
+      [PR, PR],
+    ]);
+    expect(elements(tree, "Text").map((text) => text.props["children"])).not.toContain(PLAN);
     expect(elements(tree, "Button").map((button) => button.props["key"])).toEqual([PLAN, PR]);
   });
 

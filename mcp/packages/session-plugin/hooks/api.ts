@@ -187,6 +187,7 @@ export interface Elements {
     readonly dimColor?: boolean;
     readonly wrap?: "wrap" | "truncate";
   }>;
+  readonly Link: ElementConstructor<{ readonly href: string }>;
   readonly Button: ElementConstructor<{
     readonly key?: string;
     readonly onPress: () => unknown;
