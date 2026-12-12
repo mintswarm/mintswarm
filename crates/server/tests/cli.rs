@@ -301,6 +301,9 @@ fn serve_with_a_project_starts_with_the_keeper_config_msw_keeper_config_names() 
     stop_cleanly(&mut child);
 }
 
+/// What a refusal case puts in its home before `serve` runs.
+type Prepare<'a> = dyn Fn(&support::Home) + 'a;
+
 #[test]
 fn serve_with_a_project_refuses_to_start_without_a_usable_keeper() {
     let config = |home: &support::Home| {
@@ -311,7 +314,7 @@ fn serve_with_a_project_refuses_to_start_without_a_usable_keeper() {
             support::KEEPER_CLIENT,
         );
     };
-    let cases: [(&str, &dyn Fn(&support::Home)); 4] = [
+    let cases: [(&str, &Prepare<'_>); 4] = [
         ("an absent config", &|_| {}),
         ("a missing key", &config),
         ("a key that is not PEM", &|home| {
