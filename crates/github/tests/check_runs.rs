@@ -587,7 +587,7 @@ async fn a_count_out_of_step_sets_the_fields_and_fails() {
 }
 
 #[tokio::test]
-async fn a_too_long_text_or_bad_annotation_sends_nothing() {
+async fn a_too_long_title_or_text_or_bad_annotation_sends_nothing() {
     let responder = Responder::start().await;
     let writes = client(&responder);
     let content = CheckRunContent {
@@ -605,6 +605,17 @@ async fn a_too_long_text_or_bad_annotation_sends_nothing() {
         ..annotated(1)
     };
     assert_eq!(at_limit.check(), Ok(()));
+
+    let long_title = CheckRunContent {
+        title: "é".repeat(MAX_SUMMARY_CHARS + 1),
+        ..annotated(1)
+    };
+    assert_eq!(
+        set_content(&writes, &long_title).await,
+        Err(CheckRunError::TitleTooLong {
+            chars: MAX_SUMMARY_CHARS + 1
+        })
+    );
 
     let mut no_line = annotated(3);
     no_line.annotations[1].start_line = 0;

@@ -41,7 +41,8 @@ use crate::retry::{Gate, Landing, Probe};
 use crate::secret::Token;
 use crate::token::Permissions;
 
-/// The most characters GitHub takes in a check run's summary, and in its text.
+/// The most characters a check run's title, summary or text may hold; GitHub's limit on the
+/// summary and the text.
 pub const MAX_SUMMARY_CHARS: usize = 65_535;
 
 /// The most annotations GitHub takes in one request.
@@ -141,7 +142,7 @@ impl Annotation {
 /// nor compared, so the run keeps what it holds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CheckRunContent {
-    /// The run's `output.title`.
+    /// The run's `output.title`, at most [`MAX_SUMMARY_CHARS`] characters.
     pub title: String,
     /// The run's `output.summary`, at most [`MAX_SUMMARY_CHARS`] characters.
     pub summary: String,
@@ -165,11 +166,15 @@ impl CheckRunContent {
         }
     }
 
-    /// Refuses a summary longer than [`MAX_SUMMARY_CHARS`]
-    /// ([`CheckRunError::SummaryTooLong`]), a text longer than it
+    /// Refuses a title longer than [`MAX_SUMMARY_CHARS`] ([`CheckRunError::TitleTooLong`]), a
+    /// summary longer than it ([`CheckRunError::SummaryTooLong`]), a text longer than it
     /// ([`CheckRunError::TextTooLong`]), and an annotation whose `start_line` is 0 or whose
     /// `end_line` is below its `start_line` ([`CheckRunError::InvalidAnnotation`]).
     pub fn check(&self) -> Result<(), CheckRunError> {
+        let chars = self.title.chars().count();
+        if chars > MAX_SUMMARY_CHARS {
+            return Err(CheckRunError::TitleTooLong { chars });
+        }
         let chars = self.summary.chars().count();
         if chars > MAX_SUMMARY_CHARS {
             return Err(CheckRunError::SummaryTooLong { chars });
@@ -240,6 +245,12 @@ pub enum CheckRunError {
         /// The summary's length in characters.
         chars: usize,
     },
+    /// The title is longer than [`MAX_SUMMARY_CHARS`], refused before any request.
+    #[error("a title of {chars} characters is longer than {MAX_SUMMARY_CHARS}")]
+    TitleTooLong {
+        /// The title's length in characters.
+        chars: usize,
+    },
     /// The text is longer than [`MAX_SUMMARY_CHARS`], refused before any request.
     #[error("a text of {chars} characters is longer than {MAX_SUMMARY_CHARS}")]
     TextTooLong {
@@ -266,6 +277,15 @@ pub enum CheckRunError {
     /// of the crate's other pull request writes.
     #[error(transparent)]
     Write(#[from] PullWriteError),
+}
+
+/// The run a write's batches go to: its name and head, which the probe's lookup takes, and its
+/// path.
+#[derive(Clone, Copy, Debug)]
+struct RunRef<'a> {
+    name: &'a str,
+    head: &'a RevId,
+    path: &'a str,
 }
 
 /// Sets the check runs of one repository as one App.
@@ -372,8 +392,13 @@ impl CheckRunWrites {
                     outcome: CheckRunOutcome::Updated,
                 });
             }
+            let run = RunRef {
+                name,
+                head,
+                path: &path,
+            };
             let id = self
-                .batches(token, name, head, &path, &fields, annotations, count)
+                .batches(token, run, &fields, annotations, count)
                 .await?;
             return Ok(CheckRunWrite {
                 id,
@@ -396,7 +421,12 @@ impl CheckRunWrites {
         let count = reply_count(&reply, 0, annotations.len())?;
         if count < annotations.len() as u64 {
             let path = format!("{path}/{id}");
-            self.batches(token, name, head, &path, &fields, annotations, count)
+            let run = RunRef {
+                name,
+                head,
+                path: &path,
+            };
+            self.batches(token, run, &fields, annotations, count)
                 .await?;
         }
         Ok(CheckRunWrite {
@@ -406,14 +436,11 @@ impl CheckRunWrites {
     }
 
     /// Sends the batches of `annotations` from the one `count` gives, each in a probed PATCH of
-    /// run `path` with `fields`, and answers the run's id from the last reply.
-    #[allow(clippy::too_many_arguments)]
+    /// `run` with `fields`, and answers the run's id from the last reply.
     async fn batches(
         &self,
         token: &Token,
-        name: &str,
-        head: &RevId,
-        path: &str,
+        run: RunRef<'_>,
         fields: &Value,
         annotations: &[Annotation],
         mut count: u64,
@@ -426,14 +453,15 @@ impl CheckRunWrites {
             body["output"]["annotations"] = batch(annotations, start);
             self.grant().await;
             let probe: Probe<'_> = Box::new(move || {
-                Box::pin(self.probe(token, name, head, Some((start as u64, end as u64))))
+                let batch = Some((start as u64, end as u64));
+                Box::pin(self.probe(token, run.name, run.head, batch))
             });
             let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
             // Not idempotent: GitHub appends the batch's annotations, so a retry asks the probe
             // whether the batch landed.
             let sent = self
                 .rest
-                .patch_probed(path, token, &body, probe, gate)
+                .patch_probed(run.path, token, &body, probe, gate)
                 .await;
             let reply = self.success(sent)?;
             let id = reply_id(&reply)?;
