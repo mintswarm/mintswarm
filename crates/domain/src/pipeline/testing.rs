@@ -2,8 +2,9 @@
 //!
 //! [`FrameView`] is a view of one call-list occurrence, keyed by call path: its sites in order,
 //! each with its guards and one route per outcome, and the call list's counters, ranked. It is
-//! built here from the loader's intermediate representation ([`FrameView::from_ir`]); the
-//! compiled program, a table keyed by call path too, gives the same view. [`simulate`] runs the
+//! built from the loader's intermediate representation ([`FrameView::from_ir`]) or from the
+//! compiled program, a table keyed by call path too ([`FrameView::from_program`]); both give the
+//! same view of one call list. [`simulate`] runs the
 //! view under a [`Script`] of outcomes and returns a [`Run`]: the ending, the transfers that went
 //! ahead, the final counters and a trace of events.
 //!
@@ -25,7 +26,9 @@ use std::fmt;
 
 use super::action::ActionImpl;
 use super::call::{CallSite, Chain, ChainEntry};
-use super::load::{CallListLoops, EntryCategory, EntryRef, Ir, Reach, RoutedCall};
+use super::load::{
+    CompiledProgram, Counter, EntryCategory, EntryRef, Ir, Reach, Routing, RoutingTable,
+};
 use super::refs::CallPath;
 use super::scalar::{Name, Outcome};
 
@@ -203,26 +206,78 @@ fn below(path: &CallPath, name: &Name) -> CallPath {
     path
 }
 
-/// Reads the routing of one call list out of the IR.
+/// Where a view reads its routing: the IR's routing table, or the compiled program.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Ir(&'a RoutingTable),
+    Program(&'a CompiledProgram),
+}
+
+/// A routed call occurrence, read from either source.
+#[derive(Clone, Copy)]
+struct Routed<'a> {
+    site: &'a CallSite,
+    reach: Reach,
+    routing: &'a Routing,
+}
+
+impl<'a> Source<'a> {
+    /// The routed occurrences at `path`.
+    fn at(self, path: &CallPath) -> Vec<Routed<'a>> {
+        match self {
+            Source::Ir(table) => table
+                .calls
+                .get(path)
+                .into_iter()
+                .flatten()
+                .map(|call| Routed {
+                    site: &call.site,
+                    reach: call.reach,
+                    routing: &call.routing,
+                })
+                .collect(),
+            Source::Program(program) => program
+                .calls
+                .get(path)
+                .into_iter()
+                .flat_map(|entry| &entry.occurrences)
+                .map(|call| Routed {
+                    site: &call.site,
+                    reach: call.reach,
+                    routing: &call.routing,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The index of the counter keyed by (`guarded`, `from`) in `counters`.
+fn counter_index(counters: &[Counter], guarded: &Name, from: &Name) -> Option<usize> {
+    counters
+        .iter()
+        .position(|counter| counter.guarded == *guarded && counter.from == *from)
+}
+
+/// Reads the routing of one call list out of a source.
 struct Builder<'a> {
-    ir: &'a Ir,
-    loops: &'a CallListLoops,
+    source: Source<'a>,
+    counters: &'a [Counter],
 }
 
 impl<'a> Builder<'a> {
-    /// The routing entry of `site` at `path` with `reach`.
+    /// The routed occurrence of `site` at `path` with `reach`.
     fn routed(
         &self,
         path: &CallPath,
         site: &CallSite,
         reach: Reach,
-    ) -> Result<&'a RoutedCall, SimError> {
-        let entries = self.ir.routing.calls.get(path);
-        let mut candidates = entries.into_iter().flatten();
+    ) -> Result<Routed<'a>, SimError> {
+        let candidates = self.source.at(path);
         candidates
-            .clone()
-            .find(|call| call.site == *site && call.reach == reach)
-            .or_else(|| candidates.find(|call| call.reach == reach))
+            .iter()
+            .find(|call| *call.site == *site && call.reach == reach)
+            .or_else(|| candidates.iter().find(|call| call.reach == reach))
+            .copied()
             .ok_or_else(|| SimError::NoRouting(path.clone()))
     }
 
@@ -230,7 +285,7 @@ impl<'a> Builder<'a> {
     fn call(
         &self,
         path: &CallPath,
-        routed: &RoutedCall,
+        routed: Routed<'_>,
         reach: Reach,
     ) -> Result<CallView, SimError> {
         let mut outcomes = BTreeMap::new();
@@ -254,13 +309,11 @@ impl<'a> Builder<'a> {
                     Step::Call(self.call(&path, routed, reach)?)
                 }
                 ChainEntry::Reset(reset) => {
-                    let counter =
-                        self.loops
-                            .counter(&reset.call, &reset.rounds)
-                            .ok_or_else(|| SimError::UnknownCounter {
-                                call: reset.call.clone(),
-                                rounds: reset.rounds.clone(),
-                            })?;
+                    let counter = counter_index(self.counters, &reset.call, &reset.rounds)
+                        .ok_or_else(|| SimError::UnknownCounter {
+                            call: reset.call.clone(),
+                            rounds: reset.rounds.clone(),
+                        })?;
                     Step::Reset(counter)
                 }
                 ChainEntry::DoStep => Step::Control(Control::DoStep),
@@ -301,7 +354,33 @@ impl FrameView {
             }
         };
         let loops = ir.loops.get(&holder).ok_or_else(missing)?;
-        let builder = Builder { ir, loops };
+        let builder = Builder {
+            source: Source::Ir(&ir.routing),
+            counters: &loops.counters,
+        };
+        FrameView::build(path, calls, &builder)
+    }
+
+    /// The view of the call list that `path` expands in `program`: a pipeline's name, or the
+    /// call path of a sequence call.
+    pub fn from_program(program: &CompiledProgram, path: &CallPath) -> Result<FrameView, SimError> {
+        let frame = program
+            .frames
+            .get(path)
+            .ok_or_else(|| SimError::NoCallList(path.clone()))?;
+        let builder = Builder {
+            source: Source::Program(program),
+            counters: &frame.counters,
+        };
+        FrameView::build(path, &frame.sites, &builder)
+    }
+
+    /// The view of the call list `calls` at `path`, its routing read through `builder`.
+    fn build(
+        path: &CallPath,
+        calls: &[CallSite],
+        builder: &Builder<'_>,
+    ) -> Result<FrameView, SimError> {
         let mut sites = Vec::new();
         for site in calls {
             let site_path = below(path, site_name(site));
@@ -309,14 +388,15 @@ impl FrameView {
             let call = builder.call(&site_path, routed, Reach::Ordinary)?;
             let mut guards = Vec::new();
             for rounds in &routed.site.rounds {
-                let Some(counter) = loops.counter(site_name(site), &rounds.from) else {
+                let Some(counter) = counter_index(builder.counters, site_name(site), &rounds.from)
+                else {
                     continue;
                 };
                 guards.push(Guard {
                     from: rounds.from.clone(),
                     counter,
                     max: rounds.max,
-                    rank: loops.counters[counter].rank,
+                    rank: builder.counters[counter].rank,
                     exceeded: builder.route(&site_path, &rounds.exceeded, Reach::Exceeded)?,
                 });
             }
@@ -326,7 +406,7 @@ impl FrameView {
                 guards,
             });
         }
-        let counters = loops
+        let counters = builder
             .counters
             .iter()
             .map(|counter| CounterView {
