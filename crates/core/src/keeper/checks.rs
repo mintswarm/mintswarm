@@ -5,6 +5,8 @@
 //! The pull request, check and status guards are shared with the land operation
 //! ([`keeper::land`](crate::keeper::land)), which adds its own approval rules: the approval
 //! steer ([`steers`]) or, for a glossary PR, the glossary workflow's conditions ([`glossary`]).
+//! The keeper's judged approval ([`keeper::judged`](crate::keeper::judged)) adds the reasons of
+//! its record, policy and changed-file checks.
 //! Each shared guard records a detail sentence beside its [`Reason`], which the land operation
 //! prints and [`evaluate`] drops.
 //!
@@ -191,6 +193,27 @@ pub enum Reason {
     SourceNotBefore,
     /// A steer is on a glossary PR, which takes it out of the glossary workflow.
     SteerOnGlossaryPr,
+    /// A steer other than the keeper's approval steer of the head is on a PR the keeper would
+    /// approve in the maintainer's place.
+    SteerOnJudgedPr,
+    /// A judged landing's record does not read as a landing decision record, or names another
+    /// tool or version.
+    RecordTool,
+    /// A judged landing's record judged another pull request or another head.
+    RecordHead,
+    /// A judged landing's floor layer is not usable, left rules not evaluated, or has no rules.
+    FloorFailed,
+    /// A landing floor rule the judged landing policy does not waive hit.
+    FloorHit,
+    /// The landing judgement holds a hard trigger the judged landing policy does not waive.
+    HardTrigger,
+    /// The landing judgement is not usable, or its confidence is missing or below the judged
+    /// landing policy's threshold.
+    LowConfidence,
+    /// A judged landing's pull request changes no file.
+    NoChanges,
+    /// A judged landing's pull request changes a protected path, on either side of a rename.
+    ProtectedPath,
     /// A field of the pull request changed between the checks and the merge.
     ChangedDuringChecks,
 }

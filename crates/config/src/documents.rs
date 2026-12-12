@@ -268,6 +268,15 @@ pub struct LandingSettings {
     /// The lowest confidence a judged landing accepts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_confidence: Option<Value>,
+    /// The landing floor rules the keeper's judged landing waives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waived_floor_rules: Option<Value>,
+    /// The landing judgement's hard triggers the keeper's judged landing waives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waived_hard_triggers: Option<Value>,
+    /// The globs over the files the judged approval paths run or trust.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_paths: Option<Value>,
 }
 
 /// `metrics` in `settings.yaml`.

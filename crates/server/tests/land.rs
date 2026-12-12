@@ -11,6 +11,12 @@
 //! no `--base`, a bad or short sha, PR 0, no `--sha`, no `--issue` outside `--glossary`, an
 //! empty or malformed repository (now `--repo`), the renamed keeper of "an App rename is a slug
 //! edit", the kill switch, the token in no output, and TMPDIR left empty.
+//!
+//! With `--judged N` it approves and lands in the maintainer's place: the record and the pull
+//! request are read and checked first, and only then the review (minted with `pull_requests`
+//! write and `metadata` read), the approval steer and the merge are sent, in that order; a dry
+//! run and a refusal send no write, and a config at `--base` that gives no judged landing
+//! policy is refused before GitHub.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -125,6 +131,7 @@ fn request(home: &Home, repository: &Repository) -> land::Request {
         address: Vec::new(),
         review: Vec::new(),
         glossary: false,
+        judged: None,
         dry_run: false,
         retry_delay: 0.0,
         work_dir: repository.dir.path().to_owned(),
@@ -397,6 +404,14 @@ async fn a_landing_on_develop_sends_one_squash_put_with_the_keepers_merge_token(
     assert_eq!(
         mint_bodies[1]["permissions"],
         serde_json::json!({"issues": "read", "metadata": "read"})
+    );
+    // A plain landing never asks for the review token's permission set.
+    let review_set = serde_json::json!({"pull_requests": "write", "metadata": "read"});
+    assert!(
+        mint_bodies
+            .iter()
+            .all(|mint| mint["permissions"] != review_set),
+        "{mint_bodies:?}"
     );
 }
 
@@ -864,4 +879,446 @@ async fn a_landing_skips_keeper_runs_outside_required_checks_at_base() {
     let outcome = run(&home, &server, &request).await;
     assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
     assert!(outcome.puts().is_empty());
+}
+
+// --- judged ---------------------------------------------------------------------------------
+
+const RECORD: u64 = 9;
+const REVIEW_TOKEN: &str = "ghs_ReviewT0kenForTheKeeper012345678";
+const STEER_TOKEN: &str = "ghs_SteerT0kenForTheKeeper0123456789";
+const REVIEW_URL: &str = "https://github.com/acme/widgets/pull/7#pullrequestreview-88";
+const STEER_URL: &str = "https://github.com/acme/widgets/pull/7#issuecomment-600";
+const REVIEWED_AT: &str = "2026-12-02T09:30:00Z";
+
+fn record_url() -> String {
+    format!("https://github.com/{REPO}/issues/{PR}/artifacts/{RECORD}")
+}
+
+/// A landing decision record of PR 7 at [`SHA`]: the floor's rules with `hits` hit, the
+/// judgement's `confidence` and `triggers`.
+fn landing_record(hits: &[&str], confidence: u32, triggers: &[&str]) -> String {
+    let base = "b".repeat(40);
+    let agent = serde_json::json!({
+        "harness": "claude", "model": "opus", "effort": "high", "configured_model": "opus",
+        "model_given": false, "model_differs": false,
+    });
+    let mut rules: Vec<serde_json::Value> = ["footprint", "require-human-paths", "steers"]
+        .iter()
+        .map(|name| serde_json::json!({"rule": name, "result": "clean", "reasons": []}))
+        .collect();
+    for rule in &mut rules {
+        if hits.contains(&rule["rule"].as_str().unwrap()) {
+            rule["result"] = "hit".into();
+        }
+    }
+    serde_json::json!({
+        "tool": "mintswarm-landing-decision", "version": 5, "approval": "landing",
+        "subject": {
+            "pr": PR, "issue": PR, "components": ["core"],
+            "plan": {"path": "plan.md", "sha256": "c".repeat(64)},
+            "base": {"ref": base, "commit": base}, "head": {"ref": SHA, "commit": SHA},
+            "config": {"path": ".mintswarm/config.yaml", "commit": base},
+        },
+        "mode": "shadow", "min_confidence": 95,
+        "layers": {
+            "floor": {
+                "status": "usable", "problems": [], "path": "f.json", "sha256": "d".repeat(64),
+                "verdict": "clean", "rules": rules, "not_evaluated": [], "evidence": [],
+            },
+            "judgement": {
+                "status": "usable", "problems": [], "stage": "landing", "path": "l.md",
+                "sha256": "e".repeat(64), "confidence": confidence, "band": "likely-safe",
+                "hard_triggers": triggers, "doubts": [], "reasons": ["fine"],
+            },
+        },
+        "would_be": "human", "effective": "human", "reasons": [], "acts": false,
+        "inputs": {
+            "facts": {"path": "facts.json", "sha256": "f".repeat(64)},
+            "approval": {"approver": "m", "approved_at": "2026-01-01T00:00:00Z",
+                         "approval_ref": null, "kickoff_records": []},
+        },
+        "agents": {"implement": agent, "review": agent, "landing": agent},
+    })
+    .to_string()
+}
+
+fn judged_request(home: &Home, repository: &Repository) -> land::Request {
+    land::Request {
+        judged: Some(RECORD),
+        ..request(home, repository)
+    }
+}
+
+/// Scripts the judged checks: the record read with the issues-read mint, the changed files with
+/// the read mint, and the check pass: the pull request, the resolution's thread read and the
+/// checks, with no approval steer.
+fn script_judged_checks(server: &Responder, record: &str) {
+    script_mint(server, ISSUES_TOKEN);
+    server.reply(
+        200,
+        serde_json::json!({"artifact": {"name": "Decision 7 r1", "body": record}}).to_string(),
+    );
+    script_mint(server, READ_TOKEN);
+    server.reply(
+        200,
+        r#"[{"filename": "crates/runner/src/lib.rs", "status": "modified"}]"#,
+    );
+    server.reply(200, pull(false));
+    server.reply(200, NO_THREADS);
+    server.reply(200, runs());
+    server.reply(200, suites());
+    server.reply(200, STATUSES);
+    server.reply(200, NO_THREADS);
+    server.reply(200, issue());
+    server.reply(200, "[]");
+    server.reply(200, "[]");
+    server.reply(200, "[]");
+}
+
+fn judged_check_requests() -> Vec<String> {
+    let mut expected = mint_requests();
+    expected.push(format!("GET /repos/{REPO}/issues/{PR}/artifacts/{RECORD}"));
+    expected.extend(mint_requests());
+    expected.push(format!(
+        "GET /repos/{REPO}/pulls/{PR}/files?per_page=100&page=1"
+    ));
+    expected.push(format!("GET /repos/{REPO}/pulls/{PR}"));
+    expected.push("POST /graphql".to_owned());
+    expected.extend(check_reads());
+    expected.extend(steer_reads());
+    expected
+}
+
+fn policy() -> mintswarm_core::keeper::judged::Policy {
+    let config = mintswarm_config::load_repo_config(REPO_CONFIG).unwrap();
+    mintswarm_core::keeper::judged::Policy::from_config(&config).unwrap()
+}
+
+fn writes(outcome: &Outcome) -> Vec<String> {
+    outcome
+        .requests
+        .iter()
+        .filter(|request| {
+            request.method == "PUT"
+                || (request.method == "POST"
+                    && !request.path.ends_with("/access_tokens")
+                    && (request.path != "/graphql" || request.body.contains("mutation")))
+        })
+        .map(|request| format!("{} {}", request.method, request.path))
+        .collect()
+}
+
+#[tokio::test]
+async fn judged_mints_the_review_token_within_the_keeper_grant() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let server = Responder::start().await;
+    script_judged_checks(
+        &server,
+        &landing_record(&["require-human-paths"], 85, &["credentials"]),
+    );
+    // The resolution after the checks: no answered thread.
+    server.reply(200, NO_THREADS);
+    script_mint(&server, REVIEW_TOKEN);
+    server.reply(
+        200,
+        serde_json::json!({
+            "id": 88, "user": {"login": keeper_login(), "type": "Bot"}, "state": "APPROVED",
+            "body": "x", "commit_id": SHA, "submitted_at": REVIEWED_AT, "html_url": REVIEW_URL,
+        })
+        .to_string(),
+    );
+    let steer = serde_json::json!({
+        "id": 600, "user": {"login": keeper_login(), "type": "Bot"},
+        "body": mintswarm_core::keeper::judged::steer_body(
+            &mintswarm_domain::ids::RevId(SHA.to_owned()),
+            &policy(),
+            &record_url(),
+        ),
+        "created_at": "2026-12-02T09:31:00Z", "updated_at": "2026-12-02T09:31:00Z",
+        "html_url": STEER_URL,
+    });
+    script_mint(&server, STEER_TOKEN);
+    server.reply(201, steer.to_string());
+    // The land operation: its check pass on the approval steer, the re-read and the merge.
+    for pass in 0..2 {
+        server.reply(200, pull(false));
+        if pass == 0 {
+            server.reply(200, NO_THREADS);
+        }
+        server.reply(200, runs());
+        server.reply(200, suites());
+        server.reply(200, STATUSES);
+        server.reply(200, NO_THREADS);
+        server.reply(200, issue());
+        server.reply(200, serde_json::json!([steer]).to_string());
+        server.reply(200, "[]");
+        server.reply(200, "[]");
+    }
+    script_mint(&server, MERGE_TOKEN);
+    server.reply(
+        200,
+        format!(r#"{{"sha": "{MERGE_COMMIT}", "merged": true, "message": "m"}}"#),
+    );
+    server.reply(200, pull(true));
+    let outcome = run(&home, &server, &judged_request(&home, &repository)).await;
+    assert_eq!(
+        outcome.code,
+        0,
+        "stderr {:?} {:#?}",
+        outcome.stderr,
+        outcome.summary()
+    );
+    assert_eq!(
+        outcome.stdout,
+        format!(
+            "approved: {REVIEW_URL}\napproved_at: {REVIEWED_AT}\napproved_by: {}\n\
+             steer: {STEER_URL}\nmerged #{PR} at {SHA}\nmerge_commit_sha: {MERGE_COMMIT}\n\
+             merged_by: {}\nmerged_at: 2026-12-02T10:00:00Z\ncloses: #{PR}\n",
+            keeper_login(),
+            keeper_login()
+        )
+    );
+    assert_eq!(
+        writes(&outcome),
+        [
+            format!("POST /repos/{REPO}/pulls/{PR}/reviews"),
+            format!("POST /repos/{REPO}/issues/{PR}/comments"),
+            format!("PUT /repos/{REPO}/pulls/{PR}/merge"),
+        ]
+    );
+    let review = outcome
+        .requests
+        .iter()
+        .find(|request| request.path.ends_with("/reviews") && request.method == "POST")
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_str(&review.body).unwrap();
+    assert_eq!(body["event"], "APPROVE");
+    assert_eq!(body["commit_id"], SHA);
+    assert!(
+        body["body"].as_str().unwrap().contains(&record_url()),
+        "{body}"
+    );
+    assert_eq!(
+        review.header("authorization"),
+        Some(format!("Bearer {REVIEW_TOKEN}").as_str())
+    );
+    // The review token asks for the reviews permission set only, within the keeper's grant.
+    let mint_bodies: Vec<serde_json::Value> = outcome
+        .requests
+        .iter()
+        .filter(|request| request.path.ends_with("/access_tokens"))
+        .map(|request| serde_json::from_str(&request.body).unwrap())
+        .collect();
+    let permissions: Vec<&serde_json::Value> = mint_bodies
+        .iter()
+        .map(|mint| &mint["permissions"])
+        .collect();
+    assert_eq!(
+        permissions,
+        [
+            &serde_json::json!({"issues": "read", "metadata": "read"}),
+            &serde_json::json!({
+                "checks": "read", "contents": "read", "metadata": "read",
+                "pull_requests": "read", "statuses": "read",
+            }),
+            &serde_json::json!({"pull_requests": "write", "metadata": "read"}),
+            &serde_json::json!({"issues": "write", "metadata": "read"}),
+            &serde_json::json!({"contents": "write", "pull_requests": "write", "metadata": "read"}),
+        ]
+    );
+    let mut expected = judged_check_requests();
+    expected.push("POST /graphql".to_owned());
+    expected.extend(mint_requests());
+    expected.push(format!("POST /repos/{REPO}/pulls/{PR}/reviews"));
+    expected.extend(mint_requests());
+    expected.push(format!("POST /repos/{REPO}/issues/{PR}/comments"));
+    assert_eq!(outcome.summary()[..expected.len()], expected[..]);
+}
+
+#[tokio::test]
+async fn judged_dry_run_sends_no_write() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let server = Responder::start().await;
+    script_judged_checks(&server, &landing_record(&[], 92, &[]));
+    let request = land::Request {
+        dry_run: true,
+        ..judged_request(&home, &repository)
+    };
+    let outcome = run(&home, &server, &request).await;
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        format!("#{PR} at {SHA} passes every check; nothing merged (--dry-run)\n")
+    );
+    assert_eq!(writes(&outcome), Vec::<String>::new());
+    assert_eq!(outcome.summary(), judged_check_requests());
+    assert_eq!(outcome.mints(), 2);
+}
+
+#[tokio::test]
+async fn a_judged_refusal_prints_its_refusals_and_writes_nothing() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let server = Responder::start().await;
+    script_judged_checks(
+        &server,
+        &landing_record(&["steers"], 79, &["weakens-safeguard"]),
+    );
+    let outcome = run(&home, &server, &judged_request(&home, &repository)).await;
+    assert_eq!(outcome.code, FAILED, "stderr {:?}", outcome.stderr);
+    assert_eq!(outcome.stdout, "");
+    let lines: Vec<&str> = outcome.stderr.lines().collect();
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    for line in &lines[..3] {
+        assert!(line.starts_with(&format!("{PREFIX}refused: ")), "{lines:?}");
+    }
+    assert_eq!(lines[3], format!("{PREFIX}#{PR} was not merged"));
+    assert_eq!(writes(&outcome), Vec::<String>::new());
+    assert_eq!(outcome.summary(), judged_check_requests());
+}
+
+#[tokio::test]
+async fn judged_reads_the_policy_at_base_only() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    // The base holds threshold 80 with no waivers; a later commit and the worktree loosen it to
+    // threshold 0, waiving the hit rule and the trigger. A record that only the loosened policy
+    // passes is refused with nothing written, and passes once the base itself loosens it.
+    let strict = commit(
+        repository.dir.path(),
+        &REPO_CONFIG
+            .replace(
+                "waived_floor_rules: [require-human-paths, require-human-components]",
+                "waived_floor_rules: []",
+            )
+            .replace(
+                "waived_hard_triggers: [credentials]",
+                "waived_hard_triggers: []",
+            ),
+    );
+    let loose_config = REPO_CONFIG.replace("    threshold: 80\n", "    threshold: 0\n");
+    let loose = commit(repository.dir.path(), &loose_config);
+    std::fs::write(
+        repository.dir.path().join(".mintswarm").join("config.yaml"),
+        &loose_config,
+    )
+    .unwrap();
+    let record = landing_record(&["require-human-paths"], 70, &["credentials"]);
+    for (base, code) in [(strict, FAILED), (loose, 0)] {
+        let server = Responder::start().await;
+        script_judged_checks(&server, &record);
+        let request = land::Request {
+            base,
+            dry_run: true,
+            ..judged_request(&home, &repository)
+        };
+        let outcome = run(&home, &server, &request).await;
+        assert_eq!(outcome.code, code, "stderr {:?}", outcome.stderr);
+        assert_eq!(writes(&outcome), Vec::<String>::new());
+        if code == FAILED {
+            assert_eq!(
+                outcome.stderr.matches("refused: ").count(),
+                3,
+                "{}",
+                outcome.stderr
+            );
+        }
+    }
+    // A config at the base that gives no judged policy is refused before GitHub, whatever the
+    // worktree holds.
+    // A commit whose landing knob is in shadow mode, one with no knob, and one with no protected
+    // path: each refused before GitHub, though the worktree holds the judged config.
+    let shadow = commit(
+        repository.dir.path(),
+        &REPO_CONFIG.replace("    mode: judged\n", "    mode: shadow\n"),
+    );
+    let none = commit(
+        repository.dir.path(),
+        &REPO_CONFIG.replace("  landing:\n    mode: judged\n    threshold: 80\n", ""),
+    );
+    let mut lines: Vec<&str> = REPO_CONFIG.lines().collect();
+    let start = lines
+        .iter()
+        .position(|line| line.trim_start().starts_with("protected_paths:"))
+        .unwrap();
+    let end = start
+        + 1
+        + lines[start + 1..]
+            .iter()
+            .take_while(|line| line.trim_start().starts_with("- "))
+            .count();
+    lines.drain(start..end);
+    let unprotected = commit(repository.dir.path(), &(lines.join("\n") + "\n"));
+    std::fs::write(
+        repository.dir.path().join(".mintswarm").join("config.yaml"),
+        REPO_CONFIG,
+    )
+    .unwrap();
+    for base in [shadow, none, unprotected] {
+        let server = Responder::start().await;
+        let request = land::Request {
+            base,
+            ..judged_request(&home, &repository)
+        };
+        let outcome = run(&home, &server, &request).await;
+        assert_refused_early(&outcome);
+        assert!(
+            outcome.stderr.contains("judged landing policy"),
+            "{}",
+            outcome.stderr
+        );
+    }
+}
+
+#[tokio::test]
+async fn judged_argument_refusals_exit_2_with_nothing_minted() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    for request in [
+        land::Request {
+            judged: Some(0),
+            ..judged_request(&home, &repository)
+        },
+        land::Request {
+            issue: None,
+            glossary: true,
+            ..judged_request(&home, &repository)
+        },
+    ] {
+        let server = Responder::start().await;
+        assert_refused_early(&run(&home, &server, &request).await);
+    }
+}
+
+#[test]
+fn the_binary_refuses_judged_without_issue_or_with_glossary() {
+    let home = Home::new();
+    let tmp = temp_dir();
+    let tmp_path = tmp.path().as_os_str().to_owned();
+    let home_path = home.path().as_os_str().to_owned();
+    let setup = setup_file(&home);
+    let setup = setup.to_str().unwrap();
+    let vars = [("TMPDIR", &tmp_path), ("HOME", &home_path)];
+    let base = [
+        "tool", "land", "7", "--repo", REPO, "--setup", setup, "--base", "HEAD", "--sha", SHA,
+    ];
+    for extra in [
+        vec!["--judged", "9"],
+        vec!["--judged", "9", "--glossary"],
+        vec!["--judged", "9", "--issue", "7", "--glossary"],
+        vec!["--judged", "0", "--issue", "7"],
+    ] {
+        let args: Vec<&str> = base.iter().copied().chain(extra).collect();
+        let output = binary(&args, &vars);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
 }

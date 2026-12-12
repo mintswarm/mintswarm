@@ -31,6 +31,12 @@
 //!    answered by reading the pull request back. A merge counts only when the pull request then
 //!    reads merged.
 //!
+//! [`check`] runs steps 1 to 5 as a dry run does, writing nothing, with the judged steer guard in
+//! place of the approval steer guard: no steer but the keeper's approval steer of the head may be
+//! on the PR. The keeper's judged approval ([`judged`](super::judged)) runs it before its first
+//! write, since the approval steer is the one it then posts, and any other steer, a person's
+//! comment or review whenever it was made, takes the PR to the maintainer.
+//!
 //! [`keeper_tracker`] builds the GitHub tracker the operation runs on as the keeper, checking the
 //! keeper's App config before anything is minted.
 
@@ -49,7 +55,7 @@ use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
     AppConfig, BEE_CONFIG_VAR, ClientError, Clock, CommentClient, ConfigError, ContentLimiter,
     FieldClient, GitHubReads, IssueWrites, KeyStoreEnv, KeyStoreError, Kinds, MergeClient,
-    PullWrites, StatusClient, Token, TokenClient, valid_slug,
+    PullWrites, ReviewWrites, StatusClient, Token, TokenClient, valid_slug,
 };
 
 use super::checks::glossary::{self, GLOSSARY_BRANCH_PREFIX, SourceKind};
@@ -264,13 +270,25 @@ fn check_head(request: &Request<'_>, pull: &PullDetail, reasons: &mut Reasons) {
     }
 }
 
+/// Which steer guard runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Steer {
+    /// The approval steer guard, as every landing needs.
+    Check,
+    /// For [`check`] alone, before the keeper approves in the maintainer's place: no steer but
+    /// the keeper's approval steer of the head may be on the PR.
+    Judged,
+}
+
 /// Guard 5 onwards: the checks, statuses and threads at the approved head, and the approval
-/// steer or the glossary conditions. `resolved` names threads a dry run counts as resolved.
+/// steer, unless `steer` skips it, or the glossary conditions. `resolved` names threads a dry run
+/// counts as resolved.
 async fn check_rest<T: LandTracker>(
     tracker: &T,
     request: &Request<'_>,
     pull: &PullDetail,
     resolved: &[Answered],
+    steer: Steer,
     reasons: &mut Reasons,
 ) -> Result<(), T::Error> {
     let glossary = matches!(request.mode, Mode::Glossary);
@@ -300,8 +318,10 @@ async fn check_rest<T: LandTracker>(
         let files: Vec<ChangedFile> = tracker.read_changed_files(request.pr.clone()).await?;
         check_glossary(tracker, request, pull, &files, reasons).await?;
         steers::check_no_steer(&facts, request.keeper, reasons);
-    } else {
+    } else if steer == Steer::Check {
         steers::check_approval(&facts, request.sha, request.keeper, reasons);
+    } else {
+        steers::check_judged(&facts, request.sha, request.keeper, reasons);
     }
     Ok(())
 }
@@ -351,6 +371,51 @@ where
     T: LandTracker,
     M: MergeTokens<T>,
 {
+    let (mut report, pull) = guard(tracker, request, Steer::Check).await?;
+    let Some(pull) = pull else {
+        return Ok(report);
+    };
+    if request.dry_run {
+        return Ok(report);
+    }
+    let reasons = recheck(tracker, request, &pull)
+        .await
+        .map_err(LandError::Tracker)?;
+    if !reasons.is_empty() {
+        report.outcome = Outcome::Refused(reasons.into_refusals());
+        return Ok(report);
+    }
+    report.outcome = merge(tracker, tokens, request, &pull.title).await?;
+    Ok(report)
+}
+
+/// Steps 1 to 5 of [`land`] as a dry run makes them, writing nothing, with the judged steer guard
+/// in place of the approval steer guard: no steer but the keeper's approval steer of the head may
+/// be on the PR, a person's comment or review included, whenever it was made.
+/// [`Outcome::Passed`] when every guard holds, else [`Outcome::Refused`]. The
+/// answered threads it counts as resolved are in [`Report::resolved`].
+///
+/// # Errors
+///
+/// [`LandError::Tracker`] when a read fails.
+pub async fn check<T: LandTracker>(
+    tracker: &T,
+    request: &Request<'_>,
+) -> Result<Report, LandError<T::Error>> {
+    let request = Request {
+        dry_run: true,
+        ..request.clone()
+    };
+    Ok(guard(tracker, &request, Steer::Judged).await?.0)
+}
+
+/// Steps 1 to 5 of [`land`], with the approval steer guard as `steer` says: the report, and the
+/// pull request as last read when nothing refused.
+async fn guard<T: LandTracker>(
+    tracker: &T,
+    request: &Request<'_>,
+    steer: Steer,
+) -> Result<(Report, Option<PullDetail>), LandError<T::Error>> {
     let mut report = Report {
         outcome: Outcome::Passed,
         resolved: Vec::new(),
@@ -370,7 +435,7 @@ where
                     pull.branch.0, issue.0
                 ),
             }]);
-            return Ok(report);
+            return Ok((report, None));
         }
     }
     let mut reasons = Reasons::default();
@@ -410,25 +475,14 @@ where
     } else {
         &[]
     };
-    check_rest(tracker, request, &pull, counted, &mut reasons)
+    check_rest(tracker, request, &pull, counted, steer, &mut reasons)
         .await
         .map_err(tracker_error)?;
     if !reasons.is_empty() {
         report.outcome = Outcome::Refused(reasons.into_refusals());
-        return Ok(report);
+        return Ok((report, None));
     }
-    if request.dry_run {
-        return Ok(report);
-    }
-    let reasons = recheck(tracker, request, &pull)
-        .await
-        .map_err(tracker_error)?;
-    if !reasons.is_empty() {
-        report.outcome = Outcome::Refused(reasons.into_refusals());
-        return Ok(report);
-    }
-    report.outcome = merge(tracker, tokens, request, &pull.title).await?;
-    Ok(report)
+    Ok((report, Some(pull)))
 }
 
 /// Every fact read again right before the merge, with the snapshot of `before` compared.
@@ -448,7 +502,7 @@ async fn recheck<T: LandTracker>(
             );
         }
     }
-    check_rest(tracker, request, &after, &[], &mut reasons).await?;
+    check_rest(tracker, request, &after, &[], Steer::Check, &mut reasons).await?;
     Ok(reasons)
 }
 
@@ -607,7 +661,8 @@ pub fn keeper_tracker(
         .with_retry(source.retry),
         writes: IssueWrites::new(api, owner, repo, Arc::clone(&limiter))?.with_retry(source.retry),
         merges: MergeClient::new(api, owner, repo)?.with_retry(source.retry),
-        pulls: PullWrites::new(api, owner, repo, limiter)?.with_retry(source.retry),
+        pulls: PullWrites::new(api, owner, repo, Arc::clone(&limiter))?.with_retry(source.retry),
+        reviews: ReviewWrites::new(api, owner, repo, limiter)?.with_retry(source.retry),
     };
     Ok(KeeperTracker {
         tracker: GitHubTracker::new(api, owner, repo, tokens, clients),

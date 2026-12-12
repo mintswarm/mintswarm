@@ -300,11 +300,11 @@ pipeline:
         paths: [".mintswarm/dogfood/**", ".mintswarm/stages/**"]
       - name: session-skills-selftest
         command: "python3 -I .claude/skills/msw-judged-land/selftest.py"
-        paths: [".claude/skills/**", ".claude/settings.json", ".claude/agents/**", ".github/CODEOWNERS", ".mintswarm/dogfood/github/assign-approvers.py", ".mintswarm/dogfood/github/watch-plan-approvals.py", ".mintswarm/dogfood/runner-at-base.sh", ".mintswarm/dogfood/github/ancestor-decisions.py", ".mintswarm/dogfood/github/msw-state.py", ".mintswarm/dogfood/github/bot-gh.sh", ".mintswarm/dogfood/project-setup.py", ".mintswarm/dogfood/project-setup.yaml", ".mintswarm/dogfood/packs/pack.py", "crates/rules/tests/fixtures/approval-record/record.md", "crates/rules/tests/fixtures/approval-record/command.md"]
+        paths: [".claude/skills/**", ".claude/settings.json", ".claude/agents/**", ".github/CODEOWNERS", ".mintswarm/dogfood/github/assign-approvers.py", ".mintswarm/dogfood/github/watch-plan-approvals.py", ".mintswarm/dogfood/runner-at-base.sh", ".mintswarm/dogfood/github/ancestor-decisions.py", ".mintswarm/dogfood/github/msw-state.py", ".mintswarm/dogfood/github/bot-gh.sh", ".mintswarm/dogfood/project-setup.py", ".mintswarm/dogfood/project-setup.yaml", ".mintswarm/dogfood/packs/pack.py", "crates/rules/tests/fixtures/approval-record/record.md", "crates/rules/tests/fixtures/approval-record/command.md", ".mintswarm/dogfood/plan-approval/floor.py", ".mintswarm/dogfood/errors.py", ".mintswarm/config.yaml"]
       - name: session-skills-selftest-rust
         command: "make -f Makefile cargo-build -- -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 -I .claude/skills/msw-judged-land/selftest.py"
         crates: [mintswarm-runner]
-        paths: [".claude/skills/**", ".claude/settings.json", ".claude/agents/**", ".github/CODEOWNERS", ".mintswarm/dogfood/github/assign-approvers.py", ".mintswarm/dogfood/github/watch-plan-approvals.py", ".mintswarm/dogfood/runner-at-base.sh", ".mintswarm/dogfood/github/ancestor-decisions.py", ".mintswarm/dogfood/github/msw-state.py", ".mintswarm/dogfood/github/bot-gh.sh", ".mintswarm/dogfood/project-setup.py", ".mintswarm/dogfood/project-setup.yaml", ".mintswarm/dogfood/packs/pack.py", "crates/rules/tests/fixtures/approval-record/record.md", "crates/rules/tests/fixtures/approval-record/command.md"]
+        paths: [".claude/skills/**", ".claude/settings.json", ".claude/agents/**", ".github/CODEOWNERS", ".mintswarm/dogfood/github/assign-approvers.py", ".mintswarm/dogfood/github/watch-plan-approvals.py", ".mintswarm/dogfood/runner-at-base.sh", ".mintswarm/dogfood/github/ancestor-decisions.py", ".mintswarm/dogfood/github/msw-state.py", ".mintswarm/dogfood/github/bot-gh.sh", ".mintswarm/dogfood/project-setup.py", ".mintswarm/dogfood/project-setup.yaml", ".mintswarm/dogfood/packs/pack.py", "crates/rules/tests/fixtures/approval-record/record.md", "crates/rules/tests/fixtures/approval-record/command.md", ".mintswarm/dogfood/plan-approval/floor.py", ".mintswarm/dogfood/errors.py", ".mintswarm/config.yaml"]
       - name: readiness-selftest
         command: "python3 .mintswarm/dogfood/readiness/selftest.py"
         paths: [".mintswarm/dogfood/**", ".mintswarm/stages/**", ".claude/agents/**"]
@@ -492,6 +492,67 @@ pipeline:
     footprint: { lines_factor: 1.5 } # rounded down: the diff's production lines (paths matching no pipeline.non_production glob,
                                      # leaving out comment-only lines) up to production_lines × lines_factor, which
                                      # plan.approval.limits.lines counts, and all its lines up to estimated_lines × lines_factor
+    # Read from the base ref by mintswarm-server tool land --judged, the keeper's judged landing
+    # under approval.landing; the decision tool's records do not read them, so mode stays shadow.
+    waived_floor_rules: [require-human-paths, require-human-components]  # landing floor rules a judged landing waives
+    waived_hard_triggers: [credentials]                                   # landing judgement triggers a judged landing waives
+    # The files the judged approval paths run or trust: a change to one always goes to a person,
+    # whatever the floor, the triggers and the confidence say. Matched case-insensitively, on both
+    # sides of a rename, by tool land --judged and by preconditions.py plan (through judged-plan.sh).
+    protected_paths:
+      - ".claude/skills/**"
+      - ".claude/settings.json"
+      - ".mintswarm/config.yaml"
+      - ".mintswarm/stages.md"
+      - ".mintswarm/stages/**"
+      - ".claude/agents/**"
+      - ".mintswarm/dogfood/render-agents.py"
+      - ".mintswarm/dogfood/landing/**"
+      - ".mintswarm/dogfood/plan-approval/**"
+      - ".mintswarm/dogfood/decomposition-approval/**"
+      - ".mintswarm/dogfood/dependencies/**"
+      - ".mintswarm/dogfood/save-output.py"
+      - ".mintswarm/dogfood/runner-at-base.sh"
+      - ".mintswarm/dogfood/project-setup.py"
+      - ".mintswarm/dogfood/project-setup.yaml"
+      - "crates/core/src/keeper/**"
+      - "crates/core/src/tracker/github.rs"
+      - "crates/core/src/mint.rs"
+      - "crates/core/src/watch/trust.rs"
+      - "crates/github/src/token.rs"
+      - "crates/github/src/pulls.rs"
+      - "crates/github/src/reads.rs"
+      - "crates/github/src/pull_writes.rs"
+      - "crates/github/src/merges.rs"
+      - "crates/server/src/land.rs"
+      - "crates/server/src/main.rs"
+      - ".mintswarm/dogfood/github/keeper-gh.sh"
+      - ".mintswarm/dogfood/github/bot-gh.sh"
+      - ".mintswarm/dogfood/github/common.sh"
+      - ".mintswarm/dogfood/github/key-store.sh"
+      - ".mintswarm/dogfood/github/assign-approvers.py"
+      - ".mintswarm/dogfood/github/watch-plan-approvals.py"
+      - ".mintswarm/dogfood/github/ancestor-decisions.py"
+      - ".mintswarm/dogfood/github/reclassify.py"
+      - ".github/CODEOWNERS"
+      - ".github/workflows/**"
+      - "AGENTS.md"
+      - "CLAUDE.md"
+      - "crates/core/src/keeper.rs"
+      - "crates/config/src/schema.rs"
+      - "crates/rules/src/glob.rs"
+      - "crates/github/src/reviews.rs"
+      - "crates/domain/src/records.rs"
+      - "crates/github/src/comments.rs"
+
+# The approval knobs (#1576): each holds an approval mode and a confidence threshold, which
+# check_verdict call sites read through $setting.approval.<knob>. The keeper's judged landing
+# (mintswarm-server tool land --judged) reads approval.landing from the base ref; its waivers and
+# protected paths are under pipeline.landing.
+approval:
+  landing:
+    mode: judged
+    threshold: 80
 
 # The contributor licence agreement contributors sign (CONTRIBUTING.md): its document, its
 # versions oldest first, each with the sign-off line that signs it, and the identities never asked

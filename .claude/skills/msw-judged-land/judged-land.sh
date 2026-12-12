@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
-# judged-land.sh ISSUE SLUG : lands a job's PR under the maintainer's standing judged-80 policy,
-#   only when preconditions.py landing passes: first the landing record alone, offline (a usable
-#   floor whose hits are waived, confidence of at least 80, no unwaived hard trigger), then the
-#   record bound to the PR head, green checks and no protected changed path. Then the keeper's
-#   APPROVE review and approval steer, `mintswarm-server tool land` through msw_land, which
-#   resolves the answered bot threads, and finish.sh. msw_land passes the job's address and review
-#   artefact numbers and, once merged, records pr_merged and the item root. Last, the keeper's
-#   review as the landing's decision_taken, by a
-#   delegated actor. The landing record's URL in the review and the steer comes from the binding
-#   line landing-post.sh keeps in outputs/landing-record.binding, never from an artefact name.
+# judged-land.sh ISSUE SLUG : lands a job's PR under the judged landing policy of the base config
+#   (approval.landing and pipeline.landing), through `mintswarm-server tool land --judged N`, N the
+#   landing decision record's artefact number from the binding line landing-post.sh keeps in
+#   outputs/landing-record.binding. The keeper's judged approval checks the record and the PR
+#   (a usable floor whose hits are waived, confidence at the threshold, no unwaived hard trigger,
+#   the record bound to the PR head, green checks and no protected changed path) before any
+#   write; only then does it resolve the answered bot threads, post the keeper's APPROVE review
+#   and approval steer and land the PR. msw_land passes the job's address and review artefact
+#   numbers and, once merged, records pr_merged and the item root. Then finish.sh, and last the
+#   keeper's review, from the subcommand's `approved:` lines, as the landing's decision_taken by
+#   a delegated actor.
 # Refuses factory-branch first; no-job-dir; no-landing-record, offline before any tracker call, when
-#   outputs/landing-record.binding is missing or holds no URL; not-mergeable when the PR does not
-#   become mergeable; head-mismatch when the record, the PR head and the pushed branch differ; on a
-#   failed check passes its refusal code through, having touched nothing; fact-not-recorded after
-#   finish.sh when a fact was not recorded.
+#   outputs/landing-record.binding is missing or holds no artefact number; pr-not-found;
+#   fact-not-recorded after finish.sh when a fact was not recorded. When tool land does not land
+#   the PR, its refusals pass through on stderr and the script exits with its exit code: 1 for a
+#   refusal or a failure reaching GitHub, 2 for a usage or config refusal; a review it posted
+#   before is still recorded as the decision_taken.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
@@ -22,13 +24,10 @@ msw_refuse_factory_branch
 [ "$#" -eq 2 ] || msw_fail "usage: judged-land.sh ISSUE SLUG"
 issue="$1" slug="$2"
 job="$(msw_job_dir "$issue" "$slug")"
-precondition="$(msw_helper preconditions.py)"
-landing="$job/outputs/landing.json"
-msw_check python3 -I "$precondition" landing --record "$landing" --record-only
 bound="$job/outputs/landing-record.binding"
 binding="$(cat "$bound" 2>/dev/null || true)"
-record="$(msw_binding_url "$binding")" ||
-    msw_refuse no-landing-record "$bound is missing or holds no URL; run msw-landing-post to publish the landing record"
+record="$(msw_binding_number "$binding")" ||
+    msw_refuse no-landing-record "$bound is missing or holds no artefact number; run msw-landing-post to publish the landing record"
 
 msw_fetch
 cd "$MSW_ROOT"
@@ -37,43 +36,23 @@ git fetch -q origin "$branch:refs/remotes/origin/$branch" || msw_fail "cannot fe
 pr="$(msw_pr "$issue" "$slug")"
 [ -n "$pr" ] || msw_refuse pr-not-found "no PR has the head branch $branch"
 head="$(git rev-parse "origin/$branch")"
-judged="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["subject"]["head"]["commit"])' "$landing")"
-pr_head="$(msw_gh pr view "$pr" --json headRefOid --jq .headRefOid)"
-[ "$judged" = "$head" ] && [ "$pr_head" = "$head" ] ||
-    msw_refuse head-mismatch "the landing record judged $judged, the PR head is $pr_head and $branch is at $head"
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
-checks_exit=0
-msw_gh pr checks "$pr" --json bucket,name >"$tmp/checks.json" || checks_exit=$?
-merge_base="$(git merge-base "origin/$MSW_WORK_BRANCH" "$head")"
-msw_changed_paths "$merge_base" "$head" >"$tmp/changed"
-msw_check python3 -I "$precondition" landing --record "$landing" --checks "$tmp/checks.json" \
-    --checks-exit "$checks_exit" --changed "$tmp/changed" --head "$head"
-
-state=""
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
-    state="$(msw_gh pr view "$pr" --json reviewDecision,mergeStateStatus,isDraft --jq '"\(.reviewDecision) \(.mergeStateStatus) draft=\(.isDraft)"')"
-    case "$state" in
-    "APPROVED CLEAN draft=false" | "REVIEW_REQUIRED BLOCKED draft=false" | "REVIEW_REQUIRED CLEAN draft=false") break ;;
-    esac
-    sleep 5
-done
-case "$state" in
-"APPROVED CLEAN draft=false" | "REVIEW_REQUIRED BLOCKED draft=false" | "REVIEW_REQUIRED CLEAN draft=false") ;;
-*) msw_refuse not-mergeable "PR #$pr is $state" ;;
-esac
-review="$(msw_keeper api -X POST "repos/{owner}/{repo}/pulls/$pr/reviews" -f event=APPROVE -f commit_id="$head" \
-    -f body="Judged landing approval under the maintainer's standing judged-80 policy: $record" \
-    --jq '"\(.state) \(.html_url) \(.submitted_at) \(.user.login)"')"
-read -r review_state review_url review_at reviewer <<<"$review"
-echo "$review_state"
-{
-    printf '<!-- mintswarm: steer -->\n<!-- mintswarm: steer approval -->\nApproved head: %s\n\n' "$head"
-    printf "> Approved by the keeper under the maintainer's standing judged-80 policy (landing record: %s).\n" "$record"
-} >"$tmp/approve.md"
-echo "steer $(msw_keeper_comment "$pr" "$tmp/approve.md")"
-msw_land "$pr" "$head" "$issue" "$slug" || msw_fail "tool land did not merge PR #$pr"
+out="$(mktemp)"
+trap 'rm -f "$out"' EXIT
+status=0
+msw_land "$pr" "$head" "$issue" "$slug" "$record" >"$out" || status=$?
+cat "$out"
+review_url="$(sed -n 's/^approved: //p' "$out")"
+review_at="$(sed -n 's/^approved_at: //p' "$out")"
+reviewer="$(sed -n 's/^approved_by: //p' "$out")"
+record_decision() {
+    msw_fact decision --issue "$issue" --kind landing_approval --stage landing --stage review --stage address \
+        --url "$review_url" --time "$review_at" --actor-kind delegated --actor "$reviewer" --verdict approved
+}
+if [ "$status" -ne 0 ]; then
+    [ -z "$review_url" ] || record_decision
+    printf '%s: tool land --judged did not land PR #%s\n' "$(basename "$0")" "$pr" >&2
+    exit "$status"
+fi
 bash "$(msw_helper finish.sh)" "$issue" "$slug"
-msw_fact decision --issue "$issue" --kind landing_approval --stage landing --stage review --stage address \
-    --url "$review_url" --time "$review_at" --actor-kind delegated --actor "$reviewer" --verdict approved
+record_decision
 msw_facts_done

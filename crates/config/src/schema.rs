@@ -103,7 +103,8 @@
 //!
 //! The `approval` check is the loader's own as well: each `approval.<knob>`, a knob named by the
 //! pipeline name rule, holds exactly `mode`, one of the four approval modes, and `threshold`, an
-//! integer from 0 to 100, which a `check_verdict` call site's `$setting.<path>` names.
+//! integer from 0 to 100, which a `check_verdict` call site's `$setting.<path>` names, and which
+//! [`RepoConfig::approval_knob`] gives typed; the keeper's judged landing reads `approval.landing`.
 //!
 //! Five section checks are public on their own, [`check_ingest`], [`check_plan_approval`],
 //! [`check_landing`], [`check_review`] and [`check_report`]. Each takes the whole config value
@@ -240,6 +241,23 @@ pub struct Landing {
     pub lines_factor: f64,
     /// `min_confidence`, 95 when absent.
     pub min_confidence: u64,
+    /// `waived_floor_rules`: the landing floor rules a judged landing waives; empty when absent.
+    pub waived_floor_rules: Vec<String>,
+    /// `waived_hard_triggers`: the landing judgement's hard triggers a judged landing waives;
+    /// empty when absent.
+    pub waived_hard_triggers: Vec<String>,
+    /// `protected_paths`: globs over the files the judged approval paths run or trust, which a
+    /// judged landing never approves a change to; empty when absent.
+    pub protected_paths: Vec<String>,
+}
+
+/// One `approval.<knob>`: an approval mode and a confidence threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApprovalKnob {
+    /// `mode`.
+    pub mode: Mode,
+    /// `threshold`, from 0 to 100.
+    pub threshold: u64,
 }
 
 /// One `pipeline.gates.format` entry: a formatter and the paths it formats.
@@ -318,6 +336,7 @@ pub struct RepoConfig {
     cla: Option<Cla>,
     tenets: Settings,
     components: BTreeMap<String, Component>,
+    approval: BTreeMap<String, ApprovalKnob>,
 }
 
 /// One entry of `components`: the paths it owns and the profile its tenets are selected by.
@@ -421,6 +440,9 @@ pub(crate) fn block_keys(stage: Stage) -> &'static [&'static str] {
             "require_human",
             "footprint",
             "min_confidence",
+            "waived_floor_rules",
+            "waived_hard_triggers",
+            "protected_paths",
         ],
     }
 }
@@ -523,7 +545,7 @@ impl RepoConfig {
         let activity_rules = check_metrics(top.get("metrics"), &root.key("metrics"))?;
         let cla = check_contributions(top.get("contributions"), &root.key("contributions"))?;
         let tenets = check_tenets(top.get("tenets"), &root.key("tenets"))?;
-        check_approval(top.get("approval"), &root.key("approval"))?;
+        let approval = check_approval(top.get("approval"), &root.key("approval"))?;
 
         Ok(RepoConfig {
             value,
@@ -550,6 +572,7 @@ impl RepoConfig {
             cla,
             tenets,
             components: parsed_components,
+            approval,
         })
     }
 
@@ -594,6 +617,11 @@ impl RepoConfig {
     /// `pipeline.landing`.
     pub fn landing(&self) -> &Landing {
         &self.landing
+    }
+
+    /// The knob `approval.<name>`; `None` when `approval` does not name it.
+    pub fn approval_knob(&self, name: &str) -> Option<ApprovalKnob> {
+        self.approval.get(name).copied()
     }
 
     /// `pipeline.review.dependencies`, `off` when absent.
@@ -1796,9 +1824,13 @@ fn mode(value: Option<&Value>, path: &Path) -> Result<Mode, Error> {
 
 /// `approval`, absent or null reading as empty: each knob, named by the pipeline name rule,
 /// holds exactly `mode`, an approval mode, and `threshold`, an integer from 0 to 100.
-fn check_approval(value: Option<&Value>, path: &Path) -> Result<(), Error> {
+fn check_approval(
+    value: Option<&Value>,
+    path: &Path,
+) -> Result<BTreeMap<String, ApprovalKnob>, Error> {
+    let mut checked = BTreeMap::new();
     let knobs = match value {
-        None | Some(Value::Null) => return Ok(()),
+        None | Some(Value::Null) => return Ok(checked),
         Some(value) => mapping(value, path)?,
     };
     for (knob, entry) in knobs {
@@ -1808,14 +1840,29 @@ fn check_approval(value: Option<&Value>, path: &Path) -> Result<(), Error> {
         }
         let entry = mapping(entry, &knob_path)?;
         known(entry, &knob_path, &["mode", "threshold"])?;
-        mode(entry.get("mode"), &knob_path.key("mode"))?;
+        let mode = mode(entry.get("mode"), &knob_path.key("mode"))?;
         let threshold_path = knob_path.key("threshold");
         let threshold = entry
             .get("threshold")
             .ok_or_else(|| Error::schema(&threshold_path, "is missing"))?;
-        bounded(threshold, &threshold_path, 0, Some(100))?;
+        let threshold = bounded(threshold, &threshold_path, 0, Some(100))?;
+        checked.insert(knob.clone(), ApprovalKnob { mode, threshold });
     }
-    Ok(())
+    Ok(checked)
+}
+
+/// A list of distinct non-empty strings, absent or null reading as empty.
+fn distinct_strings(value: Option<&Value>, path: &Path) -> Result<Vec<String>, Error> {
+    let items = optional_string_list(value, path)?;
+    for (index, item) in items.iter().enumerate() {
+        if item.trim().is_empty() {
+            return Err(Error::schema(path, "must not hold an empty string"));
+        }
+        if items[..index].contains(item) {
+            return Err(Error::schema(path, format!("holds '{item}' twice")));
+        }
+    }
+    Ok(items)
 }
 
 /// `require_human`, absent or null reading as empty, with its components defined.
@@ -1977,11 +2024,24 @@ fn check_landing_at(
             Some(100),
         )?,
     };
+    let waived_floor_rules = distinct_strings(
+        landing.get("waived_floor_rules"),
+        &path.key("waived_floor_rules"),
+    )?;
+    let waived_hard_triggers = distinct_strings(
+        landing.get("waived_hard_triggers"),
+        &path.key("waived_hard_triggers"),
+    )?;
+    let protected_paths =
+        distinct_strings(landing.get("protected_paths"), &path.key("protected_paths"))?;
     Ok(Landing {
         mode,
         require_human,
         lines_factor,
         min_confidence,
+        waived_floor_rules,
+        waived_hard_triggers,
+        protected_paths,
     })
 }
 

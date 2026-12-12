@@ -230,7 +230,7 @@ The session runs these procedures through its session skills under `.claude/skil
 | `msw-pr-ready` | steps 3 and 4 | `pr-ready.sh` |
 | `msw-landing-pre` | landing steps 2 and 3 (`.mintswarm/dogfood/landing/decision.py`) | `landing-pre.sh` |
 | `msw-landing-post` | landing steps 5 and 6, step 16 | `landing-post.sh` |
-| `msw-judged-land` | a judged-80 landing, steps 6 and 13 | `judged-land.sh` |
+| `msw-judged-land` | a judged landing through `mintswarm-server tool land --judged`, steps 6 and 13 | `judged-land.sh` |
 | `msw-land` | step 13 for a PR the maintainer approved, step 18's landing with `--glossary`, and step 6 | `land.sh` |
 | `msw-judged-decomposition` | a judged-80 decomposition approval and the children, step 11 | `judged-decomposition.sh` |
 
@@ -245,9 +245,9 @@ A helper several skills share lives in the directory of one owner skill, listed 
 | `plan-record.sh` | `msw-plan-package` | plan-package, judged-plan |
 | `package.py` | `msw-plan-package` | plan-record, plan-package, judged-plan, judged-decomposition |
 | `finish.sh` | `msw-land` | land, judged-land |
-| `preconditions.py` | `msw-judged-land` | judged-plan, judged-land, judged-decomposition, record-approval, landing-pre |
+| `preconditions.py` | `msw-judged-land` | judged-plan, judged-decomposition, record-approval, landing-pre |
 
-Every refusal prints a `refused: <code>` line to stderr, then a human message, and exits 1. The code is the contract: callers and tests match only the code, and the wording beside it may change. Any other failure exits 2; `landing-pre.sh` exits 3 while a CI check is pending, a wait rather than a refusal.
+Every refusal prints a `refused: <code>` line to stderr, then a human message, and exits 1. The code is the contract: callers and tests match only the code, and the wording beside it may change. Any other failure exits 2; `landing-pre.sh` exits 3 while a CI check is pending, a wait rather than a refusal. `judged-land.sh` passes the refusals of `mintswarm-server tool land --judged` through instead: their `refused:` lines name the keeper's reasons, and the script exits with the subcommand's code, 1 for a refusal or a failure reaching GitHub and 2 for a usage or config refusal, such as a base config that gives no judged landing policy.
 
 | Code | Meaning | Printed by |
 | --- | --- | --- |
@@ -259,12 +259,10 @@ Every refusal prints a `refused: <code>` line to stderr, then a human message, a
 | `round-mismatch` | `outputs/review.md` is not the round given | post-review |
 | `no-result-record` | `outputs/review.result.json` is missing beside the saved review | post-review |
 | `pr-not-found` | no PR has the job's head branch | pr-ready, post-review, landing-pre, landing-post, judged-land |
-| `no-landing-record` | `outputs/landing-record.binding` is missing or holds no URL | judged-land |
+| `no-landing-record` | `outputs/landing-record.binding` is missing or holds no artefact number | judged-land |
 | `no-plan-approval` | the issue has no keeper `plan approved` record naming its approver | landing-pre |
-| `not-mergeable` | the PR did not become mergeable | judged-land |
-| `head-mismatch` | the landing record, the PR head and the pushed branch differ | judged-land, and `preconditions.py` |
 | `pr-not-approved` | the PR is not `APPROVED` and `CLEAN` or `BLOCKED`, or is a draft | land |
-| `checks-not-green` | a check is pending, failing or missing | land `--glossary`, and `preconditions.py` |
+| `checks-not-green` | a check is pending, failing or missing | land `--glossary` |
 | `digest-mismatch` | the approved file is not the package's or the record's digest | record-approval, and `preconditions.py` |
 | `record-tool` | the decision record is not the expected tool and version | `preconditions.py` |
 | `base-mismatch` | the plan decision read another base than the job's | `preconditions.py` |
@@ -272,8 +270,7 @@ Every refusal prints a `refused: <code>` line to stderr, then a human message, a
 | `floor-failed` | the decomposition floor did not exit 0 | `preconditions.py` |
 | `low-confidence` | the judgement is unusable, or its confidence is not an integer of at least 80 | `preconditions.py` |
 | `hard-trigger` | a hard trigger other than `credentials` | `preconditions.py` |
-| `no-changes` | the change lists no changed path | `preconditions.py` |
-| `protected-path` | the change or the plan's footprint touches a protected path, renames included | `preconditions.py` |
+| `protected-path` | the plan's footprint touches a path a glob of `pipeline.landing.protected_paths` at the job base matches | `preconditions.py` |
 | `unanswered-question` | a `blocking-questions` hit no keeper Q&A record answers word for word | `preconditions.py` |
 | `related-stop` | the plan's or the decomposition's related list holds a `duplicate` or `contradicts` row, whether or not a question names it | `preconditions.py` |
 | `watcher-failed` | `watch-plan-approvals.py` exited non-zero | `preconditions.py` |
@@ -289,9 +286,9 @@ Every refusal prints a `refused: <code>` line to stderr, then a human message, a
 
 - **Which copy runs.** A session uses the skills of the checkout or worktree it runs in, as the maintainer decided (https://github.com/mintswarm/mintswarm/issues/1113#issuecomment-7351833985), so skills can be tried out in a worktree. Every script resolves its root from its own location (`git -C <its directory> rev-parse --show-toplevel`) and reaches its helpers and the dogfood scripts by absolute path from there, never from the shell's directory. The ten non-merging skills run `bash .claude/skills/<skill>/<script>` from the checkout's root.
 - **The five merge and approval skills** (judged-land, land, record-approval, judged-plan and judged-decomposition) name their script through `${CLAUDE_SKILL_DIR}`, so the copy beside the skill Claude Code loaded runs, whatever the shell's directory. If a Claude Code version does not substitute it, they fall back together to the relative form, with an instruction to `cd` first to the checkout the skill was loaded from. Their scripts refuse with `factory-branch` before any write when their checkout is on a factory branch, which catches an accidental run of a job's copy but not an edited copy.
-- **Residual risk.** No check proves a copy is unedited: if Claude Code loads a job worktree's skills, an edited merge or approval script there runs under its skill's one-turn grant, and a person's own worktree or the main checkout runs whatever it holds. Stage subagents have no `Skill` tool and there is no standing `Bash` rule, so no subagent gets a pre-approved script. The remaining guard is review: every change to `.claude/skills/` and `.claude/settings.json` is a `PROTECTED` path and a require-human landing path, so it goes to the maintainer.
+- **Residual risk.** No check proves a copy is unedited: if Claude Code loads a job worktree's skills, an edited merge or approval script there runs under its skill's one-turn grant, and a person's own worktree or the main checkout runs whatever it holds. Stage subagents have no `Skill` tool and there is no standing `Bash` rule, so no subagent gets a pre-approved script. The remaining guard is review: every change to `.claude/skills/` and `.claude/settings.json` is a protected path of `pipeline.landing.protected_paths` and a require-human landing path, so it goes to the maintainer.
 - **Settings.** `.claude/settings.json` holds only `Skill(<name>)` and `Skill(<name> *)` rules for the fifteen skills. A skill's `allowed-tools` lets its script run during the turn that invokes it, and no script's steps cross turns: each finishes within its invoking call, and a resume re-invokes the skill. A standing relative `Bash` rule would pre-approve whatever a job worktree holds at that path for every agent with `Bash`, so none is written, and the five merge and approval scripts never get one.
-- **The judged checks.** The judged-80 policy (threshold 80, the waived `credentials` trigger, the waived floor rules `require-human-paths` and `require-human-components`, and a plan's blocking questions answered by a keeper Q&A record) and the full `PROTECTED` list, the files the judged paths run or trust, are constants of `.claude/skills/msw-judged-land/preconditions.py`. Its `selftest.py` is the `session-skills-selftest` gate.
+- **The judged checks.** A judged landing's policy is the base config's: the threshold of `approval.landing`, and the waived floor rules, waived hard triggers and protected paths (the globs of the files the judged paths run or trust) of `pipeline.landing`, which `mintswarm-server tool land --judged` reads at `--base`. The plan and decomposition paths' judged-80 policy (threshold 80, the waived `credentials` trigger, the waived floor rules `require-human-paths` and `require-human-components`, and a plan's blocking questions answered by a keeper Q&A record) are constants of `.claude/skills/msw-judged-land/preconditions.py`, whose plan check matches the footprint against the same protected globs, read from the config at the job base. Its `selftest.py` is the `session-skills-selftest` gate.
 - **Glossary PRs.** Proposing a glossary PR stays the documented `tool glossary propose` command of step 18; `msw-land --glossary` lands it.
 
 Every push, PR, issue and artifact the session makes as the runner goes through these scripts, or through the runner tools `mintswarm-runner tool ship`, `tool address` and `tool pr open`, with every artefact through `publish.sh` (step 5; `.mintswarm/dogfood/README.md`, "Ship", "Address" and "Artefacts and PRs"); plain `git push` and plain `gh` are never used for factory work.

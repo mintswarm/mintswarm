@@ -350,17 +350,20 @@ msw_server() {
     (cd "$MSW_ROOT" && bash "$MSW_DOGFOOD/runner-at-base.sh" --server --head "origin/$MSW_WORK_BRANCH" "$@")
 }
 
-# msw_land PR SHA ISSUE SLUG: lands the job's PR at SHA as the keeper with `mintswarm-server tool
-# land`, built at the work branch's tip and run from the main checkout, with --base origin/<work
-# branch> and the project setup file beside this directory's dogfood scripts. It passes the number
-# of each address and review binding line of the job's .mintswarm/job/address-bindings and
-# review-bindings, so the land operation resolves the bot threads those rounds answered. Its
-# output passes through. Once merged it records pr_merged at the merge's merged_at and, when the
+# msw_land PR SHA ISSUE SLUG [RECORD]: lands the job's PR at SHA as the keeper with
+# `mintswarm-server tool land`, built at the work branch's tip and run from the main checkout,
+# with --base origin/<work branch> and the project setup file beside this directory's dogfood
+# scripts; with RECORD, the landing decision record's artefact number, it passes `--judged
+# RECORD`, so the keeper approves and lands in the maintainer's place under the judged landing
+# policy at that base. It passes the number of each address and review binding line of the job's
+# .mintswarm/job/address-bindings and review-bindings, so the land operation resolves the bot
+# threads those rounds answered. Its output passes through. Once merged it records pr_merged at the merge's merged_at and, when the
 # subcommand prints `closes: #ISSUE`, the item root; each failure sets MSW_FACT_FAILED. Returns
 # the subcommand's exit code.
 msw_land() {
-    local pr="$1" sha="$2" issue="$3" slug="$4" job kind line number out status=0 merged_at nanos fact
+    local pr="$1" sha="$2" issue="$3" slug="$4" record="${5:-}" job kind line number out status=0 merged_at nanos fact
     local -a artefacts=()
+    [ -z "$record" ] || artefacts+=(--judged "$record")
     job="$(msw_job_dir "$issue" "$slug")"
     for kind in address review; do
         [ -f "$job/$kind-bindings" ] || continue
