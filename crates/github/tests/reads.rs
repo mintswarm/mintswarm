@@ -621,10 +621,14 @@ async fn an_issue_reads_its_close_reason() {
         .await
         .unwrap();
     assert_eq!(read.issue.state_reason, None);
-    assert!(!read.issue.closed_as_not_planned());
+    assert!(!read.issue.closed_without_completion());
 
     issue["state"] = "closed".into();
-    for (reason, not_planned) in [("not_planned", true), ("completed", false)] {
+    for (reason, not_done) in [
+        ("not_planned", true),
+        ("duplicate", true),
+        ("completed", false),
+    ] {
         issue["state_reason"] = reason.into();
         responder.reply(200, issue.to_string());
         responder.reply(200, "[]");
@@ -633,7 +637,7 @@ async fn an_issue_reads_its_close_reason() {
             .await
             .unwrap();
         assert_eq!(read.issue.state_reason.as_deref(), Some(reason));
-        assert_eq!(read.issue.closed_as_not_planned(), not_planned, "{reason}");
+        assert_eq!(read.issue.closed_without_completion(), not_done, "{reason}");
     }
 }
 

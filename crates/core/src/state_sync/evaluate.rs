@@ -1,7 +1,8 @@
 //! One evaluation of one issue from fresh reads, design §7 steps 1–6, with its blocker note.
 //!
-//! 1. Read the issue; an untrusted one, or one closed as not planned, is skipped, with no value
-//!    or status written.
+//! 1. Read the issue; an untrusted one is skipped. A closed issue is evaluated only on its own
+//!    close or reopen, and then only when it is not closed as not planned or as a duplicate;
+//!    otherwise it is skipped, with no value or status written.
 //! 2. For an open issue, read its blockers; unlisted ones count as open (B17).
 //! 3. Read the `msw-state` value; an unset field is `none`, and an unconfigured value is logged
 //!    and not written.
@@ -26,6 +27,9 @@ use serde_json::{Value, json};
 
 use super::report::{self, Report};
 use super::rule::{BlockerChangeKind, Cause, Facts, decide, open_blockers};
+
+/// The detail of a skip of a closed issue outside its own close or reopen.
+pub const CLOSED: &str = "the issue is closed";
 
 /// What the evaluators on the queue need of the repository's config.
 #[derive(Clone, Debug)]
@@ -77,8 +81,9 @@ pub enum Outcome {
     Written,
     /// It completed with nothing to write or post.
     Unchanged,
-    /// The issue is not evaluated: it is untrusted, closed as not planned, or holds an
-    /// unconfigured value. Nothing was written.
+    /// The issue is not evaluated: it is untrusted, closed outside its own close or reopen,
+    /// closed as not planned or as a duplicate, or holds an unconfigured value. Nothing was
+    /// written.
     Skipped,
     /// The value moved between its reads twice, so nothing was written.
     Deferred,
@@ -267,17 +272,22 @@ pub(crate) async fn repair_status<T: Statuses>(
 }
 
 /// Evaluates `issue` for `cause` from fresh reads, writing only what differs.
+///
+/// `own_close` says whether the evaluation carries the issue's own close or reopen, the one
+/// evaluation that may write to a closed issue.
 pub async fn evaluate<T>(
     tracker: &T,
     settings: &Settings,
     issue: IssueNumber,
     cause: &Cause,
+    own_close: bool,
 ) -> Evaluation
 where
     T: Issues + Links + Fields + Statuses + Comments,
 {
     let mut line = Line::default();
-    let (outcome, detail) = match run(tracker, settings, &issue, cause, &mut line).await {
+    let (outcome, detail) = match run(tracker, settings, &issue, cause, own_close, &mut line).await
+    {
         Ok(Some(detail)) => (Outcome::Deferred, Some(detail)),
         Ok(None) if line.wrote.is_empty() && !line.reported => (Outcome::Unchanged, None),
         Ok(None) => (Outcome::Written, None),
@@ -293,6 +303,7 @@ async fn run<T>(
     settings: &Settings,
     issue: &IssueNumber,
     cause: &Cause,
+    own_close: bool,
     line: &mut Line,
 ) -> Result<Option<String>, Stop>
 where
@@ -309,12 +320,15 @@ where
         if !settings.trust.trusts(&read.issue) {
             return Err(Stop::Skipped("the issue is not trusted".to_owned()));
         }
-        if read.issue.closed_as_not_planned() {
+        let closed = !read.issue.state.eq_ignore_ascii_case("open");
+        if closed && !own_close {
+            return Err(Stop::Skipped(CLOSED.to_owned()));
+        }
+        if read.issue.closed_without_completion() {
             return Err(Stop::Skipped(
-                "the issue is closed as not planned".to_owned(),
+                "the issue is closed as not planned or a duplicate".to_owned(),
             ));
         }
-        let closed = !read.issue.state.eq_ignore_ascii_case("open");
 
         // Step 2.
         let listed: Vec<Dependency> = if closed {

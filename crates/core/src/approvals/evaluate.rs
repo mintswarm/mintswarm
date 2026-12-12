@@ -63,6 +63,7 @@ use super::trigger::{ApprovalCause, Sender};
 use super::write::{self, Checked, Decided, Effects, target_of};
 use crate::blob::BlobStore;
 use crate::state_sync::Settings;
+use crate::state_sync::evaluate::CLOSED;
 use crate::tracker::ReadFailure;
 
 /// The set-back reason when no one judged who set `plan approved`.
@@ -91,7 +92,8 @@ const COMMAND_FIRST: &str =
 ///   `null`, and `approval_matches`, `true` with an event, else `null`; opening the wait and a
 ///   set-back log no event; lines logged before the generated names keep `approved` or `reject`
 ///   as written;
-/// - `outcome`: `judged`; `deferred` when the value left the window before its write, logged
+/// - `outcome`: `judged`; `skipped` when the issue is closed, with nothing read past the issue
+///   and nothing written; `deferred` when the value left the window before its write, logged
 ///   and not tried again; or `failed`, when a read or write failed or a step could not be done,
 ///   such as an opening with no owner to assign; with a `detail` on a deferral or failure, and
 ///   on a pass that stopped at a check-12 refusal;
@@ -311,6 +313,11 @@ where
         .read_issue(issue.clone(), None)
         .await
         .map_err(|error| format!("issue read: {error}"))?;
+    if !read.issue.state.eq_ignore_ascii_case("open") {
+        line["outcome"] = "skipped".into();
+        line["detail"] = CLOSED.into();
+        return Ok(());
+    }
     let (first, _) = write::approvals_value(
         tracker
             .read_field(issue.clone(), &settings.state.field_ref())

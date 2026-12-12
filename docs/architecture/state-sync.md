@@ -31,7 +31,7 @@ Pull requests, comments and the `plan approved` label are reduced for approvals 
 
 One evaluation reads the issue, its blockers and its value afresh, skips an issue whose author or labels are not trusted (`tracker.ingest`) or whose value is not configured, and applies the rule; the first row that matches wins. A blocker the listing does not return counts as open.
 
-An issue closed as not planned (GitHub's `state_reason` `not_planned`) is skipped too: the evaluation writes neither its value nor its status, so its state and close reason stay as they are. Every other closed issue, closed as completed, for another reason or with none, is closed to the rule.
+A closed issue is done, and the plane leaves it alone outside its own close. Only the evaluation that carries the issue's close (its fan-out mark) writes to it, and only when it is closed as completed or with no reason: it goes through the rule, which sets `done`, and its status is set once. Closed as not planned or as a duplicate (GitHub's `state_reason` `not_planned` or `duplicate`), even that evaluation writes nothing, so its state and close reason stay as they are. Every other evaluation of a closed issue, the sweep's and every other triggered cause, is skipped with the detail `the issue is closed` and writes no value and no status; the approvals evaluation on the same job skips every closed issue too ([approvals.md](approvals.md)). A reopened issue is open again and goes through the rule. The fan-out on a close is unchanged: it writes only to the issues the closed issue blocked.
 
 1. Closed and not `done`: `done`.
 2. Closed: unchanged.
@@ -52,7 +52,7 @@ A sweep reconciles what deliveries missed. Each project has one `sweep` job, pla
 
 A mark is cleared once its sweep is planned, and the marks left are tried again every 30 seconds; the mark of a project without an evaluator is cleared with no sweep. Marks and relayed deliveries are held in memory only, so a stop drops them; the next start's sweep covers them.
 
-The sweep lists the trusted issues. With no checkpoint, the first sweep is a full pass over every trusted issue, open or closed, which writes `done` on each closed issue not already `done`, except those closed as not planned. With one, it lists the open trusted issues and every trusted issue updated since the checkpoint. It plans an evaluation of each, with the approvals cause beside the sweep's, and an evaluation of each open pull request whose head branch names an issue, with the pull request cause, and once every one of them has finished a `sweep_commit` job stores the new checkpoint in `mintswarm.state_sync_checkpoint`.
+The sweep lists the trusted issues. With no checkpoint, the first sweep is a full pass over every trusted issue, open or closed, which writes nothing to a closed issue. With one, it lists the open trusted issues and every trusted issue updated since the checkpoint. It plans an evaluation of each, with the approvals cause beside the sweep's, and an evaluation of each open pull request whose head branch names an issue, with the pull request cause, and once every one of them has finished a `sweep_commit` job stores the new checkpoint in `mintswarm.state_sync_checkpoint`.
 
 Sweep evaluations run at priority -1, below every other plane job, so the plane's other work takes each freed executor slot ahead of a sweep's backlog. A triggered hand-off that merges into a sweep-planned evaluation, or a sweep-planned `reconcile`, raises it to priority 0 in the same transaction.
 
