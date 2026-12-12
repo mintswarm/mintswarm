@@ -4,6 +4,7 @@
 // through the injected host, and the plane and the runner only through the listener's lines: the
 // project facts come from its `facts` line, and the runner's state from its `runner` line.
 import type {
+  AttentionItem,
   Child,
   Entry,
   Host,
@@ -21,14 +22,17 @@ import {
   handleEvent,
   handleMark,
   isOn,
+  markItem,
   planeOf,
   readEntry,
   readPlane,
   setSetting,
   staleEntries,
+  unmarkItem,
   type LineState,
   type Setting,
 } from "./entry";
+import { statusLine } from "./attention";
 import { TOAST_PREFIX, batchText } from "./render";
 
 /** The oldest Claude Code the module was checked against: `$.process.open` and command origins. */
@@ -95,6 +99,13 @@ export interface Report {
   /** Why prompt delivery waits for the next session start, when a submission threw. */
   readonly suspended?: string;
 }
+
+/**
+ * What a change to the attention list did: refused, with the message to answer, or made, with
+ * whether the URL was listed before and how many items wait now.
+ */
+export type AttentionChange =
+  { readonly refused: string } | { readonly listed: boolean; readonly count: number };
 
 /** The delay before retry `attempt`: 1, 2, 4 seconds and so on, up to 30, with a quarter jitter. */
 export function backoffMs(attempt: number, random: number): number {
@@ -329,15 +340,104 @@ export class Supervisor {
     return undefined;
   }
 
+  /** Whether the session's stored entry has been read, so `items()` holds the stored list. */
+  get isLoaded(): boolean {
+    return this.loaded;
+  }
+
   /**
-   * Runs the start again after the stored entry could not be read; true once it was read.
+   * Draws the attention pane again and sets the status line to the count of items waiting, or
+   * clears it when none waits; a refused redraw or status is recorded in `lastError`.
+   */
+  redraw(): void {
+    let drawn: Promise<void>;
+    try {
+      drawn = this.host.redraw();
+    } catch (error) {
+      drawn = Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+    drawn.catch((error: unknown) => {
+      this.record(`the attention pane could not be drawn again: ${messageOf(error)}`);
+    });
+    this.showStatus(statusLine(this.items().length));
+  }
+
+  /** Sets the plugin's status line, its only one; a refusal is recorded in `lastError`. */
+  private showStatus(text: string | undefined): void {
+    try {
+      this.host.status(text);
+    } catch (error) {
+      this.record(`the status line could not be set: ${messageOf(error)}`);
+    }
+  }
+
+  /** The session's attention list, newest last. */
+  items(): readonly AttentionItem[] {
+    return this.entry.attention ?? [];
+  }
+
+  /** Adds `url` to the attention list, or replaces its item when it is listed. */
+  async mark(url: string, why: string): Promise<AttentionChange> {
+    return this.changeAttention(
+      `${url} was not added`,
+      (entry, now) => markItem(entry, { url, why, at: now }, now),
+      url,
+    );
+  }
+
+  /** Removes `url` from the attention list; a URL not listed changes nothing and stores nothing. */
+  async unmark(url: string): Promise<AttentionChange> {
+    return this.changeAttention(
+      `${url} was not removed`,
+      (entry, now) => unmarkItem(entry, url, now),
+      url,
+    );
+  }
+
+  /**
+   * One change to the attention list. It waits for the `session.start` work, and when the stored
+   * entry was never read it runs the start again; if the entry still cannot be read, the change
+   * is refused and recorded, as a setting change is. Otherwise the entry is stored, in order
+   * behind earlier writes, and the pane is drawn again.
+   */
+  private async changeAttention(
+    refusal: string,
+    change: (entry: Entry, now: number) => Entry,
+    url: string,
+  ): Promise<AttentionChange> {
+    await this.starting;
+    if (!this.loaded && !(await this.retryStart())) {
+      const message = `the session's stored entry cannot be read, so ${refusal}: ${this.entry.lastError ?? "unknown failure"}`;
+      this.record(message);
+      return { refused: `mintswarm: ${message}` };
+    }
+    const listed = this.items().some((item) => item.url === url);
+    const next = change(this.entry, this.host.now());
+    if (next.attention === this.entry.attention) {
+      return { listed, count: this.items().length };
+    }
+    this.entry = next;
+    this.line = { ...this.line, entry: this.entry };
+    this.persist();
+    await this.writes;
+    this.redraw();
+    return { listed, count: this.items().length };
+  }
+
+  /**
+   * Runs the start again after the stored entry could not be read; true once it was read. A run
+   * that reads it draws the pane again, which showed the list as not read yet.
    * Changes that come while a run is going wait for that run rather than starting another.
    */
   private async retryStart(): Promise<boolean> {
     this.retrying ??= this.run().finally(() => {
       this.retrying = undefined;
     });
+    const wasLoaded = this.loaded;
     await this.retrying;
+    if (!wasLoaded && this.loaded) {
+      this.redraw();
+    }
     return this.loaded;
   }
 
@@ -352,6 +452,7 @@ export class Supervisor {
     this.gone = true;
     this.stopListener();
     this.status = "off";
+    this.showStatus(undefined);
   }
 
   /**

@@ -16,6 +16,8 @@ Posts PACKAGE_FILE on the PR (Session procedure, step 4: the modes and the full 
 
 **Facts:** last, it records the package as the landing's `decision_requested` (`tool fact request --kind landing_approval --stage landing --stage review --stage address`, the package comment's URL and GitHub's `created_at`). Every fact call runs; when one fails, the script prints `fact not recorded: …` and, after its last tracker write, refuses `fact-not-recorded`: the tracker writes stand, and only the fact is missing.
 
+**Attention list:** once the script has assigned the code owners, call `mcp__mintswarm-session__attention_add` with the PR's full URL and `PR approval` (Session procedure, step 21, in `.mintswarm/dogfood/github/README.md`).
+
 **Refusals:** `pr-not-found`, `no-job-dir`, `fact-not-recorded`. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
 
 Run it from the root of the checkout or worktree the session runs in: the skill uses that copy of its script, and the script resolves its helpers and the dogfood scripts from its own location. A failed or interrupted run is resumed by invoking the skill again.
