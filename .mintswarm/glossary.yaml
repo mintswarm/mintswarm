@@ -1308,3 +1308,31 @@ terms:
     kind: "project"
     see: ["check run", "keeper", "required check"]
     refs: ["docs/architecture/project-trackers.md#actions"]
+
+  - term: "built-in"
+    aliases: ["built-in action"]
+    definition: >-
+      An action whose behaviour is fixed in the control plane's code, from a closed catalogue
+      with fixed signatures, which a pipeline calls by name and the tool command of the same
+      name runs from the command line.
+    kind: "project"
+    see: ["call site"]
+    refs: ["docs/architecture/pipelines.md#built-in-actions", "crates/domain/src/pipeline/builtins.rs"]
+
+  - term: "approval knob"
+    definition: >-
+      A named entry under approval in the factory settings that holds exactly an approval mode
+      and a confidence threshold, which built-in call sites read through
+      $setting.approval.<knob> and the keeper's judged landing reads as approval.landing.
+    kind: "project"
+    see: ["approval mode", "factory settings"]
+    refs: ["docs/architecture/pipelines.md#load-time-parameters"]
+
+  - term: "protected path"
+    definition: >-
+      A path matched by a glob in pipeline.landing.protected_paths of the base config: a file
+      that the judged approval paths run or trust, so a change to it always goes to a person,
+      whatever the floor, the triggers and the confidence say.
+    kind: "project"
+    see: ["judged", "keeper"]
+    refs: [".mintswarm/config.yaml"]
