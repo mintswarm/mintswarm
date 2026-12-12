@@ -29,11 +29,13 @@
 //! that resolves to none, and records each pipeline's [`LoadReport`]: the safeguards it leaves
 //! out, its `dangerously-auto` call sites and its states by call path.
 //!
-//! [`compile`] runs the standard load and builds the [`CompiledProgram`] from the IR: one entry
-//! per call path with each occurrence's site, routing, guards, state, action instance and
-//! resolved `check_verdict` arguments, each call list's sites and counters, the namespace's
-//! actions, agents and custom kinds, each pipeline's trigger and state, and its load report. Its
-//! canonical bytes and their sha256 are what the pin, the check tool and the engine share.
+//! [`compile`] runs the standard load and builds the [`CompiledProgram`] from the IR. It holds:
+//! one entry per call path, with each occurrence's site, routing, action instance and resolved
+//! `check_verdict` arguments, and its guards and state once per call list it runs in
+//! ([`ProgramPlace`]); each call list's sites and counters, keyed by its path and the sequence
+//! call site that expands it ([`ProgramFrameKey`]); the namespace's actions, agents and custom
+//! kinds; each pipeline's trigger and state; and each pipeline's load report. Its canonical bytes
+//! and their sha256 are what the pin, the check tool and the engine share.
 
 mod assignment;
 mod driver;
@@ -66,8 +68,8 @@ pub use driver::{
 pub use expand::{CallTable, ExpandedCall};
 pub use graph::cycles;
 pub use program::{
-    CompiledProgram, ProgramCall, ProgramEntry, ProgramFrame, ProgramGuard, ProgramPipeline,
-    ProgramVerdict,
+    CompiledProgram, ProgramCall, ProgramEntry, ProgramFrame, ProgramFrameKey, ProgramGuard,
+    ProgramPipeline, ProgramPlace, ProgramVerdict,
 };
 pub use report::{AutoCall, LeftOut, LoadReport, Safeguard, StatedCall};
 pub use routing::{Route, RouteSource, RoutedCall, Routing, RoutingTable};
