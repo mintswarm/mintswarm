@@ -208,7 +208,7 @@ impl<T> LandTracker for T where
 }
 
 /// The fields of a pull request that must not change between the checks and the merge.
-fn snapshot(pull: &PullDetail) -> Vec<(&'static str, String)> {
+pub(super) fn snapshot(pull: &PullDetail) -> Vec<(&'static str, String)> {
     let mut labels = pull.labels.clone();
     labels.sort();
     vec![
@@ -236,7 +236,7 @@ pub fn closes(body: &str, issue: &IssueNumber) -> bool {
 
 /// The pull request, read again while GitHub has not worked out whether an open one is
 /// mergeable, up to [`MERGEABLE_RETRIES`] times, `delay` apart.
-async fn settled<T: Reviews>(
+pub(super) async fn settled<T: Reviews>(
     tracker: &T,
     pr: &PrNumber,
     delay: Duration,
@@ -506,7 +506,7 @@ async fn recheck<T: LandTracker>(
     Ok(reasons)
 }
 
-/// The squash merge and its read-back.
+/// The squash merge and its read-back, as [`land`] maps them onto its [`Outcome`].
 async fn merge<T, M>(
     tracker: &T,
     tokens: &M,
@@ -517,42 +517,76 @@ where
     T: LandTracker,
     M: MergeTokens<T>,
 {
-    let token = tokens.merge_token().await.map_err(LandError::Tracker)?;
-    let title = format!("{title} (#{})", request.pr.0);
     let refused = |reason, detail: String| Outcome::Refused(vec![Refusal { reason, detail }]);
-    match tracker
-        .merge(&token, request.pr.clone(), request.sha.clone(), title)
-        .await
-    {
-        Ok(MergeOutcome::Merged(_)) => {}
-        Ok(MergeOutcome::HeadMoved) => {
-            return Ok(refused(
+    Ok(
+        match squash(tracker, tokens, &request.pr, request.sha, title).await? {
+            Squashed::Merged(merged) => Outcome::Merged(merged),
+            Squashed::HeadMoved => refused(
                 Reason::HeadNotApproved,
                 format!(
                     "GitHub refused the merge: the head is no longer {}; nothing was merged",
                     request.sha.0
                 ),
-            ));
-        }
-        Ok(MergeOutcome::NotMergeable) => {
-            return Ok(refused(
+            ),
+            Squashed::NotMergeable => refused(
                 Reason::NotMergeable,
                 "GitHub refused the merge (the keeper may be off the bypass list); nothing was \
                  merged"
                     .to_owned(),
-            ));
-        }
+            ),
+        },
+    )
+}
+
+/// What the squash merge of [`squash`] came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Squashed {
+    /// The pull request was merged, as it reads back.
+    Merged(Box<PullDetail>),
+    /// GitHub refused the merge: the head is no longer the sha; nothing was merged.
+    HeadMoved,
+    /// GitHub refused the merge as not mergeable; nothing was merged.
+    NotMergeable,
+}
+
+/// The squash merge of `pr` pinned to `sha` and titled `TITLE (#PR)`, with one token from
+/// `tokens`, dropped when this returns, and its read-back: a merge that answered, or failed in
+/// a way that may have landed, counts only when the pull request then reads merged.
+///
+/// # Errors
+///
+/// [`LandError::Tracker`] when the token or the read-back fails, [`LandError::Merge`] when the
+/// merge fails and cannot have landed, and [`LandError::NotMerged`] when the pull request does
+/// not read merged.
+pub(super) async fn squash<T, M>(
+    tracker: &T,
+    tokens: &M,
+    pr: &PrNumber,
+    sha: &RevId,
+    title: &str,
+) -> Result<Squashed, LandError<T::Error>>
+where
+    T: Merges + Reviews,
+    M: MergeTokens<T>,
+{
+    let token = tokens.merge_token().await.map_err(LandError::Tracker)?;
+    let title = format!("{title} (#{})", pr.0);
+    match tracker.merge(&token, pr.clone(), sha.clone(), title).await {
+        Ok(MergeOutcome::Merged(_)) => {}
+        Ok(MergeOutcome::HeadMoved) => return Ok(Squashed::HeadMoved),
+        Ok(MergeOutcome::NotMergeable) => return Ok(Squashed::NotMergeable),
         Err(error) if T::may_have_landed(&error) => {}
         Err(error) => return Err(LandError::Merge(error)),
     }
+    drop(token);
     let merged = tracker
-        .read_pull(request.pr.clone())
+        .read_pull(pr.clone())
         .await
         .map_err(LandError::Tracker)?;
     if !merged.merged {
-        return Err(LandError::NotMerged { pr: request.pr.0 });
+        return Err(LandError::NotMerged { pr: pr.0 });
     }
-    Ok(Outcome::Merged(Box::new(merged)))
+    Ok(Squashed::Merged(Box::new(merged)))
 }
 
 /// The GitHub tracker [`land`] runs on as the keeper, with the logins its guards name.
