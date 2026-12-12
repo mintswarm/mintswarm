@@ -1,12 +1,15 @@
 //! `mintswarm-server check-run`: sets the keeper's check run of a name on a pull request's
-//! current head to a state, with the state's fixed title, a summary from a UTF-8 file, and
+//! head, or on a given commit of it, to a state, with a given title decoded, trimmed and put on
+//! one line or a fixed title per state without one, a summary from a UTF-8 file, and
 //! optionally a text from a UTF-8 file, an external id, a details URL and annotations from a
 //! JSON file, as the keeper, with a token minted in process, and prints nothing. A run that
-//! already holds the name, head, state and content, and whose annotation count covers the
-//! annotations, is left as it is. The marker guard refuses a summary, a text, or an annotation
-//! title or message holding a `<!-- mintswarm:` line, and a summary or text longer than GitHub
-//! takes, an annotation with no valid span of lines and an annotations file that is not a JSON
-//! list of annotations are refused, all before any request. The keeper's App config
+//! already holds the name, commit, state and content, and whose annotation count covers the
+//! annotations, is left as it is. The marker guard refuses a title, a summary, a text, or an
+//! annotation title or message holding a `<!-- mintswarm:` line, and a blank title, a title,
+//! summary or text longer than GitHub takes, a commit that is not a full commit id, an
+//! annotation with no valid span of lines and an annotations file that is not a JSON list of
+//! annotations are refused, all before any request. A commit that is not the head, or one the
+//! head descends from that the base branch does not contain, fails. The keeper's App config
 //! is refused when it is missing, has no usable slug, or is the bee's, and an inherited
 //! `MSW_TOKEN` is never read.
 
@@ -14,10 +17,9 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use mintswarm_core::keeper::pr::state_title;
 use mintswarm_core::keeper_client::{KeeperClient, KeeperError};
 use mintswarm_core::mint::MintSource;
-use mintswarm_domain::ids::PrNumber;
+use mintswarm_domain::ids::{PrNumber, RevId};
 use mintswarm_github::{Annotation, CheckRunContent, CheckRunState, KeyStoreEnv, KeyStoreError};
 
 use crate::token::{error_line, split_repo};
@@ -38,6 +40,10 @@ pub struct Request {
     pub name: String,
     /// The state to set.
     pub state: CheckRunState,
+    /// The commit to set the run on, a full commit id of the pull request; its head if none.
+    pub sha: Option<String>,
+    /// The run's title, before it is decoded; the state's fixed title if none.
+    pub title: Option<String>,
     /// The file holding the summary, UTF-8.
     pub summary_file: PathBuf,
     /// The file holding the run's text, UTF-8, if any.
@@ -86,7 +92,8 @@ impl CheckRunCommandError {
 /// `lookup` reading the environment and `key_env` the key store's environment. Gives 0 when
 /// done, printing nothing; otherwise one `mintswarm-server check-run: ` line on `stderr`, and
 /// [`REFUSED`] for a bad argument, an unusable summary, text or annotations file or a refusal
-/// before GitHub is reached, the marker guard's among them, and [`FAILED`] for anything else.
+/// before GitHub is reached, the marker guard's and a blank title among them, and [`FAILED`]
+/// for anything else, a commit that is not a commit of the pull request among them.
 pub async fn run(
     request: &Request,
     source: &MintSource,
@@ -114,13 +121,21 @@ async fn set(
         .ok_or_else(|| CheckRunCommandError::Repo(request.repo.clone()))?;
     let content = content(request)?;
     let keeper = KeeperClient::new(owner, repo, source, lookup, key_env)?;
+    let commit = request.sha.clone().map(RevId);
     keeper
-        .set_check_run(PrNumber(request.pr), &request.name, request.state, &content)
+        .set_check_run(
+            PrNumber(request.pr),
+            &request.name,
+            request.state,
+            commit.as_ref(),
+            request.title.as_deref(),
+            &content,
+        )
         .await?;
     Ok(())
 }
 
-/// The content `request` asks for, its title the state's: the files read, refused when one
+/// The content `request` asks for, its title left empty for the write to fill: the files read, refused when one
 /// cannot be read, is not UTF-8, or for the annotations does not parse as a list of them.
 fn content(request: &Request) -> Result<CheckRunContent, CheckRunCommandError> {
     let summary = read_text("summary", &request.summary_file)?;
@@ -145,7 +160,7 @@ fn content(request: &Request) -> Result<CheckRunContent, CheckRunCommandError> {
         external_id: request.external_id.clone(),
         details_url: request.details_url.clone(),
         annotations,
-        ..CheckRunContent::new(state_title(request.state), summary)
+        ..CheckRunContent::new(String::new(), summary)
     })
 }
 

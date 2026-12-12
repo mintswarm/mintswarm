@@ -16,6 +16,9 @@
 //!   too; templates write `{{ x if c else "" }}`. Under `Fail` it prints empty text;
 //! - faults are classed by the innermost engine error and never quote the data.
 //!
+//! [`decode`] undoes the escaping table in one pass, for a caller that sends rendered text
+//! somewhere that takes it decoded.
+//!
 //! Includes, imports and `extends` resolve inside the set: a name starting with `@` is a full
 //! reference; any other name is the path inside its pack for a pack file (or an override of
 //! one), and the local reference for a project file.
@@ -34,6 +37,7 @@ use mintswarm_domain::data_kinds::{IndexedText, TextsData};
 
 pub use fault::{FaultClass, LoadFault, LoadFaultKind, PathFault, RenderFault};
 pub use path::ValuePath;
+pub use value::decode;
 
 /// What a missing value does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -1,14 +1,17 @@
 //! The keeper's pull request operations, as [`KeeperClient`] methods: a PR snapshot for the CLA
 //! check, a label added with the re-add rule or removed, a check run set on the pull request's
-//! head, a comment posted keyed or unkeyed, with the marker guard on external text, the pull
+//! head or on a given commit of it, a comment posted keyed or unkeyed, with the marker guard on external text, the pull
 //! request closed or reopened, and its workflow runs that wait for approval on a head approved.
 //!
 //! [`KeeperClient::pr_snapshot`] composes five reads under one token for their read
 //! permissions. [`KeeperClient::add_label`] adds a label the item does not carry, leaves one the
 //! keeper's bot added last, and removes and adds again one another sender added last, so its
 //! `labeled` event is the keeper's. [`KeeperClient::remove_label`] writes nothing when the label
-//! is absent. [`KeeperClient::set_check_run`] writes nothing when the run already holds the
-//! name, head, state and content, and its annotation count covers the content's annotations. [`KeeperClient::post_pr_comment`] edits the keeper's comment
+//! is absent. [`KeeperClient::set_check_run`] posts on the head, or on a given commit that is
+//! the head or one the head descends from and the base branch does not contain, with a given
+//! title decoded, trimmed and put on one line or the state's fixed title, and writes nothing
+//! when the run already holds the name, commit, state and content, and its annotation count
+//! covers the content's annotations. [`KeeperClient::post_pr_comment`] edits the keeper's comment
 //! carrying the key's marker in place, writing nothing on an equal body, or posts one.
 //! [`KeeperClient::close_pr`] and [`KeeperClient::reopen_pr`] set the pull request's state, a
 //! reopen GitHub refuses coming back as [`ReopenOutcome::Refused`].
@@ -16,20 +19,24 @@
 //! approval, in listed order, and reads no pull request.
 //!
 //! [`marker_guard`] refuses a text holding a line opening `<!-- mintswarm:` other than the
-//! operation's own marker. It applies to external comment text and to a check run's summary,
-//! text and every annotation's title and message.
+//! operation's own marker. It applies to external comment text and to a check run's title,
+//! each line of it before the breaks become spaces, summary, text and every annotation's title
+//! and message.
 
 use std::num::NonZeroU64;
 
 use mintswarm_domain::cla::{LabelEvent, LabelEventKind, PrSnapshot};
 use mintswarm_domain::data_kinds::{CommentRefData, WorkflowRun, WorkflowRunsData};
+use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
-use mintswarm_domain::tracker::{Comment, Login};
+use mintswarm_domain::tracker::{Comment, Login, PullDetail};
 use mintswarm_github::{
-    CheckRunContent, CheckRunState, CheckRunWrite, CheckRunWrites, EditHistoryReads,
-    LabelEventReads, LabelWrites, Permissions, PullCommitReads, PullRequestReads, PullStateWrites,
-    ReopenOutcome, WaitingRun, WorkflowRuns, normalised_body,
+    CheckRunContent, CheckRunState, CheckRunWrite, CheckRunWrites, CompareStatus, Comparison,
+    EditHistoryReads, LabelEventReads, LabelWrites, Permissions, PullCommitReads, PullRequestReads,
+    PullStateWrites, ReadError, ReopenOutcome, Token, WaitingRun, WorkflowRuns, is_commit_id,
+    normalised_body,
 };
+use mintswarm_rules::template::decode;
 
 use crate::keeper_client::{KeeperClient, KeeperError};
 use crate::tracker::github::GitHubTrackerError;
@@ -96,6 +103,27 @@ pub fn state_title(state: CheckRunState) -> &'static str {
         CheckRunState::Neutral => "Neutral",
         CheckRunState::Skipped => "Skipped",
     }
+}
+
+/// The title a check run in `state` is sent with: `title` decoded from the escaping table's
+/// entities in one pass, trimmed, and put on one line, each CRLF, LF or bare CR a space; with
+/// no `title`, [`state_title`]. A title blank once decoded and trimmed is
+/// [`KeeperError::BlankTitle`], and the [`marker_guard`], with no own marker, runs on each line
+/// of the decoded, trimmed title and on the title as sent.
+pub fn check_title(title: Option<&str>, state: CheckRunState) -> Result<String, KeeperError> {
+    let Some(title) = title else {
+        return Ok(state_title(state).to_owned());
+    };
+    let decoded = decode(title);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        return Err(KeeperError::BlankTitle);
+    }
+    let lines = trimmed.replace("\r\n", "\n").replace('\r', "\n");
+    marker_guard(&lines, None)?;
+    let sent = lines.replace('\n', " ");
+    marker_guard(&sent, None)?;
+    Ok(sent)
 }
 
 /// Whether the newest `labeled` event for `label` (names compared without regard to case) was
@@ -260,30 +288,60 @@ impl KeeperClient {
         Ok(LabelChange::Removed)
     }
 
-    /// Sets the keeper's check run `name` on pull request `pr`'s current head to `state` with
-    /// `content`, its title as given; a run that already holds them and whose annotation count
-    /// covers the content's annotations is left as it is.
+    /// Sets the keeper's check run `name` on pull request `pr` to `state` with `content`, on
+    /// `commit` or, with none, on the pull request's current head; a run that already holds
+    /// them and whose annotation count covers the content's annotations is left as it is. The
+    /// run's title is [`check_title`] of `title` and `state`, and `content`'s own title is not
+    /// sent.
     ///
-    /// The marker guard, with no own marker, over the summary, the text and every annotation's
-    /// title and message, and [`CheckRunContent::check`] run before any token is minted or the
-    /// pull request read: any refusal is before any request. The head comes from GitHub's own
-    /// read of the pull request.
+    /// A given `commit` must be a commit of the pull request: its head, or a commit the head
+    /// descends from (`compare/{commit}...{head}` is `ahead` or `identical`) that its base
+    /// branch does not contain (`compare/{base}...{commit}` is ahead by at least one). Any
+    /// other commit, one GitHub does not know among them, is [`KeeperError::NotPrCommit`]. The
+    /// head is taken without the two reads, and a write with a commit mints its token with
+    /// `contents` read as well.
+    ///
+    /// The marker guard, with no own marker, over the title, the summary, the text and every
+    /// annotation's title and message, [`CheckRunContent::check`], and a `commit` that is not
+    /// a full commit id run before any token is minted or the pull request read: any refusal
+    /// is before any request. The head and base come from GitHub's own read of the pull
+    /// request.
     pub async fn set_check_run(
         &self,
         pr: PrNumber,
         name: &str,
         state: CheckRunState,
+        commit: Option<&RevId>,
+        title: Option<&str>,
         content: &CheckRunContent,
     ) -> Result<CheckRunWrite, KeeperError> {
         guard_check_run(content)?;
+        let content = CheckRunContent {
+            title: check_title(title, state)?,
+            ..content.clone()
+        };
         content.check().map_err(KeeperError::CheckRun)?;
-        let permissions = CheckRunWrites::permissions().and(Permissions::read(["pull_requests"]));
+        if commit.is_some_and(|commit| !is_commit_id(&commit.0)) {
+            return Err(RepoReadError::InvalidRev.into());
+        }
+        let mut permissions =
+            CheckRunWrites::permissions().and(Permissions::read(["pull_requests"]));
+        if commit.is_some() {
+            permissions = permissions.and(Permissions::read(["contents"]));
+        }
         let token = self.token(&permissions).await?;
         let pull = self
             .reads
             .read_pull(&token, PrNumber(pr.0))
             .await
             .map_err(KeeperError::PullRead)?;
+        let on = match commit {
+            Some(commit) if *commit != pull.head => {
+                self.pr_commit(&token, pr, &pull, commit).await?;
+                commit
+            }
+            _ => &pull.head,
+        };
         let runs = CheckRunWrites::new(
             &self.api_base,
             &self.owner,
@@ -292,9 +350,40 @@ impl KeeperClient {
             std::sync::Arc::clone(&self.limiter),
         )?
         .with_retry(self.retry);
-        runs.set(&token, name, &pull.head, state, content)
+        runs.set(&token, name, on, state, &content)
             .await
             .map_err(KeeperError::CheckRun)
+    }
+
+    /// Refuses `commit` as [`KeeperError::NotPrCommit`] unless `pull`'s head descends from it
+    /// and `pull`'s base branch does not contain it, read with two comparisons; a comparison
+    /// GitHub does not find is the same refusal, and any other failed read
+    /// [`KeeperError::PullRead`].
+    async fn pr_commit(
+        &self,
+        token: &Token,
+        pr: PrNumber,
+        pull: &PullDetail,
+        commit: &RevId,
+    ) -> Result<(), KeeperError> {
+        let refused = || KeeperError::NotPrCommit {
+            rev: commit.clone(),
+            pr: PrNumber(pr.0),
+        };
+        let read = |result: Result<Comparison, ReadError>| match result {
+            Ok(comparison) => Ok(comparison),
+            Err(ReadError::NotFound { .. }) => Err(refused()),
+            Err(error) => Err(KeeperError::PullRead(error)),
+        };
+        let onto = read(self.reads.compare(token, &commit.0, &pull.head).await)?;
+        if !matches!(onto.status, CompareStatus::Ahead | CompareStatus::Identical) {
+            return Err(refused());
+        }
+        let off_base = read(self.reads.compare(token, &pull.base.0, commit).await)?;
+        if off_base.ahead_by == 0 {
+            return Err(refused());
+        }
+        Ok(())
     }
 
     /// Posts `text` as a comment on pull request (or issue) `pr` as the keeper.
@@ -431,9 +520,14 @@ mod tests {
 
     use mintswarm_domain::cla::{LabelEvent, LabelEventKind};
     use mintswarm_domain::tracker::Login;
-    use mintswarm_github::{Annotation, AnnotationLevel, CheckRunContent, WaitingRun};
+    use mintswarm_github::{
+        Annotation, AnnotationLevel, CheckRunContent, CheckRunState, WaitingRun,
+    };
 
-    use super::{added_last_by, guard_check_run, key_marker, marker_guard, workflow_run};
+    use super::{
+        added_last_by, check_title, guard_check_run, key_marker, marker_guard, state_title,
+        workflow_run,
+    };
     use crate::keeper_client::KeeperError;
 
     const BOT: &str = "acme-keeper[bot]";
@@ -541,6 +635,77 @@ mod tests {
             );
             assert!(error.before_request());
         }
+    }
+
+    #[test]
+    fn a_check_run_without_a_title_has_its_states_title() {
+        for state in [
+            CheckRunState::InProgress,
+            CheckRunState::Success,
+            CheckRunState::Failure,
+            CheckRunState::ActionRequired,
+            CheckRunState::Neutral,
+            CheckRunState::Skipped,
+        ] {
+            assert_eq!(check_title(None, state).unwrap(), state_title(state));
+        }
+    }
+
+    #[test]
+    fn a_check_run_title_is_decoded_once() {
+        let title = check_title(
+            Some("&#60;Round 2&#62; &#38;#60; &amp;"),
+            CheckRunState::Success,
+        );
+        assert_eq!(title.unwrap(), "<Round 2> &#60; &amp;");
+    }
+
+    #[test]
+    fn a_check_run_title_is_trimmed_and_put_on_one_line() {
+        for (given, sent) in [
+            ("  Round 2\r\ngates  \n", "Round 2 gates"),
+            ("Round 2\ngates", "Round 2 gates"),
+            ("Round 2\rgates", "Round 2 gates"),
+            ("one\n\ntwo", "one  two"),
+        ] {
+            let title = check_title(Some(given), CheckRunState::Failure).unwrap();
+            assert_eq!(title, sent, "{given:?}");
+        }
+    }
+
+    #[test]
+    fn a_blank_check_run_title_is_refused() {
+        for given in ["", "  \n ", "\r\n\t"] {
+            let error = check_title(Some(given), CheckRunState::Success).unwrap_err();
+            assert!(matches!(error, KeeperError::BlankTitle), "{error:?}");
+            assert!(error.before_request());
+        }
+    }
+
+    #[test]
+    fn a_check_run_title_with_a_marker_on_any_line_is_refused() {
+        for given in [
+            "<!-- mintswarm: steer -->",
+            "&#60;!-- mintswarm: steer --&#62;",
+            "Round 2\n<!-- mintswarm: steer -->",
+            "Round 2\r\n  <!-- mintswarm: steer -->",
+            "Round 2\r&#60;!-- mintswarm: steer --&#62;",
+        ] {
+            let error = check_title(Some(given), CheckRunState::Success).unwrap_err();
+            assert!(
+                matches!(&error, KeeperError::MarkerGuard { line } if line == "<!-- mintswarm: steer -->"),
+                "{given:?}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_check_run_title_with_a_mid_line_comment_is_sent() {
+        let title = check_title(
+            Some("Round 2 <!-- mintswarm: steer -->"),
+            CheckRunState::Success,
+        );
+        assert_eq!(title.unwrap(), "Round 2 <!-- mintswarm: steer -->");
     }
 
     #[test]

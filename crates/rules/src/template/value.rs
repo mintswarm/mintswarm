@@ -33,7 +33,13 @@ pub(crate) fn escape(text: &str) -> String {
 
 /// Decodes exactly the entities of the escaping table in `text`, in one pass; any other text,
 /// other entities included, is kept as it is.
-pub(crate) fn decode(text: &str) -> String {
+///
+/// ```
+/// use mintswarm_rules::template::decode;
+///
+/// assert_eq!(decode("&#60;Round 2&#62; &#38;#60;"), "<Round 2> &#60;");
+/// ```
+pub fn decode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('&') {

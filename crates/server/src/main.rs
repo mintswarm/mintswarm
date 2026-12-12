@@ -75,14 +75,17 @@ enum Command {
     Pr(PrArgs),
     /// Add or remove a label as the keeper
     Label(LabelArgs),
-    /// Set the keeper's check run of a name on a pull request's current head, with the config
-    /// MSW_KEEPER_CONFIG names, and print nothing: a run that already holds the name, head, state
-    /// and content, and whose annotation count covers the annotations, is left as it is.
-    /// Annotations go in batches of 50 that resume from the run's count. Exit 0 when done, 2 for
-    /// a bad argument, an unusable summary, text or annotations file, a summary, text or
-    /// annotation holding a `<!-- mintswarm:` line, a summary or text too long, an annotation
-    /// with no valid span of lines, or a refusal before GitHub is reached, 1 for anything else,
-    /// a run whose annotation count matches no batch among them
+    /// Set the keeper's check run of a name on a pull request's head, or on the commit of it
+    /// --sha names, with the config MSW_KEEPER_CONFIG names, and print nothing: a run that
+    /// already holds the name, commit, state, title and content, and whose annotation count
+    /// covers the annotations, is left as it is. The title is --title, decoded, trimmed and put
+    /// on one line, or a fixed title per state without it. Annotations go in batches of 50 that
+    /// resume from the run's count. Exit 0 when done, 2 for a bad argument, a --sha that is not
+    /// a full commit id, an unusable summary, text or annotations file, a blank title, a title,
+    /// summary, text or annotation holding a `<!-- mintswarm:` line, a title, summary or text
+    /// too long, an annotation with no valid span of lines, or a refusal before GitHub is
+    /// reached, 1 for anything else, a commit that is not a commit of the pull request and a run
+    /// whose annotation count matches no batch among them
     CheckRun(CheckRunArgs),
     /// Approve a pull request's workflow runs that wait for approval as the keeper
     WorkflowRuns(WorkflowRunsArgs),
@@ -801,6 +804,13 @@ struct CheckRunArgs {
     /// The state to set the run to
     #[arg(long, value_enum)]
     state: StateArg,
+    /// A full commit id of the pull request: its head, or a commit the head descends from that
+    /// its base does not contain; the head when left out
+    #[arg(long, value_name = "SHA")]
+    sha: Option<String>,
+    /// The run's title, decoded, trimmed and put on one line; the state's title when left out
+    #[arg(long, value_name = "TEXT")]
+    title: Option<String>,
     /// The file holding the run's summary, UTF-8
     #[arg(long, value_name = "PATH")]
     summary_file: PathBuf,
@@ -1486,6 +1496,8 @@ fn run_check_run(args: CheckRunArgs) -> ExitCode {
         pr: args.pr,
         name: args.name,
         state: args.state.into(),
+        sha: args.sha,
+        title: args.title,
         summary_file: args.summary_file,
         text_file: args.text_file,
         external_id: args.external_id,
