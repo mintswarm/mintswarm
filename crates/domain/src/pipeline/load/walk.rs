@@ -33,14 +33,23 @@
 //!   [`LimitLevel::Chain`], which the calls of their chains and of their own chains keep; the
 //!   sites of a held sequence's call list under [`LimitLevel::Chain`] or [`LimitLevel::Sequence`]
 //!   are [`LimitLevel::Sequence`], which everything below them keeps.
+//!
+//! And its enclosing state and its place, which phase 10 reads:
+//!
+//! - a pipeline's rows and its limit chain's calls start with the pipeline's `state`; the sites of
+//!   a sequence instance's call list take the instance's `state`, else the state around it; every
+//!   other occurrence keeps its holder's, so a sequence's own chains keep the state around its
+//!   call;
+//! - its holder is the occurrence whose call list or chains hold it, `None` for a pipeline's rows
+//!   and limit chain, with the [`Slot`] it sits in there and its index in that call list or chain.
 
 use std::collections::BTreeMap;
 
 use super::driver::{Ir, Namespace};
 use super::expand::ExpandedCall;
-use super::resolve::{action_chains, child_path};
+use super::resolve::child_path;
 use super::{EntryCategory, EntryRef, SourceFile};
-use crate::pipeline::action::{Action, ActionImpl, InputDecl};
+use crate::pipeline::action::{Action, ActionImpl, InputDecl, StatusKey, WorkState};
 use crate::pipeline::builtins::{self, BuiltinSignature};
 use crate::pipeline::call::{CallSite, Chain, ChainEntry};
 use crate::pipeline::refs::CallPath;
@@ -68,19 +77,63 @@ pub enum LimitLevel {
     Sequence,
 }
 
-/// The reach and limit level of an occurrence.
+/// Where an occurrence sits in its holder: the call list or the chain that holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum Slot {
+    /// A call list: a pipeline's, or a sequence instance's.
+    CallList,
+    /// The call site's outcome chain under an outcome or `default`.
+    SiteOutcome(Name),
+    /// The call site's `on_status` handler of a status.
+    SiteStatus(StatusKey),
+    /// The call site's `before` hook.
+    SiteBefore,
+    /// The call site's `after` hook.
+    SiteAfter,
+    /// The `exceeded` chain of the call site's `rounds` entry at an index.
+    Rounds(usize),
+    /// The `then` chain of the call site's `timeouts` step at an index.
+    Timeout(usize),
+    /// The called action's own outcome chain under an outcome or `default`.
+    ActionOutcome(Name),
+    /// The called action's own `on_status` handler of a status.
+    ActionStatus(StatusKey),
+    /// The called action's `before` hook.
+    ActionBefore,
+    /// The called action's `after` hook.
+    ActionAfter,
+    /// The called action's `rewind` chain.
+    Rewind,
+    /// A trigger's `limit.exceeded` chain.
+    Limit,
+}
+
+/// Where an occurrence is held: its holder's index in the walk's output, the slot and its index
+/// there.
+#[derive(Debug, Clone)]
+struct Spot {
+    holder: Option<usize>,
+    slot: Slot,
+    link: usize,
+}
+
+/// The reach, limit level and enclosing state of an occurrence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Tags {
     reach: Reach,
     limit: LimitLevel,
+    state: Option<WorkState>,
 }
 
 impl Tags {
-    /// The tags of a row of a pipeline's call list.
-    const ROW: Tags = Tags {
-        reach: Reach::Ordinary,
-        limit: LimitLevel::Outside,
-    };
+    /// The tags of a row of a pipeline's call list, in a pipeline of `state`.
+    fn row(state: Option<WorkState>) -> Tags {
+        Tags {
+            reach: Reach::Ordinary,
+            limit: LimitLevel::Outside,
+            state,
+        }
+    }
 
     /// The tags of the calls in a `rounds` entry's `exceeded` chain.
     fn exceeded(self) -> Tags {
@@ -90,8 +143,8 @@ impl Tags {
         }
     }
 
-    /// The tags of the sites of a held sequence's call list.
-    fn call_list(self) -> Tags {
+    /// The tags of the sites of a held sequence's call list, the sequence's own `state` given.
+    fn call_list(self, state: Option<WorkState>) -> Tags {
         let limit = match self.limit {
             LimitLevel::Outside => LimitLevel::Outside,
             LimitLevel::Chain | LimitLevel::Sequence => LimitLevel::Sequence,
@@ -99,6 +152,7 @@ impl Tags {
         Tags {
             reach: Reach::Ordinary,
             limit,
+            state: state.or(self.state),
         }
     }
 }
@@ -170,6 +224,15 @@ pub(super) struct Occurrence<'a> {
     pub reach: Reach,
     /// Where it sits relative to a trigger's limit chain.
     pub limit: LimitLevel,
+    /// The state of the nearest enclosing sequence that declares one, up to the pipeline's.
+    pub enclosing: Option<WorkState>,
+    /// The index in the walk's output of the occurrence that holds it; `None` for a pipeline's
+    /// rows and its limit chain's calls.
+    pub holder: Option<usize>,
+    /// Where its holder holds it.
+    pub slot: Slot,
+    /// Its index in that call list or chain.
+    pub link: usize,
 }
 
 /// Every occurrence of `ir.table`, pipeline by pipeline.
@@ -185,9 +248,15 @@ pub(super) fn occurrences(ir: &Ir) -> Vec<Occurrence<'_>> {
             calls: &pipeline.calls,
             inputs: None,
         };
-        for site in &pipeline.calls {
-            if let Some(row) = ir.table.rows.get(&child_path(&root, site)) {
-                walk.expanded(name, row, frame, Tags::ROW);
+        let row = Tags::row(pipeline.state);
+        for (link, site) in pipeline.calls.iter().enumerate() {
+            if let Some(call) = ir.table.rows.get(&child_path(&root, site)) {
+                let spot = Spot {
+                    holder: None,
+                    slot: Slot::CallList,
+                    link,
+                };
+                walk.expanded(name, call, frame, row, spot);
             }
         }
         if let Some(limit) = &pipeline.trigger.limit {
@@ -201,9 +270,10 @@ pub(super) fn occurrences(ir: &Ir) -> Vec<Occurrence<'_>> {
             };
             let tags = Tags {
                 limit: LimitLevel::Chain,
-                ..Tags::ROW
+                ..row
             };
-            walk.chain(&place, &limit.exceeded, held, Frame::default(), tags);
+            let at = (None, Slot::Limit);
+            walk.chain(&place, &limit.exceeded, at, held, Frame::default(), tags);
         }
     }
     walk.found
@@ -228,14 +298,15 @@ impl<'a> Walk<'a> {
         &self.ir.namespace
     }
 
-    /// Visits an expanded call, a row or a held call, in `frame` with `tags`, and everything
-    /// below it.
+    /// Visits an expanded call, a row or a held call, at `spot` in `frame` with `tags`, and
+    /// everything below it.
     fn expanded(
         &mut self,
         pipeline: &'a Name,
         call: &'a ExpandedCall,
         frame: Frame<'a>,
         tags: Tags,
+        spot: Spot,
     ) {
         let called = match (&call.action, builtins::signature(call.site.call.as_str())) {
             (Some(instance), _) => Called::Instance(instance),
@@ -245,6 +316,7 @@ impl<'a> Walk<'a> {
             (None, Some(signature)) => Called::Builtin(signature),
             (None, None) => Called::Unknown,
         };
+        let index = self.found.len();
         self.found.push(Occurrence {
             pipeline,
             path: call.path.clone(),
@@ -255,6 +327,10 @@ impl<'a> Walk<'a> {
             frame,
             reach: tags.reach,
             limit: tags.limit,
+            enclosing: tags.state,
+            holder: spot.holder,
+            slot: spot.slot,
+            link: spot.link,
         });
         if matches!(called, Called::Definition(_)) {
             return;
@@ -265,7 +341,7 @@ impl<'a> Walk<'a> {
             entry: &call.entry,
             prefix: &call.path,
         };
-        self.site(&place, &call.site, &call.held, frame, tags);
+        self.site(&place, &call.site, index, &call.held, frame, tags);
         let Some(instance) = &call.action else {
             return;
         };
@@ -278,66 +354,116 @@ impl<'a> Walk<'a> {
             entry: &own_entry,
             prefix: &call.path,
         };
-        for chain in action_chains(instance) {
-            self.chain(&own_place, chain, &call.held, own, tags);
+        let chains = instance
+            .outcome
+            .iter()
+            .map(|(key, chain)| (Slot::ActionOutcome(key.clone()), chain))
+            .chain(
+                instance
+                    .on_status
+                    .iter()
+                    .map(|(status, chain)| (Slot::ActionStatus(*status), chain)),
+            )
+            .chain([
+                (Slot::ActionBefore, &instance.before),
+                (Slot::ActionAfter, &instance.after),
+                (Slot::Rewind, &instance.rewind),
+            ]);
+        for (slot, chain) in chains {
+            self.chain(
+                &own_place,
+                chain,
+                (Some(index), slot),
+                &call.held,
+                own,
+                tags,
+            );
         }
         if let ActionImpl::Sequence { calls } = &instance.impl_ {
-            for site in calls {
+            let list = tags.call_list(instance.state);
+            for (link, site) in calls.iter().enumerate() {
                 let path = child_path(&call.path, site);
+                let spot = Spot {
+                    holder: Some(index),
+                    slot: Slot::CallList,
+                    link,
+                };
                 if let Some(row) = self.ir.table.rows.get(&path) {
-                    self.expanded(pipeline, row, own, tags.call_list());
+                    self.expanded(pipeline, row, own, list, spot);
                 } else if let Some(held) = find(&call.held, &path, site) {
-                    self.expanded(pipeline, held, own, tags.call_list());
+                    self.expanded(pipeline, held, own, list, spot);
                 }
             }
         }
     }
 
-    /// Visits the chains of `site` at `place`, in `frame`: its `rounds` entries' `exceeded`
-    /// chains reached from an `exceeded` chain, the others with `tags`.
+    /// Visits the chains of `site`, the site of the occurrence at `holder`, at `place`, in
+    /// `frame`: its `rounds` entries' `exceeded` chains reached from an `exceeded` chain, the
+    /// others with `tags`.
     fn site(
         &mut self,
         place: &Place<'_, 'a>,
         site: &'a CallSite,
+        holder: usize,
         held: &'a [ExpandedCall],
         frame: Frame<'a>,
         tags: Tags,
     ) {
-        let ordinary = |chain| (chain, tags);
         let chains = site
             .outcome
-            .values()
-            .chain(site.on_status.values())
-            .map(ordinary)
+            .iter()
+            .map(|(key, chain)| (Slot::SiteOutcome(key.clone()), chain, tags))
+            .chain(
+                site.on_status
+                    .iter()
+                    .map(|(status, chain)| (Slot::SiteStatus(*status), chain, tags)),
+            )
             .chain(
                 site.rounds
                     .iter()
-                    .map(|rounds| (&rounds.exceeded, tags.exceeded())),
+                    .enumerate()
+                    .map(|(at, rounds)| (Slot::Rounds(at), &rounds.exceeded, tags.exceeded())),
             )
-            .chain(site.timeouts.iter().map(|step| &step.then).map(ordinary))
-            .chain([&site.before, &site.after].map(ordinary));
-        for (chain, tags) in chains {
-            self.chain(place, chain, held, frame, tags);
+            .chain(
+                site.timeouts
+                    .iter()
+                    .enumerate()
+                    .map(|(at, step)| (Slot::Timeout(at), &step.then, tags)),
+            )
+            .chain([
+                (Slot::SiteBefore, &site.before, tags),
+                (Slot::SiteAfter, &site.after, tags),
+            ]);
+        for (slot, chain, tags) in chains {
+            self.chain(place, chain, (Some(holder), slot), held, frame, tags);
         }
     }
 
-    /// Visits the calls of `chain` at `place`, in `frame` with `tags`: a namespace call as the
-    /// held call of `held` with its path and site, a built-in call as it stands.
+    /// Visits the calls of `chain`, held `at` its holder and slot, at `place`, in `frame` with
+    /// `tags`: a namespace call as the held call of `held` with its path and site, a built-in
+    /// call as it stands.
     fn chain(
         &mut self,
         place: &Place<'_, 'a>,
         chain: &'a Chain,
+        at: (Option<usize>, Slot),
         held: &'a [ExpandedCall],
         frame: Frame<'a>,
         tags: Tags,
     ) {
-        for link in &chain.0 {
-            let ChainEntry::Call(site) = link else {
+        let (holder, slot) = at;
+        for (link, entry) in chain.0.iter().enumerate() {
+            let ChainEntry::Call(site) = entry else {
                 continue;
             };
             let path = child_path(place.prefix, site);
+            let spot = Spot {
+                holder,
+                slot: slot.clone(),
+                link,
+            };
             if let Some(call) = find(held, &path, site) {
-                self.expanded(place.pipeline, call, frame, tags);
+                self.expanded(place.pipeline, call, frame, tags, spot);
                 continue;
             }
             let called = match self.namespace().actions.get(&site.call) {
@@ -347,6 +473,7 @@ impl<'a> Walk<'a> {
                     None => Called::Unknown,
                 },
             };
+            let index = self.found.len();
             self.found.push(Occurrence {
                 pipeline: place.pipeline,
                 path: path.clone(),
@@ -357,13 +484,17 @@ impl<'a> Walk<'a> {
                 frame,
                 reach: tags.reach,
                 limit: tags.limit,
+                enclosing: tags.state,
+                holder: spot.holder,
+                slot: spot.slot,
+                link: spot.link,
             });
             if matches!(called, Called::Builtin(_)) {
                 let below = Place {
                     prefix: &path,
                     ..*place
                 };
-                self.site(&below, site, held, frame, tags);
+                self.site(&below, site, index, held, frame, tags);
             }
         }
     }
@@ -385,6 +516,7 @@ mod tests {
 
     use super::*;
     use crate::pipeline::load::{DocumentSet, Driver, LoadContext, LoadInput, Phase};
+    use crate::projection::LifecycleState;
 
     fn path(text: &str) -> CallPath {
         CallPath::parse(text).unwrap()
@@ -526,6 +658,96 @@ mod tests {
             assert_eq!(inputs(&found.frame), None, "{trigger_call}");
         }
         assert!(found.iter().all(|o| o.pipeline == &name("p")));
+    }
+
+    #[test]
+    fn each_occurrence_records_its_enclosing_state_and_its_holder() {
+        let mut inner = json!({
+            "impl": { "kind": "sequence", "calls": [
+                { "call": "w", "after": ["post_comment"] },
+            ] },
+            "state": "implementing",
+        });
+        inner["after"] = json!(["post_comment"]);
+        let actions = json!({
+            "w": worker(),
+            "inner": inner,
+            "outer": { "impl": { "kind": "sequence", "calls": [{ "call": "inner" }, { "call": "w" }] } },
+        });
+        let pipelines = json!({
+            "p": {
+                "trigger": { "issue": { "type": "Task" } },
+                "state": "planning",
+                "calls": [
+                    { "call": "outer" },
+                    { "call": "w", "outcome": { "done": ["escalate"] } },
+                ],
+            },
+        });
+        let ir = ir(actions, pipelines);
+        let found = occurrences(&ir);
+        let index = |at_path: &str| {
+            found
+                .iter()
+                .position(|o| o.path == path(at_path))
+                .unwrap_or_else(|| panic!("{at_path}"))
+        };
+        let state = |name: &str| WorkState::new(LifecycleState::from_name(name).unwrap()).ok();
+        let place = |at_path: &str| {
+            let o = at(&found, at_path);
+            (o.enclosing, o.holder, o.slot.clone(), o.link)
+        };
+
+        assert_eq!(
+            place("p/outer"),
+            (state("planning"), None, Slot::CallList, 0)
+        );
+        assert_eq!(
+            place("p/outer/inner"),
+            (state("planning"), Some(index("p/outer")), Slot::CallList, 0),
+            "an outer sequence without a state keeps the pipeline's"
+        );
+        assert_eq!(
+            place("p/outer/w"),
+            (state("planning"), Some(index("p/outer")), Slot::CallList, 1)
+        );
+        assert_eq!(
+            place("p/outer/inner/w"),
+            (
+                state("implementing"),
+                Some(index("p/outer/inner")),
+                Slot::CallList,
+                0
+            )
+        );
+        assert_eq!(
+            place("p/outer/inner/w/post_comment"),
+            (
+                state("implementing"),
+                Some(index("p/outer/inner/w")),
+                Slot::SiteAfter,
+                0
+            )
+        );
+        assert_eq!(
+            place("p/outer/inner/post_comment"),
+            (
+                state("planning"),
+                Some(index("p/outer/inner")),
+                Slot::ActionAfter,
+                0
+            ),
+            "a sequence's own hook keeps the state around its call"
+        );
+        assert_eq!(
+            place("p/w/escalate"),
+            (
+                state("planning"),
+                Some(index("p/w")),
+                Slot::SiteOutcome(name("done")),
+                0
+            )
+        );
     }
 
     #[test]
