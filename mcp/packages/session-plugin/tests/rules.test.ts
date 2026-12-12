@@ -146,7 +146,7 @@ describe("work-branch-push", () => {
 });
 
 describe("issue-state", () => {
-  it("matches an issue closed or reopened by anyone but the plane's logins as a prompt", () => {
+  it("matches an issue closed or reopened by any actor as a prompt", () => {
     expect(decide(issueState("closed", "ACTOR_CLASS_PERSON"), facts)).toEqual({
       rule: "issue-state",
       outcome: "prompt",
@@ -158,9 +158,11 @@ describe("issue-state", () => {
     expect(rule(issueState("labeled", "ACTOR_CLASS_PERSON"))).toBe("unmatched");
   });
 
-  it("skips every SELF actor, and an event with no actor class", () => {
-    expect(rule(issueState("closed", "ACTOR_CLASS_SELF"))).toBe("unmatched");
-    expect(rule(issueState("closed"))).toBe("unmatched");
+  it("matches every SELF actor, and an event with no actor class", () => {
+    expect(rule(issueState("closed", "ACTOR_CLASS_SELF"))).toBe("issue-state");
+    expect(rule(issueState("reopened", "ACTOR_CLASS_SELF"))).toBe("issue-state");
+    expect(rule(issueState("closed"))).toBe("issue-state");
+    expect(rule(issueState("reopened"))).toBe("issue-state");
   });
 });
 
@@ -246,7 +248,7 @@ describe("the three differences from the spike", () => {
     ).toBe("work-branch-push");
   });
 
-  it("2: issue-state and dependency-change skip every SELF login, not one constant login", () => {
+  it("2: issue-state matches a close by every SELF login, the keeper's included", () => {
     for (const login of [
       "mintswarm-dev-bee[bot]",
       "mintswarm-dev-keeper[bot]",
@@ -257,7 +259,16 @@ describe("the three differences from the spike", () => {
           ...issueState("closed", "ACTOR_CLASS_SELF"),
           actor: { login, class: "ACTOR_CLASS_SELF" },
         }),
-      ).toBe("unmatched");
+      ).toBe("issue-state");
+    }
+  });
+
+  it("2: dependency-change skips every SELF login, not one constant login", () => {
+    for (const login of [
+      "mintswarm-dev-bee[bot]",
+      "mintswarm-dev-keeper[bot]",
+      "another-plane-app[bot]",
+    ]) {
       expect(
         rule({
           ...dependency("blocked_by_added", "ACTOR_CLASS_SELF"),
@@ -324,7 +335,7 @@ describe("a rule never matches without an attribute it needs", () => {
           rule({ ...event, githubWebhook: { ...event.githubWebhook, detail: kept } }),
         ).not.toBe(name);
       }
-      if (name !== "ci-finished" && name !== "work-branch-push") {
+      if (name !== "ci-finished" && name !== "work-branch-push" && name !== "issue-state") {
         expect(rule({ ...event, actor: {} })).not.toBe(name);
       }
     });

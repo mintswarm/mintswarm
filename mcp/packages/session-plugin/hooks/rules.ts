@@ -103,7 +103,7 @@ export function decide(event: WatchEventJson, facts: ProjectFacts): Decision {
       return { rule: "work-branch-push", outcome: "prompt", workBranch };
     }
   }
-  if (name === "issues" && (action === "closed" || action === "reopened") && notSelf(event)) {
+  if (name === "issues" && (action === "closed" || action === "reopened")) {
     return { rule: "issue-state", outcome: "prompt" };
   }
   if (
