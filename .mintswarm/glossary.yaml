@@ -1462,3 +1462,10 @@ terms:
     see: ["work-item DAG", "goal", "Idea", "admission"]
     refs: ["docs/architecture/item-dag.md"]
     symbols: ["NodeKind", "is_work"]
+
+  - term: "transcoding"
+    definition: >-
+      Serving an RPC as HTTP JSON by translating requests and responses in process, routed by
+      the method's google.api.http annotation.
+    kind: "domain"
+    refs: ["docs/architecture/repository-layout.md#rules"]
