@@ -385,7 +385,7 @@ There is no round variable, because counters are written and never read ([6.4](#
 - **Not in a trigger's `limit` `exceeded` chain.** A call site there carries no `check`, because that chain runs outside any run ([6.8](#68-triggers)).
 - **`conclusions`** covers every known outcome of the called action, by name or through `default`. An unknown outcome key is a load error, as in an outcome map.
 - **`title` and `summary`** resolve as file positions and parse as templates.
-- **`from`** names a call site of the same sequence that has a `rounds` entry with that `from` on this call site.
+- **`from`** names a call site of the same sequence, and this call site has a `rounds` entry with that `from`.
 - **`annotations`** names an output of kind `review_result`.
 
 ## Load-time parameters
