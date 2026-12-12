@@ -347,12 +347,74 @@ fn a_failing_before_hook_skips_check_review() {
 
 #[test]
 fn a_failure_inside_a_sequence_after_its_guard_is_not_listed() {
+    let caught = with(
+        check_review(),
+        "on_status",
+        json!({ "failed": ["stop"], "cannot_proceed": ["stop"] }),
+    );
     let actions = json!({
-        "s": { "impl": { "kind": "sequence", "calls": [check_review(), { "call": "w" }] } },
+        "s": { "impl": { "kind": "sequence", "calls": [caught, { "call": "w" }] } },
     });
     let site = json!({ "call": "s", "on_status": { "failed": ["skip"] } });
     let ir = loads(actions, only(json!([make(), site, merge()])));
     assert!(no_review(&ir).is_empty(), "{:#?}", report(&ir));
+}
+
+#[test]
+fn a_guard_s_own_failure_does_not_pass_it() {
+    let skipped = |guard: Value, handler: Value| with(guard, "on_status", handler);
+    for (guard, expected) in [
+        (skipped(check_review(), json!({ "failed": ["skip"] })), true),
+        (
+            skipped(check_review(), json!({ "failed": ["stop"] })),
+            false,
+        ),
+        (
+            skipped(verdict(json!({})), json!({ "failed": ["skip"] })),
+            true,
+        ),
+        (
+            skipped(
+                verdict(json!({})),
+                json!({ "cannot_proceed": ["stop"], "failed": ["stop"] }),
+            ),
+            false,
+        ),
+    ] {
+        let ir = loads(json!({}), only(json!([make(), guard.clone(), merge()])));
+        assert_eq!(!no_review(&ir).is_empty(), expected, "{guard}");
+    }
+}
+
+#[test]
+fn a_sequence_s_status_exit_bypasses_the_guards_inside_it() {
+    let actions = json!({
+        "s": { "impl": { "kind": "sequence", "calls": [check_review()] } },
+    });
+    let site = json!({ "call": "s", "on_status": { "failed": ["skip"] } });
+    let ir = loads(actions.clone(), only(json!([make(), site, merge()])));
+    assert_eq!(no_review(&ir), ["p/merge"]);
+    let site = json!({ "call": "s", "on_status": { "failed": ["stop"] } });
+    let ir = loads(actions, only(json!([make(), site, merge()])));
+    assert!(no_review(&ir).is_empty(), "{:#?}", report(&ir));
+}
+
+#[test]
+fn each_exit_keeps_its_outcome_through_a_sequence_s_after_hooks() {
+    let actions = json!({
+        "s": {
+            "impl": { "kind": "sequence", "calls": [
+                { "call": "w", "outcome": { "done": [{ "exit": "bad" }] } },
+                check_review(),
+            ] },
+            "after": ["r"],
+        },
+    });
+    for (route, expected) in [(json!(["stop"]), false), (json!([]), true)] {
+        let site = json!({ "call": "s", "outcome": { "bad": route } });
+        let ir = loads(actions.clone(), only(json!([make(), site, merge()])));
+        assert_eq!(!no_review(&ir).is_empty(), expected, "{route}");
+    }
 }
 
 #[test]
@@ -488,6 +550,36 @@ fn an_approval_before_it_is_not_listed() {
         only(json!([{ "call": "approve" }, { "call": "code" }])),
     );
     assert!(no_approval(&ir).is_empty(), "{:#?}", report(&ir));
+}
+
+#[test]
+fn a_timeout_skip_past_the_approval_is_listed() {
+    let waiting = json!({ "call": "approve", "timeouts": [{ "after": "1d", "then": ["skip"] }] });
+    let ir = loads(json!({}), only(json!([waiting, { "call": "code" }])));
+    assert_eq!(no_approval(&ir), ["p/code"]);
+    let waiting =
+        json!({ "call": "approve", "timeouts": [{ "after": "1d", "then": ["escalate"] }] });
+    let ir = loads(json!({}), only(json!([waiting, { "call": "code" }])));
+    assert!(
+        no_approval(&ir).is_empty(),
+        "the wait goes on: {:#?}",
+        report(&ir)
+    );
+}
+
+#[test]
+fn an_approval_that_cannot_proceed_does_not_pass() {
+    for (handler, expected) in [
+        (json!({ "cannot_proceed": ["skip"] }), true),
+        (
+            json!({ "cannot_proceed": ["stop"], "failed": ["stop"] }),
+            false,
+        ),
+    ] {
+        let approval = json!({ "call": "approve", "on_status": handler });
+        let ir = loads(json!({}), only(json!([approval, { "call": "code" }])));
+        assert_eq!(!no_approval(&ir).is_empty(), expected, "{handler}");
+    }
 }
 
 #[test]
