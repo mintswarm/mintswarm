@@ -21,7 +21,8 @@
 //! and action, `check_verdict` entries hold their resolved mode and threshold, and a sequence
 //! called from a chain has its frame, its guarded site's counter and rank, and the IR's view,
 //! also where a row and a hook call of different sequences meet at one call path, and where those
-//! sequences share a guarded site, which keeps each call list's guard and state.
+//! sequences share a guarded site, which keeps each call list's guard and state, or hold
+//! different sites under one name, which stay two occurrences, each from its own definition.
 
 #![cfg(test)]
 
@@ -1653,5 +1654,123 @@ fn a_site_shared_by_two_sequences_at_one_path_keeps_each_frames_guard_and_state(
     assert_ne!(
         indices[0], indices[1],
         "the two frames rank y's counter differently"
+    );
+}
+
+/// [`SHARED_GUARDED_SITE`] with `inner3`'s `y` at `max: 5`, so the row's sequence and the hook's
+/// hold different sites under one name at `p/outer/s/y`.
+fn different_sites_under_one_name() -> String {
+    let text = SHARED_GUARDED_SITE.replacen(
+        "- { call: a, as: y, rounds: [{ from: z, max: 2, exceeded: [skip] }] }\n        - { call: a, as: z, outcome: { again: [{ restart: y }] } }\n  outer:",
+        "- { call: a, as: y, rounds: [{ from: z, max: 5, exceeded: [skip] }] }\n        - { call: a, as: z, outcome: { again: [{ restart: y }] } }\n  outer:",
+        1,
+    );
+    assert_ne!(text, SHARED_GUARDED_SITE, "inner3's y is rewritten");
+    text
+}
+
+#[test]
+fn different_sites_under_one_name_at_one_path_stay_two_occurrences() {
+    let text = different_sites_under_one_name();
+    let program = compile_fixture("h2.yaml", &text).unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let ir = load(fixture_input("h2.yaml", &text), &LoadContext::default())
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    every_place_names_a_frame(&program);
+    let at = path("p/outer/s");
+    let y = below(&at, "y");
+    let maxes = |sites: Vec<&CallSite>| -> BTreeSet<u32> {
+        sites
+            .into_iter()
+            .flat_map(|site| site.rounds.iter().map(|rounds| rounds.max))
+            .collect()
+    };
+    assert_eq!(
+        maxes(ir.routing.calls[&y].iter().map(|call| &call.site).collect()),
+        BTreeSet::from([2, 5]),
+        "the routing table holds both sites"
+    );
+    let occurrences = &program.calls[&y].occurrences;
+    assert_eq!(
+        maxes(occurrences.iter().map(|o| &o.site).collect()),
+        BTreeSet::from([2, 5]),
+        "the program holds both sites"
+    );
+    for (sequence, max) in [("inner1", 2), ("inner3", 5)] {
+        let loops = ir
+            .loops
+            .get(&EntryRef::new(EntryCategory::Action, sequence))
+            .expect("the sequence has loops");
+        let index = loops
+            .counter(&name("y"), &name("z"))
+            .expect("the counter (y, z)");
+        let call = program.frames[&at]
+            .iter()
+            .filter_map(|frame| frame.call.as_ref())
+            .find(|call| call.call == name(sequence))
+            .expect("the sequence's frame");
+        let occurrence = occurrences
+            .iter()
+            .find(|o| o.site.rounds.iter().any(|rounds| rounds.max == max))
+            .expect("the sequence's site");
+        assert_eq!(
+            guards_in(occurrence, &at, Some(call)),
+            [(name("z"), max, index, loops.counters[index].rank)],
+            "{sequence}"
+        );
+        assert_eq!(
+            occurrence.places.len(),
+            1,
+            "{sequence}: {:#?}",
+            occurrence.places
+        );
+        assert_eq!(
+            FrameView::from_program_at(&program, &at, call).unwrap_or_else(|e| panic!("{e}")),
+            FrameView::from_ir_at(&ir, &at, call).unwrap_or_else(|e| panic!("{e}")),
+            "{sequence}"
+        );
+    }
+
+    // inner3 in a document of its own, with no state for its sites to resolve to: the pipeline
+    // declares none, and only `outer`, around the row's inner1, does.
+    let mut first = parse_yaml(&text).expect("the fixture is YAML");
+    let inner3 = first["actions"]
+        .as_object_mut()
+        .expect("the fixture has actions")
+        .remove("inner3")
+        .expect("inner3 is an action");
+    let mut inner3 = inner3;
+    inner3
+        .as_object_mut()
+        .expect("inner3 is a mapping")
+        .remove("state");
+    first["pipelines"]["p"]
+        .as_object_mut()
+        .expect("p is a mapping")
+        .remove("state");
+    first["actions"]["outer"]["state"] = serde_json::json!("implementing");
+    let second = serde_json::json!({ "version": 1, "actions": { "inner3": inner3 } });
+    let (a, b) = ("pipelines/a.yaml".to_owned(), "pipelines/b.yaml".to_owned());
+    let input = LoadInput {
+        project: DocumentSet {
+            documents: vec![(a.clone(), first), (b.clone(), second)],
+            listing: vec![a, b.clone()],
+        },
+        packs: Vec::new(),
+    };
+    let errors = compile(input, &LoadContext::default()).expect_err("inner3's sites have no state");
+    assert!(
+        errors
+            .iter()
+            .all(|error| error.code == LoadErrorCode::NoState),
+        "{errors:#?}"
+    );
+    let at_y: Vec<_> = errors.iter().filter(|error| error.call_path == y).collect();
+    assert_eq!(at_y.len(), 1, "{errors:#?}");
+    assert_eq!(at_y[0].file, SourceFile::project(b), "{}", at_y[0]);
+    assert_eq!(
+        at_y[0].entry.as_ref().map(ToString::to_string).as_deref(),
+        Some("action inner3"),
+        "{}",
+        at_y[0]
     );
 }

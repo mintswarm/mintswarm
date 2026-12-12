@@ -392,10 +392,8 @@ impl<'a> Walk<'a> {
                     slot: Slot::CallList,
                     link,
                 };
-                if let Some(row) = self.ir.table.rows.get(&path) {
-                    self.expanded(pipeline, row, own, list, spot);
-                } else if let Some(held) = find(&call.held, &path, site) {
-                    self.expanded(pipeline, held, own, list, spot);
+                if let Some(expanded) = list_site(self.ir, call, &path, site) {
+                    self.expanded(pipeline, expanded, own, list, spot);
                 }
             }
         }
@@ -502,6 +500,28 @@ impl<'a> Walk<'a> {
             }
         }
     }
+}
+
+/// The expanded call of `site`, at `path` in the call list of the sequence call `call`: a row of
+/// the call-path table when `call` is itself a row, else one of the calls `call` holds. A row and
+/// a chain call of different sequences can meet at one path, so a row is taken only for a row's
+/// list, and only when its site is `site`; the held calls are searched otherwise.
+pub(super) fn list_site<'a>(
+    ir: &'a Ir,
+    call: &'a ExpandedCall,
+    path: &CallPath,
+    site: &CallSite,
+) -> Option<&'a ExpandedCall> {
+    let is_row = ir
+        .table
+        .rows
+        .get(&call.path)
+        .is_some_and(|row| std::ptr::eq(row, call));
+    is_row
+        .then(|| ir.table.rows.get(path))
+        .flatten()
+        .filter(|row| row.site == *site)
+        .or_else(|| find(&call.held, path, site))
 }
 
 /// The held call of `held` at `path` with the call site `site`.
