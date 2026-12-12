@@ -445,8 +445,8 @@ terms:
     aliases: ["reconcile sweep"]
     definition: >-
       A reconciliation pass that re-reads the tracker's trusted issues updated since a stored
-      checkpoint, and the issues the work-item DAG holds as active, so that changes whose
-      deliveries were missed still apply.
+      checkpoint, the open factory pull requests, and the issues the work-item DAG holds as
+      active, so that changes whose deliveries were missed still apply.
     kind: "project"
     see: ["work-item DAG"]
     refs: ["crates/core/src/state_sync/sweep.rs"]
@@ -1469,3 +1469,23 @@ terms:
       the method's google.api.http annotation.
     kind: "domain"
     refs: ["docs/architecture/repository-layout.md#rules"]
+
+  - term: "merge-ready record"
+    definition: >-
+      The keeper's comment on a factory pull request, posted just before its squash merge, that
+      names the head it merges, the approving reviews and the checks the merge guard judged.
+    kind: "project"
+    see: ["keeper", "merge refusal"]
+    not: ["approval record"]
+    refs: ["crates/core/src/keeper/merge.rs", "docs/architecture/approvals.md"]
+    symbols: ["merge_ready"]
+
+  - term: "merge refusal"
+    definition: >-
+      The keeper's comment on an open factory pull request that a person approved but that is
+      not ready to merge. It names the head and each reason, and is posted once per head and
+      reason set.
+    kind: "project"
+    see: ["merge-ready record", "keeper"]
+    refs: ["crates/core/src/keeper/merge.rs"]
+    symbols: ["merge_refused"]
