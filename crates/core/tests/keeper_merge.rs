@@ -255,8 +255,8 @@ impl World {
     }
 
     /// Seeds the fake with the world as it stands, the PR's conversation comments excepted:
-    /// the linked issue with its `msw-state`, the roles, and a CODEOWNERS file at the base
-    /// whose one rule gives the world's approval group over its changed file.
+    /// the linked issue with its `msw-state`, the roles, and the base branch's tip with a
+    /// CODEOWNERS file whose one rule gives the world's approval group over its changed file.
     fn seed(&self, fake: &FakeTracker) {
         let pr = PrNumber(PR);
         fake.add_issue(self.issue.clone());
@@ -265,6 +265,7 @@ impl World {
             fake.set_role(login.clone(), *role);
         }
         fake.put_file(&base_rev(), ".github/CODEOWNERS", &format!("* @{OWNER}\n"));
+        fake.set_branch_head(&self.base, base_rev());
         fake.set_changed_files(
             &pr,
             vec![ChangedFile {
@@ -593,9 +594,20 @@ async fn facts_failing_after_reads_refuse_before_record() {
             Box::new(|fake| fake.set_role(login(OWNER), RepoRole::Read)),
         ),
         (
-            "the CODEOWNERS file names another owner",
+            "the base moved",
+            Reason::ChangedDuringChecks,
+            Box::new(|fake| {
+                fake.put_file(&sha('9'), ".github/CODEOWNERS", &format!("* @{OWNER}\n"));
+                fake.set_branch_head(&BranchName("master".to_owned()), sha('9'));
+            }),
+        ),
+        (
+            "the base moved to a CODEOWNERS file naming another owner",
             Reason::NotCovered,
-            Box::new(|fake| fake.put_file(&base_rev(), ".github/CODEOWNERS", "* @someone\n")),
+            Box::new(|fake| {
+                fake.put_file(&sha('9'), ".github/CODEOWNERS", "* @someone\n");
+                fake.set_branch_head(&BranchName("master".to_owned()), sha('9'));
+            }),
         ),
     ];
     for (name, reason, change) in cases {

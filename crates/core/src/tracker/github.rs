@@ -45,7 +45,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead, FieldRef, FieldSource};
-use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError};
+use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::retry::{Exhausted, Failure};
 use mintswarm_domain::tracker::{
@@ -56,11 +56,12 @@ use mintswarm_domain::tracker::{
     ReviewComment, ReviewThread, Reviews, Statuses, SubItem, TrackerBase,
 };
 use mintswarm_domain::tracker::{CommentReads, ReviewApprovals, ThreadWrites};
+use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
     CommentClient, CommentError, FieldClient, FieldPass, GitHubFieldCatalogue, GitHubReads,
-    IssueList, IssueQuery, IssueWrites, MergeClient, MergeError, NOTE_MARKER, Permissions,
-    PullWriteError, PullWrites, ReadError, ReviewEvent, ReviewWrites, STEER_MARKER, StatusClient,
-    StatusError, Token, TokenClient, TokenError, WriteError, releasable,
+    GitHubRepoReads, IssueList, IssueQuery, IssueWrites, MergeClient, MergeError, NOTE_MARKER,
+    Permissions, PullWriteError, PullWrites, ReadError, ReviewEvent, ReviewWrites, STEER_MARKER,
+    StatusClient, StatusError, Token, TokenClient, TokenError, WriteError, releasable,
 };
 use mintswarm_rules::render::decision::{Marker, answer_of};
 
@@ -755,6 +756,47 @@ impl<T: InstallationTokens> CodeOwners for GitHubTracker<T> {
     async fn read_changed_files(&self, pr: PrNumber) -> Result<Vec<ChangedFile>, Self::Error> {
         let token = self.read_token().await?;
         Ok(self.clients.reads.read_changed_files(&token, pr).await?)
+    }
+}
+
+impl<T: InstallationTokens> GitHubTracker<T> {
+    /// The call's token for a repository read, its error as a repository read error.
+    async fn repo_token(&self) -> Result<Token, RepoReadError> {
+        self.tokens
+            .token(&self.owner, &self.repo, &GitHubRepoReads::permissions())
+            .await
+            .map_err(|error| RepoReadError::Transport(error.to_string()))
+    }
+}
+
+/// The repository reads, each with a token minted for the call with
+/// [`GitHubRepoReads::permissions`].
+impl<T: InstallationTokens> RepoReads for GitHubTracker<T> {
+    async fn branch_head(&self, branch: &BranchName) -> Result<RevId, RepoReadError> {
+        let token = self.repo_token().await?;
+        self.clients
+            .reads
+            .repo_reads(&token)
+            .branch_head(branch)
+            .await
+    }
+
+    async fn default_branch(&self) -> Result<BranchName, RepoReadError> {
+        let token = self.repo_token().await?;
+        self.clients.reads.repo_reads(&token).default_branch().await
+    }
+
+    async fn read_file(
+        &self,
+        rev: &RevId,
+        path: &RepoPath,
+    ) -> Result<Option<Vec<u8>>, RepoReadError> {
+        let token = self.repo_token().await?;
+        self.clients
+            .reads
+            .repo_reads(&token)
+            .read_file(rev, path)
+            .await
     }
 }
 

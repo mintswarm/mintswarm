@@ -19,13 +19,14 @@
 //!    has not worked out whether it is mergeable. A head other than the evaluated one is
 //!    [`Outcome::HeadMoved`], refused with [`Reason::HeadNotApproved`]. Otherwise every fact
 //!    [`evaluate`] judges is read again: the linked issue and its `msw-state`, the reviews, the
-//!    review threads, the requested reviewers, the approval groups (the CODEOWNERS file at
-//!    [`Request::base_rev`] over the changed files), each approver's role, and the check runs,
+//!    review threads, the requested reviewers, the approval groups (the CODEOWNERS file at the
+//!    base branch's current tip over the changed files), each approver's role, and the check runs,
 //!    the check suites and the statuses at the head. Only the base config is kept from the
 //!    caller (the repository, the base branch, `tracker.ingest` and the `approve_pr` and
 //!    `merge` rows) with the empty `same_shape`. [`evaluate`] runs again on those fresh facts; its
 //!    reasons, and [`Reason::ChangedDuringChecks`] when a field of the pull request the land
-//!    operation compares changed, are refused as [`Outcome::Refused`]. The keeper bypasses the
+//!    operation compares changed or the base branch's tip is no longer [`Request::base_rev`], are
+//!    refused as [`Outcome::Refused`]. The keeper bypasses the
 //!    ruleset, so GitHub does not check its merge again: no record, token or merge follows a
 //!    fresh refusal.
 //! 5. The merge-ready record ([`merge_ready`]) names the head, the approving reviews and the
@@ -63,6 +64,7 @@ use std::collections::BTreeMap;
 use mintswarm_domain::approval;
 use mintswarm_domain::codeowners;
 use mintswarm_domain::field::{FieldError, FieldRead, FieldRef};
+use mintswarm_domain::hosting::{RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, RevId};
 use mintswarm_domain::tracker::{
     Assignments, CheckState, CodeOwners, Collaborators, Comment, Comments, Fields, Issues, Login,
@@ -86,8 +88,8 @@ pub struct Request<'a> {
     pub keeper: &'a Login,
     /// The `msw-state` role's field, read again on the linked issue before the merge.
     pub state: &'a FieldRef,
-    /// The base commit whose CODEOWNERS file gives the approval groups, as the caller pinned it
-    /// for [`Facts::groups`].
+    /// The base branch's tip the caller read [`Facts::groups`]' CODEOWNERS file at; a tip that
+    /// moved since refuses [`Reason::ChangedDuringChecks`].
     pub base_rev: &'a RevId,
     /// The wait between reads of a pull request whose mergeability is not known yet.
     pub retry_delay: Duration,
@@ -95,12 +97,20 @@ pub struct Request<'a> {
 
 /// The capabilities [`merge`] reads and writes through.
 pub trait MergeTracker:
-    Reviews + Issues + Fields + Collaborators + CodeOwners + Comments + Assignments + Merges
+    Reviews + Issues + Fields + Collaborators + CodeOwners + RepoReads + Comments + Assignments + Merges
 {
 }
 
 impl<T> MergeTracker for T where
-    T: Reviews + Issues + Fields + Collaborators + CodeOwners + Comments + Assignments + Merges
+    T: Reviews
+        + Issues
+        + Fields
+        + Collaborators
+        + CodeOwners
+        + RepoReads
+        + Comments
+        + Assignments
+        + Merges
 {
 }
 
@@ -223,6 +233,9 @@ pub enum MergeError<E: std::error::Error + 'static> {
     /// The linked issue's `msw-state` could not be read again; nothing was posted or merged.
     #[error("the linked issue's msw-state cannot be read: {0}")]
     Field(#[source] FieldError),
+    /// The base branch's tip could not be read; nothing was posted or merged.
+    #[error("the base branch's tip cannot be read: {0}")]
+    Repo(#[source] RepoReadError),
     /// The merge failed in a way that is no refusal and did not land; nothing was merged.
     #[error("the merge failed; nothing was merged: {0}")]
     Merge(#[source] E),
@@ -472,8 +485,12 @@ where
         }
         None => None,
     };
+    let tip = tracker
+        .branch_head(facts.base)
+        .await
+        .map_err(MergeError::Repo)?;
     let owners = tracker
-        .read_codeowners(request.base_rev.clone())
+        .read_codeowners(tip.clone())
         .await
         .map_err(tracker_error)?
         .map(|file| codeowners::parse(&file.text).rules)
@@ -515,7 +532,8 @@ where
         ..*facts
     });
     let mut reasons = again.reasons.clone();
-    if snapshot(pull) != snapshot(&fresh) && !reasons.contains(&Reason::ChangedDuringChecks) {
+    let changed = snapshot(pull) != snapshot(&fresh) || &tip != request.base_rev;
+    if changed && !reasons.contains(&Reason::ChangedDuringChecks) {
         reasons.push(Reason::ChangedDuringChecks);
     }
     if !reasons.is_empty() {

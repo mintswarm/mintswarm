@@ -19,7 +19,7 @@ use mintswarm_core::tracker::{ReadFailure, ReadFailureKind};
 use mintswarm_domain::field::{
     FieldError, FieldFinding, FieldRead, FieldRef, FieldSource, FieldValue,
 };
-use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, RepoReadError};
+use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     ArtifactReads, AssignmentReason, Assignments, CodeOwners, Collaborators, CommentEdits,
@@ -27,7 +27,7 @@ use mintswarm_domain::tracker::{
     Merges, ParentIssue, Reactions, RepoRole, RequestedReviewers, ReviewApprovals, ReviewThread,
     Reviews, Statuses, SubItem, ThreadWrites,
 };
-use mintswarm_domain::vcs::RepoPath;
+use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
     Clock, CommentClient, CommentError, ContentLimiter, FieldClient, GitHubReads, GitHubRepoReads,
     IssueQuery, IssueState, IssueWrites, Kinds, MergeClient, NOTE_MARKER, Permissions, PullWrites,
@@ -400,6 +400,26 @@ async fn merge_token_asks_for_merge_only_on_the_one_repository() {
     );
     assert_eq!(scoped.lock().unwrap().len(), 3);
     assert!(responder.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_branch_tip_is_read_with_a_contents_read_token() {
+    let responder = Responder::start().await;
+    let tip = "f".repeat(40);
+    responder.reply(
+        200,
+        format!(r#"{{"name":"master","commit":{{"sha":"{tip}"}}}}"#),
+    );
+    let (tracker, asked) = recording_tracker(&responder);
+    let head = tracker
+        .branch_head(&BranchName("master".into()))
+        .await
+        .unwrap();
+    assert_eq!(head, RevId(tip));
+    assert_eq!(*asked.lock().unwrap(), vec![GitHubRepoReads::permissions()]);
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/repos/acme/widgets/branches/master");
 }
 
 #[tokio::test]
