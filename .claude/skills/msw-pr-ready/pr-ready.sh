@@ -22,7 +22,7 @@ read -r package_url package_at < <(msw_comment_at "$pr" "$package")
 echo "package $package_url"
 msw_gh pr ready "$pr"
 python3 -I "$MSW_GITHUB/request-review.py" "$pr" --branch "$branch" --base "$base"
-python3 -I "$MSW_GITHUB/assign-approvers.py" assign "$pr" pr --base "$base" --branch "$branch"
+msw_as_keeper python3 -I "$MSW_GITHUB/assign-approvers.py" assign "$pr" pr --base "$base" --branch "$branch"
 msw_pipeline_state "$issue" "Awaiting approval, PR #$pr" "Reviews done; approval package posted; PR ready; review requested; assigned"
 msw_state "$issue" "awaiting merge"
 msw_fact request --issue "$issue" --kind landing_approval --stage landing --stage review --stage address \

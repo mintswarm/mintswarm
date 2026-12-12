@@ -77,7 +77,7 @@ plan_publish() {
     TLDR_URL="$(msw_comment "$issue" "$tmp/tldr.md")"
     band="$(python3 -I "$(msw_helper package.py)" band "$job/outputs/assessment.md" | cut -d'|' -f2)"
     if [ "$band" != unusable ]; then
-        (cd "$MSW_ROOT" && python3 -I "$MSW_GITHUB/msw-state.py" verdict set "$issue" plan "$band" --base "$base" | tail -1)
+        (cd "$MSW_ROOT" && msw_as_keeper python3 -I "$MSW_GITHUB/msw-state.py" verdict set "$issue" plan "$band" --base "$base" | tail -1)
     fi
     rm -rf "$tmp"
 }

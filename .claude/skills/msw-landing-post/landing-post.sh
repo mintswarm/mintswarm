@@ -51,5 +51,5 @@ fi
 band="$(python3 -I -c 'import json, sys; print((json.load(open(sys.argv[1]))["layers"]["judgement"] or {}).get("band") or "")' \
     .mintswarm/job/outputs/landing.json)"
 if [ -n "$band" ]; then
-    python3 -I "$MSW_GITHUB/msw-state.py" verdict set "$pr" pr "$band" --base "$base" | tail -1
+    msw_as_keeper python3 -I "$MSW_GITHUB/msw-state.py" verdict set "$pr" pr "$band" --base "$base" | tail -1
 fi

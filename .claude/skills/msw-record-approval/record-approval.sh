@@ -137,7 +137,7 @@ if [ "$kind" = plan ] && [ -f "$job/outputs/decision.json" ]; then
         msw_gh api -X PATCH "repos/{owner}/{repo}/issues/comments/$shadow" -F "body=@$tmp/shadow.md" --jq .html_url
     fi
 fi
-python3 -I "$MSW_GITHUB/assign-approvers.py" release "$issue" plan | tail -1
+msw_release "$issue" "$kind"
 if [ "$kind" = plan ]; then
     msw_pipeline_state "$issue" "Implementing" "Plan approved by $login on the tracker; record posted; implement dispatched"
     msw_state "$issue" "plan approved"

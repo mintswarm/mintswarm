@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run gh as the bee, as its config names it, against $MSW_REPO (owner/name; the project setup's repository unless MSW_REPO is set).
+# Run gh as the App $MSW_APP_CONFIG names, the bee by default, against $MSW_REPO (owner/name; the project setup's repository unless MSW_REPO is set); the session sets that to the keeper's config for the PR assign and the verdicts (msw_as_keeper).
 #
 #   bot-gh.sh ARGS...      for example: bot-gh.sh api repos/{owner}/{repo} --jq .full_name
 #

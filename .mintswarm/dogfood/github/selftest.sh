@@ -4871,6 +4871,58 @@ else
   skip "the README check on an unreadable README: chmod 000 does not deny reading to root"
 fi
 
+# The Session procedure writes waits, verdicts and msw-state as the keeper (#564): no bee release or
+# plan assign through assign-approvers.py, the keeper's config on every PR assign and every verdict
+# set with an argument, and step 12's mint as the keeper, with the one bee token for `queued`.
+keeper_config='MSW_APP_CONFIG=~/.config/mintswarm/keeper-app.json'
+session_procedure() {  # session_procedure README: the text from Session procedure to External contributions
+  [ -r "$1" ] || { printf 'cannot read %s\n' "$1"; return 2; }
+  awk '/^## Session procedure/ { on = 1 } /^## External contributions/ { on = 0 } on' "$1"
+}
+readme_keeper_waits() {  # readme_keeper_waits README
+  local text found
+  text="$(session_procedure "$1")" || { printf '%s\n' "$text"; return 2; }
+  found="$(printf '%s\n' "$text" | grep -nE 'assign-approvers\.py release|assign-approvers\.py assign <[a-z]+> plan' || true)"
+  [ -z "$found" ] || { printf 'a bee wait or release:\n%s\n' "$found"; return 1; }
+  found="$(printf '%s\n' "$text" | grep -E 'assign-approvers\.py assign <[a-z]+> pr|verdict set [^`]' | grep -nvF -- "$keeper_config" || true)"
+  [ -z "$found" ] || { printf 'not run as the keeper:\n%s\n' "$found"; return 1; }
+}
+readme_step12_keeper() {  # readme_step12_keeper README
+  local text step block
+  text="$(session_procedure "$1")" || { printf '%s\n' "$text"; return 2; }
+  step="$(printf '%s\n' "$text" | awk '/^12\. \*\*/ { on = 1 } /^13\. \*\*/ { on = 0 } on')"
+  block="$(printf '%s\n' "$step" | awk '/^ *```/ { n++; next } n == 1')"
+  printf '%s\n' "$block" | grep -qF -- 'token --role keeper' || { echo "step 12's code block mints no keeper token"; return 1; }
+  ! printf '%s\n' "$block" | grep -qF -- 'token --role bee' || { echo "step 12's code block mints a bee token"; return 1; }
+  [ "$(printf '%s\n' "$step" | grep -oF -- 'token --role bee' | wc -l | tr -d ' ')" = 1 ] \
+    || { echo "step 12 does not name exactly one bee token"; return 1; }
+  printf '%s\n' "$step" | grep -F -- 'token --role bee' | grep -qF -- '`queued`' \
+    || { echo "step 12's bee token is not the one for queued"; return 1; }
+}
+check "README.md's Session procedure assigns, releases and sets verdicts only as the keeper" \
+  readme_keeper_waits "$here/README.md"
+check "README.md's step 12 mints as the keeper, and as the bee only for queued" \
+  readme_step12_keeper "$here/README.md"
+sed 's/^9\. \*\*Plan approval:\*\* /&`assign-approvers.py assign <issue> plan --base <base commit>`. /' \
+  "$here/README.md" >"$sandbox/README-keeper.md"
+check "the keeper check fails on a bee plan assign" \
+  fails_saying "a bee wait or release" readme_keeper_waits "$sandbox/README-keeper.md"
+sed "s|and assign the PR as the keeper with \`$keeper_config |and assign the PR as the keeper with \`|" \
+  "$here/README.md" >"$sandbox/README-keeper.md"
+check "the keeper check fails on step 10's PR assign without the keeper's config" \
+  fails_saying "not run as the keeper" readme_keeper_waits "$sandbox/README-keeper.md"
+sed "s|- the landing decision: \`$keeper_config |- the landing decision: \`|" \
+  "$here/README.md" >"$sandbox/README-keeper.md"
+check "the keeper check fails on a step 16 verdict without the keeper's config" \
+  fails_saying "not run as the keeper" readme_keeper_waits "$sandbox/README-keeper.md"
+awk '/^12\. \*\*/ { on = 1 } /^13\. \*\*/ { on = 0 } on { sub(/token --role keeper/, "token --role bee") } { print }' \
+  "$here/README.md" >"$sandbox/README-keeper.md"
+check "the step 12 check fails on a bee mint in its code block" \
+  fails_saying "code block mints" readme_step12_keeper "$sandbox/README-keeper.md"
+check "the keeper checks fail on a missing README" \
+  fails_saying "cannot read" readme_keeper_waits "$sandbox/no-such-README.md"
+rm -f "$sandbox/README-keeper.md"
+
 # --- summary -----------------------------------------------------------------
 
 check "every curl call starts with -q, so ~/.curlrc is ignored" \

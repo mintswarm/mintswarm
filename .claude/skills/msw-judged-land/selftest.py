@@ -1053,12 +1053,30 @@ msw_keeper() {
     esac
 }
 msw_mint() { [ -z "${MSW_STUB_MINT_FAIL:-}" ] || return "$MSW_STUB_MINT_FAIL"; msw_token=stub-token; }
-# msw_server ARGS: `mintswarm-server ARGS`, logged and echoed. For `tool land`, $MSW_STUB_LAND 0
+# msw_as_keeper [python3 [-I]] SCRIPT ARGS...: logs `as-keeper <the script's name> ARGS`, then runs
+# the command.
+msw_as_keeper() {
+    local -a words=("$@")
+    while [ "${#words[@]}" -gt 0 ] && { [ "${words[0]}" = python3 ] || [ "${words[0]}" = -I ]; }; do
+        words=("${words[@]:1}")
+    done
+    msw_stub_log "as-keeper $(basename "${words[0]}") ${words[*]:1}"
+    "$@"
+}
+# msw_server ARGS: `mintswarm-server ARGS`, logged and echoed. `assign` prints the owner's login
+# and `release` nothing, neither printing merge lines. For `tool land`, $MSW_STUB_LAND 0
 # (the default) merges, printing the merge lines with `closes: #1`, and anything else refuses with
 # that exit code. With `--judged`, the keeper's approval lines come first, also before a refusal
 # when $MSW_STUB_APPROVED is set.
 msw_server() {
     msw_stub_log "server $*"
+    case "${1:-}" in
+    assign)
+        echo owner
+        return
+        ;;
+    release) return ;;
+    esac
     echo "server $*"
     case " $* " in
     *" --judged "*)
@@ -1615,6 +1633,7 @@ def test_record_approval(tmp: Path):
             ok = ok and given in log and ("--note" not in log if body == "/approve-plan" else True)
             ok = ok and "record\n" + RECORD.read_text() in log
             ok = ok and log.endswith("state 1 plan approved\nstate 1 implementing\n")
+            ok = ok and "server release --repo example/repo 1 plan\n" in log
             calls = facts(stub)
             if body == "/approve-plan":
                 ok = ok and calls == []
@@ -1743,6 +1762,7 @@ def test_record_approval_facts(tmp: Path):
         ok = ok and calls[1][1:] == ["--repo", "example/repo", "--base", git(repo, "rev-parse", "HEAD").strip(),
                                      "--issue", "1", "--outcome", "decomposed", "--end", data["created_at"]]  # fmt: skip
         ok = ok and "record" in log and json.loads((stub / "facts.jsonl").read_text().splitlines()[1])["token"]
+        ok = ok and "server release --repo example/repo 1 decomposition\n" in log
         if fail == "0":
             ok = ok and done.returncode == 0
         else:
@@ -1754,6 +1774,154 @@ def test_record_approval_facts(tmp: Path):
             )
         check(f"record-approval decomposition {name}", ok,
               f"exit {done.returncode}, calls {calls}, {done.stderr.strip()[:300]}")  # fmt: skip
+
+
+def test_record_approval_design(tmp: Path):
+    """A design approval releases the issue as the keeper, with the design reason."""
+    repo, job, stub = stubbed(tmp)
+    script = repo / ".claude" / "skills" / "msw-record-approval" / "record-approval.sh"
+    design = job / "outputs" / "design.md"
+    design.write_text("# Design: x\n")
+    sha = hashlib.sha256(design.read_bytes()).hexdigest()
+    package = {"user": {"login": "bee"}, "created_at": "2026-12-01T10:00:00Z", "html_url": "https://example.invalid/g"}
+    package["body"] = f"<!-- mintswarm: design approval package -->\nDesign sha256: {sha}\n"
+    write(stub, "comments.json", [[package]])
+    data = {"user": {"login": "owner", "type": "User"}, "body": "approve", "created_at": "2026-12-02T10:00:00Z"}
+    data["updated_at"] = data["created_at"]
+    write(stub, "comment.json", data)
+    url = "https://example.invalid/issues/1#issuecomment-45"
+    done, log = stub_run(f'bash "{script}" 1 x "{url}" likely-safe design', stub, tmp)
+    ok = done.returncode == 0 and "record" in log and "server release --repo example/repo 1 design\n" in log
+    ok = ok and "state 1 " not in log
+    check("record-approval design releases the issue as the keeper", ok,
+          f"exit {done.returncode}, log {log[-300:]!r}, {done.stderr.strip()[:300]}")  # fmt: skip
+
+
+def test_landing_post_verdict(tmp: Path):
+    """landing-post sets the PR's verdict band as the keeper."""
+    repo, job, stub = stubbed(tmp)
+    worktree = job.parent.parent
+    git(worktree, "init", "-q", "-b", "mintswarm/1-x")
+    landing = worktree / ".mintswarm" / "dogfood" / "landing"
+    landing.mkdir(parents=True)
+    (landing / "decision.py").write_text(
+        "import json\nimport pathlib\n\n"
+        "band = {'layers': {'judgement': {'band': 'likely-safe'}}}\n"
+        "pathlib.Path('.mintswarm/job/outputs/landing.json').write_text(json.dumps(band))\n"
+    )
+    git(worktree, "add", ".mintswarm/dogfood/landing/decision.py")
+    git(worktree, "-c", "user.name=selftest", "-c", "user.email=selftest", "commit", "-q", "-m", "decision")
+    base = git(worktree, "rev-parse", "HEAD").strip()
+    write(job / "inputs", "vcs.json", {"base": base})
+    (job / "inputs" / "issue.md").write_text("# x\n\n- **Components:** agents\n")
+    (job / "landing-head").write_text("c" * 40 + "\n")
+    (job / "outputs" / "landing.md").write_text("# Landing\n")
+    script = repo / ".claude" / "skills" / "msw-landing-post" / "landing-post.sh"
+    done, log = stub_run(f'bash "{script}" 1 x', stub, tmp)
+    ok = done.returncode == 0 and f"as-keeper msw-state.py verdict set 5 pr likely-safe --base {base}\n" in log
+    check("landing-post sets the PR's verdict band as the keeper", ok,
+          f"exit {done.returncode}, log {log[-300:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+
+
+def test_keeper_helpers(tmp: Path):
+    """The real msw_as_keeper, msw_state, msw_short_title, msw_assign and msw_release."""
+    repo = repository(tmp / "real")
+    github = repo / ".mintswarm" / "dogfood" / "github"
+    github.mkdir(parents=True)
+    shutil.copy(ROOT / ".mintswarm" / "dogfood" / "github" / "common.sh", github / "common.sh")
+    git(repo, "update-ref", "refs/remotes/origin/feat/1-x", "HEAD")
+    common = repo / ".claude" / "skills" / "msw-new-job" / "common.sh"
+    bee = write(tmp, "bee-app.json", {"slug": "bee-app"})
+    keeper = write(tmp, "keeper-app.json", {"slug": "keeper-app"})
+    env = dict(HERMETIC, MSW_WORK_BRANCH="feat/1-x", MSW_SETUP_REPO="example/repo", MSW_REPO="example/repo")
+    env |= {"MSW_APP_CONFIG": bee, "MSW_TOKEN": "inherited"}
+
+    def run_(script: str, keeper_config: str) -> subprocess.CompletedProcess:
+        script = f'set -euo pipefail; source "{common}"; {script}'
+        return subprocess.run(["bash", "-c", script], cwd=tmp, capture_output=True, text=True,
+                              env=dict(env, MSW_KEEPER_CONFIG=keeper_config))  # fmt: skip
+
+    shown = """msw_as_keeper bash -c 'printf "%s|%s\\n" "$MSW_APP_CONFIG" "${MSW_TOKEN-unset}"'"""
+    done = run_(shown, keeper)
+    check("msw_as_keeper runs its command with the keeper's config and no MSW_TOKEN",
+          done.returncode == 0 and done.stdout == f"{keeper}|unset\n",
+          f"exit {done.returncode}, {done.stdout!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    missing, no_slug = str(tmp / "missing.json"), write(tmp, "no-slug.json", {"app_id": 1})
+    # Each case's own msw_fail message in msw-new-job/common.sh, so a case is refused by its own check.
+    for name, config, message in (
+        ("a missing keeper config", missing, f"no keeper config at {missing}: "),
+        ("a keeper config without a slug", no_slug, f"the keeper's config {no_slug} has no usable slug"),
+        ("the bee's config file", bee, f"the keeper's config {bee} is the bee's config: "),
+        ("a keeper config naming the bee's slug", write(tmp, "bee-slug.json", {"slug": "bee-app"}),
+         "names the App 'bee-app', which is the bee's: "),
+    ):  # fmt: skip
+        ran = tmp / "ran"
+        done = run_(f'msw_as_keeper touch "{ran}"', config)
+        check(f"msw_as_keeper refuses {name} with its own message, without running the command",
+              done.returncode == 2 and not ran.exists() and done.stdout == "" and message in done.stderr,
+              f"exit {done.returncode}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    overrides = (
+        'msw_mint_as() { printf \'mint %s %s\\n\' "$1" "$2"; msw_token=t; }; '
+        "msw_tool() { printf 'tool %s\\n' \"$*\"; }; "
+        "msw_server() { printf 'server %s\\n' \"$*\"; }; "
+    )
+    done = run_(overrides + "msw_state 1 queued; msw_state 1 implementing; msw_short_title 1 name; "
+                "msw_assign 1 plan; msw_release 5 pr", keeper)  # fmt: skip
+    lines = done.stdout.splitlines()
+    mints = [line for line in lines if line.startswith("mint ")]
+    tools = [line for line in lines if line.startswith("tool ")]
+    perms = '{"issues":"write"}'
+    ok = done.returncode == 0 and mints == [f"mint bee {perms}", f"mint keeper {perms}", f"mint keeper {perms}"]
+    ok = ok and len(tools) == 3 and "state set queued --issue 1" in tools[0]
+    ok = ok and "state set implementing --issue 1" in tools[1] and "short-title set name --issue 1" in tools[2]
+    check("msw_state mints queued as the bee and every other value as the keeper; msw_short_title as the keeper", ok,
+          f"exit {done.returncode}, {lines}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    servers = [line for line in lines if line.startswith("server ")]
+    check("msw_assign and msw_release pass the repository, the number and the reason to mintswarm-server",
+          servers == ["server assign --repo example/repo 1 plan", "server release --repo example/repo 5 pr"],
+          str(servers))  # fmt: skip
+
+
+def keeper_route_offences(text: str) -> list:
+    """The lines of a skill script that write an owner assignment or a verdict outside the keeper's
+    routes: an assign-approvers.py release, an assign other than the read-only `plan --dry-run` and
+    the PR assign under msw_as_keeper, or a msw-state.py `verdict set` outside msw_as_keeper."""
+    found = []
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if re.search(r'assign-approvers\.py"?\s+release\b', line):
+            found.append(line)
+        elif re.search(r'assign-approvers\.py"?\s+assign\b', line):
+            dry = re.search(r'assign\s+"\$issue"\s+plan\s+--dry-run\b', line)
+            pr = "msw_as_keeper " in line and re.search(r'assign\s+"\$pr"\s+pr\b', line)
+            if not (dry or pr):
+                found.append(line)
+        elif re.search(r'msw-state\.py"?\s+verdict\s+set\b', line) and "msw_as_keeper " not in line:
+            found.append(line)
+    return found
+
+
+def test_keeper_routes():
+    bad = (
+        'python3 -I "$MSW_GITHUB/assign-approvers.py" release "$issue" plan\n'
+        'python3 -I "$MSW_GITHUB/assign-approvers.py" assign "$issue" plan --base "$base"\n'
+        'python3 -I "$MSW_GITHUB/assign-approvers.py" assign "$pr" pr --base "$base"\n'
+        'python3 -I "$MSW_GITHUB/msw-state.py" verdict set "$pr" pr "$band"\n'
+    )
+    check("the keeper-route scan flags each bee write", len(keeper_route_offences(bad)) == 4,
+          str(keeper_route_offences(bad)))  # fmt: skip
+    good = (
+        'owner="$(python3 -I "$MSW_GITHUB/assign-approvers.py" assign "$issue" plan --dry-run | head -1)"\n'
+        'msw_as_keeper python3 -I "$MSW_GITHUB/assign-approvers.py" assign "$pr" pr --base "$base"\n'
+        'msw_as_keeper python3 -I "$MSW_GITHUB/msw-state.py" verdict set "$pr" pr "$band"\n'
+    )
+    check("the keeper-route scan passes the keeper's routes", keeper_route_offences(good) == [],
+          str(keeper_route_offences(good)))  # fmt: skip
+    for script in sorted(SKILLS.glob("**/*.sh")):
+        found = keeper_route_offences(script.read_text())
+        check(f"{script.relative_to(SKILLS)} writes owner assignments and verdicts only as the keeper", not found,
+              str(found))  # fmt: skip
 
 
 def test_package_request(tmp: Path):
@@ -1794,7 +1962,8 @@ def test_pr_ready(tmp: Path):
     want += ["--time", "2026-12-03T10:00:00Z"]
     ok = done.returncode == 0 and facts(stub) == [want] and log.startswith("comment 5\nready 5\n")
     ok = ok and log.endswith("state 1 awaiting merge\n")
-    check("pr-ready posts the package, then records the request at its created_at after its last write", ok,
+    ok = ok and f"as-keeper assign-approvers.py assign 5 pr --base {BASE} --branch mintswarm/1-x\n" in log
+    check("pr-ready posts the package, assigns the code owners as the keeper, then records the request", ok,
           f"exit {done.returncode}, calls {facts(stub)}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
 
 
@@ -1846,6 +2015,7 @@ def test_land_facts(tmp: Path):
             want += ["--url", "https://example.invalid/review", "--time", "2026-12-03T12:00:00Z"]
             want += ["--actor-kind", "human", "--actor", "owner", "--verdict", "approved"]
             ok = merge_facts(calls) and calls[2:] == [want] and finished(log) and not job.exists()
+            ok = ok and "server release --repo example/repo 5 pr\n" in log
             ok = ok and "--issue 1 --address-artefact 11 --review-artefact 12" in done.stdout
             if case == "fact":
                 ok = ok and done.returncode == 1 and refused(done) == "fact-not-recorded"
@@ -2056,7 +2226,8 @@ def test_plan_package_facts(tmp: Path):
     want = ["request", "--repo", "example/repo", "--issue", "1", "--kind", "plan_approval", "--stage", "plan"]
     want += ["--url", "https://example.invalid/comment", "--time", "2026-12-03T10:00:00Z"]
     ok = done.returncode == 0 and facts(stub) == [want] and log.endswith("state 1 awaiting approval\n")
-    check("plan-package records the plan request at the package's created_at, after its last write", ok,
+    ok = ok and "server assign --repo example/repo 1 plan\n" in log
+    check("plan-package assigns the owner as the keeper, then records the plan request at the package's created_at", ok,
           f"exit {done.returncode}, calls {facts(stub)}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
     package = (stub / "comments.md").read_text()
     check("plan-package's package lists the related rows after its list items", f").\n\n{STUB_RELATED}\n" in package,
@@ -2171,6 +2342,8 @@ def test_judged_decomposition_facts(tmp: Path):
             ok = ok and posted.startswith(package_head("decomposition", ("decomposition", "analysis")))
             ok = ok and f"- Decomposition sha256: {STUB_SHA}\n" in log
             ok = ok and "MSW_TOKEN" not in log
+            ok = ok and f"as-keeper msw-state.py verdict set 1 decomp likely-safe --base {base}\n" in log
+            ok = ok and "server release --repo example/repo 1 decomposition\n" in log
         else:
             ok = ok and calls == appends and "state 1 escalated" in log and "implementing" not in log
         if refusal:
@@ -2255,6 +2428,7 @@ def test_judged_land_facts(tmp: Path):
             ok = ok and job.exists()
         else:
             ok = ok and merge_facts(calls) and calls[2:] == [want] and finished(log)
+            ok = ok and "server release --repo example/repo 5 pr\n" in log
             ok = ok and not job.exists() and "approved: https://example.invalid/keeper-review" in done.stdout
             if land == "fact":
                 ok = ok and done.returncode == 1 and refused(done) == "fact-not-recorded"
@@ -2386,6 +2560,9 @@ def main() -> int:
             test_record_approval,
             test_record_approval_shadow,
             test_record_approval_facts,
+            test_record_approval_design,
+            test_landing_post_verdict,
+            test_keeper_helpers,
             test_landing_pre_reads_the_record,
             test_package_request,
             test_pr_ready,
@@ -2406,6 +2583,7 @@ def main() -> int:
             test(sub)
     test_structure()
     test_coverage()
+    test_keeper_routes()
     test_settings()
     test_scan()
     print(f"{'FAIL' if failures else 'ok'}: {len(failures)} failed")
