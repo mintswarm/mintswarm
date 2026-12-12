@@ -1846,16 +1846,19 @@ def test_keeper_helpers(tmp: Path):
     check("msw_as_keeper runs its command with the keeper's config and no MSW_TOKEN",
           done.returncode == 0 and done.stdout == f"{keeper}|unset\n",
           f"exit {done.returncode}, {done.stdout!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
-    for name, config in (
-        ("a missing keeper config", str(tmp / "missing.json")),
-        ("a keeper config without a slug", write(tmp, "no-slug.json", {"app_id": 1})),
-        ("the bee's config file", bee),
-        ("a keeper config naming the bee's slug", write(tmp, "bee-slug.json", {"slug": "bee-app"})),
-    ):
+    missing, no_slug = str(tmp / "missing.json"), write(tmp, "no-slug.json", {"app_id": 1})
+    # Each case's own msw_fail message in msw-new-job/common.sh, so a case is refused by its own check.
+    for name, config, message in (
+        ("a missing keeper config", missing, f"no keeper config at {missing}: "),
+        ("a keeper config without a slug", no_slug, f"the keeper's config {no_slug} has no usable slug"),
+        ("the bee's config file", bee, f"the keeper's config {bee} is the bee's config: "),
+        ("a keeper config naming the bee's slug", write(tmp, "bee-slug.json", {"slug": "bee-app"}),
+         "names the App 'bee-app', which is the bee's: "),
+    ):  # fmt: skip
         ran = tmp / "ran"
         done = run_(f'msw_as_keeper touch "{ran}"', config)
-        check(f"msw_as_keeper refuses {name} without running the command",
-              done.returncode == 2 and not ran.exists() and done.stdout == "",
+        check(f"msw_as_keeper refuses {name} with its own message, without running the command",
+              done.returncode == 2 and not ran.exists() and done.stdout == "" and message in done.stderr,
               f"exit {done.returncode}, {done.stderr.strip()[-300:]}")  # fmt: skip
     overrides = (
         'msw_mint_as() { printf \'mint %s %s\\n\' "$1" "$2"; msw_token=t; }; '
