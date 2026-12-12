@@ -1,13 +1,13 @@
 //! Agents and custom artefact kinds, the entries under a document's `agents` and `artefacts`.
 
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::refs::FileRef;
 use super::scalar::Name;
 
 /// An agent definition. Every key is optional.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Agent {
     /// The model it runs on.
@@ -25,7 +25,7 @@ pub struct Agent {
 }
 
 /// The format of a custom kind's artefacts.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum KindFormat {
     /// Markdown, the default.
@@ -35,9 +35,16 @@ pub enum KindFormat {
     Html,
 }
 
+impl KindFormat {
+    /// Whether it is `markdown`, the default.
+    pub fn is_markdown(&self) -> bool {
+        *self == KindFormat::Markdown
+    }
+}
+
 /// A custom kind's `frontmatter`: a mapping with exactly one key, `builtin` or `schema`, which is
 /// its discriminant.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FrontmatterDecl {
     /// `{ builtin: <data-only kind> }`: the data message of the built-in data-only kind it names,
@@ -50,14 +57,14 @@ pub enum FrontmatterDecl {
 }
 
 /// A custom artefact kind, an entry under `artefacts`. Every key is optional.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CustomKind {
     /// `markdown` or `html`; `markdown` when absent.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "KindFormat::is_markdown")]
     pub format: KindFormat,
     /// What checks its frontmatter; absent, the frontmatter holds no data keys.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frontmatter: Option<FrontmatterDecl>,
     /// The top-level frontmatter field whose value is the action's outcome.
     #[serde(default)]

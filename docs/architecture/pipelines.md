@@ -1179,4 +1179,12 @@ The checker is planned, with the language:
      - **no approval before implementation:** some path reaches a call that resolves to `implementing` without passing a human call that resolves to `awaiting approval`;
      - **`dangerously-auto`:** every `check_verdict` call whose mode, literal or read through a `$setting` reference, resolves to `dangerously-auto`, listed by call path.
 
-  The output is the compiled program: a flat table of call sites keyed by call path, with their resolved routing, guards, ranks, bindings, timeouts and states, serialised canonically and stored as a blob under its sha256.
+  The output is the compiled program, which `compile` in `domain::pipeline::load` builds once every phase passes. It holds:
+  - one entry per call path, listing each occurrence there with its substituted call site (its bindings and timeouts), reach and limit level, resolved routing and substituted action instance, and, once per call list it runs in, its guards with their counters and ranks and its lifecycle state. Two sequences that meet at one path, a call-list row and a chain call, can hold an identical site, which is one occurrence whose counters and enclosing state differ between the two call lists;
+  - each `check_verdict` occurrence's resolved mode and threshold, with the `$setting` references they were read through, where the site gives them;
+  - each call list's sites, in order, and its ranked counters, keyed by its path and the sequence call site that expands it;
+  - every action, agent and custom kind of the namespace, by name;
+  - each pipeline's trigger and state;
+  - each pipeline's load report.
+
+  It is serialised as JSON with every object's keys sorted and no whitespace, lists whose order comes from the walk sorted by their items' bytes. Its sha256 covers every definition and the resolved approval settings, but not source file paths or pack origins, which the file manifest of [#1496](https://github.com/mintswarm/mintswarm/issues/1496) adds, so moving a definition between files leaves it unchanged. Storing the program as a blob under that sha256 is planned with [#1583](https://github.com/mintswarm/mintswarm/issues/1583).

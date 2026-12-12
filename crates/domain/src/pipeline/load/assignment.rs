@@ -602,13 +602,9 @@ impl<'a> Analyser<'a> {
         if let Some(id) = self.memo.get(&key) {
             return Some(*id);
         }
-        let rows = &self.ir.table.rows;
         let sites = calls
             .iter()
-            .map(|site| {
-                let path = child_path(&call.path, site);
-                rows.get(&path).or_else(|| find(&call.held, &path, site))
-            })
+            .map(|site| walk::list_site(self.ir, call, &child_path(&call.path, site), site))
             .collect();
         let id = self.frame(
             call.path.clone(),

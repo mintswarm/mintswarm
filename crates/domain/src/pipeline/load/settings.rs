@@ -10,6 +10,7 @@
 //! `$param` carries, from 0 to 100; through a path a mode is a mode name and a threshold an
 //! integer from 0 to 100 only.
 
+use serde::Serialize;
 use serde_json::Value;
 
 use super::walk::Occurrence;
@@ -24,7 +25,7 @@ use crate::records::Mode;
 const MAX_THRESHOLD: u64 = 100;
 
 /// A resolved argument: its value, and the reference it was read through, `None` for a literal.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Resolved<T> {
     /// The value.
     pub value: T,

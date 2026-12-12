@@ -2,7 +2,8 @@
 # `(b, d)` and restarts A. Every load rule passes, since C's chain consumes `(a, c)`, which ranks
 # above `(b, d)`. Once `(a, c)` reaches its `max`, C's restart is cancelled and its reset is held,
 # then dropped when A's `exceeded` chain ends in `skip`, so `(b, d)` runs out after its `max`
-# restarts of B and B's `exceeded` chain exits.
+# restarts of B and B's `exceeded` chain exits. Pipeline `p` declares `state: implementing` so
+# that every call resolves to a lifecycle state and the construction passes the report phase too.
 version: 1
 
 agents:
@@ -21,6 +22,7 @@ actions:
 pipelines:
   p:
     trigger: { issue: { type: Task } }
+    state: implementing
     calls:
       - call: a
         rounds: [{ from: c, max: 3, exceeded: [skip] }]

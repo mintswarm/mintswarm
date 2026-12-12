@@ -6,7 +6,8 @@ use std::fmt;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::{self, IgnoredAny, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde::ser::SerializeMap as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::FormError;
 use super::action::{OutcomeMap, StatusMap};
@@ -18,7 +19,7 @@ use super::scalar::{Duration, NOT_NAMES, Name, Outcome};
 const BARE: [&str; 4] = ["do_step", "skip", "stop", "rematch"];
 
 /// A call site: a call of an action, with its bindings, routing, guards and hooks.
-#[derive(Debug, Clone, PartialEq, Eq, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallSite {
     /// The action it calls.
@@ -27,31 +28,31 @@ pub struct CallSite {
     #[serde(default, rename = "as")]
     pub as_: Option<Name>,
     /// Its input bindings.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub with: BTreeMap<Name, InputBinding>,
     /// Its load-time values.
     #[serde(default)]
     pub params: BTreeMap<Name, ParamArg>,
     /// Its outcome map, which overrides the action's entry by entry.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub outcome: OutcomeMap,
     /// Its status handlers.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub on_status: StatusMap,
     /// Its guard entries, one per restarting call site.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rounds: Vec<RoundsEntry>,
     /// The timeout steps of a human call.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub timeouts: Vec<TimeoutStep>,
     /// The attempt timeout of an agent or `command` call.
     #[serde(default)]
     pub timeout: Option<Duration>,
     /// The hook run before the action.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Chain::is_empty")]
     pub before: Chain,
     /// The hook run after the action.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Chain::is_empty")]
     pub after: Chain,
 }
 
@@ -210,7 +211,7 @@ impl<'de> Deserialize<'de> for CallSite {
 
 /// `{ reset: { call, rounds } }`: zeroes the counter of the guarded `call` for the `from` call
 /// site `rounds`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Reset {
     /// The guarded call.
@@ -314,6 +315,35 @@ impl<'de> Deserialize<'de> for ChainEntry {
     }
 }
 
+/// Writes a one-key mapping, `{ key: value }`.
+pub(super) fn one_key<S: Serializer, V: Serialize + ?Sized>(
+    serializer: S,
+    key: &str,
+    value: &V,
+) -> Result<S::Ok, S::Error> {
+    let mut map = serializer.serialize_map(Some(1))?;
+    map.serialize_entry(key, value)?;
+    map.end()
+}
+
+/// Writes the entry as a definition spells it: a call site as its mapping, a bare control
+/// expression as its word, and the others as their one-key mapping.
+impl Serialize for ChainEntry {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            ChainEntry::Call(site) => site.serialize(serializer),
+            ChainEntry::DoStep => serializer.serialize_str("do_step"),
+            ChainEntry::Skip => serializer.serialize_str("skip"),
+            ChainEntry::Stop => serializer.serialize_str("stop"),
+            ChainEntry::Rematch => serializer.serialize_str("rematch"),
+            ChainEntry::Restart(call) => one_key(serializer, "restart", call),
+            ChainEntry::SkipTo(call) => one_key(serializer, "skip_to", call),
+            ChainEntry::Exit(outcome) => one_key(serializer, "exit", outcome),
+            ChainEntry::Reset(reset) => one_key(serializer, "reset", reset),
+        }
+    }
+}
+
 impl JsonSchema for ChainEntry {
     fn schema_name() -> Cow<'static, str> {
         "ChainEntry".into()
@@ -354,12 +384,19 @@ impl JsonSchema for ChainEntry {
 
 /// A chain: the one type of every outcome-map entry, hook, `on_status` handler, `rewind`,
 /// `exceeded` chain and timeout `then` chain. `[]` falls through.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(transparent)]
 pub struct Chain(pub Vec<ChainEntry>);
 
+impl Chain {
+    /// Whether it holds no entry, the `[]` that falls through.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// A `rounds` guard entry on the restarted call site.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RoundsEntry {
     /// The restarting call site.
@@ -371,7 +408,7 @@ pub struct RoundsEntry {
 }
 
 /// One step of a human call's `timeouts`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TimeoutStep {
     /// How long after the interaction job starts the step fires.

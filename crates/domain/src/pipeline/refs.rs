@@ -7,9 +7,10 @@ use std::fmt;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::{self, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::FormError;
+use super::call::one_key;
 use super::interpolation::Interpolated;
 use super::scalar::{Name, name_core};
 use crate::tenets::names::{Chars, Grammar, Part};
@@ -531,7 +532,7 @@ impl JsonSchema for ParamArg {
 
 /// `{ provided: <name> }`, optionally with `ref: <call path>:<output>` for `origin_run` and
 /// `previous_run`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Provider {
     /// The provider, from the closed list the loader checks.
@@ -660,6 +661,20 @@ impl<'de> Deserialize<'de> for InputBinding {
         }
 
         deserializer.deserialize_any(BindingVisitor)
+    }
+}
+
+/// Writes the binding as a definition spells it: a reference as its string, a provider as
+/// `{ provided, ref }` and a template as `{ template }`.
+impl Serialize for InputBinding {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            InputBinding::Artefact(reference) => reference.serialize(serializer),
+            InputBinding::Input(input) => input.serialize(serializer),
+            InputBinding::Param(param) => param.serialize(serializer),
+            InputBinding::Provider(provider) => provider.serialize(serializer),
+            InputBinding::Template(template) => one_key(serializer, "template", template),
+        }
     }
 }
 

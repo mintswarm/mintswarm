@@ -1,0 +1,42 @@
+# check_verdict call sites whose mode and threshold are read through `$setting` references at two
+# sites and given as literals at the third, for the compiled program's resolved verdicts and its
+# byte determinism. `verdict-settings-reordered.yaml` holds the same definitions with every
+# mapping's entries in another order.
+version: 1
+
+agents:
+  writer: { model: m1 }
+  assessor: { model: m2 }
+
+artefacts:
+  plan: {}
+
+actions:
+  write:
+    impl: { kind: agent, agent: writer }
+    outputs: { plan: plan }
+  assess:
+    impl: { kind: agent, agent: assessor }
+    outputs: { verdict: verdict }
+
+pipelines:
+  p:
+    trigger: { issue: { type: Task, labels: [a, b] } }
+    state: implementing
+    calls:
+      - call: write
+      - call: check_verdict
+        as: first
+        params:
+          assessment: assess
+          mode: $setting.approval.plan.mode
+          threshold: $setting.approval.plan.threshold
+      - call: check_verdict
+        as: second
+        params:
+          assessment: assess
+          mode: $setting.approval.plan.mode
+          threshold: $setting.approval.plan.threshold
+      - call: check_verdict
+        as: third
+        params: { assessment: assess, mode: judged, threshold: 70 }

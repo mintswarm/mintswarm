@@ -7,7 +7,8 @@ use std::fmt;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde::ser::SerializeMap as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::FormError;
 use super::call::{CallSite, Chain};
@@ -20,7 +21,9 @@ use crate::projection::LifecycleState;
 pub type OutcomeMap = BTreeMap<Name, Chain>;
 
 /// The statuses `on_status` catches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum StatusKey {
     /// `failed`.
@@ -33,49 +36,49 @@ pub enum StatusKey {
 pub type StatusMap = BTreeMap<StatusKey, Chain>;
 
 /// An action definition, an entry under `actions`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Action {
     /// The kind-tagged block that says how it runs.
     #[serde(rename = "impl")]
     pub impl_: ActionImpl,
     /// Its inputs.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<Name, InputDecl>,
     /// Its outputs.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub outputs: BTreeMap<Name, OutputDecl>,
     /// The outcomes it returns.
     #[serde(default)]
     pub outcomes: Vec<Outcome>,
     /// Which of its outcomes are review evidence, and for which subject.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<EvidenceDecl>,
     /// Its load-time parameters.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<Name, ParamDecl>,
     /// Its own outcome map.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub outcome: OutcomeMap,
     /// Its own status handlers.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub on_status: StatusMap,
     /// The hook run before its kind's execution.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Chain::is_empty")]
     pub before: Chain,
     /// The hook run after its kind's execution.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Chain::is_empty")]
     pub after: Chain,
     /// The chain that undoes its effect when its owner is abandoned.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Chain::is_empty")]
     pub rewind: Chain,
     /// Its lifecycle state; on a sequence, the state of its call sites.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<WorkState>,
 }
 
 /// The `impl` block, internally tagged on `kind`. `builtin` is not a kind a document defines.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ActionImpl {
     /// Runs an agent.
@@ -123,7 +126,7 @@ fn non_empty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, 
 
 /// An action's `evidence`: a result ending in one of the `pass` outcomes is review evidence for
 /// the revision of `subject` it judged.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EvidenceDecl {
     /// What the result judged: one of the action's inputs, or a provider.
@@ -183,6 +186,16 @@ impl<'de> Deserialize<'de> for EvidenceSubject {
     }
 }
 
+/// Writes an input as its name and a provider as its mapping.
+impl Serialize for EvidenceSubject {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            EvidenceSubject::Input(name) => name.serialize(serializer),
+            EvidenceSubject::Provider(provider) => provider.serialize(serializer),
+        }
+    }
+}
+
 impl JsonSchema for EvidenceSubject {
     fn schema_name() -> Cow<'static, str> {
         "EvidenceSubject".into()
@@ -197,7 +210,7 @@ impl JsonSchema for EvidenceSubject {
 }
 
 /// A human action's `who`: the `tracker.actions` entry whose holders may answer.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Who {
     /// The tracker action, or a `$param.<name>` standing for it.
@@ -205,7 +218,7 @@ pub struct Who {
 }
 
 /// A load-time parameter declaration, internally tagged on `type`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ParamDecl {
     /// A scalar string.
@@ -255,6 +268,16 @@ impl<'de> Visitor<'de> for KindsVisitor {
 impl<'de> Deserialize<'de> for Kinds {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_any(KindsVisitor)
+    }
+}
+
+/// Writes one kind as its name and a kind list as a list.
+impl Serialize for Kinds {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Kinds::One(kind) => kind.serialize(serializer),
+            Kinds::Any(kinds) => kinds.serialize(serializer),
+        }
     }
 }
 
@@ -324,6 +347,16 @@ impl<'de> Deserialize<'de> for InputDecl {
         }
 
         deserializer.deserialize_any(InputVisitor)
+    }
+}
+
+/// Writes the declaration as `{ kind, optional }`.
+impl Serialize for InputDecl {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("kind", &self.kind)?;
+        map.serialize_entry("optional", &self.optional)?;
+        map.end()
     }
 }
 
@@ -421,6 +454,25 @@ impl<'de> Deserialize<'de> for OutputDecl {
     }
 }
 
+/// Writes the declaration as `{ kind, optional | required_when, from }`, with `optional` only when
+/// it is set and the others only when given.
+impl Serialize for OutputDecl {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("kind", &self.kind)?;
+        if self.optional {
+            map.serialize_entry("optional", &true)?;
+        }
+        if let Some(input) = &self.required_when {
+            map.serialize_entry("required_when", input)?;
+        }
+        if let Some(from) = &self.from {
+            map.serialize_entry("from", from)?;
+        }
+        map.end()
+    }
+}
+
 impl JsonSchema for OutputDecl {
     fn schema_name() -> Cow<'static, str> {
         "OutputDecl".into()
@@ -452,7 +504,7 @@ impl JsonSchema for OutputDecl {
 
 /// An action's `state`: one of the six work states. The derived states (`none`, `queued`,
 /// `blocked` and `done`) are refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct WorkState(LifecycleState);
 
 impl WorkState {

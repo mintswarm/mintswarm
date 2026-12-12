@@ -10,6 +10,19 @@
 //! `pipeline::testing` shows that the four-call construction exits after `max` restarts of B,
 //! and that the worked example's held resets apply on a person's `do_step` and are dropped on
 //! `accept` and `stop`.
+//!
+//! Through `compile`, the worked example compiles; the four-call construction compiles, its view
+//! from the compiled program equals the IR's, and its simulation exits after `m` restarts of B;
+//! the worked example split over two documents in either order, and `verdict-settings.yaml` and
+//! its reordered copy against one settings tree in two key orders, give identical bytes and
+//! sha256, while another threshold, agent model or assessment agent changes the sha256; every
+//! adversarial fixture fails naming its file, entry and call path; the worked example's program
+//! has one entry per call path with each occurrence's routing, guards, bindings, timeouts, state
+//! and action, `check_verdict` entries hold their resolved mode and threshold, and a sequence
+//! called from a chain has its frame, its guarded site's counter and rank, and the IR's view,
+//! also where a row and a hook call of different sequences meet at one call path, and where those
+//! sequences share a guarded site, which keeps each call list's guard and state, or hold
+//! different sites under one name, which stay two occurrences, each from its own definition.
 
 #![cfg(test)]
 
@@ -19,16 +32,17 @@ use std::path::{Path, PathBuf};
 
 use mintswarm_config::{parse_yaml, read_definitions, read_packs};
 use mintswarm_domain::pipeline::load::{
-    Direction, DocumentSet, Driver, EntryCategory, EntryRef, Ir, LimitLevel, LoadContext,
-    LoadErrorCode, LoadFailure, LoadInput, PackInput, Phase, Reach, RouteSource, Safeguard,
-    SourceFile, Target, load,
+    CompiledProgram, Direction, DocumentSet, Driver, EntryCategory, EntryRef, Ir, LimitLevel,
+    LoadContext, LoadError, LoadErrorCode, LoadFailure, LoadInput, PackInput, Phase, ProgramCall,
+    Reach, RouteSource, Safeguard, SourceFile, Target, compile, load,
 };
 use mintswarm_domain::pipeline::testing::{Ending, EventKind, FrameView, Run, Script, simulate};
 use mintswarm_domain::pipeline::{
     Action, ActionImpl, Actions, Agent, ArtefactRef, CallPath, CallSite, Chain, ChainEntry,
     CustomKind, Document, EvidenceDecl, EvidenceSubject, FrontmatterDecl, Import, Name, Outcome,
-    PackManifest, PackWord, ParamDecl, ParamValue, Pipeline,
+    PackManifest, PackWord, ParamDecl, ParamValue, Pipeline, SettingRef,
 };
+use mintswarm_domain::records::Mode;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -51,6 +65,9 @@ const STALE_AFTER_FAILOVER: &str =
 const CROSS_RUN_ABSENT_IN_OLDER_ORIGIN: &str =
     include_str!("fixtures/pipelines/adversarial/cross-run-absent-in-older-origin.yaml");
 const FOUR_CALL: &str = include_str!("fixtures/pipelines/four-call.yaml");
+const VERDICT_SETTINGS: &str = include_str!("fixtures/pipelines/verdict-settings.yaml");
+const VERDICT_SETTINGS_REORDERED: &str =
+    include_str!("fixtures/pipelines/verdict-settings-reordered.yaml");
 
 fn fixture() -> Value {
     parse_yaml(DEFINITIONS).expect("the worked example is YAML")
@@ -440,9 +457,9 @@ fn worked_example_context() -> LoadContext {
     LoadContext::default().with_tracker_actions(actions.keys().cloned())
 }
 
-/// Loads the worked example `definitions`, with a pack `@mintswarm/pipeline` that holds every
-/// file it references and an empty document.
-fn load_worked_example(definitions: &str) -> Result<Ir, LoadFailure> {
+/// The input of the worked example `definitions`, with a pack `@mintswarm/pipeline` that holds
+/// every file it references and an empty document.
+fn worked_example_input(definitions: &str) -> LoadInput {
     let project = DocumentSet {
         documents: vec![(
             "pipelines/definitions.yaml".to_owned(),
@@ -461,13 +478,15 @@ fn load_worked_example(definitions: &str) -> Result<Ir, LoadFailure> {
         )],
         listing,
     };
-    load(
-        LoadInput {
-            project,
-            packs: vec![pack],
-        },
-        &worked_example_context(),
-    )
+    LoadInput {
+        project,
+        packs: vec![pack],
+    }
+}
+
+/// Loads the worked example `definitions` ([`worked_example_input`]).
+fn load_worked_example(definitions: &str) -> Result<Ir, LoadFailure> {
+    load(worked_example_input(definitions), &worked_example_context())
 }
 
 #[test]
@@ -930,4 +949,828 @@ fn the_implementation_pipeline_is_the_origin_run_candidate_through_push_after_ho
         CallPath::parse("fix_checks/implement").unwrap()
     );
     assert!(error.message.contains("`implementation`"), "{error}");
+}
+
+/// The one-document input of the fixture `text` as `pipelines/<file>`.
+fn fixture_input(file: &str, text: &str) -> LoadInput {
+    let path = format!("pipelines/{file}");
+    LoadInput {
+        project: DocumentSet {
+            documents: vec![(path.clone(), parse_yaml(text).expect("the fixture is YAML"))],
+            listing: vec![path],
+        },
+        packs: Vec::new(),
+    }
+}
+
+/// Compiles the one-document fixture `text` as `pipelines/<file>` with the default context.
+fn compile_fixture(file: &str, text: &str) -> Result<CompiledProgram, Vec<LoadError>> {
+    compile(fixture_input(file, text), &LoadContext::default())
+}
+
+/// Compiles the worked example `definitions` ([`worked_example_input`]).
+fn compile_worked_example(definitions: &str) -> CompiledProgram {
+    compile(worked_example_input(definitions), &worked_example_context())
+        .unwrap_or_else(|errors| panic!("the worked example compiles: {errors:#?}"))
+}
+
+#[test]
+fn the_worked_example_compiles() {
+    let program = compile_worked_example(DEFINITIONS);
+    let sha256 = program.sha256();
+    assert_eq!(sha256.len(), 64, "{sha256}");
+    assert!(
+        sha256
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+        "{sha256}"
+    );
+    assert_eq!(program.pipelines.len(), 7);
+}
+
+#[test]
+fn the_four_call_construction_compiles_and_terminates_after_m_restarts_of_b() {
+    for m in 1..=4u32 {
+        let text = FOUR_CALL.replace("max: 2", &format!("max: {m}"));
+        let program = compile_fixture("four-call.yaml", &text)
+            .unwrap_or_else(|errors| panic!("m = {m}: {errors:#?}"));
+        let view = FrameView::from_program(&program, &path("p")).unwrap_or_else(|e| panic!("{e}"));
+        let ir = load_fixture("four-call.yaml", &text).unwrap_or_else(|f| panic!("{f}"));
+        assert_eq!(
+            view,
+            FrameView::from_ir(&ir, &path("p")).unwrap_or_else(|e| panic!("{e}")),
+            "m = {m}"
+        );
+        let script = ["a", "b", "c", "d"]
+            .into_iter()
+            .fold(Script::new(), |script, call| {
+                script.with_default(path(&format!("p/{call}")), outcome("done"))
+            });
+        let run = simulate(&view, &script, 1000).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(run.ending, Ending::Exit(outcome("x")), "m = {m}: {run:#?}");
+        assert_eq!(run.transfers[counter(&view, "b", "d")], m, "m = {m}");
+    }
+}
+
+/// The worked example `definitions` split over two project documents, each with `version: 1`:
+/// the second holds the pipelines from `split` on, the first everything else.
+fn split_worked_example(definitions: &str, split: usize) -> (Value, Value) {
+    let mut first = parse_yaml(definitions).expect("the worked example is YAML");
+    let pipelines = first["pipelines"]
+        .as_object_mut()
+        .expect("the worked example has pipelines");
+    let names: Vec<String> = pipelines.keys().skip(split).cloned().collect();
+    let mut moved = serde_json::Map::new();
+    for name in names {
+        let pipeline = pipelines.remove(&name).expect("the name is a key");
+        moved.insert(name, pipeline);
+    }
+    let second = serde_json::json!({ "version": 1, "pipelines": moved });
+    (first, second)
+}
+
+/// Compiles the worked example from `documents`, listed in `listing`'s order.
+fn compile_documents(documents: Vec<(String, Value)>, listing: Vec<String>) -> CompiledProgram {
+    let mut input = worked_example_input(DEFINITIONS);
+    input.project = DocumentSet { documents, listing };
+    compile(input, &worked_example_context())
+        .unwrap_or_else(|errors| panic!("the split worked example compiles: {errors:#?}"))
+}
+
+/// The settings tree of the verdict fixture, its keys written in the order `yaml` gives.
+fn verdict_context(yaml: &str) -> LoadContext {
+    LoadContext::default().with_settings(parse_yaml(yaml).expect("the settings are YAML"))
+}
+
+#[test]
+fn compiling_in_other_orders_gives_the_same_bytes_and_sha256() {
+    let whole = compile_worked_example(DEFINITIONS);
+    let (first, second) = split_worked_example(DEFINITIONS, 3);
+    let a = ("pipelines/a.yaml".to_owned(), first);
+    let b = ("pipelines/b.yaml".to_owned(), second);
+    let forwards = compile_documents(vec![a.clone(), b.clone()], vec![a.0.clone(), b.0.clone()]);
+    let backwards = compile_documents(vec![b.clone(), a.clone()], vec![b.0, a.0]);
+    assert_eq!(forwards.canonical_bytes(), backwards.canonical_bytes());
+    assert_eq!(forwards.canonical_bytes(), whole.canonical_bytes());
+    assert_eq!(forwards.sha256(), whole.sha256());
+    assert_eq!(backwards.sha256(), whole.sha256());
+
+    let settings = "approval: { plan: { mode: judged, threshold: 80 } }";
+    let reordered = "approval: { plan: { threshold: 80, mode: judged } }";
+    let compiled: Vec<CompiledProgram> = [VERDICT_SETTINGS, VERDICT_SETTINGS_REORDERED]
+        .into_iter()
+        .flat_map(|text| {
+            [settings, reordered].map(|tree| {
+                compile(fixture_input("v.yaml", text), &verdict_context(tree))
+                    .unwrap_or_else(|errors| panic!("the verdict fixture compiles: {errors:#?}"))
+            })
+        })
+        .collect();
+    for program in &compiled[1..] {
+        assert_eq!(program.canonical_bytes(), compiled[0].canonical_bytes());
+        assert_eq!(program.sha256(), compiled[0].sha256());
+    }
+
+    let other_threshold = compile(
+        fixture_input("v.yaml", VERDICT_SETTINGS),
+        &verdict_context("approval: { plan: { mode: judged, threshold: 81 } }"),
+    )
+    .unwrap_or_else(|errors| panic!("{errors:#?}"));
+    assert_ne!(other_threshold.sha256(), compiled[0].sha256());
+
+    let anchor = "merge_triager: { model: haiku";
+    assert!(DEFINITIONS.contains(anchor));
+    let other_model = DEFINITIONS.replace(anchor, "merge_triager: { model: sonnet");
+    assert_ne!(
+        compile_worked_example(&other_model).sha256(),
+        whole.sha256()
+    );
+
+    let anchor = "  assess_plan:\n    impl: { kind: agent, agent: assessor }";
+    assert!(DEFINITIONS.contains(anchor));
+    let other_agent = DEFINITIONS.replace(
+        anchor,
+        "  assess_plan:\n    impl: { kind: agent, agent: reviewer }",
+    );
+    assert_ne!(
+        compile_worked_example(&other_agent).sha256(),
+        whole.sha256(),
+        "an action named only through an action-valued parameter is in the bytes"
+    );
+}
+
+#[test]
+fn every_section_16_fixture_fails_compile_naming_file_entry_and_call_path() {
+    let fixtures = [
+        (
+            "do-step-outside-human.yaml",
+            DO_STEP_OUTSIDE_HUMAN,
+            LoadErrorCode::MisplacedDoStep,
+            "p/write/retry",
+        ),
+        (
+            "unguarded-restart.yaml",
+            UNGUARDED_RESTART,
+            LoadErrorCode::UnguardedTransfer,
+            "p/check",
+        ),
+        (
+            "reset-outranks-transfer.yaml",
+            RESET_OUTRANKS_TRANSFER,
+            LoadErrorCode::ResetRank,
+            "p/run_gates",
+        ),
+        (
+            "exceeded-reenters-loop.yaml",
+            EXCEEDED_REENTERS_LOOP,
+            LoadErrorCode::ExceededReentry,
+            "p/write",
+        ),
+        (
+            "stale-after-restart.yaml",
+            STALE_AFTER_RESTART,
+            LoadErrorCode::UnassignedInput,
+            "p/read",
+        ),
+        (
+            "stale-after-skip-to.yaml",
+            STALE_AFTER_SKIP_TO,
+            LoadErrorCode::UnassignedInput,
+            "p/read",
+        ),
+        (
+            "stale-after-failover.yaml",
+            STALE_AFTER_FAILOVER,
+            LoadErrorCode::UnassignedInput,
+            "p/read",
+        ),
+        (
+            "cross-run-absent-in-older-origin.yaml",
+            CROSS_RUN_ABSENT_IN_OLDER_ORIGIN,
+            LoadErrorCode::CrossRunUnassigned,
+            "p/use",
+        ),
+    ];
+    for (file, text, code, at) in fixtures {
+        let errors = compile_fixture(file, text).expect_err("the fixture fails compile");
+        assert_eq!(errors.len(), 1, "{file}: {errors:#?}");
+        let error = &errors[0];
+        assert_eq!(error.code, code, "{file}: {error}");
+        assert_eq!(
+            error.file,
+            SourceFile::project(format!("pipelines/{file}")),
+            "{file}"
+        );
+        let entry = error.entry.as_ref().expect("the error names its entry");
+        assert_eq!(entry.to_string(), "pipeline p", "{file}");
+        assert_eq!(error.call_path, path(at), "{file}");
+    }
+}
+
+#[test]
+fn every_call_path_has_one_entry_with_its_routing_guards_bindings_timeouts_and_state() {
+    let ir = load_worked_example(DEFINITIONS).unwrap_or_else(|failure| panic!("{failure}"));
+    let program = CompiledProgram::from_ir(&ir);
+    assert_eq!(program, compile_worked_example(DEFINITIONS));
+    assert!(
+        program.calls.keys().eq(ir.routing.calls.keys()),
+        "one entry per call path of the routing table"
+    );
+    assert!(
+        ir.table
+            .rows
+            .keys()
+            .all(|row| program.calls.contains_key(row))
+    );
+    for (at, routed) in &ir.routing.calls {
+        let entry = &program.calls[at];
+        assert_eq!(entry.occurrences.len(), routed.len(), "{at}");
+        for call in routed {
+            let found: Vec<_> = entry
+                .occurrences
+                .iter()
+                .filter(|o| o.site == call.site && o.reach == call.reach && o.limit == call.limit)
+                .collect();
+            assert_eq!(found.len(), 1, "{at}");
+            assert_eq!(found[0].routing, call.routing, "{at}");
+            assert_eq!(found[0].site.with, call.site.with, "{at}");
+            assert_eq!(found[0].site.timeouts, call.site.timeouts, "{at}");
+            assert_eq!(found[0].site.timeout, call.site.timeout, "{at}");
+        }
+    }
+    let mut guarded = 0;
+    for (at, row) in &ir.table.rows {
+        let loops = ir.loops.get(&row.entry).expect("every call list has loops");
+        let name = row.site.as_.as_ref().unwrap_or(&row.site.call);
+        let (_, parent) = at.0.split_last().expect("a row's path has its pipeline");
+        let parent = CallPath(parent.to_vec());
+        let holding = (parent.0.len() > 1).then(|| &ir.table.rows[&parent].site);
+        for occurrence in program.calls[at]
+            .occurrences
+            .iter()
+            .filter(|o| o.site == row.site)
+        {
+            assert_eq!(occurrence.action, row.action, "{at}");
+            let expected: Vec<(Name, u32, usize, usize)> = row
+                .site
+                .rounds
+                .iter()
+                .filter_map(|rounds| {
+                    let index = loops.counter(name, &rounds.from)?;
+                    Some((
+                        rounds.from.clone(),
+                        rounds.max,
+                        index,
+                        loops.counters[index].rank,
+                    ))
+                })
+                .collect();
+            let got = guards_in(occurrence, &parent, holding);
+            assert_eq!(got, expected, "{at}");
+            guarded += got.len();
+            if matches!(
+                row.action.as_ref().map(|a| &a.impl_),
+                Some(ActionImpl::Sequence { .. })
+            ) {
+                assert!(
+                    occurrence.places.iter().all(|place| place.state.is_none()),
+                    "a sequence call has no state: {at}"
+                );
+            }
+        }
+    }
+    assert!(guarded > 0, "the worked example has guards");
+    for (pipeline, report) in &ir.reports {
+        for stated in &report.states {
+            let matching = program.calls[&stated.path]
+                .occurrences
+                .iter()
+                .filter(|o| {
+                    o.site == stated.site
+                        && o.reach == stated.reach
+                        && o.limit == stated.limit
+                        && o.places.iter().any(|p| p.state == Some(stated.state))
+                })
+                .count();
+            assert_eq!(matching, 1, "{pipeline}: {}", stated.path);
+        }
+    }
+    every_place_names_a_frame(&program);
+    let verdicts: Vec<_> = program
+        .calls
+        .values()
+        .flat_map(|entry| &entry.occurrences)
+        .filter(|o| o.site.call == name("check_verdict"))
+        .collect();
+    let sites: Vec<&CallSite> = verdicts.iter().fold(Vec::new(), |mut sites, o| {
+        if !sites.contains(&&o.site) {
+            sites.push(&o.site);
+        }
+        sites
+    });
+    assert_eq!(
+        sites.len(),
+        3,
+        "the worked example's three check_verdict sites"
+    );
+    for occurrence in verdicts {
+        let verdict = occurrence
+            .verdict
+            .as_ref()
+            .expect("a check_verdict call has a verdict");
+        assert_eq!((&verdict.mode, &verdict.threshold), (&None, &None));
+    }
+}
+
+#[test]
+fn check_verdict_entries_hold_their_resolved_mode_and_threshold() {
+    let input = fixture_input("v.yaml", VERDICT_SETTINGS);
+    let context = verdict_context("approval: { plan: { mode: judged, threshold: 80 } }");
+    let program = compile(input.clone(), &context).unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let ir = load(input, &context).unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(ir.verdicts.len(), 3);
+    let reference = |text: &str| SettingRef::parse(text).unwrap();
+    for verdict in &ir.verdicts {
+        let occurrences: Vec<_> = program.calls[&verdict.path]
+            .occurrences
+            .iter()
+            .filter(|o| o.site == verdict.site)
+            .collect();
+        assert!(!occurrences.is_empty(), "{}", verdict.path);
+        for occurrence in occurrences {
+            let resolved = occurrence.verdict.as_ref().expect("the call has a verdict");
+            assert_eq!(resolved.mode, verdict.mode, "{}", verdict.path);
+            assert_eq!(resolved.threshold, verdict.threshold, "{}", verdict.path);
+        }
+        let mode = verdict.mode.as_ref().expect("every site gives a mode");
+        let threshold = verdict
+            .threshold
+            .as_ref()
+            .expect("every site gives a threshold");
+        if verdict.path == path("p/third") {
+            assert_eq!((mode.value, mode.setting.clone()), (Mode::Judged, None));
+            assert_eq!((threshold.value, threshold.setting.clone()), (70, None));
+        } else {
+            assert_eq!(
+                (mode.value, mode.setting.clone()),
+                (Mode::Judged, Some(reference("$setting.approval.plan.mode")))
+            );
+            assert_eq!(
+                (threshold.value, threshold.setting.clone()),
+                (80, Some(reference("$setting.approval.plan.threshold")))
+            );
+        }
+    }
+}
+
+/// A pipeline whose call `a` routes `again` to the sequence `s`, called from a chain, whose site
+/// `y` is guarded from `z`.
+const CHAIN_CALLED_SEQUENCE: &str = r#"
+version: 1
+agents:
+  w: {}
+actions:
+  a: { impl: { kind: agent, agent: w }, outcomes: [done, again] }
+  s:
+    impl:
+      kind: sequence
+      calls:
+        - { call: a, as: x }
+        - { call: a, as: y, rounds: [{ from: z, max: 2, exceeded: [skip] }] }
+        - { call: a, as: z, outcome: { again: [{ restart: y }] } }
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - { call: a, outcome: { again: [s] } }
+"#;
+
+#[test]
+fn a_chain_called_sequence_has_its_frame_and_guards() {
+    let program = compile_fixture("chain.yaml", CHAIN_CALLED_SEQUENCE)
+        .unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let ir = load(
+        fixture_input("chain.yaml", CHAIN_CALLED_SEQUENCE),
+        &LoadContext::default(),
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+    let at = path("p/a/s");
+    let frame = program
+        .frames
+        .get(&at)
+        .and_then(|frames| frames.first())
+        .unwrap_or_else(|| panic!("no frame at p/a/s: {:?}", program.frames.keys()));
+    assert_eq!(program.frames[&at].len(), 1);
+    let names: Vec<&Name> = frame
+        .sites
+        .iter()
+        .map(|site| site.as_.as_ref().unwrap_or(&site.call))
+        .collect();
+    assert_eq!(names, [&name("x"), &name("y"), &name("z")]);
+    let loops = ir
+        .loops
+        .get(&EntryRef::new(EntryCategory::Action, "s"))
+        .expect("the sequence has loops");
+    assert_eq!(frame.counters, loops.counters);
+    let index = loops
+        .counter(&name("y"), &name("z"))
+        .expect("the counter (y, z)");
+    every_place_names_a_frame(&program);
+    let call = frame
+        .call
+        .as_ref()
+        .expect("the sequence frame has its call");
+    let guarded: Vec<_> = program.calls[&path("p/a/s/y")]
+        .occurrences
+        .iter()
+        .map(|o| guards_in(o, &at, Some(call)))
+        .collect();
+    assert!(!guarded.is_empty());
+    for guards in guarded {
+        assert_eq!(
+            guards,
+            [(name("z"), 2, index, loops.counters[index].rank)],
+            "the guarded site carries its counter and rank"
+        );
+    }
+    assert_eq!(
+        FrameView::from_program(&program, &at).unwrap_or_else(|e| panic!("{e}")),
+        FrameView::from_ir(&ir, &at).unwrap_or_else(|e| panic!("{e}"))
+    );
+}
+
+/// A row `p/outer/s` calling `inner1` and an `after` hook call `{ call: inner2, as: s }` at the
+/// same call path, each sequence with one guarded site.
+const COLLIDING_SEQUENCES: &str = r#"
+version: 1
+agents:
+  w: {}
+actions:
+  a: { impl: { kind: agent, agent: w }, outcomes: [done, again] }
+  inner1:
+    impl:
+      kind: sequence
+      calls:
+        - { call: a, as: x }
+        - { call: a, as: y, rounds: [{ from: z, max: 2, exceeded: [skip] }] }
+        - { call: a, as: z, outcome: { again: [{ restart: y }] } }
+  inner2:
+    impl:
+      kind: sequence
+      calls:
+        - { call: a, as: q }
+        - { call: a, as: r, rounds: [{ from: t, max: 3, exceeded: [skip] }] }
+        - { call: a, as: t, outcome: { again: [{ restart: r }] } }
+  outer:
+    impl: { kind: sequence, calls: [{ call: inner1, as: s }] }
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: outer
+        after: [{ call: inner2, as: s }]
+"#;
+
+#[test]
+fn a_row_and_a_hook_call_of_different_sequences_at_one_path_keep_both_frames() {
+    let program = compile_fixture("collide.yaml", COLLIDING_SEQUENCES)
+        .unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let ir = load(
+        fixture_input("collide.yaml", COLLIDING_SEQUENCES),
+        &LoadContext::default(),
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+    let at = path("p/outer/s");
+    let frames = &program.frames[&at];
+    let called: BTreeSet<&Name> = frames
+        .iter()
+        .map(|frame| {
+            &frame
+                .call
+                .as_ref()
+                .expect("a sequence frame has its call")
+                .call
+        })
+        .collect();
+    assert_eq!(called, BTreeSet::from([&name("inner1"), &name("inner2")]));
+    for (sequence, guarded, from, max) in [("inner1", "y", "z", 2), ("inner2", "r", "t", 3)] {
+        let loops = ir
+            .loops
+            .get(&EntryRef::new(EntryCategory::Action, sequence))
+            .expect("the sequence has loops");
+        let index = loops
+            .counter(&name(guarded), &name(from))
+            .expect("the guarded site has a counter");
+        let frame = frames
+            .iter()
+            .find(|frame| {
+                frame
+                    .call
+                    .as_ref()
+                    .is_some_and(|call| call.call == name(sequence))
+            })
+            .expect("the frame of the sequence");
+        assert_eq!(frame.counters, loops.counters, "{sequence}");
+        let call = frame.call.as_ref().expect("its call");
+        let occurrences = &program.calls[&below(&at, guarded)].occurrences;
+        assert!(!occurrences.is_empty(), "{sequence}");
+        for occurrence in occurrences {
+            assert_eq!(
+                guards_in(occurrence, &at, Some(call)),
+                [(name(from), max, index, loops.counters[index].rank)],
+                "{sequence}'s guarded site {guarded}"
+            );
+        }
+        assert_eq!(
+            FrameView::from_program_at(&program, &at, call).unwrap_or_else(|e| panic!("{e}")),
+            FrameView::from_ir_at(&ir, &at, call).unwrap_or_else(|e| panic!("{e}")),
+            "{sequence}"
+        );
+    }
+    assert_eq!(
+        FrameView::from_program(&program, &at).unwrap_or_else(|e| panic!("{e}")),
+        FrameView::from_ir(&ir, &at).unwrap_or_else(|e| panic!("{e}")),
+        "both pick the row's call list"
+    );
+    assert_eq!(
+        FrameView::from_ir(&ir, &at)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .sites[1]
+            .name,
+        name("y")
+    );
+}
+
+/// `path`, then `name`.
+fn below(path: &CallPath, name: &str) -> CallPath {
+    let mut path = path.clone();
+    path.0.push(Name::parse(name).unwrap());
+    path
+}
+
+/// The guards of `occurrence` in the frame at `frame` expanded by `call`, as (from, max, counter,
+/// rank); a missing place fails.
+fn guards_in(
+    occurrence: &ProgramCall,
+    frame: &CallPath,
+    call: Option<&CallSite>,
+) -> Vec<(Name, u32, usize, usize)> {
+    let place = occurrence
+        .places
+        .iter()
+        .find(|place| {
+            place
+                .frame
+                .as_ref()
+                .is_some_and(|key| key.path == *frame && key.call.as_ref() == call)
+        })
+        .unwrap_or_else(|| panic!("no place in the frame at {frame}: {:#?}", occurrence.places));
+    place
+        .guards
+        .iter()
+        .map(|g| (g.from.clone(), g.max, g.counter, g.rank))
+        .collect()
+}
+
+/// Every place of every occurrence names a frame the program holds.
+fn every_place_names_a_frame(program: &CompiledProgram) {
+    for (at, entry) in &program.calls {
+        for occurrence in &entry.occurrences {
+            for key in occurrence
+                .places
+                .iter()
+                .filter_map(|place| place.frame.as_ref())
+            {
+                assert!(
+                    program
+                        .frames
+                        .get(&key.path)
+                        .into_iter()
+                        .flatten()
+                        .any(|frame| frame.call == key.call),
+                    "{at}: no frame at {} for {:?}",
+                    key.path,
+                    key.call
+                );
+            }
+        }
+    }
+}
+
+/// [`COLLIDING_SEQUENCES`]' shape, with `inner3` in place of `inner2`: it holds `inner1`'s
+/// guarded site `y` unchanged behind another guarded site, so `y`'s counter has another index
+/// and rank there, and it declares its own state.
+const SHARED_GUARDED_SITE: &str = r#"
+version: 1
+agents:
+  w: {}
+actions:
+  a: { impl: { kind: agent, agent: w }, outcomes: [done, again] }
+  inner1:
+    impl:
+      kind: sequence
+      calls:
+        - { call: a, as: x }
+        - { call: a, as: y, rounds: [{ from: z, max: 2, exceeded: [skip] }] }
+        - { call: a, as: z, outcome: { again: [{ restart: y }] } }
+  inner3:
+    state: in review
+    impl:
+      kind: sequence
+      calls:
+        - { call: a, as: w, rounds: [{ from: v, max: 1, exceeded: [skip] }] }
+        - { call: a, as: v, outcome: { again: [{ restart: w }] } }
+        - { call: a, as: y, rounds: [{ from: z, max: 2, exceeded: [skip] }] }
+        - { call: a, as: z, outcome: { again: [{ restart: y }] } }
+  outer:
+    impl: { kind: sequence, calls: [{ call: inner1, as: s }] }
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: outer
+        after: [{ call: inner3, as: s }]
+"#;
+
+#[test]
+fn a_site_shared_by_two_sequences_at_one_path_keeps_each_frames_guard_and_state() {
+    let program = compile_fixture("shared.yaml", SHARED_GUARDED_SITE)
+        .unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let ir = load(
+        fixture_input("shared.yaml", SHARED_GUARDED_SITE),
+        &LoadContext::default(),
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+    every_place_names_a_frame(&program);
+    let at = path("p/outer/s");
+    let y = &program.calls[&below(&at, "y")].occurrences;
+    assert_eq!(y.len(), 1, "the shared site is one occurrence: {y:#?}");
+    let occurrence = &y[0];
+    assert_eq!(occurrence.places.len(), 2, "{:#?}", occurrence.places);
+    let mut indices = Vec::new();
+    for (sequence, state) in [("inner1", "implementing"), ("inner3", "in review")] {
+        let loops = ir
+            .loops
+            .get(&EntryRef::new(EntryCategory::Action, sequence))
+            .expect("the sequence has loops");
+        let index = loops
+            .counter(&name("y"), &name("z"))
+            .expect("the counter (y, z)");
+        indices.push(index);
+        let call = program.frames[&at]
+            .iter()
+            .filter_map(|frame| frame.call.as_ref())
+            .find(|call| call.call == name(sequence))
+            .expect("the sequence's frame");
+        assert_eq!(
+            guards_in(occurrence, &at, Some(call)),
+            [(name("z"), 2, index, loops.counters[index].rank)],
+            "{sequence}"
+        );
+        let place = occurrence
+            .places
+            .iter()
+            .find(|place| {
+                place
+                    .frame
+                    .as_ref()
+                    .is_some_and(|key| key.call.as_ref() == Some(call))
+            })
+            .expect("the place");
+        assert_eq!(
+            place.state.map(|s| s.state().as_str()),
+            Some(state),
+            "{sequence}"
+        );
+        assert_eq!(
+            FrameView::from_program_at(&program, &at, call).unwrap_or_else(|e| panic!("{e}")),
+            FrameView::from_ir_at(&ir, &at, call).unwrap_or_else(|e| panic!("{e}")),
+            "{sequence}"
+        );
+    }
+    assert_ne!(
+        indices[0], indices[1],
+        "the two frames rank y's counter differently"
+    );
+}
+
+/// [`SHARED_GUARDED_SITE`] with `inner3`'s `y` at `max: 5`, so the row's sequence and the hook's
+/// hold different sites under one name at `p/outer/s/y`.
+fn different_sites_under_one_name() -> String {
+    let text = SHARED_GUARDED_SITE.replacen(
+        "- { call: a, as: y, rounds: [{ from: z, max: 2, exceeded: [skip] }] }\n        - { call: a, as: z, outcome: { again: [{ restart: y }] } }\n  outer:",
+        "- { call: a, as: y, rounds: [{ from: z, max: 5, exceeded: [skip] }] }\n        - { call: a, as: z, outcome: { again: [{ restart: y }] } }\n  outer:",
+        1,
+    );
+    assert_ne!(text, SHARED_GUARDED_SITE, "inner3's y is rewritten");
+    text
+}
+
+#[test]
+fn different_sites_under_one_name_at_one_path_stay_two_occurrences() {
+    let text = different_sites_under_one_name();
+    let program = compile_fixture("h2.yaml", &text).unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let ir = load(fixture_input("h2.yaml", &text), &LoadContext::default())
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    every_place_names_a_frame(&program);
+    let at = path("p/outer/s");
+    let y = below(&at, "y");
+    let maxes = |sites: Vec<&CallSite>| -> BTreeSet<u32> {
+        sites
+            .into_iter()
+            .flat_map(|site| site.rounds.iter().map(|rounds| rounds.max))
+            .collect()
+    };
+    assert_eq!(
+        maxes(ir.routing.calls[&y].iter().map(|call| &call.site).collect()),
+        BTreeSet::from([2, 5]),
+        "the routing table holds both sites"
+    );
+    let occurrences = &program.calls[&y].occurrences;
+    assert_eq!(
+        maxes(occurrences.iter().map(|o| &o.site).collect()),
+        BTreeSet::from([2, 5]),
+        "the program holds both sites"
+    );
+    for (sequence, max) in [("inner1", 2), ("inner3", 5)] {
+        let loops = ir
+            .loops
+            .get(&EntryRef::new(EntryCategory::Action, sequence))
+            .expect("the sequence has loops");
+        let index = loops
+            .counter(&name("y"), &name("z"))
+            .expect("the counter (y, z)");
+        let call = program.frames[&at]
+            .iter()
+            .filter_map(|frame| frame.call.as_ref())
+            .find(|call| call.call == name(sequence))
+            .expect("the sequence's frame");
+        let occurrence = occurrences
+            .iter()
+            .find(|o| o.site.rounds.iter().any(|rounds| rounds.max == max))
+            .expect("the sequence's site");
+        assert_eq!(
+            guards_in(occurrence, &at, Some(call)),
+            [(name("z"), max, index, loops.counters[index].rank)],
+            "{sequence}"
+        );
+        assert_eq!(
+            occurrence.places.len(),
+            1,
+            "{sequence}: {:#?}",
+            occurrence.places
+        );
+        assert_eq!(
+            FrameView::from_program_at(&program, &at, call).unwrap_or_else(|e| panic!("{e}")),
+            FrameView::from_ir_at(&ir, &at, call).unwrap_or_else(|e| panic!("{e}")),
+            "{sequence}"
+        );
+    }
+
+    // inner3 in a document of its own, with no state for its sites to resolve to: the pipeline
+    // declares none, and only `outer`, around the row's inner1, does.
+    let mut first = parse_yaml(&text).expect("the fixture is YAML");
+    let inner3 = first["actions"]
+        .as_object_mut()
+        .expect("the fixture has actions")
+        .remove("inner3")
+        .expect("inner3 is an action");
+    let mut inner3 = inner3;
+    inner3
+        .as_object_mut()
+        .expect("inner3 is a mapping")
+        .remove("state");
+    first["pipelines"]["p"]
+        .as_object_mut()
+        .expect("p is a mapping")
+        .remove("state");
+    first["actions"]["outer"]["state"] = serde_json::json!("implementing");
+    let second = serde_json::json!({ "version": 1, "actions": { "inner3": inner3 } });
+    let (a, b) = ("pipelines/a.yaml".to_owned(), "pipelines/b.yaml".to_owned());
+    let input = LoadInput {
+        project: DocumentSet {
+            documents: vec![(a.clone(), first), (b.clone(), second)],
+            listing: vec![a, b.clone()],
+        },
+        packs: Vec::new(),
+    };
+    let errors = compile(input, &LoadContext::default()).expect_err("inner3's sites have no state");
+    assert!(
+        errors
+            .iter()
+            .all(|error| error.code == LoadErrorCode::NoState),
+        "{errors:#?}"
+    );
+    let at_y: Vec<_> = errors.iter().filter(|error| error.call_path == y).collect();
+    assert_eq!(at_y.len(), 1, "{errors:#?}");
+    assert_eq!(at_y[0].file, SourceFile::project(b), "{}", at_y[0]);
+    assert_eq!(
+        at_y[0].entry.as_ref().map(ToString::to_string).as_deref(),
+        Some("action inner3"),
+        "{}",
+        at_y[0]
+    );
 }

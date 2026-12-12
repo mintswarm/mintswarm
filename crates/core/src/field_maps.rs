@@ -26,14 +26,13 @@ mod postgres;
 mod sql;
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mintswarm_config::{
     LocationReader, MappingDocument, ProjectConfigError, TrackerMapping, load_tracker_mapping,
 };
-use mintswarm_domain::digest::sha256_hex;
+use mintswarm_domain::digest::{canonical_json, sha256_hex};
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldMap, FieldOption, FieldRead};
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RevId, TrackerKey, WorkItemId};
@@ -902,42 +901,7 @@ pub fn pass_check(
 /// The canonical form of a mapping entry: its JSON with every object's keys sorted, with no
 /// whitespace. The order does not depend on how the entry was parsed.
 pub fn canonical_entry(entry: &Value) -> Vec<u8> {
-    fn write(value: &Value, out: &mut String) {
-        match value {
-            Value::Object(object) => {
-                let mut keys: Vec<&String> = object.keys().collect();
-                keys.sort();
-                out.push('{');
-                for (index, key) in keys.into_iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    write(&Value::String(key.clone()), out);
-                    out.push(':');
-                    if let Some(value) = object.get(key) {
-                        write(value, out);
-                    }
-                }
-                out.push('}');
-            }
-            Value::Array(items) => {
-                out.push('[');
-                for (index, item) in items.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    write(item, out);
-                }
-                out.push(']');
-            }
-            scalar => {
-                let _ = write!(out, "{scalar}");
-            }
-        }
-    }
-    let mut out = String::new();
-    write(entry, &mut out);
-    out.into_bytes()
+    canonical_json(entry)
 }
 
 /// The sha256 of an entry's canonical form, as lower-case hex: a row's `config_sha256`.
