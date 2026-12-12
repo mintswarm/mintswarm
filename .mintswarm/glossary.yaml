@@ -427,9 +427,10 @@ terms:
   - term: "work-item DAG"
     aliases: ["item DAG"]
     definition: >-
-      The control plane's own record of the tracker's trusted issues, their admission and their
-      parent-and-child and blocked-by edges, with each edge's far end kept as a stub, stored in
-      Postgres and reconciled from webhooks and the sweep.
+      The control plane's own record of the tracker's trusted issues, their admission, their
+      tracker state, titles and assignees, the project's pull requests and their links to items,
+      and the parent-and-child and blocked-by edges, with each edge's far end kept as a stub,
+      stored in Postgres and reconciled from webhooks and the sweep.
     kind: "project"
     see: ["work item", "job DAG", "sweep", "blocker", "sub-issue", "replan", "item graph"]
 
@@ -543,9 +544,9 @@ terms:
     definition: >-
       A job the control plane runs for its own upkeep rather than as a stage or step of a work
       item: an evaluation, an effect, an interpretation, a sweep, a sweep commit, a reconcile, a
-      replan, or a plane-wide prune or GitHub status poll. An evaluate, sweep, sweep commit,
-      reconcile or replan job may carry a project instead of a work item, and a plane-wide one
-      has neither.
+      pull request reconcile, a replan, or a plane-wide prune or GitHub status poll. An
+      evaluate, sweep, sweep commit, reconcile, pull request reconcile or replan job may carry a
+      project instead of a work item, and a plane-wide one has neither.
     kind: "project"
     see: ["job", "replan", "sweep"]
     refs: ["crates/proto/src/job/kind.rs"]
@@ -1568,3 +1569,13 @@ terms:
     kind: "project"
     refs: ["crates/domain/src/priority.rs"]
     symbols: ["ShareState", "ClassState"]
+
+  - term: "pull request phase"
+    aliases: ["PR phase"]
+    definition: >-
+      Where a pull request of a project stands, derived from the tracker's facts in a fixed
+      order: merged, closed, draft, awaiting approval, changes requested, approved or ready.
+    kind: "project"
+    see: ["work-item DAG"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/578"]
+    symbols: ["PullPhase"]
