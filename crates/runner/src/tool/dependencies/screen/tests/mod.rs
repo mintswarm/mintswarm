@@ -796,21 +796,22 @@ fn a_malformed_or_mismatched_prefetch_json_exits_2() {
 #[test]
 fn bad_arguments_exit_2() {
     let root = tempfile::tempdir().unwrap();
-    for args in [
-        &[][..],
-        &["review"][..],
-        &["review", "--dir"][..],
-        &["review", "--out", "x"][..],
-        &["plan", "--dir", "."][..],
-        &["check", "--dir", "."][..],
+    let review = "usage: mintswarm-runner tool screen review --dir DIR";
+    let plan = "usage: mintswarm-runner tool screen plan --plan PATH --root DIR --out FILE";
+    for (args, usages) in [
+        (&[][..], &[plan, review][..]),
+        (&["review"][..], &[review][..]),
+        (&["review", "--dir"][..], &[review][..]),
+        (&["review", "--out", "x"][..], &[review][..]),
+        (&["plan", "--dir", "."][..], &[plan][..]),
+        (&["check", "--dir", "."][..], &[plan, review][..]),
     ] {
         let ran = run_with(args, root.path(), &Osv::default());
         assert!(!ran.ok, "{args:?}");
         assert!(ran.stderr.starts_with("screen: "), "{}", ran.stderr);
-        assert!(
-            ran.stderr
-                .contains("usage: mintswarm-runner tool screen review --dir DIR")
-        );
+        for usage in usages {
+            assert!(ran.stderr.contains(usage), "{}", ran.stderr);
+        }
         assert!(ran.stdout.is_empty());
     }
 }
@@ -907,7 +908,11 @@ fn a_package_in_two_lockfiles_is_queried_once() {
 
 #[test]
 fn the_live_transport_reaches_osv_only() {
-    let transport = live_transport();
+    let argv: Vec<OsString> = ["review", "--dir", "out"]
+        .iter()
+        .map(OsString::from)
+        .collect();
+    let transport = live_transport(&argv);
     let result = transport.request(
         Method::Get,
         "https://crates.io/api/v1/crates/serde",

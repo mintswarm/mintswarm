@@ -68,7 +68,7 @@ fn fetch_json(transport: &dyn Transport, url: &str, cap: usize) -> Result<Value,
 
 /// `text` percent-encoded as Python's `urllib.parse.quote(text, safe="")` encodes it: every
 /// UTF-8 byte outside `A-Za-z0-9_.-~`.
-pub(super) fn quote(text: &str) -> String {
+pub(crate) fn quote(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || b"_.-~".contains(&byte) {
@@ -90,7 +90,7 @@ pub(super) fn scalar_cut(value: Option<&Value>, limit: usize) -> Value {
 }
 
 /// `value` when it is a scalar, a string cut to [`TEXT_CAP`] characters; null otherwise.
-pub(super) fn scalar(value: Option<&Value>) -> Value {
+pub(crate) fn scalar(value: Option<&Value>) -> Value {
     scalar_cut(value, TEXT_CAP)
 }
 
@@ -115,7 +115,7 @@ fn truthy(value: Option<&Value>) -> bool {
 
 /// `str(value or "")` as Python gives it for the values a registry sends: a falsy value is
 /// empty, a string is itself, `true` is `True`, and a number or a container is its JSON text.
-fn sort_key(value: Option<&Value>) -> String {
+pub(crate) fn sort_key(value: Option<&Value>) -> String {
     match value {
         _ if !truthy(value) => String::new(),
         Some(Value::String(text)) => text.clone(),
@@ -139,7 +139,7 @@ pub(super) fn newest<T>(items: Vec<T>, key: impl Fn(&T) -> String) -> Vec<T> {
 
 /// The first of `items` with the greatest `key`, as Python's `max` picks it; `max_by_key` would
 /// pick the last.
-pub(super) fn first_max<T, K: Ord>(
+pub(crate) fn first_max<T, K: Ord>(
     items: impl IntoIterator<Item = T>,
     key: impl Fn(&T) -> K,
 ) -> Option<T> {
@@ -247,13 +247,13 @@ pub(super) fn crate_package(
 
 /// An npm packument's top level: its `versions` in document order, and every other key.
 #[derive(Debug, Default)]
-pub(super) struct Packument {
+pub(crate) struct Packument {
     /// The `versions` object as pairs in document order. A key given twice keeps its first
     /// place and its last value, as `json.loads` does; a `versions` that is not an object reads
     /// as empty.
-    pub(super) versions: Vec<(String, Value)>,
+    pub(crate) versions: Vec<(String, Value)>,
     /// Every other top-level key, a key given twice keeping its last value.
-    pub(super) rest: Map<String, Value>,
+    pub(crate) rest: Map<String, Value>,
 }
 
 impl<'de> Deserialize<'de> for Packument {

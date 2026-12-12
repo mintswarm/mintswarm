@@ -21,10 +21,12 @@
 //! helpers), none of them an HTTP client, and so do `archive.rs` and its tests,
 //! and so do the prefetch sources (`prefetch.rs`, `prefetch/registry.rs` and `prefetch/select.rs`),
 //! whose needles run on their raw text as every other file's do, and their tests; of `std::os`,
-//! these name only `std::os::unix::fs`. The screen sources (`screen.rs`, `screen/record.rs` and
-//! `screen/review.rs`), whose needles run on their raw text, have an allowlist of their own: the
-//! rules' and the domain's crates, the file system, I/O, path and argument std modules, the argument
-//! parser, and no `std::os`; their tests add `tempfile` and `std::os::unix::fs`. The archive tests'
+//! these name only `std::os::unix::fs`. The screen sources (`screen.rs`, `screen/record.rs`,
+//! `screen/review.rs`, `screen/plan.rs` and `screen/registry.rs`), whose needles run on their raw
+//! text, have an allowlist of their own: the rules', the domain's and the config's crates, TOML
+//! for `Cargo.lock`, the file system, I/O, path and argument std modules, the argument parser, and
+//! no `std::os`; their tests (`screen/tests/mod.rs` and `screen/plan/tests/mod.rs`) add
+//! `tempfile` and `std::os::unix::fs`. The archive tests'
 //! own scan names processes and the dogfood tree as string data, so their needles run on their
 //! comment- and string-free copy; so do the prefetch and screen tests', whose strings hold sample
 //! text, with no include exempt. Exactly one
@@ -156,17 +158,23 @@ const PREFETCH_CRATE_PATHS: [&str; 2] = ["tool::atomic_write", "tool::plan_args:
 /// sample archives.
 const PREFETCH_TESTS_CRATES: [&str; 5] = ["tempfile", "tar", "flate2", "sha2", "base64"];
 
-/// The further crates the screen sources may name: the rules' exit helpers and the domain's
-/// calendar dates. None is an HTTP client.
-const SCREEN_CRATES: [&str; 2] = ["mintswarm_rules", "mintswarm_domain"];
+/// The further crates the screen sources may name: the rules' exit helpers and footprint reader,
+/// the domain's calendar dates, the config's YAML reader for `pnpm-lock.yaml` and TOML for
+/// `Cargo.lock`. None is an HTTP client.
+const SCREEN_CRATES: [&str; 4] = [
+    "mintswarm_rules",
+    "mintswarm_domain",
+    "mintswarm_config",
+    "toml",
+];
 
 /// The further std modules the screen sources and their tests may name, for the output directory,
 /// the metadata files and the arguments.
 const SCREEN_STD_MODULES: [&str; 4] = ["ffi", "fs", "io", "path"];
 
 /// The further names the screen sources may use as a path root: the argument parser and the
-/// screen's own two modules.
-const SCREEN_MODULES: [&str; 3] = ["plan_args", "record", "review"];
+/// screen's own four modules.
+const SCREEN_MODULES: [&str; 5] = ["plan_args", "record", "review", "plan", "registry"];
 
 /// The `crate::` paths outside `crate::tool::dependencies::` that the screen sources may name.
 const SCREEN_CRATE_PATHS: [&str; 1] = ["tool::plan_args::"];
@@ -244,13 +252,15 @@ enum Kind {
     /// needles and path rules run on its comment- and string-free copy, with no include exempt,
     /// so the same text written as code still fails.
     PrefetchTests,
-    /// `dependencies/screen.rs`, `dependencies/screen/record.rs` and
-    /// `dependencies/screen/review.rs`, the screen tool, with an allowlist of their own for the
-    /// output directory, the metadata files, the calendar dates and the arguments. Their needles
-    /// run on the raw text.
+    /// `dependencies/screen.rs`, `dependencies/screen/record.rs`,
+    /// `dependencies/screen/review.rs`, `dependencies/screen/plan.rs` and
+    /// `dependencies/screen/registry.rs`, the screen tool, with an allowlist of their own for the
+    /// output directory, the metadata files, the plan's footprint, the lockfiles, the calendar
+    /// dates and the arguments. Their needles run on the raw text.
     Screen,
-    /// `dependencies/screen/tests/mod.rs`, whose strings hold sample registry metadata. Its
-    /// needles and path rules run on its comment- and string-free copy, with no include exempt.
+    /// `dependencies/screen/tests/mod.rs` and `dependencies/screen/plan/tests/mod.rs`, whose
+    /// strings hold sample registry metadata. Their needles and path rules run on their comment-
+    /// and string-free copy, with no include exempt.
     ScreenTests,
     /// `dependencies/archive/tests/mod.rs`, whose own scan of `archive.rs` names processes, the
     /// file system and the dogfood tree as data. Its needles and path rules run on its comment-
@@ -810,12 +820,20 @@ fn kind_of(relative: &Path) -> Kind {
         "dependencies/screen.rs",
         "dependencies/screen/record.rs",
         "dependencies/screen/review.rs",
+        "dependencies/screen/plan.rs",
+        "dependencies/screen/registry.rs",
     ]
     .iter()
     .any(|path| relative == Path::new(path))
     {
         Kind::Screen
-    } else if relative == Path::new("dependencies/screen/tests/mod.rs") {
+    } else if [
+        "dependencies/screen/tests/mod.rs",
+        "dependencies/screen/plan/tests/mod.rs",
+    ]
+    .iter()
+    .any(|path| relative == Path::new(path))
+    {
         Kind::ScreenTests
     } else {
         Kind::Other
@@ -920,6 +938,9 @@ fn only_the_transport_builds_a_client() {
         "dependencies/screen/record.rs",
         "dependencies/screen/review.rs",
         "dependencies/screen/tests/mod.rs",
+        "dependencies/screen/plan.rs",
+        "dependencies/screen/registry.rs",
+        "dependencies/screen/plan/tests/mod.rs",
     ] {
         assert!(
             relative.iter().any(|path| path == Path::new(expected)),
@@ -1358,6 +1379,11 @@ fn the_scanner_rejects_what_leaves_the_boundary() {
             Violation::Root("reqwest".to_owned()),
         ),
         (
+            "use reqwest::blocking::get;",
+            Kind::Screen,
+            Violation::Root("reqwest".to_owned()),
+        ),
+        (
             "let c = std::process::Command::new(\"python3\");",
             Kind::Screen,
             Violation::Needle("Command"),
@@ -1534,7 +1560,9 @@ fn the_scanner_passes_what_stays_inside() {
                   use mintswarm_rules::exit::Outcome;\n\
                   fn f(p: &std::path::Path) -> std::io::Result<std::fs::Metadata> { \
                   std::fs::symlink_metadata(p) }\n\
-                  fn g(a: &[std::ffi::OsString]) { let _ = plan_args::parse(a, &SPEC); }";
+                  fn g(a: &[std::ffi::OsString]) { let _ = plan_args::parse(a, &SPEC); }\n\
+                  fn h(t: &str) -> Option<toml::Table> { t.parse().ok() }\n\
+                  fn i(t: &str) -> bool { mintswarm_config::parse_yaml(t).is_ok() }";
     let found = violations(screen, Kind::Screen, &sample_dependencies());
     assert!(found.is_empty(), "{found:?}");
     let screen_tests = "let samples = [\"Command::new(\\\"sh\\\")\", \"dogfood\"]; \

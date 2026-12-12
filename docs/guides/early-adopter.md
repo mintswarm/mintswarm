@@ -35,7 +35,7 @@ The release [`v0.1.0-rc.1`](https://github.com/mintswarm/mintswarm/releases/tag/
 - the session skills, `.claude/skills/msw-*/`;
 - the stage sources and pipelines, `.mintswarm/stages.md`, `.mintswarm/stages/` and `.mintswarm/pipelines/`;
 - the session scripts, `.mintswarm/dogfood/`, without mintswarm's own project setup file;
-- `defaults/dependencies/popular-names.json`, which the plan's dependency screen reads;
+- `defaults/dependencies/popular-names.json`, which the session script `.mintswarm/dogfood/dependencies/screen.py` and its self-test read (the plan's dependency screen, `mintswarm-runner tool screen plan`, carries its own copy built into the binary);
 - two workflows, `.github/workflows/mintswarm-gates.yml` and `.github/workflows/mintswarm-glossary.yml`, with the yq action they use, `.github/actions/mintswarm-yq/`.
 
 **What runs where:**

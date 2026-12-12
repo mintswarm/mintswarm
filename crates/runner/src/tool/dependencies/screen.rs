@@ -1,27 +1,64 @@
-//! `mintswarm-runner tool screen review`: screens each package a lockfile change brings in, for
-//! the review stage's dependency verdict, the port of `dependencies/screen.py review`.
+//! `mintswarm-runner tool screen`: screens the packages a plan declares, for the plan approval
+//! (`plan`), and the packages a lockfile change brings in, for the review stage's dependency
+//! verdict (`review`), the port of `dependencies/screen.py`.
 //!
 //! ```text
+//! mintswarm-runner tool screen plan --plan PATH --root DIR --out FILE
 //! mintswarm-runner tool screen review --dir DIR
 //! ```
 //!
-//! Run by the dispatching session after `tool prefetch`, on the same `--dir`. The arguments after
-//! `review` follow [`plan_args`]: `--dir` once, as `--dir value`. Any other
-//! first word, `plan` included, is refused with the usage. It first removes a `DIR/screen.json`
-//! left by an earlier run: a symlink is unlinked, never followed. With no `DIR/packages.json` it
-//! prints `no packages.json` and exits 0.
+//! The arguments after `plan` or `review` follow [`plan_args`]: each flag once, as `--flag
+//! value`. Any other first word is refused with the usage of both forms. Every request goes
+//! through the [`Transport`] it is given, which the binary builds by [`live_transport`]: over
+//! `crates.io`, `index.crates.io`, `registry.npmjs.org` and `api.osv.dev` for `plan`, and over
+//! `api.osv.dev` alone for `review`, which makes no registry request. The typosquat list is the
+//! one the binary embeds, given as [`PopularNames`]. The tool runs no program. Both modes write
+//! version 1 of the dependency-screen record, as Python's `json.dumps(indent=2,
+//! sort_keys=True)` lays it out, and list `advisory`, `yanked`, `deprecated` and `typosquat` as
+//! the only disqualifiers. Errors go to stderr as `screen: <message>`.
+//!
+//! ## plan
+//!
+//! It reads the `new_dependencies` of the plan's frontmatter `footprint` in-process, through the
+//! plan floor's footprint reader, and screens every declared package at the version the plan
+//! would bring in: what `cargo add` picks (the newest non-yanked, non-prerelease version on
+//! crates.io, or the newest non-prerelease one when all are yanked) or what `pnpm add` picks
+//! (npm's `dist-tags.latest`). A `Cargo.toml` manifest means crates.io, a `package.json`
+//! manifest npm; any other manifest, or one that is not a plain relative path, is `unscreened`.
+//!
+//! Each record holds `name`, `manifest`, `ecosystem`, `version`, `status`, `reason`,
+//! `disqualifiers`, `size` (`download_bytes`, `unpacked_bytes`, `file_count`), `dependencies`,
+//! `author` (the publisher, owners, the publisher's first release, the previous publisher and
+//! `publisher_changed`), `establishment` (creation date and `age_days`, releases, downloads,
+//! repository and last release) and `problems` (`advisories`, `yanked`, `deprecated`,
+//! `typosquat_of`). `dependencies` gives `direct`, the non-dev, non-optional dependencies of the
+//! version, and `transitive`, the packages a bounded walk of the registry dependency data finds
+//! (depth 3, at most 40 requests, each dependency at its newest version) that are not already in
+//! the `Cargo.lock` or `pnpm-lock.yaml` nearest above the manifest, which is parsed in-process,
+//! with `lockfile` naming it. `approximate` is set when a cap, a failed request or a name it
+//! cannot ask about cut the walk short, or when the lockfile cannot be read. A package that
+//! cannot be screened in full is `unscreened` with its reason, never `screened`.
+//!
+//! It prints `N screened, M unscreened, K with disqualifiers: OUT`. Exits 0 whatever happens to
+//! single packages, and 2 on bad arguments, a `--root` that is not a directory, an unreadable
+//! plan, a frontmatter that is not usable or holds no footprint, a typosquat list that cannot be
+//! used or a record that cannot be written.
+//!
+//! ## review
+//!
+//! Run by the dispatching session after `tool prefetch`, on the same `--dir`. It first removes a
+//! `DIR/screen.json` left by an earlier run: a symlink is unlinked, never followed. With no
+//! `DIR/packages.json` it prints `no packages.json` and exits 0.
 //!
 //! Otherwise it checks `DIR/prefetch.json` against `packages.json`, entry by entry, and screens
 //! every package, direct and transitive alike, at its locked version, from the registry metadata
 //! prefetch left in `DIR/<ecosystem>/<name>@<version>/metadata.json` and one batched advisory
-//! query. Every request goes through the [`Transport`] it is given, which the binary builds over
-//! `api.osv.dev` alone ([`live_transport`]): review makes no registry request. The typosquat list
-//! is the one the binary embeds, given as [`PopularNames`]. The tool runs no program.
+//! query.
 //!
-//! It writes `DIR/screen.json`, version 1 of the dependency-screen record, with `mode: review`,
-//! the `date`, the `advisory_source` and one record per `packages.json` entry: `name`,
-//! `ecosystem` (`cargo` as `crates.io`), `lockfile`, `version`, `direct`, `status`, `reason`,
-//! `signals`, `problems`, `disqualifiers`, `flags` and `flagged`.
+//! It writes `DIR/screen.json` with `mode: review`, the `date`, the `advisory_source` and one
+//! record per `packages.json` entry: `name`, `ecosystem` (`cargo` as `crates.io`), `lockfile`,
+//! `version`, `direct`, `status`, `reason`, `signals`, `problems`, `disqualifiers`, `flags` and
+//! `flagged`.
 //!
 //! A package is `unscreened`, with its reason, when its prefetch status is not `fetched`, when
 //! `prefetch.json` gives no usable directory for it, when its `metadata.json` is missing, a
@@ -29,16 +66,15 @@
 //! fails, as a whole or for that package. An unscreened package is never clean: it carries the
 //! `unscreened` flag.
 //!
-//! `flags` lists the disqualifiers (`advisory`, `yanked`, `deprecated`, `typosquat`), then, in
-//! this order, `new_package` (created under 90 days ago), `new_version` (published under 14 days
-//! ago), `publisher_changed`, `low_downloads` (under 10000, crates.io only), `no_repository` and
-//! `unscreened`; `flagged` is true when there is any. An `"unavailable"` value never flags by
-//! itself.
+//! `flags` lists the disqualifiers, then, in this order, `new_package` (created under 90 days
+//! ago), `new_version` (published under 14 days ago), `publisher_changed`, `low_downloads` (under
+//! 10000, crates.io only), `no_repository` and `unscreened`; `flagged` is true when there is any.
+//! An `"unavailable"` value never flags by itself.
 //!
-//! It prints `N screened, M unscreened, K flagged: DIR/screen.json`. Errors go to stderr as
-//! `screen: <message>`. Exits 0 whatever happens to single packages, and 2 on bad arguments, a
-//! malformed `packages.json` or `prefetch.json`, a stale output that cannot be removed, an output
-//! that cannot be written or a typosquat list that cannot be used.
+//! It prints `N screened, M unscreened, K flagged: DIR/screen.json`. Exits 0 whatever happens to
+//! single packages, and 2 on bad arguments, a malformed `packages.json` or `prefetch.json`, a
+//! stale output that cannot be removed, an output that cannot be written or a typosquat list that
+//! cannot be used.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -47,22 +83,36 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 
+use self::plan::{PlanArgs, plan};
 use self::review::{Reviewed, review};
 use super::prefetch::Shown;
 use super::transport::{self, Host, Transport};
 use super::typosquat::{NamesError, PopularNames};
 use crate::tool::plan_args::{self, Spec};
 
+mod plan;
 mod record;
+mod registry;
 mod review;
 
-/// The usage line, given with every argument refusal.
-pub const USAGE: &str = "usage: mintswarm-runner tool screen review --dir DIR";
+/// The usage line of the plan mode, given with its argument refusals.
+pub const PLAN_USAGE: &str =
+    "usage: mintswarm-runner tool screen plan --plan PATH --root DIR --out FILE";
 
-const SPEC: Spec = Spec {
+/// The usage line of the review mode, given with its argument refusals.
+pub const REVIEW_USAGE: &str = "usage: mintswarm-runner tool screen review --dir DIR";
+
+const PLAN_SPEC: Spec = Spec {
+    required: &["--plan", "--root", "--out"],
+    optional: &[],
+    usage: PLAN_USAGE,
+    issue: false,
+};
+
+const REVIEW_SPEC: Spec = Spec {
     required: &["--dir"],
     optional: &[],
-    usage: USAGE,
+    usage: REVIEW_USAGE,
     issue: false,
 };
 
@@ -79,14 +129,32 @@ pub fn today() -> u64 {
         .map_or(0, |since| since.as_secs() / DAY)
 }
 
-/// The live transport, narrowed to `api.osv.dev`. When it cannot be built, a transport whose
-/// every request fails with that setup error, so every package queried is recorded unscreened.
-pub fn live_transport() -> Box<dyn Transport> {
-    transport::live(&[Host::Osv], USER_AGENT)
+/// The live transport of the mode `argv` names, `argv` being the arguments after `screen`:
+/// narrowed to `crates.io`, `index.crates.io`, `registry.npmjs.org` and `api.osv.dev` for
+/// `plan`, and to `api.osv.dev` for anything else. When it cannot be built, a transport whose
+/// every request fails with that setup error, so every package asked about is recorded
+/// unscreened.
+pub fn live_transport(argv: &[OsString]) -> Box<dyn Transport> {
+    if argv
+        .first()
+        .is_some_and(|command| command.as_os_str() == "plan")
+    {
+        transport::live(
+            &[Host::Crates, Host::IndexCrates, Host::Npm, Host::Osv],
+            USER_AGENT,
+        )
+    } else {
+        transport::live(&[Host::Osv], USER_AGENT)
+    }
 }
 
-/// Run the tool with `argv`, the arguments after `screen`, in `cwd`, asking OSV through
-/// `transport`, with `names` as the typosquat list and `today` as days since the epoch.
+/// The usage of both forms, given when the mode is missing or unknown.
+fn usage() -> Unusable {
+    Unusable::new(format!("{PLAN_USAGE}; {REVIEW_USAGE}"))
+}
+
+/// Run the tool with `argv`, the arguments after `screen`, in `cwd`, asking the registries and
+/// OSV through `transport`, with `names` as the typosquat list and `today` as days since the epoch.
 pub fn run(
     argv: &[OsString],
     cwd: &Path,
@@ -109,7 +177,7 @@ pub fn run(
     }
 }
 
-/// Screens the packages; the line to print.
+/// Screens the packages of the mode `argv` names; the line to print.
 fn execute(
     argv: &[OsString],
     cwd: &Path,
@@ -118,12 +186,21 @@ fn execute(
     today: u64,
 ) -> Result<String, Unusable> {
     let Some((command, rest)) = argv.split_first() else {
-        return Err(Unusable::new(USAGE));
+        return Err(usage());
     };
-    if command.as_os_str() != "review" {
-        return Err(Unusable::new(USAGE));
+    if command.as_os_str() == "plan" {
+        let args = plan_args::parse(rest, &PLAN_SPEC)?;
+        let given = PlanArgs {
+            plan: args.required("--plan"),
+            root: args.required("--root"),
+            out: args.required("--out"),
+        };
+        return plan(&given, cwd, transport, names, today);
     }
-    let args = plan_args::parse(rest, &SPEC)?;
+    if command.as_os_str() != "review" {
+        return Err(usage());
+    }
+    let args = plan_args::parse(rest, &REVIEW_SPEC)?;
     let names = names.map_err(|error| Unusable::new(error.to_string()))?;
     let given = args.required("--dir");
     let shown = Shown::new(given);
