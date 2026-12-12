@@ -1215,9 +1215,12 @@ terms:
 
   - term: "marker guard"
     definition: >-
-      The refusal of a body or a check run summary that holds a line opening `<!-- mintswarm:`
-      other than the marker the posting operation adds itself. It applies only to text from
-      formatting built-ins and to keeper posts on an external pull request.
+      The refusal of a text the keeper or a posting built-in sends to GitHub, a comment body or
+      a check run's title, summary, text or annotation title or message, that holds a line
+      opening `<!-- mintswarm:` other than the marker the posting operation adds itself; a check
+      run title is read with its decoded line breaks, before they become spaces. It applies to
+      text from formatting built-ins, to keeper posts on an external pull request and to every
+      keeper check-run write.
     kind: "project"
     see: ["keeper"]
     refs: ["docs/architecture/pipelines.md#built-in-actions"]
@@ -1336,3 +1339,13 @@ terms:
     kind: "project"
     see: ["judged", "keeper"]
     refs: [".mintswarm/config.yaml"]
+
+  - term: "PR commit"
+    aliases: ["commit of the PR"]
+    definition: >-
+      A commit of a pull request as the keeper's check-run write accepts it: the pull request's
+      head, or a commit the head descends from that the pull request's base branch does not
+      contain, so a commit a merge of the base brought in is not one.
+    kind: "project"
+    see: ["check run", "keeper", "work branch"]
+    refs: ["crates/core/src/keeper/pr.rs"]
