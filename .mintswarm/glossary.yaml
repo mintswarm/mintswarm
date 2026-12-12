@@ -1469,3 +1469,20 @@ terms:
       the method's google.api.http annotation.
     kind: "domain"
     refs: ["docs/architecture/repository-layout.md#rules"]
+
+  - term: "session attention list"
+    definition: >-
+      The list of items a dogfooding or early adopter session has marked for the maintainer's
+      approval or attention, kept in the session's store entry by the session plugin and shown
+      in its pane.
+    kind: "project"
+    see: ["session plugin", "pane"]
+    not: ["interaction job"]
+    refs: ["docs/architecture/session-plugin.md"]
+
+  - term: "pane"
+    aliases: ["panel"]
+    definition: >-
+      A framed region of a Claude Code session's screen that a plugin opens and draws.
+    kind: "domain"
+    see: ["session plugin"]
