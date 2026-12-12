@@ -35,8 +35,8 @@ as they are:
    --rounds DIR --no-address`;
 2. collect the facts: after `git fetch origin <work branch>`,
    `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh
-   --head origin/<work branch> landing-facts fetch --repo <repo> --pr N
-   --issue N --head SHA` with a bee token in MSW_TOKEN, which saves the PR's
+   --head origin/<work branch> landing-facts --worktree . fetch --repo <repo>
+   --pr N --issue N --head SHA` with a bee token in MSW_TOKEN, which saves the PR's
    pages, then `runner-at-base.sh landing-facts --worktree . assemble`, which writes
    .mintswarm/job/inputs/landing/facts.json; right after it,
    `tool ancestor-decisions fetch`, then `assemble`, through
@@ -56,7 +56,7 @@ as they are:
    --landing-model set to the model the landing stage was dispatched with;
    under `dangerously-auto`, without either;
 6. publish landing.md and .mintswarm/job/outputs/landing.json as issue
-   artifacts, and post this script's stdout on the PR as the bee (the runner App)
+   artifacts, and post the landing decision's stdout on the PR as the bee (the runner App)
    through .mintswarm/dogfood/github/bot-gh.sh (`-F body=@<file>`), with
    one appended line holding the artifact URLs.
 
