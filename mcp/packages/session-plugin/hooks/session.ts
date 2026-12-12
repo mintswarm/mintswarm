@@ -327,14 +327,17 @@ async function openAttention($: Engine): Promise<string> {
   return openedText(await openPane($), current.items().length);
 }
 
-/** The attention pane's drawing. */
+/**
+ * The attention pane's drawing. It only reads the list: the supervisor keeps the host of the last
+ * session, command or tool hook, since a drawing's `$` is bounded by its drawing, and a press on
+ * `Dismiss` writes through that host.
+ */
 function drawPane($: Engine, e: RenderEvent): RenderNode {
   const current = supervisor;
   const elements = $.ui.resolve(e);
   if (current === undefined) {
     return paneTree(elements, { kind: "not started" }, () => undefined);
   }
-  current.rebind(hostOf($));
   return paneTree(elements, { kind: "items", items: current.items() }, (url) =>
     current.unmark(url),
   );
