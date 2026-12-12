@@ -99,6 +99,7 @@ fn issue(number: u64, open: bool, blocked_by: u64, sub_issues: u64) -> Issue {
         author: Login(MAINTAINER.to_owned()),
         author_is_bot: false,
         url: format!("https://github.com/{REPO}/issues/{number}"),
+        state_reason: None,
         sub_issues,
         blocked_by,
     }
@@ -518,13 +519,13 @@ async fn a_cross_repository_blocker_change_is_reported() {
 async fn re_evaluating_after_its_own_write_writes_nothing() {
     let fake = closed_blocker();
     let settings = settings(StatusMode::IssueStatus);
-    let first = evaluate(&fake, &settings, IssueNumber(5), &no_change()).await;
+    let first = evaluate(&fake, &settings, IssueNumber(5), &no_change(), false).await;
     assert_eq!(first.outcome, Outcome::Written);
     let before = fake.writes();
     assert_eq!(set_fields(&before, 5), vec![Some(QUEUED.to_owned())]);
     assert_eq!(set_statuses(&before, 5), vec!["Todo".to_owned()]);
 
-    let second = evaluate(&fake, &settings, IssueNumber(5), &no_change()).await;
+    let second = evaluate(&fake, &settings, IssueNumber(5), &no_change(), false).await;
     assert_eq!(second.outcome, Outcome::Unchanged);
     assert_eq!(fake.writes(), before);
 }
@@ -537,7 +538,7 @@ async fn an_unreadable_blocker_counts_as_open() {
     seed(&fake, 6, true, PLANNING, &[(3, false)], 1);
     let settings = settings(StatusMode::Off);
 
-    let queued = evaluate(&fake, &settings, IssueNumber(5), &no_change()).await;
+    let queued = evaluate(&fake, &settings, IssueNumber(5), &no_change(), false).await;
     assert_eq!(queued.outcome, Outcome::Written);
     assert_eq!(
         set_fields(&fake.writes(), 5),
@@ -549,6 +550,7 @@ async fn an_unreadable_blocker_counts_as_open() {
         &settings,
         IssueNumber(6),
         &change(3, BlockerChangeKind::Closed),
+        false,
     )
     .await;
     assert_eq!(active.outcome, Outcome::Written);
@@ -568,7 +570,7 @@ async fn a_blocked_parent_with_sub_issues_and_no_open_blocker_is_released() {
     fake.add_issue(issue(9, true, 0, 2));
     fake.put_field(&IssueNumber(9), field_source(), BLOCKED);
     let settings = settings(StatusMode::Off);
-    let evaluation = evaluate(&fake, &settings, IssueNumber(9), &Cause::Sweep).await;
+    let evaluation = evaluate(&fake, &settings, IssueNumber(9), &Cause::Sweep, false).await;
     assert_eq!(evaluation.outcome, Outcome::Written);
     assert_eq!(set_fields(&fake.writes(), 9), vec![Some(QUEUED.to_owned())]);
 }
@@ -597,6 +599,7 @@ async fn an_active_issue_is_reported_not_written() {
         &settings(StatusMode::IssueStatus),
         IssueNumber(6),
         &change(4, BlockerChangeKind::Closed),
+        false,
     )
     .await;
     assert_eq!(evaluation.outcome, Outcome::Written);
@@ -621,7 +624,7 @@ async fn a_value_changed_between_read_and_write_is_kept() {
         vec![Some(PLANNING.to_owned())],
     );
     let settings = settings(StatusMode::Off);
-    let evaluation = evaluate(&fake, &settings, IssueNumber(5), &no_change()).await;
+    let evaluation = evaluate(&fake, &settings, IssueNumber(5), &no_change(), false).await;
     assert_eq!(evaluation.outcome, Outcome::Unchanged);
     assert!(fake.writes().is_empty());
     assert_eq!(
@@ -658,6 +661,7 @@ async fn a_failed_issue_read_ends_failed_and_writes_nothing() {
         &settings(StatusMode::IssueStatus),
         IssueNumber(5),
         &no_change(),
+        false,
     )
     .await;
     assert_eq!(evaluation.outcome, Outcome::Failed);
@@ -673,7 +677,7 @@ async fn status_off_writes_no_status() {
     fake.put_status(&IssueNumber(7), "Done");
     let settings = settings(StatusMode::Off);
     for number in [5, 7] {
-        evaluate(&fake, &settings, IssueNumber(number), &no_change()).await;
+        evaluate(&fake, &settings, IssueNumber(number), &no_change(), false).await;
     }
     let writes = fake.writes();
     assert_eq!(set_fields(&writes, 5), vec![Some(QUEUED.to_owned())]);
@@ -696,14 +700,16 @@ async fn a_wrong_status_is_repaired() {
         let fake = tracker();
         seed(&fake, 5, open, value, blockers, 0);
         fake.put_status(&IssueNumber(5), "In progress");
-        let evaluation = evaluate(&fake, &settings, IssueNumber(5), &Cause::Sweep).await;
+        // A closed issue is written only on its own close.
+        let own_close = !open;
+        let evaluation = evaluate(&fake, &settings, IssueNumber(5), &Cause::Sweep, own_close).await;
         assert_eq!(evaluation.outcome, Outcome::Written, "{value}");
         let writes = fake.writes();
         assert_eq!(set_statuses(&writes, 5), vec![status.to_owned()], "{value}");
         assert!(set_fields(&writes, 5).is_empty(), "{value}");
 
         // A right status is left alone.
-        let again = evaluate(&fake, &settings, IssueNumber(5), &Cause::Sweep).await;
+        let again = evaluate(&fake, &settings, IssueNumber(5), &Cause::Sweep, own_close).await;
         assert_eq!(again.outcome, Outcome::Unchanged, "{value}");
         assert_eq!(fake.writes(), writes, "{value}");
     }
@@ -824,21 +830,21 @@ async fn the_outcome_mapping() {
     let mut stranger = issue(5, true, 0, 0);
     stranger.author = Login("stranger".to_owned());
     fake.add_issue(stranger);
-    let evaluation = evaluate(&fake, &settings, five.clone(), &no_change()).await;
+    let evaluation = evaluate(&fake, &settings, five.clone(), &no_change(), false).await;
     assert_eq!(evaluation.outcome, Outcome::Skipped);
     assert!(fake.writes().is_empty());
 
     // An unconfigured value.
     let fake = tracker();
-    seed(&fake, 5, false, "a value nobody configured", &[], 0);
-    let evaluation = evaluate(&fake, &settings, five.clone(), &no_change()).await;
+    seed(&fake, 5, true, "a value nobody configured", &[], 0);
+    let evaluation = evaluate(&fake, &settings, five.clone(), &no_change(), false).await;
     assert_eq!(evaluation.outcome, Outcome::Skipped);
     assert!(fake.writes().is_empty());
 
     // A labels conflict.
     let conflict = ConflictingField(tracker());
-    seed(&conflict.0, 5, false, DONE, &[], 0);
-    let evaluation = evaluate(&conflict, &settings, five.clone(), &no_change()).await;
+    seed(&conflict.0, 5, true, DONE, &[], 0);
+    let evaluation = evaluate(&conflict, &settings, five.clone(), &no_change(), false).await;
     assert_eq!(evaluation.outcome, Outcome::Failed);
     assert!(conflict.0.writes().is_empty());
 
@@ -850,7 +856,7 @@ async fn the_outcome_mapping() {
         let fake = tracker();
         seed(&fake, 5, true, DONE, &[], 0);
         fake.fail_fields(&five, error.clone());
-        let evaluation = evaluate(&fake, &settings, five.clone(), &no_change()).await;
+        let evaluation = evaluate(&fake, &settings, five.clone(), &no_change(), false).await;
         assert_eq!(evaluation.outcome, Outcome::Failed, "{error}");
         assert!(fake.writes().is_empty(), "{error}");
     }
@@ -858,10 +864,64 @@ async fn the_outcome_mapping() {
     // A value write followed by a status write the tracker refuses.
     let fake = tracker().with_statuses(["Blocked", "Done"]);
     seed(&fake, 5, true, DONE, &[], 0);
-    let evaluation = evaluate(&fake, &settings, five.clone(), &no_change()).await;
+    let evaluation = evaluate(&fake, &settings, five.clone(), &no_change(), false).await;
     assert_eq!(evaluation.outcome, Outcome::Failed);
     let writes = fake.writes();
     assert_eq!(set_fields(&writes, 5), vec![Some(QUEUED.to_owned())]);
     assert!(set_statuses(&writes, 5).is_empty());
     assert_eq!(evaluation.line["wrote"], serde_json::json!(["value"]));
+}
+
+/// Seeds closed issue `number` with the close reason `reason`, the value `value` and the status
+/// `status`.
+fn seed_closed(fake: &FakeTracker, number: u64, reason: &str, value: &str, status: &str) {
+    seed(fake, number, false, value, &[], 0);
+    let mut closed = issue(number, false, 0, 0);
+    closed.state_reason = Some(reason.to_owned());
+    fake.add_issue(closed);
+    fake.put_status(&IssueNumber(number), status);
+}
+
+#[tokio::test]
+async fn a_completed_close_writes_done_once_and_nothing_after() {
+    let fake = tracker();
+    seed_closed(&fake, 5, "completed", NONE, "In progress");
+    let mut plane = plane(fake, StatusMode::IssueStatus);
+    plane.on_delivery(&closed(5));
+    plane.drain().await;
+    let writes = plane.fake.writes();
+    assert_eq!(set_fields(&writes, 5), vec![Some(DONE.to_owned())]);
+    assert_eq!(set_statuses(&writes, 5), vec!["Done".to_owned()]);
+
+    // A later sweep, and any other cause, of the closed issue writes nothing, even with a wrong
+    // status.
+    plane.fake.put_status(&IssueNumber(5), "In progress");
+    plane.enqueue(IssueNumber(5), Cause::Sweep);
+    plane.enqueue(IssueNumber(5), change(3, BlockerChangeKind::Added));
+    plane.drain().await;
+    assert_eq!(plane.fake.writes(), writes);
+    let lines = plane.lines();
+    let last = lines.last().unwrap();
+    assert_eq!(last["outcome"], "skipped", "{last}");
+    assert_eq!(last["detail"], "the issue is closed", "{last}");
+}
+
+#[tokio::test]
+async fn a_close_as_not_planned_or_a_duplicate_writes_nothing() {
+    for (reason, value) in [NONE, QUEUED, DONE]
+        .into_iter()
+        .flat_map(|value| [("not_planned", value), ("duplicate", value)])
+    {
+        let fake = tracker();
+        seed_closed(&fake, 5, reason, value, "Not planned");
+        let mut plane = plane(fake, StatusMode::IssueStatus);
+        plane.on_delivery(&closed(5));
+        plane.drain().await;
+        plane.enqueue(IssueNumber(5), Cause::Sweep);
+        plane.drain().await;
+        assert!(plane.fake.writes().is_empty(), "{reason} {value}");
+        for line in plane.lines() {
+            assert_eq!(line["outcome"], "skipped", "{reason} {value}: {line}");
+        }
+    }
 }

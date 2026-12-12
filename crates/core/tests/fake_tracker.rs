@@ -37,6 +37,7 @@ fn issue(number: u64) -> Issue {
         author: Login("maintainer".into()),
         author_is_bot: false,
         url: format!("https://github.com/acme/widgets/issues/{number}"),
+        state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
     }

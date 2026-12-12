@@ -158,6 +158,10 @@ pub struct Issue {
     pub title: String,
     pub body: String,
     pub state: String,
+    /// Why the issue is in its state, as the tracker gives it: on GitHub `completed`,
+    /// `not_planned`, `duplicate` or `reopened`; `None` when it gives none.
+    #[serde(default)]
+    pub state_reason: Option<String>,
     pub labels: Vec<String>,
     pub issue_type: Option<IssueType>,
     /// The tracker's type name as read, whether `tracker.kinds` maps it or not; `None` when
@@ -173,6 +177,23 @@ pub struct Issue {
     pub sub_issues: u64,
     /// The total from the issue's dependency summary: the issues that block it.
     pub blocked_by: u64,
+}
+
+/// The [`Issue::state_reason`] of an issue closed as not planned.
+pub const NOT_PLANNED: &str = "not_planned";
+
+/// The [`Issue::state_reason`] of an issue closed as a duplicate.
+pub const DUPLICATE: &str = "duplicate";
+
+impl Issue {
+    /// Whether the issue is closed without its work done: closed, with the reason
+    /// [`NOT_PLANNED`] or [`DUPLICATE`].
+    pub fn closed_without_completion(&self) -> bool {
+        !self.state.eq_ignore_ascii_case("open")
+            && self.state_reason.as_deref().is_some_and(|reason| {
+                reason.eq_ignore_ascii_case(NOT_PLANNED) || reason.eq_ignore_ascii_case(DUPLICATE)
+            })
+    }
 }
 
 /// A comment on an issue or PR.

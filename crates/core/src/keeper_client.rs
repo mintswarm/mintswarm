@@ -673,6 +673,7 @@ impl Issues for KeeperClient {
             author: self.bot.clone(),
             author_is_bot: true,
             url: created.url,
+            state_reason: None,
             sub_issues: 0,
             blocked_by: 0,
         })

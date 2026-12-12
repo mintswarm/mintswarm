@@ -142,7 +142,8 @@ pub struct Entry {
     pub pull: bool,
     /// Set when the issue itself was closed or reopened: the evaluation first plans the issues
     /// it blocks, each with the issue's close or reopen as its blocker change, as the issue's
-    /// state read at fan-out time gives it.
+    /// state read at fan-out time gives it. It is also the one evaluation that may write to the
+    /// issue when it reads closed.
     pub fan_out: bool,
     /// Whether this is the settle repeat of a triggered evaluation, which is never repeated.
     pub repeat: bool,
@@ -981,7 +982,8 @@ where
         } else {
             None
         };
-        let mut evaluation = evaluate(&*self.tracker, &self.settings, issue, cause).await;
+        let mut evaluation =
+            evaluate(&*self.tracker, &self.settings, issue, cause, entry.fan_out).await;
         evaluation.line["fan_out"] = match &fan_out {
             None => Value::Null,
             Some(Ok(_)) => "done".into(),

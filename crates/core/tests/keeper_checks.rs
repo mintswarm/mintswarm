@@ -175,6 +175,7 @@ fn passing() -> World {
             author: Login(OWNER.to_owned()),
             author_is_bot: false,
             url: "https://github.com/mintswarm/mintswarm/issues/568".to_owned(),
+            state_reason: None,
             sub_issues: 0,
             blocked_by: 0,
         }),
