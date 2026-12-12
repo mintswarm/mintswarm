@@ -103,7 +103,8 @@
 //!
 //! The `approval` check is the loader's own as well: each `approval.<knob>`, a knob named by the
 //! pipeline name rule, holds exactly `mode`, one of the four approval modes, and `threshold`, an
-//! integer from 0 to 100, which a `check_verdict` call site's `$setting.<path>` names.
+//! integer from 0 to 100, which a `check_verdict` call site's `$setting.<path>` names, and which
+//! [`RepoConfig::approval_knob`] gives typed; the keeper's judged landing reads `approval.landing`.
 //!
 //! Five section checks are public on their own, [`check_ingest`], [`check_plan_approval`],
 //! [`check_landing`], [`check_review`] and [`check_report`]. Each takes the whole config value
@@ -240,6 +241,23 @@ pub struct Landing {
     pub lines_factor: f64,
     /// `min_confidence`, 95 when absent.
     pub min_confidence: u64,
+    /// `waived_floor_rules`: the landing floor rules a judged landing waives; empty when absent.
+    pub waived_floor_rules: Vec<String>,
+    /// `waived_hard_triggers`: the landing judgement's hard triggers a judged landing waives;
+    /// empty when absent.
+    pub waived_hard_triggers: Vec<String>,
+    /// `protected_paths`: globs over the files the judged approval paths run or trust, which a
+    /// judged landing never approves a change to; empty when absent.
+    pub protected_paths: Vec<String>,
+}
+
+/// One `approval.<knob>`: an approval mode and a confidence threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApprovalKnob {
+    /// `mode`.
+    pub mode: Mode,
+    /// `threshold`, from 0 to 100.
+    pub threshold: u64,
 }
 
 /// One `pipeline.gates.format` entry: a formatter and the paths it formats.
@@ -318,6 +336,7 @@ pub struct RepoConfig {
     cla: Option<Cla>,
     tenets: Settings,
     components: BTreeMap<String, Component>,
+    approval: BTreeMap<String, ApprovalKnob>,
 }
 
 /// One entry of `components`: the paths it owns and the profile its tenets are selected by.
@@ -421,6 +440,9 @@ pub(crate) fn block_keys(stage: Stage) -> &'static [&'static str] {
             "require_human",
             "footprint",
             "min_confidence",
+            "waived_floor_rules",
+            "waived_hard_triggers",
+            "protected_paths",
         ],
     }
 }
@@ -523,7 +545,7 @@ impl RepoConfig {
         let activity_rules = check_metrics(top.get("metrics"), &root.key("metrics"))?;
         let cla = check_contributions(top.get("contributions"), &root.key("contributions"))?;
         let tenets = check_tenets(top.get("tenets"), &root.key("tenets"))?;
-        check_approval(top.get("approval"), &root.key("approval"))?;
+        let approval = check_approval(top.get("approval"), &root.key("approval"))?;
 
         Ok(RepoConfig {
             value,
@@ -550,6 +572,7 @@ impl RepoConfig {
             cla,
             tenets,
             components: parsed_components,
+            approval,
         })
     }
 
@@ -594,6 +617,11 @@ impl RepoConfig {
     /// `pipeline.landing`.
     pub fn landing(&self) -> &Landing {
         &self.landing
+    }
+
+    /// The knob `approval.<name>`; `None` when `approval` does not name it.
+    pub fn approval_knob(&self, name: &str) -> Option<ApprovalKnob> {
+        self.approval.get(name).copied()
     }
 
     /// `pipeline.review.dependencies`, `off` when absent.
@@ -1161,7 +1189,8 @@ pub(crate) fn check_intake_trust(value: &Value, path: &Path) -> Result<IntakeTru
 }
 
 /// `tracker.actions`, built into an [`ActionTable`]: every action has a row, and no other key is
-/// allowed.
+/// allowed. Each row holds `people` and `apps`, and the `merge` row may also hold
+/// `required_checks`, the keeper check names that must succeed for a merge.
 pub(crate) fn check_actions(value: &Value, path: &Path) -> Result<ActionTable, Error> {
     let map = mapping(value, path)?;
     let names = Action::NAMES.map(|(name, _)| name);
@@ -1177,15 +1206,55 @@ pub(crate) fn check_actions(value: &Value, path: &Path) -> Result<ActionTable, E
     Ok(table)
 }
 
-/// The `people` and `apps` of one action row at `path`, both required and no other key.
-fn row_parts<'a>(value: &'a Value, path: &Path) -> Result<(&'a Value, &'a Value), Error> {
+/// The parts of one action row at `path`: `people` and `apps`, both required, and
+/// `required_checks`, optional; no other key.
+struct RowParts<'a> {
+    people: &'a Value,
+    apps: &'a Value,
+    required_checks: Option<&'a Value>,
+}
+
+/// The [`RowParts`] of one action row at `path`.
+fn row_parts<'a>(value: &'a Value, path: &Path) -> Result<RowParts<'a>, Error> {
     let row = mapping(value, path)?;
-    known(row, path, &["people", "apps"])?;
+    known(row, path, &["people", "apps", "required_checks"])?;
     let required = |key: &str| {
         row.get(key)
             .ok_or_else(|| Error::schema(&path.key(key), "is missing"))
     };
-    Ok((required("people")?, required("apps")?))
+    Ok(RowParts {
+        people: required("people")?,
+        apps: required("apps")?,
+        required_checks: row.get("required_checks"),
+    })
+}
+
+/// `required_checks` of `action`'s row, at `path`: a list of non-empty check names, each listed
+/// once, allowed only in the `merge` row; empty when absent.
+fn check_required_checks(
+    action: Action,
+    value: Option<&Value>,
+    path: &Path,
+) -> Result<Vec<String>, Error> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if action != Action::Merge {
+        return Err(Error::schema(
+            path,
+            format!("only {} may require checks", Action::Merge.as_str()),
+        ));
+    }
+    let names = string_list(value, path)?;
+    for (index, name) in names.iter().enumerate() {
+        if name.is_empty() {
+            return Err(Error::schema(path, "a check name must not be empty"));
+        }
+        if names[..index].contains(name) {
+            return Err(Error::schema(path, format!("{name:?} is listed twice")));
+        }
+    }
+    Ok(names)
 }
 
 /// `people` of `action`'s row, at `path`: one of [`People::NAMES`], allowed in that row.
@@ -1207,13 +1276,16 @@ fn check_people(action: Action, value: &Value, path: &Path) -> Result<People, Er
     Ok(people)
 }
 
-/// One `tracker.actions.<action>` row: `people` and `apps`, both required.
+/// One `tracker.actions.<action>` row: `people` and `apps`, both required, and
+/// `required_checks`, optional and only in the `merge` row.
 fn check_action_row(action: Action, value: &Value, path: &Path) -> Result<ActionTrust, Error> {
-    let (people, apps) = row_parts(value, path)?;
-    let people = check_people(action, people, &path.key("people"))?;
+    let parts = row_parts(value, path)?;
+    let people = check_people(action, parts.people, &path.key("people"))?;
+    let required_checks =
+        check_required_checks(action, parts.required_checks, &path.key("required_checks"))?;
 
     let apps_path = path.key("apps");
-    let apps = string_list(apps, &apps_path)?;
+    let apps = string_list(parts.apps, &apps_path)?;
     for (index, app) in apps.iter().enumerate() {
         if app.ends_with("[bot]") {
             return Err(Error::schema(
@@ -1243,7 +1315,11 @@ fn check_action_row(action: Action, value: &Value, path: &Path) -> Result<Action
             ),
         ));
     }
-    Ok(ActionTrust { people, apps })
+    Ok(ActionTrust {
+        people,
+        apps,
+        required_checks,
+    })
 }
 
 /// One role-named actions block, `actions` of `settings.yaml` or of a repository settings
@@ -1254,7 +1330,8 @@ fn check_action_row(action: Action, value: &Value, path: &Path) -> Result<Action
 ///    of the action names, whatever order the block is written in; any other key that is not
 ///    an action is `unknown key`;
 /// 2. each row is optional, an absent row trusting no one, and a present row holds `people` and
-///    `apps`, both required, and no other key;
+///    `apps`, both required, and `required_checks`, optional and only in the `merge` row, and
+///    no other key;
 /// 3. `people` follows the rules of `tracker.actions`;
 /// 4. each `apps` entry is an [`AppRole`] name, listed once;
 /// 5. only `merge` may name an App, and only `keeper`.
@@ -1298,11 +1375,13 @@ pub(crate) fn check_role_actions(
 
 /// One role-named `actions.<action>` row.
 fn check_role_row(action: Action, value: &Value, path: &Path) -> Result<RoleActionTrust, Error> {
-    let (people, apps) = row_parts(value, path)?;
-    let people = check_people(action, people, &path.key("people"))?;
+    let parts = row_parts(value, path)?;
+    let people = check_people(action, parts.people, &path.key("people"))?;
+    let required_checks =
+        check_required_checks(action, parts.required_checks, &path.key("required_checks"))?;
 
     let apps_path = path.key("apps");
-    let names = string_list(apps, &apps_path)?;
+    let names = string_list(parts.apps, &apps_path)?;
     let mut apps: Vec<AppRole> = Vec::with_capacity(names.len());
     for name in &names {
         let role = AppRole::ALL
@@ -1335,7 +1414,11 @@ fn check_role_row(action: Action, value: &Value, path: &Path) -> Result<RoleActi
             ),
         ));
     }
-    Ok(RoleActionTrust { people, apps })
+    Ok(RoleActionTrust {
+        people,
+        apps,
+        required_checks,
+    })
 }
 
 /// Whether `app` is a GitHub App slug: non-empty, lowercase ASCII letters, digits and hyphens.
@@ -1741,9 +1824,13 @@ fn mode(value: Option<&Value>, path: &Path) -> Result<Mode, Error> {
 
 /// `approval`, absent or null reading as empty: each knob, named by the pipeline name rule,
 /// holds exactly `mode`, an approval mode, and `threshold`, an integer from 0 to 100.
-fn check_approval(value: Option<&Value>, path: &Path) -> Result<(), Error> {
+fn check_approval(
+    value: Option<&Value>,
+    path: &Path,
+) -> Result<BTreeMap<String, ApprovalKnob>, Error> {
+    let mut checked = BTreeMap::new();
     let knobs = match value {
-        None | Some(Value::Null) => return Ok(()),
+        None | Some(Value::Null) => return Ok(checked),
         Some(value) => mapping(value, path)?,
     };
     for (knob, entry) in knobs {
@@ -1753,14 +1840,29 @@ fn check_approval(value: Option<&Value>, path: &Path) -> Result<(), Error> {
         }
         let entry = mapping(entry, &knob_path)?;
         known(entry, &knob_path, &["mode", "threshold"])?;
-        mode(entry.get("mode"), &knob_path.key("mode"))?;
+        let mode = mode(entry.get("mode"), &knob_path.key("mode"))?;
         let threshold_path = knob_path.key("threshold");
         let threshold = entry
             .get("threshold")
             .ok_or_else(|| Error::schema(&threshold_path, "is missing"))?;
-        bounded(threshold, &threshold_path, 0, Some(100))?;
+        let threshold = bounded(threshold, &threshold_path, 0, Some(100))?;
+        checked.insert(knob.clone(), ApprovalKnob { mode, threshold });
     }
-    Ok(())
+    Ok(checked)
+}
+
+/// A list of distinct non-empty strings, absent or null reading as empty.
+fn distinct_strings(value: Option<&Value>, path: &Path) -> Result<Vec<String>, Error> {
+    let items = optional_string_list(value, path)?;
+    for (index, item) in items.iter().enumerate() {
+        if item.trim().is_empty() {
+            return Err(Error::schema(path, "must not hold an empty string"));
+        }
+        if items[..index].contains(item) {
+            return Err(Error::schema(path, format!("holds '{item}' twice")));
+        }
+    }
+    Ok(items)
 }
 
 /// `require_human`, absent or null reading as empty, with its components defined.
@@ -1922,11 +2024,24 @@ fn check_landing_at(
             Some(100),
         )?,
     };
+    let waived_floor_rules = distinct_strings(
+        landing.get("waived_floor_rules"),
+        &path.key("waived_floor_rules"),
+    )?;
+    let waived_hard_triggers = distinct_strings(
+        landing.get("waived_hard_triggers"),
+        &path.key("waived_hard_triggers"),
+    )?;
+    let protected_paths =
+        distinct_strings(landing.get("protected_paths"), &path.key("protected_paths"))?;
     Ok(Landing {
         mode,
         require_human,
         lines_factor,
         min_confidence,
+        waived_floor_rules,
+        waived_hard_triggers,
+        protected_paths,
     })
 }
 

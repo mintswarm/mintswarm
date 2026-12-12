@@ -4,7 +4,8 @@ use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     Artifacts, Assignments, CodeOwners, Collaborators, CommentEdits, Comments, Dependency,
     Direction, Fields, Issue, IssueType, Issues, KindSource, Kinds, LinkKind, Links, Login, Merges,
-    PullLinks, Reactions, Reviews, Statuses, Tracker, TrackerBase, is_bot,
+    PullLinks, Reactions, Reviews, Statuses, Tracker, TrackerBase, is_bot, is_keeper_app,
+    skips_keeper_check,
 };
 
 // Checked at compile time: any type with every capability is a `Tracker`, and a `Tracker` has
@@ -208,4 +209,52 @@ fn label_kinds_take_the_first_matching_label() {
 fn empty_kinds_resolve_nothing() {
     let kinds = Kinds::issue_types([]);
     assert_eq!(kinds.resolve(Some("Design"), &[]), None);
+}
+
+#[test]
+fn skips_keeper_check_only_for_unrequired_keeper_runs() {
+    let keeper = vec!["mintswarm-dev-keeper".to_owned()];
+    let required = vec!["mintswarm/cla".to_owned()];
+    let app = Some("mintswarm-dev-keeper");
+
+    assert!(is_keeper_app(app, &keeper));
+    assert!(!is_keeper_app(Some("github-actions"), &keeper));
+    assert!(!is_keeper_app(None, &keeper));
+
+    // A keeper App's run outside the list is skipped; a listed one is judged.
+    assert!(skips_keeper_check(
+        app,
+        "mintswarm/review",
+        &keeper,
+        &required
+    ));
+    assert!(!skips_keeper_check(
+        app,
+        "mintswarm/cla",
+        &keeper,
+        &required
+    ));
+    // Names and slugs compare exactly.
+    assert!(skips_keeper_check(app, "Mintswarm/CLA", &keeper, &required));
+    assert!(!skips_keeper_check(
+        Some("Mintswarm-Dev-Keeper"),
+        "mintswarm/review",
+        &keeper,
+        &required
+    ));
+
+    // Another App's run is never skipped, whatever its name.
+    for name in ["mintswarm/review", "mintswarm/cla", "rust-test"] {
+        assert!(!skips_keeper_check(
+            Some("github-actions"),
+            name,
+            &keeper,
+            &required
+        ));
+        assert!(!skips_keeper_check(None, name, &keeper, &required));
+    }
+
+    // With no keeper Apps nothing is skipped.
+    assert!(!skips_keeper_check(app, "mintswarm/review", &[], &required));
+    assert!(!skips_keeper_check(app, "mintswarm/review", &[], &[]));
 }

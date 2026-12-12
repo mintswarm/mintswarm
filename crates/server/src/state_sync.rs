@@ -54,7 +54,7 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_github::{
     ClientError, Clock, CommentClient, ContentLimiter, FieldClient, GitHubReads, IssueWrites,
-    MergeClient, PullWrites, RetryPolicy, StatusClient, TokenClient,
+    MergeClient, PullWrites, RetryPolicy, ReviewWrites, StatusClient, TokenClient,
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::Coalesced;
@@ -300,7 +300,8 @@ fn clients(
         .with_retry(retry),
         writes: IssueWrites::new(api, owner, repo, Arc::clone(&limiter))?.with_retry(retry),
         merges: MergeClient::new(api, owner, repo)?.with_retry(retry),
-        pulls: PullWrites::new(api, owner, repo, limiter)?.with_retry(retry),
+        pulls: PullWrites::new(api, owner, repo, Arc::clone(&limiter))?.with_retry(retry),
+        reviews: ReviewWrites::new(api, owner, repo, limiter)?.with_retry(retry),
     })
 }
 

@@ -183,12 +183,53 @@ pub(crate) fn check_approval(
 /// steer: a person who comments or reviews takes the PR out of the glossary workflow. A pending
 /// review is not counted.
 pub(crate) fn check_no_steer(facts: &SteerFacts<'_>, keeper: &Login, reasons: &mut Reasons) {
+    for author in steer_authors(facts, keeper, None) {
+        reasons.refuse(
+            Reason::SteerOnGlossaryPr,
+            format!(
+                "a steer by {} is on the PR: it lands on an approval steer, not as a glossary PR",
+                who(author)
+            ),
+        );
+    }
+}
+
+/// Checks that no steer but the keeper's approval steer of `sha` is on a PR the keeper approves
+/// in the maintainer's place, recording one [`Reason::SteerOnJudgedPr`] per steer: a person who
+/// comments or reviews, or a steer the keeper relayed, takes the PR to the maintainer. A pending
+/// review is not counted; an approval steer of `sha` is the keeper's own, left by an earlier
+/// judged run.
+pub(crate) fn check_judged(
+    facts: &SteerFacts<'_>,
+    sha: &RevId,
+    keeper: &Login,
+    reasons: &mut Reasons,
+) {
+    for author in steer_authors(facts, keeper, Some(sha)) {
+        reasons.refuse(
+            Reason::SteerOnJudgedPr,
+            format!(
+                "a steer by {} is on the PR: the maintainer decides it, not a judged landing",
+                who(author)
+            ),
+        );
+    }
+}
+
+/// The author of each steer on the PR, pending reviews left out, and with `approved` the
+/// keeper's approval steers of that sha left out too.
+fn steer_authors<'a>(
+    facts: &SteerFacts<'a>,
+    keeper: &Login,
+    approved: Option<&RevId>,
+) -> Vec<&'a Login> {
     let mut authors: Vec<&Login> = Vec::new();
     authors.extend(
         facts
             .comments
             .iter()
             .filter(|item| is_steer(&item.author, item.author_is_bot, &item.body, keeper))
+            .filter(|item| !approved.is_some_and(|sha| is_approval(item, sha, keeper)))
             .map(|item| &item.author),
     );
     authors.extend(
@@ -206,13 +247,5 @@ pub(crate) fn check_no_steer(facts: &SteerFacts<'_>, keeper: &Login, reasons: &m
             .filter(|item| is_steer(&item.author, item.author_is_bot, &item.body, keeper))
             .map(|item| &item.author),
     );
-    for author in authors {
-        reasons.refuse(
-            Reason::SteerOnGlossaryPr,
-            format!(
-                "a steer by {} is on the PR: it lands on an approval steer, not as a glossary PR",
-                who(author)
-            ),
-        );
-    }
+    authors
 }

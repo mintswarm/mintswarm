@@ -119,6 +119,11 @@ impl CommentClient {
         self
     }
 
+    /// The login it posts as.
+    pub fn bot(&self) -> &Login {
+        &self.bot
+    }
+
     /// The permissions a token for its posts asks for, from its
     /// [`TokenClient`](crate::TokenClient): writing issues, and reading the repository's metadata.
     pub fn permissions() -> Permissions {

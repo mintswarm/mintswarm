@@ -91,6 +91,7 @@ fn settings(source: &FieldSource) -> Settings {
     let owner = ActionTrust {
         people: People::IssueOwner,
         apps: Vec::new(),
+        required_checks: Vec::new(),
     };
     Settings {
         repository: REPO.to_owned(),
@@ -463,6 +464,7 @@ fn kinds(writes: &[FakeWrite]) -> Vec<&'static str> {
             FakeWrite::EditComment { .. } => "EditComment",
             FakeWrite::UpdateArtifact { .. } => "UpdateArtifact",
             FakeWrite::ResolveThread { .. } => "ResolveThread",
+            FakeWrite::ApproveReview { .. } => "ApproveReview",
             FakeWrite::Merge { .. } => "Merge",
             FakeWrite::CreateIssue { .. } => "CreateIssue",
             FakeWrite::LinkSubItem { .. } => "LinkSubItem",
@@ -1065,6 +1067,7 @@ async fn labels_mode_sets_back_a_label_on_a_design_package() {
         ActionTrust {
             people: People::None,
             apps: Vec::new(),
+            required_checks: Vec::new(),
         },
     );
     let fake = issue(46, PLAN_APPROVED, PackageKind::Design, &source);

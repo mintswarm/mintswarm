@@ -1,7 +1,7 @@
 //! The GitHub tracker: the capability traits the plane uses ([`Issues`], [`Links`], [`Fields`],
 //! [`Statuses`], [`Comments`], [`Assignments`], [`Reactions`], [`CommentEdits`],
 //! [`ArtifactReads`], [`Collaborators`], [`Reviews`], [`CodeOwners`], [`CommentReads`],
-//! [`ThreadWrites`] and [`Merges`]) over the
+//! [`ThreadWrites`], [`ReviewApprovals`] and [`Merges`]) over the
 //! `mintswarm-github` clients, design §9, and the sweep's [`Listing`] of issues.
 //!
 //! A comment is posted as a keyed comment, keyed by its [`comment_key`]: a record's or answer's
@@ -17,7 +17,9 @@
 //! CODEOWNERS and collaborator permission reads for a read-only token,
 //! [`GitHubTracker::read_permissions`]. A thread's reply and resolution asks for the merge's
 //! permission set, [`GitHubTracker::thread_permissions`], since resolving a conversation needs
-//! write access to the repository. A merge asks for no token: it uses the one its caller passes
+//! write access to the repository. An approving review asks for the reviews permission set,
+//! [`ReviewWrites::permissions`], minted inside that call only, and is submitted as the comments
+//! client's login. A merge asks for no token: it uses the one its caller passes
 //! in, and the tracker mints none; [`GitHubTracker::merge_token`] mints one for a caller that
 //! has none.
 //!
@@ -53,12 +55,12 @@ use mintswarm_domain::tracker::{
     MergeOutcome, Merges, ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers, Review,
     ReviewComment, ReviewThread, Reviews, Statuses, SubItem, TrackerBase,
 };
-use mintswarm_domain::tracker::{CommentReads, ThreadWrites};
+use mintswarm_domain::tracker::{CommentReads, ReviewApprovals, ThreadWrites};
 use mintswarm_github::{
     CommentClient, CommentError, FieldClient, FieldPass, GitHubFieldCatalogue, GitHubReads,
     IssueList, IssueQuery, IssueWrites, MergeClient, MergeError, NOTE_MARKER, Permissions,
-    PullWriteError, PullWrites, ReadError, STEER_MARKER, StatusClient, StatusError, Token,
-    TokenClient, TokenError, WriteError, releasable,
+    PullWriteError, PullWrites, ReadError, ReviewEvent, ReviewWrites, STEER_MARKER, StatusClient,
+    StatusError, Token, TokenClient, TokenError, WriteError, releasable,
 };
 use mintswarm_rules::render::decision::{Marker, answer_of};
 
@@ -123,6 +125,9 @@ pub struct GitHubClients {
     /// Review thread replies and resolutions. It must share the
     /// [`ContentLimiter`](mintswarm_github::ContentLimiter) of `comments`.
     pub pulls: PullWrites,
+    /// Approving reviews. It must share the
+    /// [`ContentLimiter`](mintswarm_github::ContentLimiter) of `comments`.
+    pub reviews: ReviewWrites,
 }
 
 /// Why a tracker call failed. Each client's error is kept as it is, so its rate-limit and
@@ -149,7 +154,7 @@ pub enum GitHubTrackerError {
     /// commit id and nothing was sent.
     #[error(transparent)]
     RepoRead(#[from] RepoReadError),
-    /// A review thread's reply or resolution failed.
+    /// A review thread's reply or resolution, or an approving review, failed.
     #[error(transparent)]
     PullWrite(#[from] PullWriteError),
     /// A merge failed in a way that is no refusal; see [`Merges::may_have_landed`].
@@ -773,6 +778,30 @@ impl<T: InstallationTokens> ThreadWrites for GitHubTracker<T> {
             .clients
             .pulls
             .reply_and_resolve(&token, &thread_id, &body)
+            .await?)
+    }
+}
+
+impl<T: InstallationTokens> ReviewApprovals for GitHubTracker<T> {
+    /// Submits [`ReviewEvent::Approve`] at `sha` as the comments client's login, with a token
+    /// of [`ReviewWrites::permissions`] minted for this call only.
+    async fn approve(&self, pr: PrNumber, sha: RevId, body: String) -> Result<Review, Self::Error> {
+        let token = self
+            .tokens
+            .token(&self.owner, &self.repo, &ReviewWrites::permissions())
+            .await?;
+        Ok(self
+            .clients
+            .reviews
+            .submit(
+                &token,
+                pr,
+                &sha,
+                ReviewEvent::Approve,
+                &body,
+                &[],
+                self.clients.comments.bot(),
+            )
             .await?)
     }
 }

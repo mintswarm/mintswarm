@@ -23,14 +23,14 @@ use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     ArtifactReads, AssignmentReason, Assignments, CodeOwners, Collaborators, CommentEdits,
     CommentReads, Comments, Cursor, Fields, IssueType, Issues, Links, Login, MergeOutcome, Merged,
-    Merges, ParentIssue, Reactions, RepoRole, RequestedReviewers, ReviewThread, Reviews, Statuses,
-    SubItem, ThreadWrites,
+    Merges, ParentIssue, Reactions, RepoRole, RequestedReviewers, ReviewApprovals, ReviewThread,
+    Reviews, Statuses, SubItem, ThreadWrites,
 };
 use mintswarm_domain::vcs::RepoPath;
 use mintswarm_github::{
     Clock, CommentClient, CommentError, ContentLimiter, FieldClient, GitHubReads, GitHubRepoReads,
     IssueQuery, IssueState, IssueWrites, Kinds, MergeClient, NOTE_MARKER, Permissions, PullWrites,
-    RetryPolicy, StatusClient, Token, TokenError, WriteError,
+    RetryPolicy, ReviewWrites, StatusClient, Token, TokenError, WriteError,
 };
 use mintswarm_rules::render::decision::refusal;
 use serde_json::Value;
@@ -243,7 +243,10 @@ fn tracker_with(
         merges: MergeClient::new(base, "acme", "widgets")
             .unwrap()
             .with_retry(single_attempt()),
-        pulls: PullWrites::new(base, "acme", "widgets", limiter)
+        pulls: PullWrites::new(base, "acme", "widgets", Arc::clone(&limiter))
+            .unwrap()
+            .with_retry(single_attempt()),
+        reviews: ReviewWrites::new(base, "acme", "widgets", limiter)
             .unwrap()
             .with_retry(single_attempt()),
     };
@@ -1631,4 +1634,43 @@ async fn issue_and_comment_reads_ask_for_issues_read_and_a_thread_write_for_the_
             "POST /graphql".to_owned(),
         ]
     );
+}
+
+#[tokio::test]
+async fn an_approval_submits_approve_at_the_sha_with_a_review_token_of_its_own() {
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        format!(
+            r#"{{"id": 77, "user": {{"login": "{BOT}", "type": "Bot"}}, "state": "APPROVED",
+            "body": "Approved.", "commit_id": "{HEAD}", "submitted_at": "2026-11-26T12:00:00Z",
+            "html_url": "https://github.com/acme/widgets/pull/400#pullrequestreview-77"}}"#
+        ),
+    );
+    let (tracker, asked) = recording_tracker(&responder);
+    let review = tracker
+        .approve(PR, RevId(HEAD.to_owned()), "Approved.".to_owned())
+        .await
+        .unwrap();
+    assert_eq!(review.id, 77);
+    assert_eq!(review.state, "APPROVED");
+    assert_eq!(review.author, Login(BOT.to_owned()));
+    let asked = asked.lock().expect("poisoned").clone();
+    assert_eq!(asked, [ReviewWrites::permissions()]);
+    assert_eq!(
+        ReviewWrites::permissions(),
+        Permissions::write(["pull_requests"]).and(Permissions::read(["metadata"]))
+    );
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 1);
+    assert_sent(
+        &requests[0],
+        "POST",
+        "/repos/acme/widgets/pulls/400/reviews",
+    );
+    let sent: Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(sent["event"], "APPROVE");
+    assert_eq!(sent["commit_id"], HEAD);
+    assert_eq!(sent["body"], "Approved.");
+    assert!(sent.get("comments").is_none());
 }

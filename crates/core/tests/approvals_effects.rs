@@ -64,6 +64,7 @@ fn settings() -> Settings {
     let owner = ActionTrust {
         people: People::IssueOwner,
         apps: Vec::new(),
+        required_checks: Vec::new(),
     };
     Settings {
         repository: REPO.to_owned(),
@@ -319,6 +320,7 @@ fn kinds(writes: &[FakeWrite]) -> Vec<&'static str> {
             FakeWrite::EditComment { .. } => "EditComment",
             FakeWrite::UpdateArtifact { .. } => "UpdateArtifact",
             FakeWrite::ResolveThread { .. } => "ResolveThread",
+            FakeWrite::ApproveReview { .. } => "ApproveReview",
             FakeWrite::Merge { .. } => "Merge",
             FakeWrite::CreateIssue { .. } => "CreateIssue",
             FakeWrite::LinkSubItem { .. } => "LinkSubItem",

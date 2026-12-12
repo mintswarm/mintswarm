@@ -335,6 +335,7 @@ decision_tracker: acme--widgets
 - **Replace each mintswarm value:**
   - `tracker.ingest.trusted.authors`: your maintainers' logins;
   - `tracker.actions.merge.apps`: your keeper's slug. `mintswarm-server tool land` acts only as a keeper whose slug is listed there;
+  - `tracker.actions.merge.required_checks`: the keeper checks, check runs by your keeper, that must succeed for a merge (mintswarm's own config lists `mintswarm/cla`). It is optional, empty when absent, and no other row may hold it;
   - `pipeline.reviewers`: your default reviewers;
   - `pipeline.non_production`, `pipeline.plan.approval.require_human.paths` and `pipeline.landing.require_human.paths`: globs for your own tests, lockfiles and sensitive paths.
 - **Drop** `contributions` and `tenets`: they are mintswarm's CLA and its own tenet packs.
@@ -561,6 +562,8 @@ The keeper's land operation, `mintswarm-server tool land`, merges only when the 
 - for a glossary PR (`tool land --glossary`), a `glossary` check run by `github-actions`.
 
 Each of these must end in `success`, and so must every other check run, check suite and status on the head. It refuses `neutral` and every other conclusion, and refuses while any check is pending or failing. A `skipped` run or suite passes only outside the `gates` run's suite, as GitHub counts a skipped check as passing.
+
+The keeper checks are left out: the check suites of the Apps `tracker.actions.merge.apps` lists, and their check runs, except the runs `tracker.actions.merge.required_checks` names. A named run must end in `success` when it is there; a named check with no run does not hold the merge back. Check runs by any other App are judged as above.
 
 ### The gate setup action
 

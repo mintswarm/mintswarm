@@ -1,0 +1,236 @@
+//! The keeper's judged approval, design §8: it approves a factory pull request in the
+//! maintainer's place when the landing decision record and the pull request pass the judged
+//! landing policy, then lands it through [`land`](super::land).
+//!
+//! [`approve_judged`] runs every guard before its first write:
+//!
+//! 1. It reads the landing decision record, the issue's `decision` artefact by its number, and
+//!    checks it against the pull request, the approved head and the [`Policy`]
+//!    ([`policy::check_record`]).
+//! 2. It reads the changed files and checks them ([`policy::check_files`]): at least one, and
+//!    none protected, on either side of a rename.
+//! 3. It runs [`land::check`], the land operation's pull, head, check, status and thread guards
+//!    with the answered threads counted as resolved, writing nothing, and with the judged steer
+//!    guard in place of the approval steer guard: no steer but the keeper's approval steer of
+//!    the head may be on the PR, since that steer is what it posts and any other is for the
+//!    maintainer.
+//!
+//! Any refusal ends it with [`Outcome::Refused`], every refusal listed and nothing written; a
+//! dry run that passes ends with [`Outcome::Passed`] and nothing written. Otherwise it writes, in
+//! this order: it resolves the answered bot threads ([`resolve_answered`]), posts the keeper's
+//! approving review at the head, citing the record ([`ReviewApprovals::approve`]), posts the
+//! approval steer naming the head, the policy and the record ([`Comments::post_comment`]), and
+//! runs [`land::land`] unchanged, which finds that steer and squash-merges. The report carries
+//! the review and the steer whatever the merge's outcome: a guard that fails between the writes
+//! and the merge, such as a head that moves, leaves the pull request approved and unmerged.
+
+pub mod policy;
+
+use std::time::Duration;
+
+use mintswarm_config::ActionTrust;
+use mintswarm_domain::hosting::artefact_url;
+use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
+use mintswarm_domain::tracker::{Comment, Comments, Login, Review, ReviewApprovals};
+use mintswarm_domain::vcs::BranchName;
+use mintswarm_github::STEER_MARKER;
+
+pub use policy::{Policy, PolicyError};
+
+use super::checks::Refusal;
+use super::checks::steers::APPROVAL_MARKER;
+use super::land::{self, LandError, LandTracker, MergeTokens, Mode, Outcome};
+use super::threads::{Answered, Resolution, resolve_answered};
+
+/// What [`approve_judged`] is asked to do.
+#[derive(Clone, Debug)]
+pub struct Request<'a> {
+    /// The repository, as `owner/name`.
+    pub repo: &'a str,
+    /// The work branch the pull request must target.
+    pub base: &'a BranchName,
+    /// The pull request.
+    pub pr: PrNumber,
+    /// The head to approve and land.
+    pub sha: &'a RevId,
+    /// The issue the pull request is for, where the record is published.
+    pub issue: IssueNumber,
+    /// The issue's address artefacts, by number.
+    pub address: &'a [u64],
+    /// The issue's review artefacts, by number.
+    pub review: &'a [u64],
+    /// The landing decision record: the issue's `decision` artefact, by number.
+    pub record: u64,
+    /// The judged landing policy, from the base config.
+    pub policy: &'a Policy,
+    /// The keeper's bot login.
+    pub keeper: &'a Login,
+    /// The bee's bot login.
+    pub bee: &'a Login,
+    /// The `merge` row of `tracker.actions`, read at the base, which the land operation's check
+    /// guard reads ([`land::Request::merge`]).
+    pub merge: &'a ActionTrust,
+    /// Whether to check everything and write nothing.
+    pub dry_run: bool,
+    /// The wait between reads of a pull request whose mergeability is not known yet.
+    pub retry_delay: Duration,
+}
+
+impl<'a> Request<'a> {
+    /// The land operation's request for the same pull request.
+    fn land(&self) -> land::Request<'a> {
+        land::Request {
+            repo: self.repo,
+            base: self.base,
+            pr: self.pr.clone(),
+            sha: self.sha,
+            mode: Mode::Issue {
+                issue: self.issue.clone(),
+                address: self.address,
+                review: self.review,
+            },
+            keeper: self.keeper,
+            bee: self.bee,
+            merge: self.merge,
+            dry_run: self.dry_run,
+            retry_delay: self.retry_delay,
+        }
+    }
+}
+
+/// The keeper's approval, as posted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Approval {
+    /// The approving review.
+    pub review: Review,
+    /// The approval steer.
+    pub steer: Comment,
+}
+
+/// What [`approve_judged`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    /// How it ended: refused before any write, a dry run that passed, or the land operation's
+    /// outcome after the approval.
+    pub outcome: Outcome,
+    /// The threads it resolved, or a dry run would have.
+    pub resolved: Vec<Answered>,
+    /// One line per artefact the thread resolution skipped.
+    pub skipped: Vec<String>,
+    /// The review and the steer, once posted.
+    pub approval: Option<Approval>,
+    /// The landing record's URL, which the review and the steer cite.
+    pub record_url: String,
+}
+
+/// The capabilities [`approve_judged`] reads and writes through.
+pub trait JudgedTracker: LandTracker + ReviewApprovals + Comments {}
+
+impl<T> JudgedTracker for T where T: LandTracker + ReviewApprovals + Comments {}
+
+/// The approving review's body.
+pub fn review_body(policy: &Policy, record_url: &str) -> String {
+    format!(
+        "Judged landing approval by the keeper under {}: {record_url}",
+        policy.name()
+    )
+}
+
+/// The approval steer's body: the steer marker, [`APPROVAL_MARKER`] and `Approved head: SHA`
+/// first, then the policy and the record.
+pub fn steer_body(sha: &RevId, policy: &Policy, record_url: &str) -> String {
+    format!(
+        "{STEER_MARKER}\n{APPROVAL_MARKER}\nApproved head: {}\n\n> Approved by the keeper under {} \
+         (landing record: {record_url}).\n",
+        sha.0,
+        policy.name()
+    )
+}
+
+/// Approves and lands `request.pr` as the module doc describes, merging with a token from
+/// `tokens`.
+///
+/// # Errors
+///
+/// [`LandError::Tracker`] when a read or a write fails, and the land operation's errors once it
+/// runs. A refusal is no error: it is [`Outcome::Refused`].
+pub async fn approve_judged<T, M>(
+    tracker: &T,
+    tokens: &M,
+    request: &Request<'_>,
+) -> Result<Report, LandError<T::Error>>
+where
+    T: JudgedTracker,
+    M: MergeTokens<T>,
+{
+    let record_url = artefact_url(request.repo, request.issue.0, request.record);
+    let mut report = Report {
+        outcome: Outcome::Passed,
+        resolved: Vec::new(),
+        skipped: Vec::new(),
+        approval: None,
+        record_url,
+    };
+    let artifact = tracker
+        .read_artifact(request.issue.clone(), request.record)
+        .await
+        .map_err(LandError::Tracker)?;
+    let mut refusals: Vec<Refusal> = match policy::parse_record(&artifact.body) {
+        Ok(record) => policy::check_record(&record, &request.pr, request.sha, request.policy),
+        Err(refusal) => vec![refusal],
+    };
+    let files = tracker
+        .read_changed_files(request.pr.clone())
+        .await
+        .map_err(LandError::Tracker)?;
+    refusals.extend(policy::check_files(&files, request.policy));
+    let land_request = request.land();
+    let checked = land::check(tracker, &land_request).await?;
+    if let Outcome::Refused(found) = checked.outcome {
+        refusals.extend(found);
+    }
+    report.skipped = checked.skipped;
+    if !refusals.is_empty() {
+        report.outcome = Outcome::Refused(refusals);
+        return Ok(report);
+    }
+    if request.dry_run {
+        report.resolved = checked.resolved;
+        return Ok(report);
+    }
+    let resolution = Resolution {
+        repo: request.repo,
+        issue: request.issue.clone(),
+        pr: request.pr.clone(),
+        sha: request.sha,
+        bee: request.bee,
+        address: request.address,
+        review: request.review,
+        dry_run: false,
+    };
+    report.skipped = Vec::new();
+    report.resolved = resolve_answered(tracker, &resolution, &mut report.skipped)
+        .await
+        .map_err(LandError::Tracker)?;
+    let review = tracker
+        .approve(
+            request.pr.clone(),
+            request.sha.clone(),
+            review_body(request.policy, &report.record_url),
+        )
+        .await
+        .map_err(LandError::Tracker)?;
+    let steer = tracker
+        .post_comment(
+            IssueNumber(request.pr.0),
+            steer_body(request.sha, request.policy, &report.record_url),
+        )
+        .await
+        .map_err(LandError::Tracker)?;
+    report.approval = Some(Approval { review, steer });
+    let landed = land::land(tracker, tokens, &land_request).await?;
+    report.resolved.extend(landed.resolved);
+    report.skipped.extend(landed.skipped);
+    report.outcome = landed.outcome;
+    Ok(report)
+}
