@@ -1,6 +1,6 @@
 //! The `reconcile` handler against Postgres: the work-item DAG row, edges and stubs it writes from
-//! a [`FakeTracker`], the `replan` jobs it coalesces in the same transaction, and the `replan`
-//! stub handler.
+//! a [`FakeTracker`], the `replan` jobs it coalesces in the same transaction, the pull rows its
+//! writes link and unlink, and the `replan` stub handler.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -16,7 +16,9 @@ use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
 use mintswarm_core::executor::replan::Replan;
 use mintswarm_core::executor::{Done, PlaneJobHandler};
 use mintswarm_core::item_dag::trigger::reconcile_job;
-use mintswarm_core::item_dag::{ItemDag, PgItemDag, StoredItem};
+use mintswarm_core::item_dag::{
+    ItemDag, LockedItems, Mark, PgItemDag, PullWrite, StoredItem, TrackedItems,
+};
 use mintswarm_core::migrations;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::queue::PgJobQueue;
@@ -28,7 +30,8 @@ use mintswarm_core::watch::{
     AdmissionSettings, ProjectAdmission, ProjectSenders, Senders, TRANSIENT_RETRY_MIN,
 };
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldSource};
-use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RevId};
+use mintswarm_domain::ids::{IssueNumber, JobId, PrNumber, ProjectId, RevId};
+use mintswarm_domain::item_dag::pull::{PullFacts, PullKey, PullRow, PullRowWrite, PullState};
 use mintswarm_domain::item_dag::{
     self, Depth, ItemKey, ItemState, NodeKind, ReplanCause, Surface, TrackerFields,
 };
@@ -1593,4 +1596,70 @@ async fn a_rate_limited_field_read_fails_throttled_with_its_wait() {
     assert_eq!(failure.outcome, AttemptOutcomeKind::Throttled);
     assert_eq!(failure.retry_after, Some(Duration::from_secs(75)));
     assert_eq!(fx.count("item_dag_nodes").await, 0);
+}
+
+/// The pull row of pull request `number` on `branch` in [`REPO`], open and ready.
+fn pull_row(number: u64, branch: &str) -> PullRow {
+    let facts = PullFacts {
+        title: format!("Pull {number}"),
+        head_branch: branch.to_owned(),
+        head_sha: COMMIT.to_owned(),
+        state: PullState::Open,
+        draft: false,
+        requested_reviewers: Vec::new(),
+        requested_teams: Vec::new(),
+        approved_by: Vec::new(),
+        changes_requested_by: Vec::new(),
+        created_at: None,
+        updated_at: None,
+        merged_at: None,
+        closed_at: None,
+    };
+    PullRow::new(PullKey::new(project(), REPO, PrNumber(number)), facts, None)
+}
+
+#[tokio::test]
+async fn a_reconcile_links_pull_rows_and_its_demotion_clears_them() {
+    let fx = Fixture::new().await;
+    let (named, other) = (pull_row(40, "feat/12-x"), pull_row(41, "feat/13-x"));
+    let mut tx = fx.dag.begin().await.expect("the test store answers");
+    for row in [&named, &other] {
+        tx.write_pull(PullWrite {
+            key: row.key.clone(),
+            row: PullRowWrite::Insert(row.clone()),
+            expected: None,
+            phase_since: Mark::Now,
+            ready_at: Mark::Now,
+        })
+        .await
+        .expect("the pull row is written");
+    }
+    tx.commit().await.expect("the test store answers");
+    let pulls = |key: PullKey| {
+        let dag = fx.dag.clone();
+        async move {
+            let mut tx = dag.begin().await.expect("the test store answers");
+            let pull = tx.pull(&key).await.expect("the test store answers");
+            tx.rollback().await.expect("the test store answers");
+            pull.expect("the pull row stays")
+        }
+    };
+
+    fx.tracker.add_issue(trusted(12));
+    fx.run(12).await.unwrap();
+    let linked = pulls(named.key.clone()).await;
+    assert_eq!(linked.row.item, Some(key(12)));
+    assert_eq!(
+        linked.version,
+        mintswarm_core::store::RowVersion::FIRST.next()
+    );
+    assert_eq!(pulls(other.key.clone()).await.row.item, None);
+
+    fx.tracker.add_issue(untrusted(12));
+    fx.run(12).await.unwrap();
+    assert_eq!(fx.row(&key(12)).await, None, "the demoted row is deleted");
+    let unlinked = pulls(named.key.clone()).await;
+    assert_eq!(unlinked.row.item, None);
+    assert_eq!(unlinked.row.head_item, Some(IssueNumber(12)));
+    assert_eq!(unlinked.version, linked.version.next());
 }
