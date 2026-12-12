@@ -17,10 +17,11 @@ use mintswarm_core::keeper::merge::{MergeError, Outcome, Posted, Report, Request
 use mintswarm_core::testing::tracker::{FakeMerge, FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_domain::approval::{ApprovalGroup, Eligibility, GroupKey};
 use mintswarm_domain::codeowners::Owner;
+use mintswarm_domain::field::{FieldRef, FieldSource};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
-    CheckRun, CheckState, CheckSuite, CombinedStatus, Comment, Issue, Login, Merged, PullDetail,
-    RepoRole, RequestedReviewers, Review, ReviewThread,
+    ChangedFile, CheckRun, CheckState, CheckSuite, CombinedStatus, Comment, Issue, Login, Merged,
+    PullDetail, RepoRole, RequestedReviewers, Review, ReviewThread,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{AssignedEvent, Token};
@@ -42,6 +43,21 @@ fn sha(c: char) -> RevId {
 
 fn head() -> RevId {
     sha('a')
+}
+
+/// The base commit the CODEOWNERS file is read at.
+fn base_rev() -> RevId {
+    sha('f')
+}
+
+/// The `msw-state` role's field.
+fn state_field() -> FieldRef {
+    FieldRef {
+        source: FieldSource::Field {
+            name: "msw-state".to_owned(),
+        },
+        options: vec![AWAITING_MERGE.to_owned(), "implementing".to_owned()],
+    }
 }
 
 fn pr_url() -> String {
@@ -201,7 +217,7 @@ fn passing() -> World {
         groups: vec![ApprovalGroup {
             key: GroupKey::Rule {
                 line: 1,
-                pattern: String::new(),
+                pattern: "*".to_owned(),
             },
             eligible: Eligibility::Owners(vec![Owner::User(login(OWNER))]),
             paths: vec!["file.rs".to_owned()],
@@ -238,9 +254,25 @@ impl World {
         }
     }
 
-    /// Seeds the fake with the world as it stands, the PR's conversation comments excepted.
+    /// Seeds the fake with the world as it stands, the PR's conversation comments excepted:
+    /// the linked issue with its `msw-state`, the roles, and a CODEOWNERS file at the base
+    /// whose one rule gives the world's approval group over its changed file.
     fn seed(&self, fake: &FakeTracker) {
         let pr = PrNumber(PR);
+        fake.add_issue(self.issue.clone());
+        fake.put_field(&self.issue.number, state_field().source, &self.state);
+        for (login, role) in &self.roles {
+            fake.set_role(login.clone(), *role);
+        }
+        fake.put_file(&base_rev(), ".github/CODEOWNERS", &format!("* @{OWNER}\n"));
+        fake.set_changed_files(
+            &pr,
+            vec![ChangedFile {
+                path: "file.rs".to_owned(),
+                previous_path: None,
+                status: "modified".to_owned(),
+            }],
+        );
         fake.add_pull(self.pull.clone());
         fake.set_reviews(&pr, self.reviews.clone());
         fake.set_review_threads(&pr, self.threads.clone());
@@ -306,9 +338,13 @@ async fn run_merge(
     world: &World,
 ) -> Result<Report, MergeError<FakeTrackerError>> {
     let keeper = login(KEEPER);
+    let state = state_field();
+    let base = base_rev();
     let request = Request {
         facts: world.facts(),
         keeper: &keeper,
+        state: &state,
+        base_rev: &base,
         retry_delay: Duration::ZERO,
     };
     merge(fake, tokens, &request).await
@@ -534,6 +570,32 @@ async fn facts_failing_after_reads_refuse_before_record() {
                 pull.labels.push("hold".to_owned());
                 fake.add_pull(pull);
             }),
+        ),
+        (
+            "the issue moved out of awaiting merge",
+            Reason::IssueNotAwaitingMerge,
+            Box::new(|fake| {
+                fake.put_field(&IssueNumber(ISSUE), state_field().source, "implementing");
+            }),
+        ),
+        (
+            "the issue lost its trust label",
+            Reason::IssueUntrusted,
+            Box::new(|fake| {
+                let mut issue = passing().issue;
+                issue.labels = Vec::new();
+                fake.add_issue(issue);
+            }),
+        ),
+        (
+            "the approver lost write access",
+            Reason::NotCovered,
+            Box::new(|fake| fake.set_role(login(OWNER), RepoRole::Read)),
+        ),
+        (
+            "the CODEOWNERS file names another owner",
+            Reason::NotCovered,
+            Box::new(|fake| fake.put_file(&base_rev(), ".github/CODEOWNERS", "* @someone\n")),
         ),
     ];
     for (name, reason, change) in cases {

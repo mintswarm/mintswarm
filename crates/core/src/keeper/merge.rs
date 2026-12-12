@@ -17,9 +17,13 @@
 //!    [`Outcome::NotReady`]. Nothing is minted.
 //! 4. A `merge_ready` pull request is read again, waiting as the land operation does while GitHub
 //!    has not worked out whether it is mergeable. A head other than the evaluated one is
-//!    [`Outcome::HeadMoved`], refused with [`Reason::HeadNotApproved`]. Otherwise the reviews,
-//!    the review threads, the requested reviewers, the check runs, the check suites and the
-//!    statuses are read again at the head, and [`evaluate`] runs again on those fresh facts; its
+//!    [`Outcome::HeadMoved`], refused with [`Reason::HeadNotApproved`]. Otherwise every fact
+//!    [`evaluate`] judges is read again: the linked issue and its `msw-state`, the reviews, the
+//!    review threads, the requested reviewers, the approval groups (the CODEOWNERS file at
+//!    [`Request::base_rev`] over the changed files), each approver's role, and the check runs,
+//!    the check suites and the statuses at the head. Only the base config is kept from the
+//!    caller (the repository, the base branch, `tracker.ingest` and the `approve_pr` and
+//!    `merge` rows) with the empty `same_shape`. [`evaluate`] runs again on those fresh facts; its
 //!    reasons, and [`Reason::ChangedDuringChecks`] when a field of the pull request the land
 //!    operation compares changed, are refused as [`Outcome::Refused`]. The keeper bypasses the
 //!    ruleset, so GitHub does not check its merge again: no record, token or merge follows a
@@ -54,16 +58,22 @@
 
 use std::time::Duration;
 
+use std::collections::BTreeMap;
+
+use mintswarm_domain::approval;
+use mintswarm_domain::codeowners;
+use mintswarm_domain::field::{FieldError, FieldRead, FieldRef};
 use mintswarm_domain::ids::{IssueNumber, RevId};
 use mintswarm_domain::tracker::{
-    Assignments, CheckState, Comment, Comments, Login, Merges, Reviews, skips_keeper_check,
+    Assignments, CheckState, CodeOwners, Collaborators, Comment, Comments, Fields, Issues, Login,
+    Merges, Reviews, is_bot, skips_keeper_check,
 };
 use mintswarm_rules::render::decision::{
     Marker, answer_of, merge_ready, merge_ready_head, merge_refused, pr_hint, read,
 };
 use serde_json::{Value, json};
 
-use super::checks::{self, Facts, Reason, evaluate};
+use super::checks::{self, Facts, LinkedIssue, Reason, evaluate};
 use super::land::{LandError, MergeTokens, Squashed, settled, snapshot, squash};
 
 /// What [`merge`] is asked to do.
@@ -74,14 +84,25 @@ pub struct Request<'a> {
     pub facts: Facts<'a>,
     /// The keeper's bot login: the comments it wrote are its own.
     pub keeper: &'a Login,
+    /// The `msw-state` role's field, read again on the linked issue before the merge.
+    pub state: &'a FieldRef,
+    /// The base commit whose CODEOWNERS file gives the approval groups, as the caller pinned it
+    /// for [`Facts::groups`].
+    pub base_rev: &'a RevId,
     /// The wait between reads of a pull request whose mergeability is not known yet.
     pub retry_delay: Duration,
 }
 
 /// The capabilities [`merge`] reads and writes through.
-pub trait MergeTracker: Reviews + Comments + Assignments + Merges {}
+pub trait MergeTracker:
+    Reviews + Issues + Fields + Collaborators + CodeOwners + Comments + Assignments + Merges
+{
+}
 
-impl<T> MergeTracker for T where T: Reviews + Comments + Assignments + Merges {}
+impl<T> MergeTracker for T where
+    T: Reviews + Issues + Fields + Collaborators + CodeOwners + Comments + Assignments + Merges
+{
+}
 
 /// How a merge ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -199,6 +220,9 @@ pub enum MergeError<E: std::error::Error + 'static> {
     /// A tracker read or write failed, or the merge token could not be had.
     #[error(transparent)]
     Tracker(E),
+    /// The linked issue's `msw-state` could not be read again; nothing was posted or merged.
+    #[error("the linked issue's msw-state cannot be read: {0}")]
+    Field(#[source] FieldError),
     /// The merge failed in a way that is no refusal and did not land; nothing was merged.
     #[error("the merge failed; nothing was merged: {0}")]
     Merge(#[source] E),
@@ -428,7 +452,58 @@ where
         .read_statuses(head.clone())
         .await
         .map_err(tracker_error)?;
+    let linked = match facts.linked {
+        Some(linked) => {
+            let number = linked.issue.number.clone();
+            let issue = tracker
+                .read_issue(number.clone(), None)
+                .await
+                .map_err(tracker_error)?
+                .issue;
+            let state = match tracker
+                .read_field(number, request.state)
+                .await
+                .map_err(MergeError::Field)?
+            {
+                FieldRead::Value(value) => Some(value.name),
+                FieldRead::Unset | FieldRead::Conflict(_) => None,
+            };
+            Some((issue, state))
+        }
+        None => None,
+    };
+    let owners = tracker
+        .read_codeowners(request.base_rev.clone())
+        .await
+        .map_err(tracker_error)?
+        .map(|file| codeowners::parse(&file.text).rules)
+        .unwrap_or_default();
+    let files = tracker
+        .read_changed_files(pr.clone())
+        .await
+        .map_err(tracker_error)?;
+    let groups = approval::groups(&owners, files.iter().flat_map(|file| file.paths()));
+    let mut roles = BTreeMap::new();
+    for review in &reviews {
+        if review.author_is_bot
+            || is_bot(&review.author.0, None)
+            || roles.contains_key(&review.author)
+        {
+            continue;
+        }
+        let role = tracker
+            .read_permission(review.author.clone())
+            .await
+            .map_err(tracker_error)?;
+        roles.insert(review.author.clone(), role);
+    }
     let again = evaluate(&Facts {
+        linked: linked.as_ref().map(|(issue, state)| LinkedIssue {
+            issue,
+            state: state.as_deref(),
+        }),
+        groups: &groups,
+        roles: &roles,
         pull: &fresh,
         reviews: &reviews,
         threads: &threads,
