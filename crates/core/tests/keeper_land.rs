@@ -49,11 +49,13 @@ use std::time::Duration;
 use mintswarm_config::{ActionTrust, People};
 use mintswarm_core::keeper::checks::Reason;
 use mintswarm_core::keeper::land::{
-    HeldToken, LandError, Mode, Outcome, Report, Request, closes, land,
+    HEAD_BRANCH_RETRIES, HeadBranch, HeldToken, LandError, Mode, Outcome, Report, Request, closes,
+    land,
 };
 use mintswarm_core::testing::tracker::{
     FakeChange, FakeMerge, FakeTracker, FakeTrackerError, FakeWrite,
 };
+use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     Artifact, ChangedFile, CheckRun, CheckState, CheckSuite, CombinedStatus, Comment, Issue, Login,
@@ -451,6 +453,12 @@ fn seed(spec: &Spec) -> FakeTracker {
 /// Runs the land operation on `spec`, giving its result and the fake.
 async fn run_spec(spec: &Spec) -> (Result<Report, LandError<FakeTrackerError>>, FakeTracker) {
     let fake = seed(spec);
+    let result = land_on(&fake, spec).await;
+    (result, fake)
+}
+
+/// Runs the land operation on `spec` against `fake`, already seeded with it.
+async fn land_on(fake: &FakeTracker, spec: &Spec) -> Result<Report, LandError<FakeTrackerError>> {
     let base = BranchName(spec.base.clone());
     let keeper = login(&spec.keeper);
     let bee = login(BEE);
@@ -482,8 +490,7 @@ async fn run_spec(spec: &Spec) -> (Result<Report, LandError<FakeTrackerError>>, 
         retry_delay: Duration::ZERO,
     };
     let tokens = HeldToken(Token::new(MERGE_TOKEN.to_owned(), u64::MAX));
-    let result = land(&fake, &tokens, &request).await;
-    (result, fake)
+    land(fake, &tokens, &request).await
 }
 
 fn merges(fake: &FakeTracker) -> Vec<FakeWrite> {
@@ -1776,9 +1783,10 @@ async fn a_merge_whose_fate_is_unknown_is_read_back() {
 #[tokio::test]
 async fn a_merge_reads_back_merged_at_and_what_it_closes() {
     let (result, _) = run_spec(&passing()).await;
-    let Outcome::Merged(merged) = result.unwrap().outcome else {
+    let Outcome::Merged(landed) = result.unwrap().outcome else {
         panic!("not merged");
     };
+    let merged = &landed.pull;
     assert!(merged.merged);
     assert_eq!(merged.merge_commit, Some(RevId(format!("{PR:040x}"))));
     assert!(closes(&merged.body, &IssueNumber(PR)));
@@ -1788,6 +1796,114 @@ async fn a_merge_reads_back_merged_at_and_what_it_closes() {
         &IssueNumber(391)
     ));
     assert!(!closes("Closes #3910", &IssueNumber(391)));
+}
+
+/// The head branch of [`passing`], and its base.
+fn head_ref() -> BranchName {
+    passing().pull.branch
+}
+
+fn base_ref() -> BranchName {
+    passing().pull.base
+}
+
+/// Lands [`passing`] on a fake that `prepare` scripts the branch reads of, giving the head
+/// branch's fact and the fake.
+async fn land_reading_branches(prepare: impl FnOnce(&FakeTracker)) -> (HeadBranch, FakeTracker) {
+    let spec = passing();
+    let fake = seed(&spec);
+    prepare(&fake);
+    let report = land_on(&fake, &spec).await.unwrap();
+    let Outcome::Merged(landed) = report.outcome else {
+        panic!("not merged: {:?}", report.outcome);
+    };
+    (landed.head_branch, fake)
+}
+
+#[tokio::test]
+async fn a_head_branch_gone_after_the_merge_is_deleted_once_the_base_reads() {
+    let (head_branch, fake) = land_reading_branches(|fake| {
+        fake.set_branch_head(&base_ref(), other_sha());
+        fake.script_branch_reads(&head_ref(), vec![Ok(sha()), Ok(sha())]);
+    })
+    .await;
+    assert_eq!(head_branch, HeadBranch::Deleted);
+    assert_eq!(head_branch.name(), "deleted");
+    // Two reads that found it, one that did not, and the confirming one after the base read.
+    assert_eq!(fake.branch_reads(&head_ref()), 4);
+    assert_eq!(fake.branch_reads(&base_ref()), 1);
+}
+
+#[tokio::test]
+async fn a_refused_first_head_read_is_no_deletion() {
+    let (head_branch, fake) = land_reading_branches(|fake| {
+        fake.set_branch_head(&base_ref(), other_sha());
+        fake.script_branch_reads(
+            &head_ref(),
+            vec![Err(RepoReadError::Inaccessible), Ok(sha())],
+        );
+    })
+    .await;
+    assert_eq!(head_branch, HeadBranch::Kept(sha()));
+    assert_eq!(fake.branch_reads(&head_ref()), 2);
+    assert_eq!(fake.branch_reads(&base_ref()), 1);
+}
+
+#[tokio::test]
+async fn a_head_branch_still_there_is_kept_after_the_bounded_wait() {
+    let (head_branch, fake) = land_reading_branches(|fake| {
+        fake.set_branch_head(&head_ref(), sha());
+        fake.set_branch_head(&base_ref(), other_sha());
+    })
+    .await;
+    assert_eq!(head_branch, HeadBranch::Kept(sha()));
+    assert_eq!(head_branch.name(), "kept");
+    assert_eq!(fake.branch_reads(&head_ref()), HEAD_BRANCH_RETRIES + 1);
+    assert_eq!(fake.branch_reads(&base_ref()), 0);
+}
+
+#[tokio::test]
+async fn a_gone_head_with_an_unreadable_base_is_unknown() {
+    let (head_branch, fake) = land_reading_branches(|_| {}).await;
+    assert_eq!(
+        head_branch,
+        HeadBranch::Unknown(RepoReadError::Inaccessible)
+    );
+    assert_eq!(head_branch.name(), "unknown");
+    assert_eq!(fake.branch_reads(&head_ref()), 1);
+    assert_eq!(fake.branch_reads(&base_ref()), 1);
+}
+
+#[tokio::test]
+async fn a_rate_limited_head_read_is_unknown_and_reads_no_base() {
+    let (head_branch, fake) = land_reading_branches(|fake| {
+        fake.set_branch_head(&base_ref(), other_sha());
+        fake.script_branch_reads(
+            &head_ref(),
+            vec![Err(RepoReadError::RateLimited { retry_after: None })],
+        );
+    })
+    .await;
+    assert!(matches!(
+        head_branch,
+        HeadBranch::Unknown(ref error) if error.is_rate_limited()
+    ));
+    assert_eq!(fake.branch_reads(&head_ref()), 1);
+    assert_eq!(fake.branch_reads(&base_ref()), 0);
+}
+
+#[tokio::test]
+async fn a_refusal_and_a_dry_run_read_no_branch() {
+    let mut refused = passing();
+    refused.merges = vec![FakeMerge::NotMergeable];
+    let (result, fake) = run_spec(&refused).await;
+    assert!(matches!(result.unwrap().outcome, Outcome::Refused(_)));
+    assert_eq!(fake.branch_reads(&head_ref()), 0);
+    assert_eq!(fake.branch_reads(&base_ref()), 0);
+    let (result, fake) = run_spec(&dry(passing())).await;
+    assert_eq!(result.unwrap().outcome, Outcome::Passed);
+    assert_eq!(fake.branch_reads(&head_ref()), 0);
+    assert_eq!(fake.branch_reads(&base_ref()), 0);
 }
 
 #[tokio::test]

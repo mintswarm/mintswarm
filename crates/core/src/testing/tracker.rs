@@ -32,7 +32,10 @@
 //! permission read fail with [`FakeTracker::fail_permission`].
 //!
 //! It implements [`RepoReads`] over the seeded files and the branch tips
-//! [`FakeTracker::set_branch_head`] sets, so a test can move the base branch.
+//! [`FakeTracker::set_branch_head`] sets, so a test can move the base branch. A test may script a
+//! branch's reads with [`FakeTracker::script_branch_reads`], answered first to last before the
+//! seeded tip, as a branch GitHub deletes between reads would, and each branch's reads are
+//! counted ([`FakeTracker::branch_reads`]).
 //!
 //! It also implements the sweep's [`Listing`]: each listing is recorded, and answered with the
 //! seeded issues that match its state, labels and creator, dated with the fake's current time.
@@ -353,6 +356,10 @@ struct State {
     files: HashMap<(RevId, String), String>,
     /// The tip of each branch, as [`RepoReads::branch_head`] answers it.
     branch_heads: HashMap<BranchName, RevId>,
+    /// The scripted answers of each branch's reads, answered first to last before the seeded tip.
+    branch_scripts: HashMap<BranchName, VecDeque<Result<RevId, RepoReadError>>>,
+    /// How many times each branch was read.
+    branch_reads: HashMap<BranchName, usize>,
     /// The scripted merges of each pull request, answered first to last.
     merges: HashMap<PrNumber, Vec<FakeMerge>>,
     /// The scripted read changes, by the read that applies them and the pull request they
@@ -644,6 +651,8 @@ impl FakeTracker {
                 commit_statuses: HashMap::new(),
                 files: HashMap::new(),
                 branch_heads: HashMap::new(),
+                branch_scripts: HashMap::new(),
+                branch_reads: HashMap::new(),
                 merges: HashMap::new(),
                 changes: HashMap::new(),
                 failing_permissions: HashSet::new(),
@@ -929,6 +938,25 @@ impl FakeTracker {
     /// Sets the tip of `branch` to `rev`, as a push to it would.
     pub fn set_branch_head(&self, branch: &BranchName, rev: RevId) {
         self.state().branch_heads.insert(branch.clone(), rev);
+    }
+
+    /// Queues the answers of `branch`'s next reads, first to last, after any already queued;
+    /// once they are used up, the seeded tip answers again.
+    pub fn script_branch_reads(
+        &self,
+        branch: &BranchName,
+        answers: Vec<Result<RevId, RepoReadError>>,
+    ) {
+        self.state()
+            .branch_scripts
+            .entry(branch.clone())
+            .or_default()
+            .extend(answers);
+    }
+
+    /// How many times `branch` was read through [`RepoReads::branch_head`].
+    pub fn branch_reads(&self, branch: &BranchName) -> usize {
+        self.state().branch_reads.get(branch).copied().unwrap_or(0)
     }
 
     /// Moves `pr`'s current head to `head`, as a push to its branch would.
@@ -1736,12 +1764,22 @@ impl Reviews for FakeTracker {
     }
 }
 
-/// The seeded branch tips and file texts. A branch with no tip seeded, and the default branch,
-/// which the fake does not model, are [`RepoReadError::Inaccessible`]; a `rev` that is not a full
-/// commit id is [`RepoReadError::InvalidRev`].
+/// The scripted branch reads, then the seeded branch tips, and the file texts. A branch with no
+/// script left and no tip seeded, and the default branch, which the fake does not model, are
+/// [`RepoReadError::Inaccessible`]; a `rev` that is not a full commit id is
+/// [`RepoReadError::InvalidRev`].
 impl RepoReads for FakeTracker {
     async fn branch_head(&self, branch: &BranchName) -> Result<RevId, RepoReadError> {
-        self.state()
+        let mut state = self.state();
+        *state.branch_reads.entry(branch.clone()).or_default() += 1;
+        if let Some(answer) = state
+            .branch_scripts
+            .get_mut(branch)
+            .and_then(VecDeque::pop_front)
+        {
+            return answer;
+        }
+        state
             .branch_heads
             .get(branch)
             .cloned()
