@@ -26,6 +26,15 @@
 //! wording: absolute, not a symbolic link, and inside neither the job's worktree, the worktree
 //! nor the main checkout by identity. DIR must be a directory, and each round's entries are read.
 //!
+//! The keeper's checks are read at `--base`, never from the worktree, so a head cannot change
+//! which of its own check runs the facts leave out: the `tracker.actions.merge` row of the
+//! definitions location's config file, the one the setup file
+//! ([`SETUP_FILE`](mintswarm_config::SETUP_FILE)) names, read at
+//! the base and loaded by [`load_repo_config`], as the merge guard reads it. Its `apps` and
+//! `required_checks` go to [`assemble`], which leaves out the check runs of those Apps whose
+//! names the list does not hold. A setup file that is missing or unusable, no config file at the
+//! base, or one that does not load, is refused.
+//!
 //! The keeper's config is read only when [`assemble`] meets a counted bot item with the steer
 //! marker: from `MSW_KEEPER_CONFIG` when it is set and not empty, else from the keeper's path under
 //! `HOME`, by [`AppConfig::load`], and its slug must match `[A-Za-z0-9-]+`. The keeper's login is
@@ -42,6 +51,9 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use mintswarm_config::{Action, ActionTrust, load_repo_config};
+use mintswarm_domain::ids::RevId;
+use mintswarm_domain::vcs::{RepoPath, Vcs};
 use mintswarm_github::AppConfig;
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::io_phrase::{read_phrase, write_phrase};
@@ -52,8 +64,10 @@ use mintswarm_rules::landing_facts::{
 use mintswarm_rules::py::repr_str;
 
 use super::atomic_write;
+use super::changed::failure;
 use super::keep_round::{check_rounds_location, git_failure};
 use super::plan_floor::remove_stale;
+use super::project_setup::{config_file_under, record};
 use super::push::Lookup;
 use crate::exec::git::{Checkout, GitStore};
 
@@ -123,6 +137,7 @@ fn facts(argv: &[OsString], cwd: &Path, env: Lookup<'_>) -> Result<String, Unusa
     let checkout = GitStore::open_checkout(cwd).map_err(|error| git_failure(&error))?;
     let head = resolve(&checkout, &args.head, "--head")?;
     let base = resolve(&checkout, &args.base, "--base")?;
+    let merge = merge_row(&checkout, &base)?;
     let responses = read_responses(cwd, &args.responses)?;
     let rounds_dir = check_rounds_location(Path::new(&args.rounds), cwd, &checkout)?;
     let rounds = read_rounds(&rounds_dir, &args.rounds)?;
@@ -136,6 +151,8 @@ fn facts(argv: &[OsString], cwd: &Path, env: Lookup<'_>) -> Result<String, Unusa
         kickoff_floor: kickoff_floor.as_deref(),
         assessment: assessment.as_deref(),
         keeper: None,
+        keeper_apps: &merge.apps,
+        required_checks: &merge.required_checks,
     };
     let record = match assemble(&inputs) {
         Ok(record) => record,
@@ -195,6 +212,23 @@ fn resolve(checkout: &Checkout, reference: &str, name: &str) -> Result<String, U
         )));
     }
     Ok(commit)
+}
+
+/// The `tracker.actions.merge` row of the definitions location's config file at the commit
+/// `base`, loaded by [`load_repo_config`].
+fn merge_row(checkout: &Checkout, base: &str) -> Result<ActionTrust, Unusable> {
+    let record = record(&checkout.top).map_err(|error| Unusable::new(error.to_string()))?;
+    let path = config_file_under(&record.definitions().path);
+    let bytes = checkout
+        .store
+        .read_blob(&RevId(base.to_owned()), &RepoPath(path.as_bytes().to_vec()))
+        .map_err(|error| failure(&error))?
+        .ok_or_else(|| Unusable::new(format!("no {path} at the base")))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| Unusable::new(format!("{path} at the base: not UTF-8 text")))?;
+    let config = load_repo_config(&text)
+        .map_err(|error| Unusable::new(format!("{path} at the base: {error}")))?;
+    Ok(config.actions().get(Action::Merge).clone())
 }
 
 /// The bytes of the file at `path` under `cwd`, when given, read without following a symbolic
