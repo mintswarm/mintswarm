@@ -9,6 +9,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use mintswarm_core::keeper::land::{MergeTokens, TrackerToken};
 use mintswarm_core::keeper_client::KeeperClient;
 use mintswarm_core::state_sync::sweep::Listing;
 use mintswarm_core::tracker::github::{
@@ -139,19 +140,27 @@ const NOT_FOUND: &str = r#"{"message":"Not Found","status":"404"}"#;
 /// The permission sets the token source was asked for, in order.
 type Asked = Arc<Mutex<Vec<Permissions>>>;
 
+/// The repositories the token source was asked for, as `owner/name`, in order.
+type Scoped = Arc<Mutex<Vec<String>>>;
+
 /// A token source that hands out one fixed token and records each set of permissions asked
-/// for.
+/// for, and the repository it was asked for.
 struct FixedTokens {
     asked: Asked,
+    scoped: Scoped,
 }
 
 impl InstallationTokens for FixedTokens {
     async fn token(
         &self,
-        _owner: &str,
-        _repo: &str,
+        owner: &str,
+        repo: &str,
         permissions: &Permissions,
     ) -> Result<Token, TokenError> {
+        self.scoped
+            .lock()
+            .expect("poisoned")
+            .push(format!("{owner}/{repo}"));
         self.asked
             .lock()
             .expect("poisoned")
@@ -183,7 +192,8 @@ fn tracker(responder: &Responder) -> GitHubTracker<FixedTokens> {
 
 /// A tracker over `responder`, and what its token source was asked for.
 fn recording_tracker(responder: &Responder) -> (GitHubTracker<FixedTokens>, Asked) {
-    tracker_with(responder, Clock::system(), single_attempt())
+    let (tracker, asked, _) = tracker_with(responder, Clock::system(), single_attempt());
+    (tracker, asked)
 }
 
 /// A tracker whose comment client probes at the fixed [`NOW`] and tries a create twice, with
@@ -199,12 +209,13 @@ fn probing_tracker(responder: &Responder) -> GitHubTracker<FixedTokens> {
 }
 
 /// A tracker over `responder` whose comment client times its probes by `clock` and retries
-/// with `comments`; every other client makes a single attempt.
+/// with `comments`; every other client makes a single attempt; with what its token source was
+/// asked for, and for which repositories.
 fn tracker_with(
     responder: &Responder,
     clock: Clock,
     comments: RetryPolicy,
-) -> (GitHubTracker<FixedTokens>, Asked) {
+) -> (GitHubTracker<FixedTokens>, Asked, Scoped) {
     let base = responder.base.as_str();
     let limiter = Arc::new(ContentLimiter::new(clock.clone()));
     let clients = GitHubClients {
@@ -251,12 +262,15 @@ fn tracker_with(
             .with_retry(single_attempt()),
     };
     let asked = Asked::default();
+    let scoped = Scoped::default();
     let tokens = FixedTokens {
         asked: Arc::clone(&asked),
+        scoped: Arc::clone(&scoped),
     };
     (
         GitHubTracker::new(base, "acme", "widgets", tokens, clients),
         asked,
+        scoped,
     )
 }
 
@@ -361,6 +375,31 @@ fn reads_ask_for_read_only_sets_and_decision_writes_for_exactly_the_decision_wri
         KeeperClient::write_permissions(),
         Permissions::decision_write()
     );
+}
+
+#[tokio::test]
+async fn merge_token_asks_for_merge_only_on_the_one_repository() {
+    let responder = Responder::start().await;
+    let (tracker, asked, scoped) = tracker_with(&responder, Clock::system(), single_attempt());
+    tracker.merge_token().await.unwrap();
+    assert_eq!(*asked.lock().unwrap(), vec![Permissions::merge()]);
+    assert_eq!(*scoped.lock().unwrap(), vec!["acme/widgets".to_owned()]);
+    let tokens = TrackerToken(&tracker);
+    for _ in 0..2 {
+        MergeTokens::<GitHubTracker<FixedTokens>>::merge_token(&tokens)
+            .await
+            .unwrap();
+    }
+    assert_eq!(asked.lock().unwrap().len(), 3);
+    assert!(
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|permissions| *permissions == Permissions::merge())
+    );
+    assert_eq!(scoped.lock().unwrap().len(), 3);
+    assert!(responder.requests().is_empty());
 }
 
 #[tokio::test]
