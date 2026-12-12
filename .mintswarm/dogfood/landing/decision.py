@@ -49,9 +49,10 @@ as they are:
 4. delete any earlier landing.md, then run the landing stage
    (.mintswarm/stages/landing.md), which writes a fresh landing.md; except
    under `dangerously-auto`, which runs no landing stage;
-5. extract a base-ref copy of .mintswarm/dogfood/ to a temporary directory
-   outside the worktree (`git archive` of the base commit), and run this
-   script from that copy, in the worktree, with --landing and
+5. run the landing decision as `bash <work-branch checkout>/.mintswarm/
+   dogfood/runner-at-base.sh --head origin/<work branch> landing-decision
+   --worktree .`, in the worktree, with --pr and the same --plan,
+   --components, --base, --head and --facts as step 3, and with --landing and
    --landing-model set to the model the landing stage was dispatched with;
    under `dangerously-auto`, without either;
 6. publish landing.md and .mintswarm/job/outputs/landing.json as issue
@@ -69,9 +70,7 @@ Each mode runs the steps as follows:
   shadow, judged    every step
   dangerously-auto  every step but 4, the landing stage
 
-Running from the base-ref copy matters: run from the worktree, this script
-is the branch's own version. Only this script needs the copy, because
-runner-at-base.sh builds the floor from the work branch.
+The session runs the ported steps through runner-at-base.sh, so the tools that judge a change are built at the merge base, never at the branch.
 
 Inputs
 ------

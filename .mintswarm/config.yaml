@@ -484,11 +484,12 @@ pipeline:
   review:
     max_rounds: 5
     dependencies: agent              # agent | off; agent: the review stage judges each new or upgraded package
-  # Read from the base ref, never the worktree, by landing/floor.py and landing/decision.py.
+  # Read from the base ref, never the worktree, by tool landing-floor and tool landing-decision
+  # (landing/floor.py and landing/decision.py are their Python stand-ins).
   landing:
     agent: { model: sonnet }         # must differ from the implement and review stages' model (opus, through pipeline.agent)
     mode: shadow                     # human | shadow | judged | dangerously-auto
-                                     # shadow: floor, landing stage and landing/decision.py run and are recorded on every PR, while a human decides
+                                     # shadow: tool landing-floor, the landing stage and tool landing-decision run and are recorded on every PR, while a human decides
     require_human:                   # a matching changed path that the human-approved plan does not cover sends the change to a human
       paths: [".mintswarm/**", ".github/**", "AGENTS.md", "CLAUDE.md", ".claude/agents/**", ".claude/skills/**", ".claude/settings.json"]
     footprint: { lines_factor: 1.5 } # rounded down: the diff's production lines (paths matching no pipeline.non_production glob,
