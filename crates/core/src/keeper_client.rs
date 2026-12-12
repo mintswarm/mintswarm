@@ -42,7 +42,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use mintswarm_config::LocationReader;
 use mintswarm_domain::hosting::RepoReadError;
-use mintswarm_domain::ids::{IssueNumber, RevId};
+use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::project::Location;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, Collaborators, Comment, Cursor,
@@ -104,6 +104,18 @@ pub enum KeeperError {
         /// The commit.
         rev: RevId,
     },
+    /// The commit a check run was asked on is not a commit of the pull request: neither its
+    /// head nor a commit the head descends from that its base branch does not contain.
+    #[error("{} is not a commit of pull request #{}", rev.0, pr.0)]
+    NotPrCommit {
+        /// The commit.
+        rev: RevId,
+        /// The pull request.
+        pr: PrNumber,
+    },
+    /// A check run's given title is blank once decoded and trimmed. Nothing was sent.
+    #[error("the check run title is blank")]
+    BlankTitle,
     /// The marker guard refused the text: it holds a line opening `<!-- mintswarm:` that is not
     /// the operation's own marker. Nothing was sent.
     #[error("the text holds the marker line '{line}', which is not this post's own marker")]
@@ -150,7 +162,7 @@ pub enum KeeperError {
 impl KeeperError {
     /// Whether the call failed before any request reached GitHub: a refused mint, a client that
     /// could not be built, a body with nothing to post, a revision or path no read can take, a
-    /// text the marker guard refuses, a check run title, summary or text that is too long or an
+    /// text the marker guard refuses, a blank check run title, a check run title, summary or text that is too long or an
     /// annotation with no valid span of lines, a line text for no
     /// finding, or an unusable review input.
     /// A failure while reaching GitHub, one GitHub answered, and an attempt that may have
@@ -162,6 +174,7 @@ impl KeeperError {
             | Self::Comment(CommentError::Unmarked | CommentError::Blank)
             | Self::Read(RepoReadError::InvalidRev | RepoReadError::InvalidPath)
             | Self::MarkerGuard { .. }
+            | Self::BlankTitle
             | Self::CheckRun(
                 CheckRunError::TitleTooLong { .. }
                 | CheckRunError::SummaryTooLong { .. }
@@ -175,6 +188,7 @@ impl KeeperError {
             | Self::Tracker(_)
             | Self::Author { .. }
             | Self::UnknownCommit { .. }
+            | Self::NotPrCommit { .. }
             | Self::CheckRun(_)
             | Self::Labels(_)
             | Self::PullRead(_)
@@ -750,7 +764,7 @@ mod tests {
     use std::path::PathBuf;
 
     use mintswarm_domain::hosting::RepoReadError;
-    use mintswarm_domain::ids::RevId;
+    use mintswarm_domain::ids::{PrNumber, RevId};
     use mintswarm_domain::retry::{Exhausted, Failure};
     use mintswarm_domain::tracker::Login;
     use mintswarm_github::{
@@ -823,6 +837,7 @@ mod tests {
             KeeperError::CheckRun(CheckRunError::TitleTooLong { chars: 70_000 }),
             KeeperError::CheckRun(CheckRunError::TextTooLong { chars: 70_000 }),
             KeeperError::CheckRun(CheckRunError::InvalidAnnotation { index: 2 }),
+            KeeperError::BlankTitle,
             KeeperError::NoFinding { index: 3 },
             KeeperError::ReviewInput {
                 reason: "the document is not a review".to_owned(),
@@ -854,6 +869,10 @@ mod tests {
             },
             KeeperError::UnknownCommit {
                 rev: RevId("a".repeat(40)),
+            },
+            KeeperError::NotPrCommit {
+                rev: RevId("a".repeat(40)),
+                pr: PrNumber(7),
             },
             KeeperError::Tracker(GitHubTrackerError::AssigneesUnchanged {
                 logins: vec![Login("alice".to_owned())],
