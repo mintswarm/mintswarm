@@ -8,7 +8,7 @@
 //! keeper's bot added last, and removes and adds again one another sender added last, so its
 //! `labeled` event is the keeper's. [`KeeperClient::remove_label`] writes nothing when the label
 //! is absent. [`KeeperClient::set_check_run`] writes nothing when the run already holds the
-//! name, head, state and summary. [`KeeperClient::post_pr_comment`] edits the keeper's comment
+//! name, head, state and content, and its annotation count covers the content's annotations. [`KeeperClient::post_pr_comment`] edits the keeper's comment
 //! carrying the key's marker in place, writing nothing on an equal body, or posts one.
 //! [`KeeperClient::close_pr`] and [`KeeperClient::reopen_pr`] set the pull request's state, a
 //! reopen GitHub refuses coming back as [`ReopenOutcome::Refused`].
@@ -16,7 +16,8 @@
 //! approval, in listed order, and reads no pull request.
 //!
 //! [`marker_guard`] refuses a text holding a line opening `<!-- mintswarm:` other than the
-//! operation's own marker. It applies to external comment text and to check run summaries.
+//! operation's own marker. It applies to external comment text and to a check run's summary,
+//! text and every annotation's title and message.
 
 use std::num::NonZeroU64;
 
@@ -25,9 +26,9 @@ use mintswarm_domain::data_kinds::{CommentRefData, WorkflowRun, WorkflowRunsData
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{Comment, Login};
 use mintswarm_github::{
-    CheckRunError, CheckRunState, CheckRunWrite, CheckRunWrites, EditHistoryReads, LabelEventReads,
-    LabelWrites, MAX_SUMMARY_CHARS, Permissions, PullCommitReads, PullRequestReads,
-    PullStateWrites, ReopenOutcome, WaitingRun, WorkflowRuns, normalised_body,
+    CheckRunContent, CheckRunState, CheckRunWrite, CheckRunWrites, EditHistoryReads,
+    LabelEventReads, LabelWrites, Permissions, PullCommitReads, PullRequestReads, PullStateWrites,
+    ReopenOutcome, WaitingRun, WorkflowRuns, normalised_body,
 };
 
 use crate::keeper_client::{KeeperClient, KeeperError};
@@ -69,20 +70,24 @@ pub fn marker_guard(text: &str, own: Option<&str>) -> Result<(), KeeperError> {
     }
 }
 
-/// Refuses a summary longer than [`MAX_SUMMARY_CHARS`] characters, as
-/// [`CheckRunWrites::set`] would, before any request.
-fn check_summary(summary: &str) -> Result<(), KeeperError> {
-    let chars = summary.chars().count();
-    if chars > MAX_SUMMARY_CHARS {
-        return Err(KeeperError::CheckRun(CheckRunError::SummaryTooLong {
-            chars,
-        }));
+/// Runs the [`marker_guard`], with no own marker, over every text of a check run's `content`:
+/// its summary, its text, and each annotation's title and message.
+fn guard_check_run(content: &CheckRunContent) -> Result<(), KeeperError> {
+    marker_guard(&content.summary, None)?;
+    if let Some(text) = &content.text {
+        marker_guard(text, None)?;
+    }
+    for annotation in &content.annotations {
+        if let Some(title) = &annotation.title {
+            marker_guard(title, None)?;
+        }
+        marker_guard(&annotation.message, None)?;
     }
     Ok(())
 }
 
 /// The check run title for `state`: a fixed line per state.
-fn state_title(state: CheckRunState) -> &'static str {
+pub fn state_title(state: CheckRunState) -> &'static str {
     match state {
         CheckRunState::InProgress => "In progress",
         CheckRunState::Success => "Passed",
@@ -255,21 +260,23 @@ impl KeeperClient {
         Ok(LabelChange::Removed)
     }
 
-    /// Sets the keeper's check run `name` on pull request `pr`'s current head to `state`, with
-    /// a fixed title per state and `summary`; a run that already holds them is left as it is.
+    /// Sets the keeper's check run `name` on pull request `pr`'s current head to `state` with
+    /// `content`, its title as given; a run that already holds them and whose annotation count
+    /// covers the content's annotations is left as it is.
     ///
-    /// The marker guard, with no own marker, and the summary's length are checked before any
-    /// token is minted or the pull request read: either refusal is before any request. The head
-    /// comes from GitHub's own read of the pull request.
+    /// The marker guard, with no own marker, over the summary, the text and every annotation's
+    /// title and message, and [`CheckRunContent::check`] run before any token is minted or the
+    /// pull request read: any refusal is before any request. The head comes from GitHub's own
+    /// read of the pull request.
     pub async fn set_check_run(
         &self,
         pr: PrNumber,
         name: &str,
         state: CheckRunState,
-        summary: &str,
+        content: &CheckRunContent,
     ) -> Result<CheckRunWrite, KeeperError> {
-        marker_guard(summary, None)?;
-        check_summary(summary)?;
+        guard_check_run(content)?;
+        content.check().map_err(KeeperError::CheckRun)?;
         let permissions = CheckRunWrites::permissions().and(Permissions::read(["pull_requests"]));
         let token = self.token(&permissions).await?;
         let pull = self
@@ -285,7 +292,7 @@ impl KeeperClient {
             std::sync::Arc::clone(&self.limiter),
         )?
         .with_retry(self.retry);
-        runs.set(&token, name, &pull.head, state, state_title(state), summary)
+        runs.set(&token, name, &pull.head, state, content)
             .await
             .map_err(KeeperError::CheckRun)
     }
@@ -424,11 +431,9 @@ mod tests {
 
     use mintswarm_domain::cla::{LabelEvent, LabelEventKind};
     use mintswarm_domain::tracker::Login;
-    use mintswarm_github::MAX_SUMMARY_CHARS;
+    use mintswarm_github::{Annotation, AnnotationLevel, CheckRunContent, WaitingRun};
 
-    use mintswarm_github::WaitingRun;
-
-    use super::{added_last_by, check_summary, key_marker, marker_guard, workflow_run};
+    use super::{added_last_by, guard_check_run, key_marker, marker_guard, workflow_run};
     use crate::keeper_client::KeeperError;
 
     const BOT: &str = "acme-keeper[bot]";
@@ -503,11 +508,39 @@ mod tests {
     }
 
     #[test]
-    fn an_over_long_summary_is_refused_before_any_request() {
-        let summary = "x".repeat(MAX_SUMMARY_CHARS + 1);
-        let error = check_summary(&summary).expect_err("too long");
-        assert!(error.before_request(), "{error:?}");
-        assert!(check_summary(&"x".repeat(MAX_SUMMARY_CHARS)).is_ok());
+    fn the_check_run_guard_covers_the_text_and_every_annotation() {
+        let marker = "<!-- mintswarm: steer -->";
+        let annotation = || Annotation {
+            path: "src/lib.rs".to_owned(),
+            start_line: 1,
+            end_line: 1,
+            level: AnnotationLevel::Notice,
+            title: Some("A title".to_owned()),
+            message: "A message".to_owned(),
+        };
+        let clean = CheckRunContent {
+            text: Some("{}".to_owned()),
+            annotations: vec![annotation(), annotation()],
+            ..CheckRunContent::new("Passed", "All gates passed.")
+        };
+        assert!(guard_check_run(&clean).is_ok());
+
+        let mut in_summary = clean.clone();
+        in_summary.summary = format!("ok\n{marker}");
+        let mut in_text = clean.clone();
+        in_text.text = Some(format!("{marker}\n"));
+        let mut in_title = clean.clone();
+        in_title.annotations[1].title = Some(marker.to_owned());
+        let mut in_message = clean.clone();
+        in_message.annotations[0].message = format!("see\n  {marker}");
+        for content in [in_summary, in_text, in_title, in_message] {
+            let error = guard_check_run(&content).expect_err("a foreign marker");
+            assert!(
+                matches!(&error, KeeperError::MarkerGuard { line } if line == marker),
+                "{error:?}"
+            );
+            assert!(error.before_request());
+        }
     }
 
     #[test]
