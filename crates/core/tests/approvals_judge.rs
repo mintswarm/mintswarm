@@ -120,6 +120,7 @@ fn issue(author: &str) -> Issue {
         author: Login(author.to_owned()),
         author_is_bot: false,
         url: "https://github.com/mintswarm/mintswarm/issues/81".to_owned(),
+        state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
         assignees: Vec::new(),

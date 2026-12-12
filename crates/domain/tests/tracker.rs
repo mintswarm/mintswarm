@@ -87,6 +87,7 @@ fn issue_carries_sub_issue_and_blocked_by_totals() {
         author: Login("someone".into()),
         author_is_bot: true,
         url: "https://example.com/owner/name/issues/5".into(),
+        state_reason: None,
         sub_issues: 3,
         blocked_by: 1,
         assignees: Vec::new(),
@@ -114,6 +115,7 @@ fn an_issue_without_the_bot_flag_reads_as_no_bot() {
         author: Login("someone".into()),
         author_is_bot: true,
         url: "https://example.com/owner/name/issues/5".into(),
+        state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
         assignees: Vec::new(),
@@ -139,6 +141,7 @@ fn an_issue_without_a_type_name_reads_as_none() {
         author: Login("someone".into()),
         author_is_bot: false,
         url: "https://example.com/owner/name/issues/5".into(),
+        state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
         assignees: Vec::new(),
@@ -173,6 +176,7 @@ fn an_issue_without_assignees_or_times_reads_them_as_empty() {
         }],
         updated_at: Some("2026-12-01T10:00:00Z".into()),
         closed_at: Some("2026-12-02T10:00:00Z".into()),
+        state_reason: None,
     })
     .unwrap();
     assert_eq!(json["assignees"][0]["login"], "someone");

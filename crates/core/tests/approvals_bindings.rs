@@ -197,6 +197,7 @@ fn world(value: &str) -> FakeTracker {
         author: Login(MAINTAINER.to_owned()),
         author_is_bot: false,
         url: format!("https://github.com/{REPO}/issues/{ISSUE}"),
+        state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
         assignees: Vec::new(),

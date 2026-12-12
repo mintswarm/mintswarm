@@ -227,7 +227,7 @@ async fn evaluated(
         &admission(),
     )
     .expect("the tracker is built");
-    let evaluation = evaluate(&tracker, &settings(), IssueNumber(7), cause).await;
+    let evaluation = evaluate(&tracker, &settings(), IssueNumber(7), cause, false).await;
     let asks = asks.lock().unwrap_or_else(PoisonError::into_inner).clone();
     (evaluation.outcome, server.requests(), asks)
 }

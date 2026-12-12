@@ -845,6 +845,10 @@ impl GitHubReads {
             title: str_at(body, "title", endpoint)?,
             body: text_at(body, "body", endpoint)?,
             state: str_at(body, "state", endpoint)?,
+            state_reason: body
+                .get("state_reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             labels,
             issue_type,
             type_name: type_name.map(str::to_owned),

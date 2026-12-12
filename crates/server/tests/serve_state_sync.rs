@@ -142,6 +142,7 @@ fn seed(fake: &FakeTracker, number: u64, open: bool, value: &str, blockers: &[(u
         author: Login(MAINTAINER.to_owned()),
         author_is_bot: false,
         url: format!("https://github.com/{REPO}/issues/{number}"),
+        state_reason: None,
         sub_issues: 0,
         blocked_by: listed.len() as u64,
         assignees: Vec::new(),

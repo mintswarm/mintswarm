@@ -91,6 +91,7 @@ fn issue(number: u64, kind: Option<IssueType>, author: &str) -> Issue {
         author: Login(author.into()),
         author_is_bot: false,
         url: format!("fake://issues/{number}"),
+        state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
         assignees: Vec::new(),

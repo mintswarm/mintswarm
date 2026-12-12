@@ -124,6 +124,7 @@ fn seed(fake: &FakeTracker, number: u64, open: bool, value: &str, blockers: &[(u
         author: Login(MAINTAINER.to_owned()),
         author_is_bot: false,
         url: format!("https://github.com/{REPO}/issues/{number}"),
+        state_reason: None,
         sub_issues: 0,
         blocked_by: listed.len() as u64,
         assignees: Vec::new(),
@@ -1200,16 +1201,12 @@ async fn state_sync_runs_before_approvals_for_one_number() {
     let evaluators: Vec<&Value> = lines.iter().map(|line| &line["evaluator"]).collect();
     assert_eq!(evaluators, ["state_sync", "approvals"]);
     assert_eq!(lines[0]["value_after"], DONE);
-    assert_eq!(lines[1]["state"], DONE);
     assert_eq!(lines[1]["cause"], "triggered");
-    assert_eq!(lines[1]["outcome"], "judged");
-    assert_eq!(lines[1]["context"], "plan");
-    assert_eq!(lines[1]["sha256"], SHA);
-    assert_eq!(lines[1]["judged"][0]["comment"], 11);
-    assert_eq!(lines[1]["judged"][0]["verdict"], "refused");
-    assert_eq!(lines[1]["judged"][0]["check"], 5);
-    assert_eq!(lines[1]["wrote"], json!(["answer"]));
-    assert_eq!(posts(&rig.fake.writes(), 4), 1);
+    // The issue is closed, so approvals judge nothing and write nothing.
+    assert_eq!(lines[1]["outcome"], "skipped");
+    assert_eq!(lines[1]["detail"], "the issue is closed");
+    assert_eq!(lines[1]["wrote"], json!([]));
+    assert_eq!(posts(&rig.fake.writes(), 4), 0);
 }
 
 #[tokio::test]
@@ -1306,6 +1303,7 @@ async fn the_owner_and_role_are_read_only_for_an_approve() {
         author: Login("helper[bot]".to_owned()),
         author_is_bot: true,
         url: format!("https://github.com/{REPO}/issues/9"),
+        state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
         assignees: Vec::new(),
@@ -1724,6 +1722,7 @@ fn seed_ready_pull(fake: &FakeTracker, pr: u64, issue: u64) -> RevId {
         author: Login(BOT.to_owned()),
         author_is_bot: true,
         url: format!("https://github.com/{REPO}/pull/{pr}"),
+        state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
         assignees: Vec::new(),

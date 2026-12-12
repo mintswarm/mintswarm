@@ -611,6 +611,37 @@ async fn missing_summaries_read_as_zero_and_a_summary_without_its_total_is_refus
 }
 
 #[tokio::test]
+async fn an_issue_reads_its_close_reason() {
+    let responder = Responder::start().await;
+    let mut issue: serde_json::Value = serde_json::from_str(ISSUE_JSON).unwrap();
+    responder.reply(200, issue.to_string());
+    responder.reply(200, "[]");
+    let read = client(&responder)
+        .read_issue(&token(), ISSUE, None)
+        .await
+        .unwrap();
+    assert_eq!(read.issue.state_reason, None);
+    assert!(!read.issue.closed_without_completion());
+
+    issue["state"] = "closed".into();
+    for (reason, not_done) in [
+        ("not_planned", true),
+        ("duplicate", true),
+        ("completed", false),
+    ] {
+        issue["state_reason"] = reason.into();
+        responder.reply(200, issue.to_string());
+        responder.reply(200, "[]");
+        let read = client(&responder)
+            .read_issue(&token(), ISSUE, None)
+            .await
+            .unwrap();
+        assert_eq!(read.issue.state_reason.as_deref(), Some(reason));
+        assert_eq!(read.issue.closed_without_completion(), not_done, "{reason}");
+    }
+}
+
+#[tokio::test]
 async fn an_issue_author_is_a_bot_by_type_or_by_login() {
     let responder = Responder::start().await;
     let mut issue: serde_json::Value = serde_json::from_str(ISSUE_JSON).unwrap();

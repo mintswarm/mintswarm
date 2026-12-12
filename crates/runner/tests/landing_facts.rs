@@ -1,5 +1,7 @@
 //! `mintswarm-runner tool landing-facts assemble` through the built binary, on temporary git
-//! repositories with no `.mintswarm/dogfood/`, the saved landing pages of
+//! repositories whose `.mintswarm/dogfood/` holds only the untracked project setup file, with a
+//! config at the base whose `tracker.actions.merge` row names the keeper App `acme-keeper` and
+//! requires `mintswarm/cla`, the saved landing pages of
 //! `mintswarm_rules::test_fixtures` with their placeholder head replaced by the repository's, and
 //! rounds kept outside the repository. Each repository has its own `HOME` and no system or global
 //! git config, and `MSW_KEEPER_CONFIG` names a full keeper config with slug `acme-keeper`.
@@ -56,6 +58,50 @@ const ASSESSMENT: &str = "---\nstatus: complete\nartefact: assessment\nquestions
                           \"hard_triggers\": [], \"reason\": \"y\", \"doubts\": [{\"statement\": \
                           \"s\", \"consequence\": \"c\", \"resolution\": \"r\"}]}\n---\n\
                           # Assessment: x\n\nThe judgement.\n";
+
+/// The keeper App's slug, which the config's merge row lists.
+const KEEPER_APP: &str = "acme-keeper";
+
+/// The config at the base: one component, the pipeline block every config needs, and every
+/// action row, the merge row trusting the keeper App and requiring `mintswarm/cla`.
+const CONFIG: &str = "components:
+  runner:
+    paths: [\"crates/runner/**\"]
+pipeline:
+  plan:
+    approval:
+      mode: human
+      limits: { files: 10, lines: 500, new_files: 3 }
+  landing:
+    mode: human
+    footprint: { lines_factor: 1.5 }
+tracker:
+  actions:
+    approve_plan: { people: issue_owner, apps: [] }
+    approve_design: { people: issue_owner, apps: [] }
+    approve_decomposition: { people: issue_owner, apps: [] }
+    approve_pr: { people: codeowners, apps: [] }
+    merge: { people: none, apps: [acme-keeper], required_checks: [mintswarm/cla] }
+";
+
+/// The project setup file for the fixture's repository on `master`, with both locations at the
+/// definitions directory.
+fn setup() -> String {
+    let location = mintswarm_config::DEFINITIONS_DIR;
+    format!(
+        "project: widgets
+repositories:
+  - {{ repo_key: acme--widgets, repo: acme/widgets, work_branch: master }}
+trackers:
+  - {{ tracker_key: acme--widgets, repo: acme/widgets }}
+locations:
+  definitions: {{ repo: acme/widgets, ref: master, path: {location} }}
+  settings: {{ repo: acme/widgets, ref: master, path: {location} }}
+memories: {{ backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }}
+decision_tracker: acme--widgets
+"
+    )
+}
 
 /// What a run gave.
 #[derive(Debug)]
@@ -145,7 +191,18 @@ impl Fixture {
         git(&["init", "-q"]);
         fs::write(repo.path().join(".gitignore"), ".mintswarm/job/\n").expect("the ignore file");
         fs::write(repo.path().join("a.txt"), "hi\n").expect("a file");
-        git(&["add", ".gitignore", "a.txt"]);
+        let setup_file = mintswarm_config::SETUP_FILE;
+        fs::write(
+            repo.path().join(".git/info/exclude"),
+            format!("/{setup_file}\n"),
+        )
+        .expect("the excludes");
+        let setup_path = repo.path().join(setup_file);
+        fs::create_dir_all(setup_path.parent().expect("a parent")).expect("the setup directory");
+        fs::write(&setup_path, setup()).expect("the setup file");
+        let config = repo.path().join(".mintswarm/config.yaml");
+        fs::write(&config, CONFIG).expect("the config");
+        git(&["add", ".gitignore", "a.txt", ".mintswarm/config.yaml"]);
         git(&["commit", "-q", "-m", "base"]);
         let base = git(&["rev-parse", "HEAD"]);
         git(&["commit", "-q", "--allow-empty", "-m", "head"]);
@@ -176,7 +233,7 @@ impl Fixture {
             &fixture.head,
             &[("review.md", REVIEW.as_bytes().to_vec())],
         );
-        fixture.keeper_config("acme-keeper");
+        fixture.keeper_config(KEEPER_APP);
         fixture
     }
 
@@ -679,7 +736,10 @@ fn rounds_inside_the_main_checkout_from_a_nested_worktree_exit_2() {
         &[],
     );
     fixture.refused_in(&nested, &args, &fixture.keeper_path(), "the main checkout");
-    // rounds in runner state are read from the nested worktree
+    // rounds in runner state are read from the nested worktree, which holds its own setup file
+    let setup_path = nested.join(mintswarm_config::SETUP_FILE);
+    fs::create_dir_all(setup_path.parent().expect("a parent")).expect("the setup directory");
+    fs::write(&setup_path, setup()).expect("the setup file");
     let args = fixture.args(&[("--responses", responses)], &[]);
     Fixture::stale(&nested);
     let ran = fixture.run_with(&nested, &args, &fixture.keeper_path(), None);
@@ -727,7 +787,83 @@ fn the_keeper_config_is_read_only_when_a_marked_bot_item_is_met() {
     assert!(fixture.path().join(FACTS).exists());
 }
 
-// --- criteria 5 and 6: git only, and no dogfood directory -----------------------------------------
+// --- the keeper's checks -------------------------------------------------------------------------
+
+#[test]
+fn keeper_runs_are_filtered_end_to_end() {
+    let fixture = Fixture::new();
+    let path = fixture.responses().join("check-runs.1.json");
+    let mut runs: Value =
+        serde_json::from_slice(&fs::read(&path).expect("the saved runs")).expect("JSON");
+    let list = runs["check_runs"].as_array_mut().expect("a list");
+    for (id, name, conclusion, app_id, slug) in [
+        (20, "mintswarm/landing", "action_required", 8, KEEPER_APP),
+        (21, "mintswarm/review", "failure", 8, KEEPER_APP),
+        (22, "mintswarm/cla", "action_required", 8, KEEPER_APP),
+        (23, "mintswarm/landing", "action_required", 1, "ci"),
+    ] {
+        list.push(json!({
+            "id": id, "name": name, "status": "completed", "conclusion": conclusion,
+            "app": {"id": app_id, "slug": slug},
+        }));
+    }
+    runs["total_count"] = json!(list.len());
+    fs::write(&path, runs.to_string()).expect("the saved runs");
+    let facts = fixture.facts(&fixture.args(&[], &[]));
+    let named = |name: &str, app: &str| {
+        facts
+            .checks
+            .iter()
+            .any(|check| check.name == name && check.app.as_deref() == Some(app))
+    };
+    assert!(named("mintswarm/cla", KEEPER_APP), "{:?}", facts.checks);
+    assert!(named("mintswarm/landing", "ci"), "{:?}", facts.checks);
+    assert!(
+        !named("mintswarm/landing", KEEPER_APP),
+        "{:?}",
+        facts.checks
+    );
+    assert!(!named("mintswarm/review", KEEPER_APP), "{:?}", facts.checks);
+    assert_eq!(facts.checks.len(), 6);
+}
+
+#[test]
+fn a_config_that_does_not_load_at_the_base_exits_2_with_no_facts_file() {
+    #[track_caller]
+    fn refused(fixture: &Fixture, args: &[OsString], fragment: &str) {
+        Fixture::stale(fixture.path());
+        let ran = fixture.run(args);
+        assert_eq!(ran.code, Some(2), "{ran:?}");
+        assert!(
+            ran.stderr.starts_with("landing-facts: ") && ran.stderr.lines().count() == 1,
+            "{ran:?}"
+        );
+        assert!(ran.stderr.contains(fragment), "{fragment}: {ran:?}");
+        assert!(!fixture.path().join(FACTS).exists(), "a facts file is left");
+    }
+
+    // no setup file in the checkout
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.path().join(mintswarm_config::SETUP_FILE)).expect("removed");
+    refused(
+        &fixture,
+        &fixture.args(&[], &[]),
+        mintswarm_config::SETUP_FILE,
+    );
+
+    // no config at the base: a base commit of the empty tree
+    let fixture = Fixture::new();
+    let git = |args: &[&str]| git_in(fixture.path(), fixture.home.path(), args);
+    let empty = git(&["mktree"]);
+    let bare = git(&["commit-tree", &empty, "-m", "no config"]);
+    refused(
+        &fixture,
+        &fixture.args(&[("--base", some(bare.as_str()))], &[]),
+        "no .mintswarm/config.yaml at the base",
+    );
+}
+
+// --- criteria 5 and 6: git only, and no dogfood scripts -----------------------------------------
 
 #[test]
 fn only_git_runs() {
@@ -766,9 +902,16 @@ fn only_git_runs() {
 }
 
 #[test]
-fn it_works_without_a_dogfood_directory() {
+fn it_works_without_the_dogfood_scripts() {
     let fixture = Fixture::new();
-    assert!(!fixture.path().join(".mintswarm/dogfood").exists());
+    let dogfood: Vec<_> = fs::read_dir(fixture.path().join(".mintswarm/dogfood"))
+        .expect("the dogfood directory")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    let setup_name = Path::new(mintswarm_config::SETUP_FILE)
+        .file_name()
+        .expect("a file name");
+    assert_eq!(dogfood, [setup_name]);
     let assessment = fixture.outside.path().join("assessment.md");
     fs::write(&assessment, ASSESSMENT).expect("the assessment");
     let facts =

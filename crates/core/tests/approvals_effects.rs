@@ -12,6 +12,7 @@ use mintswarm_core::approvals::evaluate::evaluate;
 use mintswarm_core::approvals::trigger::ApprovalCause;
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::state_sync::Settings;
+use mintswarm_core::state_sync::queue::{Entry, Evaluator};
 use mintswarm_core::testing::tracker::{FakeTracker, FakeWrite};
 use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::field::FieldSource;
@@ -30,6 +31,7 @@ use mintswarm_rules::render::decision::{
     self, Marker, PENDING_DECISION, Record, Ruling, shadow_line,
 };
 use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
 
 const REPO: &str = "mintswarm/mintswarm";
 const BOT: &str = "bee[bot]";
@@ -186,13 +188,9 @@ fn decision_body() -> String {
     json::to_file_text(&tree, Style::DISK)
 }
 
-/// A fake with the plane's own logins, an issue `number` at `value` with a `kind` package, its
-/// main artefact, and for a plan the shadow record and the decision artefact, and two
-/// assignments, one by an own login and one by a person.
-fn issue(number: u64, value: &str, kind: PackageKind) -> FakeTracker {
-    let fake = FakeTracker::new(Login(BOT.to_owned()))
-        .with_own_logins(vec![Login(BOT.to_owned()), Login(KEEPER.to_owned())]);
-    fake.add_issue(Issue {
+/// The open issue `number`, trusted by its label and author.
+fn open_issue(number: u64) -> Issue {
+    Issue {
         number: IssueNumber(number),
         title: format!("Issue {number}"),
         body: String::new(),
@@ -203,12 +201,22 @@ fn issue(number: u64, value: &str, kind: PackageKind) -> FakeTracker {
         author: Login(MAINTAINER.to_owned()),
         author_is_bot: false,
         url: format!("https://github.com/{REPO}/issues/{number}"),
+        state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
         assignees: Vec::new(),
         updated_at: None,
         closed_at: None,
-    });
+    }
+}
+
+/// A fake with the plane's own logins, an issue `number` at `value` with a `kind` package, its
+/// main artefact, and for a plan the shadow record and the decision artefact, and two
+/// assignments, one by an own login and one by a person.
+fn issue(number: u64, value: &str, kind: PackageKind) -> FakeTracker {
+    let fake = FakeTracker::new(Login(BOT.to_owned()))
+        .with_own_logins(vec![Login(BOT.to_owned()), Login(KEEPER.to_owned())]);
+    fake.add_issue(open_issue(number));
     fake.put_field(&IssueNumber(number), field_source(), value);
     fake.put_status(&IssueNumber(number), WAITING);
     fake.set_role(Login(MAINTAINER.to_owned()), RepoRole::Write);
@@ -626,6 +634,7 @@ fn issue_without_artifacts(number: u64, value: &str) -> FakeTracker {
         author: Login(MAINTAINER.to_owned()),
         author_is_bot: false,
         url: format!("https://github.com/{REPO}/issues/{number}"),
+        state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
         assignees: Vec::new(),
@@ -752,4 +761,64 @@ async fn each_decision_logs_its_event() {
     assert_eq!(line["approval_matches"], Value::Null);
     assert_eq!(line["release_called"], true);
     assert_eq!(line["wrote"], json!([]));
+}
+
+/// [`crashed`] at `plan approved` with the status `Waiting`, so a completion would write the
+/// status, then closed with the reason `reason`.
+fn closed_after_approval(number: u64, reason: &str) -> FakeTracker {
+    let fake = crashed(number, PLAN_APPROVED);
+    fake.add_issue(Issue {
+        state: "closed".to_owned(),
+        state_reason: Some(reason.to_owned()),
+        ..open_issue(number)
+    });
+    fake
+}
+
+#[tokio::test]
+async fn approvals_on_a_closed_issue_write_nothing() {
+    for reason in ["completed", "not_planned", "duplicate"] {
+        // Each approvals cause alone.
+        for cause in [ApprovalCause::Triggered, ApprovalCause::Opened] {
+            let fake = closed_after_approval(20, reason);
+            let line = evaluate(
+                &fake,
+                &MemoryBlobs::new(),
+                &settings(),
+                IssueNumber(20),
+                cause,
+                None,
+            )
+            .await;
+            assert!(fake.writes().is_empty(), "{reason} {line}");
+            assert_eq!(line["outcome"], "skipped", "{reason} {line}");
+            assert_eq!(line["detail"], "the issue is closed", "{reason} {line}");
+            assert_eq!(line["wrote"], json!([]), "{reason}");
+        }
+
+        // The sweep's job: state-sync and approvals on one evaluation.
+        let fake = Arc::new(closed_after_approval(21, reason));
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&lines);
+        let evaluator = Evaluator::new(Arc::clone(&fake), Arc::new(MemoryBlobs::new()), settings())
+            .with_approvals()
+            .with_sink(Arc::new(move |line: &str| {
+                sink.lock()
+                    .unwrap()
+                    .push(serde_json::from_str::<Value>(line).unwrap());
+            }));
+        evaluator.run(IssueNumber(21), &Entry::swept()).await;
+        assert!(fake.writes().is_empty(), "{reason}");
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 2, "{reason}");
+        for line in lines.iter() {
+            assert_eq!(line["outcome"], "skipped", "{reason} {line}");
+        }
+    }
+
+    // Open, the same issue is completed: the status is written.
+    let fake = crashed(22, PLAN_APPROVED);
+    let line = run(&fake, 22).await;
+    assert!(fake.writes().contains(&set_status(22)), "{line}");
+    assert_eq!(line["outcome"], "judged", "{line}");
 }

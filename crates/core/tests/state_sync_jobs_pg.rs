@@ -450,6 +450,7 @@ fn seed(fake: &FakeTracker, number: u64, open: bool, value: &str, blockers: &[(u
         author: Login(MAINTAINER.to_owned()),
         author_is_bot: false,
         url: format!("https://github.com/{REPO}/issues/{number}"),
+        state_reason: None,
         sub_issues: 0,
         blocked_by: listed.len() as u64,
         assignees: Vec::new(),
@@ -1058,16 +1059,18 @@ async fn a_dependency_change_during_the_settle_wait_reads_the_blocked_issues_at_
 async fn a_sweep_corrects_drift_and_stores_its_checkpoint_after_its_evaluations() {
     let world = world().await;
     let fake = &world.p.tracker.inner;
-    // Closed while the plane was down, and left at `blocked`.
-    seed(fake, 7, false, BLOCKED, &[]);
+    // Reopened while the plane was down, and left at `done`.
+    seed(fake, 7, true, DONE, &[]);
     seed(fake, 8, true, QUEUED, &[]);
+    // Closed while the plane was down: a closed issue is left as it is.
+    seed(fake, 9, false, BLOCKED, &[]);
     Hooked::set(&world.p.tracker.fail_fields, 8, true);
     let _executor = world.executor(&[&world.p], SETTLE);
     plan_sweep(&world.queue, &world.p.project)
         .await
         .expect("the sweep is planned");
     until("the drift corrected", async || {
-        world.field(&world.p, 7).as_deref() == Some(DONE)
+        world.field(&world.p, 7).as_deref() == Some(QUEUED)
     })
     .await;
     until("#8 failing", async || {
@@ -1101,6 +1104,8 @@ async fn a_sweep_corrects_drift_and_stores_its_checkpoint_after_its_evaluations(
     })
     .await;
     assert_eq!(world.jobs("JOB_KIND_SWEEP").await, 1, "the sweep repeats");
+    // Every evaluation has finished, and the closed issue was not written.
+    assert_eq!(world.field(&world.p, 9).as_deref(), Some(BLOCKED));
 
     // A failed listing plans no commit.
     fake.fail_listings();

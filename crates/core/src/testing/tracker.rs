@@ -1333,6 +1333,7 @@ impl Issues for FakeTracker {
             author_is_bot: is_bot(&author.0, None),
             author,
             url: format!("fake://issues/{}", number.0),
+            state_reason: None,
             sub_issues: 0,
             blocked_by: 0,
             assignees: Vec::new(),

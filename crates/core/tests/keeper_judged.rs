@@ -512,6 +512,7 @@ fn seed(spec: &Spec) -> FakeTracker {
         author: login("zmij"),
         author_is_bot: false,
         url: String::new(),
+        state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
         assignees: Vec::new(),
