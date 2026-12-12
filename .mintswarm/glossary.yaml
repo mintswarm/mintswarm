@@ -70,10 +70,11 @@ terms:
   - term: "Idea"
     definition: >-
       An issue type for an ungroomed capability request: the owner's or users' scratchpad for
-      what would be nice to have. It gets no mintswarm label and is never ingested. Taken into
-      work, it is retyped Design, Plan or Task, or discarded.
+      what would be nice to have. It gets no mintswarm label and is never admitted; the
+      work-item DAG may hold a trusted one as a full row whose node kind is idea, which is never
+      work in the graph. Taken into work, it is retyped Design, Plan or Task, or discarded.
     kind: "project"
-    see: ["work item"]
+    see: ["work item", "node kind"]
     replaces: ["Feature"]
 
   - term: "bee"
@@ -387,8 +388,9 @@ terms:
     aliases: ["admitted"]
     definition: >-
       The control plane's decision that a work item enters work: the item is trusted under
-      tracker.ingest, judged on its labels and its item provenance, and has an issue type mapped
-      under tracker.kinds; the planner is then told to plan its jobs.
+      tracker.ingest, judged on its labels and its item provenance, and has a work kind (design,
+      plan or implementation) mapped under tracker.kinds; the planner is then told to plan its
+      jobs.
     kind: "project"
     see: ["work item", "de-admission", "planner", "item provenance", "replan"]
 
@@ -1438,3 +1440,25 @@ terms:
       sends the change back for an address round.
     kind: "project"
     see: ["gate", "address round"]
+
+  - term: "goal"
+    definition: >-
+      A milestone-tracking issue, of the type or label the goal entry of tracker.kinds names: it
+      is not work, has no cost and never gets a work item, and it tracks progress towards a
+      target through what it waits on, closing when that closes. The work-item DAG holds a
+      trusted one as a full row whose node kind is goal, which people can pick as a target and
+      the UI can show.
+    kind: "project"
+    see: ["work-item DAG", "node kind", "Idea"]
+    refs: ["docs/architecture/item-dag.md", "https://github.com/mintswarm/mintswarm/issues/1141"]
+
+  - term: "node kind"
+    definition: >-
+      The kind of a full row in the work-item DAG, derived from its issue type in the same
+      write: design, plan or implementation for the work kinds, goal or idea for the types the
+      optional goal and idea entries of tracker.kinds name, or none. Goal and idea rows are
+      never work; every other full row is.
+    kind: "project"
+    see: ["work-item DAG", "goal", "Idea", "admission"]
+    refs: ["docs/architecture/item-dag.md"]
+    symbols: ["NodeKind", "is_work"]
