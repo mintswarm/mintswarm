@@ -1083,10 +1083,10 @@ terms:
   - term: "call site"
     definition: >-
       One use of an action inside a sequence of a pipeline definition, which binds its inputs,
-      overrides its outcome routing and status handlers, and may carry rounds, timeouts and a
-      name of its own.
+      overrides its outcome routing and status handlers, and may carry rounds, timeouts, a check
+      and a name of its own.
     kind: "project"
-    see: ["stage", "call path"]
+    see: ["stage", "call path", "check key"]
     refs: ["docs/architecture/pipelines.md#discriminated-positions"]
 
   - term: "call path"
@@ -1349,3 +1349,13 @@ terms:
     kind: "project"
     see: ["check run", "keeper", "work branch"]
     refs: ["crates/core/src/keeper/pr.rs"]
+
+  - term: "check key"
+    definition: >-
+      The check key of a pipeline call site: the keeper check run the engine posts for that
+      call, given by its name, its title and summary templates, a map from the call's outcomes
+      to conclusions, and optionally the call site whose backward transfers alone start it and
+      the review output whose findings become its annotations.
+    kind: "project"
+    see: ["call site", "check run", "keeper"]
+    refs: ["docs/architecture/pipelines.md"]
