@@ -485,8 +485,35 @@ fn hand_offs() -> Vec<Entry> {
         Entry::labeled(sender("first")),
         Entry::labeled(sender("second")),
         Entry::pull(),
+        Entry::swept(),
         close_and_comment,
     ]
+}
+
+#[test]
+fn the_sweeps_entry_is_the_sweep_cause_and_the_approvals_cause() {
+    let swept = Entry::swept();
+    assert_eq!(swept.cause, Some(Cause::Sweep));
+    assert_eq!(swept.approvals, Some(ApprovalCause::Triggered));
+    assert!(!swept.pull && !swept.fan_out && !swept.repeat && swept.label.is_none());
+    let keys: Vec<String> = swept
+        .to_payload("h")
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(keys, ["approvals_triggered", "sweep"]);
+    // A triggered state-sync cause absorbs the sweep's, and the approvals cause stays.
+    let mut merged = Entry::swept();
+    merged.merge(Entry::triggered(Vec::new()));
+    assert_eq!(
+        merged.cause,
+        Some(Cause::Triggered {
+            blocker_changes: Vec::new()
+        })
+    );
+    assert_eq!(merged.approvals, Some(ApprovalCause::Triggered));
 }
 
 #[test]
@@ -1848,7 +1875,10 @@ async fn without_the_keeper_a_pull_entry_runs_nothing() {
 
 #[tokio::test]
 async fn a_command_created_before_commands_since_is_left_unanswered() {
-    for (since, answered) in [("2026-11-24T10:06:00Z", false), ("2026-11-24T10:05:00Z", true)] {
+    for (since, answered) in [
+        ("2026-11-24T10:06:00Z", false),
+        ("2026-11-24T10:05:00Z", true),
+    ] {
         let fake = Arc::new(tracker());
         seed(&fake, 4, true, AWAITING_APPROVAL, &[]);
         fake.set_role(Login(MAINTAINER.to_owned()), RepoRole::Write);

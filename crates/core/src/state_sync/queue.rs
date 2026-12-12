@@ -180,6 +180,16 @@ impl Entry {
         }
     }
 
+    /// The sweep's entry for a listed issue: the state-sync cause [`Cause::Sweep`] and the
+    /// approvals cause [`ApprovalCause::Triggered`], which judges the issue's commands but opens
+    /// no wait.
+    pub fn swept() -> Self {
+        Self {
+            approvals: Some(ApprovalCause::Triggered),
+            ..Self::of(Cause::Sweep)
+        }
+    }
+
     /// An entry with the PR cause only.
     pub fn pull() -> Self {
         Self {

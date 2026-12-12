@@ -59,10 +59,10 @@ use mintswarm_domain::tracker::{CommentReads, ReviewApprovals, ThreadWrites};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
     CommentClient, CommentError, FieldClient, FieldPass, GitHubFieldCatalogue, GitHubReads,
-    GitHubRepoReads, IssueList, IssueQuery, IssueWrites, MergeClient, MergeError, NOTE_MARKER,
-    Permissions, PullWriteError, PullWrites, ReadError, ReviewEvent, ReviewWrites, STEER_MARKER,
-    StatusClient, StatusError, Token, TokenClient, TokenError, WriteError, is_commit_id,
-    is_readable_path, releasable,
+    GitHubRepoReads, IssueList, IssueQuery, IssueWrites, MAX_PAGES, MergeClient, MergeError,
+    NOTE_MARKER, Permissions, PullState, PullSummary, PullWriteError, PullWrites, ReadError,
+    ReviewEvent, ReviewWrites, STEER_MARKER, StatusClient, StatusError, Token, TokenClient,
+    TokenError, WriteError, is_commit_id, is_readable_path, releasable,
 };
 use mintswarm_rules::render::decision::{Marker, answer_of};
 
@@ -397,6 +397,15 @@ impl<T: InstallationTokens> Listing for GitHubTracker<T> {
     async fn list_issues(&self, query: &IssueQuery) -> Result<IssueList, Self::Error> {
         let token = self.token().await?;
         Ok(self.clients.reads.list_issues(&token, query).await?)
+    }
+
+    async fn list_open_pulls(&self) -> Result<Vec<PullSummary>, Self::Error> {
+        let token = self.read_token().await?;
+        Ok(self
+            .clients
+            .reads
+            .list_pulls(&token, PullState::Open, MAX_PAGES)
+            .await?)
     }
 }
 

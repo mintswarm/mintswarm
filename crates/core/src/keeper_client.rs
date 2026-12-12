@@ -53,8 +53,8 @@ use mintswarm_domain::vcs::RepoPath;
 use mintswarm_github::{
     CheckRunError, ClientError, Clock, CommentClient, CommentError, ContentLimiter, GitHubReads,
     GitHubRepoReads, IssueList, IssueQuery, IssueWrites, KeyStoreEnv, KeyStoreError, Kinds,
-    NewIssue, Permissions, PullWriteError, ReadError, RetryPolicy, Token, TokenClient, WriteError,
-    is_commit_id, is_readable_path,
+    MAX_PAGES, NewIssue, Permissions, PullState, PullSummary, PullWriteError, ReadError,
+    RetryPolicy, Token, TokenClient, WriteError, is_commit_id, is_readable_path,
 };
 
 use crate::mint::{MintError, MintSource, keeper_token_client};
@@ -756,6 +756,16 @@ impl Listing for KeeperClient {
     async fn list_issues(&self, query: &IssueQuery) -> Result<IssueList, Self::Error> {
         let token = self.write_token().await?;
         self.reads.list_issues(&token, query).await.map_err(tracker)
+    }
+
+    async fn list_open_pulls(&self) -> Result<Vec<PullSummary>, Self::Error> {
+        let token = self
+            .token(&Permissions::read(["pull_requests", "metadata"]))
+            .await?;
+        self.reads
+            .list_pulls(&token, PullState::Open, MAX_PAGES)
+            .await
+            .map_err(tracker)
     }
 }
 

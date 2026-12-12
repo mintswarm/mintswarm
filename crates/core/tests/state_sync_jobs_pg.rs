@@ -42,15 +42,16 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError};
 use mintswarm_core::watch::{Normalised, WEBHOOK_KIND, untrusted};
 use mintswarm_domain::field::{FieldError, FieldRead, FieldRef, FieldSource};
-use mintswarm_domain::ids::{IssueNumber, ProjectId};
+use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::item_dag::{ItemKey, reconcile_key};
 use mintswarm_domain::queue::Retries;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, Collaborators, Comment, CommentEdits,
     Comments, Cursor, Dependency, Direction, Fields, Issue, IssueRead, IssueType, Issues, Link,
-    Links, Login, ParentIssue, Reactions, RepoRole, Statuses, SubItem, TrackerBase,
+    Links, Login, ParentIssue, PullDetail, Reactions, RepoRole, Statuses, SubItem, TrackerBase,
 };
-use mintswarm_github::{IssueList, IssueQuery};
+use mintswarm_domain::vcs::BranchName;
+use mintswarm_github::{IssueList, IssueQuery, PullSummary};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     Coalesced, Holder, Job, JobQueue, JobScope, LoggedOutcome, RetrySettings, ServiceScope,
@@ -181,6 +182,10 @@ impl Listing for Hooked {
 
     async fn list_issues(&self, query: &IssueQuery) -> Result<IssueList, Self::Error> {
         self.inner.list_issues(query).await
+    }
+
+    async fn list_open_pulls(&self) -> Result<Vec<PullSummary>, Self::Error> {
+        self.inner.list_open_pulls().await
     }
 }
 
@@ -1115,6 +1120,135 @@ async fn a_sweep_corrects_drift_and_stores_its_checkpoint_after_its_evaluations(
             .await,
         1
     );
+}
+
+/// An open pull request `pr` on branch `branch`.
+fn pull(pr: u64, branch: &str) -> PullDetail {
+    PullDetail {
+        number: PrNumber(pr),
+        url: format!("https://github.com/{REPO}/pull/{pr}"),
+        title: format!("Pull request {pr}"),
+        state: "open".to_owned(),
+        draft: false,
+        base: BranchName("master".to_owned()),
+        branch: BranchName(branch.to_owned()),
+        head: RevId("a".repeat(40)),
+        head_repo: Some(REPO.to_owned()),
+        labels: Vec::new(),
+        mergeable: Some(true),
+        mergeable_state: Some("clean".to_owned()),
+        merged: false,
+        merge_commit: None,
+        changed_files: 1,
+        author: None,
+        body: String::new(),
+        created_at: "2026-11-24T09:00:00Z".to_owned(),
+        merged_at: None,
+        merged_by: None,
+    }
+}
+
+impl World {
+    /// An executor running `served`'s sweeps only, so the `evaluate` jobs a sweep plans stay
+    /// on the queue to be read.
+    fn sweep_executor(&self, served: &Served) -> PlaneExecutor {
+        let queue = PgJobQueue::new(pool_on(&self.db));
+        let sweep = SweepHandler::new(
+            queue.clone(),
+            [(
+                served.project.clone(),
+                SweepProject {
+                    repository: served.repository.to_owned(),
+                    listing: Arc::clone(&served.tracker),
+                    store: Arc::clone(&served.store),
+                    trust: trust(),
+                },
+            )],
+        );
+        let mut handlers = Handlers::new();
+        handlers.insert(
+            Kind::Job(JobKind::Sweep),
+            Arc::new(sweep) as Arc<dyn PlaneJobHandler>,
+        );
+        PlaneExecutor::start(
+            queue,
+            self.db.config().clone(),
+            handlers,
+            Vec::new(),
+            retries(),
+            TIMINGS,
+            |_: &ExecutorReport<'_>| {},
+        )
+    }
+}
+
+#[tokio::test]
+async fn a_sweep_plans_approvals_for_each_issue_and_the_pr_cause_for_each_factory_pr() {
+    let world = world().await;
+    let fake = &world.p.tracker.inner;
+    seed(fake, 7, true, QUEUED, &[]);
+    fake.add_pull(pull(40, "mintswarm/7-a-change"));
+    fake.add_pull(pull(41, "feature/not-a-job"));
+    let _executor = world.sweep_executor(&world.p);
+    plan_sweep(&world.queue, &world.p.project)
+        .await
+        .expect("the sweep is planned");
+    let key = |number| evaluate_key(&world.p.project, &IssueNumber(number));
+    until("the sweep's evaluations", async || {
+        world.row(&key(7)).await.is_some() && world.row(&key(40)).await.is_some()
+    })
+    .await;
+    let issue = world.row(&key(7)).await.expect("the issue's evaluate job");
+    let keys: Vec<&String> = issue
+        .payload
+        .as_object()
+        .expect("an object")
+        .keys()
+        .collect();
+    assert_eq!(
+        keys,
+        ["approvals_triggered", "sweep"],
+        "{:?}",
+        issue.payload
+    );
+    assert_eq!(issue.priority, SWEEP_PRIORITY);
+    let pr = world.row(&key(40)).await.expect("the PR's evaluate job");
+    let keys: Vec<&String> = pr.payload.as_object().expect("an object").keys().collect();
+    assert_eq!(keys, ["pull"], "{:?}", pr.payload);
+    assert_eq!(pr.priority, SWEEP_PRIORITY);
+    assert!(
+        world.row(&key(41)).await.is_none(),
+        "a branch naming no issue"
+    );
+    until("the sweep's commit", async || {
+        world.jobs("JOB_KIND_SWEEP_COMMIT").await == 1
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_pull_request_listing_plans_no_commit() {
+    let world = world().await;
+    let fake = &world.p.tracker.inner;
+    seed(fake, 7, true, QUEUED, &[]);
+    fake.fail_pull_listings();
+    let _executor = world.sweep_executor(&world.p);
+    plan_sweep(&world.queue, &world.p.project)
+        .await
+        .expect("the sweep is planned");
+    until("the sweep", async || {
+        world
+            .attempts("JOB_KIND_SWEEP", "ATTEMPT_OUTCOME_KIND_SUCCEEDED")
+            .await
+            >= 1
+    })
+    .await;
+    let key = evaluate_key(&world.p.project, &IssueNumber(7));
+    assert!(
+        world.row(&key).await.is_some(),
+        "the issue is still planned"
+    );
+    assert_eq!(world.jobs("JOB_KIND_SWEEP_COMMIT").await, 0);
 }
 
 #[tokio::test]
