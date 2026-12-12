@@ -396,6 +396,7 @@ fn seed(spec: &Spec) -> FakeTracker {
         state: "open".to_owned(),
         labels: Vec::new(),
         issue_type: None,
+        type_name: None,
         author: login("zmij"),
         author_is_bot: false,
         url: String::new(),

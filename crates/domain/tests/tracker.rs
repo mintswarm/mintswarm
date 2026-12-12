@@ -83,6 +83,7 @@ fn issue_carries_sub_issue_and_blocked_by_totals() {
         state: "open".into(),
         labels: vec!["mintswarm".into()],
         issue_type: None,
+        type_name: None,
         author: Login("someone".into()),
         author_is_bot: true,
         url: "https://example.com/owner/name/issues/5".into(),
@@ -106,6 +107,7 @@ fn an_issue_without_the_bot_flag_reads_as_no_bot() {
         state: "open".into(),
         labels: Vec::new(),
         issue_type: None,
+        type_name: None,
         author: Login("someone".into()),
         author_is_bot: true,
         url: "https://example.com/owner/name/issues/5".into(),
@@ -116,6 +118,29 @@ fn an_issue_without_the_bot_flag_reads_as_no_bot() {
     json.as_object_mut().unwrap().remove("author_is_bot");
     let back: Issue = serde_json::from_value(json).unwrap();
     assert!(!back.author_is_bot);
+}
+
+#[test]
+fn an_issue_without_a_type_name_reads_as_none() {
+    let mut json = serde_json::to_value(Issue {
+        number: IssueNumber(5),
+        title: "Title".into(),
+        body: String::new(),
+        state: "open".into(),
+        labels: Vec::new(),
+        issue_type: None,
+        type_name: Some("Goal".into()),
+        author: Login("someone".into()),
+        author_is_bot: false,
+        url: "https://example.com/owner/name/issues/5".into(),
+        sub_issues: 0,
+        blocked_by: 0,
+    })
+    .unwrap();
+    assert_eq!(json["type_name"], "Goal");
+    json.as_object_mut().unwrap().remove("type_name");
+    let back: Issue = serde_json::from_value(json).unwrap();
+    assert_eq!(back.type_name, None);
 }
 
 #[test]

@@ -80,8 +80,13 @@ fn settings(r#match: TrustMatch) -> AdmissionSettings {
     }
 }
 
-/// An open issue `number` in [`REPO`].
+/// An open issue `number` in [`REPO`], of GitHub type `Design`, `Plan` or `Task` by `kind`.
 fn issue(number: u64, labels: &[&str], kind: Option<IssueType>, author: &str) -> Issue {
+    let type_name = kind.map(|kind| match kind {
+        IssueType::Design => "Design",
+        IssueType::Plan => "Plan",
+        IssueType::Implementation => "Task",
+    });
     Issue {
         number: IssueNumber(number),
         title: format!("Issue {number}"),
@@ -89,6 +94,7 @@ fn issue(number: u64, labels: &[&str], kind: Option<IssueType>, author: &str) ->
         state: "open".to_owned(),
         labels: labels.iter().map(|label| (*label).to_owned()).collect(),
         issue_type: kind,
+        type_name: type_name.map(str::to_owned),
         author: login(author),
         author_is_bot: author.ends_with("[bot]"),
         url: format!("https://github.com/{REPO}/issues/{number}"),

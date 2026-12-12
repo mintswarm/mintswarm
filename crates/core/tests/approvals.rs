@@ -34,6 +34,7 @@ fn issue(number: u64, author: &str, author_is_bot: bool) -> Issue {
         state: "open".into(),
         labels: vec!["mintswarm".into()],
         issue_type: None,
+        type_name: None,
         author: login(author),
         author_is_bot,
         url: format!("https://github.com/acme/widgets/issues/{number}"),

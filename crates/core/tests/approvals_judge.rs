@@ -116,6 +116,7 @@ fn issue(author: &str) -> Issue {
         state: "open".to_owned(),
         labels: Vec::new(),
         issue_type: Some(IssueType::Implementation),
+        type_name: None,
         author: Login(author.to_owned()),
         author_is_bot: false,
         url: "https://github.com/mintswarm/mintswarm/issues/81".to_owned(),
