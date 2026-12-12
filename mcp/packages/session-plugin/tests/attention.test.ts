@@ -341,6 +341,28 @@ describe("the pane", () => {
     expect(texts(await hooks.render(PANE_EVENT))).toEqual([`mintswarm: ${UNREAD}`]);
   });
 
+  it("draws the list again once a retried start reads the stored entry", async () => {
+    let locked = true;
+    const { hooks, host } = await started((engine) => {
+      const host = engine.host;
+      host.store.set(KEY, {
+        ...emptyEntry(host.time),
+        attention: [{ url: PLAN, why: "plan approval", at: 1 }],
+      });
+      const get = host.storeGet.bind(host);
+      host.storeGet = (key) =>
+        locked && key === KEY ? Promise.reject(new Error("store locked")) : get(key);
+    });
+    expect(texts(await hooks.render(PANE_EVENT))).toEqual([`mintswarm: ${UNREAD}`]);
+    locked = false;
+    const redraws = host.redraws;
+    expect(await hooks.tool(REMOVE_TOOL, { url: PR })).toEqual({
+      result: `${PR} was not on the attention list; 1 item waits.`,
+    });
+    expect(host.redraws).toBe(redraws + 1);
+    expect(texts(await hooks.render(PANE_EVENT))).toEqual(["plan approval:", PLAN, "Dismiss"]);
+  });
+
   it("opens at the session's start when the stored list is not empty, and not when it is", async () => {
     const empty = await started();
     expect(empty.engine.opened).toEqual([]);

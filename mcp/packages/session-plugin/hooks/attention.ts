@@ -133,8 +133,8 @@ export function openedText(opened: Opened, count: number): string {
   return `mintswarm: the attention pane is open; ${waiting(count)}.`;
 }
 
-/** What the pane draws when the session's stored entry has not been read. */
-export const UNREAD = "the attention list could not be read.";
+/** What the pane draws while the session's stored entry is not read: still pending, or failed. */
+export const UNREAD = "the attention list is not read yet.";
 
 /**
  * What the pane draws: the list, the line saying the stored entry has not been read, or the

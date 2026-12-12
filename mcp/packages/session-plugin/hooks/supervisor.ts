@@ -398,14 +398,19 @@ export class Supervisor {
   }
 
   /**
-   * Runs the start again after the stored entry could not be read; true once it was read.
+   * Runs the start again after the stored entry could not be read; true once it was read. A run
+   * that reads it draws the pane again, which showed the list as not read yet.
    * Changes that come while a run is going wait for that run rather than starting another.
    */
   private async retryStart(): Promise<boolean> {
     this.retrying ??= this.run().finally(() => {
       this.retrying = undefined;
     });
+    const wasLoaded = this.loaded;
     await this.retrying;
+    if (!wasLoaded && this.loaded) {
+      this.host.redraw();
+    }
     return this.loaded;
   }
 
