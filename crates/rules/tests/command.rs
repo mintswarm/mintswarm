@@ -1,5 +1,5 @@
 //! The command reader, its hints, the Commands section and the package reader, with the parsing
-//! cases of `.mintswarm/dogfood/github/watch-plan-approvals.py`'s `command_of` translated to the
+//! cases of the retired session watcher's `command_of` translated to the
 //! `approve`, `reject` and `help` words.
 
 use std::fs;

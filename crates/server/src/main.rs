@@ -1,5 +1,6 @@
 //! The mintswarm control-plane server binary.
 
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -15,6 +16,8 @@ use mintswarm_domain::tracker::Login;
 use mintswarm_github::{
     CheckRunState, GITHUB_API, GITHUB_WEB, KeyStore, KeyStoreEnv, RetryPolicy, Tools,
 };
+use mintswarm_rules::command::PackageKind;
+use mintswarm_rules::render;
 use mintswarm_server::assign::{self, ReasonArg};
 use mintswarm_server::check;
 use mintswarm_server::check_run;
@@ -120,6 +123,65 @@ enum Command {
     /// argument, unusable settings, a repository no project names or a project that tracks no
     /// GitHub repository, 1 for a database failure
     StateSync(StateSyncArgs),
+    /// Judge approvals once: plan each issue's pair on the plane's job queue, a reconcile job and
+    /// the evaluate job it blocks, with the sweep's state-sync and approvals causes, and each
+    /// --pr pull request's evaluate job alone, which the keeper runs, at the priority of
+    /// triggered evaluations, printing `planned reconcile:<project>:<repository>#<n> <job id>`
+    /// and `planned evaluate:<project>:<n> <job id>` per issue, then `planned
+    /// evaluate:<project>:<n> <job id>` per pull request. A running `serve` that has loaded the
+    /// project runs them. Exit 0 when planned, 2 for a bad argument, no number, unusable
+    /// settings, a repository no project names or a project that tracks no GitHub repository, 1
+    /// for a database failure. `approvals commands <context>` prints the Commands section of a
+    /// package of that context instead
+    Approvals(ApprovalsArgs),
+}
+
+/// The `approvals` options: planning arguments, or the `commands` subcommand.
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+#[command(group(ArgGroup::new("numbers").required(true).multiple(true).args(["issues", "pr"])))]
+struct ApprovalsArgs {
+    #[command(subcommand)]
+    action: Option<ApprovalsAction>,
+    /// The plane's settings file, whose database and projects are used
+    #[arg(long, default_value = DEFAULT_CONFIG)]
+    config: PathBuf,
+    /// The repository the issues and pull requests are in, OWNER/NAME
+    #[arg(long, value_name = "OWNER/NAME", required = true)]
+    repo: Option<String>,
+    /// A pull request the keeper evaluates, by number; may be repeated
+    #[arg(long, value_name = "N")]
+    pr: Vec<u64>,
+    /// The issues whose approvals are judged, by number
+    #[arg(value_name = "ISSUE")]
+    issues: Vec<u64>,
+}
+
+/// The `approvals` subcommands.
+#[derive(Debug, Subcommand)]
+enum ApprovalsAction {
+    /// Print the Commands section of an approval package of CONTEXT, as the plane renders it,
+    /// reading nothing: exit 0, or 2 for any other context
+    Commands(ApprovalsCommandsArgs),
+}
+
+/// The `approvals commands` options.
+#[derive(Debug, Args)]
+struct ApprovalsCommandsArgs {
+    /// The package's context
+    #[arg(value_enum)]
+    context: PackageContext,
+}
+
+/// An approval package's context.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum PackageContext {
+    /// A plan
+    Plan,
+    /// A design
+    Design,
+    /// A decomposition
+    Decomposition,
 }
 
 /// The `state-sync` options.
@@ -1012,6 +1074,7 @@ enum MainError {
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::StateSync(args) => run_state_sync(args),
+        Command::Approvals(args) => run_approvals(args),
         Command::Serve(args) => exit_code("serve", run_serve(&args)),
         Command::Migrate(args) => run_migrate(args),
         Command::Webhooks(args) => exit_code("webhooks", run_webhooks(&args)),
@@ -1160,6 +1223,51 @@ fn run_state_sync(args: StateSyncArgs) -> ExitCode {
         &config,
         &args.repo,
         &args.issues,
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    ));
+    ExitCode::from(code)
+}
+
+/// Runs `approvals` with the settings at `args.config`, or prints the Commands section for
+/// `approvals commands`: exit 0, 1 or 2 as the subcommand's help says.
+fn run_approvals(args: ApprovalsArgs) -> ExitCode {
+    if let Some(ApprovalsAction::Commands(commands)) = args.action {
+        let kind = match commands.context {
+            PackageContext::Plan => PackageKind::Plan,
+            PackageContext::Design => PackageKind::Design,
+            PackageContext::Decomposition => PackageKind::Decomposition,
+        };
+        let mut stdout = std::io::stdout().lock();
+        if stdout
+            .write_all(render::commands(kind).as_bytes())
+            .and_then(|()| stdout.flush())
+            .is_err()
+        {
+            return ExitCode::from(state_sync::FAILED);
+        }
+        return ExitCode::SUCCESS;
+    }
+    let Some(repo) = args.repo else {
+        eprintln!("mintswarm-server approvals: --repo is required");
+        return ExitCode::from(state_sync::REFUSED);
+    };
+    let config = match load_config(&args.config) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("mintswarm-server approvals: {error}");
+            return ExitCode::from(state_sync::REFUSED);
+        }
+    };
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server approvals: cannot start the runtime");
+        return ExitCode::from(state_sync::FAILED);
+    };
+    let code = runtime.block_on(state_sync::run_approvals(
+        &config,
+        &repo,
+        &args.issues,
+        &args.pr,
         &mut std::io::stdout().lock(),
         &mut std::io::stderr().lock(),
     ));

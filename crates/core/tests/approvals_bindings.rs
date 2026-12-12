@@ -96,6 +96,7 @@ fn settings() -> Settings {
             .with(Action::ApprovePlan, owner.clone())
             .with(Action::ApproveDesign, owner.clone())
             .with(Action::ApproveDecomposition, owner),
+        commands_since: None,
     }
 }
 

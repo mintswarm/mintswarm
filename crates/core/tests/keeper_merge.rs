@@ -10,10 +10,15 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use mintswarm_config::{AWAITING_MERGE, ActionTrust, People, Trust, TrustMatch};
+use mintswarm_config::{
+    AWAITING_MERGE, Action, ActionTable, ActionTrust, People, StateOption, StateSettings,
+    StatusMode, Trust, TrustMatch,
+};
 use mintswarm_core::keeper::checks::{Facts, LinkedIssue, Reason};
+use mintswarm_core::keeper::evaluate as keeper_evaluate;
 use mintswarm_core::keeper::land::{HeadBranch, MergeTokens};
 use mintswarm_core::keeper::merge::{MergeError, Outcome, Posted, Report, Request, merge};
+use mintswarm_core::state_sync::Settings;
 use mintswarm_core::testing::tracker::{FakeMerge, FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_domain::approval::{ApprovalGroup, Eligibility, GroupKey};
 use mintswarm_domain::codeowners::Owner;
@@ -509,6 +514,34 @@ async fn no_token_when_not_merge_ready() {
 }
 
 #[tokio::test]
+async fn a_bot_approval_alone_puts_no_approval_in_play() {
+    let mut world = passing();
+    world.reviews = vec![review(1, KEEPER, "APPROVED", APPROVED_AT, head())];
+    world.roles = BTreeMap::new();
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    let report = run_merge(&fake, &tokens, &world).await.unwrap();
+    let Outcome::NotReady { reasons, refused } = &report.outcome else {
+        panic!("not ready: {report:?}");
+    };
+    assert!(!reasons.is_empty());
+    assert!(!refused);
+    assert_eq!(refusals(&fake, &head()), 0, "{:?}", fake.writes());
+    assert_untouched(&fake, &tokens);
+
+    world
+        .reviews
+        .push(review(2, OWNER, "APPROVED", LATER, sha('b')));
+    let fake = fake_of(&world);
+    let report = run_merge(&fake, &tokens, &world).await.unwrap();
+    assert!(
+        matches!(report.outcome, Outcome::NotReady { refused: true, .. }),
+        "{report:?}"
+    );
+    assert_eq!(refusals(&fake, &head()), 1, "{:?}", fake.writes());
+}
+
+#[tokio::test]
 async fn changes_requested_after_reads_refuses_before_record() {
     let world = passing();
     let fake = fake_of(&world);
@@ -916,4 +949,114 @@ async fn the_completion_pass_reads_the_head_branch_once() {
     );
     assert_eq!(report.line["head_branch"], "kept");
     assert_eq!(merges(&fake).len(), 1);
+}
+
+/// The evaluators' settings the keeper's evaluation reads: the world's repository, trust and
+/// rows, the keeper as the plane's login, and `msw-state` as the state field.
+fn settings(world: &World, commands_since: Option<&str>) -> Settings {
+    Settings {
+        repository: world.repo.clone(),
+        bot: login(KEEPER),
+        peer_logins: Vec::new(),
+        trust: world.ingest.clone(),
+        state: StateSettings {
+            source: state_field().source,
+            status: StatusMode::Off,
+            options: state_field()
+                .options
+                .into_iter()
+                .map(|name| StateOption { name, status: None })
+                .collect(),
+        },
+        actions: ActionTable::default()
+            .with(Action::ApprovePr, world.approve_pr.clone())
+            .with(Action::Merge, world.merge.clone()),
+        commands_since: commands_since.map(str::to_owned),
+    }
+}
+
+async fn run_evaluate(fake: &FakeTracker, settings: &Settings) -> keeper_evaluate::Evaluation {
+    keeper_evaluate::evaluate(
+        fake,
+        settings,
+        PrNumber(PR),
+        &BranchName("master".to_owned()),
+        Duration::ZERO,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn the_evaluation_merges_a_ready_pr_on_its_own_reads() {
+    let world = passing();
+    let fake = fake_of(&world);
+    let evaluation = run_evaluate(&fake, &settings(&world, None)).await;
+    assert!(!evaluation.retry, "{evaluation:?}");
+    assert_eq!(evaluation.line["evaluator"], "keeper-merge");
+    assert_eq!(evaluation.line["outcome"], "merged", "{evaluation:?}");
+    assert_eq!(records(&fake), 1);
+    assert_eq!(merges(&fake), vec![(head(), format!("{TITLE} (#{PR})"))]);
+    assert_eq!(releases(&fake), 1);
+}
+
+#[tokio::test]
+async fn the_evaluation_skips_a_branch_that_names_no_issue_and_a_missing_pr() {
+    let mut world = passing();
+    world.pull.branch = BranchName("mintswarm-glossary/merge-ready".to_owned());
+    let fake = fake_of(&world);
+    let evaluation = run_evaluate(&fake, &settings(&world, None)).await;
+    assert!(!evaluation.retry);
+    assert_eq!(evaluation.line["outcome"], "skipped", "{evaluation:?}");
+    assert!(fake.writes().is_empty(), "{:?}", fake.writes());
+
+    let fake = FakeTracker::new(login(KEEPER));
+    let evaluation = run_evaluate(&fake, &settings(&world, None)).await;
+    assert!(!evaluation.retry);
+    assert_eq!(evaluation.line["outcome"], "skipped", "{evaluation:?}");
+}
+
+#[tokio::test]
+async fn the_evaluation_refuses_a_pr_a_person_approved_that_is_not_ready() {
+    let mut world = passing();
+    world.threads = vec![thread("T1", false)];
+    let fake = fake_of(&world);
+    let evaluation = run_evaluate(&fake, &settings(&world, None)).await;
+    assert!(!evaluation.retry);
+    assert_eq!(evaluation.line["outcome"], "not_ready", "{evaluation:?}");
+    assert_eq!(refusals(&fake, &head()), 1);
+    assert!(merges(&fake).is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_read_asks_for_a_retry() {
+    let world = passing();
+    let fake = fake_of(&world);
+    fake.fail_permission(login(OWNER));
+    let evaluation = run_evaluate(&fake, &settings(&world, None)).await;
+    assert!(evaluation.retry, "{evaluation:?}");
+    assert_eq!(evaluation.line["outcome"], "failed");
+    assert!(fake.writes().is_empty(), "{:?}", fake.writes());
+}
+
+#[tokio::test]
+async fn an_approve_comment_before_approvals_since_gets_no_hint() {
+    let mut world = passing();
+    world.reviews = Vec::new();
+    world.comments = vec![person_comment(90, "Approve")];
+    let fake = fake_of(&world);
+    let evaluation = run_evaluate(&fake, &settings(&world, Some("2026-12-02T00:00:00Z"))).await;
+    assert_eq!(
+        evaluation.line["hints"],
+        serde_json::json!([]),
+        "{evaluation:?}"
+    );
+    assert!(fake.writes().is_empty(), "{:?}", fake.writes());
+
+    let fake = fake_of(&world);
+    let evaluation = run_evaluate(&fake, &settings(&world, Some(APPROVED_AT))).await;
+    assert_eq!(
+        evaluation.line["hints"],
+        serde_json::json!([90]),
+        "{evaluation:?}"
+    );
 }

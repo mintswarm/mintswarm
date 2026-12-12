@@ -38,11 +38,13 @@
 //! counted ([`FakeTracker::branch_reads`]).
 //!
 //! It also implements the sweep's [`Listing`]: each listing is recorded, and answered with the
-//! seeded issues that match its state, labels and creator, dated with the fake's current time.
+//! seeded issues that match its state, labels and creator, dated with the fake's current time,
+//! and lists the seeded open pull requests.
 //! An [`Issue`] carries no update time, so `since` leaves out only the issues the fake knows an
 //! update time for: those it filed, stamped with its current time, and those
 //! [`FakeTracker::set_updated`] dates; it keeps every other seeded issue. A test may make the following
-//! listings fail with [`FakeTracker::fail_listings`].
+//! listings fail with [`FakeTracker::fail_listings`], and the pull request listing alone with
+//! [`FakeTracker::fail_pull_listings`].
 //!
 //! It files and links issues as the keeper does a decomposition's children:
 //! [`Issues::create_sub_item`] files an issue under the next free number, authored by the filer
@@ -75,9 +77,11 @@ use mintswarm_domain::tracker::{ArtifactReads, AssignmentReason, Assignments};
 use mintswarm_domain::tracker::{CommentReads, ReviewApprovals, ThreadWrites};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
-    AssignedEvent, IssueList, IssueQuery, IssueState, Token, is_commit_id, releasable,
+    AssignedEvent, IssueList, IssueQuery, IssueState, PullState, PullSummary, Token, is_commit_id,
+    releasable,
 };
 
+use crate::keeper::land::MergeTokens;
 use crate::state_sync::sweep::Listing;
 use crate::tracker::github::comment_key;
 use crate::tracker::{ReadFailure, ReadFailureKind};
@@ -295,12 +299,14 @@ pub enum FakeTrackerError {
 }
 
 impl ReadFailure for FakeTrackerError {
-    /// [`FakeTrackerError::NoSuchIssue`] and [`FakeTrackerError::NoSuchArtifact`] are `NotFound`,
-    /// as GitHub's 404 is, [`FakeTrackerError::RateLimited`] is `RateLimited` with its wait, and
+    /// [`FakeTrackerError::NoSuchIssue`], [`FakeTrackerError::NoSuchPull`] and
+    /// [`FakeTrackerError::NoSuchArtifact`] are `NotFound`, as GitHub's 404 is, [`FakeTrackerError::RateLimited`] is `RateLimited` with its wait, and
     /// anything else, [`FakeTrackerError::ArtifactReadFailed`] included, is `Other`.
     fn read_failure(&self) -> ReadFailureKind {
         match self {
-            Self::NoSuchIssue { .. } | Self::NoSuchArtifact { .. } => ReadFailureKind::NotFound,
+            Self::NoSuchIssue { .. } | Self::NoSuchPull { .. } | Self::NoSuchArtifact { .. } => {
+                ReadFailureKind::NotFound
+            }
             Self::RateLimited { wait, .. } => ReadFailureKind::RateLimited { retry_after: *wait },
             _ => ReadFailureKind::Other,
         }
@@ -384,6 +390,7 @@ struct State {
     listings: Vec<IssueQuery>,
     /// Whether listings fail.
     fail_listings: bool,
+    fail_pull_listings: bool,
     /// The login the issues the fake files are authored by; the bot when unset.
     filer: Option<Login>,
     /// The repository a dependency names, in `owner/name` form.
@@ -666,6 +673,7 @@ impl FakeTracker {
                 dependency_reads: 0,
                 listings: Vec::new(),
                 fail_listings: false,
+                fail_pull_listings: false,
                 filer: None,
                 repository: FAKE_REPOSITORY.to_owned(),
                 filing_writes: 0,
@@ -1063,6 +1071,12 @@ impl FakeTracker {
         self.state().fail_listings = true;
     }
 
+    /// Makes every following pull request listing fail with [`FakeTrackerError::ListingFailed`],
+    /// and only those.
+    pub fn fail_pull_listings(&self) {
+        self.state().fail_pull_listings = true;
+    }
+
     /// The tracker filing issues authored by `login`, as the keeper's bot files them.
     #[must_use]
     pub fn with_filer(self, login: Login) -> Self {
@@ -1185,6 +1199,32 @@ impl Listing for FakeTracker {
             issues,
             date: state.now.clone(),
         })
+    }
+
+    /// The seeded pull requests whose state is `open`, by number, each with its creation time
+    /// as its update time.
+    async fn list_open_pulls(&self) -> Result<Vec<PullSummary>, Self::Error> {
+        let state = self.state();
+        if state.fail_listings || state.fail_pull_listings {
+            return Err(FakeTrackerError::ListingFailed);
+        }
+        let mut pulls: Vec<PullSummary> = state
+            .pulls
+            .values()
+            .filter(|pull| pull.state.eq_ignore_ascii_case("open"))
+            .map(|pull| PullSummary {
+                number: pull.number.clone(),
+                head: pull.branch.clone(),
+                head_sha: pull.head.0.clone(),
+                state: PullState::Open,
+                draft: pull.draft,
+                merged_at: None,
+                closed_at: None,
+                updated_at: pull.created_at.clone(),
+            })
+            .collect();
+        pulls.sort_by_key(|pull| pull.number.0);
+        Ok(pulls)
     }
 }
 
@@ -1900,6 +1940,14 @@ impl ReviewApprovals for FakeTracker {
             .writes
             .push(FakeWrite::ApproveReview { pr, sha, body });
         Ok(review)
+    }
+}
+
+/// The fake as its own merge token source: the one fixed token, as
+/// [`HeldToken`](crate::keeper::land::HeldToken) gives it.
+impl MergeTokens<FakeTracker> for FakeTracker {
+    async fn merge_token(&self) -> Result<Token, FakeTrackerError> {
+        Ok(Token::new("ghs_fake_merge".to_owned(), u64::MAX))
     }
 }
 

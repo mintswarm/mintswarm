@@ -79,6 +79,7 @@ fn settings(status: StatusMode) -> Settings {
                 .collect(),
         },
         actions: ActionTable::default(),
+        commands_since: None,
     }
 }
 

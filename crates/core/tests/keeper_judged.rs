@@ -51,7 +51,7 @@ const ADDRESS_1: &str = "---\nstatus: complete\nartefact: address\nquestions: []
 
 /// Each check name of the retired `test_landing` and `test_rename`, as the base selftest printed
 /// it, with the test here that holds the case now.
-const RETIRED_CASES: [(&str, &str); 66] = [
+const RETIRED_CASES: [(&str, &str); 65] = [
     (
         "landing clean record passes",
         "a_passing_pr_is_resolved_approved_steered_and_merged_in_order",
@@ -246,10 +246,6 @@ const RETIRED_CASES: [(&str, &str); 66] = [
     ),
     (
         "landing a change to .mintswarm/dogfood/github/assign-approvers.py refuses",
-        "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
-    ),
-    (
-        "landing a change to .mintswarm/dogfood/github/watch-plan-approvals.py refuses",
         "a_protected_change_is_refused_with_a_clean_floor_and_no_triggers",
     ),
     (
@@ -962,7 +958,7 @@ async fn every_refusal_is_listed_at_once() {
 #[tokio::test]
 async fn a_protected_change_is_refused_with_a_clean_floor_and_no_triggers() {
     let globs = policy().protected_paths;
-    assert_eq!(globs.len(), 44, "{globs:?}");
+    assert_eq!(globs.len(), 43, "{globs:?}");
     for glob in globs {
         let path = glob.replace("**", "x.txt");
         let spec = Spec {
@@ -1144,7 +1140,7 @@ async fn a_head_that_moves_after_the_writes_leaves_the_approval_reported() {
 fn every_retired_case_has_its_test() {
     let source = include_str!("keeper_judged.rs");
     let names: BTreeSet<&str> = RETIRED_CASES.iter().map(|(name, _)| *name).collect();
-    assert_eq!(names.len(), 66, "the retired cases are 66 distinct names");
+    assert_eq!(names.len(), 65, "the retired cases are 65 distinct names");
     for (case, test) in RETIRED_CASES {
         assert!(
             source.contains(&format!("fn {test}(")),

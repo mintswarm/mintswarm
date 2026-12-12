@@ -5,11 +5,10 @@
 
 It checks, with no network and no credential:
 
-- `preconditions.py` (loaded by path from this directory): every case of the plan, approval and
+- `preconditions.py` (loaded by path from this directory): every case of the plan and
   decomposition checks, its retired `landing` subcommand refused as usage, each refusal by its `refused:` code alone, never its wording,
   with the `related-stop` refusal of a plan or a decomposition whose related list holds a
-  `duplicate` or `contradicts` row, with or without its question; and `maintainer.py`'s output
-  form;
+  `duplicate` or `contradicts` row, with or without its question;
 - the protected-path parity: every entry of the retired `PROTECTED` list, as written, upper-cased,
   under a prefix and as the old side of a rename, refused `protected-path` by `preconditions.py
   plan` with the globs of `pipeline.landing.protected_paths` in the live `.mintswarm/config.yaml`,
@@ -41,8 +40,13 @@ It checks, with no network and no credential:
   any fetch or tracker call;
 - the facts the skills record, through the real `msw_fact` and a stubbed `msw_tool` that logs
   each `tool fact` call as a JSON line and can be made to fail its Nth call: `package-request.sh`,
-  `pr-ready.sh`, `record-approval.sh` (with the watcher's exit 3 and 1 through the real
-  `preconditions.py`), `land.sh` and `judged-land.sh` (with a stubbed `mintswarm-server tool land`
+  `pr-ready.sh`, `record-approval.sh` (on keeper approval and rejection records, with and without
+  an answer marker, the rules crate's approval-record fixture among them, and its `not-a-record`
+  refusal of any other comment), `land.sh` (on a PR the keeper merged, with its merge-ready
+  record at the head, through the real `msw_merged_facts` and `finish.sh`; its `pr-not-merged`
+  refusals; its head-branch check, deleted, kept, unknown, gone on a 422 and a failed deletion; its
+  `--glossary` mode acting on `tool land`'s `head_branch:` line; and its failure on a glossary
+  head without `--glossary`), `judged-land.sh` (with a stubbed `mintswarm-server tool land`
   that merges or refuses, with `--judged` printing the keeper's approval lines first, a fact call
   failing, through the real `msw_land` and `finish.sh`, the
   job's address and review artefact numbers passed to it) and
@@ -272,7 +276,6 @@ OLD_PROTECTED = (
     ".mintswarm/dogfood/github/common.sh",
     ".mintswarm/dogfood/github/key-store.sh",
     ".mintswarm/dogfood/github/assign-approvers.py",
-    ".mintswarm/dogfood/github/watch-plan-approvals.py",
     ".mintswarm/dogfood/github/ancestor-decisions.py",
     ".mintswarm/dogfood/github/reclassify.py",
     ".github/CODEOWNERS",
@@ -549,78 +552,6 @@ def test_protected_parity(tmp: Path):
                 expect(f"protected parity {path} refuses", argv, "protected-path")
 
 
-def test_approval(tmp: Path):
-    sha, pkg = "d" * 64, "https://example.invalid/pkg"
-
-    def watch(name, lines, refusal=None, exit_="0", digest=sha):
-        argv = ["approval", "--issue", "7", "--hand-set"]
-        argv += ["--sha", digest, "--watch", write(tmp, "watch.txt", "\n".join(lines) + "\n"), "--watch-exit", exit_]
-        expect(f"approval {name}", argv, refusal)
-
-    watch("hand-set line passes", [f"hand-set #7 by owner package {pkg} sha256 {sha}"])
-    watch("no line refuses", [], "no-approval-line")
-    watch("an approve line is not a hand-set line", [f"approve #7 comment 42 by owner package {pkg} sha256 {sha}"],
-          "no-approval-line")  # fmt: skip
-    watch("another issue refuses", [f"hand-set #8 by owner package {pkg} sha256 {sha}"], "no-approval-line")
-    watch("another digest refuses", [f"hand-set #7 by owner package {pkg} sha256 {'e' * 64}"], "digest-mismatch")
-    line = [f"hand-set #7 by owner package {pkg} sha256 {sha}"]
-    watch("--watch-exit 0 passes", line)
-    watch("--watch-exit 1 refuses", line, "watcher-failed", exit_="1")
-    watch("--watch-exit 2 refuses", line, "watcher-failed", exit_="2")
-    watch("--watch-exit 3 passes: the lines stand, a fact was not recorded", line, exit_="3")
-    watch("a failed watcher refuses", [], "watcher-failed", exit_="1")
-    code, out, _ = run(
-        ["approval", "--issue", "7", "--hand-set", "--sha", sha, "--watch",
-         write(tmp, "w.txt", f"hand-set #7 by owner package {pkg} sha256 {sha}\n"), "--watch-exit", "0"]
-    )  # fmt: skip
-    check("approval prints the login and the package", code == 0 and out == f"owner\n{pkg}\n", repr(out))
-    expect("approval the watcher --comment form is gone",
-           ["approval", "--issue", "7", "--comment", "42", "--sha", sha, "--watch", write(tmp, "w.txt", ""),
-            "--watch-exit", "0"], "usage")  # fmt: skip
-
-    def comment(
-        name, refusal=None, login="Owner", kind="User", created="2026-12-02T10:00:00Z", edited=None, body="approve",
-        of="decomposition",
-    ):  # fmt: skip
-        data = {
-            "user": {"login": login, "type": kind},
-            "created_at": created,
-            "updated_at": edited or created,
-            "body": body,
-        }
-        package = {"created_at": "2026-12-01T10:00:00Z", "html_url": pkg}
-        package["body"] = f"x\n{of.capitalize()} sha256: {sha}\n"
-        argv = ["approval", "--kind", of, "--comment-json", write(tmp, "c.json", data)]
-        argv += ["--package-json", write(tmp, "p.json", package), "--owner", "owner", "--permission", "admin"]
-        code, out, refused = run(argv)
-        if refusal is None:
-            check(f"approval --kind {of} {name}", code == 0 and out == f"{login}\n{pkg}\n{sha}\n", f"{code} {refused}")
-        else:
-            check(f"approval --kind {of} {name}", code == 1 and refused == refusal, f"exit {code}, refused {refused}")
-
-    comment("approve by the owner passes")
-    comment("/approve-plan refuses", "not-approve", body="/approve-plan")
-    comment("approve by the owner passes", of="plan")
-    comment("Approve in any case passes", body="Approve\nlooks good", of="plan")
-    comment("/approve-plan passes", body="/approve-plan", of="plan")
-    comment("another first line refuses", "not-approve", body="changes\napprove", of="plan")
-    comment("an edited comment refuses", "comment-edited", edited="2026-12-02T11:00:00Z", of="plan")
-    comment("a comment before the package refuses", "comment-before-package", created="2026-11-30T10:00:00Z", of="plan")
-    comment("another author refuses", "approver-not-owner", login="someone", of="plan")
-    comment("/approve-plan refuses for a design", "not-approve", body="/approve-plan", of="design")
-    comment("another author refuses", "approver-not-owner", login="someone")
-    comment("a bot refuses", "approver-bot", login="owner[bot]", kind="Bot")
-    comment("an edited comment refuses", "comment-edited", edited="2026-12-02T11:00:00Z")
-    comment("a comment before the package refuses", "comment-before-package", created="2026-11-30T10:00:00Z")
-    comment("another first line refuses", "not-approve", body="changes\napprove")
-    data = {"user": {"login": "owner", "type": "User"}, "created_at": "2026-12-02T10:00:00Z", "body": "approve"}
-    data["updated_at"] = data["created_at"]
-    package = {"created_at": "2026-12-01T10:00:00Z", "html_url": pkg, "body": f"x\nDecomposition sha256: {sha}\n"}
-    argv = ["approval", "--kind", "decomposition", "--comment-json", write(tmp, "c.json", data)]
-    argv += ["--package-json", write(tmp, "p.json", package), "--owner", "owner", "--permission", "read"]
-    expect("approval --kind read permission refuses", argv, "approver-no-write")
-
-
 FAKE_SHOW = r"""#!/usr/bin/env bash
 # tool frontmatter show PATH: the document's frontmatter, written as one JSON object, refused (exit 2)
 # when it is not one, when a complete assessment or landing has no envelope, when the envelope's band is
@@ -746,20 +677,6 @@ def test_band(tmp: Path):
         check(
             f"band {name}", done.returncode == 0 and done.stdout == want + "\n", f"{done.stdout!r} {done.stderr[-300:]}"
         )
-
-
-def test_maintainer(tmp: Path):
-    path = write(tmp, "decision.json", {"tool": "t", "judged_decision": "human", "decision": "human"})
-    done = subprocess.run(
-        [sys.executable, "-I", str(SKILLS / "msw-record-approval" / "maintainer.py"), path, "approved", "owner",
-         "2026-12-02T10:00:00Z", "https://example.invalid/r"], capture_output=True, text=True
-    )  # fmt: skip
-    data = json.loads(Path(path).read_text())
-    expected = {"ruling": "approved", "approver": "owner", "time": "2026-12-02T10:00:00Z", "agrees": False}
-    expected["record"] = "https://example.invalid/r"
-    ok = done.returncode == 0 and list(data)[-1] == "maintainer" and data["maintainer"] == expected
-    check("maintainer.py appends the maintainer object last", ok, done.stderr)
-    check("maintainer.py writes the disk form", Path(path).read_text() == json.dumps(data, indent=2) + "\n")
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -1028,6 +945,24 @@ STUBS = r"""
 msw_setup() { MSW_WORK_BRANCH=feat/1-x MSW_REPO=example/repo; export MSW_WORK_BRANCH MSW_REPO; }
 msw_fetch() { msw_setup; }
 msw_stub_log() { printf '%s\n' "$*" >>"$MSW_STUB/log"; }
+# No waiting: land.sh's head-branch reads run back to back.
+sleep() { :; }
+# msw_stub_ref read|delete: the next answer of $MSW_STUB/refs, one a line, consumed in order (404
+# when none is left): `sha` prints a head, `ok` nothing, and a status fails as gh does, naming it.
+msw_stub_ref() {
+    local answer
+    answer="$(sed -n 1p "$MSW_STUB/refs" 2>/dev/null)" || answer=""
+    sed -i.bak 1d "$MSW_STUB/refs" 2>/dev/null || true
+    answer="${answer:-404}"
+    msw_stub_log "ref $1 $answer"
+    case "$answer" in
+    sha) printf '%040d\n' 5 ;;
+    ok) ;;
+    404) echo "gh: Not Found (HTTP 404)" >&2; return 1 ;;
+    422) echo "gh: Reference does not exist (HTTP 422)" >&2; return 1 ;;
+    *) echo "gh: Server Error (HTTP $answer)" >&2; return 1 ;;
+    esac
+}
 # The publish helpers: publish ISSUE RECORD logs the record's file name, publish-kind ISSUE KIND
 # FILE the kind and the file name; each prints a binding line, the kind named by the record, the
 # stub digest $MSW_STUB_SHA and artefact number 9, whose URL is the artefact's.
@@ -1065,10 +1000,12 @@ msw_as_keeper() {
     "$@"
 }
 # msw_server ARGS: `mintswarm-server ARGS`, logged and echoed. `assign` prints the owner's login
-# and `release` nothing, neither printing merge lines. For `tool land`, $MSW_STUB_LAND 0
+# and `release` nothing, neither printing merge lines; `approvals commands KIND` prints a stand-in
+# Commands section. For `tool land`, $MSW_STUB_LAND 0
 # (the default) merges, printing the merge lines with `closes: #1`, and anything else refuses with
 # that exit code. With `--judged`, the keeper's approval lines come first, also before a refusal
-# when $MSW_STUB_APPROVED is set.
+# when $MSW_STUB_APPROVED is set; with `--glossary`, the merge lines end with `head_branch:
+# $MSW_STUB_HEAD_BRANCH` (deleted when unset).
 msw_server() {
     msw_stub_log "server $*"
     case "${1:-}" in
@@ -1077,6 +1014,10 @@ msw_server() {
         return
         ;;
     release) return ;;
+    approvals)
+        printf '<details><summary>Commands</summary>\n\n%s commands\n\n</details>\n' "$3"
+        return
+        ;;
     esac
     echo "server $*"
     case " $* " in
@@ -1090,6 +1031,9 @@ msw_server() {
     [ "${MSW_STUB_LAND:-0}" = 0 ] || { echo "mintswarm-server tool land: refused: stub" >&2; return "$MSW_STUB_LAND"; }
     printf 'merged #5 at %s\nmerge_commit_sha: %s\nmerged_by: keeper[bot]\nmerged_at: 2026-12-03T14:00:00Z\ncloses: #1\n' \
         "$(printf '%040d' 5)" "$(printf '%040d' 6)"
+    case " $* " in
+    *" --glossary "*) printf 'head_branch: %s\n' "${MSW_STUB_HEAD_BRANCH:-deleted}" ;;
+    esac
 }
 # msw_stub_save [--text] --round N INPUT OUTPUT: tool save-output. With --text, INPUT without its
 # fence lines; a transcript (first byte `{`) as a fixed document; anything else refused, as the
@@ -1143,9 +1087,6 @@ msw_stub_tickets() {
 # line naming artefact 1N, failing the step after it with exit 2 when $MSW_STUB_ADDRESS_FAIL is set,
 # or failing before it with no binding line when $MSW_STUB_ADDRESS_EARLY is set;
 # new-packages ARGS...: nothing;
-# approval-record ARGS...: logs `approval-record ARGS`, its package file's first line and whether
-# MSW_TOKEN was set, then prints the fixture record the plane's test pins, or, with
-# $MSW_STUB_BINDING set, names a changed artefact on stderr and exits 1;
 # fact [--worktree DIR] ARGS...: one JSON line in $MSW_STUB/facts.jsonl, ARGS with DIR beside them;
 # the call numbered $MSW_STUB_FACT_FAIL exits 2; with $MSW_STUB_REAL, request and decision run on
 # that binary too.
@@ -1159,7 +1100,7 @@ msw_tool() {
     # as the binary: a worker tool needs --worktree right after its name, a path-only tool refuses
     # it; then it goes, but for fact, which keeps its own for the fact log to check
     case "${1:-}" in
-    save-output | artefact | artefact-name | size | frontmatter | check | prefetch | screen | approval-record)
+    save-output | artefact | artefact-name | size | frontmatter | check | prefetch | screen)
         [ "${2:-}" != --worktree ] || msw_fail "path-only tool $1 given --worktree: $*"
         ;;
     fact | corpus | related | tracker) ;;
@@ -1188,21 +1129,6 @@ msw_tool() {
         return
     fi
     if [ "${1:-}" = new-packages ]; then return; fi
-    if [ "${1:-}" = approval-record ]; then
-        local arg previous=""
-        msw_stub_log "approval-record ${*:2}"
-        for arg in "$@"; do
-            [ "$previous" != --package ] || msw_stub_log "package $(head -1 "$arg")"
-            previous="$arg"
-        done
-        msw_stub_log "token ${MSW_TOKEN:+set}"
-        if [ -n "${MSW_STUB_BINDING:-}" ]; then
-            echo "plan artefact 2 does not have the listed sha256" >&2
-            return 1
-        fi
-        cat "$STUB_RECORD"
-        return
-    fi
     if [ "${1:-}" = frontmatter ] && [ "${2:-}" = render ]; then
         if [ -n "${MSW_STUB_REAL:-}" ]; then
             "$MSW_STUB_REAL" tool "$@"
@@ -1259,8 +1185,14 @@ msw_gh() {
         *) msw_fail "unstubbed msw_gh $*" ;;
         esac
         ;;
+    *"state,mergedAt,headRefOid"*)
+        if [ -f "$MSW_STUB/pr-state" ]; then cat "$MSW_STUB/pr-state"; else printf 'MERGED 2026-12-03T14:00:00Z %040d\n' 5; fi
+        ;;
+    *closingIssuesReferences*) if [ -f "$MSW_STUB/closes" ]; then cat "$MSW_STUB/closes"; else echo 1; fi ;;
+    *"--method DELETE "*"/git/refs/heads/"*) msw_stub_ref delete ;;
+    *"/git/ref/heads/"*) msw_stub_ref read ;;
     *headRefOid*) if [ -f "$MSW_STUB/head" ]; then cat "$MSW_STUB/head"; else printf '%040d\n' 5; fi ;;
-    *headRefName*) echo mintswarm/1-x ;;
+    *headRefName*) if [ -f "$MSW_STUB/head-branch" ]; then cat "$MSW_STUB/head-branch"; else echo mintswarm/1-x; fi ;;
     *reviewDecision*) echo "APPROVED CLEAN draft=false" ;;
     *"--json reviews"*) echo 2026-12-03T12:00:00Z ;;
     "pr list"*) echo 5 ;;
@@ -1286,6 +1218,7 @@ msw_gh() {
         echo https://example.invalid/shadow
         ;;
     *"issues/comments/"*" --jq .body"*) echo "Shadow record. [Plan approval decision](https://example.invalid/d1)" ;;
+    *"issues/comments/"*" --jq .created_at"*) echo 2026-12-08T09:59:00Z ;;
     *issues/comments/*) cat "$MSW_STUB/comment.json" ;;
     *) msw_fail "unstubbed msw_gh $*" ;;
     esac
@@ -1303,18 +1236,8 @@ STUBS += f"STUB_RECORD='{RECORD}'\n"
 FAKE_GITHUB = {
     "assign-approvers.py": "import sys\n\n\ndef bee_login():\n    return 'bee'\n\n\n"
     "if __name__ == '__main__':\n    print('owner' if sys.argv[1] == 'assign' else 'released')\n",
-    "watch-plan-approvals.py": "import sys\n\n\ndef keeper_login():\n    return 'keeper'\n\n\n"
-    "if __name__ == '__main__':\n"
-    "    import os\n\n"
-    "    if '--commands' in sys.argv:\n"
-    "        print('## Commands')\n"
-    "        sys.exit(0)\n"
-    "    if os.environ.get('MSW_STUB_WATCH'):\n"
-    "        print(os.environ['MSW_STUB_WATCH_LINE'])\n"
-    "        sys.exit(int(os.environ['MSW_STUB_WATCH']))\n"
-    "    sys.exit('WATCHER-RAN')\n",
     "request-review.py": "import sys\n\nprint('review requested', *sys.argv[1:])\n",
-    "ancestor-decisions.py": "BEE_CUTOVER = '2026-01-01T00:00:00Z'\n",
+    "ancestor-decisions.py": "BEE_CUTOVER = '2026-01-01T00:00:00Z'\n\n\ndef keeper_login():\n    return 'keeper'\n",
     # `msw-state.py short-title read ANALYSIS` in its documented form: `short title: NAME` from the
     # frontmatter's `short_title: NAME` line and exit 0, or exit 1 when the frontmatter has none.
     "msw-state.py": "import sys\n\n"
@@ -1605,94 +1528,90 @@ def test_parent_artefacts(tmp: Path):
           f"exit {done.returncode}, {done.stdout.strip()[:200]}, {done.stderr.strip()[:300]}")  # fmt: skip
 
 
+def keeper_record(stub: Path, body: str, login: str = "keeper", issue: int = 1) -> str:
+    """The record comment the stubbed tracker answers: BODY by LOGIN on ISSUE, comment 80; its URL."""
+    url = f"https://example.invalid/issues/{issue}#issuecomment-80"
+    data = {"user": {"login": login, "type": "Bot"}, "body": body, "html_url": url}
+    data |= {"issue_url": f"https://api.example.invalid/repos/example/repo/issues/{issue}"}
+    data |= {"created_at": "2026-12-08T10:00:05Z", "updated_at": "2026-12-08T10:00:05Z"}
+    write(stub, "comment.json", data)
+    return url
+
+
+def decision_body(kind: str, ruling: str, answer, approver: str = "owner") -> str:
+    """A keeper decision record as the plane renders it, with an answer marker when ANSWER is set."""
+    marker = f"<!-- mintswarm: {kind} {ruling} -->\n<!-- mintswarm: steer -->\n"
+    marker += f"<!-- mintswarm: answer {answer} -->\n" if answer else ""
+    body = f"{marker}\n**{kind.capitalize()} {ruling}** by `{approver}` at `2026-12-08T10:00:00Z`.\n\n"
+    return body + f"- Package: https://example.invalid/p\n- {kind.capitalize()} sha256: {'c' * 64}\n\nNote: none.\n"
+
+
+def decision_fact(kind: str, stage: str, url: str, package: str, at: str, actor: str, verdict: str) -> list:
+    want = ["decision", "--repo", "example/repo", "--issue", "1", "--kind", f"{kind}_approval", "--stage", stage]
+    want += ["--url", url, "--request-url", package, "--time", at]
+    return want + ["--actor-kind", "human", "--actor", actor, "--verdict", verdict]
+
+
 def test_record_approval(tmp: Path):
-    repo, job, stub = stubbed(tmp)
+    """record-approval.sh records the facts of a keeper record and posts nothing."""
+    repo, _, stub = stubbed(tmp)
     script = repo / ".claude" / "skills" / "msw-record-approval" / "record-approval.sh"
-    plan = job / "outputs" / "plan.md"
-    plan.write_text("# Plan: x\n")
-    sha = hashlib.sha256(plan.read_bytes()).hexdigest()
-    url = "https://example.invalid/issues/1#issuecomment-42"
-    package = {"user": {"login": "bee"}, "created_at": "2026-12-01T10:00:00Z", "html_url": "https://example.invalid/p"}
-    package["body"] = f"<!-- mintswarm: plan approval package -->\nPlan sha256: {sha}\n\n## Approval package: plan\n"
-    write(stub, "comments.json", [[{"user": {"login": "owner"}, "body": "approve"}, package]])
-    for name, body, refusal in (
-        ("records a bare Approve", "Approve", None),
-        ("records /approve-plan", "/approve-plan", None),
-        ("refuses another first line", "changes", "not-approve"),
-    ):
-        data = {"user": {"login": "owner", "type": "User"}, "body": body, "created_at": "2026-12-02T10:00:00Z"}
-        data["updated_at"] = data["created_at"]
-        write(stub, "comment.json", data)
-        done, log = stub_run(f'bash "{script}" 1 x "{url}" likely-safe plan', stub, tmp)
-        clean = "WATCHER-RAN" not in done.stdout + done.stderr
-        if refusal is None:
-            given = "approval-record --repo example/repo --issue 1 --package "
-            ok = done.returncode == 0 and clean and given in log and "--package-url https://example.invalid/p" in log
-            ok = ok and "--ruling approved --approver owner --time 2026-12-02T10:00:00Z --answer 42" in log
-            ok = ok and "package <!-- mintswarm: plan approval package -->\n" in log and "token set\n" in log
-            given = "--answer 42\n" if body == "/approve-plan" else "--answer 42 --command "
-            ok = ok and given in log and ("--note" not in log if body == "/approve-plan" else True)
-            ok = ok and "record\n" + RECORD.read_text() in log
-            ok = ok and log.endswith("state 1 plan approved\nstate 1 implementing\n")
-            ok = ok and "server release --repo example/repo 1 plan\n" in log
-            calls = facts(stub)
-            if body == "/approve-plan":
-                ok = ok and calls == []
-            else:
-                want = [
-                    "decision",
-                    "--repo",
-                    "example/repo",
-                    "--issue",
-                    "1",
-                    "--kind",
-                    "plan_approval",
-                    "--stage",
-                    "plan",
-                ]
-                want += ["--url", url, "--request-url", "https://example.invalid/p", "--time", "2026-12-02T10:00:00Z"]
-                want += ["--actor-kind", "human", "--actor", "owner", "--verdict", "approved"]
-                ok = ok and calls == [want]
-        else:
-            ok = done.returncode == 1 and refused(done) == refusal and clean and "record" not in log
-        check(f"record-approval plan comment {name}", ok,
+    command = "https://example.invalid/issues/1#issuecomment-71"
+    fixture = "https://github.com/o/r/issues/7#issuecomment-70"
+    for name, body, want, states in (
+        ("the fixture plan approval records the command's decision and sets implementing",
+         RECORD.read_text(),
+         decision_fact("plan", "plan", command, fixture, "2026-12-08T09:59:00Z", "maintainer", "approved"),
+         ["pipeline-state 1 Implementing", "state 1 implementing"]),
+        ("a plan approval with no answer (a label) records the record's own URL and time",
+         decision_body("plan", "approved", None),
+         decision_fact("plan", "plan", "https://example.invalid/issues/1#issuecomment-80", "https://example.invalid/p",
+                       "2026-12-08T10:00:05Z", "owner", "approved"),
+         ["pipeline-state 1 Implementing", "state 1 implementing"]),
+        ("a plan rejection records the rejected decision and sets no state",
+         decision_body("plan", "rejected", 72),
+         decision_fact("plan", "plan", "https://example.invalid/issues/1#issuecomment-72", "https://example.invalid/p",
+                       "2026-12-08T09:59:00Z", "owner", "rejected"),
+         []),
+        ("a design approval records the design decision and sets no state",
+         decision_body("design", "approved", 73),
+         decision_fact("design", "design", "https://example.invalid/issues/1#issuecomment-73",
+                       "https://example.invalid/p", "2026-12-08T09:59:00Z", "owner", "approved"),
+         []),
+    ):  # fmt: skip
+        url = keeper_record(stub, body)
+        done, log = stub_run(f'bash "{script}" 1 x "{url}"', stub, tmp)
+        calls = facts(stub)
+        ok = done.returncode == 0 and calls == [want] and log.splitlines() == states
+        check(f"record-approval: {name}", ok,
+              f"exit {done.returncode}, calls {calls}, log {log[-300:]!r}, {done.stderr.strip()[:300]}")  # fmt: skip
+    for name, body, login, issue in (
+        ("a comment by the bee", decision_body("plan", "approved", 71), "bee", 1),
+        ("a keeper record on another issue", decision_body("plan", "approved", 71), "keeper", 2),
+        ("a keeper comment with no decision marker", "<!-- mintswarm: merge ready -->\n\nHead: `x`\n", "keeper", 1),
+        ("a decision marker without the steer line",
+         decision_body("plan", "approved", 71).replace("<!-- mintswarm: steer -->\n", ""), "keeper", 1),
+        ("a marker whose ruling line disagrees",
+         decision_body("plan", "approved", 71).replace("**Plan approved**", "**Plan rejected**"), "keeper", 1),
+    ):  # fmt: skip
+        url = keeper_record(stub, body, login, issue)
+        done, log = stub_run(f'bash "{script}" 1 x "{url}"', stub, tmp)
+        ok = done.returncode == 1 and refused(done) == "not-a-record" and facts(stub) == [] and log == ""
+        check(f"record-approval refuses not-a-record for {name}", ok,
               f"exit {done.returncode}, refused {refused(done)}, log {log[-200:]!r}, {done.stderr.strip()[:200]}")  # fmt: skip
-    data = {"user": {"login": "owner", "type": "User"}, "body": "approve", "created_at": "2026-12-02T10:00:00Z"}
-    data["updated_at"] = data["created_at"]
-    write(stub, "comment.json", data)
-    done, log = stub_run(f'bash "{script}" 1 x "{url}" likely-safe plan', stub, tmp, MSW_STUB_BINDING="1")
-    ok = done.returncode == 1 and refused(done) == "binding-mismatch" and "approval-record " in log
-    ok = ok and "\nrecord\n" not in log and "state " not in log and facts(stub) == []
-    check("record-approval refuses binding-mismatch when the tool finds a listed artefact changed, posting nothing", ok,
-          f"exit {done.returncode}, refused {refused(done)}, log {log[-300:]!r}, {done.stderr.strip()[:200]}")  # fmt: skip
-    done, log = stub_run(f'bash "{script}" 1 x "{url}" likely-safe plan', stub, tmp, MSW_STUB_MINT_FAIL="1")
-    ok = done.returncode == 2 and refused(done) is None and "approval-record " not in log
-    ok = ok and "\nrecord\n" not in log and "state " not in log and facts(stub) == []
-    check("record-approval fails with exit 2 and no refusal code when the token mint fails with 1", ok,
-          f"exit {done.returncode}, refused {refused(done)}, log {log[-300:]!r}, {done.stderr.strip()[:200]}")  # fmt: skip
-
-
-def test_record_approval_shadow(tmp: Path):
-    """A plan approval publishes the decision record again and links that round from the shadow record."""
-    repo, job, stub = stubbed(tmp)
-    script = repo / ".claude" / "skills" / "msw-record-approval" / "record-approval.sh"
-    plan = job / "outputs" / "plan.md"
-    plan.write_text("# Plan: x\n")
-    write(job / "outputs", "decision.json", {"tool": "t", "judged_decision": "human", "decision": "human"})
-    sha = hashlib.sha256(plan.read_bytes()).hexdigest()
-    url = "https://example.invalid/issues/1#issuecomment-42"
-    package = {"user": {"login": "bee"}, "created_at": "2026-12-01T10:00:00Z", "html_url": "https://example.invalid/p"}
-    package["body"] = f"<!-- mintswarm: plan approval package -->\nPlan sha256: {sha}\n\n## Approval package: plan\n"
-    write(stub, "comments.json", [[package]])
-    data = {"user": {"login": "owner", "type": "User"}, "body": "Approve", "created_at": "2026-12-02T10:00:00Z"}
-    data["updated_at"] = data["created_at"]
-    write(stub, "comment.json", data)
-    (stub / "shadow-id").write_text("77\n")
-    done, log = stub_run(f'bash "{script}" 1 x "{url}" likely-safe plan', stub, tmp)
-    ok = done.returncode == 0 and "publish-kind 1 decision decision.json" in log
-    ok = ok and "patch\n" in log and "Decision with the maintainer's ruling: https://example.invalid/artefact/1" in log
-    check("record-approval links the decision round with the maintainer's ruling from the shadow record", ok,
-          f"exit {done.returncode}, log {log[-400:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    for kind in ("plan", "decomposition"):
+        body = decision_body(kind, "approved", None, "keeper").replace(
+            "at `2026-12-08T10:00:00Z`.", "at `2026-12-08T10:00:00Z` under the maintainer's standing judged-80 policy."
+        )
+        url = keeper_record(stub, body)
+        done, log = stub_run(f'bash "{script}" 1 x "{url}"', stub, tmp)
+        ok = done.returncode == 0 and done.stdout.startswith("skipped: ") and facts(stub) == [] and log == ""
+        check(f"record-approval skips the judged-80 {kind} record a judged skill posted, recording nothing", ok,
+              f"exit {done.returncode}, {done.stdout.strip()[:200]!r}, log {log[-200:]!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+    done, log = stub_run(f'bash "{script}" 1 x likely-safe', stub, tmp)
+    check("record-approval fails with exit 2 on an argument that is no comment URL",
+          done.returncode == 2 and refused(done) is None and log == "" and facts(stub) == [],
+          f"exit {done.returncode}, {done.stderr.strip()[:200]}")  # fmt: skip
 
 
 def test_landing_pre_reads_the_record(tmp: Path):
@@ -1721,81 +1640,27 @@ def test_landing_pre_reads_the_record(tmp: Path):
 
 
 def test_record_approval_facts(tmp: Path):
-    repo, job, stub = stubbed(tmp)
+    """A decomposition approval records the decision and the decomposed root; a failing fact refuses
+    fact-not-recorded after the other calls ran."""
+    repo, _, stub = stubbed(tmp)
     script = repo / ".claude" / "skills" / "msw-record-approval" / "record-approval.sh"
-    plan = job / "outputs" / "plan.md"
-    plan.write_text("# Plan: x\n")
-    sha = hashlib.sha256(plan.read_bytes()).hexdigest()
-    line = f"hand-set #1 by owner package https://example.invalid/issues/1#issuecomment-40 sha256 {sha}"
-    for watch, refusal, posted in (("3", "fact-not-recorded", True), ("1", "watcher-failed", False)):
-        done, log = stub_run(f'bash "{script}" 1 x --hand-set likely-safe plan', stub, tmp,
-                             MSW_STUB_WATCH=watch, MSW_STUB_WATCH_LINE=line)  # fmt: skip
-        if posted:
-            ok = "record" in log and log.endswith("state 1 plan approved\nstate 1 implementing\n")
-            ok = ok and "--note Set by hand to plan approved on the tracker (assessed likely-safe)." in log
-            ok = ok and "--answer" not in log and "--command" not in log
-        else:
-            ok = log == ""
-        ok = ok and done.returncode == 1 and refused(done) == refusal and facts(stub) == []
-        check(f"record-approval --hand-set with the watcher's exit {watch} refuses {refusal}", ok,
-              f"exit {done.returncode}, refused {refused(done)}, log {log[-200:]!r}, {done.stderr.strip()[:300]}")  # fmt: skip
-    decomposition = job / "outputs" / "decomposition.md"
-    decomposition.write_text("# Decomposition: x\n")
-    sha = hashlib.sha256(decomposition.read_bytes()).hexdigest()
-    package = {"user": {"login": "bee"}, "created_at": "2026-12-01T10:00:00Z", "html_url": "https://example.invalid/d"}
-    package["body"] = f"<!-- mintswarm: decomposition approval package -->\nDecomposition sha256: {sha}\n"
-    write(stub, "comments.json", [[package]])
-    data = {"user": {"login": "owner", "type": "User"}, "body": "approve", "created_at": "2026-12-02T10:00:00Z"}
-    data["updated_at"] = data["created_at"]
-    write(stub, "comment.json", data)
-    url = "https://example.invalid/issues/1#issuecomment-43"
+    url = keeper_record(stub, decision_body("decomposition", "approved", 74))
     for fail, name in (("0", "records the decision and the decomposed root"), ("1", "a failing first call")):
-        done, log = stub_run(
-            f'bash "{script}" 1 x "{url}" likely-safe decomposition', stub, tmp, MSW_STUB_FACT_FAIL=fail
-        )
+        done, log = stub_run(f'bash "{script}" 1 x "{url}"', stub, tmp, MSW_STUB_FACT_FAIL=fail)
         calls = facts(stub)
-        ok = [c[0] for c in calls] == ["decision", "root"] and flag(calls[0], "--stage") == "decompose"
-        ok = (
-            ok
-            and flag(calls[0], "--kind") == "decomposition_approval"
-            and flag(calls[0], "--time") == data["created_at"]
-        )
+        want = decision_fact("decomposition", "decompose", "https://example.invalid/issues/1#issuecomment-74",
+                             "https://example.invalid/p", "2026-12-08T09:59:00Z", "owner", "approved")  # fmt: skip
+        ok = len(calls) == 2 and calls[0] == want and log == ""
         ok = ok and calls[1][1:] == ["--repo", "example/repo", "--base", git(repo, "rev-parse", "HEAD").strip(),
-                                     "--issue", "1", "--outcome", "decomposed", "--end", data["created_at"]]  # fmt: skip
-        ok = ok and "record" in log and json.loads((stub / "facts.jsonl").read_text().splitlines()[1])["token"]
-        ok = ok and "server release --repo example/repo 1 decomposition\n" in log
+                                     "--issue", "1", "--outcome", "decomposed", "--end", "2026-12-08T09:59:00Z"]  # fmt: skip
+        ok = ok and json.loads((stub / "facts.jsonl").read_text().splitlines()[1])["token"]
         if fail == "0":
             ok = ok and done.returncode == 0
         else:
-            ok = (
-                ok
-                and done.returncode == 1
-                and refused(done) == "fact-not-recorded"
-                and "fact not recorded" in done.stderr
-            )
+            ok = ok and done.returncode == 1 and refused(done) == "fact-not-recorded"
+            ok = ok and "fact not recorded" in done.stderr
         check(f"record-approval decomposition {name}", ok,
               f"exit {done.returncode}, calls {calls}, {done.stderr.strip()[:300]}")  # fmt: skip
-
-
-def test_record_approval_design(tmp: Path):
-    """A design approval releases the issue as the keeper, with the design reason."""
-    repo, job, stub = stubbed(tmp)
-    script = repo / ".claude" / "skills" / "msw-record-approval" / "record-approval.sh"
-    design = job / "outputs" / "design.md"
-    design.write_text("# Design: x\n")
-    sha = hashlib.sha256(design.read_bytes()).hexdigest()
-    package = {"user": {"login": "bee"}, "created_at": "2026-12-01T10:00:00Z", "html_url": "https://example.invalid/g"}
-    package["body"] = f"<!-- mintswarm: design approval package -->\nDesign sha256: {sha}\n"
-    write(stub, "comments.json", [[package]])
-    data = {"user": {"login": "owner", "type": "User"}, "body": "approve", "created_at": "2026-12-02T10:00:00Z"}
-    data["updated_at"] = data["created_at"]
-    write(stub, "comment.json", data)
-    url = "https://example.invalid/issues/1#issuecomment-45"
-    done, log = stub_run(f'bash "{script}" 1 x "{url}" likely-safe design', stub, tmp)
-    ok = done.returncode == 0 and "record" in log and "server release --repo example/repo 1 design\n" in log
-    ok = ok and "state 1 " not in log
-    check("record-approval design releases the issue as the keeper", ok,
-          f"exit {done.returncode}, log {log[-300:]!r}, {done.stderr.strip()[:300]}")  # fmt: skip
 
 
 def test_landing_post_verdict(tmp: Path):
@@ -1997,44 +1862,147 @@ def merge_facts(calls: list) -> bool:
     )
 
 
+MERGE_READY = "<!-- mintswarm: merge ready -->\n\nHead: `{head}`\n\n- Approved by `owner` ([review](https://example.invalid/review))\n"
+
+
+def merge_ready(stub: Path, login: str = "keeper", head: str = "0" * 39 + "5"):
+    """The PR's comments: the merge-ready record at HEAD by LOGIN."""
+    record = {
+        "user": {"login": login},
+        "body": MERGE_READY.format(head=head),
+        "html_url": "https://example.invalid/ready",
+    }
+    write(stub, "comments.json", [[record]])
+
+
 def test_land_facts(tmp: Path):
-    for case, name in (("0", "merged"), ("fact", "merged, a fact not recorded"), ("1", "not merged")):
+    for case, name in (("0", "merged"), ("fact", "merged, a fact not recorded"), ("open", "not closing its issue")):
         sub = tmp / f"land-{case}"
         sub.mkdir()
         repo, job, stub = stubbed(sub)
-        (job / "address-bindings").write_text(f"address {STUB_SHA} 11 https://example.invalid/a11\n")
-        (job / "review-bindings").write_text(f"review {STUB_SHA} 12 https://example.invalid/r12\n")
+        merge_ready(stub)
+        if case == "open":
+            (stub / "closes").write_text("")
         script = repo / ".claude" / "skills" / "msw-land" / "land.sh"
-        env = {"MSW_STUB_LAND": "1"} if case == "1" else {"MSW_STUB_FACT_FAIL": "1"} if case == "fact" else {}
+        env = {"MSW_STUB_FACT_FAIL": "1"} if case == "fact" else {}
         done, log = stub_run(f'bash "{script}" 5', stub, sub, **env)
         calls = facts(stub)
-        if case == "1":
-            ok = done.returncode == 2 and calls == [] and "pipeline-state 1 Done" not in log and job.exists()
+        want = ["decision", "--repo", "example/repo", "--issue", "1", "--kind", "landing_approval"]
+        want += ["--stage", "landing", "--stage", "review", "--stage", "address"]
+        want += ["--url", "https://example.invalid/review", "--time", "2026-12-03T12:00:00Z"]
+        want += ["--actor-kind", "human", "--actor", "owner", "--verdict", "approved"]
+        if case == "open":
+            ok = [c[0] for c in calls] == ["append", "decision"] and calls[1] == want
         else:
-            want = ["decision", "--repo", "example/repo", "--issue", "1", "--kind", "landing_approval"]
-            want += ["--stage", "landing", "--stage", "review", "--stage", "address"]
-            want += ["--url", "https://example.invalid/review", "--time", "2026-12-03T12:00:00Z"]
-            want += ["--actor-kind", "human", "--actor", "owner", "--verdict", "approved"]
-            ok = merge_facts(calls) and calls[2:] == [want] and finished(log) and not job.exists()
-            ok = ok and "server release --repo example/repo 5 pr\n" in log
-            ok = ok and "--issue 1 --address-artefact 11 --review-artefact 12" in done.stdout
-            if case == "fact":
-                ok = ok and done.returncode == 1 and refused(done) == "fact-not-recorded"
-            else:
-                ok = ok and done.returncode == 0
-        check(f"land.sh with tool land {name}", ok,
+            ok = merge_facts(calls) and calls[2:] == [want]
+        ok = ok and finished_then_branch(log) and not job.exists() and "tool land" not in log
+        ok = ok and "server release --repo example/repo 5 pr\n" in log and "head_branch: deleted" in done.stdout
+        if case == "fact":
+            ok = ok and done.returncode == 1 and refused(done) == "fact-not-recorded"
+        else:
+            ok = ok and done.returncode == 0
+        check(f"land.sh on a merged PR, {name}", ok,
               f"exit {done.returncode}, calls {calls}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
 
+def finished_then_branch(log: str) -> bool:
+    """Whether the stub log is finished by finish.sh, then holds only the head-branch reads and deletes."""
+    lines = log.splitlines()
+    done = [i for i, line in enumerate(lines) if line.startswith("pipeline-state 1 Done")]
+    if not done:
+        return False
+    head, tail = lines[: done[-1] + 1], lines[done[-1] + 1 :]
+    return finished("\n".join(head) + "\n") and all(line.startswith("ref ") for line in tail)
+
+
+def test_land_refusals(tmp: Path):
+    """land.sh refuses pr-not-merged before any write or fact, and fails on a head that is no job branch."""
+    for name, setup, code in (
+        ("an open PR", lambda stub: (stub / "pr-state").write_text(f"OPEN null {'0' * 39}5\n"), "pr-not-merged"),
+        ("a merged PR with no merge-ready record", lambda stub: write(stub, "comments.json", [[]]), "pr-not-merged"),
+        ("a merge-ready record by the bee", lambda stub: merge_ready(stub, login="bee"), "pr-not-merged"),
+        ("a merge-ready record at another head", lambda stub: merge_ready(stub, head="1" * 40), "pr-not-merged"),
+        ("a glossary head without --glossary",
+         lambda stub: (stub / "head-branch").write_text("mintswarm-glossary/x\n"), None),
+    ):  # fmt: skip
+        sub = tmp / name.replace(" ", "-")
+        sub.mkdir()
+        repo, job, stub = stubbed(sub)
+        merge_ready(stub)
+        setup(stub)
+        script = repo / ".claude" / "skills" / "msw-land" / "land.sh"
+        done, log = stub_run(f'bash "{script}" 5', stub, sub)
+        ok = facts(stub) == [] and log == "" and job.exists()
+        ok = ok and (refused(done) == code and done.returncode == 1 if code else done.returncode == 2)
+        check(f"land.sh on {name} {'refuses ' + code if code else 'fails with exit 2'}", ok,
+              f"exit {done.returncode}, refused {refused(done)}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+
+
+def test_land_head_branch(tmp: Path):
+    """land.sh reads the head branch after finish.sh and deletes a kept or unknown one as the bee."""
+    sha = "0" * 39 + "5"
+    for name, refs, line, deletes, code in (
+        ("gone at once", [], "head_branch: deleted", 0, None),
+        ("gone on the second read", ["sha"], "head_branch: deleted", 0, None),
+        ("kept after six reads, then deleted", ["sha"] * 6 + ["ok"], f"head_branch: kept at {sha}", 1, None),
+        ("unknown, then deleted", ["500", "ok"], "head_branch: unknown (gh: Server Error (HTTP 500))", 1, None),
+        ("unknown, its DELETE answered 422", ["500", "422"], "head_branch: unknown (gh: Server Error (HTTP 500))", 1,
+         None),
+        ("unknown, its DELETE failing but the ref then 404", ["500", "500", "404"],
+         "head_branch: unknown (gh: Server Error (HTTP 500))", 1, None),
+        ("unknown, its DELETE failing", ["500", "500", "500"], "head_branch: unknown (gh: Server Error (HTTP 500))", 1,
+         "branch-not-deleted"),
+    ):  # fmt: skip
+        sub = tmp / name.replace(" ", "-").replace(",", "")
+        sub.mkdir()
+        repo, job, stub = stubbed(sub)
+        merge_ready(stub)
+        (stub / "refs").write_text("".join(f"{r}\n" for r in refs))
+        script = repo / ".claude" / "skills" / "msw-land" / "land.sh"
+        done, log = stub_run(f'bash "{script}" 5', stub, sub)
+        reads = [x for x in log.splitlines() if x.startswith("ref read ")]
+        ok = line in done.stdout.splitlines() and sum(x.startswith("ref delete ") for x in log.splitlines()) == deletes
+        ok = ok and not job.exists() and merge_facts(facts(stub))
+        if name == "kept after six reads, then deleted":
+            ok = ok and len(reads) == 6
+        if code:
+            ok = ok and done.returncode == 1 and refused(done) == code
+            ok = ok and "branch not deleted: mintswarm/1-x of https://github.com/example/repo/pull/5" in done.stderr
+        else:
+            ok = (
+                ok and done.returncode == 0 and "head branch mintswarm/1-x deleted as the bee" in done.stdout
+                if deletes
+                else ok and done.returncode == 0
+            )
+        check(f"land.sh head branch {name}", ok,
+              f"exit {done.returncode}, {done.stdout.strip()[-200:]!r}, log {log[-300:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+
+
 def test_land_glossary(tmp: Path):
-    """land.sh --glossary runs tool land --glossary with no steer and records no fact."""
-    repo, _, stub = stubbed(tmp)
-    script = repo / ".claude" / "skills" / "msw-land" / "land.sh"
-    done, log = stub_run(f'bash "{script}" --glossary 5', stub, tmp)
-    ok = done.returncode == 0 and facts(stub) == [] and "record" not in log.splitlines()
-    ok = ok and "tool land 5 --repo example/repo" in log and log.rstrip().endswith("--glossary")
-    check("land.sh --glossary runs tool land --glossary with no steer and no fact", ok,
-          f"exit {done.returncode}, log {log[-300:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    """land.sh --glossary runs tool land --glossary with no steer and records no fact, then acts on its
+    `head_branch:` line without reading the branch."""
+    sha = "0" * 39 + "5"
+    for name, fate, refs, deletes, code in (
+        ("deleted", "deleted", [], 0, None),
+        ("kept", f"kept at {sha}", ["ok"], 1, None),
+        ("unknown", "unknown (read failed)", ["422"], 1, None),
+        ("kept, its DELETE failing", f"kept at {sha}", ["500", "500"], 1, "branch-not-deleted"),
+    ):  # fmt: skip
+        sub = tmp / name.replace(" ", "-").replace(",", "")
+        sub.mkdir()
+        repo, _, stub = stubbed(sub)
+        (stub / "head-branch").write_text("mintswarm-glossary/terms\n")
+        (stub / "refs").write_text("".join(f"{r}\n" for r in refs))
+        script = repo / ".claude" / "skills" / "msw-land" / "land.sh"
+        done, log = stub_run(f'bash "{script}" --glossary 5', stub, sub, MSW_STUB_HEAD_BRANCH=fate)
+        lines = log.splitlines()
+        ok = facts(stub) == [] and "record" not in lines and "tool land 5 --repo example/repo" in log
+        ok = ok and lines[0].endswith("--glossary") and f"head_branch: {fate}" in done.stdout
+        ok = ok and sum(x.startswith("ref delete ") for x in lines) == deletes
+        ok = ok and not any(x.startswith("ref read ") for x in lines[: len(lines) - (1 if code else 0)])
+        ok = ok and (done.returncode == 1 and refused(done) == code if code else done.returncode == 0)
+        check(f"land.sh --glossary with tool land's head branch {name}", ok,
+              f"exit {done.returncode}, log {log[-300:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
 
 def review(state: str, number: int, at: str, login: str = "owner") -> dict:
@@ -2055,6 +2023,7 @@ def test_land_review_pages(tmp: Path):
         sub.mkdir()
         repo, _, stub = stubbed(sub)
         write(stub, "reviews.json", answer)
+        merge_ready(stub)
         script = repo / ".claude" / "skills" / "msw-land" / "land.sh"
         done, log = stub_run(f'bash "{script}" 5', stub, sub)
         calls = facts(stub)
@@ -2069,7 +2038,7 @@ def test_land_review_pages(tmp: Path):
             ok = done.returncode == 1 and refused(done) == "fact-not-recorded" and merge_facts(calls)
             ok = ok and calls[2:] == []
             ok = ok and line in done.stderr
-        ok = ok and finished(log)
+        ok = ok and finished_then_branch(log)
         check(f"land.sh reviews {name}", ok,
               f"exit {done.returncode}, calls {calls}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
@@ -2116,6 +2085,7 @@ def test_real_facts(tmp: Path):
     journal = tmp / "journal"
     seed(journal, "landing", "landing")
     repo, _, stub = stubbed(tmp / "landing")
+    merge_ready(stub)
     package = write(tmp, "package.md", "## Approval package\n")
     ready, _ = stub_run(f'bash "{repo}/.claude/skills/msw-pr-ready/pr-ready.sh" 1 x "{package}"', stub, tmp,
                         MINTSWARM_JOURNAL=str(journal))  # fmt: skip
@@ -2132,18 +2102,9 @@ def test_real_facts(tmp: Path):
     check("rust: the decision carries its URL, actor and verdict", wanted <= keys, str(sorted(keys)))
     journal = tmp / "placeholder"
     seed(journal, None, "decomposition")
-    repo, job, stub = stubbed(tmp / "placeholder-repo")
-    decomposition = job / "outputs" / "decomposition.md"
-    decomposition.write_text("# Decomposition: x\n")
-    sha = hashlib.sha256(decomposition.read_bytes()).hexdigest()
-    package = {"user": {"login": "bee"}, "created_at": "2026-12-01T10:00:00Z", "html_url": "https://example.invalid/d"}
-    package["body"] = f"<!-- mintswarm: decomposition approval package -->\nDecomposition sha256: {sha}\n"
-    write(stub, "comments.json", [[package]])
-    data = {"user": {"login": "owner", "type": "User"}, "body": "approve", "created_at": "2026-12-02T10:00:00Z"}
-    data["updated_at"] = data["created_at"]
-    write(stub, "comment.json", data)
-    url = "https://example.invalid/issues/1#issuecomment-43"
-    done, _ = stub_run(f'bash "{repo}/.claude/skills/msw-record-approval/record-approval.sh" 1 x "{url}" likely-safe decomposition',
+    repo, _, stub = stubbed(tmp / "placeholder-repo")
+    url = keeper_record(stub, decision_body("decomposition", "approved", 74))
+    done, _ = stub_run(f'bash "{repo}/.claude/skills/msw-record-approval/record-approval.sh" 1 x "{url}"',
                        stub, tmp, MINTSWARM_JOURNAL=str(journal))  # fmt: skip
     gaps = []
     for path in journal.glob("*.jsonl"):
@@ -2232,6 +2193,10 @@ def test_plan_package_facts(tmp: Path):
           f"exit {done.returncode}, calls {facts(stub)}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
     package = (stub / "comments.md").read_text()
     check("plan-package's package lists the related rows after its list items", f").\n\n{STUB_RELATED}\n" in package,
+          package[-400:])  # fmt: skip
+    commands = "<details><summary>Commands</summary>\n\nplan commands\n\n</details>\n"
+    check("plan-package's package ends with the Commands section of mintswarm-server approvals commands plan",
+          package.endswith(f"{STUB_RELATED}\n\n{commands}") and "server approvals commands plan\n" in log,
           package[-400:])  # fmt: skip
     head = package_head("plan", ("plan", "analysis", "decision"))
     check("plan-package's package binds the plan, the analysis and the decision from its third line",
@@ -2339,7 +2304,9 @@ def test_judged_decomposition_facts(tmp: Path):
             ]  # fmt: skip
             ok = ok and calls == want and log.endswith("state 1 implementing\n")
             posted = (stub / "comments.md").read_text()
-            ok = ok and f"confidence of at least 80.\n\n{STUB_RELATED}\n\n## Commands" in posted
+            commands = "<details><summary>Commands</summary>\n\ndecomposition commands\n\n</details>\n"
+            ok = ok and posted.endswith(f"confidence of at least 80.\n\n{STUB_RELATED}\n\n{commands}")
+            ok = ok and "server approvals commands decomposition\n" in log
             ok = ok and posted.startswith(package_head("decomposition", ("decomposition", "analysis")))
             ok = ok and f"- Decomposition sha256: {STUB_SHA}\n" in log
             ok = ok and "MSW_TOKEN" not in log
@@ -2546,10 +2513,8 @@ def main() -> int:
             test_landing_retired,
             test_plan,
             test_protected_parity,
-            test_approval,
             test_decomposition,
             test_band,
-            test_maintainer,
         ):
             sub = tmp / test.__name__
             sub.mkdir()
@@ -2564,15 +2529,15 @@ def main() -> int:
             test_address_records_the_binding,
             test_parent_artefacts,
             test_record_approval,
-            test_record_approval_shadow,
             test_record_approval_facts,
-            test_record_approval_design,
             test_landing_post_verdict,
             test_keeper_helpers,
             test_landing_pre_reads_the_record,
             test_package_request,
             test_pr_ready,
             test_land_facts,
+            test_land_refusals,
+            test_land_head_branch,
             test_land_glossary,
             test_land_review_pages,
             test_plan_package_facts,

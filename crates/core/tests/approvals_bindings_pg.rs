@@ -112,6 +112,7 @@ fn settings() -> Settings {
                 .collect(),
         },
         actions: ActionTable::default().with(Action::ApprovePlan, owner),
+        commands_since: None,
     }
 }
 

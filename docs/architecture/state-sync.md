@@ -9,7 +9,7 @@ The code:
 - [`crates/server/src/state_sync.rs`](../../crates/server/src/state_sync.rs): what `serve` builds each project from, the delivery relay, and the `state-sync` subcommand.
 - [`crates/core/src/watch/ingest.rs`](../../crates/core/src/watch/ingest.rs): the ingest's hand-off hook.
 
-Approvals and the keeper's evaluations run on the same `evaluate` jobs ([approvals.md](approvals.md)), but `serve` builds them switched off; switching them on is planned ([#570](https://github.com/mintswarm/mintswarm/issues/570)).
+Approvals and the keeper's evaluations run on the same `evaluate` jobs ([approvals.md](approvals.md)), which `serve` builds with both switched on.
 
 ## Triggers
 
@@ -25,7 +25,7 @@ The other `issues` actions the DAG reads (`opened`, `edited`, `labeled`, `unlabe
 
 A triggered evaluation repeats once, a minute later, on the same job, to settle a value that moved under it. The `mintswarm-server state-sync <issue>…` subcommand plans the pair of each issue it names, keyed by the repository the project tracks, at priority 0, its evaluation with the sweep's cause, so with no repeat and no blocker note; it evaluates nothing itself, and a running `serve` that has loaded the project applies it.
 
-Pull requests, comments and the `plan approved` label are reduced only for approvals, which are off. Once on, a pull request gets its `evaluate` alone, and an issue its pair.
+Pull requests, comments and the `plan approved` label are reduced for approvals and the keeper: a pull request gets its `evaluate` alone, and an issue its pair. The `mintswarm-server approvals` subcommand plans them the same way ([approvals.md](approvals.md)).
 
 ## Rule
 
@@ -50,7 +50,7 @@ A sweep reconciles what deliveries missed. Each project has one `sweep` job, pla
 
 A mark is cleared once its sweep is planned, and the marks left are tried again every 30 seconds; the mark of a project without an evaluator is cleared with no sweep. Marks and relayed deliveries are held in memory only, so a stop drops them; the next start's sweep covers them.
 
-The sweep lists the trusted issues. With no checkpoint, the first sweep is a full pass over every trusted issue, open or closed, which writes `done` on each closed issue not already `done`. With one, it lists the open trusted issues and every trusted issue updated since the checkpoint. It plans an evaluation of each, and once every one of them has finished a `sweep_commit` job stores the new checkpoint in `mintswarm.state_sync_checkpoint`.
+The sweep lists the trusted issues. With no checkpoint, the first sweep is a full pass over every trusted issue, open or closed, which writes `done` on each closed issue not already `done`. With one, it lists the open trusted issues and every trusted issue updated since the checkpoint. It plans an evaluation of each, with the approvals cause beside the sweep's, and an evaluation of each open pull request whose head branch names an issue, with the pull request cause, and once every one of them has finished a `sweep_commit` job stores the new checkpoint in `mintswarm.state_sync_checkpoint`.
 
 Sweep evaluations run at priority -1, below every other plane job, so the plane's other work takes each freed executor slot ahead of a sweep's backlog. A triggered hand-off that merges into a sweep-planned evaluation, or a sweep-planned `reconcile`, raises it to priority 0 in the same transaction.
 
@@ -66,13 +66,12 @@ Every write goes as the keeper App, through a tracker client built per project o
 ## Planned
 
 - The DAG's own sweep replaces this one ([#858](https://github.com/mintswarm/mintswarm/issues/858)), and the value is derived from the work item's jobs instead of the rule ([#815](https://github.com/mintswarm/mintswarm/issues/815)).
-- Approvals and the keeper's evaluations on the same jobs ([#570](https://github.com/mintswarm/mintswarm/issues/570)).
 
 ## Decisions
 
 - [#510 decision q1](https://github.com/mintswarm/mintswarm/issues/510#issuecomment-7178638144): the rule's treatment of a decomposed parent, reread by #523 decision q2 below.
 - [#510 decision q2](https://github.com/mintswarm/mintswarm/issues/510#issuecomment-7178638144): the sweep lists the open trusted issues and those updated since the stored checkpoint, with a full pass when there is none.
-- [#523 decision q1](https://github.com/mintswarm/mintswarm/issues/523): `serve` turns on state-sync only; approvals stay off.
+- [#523 decision q1](https://github.com/mintswarm/mintswarm/issues/523): `serve` turns on state-sync; approvals and the keeper run beside it on the same jobs ([#570](https://github.com/mintswarm/mintswarm/issues/570)).
 - [#523 decision q2](https://github.com/mintswarm/mintswarm/issues/523): a decomposed issue is never `blocked` because of its children; `blocked` means open blocked-by dependencies only.
 - [#523 decision q3](https://github.com/mintswarm/mintswarm/issues/523): `serve` reads each project's config at the head of its work branch.
 - [#523 decision q4](https://github.com/mintswarm/mintswarm/issues/523): instances share the evaluations through the job queue's jobs and leases, not a lock of their own.

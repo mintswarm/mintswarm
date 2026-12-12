@@ -2,7 +2,8 @@
 //! on, the database it keeps its state in, the projects it serves, how it polls GitHub's
 //! status page, the job queue's assignment timeout, the development runner setting, which
 //! names the address and the project of the relaxed development `RunnerService`, and
-//! the GitHub host settings: the REST base, the sign-in pages and the git host.
+//! the GitHub host settings: the REST base, the sign-in pages and the git host, and the time
+//! from which the plane judges approval commands.
 //!
 //! A fixed set of environment variables overrides keys of the file, each also in a `_FILE` form
 //! that names a file holding the value. The database URL and password are secrets: neither the
@@ -23,6 +24,7 @@ use mintswarm_domain::project::{
 };
 pub use mintswarm_domain::queue::DEFAULT_ASSIGNMENT_TIMEOUT;
 use mintswarm_domain::setup::ProjectSetup;
+use mintswarm_domain::time::parse_utc_seconds;
 use mintswarm_domain::tracker::Login;
 use mintswarm_domain::vcs::BranchName;
 use serde_json::{Map, Value};
@@ -94,6 +96,17 @@ pub struct PlaneConfig {
     /// `github`: the REST base, the sign-in pages and the git host the plane reaches GitHub
     /// at, each GitHub's own value when absent.
     pub github: GithubSettings,
+    /// `approvals`: the plane's approval settings, the defaults when absent.
+    pub approvals: ApprovalsSettings,
+}
+
+/// `approvals`: the plane's approval settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApprovalsSettings {
+    /// `since`: the time the plane took approvals over, a UTC time `YYYY-MM-DDTHH:MM:SSZ`. The
+    /// plane neither judges nor answers a comment created before it by anyone but its own
+    /// logins. `None` when absent: every comment counts.
+    pub since: Option<String>,
 }
 
 /// `development_runner`: the relaxed development `RunnerService`'s address and project.
@@ -172,7 +185,8 @@ struct Override {
 /// and port, required) and `project_id` (the `project_id` of one of `projects`, required), absent
 /// by default, and `github`, a mapping of `api` and `web` (absolute `http` or `https` URLs,
 /// any trailing `/` trimmed, default [`DEFAULT_GITHUB_API`] and [`DEFAULT_GITHUB_WEB`]) and
-/// `git` (`hostname[:port]` as [`GitHost::parse`] reads it, default [`DEFAULT_GIT_HOST`]). Any
+/// `git` (`hostname[:port]` as [`GitHost::parse`] reads it, default [`DEFAULT_GIT_HOST`]), and
+/// `approvals`, a mapping of `since` (a UTC time `YYYY-MM-DDTHH:MM:SSZ`, absent by default). Any
 /// other key is rejected. An empty text holds no keys.
 ///
 /// [`DEFAULT_GITHUB_API`]: crate::DEFAULT_GITHUB_API
@@ -227,6 +241,7 @@ pub fn load_plane_config(
             "queue",
             "development_runner",
             GITHUB,
+            "approvals",
         ]
         .contains(&key.as_str())
     }) {
@@ -306,6 +321,10 @@ pub fn load_plane_config(
         None => GithubSettings::default(),
         Some(value) => plane_github(value, &root.key(GITHUB))?,
     };
+    let approvals = match map.get("approvals") {
+        None | Some(Value::Null) => ApprovalsSettings::default(),
+        Some(value) => approvals(value, &root.key("approvals"))?,
+    };
     Ok(PlaneConfig {
         listen,
         database: DatabaseSettings { url, password },
@@ -314,7 +333,25 @@ pub fn load_plane_config(
         queue,
         development_runner,
         github,
+        approvals,
     })
+}
+
+/// The `approvals` mapping at `path`.
+fn approvals(value: &Value, path: &Path) -> Result<ApprovalsSettings, Error> {
+    let map = mapping(value, path)?;
+    only_keys(map, path, &["since"])?;
+    let since = match map.get("since") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(since)) if parse_utc_seconds(since).is_some() => Some(since.clone()),
+        Some(_) => {
+            return Err(Error::schema(
+                &path.key("since"),
+                "must be a UTC time YYYY-MM-DDTHH:MM:SSZ",
+            ));
+        }
+    };
+    Ok(ApprovalsSettings { since })
 }
 
 /// The `development_runner` mapping at `path`, whose `project_id` must name one of `projects`.

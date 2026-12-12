@@ -1,8 +1,28 @@
 # Approvals
 
-How the control plane judges an approval given on the tracker, binds every artefact the approval covers, and records it. The code is `crates/core/src/approvals/` (judge, write, evaluate) over the renderers and readers of `crates/rules` (`command`, `render/decision`, `output`).
+How the control plane judges an approval given on the tracker, binds every artefact the approval covers, and records it, and how its keeper merges the factory pull requests a person approved. The code is `crates/core/src/approvals/` (judge, write, evaluate) and `crates/core/src/keeper/` (evaluate, merge) over the renderers and readers of `crates/rules` (`command`, `render/decision`, `output`).
 
-`serve` builds each project's `Evaluator` and `StateSync` with approvals off, for state-sync alone ([state-sync.md](state-sync.md)): neither calls `with_approvals`, so no delivery is reduced for approvals and no approvals cause is evaluated.
+Both modules live in `serve`: it builds each project's `Evaluator` with `with_approvals()` and `with_keeper(<work branch>)`, and its `StateSync` with `with_approvals()`, so every delivery is reduced for approvals and the keeper beside state-sync ([state-sync.md](state-sync.md)), and the number's one `evaluate` job runs the approvals evaluation on an issue's approvals cause and the keeper's evaluation on a pull request's cause.
+
+## The approvals module
+
+- **Triggers.** A delivery that may hold or change a decision (`approvals::trigger::reduce`): a comment created or edited on the issue, its close or reopen, and the `plan approved` label added or removed, in labels mode; a newly posted approval package by the plane itself opens the wait. The sweep, at `serve`'s start and on each of its runs, plans every issue it lists with the approvals cause beside the sweep cause, so a command posted while `serve` was down is judged when it starts. The one-shot `mintswarm-server approvals --repo <owner/name> <issue>…` plans the same pair for each issue it names, a `reconcile` job and the `evaluate` job it blocks, for a running `serve` to run.
+- **Effects.** For each command a person posts and for a `plan approved` label, in the order of "The evaluation order" below: the `+1` reaction on the command, the keeper's approval or rejection record, the answer to a refused command, a `help` or a near miss (`<!-- mintswarm: answer ID -->`), or the label set back with its reason, `msw-state` set and the issue status repaired, the plane's own assignments released, and, for a plan package with a Mode line, the shadow record's maintainer line and the maintainer's decision in the `decision` artefact. The session records the facts of each record (`docs/architecture/metrics.md`, "Who records what").
+- **Identity.** Every write is the keeper App's, with its decision-write token (`issues` and `pull_requests` write, `metadata` read). A command counts only from the issue's owner with write access; the plane's own logins, the bee's among them, are never trusted for an approval, and a command one of them posts is judged as a bot's.
+
+## The keeper module
+
+- **Triggers.** A delivery about a pull request: a review submitted or dismissed, a review comment, a conversation comment, a push (`synchronize`), `ready_for_review`, the hold label, and a completed check suite for each pull request it names. The sweep plans the pull request cause for each open pull request whose head branch names an issue (`mintswarm/<issue>-<slug>`), so a glossary pull request, whose head names none, is never planned. The one-shot `mintswarm-server approvals --repo <owner/name> --pr <n>…` plans each named pull request's `evaluate` job alone.
+- **Effects.** `keeper::evaluate` reads the pull request once its mergeability has settled, skips one that is gone or whose head names no issue, reads every fact through `keeper::merge::read`, and runs `keeper::merge`: the `Approve` hints, a merge refusal by a person's approval, the merge-ready record, the squash merge, the release of the pull request's assignees and the head branch's fate, `head_branch` in its JSON line ("The keeper's merge" below). A failed read is retried by the queue; a head the merge cannot record is not.
+- **Identity.** The keeper App: the decision-write token for its comments and releases, and one merge token per merge (`Permissions::merge` only, the one repository), minted for that call and dropped after it, through `keeper::land::MergeTokens`.
+
+## The cut-over: `approvals.since`
+
+`approvals.since` in the plane's config, a UTC time `YYYY-MM-DDTHH:MM:SSZ`, is when the plane took approvals over from the session. The approvals evaluation and the keeper's hints judge only the comments created at or after it, and leave every earlier command unanswered, so a command the session's era already handled is never answered twice; the plane's own comments always count. Absent, every comment counts. It is plane-wide: a project onboarded later has no earlier commands to skip.
+
+## Glossary pull requests
+
+A glossary pull request carries no approval of its own: its source is the approval. It stays with `mintswarm-server tool land --glossary`, run by the session once its checks are green; the keeper module never plans it. A person's comment or review on one takes it out of that workflow, and the session proposes it again (`.mintswarm/dogfood/github/README.md`, Session procedure, step 18).
 
 ## The binding list
 
@@ -68,15 +88,13 @@ An old record, with only a digest line and no `decision` entry, writes no decisi
 - With `--answer ID` the record answers command comment ID, and carries its answer marker; without it the record answers no command, as for an approval given outside the tracker.
 - The note is the command's own: with `--command PATH`, the command comment's body, the tool takes the note the plane reads from it, and the command must be the ruling's. `--note TEXT` gives the note itself.
 
-The session's `msw-record-approval` skill posts the tool's output as the keeper.
-
 ## The keeper's merge
 
 A factory pull request is approved by a GitHub review, never by a comment. `keeper::merge` (`crates/core/src/keeper/merge.rs`) runs on a pull request evaluation, over the facts the caller read, and decides with `keeper::checks::evaluate`. It works in this order:
 
 1. Each `Approve` comment by a person gets one hint reply, keyed `<!-- mintswarm: answer <comment id> -->`, linking the pull request's files page, where the review is given. It is posted once, a merged pull request included, and no merge follows from it.
 2. A merged pull request is the completion pass: when a keeper merge-ready record names its head, its assignees are released, and its head branch is read once, with no retry, since the merge is older than the run (step 8). Nothing else is posted.
-3. A pull request that is not merge-ready gets a merge refusal only when an approval is in play: it is open and has an `APPROVED` review. Nothing is minted.
+3. A pull request that is not merge-ready gets a merge refusal only when an approval is in play: it is open and has an `APPROVED` review by a person, not a bot. Nothing is minted.
 4. A merge-ready pull request is read again, waiting while GitHub works out whether it is mergeable. A head other than the evaluated one is refused with `HeadNotApproved`. Otherwise every fact `evaluate` judges is read again: the linked issue and its `msw-state`, the reviews, the review threads, the requested reviewers, the approval groups (the CODEOWNERS file at the base branch's current tip, over the changed files), each approver's role on the repository, and the check runs, the check suites and the statuses at the head. Only the base config is kept from the caller (the repository, the base branch, `tracker.ingest`, and the `approve_pr` and `merge` rows), with the empty `same_shape`. `evaluate` then runs again on those fresh facts. A failing guard, a pull request field that changed, or a base tip other than the one the caller read the CODEOWNERS file at (`ChangedDuringChecks`), is refused, and no record, token or merge follows. The keeper bypasses the ruleset, so GitHub does not check its merge again.
 5. The merge-ready record, `<!-- mintswarm: merge ready -->`, names the head on its `Head:` line, the approving reviews and the checks guard 5 judges. It is posted once per head, so a run after a crash between the record and the merge posts no second one.
 6. One merge token is minted for the call, the squash merge is pinned to the head and titled `<title> (#N)`, and the token is dropped. A moved head is refused with `HeadNotApproved` and a merge GitHub refuses with `NotMergeable`. A failure that may have landed is answered by the read-back, never by a second merge.
@@ -98,7 +116,3 @@ The outcome maps onto the job table's `ReviewPr` wait:
 | refused before the record, or not ready | none; the next evaluation decides |
 
 Each run also gives one JSON line, `evaluator: keeper-merge`, whose `head_branch` is `deleted`, `kept` or `unknown` for a merged outcome and `null` for any other.
-
-## Planned
-
-Switching approvals on in `mintswarm-server`, and running the keeper's merge on pull request evaluations, are planned ([#570](https://github.com/mintswarm/mintswarm/issues/570)).

@@ -39,21 +39,26 @@
 //! fan-out failed, so the repeat reads the blocked issues again. A run that finds the marker not
 //! yet due evaluates only the other causes, and puts the marker back for the time left. A job
 //! that runs out of retries is re-opened [`PENDING_RETRY`] later, since no escalation can be
-//! raised for it. A pull request's cause is planned, but no evaluator runs on it yet. An entry's
-//! `label` carries the sender of a `plan approved` label to the approvals evaluation.
+//! raised for it. A pull request's cause runs the keeper's evaluation once
+//! [`Evaluator::with_keeper`] switches it on, and its `retry` fails the attempt as approvals'
+//! does. An entry's `label` carries the sender of a `plan approved` label to the approvals
+//! evaluation.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use mintswarm_config::PLAN_APPROVED;
 use mintswarm_domain::field::{FieldSource, LabelPattern};
-use mintswarm_domain::ids::{IssueNumber, ProjectId};
+use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId};
 use mintswarm_domain::item_dag::ItemKey;
 use mintswarm_domain::item_graph::ItemRef;
 use mintswarm_domain::tracker::{
     ArtifactReads, Assignments, Collaborators, CommentEdits, Comments, Direction, Fields, Issues,
     Links, Login, Reactions, Statuses,
 };
+use mintswarm_domain::vcs::BranchName;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     AttemptFailure, Carry, Coalesced, Job, JobScope, NewJob, NewJobScope, ServiceScope, Successors,
@@ -70,6 +75,9 @@ use crate::approvals::trigger::{self as approvals_trigger, ApprovalCause, Sender
 use crate::blob::BlobStore;
 use crate::executor::{Done, HandlerFuture, PlaneJobHandler};
 use crate::item_dag::trigger::{self, PickUp, Target, reconcile_job};
+use crate::keeper::evaluate as keeper_evaluate;
+use crate::keeper::land::MergeTokens;
+use crate::keeper::merge::MergeTracker;
 use crate::queue::{PgJobQueue, PgJobQueueError};
 use crate::tracker::ReadFailure;
 use crate::watch::Normalised;
@@ -169,6 +177,16 @@ impl Entry {
             approvals: Some(ApprovalCause::Triggered),
             label: Some(sender),
             ..Self::none()
+        }
+    }
+
+    /// The sweep's entry for a listed issue: the state-sync cause [`Cause::Sweep`] and the
+    /// approvals cause [`ApprovalCause::Triggered`], which judges the issue's commands but opens
+    /// no wait.
+    pub fn swept() -> Self {
+        Self {
+            approvals: Some(ApprovalCause::Triggered),
+            ..Self::of(Cause::Sweep)
         }
     }
 
@@ -830,6 +848,14 @@ pub struct SettleNeed {
     pub fan_out_failed: bool,
 }
 
+/// The keeper's evaluation of one pull request, set by [`Evaluator::with_keeper`]: a closure
+/// over the evaluator's tracker, so that only that builder needs the merge capabilities.
+type KeeperHook = Arc<
+    dyn Fn(PrNumber) -> Pin<Box<dyn Future<Output = keeper_evaluate::Evaluation> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// The evaluators of one repository: one decoded entry at a time, from fresh tracker reads, with
 /// the blob store an approval's listed artefacts are put into.
 pub struct Evaluator<T, B> {
@@ -838,6 +864,7 @@ pub struct Evaluator<T, B> {
     settings: Settings,
     sink: Sink,
     approvals: bool,
+    keeper: Option<KeeperHook>,
 }
 
 impl<T, B> std::fmt::Debug for Evaluator<T, B> {
@@ -881,6 +908,7 @@ where
             settings,
             sink: Arc::new(|line: &str| tracing::info!(target: "state_sync", "{line}")),
             approvals: false,
+            keeper: None,
         }
     }
 
@@ -906,8 +934,9 @@ where
 
     /// Runs each evaluator `entry` has a cause for on `issue`, in order: the fan-out, state-sync,
     /// then approvals when they are switched on; with approvals off an approvals cause runs
-    /// nothing. A PR cause runs nothing yet. The evaluation is tried again when either
-    /// state-sync or approvals asks for it.
+    /// nothing. The PR cause runs the keeper hook, when one is set ([`Evaluator::with_keeper`]),
+    /// after approvals; without one it runs nothing. The evaluation is tried again when
+    /// state-sync, approvals or the keeper asks for it.
     pub async fn run(&self, issue: IssueNumber, entry: &Entry) -> Evaluated {
         let mut evaluated = Evaluated {
             retry: false,
@@ -922,13 +951,22 @@ where
                 &*self.tracker,
                 &*self.blobs,
                 &self.settings,
-                issue,
+                issue.clone(),
                 cause,
                 entry.label.as_ref(),
             )
             .await;
             (self.sink)(&line.to_string());
             if line["retry"] == true {
+                evaluated.retry = true;
+            }
+        }
+        if entry.pull
+            && let Some(keeper) = &self.keeper
+        {
+            let evaluation = keeper(PrNumber(issue.0)).await;
+            (self.sink)(&evaluation.line.to_string());
+            if evaluation.retry {
                 evaluated.retry = true;
             }
         }
@@ -1002,6 +1040,39 @@ where
                 (dependency.number, Entry::triggered(cause))
             })
             .collect())
+    }
+}
+
+impl<T, B> Evaluator<T, B>
+where
+    T: MergeTracker + MergeTokens<T> + Send + Sync + 'static,
+    T::Error: ReadFailure,
+{
+    /// The evaluators with the keeper switched on: an entry's PR cause runs the keeper's
+    /// evaluation of the pull request ([`keeper_evaluate::evaluate`]) against `work_branch`,
+    /// the branch factory pull requests merge into, after approvals, with a merge token the
+    /// tracker mints for each merge call.
+    #[must_use]
+    pub fn with_keeper(mut self, work_branch: BranchName) -> Self {
+        let tracker = Arc::clone(&self.tracker);
+        let settings = Arc::new(self.settings.clone());
+        let work_branch = Arc::new(work_branch);
+        self.keeper = Some(Arc::new(move |pr| {
+            let tracker = Arc::clone(&tracker);
+            let settings = Arc::clone(&settings);
+            let work_branch = Arc::clone(&work_branch);
+            Box::pin(async move {
+                keeper_evaluate::evaluate(
+                    &*tracker,
+                    &settings,
+                    pr,
+                    &work_branch,
+                    keeper_evaluate::RETRY_DELAY,
+                )
+                .await
+            })
+        }));
+        self
     }
 }
 
