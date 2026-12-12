@@ -500,13 +500,14 @@ fn path_names(path: &str) -> Vec<String> {
         .collect()
 }
 
+/// The generated document holds every `ObserveService` route; the `--openapi` drift check keeps
+/// the committed `api/openapi/` document byte for byte equal to it, since a test reads only
+/// inside its crate.
 #[test]
-fn the_committed_openapi_document_holds_every_observe_route() {
-    let committed = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../api/openapi")
-        .join(OPENAPI_FILE);
-    let text = std::fs::read_to_string(&committed).expect("the committed document reads");
-    let document: Value = serde_json::from_str(&text).expect("the document is JSON");
+fn the_openapi_document_holds_every_observe_route() {
+    let document: Value =
+        serde_json::from_str(&openapi_document().expect("the OpenAPI document generates"))
+            .expect("the document is JSON");
     let operations = operations(&document);
     let pool = mintswarm_proto::descriptor_pool().expect("the descriptors decode");
     let service = pool
