@@ -850,6 +850,14 @@ impl FakeTracker {
         }
     }
 
+    /// Removes `login` from `issue`'s assignees, as a person unassigning it would, without
+    /// recording a write.
+    pub fn remove_assignee(&self, issue: &IssueNumber, login: &Login) {
+        if let Some(assignees) = self.state().assignees.get_mut(issue) {
+            assignees.retain(|assigned| assigned != login);
+        }
+    }
+
     /// `issue`'s assignees, seeded and assigned and not released, in order.
     pub fn assignees(&self, issue: &IssueNumber) -> Vec<Login> {
         self.state()

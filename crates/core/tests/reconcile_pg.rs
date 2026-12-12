@@ -8,10 +8,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_config::{ActionTable, Trust, TrustMatch};
+use mintswarm_config::{ActionTable, StateOption, StateSettings, StatusMode, Trust, TrustMatch};
 use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
 use mintswarm_core::executor::replan::Replan;
 use mintswarm_core::executor::{Done, PlaneJobHandler};
@@ -27,10 +27,14 @@ use mintswarm_core::testing::tracker::FakeTracker;
 use mintswarm_core::watch::{
     AdmissionSettings, ProjectAdmission, ProjectSenders, Senders, TRANSIENT_RETRY_MIN,
 };
+use mintswarm_domain::field::{FieldError, FieldFinding, FieldSource};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RevId};
-use mintswarm_domain::item_dag::{self, Depth, ItemKey, ItemState, NodeKind, ReplanCause, Surface};
+use mintswarm_domain::item_dag::{
+    self, Depth, ItemKey, ItemState, NodeKind, ReplanCause, Surface, TrackerFields,
+};
+use mintswarm_domain::retry::{Exhausted, Failure};
 use mintswarm_domain::tracker::{
-    Dependency, Direction, Issue, IssueType, Kinds, Link, LinkKind, Login,
+    Assignee, Dependency, Direction, Issue, IssueType, Kinds, Link, LinkKind, Login,
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
@@ -1230,4 +1234,327 @@ async fn an_exhausted_reconcile_reopens_after_pending_retry() {
     let wait: f64 = row.get(1);
     let pending = PENDING_RETRY.as_secs_f64();
     assert!(wait >= pending - 5.0 && wait <= pending + 5.0, "{wait}");
+}
+
+/// The `msw-state` field.
+fn state_field() -> FieldSource {
+    FieldSource::Field {
+        name: "msw-state".to_owned(),
+    }
+}
+
+/// The short title's field.
+fn short_title_field() -> FieldSource {
+    FieldSource::Field {
+        name: "msw-short-title".to_owned(),
+    }
+}
+
+/// `tracker.state` from `source`, with three options.
+fn state_settings(source: FieldSource) -> StateSettings {
+    StateSettings {
+        source,
+        status: StatusMode::Off,
+        options: ["queued", "planning", "implementing"]
+            .map(|name| StateOption {
+                name: name.to_owned(),
+                status: None,
+            })
+            .to_vec(),
+    }
+}
+
+/// Loads settings with `tracker.state` from `state` and `tracker.short_title` from
+/// `short_title` for the fixture's project.
+fn with_roles(fx: &Fixture, state: FieldSource, short_title: FieldSource) {
+    fx.admission.set(
+        &project(),
+        AdmissionSettings {
+            state: Some(state_settings(state)),
+            short_title: Some(short_title),
+            ..settings(TrustMatch::Any, Kinds::issue_types([]))
+        },
+    );
+}
+
+/// Both roles in field mode.
+fn field_mode(fx: &Fixture) {
+    with_roles(fx, state_field(), short_title_field());
+}
+
+fn time(text: &str) -> SystemTime {
+    let seconds = mintswarm_domain::time::parse_utc_seconds(text).expect("a valid time");
+    SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
+}
+
+fn assignee(name: &str, bot: bool) -> Assignee {
+    Assignee {
+        login: login(name),
+        bot,
+    }
+}
+
+/// The eight tracker columns of `key`'s row, each as text, NULL as `None`.
+async fn tracker_columns(fx: &Fixture, key: &ItemKey) -> Vec<Option<String>> {
+    let row = fx
+        .admin
+        .query_one(
+            "SELECT title, short_title, msw_state, msw_state_since::text, assignees::text, \
+             waiting_since::text, tracker_updated_at::text, tracker_closed_at::text \
+             FROM mintswarm.item_dag_nodes \
+             WHERE project_id = $1 AND repository = $2 AND issue = $3",
+            &[&PROJECT, &key.repository(), &(key.issue().0 as i64)],
+        )
+        .await
+        .expect("the row exists");
+    (0..8).map(|index| row.get(index)).collect()
+}
+
+#[tokio::test]
+async fn field_mode_stores_the_tracker_fields_as_read() {
+    let fx = Fixture::new().await;
+    field_mode(&fx);
+    let mut read = closed(trusted(1));
+    read.title = "feat(core): the tracker fields".to_owned();
+    read.updated_at = Some("2026-12-01T10:00:00Z".to_owned());
+    read.closed_at = Some("2026-12-02T11:30:00Z".to_owned());
+    fx.tracker.add_issue(read);
+    fx.tracker.seed_assignee(&IssueNumber(1), login("zmij"));
+    fx.tracker
+        .seed_assignee(&IssueNumber(1), login("helper[bot]"));
+    fx.tracker
+        .put_field(&IssueNumber(1), state_field(), "planning");
+    fx.tracker
+        .put_field(&IssueNumber(1), short_title_field(), "Tracker fields");
+    fx.run(1).await.unwrap();
+
+    let stored = fx.row(&key(1)).await.expect("a row");
+    assert_eq!(
+        stored.item.row.tracker,
+        Some(TrackerFields {
+            title: "feat(core): the tracker fields".to_owned(),
+            short_title: Some("Tracker fields".to_owned()),
+            msw_state: Some("planning".to_owned()),
+            assignees: vec![assignee("helper[bot]", true), assignee("zmij", false)],
+            updated_at: Some(time("2026-12-01T10:00:00Z")),
+            closed_at: Some(time("2026-12-02T11:30:00Z")),
+        })
+    );
+    assert_eq!(fx.tracker.named_field_reads(), 1);
+    assert_eq!(stored.msw_state_since, Some(stored.reconciled_at));
+    assert_eq!(stored.waiting_since, Some(stored.reconciled_at));
+}
+
+#[tokio::test]
+async fn labels_mode_reads_both_roles_from_the_labels_with_no_field_read() {
+    let fx = Fixture::new().await;
+    with_roles(
+        &fx,
+        FieldSource::Labels {
+            label: "s:{option}".to_owned(),
+        },
+        FieldSource::Labels {
+            label: "t:{option}".to_owned(),
+        },
+    );
+    fx.tracker.add_issue(issue(
+        1,
+        &["s:queued", "t:Reads"],
+        Some(IssueType::Implementation),
+        MAINTAINER,
+    ));
+    fx.run(1).await.unwrap();
+
+    let tracker = fx.row(&key(1)).await.expect("a row").item.row.tracker;
+    let tracker = tracker.expect("a full row holds tracker fields");
+    assert_eq!(tracker.msw_state.as_deref(), Some("queued"));
+    assert_eq!(tracker.short_title.as_deref(), Some("Reads"));
+    assert_eq!(fx.tracker.named_field_reads(), 0);
+}
+
+#[tokio::test]
+async fn msw_state_since_moves_only_when_msw_state_changes() {
+    let fx = Fixture::new().await;
+    field_mode(&fx);
+    fx.tracker.add_issue(trusted(1));
+    fx.tracker
+        .put_field(&IssueNumber(1), state_field(), "queued");
+    fx.run(1).await.unwrap();
+    let first = fx.row(&key(1)).await.expect("a row");
+    let since = first.msw_state_since.expect("the first read stamps it");
+
+    let mut retitled = trusted(1);
+    retitled.title = "Retitled".to_owned();
+    fx.tracker.add_issue(retitled);
+    fx.run(1).await.unwrap();
+    let kept = fx.row(&key(1)).await.expect("a row");
+    assert!(kept.version > first.version, "the title change is written");
+    assert_eq!(kept.msw_state_since, Some(since), "a title change keeps it");
+
+    fx.tracker
+        .put_field(&IssueNumber(1), state_field(), "implementing");
+    fx.run(1).await.unwrap();
+    let moved = fx.row(&key(1)).await.expect("a row");
+    let restamped = moved.msw_state_since.expect("still stamped");
+    assert!(restamped > since, "a new value restamps it");
+    assert_eq!(restamped, moved.reconciled_at);
+}
+
+#[tokio::test]
+async fn waiting_since_follows_person_assignees_and_ignores_a_bot_alone() {
+    let fx = Fixture::new().await;
+    field_mode(&fx);
+    let number = IssueNumber(1);
+    fx.tracker.add_issue(trusted(1));
+    fx.tracker.seed_assignee(&number, login(BEE));
+    fx.run(1).await.unwrap();
+    assert_eq!(
+        fx.row(&key(1)).await.unwrap().waiting_since,
+        None,
+        "a bot alone"
+    );
+
+    fx.tracker.seed_assignee(&number, login("zmij"));
+    fx.run(1).await.unwrap();
+    let first = fx.row(&key(1)).await.unwrap();
+    let since = first.waiting_since.expect("the first person stamps it");
+    assert_eq!(since, first.reconciled_at);
+
+    fx.tracker.seed_assignee(&number, login("alice"));
+    fx.run(1).await.unwrap();
+    assert_eq!(
+        fx.row(&key(1)).await.unwrap().waiting_since,
+        Some(since),
+        "kept while a person remains"
+    );
+
+    fx.tracker.remove_assignee(&number, &login("zmij"));
+    fx.run(1).await.unwrap();
+    assert_eq!(fx.row(&key(1)).await.unwrap().waiting_since, Some(since));
+
+    fx.tracker.remove_assignee(&number, &login("alice"));
+    fx.run(1).await.unwrap();
+    let cleared = fx.row(&key(1)).await.unwrap();
+    assert_eq!(
+        cleared.waiting_since, None,
+        "cleared when no person is left"
+    );
+    assert_eq!(
+        cleared.item.row.tracker.unwrap().assignees,
+        [assignee(BEE, true)]
+    );
+}
+
+#[tokio::test]
+async fn a_tracker_only_change_raises_row_version_and_plans_no_replan() {
+    let fx = Fixture::new().await;
+    field_mode(&fx);
+    fx.tracker.add_issue(trusted(1));
+    fx.run(1).await.unwrap();
+    fx.admit(&key(1)).await;
+    fx.clear_replans().await;
+    let before = fx.row(&key(1)).await.unwrap();
+
+    let mut changed = trusted(1);
+    changed.title = "Retitled".to_owned();
+    changed.updated_at = Some("2026-12-03T09:00:00Z".to_owned());
+    fx.tracker.add_issue(changed);
+    fx.tracker.seed_assignee(&IssueNumber(1), login("zmij"));
+    fx.tracker
+        .put_field(&IssueNumber(1), state_field(), "planning");
+    fx.run(1).await.unwrap();
+
+    let after = fx.row(&key(1)).await.unwrap();
+    assert!(after.version > before.version);
+    assert!(after.item.row.admitted);
+    assert_eq!(
+        after.item.row.tracker.as_ref().map(|t| t.title.as_str()),
+        Some("Retitled")
+    );
+    assert_eq!(fx.replans().await, []);
+}
+
+#[tokio::test]
+async fn unchanged_tracker_fields_leave_the_version_and_both_stamps() {
+    let fx = Fixture::new().await;
+    field_mode(&fx);
+    fx.tracker.add_issue(trusted(1));
+    fx.tracker.seed_assignee(&IssueNumber(1), login("zmij"));
+    fx.tracker
+        .put_field(&IssueNumber(1), state_field(), "queued");
+    fx.run(1).await.unwrap();
+    let first = fx.row(&key(1)).await.unwrap();
+    fx.run(1).await.unwrap();
+    let second = fx.row(&key(1)).await.unwrap();
+    assert_eq!(second.version, first.version);
+    assert_eq!(second.msw_state_since, first.msw_state_since);
+    assert_eq!(second.waiting_since, first.waiting_since);
+    assert!(second.reconciled_at > first.reconciled_at);
+    assert_eq!(fx.tracker.named_field_reads(), 2);
+}
+
+#[tokio::test]
+async fn a_stub_and_a_foreign_number_make_no_field_read_and_hold_no_tracker_fields() {
+    let fx = Fixture::new().await;
+    field_mode(&fx);
+    let mut blocked = trusted(1);
+    blocked.blocked_by = 2;
+    fx.tracker.add_issue(blocked);
+    fx.tracker.add_issue(untrusted(2));
+    fx.tracker
+        .put_field(&IssueNumber(2), state_field(), "queued");
+    fx.tracker.set_dependencies(
+        &IssueNumber(1),
+        Direction::BlockedBy,
+        vec![dependency(REPO, 2, true), dependency("other/repo", 5, true)],
+    );
+    fx.run(1).await.unwrap();
+    assert_eq!(fx.tracker.named_field_reads(), 1, "the trusted row only");
+
+    let foreign = ItemKey::new(project(), "other/repo", IssueNumber(5));
+    fx.run(2).await.unwrap();
+    fx.run_with(&fx.handler(), &foreign).await.unwrap();
+    assert_eq!(fx.tracker.named_field_reads(), 1, "no read for either");
+    for stub in [key(2), foreign] {
+        let stored = fx.row(&stub).await.expect("the stub stays");
+        assert_eq!(stored.item.row.depth, Depth::Stub);
+        assert_eq!(tracker_columns(&fx, &stub).await, vec![None; 8], "{stub:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_field_finding_stores_null_and_the_run_succeeds() {
+    let fx = Fixture::new().await;
+    field_mode(&fx);
+    fx.tracker.add_issue(trusted(1));
+    fx.tracker.fail_fields(
+        &IssueNumber(1),
+        FieldError::Field(FieldFinding::FieldMissing),
+    );
+    fx.run(1).await.unwrap();
+    let tracker = fx.row(&key(1)).await.unwrap().item.row.tracker.unwrap();
+    assert_eq!(tracker.msw_state, None);
+    assert_eq!(tracker.short_title, None);
+    assert_eq!(tracker.title, "Issue 1");
+}
+
+#[tokio::test]
+async fn a_rate_limited_field_read_fails_throttled_with_its_wait() {
+    let fx = Fixture::new().await;
+    field_mode(&fx);
+    fx.tracker.add_issue(trusted(1));
+    fx.tracker.fail_fields(
+        &IssueNumber(1),
+        FieldError::Exhausted(Exhausted {
+            endpoint: "GET /repos/o/r/issues/1/issue-field-values".to_owned(),
+            attempts: 3,
+            last: Failure::RateLimited {
+                wait: Some(Duration::from_secs(75)),
+            },
+        }),
+    );
+    let failure = fx.run(1).await.unwrap_err();
+    assert_eq!(failure.outcome, AttemptOutcomeKind::Throttled);
+    assert_eq!(failure.retry_after, Some(Duration::from_secs(75)));
+    assert_eq!(fx.count("item_dag_nodes").await, 0);
 }

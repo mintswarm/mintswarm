@@ -260,6 +260,10 @@ pub struct ObservedIssue {
 
 /// A fresh read of an issue.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a full read is the usual observation, built once per reconcile and read in place"
+)]
 pub enum Observed {
     /// A full read.
     Issue(ObservedIssue),
@@ -550,6 +554,10 @@ impl NodeChange {
 }
 
 /// What the read makes of the row.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a row is the usual outcome, moved once into the row write"
+)]
 enum Next {
     /// No row, before or after.
     Nothing,
