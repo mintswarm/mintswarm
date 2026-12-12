@@ -149,7 +149,10 @@ export class RunnerProcess {
     );
   }
 
-  /** Stops this server's daemon, deleting the restart record first, whatever the outcome. */
+  /**
+   * Stops this server's daemon. When the restart record names this server's parent, it is
+   * deleted first, whatever the outcome; a record another session wrote is left alone.
+   */
   stop(): Promise<DaemonOutcome<"stopped">> {
     return this.serialise("the runner did not stop", () => {
       this.forget();
@@ -298,8 +301,11 @@ export class RunnerProcess {
     return outcome;
   }
 
-  /** Deletes the restart record; a failure is one stderr line. */
+  /** Deletes the restart record when it names this server's parent; a failure is one stderr line. */
   private forget(): void {
+    if (!this.marker.matches(this.identity)) {
+      return;
+    }
     try {
       this.marker.remove();
     } catch (error) {

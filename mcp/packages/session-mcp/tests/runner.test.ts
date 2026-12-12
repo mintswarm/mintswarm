@@ -336,6 +336,24 @@ describe("the session MCP's daemon lifecycle", () => {
       expect(starts(main)).toHaveLength(1);
     });
 
+    it("leaves another session's record alone when a stop is refused", async () => {
+      const main = await tree();
+      const first = await session(main, {}, parent);
+      expect((await first.call("runner_start")).isError).toBe(false);
+
+      const other = await session(main, {}, { ...parent, pid: parent.pid + 1 });
+      expect(await other.call("runner_stop")).toEqual({
+        isError: true,
+        text: "the running daemon was not started by this session",
+      });
+      expect(existsSync(main.marker)).toBe(true);
+      await first.close();
+
+      const again = await session(main, {}, parent);
+      expect((await again.server.runner.resume())?.ok).toBe(true);
+      expect(starts(main)).toHaveLength(2);
+    });
+
     it("waits out a daemon that still holds the lock while it stops", async () => {
       const main = await tree({ stopDelayMs: 1_000 });
       const first = await session(main, {}, parent);
