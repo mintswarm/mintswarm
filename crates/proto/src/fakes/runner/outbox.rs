@@ -130,11 +130,11 @@ impl Outbox {
             .iter()
             .take_while(|event| event.seq <= self.sent)
             .collect();
-        let mut count = in_flight.len() as u64;
         let mut bytes: u64 = in_flight.iter().map(|event| size(event)).sum();
         let mut message: u64 = 0;
         let mut batch = Vec::new();
-        for event in self.items.iter().filter(|event| event.seq > self.sent) {
+        let pending = self.items.iter().filter(|event| event.seq > self.sent);
+        for (count, event) in (in_flight.len() as u64..).zip(pending) {
             let len = size(event);
             if batch.len() >= MAX_BATCH_EVENTS
                 || count.saturating_add(1) > max_events
@@ -143,7 +143,6 @@ impl Outbox {
             {
                 break;
             }
-            count += 1;
             bytes += len;
             message += len;
             batch.push(event.clone());

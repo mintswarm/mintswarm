@@ -1,6 +1,6 @@
 # Session plugin
 
-The session plugin, `mintswarm-session`, is the dogfood session's Claude Code plugin. It carries the session MCP, which owns the runner daemon and talks to it for the model, and the session module, which turns the plane's events into toasts for the person and prompts for the agent, under two opt-ins each session sets for itself. The design is [#1293](https://github.com/mintswarm/mintswarm/issues/1293).
+The session plugin, `mintswarm-session`, is the dogfood session's Claude Code plugin. It carries the session MCP, which owns the runner daemon and talks to it for the model, and the session module, which turns the plane's events into toasts for the person and prompts for the agent, under two opt-ins each session sets for itself, and keeps the session's attention list in a pane. The design is [#1293](https://github.com/mintswarm/mintswarm/issues/1293).
 
 ## Where it lives
 
@@ -14,6 +14,7 @@ The plugin is `mcp/packages/session-plugin/`, installed from the root marketplac
 - [`hooks/rules.ts`](../../mcp/packages/session-plugin/hooks/rules.ts): the rule table and the opt-in table.
 - [`hooks/render.ts`](../../mcp/packages/session-plugin/hooks/render.ts): toasts, prompt lines and batches.
 - [`hooks/command.ts`](../../mcp/packages/session-plugin/hooks/command.ts): `/msw-events`.
+- [`hooks/attention.ts`](../../mcp/packages/session-plugin/hooks/attention.ts): the attention list's two tools, their answers, `/msw-attention` and the pane's drawing.
 - [`hooks/api.ts`](../../mcp/packages/session-plugin/hooks/api.ts): the types the module shares, and the part of Claude Code's mod API it uses, declared by hand.
 - [`listener/`](../../mcp/packages/session-plugin/listener/): the session listener. [`build.mjs`](../../mcp/packages/session-plugin/build.mjs) bundles it to `build/mcp/session-plugin/listener.mjs`.
 - [`tests/`](../../mcp/packages/session-plugin/tests/): the module's tests on a fake mod host, the listener's tests over in-memory transports and a Unix socket, and an end-to-end test that runs the real listener loop into the real supervisor.
@@ -24,6 +25,7 @@ The plugin is `mcp/packages/session-plugin/`, installed from the root marketplac
 - **The plugin runs what it needs.** The session module starts the session listener as a child with `$.process.open` and reads only its lines.
 - **The listener talks to the outside.** It reads the runner daemon's [job tools service](job-tools.md) for the project's facts and the runner's state, and the plane's watch stream for events.
 - **The session MCP serves the model only.** Its `project_facts` and `runner_status` tools are for the agent.
+- **The module serves its own tools.** It registers `attention_add` and `attention_remove` for the model with `$.tool.register` and answers their calls itself, and it draws one pane, `msw-attention`.
 - **No plugin or MCP code calls an MCP.** The module makes no MCP call and no network call of its own.
 - **`/msw-events` is deterministic command code.** It reads and changes the session's settings and shows its state.
 
@@ -62,12 +64,14 @@ Every message is in protobuf's JSON form.
 
 ## The session module
 
-The module registers five hooks:
+The module registers these hooks:
 
-- **`session.start`** checks the Claude Code version, loads the session's entry, applies `MSW_SESSION_EVENTS`, runs housekeeping, submits the pending lines, registers `/msw-events`, and opens the listener when a setting is on. The work runs after the hook returns, under `$.session.waitUntil`.
+- **`session.start`** checks the Claude Code version, loads the session's entry, applies `MSW_SESSION_EVENTS`, runs housekeeping, submits the pending lines, registers `/msw-events`, `/msw-attention` and the two attention tools, opens the listener when a setting is on, and opens the attention pane when the stored list is not empty. The work runs after the hook returns, under `$.session.waitUntil`.
 - **`classic.SessionStart`** follows a new session key after `/clear` or `/branch`.
 - **`session.end`** and **`classic.SessionEnd`** close the listener's stdin, except on the reason `clear`, after which the session goes on.
-- **`command.run`** for `/msw-events`.
+- **`command.run`** for `/msw-events`, and for `/msw-attention`.
+- **`tool.run`** for `mcp__mintswarm-session__attention_add` and for `mcp__mintswarm-session__attention_remove`.
+- **`ui.render`** for the `msw-attention` pane.
 
 **The session key** is `CLAUDE_CODE_HOST_SESSION_ID` when the desktop app sets it, else Claude Code's session id. The supervisor lives in module scope, which outlives `/clear` and `/branch`.
 
@@ -88,6 +92,7 @@ The module keeps its state in `$.store`, which is the plugin's own. Each session
 | `pending` | The prompt lines not delivered yet, each with its id, its text, `submitting` while a submission holds it, and `refused`, the count of refusals. |
 | `recent` | The ids of the last 50 events handled, to pass over an event delivered twice. |
 | `lastError` | The last failure, for `/msw-events`. |
+| `attention` | The session attention list, newest last: each item's full URL, its one-line reason and when it was added. Absent until an item is first marked. |
 | `touched_at` | When the entry was last written. |
 
 The shared key `plane` holds the plane's `retention.max_age` from the last `server` line, and when it was stored.
@@ -105,6 +110,19 @@ Each listener line gives one new entry, written in one store write, in order beh
 - `lastError`;
 - while a thrown submission holds prompt delivery, a line saying it is suspended until the next session start, with the submission's message, kept in memory only;
 - the runner's state from the listener's last `runner` line, as its version and its plane connection, and after a later `waiting` line that state with `no project facts:` and the line's message, each with the latest line's age, or `no runner line yet`.
+
+## Attention list
+
+The session attention list holds the items the session has marked for the maintainer's approval or attention. The [session procedure](../../.mintswarm/dogfood/github/README.md#session-procedure) says when the session marks and unmarks an item.
+
+- **Adding.** `attention_add` takes `url`, the item's full URL, and `why`, one line saying what is asked of the maintainer. A URL already listed has its item replaced in place, as when an escalation marks it again with the escalation as its reason; any other is added last. The tool's schema is in the prompt's tool list (`isDeferred: false`).
+- **Removing.** `attention_remove` takes `url`. A URL not listed changes nothing: nothing is stored and the pane is not drawn again. The `Dismiss` button on an item in the pane removes it the same way.
+- **Answers.** Each tool answers with one line saying what it did and how many items wait. A call without its inputs, or whose `url` is not a full `https` URL, is denied.
+- **Refusals.** A change waits for the `session.start` work. When the stored entry was never read, the start runs again first, as for a setting change; if the entry still cannot be read, the tool answers `{ deny }` with the refusal, which is kept in `lastError`, and nothing changes. Before the module has started in the session, both tools deny with `mintswarm: the session module has not started in this session.`, and the pane and `/msw-attention` say so.
+- **Registration.** A refused tool registration, or one the host lists under a name other than `mcp__mintswarm-session__<name>`, is recorded in `lastError`.
+- **The pane.** The module opens the pane when an item is added and at `session.start` when the stored list is not empty; those opens are placed from 144 columns. `/msw-attention` opens it at any width, and answers whether the pane is open, not placed yet (with the reason), or could not be opened (with the failure's message). The pane draws one row per item, newest last, with its reason, its URL in a text of its own that wraps rather than being cut, and a `Dismiss` button, or one line saying nothing waits. Until the stored entry has been read, whether the read is still pending or failed, it draws one line saying the attention list is not read yet. Every change draws it again with `$.ui.invalidate("ui.render")`, and so do the end of the `session.start` work and a retried start that reads the entry, so a pane drawn before the stored list was read shows it. A failed automatic open, after an add or at `session.start`, and a refused redraw are recorded in `lastError`; an add whose open failed says so in its result, and the item stays added.
+- **The status line.** While items wait, the module pins one line under the prompt with `$.ui.status`, `mintswarm: <count> waiting on you, /msw-attention`, which is the plugin's only status line. It is set whenever the list changes and once the start has read the entry, and cleared with `undefined` when the list is empty or the session ends other than by `/clear`. A status the host refuses is recorded in `lastError`.
+- **Trust.** `why` is the model's own text, shown to the person only, made one line (white space and the C0 and C1 control characters become one space) and never sent back to the model.
 
 ## Rules
 
@@ -156,4 +174,4 @@ The work branch comes from the facts, never from a constant; `issue-state` and `
 
 At `session.start`, every other session's entry untouched for longer than the stored `retention.max_age` is deleted, and a deleted entry's pending lines are logged and toasted first. Until a `server` line has stored the `plane` key, housekeeping waits; it runs when the first one arrives.
 
-**A new session key.** When `classic.SessionStart` brings a key other than the one in use, after `/clear` or `/branch`, the whole entry moves to the new key with its settings, cursor and pending lines, and the old key is deleted. An unchanged key leaves the entry as it is.
+**A new session key.** When `classic.SessionStart` brings a key other than the one in use, after `/clear` or `/branch`, the whole entry moves to the new key with its settings, cursor, pending lines and attention list, and the old key is deleted. An unchanged key leaves the entry as it is.

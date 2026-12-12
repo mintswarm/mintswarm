@@ -95,6 +95,7 @@ fn issue(number: u64, open: bool, blocked_by: u64, sub_issues: u64) -> Issue {
         state: if open { "open" } else { "closed" }.to_owned(),
         labels: Vec::new(),
         issue_type: Some(IssueType::Implementation),
+        type_name: None,
         author: Login(MAINTAINER.to_owned()),
         author_is_bot: false,
         url: format!("https://github.com/{REPO}/issues/{number}"),

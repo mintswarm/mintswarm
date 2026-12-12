@@ -137,6 +137,7 @@ fn seed(fake: &FakeTracker, number: u64, open: bool, value: &str, blockers: &[(u
         state: if open { "open" } else { "closed" }.to_owned(),
         labels: Vec::new(),
         issue_type: Some(IssueType::Implementation),
+        type_name: None,
         author: Login(MAINTAINER.to_owned()),
         author_is_bot: false,
         url: format!("https://github.com/{REPO}/issues/{number}"),

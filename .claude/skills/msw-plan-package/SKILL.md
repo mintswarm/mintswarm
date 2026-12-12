@@ -20,6 +20,8 @@ A job without `inputs/artefacts/analysis.result.json` fails before the script pu
 
 `--widened` publishes the edited plan as the next plan round and refreshes the held copy the landing stage reads. A widened footprint always needs a new approval.
 
+**Attention list:** once the script has assigned the owner, call `mcp__mintswarm-session__attention_add` with the issue's full URL and `plan approval` (Session procedure, step 21, in `.mintswarm/dogfood/github/README.md`).
+
 **Refusals:** `document-invalid`, `no-job-dir`, `fact-not-recorded`. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
 
 Run it from the root of the checkout or worktree the session runs in: the skill uses that copy of its script, and the script resolves its helpers and the dogfood scripts from its own location. A failed or interrupted run is resumed by invoking the skill again.

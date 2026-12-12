@@ -265,7 +265,7 @@ impl Links for Hooked {
             self.blocking_reads.fetch_add(1, Ordering::SeqCst);
             let failing = self
                 .fail_blocking
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                     left.checked_sub(1)
                 })
                 .is_ok();
@@ -446,6 +446,7 @@ fn seed(fake: &FakeTracker, number: u64, open: bool, value: &str, blockers: &[(u
         state: if open { "open" } else { "closed" }.to_owned(),
         labels: vec![LABEL.to_owned()],
         issue_type: Some(IssueType::Implementation),
+        type_name: None,
         author: Login(MAINTAINER.to_owned()),
         author_is_bot: false,
         url: format!("https://github.com/{REPO}/issues/{number}"),

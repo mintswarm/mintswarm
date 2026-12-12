@@ -1,6 +1,6 @@
 //! `pipelines`: the worked example of the pipeline definition language, read through
-//! `parse_yaml`, deserialises into `domain::pipeline` section by section and as a whole, and holds
-//! the forms the language spells. `read_definitions` and `read_packs` read directories into the
+//! `parse_yaml`, deserialises into `domain::pipeline` section by section and as a whole, holds
+//! the forms the language spells, and carries the pack's four checks on its five check sites. `read_definitions` and `read_packs` read directories into the
 //! loader's input, and the worked example passes every phase the loader builds under the tracker
 //! action names of the conformance config, its `origin_run` refs read in the `implementation`
 //! pipeline, the one candidate origin, and its load report lists the safeguards each pipeline
@@ -39,8 +39,8 @@ use mintswarm_domain::pipeline::load::{
 use mintswarm_domain::pipeline::testing::{Ending, EventKind, FrameView, Run, Script, simulate};
 use mintswarm_domain::pipeline::{
     Action, ActionImpl, Actions, Agent, ArtefactRef, CallPath, CallSite, Chain, ChainEntry,
-    CustomKind, Document, EvidenceDecl, EvidenceSubject, FrontmatterDecl, Import, Name, Outcome,
-    PackManifest, PackWord, ParamDecl, ParamValue, Pipeline, SettingRef,
+    CheckConclusion, CustomKind, Document, EvidenceDecl, EvidenceSubject, FrontmatterDecl, Import,
+    Name, Outcome, PackManifest, PackWord, ParamDecl, ParamValue, Pipeline, SettingRef,
 };
 use mintswarm_domain::records::Mode;
 use serde::de::DeserializeOwned;
@@ -242,6 +242,92 @@ fn fixture_holds_the_required_forms() {
 
 fn name(text: &str) -> Name {
     Name::parse(text).unwrap()
+}
+
+/// A check key as the fixture test compares it: its site, name, conclusions, `from` and
+/// `annotations`.
+#[derive(Debug, PartialEq)]
+struct SiteCheck {
+    site: String,
+    name: String,
+    conclusions: Vec<(String, CheckConclusion)>,
+    from: Option<Name>,
+    annotations: Option<Name>,
+}
+
+impl SiteCheck {
+    fn new(site: &str, name: &str, conclusions: &[(&str, CheckConclusion)]) -> SiteCheck {
+        SiteCheck {
+            site: site.to_owned(),
+            name: name.to_owned(),
+            conclusions: conclusions
+                .iter()
+                .map(|(outcome, conclusion)| ((*outcome).to_owned(), *conclusion))
+                .collect(),
+            from: None,
+            annotations: None,
+        }
+    }
+}
+
+#[test]
+fn fixture_carries_the_pack_checks() {
+    use CheckConclusion::{ActionRequired, Failure, InProgress, Success};
+
+    let doc = document();
+    let mut checks: Vec<SiteCheck> = all_calls(&doc)
+        .into_iter()
+        .filter_map(|site| {
+            let check = site.check.as_ref()?;
+            Some(SiteCheck {
+                site: site.as_.as_ref().unwrap_or(&site.call).to_string(),
+                name: check.name.to_string(),
+                conclusions: check
+                    .conclusions
+                    .iter()
+                    .map(|(outcome, conclusion)| (outcome.to_string(), *conclusion))
+                    .collect(),
+                from: check.from.clone(),
+                annotations: check.annotations.clone(),
+            })
+        })
+        .collect();
+    checks.sort_by(|a, b| a.site.cmp(&b.site));
+
+    let review = SiteCheck {
+        annotations: Some(name("findings")),
+        ..SiteCheck::new(
+            "review_code",
+            "mintswarm/review",
+            &[("change_request", Failure), ("no_findings", Success)],
+        )
+    };
+    let address = SiteCheck {
+        from: Some(name("review_code")),
+        ..SiteCheck::new("write_code", "mintswarm/address", &[("done", Success)])
+    };
+    assert_eq!(
+        checks,
+        vec![
+            SiteCheck::new(
+                "check_verdict",
+                "mintswarm/landing",
+                &[("above_threshold", Success), ("default", ActionRequired)],
+            ),
+            SiteCheck::new(
+                "landing_floor",
+                "mintswarm/landing",
+                &[("default", InProgress), ("hit", Failure)],
+            ),
+            review,
+            SiteCheck::new(
+                "run_gates",
+                "mintswarm/gates",
+                &[("fail", Failure), ("pass", Success)],
+            ),
+            address,
+        ]
+    );
 }
 
 #[test]

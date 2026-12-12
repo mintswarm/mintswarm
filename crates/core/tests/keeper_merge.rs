@@ -176,6 +176,7 @@ fn passing() -> World {
             state: "open".to_owned(),
             labels: vec!["mintswarm".to_owned()],
             issue_type: None,
+            type_name: None,
             author: login(OWNER),
             author_is_bot: false,
             url: format!("https://github.com/{REPO}/issues/{ISSUE}"),

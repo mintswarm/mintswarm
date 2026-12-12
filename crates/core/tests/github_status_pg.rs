@@ -612,7 +612,7 @@ async fn two_pollers_of_a_flapping_status_never_end_an_outage_before_it_began() 
     let (one, two) = (store_on(&db), store_on(&db));
     let flap = async |store: &PgGithubStatus, offset: usize| {
         for step in 0..20 {
-            let status = if (step + offset) % 2 == 0 {
+            let status = if (step + offset).is_multiple_of(2) {
                 "operational"
             } else {
                 "major_outage"

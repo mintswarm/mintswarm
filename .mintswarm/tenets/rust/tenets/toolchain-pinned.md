@@ -16,7 +16,7 @@ Moving the toolchain is a change of its own, with its lint and format fallout fi
 
 - ```toml path=rust-toolchain.toml
   [toolchain]
-  channel = "1.89"
+  channel = "1.99"
   components = ["rustfmt", "clippy"]
   ```
 

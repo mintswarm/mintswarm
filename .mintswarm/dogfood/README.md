@@ -246,12 +246,7 @@ The build writes `build/mcp/session-plugin/listener.mjs`, beside the console MCP
 
 ### The session MCP
 
-The plugin declares the session MCP as its `mintswarm-session` server, run as `node ${CLAUDE_PLUGIN_ROOT}/launch.mjs ${CLAUDE_PROJECT_DIR}/build/mcp/session-mcp/index.mjs`. The launcher runs the bundle under the plugin's own root when it is there, and otherwise falls back to the checkout's, so in a checkout the build above must have written `build/mcp/session-mcp/index.mjs`. Install the plugin from the checkout's marketplace, at the root of the main checkout:
-
-```sh
-claude plugin marketplace add .
-claude plugin install mintswarm-session@mintswarm --scope local
-```
+The plugin declares the session MCP as its `mintswarm-session` server, run as `node ${CLAUDE_PLUGIN_ROOT}/launch.mjs ${CLAUDE_PROJECT_DIR}/build/mcp/session-mcp/index.mjs`. The launcher runs the bundle under the plugin's own root when it is there, and otherwise falls back to the checkout's, so in a checkout the build above must have written `build/mcp/session-mcp/index.mjs`. The repository's `.claude/settings.json` registers the `mintswarm` marketplace from GitHub (`mintswarm/mintswarm`) and enables `mintswarm-session@mintswarm` at project scope, so every session started in the main checkout has the plugin once the folder is trusted, with nothing to install by hand. A session that is already running picks it up with `/reload-plugins`.
 
 An early adopter installs it from the release's plugin archive instead, as section 7 of the early adopter guide (`docs/guides/early-adopter.md` in mintswarm's repository) describes.
 

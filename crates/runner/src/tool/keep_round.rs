@@ -645,7 +645,7 @@ fn worktree_problems(
             .check_ignore(&input)
             .map_err(|error| git_failure(&error))?;
         let fields = split_records(&output.stdout);
-        if !matches!(output.status.code(), Some(0 | 1)) || fields.len() % 4 != 0 {
+        if !matches!(output.status.code(), Some(0 | 1)) || !fields.len().is_multiple_of(4) {
             return Err(Unusable::new("git check-ignore failed"));
         }
         // With `--non-matching`, a path no pattern decides has an empty source, which no tracked

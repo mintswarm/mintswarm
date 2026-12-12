@@ -63,7 +63,7 @@ pub fn parse_signature(header: &[u8]) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (byte, pair) in out.iter_mut().zip(hex.chunks_exact(2)) {
+    for (byte, pair) in out.iter_mut().zip(hex.as_chunks::<2>().0) {
         *byte = (hex_digit(pair[0])? << 4) | hex_digit(pair[1])?;
     }
     Some(out)

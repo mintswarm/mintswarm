@@ -65,7 +65,7 @@ pipeline:
 /// A plan whose frontmatter footprint is `changes`' fields over the defaults, written in the
 /// footprint's key order as one JSON line, which YAML reads as written.
 fn plan(changes: Value) -> String {
-    let mut fields = vec![
+    let mut fields = [
         ("files", json!([LIB])),
         ("new_files", json!([])),
         ("estimated_lines", json!(100)),

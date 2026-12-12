@@ -32,8 +32,9 @@ macro_rules! node_key {
 /// The columns of a node row, as `postgres.rs` reads them, after the key.
 macro_rules! node_columns {
     () => {
-        "depth, state, kind, labels, author, author_is_bot, surface, owner, unread_blockers, \
-         admissible, admitted, inadmissible_since, judged_with, reconciled_at, row_version"
+        "depth, state, kind, issue_type, labels, author, author_is_bot, surface, owner, \
+         unread_blockers, admissible, admitted, inadmissible_since, judged_with, reconciled_at, \
+         row_version"
     };
 }
 
@@ -70,34 +71,34 @@ pub(super) const CURRENT: &str = concat!(
     node_key!()
 );
 
-/// Inserts a row at version 1, unless the key is taken: `$4`–`$14` the row's columns from
-/// `depth` to `admitted`, `$15` the `inadmissible_since` mark (`keep`, `clear` or `now`) and
-/// `$16` `judged_with`. Gives the version, or no row when the key is taken.
+/// Inserts a row at version 1, unless the key is taken: `$4`–`$15` the row's columns from
+/// `depth` to `admitted`, `$16` the `inadmissible_since` mark (`keep`, `clear` or `now`) and
+/// `$17` `judged_with`. Gives the version, or no row when the key is taken.
 pub(super) const INSERT_ROW: &str = concat!(
     "INSERT INTO mintswarm.item_dag_nodes (project_id, repository, issue, depth, state, kind, \
-     labels, author, author_is_bot, surface, owner, unread_blockers, admissible, admitted, \
-     inadmissible_since, judged_with, reconciled_at, row_version) \
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, \
-     CASE WHEN $15::text = 'now' THEN ",
+     issue_type, labels, author, author_is_bot, surface, owner, unread_blockers, admissible, \
+     admitted, inadmissible_since, judged_with, reconciled_at, row_version) \
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
+     CASE WHEN $16::text = 'now' THEN ",
     clock!(),
-    " END, $16, ",
+    " END, $17, ",
     clock!(),
     ", 1) ON CONFLICT DO NOTHING RETURNING row_version"
 );
 
-/// Replaces a row at version `$17` and raises its version: the parameters of [`INSERT_ROW`].
-/// Gives the new version, or no row when the row is not at `$17`.
+/// Replaces a row at version `$18` and raises its version: the parameters of [`INSERT_ROW`].
+/// Gives the new version, or no row when the row is not at `$18`.
 pub(super) const UPDATE_ROW: &str = concat!(
-    "UPDATE mintswarm.item_dag_nodes SET depth = $4, state = $5, kind = $6, labels = $7, \
-     author = $8, author_is_bot = $9, surface = $10, owner = $11, unread_blockers = $12, \
-     admissible = $13, admitted = $14, \
-     inadmissible_since = CASE $15::text WHEN 'now' THEN ",
+    "UPDATE mintswarm.item_dag_nodes SET depth = $4, state = $5, kind = $6, issue_type = $7, \
+     labels = $8, author = $9, author_is_bot = $10, surface = $11, owner = $12, \
+     unread_blockers = $13, admissible = $14, admitted = $15, \
+     inadmissible_since = CASE $16::text WHEN 'now' THEN ",
     clock!(),
-    " WHEN 'clear' THEN NULL ELSE inadmissible_since END, judged_with = $16, reconciled_at = ",
+    " WHEN 'clear' THEN NULL ELSE inadmissible_since END, judged_with = $17, reconciled_at = ",
     clock!(),
     ", row_version = row_version + 1 WHERE ",
     node_key!(),
-    " AND row_version = $17 RETURNING row_version"
+    " AND row_version = $18 RETURNING row_version"
 );
 
 /// Writes `judged_with` `$5` to a row at version `$4`, stamps it and raises its version, for a
@@ -148,8 +149,8 @@ pub(super) const POINTED_AT: &str = "SELECT EXISTS (SELECT 1 FROM mintswarm.item
 /// Turns a key's row into a stub in state `$4`, clearing everything a stub does not hold, and
 /// raises its version. Gives the new version.
 pub(super) const DEMOTE: &str = concat!(
-    "UPDATE mintswarm.item_dag_nodes SET depth = 'stub', state = $4, kind = NULL, labels = '{}', \
-     author = NULL, author_is_bot = NULL, surface = NULL, owner = NULL, unread_blockers = 0, \
+    "UPDATE mintswarm.item_dag_nodes SET depth = 'stub', state = $4, kind = NULL, \
+     issue_type = NULL, labels = '{}', author = NULL, author_is_bot = NULL, surface = NULL, owner = NULL, unread_blockers = 0, \
      admissible = false, admitted = false, inadmissible_since = NULL, judged_with = NULL, \
      reconciled_at = ",
     clock!(),

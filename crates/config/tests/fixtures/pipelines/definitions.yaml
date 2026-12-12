@@ -332,10 +332,19 @@ actions:
             - from: review_code
               max: 5
               exceeded: [{ call: review_cap, with: { findings: review_code:findings } }]
+          check:                                  # posted only on a restart from review_code
+            name: mintswarm/address
+            title: "@mintswarm/pipeline/templates/checks/address-title.md"
+            conclusions: { done: success }
+            from: review_code
         - call: run_gates
           timeout: 30m
           outcome:
             fail: [{ restart: write_code }]
+          check:
+            name: mintswarm/gates
+            title: "@mintswarm/pipeline/templates/checks/gates-title.md"
+            conclusions: { pass: success, fail: failure }
         - call: push
           after:
             - call: open_draft_pr                 # idempotent: later rounds find the PR
@@ -354,6 +363,12 @@ actions:
               - reset: { call: write_code, rounds: run_gates }
               - restart: write_code
             no_findings: [resolve_threads]
+          check:
+            name: mintswarm/review
+            title: "@mintswarm/pipeline/templates/checks/review-title.md"
+            summary: "@mintswarm/pipeline/templates/checks/review-summary.md"
+            conclusions: { no_findings: success, change_request: failure }
+            annotations: findings
     inputs:
       plan: plan
       refusal: { kind: refusal, optional: true }
@@ -367,6 +382,10 @@ actions:
           with: { plan: $in.plan, diff: { provided: pr_diff } }
           outcome:
             hit: [{ skip_to: approve_pr }]
+          check:                                  # left open until check_verdict concludes it
+            name: mintswarm/landing
+            title: "@mintswarm/pipeline/templates/checks/landing-floor-title.md"
+            conclusions: { hit: failure, default: in_progress }
         - call: check_verdict
           params: { assessment: assess_landing }
           with:
@@ -377,6 +396,10 @@ actions:
             floor: landing_floor:record
           outcome:
             above_threshold: [{ skip_to: merge }]
+          check:
+            name: mintswarm/landing
+            title: "@mintswarm/pipeline/templates/checks/landing-title.md"
+            conclusions: { above_threshold: success, default: action_required }
         - call: approve_pr
           with: { candidate: landing_floor:candidate }
           outcome:

@@ -143,12 +143,10 @@ impl Decoder<'_> {
     }
 
     fn starts_with(&self, i: usize, word: &str) -> bool {
-        let mut k = i;
-        for c in word.chars() {
+        for (k, c) in (i..).zip(word.chars()) {
             if self.at(k) != Some(c) {
                 return false;
             }
-            k += 1;
         }
         true
     }

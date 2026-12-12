@@ -11,6 +11,7 @@ The document has these parts:
 - [Reserved words](#reserved-words)
 - [Discriminated positions](#discriminated-positions)
 - [Action kinds](#action-kinds)
+- [Check runs of a call site](#check-runs-of-a-call-site)
 - [Load-time parameters](#load-time-parameters)
 - [Interpolation](#interpolation)
 - [Templates](#templates)
@@ -212,6 +213,7 @@ after: [commit]
 - `outcome`, its outcome map, and `on_status`, its status handlers;
 - `rounds`, a list of `{ from, max, exceeded }` guard entries;
 - `timeouts` on a human call, or `timeout` on an agent or `command` call;
+- `check`, the keeper check run posted for the call (planned, [Check runs of a call site](#check-runs-of-a-call-site));
 - `before` and `after` hooks.
 
 ## Action kinds
@@ -249,7 +251,7 @@ The built-in catalogue is closed in code. The signatures of the built-ins in the
 | `add_label` | `label` | | | `done` | keeper | persistent |
 | `remove_label` | `label` | | | `done` | keeper | persistent |
 | `check_label` | `label` | | | `present`, `absent` | keeper (read) | none |
-| `set_check_run` | `name` (starts `mintswarm/`), `state` (`in_progress`, `success`, `failure`, `action_required`, `neutral` or `skipped`) | `pr: pull_request`, `summary: text` (optional) | | `done` | keeper | persistent |
+| `set_check_run` | `name` (starts `mintswarm/`), `state` (`in_progress`, `success`, `failure`, `action_required`, `neutral` or `skipped`) | `pr: pull_request`, `title: text` (optional), `summary: text` (optional) | | `done` | keeper | persistent |
 | `close_pr` | | | | `done` | keeper | persistent |
 | `reopen_pr` | | | | `reopened`, `refused` | keeper | persistent |
 | `approve_workflow_runs` | | `pr: pull_request` | `runs: workflow_runs` | `approved`, `none` | keeper | persistent |
@@ -265,7 +267,7 @@ The built-in catalogue is closed in code. The signatures of the built-ins in the
   - Adding a label that is present writes nothing when the identity was its last adder, as the subject's timeline `labeled` events show. When another sender added it last, `add_label` removes it and adds it again, so the `labeled` event that a `sender: [keeper]` trigger trusts is raised ([6.8](#68-triggers)).
   - Labels are the keeper's on every subject, because label triggers trust only the senders they name.
   - `check_label` reads the subject's current labels, not the `pr` read at admission.
-- **`set_check_run`** creates or updates the check run named `name` on `pr.head.sha`. Its summary is the rendered text, and its title is a fixed line per state. A second call with the same name, head and state, and an equal summary, writes nothing.
+- **`set_check_run`** creates or updates the check run named `name` on `pr.head.sha`. Its summary is the rendered text. Its title is the `title` text when the call binds it, and a fixed line per state otherwise. A second call with the same name, head and state, and an equal title and summary, writes nothing. A call site's `check` key posts through the engine, not through this built-in ([Check runs of a call site](#check-runs-of-a-call-site)).
 - **`reopen_pr`** returns `refused` when GitHub refuses the reopen: the branch was force-pushed or deleted while the PR was closed, or the fork is gone.
 - **`approve_workflow_runs`** lists the workflow runs of `pr.head.sha` that wait for approval (`action_required`) and approves each. It returns `none` when none waits.
 - **The CLA rows.**
@@ -337,6 +339,54 @@ A review is a report `format_template`, a line `format_template` with `each`, an
   with: { pr: { provided: pr }, findings: review_external:findings, report: review_report:text, lines: review_lines:texts }
   outcome: { comment: [], request_changes: [] }
 ```
+
+## Check runs of a call site
+
+**Status** (planned, [#1616](https://github.com/mintswarm/mintswarm/issues/1616)). The `check` key, its template variables and its load rules are planned: nothing posts a check run for a call site and the loader checks none of these rules yet. The key's types already parse, in [`crates/domain/src/pipeline/check.rs`](../../crates/domain/src/pipeline/check.rs).
+
+A call site may carry `check`, the keeper check run the engine posts on the PR for that call. Its keys, which refuse any other:
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `name` | yes | `mintswarm/<name>`, where `<name>` is a name ([Documents and names](#documents-and-names)) |
+| `title` | yes | A file position: a template rendered to the one-line title |
+| `summary` | no | A file position: a template rendered to the summary. When absent, the summary is the fixed line of the state |
+| `conclusions` | yes | A map from the call's outcomes, and optionally `default`, to `success`, `failure`, `action_required`, `neutral` or `in_progress` |
+| `from` | no | A call site of the same sequence. The check is posted only on invocations that a backward transfer from that site started: a `restart` it routed, or a person's `do_step` that ends its `exceeded` chain |
+| `annotations` | no | An output of the called action, of kind `review_result`. Its findings with a path and a line become annotations |
+
+```yaml
+- call: review
+  as: review_code
+  check:
+    name: mintswarm/review
+    title: "@mintswarm/pipeline/templates/checks/review-title.md"
+    summary: "@mintswarm/pipeline/templates/checks/review-summary.md"
+    conclusions: { no_findings: success, change_request: failure }
+    annotations: findings
+```
+
+The engine posts `in_progress` when the call's job starts, and the mapped conclusion when its outcome arrives. A mapping to `in_progress` leaves the check running for a later call site of the same name.
+
+**Template variables.** The title and summary templates are rendered under the rules of [Templates](#templates), with [escaping on entry](#escaping-and-printing) and `missing: show` ([Missing values](#missing-values)). Their variables:
+
+- `inputs` and `outputs`: the call's bound inputs and its outputs;
+- `outcome` and `status`;
+- `judged`: the commit the check sits on;
+- `produced`: the commit the call's job made, undefined when it made none;
+- `pushed`: the PR head that carried `produced` when the conclusion was posted.
+
+There is no round variable, because counters are written and never read ([6.4](#64-loops-and-termination)).
+
+**Load rules.** The loader refuses a `check` key that breaks one of these:
+
+- **One name, one sequence.** A name belongs to one sequence definition. Several call sites of that sequence may carry it, and they then report one check in turn. Two sequences that carry one name are a load error naming both.
+- **Not on a sequence callee.** A call site whose callee is a sequence carries no `check`, because a sequence has no job of its own whose start and commit the check could follow.
+- **Not in a trigger's `limit` `exceeded` chain.** A call site there carries no `check`, because that chain runs outside any run ([6.8](#68-triggers)).
+- **`conclusions`** covers every known outcome of the called action, by name or through `default`. An unknown outcome key is a load error, as in an outcome map.
+- **`title` and `summary`** resolve as file positions and parse as templates.
+- **`from`** names a call site of the same sequence, and this call site has a `rounds` entry with that `from`.
+- **`annotations`** names an output of kind `review_result`.
 
 ## Load-time parameters
 
@@ -1136,7 +1186,7 @@ external_pr:                           # planned (#1418)
 
 The checker is planned, with the language:
 
-- **Placement.** The language's types and its loader live in `domain::pipeline`, in [`crates/domain/src/pipeline/`](../../crates/domain/src/pipeline/). The types are built there: the checked scalar forms, agents, custom kinds, actions, call sites, chains, `rounds` entries and timeouts, and at the document level the root document, pipelines, triggers, import entries and `pack.yaml`. The serde types are the schema source: `cargo xtask schemas` generates the `definitions` schema (the root document) and the `pipeline-pack` schema (`pack.yaml`) into [`api/schemas/pipeline/v1/`](../../api/schemas/pipeline/v1/), and the `schemas-drift` gate keeps them equal to the types.
+- **Placement.** The language's types and its loader live in `domain::pipeline`, in [`crates/domain/src/pipeline/`](../../crates/domain/src/pipeline/). The types are built there: the checked scalar forms, agents, custom kinds, actions, call sites, chains, `rounds` entries, timeouts and check keys, and at the document level the root document, pipelines, triggers, import entries and `pack.yaml`. The serde types are the schema source: `cargo xtask schemas` generates the `definitions` schema (the root document) and the `pipeline-pack` schema (`pack.yaml`) into [`api/schemas/pipeline/v1/`](../../api/schemas/pipeline/v1/), and the `schemas-drift` gate keeps them equal to the types.
 - **The command line.** The checker is a `mintswarm-runner tool` subcommand, beside `tool check otlp-boundary`:
 
   ```text
@@ -1178,6 +1228,8 @@ The checker is planned, with the language:
      - **no review before merge:** some path reaches a `merge` call without passing a `check_review` or `check_verdict` call;
      - **no approval before implementation:** some path reaches a call that resolves to `implementing` without passing a human call that resolves to `awaiting approval`;
      - **`dangerously-auto`:** every `check_verdict` call whose mode, literal or read through a `$setting` reference, resolves to `dangerously-auto`, listed by call path.
+
+  Planned with [#1616](https://github.com/mintswarm/mintswarm/issues/1616), the phases also check the `check` key's load rules ([Check runs of a call site](#check-runs-of-a-call-site)).
 
   The output is the compiled program, which `compile` in `domain::pipeline::load` builds once every phase passes. It holds:
   - one entry per call path, listing each occurrence there with its substituted call site (its bindings and timeouts), reach and limit level, resolved routing and substituted action instance, and, once per call list it runs in, its guards with their counters and ranks and its lifecycle state. Two sequences that meet at one path, a call-list row and a chain call, can hold an identical site, which is one occurrence whose counters and enclosing state differ between the two call lists;

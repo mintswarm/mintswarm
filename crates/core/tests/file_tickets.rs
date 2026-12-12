@@ -87,6 +87,7 @@ fn issue(number: u64, kind: Option<IssueType>, author: &str) -> Issue {
         state: "open".into(),
         labels: Vec::new(),
         issue_type: kind,
+        type_name: None,
         author: Login(author.into()),
         author_is_bot: false,
         url: format!("fake://issues/{number}"),

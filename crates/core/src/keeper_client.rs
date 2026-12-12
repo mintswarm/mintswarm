@@ -669,6 +669,7 @@ impl Issues for KeeperClient {
             state: "open".to_owned(),
             labels: created.labels,
             issue_type: Some(kind),
+            type_name: created.type_name,
             author: self.bot.clone(),
             author_is_bot: true,
             url: created.url,

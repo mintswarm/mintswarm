@@ -15,7 +15,7 @@ use std::time::Duration;
 use deadpool_postgres::{Object, Pool};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
 use mintswarm_domain::item_dag::{
-    Depth, EdgeKind, ItemKey, ItemProvenance, ItemRow, ItemState, RowWrite, Surface,
+    Depth, EdgeKind, ItemKey, ItemProvenance, ItemRow, ItemState, NodeKind, RowWrite, Surface,
 };
 use mintswarm_domain::tracker::Login;
 use tokio_postgres::Row;
@@ -25,7 +25,7 @@ use tokio_postgres::types::{FromSql, ToSql};
 use super::sql;
 use super::{
     ItemDag, ItemWrite, LockedItems, StoredItem, TrackedItems, TrackedItemsError, Written, check,
-    check_against, issue_bigint, kind_name, kind_of, open_blockers_of, unread_integer, with_edges,
+    check_against, issue_bigint, open_blockers_of, unread_integer, with_edges,
 };
 use crate::queue::{LockBounds, LockedTx, TxFailure};
 use crate::store::RowVersion;
@@ -123,12 +123,12 @@ async fn read_item(
             ))
         })
         .collect::<Result<Vec<_>, TrackedItemsError>>()?;
-    let author: Option<String> = get(&row, 4)?;
+    let author: Option<String> = get(&row, 5)?;
     let provenance = author
         .map(|author| {
-            let author_is_bot: Option<bool> = get(&row, 5)?;
-            let surface: Option<&str> = get(&row, 6)?;
-            let owner: Option<String> = get(&row, 7)?;
+            let author_is_bot: Option<bool> = get(&row, 6)?;
+            let surface: Option<&str> = get(&row, 7)?;
+            let owner: Option<String> = get(&row, 8)?;
             let missing = |column: &str| {
                 TrackedItemsError::OutOfRange(format!("{column} missing beside an author"))
             };
@@ -145,25 +145,28 @@ async fn read_item(
             })
         })
         .transpose()?;
-    let unread: i32 = get(&row, 8)?;
+    let unread: i32 = get(&row, 9)?;
     let item_row = ItemRow {
         key: key.clone(),
         depth: named(Depth::ALL, Depth::as_str, get(&row, 0)?, "depth")?,
         state: named(ItemState::ALL, ItemState::as_str, get(&row, 1)?, "state")?,
-        kind: get::<Option<&str>>(&row, 2)?.map(kind_of).transpose()?,
-        labels: get(&row, 3)?,
+        kind: get::<Option<&str>>(&row, 2)?
+            .map(|kind| named(NodeKind::ALL, NodeKind::as_str, kind, "kind"))
+            .transpose()?,
+        issue_type: get(&row, 3)?,
+        labels: get(&row, 4)?,
         provenance,
         unread_blockers: u64::try_from(unread)
             .map_err(|_| TrackedItemsError::OutOfRange(format!("unread_blockers {unread}")))?,
-        admissible: get(&row, 9)?,
-        admitted: get(&row, 10)?,
+        admissible: get(&row, 10)?,
+        admitted: get(&row, 11)?,
     };
     Ok(Some(StoredItem {
         item: with_edges(item_row, outgoing, incoming),
-        inadmissible_since: get(&row, 11)?,
-        judged_with: get(&row, 12)?,
-        reconciled_at: get(&row, 13)?,
-        version: RowVersion(get(&row, 14)?),
+        inadmissible_since: get(&row, 12)?,
+        judged_with: get(&row, 13)?,
+        reconciled_at: get(&row, 14)?,
+        version: RowVersion(get(&row, 15)?),
     }))
 }
 
@@ -181,6 +184,7 @@ struct RowParams<'a> {
     depth: &'static str,
     state: &'static str,
     kind: Option<&'static str>,
+    issue_type: Option<&'a str>,
     labels: &'a Vec<String>,
     author: Option<&'a str>,
     author_is_bot: Option<bool>,
@@ -197,7 +201,8 @@ impl<'a> RowParams<'a> {
         Ok(Self {
             depth: row.depth.as_str(),
             state: row.state.as_str(),
-            kind: row.kind.map(kind_name),
+            kind: row.kind.map(NodeKind::as_str),
+            issue_type: row.issue_type.as_deref(),
             labels: &row.labels,
             author: provenance.map(|p| p.author.0.as_str()),
             author_is_bot: provenance.map(|p| p.author_is_bot),
@@ -248,6 +253,7 @@ impl<'a> PgTrackedItems<'a> {
                             &p.depth,
                             &p.state,
                             &p.kind,
+                            &p.issue_type,
                             p.labels,
                             &p.author,
                             &p.author_is_bot,
@@ -287,6 +293,7 @@ impl<'a> PgTrackedItems<'a> {
                                 &p.depth,
                                 &p.state,
                                 &p.kind,
+                                &p.issue_type,
                                 p.labels,
                                 &p.author,
                                 &p.author_is_bot,
@@ -639,7 +646,18 @@ impl ItemDag for PgItemDag {
 #[cfg(test)]
 mod tests {
     use super::{issue_number, named};
-    use mintswarm_domain::item_dag::Depth;
+    use mintswarm_domain::item_dag::{Depth, NodeKind};
+
+    #[test]
+    fn kinds_read_back() {
+        for kind in NodeKind::ALL {
+            assert_eq!(
+                named(NodeKind::ALL, NodeKind::as_str, kind.as_str(), "kind").ok(),
+                Some(*kind)
+            );
+        }
+        assert!(named(NodeKind::ALL, NodeKind::as_str, "triage", "kind").is_err());
+    }
 
     #[test]
     fn stored_values_out_of_range_are_errors() {

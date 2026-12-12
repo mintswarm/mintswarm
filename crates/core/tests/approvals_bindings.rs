@@ -193,6 +193,7 @@ fn world(value: &str) -> FakeTracker {
         state: "open".to_owned(),
         labels: vec!["mintswarm".to_owned()],
         issue_type: Some(IssueType::Implementation),
+        type_name: None,
         author: Login(MAINTAINER.to_owned()),
         author_is_bot: false,
         url: format!("https://github.com/{REPO}/issues/{ISSUE}"),

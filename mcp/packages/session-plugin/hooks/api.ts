@@ -56,6 +56,16 @@ export interface PendingLine {
   readonly refused?: number;
 }
 
+/** One item on the session's attention list: something waiting on the maintainer. */
+export interface AttentionItem {
+  /** The item's full URL, which keys it on the list. */
+  readonly url: string;
+  /** What is asked of the maintainer, in one line, such as `plan approval`. */
+  readonly why: string;
+  /** When it was added, in milliseconds since the epoch. */
+  readonly at: number;
+}
+
 /** The session's entry in `$.store`, under `session/<key>`. */
 export interface Entry {
   /** Whether toasts are on; absent when never set for this session. */
@@ -72,6 +82,8 @@ export interface Entry {
   readonly recent: readonly string[];
   /** The last failure, for `/msw-events`. */
   readonly lastError?: string;
+  /** The session's attention list, newest last; absent when nothing was ever marked. */
+  readonly attention?: readonly AttentionItem[];
   /** When the entry was last written, in milliseconds since the epoch. */
   readonly touched_at: number;
 }
@@ -134,12 +146,51 @@ export interface Host {
   submit(text: string): Promise<SubmitAnswer>;
   /** Keeps a headless session from exiting before `work` settles. */
   hold(work: Promise<void>): void;
+  /** Draws the module's pane again; rejects when the host refused. */
+  redraw(): Promise<void>;
+  /** Pins `text` as the plugin's status line under the prompt; `undefined` removes it. */
+  status(text: string | undefined): void;
 }
 
 /** The handle `$.process.open` answers. */
 export interface ProcessHandle {
   readonly pid: number;
   readonly token: string;
+}
+
+/** What a `$.tool.register` call declares. */
+export interface ToolSpec {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: Readonly<Record<string, unknown>>;
+  readonly isDeferred: boolean;
+}
+
+/** What `ui.render` draws: the frozen plain data an element constructor answers. */
+export type RenderNode = object;
+
+/** What an element takes as its children. */
+export type RenderChildren = RenderNode | string | readonly RenderChildren[];
+
+/** An element constructor `$.ui.resolve(e)` hands out: props, children among them, to a node. */
+export type ElementConstructor<P> = (
+  props: P & { readonly children?: RenderChildren },
+) => RenderNode;
+
+/** The elements the attention pane draws with, as `$.ui.resolve(e)` hands them out. */
+export interface Elements {
+  readonly Box: ElementConstructor<{
+    readonly flexDirection?: "row" | "column";
+    readonly gap?: number;
+  }>;
+  readonly Text: ElementConstructor<{
+    readonly dimColor?: boolean;
+    readonly wrap?: "wrap" | "truncate";
+  }>;
+  readonly Button: ElementConstructor<{
+    readonly key?: string;
+    readonly onPress: () => unknown;
+  }>;
 }
 
 /**
@@ -180,8 +231,16 @@ export interface Engine {
       argumentHint?: string;
     }): Promise<unknown>;
   };
+  readonly tool: { register(spec: ToolSpec): Promise<{ readonly tool: string }> };
   readonly prompt: { submit(request: { text: string }): Promise<unknown> };
-  readonly ui: { toast(text: string): unknown; log(text: string): unknown };
+  readonly ui: {
+    toast(text: string): unknown;
+    log(text: string): unknown;
+    open(pane: { id: string; title: string }): Promise<unknown>;
+    invalidate(event: "ui.render"): unknown;
+    status(text: string | undefined): unknown;
+    resolve(e: RenderEvent): Elements;
+  };
   readonly clock: { after(ms: number, callback: () => void): Timer };
 }
 
@@ -202,6 +261,21 @@ export interface CommandEvent {
   readonly origin?: unknown;
 }
 
+/** A `tool.run` event: the tool's full name, its arguments beside it. */
+export interface ToolRunEvent {
+  readonly tool: string;
+  readonly [argument: string]: unknown;
+}
+
+/** What a `tool.run` hook answers: the call's result, or its error. */
+export type ToolRunAnswer = { readonly result: string } | { readonly deny: string };
+
+/** A `ui.render` event. */
+export interface RenderEvent {
+  readonly component: string;
+  readonly requestId: string;
+}
+
 /** A hook that passes the event on. */
 export type Hook<E> = ($: Engine, e: E, next: (e: E) => Promise<unknown>) => Promise<unknown>;
 
@@ -214,5 +288,15 @@ export interface On {
     event: "command.run",
     matcher: { command: string },
     hook: ($: Engine, e: CommandEvent) => Promise<{ text: string }>,
+  ): void;
+  (
+    event: "tool.run",
+    matcher: { tool: string },
+    hook: ($: Engine, e: ToolRunEvent) => Promise<ToolRunAnswer>,
+  ): void;
+  (
+    event: "ui.render",
+    matcher: { component: "Pane"; requestId: string },
+    hook: ($: Engine, e: RenderEvent) => Promise<RenderNode>,
   ): void;
 }

@@ -19,7 +19,7 @@ resolver = "3"
 version = "0.1.0-rc.1"
 edition = "2024"
 # Equal to the channel rust-toolchain.toml pins; the sync-check gate fails when they differ.
-rust-version = "1.89"
+rust-version = "1.99"
 license = "FSL-1.1-ALv2"
 repository = "https://github.com/mintswarm/mintswarm"
 
