@@ -86,6 +86,30 @@ function isFullUrl(url: string): boolean {
   }
 }
 
+/** A GitHub issue's or pull request's path: owner, repository, kind and number. */
+const GITHUB_ITEM = /^\/[^/]+\/[^/]+\/(issues|pull)\/([1-9][0-9]*)\/?$/;
+
+/**
+ * The short text a pane row draws for `url`: `#N` for a GitHub issue, `PR #N` for a pull
+ * request, a fragment such as a comment's left out; any other URL as it stands.
+ */
+export function shortLabel(url: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return url;
+  }
+  if (parsed.protocol !== "https:" || parsed.host !== "github.com" || parsed.search !== "") {
+    return url;
+  }
+  const match = GITHUB_ITEM.exec(parsed.pathname);
+  if (match === null) {
+    return url;
+  }
+  return match[1] === "pull" ? `PR #${match[2] ?? ""}` : `#${match[2] ?? ""}`;
+}
+
 /** What a tool call gives: its `url` and `why`, one line each, or why the call is refused. */
 export type ItemInput =
   { readonly url: string; readonly why: string } | { readonly refused: string };
@@ -163,10 +187,11 @@ export type PaneView =
   | { readonly kind: "not started" };
 
 /**
- * The pane's element tree: one row per item, newest last, with its reason, its URL as a link of
- * its own, whose `href` is the URL, so a click opens the item, and a `Dismiss` button that calls
- * `dismiss` with its URL; one line when nothing waits, when the entry is unread, or when the module has
- * not started.
+ * The pane's element tree: one row per item, newest last, with a short clickable reference to
+ * the item first, a link whose `href` is the URL and whose text is its `shortLabel`, which never
+ * wraps or shrinks; then its reason, which takes the remaining width and is cut to one line; then
+ * a `Dismiss` button that calls `dismiss` with its URL. One line when nothing waits, when the
+ * entry is unread, or when the module has not started.
  */
 export function paneTree(
   elements: Elements,
@@ -194,8 +219,15 @@ export function paneTree(
         flexDirection: "row",
         gap: 1,
         children: [
-          Text({ wrap: "truncate", children: `${oneLine(item.why)}:` }),
-          Link({ href: item.url, children: oneLine(item.url) }),
+          Box({
+            flexShrink: 0,
+            children: [Link({ href: item.url, children: shortLabel(oneLine(item.url)) })],
+          }),
+          Box({
+            flexGrow: 1,
+            flexShrink: 1,
+            children: [Text({ wrap: "truncate", children: oneLine(item.why) })],
+          }),
           Button({
             key: item.url,
             onPress: () => dismiss(item.url),

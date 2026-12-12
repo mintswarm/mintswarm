@@ -12,6 +12,7 @@ import {
   REMOVE_TOOL,
   UNREAD,
   oneLine,
+  shortLabel,
   statusLine,
 } from "../hooks/attention";
 import type { On } from "../hooks/api";
@@ -253,18 +254,41 @@ describe("the entry's attention list", () => {
 });
 
 describe("the pane", () => {
-  it("draws one row per item with its reason, its URL and a Dismiss button", async () => {
+  it("draws one row per item with a short link, its reason and a Dismiss button", async () => {
     const { hooks } = await started();
     await hooks.tool(ADD_TOOL, { url: PLAN, why: "plan approval" });
     await hooks.tool(ADD_TOOL, { url: PR, why: "ready PR" });
     const tree = await hooks.render(PANE_EVENT);
-    expect(texts(tree)).toEqual(["plan approval:", PLAN, "Dismiss", "ready PR:", PR, "Dismiss"]);
+    expect(texts(tree)).toEqual(["#7", "plan approval", "Dismiss", "PR #8", "ready PR", "Dismiss"]);
     const links = elements(tree, "Link");
     expect(links.map((link) => [link.props["href"], link.props["children"]])).toEqual([
-      [PLAN, PLAN],
-      [PR, PR],
+      [PLAN, "#7"],
+      [PR, "PR #8"],
     ]);
-    expect(elements(tree, "Text").map((text) => text.props["children"])).not.toContain(PLAN);
+    expect(elements(tree, "Text").map((text) => text.props["wrap"])).toEqual([
+      "truncate",
+      "truncate",
+    ]);
+    const rows = elements(tree, "Box").filter((box) => box.props["flexDirection"] === "row");
+    const cells = rows.map((row) =>
+      (row.props["children"] as FakeElement[]).map((cell) => [
+        cell.type,
+        cell.props["flexGrow"],
+        cell.props["flexShrink"],
+      ]),
+    );
+    expect(cells).toEqual([
+      [
+        ["Box", undefined, 0],
+        ["Box", 1, 1],
+        ["Button", undefined, undefined],
+      ],
+      [
+        ["Box", undefined, 0],
+        ["Box", 1, 1],
+        ["Button", undefined, undefined],
+      ],
+    ]);
     expect(elements(tree, "Button").map((button) => button.props["key"])).toEqual([PLAN, PR]);
   });
 
@@ -336,7 +360,7 @@ describe("the pane", () => {
     release();
     await flush();
     expect(host.redraws).toBeGreaterThan(redraws);
-    expect(texts(await hooks.render(PANE_EVENT))).toEqual(["plan approval:", PLAN, "Dismiss"]);
+    expect(texts(await hooks.render(PANE_EVENT))).toEqual(["#7", "plan approval", "Dismiss"]);
   });
 
   it("records a failed open after an add, and says so in the tool's result", async () => {
@@ -443,7 +467,7 @@ describe("the pane", () => {
       result: `${PR} was not on the attention list; 1 item waits.`,
     });
     expect(host.redraws).toBe(redraws + 1);
-    expect(texts(await hooks.render(PANE_EVENT))).toEqual(["plan approval:", PLAN, "Dismiss"]);
+    expect(texts(await hooks.render(PANE_EVENT))).toEqual(["#7", "plan approval", "Dismiss"]);
   });
 
   it("opens at the session's start when the stored list is not empty, and not when it is", async () => {
@@ -456,6 +480,35 @@ describe("the pane", () => {
       });
     });
     expect(stored.engine.opened).toEqual([PANE]);
+  });
+});
+
+describe("the short label", () => {
+  it("is #N for an issue and PR #N for a pull request", () => {
+    expect(shortLabel("https://github.com/example/project/issues/1710")).toBe("#1710");
+    expect(shortLabel("https://github.com/example/project/pull/1711")).toBe("PR #1711");
+  });
+
+  it("keeps the same label for a URL with a fragment", () => {
+    expect(shortLabel("https://github.com/example/project/issues/1710#issuecomment-123")).toBe(
+      "#1710",
+    );
+    expect(shortLabel("https://github.com/example/project/pull/1711#discussion_r456")).toBe(
+      "PR #1711",
+    );
+  });
+
+  it("is the URL itself for any other https URL", () => {
+    for (const url of [
+      "https://example.com/issues/7",
+      "https://github.com/example/project",
+      "https://github.com/example/project/pull/8/files",
+      "https://github.com/example/project/issues/new",
+      "https://github.com/example/project/issues/7?q=open",
+      "https://claude.ai/code/session_1",
+    ]) {
+      expect(shortLabel(url), url).toBe(url);
+    }
   });
 });
 

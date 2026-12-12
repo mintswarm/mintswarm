@@ -182,6 +182,8 @@ export interface Elements {
   readonly Box: ElementConstructor<{
     readonly flexDirection?: "row" | "column";
     readonly gap?: number;
+    readonly flexGrow?: number;
+    readonly flexShrink?: number;
   }>;
   readonly Text: ElementConstructor<{
     readonly dimColor?: boolean;
