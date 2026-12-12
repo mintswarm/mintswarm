@@ -207,8 +207,7 @@ impl PullFacts {
 /// `CHANGES_REQUESTED` and `DISMISSED` reviews decides, and counts unless it is `DISMISSED`,
 /// so a dismissal withdraws that person's decision as the host's own review decision does: an
 /// approval followed by a dismissed change request leaves no decision, never the earlier
-/// approval. This is option (a) of the analysis's question q1, which the plan adopted.
-/// `COMMENTED` and `PENDING` reviews never replace a decisive one.
+/// approval. `COMMENTED` and `PENDING` reviews never replace a decisive one.
 pub fn review_decisions(reviews: &[Review]) -> (Vec<Login>, Vec<Login>) {
     let mut latest: BTreeMap<&Login, &str> = BTreeMap::new();
     for review in reviews.iter().filter(|review| !review.author_is_bot) {
