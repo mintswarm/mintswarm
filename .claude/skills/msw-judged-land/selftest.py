@@ -32,6 +32,12 @@ It checks, with no network and no credential:
   frontmatter's findings alone, a fenced findings list in the prose never posted;
 - `address.sh`, which appends the `address-artefact` step's binding line to `address-bindings`,
   also when a later step fails;
+- `landing-pre.sh`'s wait, its own lines run on fixture `inputs/landing/facts.json` files: exit 0
+  when the facts hold no running check (a keeper `mintswarm/landing` run outside the required list
+  is not in them), and for a failed commit status, which stays for the floor; exit 3 on a CI check
+  run with no conclusion, a pending commit status or a running required keeper `mintswarm/cla`;
+  exit 2 without the facts file; and that the script reads no `gh pr checks` and waits after the
+  facts assembly and before the ancestor decisions;
 - `msw_parent_artefacts`, which hands a child job the artefacts its parent's keeper approval
   records bind, read by number, on the rules crate's approval-record fixture, and ignores a record
   by anyone else;
@@ -45,7 +51,8 @@ It checks, with no network and no credential:
   refusal of any other comment), `land.sh` (on a PR the keeper merged, with its merge-ready
   record at the head, through the real `msw_merged_facts` and `finish.sh`; its `pr-not-merged`
   refusals; its head-branch check, deleted, kept, unknown, gone on a 422 and a failed deletion; its
-  `--glossary` mode acting on `tool land`'s `head_branch:` line; and its failure on a glossary
+  `--glossary` mode acting on `tool land`'s `head_branch:` line, and failing with exit 2 and
+  nothing deleted or recorded when `tool land` refuses; and its failure on a glossary
   head without `--glossary`), `judged-land.sh` (with a stubbed `mintswarm-server tool land`
   that merges or refuses, with `--judged` printing the keeper's approval lines first, a fact call
   failing, through the real `msw_land` and `finish.sh`, the
@@ -1197,8 +1204,6 @@ msw_gh() {
     *"--json reviews"*) echo 2026-12-03T12:00:00Z ;;
     "pr list"*) echo 5 ;;
     "pr ready"*) msw_stub_log "ready $3" ;;
-    "pr checks"*"--jq"*) echo pass ;;
-    "pr checks"*) echo '[{"bucket": "pass", "name": "gates"}]' ;;
     *"/artifacts?"*) cat "$MSW_STUB/artifacts" 2>/dev/null || true ;;
     *"/artifacts/"*)
         # `${*##...}` would strip each argument on its own; strip the joined line instead.
@@ -1639,6 +1644,48 @@ def test_landing_pre_reads_the_record(tmp: Path):
           f"exit {done.returncode}, {done.stdout!r}, {done.stderr.strip()[:300]}")  # fmt: skip
 
 
+def test_landing_pre_waits(tmp: Path):
+    """landing-pre.sh's own wait, run on fixture landing facts: a check run with no conclusion or a
+    pending commit status waits with exit 3; a keeper run the facts left out, no checks or a failed
+    status goes on; a missing facts file fails with exit 2."""
+    text = (SKILLS / "msw-landing-pre" / "landing-pre.sh").read_text()
+    script = text.splitlines()
+    start = next(i for i, line in enumerate(script) if line.startswith('pending="$(jq'))
+    end = next(i for i in range(start, len(script)) if script[i] == "fi")
+    statement = "\n".join(script[start : end + 1])
+    assemble = next(i for i, line in enumerate(script) if "landing-facts --worktree . assemble" in line)
+    ancestors = next(i for i, line in enumerate(script) if line.startswith("msw_ancestors "))
+    check("landing-pre.sh reads no gh pr checks and waits after the facts assembly, before the ancestors",
+          "pr checks" not in text and assemble < start < ancestors,
+          f"assemble line {assemble}, wait line {start}, ancestors line {ancestors}")  # fmt: skip
+
+    def run(ci: str = None, **extra) -> dict:
+        return {"name": "gates", "conclusion": ci, "source": "check-run", "app": "github-actions", **extra}
+
+    def status(state: str) -> dict:
+        return {"name": "ci/legacy", "conclusion": state, "source": "status", "app": None}
+
+    cla = run(None, name="mintswarm/cla", app="mintswarm-dev-keeper")
+    for name, checks, want in (
+        ("a keeper mintswarm/landing at in_progress, left out of the facts", [run("success")], 0),
+        ("no checks", [], 0),
+        ("a CI check run with no conclusion", [run("success", name="lint"), run(None)], 3),
+        ("a pending commit status", [run("success"), status("pending")], 3),
+        ("a running required keeper mintswarm/cla", [run("success"), cla], 3),
+        ("a failed commit status", [run("success"), status("failure")], 0),
+        ("no facts file", None, 2),
+    ):  # fmt: skip
+        sub = tmp / re.sub(r"[^a-z0-9]+", "-", name)
+        landing = sub / ".mintswarm" / "job" / "inputs" / "landing"
+        landing.mkdir(parents=True)
+        if checks is not None:
+            write(landing, "facts.json", {"checks": checks})
+        body = f'set -euo pipefail\nmsw_fail() {{ echo "$1" >&2; exit 2; }}\npr=5\n{statement}\n'
+        done = subprocess.run(["bash", "-c", body], capture_output=True, text=True, cwd=sub, env=HERMETIC)
+        check(f"landing-pre.sh wait on {name} exits {want}", done.returncode == want,
+              f"exit {done.returncode}, {done.stdout.strip()[:200]!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+
+
 def test_record_approval_facts(tmp: Path):
     """A decomposition approval records the decision and the decomposed root; a failing fact refuses
     fact-not-recorded after the other calls ran."""
@@ -2003,6 +2050,17 @@ def test_land_glossary(tmp: Path):
         ok = ok and (done.returncode == 1 and refused(done) == code if code else done.returncode == 0)
         check(f"land.sh --glossary with tool land's head branch {name}", ok,
               f"exit {done.returncode}, log {log[-300:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    sub = tmp / "refused"
+    sub.mkdir()
+    repo, _, stub = stubbed(sub)
+    (stub / "head-branch").write_text("mintswarm-glossary/terms\n")
+    script = repo / ".claude" / "skills" / "msw-land" / "land.sh"
+    done, log = stub_run(f'bash "{script}" --glossary 5', stub, sub, MSW_STUB_LAND="1")
+    lines = log.splitlines()
+    ok = done.returncode == 2 and refused(done) is None and facts(stub) == [] and "tool land 5" in log
+    ok = ok and not any(x.startswith(("ref read ", "ref delete ")) for x in lines)
+    check("land.sh --glossary fails with exit 2 when tool land refuses, deleting and recording nothing", ok,
+          f"exit {done.returncode}, log {log[-300:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
 
 def review(state: str, number: int, at: str, login: str = "owner") -> dict:
@@ -2533,6 +2591,7 @@ def main() -> int:
             test_landing_post_verdict,
             test_keeper_helpers,
             test_landing_pre_reads_the_record,
+            test_landing_pre_waits,
             test_package_request,
             test_pr_ready,
             test_land_facts,
