@@ -65,6 +65,9 @@
 //!   rules, with the shell normaliser that finds a command's program.
 //! - [`run_facts`]: the spans of one stage run, built from the [`output::harvest`] of its
 //!   transcript, its started record, its outcome and the activity rules.
+//! - [`metrics`]: the metrics ledger, the facts of a journal read folded into one copy each, the
+//!   per-item view, the figures each derived by one documented definition, their window
+//!   attribution, and the Markdown, JSON Lines and CSV reports `tool metrics report` prints.
 //! - `test_fixtures`, behind the `test-fixtures` feature: the fixtures under `tests/fixtures/`
 //!   that other crates' tests read, such as the owner cases of the [`approver`] walk.
 //!
@@ -92,6 +95,7 @@ pub mod landing_facts;
 pub mod landing_floor;
 pub mod landing_judgement;
 pub mod markdown;
+pub mod metrics;
 pub mod output;
 pub mod plan_decision;
 pub mod plan_floor;
