@@ -77,6 +77,7 @@ fn settings(r#match: TrustMatch, kinds: Kinds) -> AdmissionSettings {
         state: None,
         actions: ActionTable::default(),
         commit: RevId(COMMIT.to_owned()),
+        short_title: None,
     }
 }
 

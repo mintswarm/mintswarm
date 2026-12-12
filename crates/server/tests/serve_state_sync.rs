@@ -116,6 +116,7 @@ fn admission_settings() -> AdmissionSettings {
         }),
         actions: ActionTable::default(),
         commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        short_title: None,
     }
 }
 
