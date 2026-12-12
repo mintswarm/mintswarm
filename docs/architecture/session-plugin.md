@@ -133,12 +133,12 @@ The rules read only the event's fields and the project facts from the listener's
 | `maintainer-comment` | A new issue comment, review or review comment (`issue_comment` `created`, `pull_request_review` `submitted`, `pull_request_review_comment` `created`) by `MAINTAINER` | prompt |
 | `ci-finished` | `check_suite` `completed` with a `conclusion`, on a job branch `mintswarm/<job id>` | prompt |
 | `work-branch-push` | `push` with a `head_sha` to the work branch the facts give the event's repository | prompt |
-| `issue-state` | `issues` `closed` or `reopened` by a known actor that is not `SELF` | prompt |
+| `issue-state` | `issues` `closed` or `reopened`, whatever the actor, the plane's own logins included, or none | prompt |
 | `dependency-change` | `issue_dependencies` `blocked_by_added` or `blocked_by_removed` by a known actor that is not `SELF` | prompt |
 | `other-comment` | A new comment or review by `PERSON` or `APP` | toast |
 | `unmatched` | Anything else | nothing |
 
-The work branch comes from the facts, never from a constant; `issue-state` and `dependency-change` skip every `SELF` actor, whatever its login; and comments by anyone but the maintainer are toasts.
+The work branch comes from the facts, never from a constant; `dependency-change` skips every `SELF` actor, whatever its login, while `issue-state`, like `work-branch-push`, reads no actor; and comments by anyone but the maintainer are toasts.
 
 **The opt-ins.** A prompt outcome is a prompt when prompts are on, and also a toast when toasts are on; with toasts on alone it is a toast and nothing is submitted. A toast outcome is a toast when toasts are on. With both off nothing is delivered and no listener runs. A session no person sees gets no toasts.
 
