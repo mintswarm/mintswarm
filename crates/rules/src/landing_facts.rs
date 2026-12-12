@@ -11,7 +11,8 @@
 //! - the saved request and pull must name the arguments' PR, issue and head, and every listing
 //!   has pages 1 to k, each but the last full and the last not, each read as strict JSON;
 //! - the checks are the latest check run per app id and name, and the commit statuses, sorted by
-//!   source, name, app and conclusion;
+//!   source, name, app and conclusion, leaving out the keeper's check runs whose names the
+//!   required list does not hold, as merge guard 5 leaves them out;
 //! - the kept rounds are checked and judged by [`rounds`]: gate rounds by
 //!   [`mintswarm_domain::ctrf::kept_verdict`], review rounds by their verdict and the `findings`
 //!   of their frontmatter, with a kept address document read through its frontmatter, and a
@@ -41,6 +42,7 @@ use mintswarm_domain::records::{
     FloorRecord, Json, Steer, SteerKind, SteerVia,
 };
 use mintswarm_domain::time::parse_utc_seconds;
+use mintswarm_domain::tracker::skips_keeper_check;
 
 use crate::binding::digest;
 use crate::exit::Unusable;
@@ -450,6 +452,10 @@ pub struct Inputs<'a> {
     pub assessment: Option<&'a [u8]>,
     /// The keeper's bot login, `<slug>[bot]`, once the caller has read it.
     pub keeper: Option<&'a str>,
+    /// The keeper App slugs, from `tracker.actions.merge.apps`.
+    pub keeper_apps: &'a [String],
+    /// The check names the merge requires, from `tracker.actions.merge.required_checks`.
+    pub required_checks: &'a [String],
 }
 
 /// Why [`assemble`] gave no record.
@@ -478,7 +484,7 @@ pub fn assemble(inputs: &Inputs<'_>) -> Result<FactsRecord, Refusal> {
     let args = inputs.args;
     let responses = inputs.responses;
     let fetched_at = check_request(responses, args.pr, args.issue, inputs.head)?;
-    let checks = collect_checks(responses)?;
+    let checks = collect_checks(responses, inputs.keeper_apps, inputs.required_checks)?;
     let kept = rounds::load(inputs.rounds)?;
     let gate_rounds = kept
         .gates
@@ -575,8 +581,14 @@ fn py_str_repr(value: Option<&Json>) -> String {
 }
 
 /// The checks on the head: the latest check run per app id and name, then the commit statuses,
-/// sorted by source, name, app and conclusion.
-fn collect_checks(responses: &Responses) -> Result<Vec<Check>, Unusable> {
+/// sorted by source, name, app and conclusion. A check run by one of `keeper_apps` whose name
+/// `required_checks` does not hold is left out, by [`skips_keeper_check`]; a commit status carries
+/// no App and always stays.
+fn collect_checks(
+    responses: &Responses,
+    keeper_apps: &[String],
+    required_checks: &[String],
+) -> Result<Vec<Check>, Unusable> {
     // insertion order is kept for runs that sort equal, as Python's dict keeps it
     let mut latest: Vec<((String, String), i128, Check)> = Vec::new();
     for run in responses.listing("check-runs", Some("check_runs"))? {
@@ -647,7 +659,18 @@ fn collect_checks(responses: &Responses) -> Result<Vec<Check>, Unusable> {
             None => latest.push((key, ident, check)),
         }
     }
-    let mut checks: Vec<Check> = latest.into_iter().map(|(_, _, check)| check).collect();
+    let mut checks: Vec<Check> = latest
+        .into_iter()
+        .map(|(_, _, check)| check)
+        .filter(|check| {
+            !skips_keeper_check(
+                check.app.as_deref(),
+                &check.name,
+                keeper_apps,
+                required_checks,
+            )
+        })
+        .collect();
     for status in responses.listing("status", Some("statuses"))? {
         let (Some(context), Some(state)) = (
             as_str(get(&status, "context")),

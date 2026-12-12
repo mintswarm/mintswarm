@@ -7,15 +7,17 @@
 
 use std::collections::BTreeMap;
 
+use mintswarm_domain::ids::RevId;
 use mintswarm_domain::records::{
-    Band, Check, CheckSource, FactsRecord, GateVerdict, Json, ReviewVerdict, Steer, SteerKind,
-    SteerVia,
+    Band, BaseRef, Check, CheckSource, FactsRecord, GateVerdict, Json, ReviewVerdict, RuleResult,
+    Steer, SteerKind, SteerVia, Verdict,
 };
 use mintswarm_rules::binding::digest;
 use mintswarm_rules::json;
 use mintswarm_rules::landing_facts::{
     Args, Entry, Inputs, KeptRounds, Refusal, Responses, RoundEntry, assemble, facts_text, summary,
 };
+use mintswarm_rules::landing_floor::{self, Bundle, Item};
 use serde_json::{Value, json};
 
 /// The saved pages, the same files `test_fixtures::LANDING_PAGES` exports.
@@ -62,6 +64,10 @@ const PAGES: &[(&str, &str)] = &[
 const HEAD: &str = "1111111111111111111111111111111111111111";
 const BASE: &str = "2222222222222222222222222222222222222222";
 const KEEPER: &str = "acme-keeper[bot]";
+/// The keeper App's slug, as `tracker.actions.merge.apps` lists it.
+const KEEPER_APP: &str = "acme-keeper";
+/// The keeper check `tracker.actions.merge.required_checks` lists.
+const REQUIRED: &str = "mintswarm/cla";
 const APPROVED_AT: &str = "2026-11-22T12:00:00Z";
 const APPROVAL_URL: &str = "https://github.com/mintswarm/mintswarm/pull/52#issuecomment-9001";
 const ROUNDS: &str = "/state/rounds";
@@ -342,6 +348,8 @@ struct Case {
     kickoff_floor: Option<Vec<u8>>,
     assessment: Option<Vec<u8>>,
     keeper: Option<&'static str>,
+    keeper_apps: Vec<String>,
+    required_checks: Vec<String>,
 }
 
 impl Case {
@@ -355,6 +363,8 @@ impl Case {
             kickoff_floor: None,
             assessment: None,
             keeper: Some(KEEPER),
+            keeper_apps: vec![KEEPER_APP.to_owned()],
+            required_checks: vec![REQUIRED.to_owned()],
         }
     }
 
@@ -369,6 +379,8 @@ impl Case {
             kickoff_floor: self.kickoff_floor.as_deref(),
             assessment: self.assessment.as_deref(),
             keeper: self.keeper,
+            keeper_apps: &self.keeper_apps,
+            required_checks: &self.required_checks,
         })
     }
 
@@ -609,6 +621,142 @@ fn a_check_run_without_an_integer_id_is_refused() {
     let mut case = Case::new();
     case.responses = with_page("check-runs.1.json", &runs);
     case.refused("has no integer id");
+}
+
+/// The saved check runs with `extra` appended, each `(id, name, conclusion, app slug)`.
+fn with_runs(extra: &[(u64, &str, &str, &str)]) -> Responses {
+    let mut runs = page("check-runs.1.json");
+    let list = runs["check_runs"]
+        .as_array_mut()
+        .expect("the saved check runs are a list");
+    for (index, (id, name, conclusion, slug)) in extra.iter().enumerate() {
+        list.push(json!({
+            "id": id,
+            "name": name,
+            "status": "completed",
+            "conclusion": conclusion,
+            "app": {"id": 100 + index, "slug": slug},
+        }));
+    }
+    runs["total_count"] = json!(list.len());
+    with_page("check-runs.1.json", &runs)
+}
+
+/// The landing floor's `checks` result on `facts`, read as the floor reads the facts file.
+fn checks_rule(facts: &FactsRecord) -> RuleResult {
+    let text = facts_text(facts).expect("the facts serialise");
+    let read = landing_floor::facts::read(
+        text.as_bytes(),
+        &RevId(BASE.to_owned()),
+        &RevId(HEAD.to_owned()),
+    )
+    .expect("the floor reads the facts");
+    let bundle = Bundle {
+        config: Item::new(".mintswarm/config.yaml", Vec::new()),
+        plan: Item::new("plan.md", Vec::new()),
+        facts: Item::new("facts.json", text.into_bytes()),
+        components: Vec::new(),
+        base: BaseRef {
+            reference: "master".into(),
+            commit: RevId(BASE.into()),
+        },
+        head: BaseRef {
+            reference: "HEAD".into(),
+            commit: RevId(HEAD.into()),
+        },
+        merge_base: RevId(BASE.into()),
+        diff: Vec::new(),
+        added: Vec::new(),
+        probes: BTreeMap::new(),
+        contents: BTreeMap::new(),
+        base_root: Vec::new(),
+        base_github: BTreeMap::new(),
+    };
+    landing_floor::rules::facts(&read, &bundle)
+        .into_iter()
+        .find(|result| result.rule == "checks")
+        .expect("the checks rule is evaluated")
+}
+
+/// The baseline checks: the saved pages' runs and status.
+fn baseline_checks() -> Vec<Check> {
+    Case::new().facts().checks
+}
+
+#[test]
+fn keeper_runs_outside_the_required_list_are_left_out() {
+    let mut case = Case::new();
+    case.responses = with_runs(&[
+        (20, "mintswarm/landing", "action_required", KEEPER_APP),
+        (21, "mintswarm/review", "failure", KEEPER_APP),
+    ]);
+    let facts = case.facts();
+    assert_eq!(facts.checks, baseline_checks());
+    let rule = checks_rule(&facts);
+    assert!(
+        rule.reasons
+            .iter()
+            .all(|reason| !reason.contains("mintswarm/landing")
+                && !reason.contains("mintswarm/review")),
+        "{:?}",
+        rule.reasons
+    );
+}
+
+#[test]
+fn a_listed_keeper_run_stays_and_the_checks_rule_fires() {
+    let mut case = Case::new();
+    case.responses = with_runs(&[(20, REQUIRED, "action_required", KEEPER_APP)]);
+    let facts = case.facts();
+    assert!(facts.checks.contains(&check(
+        REQUIRED,
+        Some("action_required"),
+        CheckSource::CheckRun,
+        Some(KEEPER_APP)
+    )));
+    let rule = checks_rule(&facts);
+    assert_eq!(rule.result, Verdict::Hit);
+    assert!(
+        rule.reasons.iter().any(|reason| reason.contains(REQUIRED)),
+        "{:?}",
+        rule.reasons
+    );
+}
+
+#[test]
+fn runs_by_other_apps_stay_whatever_their_name() {
+    let mut case = Case::new();
+    case.responses = with_runs(&[(20, "mintswarm/landing", "action_required", "ci")]);
+    case.responses.entries.insert(
+        "status.1.json".to_owned(),
+        Entry::Bytes(
+            br#"{"state":"failure","total_count":1,"statuses":[{"context":"mintswarm/review","state":"failure"}]}"#
+                .to_vec(),
+        ),
+    );
+    let checks = case.facts().checks;
+    assert!(checks.contains(&check(
+        "mintswarm/landing",
+        Some("action_required"),
+        CheckSource::CheckRun,
+        Some("ci")
+    )));
+    assert!(checks.contains(&check(
+        "mintswarm/review",
+        Some("failure"),
+        CheckSource::Status,
+        None
+    )));
+
+    let mut case = Case::new();
+    case.keeper_apps = Vec::new();
+    case.responses = with_runs(&[(20, "mintswarm/landing", "action_required", KEEPER_APP)]);
+    assert!(case.facts().checks.contains(&check(
+        "mintswarm/landing",
+        Some("action_required"),
+        CheckSource::CheckRun,
+        Some(KEEPER_APP)
+    )));
 }
 
 // --- rounds --------------------------------------------------------------------------------------
