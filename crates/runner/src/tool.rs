@@ -121,6 +121,11 @@
 //! phase, turn and tool-call spans, over [`mintswarm_rules::run_facts`]. Both are checked by
 //! `rust-test` rather than a self-test.
 //!
+//! [`metrics`] has no Python counterpart: `metrics report` reads the fact journal through
+//! [`crate::journal`], writing nothing, and prints a window's figures in Markdown, JSON Lines or
+//! CSV, over [`mintswarm_rules::metrics`], where every figure is defined. It is checked by
+//! `rust-test` rather than a self-test.
+//!
 //! [`frontmatter`] has no Python counterpart: `show` prints a stage artefact's frontmatter as JSON
 //! once it reads as its kind's, and `render --key` prints a data key as markdown for people,
 //! both over [`mintswarm_rules::frontmatter`], whose renderer table it passes the key to. It is
@@ -159,7 +164,7 @@
 //! landing-floor, pr, push, field, ship, address, ancestor-decisions, render-agents, job-agent,
 //! readiness and guideline-pack. The path-only tools, which open no checkout and resolve their path operands
 //! against the current directory, refuse it: save-output, artefact, artefact-name, approval-record, size,
-//! frontmatter, check, template, prefetch and screen. corpus, fact and related decide per subcommand:
+//! frontmatter, check, template, prefetch, screen and metrics. corpus, fact and related decide per subcommand:
 //! corpus seed, fact end, fact root, fact append with `--repo` and related write require it, and
 //! corpus sync, fact request, fact decision, plain fact append and related check refuse it.
 //! tracker takes it optionally, to name the job whose served-results log records the call. The
@@ -193,6 +198,7 @@ pub mod job_inputs;
 pub mod keep_round;
 pub mod landing_facts;
 pub mod landing_floor;
+pub mod metrics;
 pub mod msw_tracker;
 pub mod msw_vcs;
 pub mod plan_args;

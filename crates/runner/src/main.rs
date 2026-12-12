@@ -35,9 +35,9 @@ use mintswarm_runner::tool::worktree;
 use mintswarm_runner::tool::{
     address, approval_record, artefact, artefact_name, check, cla, commit, corpus,
     decomposition_floor, fact, frontmatter, gate_launch, gate_paths, gate_select, glossary,
-    guideline_pack, job_agent, job_inputs, msw_tracker, msw_vcs, plan_decision, plan_floor, pr,
-    pr_labels, push, readiness, related, render_agents, run_gates, save_output, ship, size,
-    template,
+    guideline_pack, job_agent, job_inputs, metrics, msw_tracker, msw_vcs, plan_decision,
+    plan_floor, pr, pr_labels, push, readiness, related, render_agents, run_gates, save_output,
+    ship, size, template,
 };
 
 /// The mintswarm runner
@@ -562,6 +562,18 @@ enum Tool {
     Fact {
         /// `append ...`, `end ...`, `request ...`, `decision ...` or `root ...`, checked by the
         /// tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Print a window's metrics report from the fact journal, in Markdown, JSON Lines or CSV
+    #[command(
+        name = "metrics",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool metrics report --window FROM..TO --by item|stage|week --format md|jsonl|csv [--journal DIR]"
+    )]
+    Metrics {
+        /// `report --window FROM..TO --by item|stage|week --format md|jsonl|csv [--journal DIR]`,
+        /// checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -1207,6 +1219,18 @@ fn main() -> ExitCode {
                     api_base: GITHUB_API,
                 },
                 &fact::origin(),
+                SystemTime::now,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::Metrics { .. }) => {
+            let (argv, cwd) = or_exit!(path_only("metrics"));
+            let home = std::env::var_os("HOME");
+            metrics::run(
+                &argv,
+                &cwd,
+                journal::directory(std::env::var_os(JOURNAL_ENV).as_deref(), home.as_deref()),
                 SystemTime::now,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
