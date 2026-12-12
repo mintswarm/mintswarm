@@ -1,9 +1,10 @@
 //! `pipelines`: the worked example of the pipeline definition language, read through
 //! `parse_yaml`, deserialises into `domain::pipeline` section by section and as a whole, and holds
 //! the forms the language spells. `read_definitions` and `read_packs` read directories into the
-//! loader's input, and the worked example passes the loader's phases 1 to 6 under the tracker
+//! loader's input, and the worked example passes every phase the loader builds under the tracker
 //! action names of the conformance config, its `origin_run` refs read in the `implementation`
-//! pipeline, the one candidate origin. The adversarial fixtures under
+//! pipeline, the one candidate origin, and its load report lists the safeguards each pipeline
+//! leaves out and a state for every non-sequence call path. The adversarial fixtures under
 //! `fixtures/pipelines/adversarial/` each fail the phase they were written for, and the §6.4
 //! four-call construction passes phase 6. The counter simulation of `pipeline::testing` shows
 //! that the four-call construction exits after `max` restarts of B, and that the worked example's
@@ -11,14 +12,15 @@
 
 #![cfg(test)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use mintswarm_config::{parse_yaml, read_definitions, read_packs};
 use mintswarm_domain::pipeline::load::{
     DocumentSet, Driver, EntryCategory, EntryRef, Ir, LimitLevel, LoadContext, LoadErrorCode,
-    LoadFailure, LoadInput, PackInput, Phase, Reach, RouteSource, SourceFile, Target, load,
+    LoadFailure, LoadInput, PackInput, Phase, Reach, RouteSource, Safeguard, SourceFile, Target,
+    load,
 };
 use mintswarm_domain::pipeline::testing::{Ending, EventKind, FrameView, Run, Script, simulate};
 use mintswarm_domain::pipeline::{
@@ -460,7 +462,7 @@ fn load_worked_example(definitions: &str) -> Result<Ir, LoadFailure> {
 }
 
 #[test]
-fn the_worked_example_passes_phases_1_to_6() {
+fn the_worked_example_loads_and_reports() {
     let result = load_worked_example(DEFINITIONS);
     let ir = result.unwrap_or_else(|failure| panic!("{failure}"));
     assert_eq!(ir.namespace.pipelines.len(), 7);
@@ -516,6 +518,94 @@ fn the_worked_example_passes_phases_1_to_6() {
             ("write_code".to_owned(), "run_gates".to_owned(), 1),
         ]
     );
+
+    let report = |pipeline: &str| &ir.reports[&name(pipeline)];
+    let reached = |pipeline: &str, safeguard: Safeguard| -> Option<Vec<String>> {
+        report(pipeline)
+            .left_out
+            .iter()
+            .find(|left| left.safeguard == safeguard)
+            .map(|left| left.reached.iter().map(ToString::to_string).collect())
+    };
+    assert_eq!(
+        reached("resolve_conflict", Safeguard::ReviewBeforeMerge),
+        Some(vec!["resolve_conflict/land/merge".to_owned()]),
+        "the `clean` skip and the `landing_floor` hit reach `merge` unreviewed"
+    );
+    for pipeline in [
+        "implementation",
+        "fix_checks",
+        "address_changes",
+        "design",
+        "plan",
+    ] {
+        assert_eq!(
+            reached(pipeline, Safeguard::ReviewBeforeMerge),
+            None,
+            "{pipeline}"
+        );
+    }
+    for pipeline in [
+        "implementation",
+        "plan",
+        "fix_checks",
+        "resolve_conflict",
+        "address_changes",
+    ] {
+        assert!(
+            reached(pipeline, Safeguard::ApprovalBeforeImplementation).is_some(),
+            "{pipeline}"
+        );
+    }
+    for pipeline in ["design", "external_review"] {
+        assert_eq!(
+            reached(pipeline, Safeguard::ApprovalBeforeImplementation),
+            None,
+            "{pipeline}"
+        );
+    }
+    assert!(ir.reports.values().all(|r| r.dangerously_auto.is_empty()));
+
+    let state_at = |at: &str| -> Vec<&'static str> {
+        let at = CallPath::parse(at).unwrap();
+        report(at.0[0].as_str())
+            .states
+            .iter()
+            .filter(|call| call.path == at)
+            .map(|call| call.state.state().as_str())
+            .collect()
+    };
+    assert_eq!(state_at("implementation/land/merge"), ["awaiting merge"]);
+    assert_eq!(
+        state_at("implementation/plan/approve_plan"),
+        ["awaiting approval"]
+    );
+    assert_eq!(
+        state_at("implementation/implement/write_code"),
+        ["implementing"]
+    );
+
+    let stated: BTreeSet<CallPath> = ir
+        .reports
+        .values()
+        .flat_map(|r| r.states.iter().map(|call| call.path.clone()))
+        .collect();
+    let sequence = |path: &CallPath| {
+        ir.routing.calls[path].iter().all(|call| {
+            ir.namespace
+                .actions
+                .get(&call.site.call)
+                .is_some_and(|defined| matches!(defined.value.impl_, ActionImpl::Sequence { .. }))
+        })
+    };
+    let routed: BTreeSet<CallPath> = ir
+        .routing
+        .calls
+        .keys()
+        .filter(|path| !sequence(path))
+        .cloned()
+        .collect();
+    assert_eq!(stated, routed);
 }
 
 /// Loads the one-document fixture `text` as `pipelines/<file>` through phase 6.

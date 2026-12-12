@@ -240,6 +240,7 @@ actions:
 
   # ── Stages: sequences ─────────────────────────────────────────────────────────────────────
   analyse_stage:
+    state: planning
     impl:
       kind: sequence
       calls:
@@ -251,6 +252,7 @@ actions:
     outputs: { analysis: { kind: analysis, from: analyse:analysis } }
 
   plan_stage:
+    state: planning
     impl:
       kind: sequence
       calls:
@@ -311,6 +313,7 @@ actions:
     outputs: { plan: { kind: plan, from: write_plan:plan } }
 
   implement_stage:
+    state: implementing
     impl:
       kind: sequence
       calls:
@@ -356,6 +359,7 @@ actions:
       refusal: { kind: refusal, optional: true }
 
   land_stage:
+    state: in review
     impl:
       kind: sequence
       calls:
@@ -390,6 +394,7 @@ actions:
     inputs: { plan: plan }
 
   design_stage:
+    state: planning
     impl:
       kind: sequence
       calls:
@@ -421,6 +426,7 @@ actions:
     outputs: { design: { kind: design, from: write_design:design } }
 
   decompose_stage:
+    state: planning
     impl:
       kind: sequence
       calls:
@@ -476,6 +482,7 @@ actions:
 pipelines:
 
   implementation:
+    state: planning
     trigger: { issue: { type: Task, labels: [mintswarm], trust: trusted } }
     calls:
       - call: analyse_stage
@@ -507,6 +514,7 @@ pipelines:
           changes_requested: [{ exit: changes_requested }]
 
   design:
+    state: planning
     trigger: { issue: { type: Design, labels: [mintswarm], trust: trusted } }
     calls:
       - call: analyse_stage
@@ -522,6 +530,7 @@ pipelines:
           filing_failed: [escalate, stop]
 
   plan:
+    state: planning
     trigger: { issue: { type: Plan, labels: [mintswarm], trust: trusted } }
     calls:
       - call: analyse_stage
@@ -535,6 +544,7 @@ pipelines:
 
   # ── An external review of a design ────────────────────────────────────────────────────────
   external_review:
+    state: planning
     trigger:
       comment: { issue: { type: Design, labels: [mintswarm] }, kind: review, author: { action: approve_design } }
       concurrency: { per: work_item }
@@ -560,6 +570,7 @@ pipelines:
 
   # ── Landing recovery: one pipeline per refusal kind, bounded together per PR ──────────────
   fix_checks:
+    state: implementing
     trigger:
       pr: { head: "mintswarm/*", events: [checks_failed] }
       limit: { per: pr, group: land_recovery, max: 5, exceeded: [escalate] }
@@ -580,6 +591,7 @@ pipelines:
           changes_requested: [{ exit: changes_requested }]
 
   resolve_conflict:
+    state: implementing
     trigger:
       pr: { head: "mintswarm/*", events: [conflict] }
       limit: { per: pr, group: land_recovery, max: 5, exceeded: [escalate] }
@@ -603,6 +615,7 @@ pipelines:
           changes_requested: [{ exit: changes_requested }]
 
   address_changes:
+    state: implementing
     trigger:
       pr: { head: "mintswarm/*", events: [changes_requested] }
       limit: { per: pr, group: land_recovery, max: 5, exceeded: [escalate] }
