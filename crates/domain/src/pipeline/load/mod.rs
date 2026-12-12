@@ -28,6 +28,12 @@
 //! assessment; the report phase, phase 10, resolves the lifecycle state of every non-sequence call occurrence, refusing one
 //! that resolves to none, and records each pipeline's [`LoadReport`]: the safeguards it leaves
 //! out, its `dangerously-auto` call sites and its states by call path.
+//!
+//! [`compile`] runs the standard load and builds the [`CompiledProgram`] from the IR: one entry
+//! per call path with each occurrence's site, routing, guards, state, action instance and
+//! resolved `check_verdict` arguments, each call list's sites and counters, the namespace's
+//! actions, agents and custom kinds, each pipeline's trigger and state, and its load report. Its
+//! canonical bytes and their sha256 are what the pin, the check tool and the engine share.
 
 mod assignment;
 mod driver;
@@ -37,6 +43,7 @@ mod kinds;
 mod origins;
 mod params;
 mod parse;
+mod program;
 mod report;
 mod resolve;
 mod routing;
@@ -58,6 +65,10 @@ pub use driver::{
 };
 pub use expand::{CallTable, ExpandedCall};
 pub use graph::cycles;
+pub use program::{
+    CompiledProgram, ProgramCall, ProgramEntry, ProgramFrame, ProgramGuard, ProgramPipeline,
+    ProgramVerdict,
+};
 pub use report::{AutoCall, LeftOut, LoadReport, Safeguard, StatedCall};
 pub use routing::{Route, RouteSource, RoutedCall, Routing, RoutingTable};
 pub use security::credentials_under_command;
@@ -540,6 +551,14 @@ impl std::error::Error for LoadFailure {}
 /// report.
 pub fn load(input: LoadInput, context: &LoadContext) -> Result<Ir, LoadFailure> {
     Driver::standard().run(input, context)
+}
+
+/// Compiles `input`: loads it through the standard phases ([`load`]) and builds the
+/// [`CompiledProgram`] from the IR, or returns every error of the phase that stopped the load.
+pub fn compile(input: LoadInput, context: &LoadContext) -> Result<CompiledProgram, Vec<LoadError>> {
+    load(input, context)
+        .map(|ir| CompiledProgram::from_ir(&ir))
+        .map_err(|failure| failure.errors)
 }
 
 /// The document set of a definitions location: the paths of `listing` under `pipelines/` that
