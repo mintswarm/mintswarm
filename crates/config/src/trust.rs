@@ -322,7 +322,8 @@ pub struct ActionTrust {
     /// but [`Action::Merge`].
     pub apps: Vec<String>,
     /// `required_checks`: the names of the keeper checks, the check runs `apps` make, that must
-    /// be `success` for a merge; empty in every row but [`Action::Merge`].
+    /// be `success` for a merge when they are on the head; a listed check with no run on the
+    /// head does not block the merge. Empty in every row but [`Action::Merge`].
     pub required_checks: Vec<String>,
 }
 
@@ -379,8 +380,9 @@ pub struct RoleActionTrust {
     /// `apps`: App roles; empty in every row but [`Action::Merge`], whose only allowed role is
     /// [`AppRole::Keeper`].
     pub apps: Vec<AppRole>,
-    /// `required_checks`: the names of the keeper checks that must be `success` for a merge;
-    /// empty in every row but [`Action::Merge`].
+    /// `required_checks`: the names of the keeper checks that must be `success` for a merge when
+    /// they are on the head; a listed check with no run on the head does not block the merge.
+    /// Empty in every row but [`Action::Merge`].
     pub required_checks: Vec<String>,
 }
 
