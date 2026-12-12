@@ -9,6 +9,8 @@ tracker:
     design:         { issue_type: Design }
     plan:           { issue_type: Plan }
     implementation: { issue_type: Task }
+    goal:           { issue_type: Goal }   # optional, not work
+    idea:           { issue_type: Idea }   # optional, not work
   components:
     source: labels                   # labels (per repository) | field (account-wide select or free text)
     label: "component:{name}"        # an issue carries one or more, one label per component

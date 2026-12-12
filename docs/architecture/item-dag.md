@@ -15,7 +15,7 @@ The work-item DAG is the control plane's record of the tracker issues it tracks 
 
 - **`item_dag_nodes`** holds one row per tracked issue, keyed by `(project_id, repository, issue)`. The repository is `owner/name` in lower case, and may be another repository than the project's own. `project_id` references `projects`. A row holds:
   - `depth` (`full` or `stub`) and `state` (`open`, `closed`, `gone` or `unknown`);
-  - `kind`, the issue type mapped under `tracker.kinds`, or NULL;
+  - `kind`, the work kind (design, plan or implementation) that `tracker.kinds` maps, or NULL;
   - `labels` and the item provenance: `author`, `author_is_bot`, `surface` and `owner`;
   - `unread_blockers`, how many blockers the read could not list;
   - the admission flags `admissible` and `admitted`;

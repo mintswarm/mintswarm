@@ -55,7 +55,9 @@
 //! `design`, `plan` and `implementation` is optional, and an absent entry leaves that kind
 //! unmapped, so no issue resolves to it. A present entry is a mapping holding only the source's
 //! key, `issue_type` or `label`, as a string: the other key is an unknown key, and a missing one is
-//! refused as missing. An absent `tracker.kinds` maps no kind, read from issue types.
+//! refused as missing. An absent `tracker.kinds` maps no kind, read from issue types. The optional
+//! `goal` and `idea` entries take the same shape and are held beside the work kinds: they are not
+//! work, and are never consulted when an issue's work kind is resolved.
 //!
 //! The `pipeline.gates.run` and `pipeline.gates.run_all` checks below are the loader's own: no
 //! dogfood floor refuses them on load. The loader refuses:
@@ -1066,10 +1068,15 @@ pub(crate) fn check_tracker(
 }
 
 /// `tracker.kinds`, built into a [`Kinds`]. A missing `source` reads as `issue_types`; a missing
-/// kind entry leaves that kind unmapped.
+/// kind entry leaves that kind unmapped. It also reads the optional `goal` and `idea` entries,
+/// held beside the work kinds.
 pub(crate) fn check_kinds(value: &Value, path: &Path) -> Result<Kinds, Error> {
     let map = mapping(value, path)?;
-    known(map, path, &["source", "design", "plan", "implementation"])?;
+    known(
+        map,
+        path,
+        &["source", "design", "plan", "implementation", "goal", "idea"],
+    )?;
     let labels = match map.get("source") {
         None => false,
         Some(source) => {
@@ -1093,23 +1100,44 @@ pub(crate) fn check_kinds(value: &Value, path: &Path) -> Result<Kinds, Error> {
         ("plan", IssueType::Plan),
         ("implementation", IssueType::Implementation),
     ] {
-        let Some(entry) = map.get(key) else {
-            continue;
-        };
-        let entry_path = path.key(key);
-        let entry = mapping(entry, &entry_path)?;
-        known(entry, &entry_path, &[name_key])?;
-        let name_path = entry_path.key(name_key);
-        let name = entry
-            .get(name_key)
-            .ok_or_else(|| Error::schema(&name_path, "is missing"))?;
-        names.push((kind, string(name, &name_path)?.to_owned()));
+        if let Some(name) = kind_entry(map, path, key, name_key)? {
+            names.push((kind, name));
+        }
     }
-    Ok(if labels {
+    let mut kinds = if labels {
         Kinds::labels(names)
     } else {
         Kinds::issue_types(names)
-    })
+    };
+    if let Some(goal) = kind_entry(map, path, "goal", name_key)? {
+        kinds = kinds.with_goal(goal);
+    }
+    if let Some(idea) = kind_entry(map, path, "idea", name_key)? {
+        kinds = kinds.with_idea(idea);
+    }
+    Ok(kinds)
+}
+
+/// The name in `tracker.kinds` entry `key`, `None` when the entry is absent. A present entry must
+/// be a mapping holding only `name_key` as a string: another key is refused as unknown, and a
+/// missing `name_key` as missing.
+fn kind_entry(
+    map: &Map<String, Value>,
+    path: &Path,
+    key: &str,
+    name_key: &str,
+) -> Result<Option<String>, Error> {
+    let Some(entry) = map.get(key) else {
+        return Ok(None);
+    };
+    let entry_path = path.key(key);
+    let entry = mapping(entry, &entry_path)?;
+    known(entry, &entry_path, &[name_key])?;
+    let name_path = entry_path.key(name_key);
+    let name = entry
+        .get(name_key)
+        .ok_or_else(|| Error::schema(&name_path, "is missing"))?;
+    Ok(Some(string(name, &name_path)?.to_owned()))
 }
 
 /// An ingest block, built into an [`IntakeTrust`]. A missing `match` reads as `any`.

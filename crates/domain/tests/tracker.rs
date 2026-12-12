@@ -212,6 +212,58 @@ fn empty_kinds_resolve_nothing() {
 }
 
 #[test]
+fn issue_type_has_exactly_three_variants() {
+    // No wildcard: a fourth variant fails to compile here.
+    for kind in [
+        IssueType::Design,
+        IssueType::Plan,
+        IssueType::Implementation,
+    ] {
+        match kind {
+            IssueType::Design | IssueType::Plan | IssueType::Implementation => {}
+        }
+    }
+}
+
+#[test]
+fn goal_and_idea_round_trip_without_touching_resolve() {
+    let work = names(&[
+        (IssueType::Design, "Design"),
+        (IssueType::Plan, "Plan"),
+        (IssueType::Implementation, "Task"),
+    ]);
+    for (plain, with) in [
+        (
+            Kinds::issue_types(work.clone()),
+            Kinds::issue_types(work.clone()),
+        ),
+        (Kinds::labels(work.clone()), Kinds::labels(work.clone())),
+    ] {
+        let with = with.with_goal("Goal".into()).with_idea("Idea".into());
+        assert_eq!(with.goal(), Some("Goal"));
+        assert_eq!(with.idea(), Some("Idea"));
+        assert_eq!(plain.goal(), None);
+        assert_eq!(plain.idea(), None);
+
+        for name in ["Goal", "Idea"] {
+            assert_eq!(with.resolve(Some(name), &[]), None);
+            assert_eq!(with.resolve(None, &labels(&[name])), None);
+        }
+        for (name, kind) in [
+            ("Design", IssueType::Design),
+            ("Plan", IssueType::Plan),
+            ("Task", IssueType::Implementation),
+        ] {
+            assert_eq!(
+                with.resolve(Some(name), &labels(&[name])),
+                plain.resolve(Some(name), &labels(&[name]))
+            );
+            assert_eq!(with.name_of(kind), plain.name_of(kind));
+        }
+    }
+}
+
+#[test]
 fn skips_keeper_check_only_for_unrequired_keeper_runs() {
     let keeper = vec!["mintswarm-dev-keeper".to_owned()];
     let required = vec!["mintswarm/cla".to_owned()];

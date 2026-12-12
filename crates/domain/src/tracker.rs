@@ -36,10 +36,16 @@ pub enum KindSource {
 }
 
 /// How an issue's GitHub type or labels map to its kind, built from `tracker.kinds`.
+///
+/// It also holds the optional goal and idea names, the type's or label's name of a project's
+/// goals and ideas. They are not work kinds: [`Kinds::resolve`] and [`Kinds::name_of`] never
+/// consult them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kinds {
     source: KindSource,
     names: Vec<(IssueType, String)>,
+    goal: Option<String>,
+    idea: Option<String>,
 }
 
 impl Kinds {
@@ -48,6 +54,8 @@ impl Kinds {
         Self {
             source: KindSource::IssueTypes,
             names: names.into_iter().collect(),
+            goal: None,
+            idea: None,
         }
     }
 
@@ -56,7 +64,31 @@ impl Kinds {
         Self {
             source: KindSource::Labels,
             names: names.into_iter().collect(),
+            goal: None,
+            idea: None,
         }
+    }
+
+    /// These kinds with `name` as the goal's type or label name.
+    pub fn with_goal(mut self, name: String) -> Self {
+        self.goal = Some(name);
+        self
+    }
+
+    /// These kinds with `name` as the idea's type or label name.
+    pub fn with_idea(mut self, name: String) -> Self {
+        self.idea = Some(name);
+        self
+    }
+
+    /// The goal's type or label name, `None` when the project names no goal.
+    pub fn goal(&self) -> Option<&str> {
+        self.goal.as_deref()
+    }
+
+    /// The idea's type or label name, `None` when the project names no idea.
+    pub fn idea(&self) -> Option<&str> {
+        self.idea.as_deref()
     }
 
     /// Where the kind is read.
