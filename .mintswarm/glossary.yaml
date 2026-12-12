@@ -926,8 +926,9 @@ terms:
     definition: >-
       The MCP server of a session that stands in for the control plane, in dogfooding or for an
       early adopter, shipped in the session plugin. It starts, stops and restarts the session's
-      runner daemon and stops it when it exits, serves the project's facts, and offers the job
-      tools service to the session with no job bound.
+      runner daemon, stops it when it exits and starts it again when it restarts in a session
+      whose daemon it had started, serves the project's facts, and offers the job tools service
+      to the session with no job bound.
     kind: "project"
     see: ["dogfooding", "early adopter", "runner", "session plugin", "job tools service"]
     not: ["job MCP"]
@@ -1501,13 +1502,13 @@ terms:
 
   - term: "session attention list"
     definition: >-
-      The list of items a dogfooding or early adopter session has marked for the maintainer's
-      approval or attention, kept in the session's store entry by the session plugin and shown
-      in its pane.
+      The items a session has marked for the maintainer's approval or attention, each with its
+      URL and a one-line reason, kept in the session plugin's store and shown in its pane and
+      status line.
     kind: "project"
-    see: ["session plugin", "pane"]
+    see: ["session plugin"]
     not: ["interaction job"]
-    refs: ["docs/architecture/session-plugin.md"]
+    refs: ["docs/architecture/session-plugin.md#attention-list"]
 
   - term: "pane"
     aliases: ["panel"]
