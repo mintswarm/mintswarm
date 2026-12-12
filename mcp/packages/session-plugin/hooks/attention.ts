@@ -108,8 +108,19 @@ function waiting(count: number): string {
   return count === 1 ? "1 item waits" : `${String(count)} items wait`;
 }
 
-/** The plugin's status line while `count` items wait, or nothing to clear it. */
-export function statusLine(count: number): string | undefined {
+/** The status line's text while the listener has waited for the runner past its grace period. */
+export const WAITING_FOR_RUNNER = "mintswarm: waiting for the runner";
+
+/**
+ * The plugin's status line while `count` items wait, or nothing to clear it; while the listener
+ * waits for the runner, it says so first and keeps the count after it.
+ */
+export function statusLine(count: number, waitingForRunner = false): string | undefined {
+  if (waitingForRunner) {
+    return count === 0
+      ? WAITING_FOR_RUNNER
+      : `${WAITING_FOR_RUNNER}; ${String(count)} waiting on you, /${COMMAND}`;
+  }
   return count === 0 ? undefined : `mintswarm: ${String(count)} waiting on you, /${COMMAND}`;
 }
 

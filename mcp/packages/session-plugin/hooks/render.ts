@@ -115,6 +115,32 @@ export function digestToast(count: number): string {
   return `${TOAST_PREFIX}${String(count)} events arrived while the session was away`;
 }
 
+/** A duration in whole seconds, or whole minutes from two minutes on. */
+function duration(ms: number): string {
+  const seconds = Math.max(0, Math.round(ms / 1000));
+  return seconds < 120 ? `${String(seconds)} s` : `${String(Math.round(seconds / 60))} min`;
+}
+
+/** The runner's own message, on one line and cut to 200 characters. */
+function runnerMessage(message: string): string {
+  return oneLine(message).slice(0, 200);
+}
+
+/** The pending line for a listener that has not reached the runner daemon for `waitedMs`. */
+export function runnerWaitLine(message: string, waitedMs: number): string {
+  return `- runner: the session listener has not reached the runner daemon for ${duration(waitedMs)} (${runnerMessage(message)}), so no plane events reach this session; check it with runner_status and start it with runner_start.`;
+}
+
+/** The toast for a listener that has not reached the runner daemon past the grace period. */
+export function runnerWaitToast(message: string): string {
+  return `${TOAST_PREFIX}the listener cannot reach the runner daemon, so no plane events arrive (${runnerMessage(message)})`;
+}
+
+/** The toast once the listener reaches the runner daemon again after a reported wait. */
+export function runnerBackToast(): string {
+  return `${TOAST_PREFIX}the listener reaches the runner daemon again`;
+}
+
 /** The note above lines that were being submitted when the session stopped. */
 export const RESUBMIT_NOTE =
   "These lines were being submitted when the session last stopped, so they may repeat an earlier prompt:";
