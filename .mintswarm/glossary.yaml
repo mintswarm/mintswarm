@@ -1535,3 +1535,10 @@ terms:
       memory.
     kind: "project"
     refs: ["crates/board/src/lib.rs"]
+
+  - term: "drift check"
+    definition: >-
+      A check that regenerates a committed generated file from its source and fails when the
+      committed bytes differ.
+    kind: "domain"
+    refs: ["docs/architecture/repository-layout.md#rules"]
