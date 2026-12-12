@@ -287,11 +287,11 @@ pipeline:
       - name: github-selftest
         command: "make -f Makefile cargo-build -- -p mintswarm-runner && MSW_RUST_BIN=build/target/debug/mintswarm-runner bash .mintswarm/dogfood/github/selftest.sh"
         crates: [mintswarm-runner]
-        paths: [".mintswarm/dogfood/**", ".mintswarm/config.yaml", ".shellcheckrc", ".github/CODEOWNERS", "crates/config/tests/conformance/project-setup.json", "crates/config/tests/conformance/tracker-state.json", "crates/rules/tests/fixtures/approval-record/record.md", "crates/rules/tests/fixtures/approval-record/command.md", ".mintswarm/dogfood/plan-approval/floor.py", ".mintswarm/dogfood/errors.py", ".mintswarm/config.yaml"]
+        paths: [".mintswarm/dogfood/**", ".mintswarm/config.yaml", ".shellcheckrc", ".github/CODEOWNERS", "crates/config/tests/conformance/project-setup.json", "crates/config/tests/conformance/tracker-state.json", "crates/rules/tests/fixtures/approval-record/record.md", "crates/rules/tests/fixtures/approval-record/command.md"]
       - name: github-selftest-rust
         command: "make -f Makefile cargo-build -- -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner bash .mintswarm/dogfood/github/selftest.sh"
         crates: [mintswarm-runner]
-        paths: [".mintswarm/dogfood/**", ".mintswarm/config.yaml", ".shellcheckrc", ".github/CODEOWNERS", "crates/config/tests/conformance/project-setup.json", "crates/config/tests/conformance/tracker-state.json", "crates/rules/tests/fixtures/approval-record/record.md", "crates/rules/tests/fixtures/approval-record/command.md", ".mintswarm/dogfood/plan-approval/floor.py", ".mintswarm/dogfood/errors.py", ".mintswarm/config.yaml"]
+        paths: [".mintswarm/dogfood/**", ".mintswarm/config.yaml", ".shellcheckrc", ".github/CODEOWNERS", "crates/config/tests/conformance/project-setup.json", "crates/config/tests/conformance/tracker-state.json", "crates/rules/tests/fixtures/approval-record/record.md", "crates/rules/tests/fixtures/approval-record/command.md"]
       - name: ancestor-decisions-selftest
         command: "python3 .mintswarm/dogfood/github/ancestor-decisions-selftest.py"
         paths: [".mintswarm/dogfood/**", ".mintswarm/stages/**"]
@@ -539,6 +539,8 @@ pipeline:
       - "crates/config/src/schema.rs"
       - "crates/rules/src/glob.rs"
       - "crates/github/src/reviews.rs"
+      - "crates/domain/src/records.rs"
+      - "crates/github/src/comments.rs"
 
 # The approval knobs (#1576): each holds an approval mode and a confidence threshold, which
 # check_verdict call sites read through $setting.approval.<knob>. The keeper's judged landing

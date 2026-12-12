@@ -491,6 +491,8 @@ pipeline:
       - "crates/config/src/schema.rs"
       - "crates/rules/src/glob.rs"
       - "crates/github/src/reviews.rs"
+      - "crates/domain/src/records.rs"
+      - "crates/github/src/comments.rs"
 
 # The approval knobs (#1576): each holds an approval mode and a confidence threshold, which
 # check_verdict call sites read through $setting.approval.<knob>. The keeper's judged landing

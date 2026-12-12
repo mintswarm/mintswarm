@@ -1077,7 +1077,9 @@
         "crates/core/src/keeper.rs",
         "crates/config/src/schema.rs",
         "crates/rules/src/glob.rs",
-        "crates/github/src/reviews.rs"
+        "crates/github/src/reviews.rs",
+        "crates/domain/src/records.rs",
+        "crates/github/src/comments.rs"
       ]
     }
   },
