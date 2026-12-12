@@ -7,8 +7,15 @@
 //! the finding's position. [`land`] is the keeper's land operation: it reads a pull request's
 //! facts, resolves the bot review threads [`threads`] finds answered, and squash-merges the pull
 //! request at its approved head once every guard holds.
+//!
+//! [`judged`] is the keeper's one approving write path: when a landing decision record and the
+//! pull request pass the judged landing policy of the base config, and every land guard but the
+//! approval steer holds, it resolves the answered threads, posts the keeper's approving review
+//! through [`ReviewApprovals`](mintswarm_domain::tracker::ReviewApprovals) and the approval
+//! steer, then lands through [`land`]. [`review`] stays unable to approve.
 
 pub mod checks;
+pub mod judged;
 pub mod land;
 pub mod pr;
 pub mod review;
