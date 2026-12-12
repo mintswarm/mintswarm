@@ -30,6 +30,16 @@ fn the_window_holds_from_and_leaves_out_to() {
 }
 
 #[test]
+fn a_window_past_the_last_nanosecond_day_is_refused() {
+    let last: Window = "2026-01-01..2554-07-21".parse().unwrap();
+    assert!(last.contains(at("2554-07-20T23:59:59Z")));
+    assert!(!last.contains(u64::MAX - 1), "the last day is TO, so out");
+    for far in ["2026-01-01..2554-07-22", "2026-01-01..2600-01-01"] {
+        assert!(far.parse::<Window>().is_err(), "{far}");
+    }
+}
+
+#[test]
 fn weeks_follow_iso_8601_across_the_year_boundary() {
     assert_eq!(iso_week(at("2027-01-01T12:00:00Z")), (2026, 53));
     assert_eq!(iso_week(at("2026-12-28T00:00:00Z")), (2026, 53));

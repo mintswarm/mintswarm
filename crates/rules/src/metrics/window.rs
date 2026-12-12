@@ -1,7 +1,8 @@
 //! A report's window and grouping, and where each figure's contributions are attributed.
 //!
 //! - A [`Window`] is `FROM..TO`, two UTC dates written `YYYY-MM-DD`, half-open: an instant on
-//!   FROM's day counts, one on TO's day does not. FROM comes before TO.
+//!   FROM's day counts, one on TO's day does not. FROM comes before TO, and TO is no later
+//!   than [`LAST_DAY`], the last day whose midnight Unix nanoseconds still fit a fact's `u64`.
 //! - A report is [`By`] item, stage or ISO 8601 week in UTC, written `YYYY-Www`; a week belongs
 //!   to the year of its Thursday, so 2027-01-01 is in `2026-W53`.
 //! - An [`Attribution`] names the fact whose instant places a contribution: a landed item counts
@@ -16,6 +17,10 @@ use mintswarm_domain::facts::{Fact, FactKind};
 use mintswarm_domain::time::{civil_from_days, days_from_civil};
 
 const NANOS_PER_DAY: u64 = 86_400 * 1_000_000_000;
+
+/// The latest TO a window takes, as days after 1970-01-01: 2554-07-21, the last day whose
+/// midnight is a `u64` of Unix nanoseconds.
+pub const LAST_DAY: u64 = u64::MAX / NANOS_PER_DAY;
 
 /// Text that does not read as what it was meant to be.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,7 +50,7 @@ pub struct Window {
 impl Window {
     /// Whether the instant `nanos`, in Unix nanoseconds, lies in the window.
     pub fn contains(&self, nanos: u64) -> bool {
-        (self.from * NANOS_PER_DAY..self.to * NANOS_PER_DAY).contains(&nanos)
+        (self.from..self.to).contains(&(nanos / NANOS_PER_DAY))
     }
 }
 
@@ -54,12 +59,12 @@ impl FromStr for Window {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let error = || ParseError {
-            expected: "window FROM..TO of two dates YYYY-MM-DD, FROM before TO",
+            expected: "window FROM..TO of two dates YYYY-MM-DD, FROM before TO, TO by 2554-07-21",
             text: text.to_owned(),
         };
         let (from, to) = text.split_once("..").ok_or_else(error)?;
         let (from, to) = (day(from).ok_or_else(error)?, day(to).ok_or_else(error)?);
-        if from >= to {
+        if from >= to || to > LAST_DAY {
             return Err(error());
         }
         Ok(Window { from, to })

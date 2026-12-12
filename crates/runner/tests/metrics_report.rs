@@ -486,6 +486,15 @@ fn unusable_arguments_exit_2_with_nothing_on_stdout() {
             "report", "--window", WINDOW, "--by", "item", "--format", "md", "--sweep", "x",
         ],
         &["report", "--window", WINDOW, "--by", "--format", "md"],
+        &[
+            "report",
+            "--window",
+            "2026-01-01..2600-01-01",
+            "--by",
+            "stage",
+            "--format",
+            "md",
+        ],
     ] {
         let (out, err, code) = report(cwd.path(), args, Ok(missing.clone()));
         assert_eq!(code, 2, "{args:?}");
