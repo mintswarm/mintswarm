@@ -367,15 +367,22 @@ The keeper's App config is checked as `comment` checks it. The token is minted i
 
 ```sh
 mintswarm-server check-run --repo OWNER/NAME PR --name NAME --state STATE --summary-file PATH \
-  [--text-file PATH] [--external-id ID] [--details-url URL] [--annotations-file PATH]
+  [--sha SHA] [--title TEXT] [--text-file PATH] [--external-id ID] [--details-url URL] \
+  [--annotations-file PATH]
 ```
 
-`check-run` sets the keeper App's check run `NAME` on pull request `PR`'s current head, as GitHub's read of the pull request gives it, to `STATE`, with a fixed title per state, the summary file's text, and the optional text, external id, details URL and annotations. It prints nothing.
+`check-run` sets the keeper App's check run `NAME` on a commit of pull request `PR` to `STATE`, with a title, the summary file's text, and the optional text, external id, details URL and annotations. It prints nothing.
+
+The commit is `--sha`, or without it the pull request's head, as GitHub's read of the pull request gives it. A `--sha` must be a commit of the pull request: its head, or a commit the head descends from that the pull request's base branch does not contain. Any other commit is refused, a commit a merge of the base brought into the branch among them. The head is taken as it is; any other commit is tested with two compare reads, `compare/SHA...HEAD`, which must be `ahead` or `identical`, and `compare/BASE...SHA`, which must be ahead by at least one commit.
+
+The title is `--title` with the template escaping table's entities decoded, trimmed, and on one line, each line break a space; without `--title`, a fixed title per state.
 
 - `--repo OWNER/NAME`: the repository.
 - `PR`: the pull request's number, 1 or more.
 - `--name NAME`: the check run's name.
 - `--state STATE`: one of `in_progress`, `success`, `failure`, `action_required`, `neutral` and `skipped`.
+- `--sha SHA`: the full commit id of the pull request's commit to set the run on.
+- `--title TEXT`: the run's title, decoded, trimmed and put on one line.
 - `--summary-file PATH`: the run's summary, UTF-8.
 - `--text-file PATH`: the run's text, UTF-8.
 - `--external-id ID`: the run's external id.
@@ -399,15 +406,15 @@ Each annotation is an object with these keys and no others:
 
 `level` is one of `notice`, `warning` and `failure`, and `title` may be left out. `start_line` is 1 or more and `end_line` at least `start_line`.
 
-A run that already holds the name, head, state, title and summary, and the text, external id and details URL where the call gives them, and whose annotation count is at least the number of annotations given, is left as it is, and nothing is written. An optional field the call leaves out is neither sent nor compared, so the run keeps what it holds. The count alone decides the annotations: a run with as many annotations as the call gives, or more, is not sent them again, whatever they say.
+A run that already holds the name, commit, state, title and summary, and the text, external id and details URL where the call gives them, and whose annotation count is at least the number of annotations given, is left as it is, and nothing is written. An optional field the call leaves out is neither sent nor compared, so the run keeps what it holds. The count alone decides the annotations: a run with as many annotations as the call gives, or more, is not sent them again, whatever they say.
 
 GitHub appends the annotations a request carries to the run's, so they go in batches of 50: batch k holds annotations 50·k to 50·k+49, and is sent only while the run's annotation count is 50·k. A new run's create carries the first batch, and each later batch is a request of its own that also carries the other fields. Before any retry of a batch, the run's count is read again: a count that covers the batch is the batch landed, and it is not sent again. A call interrupted after some batches, run again, sends only the rest. A count that matches no batch, for example one left by an earlier call with other annotations, sets the other fields and fails with exit 1 rather than resend or drop annotations.
 
-The summary, the text, and every annotation's title and message are under the marker guard: a line, trimmed, that opens `<!-- mintswarm:` is refused. A summary or text longer than GitHub's 65,535 characters and an annotation with no valid span of lines are refused too, all before any request. The keeper's App config is checked as `comment` checks it. The token is minted in process with `checks` write and `pull_requests` and `metadata` read for this repository only; the keeper installation must have accepted `checks` write. Exit codes:
+The title, each of its lines after decoding and before the breaks become spaces as well as the title as sent, the summary, the text, and every annotation's title and message are under the marker guard: a line, trimmed, that opens `<!-- mintswarm:` is refused. A blank title, a title, summary or text longer than GitHub's 65,535 characters, a `--sha` that is not a full commit id and an annotation with no valid span of lines are refused too, all before any request. The keeper's App config is checked as `comment` checks it. The token is minted in process with `checks` write and `pull_requests` and `metadata` read for this repository only, and `contents` read as well with `--sha`; the keeper installation must have accepted `checks` write, and `contents` for `--sha`. Exit codes:
 
 - `0`: done.
-- `2`: refused before GitHub is reached: a bad argument, a summary, text or annotations file that cannot be read or is not UTF-8, an annotations file that is not a JSON list of annotations, a summary, text or annotation the marker guard refuses, a summary or text too long, an annotation with no valid span of lines, or a refusal as for `pr snapshot`. One `mintswarm-server check-run: ` line on stderr says why.
-- `1`: a failure while reaching GitHub or answered by it, or a run whose annotation count matches no batch. One `mintswarm-server check-run: ` line on stderr says why.
+- `2`: refused before GitHub is reached: a bad argument, a `--sha` that is not a full commit id, a summary, text or annotations file that cannot be read or is not UTF-8, an annotations file that is not a JSON list of annotations, a blank title, a title, summary, text or annotation the marker guard refuses, a title, summary or text too long, an annotation with no valid span of lines, or a refusal as for `pr snapshot`. One `mintswarm-server check-run: ` line on stderr says why.
+- `1`: a failure while reaching GitHub or answered by it, a `--sha` that is not a commit of the pull request, or a run whose annotation count matches no batch. One `mintswarm-server check-run: ` line on stderr says why.
 
 ## Closing and reopening a pull request as the keeper
 
