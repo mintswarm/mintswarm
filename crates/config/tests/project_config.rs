@@ -1155,6 +1155,24 @@ fn bad_mapping_section_names_the_mapping() {
 }
 
 #[test]
+fn mapping_kinds_read_goal_and_idea() {
+    let project = one_repo();
+    let reader = with_mappings(
+        &project,
+        &[(
+            "default",
+            "kinds:\n  source: labels\n  goal: { label: \"kind:goal\" }\n  idea: { label: \"kind:idea\" }\n",
+        )],
+    );
+    let config = load(&reader, &project).expect("the documents load");
+    let mapping = TrackerMapping::from_document(mapping_of(&config, "issues").typed())
+        .expect("the mapping's sections check");
+    let kinds = mapping.kinds().expect("the mapping has kinds");
+    assert_eq!(kinds.goal(), Some("kind:goal"));
+    assert_eq!(kinds.idea(), Some("kind:idea"));
+}
+
+#[test]
 fn tracker_mapping_from_config_yaml() {
     let project = one_repo();
     let reader = config_only(&project);
