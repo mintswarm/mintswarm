@@ -14,7 +14,7 @@
 // server and removes its socket at once, but keeps its lock for N ms before it exits, as a daemon
 // that is still stopping holds the runner directory's lock.
 import { appendFileSync, existsSync, mkdirSync, openSync, rmSync } from "node:fs";
-import { createServer, type Http2Server } from "node:http2";
+import { createServer } from "node:http2";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { Code, ConnectError, type HandlerContext } from "@connectrpc/connect";
@@ -72,18 +72,18 @@ const lock = join(runnerDir, "fake-runner.lock");
 
 const stopDelayMs = Number(values["fake-stop-delay-ms"] ?? "0");
 
-/** The server, once it is created. */
-let server: Http2Server | undefined;
-
 /** Removes the lock and exits 0. */
 function release(): void {
   rmSync(lock, { force: true });
   process.exit(0);
 }
 
-/** Closes the server and removes the socket, then releases the lock after the stop delay. */
+/**
+ * Closes the server and removes the socket, then releases the lock after the stop delay. A signal
+ * is handled only once the module's synchronous code has run, so the server exists by then.
+ */
 function stop(): void {
-  server?.close();
+  server.close();
   rmSync(socket, { force: true });
   if (stopDelayMs > 0) {
     setTimeout(release, stopDelayMs);
@@ -112,7 +112,7 @@ appendFileSync(
 );
 
 rmSync(socket, { force: true });
-server = createServer(
+const server = createServer(
   connectNodeAdapter({
     routes: (router) => {
       router.service(JobToolsService, {
