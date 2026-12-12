@@ -70,4 +70,4 @@ The session's `msw-record-approval` skill posts the tool's output as the keeper.
 
 ## Planned
 
-Until [#570](https://github.com/mintswarm/mintswarm/issues/570), nothing outside `crates/core` builds `Evaluator` or `EvaluateHandler`: `mintswarm-server` running the approvals evaluation path, and its wiring to a `PgBlobs` store, are planned.
+`serve` builds each project's `Evaluator` and `StateSync` with approvals off, for state-sync alone ([state-sync.md](state-sync.md)): neither calls `with_approvals`, so no delivery is reduced for approvals and no approvals cause is evaluated. Switching them on in `mintswarm-server` is planned ([#570](https://github.com/mintswarm/mintswarm/issues/570)).

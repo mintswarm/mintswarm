@@ -1,6 +1,6 @@
 # mintswarm-server
 
-The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log and serves that log to watch clients; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; `tool` runs the plane's jobs and built-ins for one subject, `tool file-tickets` filing an approved decomposition's children as the keeper and `tool land` landing a pull request as the keeper through the keeper's land operation; `cla rows`, `cla record` and `cla mark-evidence` move the plane's CLA records between its database and the files `tool cla check` reads and prints; `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents; and `project setup memories` creates the memory store branch as the bee and protects it with two rulesets made as the envoy's signed-in user.
+The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log, serves that log to watch clients and keeps each issue's `msw-state` in step from them; `state-sync` applies the `msw-state` rule once to the issues it is given, through a running `serve`; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; `tool` runs the plane's jobs and built-ins for one subject, `tool file-tickets` filing an approved decomposition's children as the keeper and `tool land` landing a pull request as the keeper through the keeper's land operation; `cla rows`, `cla record` and `cla mark-evidence` move the plane's CLA records between its database and the files `tool cla check` reads and prints; `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents; and `project setup memories` creates the memory store branch as the bee and protects it with two rulesets made as the envoy's signed-in user.
 
 ## Running the control plane
 
@@ -57,6 +57,16 @@ It runs until Ctrl-C (SIGINT) or SIGTERM, standby or leader. It then stops servi
 - **The watch listener.** `--watch-listen` serves the watch service, `mintswarm.watch.v1.WatchService`, as gRPC over cleartext HTTP/2, with HTTP/2 keepalive pings every 20 seconds and a 20-second timeout. gRPC is not served on `listen`.
 - **Pruning.** The log is pruned to `--retention-age` and `--retention-events` at start and every 10 minutes. Both bounds must be positive, and there is no unlimited form.
 - **Store reports.** A failed prune, the head reads starting to fail or recovering, and the watch log not opening yet are each one JSON line on stderr, such as `{"at":"…","watch_log":"waiting_to_open","error":"…"}`. A watch log recreated under a running `serve` ends it with exit 1, so its supervisor restarts it on the new store.
+
+### State-sync
+
+`serve` keeps each tracked issue's `msw-state` in step with its close and its open blockers, as [state-sync.md](../../docs/architecture/state-sync.md) describes. Approvals are not evaluated.
+
+- **Load.** Once a project's trust read succeeds, the instance's executor builds the project's evaluators from the same read's `tracker.state` and `tracker.actions`, writing as the keeper, and says so as `{"at":"…","project":"mintswarm","state_sync":"loaded"}`. A project whose config has no `tracker.state`, or which tracks no GitHub repository, gets one `off` line with the reason, and no evaluator. A change of `tracker.state` on the work branch is read at the next start.
+- **Deliveries.** Each delivery stored for a project is handed to its evaluations off the ingest path, so an evaluation never holds back a `202` or an append. A close or reopen, a blocker added or removed, and a `queued` written by anyone but the keeper each plan one evaluation of the issue, which repeats once a minute later.
+- **Sweeps.** A project is swept when it loads, every hour after, and whenever a delivery was answered `202` but may not have reached its evaluations: a delivery reported lost marks every loaded project, and a full hand-off or a failed one marks its own. A sweep that cannot be planned is one `sweep_failed` line and is tried again every 30 seconds; a failed hand-off is one `hand_off_failed` line. Sweep evaluations run below every other plane job.
+- **The first full pass.** With no checkpoint yet, the first sweep evaluates every trusted issue, open or closed, and writes `done` on each closed one not already `done`; on a large tracker this takes hours, its rate-limited GitHub calls each waiting up to about 2 minutes. Watch it with `docker compose logs -f serve`; it is over when `mintswarm.state_sync_checkpoint` holds a row for the repository (`docker compose exec postgres psql -U mintswarm -c 'select * from mintswarm.state_sync_checkpoint'`).
+- **Evaluation lines.** Each evaluation is one JSON line on stderr, such as `{"evaluator":"state_sync","issue":523,"cause":"triggered","value_before":"queued","value_after":"blocked","outcome":"written",…}`; an evaluation that ends `failed` or `deferred` is retried by the job queue.
 
 ### The settings
 
@@ -236,6 +246,14 @@ mintswarm-server migrate --config mintswarm.yaml
 ```
 
 It applies the migrations built into the binary to the database of the settings, prints how many it applied, and exits 0, or 1 with the error on stderr. It uses only `database`, but the whole file must load, `listen` included, with the same overrides as `serve`. Two runs at once, or a run beside `serve`, are safe: each takes the migration lock in turn. `migrate new <name>` creates an empty migration in the source tree instead.
+
+## Applying the `msw-state` rule once
+
+```sh
+mintswarm-server state-sync --config mintswarm.yaml --repo OWNER/NAME 523 524
+```
+
+It finds the project that names the repository, plans one evaluation of each issue on the plane's job queue, ahead of any sweep, and prints `planned evaluate:<project>:<n> <job id>` per issue. It evaluates nothing itself: a running `serve` that has loaded the project evaluates them, with the keeper's token, one evaluation per issue at a time. It exits 0 once they are planned, 2 for a bad argument, settings that do not load or a repository no project names, and 1 when the database fails.
 
 ## Checking the plane's live files
 

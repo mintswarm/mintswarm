@@ -1,0 +1,74 @@
+# State-sync
+
+State-sync keeps each tracked issue's `msw-state` value in step with what the tracker says of it: its close and its open blockers. It runs in `serve`, the process that receives the webhooks, as `evaluate`, `sweep` and `sweep_commit` jobs on the [job queue](job-queue.md#evaluation-jobs), so every plane instance shares the work and none keeps evaluation state in memory. The session sets an issue to `queued` when it picks the issue up and never sets `blocked` or `done`; the plane sets those and releases issues back to `queued`.
+
+The code:
+
+- [`crates/core/src/state_sync.rs`](../../crates/core/src/state_sync.rs) and its modules: the triggers (`trigger.rs`), the rule (`rule.rs`), one evaluation (`evaluate.rs`), the hand-off and the `evaluate` handler (`queue.rs`), the sweep (`sweep.rs`), its checkpoint (`store.rs`) and the blocker notes (`report.rs`).
+- [`crates/server/src/state_sync.rs`](../../crates/server/src/state_sync.rs): what `serve` builds each project from, the delivery relay, and the `state-sync` subcommand.
+- [`crates/core/src/watch/ingest.rs`](../../crates/core/src/watch/ingest.rs): the ingest's hand-off hook.
+
+Approvals and the keeper's evaluations run on the same `evaluate` jobs ([approvals.md](approvals.md)), but `serve` builds them switched off; switching them on is planned ([#570](https://github.com/mintswarm/mintswarm/issues/570)).
+
+## Triggers
+
+`serve` builds a project's state-sync once its trust loop has read `.mintswarm/config.yaml` at the head of the project's work branch: the same read gives `tracker.ingest`, `tracker.state` and `tracker.actions`. A project whose config has no `tracker.state` gets no evaluator. Each delivery the ingest stores for a project, or finds already stored, goes to a bounded relay, never waiting on it, and the relay's task hands it to the project's `StateSync`, which reduces it, with no tracker call, to the issues it concerns and coalesces one `evaluate` job per issue:
+
+- **A close or reopen** (`issues` `closed`, `reopened`) of an issue in the project's repository gives that issue, marked for fan-out: its evaluation first plans an evaluation of each issue it blocks, with the close or reopen as their blocker change.
+- **A dependency change** (`issue_dependencies` `blocked_by_added`, `blocked_by_removed`, `blocking_added`, `blocking_removed`) gives the blocked issue, with the blocker added or removed as its cause.
+- **The pick-up**: a write that sets the issue to `queued`, an `issues` `field_added` delivery whose payload names the state field and the option `queued` in field mode, or a `labeled` delivery of the `queued` label in labels mode. A write by the keeper's own login is ignored, so the plane's own releases to `queued` plan nothing more; the bee's, which are the session's, trigger.
+
+A triggered evaluation repeats once, a minute later, on the same job, to settle a value that moved under it. The `mintswarm-server state-sync <issue>…` subcommand plans one evaluation of each issue it names, with the sweep's cause, so with no repeat and no blocker note; it evaluates nothing itself, and a running `serve` that has loaded the project applies it.
+
+Pull requests, comments and the `plan approved` label are reduced only for approvals, which are off.
+
+## Rule
+
+One evaluation reads the issue, its blockers and its value afresh, skips an issue whose author or labels are not trusted (`tracker.ingest`) or whose value is not configured, and applies the rule; the first row that matches wins. A blocker the listing does not return counts as open.
+
+1. Closed and not `done`: `done`.
+2. Closed: unchanged.
+3. `done` (reopened): `blocked` with open blockers, else `queued`.
+4. `queued` with open blockers: `blocked`.
+5. `blocked` with no open blockers: `queued`.
+6. Any other value, with a blocker change as its cause: unchanged, and the blocker note on the issue is updated.
+7. Anything else: unchanged.
+
+`blocked` means waiting on open blocked-by dependencies only: a decomposed parent is never blocked by its sub-issues, and stays `implementing` while they are worked on. Every value other than `none`, `queued`, `blocked` and `done` is active and never overwritten.
+
+## Sweep
+
+A sweep reconciles what deliveries missed. Each project has one `sweep` job, planned when its state-sync loads, every hour after, and whenever a delivery answered `202` may not have reached the relay:
+
+- a delivery lost before it was stored, whose project is unknown, marks every loaded project;
+- a full relay, or a hand-off that failed, marks the delivery's project.
+
+A mark is cleared once its sweep is planned, and the marks left are tried again every 30 seconds. Marks and relayed deliveries are held in memory only, so a stop drops them; the next start's sweep covers them.
+
+The sweep lists the trusted issues. With no checkpoint, the first sweep is a full pass over every trusted issue, open or closed, which writes `done` on each closed issue not already `done`. With one, it lists the open trusted issues and every trusted issue updated since the checkpoint. It plans an evaluation of each, and once every one of them has finished a `sweep_commit` job stores the new checkpoint in `mintswarm.state_sync_checkpoint`.
+
+Sweep evaluations run at priority -1, below every other plane job, so the plane's other work takes each freed executor slot ahead of a sweep's backlog. A triggered hand-off that merges into a sweep-planned evaluation raises it to priority 0 in the same transaction.
+
+## Write path
+
+Every write goes as the keeper App, through a tracker client built per project over one keeper token client: the value, its GitHub issue status under `tracker.state.status: issue_status`, and the blocker note. Before writing a new value the evaluation reads it again: when it moved, it starts again once, and when it moved again it defers and is retried. A value is written only when it differs. A read or write that fails ends the evaluation `failed`, and the job queue retries it.
+
+## Reports
+
+- **Evaluation lines.** Each evaluation is one JSON line on `serve`'s stderr: `evaluator` (`state_sync`), `issue`, `cause`, `causes`, `fan_out`, `value_before`, `value_after`, `wrote`, `status_before`, `status_after`, `reported`, `repeat` and `outcome` (`written`, `unchanged`, `skipped`, `deferred` or `failed`), with a `detail` on a skip, deferral or failure.
+- **`state_sync` lines.** `serve` reports each project's state-sync as one JSON line: `{"at":"…","project":"…","state_sync":"loaded"}` once it loads, and `off`, `hand_off_failed` or `sweep_failed` with an `error`.
+
+## Planned
+
+- The job DAG's `reconcile` jobs take over the relay and the subcommand ([#855](https://github.com/mintswarm/mintswarm/issues/855)), the DAG's own sweep replaces this one ([#858](https://github.com/mintswarm/mintswarm/issues/858)), and the value is derived from the work item's jobs instead of the rule ([#815](https://github.com/mintswarm/mintswarm/issues/815)).
+- Approvals and the keeper's evaluations on the same jobs ([#570](https://github.com/mintswarm/mintswarm/issues/570)).
+
+## Decisions
+
+- [#510 decision q1](https://github.com/mintswarm/mintswarm/issues/510#issuecomment-7178638144): the rule's treatment of a decomposed parent, reread by #523 decision q2 below.
+- [#510 decision q2](https://github.com/mintswarm/mintswarm/issues/510#issuecomment-7178638144): the sweep lists the open trusted issues and those updated since the stored checkpoint, with a full pass when there is none.
+- [#523 decision q1](https://github.com/mintswarm/mintswarm/issues/523): `serve` turns on state-sync only; approvals stay off.
+- [#523 decision q2](https://github.com/mintswarm/mintswarm/issues/523): a decomposed issue is never `blocked` because of its children; `blocked` means open blocked-by dependencies only.
+- [#523 decision q3](https://github.com/mintswarm/mintswarm/issues/523): `serve` reads each project's config at the head of its work branch.
+- [#523 decision q4](https://github.com/mintswarm/mintswarm/issues/523): instances share the evaluations through the job queue's jobs and leases, not a lock of their own.
+- [The 2026-12-09 follow-up](https://github.com/mintswarm/mintswarm/issues/523#issuecomment-7550914703): state-sync runs in the process that receives the webhooks, with no manual sync step.
