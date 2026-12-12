@@ -6,8 +6,9 @@
 //! [`patch`](Retrying::patch), [`post_idempotent_gated`](Retrying::post_idempotent_gated),
 //! [`delete_gated`](Retrying::delete_gated) and [`put_gated`](Retrying::put_gated) are retried as
 //! they are behind a gate, as a create is; [`put`](Retrying::put) is never sent again
-//! after an attempt that may have been carried out; [`create`](Retrying::create) cannot be called
-//! without a probe that tells whether an earlier attempt landed. The transport trait is sealed and
+//! after an attempt that may have been carried out; [`create`](Retrying::create) and
+//! [`patch_probed`](Retrying::patch_probed) cannot be called without a probe that tells whether
+//! an earlier attempt landed. The transport trait is sealed and
 //! its only real implementation cannot be built outside `rest.rs`, so no request reaches GitHub's
 //! API around the layer, but `user_token`'s grant revocation, which is sent once.
 //!
@@ -351,6 +352,30 @@ impl<T: Transport> Retrying<T> {
         self.run(&request, Class::Create(probe, gate)).await
     }
 
+    /// A PATCH that is not safe to repeat once it landed, such as one that appends a check
+    /// run's annotations. It is retried as a [`create`](Retrying::create) is: after an attempt
+    /// that may have landed, `probe` is asked before the next one is sent, a landed attempt's
+    /// reply is returned as the call's, and a probe that cannot tell ends the call. `gate` is
+    /// awaited before every attempt after the first; the caller makes the first attempt's wait
+    /// itself.
+    pub async fn patch_probed<'a>(
+        &self,
+        path: &str,
+        token: &Token,
+        body: &Value,
+        probe: Probe<'a>,
+        gate: Gate<'a>,
+    ) -> Result<Reply, Exhausted> {
+        let request = Request {
+            method: Method::PATCH,
+            path,
+            token,
+            body: Some(body),
+            if_none_match: None,
+        };
+        self.run(&request, Class::Create(probe, gate)).await
+    }
+
     /// The instant before which a pausing layer sends nothing, if it is still ahead.
     fn deadline(&self) -> Option<Instant> {
         let pause = self.pause.as_ref()?;
@@ -510,13 +535,18 @@ mod tests {
     struct Script {
         answers: Mutex<VecDeque<Attempt>>,
         sent: Mutex<Vec<Instant>>,
+        methods: Mutex<Vec<Method>>,
         took: Duration,
     }
 
     impl sealed::Sealed for Script {}
 
     impl Transport for Script {
-        async fn send(&self, _: &Request<'_>) -> Attempt {
+        async fn send(&self, request: &Request<'_>) -> Attempt {
+            self.methods
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(request.method.clone());
             self.sent
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1135,6 +1165,76 @@ mod tests {
         assert_eq!(error.attempts, 1);
         assert_eq!(error.last, Failure::Status(502));
         assert_eq!(offsets(&layer).len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_probed_patch_asks_its_probe_after_an_ambiguous_failure() {
+        let body = serde_json::json!({"output": {"annotations": []}});
+        let methods = |layer: &Retrying<Script>| {
+            layer
+                .transport
+                .methods
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        };
+
+        // Landed: the probe's reply is the call's, and no second PATCH is sent.
+        let layer = scripted([Err(Failure::Timeout), Ok(reply(200))]);
+        let asked = AtomicUsize::new(0);
+        let got = layer
+            .patch_probed(
+                "/x",
+                &token(),
+                &body,
+                Box::new(|| {
+                    asked.fetch_add(1, Ordering::Relaxed);
+                    Box::pin(async { Landing::Landed(reply(201)) })
+                }),
+                no_gate(),
+            )
+            .await
+            .expect("a reply");
+        assert_eq!(got.status, StatusCode::CREATED);
+        assert!(got.after_ambiguous);
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        assert_eq!(methods(&layer), vec![Method::PATCH]);
+
+        // Not landed: it is sent again, after the gate.
+        let layer = scripted([Ok(reply(502)), Ok(reply(200))]);
+        let gated = AtomicUsize::new(0);
+        let got = layer
+            .patch_probed(
+                "/x",
+                &token(),
+                &body,
+                Box::new(|| Box::pin(async { Landing::NotLanded })),
+                Box::new(|| {
+                    gated.fetch_add(1, Ordering::Relaxed);
+                    Box::pin(async {})
+                }),
+            )
+            .await
+            .expect("a reply");
+        assert_eq!(got.status, StatusCode::OK);
+        assert_eq!(gated.load(Ordering::Relaxed), 1);
+        assert_eq!(methods(&layer), vec![Method::PATCH, Method::PATCH]);
+
+        // Unknown: the call gives up without sending again.
+        let layer = scripted([Err(Failure::Reset), Ok(reply(200))]);
+        let error = layer
+            .patch_probed(
+                "/x",
+                &token(),
+                &body,
+                Box::new(|| Box::pin(async { Landing::Unknown })),
+                no_gate(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.attempts, 1);
+        assert_eq!(error.last, Failure::Reset);
+        assert_eq!(methods(&layer), vec![Method::PATCH]);
     }
 
     #[test]

@@ -79,8 +79,9 @@
 //! history is complete, and the last editor, last edit time and creation time.
 //! [`MembershipReads`] tells a member of the repository's owner from an external login, never
 //! external for a bot, with the permissions its owner's kind needs. [`CheckRunWrites`] creates a
-//! check run by name on a head commit, or updates the one the same App made, writing nothing
-//! when it already holds the state, title and summary.
+//! check run by name on a head commit with a [`CheckRunContent`], or updates the one the same App
+//! made, writing nothing when it already holds the content, and sends its annotations in batches
+//! that resume from the run's annotation count.
 //!
 //! For the memory store's setup, three clients each declare what they need. [`GitDataWrites`]
 //! reads a branch's commit, with an absent branch as `None`, and creates an orphan branch: a
@@ -164,7 +165,8 @@ mod writes;
 pub use assignees::{AssignedEvent, releasable};
 pub use catalogue::GitHubFieldCatalogue;
 pub use check_runs::{
-    CheckRunError, CheckRunOutcome, CheckRunState, CheckRunWrite, CheckRunWrites, MAX_SUMMARY_CHARS,
+    ANNOTATION_BATCH, Annotation, AnnotationLevel, CheckRunContent, CheckRunError, CheckRunOutcome,
+    CheckRunState, CheckRunWrite, CheckRunWrites, MAX_SUMMARY_CHARS,
 };
 pub use comments::{CommentClient, CommentError, PROBE_MARGIN, normalised_body};
 pub use config::{AppConfig, ConfigError, KeyStore};
