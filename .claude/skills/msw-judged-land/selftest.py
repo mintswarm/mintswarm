@@ -2019,9 +2019,10 @@ def plan_job(tmp: Path) -> tuple:
     # The job base holds the live config, whose protected globs judged-plan.sh reads, and the
     # checkout the plan floor that preconditions.py matches them with, and the errors it loads.
     shutil.copy(ROOT / ".mintswarm" / "config.yaml", repo / ".mintswarm" / "config.yaml")
-    (repo / ".mintswarm" / "dogfood" / "plan-approval").mkdir(parents=True)
-    for rel in ("plan-approval/floor.py", "errors.py"):
-        shutil.copy(ROOT / ".mintswarm" / "dogfood" / rel, repo / ".mintswarm" / "dogfood" / rel)
+    plan_floor = repo / ".mintswarm/dogfood/plan-approval/floor.py"
+    plan_floor.parent.mkdir(parents=True)
+    shutil.copy(ROOT / ".mintswarm/dogfood/plan-approval/floor.py", plan_floor)
+    shutil.copy(ROOT / ".mintswarm/dogfood/errors.py", repo / ".mintswarm/dogfood/errors.py")
     git(repo, "add", ".mintswarm/config.yaml")
     git(repo, "-c", "user.name=selftest", "-c", "user.email=selftest", "commit", "-q", "-m", "config")
     base = git(repo, "rev-parse", "HEAD").strip()
