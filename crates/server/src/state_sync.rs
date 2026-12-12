@@ -10,7 +10,9 @@
 //!   builds the project's tracker, blobs and checkpoints with a [`ProjectBuilder`], sets its
 //!   entries in the tables, says so with a `loaded` line, and plans its start sweep. A project
 //!   whose settings hold no `tracker.state` gets one `off` line and no evaluator. Approvals stay
-//!   off: neither the hand-off nor the evaluators switch them on.
+//!   off: neither the hand-off nor the evaluators switch them on. [`keeper_tracker`] builds the
+//!   tracker as the keeper: every write it makes mints a decision-write token, `issues` and
+//!   `pull_requests` write and `metadata` read, for the project's repository only.
 //! - [`DeliveryRelay`] is the ingest's hand-off: it only tries to put the delivery on a bounded
 //!   channel, so an append never waits on the queue, still less on an evaluation. Its
 //!   [`RelayDrain`] hands each delivery to the project's [`StateSync::on_delivery`]. A full
@@ -41,7 +43,7 @@ use mintswarm_core::state_sync::sweep::{
 };
 use mintswarm_core::state_sync::{Served, Settings};
 use mintswarm_core::tracker::ReadFailure;
-use mintswarm_core::tracker::github::{GitHubClients, GitHubTracker};
+use mintswarm_core::tracker::github::{GitHubClients, GitHubTracker, InstallationTokens};
 use mintswarm_core::watch::{
     AdmissionLookup, AdmissionSettings, HandOff, Normalised, ProjectAdmission,
 };
@@ -192,8 +194,9 @@ pub trait ProjectBuilder: Send + Sync + 'static {
 }
 
 /// `serve`'s builder: a keeper [`GitHubTracker`] over the project's repository on the API at
-/// `api_base`, with one keeper token client for every project, and the blobs and checkpoints in
-/// the queue's database.
+/// `api_base`, built by [`keeper_tracker`], with one keeper token client for every project, and
+/// the blobs and checkpoints in the queue's database. Every write it makes mints a
+/// decision-write token for the project's repository.
 pub struct GitHubBuilder {
     api_base: String,
     tokens: Arc<TokenClient>,
@@ -237,43 +240,68 @@ impl GitHubBuilder {
             store: Arc::new(PgCheckpoints::new(queue.pool().clone())),
         }
     }
+}
 
-    fn clients(
-        &self,
-        owner: &str,
-        repo: &str,
-        settings: &AdmissionSettings,
-    ) -> Result<GitHubClients, ClientError> {
-        let api = self.api_base.as_str();
-        let retry = RetryPolicy::default();
-        let clock = Clock::system();
-        let limiter = Arc::new(ContentLimiter::new(clock.clone()));
-        Ok(GitHubClients {
-            reads: GitHubReads::new(
-                api,
-                owner,
-                repo,
-                settings.kinds.clone(),
-                settings.trust.authors.clone(),
-                self.keeper.clone(),
-            )?
-            .with_retry(retry),
-            fields: FieldClient::new(api, owner, repo)?.with_retry(retry),
-            statuses: StatusClient::new(api, owner, repo)?.with_retry(retry),
-            comments: CommentClient::new(
-                api,
-                owner,
-                repo,
-                self.keeper.clone(),
-                Arc::clone(&limiter),
-                clock,
-            )?
-            .with_retry(retry),
-            writes: IssueWrites::new(api, owner, repo, Arc::clone(&limiter))?.with_retry(retry),
-            merges: MergeClient::new(api, owner, repo)?.with_retry(retry),
-            pulls: PullWrites::new(api, owner, repo, limiter)?.with_retry(retry),
-        })
-    }
+/// The keeper's [`GitHubTracker`] over `repository` (`owner/name`) on the API at `api_base`,
+/// under its loaded `settings`, minting with `tokens` as the keeper `keeper`, and trusting
+/// `keeper` and `peers` as the plane's own logins. Its reads ask for read-only sets, and every
+/// write it makes mints a decision-write token ([`mintswarm_github::Permissions::decision_write`])
+/// for `repository` only.
+pub fn keeper_tracker<T: InstallationTokens>(
+    api_base: &str,
+    tokens: Arc<T>,
+    keeper: &Login,
+    peers: &[Login],
+    repository: &str,
+    settings: &AdmissionSettings,
+) -> Result<GitHubTracker<Arc<T>>, String> {
+    let (owner, repo) = repository
+        .split_once('/')
+        .ok_or_else(|| format!("the repository {repository:?} is not owner/name"))?;
+    let clients = clients(api_base, keeper, owner, repo, settings)
+        .map_err(|error| crate::serve::chain(&error))?;
+    let own = std::iter::once(keeper.clone())
+        .chain(peers.iter().cloned())
+        .collect();
+    Ok(GitHubTracker::new(api_base, owner, repo, tokens, clients).with_own_logins(own))
+}
+
+/// The clients of the keeper's tracker over `owner/repo` on the API at `api`, under `settings`.
+fn clients(
+    api: &str,
+    keeper: &Login,
+    owner: &str,
+    repo: &str,
+    settings: &AdmissionSettings,
+) -> Result<GitHubClients, ClientError> {
+    let retry = RetryPolicy::default();
+    let clock = Clock::system();
+    let limiter = Arc::new(ContentLimiter::new(clock.clone()));
+    Ok(GitHubClients {
+        reads: GitHubReads::new(
+            api,
+            owner,
+            repo,
+            settings.kinds.clone(),
+            settings.trust.authors.clone(),
+            keeper.clone(),
+        )?
+        .with_retry(retry),
+        fields: FieldClient::new(api, owner, repo)?.with_retry(retry),
+        statuses: StatusClient::new(api, owner, repo)?.with_retry(retry),
+        comments: CommentClient::new(
+            api,
+            owner,
+            repo,
+            keeper.clone(),
+            Arc::clone(&limiter),
+            clock,
+        )?
+        .with_retry(retry),
+        writes: IssueWrites::new(api, owner, repo, Arc::clone(&limiter))?.with_retry(retry),
+        merges: MergeClient::new(api, owner, repo)?.with_retry(retry),
+        pulls: PullWrites::new(api, owner, repo, limiter)?.with_retry(retry),
+    })
 }
 
 impl ProjectBuilder for GitHubBuilder {
@@ -286,23 +314,14 @@ impl ProjectBuilder for GitHubBuilder {
         repository: &str,
         settings: &AdmissionSettings,
     ) -> Result<Built<Self::Tracker, PgBlobs, PgCheckpoints>, String> {
-        let (owner, repo) = repository
-            .split_once('/')
-            .ok_or_else(|| format!("the repository {repository:?} is not owner/name"))?;
-        let clients = self
-            .clients(owner, repo, settings)
-            .map_err(|error| crate::serve::chain(&error))?;
-        let own = std::iter::once(self.keeper.clone())
-            .chain(self.peers.iter().cloned())
-            .collect();
-        let tracker = GitHubTracker::new(
+        let tracker = keeper_tracker(
             &self.api_base,
-            owner,
-            repo,
             Arc::clone(&self.tokens),
-            clients,
-        )
-        .with_own_logins(own);
+            &self.keeper,
+            &self.peers,
+            repository,
+            settings,
+        )?;
         Ok(Built {
             tracker: Arc::new(tracker),
             blobs: Arc::clone(&self.blobs),
