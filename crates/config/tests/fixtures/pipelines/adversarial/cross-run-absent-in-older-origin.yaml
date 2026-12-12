@@ -1,0 +1,44 @@
+# Design §16, "cross-run refs absent in an older origin": `p` reads `write:plan` from the run that
+# opened its PR. The candidate origin `current` writes the plan before it opens the PR, but the
+# candidate `older` opens the PR on a path that jumps `write`, so a PR it opened has no plan to
+# read. Phase 7 refuses the ref at `p/use`, naming `older`.
+version: 1
+
+agents:
+  coder: {}
+
+artefacts:
+  plan: {}
+
+actions:
+  gate:
+    impl: { kind: agent, agent: coder }
+    outcomes: [full, quick]
+  write:
+    impl: { kind: agent, agent: coder }
+    outputs: { plan: plan }
+  use:
+    impl: { kind: agent, agent: coder }
+    inputs: { plan: plan }
+
+pipelines:
+  p:
+    trigger: { pr: { head: "mintswarm/*", events: [checks_failed] } }
+    calls:
+      - call: use
+        with: { plan: { provided: origin_run, ref: write:plan } }
+  current:
+    trigger: { issue: { type: Task } }
+    calls:
+      - call: write
+      - call: open_draft_pr
+        with: { body: write:plan }
+  older:
+    trigger: { issue: { type: Plan } }
+    calls:
+      - call: gate
+        outcome:
+          quick: [{ skip_to: open_draft_pr }]
+      - call: write
+      - call: open_draft_pr
+        with: { body: { template: "A draft without a plan" } }

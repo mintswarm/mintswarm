@@ -202,14 +202,14 @@ fn plane(fake: FakeTracker, status: StatusMode) -> Plane {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let sink_lines = Arc::clone(&lines);
     let blobs = Arc::new(MemoryBlobs::new());
-    let evaluator = Evaluator::new(Arc::clone(&fake), blobs, settings(status)).with_sink(Arc::new(
-        move |line: &str| {
+    let evaluator = Evaluator::new(Arc::clone(&fake), blobs, settings(status))
+        .with_approvals()
+        .with_sink(Arc::new(move |line: &str| {
             sink_lines
                 .lock()
                 .unwrap()
                 .push(serde_json::from_str(line).unwrap());
-        },
-    ));
+        }));
     Plane {
         fake,
         evaluator,
@@ -548,20 +548,14 @@ async fn an_unreadable_blocker_counts_as_open() {
 }
 
 #[tokio::test]
-async fn a_blocked_parent_with_sub_issues_stays_blocked() {
+async fn a_blocked_parent_with_sub_issues_and_no_open_blocker_is_released() {
     let fake = tracker();
     fake.add_issue(issue(9, true, 0, 2));
     fake.put_field(&IssueNumber(9), field_source(), BLOCKED);
     let settings = settings(StatusMode::Off);
-    for cause in [
-        Cause::Sweep,
-        no_change(),
-        change(4, BlockerChangeKind::Removed),
-    ] {
-        let evaluation = evaluate(&fake, &settings, IssueNumber(9), &cause).await;
-        assert_eq!(evaluation.outcome, Outcome::Unchanged);
-    }
-    assert!(fake.writes().is_empty());
+    let evaluation = evaluate(&fake, &settings, IssueNumber(9), &Cause::Sweep).await;
+    assert_eq!(evaluation.outcome, Outcome::Written);
+    assert_eq!(set_fields(&fake.writes(), 9), vec![Some(QUEUED.to_owned())]);
 }
 
 #[tokio::test]

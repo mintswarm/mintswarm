@@ -8,9 +8,11 @@
 //! the build or install code of those packages over the transport, narrowed to the registry
 //! hosts, for the same verdict.
 //!
-//! [`screen`] is the port of `dependencies/screen.py review`: it screens those packages from the
-//! metadata [`prefetch`] left, the advisory source and the typosquat rule, and records each
-//! screened or unscreened with its flags, for the same verdict.
+//! [`screen`] is the port of `dependencies/screen.py`. Its review mode screens those packages from
+//! the metadata [`prefetch`] left, the advisory source and the typosquat rule, and records each
+//! screened or unscreened with its flags, for the same verdict. Its plan mode screens the packages
+//! a plan's footprint declares, from the registries over the transport, with a bounded walk of
+//! their dependency data, the same advisory source and rule, for the plan approval.
 //!
 //! [`archive`] is the bounded in-memory reader for crate and npm tarballs that [`prefetch`] reads
 //! packages through.

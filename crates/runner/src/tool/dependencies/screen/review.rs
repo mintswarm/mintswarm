@@ -304,7 +304,7 @@ fn read_registry(path: &Path) -> Result<Map<String, Value>, String> {
 }
 
 /// `value` when it is an object, else an empty one.
-fn mapping(value: Option<&Value>) -> &Map<String, Value> {
+pub(super) fn mapping(value: Option<&Value>) -> &Map<String, Value> {
     static EMPTY: LazyLock<Map<String, Value>> = LazyLock::new(Map::new);
     value.and_then(Value::as_object).unwrap_or(&EMPTY)
 }
@@ -318,7 +318,7 @@ fn text_or_unavailable(value: Option<&Value>) -> Value {
 }
 
 /// `value` when it is a non-negative integer, else `"unavailable"`.
-fn count(value: Option<&Value>) -> Value {
+pub(super) fn count(value: Option<&Value>) -> Value {
     value
         .and_then(Value::as_u64)
         .map_or_else(|| Value::from(UNAVAILABLE), Value::from)
@@ -337,7 +337,7 @@ fn repository_link(holder: &Map<String, Value>, key: &str) -> Value {
 }
 
 /// The day of the ISO timestamp `value`, from its first ten characters, as days since the epoch.
-fn day(value: Option<&Value>) -> Option<u64> {
+pub(super) fn day(value: Option<&Value>) -> Option<u64> {
     let text: String = value?.as_str()?.chars().take(10).collect();
     let bytes = text.as_bytes();
     let digits = |range: std::ops::Range<usize>| -> Option<u64> {
@@ -355,7 +355,7 @@ fn day(value: Option<&Value>) -> Option<u64> {
 
 /// Whole days from the ISO timestamp `value` to `today`, negative for a later day, or
 /// `"unavailable"`.
-fn days_since(value: Option<&Value>, today: u64) -> Value {
+pub(super) fn days_since(value: Option<&Value>, today: u64) -> Value {
     match day(value) {
         Some(when) => {
             let to = i64::try_from(today).unwrap_or(i64::MAX);

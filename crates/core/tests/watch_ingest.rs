@@ -12,12 +12,13 @@ use mintswarm_config::Trust;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::testing::project::{parts, record};
 use mintswarm_core::watch::{
-    APPEND_RETRY_FOR, AppendOutcome, Cursor, Filter, Ingest, IngestError, MemoryWatchLog, Page,
-    ProjectSenders, Pruned, Retention, Senders, StoreFailure, WEBHOOK_KIND, WatchLog, follow_head,
+    APPEND_RETRY_FOR, AppendOutcome, Cursor, Filter, Ingest, IngestError, MemoryWatchLog,
+    Normalised, Page, ProjectSenders, Pruned, Retention, Senders, StoreFailure, WEBHOOK_KIND,
+    WatchLog, follow_head,
 };
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::tracker::Login;
-use mintswarm_proto::watch::v1::{ActorClass, WatchEvent, WatchFilter};
+use mintswarm_proto::watch::v1::{ActorClass, WatchEvent, WatchFilter, watch_event};
 use serde_json::json;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -402,7 +403,7 @@ fn body_on(repository: &str, login: &str) -> Vec<u8> {
 }
 
 /// Ingest over `store` with the routes of [`widgets`], whose trust names `alice`.
-fn widgets_ingest(store: &Arc<MemoryWatchLog>) -> Ingest<MemoryWatchLog> {
+fn widgets_ingest<S: WatchLog>(store: &Arc<S>) -> Ingest<S> {
     let record = widgets();
     let senders = ProjectSenders::new(
         senders(),
@@ -481,5 +482,105 @@ async fn an_event_without_a_repository_is_stored() {
     assert!(
         matches!(outcome, Ok(AppendOutcome::Appended(_))),
         "{outcome:?}"
+    );
+}
+
+/// What a hand-off was given: each call's project and delivery id, with its raw payload.
+type Handed = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
+
+/// `ingest` with a hand-off that records each call in the returned list.
+fn handing<S: WatchLog>(ingest: Ingest<S>) -> (Ingest<S>, Handed) {
+    let handed: Handed = Arc::default();
+    let record = Arc::clone(&handed);
+    let ingest = ingest.with_hand_off(Arc::new(move |project, delivery: &Normalised| {
+        record.lock().unwrap_or_else(PoisonError::into_inner).push((
+            project.0.clone(),
+            match &delivery.event.body {
+                Some(watch_event::Body::GithubWebhook(webhook)) => webhook.delivery.clone(),
+                _ => String::new(),
+            },
+            delivery.payload.clone(),
+        ));
+    }));
+    (ingest, handed)
+}
+
+#[tokio::test]
+async fn a_stored_or_duplicate_delivery_of_a_routed_project_is_handed_off() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let (ingest, handed) = handing(widgets_ingest(&store));
+    let body = body_on("acme/widgets", "alice");
+    for _ in 0..2 {
+        ingest
+            .ingest(
+                "d-1",
+                "issue_comment",
+                body.clone(),
+                SystemTime::now(),
+                None,
+            )
+            .await
+            .expect("the delivery is stored or a duplicate");
+    }
+    let handed = handed
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let project = widgets().id().0.clone();
+    assert_eq!(
+        handed,
+        [
+            (project.clone(), "d-1".to_owned(), body.clone()),
+            (project, "d-1".to_owned(), body)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_unrouted_unaddressed_or_failed_delivery_is_not_handed_off() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let (ingest, handed) = handing(widgets_ingest(&store));
+    let unknown = ingest
+        .ingest(
+            "d-1",
+            "issue_comment",
+            body_on("acme/unknown", "alice"),
+            SystemTime::now(),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(unknown, Err(IngestError::Unrouted { .. })),
+        "{unknown:?}"
+    );
+    let ping = serde_json::to_vec(&json!({ "zen": "Keep it simple." })).expect("serialises");
+    ingest
+        .ingest("d-2", "ping", ping, SystemTime::now(), None)
+        .await
+        .expect("a ping is stored");
+    assert!(
+        handed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    );
+
+    let failing = Arc::new(ScriptedLog::failing_appends([StoreFailure::Permanent]));
+    let (ingest, handed) = handing(widgets_ingest(&failing));
+    let failed = ingest
+        .ingest(
+            "d-3",
+            "issue_comment",
+            body_on("acme/widgets", "alice"),
+            SystemTime::now(),
+            None,
+        )
+        .await;
+    assert!(matches!(failed, Err(IngestError::Store(_))), "{failed:?}");
+    assert!(
+        handed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
     );
 }

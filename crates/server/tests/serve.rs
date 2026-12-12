@@ -267,6 +267,7 @@ async fn routed_plane<S: WatchLog + 'static>(
         deliveries,
         watch_listener,
         retention(),
+        None,
         collect(&reports),
     ));
     Plane {
@@ -563,6 +564,7 @@ async fn a_close_before_the_store_opens_reports_the_queue_as_undrained() {
         deliveries,
         listener,
         retention(),
+        None,
         collect(&reports),
     ));
     let body = br#"{"zen":"Keep it simple."}"#;
@@ -637,6 +639,7 @@ fn trust_with(
         &projects,
         &senders,
         &ProjectAdmission::default(),
+        &tokio::sync::mpsc::unbounded_channel().0,
         move |name| {
             vars.iter()
                 .find(|(var, _)| var == name)

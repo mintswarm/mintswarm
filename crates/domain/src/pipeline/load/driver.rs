@@ -3,14 +3,15 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use super::assignment::AssignmentTable;
 use super::expand::{self, CallTable};
 use super::report::LoadReport;
 use super::routing::RoutingTable;
 use super::settings::VerdictCall;
 use super::termination::LoopTable;
 use super::{
-    EntryRef, LoadContext, LoadError, LoadFailure, LoadInput, SourceFile, parse, report, resolve,
-    routing, termination, typecheck,
+    EntryRef, LoadContext, LoadError, LoadFailure, LoadInput, SourceFile, assignment, parse,
+    report, resolve, routing, termination, typecheck,
 };
 use crate::pipeline::action::Action;
 use crate::pipeline::agent::{Agent, CustomKind};
@@ -37,6 +38,9 @@ impl Phase {
     /// Phase 6: check guards, counter rank, the shape of `exceeded` chains and the invocation
     /// graph, and record each call list's counters and ranks.
     pub const TERMINATION: Phase = Phase(6);
+    /// Phase 7: check definite assignment and revision position, cross-run refs in each candidate
+    /// origin included, and record each frame instance's per-exit assigned sets.
+    pub const ASSIGNMENT: Phase = Phase(7);
     /// Phase 10: the report, always last.
     pub const REPORT: Phase = Phase(10);
 }
@@ -65,21 +69,22 @@ impl Driver {
         }
     }
 
-    /// The standard driver: the checks of phases 1 to 6 and the report registered.
+    /// The standard driver: the checks of phases 1 to 7 and the report registered.
     pub fn standard() -> Driver {
         Driver::through(Phase::REPORT)
     }
 
-    /// A driver with the standard checks of phases 1 to 6 and the report up to `last`, `last`
+    /// A driver with the standard checks of phases 1 to 7 and the report up to `last`, `last`
     /// included, and the later phases empty.
     pub fn through(last: Phase) -> Driver {
-        let standard: [(Phase, fn() -> Check); 7] = [
+        let standard: [(Phase, fn() -> Check); 8] = [
             (Phase::PARSE, || Box::new(parse::parse)),
             (Phase::RESOLVE, || Box::new(resolve::resolve)),
             (Phase::EXPAND, || Box::new(expand::expand)),
             (Phase::TYPECHECK, || Box::new(typecheck::typecheck)),
             (Phase::ROUTING, || Box::new(routing::routing)),
             (Phase::TERMINATION, || Box::new(termination::termination)),
+            (Phase::ASSIGNMENT, || Box::new(assignment::assignment)),
             (Phase::REPORT, || Box::new(report::report)),
         ];
         let mut driver = Driver::new();
@@ -163,6 +168,8 @@ pub struct Ir {
     pub routing: RoutingTable,
     /// Every call list's loop counters, ranked, and its guarded backward transfers.
     pub loops: LoopTable,
+    /// Every frame instance's per-exit assigned sets, reaching points and reads.
+    pub assignment: AssignmentTable,
     /// Each pipeline's load report, by pipeline name; filled by the report phase.
     pub reports: BTreeMap<Name, LoadReport>,
 }
@@ -180,6 +187,7 @@ impl Ir {
             verdicts: Vec::new(),
             routing: RoutingTable::default(),
             loops: LoopTable::default(),
+            assignment: AssignmentTable::default(),
             reports: BTreeMap::new(),
         }
     }
