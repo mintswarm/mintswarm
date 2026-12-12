@@ -1,5 +1,7 @@
 //! Runs the built `mintswarm-server` binary.
 
+mod support;
+
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -208,9 +210,17 @@ const WIDGETS: &str = "projects:
     decision_tracker: acme--widgets
 ";
 
+/// A home in `dir`, a system temporary directory outside any git work tree, as the binary's real
+/// `git` needs for the `file` key store, with the bee's App config and its key.
+fn home_in(dir: &tempfile::TempDir) -> support::Home {
+    support::Home::new_in(dir.path())
+}
+
 #[test]
 fn serve_listens_on_any_address() {
     let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let home = home_in(&dir);
+    home.put_keeper();
     let (listen, watch, runner) = (free_port(), free_port(), free_port());
     let config = dir.path().join("mintswarm.yaml");
     std::fs::write(
@@ -223,6 +233,7 @@ fn serve_listens_on_any_address() {
     )
     .expect("the settings are written");
     let mut child = isolated_serve(dir.path())
+        .env("HOME", home.path())
         .args(["--watch-listen", &format!("0.0.0.0:{watch}")])
         .spawn()
         .expect("mintswarm-server starts");
@@ -242,6 +253,115 @@ fn serve_listens_on_any_address() {
         );
     }
     stop_cleanly(&mut child);
+}
+
+/// Writes `mintswarm.yaml` in `dir` listening on `listen`, with a database nothing serves and the
+/// project `widgets`, which has a code repository.
+fn write_project_config(dir: &std::path::Path, listen: &str) -> std::path::PathBuf {
+    let path = dir.join("mintswarm.yaml");
+    let text = format!(
+        "listen: {listen}\ndatabase:\n  url: postgres://mintswarm@127.0.0.1:{}/mintswarm\n{WIDGETS}",
+        closed_port()
+    );
+    std::fs::write(&path, text).expect("the settings are written");
+    path
+}
+
+#[test]
+fn serve_with_a_project_starts_with_the_keeper_config_msw_keeper_config_names() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let home = home_in(&dir);
+    home.put_key(
+        support::KEEPER_SLUG,
+        support::KEEPER_CLIENT,
+        support::private_key(),
+    );
+    let keeper = home.put_config(
+        "keeper-elsewhere.json",
+        support::KEEPER_APP_ID,
+        support::KEEPER_SLUG,
+        support::KEEPER_CLIENT,
+    );
+    write_project_config(dir.path(), "127.0.0.1:0");
+    let mut child = isolated_serve(dir.path())
+        .env("HOME", home.path())
+        .env("MSW_KEEPER_CONFIG", &keeper)
+        .args([
+            "--watch-listen",
+            "127.0.0.1:0",
+            "--self-login",
+            "mintswarm-dev-keeper[bot]",
+            "--self-login",
+            "mintswarm-dev-bee[bot]",
+        ])
+        .spawn()
+        .expect("mintswarm-server starts");
+    let lines = stderr_lines(&mut child);
+    wait_for_lines(&lines, &["listening on"]);
+    stop_cleanly(&mut child);
+}
+
+#[test]
+fn serve_with_a_project_refuses_to_start_without_a_usable_keeper() {
+    let config = |home: &support::Home| {
+        home.put_config(
+            "keeper-app.json",
+            support::KEEPER_APP_ID,
+            support::KEEPER_SLUG,
+            support::KEEPER_CLIENT,
+        );
+    };
+    let cases: [(&str, &dyn Fn(&support::Home)); 4] = [
+        ("an absent config", &|_| {}),
+        ("a missing key", &config),
+        ("a key that is not PEM", &|home| {
+            config(home);
+            home.put_key(
+                support::KEEPER_SLUG,
+                support::KEEPER_CLIENT,
+                b"not a private key",
+            );
+        }),
+        ("a key file other users can read", &|home| {
+            use std::os::unix::fs::PermissionsExt;
+            home.put_keeper();
+            let key = home.config("keys").join(format!(
+                "{}@{}",
+                support::KEEPER_SLUG,
+                support::KEEPER_CLIENT
+            ));
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644))
+                .expect("the key file's mode is set");
+        }),
+    ];
+    for (case, prepare) in cases {
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let home = home_in(&dir);
+        prepare(&home);
+        let port = free_port();
+        write_project_config(dir.path(), &format!("127.0.0.1:{port}"));
+        let mut child = isolated_serve(dir.path())
+            .env("HOME", home.path())
+            .args(["--watch-listen", "127.0.0.1:0"])
+            .spawn()
+            .expect("mintswarm-server starts");
+        let mut stderr = child.stderr.take().expect("stderr is piped");
+        let status = wait_bounded(&mut child, HANG_GUARD).expect("serve exits without hanging");
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut stderr, &mut text).expect("stderr reads");
+        assert_eq!(code(status), Some(FAILURE), "{case}: {text}");
+        assert_eq!(text.lines().count(), 1, "{case}: {text}");
+        assert!(
+            text.starts_with("mintswarm-server serve: ")
+                && text.contains("so serve needs the keeper App"),
+            "{case}: {text}"
+        );
+        assert!(!text.contains("listening on"), "{case}: {text}");
+        assert!(
+            TcpStream::connect(("127.0.0.1", port)).is_err(),
+            "{case}: nothing listens on {port}"
+        );
+    }
 }
 
 /// Posts a signed `ping` with the delivery id `delivery` to the keeper's path on `port`, and
