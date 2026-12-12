@@ -11,11 +11,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use mintswarm_config::{
-    DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_ASSIGNMENT_TIMEOUT, DEFAULT_GIT_HOST,
-    DEFAULT_GITHUB_API, DEFAULT_GITHUB_STATUS_ENDPOINT, DEFAULT_GITHUB_STATUS_INTERVAL,
-    DEFAULT_GITHUB_WEB, DEFAULT_MEMORY_BRANCH, DevelopmentRunner, Error, GithubSettings,
-    GithubStatusSettings, Host, LISTEN_ENV, MAX_ASSIGNMENT_TIMEOUT, MAX_GITHUB_STATUS_INTERVAL,
-    PlaneConfig, QueueSettings, load_plane_config,
+    ApprovalsSettings, DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_ASSIGNMENT_TIMEOUT,
+    DEFAULT_GIT_HOST, DEFAULT_GITHUB_API, DEFAULT_GITHUB_STATUS_ENDPOINT,
+    DEFAULT_GITHUB_STATUS_INTERVAL, DEFAULT_GITHUB_WEB, DEFAULT_MEMORY_BRANCH, DevelopmentRunner,
+    Error, GithubSettings, GithubStatusSettings, Host, LISTEN_ENV, MAX_ASSIGNMENT_TIMEOUT,
+    MAX_GITHUB_STATUS_INTERVAL, PlaneConfig, QueueSettings, load_plane_config,
 };
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{
@@ -1126,4 +1126,54 @@ fn development_runner_requires_listen_and_project_id() {
         )),
         "development_runner.listen",
     );
+}
+
+#[test]
+fn without_the_approvals_block_every_comment_counts() {
+    let config = load(MINIMAL).expect("loads");
+    assert_eq!(config.approvals, ApprovalsSettings::default());
+    assert_eq!(config.approvals.since, None);
+    let empty = load(&format!("{MINIMAL}approvals:\n")).expect("loads");
+    assert_eq!(empty.approvals.since, None);
+}
+
+#[test]
+fn the_approvals_block_takes_a_since_time() {
+    let config = load(&format!(
+        "{MINIMAL}approvals:\n  since: \"2026-12-12T10:20:30Z\"\n"
+    ))
+    .expect("loads");
+    assert_eq!(
+        config.approvals.since.as_deref(),
+        Some("2026-12-12T10:20:30Z")
+    );
+}
+
+#[test]
+fn an_approvals_since_that_is_not_a_utc_time_is_refused() {
+    for since in [
+        "\"2026-12-12\"",
+        "\"2026-12-12T10:20:30+01:00\"",
+        "\"2026-12-12T10:20:30.5Z\"",
+        "\"2026-13-12T10:20:30Z\"",
+        "\"\"",
+        "12",
+        "true",
+    ] {
+        schema_error_at(
+            load(&format!("{MINIMAL}approvals:\n  since: {since}\n")),
+            "approvals.since",
+        );
+    }
+}
+
+#[test]
+fn the_approvals_block_refuses_unknown_keys_and_non_mappings() {
+    schema_error_at(
+        load(&format!(
+            "{MINIMAL}approvals:\n  until: \"2026-12-12T10:20:30Z\"\n"
+        )),
+        "approvals.until",
+    );
+    schema_error_at(load(&format!("{MINIMAL}approvals: 1\n")), "approvals");
 }
