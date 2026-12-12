@@ -527,6 +527,115 @@ fn a_sequence_keeps_its_assigned_set_per_exit() {
     assert!(root.exits.contains_key(&Outcome::parse("done").unwrap()));
 }
 
+/// The sequence `s`: `gate` may `exit` before `w` writes its plan, and its `rewind` chain is
+/// `rewind`.
+fn rewound(rewind: Value) -> Value {
+    with(json!({
+        "s": sequence(
+            json!([
+                { "call": "gate", "outcome": { "jump": [{ "exit": "early" }] } },
+                { "call": "w" },
+            ]),
+            json!({ "rewind": rewind }),
+        ),
+    }))
+}
+
+#[test]
+fn a_rewind_chain_reads_its_call_list_backward() {
+    let calls = json!([{ "call": "s", "outcome": { "early": [] } }]);
+    let error = fails(
+        rewound(json!([{ "call": "r", "with": { "plan": "w:plan" } }])),
+        json!({ "p": pipeline(calls.clone()) }),
+        LoadErrorCode::UnassignedInput,
+        "p/s/r",
+    );
+    assert_eq!(error.entry.as_ref().unwrap().to_string(), "action s");
+    assert!(error.message.contains("`w:plan`"), "{error}");
+    let ir = loads(
+        rewound(json!([{ "call": "o", "with": { "plan": "w:plan" } }])),
+        json!({ "p": pipeline(calls) }),
+    );
+    let reads = &ir.assignment.frames[&path("p")].reads;
+    assert!(
+        reads
+            .iter()
+            .any(|read| read.reader == path("p/s/o") && read.direction == Direction::Backward),
+        "{reads:?}"
+    );
+}
+
+#[test]
+fn a_rewind_chain_s_controls_add_no_path() {
+    let extra = json!({
+        "undo": agent(json!({
+            "outputs": { "plan": "plan" },
+            "rewind": [{ "call": "gate", "outcome": { "jump": ["skip"] } }] })),
+    });
+    let calls = json!([
+        { "call": "undo" },
+        { "call": "r", "with": { "plan": "undo:plan" } },
+    ]);
+    loads(with(extra), json!({ "p": pipeline(calls) }));
+}
+
+#[test]
+fn a_limit_chain_placeholder_names_nothing() {
+    let mut p = pipeline(json!([{ "call": "w" }]));
+    p["trigger"]["limit"] = json!({
+        "per": "pr", "group": "g", "max": 1,
+        "exceeded": [{ "call": "post_comment", "with": { "body": { "template": "See {w:plan}" } } }],
+    });
+    let error = fails(
+        actions(),
+        json!({ "p": p }),
+        LoadErrorCode::UnknownReference,
+        "p/post_comment",
+    );
+    assert!(error.message.contains("`{w:plan}`"), "{error}");
+}
+
+#[test]
+fn a_human_prompt_placeholder_naming_no_input_is_refused() {
+    let extra = json!({
+        "asking": {
+            "impl": { "kind": "human", "who": { "action": "approve_pr" }, "prompt": "See {$in.nope}" },
+        },
+    });
+    let error = fails(
+        with(extra),
+        json!({ "p": pipeline(json!([{ "call": "asking" }])) }),
+        LoadErrorCode::UnknownReference,
+        "",
+    );
+    assert_eq!(error.entry.as_ref().unwrap().to_string(), "action asking");
+    assert!(error.message.contains("`{$in.nope}`"), "{error}");
+}
+
+#[test]
+fn held_instances_at_one_path_share_a_joined_entry() {
+    let extra = json!({
+        "s": sequence(
+            json!([
+                { "call": "gate", "outcome": { "jump": [{ "exit": "early" }] } },
+                { "call": "w" },
+            ]),
+            json!({ "outputs": { "plan": { "kind": "plan", "from": "w:plan" } } }),
+        ),
+    });
+    let calls = json!([
+        { "call": "gate", "outcome": {
+            "go": [{ "call": "s", "outcome": { "early": [] } }],
+            "jump": [{ "call": "s", "outcome": { "early": ["stop"] } }],
+        } },
+    ]);
+    let ir = loads(with(extra), json!({ "p": pipeline(calls) }));
+    let frame = &ir.assignment.frames[&path("p/gate/s")];
+    let done = &frame.exits[&Outcome::parse("done").unwrap()];
+    assert_eq!(done.declared, BTreeSet::from([name("plan")]));
+    assert!(frame.exits.contains_key(&Outcome::parse("early").unwrap()));
+}
+
 // ── Cross-run refs ──────────────────────────────────────────────────────────────────────────
 
 /// The pipeline `p`, run on a PR, binding `origin_run` `ref` to `r`'s plan.
@@ -673,6 +782,43 @@ fn a_pipeline_reaching_only_a_rematch_is_no_origin_run_candidate() {
     let origin = &ir.assignment.frames[&path("origin")];
     assert!(origin.reaches_rematch);
     assert!(!origin.reaches_open_draft_pr);
+}
+
+/// The candidate `origin`: `gate` may jump `w` before the PR opens.
+fn jumping_origin() -> Value {
+    pipeline(json!([
+        { "call": "gate", "outcome": { "jump": [{ "skip_to": "open_draft_pr" }] } },
+        { "call": "w" },
+        draft(),
+    ]))
+}
+
+#[test]
+fn a_limit_chain_cross_run_ref_is_judged() {
+    let mut p = recovery(json!([{ "call": "gate" }]));
+    p["trigger"]["limit"] = json!({
+        "per": "pr", "group": "g", "max": 1,
+        "exceeded": [{ "call": "r", "with": { "plan": { "provided": "origin_run", "ref": "w:plan" } } }],
+    });
+    let error = fails(
+        actions(),
+        json!({ "p": p, "origin": jumping_origin() }),
+        LoadErrorCode::CrossRunUnassigned,
+        "p/r",
+    );
+    assert!(error.message.contains("`origin`"), "{error}");
+}
+
+#[test]
+fn an_open_draft_pr_whose_before_hook_stops_does_not_reach() {
+    let pipelines = json!({
+        "p": reader("w:plan"),
+        "origin": pipeline(json!([
+            { "call": "w" },
+            { "call": "open_draft_pr", "with": { "body": { "template": "Draft" } }, "before": ["stop"] },
+        ])),
+    });
+    fails(actions(), pipelines, LoadErrorCode::CrossRunRef, "p/r");
 }
 
 #[test]
