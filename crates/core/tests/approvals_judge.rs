@@ -1,5 +1,5 @@
-//! The approval judge: the judging cases of `watch-plan-approvals.py`'s selftest, ported with
-//! `/approve-plan` as `approve` and the dogfood markers as `render::decision` markers; one case
+//! The approval judge: the judging cases of the retired session watcher's selftest, ported with
+//! its slash approve command as `approve` and the dogfood markers as `render::decision` markers; one case
 //! per check of design #548 §6.3, their order, the binding per package kind, a widened
 //! footprint, relayed steers, and when the approver is needed; and check 11, the binding list an
 //! approve needs. Outcome classes only.
@@ -226,7 +226,7 @@ fn refusal_of(case: &Case, id: u64) -> Refusal {
     }
 }
 
-// The 14 judging checks of the selftest's `watch-plan-approvals.py` section.
+// The 14 judging checks of the retired session watcher's selftest section.
 
 #[test]
 fn a_trusted_command_after_the_package_approves() {

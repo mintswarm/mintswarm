@@ -6,7 +6,8 @@
     preconditions.py identities
 
 The msw-judged-land skill owns this file; msw-judged-plan and msw-judged-decomposition call it
-from here, so the policy has one copy. Landing is not checked here:
+from here, so the policy has one copy, and msw-record-approval and msw-land read the keeper's
+login from its `identities`. Landing is not checked here:
 msw-judged-land runs `mintswarm-server tool land --judged`, which reads its policy from the
 base config.
 

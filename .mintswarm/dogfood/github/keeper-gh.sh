@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Run gh as the keeper, the control plane's App, against $MSW_REPO (owner/name; the project setup's repository unless MSW_REPO is set).
 #
-#   keeper-gh.sh ARGS...   for example: keeper-gh.sh api repos/{owner}/{repo}/issues/comments/ID/reactions -f content=+1
+#   keeper-gh.sh ARGS...   for example: keeper-gh.sh api -X POST repos/{owner}/{repo}/issues/N/comments -F body=@FILE
 #
-# Its one use is still the +1 reaction the session adds to a command comment
-# (README.md, Session procedure step 14), until #570. Every comment that is
-# evidence is posted as the keeper with mintswarm-server comment instead
-# (README.md, Roles). The keeper's other session writes go through
+# Its one use is msw_keeper in .claude/skills/msw-new-job/common.sh, through
+# which msw_keeper_comment posts the session's keeper comments. The plane
+# reacts to and answers approval commands itself (README.md, Session
+# procedure step 14). The keeper's other session writes go through
 # mintswarm-server (token --role keeper, assign, release), or through
 # bot-gh.sh under msw_as_keeper, the skills' common.sh helper.
 #
