@@ -2,7 +2,8 @@
 //! with its health routes, the webhook receiver and the watch listener, and [`webhooks`] is the
 //! receiver for the GitHub Apps' webhooks, which the `webhooks` subcommand drains to a log
 //! file, one JSON line per delivery. [`check`] holds the live checks of the plane's own files,
-//! which the `check` subcommand runs on the files given as arguments. [`token`] mints an
+//! which the `check` subcommand runs on the files given as arguments, and [`control_api`] is the
+//! Control API's identity and OpenAPI document. [`token`] mints an
 //! installation token for one repository as the bee or the keeper, which the `token` subcommand
 //! prints alone on stdout. [`comment`] posts a body from a file as one comment as the keeper,
 //! which the `comment` subcommand does, printing the comment's URL. [`assign`] assigns an
@@ -30,6 +31,7 @@ pub mod check;
 pub mod check_run;
 pub mod cla;
 pub mod comment;
+pub mod control_api;
 pub mod label;
 pub mod land;
 pub mod pr;
