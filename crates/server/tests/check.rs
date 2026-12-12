@@ -1,5 +1,5 @@
 //! Runs `mintswarm-server check` on fixtures written into a temporary directory: each of the
-//! seven checks passing, each broken in turn, `--write`, and the inputs it cannot use.
+//! eight checks passing, each broken in turn, `--write`, and the inputs it cannot use.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -10,8 +10,9 @@ use mintswarm_proto::schema::{data_schemas, frontmatter_schemas, stage_result_sc
 use mintswarm_server::check::{
     ACTION_KIND_HEADER, CODEC_LINK, CONTRACT_NAMES, JOURNAL_HEADING, SECTION_12, auth_methods,
 };
+use mintswarm_server::control_api::{OPENAPI_FILE, openapi_document, services};
 use mintswarm_server::webhooks::KEEPER_SUBSCRIBED;
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-server");
@@ -24,7 +25,7 @@ const UNUSABLE: i32 = 2;
 /// The golden journal line of the `pr_merged` example.
 const PR_MERGED: &str = r#"{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"mintswarm-session"}},{"key":"service.version","value":{"stringValue":"0.1.0"}},{"key":"service.instance.id","value":{"stringValue":"00000000-0000-4000-8000-000000000001"}},{"key":"host.name","value":{"stringValue":"host.example"}}]},"scopeLogs":[{"logRecords":[{"attributes":[{"key":"mintswarm.item.tracker","value":{"stringValue":"github.com"}},{"key":"mintswarm.item.repository","value":{"stringValue":"mintswarm/mintswarm"}},{"key":"mintswarm.item.number","value":{"intValue":"412"}},{"key":"mintswarm.item.kind","value":{"stringValue":"implementation"}},{"key":"mintswarm.item.components","value":{"arrayValue":{"values":[{"stringValue":"domain"},{"stringValue":"api"}]}}},{"key":"mintswarm.fact.id","value":{"stringValue":"db63123d3cce46e88f34b2ad5b9da373"}},{"key":"mintswarm.provenance","value":{"stringValue":"live"}},{"key":"mintswarm.provenance.source","value":{"stringValue":"session"}},{"key":"mintswarm.pr.number","value":{"intValue":"531"}},{"key":"mintswarm.pr.authored_by","value":{"stringValue":"factory"}}],"eventName":"mintswarm.pr.merged","spanId":"37918123b9c931f3","timeUnixNano":"1764151200000000000","traceId":"fb343d9dee5c0c0dde897ba9e839efff"}],"schemaUrl":"https://opentelemetry.io/schemas/1.40.0","scope":{"name":"mintswarm.facts","version":"1"}}]}]}"#;
 
-/// The seven inputs, each passing unless a test replaces it.
+/// The eight inputs, each passing unless a test replaces it.
 struct Fixtures {
     dir: TempDir,
 }
@@ -50,6 +51,11 @@ impl Fixtures {
         for schema in data_schemas().expect("the data schemas generate") {
             fixtures.put(&format!("data/{}", schema.file_name), schema.text);
         }
+        std::fs::create_dir(fixtures.path("openapi")).expect("the directory is created");
+        fixtures.put(
+            &format!("openapi/{OPENAPI_FILE}"),
+            openapi_document().expect("the OpenAPI document generates"),
+        );
         fixtures
     }
 
@@ -61,7 +67,7 @@ impl Fixtures {
         std::fs::write(self.path(name), content).expect("the fixture writes");
     }
 
-    /// Runs the check with all seven flags.
+    /// Runs the check with all eight flags.
     fn run_all(&self) -> Output {
         let args = [
             ("--config", "config.yaml"),
@@ -71,6 +77,7 @@ impl Fixtures {
             ("--stage-result-schema", "schema.json"),
             ("--frontmatter-schemas", "frontmatter"),
             ("--data-schemas", "data"),
+            ("--openapi", "openapi"),
         ];
         let mut command = Command::new(BIN);
         command.arg("check");
@@ -368,6 +375,184 @@ fn write_creates_the_data_schemas_which_then_pass() {
     assert!(output.stdout.is_empty());
 }
 
+#[test]
+fn a_changed_openapi_byte_is_a_finding() {
+    let fixtures = Fixtures::new();
+    let name = format!("openapi/{OPENAPI_FILE}");
+    let mut document = std::fs::read(fixtures.path(&name)).expect("the document reads");
+    let at = document.len() / 2;
+    document[at] = document[at].wrapping_add(1);
+    fixtures.put(&name, document);
+    let output = fixtures.run_all();
+    assert_finding(&output, "openapi");
+    let path = fixtures.path(&name).display().to_string();
+    assert!(
+        stdout(&output)
+            .lines()
+            .any(|line| line.starts_with("openapi: ") && line.contains(&path)),
+        "no openapi finding naming {path} in: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn a_missing_openapi_document_is_a_finding() {
+    let fixtures = Fixtures::new();
+    std::fs::remove_file(fixtures.path(&format!("openapi/{OPENAPI_FILE}")))
+        .expect("the document is removed");
+    assert_finding(&fixtures.run_all(), "openapi");
+}
+
+#[test]
+fn a_stray_openapi_file_is_a_finding() {
+    let fixtures = Fixtures::new();
+    fixtures.put("openapi/old.json", "{}\n");
+    assert_finding(&fixtures.run_all(), "openapi");
+}
+
+/// Every file in `dir` with its bytes, sorted by name.
+fn contents(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    listed(dir)
+        .into_iter()
+        .map(|name| {
+            let bytes = std::fs::read(dir.join(&name)).expect("the file reads");
+            (name, bytes)
+        })
+        .collect()
+}
+
+#[test]
+fn write_creates_the_openapi_document_which_then_passes() {
+    let dir = TempDir::new().expect("a temporary directory");
+    let openapi = dir.path().join("a/openapi");
+    std::fs::create_dir_all(&openapi).expect("the directory is created");
+    std::fs::write(openapi.join("old.json"), "{}\n").expect("the stray file writes");
+    std::fs::write(openapi.join("notes.txt"), "kept\n").expect("the other file writes");
+    let write = [
+        "--openapi".as_ref(),
+        openapi.as_os_str(),
+        "--write".as_ref(),
+    ];
+    let output = check(&write);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        listed(&openapi),
+        [OPENAPI_FILE.to_owned(), "notes.txt".to_owned()]
+    );
+    let written = std::fs::read_to_string(openapi.join(OPENAPI_FILE)).expect("the document reads");
+    assert_eq!(
+        written,
+        openapi_document().expect("the OpenAPI document generates")
+    );
+    let before = contents(&openapi);
+    let output = check(&write);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(contents(&openapi), before);
+    let output = check(&["--openapi".as_ref(), openapi.as_os_str()]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+}
+
+/// The operations of `document`: each path with one of its operations.
+fn operations(document: &Value) -> Vec<(&str, &Value)> {
+    document["paths"]
+        .as_object()
+        .expect("the document has paths")
+        .iter()
+        .flat_map(|(path, item)| {
+            item.as_object()
+                .expect("a path item is an object")
+                .values()
+                .map(move |operation| (path.as_str(), operation))
+        })
+        .collect()
+}
+
+#[test]
+fn the_openapi_document_holds_control_v1_only() {
+    let document: Value =
+        serde_json::from_str(&openapi_document().expect("the OpenAPI document generates"))
+            .expect("the document is JSON");
+    let short_names: Vec<String> = services()
+        .expect("the services are listed")
+        .iter()
+        .map(|name| name.rsplit('.').next().expect("a name").to_owned())
+        .collect();
+    let operations = operations(&document);
+    assert!(!operations.is_empty());
+    for (path, operation) in operations {
+        assert!(!path.starts_with("/v1/auth/"), "{path}");
+        let tags = operation["tags"].as_array().expect("an operation has tags");
+        assert!(
+            tags.iter().all(|tag| tag
+                .as_str()
+                .is_some_and(|tag| short_names.iter().any(|n| n == tag))),
+            "{path}: {tags:?}"
+        );
+    }
+}
+
+/// The `{…}` names in `path`.
+fn path_names(path: &str) -> Vec<String> {
+    path.split('{')
+        .skip(1)
+        .filter_map(|rest| rest.split_once('}').map(|(name, _)| name.to_owned()))
+        .collect()
+}
+
+#[test]
+fn the_committed_openapi_document_holds_every_observe_route() {
+    let committed = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../api/openapi")
+        .join(OPENAPI_FILE);
+    let text = std::fs::read_to_string(&committed).expect("the committed document reads");
+    let document: Value = serde_json::from_str(&text).expect("the document is JSON");
+    let operations = operations(&document);
+    let pool = mintswarm_proto::descriptor_pool().expect("the descriptors decode");
+    let service = pool
+        .get_service_by_name("mintswarm.control.v1.ObserveService")
+        .expect("the descriptors hold ObserveService");
+    let mut methods = 0;
+    for method in service.methods() {
+        methods += 1;
+        let id = format!("ObserveService.{}", method.name());
+        let (path, operation) = operations
+            .iter()
+            .find(|(_, operation)| operation["operationId"] == id.as_str())
+            .unwrap_or_else(|| panic!("no operation {id}"));
+        let parameters = operation["parameters"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let named = |place: &str| -> Vec<String> {
+            parameters
+                .iter()
+                .filter(|parameter| parameter["in"] == place)
+                .filter_map(|parameter| parameter["name"].as_str().map(str::to_owned))
+                .collect()
+        };
+        let mut in_path = named("path");
+        in_path.sort();
+        let mut expected = path_names(path);
+        expected.sort();
+        assert_eq!(in_path, expected, "{id} at {path}");
+        let in_query = named("query");
+        for field in method.input().fields() {
+            if expected.iter().any(|name| name == field.name()) {
+                continue;
+            }
+            assert!(
+                in_query
+                    .iter()
+                    .any(|name| name == field.name() || name == field.json_name()),
+                "{id}: no query parameter for {}",
+                field.name()
+            );
+        }
+    }
+    assert!(methods > 0, "ObserveService has no methods");
+}
+
 fn assert_unusable(args: &[&std::ffi::OsStr]) {
     let output = check(args);
     assert_eq!(output.status.code(), Some(UNUSABLE), "{args:?}");
@@ -395,6 +580,14 @@ fn unusable_runs_exit_2() {
         frontmatter.as_os_str(),
         "--metrics".as_ref(),
         fixtures.path("metrics.md").as_os_str(),
+    ]);
+    let openapi = fixtures.path("openapi");
+    assert_unusable(&[
+        "--write".as_ref(),
+        "--openapi".as_ref(),
+        openapi.as_os_str(),
+        "--config".as_ref(),
+        config.as_os_str(),
     ]);
     let missing = fixtures.path("missing.yaml");
     assert_unusable(&["--config".as_ref(), missing.as_os_str()]);
