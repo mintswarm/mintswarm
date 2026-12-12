@@ -166,6 +166,13 @@ pub struct Built<T, B, C> {
     pub peers: Vec<Login>,
 }
 
+/// What [`ProjectBuilder::build`] gives for a builder `P`.
+pub type BuiltBy<P> = Built<
+    <P as ProjectBuilder>::Tracker,
+    <P as ProjectBuilder>::Blobs,
+    <P as ProjectBuilder>::Store,
+>;
+
 /// Builds what one project's state-sync reads and writes through, once its settings load.
 pub trait ProjectBuilder: Send + Sync + 'static {
     /// The tracker.
@@ -181,7 +188,7 @@ pub trait ProjectBuilder: Send + Sync + 'static {
         &self,
         repository: &str,
         settings: &AdmissionSettings,
-    ) -> Result<Built<Self::Tracker, Self::Blobs, Self::Store>, String>;
+    ) -> Result<BuiltBy<Self>, String>;
 }
 
 /// `serve`'s builder: a keeper [`GitHubTracker`] over the project's repository on the API at

@@ -939,6 +939,10 @@ async fn drain<S: WatchLog, E: Error + Send + Sync + 'static>(
 /// [`Report::TrustFailing`] and [`Report::TrustLoaded`]; a project with no code repository gets
 /// one [`Report::TrustFailing`] of class `no_repository`, and one whose reads cannot be built one
 /// of class `client`, and neither gets a loop.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one input or table of the trust loops"
+)]
 pub fn spawn_trust(
     api_base: &str,
     projects: &[ProjectRecord],
