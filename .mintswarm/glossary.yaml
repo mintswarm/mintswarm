@@ -1542,3 +1542,29 @@ terms:
       committed bytes differ.
     kind: "domain"
     refs: ["docs/architecture/repository-layout.md#rules"]
+
+  - term: "own level"
+    definition: >-
+      The priority level a job takes from one read of its issue's priority field, inherited from
+      its parent when unset and defaulted when the value is unmapped, together with the source
+      it came from.
+    kind: "project"
+    see: ["effective level"]
+    refs: ["crates/domain/src/priority.rs"]
+    symbols: ["own_level", "PrioritySource"]
+
+  - term: "effective level"
+    definition: >-
+      The priority level a job is ordered by in its project's queue, held in jobs.priority as
+      low 0 up to urgent 3.
+    kind: "project"
+    see: ["own level", "job"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/298/artifacts/4"]
+
+  - term: "stride schedule"
+    definition: >-
+      A project's per-level passes and active flags, which order phase-2 entries so that each
+      priority level gets its configured share and none waits indefinitely.
+    kind: "project"
+    refs: ["crates/domain/src/priority.rs"]
+    symbols: ["ShareState", "ClassState"]
