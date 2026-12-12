@@ -9,6 +9,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use mintswarm_core::keeper_client::KeeperClient;
 use mintswarm_core::state_sync::sweep::Listing;
 use mintswarm_core::tracker::github::{
     GitHubClients, GitHubTracker, GitHubTrackerError, InstallationTokens,
@@ -27,9 +28,9 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_domain::vcs::RepoPath;
 use mintswarm_github::{
-    Clock, CommentClient, CommentError, ContentLimiter, FieldClient, GitHubReads, IssueQuery,
-    IssueState, IssueWrites, Kinds, MergeClient, NOTE_MARKER, Permissions, PullWrites, RetryPolicy,
-    StatusClient, Token, TokenError, WriteError,
+    Clock, CommentClient, CommentError, ContentLimiter, FieldClient, GitHubReads, GitHubRepoReads,
+    IssueQuery, IssueState, IssueWrites, Kinds, MergeClient, NOTE_MARKER, Permissions, PullWrites,
+    RetryPolicy, StatusClient, Token, TokenError, WriteError,
 };
 use mintswarm_rules::render::decision::refusal;
 use serde_json::Value;
@@ -337,6 +338,46 @@ async fn reuses_the_learned_id_on_a_later_write() {
         requests[1].body.contains(r#""value":"L""#),
         "{}",
         requests[1].body
+    );
+}
+
+#[test]
+fn reads_ask_for_read_only_sets_and_decision_writes_for_exactly_the_decision_write_set() {
+    for read in [
+        GitHubTracker::<FixedTokens>::read_permissions(),
+        GitHubTracker::<FixedTokens>::issue_read_permissions(),
+        GitHubRepoReads::permissions(),
+    ] {
+        assert!(read.is_read_only(), "{read:?}");
+    }
+    assert_eq!(
+        GitHubTracker::<FixedTokens>::permissions(),
+        Permissions::decision_write()
+    );
+    assert_eq!(
+        KeeperClient::write_permissions(),
+        Permissions::decision_write()
+    );
+}
+
+#[tokio::test]
+async fn a_field_write_asks_for_exactly_the_decision_write_set() {
+    let responder = Responder::start().await;
+    responder.reply(200, VALUES);
+    responder.reply(200, WRITTEN_101);
+    let (tracker, asked) = recording_tracker(&responder);
+    tracker.read_field(ISSUE, &effort()).await.unwrap();
+    tracker
+        .set_field(ISSUE, &effort(), Some("L"))
+        .await
+        .unwrap();
+    let asked = asked.lock().unwrap();
+    assert!(!asked.is_empty());
+    assert!(
+        asked
+            .iter()
+            .all(|permissions| *permissions == Permissions::decision_write()),
+        "{asked:?}"
     );
 }
 

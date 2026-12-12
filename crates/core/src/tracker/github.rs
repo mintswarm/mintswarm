@@ -253,10 +253,11 @@ impl<T: InstallationTokens> GitHubTracker<T> {
         self
     }
 
-    /// The permissions of the one token every call asks for: writing issues, and reading the
-    /// repository's metadata.
+    /// The permissions of the one token every field and issue call asks for, the decision-write
+    /// set [`Permissions::decision_write`]: writing issues and pull requests, and reading the
+    /// repository's metadata. Field reads share it with field writes.
     pub fn permissions() -> Permissions {
-        Permissions::write(["issues"]).and(Permissions::read(["metadata"]))
+        Permissions::decision_write()
     }
 
     /// The permissions of the token the pull request, check and CODEOWNERS reads ask for: read
