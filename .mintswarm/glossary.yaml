@@ -1516,3 +1516,22 @@ terms:
       A framed region of a Claude Code session's screen that a plugin opens and draws.
     kind: "domain"
     see: ["session plugin"]
+
+  - term: "watch fact"
+    definition: >-
+      A validated attribute of a github.webhook watch event, such as its conclusion, head_sha,
+      the delivering App's slug app or a run's check_name. The control plane sets one only when
+      its value passes a closed set or a fixed form, so it is safe to show and to match on.
+    kind: "project"
+    see: ["watch log"]
+    not: ["fact"]
+    refs: ["crates/core/src/watch/github.rs", "api/proto/mintswarm/watch/v1/github.proto"]
+
+  - term: "departures board"
+    aliases: ["board"]
+    definition: >-
+      mintswarm-board, the read-only service that shows one repository's work items, their pull
+      requests, checks and events, read from tracker state and the repository config and held in
+      memory.
+    kind: "project"
+    refs: ["crates/board/src/lib.rs"]
