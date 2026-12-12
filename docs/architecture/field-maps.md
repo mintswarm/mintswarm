@@ -9,7 +9,7 @@ The plane keeps a drift state for each field role of each tracker of a project. 
 - The table comes from the migration `crates/core/migrations/mintswarm/migrations/20261204153634_field_maps.up.sql`.
 - [`crates/core/tests/field_maps.rs`](../../crates/core/tests/field_maps.rs): the evaluator's tests; [`crates/core/tests/field_maps_pg.rs`](../../crates/core/tests/field_maps_pg.rs): the Postgres tests.
 
-No plane code reads a role yet: the size writes and read-back ([#314](https://github.com/mintswarm/mintswarm/issues/314)), the admission reads and priority's storage ([#322](https://github.com/mintswarm/mintswarm/issues/322)) are planned consumers. The operator's admin commands, `project fields setup`, `check` and `status` ([#313](https://github.com/mintswarm/mintswarm/issues/313)), are planned; `PgFieldMaps::check_passed` is the state they set.
+No plane code reads a role yet: the size writes and read-back ([#314](https://github.com/mintswarm/mintswarm/issues/314)), the admission reads and priority's reads ([#323](https://github.com/mintswarm/mintswarm/issues/323)) are planned consumers. The operator's admin commands, `project fields setup`, `check` and `status` ([#313](https://github.com/mintswarm/mintswarm/issues/313)), are planned; `PgFieldMaps::check_passed` is the state they set.
 
 ## The table
 

@@ -11,7 +11,9 @@ import {
   REMOVE,
   REMOVE_TOOL,
   UNREAD,
+  markdownLink,
   oneLine,
+  shortLabel,
   statusLine,
 } from "../hooks/attention";
 import type { On } from "../hooks/api";
@@ -253,14 +255,41 @@ describe("the entry's attention list", () => {
 });
 
 describe("the pane", () => {
-  it("draws one row per item with its reason, its URL and a Dismiss button", async () => {
+  it("draws one row per item with a short link, its reason and a Dismiss button", async () => {
     const { hooks } = await started();
     await hooks.tool(ADD_TOOL, { url: PLAN, why: "plan approval" });
     await hooks.tool(ADD_TOOL, { url: PR, why: "ready PR" });
     const tree = await hooks.render(PANE_EVENT);
-    expect(texts(tree)).toEqual(["plan approval:", PLAN, "Dismiss", "ready PR:", PR, "Dismiss"]);
-    const urls = elements(tree, "Text").filter((text) => text.props["children"] === PLAN);
-    expect(urls.map((text) => text.props["wrap"])).toEqual([undefined]);
+    expect(texts(tree)).toEqual(["#7", "plan approval", "Dismiss", "PR#8", "ready PR", "Dismiss"]);
+    const links = elements(tree, "Link");
+    expect(links.map((link) => [link.props["href"], link.props["children"]])).toEqual([
+      [PLAN, "#7"],
+      [PR, "PR#8"],
+    ]);
+    expect(elements(tree, "Text").map((text) => text.props["wrap"])).toEqual([
+      "truncate",
+      "truncate",
+    ]);
+    const rows = elements(tree, "Box").filter((box) => box.props["flexDirection"] === "row");
+    const cells = rows.map((row) =>
+      (row.props["children"] as FakeElement[]).map((cell) => [
+        cell.type,
+        cell.props["flexGrow"],
+        cell.props["flexShrink"],
+      ]),
+    );
+    expect(cells).toEqual([
+      [
+        ["Box", undefined, 0],
+        ["Box", 1, 1],
+        ["Button", undefined, undefined],
+      ],
+      [
+        ["Box", undefined, 0],
+        ["Box", 1, 1],
+        ["Button", undefined, undefined],
+      ],
+    ]);
     expect(elements(tree, "Button").map((button) => button.props["key"])).toEqual([PLAN, PR]);
   });
 
@@ -332,7 +361,7 @@ describe("the pane", () => {
     release();
     await flush();
     expect(host.redraws).toBeGreaterThan(redraws);
-    expect(texts(await hooks.render(PANE_EVENT))).toEqual(["plan approval:", PLAN, "Dismiss"]);
+    expect(texts(await hooks.render(PANE_EVENT))).toEqual(["#7", "plan approval", "Dismiss"]);
   });
 
   it("records a failed open after an add, and says so in the tool's result", async () => {
@@ -376,15 +405,15 @@ describe("the pane", () => {
     const { hooks, host } = await started();
     expect(host.statuses).toEqual([undefined]);
     await hooks.tool(ADD_TOOL, { url: PLAN, why: "plan approval" });
-    expect(host.statuses.at(-1)).toBe("mintswarm: 1 waiting on you, /msw-attention");
+    expect(host.statuses.at(-1)).toBe(`[#7](${PLAN})`);
     await hooks.tool(ADD_TOOL, { url: PR, why: "ready PR" });
-    expect(host.statuses.at(-1)).toBe("mintswarm: 2 waiting on you, /msw-attention");
+    expect(host.statuses.at(-1)).toBe(`[#7](${PLAN}) [PR#8](${PR})`);
     const set = host.statuses.length;
     await hooks.tool(ADD_TOOL, { url: PR, why: "escalated" });
     expect(host.statuses.length).toBe(set + 1);
-    expect(host.statuses.at(-1)).toBe("mintswarm: 2 waiting on you, /msw-attention");
+    expect(host.statuses.at(-1)).toBe(`[#7](${PLAN}) [PR#8](${PR})`);
     await hooks.tool(REMOVE_TOOL, { url: PLAN });
-    expect(host.statuses.at(-1)).toBe("mintswarm: 1 waiting on you, /msw-attention");
+    expect(host.statuses.at(-1)).toBe(`[PR#8](${PR})`);
     await hooks.tool(REMOVE_TOOL, { url: PR });
     expect(host.statuses.at(-1)).toBeUndefined();
   });
@@ -396,9 +425,9 @@ describe("the pane", () => {
         attention: [{ url: PLAN, why: "plan approval", at: 1 }],
       });
     });
-    expect(host.statuses).toEqual(["mintswarm: 1 waiting on you, /msw-attention"]);
+    expect(host.statuses).toEqual([`[#7](${PLAN})`]);
     await hooks.end({ reason: "clear" });
-    expect(host.statuses.at(-1)).toBe("mintswarm: 1 waiting on you, /msw-attention");
+    expect(host.statuses.at(-1)).toBe(`[#7](${PLAN})`);
     await hooks.end({ reason: "exit" });
     expect(host.statuses.at(-1)).toBeUndefined();
   });
@@ -439,7 +468,7 @@ describe("the pane", () => {
       result: `${PR} was not on the attention list; 1 item waits.`,
     });
     expect(host.redraws).toBe(redraws + 1);
-    expect(texts(await hooks.render(PANE_EVENT))).toEqual(["plan approval:", PLAN, "Dismiss"]);
+    expect(texts(await hooks.render(PANE_EVENT))).toEqual(["#7", "plan approval", "Dismiss"]);
   });
 
   it("opens at the session's start when the stored list is not empty, and not when it is", async () => {
@@ -455,13 +484,73 @@ describe("the pane", () => {
   });
 });
 
+describe("the short label", () => {
+  it("is #N for an issue and PR#N for a pull request", () => {
+    expect(shortLabel("https://github.com/example/project/issues/1710")).toBe("#1710");
+    expect(shortLabel("https://github.com/example/project/pull/1711")).toBe("PR#1711");
+    expect(shortLabel("https://github.com/example/project/issues/1710/")).toBe("#1710");
+    expect(shortLabel("https://github.com/example/project/pull/1711/")).toBe("PR#1711");
+  });
+
+  it("keeps the same label for a URL with a fragment", () => {
+    expect(shortLabel("https://github.com/example/project/issues/1710#issuecomment-123")).toBe(
+      "#1710",
+    );
+    expect(shortLabel("https://github.com/example/project/pull/1711#discussion_r456")).toBe(
+      "PR#1711",
+    );
+  });
+
+  it("is the URL itself for any other https URL", () => {
+    for (const url of [
+      "https://example.com/issues/7",
+      "https://github.com/example/project",
+      "https://github.com/example/project/pull/8/files",
+      "https://github.com/example/project/issues/new",
+      "https://github.com/example/project/issues/7?q=open",
+      "https://claude.ai/code/session_1",
+    ]) {
+      expect(shortLabel(url), url).toBe(url);
+    }
+  });
+});
+
 describe("the status line", () => {
-  it("shows the count, or nothing, and says first when the listener waits for the runner", () => {
-    expect(statusLine(0)).toBeUndefined();
-    expect(statusLine(2)).toBe("mintswarm: 2 waiting on you, /msw-attention");
-    expect(statusLine(0, true)).toBe("mintswarm: waiting for the runner");
-    expect(statusLine(2, true)).toBe(
-      "mintswarm: waiting for the runner; 2 waiting on you, /msw-attention",
+  const OTHER = "https://example.com/runs/9";
+  const item = (url: string, at: number) => ({ url, why: "asked", at });
+
+  it("clears when nothing waits", () => {
+    expect(statusLine([])).toBeUndefined();
+  });
+
+  it("links one item by its short label", () => {
+    expect(statusLine([item(PLAN, 1)])).toBe(`[#7](${PLAN})`);
+    expect(statusLine([item(PR, 1)])).toBe(`[PR#8](${PR})`);
+    expect(statusLine([item(OTHER, 1)])).toBe(`[${OTHER}](${OTHER})`);
+  });
+
+  it("links every item in list order, separated by one space", () => {
+    expect(statusLine([item(PLAN, 1), item(PR, 2), item(OTHER, 3)])).toBe(
+      `[#7](${PLAN}) [PR#8](${PR}) [${OTHER}](${OTHER})`,
+    );
+  });
+
+  it("keeps a link whole when the URL holds brackets or parentheses", () => {
+    expect(markdownLink("https://example.com/a[1](b)")).toBe(
+      "[https://example.com/a\\[1\\](b)](https://example.com/a[1]%28b%29)",
+    );
+  });
+
+  it("percent-encodes a space in the link's target", () => {
+    expect(markdownLink("https://example.com/a b")).toBe(
+      "[https://example.com/a b](https://example.com/a%20b)",
+    );
+  });
+
+  it("says first when the listener waits for the runner, then links the items", () => {
+    expect(statusLine([], true)).toBe("waiting for the runner");
+    expect(statusLine([item(PLAN, 1), item(PR, 2)], true)).toBe(
+      `waiting for the runner; [#7](${PLAN}) [PR#8](${PR})`,
     );
   });
 });

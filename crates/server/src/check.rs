@@ -2,11 +2,13 @@
 //! file it is given. [`run`] checks a repository config's state names against the state rule, a
 //! keeper App manifest's subscriptions against [`KEEPER_SUBSCRIBED`], the authentication doc
 //! against the `mintswarm.auth.v1` contract, the metrics doc's journal line against the OTLP
-//! codec, a stage-result schema file, a directory of frontmatter schemas and a directory of
-//! data-shape schemas against the descriptors, or writes those schemas.
+//! codec, a stage-result schema file, a directory of frontmatter schemas, a directory of
+//! data-shape schemas and the Control API's OpenAPI directory against the descriptors, or writes
+//! those generated files.
 //!
 //! A rule a file breaks is a [`Finding`]; a file that cannot be read or written, a text input
-//! that is not UTF-8 or a schema that does not generate is an [`Error`].
+//! that is not UTF-8, or a schema or an OpenAPI document that does not generate is an
+//! [`Error`].
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -18,6 +20,7 @@ use mintswarm_core::state_sync::rule::{
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_proto::{otlp, schema};
 
+use crate::control_api;
 use crate::webhooks::KEEPER_SUBSCRIBED;
 
 /// The flag of the config check.
@@ -34,9 +37,13 @@ pub const STAGE_RESULT_SCHEMA: &str = "stage-result-schema";
 pub const FRONTMATTER_SCHEMAS: &str = "frontmatter-schemas";
 /// The flag of the data-shape schemas check.
 pub const DATA_SCHEMAS: &str = "data-schemas";
+/// The flag of the Control API's OpenAPI document check.
+pub const OPENAPI: &str = "openapi";
 
 /// The suffix of every file in a schema directory.
 const SCHEMA_SUFFIX: &str = ".schema.json";
+/// The suffix of every file in the OpenAPI directory.
+const OPENAPI_SUFFIX: &str = ".json";
 
 /// The service whose every method the authentication doc names.
 pub const AUTH_SERVICE: &str = "mintswarm.auth.v1.AuthService";
@@ -123,6 +130,9 @@ pub struct Paths {
     /// The directory of the committed data-shape schemas, one `<data_kind>.schema.json` per
     /// data shape.
     pub data_schemas: Option<PathBuf>,
+    /// The directory of the committed Control API OpenAPI document, holding
+    /// [`control_api::OPENAPI_FILE`] alone.
+    pub openapi: Option<PathBuf>,
 }
 
 /// A rule a checked file breaks.
@@ -171,12 +181,33 @@ pub enum Error {
     /// The embedded descriptors do not decode, or lack the auth service.
     #[error("the descriptors are unusable: {0}")]
     Descriptors(String),
+    /// The Control API's OpenAPI document does not generate.
+    #[error("the OpenAPI document does not generate: {0}")]
+    OpenApi(#[from] control_api::Error),
+}
+
+/// A generated file of a directory: its name and its bytes.
+struct Generated {
+    /// The file's name in its directory.
+    file_name: String,
+    /// The file's text.
+    text: String,
+}
+
+impl From<schema::SchemaFile> for Generated {
+    fn from(file: schema::SchemaFile) -> Self {
+        Self {
+            file_name: file.file_name,
+            text: file.text,
+        }
+    }
 }
 
 /// Runs the check of every path given, in the flags' order, and gives their findings. With
-/// `write`, the stage-result schema is written to its path, and the frontmatter and data-shape
-/// schemas into their directories, instead of compared, creating any missing directories and
-/// removing any `*.schema.json` in either directory that nothing generates.
+/// `write`, the stage-result schema is written to its path, the frontmatter and data-shape
+/// schemas into their directories and the Control API's OpenAPI document into its directory,
+/// instead of compared, creating any missing directories and removing any `*.schema.json` in
+/// either schema directory, and any `*.json` in the OpenAPI directory, that nothing generates.
 ///
 /// # Errors
 ///
@@ -219,12 +250,35 @@ pub fn run(paths: &Paths, write: bool) -> Result<Vec<Finding>, Error> {
     ];
     for (flag, owner, dir, generate) in directories {
         if let Some(dir) = dir {
-            let generated = generate()?;
+            let generated: Vec<Generated> = generate()?.into_iter().map(Generated::from).collect();
             if write {
-                write_directory(dir, &generated)?;
+                write_directory(dir, SCHEMA_SUFFIX, &generated)?;
             } else {
-                findings.extend(check_directory(flag, owner, dir, &generated)?);
+                findings.extend(check_directory(
+                    flag,
+                    owner,
+                    dir,
+                    SCHEMA_SUFFIX,
+                    &generated,
+                )?);
             }
+        }
+    }
+    if let Some(dir) = &paths.openapi {
+        let generated = [Generated {
+            file_name: control_api::OPENAPI_FILE.to_owned(),
+            text: control_api::openapi_document()?,
+        }];
+        if write {
+            write_directory(dir, OPENAPI_SUFFIX, &generated)?;
+        } else {
+            findings.extend(check_directory(
+                OPENAPI,
+                "Control API OpenAPI document",
+                dir,
+                OPENAPI_SUFFIX,
+                &generated,
+            )?);
         }
     }
     Ok(findings)
@@ -537,8 +591,8 @@ fn check_schema(path: &Path, bytes: &[u8], generated: &str) -> Option<Finding> {
     })
 }
 
-/// The `*.schema.json` file names in `dir`, sorted; none when `dir` does not exist.
-fn schema_files(dir: &Path) -> Result<Vec<String>, Error> {
+/// The names of the files in `dir` ending in `suffix`, sorted; none when `dir` does not exist.
+fn generated_files(dir: &Path, suffix: &str) -> Result<Vec<String>, Error> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -556,7 +610,7 @@ fn schema_files(dir: &Path) -> Result<Vec<String>, Error> {
             source,
         })?;
         if let Some(name) = entry.file_name().to_str()
-            && name.ends_with(SCHEMA_SUFFIX)
+            && name.ends_with(suffix)
         {
             names.push(name.to_owned());
         }
@@ -565,24 +619,25 @@ fn schema_files(dir: &Path) -> Result<Vec<String>, Error> {
     Ok(names)
 }
 
-/// Each generated schema is in `dir` with exactly its bytes, and `dir` holds no other
-/// `*.schema.json`; the findings carry `flag`, and a stray file is named as no `owner`'s, for
-/// example no "data shape's schema".
+/// Each generated file is in `dir` with exactly its bytes, and `dir` holds no other file ending
+/// in `suffix`; the findings carry `flag`, and a stray file is named as no `owner`, for example
+/// no "data shape's schema".
 fn check_directory(
     flag: &'static str,
     owner: &str,
     dir: &Path,
-    generated: &[schema::SchemaFile],
+    suffix: &str,
+    generated: &[Generated],
 ) -> Result<Vec<Finding>, Error> {
     let rewrite = format!(
         "rewrite them with `mintswarm-server check --{flag} {} --write`",
         dir.display()
     );
     let mut findings = Vec::new();
-    for schema in generated {
-        let path = dir.join(&schema.file_name);
+    for file in generated {
+        let path = dir.join(&file.file_name);
         match std::fs::read(&path) {
-            Ok(bytes) if bytes == schema.text.as_bytes() => {}
+            Ok(bytes) if bytes == file.text.as_bytes() => {}
             Ok(_) => findings.push(finding(
                 flag,
                 format!("{} differs from the descriptors; {rewrite}", path.display()),
@@ -594,8 +649,8 @@ fn check_directory(
             Err(source) => return Err(Error::Read { path, source }),
         }
     }
-    for name in schema_files(dir)? {
-        if !generated.iter().any(|schema| schema.file_name == name) {
+    for name in generated_files(dir, suffix)? {
+        if !generated.iter().any(|file| file.file_name == name) {
             findings.push(finding(
                 flag,
                 format!("{} is no {owner}; {rewrite}", dir.join(name).display()),
@@ -605,19 +660,19 @@ fn check_directory(
     Ok(findings)
 }
 
-/// Writes every generated schema into `dir`, creating it, and removes every other
-/// `*.schema.json` there.
-fn write_directory(dir: &Path, generated: &[schema::SchemaFile]) -> Result<(), Error> {
+/// Writes every generated file into `dir`, creating it, and removes every other file ending in
+/// `suffix` there.
+fn write_directory(dir: &Path, suffix: &str, generated: &[Generated]) -> Result<(), Error> {
     std::fs::create_dir_all(dir).map_err(|source| Error::Write {
         path: dir.to_path_buf(),
         source,
     })?;
-    for schema in generated {
-        let path = dir.join(&schema.file_name);
-        std::fs::write(&path, &schema.text).map_err(|source| Error::Write { path, source })?;
+    for file in generated {
+        let path = dir.join(&file.file_name);
+        std::fs::write(&path, &file.text).map_err(|source| Error::Write { path, source })?;
     }
-    for name in schema_files(dir)? {
-        if !generated.iter().any(|schema| schema.file_name == name) {
+    for name in generated_files(dir, suffix)? {
+        if !generated.iter().any(|file| file.file_name == name) {
             let path = dir.join(name);
             std::fs::remove_file(&path).map_err(|source| Error::Write { path, source })?;
         }

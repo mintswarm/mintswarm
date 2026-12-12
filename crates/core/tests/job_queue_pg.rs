@@ -2161,6 +2161,14 @@ const ITEM_DAG_TRACKER_FIELDS_DOWN: &str = include_str!(
     "../migrations/mintswarm/migrations/20261212162324_item_dag_tracker_fields.down.sql"
 );
 
+/// The migration that adds the priority columns to `jobs` and the `priority_share` table, by its
+/// file stem.
+const PRIORITY_STORE: &str = "20261212213231_priority_store";
+const PRIORITY_STORE_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261212213231_priority_store.up.sql");
+const PRIORITY_STORE_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261212213231_priority_store.down.sql");
+
 /// The migration that adds the work-item DAG's pull rows.
 const ITEM_DAG_PULLS_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261212215211_item_dag_pulls.up.sql");
@@ -2270,6 +2278,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     .await;
     run_migration(
         &admin,
+        PRIORITY_STORE_DOWN,
+        "the priority store's down migration",
+    )
+    .await;
+    run_migration(
+        &admin,
         ITEM_DAG_TRACKER_FIELDS_DOWN,
         "the DAG tracker fields' down migration",
     )
@@ -2363,6 +2377,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
         "the DAG tracker fields' up migration",
     )
     .await;
+    run_migration(
+        &admin,
+        PRIORITY_STORE_UP,
+        "the priority store's up migration",
+    )
+    .await;
     run_migration(&admin, ITEM_DAG_PULLS_UP, "the DAG pull rows' up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
@@ -2392,6 +2412,162 @@ async fn schema_ready_needs_the_reconcile_pull_kind() {
         .schema_ready()
         .await
         .expect("the schema is ready again");
+}
+
+/// The columns of `mintswarm.table`, each as `name type nullable`, in column order.
+async fn columns(admin: &Client, table: &str) -> Vec<String> {
+    admin
+        .query(
+            "SELECT column_name || ' ' || data_type || ' ' || is_nullable \
+             FROM information_schema.columns \
+             WHERE table_schema = 'mintswarm' AND table_name = $1 ORDER BY ordinal_position",
+            &[&table],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+/// The primary key columns of `mintswarm.table`, in key order.
+async fn primary_key(admin: &Client, table: &str) -> Vec<String> {
+    admin
+        .query(
+            "SELECT k.column_name FROM information_schema.table_constraints c \
+             JOIN information_schema.key_column_usage k \
+               ON k.constraint_schema = c.constraint_schema \
+              AND k.constraint_name = c.constraint_name \
+             WHERE c.table_schema = 'mintswarm' AND c.table_name = $1 \
+               AND c.constraint_type = 'PRIMARY KEY' ORDER BY k.ordinal_position",
+            &[&table],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+/// Panics unless `result` failed on the CHECK constraint `constraint`.
+fn assert_check_violation(
+    result: Result<u64, tokio_postgres::Error>,
+    constraint: &str,
+    what: &str,
+) {
+    let error = result.expect_err(what);
+    assert_eq!(error.code(), Some(&SqlState::CHECK_VIOLATION), "{what}");
+    assert_eq!(
+        error.as_db_error().and_then(DbError::constraint),
+        Some(constraint),
+        "{what}"
+    );
+}
+
+#[tokio::test]
+async fn the_priority_store_migration_adds_the_columns_and_the_table_and_a_second_run_changes_nothing()
+ {
+    let (db, _) = pg::migrated_database(&tree_before(PRIORITY_STORE))
+        .await
+        .expect("the test database is migrated up to the priority store");
+    let admin = admin(&db).await;
+    let field_maps: bool = admin
+        .query_one(
+            "SELECT to_regclass('mintswarm.field_maps') IS NOT NULL",
+            &[],
+        )
+        .await
+        .expect("the test database answers")
+        .get(0);
+    assert!(field_maps, "the schema before holds #299's field_maps");
+    let jobs_before = columns(&admin, "jobs").await;
+    assert!(columns(&admin, "priority_share").await.is_empty());
+
+    let outcome = migrations::apply(db.config(), &tree_through(PRIORITY_STORE))
+        .await
+        .expect("the priority store migration applies");
+    let applied: Vec<&str> = outcome.applied.iter().map(|a| a.version.as_str()).collect();
+    assert_eq!(applied, [&PRIORITY_STORE[..14]]);
+
+    let jobs = columns(&admin, "jobs").await;
+    let mut expected = jobs_before.clone();
+    expected.extend(
+        [
+            "priority_own text YES",
+            "priority_source text YES",
+            "priority_value jsonb YES",
+            "priority_from bigint YES",
+            "priority_read_at timestamp with time zone YES",
+            "phase2_ready_at timestamp with time zone YES",
+        ]
+        .map(str::to_owned),
+    );
+    assert_eq!(jobs, expected);
+    let share = columns(&admin, "priority_share").await;
+    assert_eq!(
+        share,
+        [
+            "project_id text NO",
+            "level text NO",
+            "pass bigint NO",
+            "active boolean NO",
+            "updated_at timestamp with time zone NO",
+            "row_version bigint NO",
+        ]
+    );
+    assert_eq!(
+        primary_key(&admin, "priority_share").await,
+        ["project_id", "level"]
+    );
+
+    admin
+        .execute(
+            "INSERT INTO mintswarm.projects \
+             (project_id, name, weight, row_version) VALUES ($1, $1, 1, 1)",
+            &[&PROJECT],
+        )
+        .await
+        .expect("the project is stored");
+    assert_check_violation(
+        admin
+            .execute(
+                "INSERT INTO mintswarm.priority_share (project_id, level) VALUES ($1, 'critical')",
+                &[&PROJECT],
+            )
+            .await,
+        "priority_share_level_check",
+        "an unknown level",
+    );
+    assert_check_violation(
+        admin
+            .execute(
+                "INSERT INTO mintswarm.jobs (project_id, kind, executor, priority_own) \
+                 VALUES ($1, 'JOB_KIND_RECONCILE', 'EXECUTOR_PLANE', 'high')",
+                &[&PROJECT],
+            )
+            .await,
+        "jobs_priority_read",
+        "an own level without a source",
+    );
+    assert_check_violation(
+        admin
+            .execute(
+                "INSERT INTO mintswarm.jobs (project_id, kind, executor, priority_from) \
+                 VALUES ($1, 'JOB_KIND_RECONCILE', 'EXECUTOR_PLANE', 5)",
+                &[&PROJECT],
+            )
+            .await,
+        "jobs_priority_from",
+        "a parent issue without a source",
+    );
+
+    let catalogued = catalog(&admin).await;
+    let again = migrations::apply(db.config(), &tree_through(PRIORITY_STORE))
+        .await
+        .expect("a second run succeeds");
+    assert!(again.applied.is_empty(), "a second run applies nothing");
+    assert_eq!(columns(&admin, "jobs").await, jobs);
+    assert_eq!(catalog(&admin).await, catalogued);
 }
 
 /// Whether each of the CLA records' tables exists.

@@ -1928,6 +1928,7 @@ dependencies = [
  "mintswarm-github",
  "mintswarm-proto",
  "mintswarm-rules",
+ "mintswarm-transcode",
  "serde",
  "serde_json",
  "sha2 0.11.0",

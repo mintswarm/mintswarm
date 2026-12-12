@@ -2,7 +2,8 @@
 //! UUIDv7 `item_seq` in commit order under the head lock, the READ COMMITTED check, the
 //! acknowledgement watermark that never covers a rolled-back event, `NOTIFY msw_job_log` on
 //! commit only, the fold of old attempts into summaries, runner-level events that are never
-//! folded, an observed event's runner job id, and the plane-wide `prune_job_log` job.
+//! folded, an observed event's runner job id, the plane-wide `prune_job_log` job, and a
+//! `priority_changed` event read back by job and kind.
 //!
 //! Every wait is bounded. Runs only with `--features pg-tests` and a local Postgres or container
 //! image.
@@ -19,9 +20,11 @@ use mintswarm_core::executor::{
 };
 use mintswarm_core::job_log::{Appended, NewEvent, Notification, PgJobLog, PgJobLogError, Source};
 use mintswarm_core::migrations;
+use mintswarm_core::priority::{PRIORITY_CHANGED, PriorityChanged};
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{AttemptId, IssueNumber, LeaseEpoch, ProjectId, RunnerId};
+use mintswarm_domain::priority::{Priority, PrioritySource};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{JobQueue, RetrySettings};
 use mintswarm_proto::job::v1::JobKind;
@@ -987,4 +990,44 @@ async fn an_observed_events_runner_job_is_stored_and_an_empty_one_is_refused() {
     assert_eq!(rows(&admin).await, 1);
     assert_eq!(head(&admin).await, head_before);
     assert_eq!(acked(&log, "r", "e").await, Some(1));
+}
+
+#[tokio::test]
+async fn priority_changed_is_appended_and_read_back() {
+    let (db, _admin) = setup().await;
+    let log = log_on(&db);
+    // The log keeps a job's id without a reference to the job, so no job row is needed.
+    let job = 42;
+    let changed = PriorityChanged {
+        job,
+        from: Some(Priority::Medium),
+        to: Priority::High,
+        source: PrioritySource::Tracker,
+    };
+    let appended = log
+        .append(changed.event(ProjectId("p".into()), IssueNumber(7), SystemTime::now()))
+        .await
+        .expect("the priority_changed event is appended");
+    log.append(plane_event(job, None, "field_map_drift"))
+        .await
+        .expect("another kind is appended for the same job");
+    log.append(plane_event(job + 1, None, PRIORITY_CHANGED))
+        .await
+        .expect("the same kind is appended for another job");
+
+    let events = log
+        .events(job, PRIORITY_CHANGED)
+        .await
+        .expect("the job's events are read");
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(event.item_seq, appended.item_seq());
+    assert_eq!(event.job_id, job);
+    assert_eq!(event.kind, PRIORITY_CHANGED);
+    assert_eq!(event.project_id, Some(ProjectId("p".into())));
+    assert_eq!(event.issue, Some(IssueNumber(7)));
+    assert_eq!(
+        PriorityChanged::parse(&event.body).expect("the body reads back"),
+        changed
+    );
 }

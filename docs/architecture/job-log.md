@@ -4,12 +4,12 @@ The job log is the control plane's single append-only history log: every event a
 
 ## Where it lives
 
-- [`crates/core/src/job_log.rs`](../../crates/core/src/job_log.rs): `PgJobLog`, the store in Postgres, with every SQL text it sends, `NewEvent`, `Source`, `Appended`, `Pruned`, `Notification` and `PgJobLogError`.
+- [`crates/core/src/job_log.rs`](../../crates/core/src/job_log.rs): `PgJobLog`, the store in Postgres, with every SQL text it sends, `NewEvent`, `Source`, `Appended`, `Pruned`, `Notification`, `LoggedEvent` and `PgJobLogError`. `PgJobLog::events` reads a job's events of one kind back, in `item_seq` order.
 - [`crates/core/src/executor/prune.rs`](../../crates/core/src/executor/prune.rs): the `prune_job_log` handler and `JOB_LOG_RETENTION`.
 - The tables come from the migration `crates/core/migrations/mintswarm/migrations/20261203193607_plane.up.sql`, whose `jobs_service_kind` and `jobs_scope` CHECKs on `jobs` admit `JOB_KIND_PRUNE_JOB_LOG`, as `20261205104047_job_kind_names` names it, a job with neither a work item nor a project. The migration `20261203221632_runner_registry` makes `job_id` optional and adds the subject CHECK. The migration `20261204014144_runner_service` adds `runner_job` with its index, and the `records` table.
 - [`crates/core/src/runner_link/ingest.rs`](../../crates/core/src/runner_link/ingest.rs): observe-mode ingest, which appends an observer's events and writes its records ([runner-protocol.md](runner-protocol.md#events-and-acknowledgement)).
 - [`crates/core/src/registry.rs`](../../crates/core/src/registry.rs): the runner registry, which appends the plane's runner events ([runner-registry.md](runner-registry.md)).
-- [`crates/core/tests/job_log_pg.rs`](../../crates/core/tests/job_log_pg.rs): the Postgres tests.
+- [`crates/core/tests/job_log_pg.rs`](../../crates/core/tests/job_log_pg.rs): the Postgres tests, including the `priority_changed` read-back by job and kind.
 
 ## The tables
 
@@ -31,7 +31,7 @@ The job log is the control plane's single append-only history log: every event a
 
 Every row is about a job, a runner or both:
 
-- **A job event** names its job: a runner's event about an attempt, or a plane event about a job, such as `field_map_drift`, which the [field maps](field-maps.md#findings-and-fallback) append for a new drift finding, with the job that read or wrote the field as subject.
+- **A job event** names its job: a runner's event about an attempt, or a plane event about a job, such as `field_map_drift`, which the [field maps](field-maps.md#findings-and-fallback) append for a new drift finding, with the job that read or wrote the field as subject. Another is `priority_changed`, with the job, its level before and after and the level's source (`crates/core/src/priority.rs`).
 - **A runner-level event from an outbox** names its runner and its outbox position and no job, such as a change of the runner's state. It is stored, deduplicated and acknowledged like any runner event.
 - **An observed event** is an observer's outbox event. The plane has no job for it, so it is a runner-level row with the runner's own job id in `runner_job`, never folded. Its attempt and lease epoch are stored as given.
 - **A plane event about a runner** names the runner and no job or position. The [runner registry](runner-registry.md) appends `runner_registered` at registration, `capabilities_changed` when a `Hello`'s capabilities differ from the latest stored ones, `runner_revoked` when it revokes a runner, and `runner_removed` for each runner the cleanup deletes.

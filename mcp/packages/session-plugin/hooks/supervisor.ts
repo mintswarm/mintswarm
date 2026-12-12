@@ -368,7 +368,7 @@ export class Supervisor {
   }
 
   /**
-   * Draws the attention pane again and sets the status line to the count of items waiting, or
+   * Draws the attention pane again and sets the status line to a link to each item waiting, or
    * clears it when none waits; a refused redraw or status is recorded in `lastError`.
    */
   redraw(): void {
@@ -381,7 +381,7 @@ export class Supervisor {
     drawn.catch((error: unknown) => {
       this.record(`the attention pane could not be drawn again: ${messageOf(error)}`);
     });
-    this.showStatus(statusLine(this.items().length, this.runnerWait?.reported === true));
+    this.showStatus(statusLine(this.items(), this.runnerWait?.reported === true));
   }
 
   /** Sets the plugin's status line, its only one; a refusal is recorded in `lastError`. */
@@ -684,7 +684,7 @@ export class Supervisor {
       this.persist();
       this.scheduleBatch();
     }
-    this.showStatus(statusLine(this.items().length, true));
+    this.showStatus(statusLine(this.items(), true));
   }
 
   /**
@@ -705,7 +705,7 @@ export class Supervisor {
       this.host.log("the listener reaches the runner again");
       this.toast(runnerBackToast());
     }
-    this.showStatus(statusLine(this.items().length));
+    this.showStatus(statusLine(this.items()));
   }
 
   /** Records the first failure since the last recovery: `lastError`, the log and a toast. */
