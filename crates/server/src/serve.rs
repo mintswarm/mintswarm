@@ -1142,12 +1142,14 @@ pub struct HandlerSetup<R, H> {
 /// `github_status.interval`, the `replan` stub handler, when `handlers.reconcile.reads` is set, the
 /// `reconcile` handler over the queue's database, and, when `handlers.pins.host` is set, the `pin`
 /// handler, which reads through that host and keeps its pins, blobs and job-log events in the
-/// queue's database. It registers the `evaluate`, `sweep` and `sweep_commit` handlers over
-/// `handlers.state_sync`'s tables, runs the relay's drain, and, with the keeper, the loader that
-/// builds each project's state-sync with a [`GitHubBuilder`] as its trust loads, each evaluation
-/// line going to stderr. It plans the four repeating jobs, and uses the default retry settings and the
-/// default timings, listening on `database`. Its registry reads remotes on the git host `git`. Without reads `reconcile` is not registered, and
-/// without a host `pin` is not, so their jobs wait untaken and burn no attempt. Beside it, it runs
+/// queue's database. It runs the relay's drain, and, with the keeper, registers the `evaluate`,
+/// `sweep` and `sweep_commit` handlers over `handlers.state_sync`'s tables and runs the loader
+/// that builds each project's state-sync with a [`GitHubBuilder`] as its trust loads, each
+/// evaluation line going to stderr. It plans the four repeating jobs, and uses the default retry
+/// settings and the default timings, listening on `database`. Its registry reads remotes on the
+/// git host `git`. Without reads `reconcile` is not registered, without a host `pin` is not, and
+/// without the keeper the state-sync handlers are not, so their jobs wait untaken and burn no
+/// attempt. Beside it, it runs
 /// the instance's [`Assigner`] every [`ASSIGN_TICK`] and on each notification, with
 /// `queue.assignment_timeout`, the default timings' lease as the liveness window and the default
 /// retry settings. Dropping the returned set aborts the task and, with it, the executor and the
@@ -1265,7 +1267,6 @@ fn start_state_sync(
     handlers: &mut Handlers,
     report: &Arc<impl Fn(&Report) + Send + Sync + 'static>,
 ) -> JoinSet<()> {
-    setup.tables.register(handlers, queue);
     let mut tasks = JoinSet::new();
     tasks.spawn({
         let queue = queue.clone();
@@ -1278,6 +1279,7 @@ fn start_state_sync(
         }
     });
     if let Some((tokens, keeper)) = setup.keeper {
+        setup.tables.register(handlers, queue);
         let builder =
             GitHubBuilder::new(&setup.api_base, tokens, keeper, &setup.self_logins, queue);
         let load = LoadSetup {
@@ -2370,5 +2372,40 @@ mod tests {
             assert!(at.is_string(), "{line}");
             assert_eq!(value, expected, "{line}");
         }
+    }
+
+    #[cfg(feature = "pg-tests")]
+    #[tokio::test]
+    async fn without_the_keeper_no_state_sync_handler_is_registered() {
+        let (db, _) =
+            mintswarm_core::testing::pg::migrated_database(mintswarm_core::migrations::embedded())
+                .await
+                .expect("the test database is migrated");
+        let queue =
+            mintswarm_core::plane::open_job_queue(db.config(), Duration::from_millis(50), |_| {})
+                .expect("the pool settings are valid")
+                .await;
+        let tables = super::Tables::default();
+        let (relay, drain) = super::DeliveryRelay::new(tables.hand_offs.clone(), 4);
+        let setup = super::StateSyncSetup {
+            tables,
+            relay,
+            drain,
+            loaded: tokio::sync::mpsc::unbounded_channel().1,
+            admission: mintswarm_core::watch::ProjectAdmission::default(),
+            repositories: std::collections::HashMap::new(),
+            keeper: None,
+            self_logins: Vec::new(),
+            api_base: "https://api.invalid".to_owned(),
+        };
+        let mut handlers = super::Handlers::new();
+        let report = Arc::new(|_: &Report| {});
+        let tasks = super::start_state_sync(setup, &queue, &mut handlers, &report);
+        assert!(
+            handlers.is_empty(),
+            "{:?}",
+            handlers.keys().collect::<Vec<_>>()
+        );
+        drop(tasks);
     }
 }
