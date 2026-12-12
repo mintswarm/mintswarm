@@ -36,7 +36,6 @@ use std::time::SystemTime;
 use mintswarm_domain::item_dag::{
     Depth, Edge, EdgeKind, ItemKey, ItemRow, ItemState, RowWrite, TrackedItem,
 };
-use mintswarm_domain::tracker::IssueType;
 
 use crate::queue::{TxError, TxFailure};
 use crate::store::RowVersion;
@@ -310,13 +309,14 @@ fn with_edges(
     item
 }
 
-/// The stub row of `key` in `state`: no kind, labels or provenance, no unread blockers, and
-/// neither admissible nor admitted.
+/// The stub row of `key` in `state`: no issue type, kind, labels or provenance, no unread
+/// blockers, and neither admissible nor admitted.
 fn stub_row(key: ItemKey, state: ItemState) -> ItemRow {
     ItemRow {
         key,
         depth: Depth::Stub,
         state,
+        issue_type: None,
         kind: None,
         labels: Vec::new(),
         provenance: None,
@@ -324,27 +324,6 @@ fn stub_row(key: ItemKey, state: ItemState) -> ItemRow {
         admissible: false,
         admitted: false,
     }
-}
-
-/// An issue type's stored name.
-fn kind_name(kind: IssueType) -> &'static str {
-    match kind {
-        IssueType::Design => "design",
-        IssueType::Plan => "plan",
-        IssueType::Implementation => "implementation",
-    }
-}
-
-/// The issue type a stored name gives.
-fn kind_of(name: &str) -> Result<IssueType, TrackedItemsError> {
-    [
-        IssueType::Design,
-        IssueType::Plan,
-        IssueType::Implementation,
-    ]
-    .into_iter()
-    .find(|kind| kind_name(*kind) == name)
-    .ok_or_else(|| TrackedItemsError::OutOfRange(format!("kind {name:?}")))
 }
 
 /// A `u64` issue number as a `bigint`.
@@ -574,17 +553,5 @@ mod tests {
         .map(|(state, issue)| (EdgeKind::BlockedBy, key("p", issue), state, Depth::Stub));
         let item = with_edges(row, outgoing, []);
         assert_eq!(open_blockers_of(&item), 4);
-    }
-
-    #[test]
-    fn kinds_read_back() {
-        for kind in [
-            IssueType::Design,
-            IssueType::Plan,
-            IssueType::Implementation,
-        ] {
-            assert_eq!(kind_of(kind_name(kind)).unwrap(), kind);
-        }
-        assert!(kind_of("idea").is_err());
     }
 }

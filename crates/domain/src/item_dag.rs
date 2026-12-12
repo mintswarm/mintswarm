@@ -9,7 +9,11 @@
 //! [`diff`] compares a row with a fresh read of its issue, an [`Observed`], and gives the
 //! [`NodeChange`]: the row write, the replacement of the row's outgoing edges, and the
 //! [`ReplanCause`]s for the row itself. [`admissible`] is the admission predicate: the trust
-//! answer the caller got from `Trust::trusts_owner`, and a known kind.
+//! answer the caller got from `Trust::trusts_owner`, and a work kind.
+//!
+//! [`node_type`] gives a full row's raw issue type and its [`NodeKind`] from a read of its issue
+//! under `tracker.kinds`, both for the same row write. [`is_work`] tells the rows that are work
+//! from the goal and idea rows, which are never work.
 //!
 //! Everything here is pure: the caller reads the tracker and the store, resolves the owner and
 //! the trust answer, and writes what [`diff`] gives.
@@ -19,7 +23,7 @@ use std::collections::BTreeSet;
 use crate::ids::{IssueNumber, ProjectId};
 use crate::item_graph::{self, EdgeDelta, ItemRef};
 use crate::names::named_enum;
-use crate::tracker::{Dependency, IssueType, Login};
+use crate::tracker::{Dependency, Issue, IssueType, KindSource, Kinds, Login};
 
 pub use crate::item_graph::{EdgeKind, ItemState};
 
@@ -70,6 +74,46 @@ named_enum! {
 }
 
 named_enum! {
+    /// The kind of a full node row, derived from its issue type: one of the three work kinds,
+    /// or a goal or an idea, of the types or labels the optional `goal` and `idea` entries of
+    /// `tracker.kinds` name. A goal or an idea row is never work ([`is_work`]).
+    pub enum NodeKind {
+        /// A Design issue.
+        Design => "design",
+        /// A Plan issue.
+        Plan => "plan",
+        /// An implementation issue (a Task).
+        Implementation => "implementation",
+        /// A milestone-tracking issue: it tracks progress towards a target, and is never work.
+        Goal => "goal",
+        /// An ungroomed capability request, never work.
+        Idea => "idea",
+    }
+}
+
+impl From<IssueType> for NodeKind {
+    fn from(kind: IssueType) -> Self {
+        match kind {
+            IssueType::Design => Self::Design,
+            IssueType::Plan => Self::Plan,
+            IssueType::Implementation => Self::Implementation,
+        }
+    }
+}
+
+impl NodeKind {
+    /// The work kind this node kind is, `None` for a goal or an idea.
+    pub const fn work(self) -> Option<IssueType> {
+        match self {
+            Self::Design => Some(IssueType::Design),
+            Self::Plan => Some(IssueType::Plan),
+            Self::Implementation => Some(IssueType::Implementation),
+            Self::Goal | Self::Idea => None,
+        }
+    }
+}
+
+named_enum! {
     /// Where an issue was filed (§4.2).
     pub enum Surface {
         /// On the tracker, by a person or another App.
@@ -106,9 +150,13 @@ pub struct ItemRow {
     pub key: ItemKey,
     pub depth: Depth,
     pub state: ItemState,
-    /// The issue type mapped under `tracker.kinds`; `None` when the issue has none, or one
-    /// that is not mapped, and always on a stub.
-    pub kind: Option<IssueType>,
+    /// The issue's raw type, as [`node_type`] gives it: the tracker's type name as spelt in
+    /// issue-types mode, the lower-case `tracker.kinds` key of the mapped label in labels mode;
+    /// `None` when the issue has none, and always on a stub.
+    pub issue_type: Option<String>,
+    /// The node kind [`node_type`] derives from the issue type; `None` when the type maps to
+    /// none, and always on a stub.
+    pub kind: Option<NodeKind>,
     /// The issue's labels, sorted and without duplicates.
     pub labels: Vec<String>,
     /// Who filed the issue; `None` on a stub.
@@ -162,8 +210,10 @@ impl TrackedItem {
 pub struct ObservedIssue {
     pub key: ItemKey,
     pub state: ItemState,
-    /// The issue type mapped under `tracker.kinds`, or `None`.
-    pub kind: Option<IssueType>,
+    /// The issue's raw type, as [`node_type`] gives it, or `None`.
+    pub issue_type: Option<String>,
+    /// The node kind, as [`node_type`] gives it, or `None`.
+    pub kind: Option<NodeKind>,
     /// The labels in any order, duplicates allowed.
     pub labels: Vec<String>,
     /// Who filed it, with the owner the caller resolved under D5.
@@ -372,9 +422,61 @@ const BLOCKER_ADDED: &str = "blocker_added:";
 const BLOCKER_REMOVED: &str = "blocker_removed:";
 
 /// Whether an issue may be admitted: trusted, by the one trust predicate's answer, and of a
-/// kind mapped under `tracker.kinds` (#831, decision 1 (c)).
-pub const fn admissible(trust_answer: bool, kind: Option<IssueType>) -> bool {
-    trust_answer && kind.is_some()
+/// work kind mapped under `tracker.kinds` (#831, decision 1 (c)). A goal or an idea is never
+/// admissible.
+pub const fn admissible(trust_answer: bool, kind: Option<NodeKind>) -> bool {
+    match kind {
+        Some(kind) => trust_answer && kind.work().is_some(),
+        None => false,
+    }
+}
+
+/// Whether a row is work: a full row whose kind is neither a goal nor an idea, typed or not.
+/// A stub is not.
+pub fn is_work(row: &ItemRow) -> bool {
+    row.depth == Depth::Full && !matches!(row.kind, Some(NodeKind::Goal | NodeKind::Idea))
+}
+
+/// The raw issue type and the node kind of `issue` under `kinds`, for its full row.
+///
+/// - **Issue-types mode:** the raw type is the tracker's type name as spelt, mapped or not.
+///   The node kind is the work kind the read resolved (`Issue::issue_type`); otherwise a goal
+///   or an idea when the type name is the goal's or the idea's, ignoring ASCII case; otherwise
+///   `None`.
+/// - **Labels mode:** a work kind the read resolved gives its lower-case `tracker.kinds` key
+///   and that kind. Otherwise a label equal to the goal's label, ignoring ASCII case, gives
+///   `goal`, then one equal to the idea's gives `idea`. Otherwise both are `None`.
+pub fn node_type(kinds: &Kinds, issue: &Issue) -> (Option<String>, Option<NodeKind>) {
+    let is = |entry: Option<&str>, name: &str| entry.is_some_and(|e| e.eq_ignore_ascii_case(name));
+    let work = issue.issue_type.map(NodeKind::from);
+    match kinds.source() {
+        KindSource::IssueTypes => {
+            let kind = work.or_else(|| {
+                let name = issue.type_name.as_deref()?;
+                if is(kinds.goal(), name) {
+                    Some(NodeKind::Goal)
+                } else if is(kinds.idea(), name) {
+                    Some(NodeKind::Idea)
+                } else {
+                    None
+                }
+            });
+            (issue.type_name.clone(), kind)
+        }
+        KindSource::Labels => {
+            let labelled = |entry: Option<&str>| issue.labels.iter().any(|label| is(entry, label));
+            let kind = work.or_else(|| {
+                if labelled(kinds.goal()) {
+                    Some(NodeKind::Goal)
+                } else if labelled(kinds.idea()) {
+                    Some(NodeKind::Idea)
+                } else {
+                    None
+                }
+            });
+            (kind.map(|kind| kind.as_str().to_owned()), kind)
+        }
+    }
 }
 
 /// What to write to a node row.
@@ -442,6 +544,7 @@ fn next(current: Option<&TrackedItem>, observed: &Observed) -> Next {
                     key: read.key.clone(),
                     depth: Depth::Full,
                     state: read.state,
+                    issue_type: read.issue_type.clone(),
                     kind: read.kind,
                     labels,
                     provenance: Some(read.provenance.clone()),
@@ -602,7 +705,8 @@ mod tests {
         ObservedIssue {
             key: key(1),
             state: ItemState::Open,
-            kind: Some(IssueType::Implementation),
+            issue_type: Some("Task".to_owned()),
+            kind: Some(NodeKind::Implementation),
             labels: vec!["b".to_owned(), "a".to_owned()],
             provenance: provenance(),
             trusted: true,
@@ -647,6 +751,7 @@ mod tests {
                 key: key(issue),
                 depth: Depth::Stub,
                 state,
+                issue_type: None,
                 kind: None,
                 labels: Vec::new(),
                 provenance: None,
@@ -690,20 +795,128 @@ mod tests {
         assert_eq!(ItemState::Unknown.as_str(), "unknown");
         assert_eq!(Surface::Plane.as_str(), "plane");
         assert_eq!(EdgeKind::BlockedBy.as_str(), "blocked_by");
+        let names: Vec<_> = NodeKind::ALL.iter().map(|kind| kind.as_str()).collect();
+        assert_eq!(names, ["design", "plan", "implementation", "goal", "idea"]);
     }
 
     #[test]
-    fn admissible_needs_trust_and_known_kind() {
+    fn admissible_needs_trust_and_a_work_kind() {
         for kind in [
             IssueType::Design,
             IssueType::Plan,
             IssueType::Implementation,
         ] {
-            assert!(admissible(true, Some(kind)));
-            assert!(!admissible(false, Some(kind)));
+            let node = NodeKind::from(kind);
+            assert_eq!(node.work(), Some(kind));
+            assert!(admissible(true, Some(node)));
+            assert!(!admissible(false, Some(node)));
+        }
+        for kind in [NodeKind::Goal, NodeKind::Idea] {
+            assert_eq!(kind.work(), None);
+            assert!(!admissible(true, Some(kind)), "{kind}");
+            assert!(!admissible(false, Some(kind)), "{kind}");
         }
         assert!(!admissible(true, None));
         assert!(!admissible(false, None));
+    }
+
+    #[test]
+    fn is_work_is_false_only_for_goal_idea_and_stubs() {
+        let full = |kind| ItemRow {
+            depth: Depth::Full,
+            kind,
+            ..stub(1, ItemState::Open).row
+        };
+        for kind in [
+            None,
+            Some(NodeKind::Design),
+            Some(NodeKind::Plan),
+            Some(NodeKind::Implementation),
+        ] {
+            assert!(is_work(&full(kind)), "{kind:?}");
+        }
+        assert!(!is_work(&full(Some(NodeKind::Goal))));
+        assert!(!is_work(&full(Some(NodeKind::Idea))));
+        assert!(!is_work(&stub(1, ItemState::Open).row));
+    }
+
+    /// An issue with GitHub type `type_name`, the kind `issue_type` and `labels`.
+    fn typed(type_name: Option<&str>, issue_type: Option<IssueType>, labels: &[&str]) -> Issue {
+        Issue {
+            number: IssueNumber(1),
+            title: String::new(),
+            body: String::new(),
+            state: "open".to_owned(),
+            labels: labels.iter().map(|label| (*label).to_owned()).collect(),
+            issue_type,
+            type_name: type_name.map(str::to_owned),
+            author: login("zmij"),
+            author_is_bot: false,
+            url: String::new(),
+            sub_issues: 0,
+            blocked_by: 0,
+        }
+    }
+
+    #[test]
+    fn node_type_in_issue_types_mode() {
+        let names = [(IssueType::Implementation, "Task".to_owned())];
+        let kinds = Kinds::issue_types(names.clone())
+            .with_goal("Goal".to_owned())
+            .with_idea("Idea".to_owned());
+        let task = typed(Some("Task"), Some(IssueType::Implementation), &[]);
+        assert_eq!(
+            node_type(&kinds, &task),
+            (Some("Task".to_owned()), Some(NodeKind::Implementation))
+        );
+        for (name, kind) in [("Goal", NodeKind::Goal), ("idea", NodeKind::Idea)] {
+            assert_eq!(
+                node_type(&kinds, &typed(Some(name), None, &[])),
+                (Some(name.to_owned()), Some(kind)),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            node_type(&kinds, &typed(Some("Triage"), None, &[])),
+            (Some("Triage".to_owned()), None)
+        );
+        assert_eq!(
+            node_type(&kinds, &typed(None, None, &["goal"])),
+            (None, None)
+        );
+
+        let no_goal = Kinds::issue_types(names);
+        assert_eq!(
+            node_type(&no_goal, &typed(Some("Goal"), None, &[])),
+            (Some("Goal".to_owned()), None)
+        );
+    }
+
+    #[test]
+    fn node_type_in_labels_mode() {
+        let kinds = Kinds::labels([(IssueType::Plan, "kind:plan".to_owned())])
+            .with_goal("kind:goal".to_owned())
+            .with_idea("kind:idea".to_owned());
+        let cases = [
+            (&["Kind:Goal"][..], Some(NodeKind::Goal)),
+            (&["bug", "kind:idea"][..], Some(NodeKind::Idea)),
+            (&["kind:idea", "kind:goal"][..], Some(NodeKind::Goal)),
+            (&["bug"][..], None),
+            (&[][..], None),
+        ];
+        for (labels, kind) in cases {
+            assert_eq!(
+                node_type(&kinds, &typed(Some("Goal"), None, labels)),
+                (kind.map(|kind| kind.as_str().to_owned()), kind),
+                "{labels:?}"
+            );
+        }
+        let plan = typed(None, Some(IssueType::Plan), &["kind:goal", "kind:plan"]);
+        assert_eq!(
+            node_type(&kinds, &plan),
+            (Some("plan".to_owned()), Some(NodeKind::Plan)),
+            "a work label wins over the goal label"
+        );
     }
 
     #[test]
@@ -714,7 +927,8 @@ mod tests {
         };
         assert_eq!(row.depth, Depth::Full);
         assert_eq!(row.state, ItemState::Open);
-        assert_eq!(row.kind, Some(IssueType::Implementation));
+        assert_eq!(row.issue_type.as_deref(), Some("Task"));
+        assert_eq!(row.kind, Some(NodeKind::Implementation));
         assert_eq!(row.labels, ["a", "b"]);
         assert_eq!(row.provenance, Some(provenance()));
         assert!(row.admissible);
@@ -770,7 +984,8 @@ mod tests {
             ..read()
         };
         let idea = ObservedIssue {
-            kind: None,
+            issue_type: Some("Idea".to_owned()),
+            kind: Some(NodeKind::Idea),
             ..edged.clone()
         };
         for (read, admitted) in [(edged, true), (idea, false)] {
@@ -822,7 +1037,7 @@ mod tests {
     #[test]
     fn changes_on_relevant_rows_give_causes() {
         // Admissible; admitted but inadmissible (no longer trusted); neither, with a queue item
-        // (trusted, but an Idea with no mapped kind).
+        // (trusted, but an Idea).
         let relevances = [
             (read(), false, false),
             (
@@ -835,7 +1050,8 @@ mod tests {
             ),
             (
                 ObservedIssue {
-                    kind: None,
+                    issue_type: Some("Idea".to_owned()),
+                    kind: Some(NodeKind::Idea),
                     ..read()
                 },
                 false,
@@ -881,9 +1097,9 @@ mod tests {
                 "{context}"
             );
 
-            if base.kind.is_some() {
+            if admissible(true, base.kind) {
                 let retyped = ObservedIssue {
-                    kind: Some(IssueType::Design),
+                    kind: Some(NodeKind::Design),
                     ..base.clone()
                 };
                 assert_eq!(
@@ -898,7 +1114,7 @@ mod tests {
                 ..base.clone()
             };
             let flipped = causes_of(&current, trust_flipped, queued);
-            if base.kind.is_some() {
+            if admissible(true, base.kind) {
                 let expected = if base.trusted {
                     ReplanCause::Inadmissible
                 } else {
@@ -986,7 +1202,8 @@ mod tests {
     #[test]
     fn retyping_an_idea_with_a_queue_item_makes_it_admissible() {
         let idea = ObservedIssue {
-            kind: None,
+            issue_type: Some("Idea".to_owned()),
+            kind: Some(NodeKind::Idea),
             ..read()
         };
         let current = stored(&idea, false);
@@ -999,7 +1216,8 @@ mod tests {
     #[test]
     fn changes_on_irrelevant_rows_give_none() {
         let idea = ObservedIssue {
-            kind: None,
+            issue_type: Some("Idea".to_owned()),
+            kind: Some(NodeKind::Idea),
             ..read()
         };
         let current = stored(&idea, false);

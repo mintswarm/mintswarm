@@ -23,6 +23,16 @@ async fn item_reads_a_stub() {
 }
 
 #[tokio::test]
+async fn node_kinds_and_issue_type_read_back() {
+    spec::node_kinds_and_issue_type_read_back(memory).await;
+}
+
+#[tokio::test]
+async fn stubs_and_demoted_rows_hold_no_issue_type() {
+    spec::stubs_and_demoted_rows_hold_no_issue_type(memory).await;
+}
+
+#[tokio::test]
 async fn item_of_an_absent_key_is_none() {
     spec::item_of_an_absent_key_is_none(memory).await;
 }

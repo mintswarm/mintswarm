@@ -21,7 +21,7 @@ use mintswarm_core::queue::JOB_QUEUE_LOCK_KEY;
 use mintswarm_core::store::RowVersion;
 use mintswarm_core::testing::item_dag::{self as spec, PROJECT, full_row, key};
 use mintswarm_core::testing::pg::{self, TestDatabase};
-use mintswarm_domain::item_dag::{Edge, EdgeKind, ItemState, RowWrite};
+use mintswarm_domain::item_dag::{Edge, EdgeKind, ItemRow, ItemState, NodeKind, RowWrite};
 use tokio_postgres::{Client, NoTls};
 
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -74,6 +74,16 @@ async fn item_reads_fields_and_edges() {
 #[tokio::test]
 async fn item_reads_a_stub() {
     spec::item_reads_a_stub(postgres).await;
+}
+
+#[tokio::test]
+async fn node_kinds_and_issue_type_read_back() {
+    spec::node_kinds_and_issue_type_read_back(postgres).await;
+}
+
+#[tokio::test]
+async fn stubs_and_demoted_rows_hold_no_issue_type() {
+    spec::stubs_and_demoted_rows_hold_no_issue_type(postgres).await;
 }
 
 #[tokio::test]
@@ -242,6 +252,65 @@ async fn migration_creates_item_dag_tables_keys_and_index() {
         )
         .await,
         [["project_id", "dst_repository", "dst_issue", "kind"]]
+    );
+}
+
+/// The down migration of `20261212141759_item_dag_issue_type`.
+const ISSUE_TYPE_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261212141759_item_dag_issue_type.down.sql");
+
+#[tokio::test]
+async fn down_migration_clears_goal_and_idea_kinds() {
+    let (_db, dag, admin) = setup().await;
+    let rows = [
+        (1, "Task", NodeKind::Implementation),
+        (2, "Goal", NodeKind::Goal),
+        (3, "Idea", NodeKind::Idea),
+    ];
+    let mut tx = dag.begin().await.expect("begin");
+    for (issue, issue_type, kind) in rows {
+        let row = ItemRow {
+            issue_type: Some(issue_type.to_owned()),
+            kind: Some(kind),
+            admissible: kind.work().is_some(),
+            ..full_row(key(issue))
+        };
+        tx.write(ItemWrite::new(key(issue), RowWrite::Insert(row), None))
+            .await
+            .expect("a seed write");
+    }
+    tx.commit().await.expect("commit of the seed");
+
+    admin
+        .batch_execute(&format!(
+            "BEGIN; SET LOCAL search_path TO mintswarm; {ISSUE_TYPE_DOWN} COMMIT;"
+        ))
+        .await
+        .expect("the down migration applies");
+    let column: bool = admin
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
+             WHERE table_schema = 'mintswarm' AND table_name = 'item_dag_nodes' \
+             AND column_name = 'issue_type')",
+            &[],
+        )
+        .await
+        .expect("the catalogue answers")
+        .get(0);
+    assert!(!column, "the down migration drops issue_type");
+    let kinds: Vec<(i64, Option<String>)> = admin
+        .query(
+            "SELECT issue, kind FROM mintswarm.item_dag_nodes ORDER BY issue",
+            &[],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        kinds,
+        [(1, Some("implementation".to_owned())), (2, None), (3, None)]
     );
 }
 
