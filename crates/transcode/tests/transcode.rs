@@ -184,6 +184,7 @@ async fn get(
     Ok((status, content_type, response.text().await?))
 }
 
+/// A `GetItemRequest` for item `number` of project `p`.
 fn get_item(number: u64) -> GetItemRequest {
     GetItemRequest {
         project: "p".to_owned(),
