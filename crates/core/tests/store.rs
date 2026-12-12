@@ -5,6 +5,8 @@
 
 use mintswarm_core::store::{MemoryStore, RowVersion, Store, StoreError, Stored, Transaction};
 use mintswarm_core::testing::store::{self as spec, Fixture};
+use mintswarm_domain::ids::ProjectId;
+use mintswarm_domain::priority::{ClassState, ShareState};
 
 async fn memory() -> MemoryStore {
     MemoryStore::new()
@@ -63,6 +65,77 @@ async fn update_of_a_missing_row_is_not_found() {
 #[tokio::test]
 async fn insert_of_an_existing_key_conflicts() {
     spec::insert_of_an_existing_key_conflicts(memory).await;
+}
+
+/// An empty memory store and the project whose schedule the share cases keep.
+async fn memory_with_project() -> (MemoryStore, ProjectId) {
+    (MemoryStore::new(), ProjectId("p".into()))
+}
+
+#[tokio::test]
+async fn saved_share_round_trips_in_one_transaction() {
+    spec::saved_share_round_trips_in_one_transaction(memory_with_project).await;
+}
+
+#[tokio::test]
+async fn missing_rows_load_as_the_base() {
+    spec::missing_rows_load_as_the_base(memory_with_project).await;
+}
+
+#[tokio::test]
+async fn writer_after_a_concurrent_share_commit_conflicts() {
+    spec::writer_after_a_concurrent_share_commit_conflicts(memory_with_project).await;
+}
+
+#[tokio::test]
+async fn a_pass_above_i64_max_is_out_of_range() {
+    spec::a_pass_above_i64_max_is_out_of_range(memory_with_project).await;
+}
+
+#[tokio::test]
+async fn insert_over_a_stored_share_conflicts() {
+    spec::insert_over_a_stored_share_conflicts(memory_with_project).await;
+}
+
+#[tokio::test]
+async fn update_of_a_missing_share_is_not_found() {
+    spec::update_of_a_missing_share_is_not_found(memory_with_project).await;
+}
+
+/// A schedule with the default shares whose every level has pass `pass`, active.
+fn all_at(pass: u64) -> ShareState {
+    ShareState::from_parts([1, 2, 4, 8], [ClassState { pass, active: true }; 4])
+        .expect("the default shares are valid")
+}
+
+#[tokio::test]
+async fn interleaved_share_saves_conflict_at_the_second_commit() {
+    let (store, project) = memory_with_project().await;
+    let mut seed = store.begin().await.unwrap();
+    seed.save_share(&project, &all_at(1), &[None; 4])
+        .await
+        .unwrap();
+    seed.commit().await.unwrap();
+
+    let mut a = store.begin().await.unwrap();
+    let mut b = store.begin().await.unwrap();
+    let seen_by_a = a.load_share(&project, &all_at(0)).await.unwrap();
+    let seen_by_b = b.load_share(&project, &all_at(0)).await.unwrap();
+    a.save_share(&project, &all_at(2), &seen_by_a.versions)
+        .await
+        .unwrap();
+    b.save_share(&project, &all_at(3), &seen_by_b.versions)
+        .await
+        .unwrap();
+    a.commit().await.unwrap();
+    let error = b.commit().await.unwrap_err();
+    assert!(matches!(error, StoreError::Conflict), "{error:?}");
+
+    let mut tx = store.begin().await.unwrap();
+    let loaded = tx.load_share(&project, &all_at(0)).await.unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(loaded.state, all_at(2));
+    assert_eq!(loaded.versions, [Some(RowVersion(2)); 4]);
 }
 
 /// Inserts and commits `fixture`.

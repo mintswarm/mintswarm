@@ -23,17 +23,29 @@
 //!   deadlock.
 //! - An update of a key that has no row gets [`StoreError::NotFound`], never
 //!   [`StoreError::Conflict`].
-//! - [`StoreError::Conflict`] and [`StoreError::NotFound`] leave the transaction usable.
+//! - [`StoreError::Conflict`], [`StoreError::NotFound`] and [`StoreError::OutOfRange`] leave the
+//!   transaction usable.
+//! - [`save_share`](Transaction::save_share) checks all four levels for
+//!   [`StoreError::OutOfRange`] before it writes any row, so that error writes nothing. A
+//!   [`StoreError::Conflict`] or [`StoreError::NotFound`] partway through leaves the earlier
+//!   levels' writes in the transaction, and the caller rolls back.
 //! - Any other error poisons the transaction: every later call returns
 //!   [`StoreError::Aborted`], and [`commit`](Transaction::commit) rolls back and returns
 //!   [`StoreError::Aborted`]. A call whose future is dropped before it finishes poisons it too.
 //! - A transaction dropped without [`commit`](Transaction::commit) rolls back.
+//!
+//! Besides [`Versioned`] records, a transaction keeps each project's stride schedule (design §7
+//! of #298): one `priority_share` row per level, each with its own [`RowVersion`], loaded with
+//! [`load_share`](Transaction::load_share) and saved with
+//! [`save_share`](Transaction::save_share) under the same conflict rules.
 
 mod memory;
 mod postgres;
 
 use std::future::Future;
 
+use mintswarm_domain::ids::ProjectId;
+use mintswarm_domain::priority::{ClassState, Priority, ShareState};
 use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 
@@ -64,6 +76,36 @@ pub struct Stored<R> {
     pub record: R,
     /// The row's version.
     pub version: RowVersion,
+}
+
+/// A project's stride schedule as stored, with each level's row version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredShare {
+    /// The schedule: the base's shares, with each stored level's pass and active flag.
+    pub state: ShareState,
+    /// Each level's row version, in `Priority::ALL` order, or `None` for a level that has no
+    /// row.
+    pub versions: [Option<RowVersion>; 4],
+}
+
+/// Each level's pass in `state` as a `bigint`, in `Priority::ALL` order, or
+/// [`StoreError::OutOfRange`] when any is above `i64::MAX`.
+fn share_passes(state: &ShareState) -> Result<[i64; 4], StoreError> {
+    let mut passes = [0; 4];
+    for (pass, &level) in passes.iter_mut().zip(Priority::ALL) {
+        *pass = i64::try_from(state.class(level).pass)
+            .map_err(|_| StoreError::OutOfRange("a priority pass above i64::MAX"))?;
+    }
+    Ok(passes)
+}
+
+/// `base`'s shares with `classes`, in `Priority::ALL` order.
+fn share_with(base: &ShareState, classes: [ClassState; 4]) -> ShareState {
+    let mut shares = [0; 4];
+    for (share, &level) in shares.iter_mut().zip(Priority::ALL) {
+        *share = base.share(level);
+    }
+    ShareState::from_parts(shares, classes).expect("the shares come from a valid schedule")
 }
 
 /// A record type kept in one table of the `mintswarm` schema, with a key column, its other
@@ -105,6 +147,10 @@ pub enum StoreError {
     /// No row has the key.
     #[error("no row has the key")]
     NotFound,
+    /// A value the store cannot keep, such as a pass above `i64::MAX`. Refused before anything
+    /// is written.
+    #[error("{0} cannot be stored")]
+    OutOfRange(&'static str),
     /// An earlier error poisoned the transaction, which was or will be rolled back.
     #[error("the transaction was aborted by an earlier error and is rolled back")]
     Aborted,
@@ -149,6 +195,29 @@ pub trait Transaction: Send {
         record: &R,
         expected: RowVersion,
     ) -> impl Future<Output = Result<RowVersion, StoreError>> + Send;
+
+    /// The stride schedule of `project`: `base`'s shares, with each stored level's pass and
+    /// active flag laid over `base`'s, and each level's row version. A level with no row keeps
+    /// `base`'s state and has no version.
+    fn load_share(
+        &mut self,
+        project: &ProjectId,
+        base: &ShareState,
+    ) -> impl Future<Output = Result<StoredShare, StoreError>> + Send;
+
+    /// Saves every level of `state` for `project` and returns the levels' new versions, in
+    /// `Priority::ALL` order. A level expected at `None` is inserted, and the others are
+    /// updated at their expected version.
+    ///
+    /// A pass above `i64::MAX` gets [`StoreError::OutOfRange`] before any row is written. A key
+    /// that is taken, or a stale version, gets [`StoreError::Conflict`]; a level expected at a
+    /// version that has no row gets [`StoreError::NotFound`].
+    fn save_share(
+        &mut self,
+        project: &ProjectId,
+        state: &ShareState,
+        expected: &[Option<RowVersion>; 4],
+    ) -> impl Future<Output = Result<[RowVersion; 4], StoreError>> + Send;
 
     /// Commits the transaction's writes.
     fn commit(self) -> impl Future<Output = Result<(), StoreError>> + Send;
