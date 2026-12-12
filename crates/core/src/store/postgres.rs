@@ -9,15 +9,44 @@
 //! Conflicts raise no server error: an insert runs `ON CONFLICT DO NOTHING` and a stale update
 //! matches no row, so both leave the transaction usable. Any error of the client or the server
 //! poisons it, and so does a call whose future is dropped before it finishes.
+//!
+//! A project's stride schedule is kept in `priority_share`, one row per level keyed by
+//! `(project_id, level)`, with SQL of its own under the same rules.
 
 use deadpool_postgres::{Object, Pool};
 use tokio_postgres::Row;
-use tokio_postgres::types::ToSql;
+use tokio_postgres::types::{FromSql, ToSql, Type};
 
-use super::{RowVersion, Store, StoreError, Stored, Transaction, Versioned};
+use mintswarm_domain::ids::ProjectId;
+use mintswarm_domain::priority::{ClassState, Priority, ShareState};
+
+use super::{
+    RowVersion, Store, StoreError, Stored, StoredShare, Transaction, Versioned, share_passes,
+    share_with,
+};
 
 /// The schema every [`Versioned`] table is in.
 const SCHEMA: &str = "mintswarm";
+
+/// Every stored level of project `$1`'s stride schedule: up to four rows.
+const LOAD_SHARE: &str = "SELECT level, pass, active, row_version FROM mintswarm.priority_share \
+     WHERE project_id = $1";
+
+/// Inserts level `$2` of project `$1` with pass `$3` and active flag `$4`, unless it is stored.
+const INSERT_SHARE: &str = "INSERT INTO mintswarm.priority_share \
+     (project_id, level, pass, active, row_version) VALUES ($1, $2, $3, $4, 1) \
+     ON CONFLICT (project_id, level) DO NOTHING RETURNING row_version";
+
+/// Replaces level `$2` of project `$1` with pass `$3` and active flag `$4`, if it is at version
+/// `$5`.
+const UPDATE_SHARE: &str = "UPDATE mintswarm.priority_share \
+     SET pass = $3, active = $4, row_version = row_version + 1, \
+         updated_at = statement_timestamp() \
+     WHERE project_id = $1 AND level = $2 AND row_version = $5 RETURNING row_version";
+
+/// Whether level `$2` of project `$1` is stored.
+const SHARE_EXISTS: &str =
+    "SELECT 1 FROM mintswarm.priority_share WHERE project_id = $1 AND level = $2";
 
 /// A [`Store`] in Postgres, taking a connection from `pool` for each transaction.
 #[derive(Clone)]
@@ -124,6 +153,27 @@ impl PgTransaction {
         Ok(row)
     }
 
+    /// Runs `sql` with `params` and returns every row it gives; an error poisons the
+    /// transaction.
+    async fn query(
+        &mut self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, StoreError> {
+        self.enter()?;
+        let object = self.object();
+        let statement = object
+            .prepare_cached(sql)
+            .await
+            .map_err(StoreError::Postgres)?;
+        let rows = object
+            .query(&statement, params)
+            .await
+            .map_err(StoreError::Postgres)?;
+        self.poisoned = false;
+        Ok(rows)
+    }
+
     /// Sends a statement without parameters; an error poisons the transaction.
     async fn statement(&mut self, sql: &str) -> Result<(), StoreError> {
         self.enter()?;
@@ -192,6 +242,73 @@ impl Transaction for PgTransaction {
         })
     }
 
+    async fn load_share(
+        &mut self,
+        project: &ProjectId,
+        base: &ShareState,
+    ) -> Result<StoredShare, StoreError> {
+        let rows = self.query(LOAD_SHARE, &[&project.0]).await?;
+        let mut classes = [ClassState::default(); 4];
+        for (class, &level) in classes.iter_mut().zip(Priority::ALL) {
+            *class = base.class(level);
+        }
+        let mut versions = [None; 4];
+        for row in &rows {
+            let (level, class, version) = read_share(row).map_err(|error| {
+                self.poisoned = true;
+                StoreError::Postgres(error)
+            })?;
+            let i = Priority::ALL
+                .iter()
+                .position(|&known| known == level)
+                .expect("a level is one of Priority::ALL");
+            classes[i] = class;
+            versions[i] = Some(version);
+        }
+        Ok(StoredShare {
+            state: share_with(base, classes),
+            versions,
+        })
+    }
+
+    async fn save_share(
+        &mut self,
+        project: &ProjectId,
+        state: &ShareState,
+        expected: &[Option<RowVersion>; 4],
+    ) -> Result<[RowVersion; 4], StoreError> {
+        let passes = share_passes(state)?;
+        let mut versions = [RowVersion::FIRST; 4];
+        for (i, &level) in Priority::ALL.iter().enumerate() {
+            let name = level.as_str();
+            let active = state.class(level).active;
+            versions[i] = match expected[i] {
+                None => match self
+                    .query_opt(INSERT_SHARE, &[&project.0, &name, &passes[i], &active])
+                    .await?
+                {
+                    Some(row) => self.version(&row)?,
+                    None => return Err(StoreError::Conflict),
+                },
+                Some(version) => {
+                    let params: [&(dyn ToSql + Sync); 5] =
+                        [&project.0, &name, &passes[i], &active, &version.0];
+                    if let Some(row) = self.query_opt(UPDATE_SHARE, &params).await? {
+                        self.version(&row)?
+                    } else {
+                        let exists = self.query_opt(SHARE_EXISTS, &[&project.0, &name]).await?;
+                        return Err(if exists.is_some() {
+                            StoreError::Conflict
+                        } else {
+                            StoreError::NotFound
+                        });
+                    }
+                }
+            };
+        }
+        Ok(versions)
+    }
+
     async fn commit(mut self) -> Result<(), StoreError> {
         if self.poisoned {
             // The server may have aborted the transaction already, and would answer `COMMIT`
@@ -217,6 +334,56 @@ impl PgTransaction {
                 StoreError::Postgres(error)
             })
     }
+}
+
+/// A `priority_share.level` value: a [`Priority`] by name. An unknown name fails to read.
+struct LevelColumn(Priority);
+
+impl<'a> FromSql<'a> for LevelColumn {
+    fn from_sql(
+        ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let name = <&str as FromSql>::from_sql(ty, raw)?;
+        Priority::ALL
+            .iter()
+            .copied()
+            .find(|level| level.as_str() == name)
+            .map(Self)
+            .ok_or_else(|| format!("unknown priority level {name:?}").into())
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        <&str as FromSql>::accepts(ty)
+    }
+}
+
+/// A `priority_share.pass` value: a `bigint` that is never negative. A negative one fails to
+/// read.
+struct PassColumn(u64);
+
+impl<'a> FromSql<'a> for PassColumn {
+    fn from_sql(
+        ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let pass = i64::from_sql(ty, raw)?;
+        Ok(Self(u64::try_from(pass)?))
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        <i64 as FromSql>::accepts(ty)
+    }
+}
+
+/// The level, its state and its version, read from a [`LOAD_SHARE`] row. An unknown level or a
+/// negative pass, which the table's CHECKs rule out, fails to read.
+fn read_share(row: &Row) -> Result<(Priority, ClassState, RowVersion), tokio_postgres::Error> {
+    let LevelColumn(level) = row.try_get("level")?;
+    let PassColumn(pass) = row.try_get("pass")?;
+    let active = row.try_get("active")?;
+    let version = RowVersion(row.try_get("row_version")?);
+    Ok((level, ClassState { pass, active }, version))
 }
 
 fn read_stored<R: Versioned>(row: &Row) -> Result<Stored<R>, tokio_postgres::Error> {

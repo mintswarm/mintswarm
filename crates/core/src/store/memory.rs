@@ -3,12 +3,23 @@
 //! A transaction buffers its writes and applies them at commit, after checking that every row
 //! it wrote is still at the version it started from. Each method does its work when its future
 //! is first polled, and the lock on the committed state is taken and released within that poll.
+//!
+//! A project's stride schedule is kept as one private [`ShareRow`] record per level, so its
+//! writes are buffered and checked at commit like every other row.
 
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::{RowVersion, Store, StoreError, Stored, Transaction, Versioned};
+use mintswarm_domain::ids::ProjectId;
+use mintswarm_domain::priority::{ClassState, Priority, ShareState};
+use tokio_postgres::Row;
+use tokio_postgres::types::ToSql;
+
+use super::{
+    RowVersion, Store, StoreError, Stored, StoredShare, Transaction, Versioned, share_passes,
+    share_with,
+};
 
 /// The rows of one record type, by key.
 type Table<R> = BTreeMap<<R as Versioned>::Key, Stored<R>>;
@@ -38,6 +49,46 @@ impl Tables {
         self.table::<R>()
             .and_then(|table| table.get(key))
             .map(|stored| stored.version)
+    }
+}
+
+/// One level of one project's stride schedule, as the memory store keeps it. Its key joins the
+/// level's name and the project id, which the level's name, holding no `:`, keeps apart. It is
+/// private to the memory store: [`PgStore`](super::PgStore) keeps the schedule with its own SQL.
+#[derive(Clone)]
+struct ShareRow {
+    key: String,
+    pass: i64,
+    active: bool,
+}
+
+impl ShareRow {
+    fn key_of(project: &ProjectId, level: Priority) -> String {
+        format!("{level}:{}", project.0)
+    }
+}
+
+impl Versioned for ShareRow {
+    const TABLE: &'static str = "priority_share";
+    const KEY_COLUMN: &'static str = "project_level";
+    const COLUMNS: &'static [&'static str] = &["pass", "active"];
+
+    type Key = String;
+
+    fn key(&self) -> String {
+        self.key.clone()
+    }
+
+    fn values(&self) -> Vec<&(dyn ToSql + Sync)> {
+        vec![&self.pass, &self.active]
+    }
+
+    fn from_row(row: &Row) -> Result<Self, tokio_postgres::Error> {
+        Ok(Self {
+            key: row.try_get("project_level")?,
+            pass: row.try_get("pass")?,
+            active: row.try_get("active")?,
+        })
     }
 }
 
@@ -210,6 +261,48 @@ impl MemoryTransaction {
         Ok(version)
     }
 
+    fn load_share_now(&self, project: &ProjectId, base: &ShareState) -> StoredShare {
+        let mut classes = [ClassState::default(); 4];
+        let mut versions = [None; 4];
+        for ((class, version), &level) in classes.iter_mut().zip(&mut versions).zip(Priority::ALL) {
+            *class = base.class(level);
+            if let Some(stored) = self.current::<ShareRow>(&ShareRow::key_of(project, level)) {
+                *class = ClassState {
+                    pass: u64::try_from(stored.record.pass)
+                        .expect("a stored pass is converted from a u64"),
+                    active: stored.record.active,
+                };
+                *version = Some(stored.version);
+            }
+        }
+        StoredShare {
+            state: share_with(base, classes),
+            versions,
+        }
+    }
+
+    fn save_share_now(
+        &mut self,
+        project: &ProjectId,
+        state: &ShareState,
+        expected: &[Option<RowVersion>; 4],
+    ) -> Result<[RowVersion; 4], StoreError> {
+        let passes = share_passes(state)?;
+        let mut versions = [RowVersion::FIRST; 4];
+        for (i, &level) in Priority::ALL.iter().enumerate() {
+            let row = ShareRow {
+                key: ShareRow::key_of(project, level),
+                pass: passes[i],
+                active: state.class(level).active,
+            };
+            versions[i] = match expected[i] {
+                None => self.insert_now(&row)?,
+                Some(version) => self.update_now(&row, version)?,
+            };
+        }
+        Ok(versions)
+    }
+
     fn commit_now(self) -> Result<(), StoreError> {
         let mut tables = self.tables.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.writes.values().all(|writes| writes.holds(&tables)) {
@@ -237,6 +330,23 @@ impl Transaction for MemoryTransaction {
         expected: RowVersion,
     ) -> Result<RowVersion, StoreError> {
         self.update_now(record, expected)
+    }
+
+    async fn load_share(
+        &mut self,
+        project: &ProjectId,
+        base: &ShareState,
+    ) -> Result<StoredShare, StoreError> {
+        Ok(self.load_share_now(project, base))
+    }
+
+    async fn save_share(
+        &mut self,
+        project: &ProjectId,
+        state: &ShareState,
+        expected: &[Option<RowVersion>; 4],
+    ) -> Result<[RowVersion; 4], StoreError> {
+        self.save_share_now(project, state, expected)
     }
 
     async fn commit(self) -> Result<(), StoreError> {
