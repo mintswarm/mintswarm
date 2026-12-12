@@ -9,22 +9,25 @@
 //! - [`load_projects`] reads the id of each project whose trust loop has loaded its settings,
 //!   builds the project's tracker, blobs and checkpoints with a [`ProjectBuilder`], sets its
 //!   entries in the tables, says so with a `loaded` line, and plans its start sweep. A project
-//!   whose settings hold no `tracker.state` gets one `off` line and no evaluator. Approvals stay
-//!   off: neither the hand-off nor the evaluators switch them on. [`keeper_tracker`] builds the
+//!   whose settings hold no `tracker.state`, or whose builder fails, gets one `off` line and a
+//!   reconcile-only hand-off ([`StateSync::reconcile_only`]): its deliveries plan `reconcile`
+//!   jobs, with no evaluator and no sweep. Approvals stay off: neither the hand-off nor the
+//!   evaluators switch them on. [`keeper_tracker`] builds the
 //!   tracker as the keeper: each decision write state-sync makes, the value, its status and the
 //!   blocker note, mints a decision-write token, `issues` and `pull_requests` write and
 //!   `metadata` read, for the project's repository only.
 //! - [`DeliveryRelay`] is the ingest's hand-off: it only tries to put the delivery on a bounded
 //!   channel, so an append never waits on the queue, still less on an evaluation. Its
-//!   [`RelayDrain`] hands each delivery to the project's [`StateSync::on_delivery`]. A full
-//!   channel, a failed hand-off, a failed start sweep and a lost delivery mark the project, or
-//!   for a lost delivery every loaded project, for a sweep; a mark is cleared only once
-//!   [`plan_sweep`] succeeds, and [`SWEEP_RETRY`] later the marks left are tried again. What the
+//!   [`RelayDrain`] hands each delivery to the project's [`StateSync::on_delivery`], which plans
+//!   a `reconcile` of every number it names, and an evaluation as the `evaluate` that number's
+//!   `reconcile` blocks. A full channel, a failed hand-off, a failed start sweep and a lost
+//!   delivery mark the project, or for a lost delivery every loaded project, for a sweep; a mark
+//!   is cleared once [`plan_sweep`] succeeds, or at once for a project without an evaluator, and [`SWEEP_RETRY`] later the marks left are tried again. What the
 //!   channel and the marks hold at a stop is dropped: the next start's sweep lists every issue
 //!   updated since the last checkpoint.
-//! - [`plan_issues`] plans one `evaluate` job per issue with the sweep cause at
-//!   [`TRIGGERED_PRIORITY`], for a running `serve` that has loaded the project to evaluate, and
-//!   [`run_one_shot`] is the `state-sync` subcommand around it.
+//! - [`plan_issues`] plans each issue's pair, its `reconcile` and the `evaluate` it blocks, with
+//!   the sweep cause at [`TRIGGERED_PRIORITY`], for a running `serve` that has loaded the project
+//!   to run them, and [`run_one_shot`] is the `state-sync` subcommand around it.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
@@ -35,7 +38,8 @@ use mintswarm_core::blob::{BlobStore, PgBlobs};
 use mintswarm_core::executor::{Handlers, PlaneJobHandler};
 use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::state_sync::queue::{
-    Entry, EvaluateHandler, Evaluator, Sink, StateSync, TRIGGERED_PRIORITY, plan_evaluate,
+    Entry, EvaluateHandler, Evaluator, Pair, Sink, StateSync, TRIGGERED_PRIORITY, evaluate_key,
+    plan_pair,
 };
 use mintswarm_core::state_sync::rule::Cause;
 use mintswarm_core::state_sync::store::{CheckpointStore, PgCheckpoints};
@@ -49,6 +53,7 @@ use mintswarm_core::watch::{
     AdmissionLookup, AdmissionSettings, HandOff, Normalised, ProjectAdmission,
 };
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
+use mintswarm_domain::item_dag::{ItemKey, reconcile_key};
 use mintswarm_domain::tracker::{
     ArtifactReads, Assignments, Collaborators, CommentEdits, Comments, Fields, Issues, Links,
     Login, Reactions, Statuses, TrackerBase,
@@ -58,7 +63,6 @@ use mintswarm_github::{
     MergeClient, PullWrites, RetryPolicy, ReviewWrites, StatusClient, TokenClient,
 };
 use mintswarm_proto::job::kind::Kind;
-use mintswarm_proto::job::queue::Coalesced;
 use mintswarm_proto::job::v1::JobKind;
 use tokio::sync::{Notify, mpsc};
 
@@ -361,8 +365,10 @@ pub struct LoadSetup<P: ProjectBuilder> {
 /// builder, sets its evaluators (approvals off), sweep, commit entry and hand-off in the tables,
 /// reports a `loaded` [`Report::StateSync`] line and plans its start sweep with [`plan_sweep`],
 /// marking the project on the relay when that fails, with a `sweep_failed` line. A project with
-/// no tracked GitHub repository, no `tracker.state`, or whose builder fails gets one `off` line
-/// and nothing else.
+/// no `tracker.state`, or whose builder fails, gets one `off` line and a reconcile-only hand-off
+/// ([`StateSync::reconcile_only`]), with no evaluator, sweep, commit entry or start sweep. A
+/// project with no tracked GitHub repository, or whose settings have not loaded, gets one `off`
+/// line and nothing else.
 pub async fn load_projects<P>(
     mut loaded: mpsc::UnboundedReceiver<ProjectId>,
     setup: LoadSetup<P>,
@@ -403,14 +409,21 @@ pub async fn load_projects<P>(
             off("the project's settings have not loaded".to_owned());
             continue;
         };
+        let reconcile_only = |error: String| {
+            off(error);
+            setup.tables.hand_offs.set(
+                &project,
+                StateSync::reconcile_only(setup.queue.clone(), project.clone(), repository.clone()),
+            );
+        };
         let Some(state) = settings.state.clone() else {
-            off("tracker.state is absent".to_owned());
+            reconcile_only("tracker.state is absent".to_owned());
             continue;
         };
         let built = match setup.builder.build(repository, &settings) {
             Ok(built) => built,
             Err(error) => {
-                off(error);
+                reconcile_only(error);
                 continue;
             }
         };
@@ -557,6 +570,7 @@ impl RelayDrain {
     /// Hands each delivery to its project's [`StateSync::on_delivery`], skipping a project not
     /// loaded yet, whose start sweep will cover it; and plans a sweep for each marked, loaded
     /// project when woken and every [`SWEEP_RETRY`], clearing a mark once its sweep is planned.
+    /// The mark of a project without an evaluator is cleared with no sweep.
     /// A failed hand-off marks its project, with a `hand_off_failed` line, and a sweep that
     /// cannot be planned gives a `sweep_failed` line. It runs until dropped.
     pub async fn run(mut self, queue: PgJobQueue, report: impl Fn(&Report)) {
@@ -596,7 +610,11 @@ impl RelayDrain {
 
     async fn sweep_marked(&self, queue: &PgJobQueue, report: &impl Fn(&Report)) {
         for project in self.relay.marked() {
-            if self.relay.hand_offs.get(&project).is_none() {
+            let Some(hand_off) = self.relay.hand_offs.get(&project) else {
+                continue;
+            };
+            if !hand_off.evaluates() {
+                self.relay.lock().remove(&project);
                 continue;
             }
             match plan_sweep(queue, &project).await {
@@ -613,27 +631,30 @@ impl RelayDrain {
     }
 }
 
-/// Plans one `evaluate` job of `project` for each of `issues`, with the sweep cause at
-/// [`TRIGGERED_PRIORITY`]: one evaluation each, with no settle repeat and no blocker report,
-/// ahead of any sweep backlog. A running `serve` that has loaded the project evaluates them.
-/// Stops at the first queue error.
+/// Plans the pair of each of `issues` of `project`, whose issues are in `repository`
+/// (`owner/name`): its `reconcile` and the `evaluate` it blocks, with the sweep cause at
+/// [`TRIGGERED_PRIORITY`] ([`plan_pair`]): one evaluation each, after the number's DAG row is
+/// current, with no settle repeat and no blocker report, ahead of any sweep backlog. A running
+/// `serve` that has loaded the project runs them. Stops at the first queue error.
 pub async fn plan_issues(
     queue: &PgJobQueue,
     project: &ProjectId,
+    repository: &str,
     issues: &[IssueNumber],
-) -> Result<Vec<(IssueNumber, Coalesced)>, PgJobQueueError> {
+) -> Result<Vec<(ItemKey, Pair)>, PgJobQueueError> {
     let entry = Entry::of(Cause::Sweep);
     let mut planned = Vec::with_capacity(issues.len());
     for issue in issues {
-        let coalesced =
-            plan_evaluate(queue, project, issue.clone(), &entry, TRIGGERED_PRIORITY).await?;
-        planned.push((issue.clone(), coalesced));
+        let key = ItemKey::new(project.clone(), repository, issue.clone());
+        let pair = plan_pair(queue, &key, Some(&entry), TRIGGERED_PRIORITY).await?;
+        planned.push((key, pair));
     }
     Ok(planned)
 }
 
 /// The `state-sync` subcommand's exit code for a refusal before the database: a bad argument,
-/// unusable settings or a repository no project names.
+/// unusable settings, a repository no project names, or a project that tracks no GitHub
+/// repository.
 pub const REFUSED: u8 = 2;
 
 /// The `state-sync` subcommand's exit code for a database failure.
@@ -643,9 +664,10 @@ pub const FAILED: u8 = 1;
 const OPEN_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Runs `state-sync` for `issues` of the repository `repo` (`owner/name`) on the plane of
-/// `config`: finds the project that names `repo`, opens the job queue on its database and plans
-/// each issue's `evaluate` job with [`plan_issues`], writing `planned evaluate:<project>:<n>
-/// <job id>` per issue to `stdout`. Gives 0 when done, [`REFUSED`] for a refusal before the
+/// `config`: finds the project that names `repo` and the repository whose issues it tracks, opens
+/// the job queue on its database and plans each issue's pair with [`plan_issues`], writing
+/// `planned reconcile:<project>:<repository>#<n> <job id>`, then `planned evaluate:<project>:<n>
+/// <job id>`, per issue to `stdout`. Gives 0 when done, [`REFUSED`] for a refusal before the
 /// database and [`FAILED`] for a database failure, each with one
 /// `mintswarm-server state-sync: ` line on `stderr`.
 pub async fn run_one_shot(
@@ -676,6 +698,14 @@ pub async fn run_one_shot(
             );
         }
     };
+    let Some(repository) = config
+        .projects
+        .iter()
+        .find(|record| record.id() == &project)
+        .and_then(crate::serve::tracked_repository)
+    else {
+        return fail(REFUSED, "the project tracks no GitHub repository");
+    };
     let database = match mintswarm_core::plane::database_config(&config.database) {
         Ok(database) => database,
         Err(error) => return fail(REFUSED, &error.to_string()),
@@ -685,17 +715,25 @@ pub async fn run_one_shot(
         Err(error) => return fail(FAILED, &error),
     };
     let issues: Vec<IssueNumber> = issues.iter().copied().map(IssueNumber).collect();
-    match plan_issues(&queue, &project, &issues).await {
+    match plan_issues(&queue, &project, &repository, &issues).await {
         Ok(planned) => {
-            for (issue, coalesced) in planned {
-                let line = format!(
-                    "planned evaluate:{}:{} {}",
-                    project.0,
-                    issue.0,
-                    coalesced.job().0
-                );
-                if writeln!(stdout, "{line}").is_err() {
-                    return fail(FAILED, "stdout cannot be written");
+            for (key, pair) in planned {
+                let mut lines = vec![format!(
+                    "planned {} {}",
+                    reconcile_key(&key),
+                    pair.reconcile.job().0
+                )];
+                if let Some(evaluate) = &pair.evaluate {
+                    lines.push(format!(
+                        "planned {} {}",
+                        evaluate_key(&project, key.issue()),
+                        evaluate.job().0
+                    ));
+                }
+                for line in lines {
+                    if writeln!(stdout, "{line}").is_err() {
+                        return fail(FAILED, "stdout cannot be written");
+                    }
                 }
             }
             0
