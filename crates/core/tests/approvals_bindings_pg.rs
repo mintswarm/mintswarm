@@ -146,6 +146,7 @@ fn world(analysis: &str) -> FakeTracker {
         state: "open".to_owned(),
         labels: vec!["mintswarm".to_owned()],
         issue_type: Some(IssueType::Implementation),
+        type_name: None,
         author: Login(fixture::APPROVER.to_owned()),
         author_is_bot: false,
         url: format!(

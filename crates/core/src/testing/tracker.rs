@@ -1248,6 +1248,7 @@ impl Issues for FakeTracker {
             state: "open".to_owned(),
             labels: item.labels.clone(),
             issue_type: item.issue_type,
+            type_name: None,
             author_is_bot: is_bot(&author.0, None),
             author,
             url: format!("fake://issues/{}", number.0),

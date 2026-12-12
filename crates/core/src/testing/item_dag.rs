@@ -7,6 +7,8 @@
 //!
 //! - [`item_reads_fields_and_edges`]
 //! - [`item_reads_a_stub`]
+//! - [`node_kinds_and_issue_type_read_back`]
+//! - [`stubs_and_demoted_rows_hold_no_issue_type`]
 //! - [`item_of_an_absent_key_is_none`]
 //! - [`open_blockers_counts_open_and_unknown_plus_unread`]
 //! - [`lock_free_reads_see_committed_state_only`]
@@ -30,9 +32,10 @@ use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
 use mintswarm_domain::item_dag::{
-    Blocker, Depth, Edge, EdgeKind, ItemKey, ItemProvenance, ItemRow, ItemState, RowWrite, Surface,
+    Blocker, Depth, Edge, EdgeKind, ItemKey, ItemProvenance, ItemRow, ItemState, NodeKind,
+    RowWrite, Surface,
 };
-use mintswarm_domain::tracker::{IssueType, Login};
+use mintswarm_domain::tracker::Login;
 
 use crate::item_dag::{
     Bookkeeping, ItemDag, ItemWrite, LockedItems, Mark, StoredItem, TrackedItems,
@@ -63,13 +66,15 @@ fn key_in(repository: &str, issue: u64) -> ItemKey {
     )
 }
 
-/// A full, trusted, admissible Implementation row of `key`, open, with two labels.
+/// A full, trusted, admissible Implementation row of `key`, of type `Task`, open, with two
+/// labels.
 pub fn full_row(key: ItemKey) -> ItemRow {
     ItemRow {
         key,
         depth: Depth::Full,
         state: ItemState::Open,
-        kind: Some(IssueType::Implementation),
+        issue_type: Some("Task".to_owned()),
+        kind: Some(NodeKind::Implementation),
         labels: vec!["a".to_owned(), "mintswarm".to_owned()],
         provenance: Some(ItemProvenance {
             author: Login("zmij".to_owned()),
@@ -89,6 +94,7 @@ fn stub(key: ItemKey, state: ItemState) -> ItemRow {
         key,
         depth: Depth::Stub,
         state,
+        issue_type: None,
         kind: None,
         labels: Vec::new(),
         provenance: None,
@@ -270,6 +276,82 @@ where
     assert_eq!(item.version, RowVersion::FIRST);
     assert_eq!(item.judged_with, None);
     assert_eq!(item.inadmissible_since, None);
+}
+
+/// Full rows of every node kind, and of none, read back with their issue type, field for field:
+/// a goal, an idea, an implementation, a `Triage` row with no kind and an untyped row.
+pub async fn node_kinds_and_issue_type_read_back<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    let typed = [
+        (Some("Goal"), Some(NodeKind::Goal)),
+        (Some("Idea"), Some(NodeKind::Idea)),
+        (Some("Task"), Some(NodeKind::Implementation)),
+        (Some("Triage"), None),
+        (None, None),
+    ];
+    let rows: Vec<ItemRow> = typed
+        .into_iter()
+        .zip(1..)
+        .map(|((issue_type, kind), issue)| ItemRow {
+            issue_type: issue_type.map(str::to_owned),
+            kind,
+            admissible: kind.is_some_and(|kind| kind.work().is_some()),
+            ..full_row(key(issue))
+        })
+        .collect();
+    seed(&dag, rows.iter().map(|row| insert(row.clone(), []))).await;
+    for row in &rows {
+        let item = read(&dag, &row.key).await.expect("the row is read");
+        assert_eq!(item.item.row, *row);
+    }
+}
+
+/// A stub the store creates holds no issue type, and a demoted row that an edge points at
+/// loses its issue type and kind.
+pub async fn stubs_and_demoted_rows_hold_no_issue_type<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    let goal = ItemRow {
+        issue_type: Some("Goal".to_owned()),
+        kind: Some(NodeKind::Goal),
+        admissible: false,
+        ..full_row(key(1))
+    };
+    seed(
+        &dag,
+        [
+            insert(goal, []),
+            insert(full_row(key(2)), [blocked_by(key(1)), blocked_by(key(3))]),
+        ],
+    )
+    .await;
+    let created = read(&dag, &key(3)).await.expect("the stub is read");
+    assert_eq!(created.item.row.depth, Depth::Stub);
+    assert_eq!(created.item.row.issue_type, None);
+    seed(
+        &dag,
+        [ItemWrite::new(
+            key(1),
+            RowWrite::Demote {
+                state: ItemState::Open,
+            },
+            Some(RowVersion::FIRST),
+        )],
+    )
+    .await;
+    let demoted = read(&dag, &key(1)).await.expect("the demoted row is read");
+    assert_eq!(demoted.item.row, stub(key(1), ItemState::Open));
+    assert_eq!(demoted.item.row.issue_type, None);
+    assert_eq!(demoted.item.row.kind, None);
 }
 
 /// A key with no row reads as `None`, by `item` and by `open_blockers`.

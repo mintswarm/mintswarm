@@ -388,10 +388,12 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                     stub_states.insert(parent_key.clone(), state);
                 }
                 let listed = u64::try_from(full.blockers.len()).unwrap_or(u64::MAX);
+                let (issue_type, kind) = item_dag::node_type(&settings.kinds, &full.issue);
                 let observed = Observed::Issue(ObservedIssue {
                     key: key.clone(),
                     state: issue_state(&full.issue),
-                    kind: full.issue.issue_type,
+                    issue_type,
+                    kind,
                     labels: full.issue.labels.clone(),
                     provenance,
                     trusted,
@@ -762,6 +764,7 @@ mod tests {
             key: ItemKey::new(ProjectId("p".to_owned()), "o/r", IssueNumber(1)),
             depth: Depth::Full,
             state: ItemState::Open,
+            issue_type: None,
             kind: None,
             labels: Vec::new(),
             provenance: None,

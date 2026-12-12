@@ -160,6 +160,10 @@ pub struct Issue {
     pub state: String,
     pub labels: Vec<String>,
     pub issue_type: Option<IssueType>,
+    /// The tracker's type name as read, whether `tracker.kinds` maps it or not; `None` when
+    /// the issue has no type.
+    #[serde(default)]
+    pub type_name: Option<String>,
     pub author: Login,
     /// Whether the author is a bot, as [`is_bot`] decides from the author's login and type.
     #[serde(default)]

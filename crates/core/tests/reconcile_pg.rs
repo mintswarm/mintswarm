@@ -28,7 +28,7 @@ use mintswarm_core::watch::{
     AdmissionSettings, ProjectAdmission, ProjectSenders, Senders, TRANSIENT_RETRY_MIN,
 };
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RevId};
-use mintswarm_domain::item_dag::{Depth, ItemKey, ItemState, ReplanCause, Surface};
+use mintswarm_domain::item_dag::{self, Depth, ItemKey, ItemState, NodeKind, ReplanCause, Surface};
 use mintswarm_domain::tracker::{
     Dependency, Direction, Issue, IssueType, Kinds, Link, LinkKind, Login,
 };
@@ -69,10 +69,10 @@ fn trust(r#match: TrustMatch) -> Trust {
     }
 }
 
-fn settings(r#match: TrustMatch) -> AdmissionSettings {
+fn settings(r#match: TrustMatch, kinds: Kinds) -> AdmissionSettings {
     AdmissionSettings {
         trust: trust(r#match),
-        kinds: Kinds::issue_types([]),
+        kinds,
         grace: Duration::from_secs(600),
         state: None,
         actions: ActionTable::default(),
@@ -80,8 +80,13 @@ fn settings(r#match: TrustMatch) -> AdmissionSettings {
     }
 }
 
-/// An open issue `number` in [`REPO`].
+/// An open issue `number` in [`REPO`], of GitHub type `Design`, `Plan` or `Task` by `kind`.
 fn issue(number: u64, labels: &[&str], kind: Option<IssueType>, author: &str) -> Issue {
+    let type_name = kind.map(|kind| match kind {
+        IssueType::Design => "Design",
+        IssueType::Plan => "Plan",
+        IssueType::Implementation => "Task",
+    });
     Issue {
         number: IssueNumber(number),
         title: format!("Issue {number}"),
@@ -89,12 +94,30 @@ fn issue(number: u64, labels: &[&str], kind: Option<IssueType>, author: &str) ->
         state: "open".to_owned(),
         labels: labels.iter().map(|label| (*label).to_owned()).collect(),
         issue_type: kind,
+        type_name: type_name.map(str::to_owned),
         author: login(author),
         author_is_bot: author.ends_with("[bot]"),
         url: format!("https://github.com/{REPO}/issues/{number}"),
         sub_issues: 0,
         blocked_by: 0,
     }
+}
+
+/// An open issue `number` by the maintainer, so trusted, with `labels` and GitHub type
+/// `type_name`, which maps to no work kind.
+fn typed(number: u64, labels: &[&str], type_name: Option<&str>) -> Issue {
+    Issue {
+        type_name: type_name.map(str::to_owned),
+        ..issue(number, labels, None, MAINTAINER)
+    }
+}
+
+/// Issue-types mode with no work kind mapped, and `Goal` and `Idea` as the goal's and the
+/// idea's types.
+fn goal_and_idea_types() -> Kinds {
+    Kinds::issue_types([])
+        .with_goal("Goal".to_owned())
+        .with_idea("Idea".to_owned())
 }
 
 /// A trusted, typed open issue by the maintainer.
@@ -148,6 +171,15 @@ impl Fixture {
     }
 
     async fn with_match(r#match: TrustMatch) -> Self {
+        Self::with(r#match, Kinds::issue_types([])).await
+    }
+
+    /// A fixture whose loaded settings read the kinds as `kinds`.
+    async fn with_kinds(kinds: Kinds) -> Self {
+        Self::with(TrustMatch::Any, kinds).await
+    }
+
+    async fn with(r#match: TrustMatch, kinds: Kinds) -> Self {
         let (db, _) = pg::migrated_database(migrations::embedded())
             .await
             .expect("the test database is migrated");
@@ -167,7 +199,7 @@ impl Fixture {
             .build()
             .expect("the pool settings are valid");
         let admission = ProjectAdmission::default();
-        admission.set(&project(), settings(r#match));
+        admission.set(&project(), settings(r#match, kinds));
         let routes = ProjectRoutes::new(&[record(PROJECT, &[(REPO, "main")], REPO)])
             .expect("no repository is shared");
         let senders =
@@ -375,7 +407,9 @@ async fn trusted_typed_open_issue_gets_a_full_admissible_row_and_one_replan() {
     let row = &stored.item.row;
     assert_eq!(row.depth, Depth::Full);
     assert_eq!(row.state, ItemState::Open);
-    assert_eq!(row.kind, Some(IssueType::Implementation));
+    assert_eq!(row.issue_type.as_deref(), Some("Task"));
+    assert_eq!(row.kind, Some(NodeKind::Implementation));
+    assert!(item_dag::is_work(row));
     assert!(row.labels.is_empty());
     let provenance = row.provenance.as_ref().expect("provenance");
     assert_eq!(provenance.author, login(MAINTAINER));
@@ -405,21 +439,108 @@ async fn untrusted_unadmitted_unpointed_issue_writes_nothing() {
 }
 
 #[tokio::test]
-async fn trusted_idea_and_untyped_issue_get_full_rows_not_admissible() {
-    let fx = Fixture::new().await;
-    // An Idea's type is not mapped under `tracker.kinds`, so it reads as no kind, as an untyped
-    // issue does; one is trusted by its label, the other by its author.
+async fn trusted_untyped_and_triage_issues_are_work_without_a_kind() {
+    let fx = Fixture::with_kinds(goal_and_idea_types()).await;
+    // An untyped issue trusted by its label, and a Triage issue trusted by its author: Triage
+    // maps to no kind, so both have none, and both are work.
     fx.tracker
         .add_issue(issue(1, &[TRUSTED_LABEL], None, "alice"));
-    fx.tracker.add_issue(issue(2, &[], None, MAINTAINER));
-    for number in [1, 2] {
+    fx.tracker.add_issue(typed(2, &[], Some("Triage")));
+    for (number, issue_type) in [(1, None), (2, Some("Triage"))] {
         fx.run(number).await.unwrap();
         let stored = fx.row(&key(number)).await.expect("a row");
-        assert_eq!(stored.item.row.depth, Depth::Full);
-        assert_eq!(stored.item.row.kind, None);
-        assert!(!stored.item.row.admissible);
+        let row = &stored.item.row;
+        assert_eq!(row.depth, Depth::Full);
+        assert_eq!(row.issue_type.as_deref(), issue_type);
+        assert_eq!(row.kind, None);
+        assert!(item_dag::is_work(row), "#{number}");
+        assert!(!row.admissible);
     }
     assert!(fx.replans().await.is_empty());
+}
+
+#[tokio::test]
+async fn trusted_goal_is_a_full_row_that_is_never_admitted() {
+    let fx = Fixture::with_kinds(goal_and_idea_types()).await;
+    fx.tracker.add_issue(typed(1, &[], Some("Goal")));
+    fx.run(1).await.unwrap();
+    let stored = fx.row(&key(1)).await.expect("a row");
+    let row = &stored.item.row;
+    assert_eq!(row.depth, Depth::Full);
+    assert_eq!(row.issue_type.as_deref(), Some("Goal"));
+    assert_eq!(row.kind, Some(NodeKind::Goal));
+    assert!(!row.admissible);
+    assert!(!row.admitted);
+    assert!(!item_dag::is_work(row));
+    assert!(fx.replans().await.is_empty());
+    assert_eq!(fx.count("work_items").await, 0);
+}
+
+#[tokio::test]
+async fn trusted_idea_with_an_idea_entry_stores_kind_idea() {
+    let fx = Fixture::with_kinds(goal_and_idea_types()).await;
+    fx.tracker.add_issue(typed(1, &[], Some("Idea")));
+    fx.run(1).await.unwrap();
+    let row = fx.row(&key(1)).await.expect("a row").item.row;
+    assert_eq!(row.issue_type.as_deref(), Some("Idea"));
+    assert_eq!(row.kind, Some(NodeKind::Idea));
+    assert!(!row.admissible);
+    assert!(!item_dag::is_work(&row));
+    assert!(fx.replans().await.is_empty());
+}
+
+#[tokio::test]
+async fn goal_type_without_a_goal_entry_has_no_kind() {
+    let fx = Fixture::new().await;
+    fx.tracker.add_issue(typed(1, &[], Some("Goal")));
+    fx.run(1).await.unwrap();
+    let row = fx.row(&key(1)).await.expect("a row").item.row;
+    assert_eq!(row.issue_type.as_deref(), Some("Goal"));
+    assert_eq!(row.kind, None);
+    assert!(item_dag::is_work(&row));
+    assert!(!row.admissible);
+}
+
+#[tokio::test]
+async fn labels_mode_stores_the_goal_key_or_null() {
+    let kinds = Kinds::labels([(IssueType::Implementation, "kind:task".to_owned())])
+        .with_goal("kind:goal".to_owned());
+    let fx = Fixture::with_kinds(kinds).await;
+    fx.tracker.add_issue(typed(1, &["kind:goal"], None));
+    fx.tracker.add_issue(typed(2, &["bug"], None));
+    fx.run(1).await.unwrap();
+    fx.run(2).await.unwrap();
+    let goal = fx.row(&key(1)).await.expect("a row").item.row;
+    assert_eq!(goal.issue_type.as_deref(), Some("goal"));
+    assert_eq!(goal.kind, Some(NodeKind::Goal));
+    assert!(!goal.admissible);
+    let unmapped = fx.row(&key(2)).await.expect("a row").item.row;
+    assert_eq!(unmapped.issue_type, None);
+    assert_eq!(unmapped.kind, None);
+}
+
+#[tokio::test]
+async fn admitted_task_retyped_goal_starts_de_admission() {
+    let fx = Fixture::with_kinds(goal_and_idea_types()).await;
+    fx.tracker.add_issue(trusted(1));
+    fx.run(1).await.unwrap();
+    fx.admit(&key(1)).await;
+    fx.clear_replans().await;
+
+    fx.tracker.add_issue(typed(1, &[], Some("Goal")));
+    fx.run(1).await.unwrap();
+    let stored = fx.row(&key(1)).await.unwrap();
+    assert_eq!(stored.item.row.kind, Some(NodeKind::Goal));
+    assert!(stored.item.row.admitted);
+    assert!(!stored.item.row.admissible);
+    assert!(stored.inadmissible_since.is_some());
+    assert_eq!(
+        fx.replans().await,
+        [(
+            "replan:p:o/r#1".to_owned(),
+            causes([ReplanCause::Inadmissible, ReplanCause::KindChanged])
+        )]
+    );
 }
 
 #[tokio::test]
@@ -435,14 +556,17 @@ async fn stub_upgraded_in_place_keeps_incoming_edges() {
     );
     fx.tracker.add_issue(untrusted(2));
     fx.run(1).await.unwrap();
-    assert_eq!(fx.row(&key(2)).await.unwrap().item.row.depth, Depth::Stub);
+    let before = fx.row(&key(2)).await.unwrap().item.row;
+    assert_eq!(before.depth, Depth::Stub);
+    assert_eq!(before.issue_type, None);
 
     fx.tracker
         .add_issue(issue(2, &[TRUSTED_LABEL], Some(IssueType::Plan), "alice"));
     fx.run(2).await.unwrap();
     let stub = fx.row(&key(2)).await.unwrap();
     assert_eq!(stub.item.row.depth, Depth::Full);
-    assert_eq!(stub.item.row.kind, Some(IssueType::Plan));
+    assert_eq!(stub.item.row.issue_type.as_deref(), Some("Plan"));
+    assert_eq!(stub.item.row.kind, Some(NodeKind::Plan));
     assert!(stub.item.row.admissible);
     assert_eq!(stub.item.blocking, BTreeSet::from([key(1)]));
     let blocked = fx.row(&key(1)).await.unwrap();

@@ -2147,6 +2147,12 @@ const RECONCILE_PULL_UP: &str =
 const RECONCILE_PULL_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261212105750_reconcile_pull_kind.down.sql");
 
+/// The migration that adds the raw issue type to the work-item DAG's rows.
+const ITEM_DAG_ISSUE_TYPE_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261212141759_item_dag_issue_type.up.sql");
+const ITEM_DAG_ISSUE_TYPE_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261212141759_item_dag_issue_type.down.sql");
+
 /// The version of an embedded file: the leading 14 digits of its file name.
 fn version_of_file(path: &str) -> &str {
     let file = path.rsplit('/').next().unwrap_or(path);
@@ -2244,6 +2250,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     assert!(!before.is_empty(), "the applier created the schema");
     run_migration(
         &admin,
+        ITEM_DAG_ISSUE_TYPE_DOWN,
+        "the DAG issue type's down migration",
+    )
+    .await;
+    run_migration(
+        &admin,
         RECONCILE_PULL_DOWN,
         "the pull request reconcile kind's down migration",
     )
@@ -2311,6 +2323,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
         &admin,
         RECONCILE_PULL_UP,
         "the pull request reconcile kind's up migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        ITEM_DAG_ISSUE_TYPE_UP,
+        "the DAG issue type's up migration",
     )
     .await;
     assert_eq!(catalog(&admin).await, before);

@@ -33,6 +33,7 @@ fn issue(number: u64) -> Issue {
         state: "open".into(),
         labels: vec!["mintswarm".into()],
         issue_type: Some(IssueType::Implementation),
+        type_name: None,
         author: Login("maintainer".into()),
         author_is_bot: false,
         url: format!("https://github.com/acme/widgets/issues/{number}"),

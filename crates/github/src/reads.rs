@@ -836,6 +836,7 @@ impl GitHubReads {
             state: str_at(body, "state", endpoint)?,
             labels,
             issue_type,
+            type_name: type_name.map(str::to_owned),
             author: login_at(body, "user", endpoint)?,
             author_is_bot: body.get("user").is_some_and(user_is_bot),
             url: str_at(body, "html_url", endpoint)?,

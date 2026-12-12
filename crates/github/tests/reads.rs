@@ -553,6 +553,7 @@ async fn read_issue_maps_type_and_comments_since_cursor() {
     assert_eq!(read.issue.state, "open");
     assert_eq!(read.issue.labels, ["mintswarm", "component:domain"]);
     assert_eq!(read.issue.issue_type, Some(IssueType::Implementation));
+    assert_eq!(read.issue.type_name.as_deref(), Some("Task"));
     assert_eq!(read.issue.author, Login("maintainer".into()));
     assert!(!read.issue.author_is_bot);
     assert_eq!(read.issue.url, "https://github.com/acme/widgets/issues/180");
@@ -673,6 +674,7 @@ async fn labels_mode_takes_the_kind_from_the_first_matching_label() {
         .await
         .unwrap();
     assert_eq!(read.issue.issue_type, Some(IssueType::Plan));
+    assert_eq!(read.issue.type_name, None, "the type is null");
     // In issue-types mode an issue without a type has no kind, whatever its labels.
     let read = client(&responder)
         .read_issue(&token(), ISSUE, None)
