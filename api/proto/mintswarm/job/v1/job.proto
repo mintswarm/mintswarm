@@ -345,6 +345,9 @@ enum JobKind {
   // The plane step that pins a work item's commits and reads its definitions
   // and settings at them; a work item's entry job, ahead of `prepare`.
   JOB_KIND_PIN = 38;
+  // A per-PR service job, which has no work item: brings one pull request's
+  // row in line with GitHub (#1646).
+  JOB_KIND_RECONCILE_PULL = 39;
 }
 
 // The kind of an interaction job: a job that waits for a person, completed by
