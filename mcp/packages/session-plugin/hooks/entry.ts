@@ -1,6 +1,7 @@
 // The session's store entry and what one listener line does to it, as pure functions: each line
 // gives one new entry, written in one store write, and the toasts to show.
 import type {
+  AttentionItem,
   Entry,
   GetServerInfoResponseJson,
   MarkJson,
@@ -59,6 +60,21 @@ function readPending(value: unknown): PendingLine[] {
   return lines;
 }
 
+function readAttention(value: unknown): AttentionItem[] {
+  const items: AttentionItem[] = [];
+  for (const item of value as unknown[]) {
+    if (
+      isRecord(item) &&
+      typeof item["url"] === "string" &&
+      typeof item["why"] === "string" &&
+      typeof item["at"] === "number"
+    ) {
+      items.push({ url: item["url"], why: item["why"], at: item["at"] });
+    }
+  }
+  return items;
+}
+
 /** The entry a store value holds; anything unreadable in it is left out, never thrown. */
 export function readEntry(value: unknown, now: number): Entry | undefined {
   if (!isRecord(value)) {
@@ -77,8 +93,30 @@ export function readEntry(value: unknown, now: number): Entry | undefined {
     pending: readPending(value["pending"]),
     recent: recent.slice(-RECENT_MAX),
     ...(typeof value["lastError"] === "string" ? { lastError: value["lastError"] } : {}),
+    ...(Array.isArray(value["attention"]) ? { attention: readAttention(value["attention"]) } : {}),
     touched_at: typeof value["touched_at"] === "number" ? value["touched_at"] : now,
   };
+}
+
+/**
+ * `entry` with `item` on its attention list: a URL already listed is replaced in place, any
+ * other is added last.
+ */
+export function markItem(entry: Entry, item: AttentionItem, now: number): Entry {
+  const list = entry.attention ?? [];
+  const at = list.findIndex((listed) => listed.url === item.url);
+  const attention =
+    at === -1 ? [...list, item] : list.map((listed, index) => (index === at ? item : listed));
+  return { ...entry, attention, touched_at: now };
+}
+
+/** `entry` without the item `url` keys; a URL not listed changes nothing but the time. */
+export function unmarkItem(entry: Entry, url: string, now: number): Entry {
+  const list = entry.attention ?? [];
+  if (!list.some((listed) => listed.url === url)) {
+    return { ...entry, touched_at: now };
+  }
+  return { ...entry, attention: list.filter((listed) => listed.url !== url), touched_at: now };
 }
 
 /** The `plane` record a store value holds. */

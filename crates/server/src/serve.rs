@@ -31,7 +31,9 @@
 //! opens, builds the project's evaluators, plans its start sweep and runs its `evaluate`,
 //! `sweep` and `sweep_commit` jobs. The host hands every delivery it stores for a project to
 //! the [`DeliveryRelay`], off the ingest path, and a delivery reported lost marks every loaded
-//! project for a sweep. Approvals stay off.
+//! project for a sweep. Approvals and the keeper run there too: the evaluators judge approval
+//! commands, and evaluate and merge each factory pull request against its project's work
+//! branch, from the comments created at or after `approvals.since`.
 //!
 //! When the settings hold `development_runner`, [`run`] also serves the relaxed development
 //! `RunnerService` of [`mintswarm_core::runner_service`] for its project, on its own listener,
@@ -97,6 +99,7 @@ use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::tracker::Login;
+use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::status_page::StatusPageClient;
 use mintswarm_github::{
     ClientError, Clock, ConfigError, JwtError, KeyStoreEnv, KeyStoreError, RetryPolicy,
@@ -112,7 +115,8 @@ use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use crate::state_sync::{
-    DeliveryRelay, GitHubBuilder, LoadSetup, RELAY_CAPACITY, RelayDrain, Tables, load_projects,
+    DeliveryRelay, GitHubBuilder, LoadSetup, RELAY_CAPACITY, RelayDrain, Tables, Tracked,
+    load_projects,
 };
 use crate::webhooks::{
     self, App, Deliveries, Delivery, DeliveryLog, Limits, Receiver, SecretSource, Writer,
@@ -1121,6 +1125,18 @@ pub(crate) fn tracked_repository(project: &ProjectRecord) -> Option<String> {
         .map(|tracker| tracker.locator.clone())
 }
 
+/// The branch `project`'s factory pull requests in `repository` merge into: the work branch of
+/// its code repository `repository`, or of its first code repository when none is that one;
+/// `None` for a project with no code repository.
+pub(crate) fn work_branch(project: &ProjectRecord, repository: &str) -> Option<BranchName> {
+    let repositories = project.repositories();
+    repositories
+        .iter()
+        .find(|code| code.repository.eq_ignore_ascii_case(repository))
+        .or_else(|| repositories.first())
+        .map(|code| code.setup.work_branch.clone())
+}
+
 /// What the plane executor's `reconcile` handler needs beside the job queue: each project's
 /// loaded admission settings and senders, each project's tracked repository, and its tracker
 /// reads.
@@ -1167,8 +1183,10 @@ pub struct StateSyncSetup {
     pub loaded: mpsc::UnboundedReceiver<ProjectId>,
     /// Each project's loaded admission settings.
     pub admission: ProjectAdmission,
-    /// The repository whose issues each project tracks, `owner/name`.
-    pub repositories: HashMap<ProjectId, String>,
+    /// The repository each project tracks and its work branch.
+    pub repositories: HashMap<ProjectId, Tracked>,
+    /// `approvals.since` of the plane's settings.
+    pub commands_since: Option<String>,
     /// The keeper; `None` when `serve` serves no project with a code repository and could not
     /// load it, and then no project loads.
     pub keeper: Option<Keeper>,
@@ -1351,6 +1369,7 @@ fn start_state_sync(
             queue: queue.clone(),
             admission: setup.admission,
             repositories: setup.repositories,
+            commands_since: setup.commands_since,
             tables: setup.tables,
             relay: setup.relay,
             sink: Arc::new(|line: &str| eprintln!("{line}")),
@@ -1557,13 +1576,29 @@ async fn serve_plane(
             tracked_repository(project).map(|repository| (project.id().clone(), repository))
         })
         .collect();
+    let tracked = config
+        .projects
+        .iter()
+        .filter_map(|project| {
+            let repository = repositories.get(project.id())?.clone();
+            let work_branch = work_branch(project, &repository)?;
+            Some((
+                project.id().clone(),
+                Tracked {
+                    repository,
+                    work_branch,
+                },
+            ))
+        })
+        .collect();
     let state_sync = StateSyncSetup {
         tables,
         relay: relay.clone(),
         drain,
         loaded: loaded_ids,
         admission: admission.clone(),
-        repositories: repositories.clone(),
+        repositories: tracked,
+        commands_since: config.approvals.since.clone(),
         keeper: keeper.clone(),
         self_logins,
         api_base: config.github.api.clone(),
@@ -2478,6 +2513,7 @@ mod tests {
             loaded: tokio::sync::mpsc::unbounded_channel().1,
             admission: mintswarm_core::watch::ProjectAdmission::default(),
             repositories: std::collections::HashMap::new(),
+            commands_since: None,
             keeper: None,
             self_logins: Vec::new(),
             api_base: "https://api.invalid".to_owned(),

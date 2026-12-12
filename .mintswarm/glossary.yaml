@@ -445,8 +445,8 @@ terms:
     aliases: ["reconcile sweep"]
     definition: >-
       A reconciliation pass that re-reads the tracker's trusted issues updated since a stored
-      checkpoint, and the issues the work-item DAG holds as active, so that changes whose
-      deliveries were missed still apply.
+      checkpoint, the open factory pull requests, and the issues the work-item DAG holds as
+      active, so that changes whose deliveries were missed still apply.
     kind: "project"
     see: ["work-item DAG"]
     refs: ["crates/core/src/state_sync/sweep.rs"]
@@ -926,8 +926,9 @@ terms:
     definition: >-
       The MCP server of a session that stands in for the control plane, in dogfooding or for an
       early adopter, shipped in the session plugin. It starts, stops and restarts the session's
-      runner daemon and stops it when it exits, serves the project's facts, and offers the job
-      tools service to the session with no job bound.
+      runner daemon, stops it when it exits and starts it again when it restarts in a session
+      whose daemon it had started, serves the project's facts, and offers the job tools service
+      to the session with no job bound.
     kind: "project"
     see: ["dogfooding", "early adopter", "runner", "session plugin", "job tools service"]
     not: ["job MCP"]
@@ -1462,3 +1463,56 @@ terms:
     see: ["work-item DAG", "goal", "Idea", "admission"]
     refs: ["docs/architecture/item-dag.md"]
     symbols: ["NodeKind", "is_work"]
+
+  - term: "transcoding"
+    definition: >-
+      Serving an RPC as HTTP JSON by translating requests and responses in process, routed by
+      the method's google.api.http annotation.
+    kind: "domain"
+    refs: ["docs/architecture/repository-layout.md#rules"]
+
+  - term: "merge-ready record"
+    definition: >-
+      The keeper's comment on a factory pull request, posted just before its squash merge, that
+      names the head it merges, the approving reviews and the checks the merge guard judged.
+    kind: "project"
+    see: ["keeper", "merge refusal"]
+    not: ["approval record"]
+    refs: ["crates/core/src/keeper/merge.rs", "docs/architecture/approvals.md"]
+    symbols: ["merge_ready"]
+
+  - term: "merge refusal"
+    definition: >-
+      The keeper's comment on an open factory pull request that a person approved but that is
+      not ready to merge. It names the head and each reason, and is posted once per head and
+      reason set.
+    kind: "project"
+    see: ["merge-ready record", "keeper"]
+    refs: ["crates/core/src/keeper/merge.rs"]
+    symbols: ["merge_refused"]
+
+  - term: "tracker fields"
+    definition: >-
+      The values a full row of the work-item DAG keeps as the tracker shows them (title, short
+      title, msw-state, assignees, and the update and close times), with the plane's stamps of
+      when msw-state last changed and since when a person has been assigned.
+    kind: "project"
+    see: ["work-item DAG", "msw-state", "short title"]
+    refs: ["docs/architecture/item-dag.md"]
+
+  - term: "session attention list"
+    definition: >-
+      The items a session has marked for the maintainer's approval or attention, each with its
+      URL and a one-line reason, kept in the session plugin's store and shown in its pane and
+      status line.
+    kind: "project"
+    see: ["session plugin"]
+    not: ["interaction job"]
+    refs: ["docs/architecture/session-plugin.md#attention-list"]
+
+  - term: "pane"
+    aliases: ["panel"]
+    definition: >-
+      A framed region of a Claude Code session's screen that a plugin opens and draws.
+    kind: "domain"
+    see: ["session plugin"]

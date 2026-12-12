@@ -46,7 +46,7 @@
 # empty, and the case-keeping fallback and sanitising rule); and the README's
 # msw-state section against tracker.state.options, whose checks run the shared
 # tracker-state.json cases as the Rust loader does; push.sh,
-# assign-approvers.py, common.sh and watch-plan-approvals.py run from a copy of
+# assign-approvers.py and common.sh run from a copy of
 # this directory whose project setup names acme/widgets and the work branch
 # develop; and a grep that no tool, gate or product source names master or
 # main as the factory's branch (skip without a git repository or crates/, as in
@@ -74,17 +74,6 @@
 # listening line appears, and a run in which the listener was gone first is
 # repeated, at most 3 attempts.
 #
-# The facts watch-plan-approvals.py records go through the seam
-# (../README.md, "Running a ported tool"): MSW_RUST_BIN is a fake runner that
-# logs each call as a JSON line, its argv and whether MSW_TOKEN was set, and can
-# be made to fail its Nth call, and MINTSWARM_JOURNAL a sandbox directory. With
-# MSW_IMPL=rust and MSW_RUST_BIN the path of a mintswarm-runner binary, the
-# fact cases also pass fact request, fact decision and plain fact append to that
-# binary, after seeding the journal with real stage_run_started and
-# confidence_scored lines, and read each journal line's eventName and attribute
-# keys; root and append --issue, which read the tracker, stay faked. The other
-# cases run as without MSW_IMPL.
-#
 # msw-state.py short-title read and set, through reclassify.py, read the
 # analysis frontmatter through mintswarm-runner tool frontmatter show. They get
 # MSW_RUST_BIN, when it names an executable file, per call as the frontmatter
@@ -107,14 +96,7 @@ frontmatter_runner=""   # the mintswarm-runner msw-state.py reads frontmatter wi
 if [ -n "${MSW_RUST_BIN:-}" ] && [ -f "$MSW_RUST_BIN" ] && [ -x "$MSW_RUST_BIN" ]; then
   frontmatter_runner="$(cd "$(dirname "$MSW_RUST_BIN")" && pwd)/$(basename "$MSW_RUST_BIN")"
 fi
-case "${MSW_IMPL:-}" in
-  "") real_runner="" ;;
-  rust)
-    [ -x "${MSW_RUST_BIN:-}" ] || { echo "selftest: MSW_IMPL=rust needs MSW_RUST_BIN, a mintswarm-runner binary" >&2; exit 2; }
-    real_runner="$(cd "$(dirname "$MSW_RUST_BIN")" && pwd)/$(basename "$MSW_RUST_BIN")" ;;
-  *) echo "selftest: MSW_IMPL must be unset, empty or rust" >&2; exit 2 ;;
-esac
-unset MSW_RUST_BIN MINTSWARM_JOURNAL MSW_FAKE_FACT_FAIL MSW_FAKE_FACT_REAL
+unset MSW_RUST_BIN MINTSWARM_JOURNAL
 sandbox="$(mktemp -d "${TMPDIR:-/tmp}/msw-selftest.XXXXXX")"
 sandbox="$(cd "$sandbox" && pwd -P)"
 bg_groups=""   # process groups started in the background, killed on exit if still there
@@ -3231,55 +3213,6 @@ check "reclassify.py runs no subcommand: split exits 2" \
   exits_2 rc split 21 --analysis "$sandbox/split.md" --analysis-artefact 1 --base "$real_base"
 check "reclassify.py runs no subcommand: check-parent exits 2" exits_2 rc check-parent 31 --base "$real_base"
 
-# --- the fact seam ------------------------------------------------------------
-
-# Every fact call of the watcher goes to this fake runner, which logs it to $fact_log. In
-# MSW_IMPL=rust, a call made with MSW_FAKE_FACT_REAL set and needing no tracker read goes on to it.
-fact_log="$sandbox/fact-calls.jsonl"
-fact_journal="$sandbox/fact-journal"
-mkdir -p "$fact_journal"
-cat > "$sandbox/fake-runner" <<'FAKE'
-#!/usr/bin/env bash
-log="${MSW_FAKE_FACT_LOG:?}"
-n=1
-if [ -f "$log" ]; then n=$(( $(wc -l < "$log") + 1 )); fi
-python3 -I -c 'import json, os, sys; print(json.dumps({"argv": sys.argv[1:], "token": bool(os.environ.get("MSW_TOKEN"))}))' "$@" >> "$log"
-if [ "${MSW_FAKE_FACT_FAIL:-0}" = "$n" ]; then echo "fake runner: call $n fails" >&2; exit 2; fi
-if [ -n "${MSW_FAKE_FACT_REAL:-}" ]; then
-  case "$3" in
-    request|decision) exec "$MSW_FAKE_FACT_REAL" "$@" ;;
-    append) case " $* " in *" --repo "*) ;; *) exec "$MSW_FAKE_FACT_REAL" "$@" ;; esac ;;
-  esac
-fi
-echo "fake-$n"
-FAKE
-chmod +x "$sandbox/fake-runner"
-export MSW_RUST_BIN="$sandbox/fake-runner" MSW_FAKE_FACT_LOG="$fact_log" MINTSWARM_JOURNAL="$fact_journal"
-fact_calls() { if [ -f "$fact_log" ]; then wc -l < "$fact_log" | tr -d ' '; else echo 0; fi; }
-fact_since() { if [ -f "$fact_log" ]; then tail -n "+$(( $1 + 1 ))" "$fact_log"; fi; }  # fact_since N: the calls after the Nth
-# journal_keys: each journal line as [eventName or span name, attribute keys...], one JSON array a line
-journal_keys() {
-  cat "$fact_journal"/*.jsonl 2>/dev/null | jq -c '(.resourceLogs[]?.scopeLogs[].logRecords[] | [.eventName] + [.attributes[].key]),
-    (.resourceSpans[]?.scopeSpans[].spans[] | [.name] + [.attributes[].key])'
-}
-# real_fact ARGS...: the real binary's `tool fact` with ARGS on the sandbox journal (MSW_IMPL=rust only)
-real_fact() { "$real_runner" tool fact "$@" >/dev/null; }
-# seed_started ISSUE RUN STAGE TIME_NS and seed_confidence ISSUE JUDGE TIME_NS: real lines for issue ISSUE
-fact_item() { jq -nc --argjson n "$1" '{"mintswarm.item.tracker": "github.com", "mintswarm.item.repository": "mintswarm/mintswarm",
-  "mintswarm.item.number": $n, "mintswarm.item.kind": "plan", "mintswarm.item.components": ["agents"]}'; }
-seed_started() {
-  real_fact append --json "$(jq -nc --argjson item "$(fact_item "$1")" --arg run "$2" --arg stage "$3" --argjson t "$4" \
-    '{kind: "stage_run_started", item: $item, time: $t, concerns: {span: "stage_run", local: [$run]},
-      attributes: {"mintswarm.provenance": "live", "mintswarm.provenance.source": "session", "mintswarm.stage": $stage,
-        "mintswarm.harness": "claude", "mintswarm.round": 1, "mintswarm.run.id": $run, "mintswarm.trigger": "pipeline"}}')"
-}
-seed_confidence() {
-  real_fact append --json "$(jq -nc --argjson item "$(fact_item "$1")" --arg judge "$2" --argjson t "$3" \
-    '{kind: "confidence_scored", item: $item, time: $t, concerns: {span: "stage_run", local: ["agent-judge"]},
-      attributes: {"mintswarm.provenance": "live", "mintswarm.provenance.source": "session", "mintswarm.judge": $judge,
-        "mintswarm.confidence.value": 0.82, "mintswarm.confidence.band": "likely-safe", "mintswarm.confidence.threshold": 0.75}}')"
-}
-
 # --- msw-state.py ------------------------------------------------------------
 
 MS="$here/msw-state.py"
@@ -3794,504 +3727,11 @@ refuses "and an added issue status table" python3 -I "$sandbox/mscheck.py" "$san
 sed 's/`tracker\.state\.options`/`tracker.state`/g' "$here/README.md" > "$sandbox/README-bad.md"
 refuses "and the pointer at tracker.state.options removed" python3 -I "$sandbox/mscheck.py" "$sandbox/README-bad.md" "$MS" "$real_base"
 
-# --- watch-plan-approvals.py -------------------------------------------------
-
-W="$here/watch-plan-approvals.py"
-check "watch-plan-approvals.py compiles" \
-  python3 -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' \
-  "$W" "$sandbox/watch-plan-approvals.pyc"
-wpa() { python3 -I "$W" "$@"; }
-wpa_lines() {  # wpa_lines ARGS...: the watcher's stdout, or (failed) and its output
-  local out
-  out="$(wpa "$@" 2>"$sandbox/wpa.err")" || out="(failed) $out $(cat "$sandbox/wpa.err")"
-  printf '%s' "$out"
-}
-wpa_sha="$(printf '%064d' 0 | tr 0 a)"
-wpa_url() { printf 'https://github.com/mintswarm/mintswarm/issues/%s#issuecomment-%s' "$1" "$2"; }
-wpa_day=2026-11-24  # the day of every comment and event: before the bee's cut-over, 2026-12-01
-wpa_comment() {  # wpa_comment ISSUE ID LOGIN MINUTE BODY [UPDATED_MINUTE] [TYPE]: one comment on $wpa_day, as JSON
-  jq -nc --argjson id "$2" --arg login "$3" --arg body "$5" --arg url "$(wpa_url "$1" "$2")" \
-    --arg created "${wpa_day}T10:$4:00Z" --arg updated "${wpa_day}T10:${6:-$4}:00Z" --arg type "${7:-User}" \
-    '{id: $id, user: {login: $login, type: $type}, body: $body, html_url: $url,
-      created_at: $created, updated_at: $updated}'
-}
-wpa_package() {  # wpa_package ISSUE ID MINUTE: a marked approval package by the bot
-  wpa_comment "$1" "$2" "mintswarm-dev-bee[bot]" "$3" "$(printf '<!-- mintswarm: plan approval package -->\nPlan sha256: %s\nPlease approve.' "$wpa_sha")" "$3" Bot
-}
-wpa_field() {  # wpa_field VALUE: the msw-state issue field holding VALUE
-  jq -nc --arg v "$1" '[{issue_field_id: 50325307, issue_field_name: "msw-state", value: $v, single_select_option: {name: $v}}]'
-}
-wpa_author='{"login": "zmij", "type": "User"}'  # the issue's author, so its owner and only trusted approver
-wpa_seed() {  # wpa_seed ISSUE VALUE COMMENT_JSON...: a field-mode issue by $wpa_author with VALUE and these comments
-  local n="$1" value="$2"; shift 2
-  seed "$n" "$(jq -nc --argjson f "$(wpa_field "$value")" --argjson c "$(printf '%s\n' "$@" | jq -sc .)" \
-    --argjson u "$wpa_author" '{user: $u, fields: $f, comments: $c}')"
-}
-wpa_labeled() {  # wpa_labeled ID LOGIN MINUTE [TYPE]: a labeled event for msw-state:plan approved on $wpa_day
-  jq -nc --argjson id "$1" --arg login "$2" --arg t "${wpa_day}T10:$3:00Z" --arg type "${4:-User}" \
-    '{id: $id, event: "labeled", label: {name: "msw-state:plan approved"}, actor: {login: $login, type: $type}, created_at: $t}'
-}
-wpa_seed_labels() {  # wpa_seed_labels ISSUE EVENTS_JSON COMMENT_JSON...: a labels-mode issue by $wpa_author set to plan approved
-  local n="$1" events="$2"; shift 2
-  seed "$n" "$(jq -nc --argjson e "$events" --argjson c "$(printf '%s\n' "$@" | jq -sc .)" \
-    --argjson u "$wpa_author" '{user: $u, labels: ["bug", "msw-state:plan approved"], events: $e, comments: $c}')"
-}
-wpa_labels_base="$(commit_config "tracker: {state: {source: labels, label: \"msw-state:{option}\", status: issue_status, options: $state_options}}")"
-wpa_argv_before="$(wc -l < "$argv_log" | tr -d ' ')"
-p81="package $(wpa_url 81 10) sha256 $wpa_sha"
-
-check "no issue exits 2" exits_2 wpa --base "$real_base"
-check "issue 0 exits 2" exits_2 wpa 0 --base "$real_base"
-
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')"
-check "a trusted /approve-plan after the package gives approve" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-approve #81 comment 11 by zmij $p81"
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 ZMIJ 05 "$(printf '/approve-plan \r\nlooks good')")"
-check "with a note, CRLF and the login in another case" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-approve #81 comment 11 by ZMIJ $p81"
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 mallory 05 '/approve-plan')"
-check "an untrusted login is refused" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-refuse #81 comment 11 by mallory: mallory is not a trusted approver"
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 'helper[bot]' 05 '/approve-plan' 05 Bot)"
-check "a [bot] login is refused" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-refuse #81 comment 11 by helper[bot]: helper[bot] is a bot"
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan' 05 Bot)"
-check "an account of type Bot is refused" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-refuse #81 comment 11 by zmij: zmij is a bot"
-wpa_seed 81 implementing "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')"
-check "an issue not awaiting approval is refused" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-refuse #81 comment 11 by zmij: #81 is not awaiting plan approval (msw-state implementing)"
-wpa_seed 81 "awaiting approval" "$(wpa_comment 81 10 'mintswarm-dev-bee[bot]' 00 'An unmarked package' 00 Bot)" \
-  "$(wpa_comment 81 11 zmij 05 '/approve-plan')"
-check "an issue with no marked package is refused" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-refuse #81 comment 11 by zmij: #81 has no current approval package"
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 9 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')" "$(wpa_package 81 12 10)"
-check "a command before the latest package is refused" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-refuse #81 comment 11 by zmij: it predates the current approval package"
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan' 07)"
-check "an edited command is refused" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-refuse #81 comment 11 by zmij: it was edited after it was posted"
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')" \
-  "$(wpa_comment 81 12 zmij 06 '/approve-plan')"
-check "a second valid command is already approved" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-react #81 comment 12
-approve #81 comment 11 by zmij $p81
-refuse #81 comment 12 by zmij: the plan is already approved"
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')" \
-  "$(wpa_comment 81 13 'mintswarm-dev-keeper[bot]' 06 "$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: approve-plan 11 -->')" 06 Bot)" \
-  "$(wpa_comment 81 14 zmij 07 '/approve-plan')"
-check "an answered command gives no line, and still makes a later one already approved" \
-  eq "$(wpa_lines 81 --base "$real_base")" "react #81 comment 14
-refuse #81 comment 14 by zmij: the plan is already approved"
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')" \
-  "$(wpa_comment 81 13 'mintswarm-dev-keeper[bot]' 06 "$(printf '<!-- mintswarm: approve-plan 11 -->\n#81 is not awaiting plan approval (msw-state planning)')" 06 Bot)" \
-  "$(wpa_comment 81 14 zmij 07 '/approve-plan')"
-check "a command answered with a refusal is not judged again, and a later valid one gives approve" \
-  eq "$(wpa_lines 81 --base "$real_base")" "react #81 comment 14
-approve #81 comment 14 by zmij $p81"
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 9 00)" "$(wpa_comment 81 11 zmij 01 '/approve-plan')" \
-  "$(wpa_comment 81 12 'mintswarm-dev-keeper[bot]' 02 "$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: approve-plan 11 -->')" 02 Bot)" \
-  "$(wpa_package 81 10 03)" "$(wpa_comment 81 14 zmij 05 '/approve-plan')"
-check "an approval of an earlier package does not make a command on the current one already approved" \
-  eq "$(wpa_lines 81 --base "$real_base")" "react #81 comment 14
-approve #81 comment 14 by zmij $p81"
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 mallory 05 '/approve-plan')" \
-  "$(wpa_comment 81 12 mallory 06 '<!-- mintswarm: approve-plan 11 -->')" \
-  "$(wpa_comment 81 13 'mintswarm-dev-bee[bot]' 07 '/approve-plan' 07 Bot)"
-check "an answer marker from anyone but the bot does not answer, and the bot's own command is skipped" \
-  eq "$(wpa_lines 81 --base "$real_base")" "react #81 comment 11
-refuse #81 comment 11 by mallory: mallory is not a trusted approver"
-check "the owner is read from the issue through bot-gh.sh" gh_argv_seen '["api","repos/{owner}/{repo}/issues/81"]'
-# The record tool approval-record prints, answering comment 71 with the answer marker the plane writes.
-approval_record="$here/../../../crates/rules/tests/fixtures/approval-record/record.md"
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 71 zmij 05 '/approve-plan')" \
-  "$(wpa_comment 81 72 'mintswarm-dev-keeper[bot]' 06 "$(cat "$approval_record")" 06 Bot)" \
-  "$(wpa_comment 81 73 zmij 07 '/approve-plan')"
-check "a command the tool's record answers gives no line, and makes a later one already approved" \
-  eq "$(wpa_lines 81 --base "$real_base")" "react #81 comment 73
-refuse #81 comment 73 by zmij: the plan is already approved"
-wpa_seed 81 "plan approved" "$(wpa_package 81 10 00)" "$(wpa_comment 81 71 zmij 05 '/approve-plan')" \
-  "$(wpa_comment 81 72 'mintswarm-dev-keeper[bot]' 06 "$(cat "$approval_record")" 06 Bot)"
-check "the tool's record lets plan approved stand: no set-back and no hand-set line" \
-  eq "$(wpa_lines 81 --base "$real_base")" ""
-wpa_bee_approved="$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: approve-plan 11 -->')"
-wpa_seed 81 implementing "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')" \
-  "$(wpa_comment 81 12 'mintswarm-dev-bee[bot]' 06 "$wpa_bee_approved" 06 Bot)"
-check "an approval command the bee answered before the cut-over gives no line" eq "$(wpa_lines 81 --base "$real_base")" ""
-wpa_seed 81 implementing "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/help')" \
-  "$(wpa_comment 81 12 'mintswarm-dev-bee[bot]' 06 "$(printf '<!-- mintswarm: command-reply 11 -->\nCommands')" 06 Bot)"
-check "a /help the bee answered before the cut-over gives no line" eq "$(wpa_lines 81 --base "$real_base")" ""
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')" \
-  "$(wpa_comment 81 12 'helper[bot]' 06 "$wpa_bee_approved" 06 Bot)"
-check "an answer marker by another bot before the cut-over does not answer the command" \
-  eq "$(wpa_lines 81 --base "$real_base")" "react #81 comment 11
-approve #81 comment 11 by zmij $p81"
-wpa_day=2026-12-02
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')" \
-  "$(wpa_comment 81 12 'mintswarm-dev-bee[bot]' 06 "$wpa_bee_approved" 06 Bot)"
-check "an answer marker by the bee after the cut-over does not answer the command" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-approve #81 comment 11 by zmij $p81"
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/help')" \
-  "$(wpa_comment 81 12 'mintswarm-dev-bee[bot]' 06 "$(printf '<!-- mintswarm: command-reply 11 -->\nCommands')" 06 Bot)"
-check "a command-reply marker by the bee after the cut-over does not answer the command" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-help #81 comment 11 by zmij commands plan"
-wpa_day=2026-11-24
-wpa_seed 81 "awaiting approval" \
-  "$(wpa_comment 81 10 'mintswarm-dev-keeper[bot]' 00 "$(printf '<!-- mintswarm: plan approval package -->\nPlan sha256: %s\nPlease approve.' "$wpa_sha")" 00 Bot)" \
-  "$(wpa_comment 81 11 zmij 05 '/approve-plan')"
-check "a package by the keeper is not a package" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-refuse #81 comment 11 by zmij: #81 has no current approval package"
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 'mintswarm-dev-keeper[bot]' 05 '/approve-plan' 05 Bot)"
-check "a command in a comment by the keeper is skipped" eq "$(wpa_lines 81 --base "$real_base")" ""
-check "a missing keeper config fails with exit 1" \
-  eq "$(env MSW_KEEPER_CONFIG="$sandbox/no-keeper.json" python3 -I "$W" 81 --base "$real_base" >/dev/null 2>&1; echo "rc=$?")" "rc=1"
-jq '.slug = "acme keeper"' "$keeper_cfg" > "$sandbox/wpa-bad-keeper.json"
-check "a keeper config with no usable slug fails with exit 1" \
-  eq "$(env MSW_KEEPER_CONFIG="$sandbox/wpa-bad-keeper.json" python3 -I "$W" 81 --base "$real_base" >/dev/null 2>&1; echo "rc=$?")" "rc=1"
-
-# Commands: the command-line rule, react, help and hint lines, and --commands.
-wpa_decomposition() {  # wpa_decomposition ISSUE ID MINUTE: a marked decomposition approval package by the bot
-  wpa_comment "$1" "$2" "mintswarm-dev-bee[bot]" "$3" "$(printf '<!-- mintswarm: decomposition approval package -->\npackage: none\nPlease approve.')" "$3" Bot
-}
-wpa_design() {  # wpa_design ISSUE ID MINUTE: a marked design approval package by the bot
-  wpa_comment "$1" "$2" "mintswarm-dev-bee[bot]" "$3" "$(printf '<!-- mintswarm: design approval package -->\nPlease approve.')" "$3" Bot
-}
-wpa_one() {  # wpa_one VALUE BODY [LOGIN] [TYPE]: issue 81 with a plan package and one comment 11 holding BODY
-  wpa_seed 81 "$1" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 "${3:-zmij}" 05 "$2" 05 "${4:-User}")"
-}
-wpa_one "awaiting approval" "$(printf 'Looks good to me.\n/approve-plan')"
-check "/approve-plan on a later line gives react and approve" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-approve #81 comment 11 by zmij $p81"
-wpa_one "awaiting approval" "$(printf 'Should I post\n> /approve-plan\nhere?')"
-check "a quoted /approve-plan gives no line" eq "$(wpa_lines 81 --base "$real_base")" ""
-wpa_one "awaiting approval" "$(printf '> Should I post\n/approve-plan')"
-check "a /approve-plan lazily continuing a quote gives no line" eq "$(wpa_lines 81 --base "$real_base")" ""
-wpa_one "awaiting approval" "$(printf '> Should I post this?\n\n/approve-plan')"
-check "a /approve-plan after a quote and a blank line gives react and approve" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-approve #81 comment 11 by zmij $p81"
-wpa_one "awaiting approval" "$(printf 'Post this:\n```\n/approve-plan\n```')"
-check "a /approve-plan in a backtick fence gives no line" eq "$(wpa_lines 81 --base "$real_base")" ""
-wpa_one "awaiting approval" "$(printf 'Post this:\n~~~text\n/approve-plan\n~~~')"
-check "a /approve-plan in a tilde fence gives no line" eq "$(wpa_lines 81 --base "$real_base")" ""
-wpa_one "awaiting approval" "$(printf 'Post this:\n\n    /approve-plan')"
-check "an indented /approve-plan gives no line" eq "$(wpa_lines 81 --base "$real_base")" ""
-wpa_one "awaiting approval" "$(printf '\t/approve-plan')"
-check "a tab-indented /approve-plan gives no line" eq "$(wpa_lines 81 --base "$real_base")" ""
-wpa_one "awaiting approval" "$(printf '```\n/plan-approve\n```\n/approve-plan')"
-check "a command after a closed fence counts" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-approve #81 comment 11 by zmij $p81"
-wpa_one "awaiting approval" '/tmp/x'
-check "a path is not a command" eq "$(wpa_lines 81 --base "$real_base")" ""
-wpa_one "awaiting approval" '/approve-plan please'
-check "a command with more text on its line is not a command" eq "$(wpa_lines 81 --base "$real_base")" ""
-wpa_one "awaiting approval" '/plan-approve'
-check "/plan-approve gives a hint suggesting /approve-plan, with no reaction" eq "$(wpa_lines 81 --base "$real_base")" \
-  "hint #81 comment 11 by zmij command /plan-approve suggest /approve-plan commands plan"
-wpa_one "awaiting approval" '/Approve'
-check "/Approve gives a hint suggesting the closest command" eq "$(wpa_lines 81 --base "$real_base")" \
-  "hint #81 comment 11 by zmij command /Approve suggest /approve-plan commands plan"
-wpa_one "awaiting approval" '/lgtm' mallory
-check "/lgtm from anyone gives a hint suggesting none" eq "$(wpa_lines 81 --base "$real_base")" \
-  "hint #81 comment 11 by mallory command /lgtm suggest none commands plan"
-wpa_one "awaiting approval" '> /plan-approve'
-check "a quoted near-miss gives no hint" eq "$(wpa_lines 81 --base "$real_base")" ""
-wpa_one "awaiting approval" "$(printf '/help\n/approve-plan')"
-check "/help awaiting approval with a plan package gives react and help, and only the first command counts" \
-  eq "$(wpa_lines 81 --base "$real_base")" "react #81 comment 11
-help #81 comment 11 by zmij commands plan"
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 9 00)" "$(wpa_decomposition 81 10 01)" "$(wpa_comment 81 11 zmij 05 '/help')"
-check "/help after a decomposition package gives commands decomposition" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-help #81 comment 11 by zmij commands decomposition"
-wpa_seed 81 "awaiting approval" "$(wpa_decomposition 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve')"
-check "/approve under a decomposition package suggests approve, not /approve-plan" eq "$(wpa_lines 81 --base "$real_base")" \
-  "hint #81 comment 11 by zmij command /approve suggest approve commands decomposition"
-wpa_seed 81 "awaiting approval" "$(wpa_design 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/help')"
-check "/help after a design package gives commands design" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-help #81 comment 11 by zmij commands design"
-wpa_seed 81 "awaiting approval" "$(wpa_design 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/reject')"
-check "/reject under a design package suggests reject" eq "$(wpa_lines 81 --base "$real_base")" \
-  "hint #81 comment 11 by zmij command /reject suggest reject commands design"
-wpa_one implementing '/plan-approve'
-check "/plan-approve while implementing suggests none, as /approve-plan is not valid there" \
-  eq "$(wpa_lines 81 --base "$real_base")" "hint #81 comment 11 by zmij command /plan-approve suggest none commands none"
-wpa_one implementing '/help'
-check "/help while implementing gives commands none" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-help #81 comment 11 by zmij commands none"
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/help')" \
-  "$(wpa_comment 81 12 zmij 06 '/plan-approve')" \
-  "$(wpa_comment 81 13 'mintswarm-dev-keeper[bot]' 07 "$(printf '<!-- mintswarm: command-reply 11 -->\nCommands')" 07 Bot)" \
-  "$(wpa_comment 81 14 'mintswarm-dev-keeper[bot]' 08 "$(printf '<!-- mintswarm: command-reply 12 -->\nDid you mean')" 08 Bot)"
-check "a help and a hint answered by a command-reply marker give no line" eq "$(wpa_lines 81 --base "$real_base")" ""
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/help')" \
-  "$(wpa_comment 81 12 mallory 06 '<!-- mintswarm: command-reply 11 -->')"
-check "a command-reply marker from anyone but the bot does not answer" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-help #81 comment 11 by zmij commands plan"
-wpa_one "awaiting approval" '/help' 'helper[bot]' Bot
-check "a /help from another bot is skipped" eq "$(wpa_lines 81 --base "$real_base")" ""
-wpa_one "awaiting approval" '/plan-approve' 'helper[bot]' Bot
-check "a near-miss from another bot is skipped" eq "$(wpa_lines 81 --base "$real_base")" ""
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/plan-approve')" \
-  "$(wpa_comment 81 12 zmij 06 '/help')" "$(wpa_comment 81 13 zmij 07 '/approve-plan')"
-check "per issue: react lines, approve, then help and hint in comment order" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 12
-react #81 comment 13
-approve #81 comment 13 by zmij $p81
-hint #81 comment 11 by zmij command /plan-approve suggest /approve-plan commands plan
-help #81 comment 12 by zmij commands plan"
-
-wpa_argv_commands="$(wc -l < "$argv_log" | tr -d ' ')"
-check "--commands plan prints the plan's Commands section" eq "$(wpa_lines --commands plan)" \
-  '<details><summary>Commands</summary>
-
-- `/approve-plan`: approve the plan in the latest approval package; the comment'"'"'s other lines are a note.
-- `/help`: reply with the commands valid on this issue now.
-
-A `/` command counts only when it stands alone at the start of a line, outside quotes and code; only the first one in a comment counts.
-
-</details>'
-check "--commands decomposition prints the decomposition's Commands section" eq "$(wpa_lines --commands decomposition)" \
-  '<details><summary>Commands</summary>
-
-- `approve`: approve the decomposition, as the comment'"'"'s first line.
-- `changes`: ask for changes, as the comment'"'"'s first line, with what to change on the lines after it.
-- `reject`: reject the decomposition, as the comment'"'"'s first line.
-- `/help`: reply with the commands valid on this issue now.
-
-A `/` command counts only when it stands alone at the start of a line, outside quotes and code; only the first one in a comment counts.
-
-</details>'
-check "--commands design prints the design's Commands section" eq "$(wpa_lines --commands design)" \
-  '<details><summary>Commands</summary>
-
-- `approve`: approve the design, as the comment'"'"'s first line, citing the sha256 of the current design.
-- `changes`: ask for changes, as the comment'"'"'s first line, with what to change on the lines after it.
-- `reject`: reject the design, as the comment'"'"'s first line.
-- `/help`: reply with the commands valid on this issue now.
-
-A `/` command counts only when it stands alone at the start of a line, outside quotes and code; only the first one in a comment counts.
-
-</details>'
-check "--commands none lists only /help" eq "$(wpa_lines --commands none)" \
-  '<details><summary>Commands</summary>
-
-- `/help`: reply with the commands valid on this issue now.
-
-A `/` command counts only when it stands alone at the start of a line, outside quotes and code; only the first one in a comment counts.
-
-</details>'
-check "--commands makes no GitHub call" eq "$(wc -l < "$argv_log" | tr -d ' ')" "$wpa_argv_commands"
-check "--commands with an unknown context exits 2" exits_2 wpa --commands bogus
-check "--commands with issues exits 2" exits_2 wpa --commands plan 81
-
-wpa_author='{"login": "alice", "type": "User"}'
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')" \
-  "$(wpa_comment 81 12 Alice 06 '/approve-plan')"
-check "only the issue's author is trusted, not another person" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-react #81 comment 12
-approve #81 comment 12 by Alice $p81
-refuse #81 comment 11 by zmij: zmij is not a trusted approver"
-check "the owner's permission is read through bot-gh.sh" \
-  gh_argv_seen '["api","repos/{owner}/{repo}/collaborators/alice/permission"]'
-printf '{"alice": "maintain"}' > "$MSW_STUB_STATE/permissions.json"
-check "an owner with maintain access is trusted" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-react #81 comment 12
-approve #81 comment 12 by Alice $p81
-refuse #81 comment 11 by zmij: zmij is not a trusted approver"
-printf '{"alice": "triage"}' > "$MSW_STUB_STATE/permissions.json"
-check "an owner without write access is not trusted" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-react #81 comment 12
-refuse #81 comment 11 by zmij: zmij is not a trusted approver
-refuse #81 comment 12 by Alice: Alice is not a trusted approver"
-check "and the watcher says why on stderr" \
-  present "#81's owner alice has no write access to the repository; #81 has no trusted approver" "$sandbox/wpa.err"
-printf '{"alice": "404"}' > "$MSW_STUB_STATE/permissions.json"
-check "an owner who is not a collaborator is not trusted" eq "$(wpa_lines 81 --base "$real_base")" \
-  "react #81 comment 11
-react #81 comment 12
-refuse #81 comment 11 by zmij: zmij is not a trusted approver
-refuse #81 comment 12 by Alice: Alice is not a trusted approver"
-rm -f "$MSW_STUB_STATE/permissions.json"
-wpa_author='{"login": "mintswarm-dev-bee[bot]", "type": "Bot"}'
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')"
-jq '.["81"].parent = 87' "$MSW_STUB_STATE/issues.json" > "$sandbox/issues.json" && mv "$sandbox/issues.json" "$MSW_STUB_STATE/issues.json"
-seed 87 '{"user": {"login": "zmij", "type": "User"}}'
-check "a bot-filed issue trusts the nearest person-filed ancestor's author" \
-  eq "$(wpa_lines 81 --base "$real_base")" "react #81 comment 11
-approve #81 comment 11 by zmij $p81"
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')"
-check "a bot-filed issue with no person-filed ancestor trusts nobody" \
-  eq "$(wpa_lines 81 --base "$real_base")" "react #81 comment 11
-refuse #81 comment 11 by zmij: zmij is not a trusted approver"
-check "and says why on stderr" present "#81 has no trusted approver" "$sandbox/wpa.err"
-wpa_author='{"login": "zmij", "type": "User"}'
-
-wpa_seed 82 "plan approved" "$(wpa_package 82 20 00)"
-check "field mode: a hand-set is set back, its actor unknown" eq "$(wpa_lines 82 --base "$real_base")" \
-  "set-back #82 by unknown: who set it cannot be read; comment /approve-plan instead"
-wpa_seed 82 "plan approved" "$(wpa_package 82 20 00)" \
-  "$(wpa_comment 82 21 'mintswarm-dev-keeper[bot]' 05 "$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->')" 05 Bot)"
-check "field mode: a value with the session's record gives no line" eq "$(wpa_lines 82 --base "$real_base")" ""
-wpa_seed 82 "plan approved" "$(wpa_package 82 20 00)" \
-  "$(wpa_comment 82 21 'mintswarm-dev-bee[bot]' 05 "$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->')" 05 Bot)"
-check "field mode: the bee's record before the cut-over gives no line" eq "$(wpa_lines 82 --base "$real_base")" ""
-wpa_day=2026-12-02
-wpa_seed 82 "plan approved" "$(wpa_package 82 20 00)" \
-  "$(wpa_comment 82 21 'mintswarm-dev-bee[bot]' 05 "$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->')" 05 Bot)"
-check "field mode: the bee's record after the cut-over is set back" eq "$(wpa_lines 82 --base "$real_base")" \
-  "set-back #82 by unknown: who set it cannot be read; comment /approve-plan instead"
-wpa_day=2026-11-24
-
-p83="package $(wpa_url 83 30) sha256 $wpa_sha"
-wpa_seed_labels 83 "[$(wpa_labeled 1 zmij 05)]" "$(wpa_package 83 30 00)"
-check "labels mode: a hand-set by a trusted approver gives hand-set" eq "$(wpa_lines 83 --base "$wpa_labels_base")" \
-  "hand-set #83 by zmij $p83"
-wpa_seed_labels 83 "[$(wpa_labeled 1 zmij 03), $(wpa_labeled 2 mallory 05)]" "$(wpa_package 83 30 00)"
-check "labels mode: the latest labeled event decides, by another login set-back" \
-  eq "$(wpa_lines 83 --base "$wpa_labels_base")" "set-back #83 by mallory: mallory is not a trusted approver"
-wpa_seed_labels 83 "[$(wpa_labeled 1 'mintswarm-dev-bee[bot]' 05 Bot)]" "$(wpa_package 83 30 00)" \
-  "$(wpa_comment 83 31 'mintswarm-dev-keeper[bot]' 05 '<!-- mintswarm: plan approved -->' 05 Bot)"
-check "labels mode: by the bot with a record, no line" eq "$(wpa_lines 83 --base "$wpa_labels_base")" ""
-wpa_seed_labels 83 "[$(wpa_labeled 1 zmij 05)]" "$(wpa_package 83 30 00)" \
-  "$(wpa_comment 83 31 'mintswarm-dev-bee[bot]' 06 "$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->')" 06 Bot)"
-check "labels mode: a record by the bee before the cut-over counts, no line" \
-  eq "$(wpa_lines 83 --base "$wpa_labels_base")" ""
-wpa_day=2026-12-02
-wpa_seed_labels 83 "[$(wpa_labeled 1 zmij 05)]" "$(wpa_package 83 30 00)" \
-  "$(wpa_comment 83 31 'mintswarm-dev-bee[bot]' 06 "$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->')" 06 Bot)"
-check "labels mode: a record by the bee after the cut-over does not count, so the value is hand-set" \
-  eq "$(wpa_lines 83 --base "$wpa_labels_base")" "hand-set #83 by zmij $p83"
-wpa_day=2026-11-24
-wpa_seed_labels 83 "[$(wpa_labeled 1 'mintswarm-dev-bee[bot]' 05 Bot)]" "$(wpa_package 83 30 00)"
-check "labels mode: by the bot without a record, set-back" eq "$(wpa_lines 83 --base "$wpa_labels_base")" \
-  "set-back #83 by mintswarm-dev-bee[bot]: it was set without a recorded approval"
-wpa_seed_labels 83 "[$(wpa_labeled 1 zmij 05)]" "$(wpa_package 83 30 07)"
-check "labels mode: a hand-set before the package, set-back" eq "$(wpa_lines 83 --base "$wpa_labels_base")" \
-  "set-back #83 by zmij: it predates the current approval package"
-wpa_seed_labels 83 "[$(wpa_labeled 1 zmij 05)]"
-check "labels mode: a hand-set with no package, set-back" eq "$(wpa_lines 83 --base "$wpa_labels_base")" \
-  "set-back #83 by zmij: #83 has no current approval package"
-wpa_seed_labels 83 "[]" "$(wpa_package 83 30 00)"
-check "labels mode: no labeled event, set-back as unknown" eq "$(wpa_lines 83 --base "$wpa_labels_base")" \
-  "set-back #83 by unknown: who set it cannot be read; comment /approve-plan instead"
-
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')"
-wpa_seed 84 "plan approved" "$(wpa_package 84 40 00)"
-check "one run over two issues reports a command on one and a hand-set on the other" \
-  eq "$(wpa_lines 81 84 --base "$real_base")" "react #81 comment 11
-approve #81 comment 11 by zmij $p81
-set-back #84 by unknown: who set it cannot be read; comment /approve-plan instead"
-seed 85 '{"fields_unavailable": true}'
-check "a failed request exits 1 and prints no finding" eq "$(wpa 81 85 --base "$real_base" 2>/dev/null; echo "rc=$?")" "rc=1"
-check "the watcher never writes to GitHub" \
-  eq "$(tail -n "+$((wpa_argv_before + 1))" "$argv_log" | jq -c 'select(.cmd == "gh") | .argv | select(index("POST") or index("PUT") or index("PATCH") or index("DELETE"))' | wc -l | tr -d ' ')" "0"
-check "it read through bot-gh.sh, comments and events with --paginate --slurp" \
-  gh_argv_seen '["api","--paginate","--slurp","repos/{owner}/{repo}/issues/83/events"]'
-
-seed 86 '{"labels": ["msw-state:awaiting approval"], "status": "In review"}'
-check "msw-state.py sets plan approved in labels mode, with In progress" \
-  eq "$(ms set 86 'plan approved' --base "$labels_status_base" 2>&1) $(labels_of 86) $(status_of 86)" \
-  "set #86 msw-state to plan approved (was awaiting approval)
-set #86 status to In progress (was In review) msw-state:plan approved In progress"
-
-# The watcher records the decisions it reports, one fact decision call each, through the seam.
-wpa_decision() {  # wpa_decision ISSUE URL REQUEST TIME LOGIN: the argv of the decision call the watcher makes
-  jq -nc --arg n "$1" --arg url "$2" --arg req "$3" --arg t "$4" --arg who "$5" \
-    '["tool","fact","decision","--repo","mintswarm/mintswarm","--issue",$n,"--kind","plan_approval","--stage","plan",
-      "--url",$url,"--request-url",$req,"--time",$t,"--actor-kind","human","--actor",$who,"--verdict","approved"]'
-}
-wpa_facts() {  # wpa_facts ARGS...: the watcher's stdout, and the argv of each fact call it made, one a line
-  local before
-  before="$(fact_calls)"
-  wpa_lines "$@"
-  printf '\n'
-  fact_since "$before" | jq -c .argv
-}
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')"
-check "an approve line records the decision at the comment's time, with the package as its request" \
-  eq "$(wpa_facts 81 --base "$real_base")" "react #81 comment 11
-approve #81 comment 11 by zmij $p81
-$(wpa_decision 81 "$(wpa_url 81 11)" "$(wpa_url 81 10)" "${wpa_day}T10:05:00Z" zmij)"
-check "a second poll makes the identical call, so the fact id is the same" \
-  eq "$(wpa_facts 81 --base "$real_base" | tail -n 1)" "$(wpa_decision 81 "$(wpa_url 81 11)" "$(wpa_url 81 10)" "${wpa_day}T10:05:00Z" zmij)"
-wpa_seed_labels 83 "[$(wpa_labeled 1 zmij 05)]" "$(wpa_package 83 30 00)"
-check "a hand-set line records the decision with the package's URL and the labeled event's time and actor" \
-  eq "$(wpa_facts 83 --base "$wpa_labels_base")" "hand-set #83 by zmij $p83
-$(wpa_decision 83 "$(wpa_url 83 30)" "$(wpa_url 83 30)" "${wpa_day}T10:05:00Z" zmij)"
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 mallory 05 '/approve-plan')"
-check "a refuse line records nothing" eq "$(wpa_facts 81 --base "$real_base" | tail -n 1)" \
-  "refuse #81 comment 11 by mallory: mallory is not a trusted approver"
-wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')"
-wpa_failed() {  # wpa_failed: the watcher over #81 and #83 with the first fact call failing exits 3, its lines printed
-  local before rc=0
-  before="$(fact_calls)"
-  MSW_FAKE_FACT_FAIL="$(( before + 1 ))" python3 -I "$W" 81 83 --base "$real_base" >"$sandbox/wpa-fail.out" 2>"$sandbox/wpa-fail.err" || rc=$?
-  cat "$sandbox/wpa-fail.out" "$sandbox/wpa-fail.err"
-  eq "$rc" 3 || return 1
-  eq "$(fact_since "$before" | wc -l | tr -d ' ')" 2 || return 1
-  grep -qF "watch-plan-approvals.py: fact not recorded: #81" "$sandbox/wpa-fail.err" || return 1
-  eq "$(cat "$sandbox/wpa-fail.out")" "react #81 comment 11
-approve #81 comment 11 by zmij $p81
-react #83 comment 31
-approve #83 comment 31 by zmij package $(wpa_url 83 30) sha256 $wpa_sha"
-}
-wpa_seed 83 "awaiting approval" "$(wpa_package 83 30 00)" "$(wpa_comment 83 31 zmij 05 '/approve-plan')"
-check "a failing call exits 3 with the lines unchanged, and the later call still runs" wpa_failed
-
-if [ -n "$real_runner" ]; then
-  # The real binary records the watcher's decisions on a journal seeded with real lines.
-  export MSW_FAKE_FACT_REAL="$real_runner"
-  seed_started 88 agent-plan-88 plan 1795996800000000000
-  seed_confidence 88 plan 1795996900000000000
-  real_fact request --repo mintswarm/mintswarm --issue 88 --kind plan_approval --stage plan \
-    --url "$(wpa_url 88 10)" --time "${wpa_day}T10:00:00Z"
-  wpa_seed 88 "awaiting approval" "$(wpa_package 88 10 00)" "$(wpa_comment 88 11 zmij 05 '/approve-plan')"
-  check "rust: the real decision call succeeds" eq "$(wpa 88 --base "$real_base" >/dev/null 2>&1; echo "rc=$?")" "rc=0"
-  check "rust: the journal holds the started run, the confidence, the request, its wait, the decision and the wait span" \
-    eq "$(journal_keys | jq -r '.[0]' | tr '\n' ' ')" \
-       "mintswarm.stage_run.started mintswarm.confidence.scored mintswarm.decision.requested mintswarm.wait.started mintswarm.decision.taken mintswarm.wait human "
-  check "rust: the decision carries its URL, actor, verdict and the judge's confidence fact" \
-    eq "$(journal_keys | jq -c 'select(.[0] == "mintswarm.decision.taken") | [.[] | select(test("decision.url|actor|verdict|confidence_fact"))]')" \
-       '["mintswarm.actor.kind","mintswarm.actor.id","mintswarm.decision.url","mintswarm.decision.verdict","mintswarm.decision.confidence_fact"]'
-  # No started run and no request: the decision goes on the placeholder run, with both gaps.
-  seed_confidence 89 plan 1795996900000000000
-  wpa_seed 89 "awaiting approval" "$(wpa_package 89 10 00)" "$(wpa_comment 89 11 zmij 05 '/approve-plan')"
-  check "rust: without a started run the decision is still recorded" eq "$(wpa 89 --base "$real_base" >/dev/null 2>&1; echo "rc=$?")" "rc=0"
-  check "rust: and carries its gaps" \
-    eq "$(cat "$fact_journal"/*.jsonl | jq -c '.resourceLogs[]?.scopeLogs[].logRecords[] | select(.eventName == "mintswarm.decision.taken")
-          | select(any(.attributes[]; .key == "mintswarm.item.number" and .value.intValue == "89"))
-          | [.attributes[] | select(.key == "mintswarm.provenance.gaps") | .value.arrayValue.values[].stringValue]')" \
-       '["request_unrecorded","run_unrecorded"]'
-  unset MSW_FAKE_FACT_REAL
-fi
-
 # --- another repository and a work branch other than master ------------------
 
 # A copy of this directory and project-setup.py whose project-setup.yaml names
-# acme/widgets and develop: push.sh, assign-approvers.py, common.sh and
-# watch-plan-approvals.py read the repository and the work branch from it.
+# acme/widgets and develop: push.sh, assign-approvers.py and common.sh read
+# the repository and the work branch from it.
 dev="$sandbox/dev-tools"
 mkdir -p "$dev"
 cp -R "$here" "$dev/github"
@@ -4377,30 +3817,6 @@ check "assign-approvers.py owners --branch diffs against origin/develop by defau
   eq "$(python3 -I "$dev/github/assign-approvers.py" owners --branch mintswarm/1-dev 2>/dev/null)" alice
 cd "$back"
 
-dev_malformed() {  # dev_malformed COMMAND...: COMMAND with MSW_REPO=not-a-repo exits 2 before any gh or curl call
-  local gh_before curl_before rc=0
-  gh_before="$(gh_calls)" curl_before="$(curl_calls)"
-  ( export MSW_REPO=not-a-repo; "$@" ) >"$sandbox/dev-malformed.out" 2>&1 || rc=$?
-  cat "$sandbox/dev-malformed.out"
-  eq "$rc" 2 && grep -qF "MSW_REPO must be owner/name, not not-a-repo" "$sandbox/dev-malformed.out" \
-    && eq "$(gh_calls)" "$gh_before" && eq "$(curl_calls)" "$curl_before"
-}
-# The copy's watcher records its decisions against the setup's repository.
-DW="$dev/github/watch-plan-approvals.py"
-wpa_seed 197 "awaiting approval" "$(wpa_package 197 10 00)" "$(wpa_comment 197 11 zmij 05 '/approve-plan')"
-dev_wpa_repo() {  # dev_wpa_repo: the copy's watcher over #197; the --repo of each fact call it made, space-terminated
-  local before rc=0
-  before="$(fact_calls)"
-  python3 -I "$DW" 197 --base "$real_base" >"$sandbox/dev-wpa.out" 2>&1 || rc=$?
-  [ "$rc" = 0 ] || { cat "$sandbox/dev-wpa.out"; return 1; }
-  fact_since "$before" | jq -r '.argv | .[index("--repo") + 1]' | tr '\n' ' '
-}
-check "the copy's watch-plan-approvals.py records fact decision --repo acme/widgets" \
-  eq "$( (unset MSW_REPO; dev_wpa_repo) )" "acme/widgets "
-check "and with an empty MSW_REPO" eq "$( (export MSW_REPO=''; dev_wpa_repo) )" "acme/widgets "
-check "the copy's watch-plan-approvals.py refuses a malformed MSW_REPO with exit 2 before any gh call" \
-  dev_malformed python3 -I "$DW" 197 --base "$real_base"
-
 # --- an App rename is a slug edit --------------------------------------------
 
 # Both Apps are renamed: only the slugs in the sandbox configs change. No code changes.
@@ -4430,12 +3846,6 @@ refuses "and refuses a commit by the old login with it" renamed env MSW_TOKEN="$
 seed 18 '{"assignees": ["alice"], "events": [{"event": "assigned", "actor": {"login": "acme-bee[bot]"}, "assignee": {"login": "alice"}}]}'
 check "assign-approvers.py releases what the renamed bot assigned, and only with the renamed config" \
   eq "$(aa release 18 plan --dry-run 2>/dev/null)|$(renamed aa release 18 plan --dry-run 2>/dev/null)" "nothing to release|alice"
-wpa_seed 87 "awaiting approval" \
-  "$(wpa_comment 87 10 'acme-bee[bot]' 00 "$(printf '<!-- mintswarm: plan approval package -->\nPlan sha256: %s\nPlease approve.' "$wpa_sha")" 00 Bot)" \
-  "$(wpa_comment 87 11 zmij 05 '/approve-plan')"
-check "watch-plan-approvals.py takes the renamed bot's package as current only with the renamed config" \
-  eq "$(wpa_lines 87 --base "$real_base" | tail -n 1)|$(renamed wpa_lines 87 --base "$real_base" | tail -n 1)" \
-     "refuse #87 comment 11 by zmij: #87 has no current approval package|approve #87 comment 11 by zmij package $(wpa_url 87 10) sha256 $wpa_sha"
 
 # --- publish.sh: the one artefact publisher ----------------------------------
 
@@ -4833,11 +4243,11 @@ for path in sys.argv[1:]:
 sys.exit(found)
 PY
 }
-criterion_scripts=(github/watch-plan-approvals.py github/reclassify.py plan-approval/decision.py plan-approval/floor.py
+criterion_scripts=(github/reclassify.py plan-approval/decision.py plan-approval/floor.py
   landing/decision.py landing/floor.py decomposition-approval/floor.py)
-check "none of the seven scripts accepts an artefact URL or name, and an artefact option takes a number" \
+check "none of the six scripts accepts an artefact URL or name, and an artefact option takes a number" \
   script_options_ok "${criterion_scripts[@]/#/$here/../}"
-check "watch-plan-approvals.py's options alone pass the check" script_options_ok "$here/watch-plan-approvals.py"
+check "reclassify.py's options alone pass the check" script_options_ok "$here/reclassify.py"
 printf 'import argparse\n\np = argparse.ArgumentParser()\np.add_argument("--analysis-url")\n' >"$sandbox/url-option.py"
 check "a script whose add_argument takes --analysis-url fails the check" \
   fails_saying "--analysis-url" script_options_ok "$sandbox/url-option.py"

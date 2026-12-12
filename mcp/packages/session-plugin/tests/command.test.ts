@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { COMMAND as ATTENTION } from "../hooks/attention";
 import { COMMAND, fromPerson, parse, runnerText, statusText } from "../hooks/command";
 import { emptyEntry, readEntry } from "../hooks/entry";
 import { DEFAULT_PLANE, chunkOf, planeUrl, register, submitAnswer } from "../hooks/session";
@@ -33,9 +34,9 @@ describe("the command's arguments", () => {
 });
 
 describe("person-only", () => {
-  it("registers /msw-events at the session's start", async () => {
+  it("registers /msw-events and /msw-attention at the session's start", async () => {
     const { engine } = await started();
-    expect(engine.registered).toEqual([COMMAND]);
+    expect(engine.registered).toEqual([COMMAND, ATTENTION]);
   });
 
   it("changes a setting on the person's own input", async () => {
@@ -63,7 +64,7 @@ describe("person-only", () => {
       expect(answer.text, kind).toContain("refused and changed nothing");
       expect(host.store.get(KEY), kind).toEqual(before);
       expect(host.children, kind).toEqual([]);
-      expect(engine.registered).toEqual([COMMAND]);
+      expect(engine.registered).toEqual([COMMAND, ATTENTION]);
     }
   });
 

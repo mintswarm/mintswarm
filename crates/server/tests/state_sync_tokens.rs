@@ -197,6 +197,7 @@ fn settings() -> Settings {
         trust: trust(),
         state: state(),
         actions: ActionTable::default(),
+        commands_since: None,
     }
 }
 

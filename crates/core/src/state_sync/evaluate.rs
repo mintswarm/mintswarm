@@ -19,7 +19,7 @@ use mintswarm_config::{
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead, FieldRef};
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{
-    Comments, Dependency, Direction, Fields, Issues, Links, Login, Statuses,
+    Comment, Comments, Dependency, Direction, Fields, Issues, Links, Login, Statuses,
 };
 use serde_json::{Value, json};
 
@@ -41,6 +41,10 @@ pub struct Settings {
     pub state: StateSettings,
     /// `tracker.actions`: who is trusted with each decision.
     pub actions: ActionTable,
+    /// `approvals.since` of the plane's settings, a UTC time `YYYY-MM-DDTHH:MM:SSZ`: the
+    /// approvals and keeper evaluations neither judge nor answer a comment created before it,
+    /// unless one of the plane's own logins wrote it. `None` counts every comment.
+    pub commands_since: Option<String>,
 }
 
 impl Settings {
@@ -49,6 +53,19 @@ impl Settings {
         std::iter::once(self.bot.clone())
             .chain(self.peer_logins.iter().cloned())
             .collect()
+    }
+
+    /// Whether the approvals and keeper evaluations count `comment`: one of the plane's own
+    /// logins wrote it, or it was created at or after [`Settings::commands_since`]. Times in
+    /// `YYYY-MM-DDTHH:MM:SSZ` form order as text.
+    pub fn counts(&self, comment: &Comment) -> bool {
+        let Some(since) = &self.commands_since else {
+            return true;
+        };
+        comment.created_at.as_str() >= since.as_str()
+            || std::iter::once(&self.bot)
+                .chain(&self.peer_logins)
+                .any(|login| login.0.eq_ignore_ascii_case(&comment.author.0))
     }
 }
 
