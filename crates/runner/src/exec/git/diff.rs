@@ -143,7 +143,7 @@ pub(super) fn raw_changes(
     command: &str,
     records: &[&[u8]],
 ) -> Result<Vec<FileChange>, GitError> {
-    if records.len() % 2 != 0 {
+    if !records.len().is_multiple_of(2) {
         return Err(parse_in(command, "a --raw header without a path"));
     }
     records

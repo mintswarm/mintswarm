@@ -257,10 +257,7 @@ async fn a_full_run_with_local_gates_takes_the_eleven_steps_in_order() {
     let label = &requests[requests.len() - 2];
     assert_eq!(body(label), json!({ "labels": ["msw-state:in review"] }));
     assert_eq!(
-        ran.stdout
-            .lines()
-            .filter(|line| line.starts_with("step "))
-            .next_back(),
+        ran.stdout.lines().rfind(|line| line.starts_with("step ")),
         Some("step state: in review")
     );
 }

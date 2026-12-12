@@ -323,6 +323,10 @@ where
     Report { cases }
 }
 
+#[expect(
+    clippy::result_large_err,
+    reason = "a conformance case fails once and ends; boxing the public Failure buys nothing"
+)]
 async fn run_case<T: ConformanceTarget>(scenario: &Scenario, target: &T) -> Result<(), Failure> {
     let mut runner = Runner::new(target);
     for (index, step) in scenario.steps.iter().enumerate() {

@@ -227,7 +227,9 @@ fn base64_of_hex(text: &str, width: usize) -> Result<String, Error> {
     };
     let bytes: Option<Vec<u8>> = text
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| Some((digit(pair[0])? << 4) | digit(pair[1])?))
         .collect();
     Ok(base64(&bytes.ok_or_else(error)?))

@@ -260,7 +260,7 @@ impl Links for Hooked {
             self.blocking_reads.fetch_add(1, Ordering::SeqCst);
             let failing = self
                 .fail_blocking
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                     left.checked_sub(1)
                 })
                 .is_ok();
