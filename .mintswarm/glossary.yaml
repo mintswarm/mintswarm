@@ -293,7 +293,7 @@ terms:
     definition: >-
       What an approval tool writes for one plan, decomposition or change: the floor's verdict
       combined with the judge's assessment where one ran, and the resulting approval or referral
-      to a person (plan-decision, the landing decision.py).
+      to a person (plan-decision, landing-decision).
     kind: "project"
     see: ["floor", "assessment"]
     not: ["decision"]
