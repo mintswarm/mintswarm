@@ -137,10 +137,10 @@ fn facts(argv: &[OsString], cwd: &Path, env: Lookup<'_>) -> Result<String, Unusa
     let checkout = GitStore::open_checkout(cwd).map_err(|error| git_failure(&error))?;
     let head = resolve(&checkout, &args.head, "--head")?;
     let base = resolve(&checkout, &args.base, "--base")?;
-    let merge = merge_row(&checkout, &base)?;
     let responses = read_responses(cwd, &args.responses)?;
     let rounds_dir = check_rounds_location(Path::new(&args.rounds), cwd, &checkout)?;
     let rounds = read_rounds(&rounds_dir, &args.rounds)?;
+    let merge = merge_row(&checkout, &base)?;
     let mut inputs = Inputs {
         args: &args,
         head: &head,
