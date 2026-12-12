@@ -1,8 +1,12 @@
 //! `mintswarm-server check-run`: sets the keeper's check run of a name on a pull request's
-//! current head to a state, with a summary from a UTF-8 file, as the keeper, with a token minted
-//! in process, and prints nothing. A run that already holds the name, head, state and summary is
-//! left as it is. The marker guard refuses a summary holding a `<!-- mintswarm:` line, and a
-//! summary longer than GitHub takes is refused, both before any request. The keeper's App config
+//! current head to a state, with the state's fixed title, a summary from a UTF-8 file, and
+//! optionally a text from a UTF-8 file, an external id, a details URL and annotations from a
+//! JSON file, as the keeper, with a token minted in process, and prints nothing. A run that
+//! already holds the name, head, state and content, and whose annotation count covers the
+//! annotations, is left as it is. The marker guard refuses a summary, a text, or an annotation
+//! title or message holding a `<!-- mintswarm:` line, and a summary or text longer than GitHub
+//! takes, an annotation with no valid span of lines and an annotations file that is not a JSON
+//! list of annotations are refused, all before any request. The keeper's App config
 //! is refused when it is missing, has no usable slug, or is the bee's, and an inherited
 //! `MSW_TOKEN` is never read.
 
@@ -10,10 +14,11 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use mintswarm_core::keeper::pr::state_title;
 use mintswarm_core::keeper_client::{KeeperClient, KeeperError};
 use mintswarm_core::mint::MintSource;
 use mintswarm_domain::ids::PrNumber;
-use mintswarm_github::{CheckRunState, KeyStoreEnv, KeyStoreError};
+use mintswarm_github::{Annotation, CheckRunContent, CheckRunState, KeyStoreEnv, KeyStoreError};
 
 use crate::token::{error_line, split_repo};
 
@@ -35,6 +40,14 @@ pub struct Request {
     pub state: CheckRunState,
     /// The file holding the summary, UTF-8.
     pub summary_file: PathBuf,
+    /// The file holding the run's text, UTF-8, if any.
+    pub text_file: Option<PathBuf>,
+    /// The run's external id, if any.
+    pub external_id: Option<String>,
+    /// The run's details URL, if any.
+    pub details_url: Option<String>,
+    /// The file holding the run's annotations, a JSON list, if any.
+    pub annotations_file: Option<PathBuf>,
 }
 
 /// Why `check-run` did not finish.
@@ -42,14 +55,17 @@ pub struct Request {
 enum CheckRunCommandError {
     #[error("--repo must be OWNER/NAME, not '{0}'")]
     Repo(String),
-    #[error("cannot read the summary file {}", path.display())]
+    #[error("cannot read the {what} file {}", path.display())]
     Read {
+        what: &'static str,
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    #[error("the summary file {} is not UTF-8", path.display())]
-    NotText { path: PathBuf },
+    #[error("the {what} file {} is not UTF-8", path.display())]
+    NotText { what: &'static str, path: PathBuf },
+    #[error("the annotations file {} is not a JSON list of annotations", path.display())]
+    Annotations { path: PathBuf },
     #[error(transparent)]
     Keeper(#[from] KeeperError),
 }
@@ -57,7 +73,9 @@ enum CheckRunCommandError {
 impl CheckRunCommandError {
     fn exit_code(&self) -> u8 {
         match self {
-            Self::Repo(_) | Self::Read { .. } | Self::NotText { .. } => REFUSED,
+            Self::Repo(_) | Self::Read { .. } | Self::NotText { .. } | Self::Annotations { .. } => {
+                REFUSED
+            }
             Self::Keeper(error) if error.before_request() => REFUSED,
             Self::Keeper(_) => FAILED,
         }
@@ -67,8 +85,8 @@ impl CheckRunCommandError {
 /// Runs `check-run`: sets the run `request` names on GitHub at `source` as the keeper, with
 /// `lookup` reading the environment and `key_env` the key store's environment. Gives 0 when
 /// done, printing nothing; otherwise one `mintswarm-server check-run: ` line on `stderr`, and
-/// [`REFUSED`] for a bad argument, an unusable summary file or a refusal before GitHub is
-/// reached, the marker guard's among them, and [`FAILED`] for anything else.
+/// [`REFUSED`] for a bad argument, an unusable summary, text or annotations file or a refusal
+/// before GitHub is reached, the marker guard's among them, and [`FAILED`] for anything else.
 pub async fn run(
     request: &Request,
     source: &MintSource,
@@ -94,21 +112,52 @@ async fn set(
 ) -> Result<(), CheckRunCommandError> {
     let (owner, repo) = split_repo(&request.repo)
         .ok_or_else(|| CheckRunCommandError::Repo(request.repo.clone()))?;
-    let summary = read_summary(&request.summary_file)?;
+    let content = content(request)?;
     let keeper = KeeperClient::new(owner, repo, source, lookup, key_env)?;
     keeper
-        .set_check_run(PrNumber(request.pr), &request.name, request.state, &summary)
+        .set_check_run(PrNumber(request.pr), &request.name, request.state, &content)
         .await?;
     Ok(())
 }
 
-/// The text of the summary file at `path`, refused when it cannot be read or is not UTF-8.
-fn read_summary(path: &Path) -> Result<String, CheckRunCommandError> {
+/// The content `request` asks for, its title the state's: the files read, refused when one
+/// cannot be read, is not UTF-8, or for the annotations does not parse as a list of them.
+fn content(request: &Request) -> Result<CheckRunContent, CheckRunCommandError> {
+    let summary = read_text("summary", &request.summary_file)?;
+    let text = request
+        .text_file
+        .as_deref()
+        .map(|path| read_text("text", path))
+        .transpose()?;
+    let annotations = match &request.annotations_file {
+        Some(path) => {
+            let json = read_text("annotations", path)?;
+            serde_json::from_str::<Vec<Annotation>>(&json).map_err(|_| {
+                CheckRunCommandError::Annotations {
+                    path: path.to_owned(),
+                }
+            })?
+        }
+        None => Vec::new(),
+    };
+    Ok(CheckRunContent {
+        text,
+        external_id: request.external_id.clone(),
+        details_url: request.details_url.clone(),
+        annotations,
+        ..CheckRunContent::new(state_title(request.state), summary)
+    })
+}
+
+/// The text of the `what` file at `path`, refused when it cannot be read or is not UTF-8.
+fn read_text(what: &'static str, path: &Path) -> Result<String, CheckRunCommandError> {
     let bytes = std::fs::read(path).map_err(|source| CheckRunCommandError::Read {
+        what,
         path: path.to_owned(),
         source,
     })?;
     String::from_utf8(bytes).map_err(|_| CheckRunCommandError::NotText {
+        what,
         path: path.to_owned(),
     })
 }
