@@ -1,8 +1,10 @@
-# Design §16, "stale forward references after `restart`": `review`'s `change` restarts `write`,
-# which may answer `unchanged` and `skip` itself in the new pass. Its pass-1 plan is then stale,
-# since the restart's target is at or above it, and no current revision is left for `read`, whose
-# required `plan` a reading of the latest revision would bind to that pass-1 plan. Phase 7 refuses
-# the binding at `p/read`.
+# Design §16, "stale forward references after `restart`": the first pass jumps from `start` over
+# `revise` to `write`, so `read` gets that pass's plan. `review`'s `change` restarts `revise`,
+# which makes every revision at or below it stale, `write`'s plan included. In the restarted pass
+# `revise` may answer `unchanged` and jump `write`, so `read`'s required `plan` has no current
+# revision, though a reading of the latest revision would bind it to the stale pass-1 plan. Only
+# the restart reaches that `skip_to`, so the refusal rests on the restart's staleness. Phase 7
+# refuses the binding at `p/read`.
 version: 1
 
 agents:
@@ -12,13 +14,17 @@ artefacts:
   plan: {}
 
 actions:
+  start:
+    impl: { kind: agent, agent: coder }
+  revise:
+    impl: { kind: agent, agent: coder }
+    outcomes: [changed, unchanged]
   write:
     impl: { kind: agent, agent: coder }
     outputs: { plan: plan }
-    outcomes: [written, unchanged]
   review:
     impl: { kind: agent, agent: coder }
-    inputs: { plan: { kind: plan, optional: true } }
+    inputs: { plan: plan }
     outcomes: [pass, change]
   read:
     impl: { kind: agent, agent: coder }
@@ -28,13 +34,17 @@ pipelines:
   p:
     trigger: { issue: { type: Task } }
     calls:
-      - call: write
+      - call: start
         outcome:
-          unchanged: [skip]
+          done: [{ skip_to: write }]
+      - call: revise
+        outcome:
+          unchanged: [{ skip_to: read }]
         rounds: [{ from: review, max: 2, exceeded: [stop] }]
+      - call: write
       - call: review
         with: { plan: write:plan }
         outcome:
-          change: [{ restart: write }]
+          change: [{ restart: revise }]
       - call: read
         with: { plan: write:plan }
