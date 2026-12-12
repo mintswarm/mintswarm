@@ -114,6 +114,14 @@ impl Permissions {
         Self::write(["contents", "pull_requests"]).and(Self::read(["metadata"]))
     }
 
+    /// What the keeper asks for on each write it decides other than a merge, the decision-write
+    /// set: writing issues and pull requests, and reading the repository's metadata. State
+    /// values, statuses, records, assignees and notes are written with it; a merge asks for
+    /// [`Permissions::merge`].
+    pub fn decision_write() -> Self {
+        Self::write(["issues", "pull_requests"]).and(Self::read(["metadata"]))
+    }
+
     /// What a credential intention is granted on its repository, as GitHub names it: reading
     /// contents to fetch, writing contents to push, and writing pull requests to open one. GitHub
     /// adds `metadata: read` itself, and no binding is granted `workflows`.
@@ -153,6 +161,11 @@ impl Permissions {
     /// Whether no permission is asked for.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Whether the set asks for something and every permission in it at read level only.
+    pub fn is_read_only(&self) -> bool {
+        !self.is_empty() && self.0.values().all(|access| *access == Access::Read)
     }
 
     fn at<'a>(names: impl IntoIterator<Item = &'a str>, access: Access) -> Self {
@@ -996,6 +1009,28 @@ mod tests {
         assert_ne!(
             Permissions::read(["issues"]),
             Permissions::write(["issues"])
+        );
+    }
+
+    #[test]
+    fn the_decision_write_set_writes_issues_and_pull_requests_and_reads_metadata() {
+        assert_eq!(
+            serde_json::Value::Object(Permissions::decision_write().body()),
+            serde_json::json!({"issues": "write", "metadata": "read", "pull_requests": "write"})
+        );
+        assert_ne!(Permissions::decision_write(), Permissions::merge());
+        assert!(!Permissions::decision_write().is_read_only());
+    }
+
+    #[test]
+    fn a_set_is_read_only_when_it_asks_for_something_and_every_entry_at_read() {
+        assert!(Permissions::read(["issues", "metadata"]).is_read_only());
+        assert!(!Permissions::read([]).is_read_only());
+        assert!(!Permissions::write(["issues"]).is_read_only());
+        assert!(
+            !Permissions::read(["metadata"])
+                .and(Permissions::write(["issues"]))
+                .is_read_only()
         );
     }
 

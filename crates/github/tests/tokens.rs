@@ -134,6 +134,32 @@ async fn a_read_token_asks_for_exactly_the_permissions_given() {
 }
 
 #[tokio::test]
+async fn a_decision_write_token_asks_for_exactly_its_set_on_one_repository() {
+    let setup = setup().await;
+    script_mint(&setup.server, TOKEN);
+    let token = setup
+        .client
+        .token("mintswarm", "mintswarm", &Permissions::decision_write())
+        .await
+        .unwrap();
+    assert_eq!(token.expose(), TOKEN);
+
+    let requests = setup.server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].path, "/repos/mintswarm/mintswarm/installation");
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[1].path, "/app/installations/4242/access_tokens");
+    let body: serde_json::Value = serde_json::from_str(&requests[1].body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "repositories": ["mintswarm"],
+            "permissions": {"issues": "write", "metadata": "read", "pull_requests": "write"},
+        })
+    );
+}
+
+#[tokio::test]
 async fn a_write_token_asks_for_issues_write_and_metadata_read_on_one_repository() {
     let setup = setup().await;
     script_mint(&setup.server, TOKEN);
