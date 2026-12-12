@@ -28,6 +28,7 @@ use mintswarm_runner::tool::ancestor_decisions;
 use mintswarm_runner::tool::dependencies::{new_packages, prefetch, screen};
 use mintswarm_runner::tool::field;
 use mintswarm_runner::tool::keep_round;
+use mintswarm_runner::tool::landing_decision;
 use mintswarm_runner::tool::landing_facts;
 use mintswarm_runner::tool::landing_floor;
 use mintswarm_runner::tool::report_gates;
@@ -333,6 +334,18 @@ enum Tool {
     )]
     LandingFloor {
         /// The arguments of `floor.py`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Decide whether a finished change needs a human, from the landing floor and the landing
+    /// stage: the port of `landing/decision.py`
+    #[command(
+        name = "landing-decision",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool landing-decision --worktree DIR --pr N --components NAMES --plan PATH --base REF --head REF --facts PATH [--landing PATH [--landing-model MODEL]]"
+    )]
+    LandingDecision {
+        /// The arguments of `decision.py`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -1002,6 +1015,15 @@ fn main() -> ExitCode {
         Command::Tool(Tool::LandingFloor { .. }) => {
             let (argv, worktree) = or_exit!(worker("landing-floor"));
             landing_floor::run(
+                &argv,
+                &worktree,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::LandingDecision { .. }) => {
+            let (argv, worktree) = or_exit!(worker("landing-decision"));
+            landing_decision::run(
                 &argv,
                 &worktree,
                 &mut io::stdout().lock(),

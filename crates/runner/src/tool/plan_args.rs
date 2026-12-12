@@ -5,7 +5,7 @@
 //! scripts', with the tool's usage line.
 //!
 //! Its users are [`super::plan_floor`], [`super::plan_decision`], [`super::decomposition_floor`],
-//! [`super::landing_floor`], [`super::pr_labels`], [`super::gate_select`], [`super::gate_launch`],
+//! [`super::landing_floor`], [`super::landing_decision`], [`super::pr_labels`], [`super::gate_select`], [`super::gate_launch`],
 //! [`super::field`], [`super::pr`], [`super::artefact`], [`super::artefact_name`],
 //! [`super::ancestor_decisions`], [`super::dependencies::new_packages`],
 //! [`super::dependencies::prefetch`] and [`super::dependencies::screen`].
