@@ -277,6 +277,12 @@ fn fake_of(world: &World) -> FakeTracker {
     fake
 }
 
+/// A change to the world before the caller's reads.
+type WorldChange = Box<dyn Fn(&mut World)>;
+
+/// A change to the fake after the caller's reads.
+type FakeChangeFn = Box<dyn Fn(&FakeTracker)>;
+
 /// A token source that counts its mints.
 #[derive(Debug, Default)]
 struct CountingTokens(AtomicUsize);
@@ -431,7 +437,7 @@ async fn one_token_per_merge_call() {
 
 #[tokio::test]
 async fn no_token_when_not_merge_ready() {
-    let cases: Vec<(&str, Box<dyn Fn(&mut World)>)> = vec![
+    let cases: Vec<(&str, WorldChange)> = vec![
         (
             "an unresolved thread",
             Box::new(|world| world.threads = vec![thread("T1", false)]),
@@ -494,7 +500,7 @@ async fn changes_requested_after_reads_refuses_before_record() {
 async fn facts_failing_after_reads_refuse_before_record() {
     let mut failed = run(2, "rust-lint", Some(7));
     failed.conclusion = Some("failure".to_owned());
-    let cases: Vec<(&str, Reason, Box<dyn Fn(&FakeTracker)>)> = vec![
+    let cases: Vec<(&str, Reason, FakeChangeFn)> = vec![
         (
             "an unresolved thread",
             Reason::UnresolvedThreads,
