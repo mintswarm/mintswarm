@@ -753,7 +753,7 @@ fn stored_chunks(item: &Item) -> Vec<StoredChunk> {
             })
     })
     .collect();
-    chunks.sort_by(|a, b| (a.part, a.ordinal).cmp(&(b.part, b.ordinal)));
+    chunks.sort_by_key(|a| (a.part, a.ordinal));
     chunks
 }
 

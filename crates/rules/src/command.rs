@@ -231,12 +231,10 @@ pub fn read(body: &str) -> Option<Reading> {
                     note: note(&lines, index),
                 });
             }
-            Some(Line::Partial(command)) => {
-                if partial.is_none() {
-                    partial = Some((command, stripped.to_owned()));
-                }
+            Some(Line::Partial(command)) if partial.is_none() => {
+                partial = Some((command, stripped.to_owned()));
             }
-            None => {}
+            Some(Line::Partial(_)) | None => {}
         }
         if hint.is_none() {
             hint = hint_of(stripped);

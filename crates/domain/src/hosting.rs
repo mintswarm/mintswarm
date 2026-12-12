@@ -172,13 +172,12 @@ impl RemoteRepository {
             hostname
                 .eq_ignore_ascii_case(git.hostname())
                 .then_some(path)?
-        } else if let Some(rest) = remote.strip_prefix("git@") {
+        } else {
+            let rest = remote.strip_prefix("git@")?;
             let (hostname, path) = rest.split_once(':')?;
             hostname
                 .eq_ignore_ascii_case(git.hostname())
                 .then_some(path)?
-        } else {
-            return None;
         };
         let host = Host::Github;
         let path = path.strip_suffix('/').unwrap_or(path);

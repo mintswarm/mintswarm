@@ -352,10 +352,9 @@ impl ReplanCause {
                 blockers = true;
             } else if let Some(rest) = name.strip_prefix(BLOCKER_ADDED) {
                 added.insert(target(rest)?);
-            } else if let Some(rest) = name.strip_prefix(BLOCKER_REMOVED) {
-                removed.insert(target(rest)?);
             } else {
-                return None;
+                let rest = name.strip_prefix(BLOCKER_REMOVED)?;
+                removed.insert(target(rest)?);
             }
         }
         if blockers || !added.is_empty() || !removed.is_empty() {

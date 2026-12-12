@@ -196,12 +196,10 @@ fn indented_code(s: &[char], base: usize) -> bool {
 
 /// Whether `line` holds `pattern` at `at`.
 fn holds(line: &[char], at: usize, pattern: &str) -> bool {
-    let mut i = at;
-    for p in pattern.chars() {
+    for (i, p) in (at..).zip(pattern.chars()) {
         if line.get(i) != Some(&p) {
             return false;
         }
-        i += 1;
     }
     true
 }

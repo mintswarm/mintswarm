@@ -350,12 +350,10 @@ fn boundary(chars: &[char], at: usize) -> bool {
 
 /// Whether `word` starts at `chars[at]`.
 fn starts(chars: &[char], at: usize, word: &str) -> bool {
-    let mut i = at;
-    for c in word.chars() {
+    for (i, c) in (at..).zip(word.chars()) {
         if chars.get(i) != Some(&c) {
             return false;
         }
-        i += 1;
     }
     true
 }

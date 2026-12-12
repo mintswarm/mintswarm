@@ -245,7 +245,7 @@ fn unhex<const N: usize>(text: &str) -> Result<[u8; N], IdError> {
         return Err(error());
     }
     let mut out = [0_u8; N];
-    for (byte, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+    for (byte, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
         *byte = (digit(pair[0])? << 4) | digit(pair[1])?;
     }
     Ok(out)
