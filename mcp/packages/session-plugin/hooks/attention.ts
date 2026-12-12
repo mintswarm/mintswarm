@@ -163,9 +163,9 @@ export type PaneView =
   | { readonly kind: "not started" };
 
 /**
- * The pane's element tree: one row per item, newest last, with its reason, its URL in a text of
- * its own that wraps rather than lose its number, and a `Dismiss` button that calls `dismiss`
- * with its URL; one line when nothing waits, when the entry is unread, or when the module has
+ * The pane's element tree: one row per item, newest last, with its reason, its URL as a link of
+ * its own, whose `href` is the URL, so a click opens the item, and a `Dismiss` button that calls
+ * `dismiss` with its URL; one line when nothing waits, when the entry is unread, or when the module has
  * not started.
  */
 export function paneTree(
