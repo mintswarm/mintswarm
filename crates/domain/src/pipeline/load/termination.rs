@@ -35,6 +35,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::Serialize;
+
 use super::driver::{Ir, Namespace};
 use super::graph;
 use super::resolve::{site_name, visit_sites};
@@ -49,7 +51,7 @@ use crate::pipeline::scalar::Name;
 
 /// A loop counter of a call list: the guarded call, the `from` call site, the bound and the
 /// rank.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct Counter {
     /// The guarded call: the call site whose `rounds` entry defines the counter.

@@ -38,6 +38,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::Serialize;
+
 use super::driver::{Ir, Namespace};
 use super::resolve::site_name;
 use super::typecheck::{Finding, fold, known_outcomes};
@@ -49,7 +51,8 @@ use crate::pipeline::refs::CallPath;
 use crate::pipeline::scalar::{Name, Outcome};
 
 /// Where a resolved route comes from, in the order of the outcome-map switch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RouteSource {
     /// The call site's entry.
@@ -65,7 +68,7 @@ pub enum RouteSource {
 }
 
 /// A resolved route: where it comes from, and its chain, empty when unrouted.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct Route {
     /// Where it comes from.
@@ -75,7 +78,7 @@ pub struct Route {
 }
 
 /// A call's resolved routing: one route per outcome it can return, and one per caught status.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct Routing {
     /// The route of each outcome: a namespace action's known outcomes, a built-in's signature

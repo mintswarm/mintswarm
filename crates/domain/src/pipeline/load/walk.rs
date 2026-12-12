@@ -45,6 +45,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::Serialize;
+
 use super::driver::{Ir, Namespace};
 use super::expand::ExpandedCall;
 use super::resolve::child_path;
@@ -56,7 +58,8 @@ use crate::pipeline::refs::CallPath;
 use crate::pipeline::scalar::Name;
 
 /// Whether an occurrence is reached from a `rounds` entry's `exceeded` chain in its frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Reach {
     /// Not reached from an `exceeded` chain.
     Ordinary,
@@ -66,7 +69,8 @@ pub enum Reach {
 }
 
 /// Where an occurrence sits relative to a trigger's `limit.exceeded` chain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LimitLevel {
     /// Not under a limit chain.
     Outside,
