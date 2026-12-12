@@ -327,9 +327,10 @@ type Node = usize;
 /// A test of an occurrence, by its index in the walk's output.
 type Predicate<'p> = dyn Fn(usize) -> bool + 'p;
 
-/// A copy of part of the flow graph: `0` is the graph itself, and each outcome an occurrence's
-/// after hooks run for gets a copy of its own, so that the hooks end at that outcome's dispatch.
-type Copy = usize;
+/// A layer of the flow graph, a copy of part of it: `0` is the graph itself, and each outcome an
+/// occurrence's after hooks run for gets a layer of its own, so that the hooks end at that
+/// outcome's dispatch.
+type Layer = usize;
 
 /// The named nodes of a copy of the flow graph.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -367,7 +368,7 @@ enum Up {
     /// To the enclosing call list's status exit.
     List,
     /// To the status dispatch of the call site, in its copy, whose hook holds the call.
-    Holder(usize, Copy),
+    Holder(usize, Layer),
 }
 
 /// A call list of the flow: the occurrence that holds it, `None` for a pipeline's, the copy it
@@ -375,7 +376,7 @@ enum Up {
 #[derive(Debug, Clone)]
 struct List {
     holder: Option<usize>,
-    copy: Copy,
+    copy: Layer,
     sites: Vec<Option<usize>>,
     names: Vec<Name>,
 }
@@ -386,7 +387,7 @@ struct List {
 struct Cx {
     list: Option<usize>,
     root: usize,
-    guarded: Option<(usize, Copy)>,
+    guarded: Option<(usize, Layer)>,
 }
 
 impl Cx {
@@ -407,12 +408,12 @@ struct Flow<'r, 'a> {
     found: &'r [Occurrence<'a>],
     index: HashMap<(Option<usize>, Slot, usize), usize>,
     lists: Vec<List>,
-    keys: BTreeMap<(Copy, Key), Node>,
+    keys: BTreeMap<(Layer, Key), Node>,
     edges: Vec<Vec<Node>>,
     marks: Vec<Option<Mark>>,
-    wired: BTreeSet<(Copy, usize)>,
-    chains: HashMap<(Copy, Option<usize>, Slot), Node>,
-    copies: BTreeMap<(Copy, usize, Outcome), Copy>,
+    wired: BTreeSet<(Layer, usize)>,
+    chains: HashMap<(Layer, Option<usize>, Slot), Node>,
+    copies: BTreeMap<(Layer, usize, Outcome), Layer>,
     entries: Vec<Node>,
 }
 
@@ -460,7 +461,7 @@ impl<'r, 'a> Flow<'r, 'a> {
     }
 
     /// The node of `key` in `copy`, added on first use.
-    fn node(&mut self, copy: Copy, key: Key) -> Node {
+    fn node(&mut self, copy: Layer, key: Key) -> Node {
         if let Some(&node) = self.keys.get(&(copy, key.clone())) {
             return node;
         }
@@ -492,7 +493,7 @@ impl<'r, 'a> Flow<'r, 'a> {
 
     /// Adds the call list `calls` held by `holder` in `copy`, wiring every site, and returns its
     /// index.
-    fn list(&mut self, holder: Option<usize>, copy: Copy, calls: &[CallSite]) -> usize {
+    fn list(&mut self, holder: Option<usize>, copy: Layer, calls: &[CallSite]) -> usize {
         let sites = (0..calls.len())
             .map(|link| self.index.get(&(holder, Slot::CallList, link)).copied())
             .collect();
@@ -557,7 +558,7 @@ impl<'r, 'a> Flow<'r, 'a> {
     }
 
     /// The occurrence of the site named `name` in the call list of `cx`, with the list's copy.
-    fn named(&self, cx: Cx, name: &Name) -> Option<(usize, Copy)> {
+    fn named(&self, cx: Cx, name: &Name) -> Option<(usize, Layer)> {
         let list = &self.lists[cx.list?];
         let at = list.names.iter().position(|site| site == name)?;
         list.sites[at].map(|o| (o, list.copy))
@@ -581,7 +582,7 @@ impl<'r, 'a> Flow<'r, 'a> {
 
     /// Wires the occurrence `o` in `copy`, which falls through to `next`, in `cx`, its uncaught
     /// statuses going `up`.
-    fn wire(&mut self, copy: Copy, o: usize, next: Node, cx: Cx, up: Up) {
+    fn wire(&mut self, copy: Layer, o: usize, next: Node, cx: Cx, up: Up) {
         if !self.wired.insert((copy, o)) {
             return;
         }
@@ -814,7 +815,7 @@ impl<'r, 'a> Flow<'r, 'a> {
     )]
     fn chain(
         &mut self,
-        copy: Copy,
+        copy: Layer,
         holder: Option<usize>,
         slot: Slot,
         chain: &Chain,
@@ -879,7 +880,7 @@ impl<'r, 'a> Flow<'r, 'a> {
 
     /// The run of `call`, a call in a hook of `holder`, also goes to `holder`'s status
     /// dispatches, unless `call` is a sequence instance, whose failures leave its call list.
-    fn hook_failure(&mut self, copy: Copy, call: usize, holder: usize, holder_copy: Copy) {
+    fn hook_failure(&mut self, copy: Layer, call: usize, holder: usize, holder_copy: Layer) {
         let sequence = matches!(
             self.found[call].called,
             Called::Instance(Action {
