@@ -15,8 +15,13 @@
 //! under `tracker.kinds`, both for the same row write. [`is_work`] tells the rows that are work
 //! from the goal and idea rows, which are never work.
 //!
+//! [`pull`] holds the pull rows' rules: the item a head branch names, the phase of a pull
+//! request and the stamps of its row.
+//!
 //! Everything here is pure: the caller reads the tracker and the store, resolves the owner and
 //! the trust answer, and writes what [`diff`] gives.
+
+pub mod pull;
 
 use std::collections::BTreeSet;
 use std::time::SystemTime;
