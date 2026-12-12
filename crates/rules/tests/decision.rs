@@ -17,14 +17,15 @@ use mintswarm_rules::markdown::scan_fences;
 use mintswarm_rules::render::commands;
 use mintswarm_rules::render::decision::{
     ArtifactDecision, Bound, Marker, PENDING_DECISION, Record, Ruling, agrees, answer_of, bound,
-    decide_artifact, decide_shadow, help, hint, merge_ready, merge_refused, pr_hint, read, record,
-    refusal, set_back, shadow_line,
+    decide_artifact, decide_shadow, help, hint, merge_ready, merge_ready_head, merge_refused,
+    pr_hint, read, record, refusal, set_back, shadow_line,
 };
 use serde_json::Value;
 
 const SHA256: &str = "9f86d081884c7d659a2feb1b0b39dd0dc1b5ce1e5a0a6a64c6b4b6a3d1bdf7a8";
 const HEAD40: &str = "0123456789abcdef0123456789abcdef01234567";
 const STEER: &str = "<!-- mintswarm: steer -->";
+const FILES_URL: &str = "https://github.com/o/r/pull/9/files";
 
 fn head64() -> String {
     format!("{HEAD40}{}", &SHA256[..24])
@@ -123,7 +124,7 @@ fn other_bodies() -> Vec<(String, Marker, String)> {
             "<!-- mintswarm: answer 44 -->\n".to_owned(),
         ),
         (
-            pr_hint(45),
+            pr_hint(45, FILES_URL),
             Marker::Answer(45),
             "<!-- mintswarm: answer 45 -->\n".to_owned(),
         ),
@@ -369,7 +370,7 @@ fn pr_bodies_carry_no_steer_line() {
         )
         .expect("a head"),
         merge_refused(&head, &["dirty", "checks pending"]).expect("a head"),
-        pr_hint(5),
+        pr_hint(5, FILES_URL),
     ] {
         assert!(!body.split('\n').any(|line| line == STEER), "{body}");
     }
@@ -397,6 +398,48 @@ fn merge_records_list_reviews_checks_and_reasons() {
              - `dirty`\n- `a review thread is unresolved`\n"
         ))
     );
+}
+
+#[test]
+fn pr_hint_links_the_review() {
+    let body = pr_hint(5, FILES_URL);
+    assert_eq!(answer_of(&body), Some(5));
+    assert!(body.contains(&format!("[review]({FILES_URL})")), "{body}");
+    assert_inert(&body, 1);
+}
+
+#[test]
+fn merge_ready_head_reads_the_record_back() {
+    for head in [HEAD40.to_owned(), head64()] {
+        let head = RevId(head);
+        let body = merge_ready(&head, &[review("zmij")], &[check("gates", Some("success"))])
+            .expect("a head");
+        assert_eq!(merge_ready_head(&body), Some(head.clone()));
+        assert_eq!(
+            merge_ready_head(&body.replace('\n', "\r\n")),
+            Some(head.clone())
+        );
+        let refused = merge_refused(&head, &["dirty"]).expect("a head");
+        assert_eq!(merge_ready_head(&refused), None);
+    }
+    for body in [
+        String::new(),
+        "<!-- mintswarm: merge ready -->\n".to_owned(),
+        format!(
+            "<!-- mintswarm: merge ready -->\n\nHead: `{}`\n",
+            HEAD40.to_uppercase()
+        ),
+        format!(
+            "<!-- mintswarm: merge ready -->\n\nHead: `{}`\n",
+            &HEAD40[..39]
+        ),
+        format!("<!-- mintswarm: merge ready -->\n\nHead: {HEAD40}\n"),
+        format!("<!-- mintswarm: merge ready -->\n\nText\nHead: `{HEAD40}`\n"),
+        format!("Head: `{HEAD40}`\n"),
+        format!("<!-- mintswarm: answer 3 -->\n\nHead: `{HEAD40}`\n"),
+    ] {
+        assert_eq!(merge_ready_head(&body), None, "{body:?}");
+    }
 }
 
 #[test]
