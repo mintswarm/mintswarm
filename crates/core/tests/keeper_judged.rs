@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use mintswarm_config::load_repo_config;
+use mintswarm_config::test_fixtures::REPO_CONFIG;
 use mintswarm_core::keeper::checks::Reason;
 use mintswarm_core::keeper::judged::{
     Policy, PolicyError, Report, Request, approve_judged, steer_body,
@@ -999,27 +1000,34 @@ async fn a_dry_run_checks_everything_and_writes_nothing() {
 
 #[tokio::test]
 async fn a_policy_the_base_config_does_not_give_is_refused() {
-    let text = include_str!("../../config/tests/conformance/repo-config.json");
-    let mut config: Value = serde_json::from_str(text).unwrap();
-    let load = |config: &Value| load_repo_config(&config.to_string()).unwrap();
-    let policy = Policy::from_config(&load(&config)).unwrap();
+    let load = |text: &str| load_repo_config(text).unwrap();
+    let policy = Policy::from_config(&load(REPO_CONFIG)).unwrap();
     assert_eq!(policy.threshold, 80);
     assert_eq!(policy.waived_hard_triggers, ["credentials"]);
-    config["approval"]["landing"]["mode"] = json!("shadow");
+    let shadow = REPO_CONFIG.replace("    mode: judged\n", "    mode: shadow\n");
     assert_eq!(
-        Policy::from_config(&load(&config)),
+        Policy::from_config(&load(&shadow)),
         Err(PolicyError::NotJudged { mode: "shadow" })
     );
-    config["approval"]["landing"]["mode"] = json!("judged");
-    config["pipeline"]["landing"]["protected_paths"] = json!([]);
+    let knob = "  landing:\n    mode: judged\n    threshold: 80\n";
+    assert!(REPO_CONFIG.contains(knob));
     assert_eq!(
-        Policy::from_config(&load(&config)),
-        Err(PolicyError::NoProtectedPaths)
-    );
-    config["approval"] = Value::Null;
-    assert_eq!(
-        Policy::from_config(&load(&config)),
+        Policy::from_config(&load(&REPO_CONFIG.replace(knob, ""))),
         Err(PolicyError::NoKnob)
+    );
+    let mut lines: Vec<&str> = REPO_CONFIG.lines().collect();
+    let start = lines
+        .iter()
+        .position(|line| line.trim_start().starts_with("protected_paths:"))
+        .unwrap();
+    let globs = lines[start + 1..]
+        .iter()
+        .take_while(|line| line.trim_start().starts_with("- "))
+        .count();
+    lines.drain(start..=start + globs);
+    assert_eq!(
+        Policy::from_config(&load(&(lines.join("\n") + "\n"))),
+        Err(PolicyError::NoProtectedPaths)
     );
 }
 
