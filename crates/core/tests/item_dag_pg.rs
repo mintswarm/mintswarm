@@ -186,6 +186,41 @@ async fn malformed_writes_are_invalid() {
     spec::malformed_writes_are_invalid(postgres).await;
 }
 
+#[tokio::test]
+async fn pull_rows_read_back_and_write_by_version() {
+    spec::pull_rows_read_back_and_write_by_version(postgres).await;
+}
+
+#[tokio::test]
+async fn pull_marks_stamp_and_keep() {
+    spec::pull_marks_stamp_and_keep(postgres).await;
+}
+
+#[tokio::test]
+async fn a_full_row_insert_links_pulls_naming_it() {
+    spec::a_full_row_insert_links_pulls_naming_it(postgres).await;
+}
+
+#[tokio::test]
+async fn a_stub_promoted_to_full_links_pulls_naming_it() {
+    spec::a_stub_promoted_to_full_links_pulls_naming_it(postgres).await;
+}
+
+#[tokio::test]
+async fn a_demotion_to_a_stub_clears_pull_links() {
+    spec::a_demotion_to_a_stub_clears_pull_links(postgres).await;
+}
+
+#[tokio::test]
+async fn a_demotion_that_deletes_the_row_clears_pull_links() {
+    spec::a_demotion_that_deletes_the_row_clears_pull_links(postgres).await;
+}
+
+#[tokio::test]
+async fn a_link_to_no_full_row_is_invalid_and_delete_pull_reports_the_row() {
+    spec::a_link_to_no_full_row_is_invalid_and_delete_pull_reports_the_row(postgres).await;
+}
+
 /// The column names of `array`, a catalogue query's one `text[]` result.
 async fn names(client: &Client, query: &str) -> Vec<Vec<String>> {
     client
