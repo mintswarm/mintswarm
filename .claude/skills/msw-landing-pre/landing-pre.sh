@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # landing-pre.sh ISSUE SLUG : steps 2 and 3 of the landing sequence (landing/decision.py): the
-#   landing facts, the ancestor decisions and the landing floor through runner-at-base.sh, then the
+#   landing facts (tool landing-facts fetch, with a bee read token, and assemble), the ancestor
+#   decisions and the landing floor (tool landing-floor), all through runner-at-base.sh, then the
 #   landing stage's inputs (rounds, plan, diff, vcs.json). Keep the last review round first
 #   (msw-post-review with --no-address). Records the head in .mintswarm/job/landing-head.
 # Exits 3 while a CI check is pending: a wait, not a refusal; run it again after CI completes.
@@ -41,7 +42,10 @@ approver="$(cut -f2 <<<"$approval")"
 rounds="$(msw_rounds_dir "$issue" "$slug")"
 responses="$(mktemp -d)"
 trap 'rm -rf "$responses"' EXIT
-python3 -I "$MSW_DOGFOOD/landing/collect-facts.py" fetch --pr "$pr" --issue "$issue" --head "$head" --out "$responses" >/dev/null
+msw_mint '{"pull_requests":"read","issues":"read","checks":"read","statuses":"read","metadata":"read"}' ||
+    msw_fail "cannot mint a bee token to read the PR"
+MSW_TOKEN="$msw_token" msw_tool --head "origin/$MSW_WORK_BRANCH" landing-facts --worktree . fetch --repo "$MSW_REPO" \
+    --pr "$pr" --issue "$issue" --head "$head" --out "$responses" >/dev/null
 extra=()
 for pair in decision:decision.json kickoff-floor:floor.json assessment:assessment.md; do
     if [ -f ".mintswarm/job/outputs/${pair#*:}" ]; then

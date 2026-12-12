@@ -1087,6 +1087,8 @@ msw_stub_tickets() {
 # line naming artefact 1N, failing the step after it with exit 2 when $MSW_STUB_ADDRESS_FAIL is set,
 # or failing before it with no binding line when $MSW_STUB_ADDRESS_EARLY is set;
 # new-packages ARGS...: nothing;
+# landing-decision --worktree DIR ARGS...: logs `landing-decision` and its arguments, --worktree
+# included, writes a landing.json whose judgement band is likely-safe and prints a comment;
 # fact [--worktree DIR] ARGS...: one JSON line in $MSW_STUB/facts.jsonl, ARGS with DIR beside them;
 # the call numbered $MSW_STUB_FACT_FAIL exits 2; with $MSW_STUB_REAL, request and decision run on
 # that binary too.
@@ -1108,6 +1110,13 @@ msw_tool() {
         [ "${2:-}" = --worktree ] && [ -n "${3:-}" ] || msw_fail "worker tool ${1:-} without --worktree: $*"
         ;;
     esac
+    if [ "${1:-}" = landing-decision ]; then
+        msw_stub_log "$*"
+        mkdir -p .mintswarm/job/outputs
+        printf '%s\n' '{"layers": {"judgement": {"band": "likely-safe"}}}' >.mintswarm/job/outputs/landing.json
+        printf '### Landing decision\n'
+        return 1
+    fi
     if [ "${1:-}" != fact ] && [ "${2:-}" = --worktree ]; then set -- "$1" "${@:4}"; fi
     if [ "${1:-}" = artefact-name ]; then
         msw_stub_log "artefact-name $3 $5 $7"
@@ -1220,6 +1229,10 @@ msw_gh() {
     *"issues/comments/"*" --jq .body"*) echo "Shadow record. [Plan approval decision](https://example.invalid/d1)" ;;
     *"issues/comments/"*" --jq .created_at"*) echo 2026-12-08T09:59:00Z ;;
     *issues/comments/*) cat "$MSW_STUB/comment.json" ;;
+    "pr comment "*" --body-file "*)
+        msw_stub_log "pr comment $3: $(head -1 "$5")"
+        echo https://example.invalid/pull/5#issuecomment-1
+        ;;
     *) msw_fail "unstubbed msw_gh $*" ;;
     esac
 }
@@ -1664,19 +1677,14 @@ def test_record_approval_facts(tmp: Path):
 
 
 def test_landing_post_verdict(tmp: Path):
-    """landing-post sets the PR's verdict band as the keeper."""
+    """landing-post runs tool landing-decision in the worktree with the landing document, posts its
+    comment on the PR and sets the PR's verdict band as the keeper."""
     repo, job, stub = stubbed(tmp)
     worktree = job.parent.parent
     git(worktree, "init", "-q", "-b", "mintswarm/1-x")
-    landing = worktree / ".mintswarm" / "dogfood" / "landing"
-    landing.mkdir(parents=True)
-    (landing / "decision.py").write_text(
-        "import json\nimport pathlib\n\n"
-        "band = {'layers': {'judgement': {'band': 'likely-safe'}}}\n"
-        "pathlib.Path('.mintswarm/job/outputs/landing.json').write_text(json.dumps(band))\n"
+    git(
+        worktree, "-c", "user.name=selftest", "-c", "user.email=selftest", "commit", "-q", "--allow-empty", "-m", "base"
     )
-    git(worktree, "add", ".mintswarm/dogfood/landing/decision.py")
-    git(worktree, "-c", "user.name=selftest", "-c", "user.email=selftest", "commit", "-q", "-m", "decision")
     base = git(worktree, "rev-parse", "HEAD").strip()
     write(job / "inputs", "vcs.json", {"base": base})
     (job / "inputs" / "issue.md").write_text("# x\n\n- **Components:** agents\n")
@@ -1685,7 +1693,11 @@ def test_landing_post_verdict(tmp: Path):
     script = repo / ".claude" / "skills" / "msw-landing-post" / "landing-post.sh"
     done, log = stub_run(f'bash "{script}" 1 x', stub, tmp)
     ok = done.returncode == 0 and f"as-keeper msw-state.py verdict set 5 pr likely-safe --base {base}\n" in log
-    check("landing-post sets the PR's verdict band as the keeper", ok,
+    decided = [line for line in log.splitlines() if line.startswith("landing-decision ")]
+    ok = ok and len(decided) == 1 and decided[0].startswith("landing-decision --worktree . --pr 5 ")
+    ok = ok and " --landing .mintswarm/job/outputs/landing.md" in decided[0] and f" --base {base} " in decided[0]
+    ok = ok and "pr comment 5: ### Landing decision\n" in log
+    check("landing-post runs tool landing-decision, posts its comment and sets the PR's verdict band as the keeper", ok,
           f"exit {done.returncode}, log {log[-300:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
 
