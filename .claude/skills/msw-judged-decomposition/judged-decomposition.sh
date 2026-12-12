@@ -55,7 +55,7 @@ analysis="$(msw_publish "$issue" "$job/inputs/artefacts/analysis.result.json")" 
 # The helper path is read first: an older bash passes IFS='|' into the process substitution.
 package_py="$(msw_helper package.py)"
 IFS='|' read -r confidence band _ < <(python3 -I "$package_py" band "$job/outputs/assessment.md")
-python3 -I "$MSW_GITHUB/msw-state.py" verdict set "$issue" decomp "$band" --base "$work" | tail -1
+msw_as_keeper python3 -I "$MSW_GITHUB/msw-state.py" verdict set "$issue" decomp "$band" --base "$work" | tail -1
 sha="$(printf '%s\n' "$decomposition_binding" | awk '{ print $2 }')"
 {
     printf '<!-- mintswarm: decomposition approval package -->\nDecomposition sha256: %s\n' "$sha"
@@ -91,7 +91,7 @@ else
     printf '%s %s\n' "$record" "$record_at" >>"$posted"
     echo "record $record"
 fi
-python3 -I "$MSW_GITHUB/assign-approvers.py" release "$issue" plan | tail -1
+msw_release "$issue" decomposition
 artefact="$(printf '%s\n' "$decomposition_binding" | awk '{ print $3 }')"
 round=1
 while :; do

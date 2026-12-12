@@ -182,12 +182,51 @@ msw_changed_paths() {
     git -C "$MSW_ROOT" diff --no-renames --name-only "$1" "$2"
 }
 
+# msw_mint_as ROLE PERMS_JSON: a token of ROLE (bee or keeper) into msw_token, never echoed.
+msw_mint_as() {
+    msw_setup
+    msw_token="$(cd "$MSW_ROOT" && bash "$MSW_DOGFOOD/runner-at-base.sh" --server --head "origin/$MSW_WORK_BRANCH" \
+        token --role "$1" --repo "$MSW_REPO" --permissions "$2")"
+}
+
 # msw_mint PERMS_JSON: a bee token into msw_token, never echoed. Use as
 # `msw_mint '{...}' && MSW_TOKEN="$msw_token" <command>`.
 msw_mint() {
+    msw_mint_as bee "$1"
+}
+
+# msw_as_keeper COMMAND ARGS...: runs COMMAND in a subshell as the keeper: MSW_TOKEN unset and
+# MSW_APP_CONFIG set to the keeper's config ($MSW_KEEPER_CONFIG, or keeper-app.json; github
+# common.sh, msw_app_profile keeper), so bot-gh.sh mints as the keeper. It fails, without running
+# COMMAND, when that config is missing, has no usable slug, is the bee's config file or names the
+# bee's slug, the refusals keeper-gh.sh makes.
+msw_as_keeper() {
+    local configs keeper bee keeper_slug bee_slug
     msw_setup
-    msw_token="$(cd "$MSW_ROOT" && bash "$MSW_DOGFOOD/runner-at-base.sh" --server --head "origin/$MSW_WORK_BRANCH" \
-        token --role bee --repo "$MSW_REPO" --permissions "$1")"
+    # shellcheck disable=SC2016 # expanded by the inner bash
+    configs="$(bash -c 'set -euo pipefail
+. "$1/$2"
+msw_app_profile keeper
+printf "%s\n%s\n" "$MSW_PROFILE_CONFIG" "$MSW_APP_CONFIG"
+msw_config_slug "$MSW_PROFILE_CONFIG" || echo
+msw_config_slug "$MSW_APP_CONFIG" || echo' msw_as_keeper "$MSW_GITHUB" common.sh)" ||
+        msw_fail "cannot read the App configs through common.sh in $MSW_GITHUB"
+    keeper="$(sed -n 1p <<<"$configs")" bee="$(sed -n 2p <<<"$configs")"
+    keeper_slug="$(sed -n 3p <<<"$configs")" bee_slug="$(sed -n 4p <<<"$configs")"
+    [ -f "$keeper" ] || msw_fail "no keeper config at $keeper: the keeper's writes need it (github README.md, Roles)"
+    [ -n "$keeper_slug" ] || msw_fail "the keeper's config $keeper has no usable slug"
+    if [ "$keeper" -ef "$bee" ]; then
+        msw_fail "the keeper's config $keeper is the bee's config: msw_as_keeper runs only as the keeper"
+    fi
+    [ -n "$bee_slug" ] || msw_fail "the bee's config $bee has no usable slug"
+    [ "$keeper_slug" != "$bee_slug" ] ||
+        msw_fail "$keeper names the App '$keeper_slug', which is the bee's: msw_as_keeper runs only as the keeper"
+    (
+        unset MSW_TOKEN
+        MSW_APP_CONFIG="$keeper"
+        export MSW_APP_CONFIG
+        "$@"
+    )
 }
 
 # msw_tool [--head origin/<work branch>] ARGS...: a ported runner tool through runner-at-base.sh,
@@ -305,21 +344,23 @@ msw_artefact_name() {
     (cd "$MSW_ROOT" && msw_tool --head "origin/$MSW_WORK_BRANCH" artefact-name --kind "$1" --issue "$2" --round "$3")
 }
 
-# msw_state ISSUE VALUE: the issue's msw-state value, read against the work branch's config.
+# msw_state ISSUE VALUE: the issue's msw-state value, read against the work branch's config, as the
+# keeper; `queued` as the bee, since serve's pick-up evaluates only a `queued` the keeper did not write.
 msw_state() {
-    local base
+    local base role=keeper
+    [ "$2" != queued ] || role=bee
     msw_setup
     base="$(git -C "$MSW_ROOT" rev-parse "origin/$MSW_WORK_BRANCH")" || msw_fail "no origin/$MSW_WORK_BRANCH"
-    msw_mint '{"issues":"write"}' && (cd "$MSW_ROOT" && MSW_TOKEN="$msw_token" msw_tool --head "origin/$MSW_WORK_BRANCH" \
+    msw_mint_as "$role" '{"issues":"write"}' && (cd "$MSW_ROOT" && MSW_TOKEN="$msw_token" msw_tool --head "origin/$MSW_WORK_BRANCH" \
         field --worktree "$MSW_ROOT" state set "$2" --issue "$1" --base "$base" --repo "$MSW_REPO")
 }
 
-# msw_short_title ISSUE NAME: the issue's short title, written only when it holds none.
+# msw_short_title ISSUE NAME: the issue's short title, written as the keeper only when it holds none.
 msw_short_title() {
     local base
     msw_setup
     base="$(git -C "$MSW_ROOT" rev-parse "origin/$MSW_WORK_BRANCH")" || msw_fail "no origin/$MSW_WORK_BRANCH"
-    msw_mint '{"issues":"write"}' && (cd "$MSW_ROOT" && MSW_TOKEN="$msw_token" msw_tool --head "origin/$MSW_WORK_BRANCH" \
+    msw_mint_as keeper '{"issues":"write"}' && (cd "$MSW_ROOT" && MSW_TOKEN="$msw_token" msw_tool --head "origin/$MSW_WORK_BRANCH" \
         field --worktree "$MSW_ROOT" short-title set "$2" --issue "$1" --base "$base" --repo "$MSW_REPO")
 }
 
@@ -348,6 +389,20 @@ msw_keeper_comment_at() {
 # at the work branch's tip and run from the main checkout, as the keeper's subcommands run.
 msw_server() {
     (cd "$MSW_ROOT" && bash "$MSW_DOGFOOD/runner-at-base.sh" --server --head "origin/$MSW_WORK_BRANCH" "$@")
+}
+
+# msw_assign ISSUE REASON: assigns ISSUE to its owner for a wait of REASON (plan, design,
+# decomposition, ...) as the keeper with `mintswarm-server assign`, printing the owner's login.
+msw_assign() {
+    msw_setup
+    msw_server assign --repo "$MSW_REPO" "$1" "$2"
+}
+
+# msw_release NUMBER REASON: releases the assignments either bot made on NUMBER, as the keeper, with
+# `mintswarm-server release`.
+msw_release() {
+    msw_setup
+    msw_server release --repo "$MSW_REPO" "$1" "$2"
 }
 
 # msw_land PR SHA ISSUE SLUG [RECORD]: lands the job's PR at SHA as the keeper with

@@ -18,7 +18,7 @@ main="$(msw_main_root)"
 cd "$main"
 msw_fetch
 pr="$(msw_pr "$issue" "$slug")"
-[ -z "$pr" ] || python3 -I "$MSW_GITHUB/assign-approvers.py" release "$pr" pr
+[ -z "$pr" ] || msw_release "$pr" pr
 archive="$main/build/job-archive/$issue"
 mkdir -p "$archive"
 cp -R "$job" "$archive/" || msw_fail "the job directory was not archived; worktree kept"
