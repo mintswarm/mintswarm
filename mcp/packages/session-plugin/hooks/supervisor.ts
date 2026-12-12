@@ -339,6 +339,11 @@ export class Supervisor {
     return undefined;
   }
 
+  /** Whether the session's stored entry has been read, so `items()` holds the stored list. */
+  get isLoaded(): boolean {
+    return this.loaded;
+  }
+
   /** The session's attention list, newest last. */
   items(): readonly AttentionItem[] {
     return this.entry.attention ?? [];
@@ -353,7 +358,7 @@ export class Supervisor {
     );
   }
 
-  /** Removes `url` from the attention list; a URL not listed changes nothing. */
+  /** Removes `url` from the attention list; a URL not listed changes nothing and stores nothing. */
   async unmark(url: string): Promise<AttentionChange> {
     return this.changeAttention(
       `${url} was not removed`,
@@ -380,7 +385,11 @@ export class Supervisor {
       return { refused: `mintswarm: ${message}` };
     }
     const listed = this.items().some((item) => item.url === url);
-    this.entry = change(this.entry, this.host.now());
+    const next = change(this.entry, this.host.now());
+    if (next.attention === this.entry.attention) {
+      return { listed, count: this.items().length };
+    }
+    this.entry = next;
     this.line = { ...this.line, entry: this.entry };
     this.persist();
     await this.writes;

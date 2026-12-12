@@ -10,12 +10,13 @@ import {
   PLUGIN,
   REMOVE,
   REMOVE_TOOL,
+  UNREAD,
   oneLine,
 } from "../hooks/attention";
 import type { On } from "../hooks/api";
 import { emptyEntry, markItem, readEntry, unmarkItem } from "../hooks/entry";
 import { register } from "../hooks/session";
-import { FakeEngine, FakeHost, type FakeElement } from "./fake-mod";
+import { FakeEngine, FakeHost, flush, type FakeElement } from "./fake-mod";
 
 const KEY = "session/session-a";
 const PLAN = "https://github.com/example/project/issues/7";
@@ -75,9 +76,11 @@ describe("the module before it starts", () => {
     const engine = new FakeEngine(new FakeHost());
     const hooks = engine.hooks(fresh.register);
     expect(await hooks.tool(ADD_TOOL, { url: PLAN, why: "plan approval" })).toEqual({
-      deny: NOT_STARTED,
+      deny: `mintswarm: ${NOT_STARTED}`,
     });
-    expect(await hooks.tool(REMOVE_TOOL, { url: PLAN })).toEqual({ deny: NOT_STARTED });
+    expect(await hooks.tool(REMOVE_TOOL, { url: PLAN })).toEqual({
+      deny: `mintswarm: ${NOT_STARTED}`,
+    });
     expect(texts(await hooks.render(PANE_EVENT))).toEqual([`mintswarm: ${NOT_STARTED}`]);
     expect((await hooks.command({ args: "" }, COMMAND)).text).toBe(`/${COMMAND}: ${NOT_STARTED}`);
     expect(engine.host.store.size).toBe(0);
@@ -120,6 +123,7 @@ describe("the tools", () => {
 
   it("adds an item to the session's entry, opens the pane and draws it again", async () => {
     const { hooks, engine, host, entry } = await started();
+    expect(host.redraws).toBe(1);
     const answer = await hooks.tool(ADD_TOOL, { url: PLAN, why: "plan approval" });
     expect(answer).toEqual({
       result: `${PLAN} was added to the attention list; 1 item waits.`,
@@ -129,7 +133,7 @@ describe("the tools", () => {
     ]);
     expect(typeof entry()?.attention?.[0]?.at).toBe("number");
     expect(engine.opened).toEqual([PANE]);
-    expect(host.redraws).toBe(1);
+    expect(host.redraws).toBe(2);
   });
 
   it("replaces the item of a URL already listed, in place", async () => {
@@ -146,8 +150,9 @@ describe("the tools", () => {
     ]);
   });
 
-  it("removes an item, and a URL not listed changes nothing", async () => {
+  it("removes an item, and a URL not listed changes nothing and stores nothing", async () => {
     const { hooks, host, entry } = await started();
+    const redraws = host.redraws;
     await hooks.tool(ADD_TOOL, { url: PLAN, why: "plan approval" });
     expect(await hooks.tool(REMOVE_TOOL, { url: PLAN })).toEqual({
       result: `${PLAN} was removed from the attention list; 0 items wait.`,
@@ -157,7 +162,7 @@ describe("the tools", () => {
       result: `${PR} was not on the attention list; 0 items wait.`,
     });
     expect(entry()?.attention).toEqual([]);
-    expect(host.redraws).toBe(3);
+    expect(host.redraws).toBe(redraws + 2);
   });
 
   it("denies a call without its inputs", async () => {
@@ -166,6 +171,9 @@ describe("the tools", () => {
     expect(await hooks.tool(ADD_TOOL, { url: PLAN })).toHaveProperty("deny");
     expect(await hooks.tool(ADD_TOOL, { why: "plan approval" })).toHaveProperty("deny");
     expect(await hooks.tool(REMOVE_TOOL, { url: 7 })).toHaveProperty("deny");
+    for (const url of ["#1669", "github.com/example/project/issues/7", "http://example.com/7"]) {
+      expect(await hooks.tool(ADD_TOOL, { url, why: "plan approval" }), url).toHaveProperty("deny");
+    }
     expect(host.store.get(KEY)).toEqual(before);
   });
 
@@ -173,11 +181,12 @@ describe("the tools", () => {
     const { hooks, host } = await started((engine) => {
       engine.host.storeGet = () => Promise.reject(new Error("store locked"));
     });
+    const redraws = host.redraws;
     const answer = await hooks.tool(ADD_TOOL, { url: PLAN, why: "plan approval" });
     expect(answer).toHaveProperty("deny");
     expect((answer as { deny: string }).deny).toContain("cannot be read");
     expect(host.store.has(KEY)).toBe(false);
-    expect(host.redraws).toBe(0);
+    expect(host.redraws).toBe(redraws);
   });
 
   it("keeps the list when /clear moves the entry to a new key", async () => {
@@ -211,6 +220,22 @@ describe("the entry's attention list", () => {
     expect(readEntry({}, 0)).not.toHaveProperty("attention");
   });
 
+  it("stays absent when a URL is removed from an entry with no list", () => {
+    const entry = unmarkItem(emptyEntry(0), PLAN, 5);
+    expect(entry).not.toHaveProperty("attention");
+    expect(entry.touched_at).toBe(5);
+  });
+
+  it("stores nothing and draws nothing when an unlisted URL is removed from an entry with no list", async () => {
+    const { hooks, host, entry } = await started();
+    const writes = host.calls.filter((call) => call === "storeSet").length;
+    const redraws = host.redraws;
+    await hooks.tool(REMOVE_TOOL, { url: PLAN });
+    expect(host.calls.filter((call) => call === "storeSet").length).toBe(writes);
+    expect(host.redraws).toBe(redraws);
+    expect(entry()).not.toHaveProperty("attention");
+  });
+
   it("adds, replaces and removes by URL", () => {
     const one = markItem(emptyEntry(0), { url: PLAN, why: "a", at: 1 }, 1);
     const two = markItem(one, { url: PR, why: "b", at: 2 }, 2);
@@ -222,6 +247,7 @@ describe("the entry's attention list", () => {
 
   it("makes text one line", () => {
     expect(oneLine("  plan\n\tapproval\u0007 ")).toBe("plan approval");
+    expect(oneLine("plan\u0085approval\u009b")).toBe("plan approval");
   });
 });
 
@@ -231,12 +257,9 @@ describe("the pane", () => {
     await hooks.tool(ADD_TOOL, { url: PLAN, why: "plan approval" });
     await hooks.tool(ADD_TOOL, { url: PR, why: "ready PR" });
     const tree = await hooks.render(PANE_EVENT);
-    expect(texts(tree)).toEqual([
-      `plan approval: ${PLAN}`,
-      "Dismiss",
-      `ready PR: ${PR}`,
-      "Dismiss",
-    ]);
+    expect(texts(tree)).toEqual(["plan approval:", PLAN, "Dismiss", "ready PR:", PR, "Dismiss"]);
+    const urls = elements(tree, "Text").filter((text) => text.props["children"] === PLAN);
+    expect(urls.map((text) => text.props["wrap"])).toEqual([undefined]);
     expect(elements(tree, "Button").map((button) => button.props["key"])).toEqual([PLAN, PR]);
   });
 
@@ -261,6 +284,61 @@ describe("the pane", () => {
     const answer = await hooks.command({ args: "" }, COMMAND);
     expect(answer.text).toBe("mintswarm: the attention pane is open; 0 items wait.");
     expect(engine.opened).toEqual([PANE]);
+  });
+
+  it("says when /msw-attention's pane is not placed, with the reason", async () => {
+    const { hooks } = await started((engine) => {
+      engine.openAnswer = () => Promise.resolve({ isPlaced: false, reason: "too narrow" });
+    });
+    const answer = await hooks.command({ args: "" }, COMMAND);
+    expect(answer.text).toBe(
+      "mintswarm: the attention pane is not placed yet: too narrow; 0 items wait.",
+    );
+  });
+
+  it("says when /msw-attention's open failed, with its message", async () => {
+    const { hooks } = await started((engine) => {
+      engine.openAnswer = () => Promise.reject(new Error("the pane is held by another plugin"));
+    });
+    const answer = await hooks.command({ args: "" }, COMMAND);
+    expect(answer.text).toBe(
+      "mintswarm: the attention pane could not be opened: the pane is held by another plugin; 0 items wait.",
+    );
+  });
+
+  it("draws the unread line until the start has read the stored list, then draws it again", async () => {
+    const engine = new FakeEngine(new FakeHost());
+    const host = engine.host;
+    host.store.set(KEY, {
+      ...emptyEntry(host.time),
+      attention: [{ url: PLAN, why: "plan approval", at: 1 }],
+    });
+    const get = host.storeGet.bind(host);
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    host.storeGet = async (key) => {
+      if (key === KEY) {
+        await gate;
+      }
+      return get(key);
+    };
+    const hooks = engine.hooks(register);
+    await hooks.start({ isInteractive: true });
+    expect(texts(await hooks.render(PANE_EVENT))).toEqual([`mintswarm: ${UNREAD}`]);
+    const redraws = host.redraws;
+    release();
+    await flush();
+    expect(host.redraws).toBeGreaterThan(redraws);
+    expect(texts(await hooks.render(PANE_EVENT))).toEqual(["plan approval:", PLAN, "Dismiss"]);
+  });
+
+  it("draws the unread line when the stored entry cannot be read", async () => {
+    const { hooks } = await started((engine) => {
+      engine.host.storeGet = () => Promise.reject(new Error("store locked"));
+    });
+    expect(texts(await hooks.render(PANE_EVENT))).toEqual([`mintswarm: ${UNREAD}`]);
   });
 
   it("opens at the session's start when the stored list is not empty, and not when it is", async () => {

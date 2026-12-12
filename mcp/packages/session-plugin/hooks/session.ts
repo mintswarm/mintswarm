@@ -18,6 +18,7 @@ import {
   openedText,
   paneTree,
   removedText,
+  type Opened,
 } from "./attention";
 import type {
   Child,
@@ -188,9 +189,13 @@ function hostOf($: Engine): Host {
   };
 }
 
-/** Opens the attention pane; its answer, or nothing when the call failed. */
-function openPane($: Engine): Promise<unknown> {
-  return orNothing(() => $.ui.open({ id: PANE, title: TITLE }));
+/** Opens the attention pane: its answer, or the message the open failed with. */
+async function openPane($: Engine): Promise<Opened> {
+  try {
+    return { answer: await $.ui.open({ id: PANE, title: TITLE }) };
+  } catch (error) {
+    return { failed: messageOf(error) };
+  }
 }
 
 /** Registers one attention tool; why it failed, when it did. */
@@ -258,6 +263,8 @@ async function start($: Engine, e: StartEvent): Promise<void> {
     for (const message of refused) {
       current.note(message);
     }
+    // A pane drawn before the stored list was read draws again with it.
+    host.redraw();
     if (current.items().length > 0) {
       await openPane($);
     }
@@ -299,7 +306,7 @@ async function run($: Engine, e: CommandEvent): Promise<string> {
 async function attend($: Engine, e: ToolRunEvent, add: boolean): Promise<ToolRunAnswer> {
   const current = supervisor;
   if (current === undefined) {
-    return { deny: NOT_STARTED };
+    return { deny: `mintswarm: ${NOT_STARTED}` };
   }
   current.rebind(hostOf($));
   const input = itemInput(e, add);
@@ -338,9 +345,10 @@ function drawPane($: Engine, e: RenderEvent): RenderNode {
   if (current === undefined) {
     return paneTree(elements, { kind: "not started" }, () => undefined);
   }
-  return paneTree(elements, { kind: "items", items: current.items() }, (url) =>
-    current.unmark(url),
-  );
+  const view = current.isLoaded
+    ? { kind: "items" as const, items: current.items() }
+    : { kind: "unread" as const };
+  return paneTree(elements, view, (url) => current.unmark(url));
 }
 
 /** Registers the module's hooks. */

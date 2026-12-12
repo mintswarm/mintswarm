@@ -112,8 +112,11 @@ export function markItem(entry: Entry, item: AttentionItem, now: number): Entry 
 
 /** `entry` without the item `url` keys; a URL not listed changes nothing but the time. */
 export function unmarkItem(entry: Entry, url: string, now: number): Entry {
-  const attention = (entry.attention ?? []).filter((listed) => listed.url !== url);
-  return { ...entry, attention, touched_at: now };
+  const list = entry.attention ?? [];
+  if (!list.some((listed) => listed.url === url)) {
+    return { ...entry, touched_at: now };
+  }
+  return { ...entry, attention: list.filter((listed) => listed.url !== url), touched_at: now };
 }
 
 /** The `plane` record a store value holds. */

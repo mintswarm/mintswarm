@@ -73,7 +73,16 @@ export const REMOVE_SPEC: ToolSpec = {
 /** `text` on one line: every run of white space or control characters becomes one space. */
 export function oneLine(text: string): string {
   // eslint-disable-next-line no-control-regex -- control characters are what it removes
-  return text.replace(/[\s\u0000-\u001f\u007f]+/g, " ").trim();
+  return text.replace(/[\s\u0000-\u001f\u007f-\u009f]+/g, " ").trim();
+}
+
+/** Whether `url` is a full https URL. */
+function isFullUrl(url: string): boolean {
+  try {
+    return new URL(url).protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 /** What a tool call gives: its `url` and `why`, one line each, or why the call is refused. */
@@ -84,7 +93,7 @@ export type ItemInput =
 export function itemInput(e: ToolRunEvent, needWhy: boolean): ItemInput {
   const url = typeof e["url"] === "string" ? oneLine(e["url"]) : "";
   const why = typeof e["why"] === "string" ? oneLine(e["why"]) : "";
-  if (url === "") {
+  if (!isFullUrl(url)) {
     return { refused: "`url` must be the item's full URL." };
   }
   if (needWhy && why === "") {
@@ -108,9 +117,15 @@ export function removedText(url: string, listed: boolean, count: number): string
   return `${url} ${listed ? "was removed from" : "was not on"} the attention list; ${waiting(count)}.`;
 }
 
+/** What `$.ui.open` did: its answer, or the message it failed with. */
+export type Opened = { readonly answer: unknown } | { readonly failed: string };
+
 /** What `/msw-attention` answers once it asked for the pane. */
-export function openedText(opened: unknown, count: number): string {
-  const answer = (opened ?? {}) as { isPlaced?: unknown; reason?: unknown };
+export function openedText(opened: Opened, count: number): string {
+  if ("failed" in opened) {
+    return `mintswarm: the attention pane could not be opened: ${opened.failed}; ${waiting(count)}.`;
+  }
+  const answer = (opened.answer ?? {}) as { isPlaced?: unknown; reason?: unknown };
   if (answer.isPlaced === false) {
     const reason = typeof answer.reason === "string" ? `: ${answer.reason}` : "";
     return `mintswarm: the attention pane is not placed yet${reason}; ${waiting(count)}.`;
@@ -118,15 +133,23 @@ export function openedText(opened: unknown, count: number): string {
   return `mintswarm: the attention pane is open; ${waiting(count)}.`;
 }
 
-/** What the pane draws: the list, or the line saying the module has not started. */
+/** What the pane draws when the session's stored entry has not been read. */
+export const UNREAD = "the attention list could not be read.";
+
+/**
+ * What the pane draws: the list, the line saying the stored entry has not been read, or the
+ * line saying the module has not started.
+ */
 export type PaneView =
   | { readonly kind: "items"; readonly items: readonly AttentionItem[] }
+  | { readonly kind: "unread" }
   | { readonly kind: "not started" };
 
 /**
- * The pane's element tree: one row per item, newest last, with its reason and URL on one line
- * and a `Dismiss` button that calls `dismiss` with its URL; one line when nothing waits, or when
- * the module has not started.
+ * The pane's element tree: one row per item, newest last, with its reason, its URL in a text of
+ * its own that wraps rather than lose its number, and a `Dismiss` button that calls `dismiss`
+ * with its URL; one line when nothing waits, when the entry is unread, or when the module has
+ * not started.
  */
 export function paneTree(
   elements: Elements,
@@ -134,10 +157,11 @@ export function paneTree(
   dismiss: (url: string) => unknown,
 ): RenderNode {
   const { Box, Text, Button } = elements;
-  if (view.kind === "not started") {
+  if (view.kind !== "items") {
+    const line = view.kind === "unread" ? UNREAD : NOT_STARTED;
     return Box({
       flexDirection: "column",
-      children: [Text({ dimColor: true, children: `mintswarm: ${NOT_STARTED}` })],
+      children: [Text({ dimColor: true, children: `mintswarm: ${line}` })],
     });
   }
   if (view.items.length === 0) {
@@ -153,7 +177,8 @@ export function paneTree(
         flexDirection: "row",
         gap: 1,
         children: [
-          Text({ wrap: "truncate", children: `${oneLine(item.why)}: ${oneLine(item.url)}` }),
+          Text({ wrap: "truncate", children: `${oneLine(item.why)}:` }),
+          Text({ children: oneLine(item.url) }),
           Button({
             key: item.url,
             onPress: () => dismiss(item.url),

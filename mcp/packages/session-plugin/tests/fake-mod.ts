@@ -308,6 +308,8 @@ export class FakeEngine {
   toolName: (name: string) => string = (name) => `mcp__mintswarm-session__${name}`;
   /** The panes opened, by id, in order. */
   readonly opened: string[] = [];
+  /** What `ui.open` answers; by default the pane is placed. */
+  openAnswer: () => Promise<unknown> = () => Promise.resolve({ isPlaced: true });
   private readonly handles = new Map<string, Child>();
 
   constructor(host: FakeHost = new FakeHost()) {
@@ -397,7 +399,7 @@ export class FakeEngine {
         },
         open: ({ id }) => {
           this.opened.push(id);
-          return Promise.resolve({ isPlaced: true });
+          return this.openAnswer();
         },
         invalidate: () => {
           host.redraw();
