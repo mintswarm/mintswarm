@@ -1,5 +1,7 @@
-//! The reconcile sweep, design §10: closes and links missed while the plane was down, or lost
-//! in a watch-log gap, are still applied.
+//! The reconcile sweep, design §10: changes to open issues and their links missed while the
+//! plane was down, or lost in a watch-log gap, are still applied. It never writes to a closed
+//! issue, so a close whose delivery is lost is not written, and the issue keeps its `msw-state`
+//! value and status.
 //!
 //! A sweep is a `sweep` job per project, under [`sweep_key`], planned by [`plan_sweep`] when the
 //! project's settings load and whenever a delivery may not have reached the hand-off, and
