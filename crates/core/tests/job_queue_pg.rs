@@ -2161,6 +2161,12 @@ const ITEM_DAG_TRACKER_FIELDS_DOWN: &str = include_str!(
     "../migrations/mintswarm/migrations/20261212162324_item_dag_tracker_fields.down.sql"
 );
 
+/// The migration that adds the work-item DAG's pull rows.
+const ITEM_DAG_PULLS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261212215211_item_dag_pulls.up.sql");
+const ITEM_DAG_PULLS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261212215211_item_dag_pulls.down.sql");
+
 /// The version of an embedded file: the leading 14 digits of its file name.
 fn version_of_file(path: &str) -> &str {
     let file = path.rsplit('/').next().unwrap_or(path);
@@ -2258,6 +2264,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     assert!(!before.is_empty(), "the applier created the schema");
     run_migration(
         &admin,
+        ITEM_DAG_PULLS_DOWN,
+        "the DAG pull rows' down migration",
+    )
+    .await;
+    run_migration(
+        &admin,
         ITEM_DAG_TRACKER_FIELDS_DOWN,
         "the DAG tracker fields' down migration",
     )
@@ -2351,8 +2363,32 @@ async fn the_plane_migration_reverts_and_applies_again() {
         "the DAG tracker fields' up migration",
     )
     .await;
+    run_migration(&admin, ITEM_DAG_PULLS_UP, "the DAG pull rows' up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_reconcile_pull_kind() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        RECONCILE_PULL_DOWN,
+        "the pull request reconcile kind's down migration",
+    )
+    .await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(
+        &admin,
+        RECONCILE_PULL_UP,
+        "the pull request reconcile kind's up migration",
+    )
+    .await;
+    queue.schema_ready().await.expect("the schema is ready again");
 }
 
 /// Whether each of the CLA records' tables exists.
