@@ -56,11 +56,17 @@ pub struct StoredItem {
     pub judged_with: Option<String>,
     /// Since when the row has been inadmissible while admitted (D3).
     pub inadmissible_since: Option<SystemTime>,
+    /// Since when the row's `msw-state` has held its value; `None` on a stub.
+    pub msw_state_since: Option<SystemTime>,
+    /// Since when a person has been assigned to the row's issue; `None` while none is, and on a
+    /// stub.
+    pub waiting_since: Option<SystemTime>,
     /// When a write last stamped the row, one that changed nothing included.
     pub reconciled_at: SystemTime,
 }
 
-/// How a write sets `inadmissible_since`.
+/// How a write sets one of the row's three marks: `inadmissible_since`, `msw_state_since` and
+/// `waiting_since`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mark {
     /// As it was; `None` on a new row.
@@ -83,15 +89,20 @@ impl Mark {
     }
 }
 
-/// The bookkeeping a write gives beside the row. An `Insert` or `Update` writes both fields, an
-/// `Unchanged` write writes `judged_with` and keeps `inadmissible_since` whatever its mark, and
-/// a demotion to a stub clears both.
+/// The bookkeeping a write gives beside the row. An `Insert` or `Update` writes `judged_with`
+/// and applies the three marks, an `Unchanged` write writes `judged_with` and keeps every mark
+/// whatever it says, and a demotion to a stub clears all of them, as a stub the store creates
+/// holds none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Bookkeeping {
     /// The work-branch commit the row was judged with, written as given.
     pub judged_with: Option<String>,
     /// How an `Insert` or `Update` changes `inadmissible_since`.
     pub inadmissible_since: Mark,
+    /// How an `Insert` or `Update` changes `msw_state_since`.
+    pub msw_state_since: Mark,
+    /// How an `Insert` or `Update` changes `waiting_since`.
+    pub waiting_since: Mark,
 }
 
 /// One write of a node row and its outgoing edges.

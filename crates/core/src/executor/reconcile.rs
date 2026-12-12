@@ -442,6 +442,8 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                     bookkeeping: Bookkeeping {
                         judged_with,
                         inadmissible_since: mark,
+                        msw_state_since: Mark::Keep,
+                        waiting_since: Mark::Keep,
                     },
                 };
                 items.write(write).await?;
@@ -483,6 +485,8 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                 write.bookkeeping = Bookkeeping {
                     judged_with: Some(settings.commit.0.clone()),
                     inadmissible_since: Mark::Keep,
+                    msw_state_since: Mark::Keep,
+                    waiting_since: Mark::Keep,
                 };
                 items.write(write).await?;
                 targets.add(key, change.causes);

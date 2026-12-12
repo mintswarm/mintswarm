@@ -9,6 +9,10 @@
 //! - [`item_reads_a_stub`]
 //! - [`node_kinds_and_issue_type_read_back`]
 //! - [`stubs_and_demoted_rows_hold_no_issue_type`]
+//! - [`tracker_fields_read_back`]
+//! - [`tracker_marks_stamp_keep_and_clear`]
+//! - [`stubs_and_demoted_rows_hold_no_tracker_fields`]
+//! - [`a_tracker_only_update_raises_row_version`]
 //! - [`item_of_an_absent_key_is_none`]
 //! - [`open_blockers_counts_open_and_unknown_plus_unread`]
 //! - [`lock_free_reads_see_committed_state_only`]
@@ -33,9 +37,9 @@ use std::time::{Duration, SystemTime};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
 use mintswarm_domain::item_dag::{
     Blocker, Depth, Edge, EdgeKind, ItemKey, ItemProvenance, ItemRow, ItemState, NodeKind,
-    RowWrite, Surface,
+    RowWrite, Surface, TrackerFields,
 };
-use mintswarm_domain::tracker::Login;
+use mintswarm_domain::tracker::{Assignee, Login};
 
 use crate::item_dag::{
     Bookkeeping, ItemDag, ItemWrite, LockedItems, Mark, StoredItem, TrackedItems,
@@ -66,8 +70,24 @@ fn key_in(repository: &str, issue: u64) -> ItemKey {
     )
 }
 
+/// The tracker fields of [`full_row`]: a title, an `msw-state`, a person assignee and an update
+/// time in whole seconds, as a `timestamptz` keeps it.
+pub fn tracker_fields() -> TrackerFields {
+    TrackerFields {
+        title: "A title".to_owned(),
+        short_title: None,
+        msw_state: Some("queued".to_owned()),
+        assignees: vec![Assignee {
+            login: Login("zmij".to_owned()),
+            bot: false,
+        }],
+        updated_at: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)),
+        closed_at: None,
+    }
+}
+
 /// A full, trusted, admissible Implementation row of `key`, of type `Task`, open, with two
-/// labels.
+/// labels and [`tracker_fields`].
 pub fn full_row(key: ItemKey) -> ItemRow {
     ItemRow {
         key,
@@ -85,7 +105,7 @@ pub fn full_row(key: ItemKey) -> ItemRow {
         unread_blockers: 0,
         admissible: true,
         admitted: false,
-        tracker: None,
+        tracker: Some(tracker_fields()),
     }
 }
 
@@ -213,6 +233,8 @@ where
     main.bookkeeping = Bookkeeping {
         judged_with: Some("abc123".to_owned()),
         inadmissible_since: Mark::Now,
+        msw_state_since: Mark::Keep,
+        waiting_since: Mark::Keep,
     };
     seed(
         &dag,
@@ -354,6 +376,205 @@ where
     assert_eq!(demoted.item.row, stub(key(1), ItemState::Open));
     assert_eq!(demoted.item.row.issue_type, None);
     assert_eq!(demoted.item.row.kind, None);
+}
+
+/// A full row reads back its tracker fields as written: the title, the short title and
+/// `msw-state`, the assignees in order with their bot flags, and both tracker times; a row
+/// without them reads back without them.
+pub async fn tracker_fields_read_back<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    let fields = TrackerFields {
+        title: "feat(core): a title with \"quotes\"".to_owned(),
+        short_title: Some("Short".to_owned()),
+        msw_state: Some("implementing".to_owned()),
+        assignees: vec![
+            Assignee {
+                login: Login("helper[bot]".to_owned()),
+                bot: true,
+            },
+            Assignee {
+                login: Login("zmij".to_owned()),
+                bot: false,
+            },
+        ],
+        updated_at: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_100)),
+        closed_at: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_200)),
+    };
+    let row = ItemRow {
+        tracker: Some(fields.clone()),
+        ..full_row(key(1))
+    };
+    let bare = ItemRow {
+        tracker: Some(TrackerFields {
+            title: String::new(),
+            short_title: None,
+            msw_state: None,
+            assignees: Vec::new(),
+            updated_at: None,
+            closed_at: None,
+        }),
+        ..full_row(key(2))
+    };
+    seed(&dag, [insert(row.clone(), []), insert(bare.clone(), [])]).await;
+    let read_row = read(&dag, &key(1)).await.expect("the row is read");
+    assert_eq!(read_row.item.row, row);
+    assert_eq!(read_row.item.row.tracker, Some(fields));
+    let read_bare = read(&dag, &key(2)).await.expect("the row is read");
+    assert_eq!(read_bare.item.row, bare);
+}
+
+/// An `Insert` or `Update` sets `msw_state_since` and `waiting_since` by their marks (stamped
+/// with the transaction's clock, kept or cleared; `Keep` on an insert leaves them `None`), and
+/// an `Unchanged` write keeps both whatever its marks.
+pub async fn tracker_marks_stamp_keep_and_clear<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    let marked = |write: ItemWrite, msw_state_since: Mark, waiting_since: Mark| ItemWrite {
+        bookkeeping: Bookkeeping {
+            msw_state_since,
+            waiting_since,
+            ..Bookkeeping::default()
+        },
+        ..write
+    };
+    let update = |version: i64, msw_state_since: Mark, waiting_since: Mark| {
+        marked(
+            ItemWrite::new(
+                key(1),
+                RowWrite::Update(full_row(key(1))),
+                Some(RowVersion(version)),
+            ),
+            msw_state_since,
+            waiting_since,
+        )
+    };
+    seed(
+        &dag,
+        [
+            marked(insert(full_row(key(1)), []), Mark::Now, Mark::Now),
+            marked(insert(full_row(key(2)), []), Mark::Keep, Mark::Keep),
+        ],
+    )
+    .await;
+    let inserted = stored(&dag, &key(1)).await;
+    assert_eq!(inserted.msw_state_since, Some(inserted.reconciled_at));
+    assert_eq!(inserted.waiting_since, Some(inserted.reconciled_at));
+    let unmarked = stored(&dag, &key(2)).await;
+    assert_eq!(unmarked.msw_state_since, None);
+    assert_eq!(unmarked.waiting_since, None);
+
+    let (_, kept) = write_alone(&dag, update(1, Mark::Keep, Mark::Keep)).await;
+    assert!(kept.reconciled_at > inserted.reconciled_at);
+    assert_eq!(kept.msw_state_since, inserted.msw_state_since);
+    assert_eq!(kept.waiting_since, inserted.waiting_since);
+
+    let (_, stamped) = write_alone(&dag, update(2, Mark::Now, Mark::Clear)).await;
+    assert_eq!(stamped.msw_state_since, Some(stamped.reconciled_at));
+    assert!(stamped.msw_state_since > inserted.msw_state_since);
+    assert_eq!(stamped.waiting_since, None);
+
+    let (_, restamped) = write_alone(&dag, update(3, Mark::Clear, Mark::Now)).await;
+    assert_eq!(restamped.msw_state_since, None);
+    assert_eq!(restamped.waiting_since, Some(restamped.reconciled_at));
+
+    let unchanged = marked(
+        ItemWrite::new(key(1), RowWrite::Unchanged, Some(RowVersion(4))),
+        Mark::Now,
+        Mark::Clear,
+    );
+    let (_, after) = write_alone(&dag, unchanged).await;
+    assert!(after.reconciled_at > restamped.reconciled_at);
+    assert_eq!(after.version, RowVersion(4));
+    assert_eq!(
+        after.msw_state_since, None,
+        "an unchanged write keeps the marks"
+    );
+    assert_eq!(after.waiting_since, restamped.waiting_since);
+}
+
+/// A stub the store creates holds no tracker fields and neither mark, and a demotion clears
+/// them all.
+pub async fn stubs_and_demoted_rows_hold_no_tracker_fields<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    let mut first = insert(full_row(key(1)), []);
+    first.bookkeeping.msw_state_since = Mark::Now;
+    first.bookkeeping.waiting_since = Mark::Now;
+    seed(
+        &dag,
+        [
+            first,
+            insert(full_row(key(2)), [blocked_by(key(1)), blocked_by(key(3))]),
+        ],
+    )
+    .await;
+    let created = read(&dag, &key(3)).await.expect("the stub is read");
+    assert_eq!(created.item.row.tracker, None);
+    assert_eq!(created.msw_state_since, None);
+    assert_eq!(created.waiting_since, None);
+    let full = read(&dag, &key(1)).await.expect("the full row is read");
+    assert!(full.msw_state_since.is_some() && full.waiting_since.is_some());
+    seed(
+        &dag,
+        [ItemWrite::new(
+            key(1),
+            RowWrite::Demote {
+                state: ItemState::Open,
+            },
+            Some(RowVersion::FIRST),
+        )],
+    )
+    .await;
+    let demoted = read(&dag, &key(1)).await.expect("the demoted row is read");
+    assert_eq!(demoted.item.row, stub(key(1), ItemState::Open));
+    assert_eq!(demoted.item.row.tracker, None);
+    assert_eq!(demoted.msw_state_since, None);
+    assert_eq!(demoted.waiting_since, None);
+}
+
+/// An `Update` that changes only the tracker fields raises the row's version and reads back the
+/// new values.
+pub async fn a_tracker_only_update_raises_row_version<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    seed(&dag, [insert(full_row(key(1)), [])]).await;
+    let changed = ItemRow {
+        tracker: Some(TrackerFields {
+            title: "Retitled".to_owned(),
+            assignees: Vec::new(),
+            ..tracker_fields()
+        }),
+        ..full_row(key(1))
+    };
+    let (written, after) = write_alone(
+        &dag,
+        ItemWrite::new(
+            key(1),
+            RowWrite::Update(changed.clone()),
+            Some(RowVersion::FIRST),
+        ),
+    )
+    .await;
+    assert_eq!(written.version, Some(RowVersion(2)));
+    assert_eq!(after.version, RowVersion(2));
+    assert_eq!(after.item.row, changed);
 }
 
 /// A key with no row reads as `None`, by `item` and by `open_blockers`.
@@ -509,6 +730,8 @@ where
     main.bookkeeping = Bookkeeping {
         judged_with: Some("abc123".to_owned()),
         inadmissible_since: Mark::Now,
+        msw_state_since: Mark::Keep,
+        waiting_since: Mark::Keep,
     };
     seed(&dag, [main, insert(full_row(key(2)), [blocked_by(key(1))])]).await;
     let written = seed(
@@ -715,6 +938,8 @@ where
         write.bookkeeping = Bookkeeping {
             judged_with: judged_with.map(str::to_owned),
             inadmissible_since: mark,
+            msw_state_since: Mark::Keep,
+            waiting_since: Mark::Keep,
         };
         write
     };
@@ -754,6 +979,8 @@ where
     first.bookkeeping = Bookkeeping {
         judged_with: Some("aaa".to_owned()),
         inadmissible_since: Mark::Now,
+        msw_state_since: Mark::Keep,
+        waiting_since: Mark::Keep,
     };
     seed(&dag, [first]).await;
     let before = stored(&dag, &key(1)).await;
@@ -765,6 +992,8 @@ where
     unchanged.bookkeeping = Bookkeeping {
         judged_with: Some("bbb".to_owned()),
         inadmissible_since: Mark::Clear,
+        msw_state_since: Mark::Keep,
+        waiting_since: Mark::Keep,
     };
     let (written, after) = write_alone(&dag, unchanged).await;
     assert_eq!(

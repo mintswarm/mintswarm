@@ -2,8 +2,8 @@
 //! locked transaction's control (`BEGIN`, the lock, the clock reading, `NOTIFY`, `COMMIT` and
 //! `ROLLBACK`) is the job queue's, in `crate::queue`.
 //!
-//! - A write stamps `reconciled_at`, and `inadmissible_since` when told to, with the clock the
-//!   locked transaction kept, read back as `clock!()`, never with a bound time. Outside a locked
+//! - A write stamps `reconciled_at`, and `inadmissible_since`, `msw_state_since` and
+//!   `waiting_since` when told to, with the clock the locked transaction kept, read back as `clock!()`, never with a bound time. Outside a locked
 //!   transaction the setting is unset or empty, so a write statement sent there fails.
 //! - The lock-free reads run in one [`SNAPSHOT_BEGIN`] transaction, which [`ROLLBACK`] ends,
 //!   and stamp nothing.
@@ -34,7 +34,8 @@ macro_rules! node_columns {
     () => {
         "depth, state, kind, issue_type, labels, author, author_is_bot, surface, owner, \
          unread_blockers, admissible, admitted, inadmissible_since, judged_with, reconciled_at, \
-         row_version"
+         row_version, title, short_title, msw_state, msw_state_since, assignees::text, \
+         waiting_since, tracker_updated_at, tracker_closed_at"
     };
 }
 
@@ -71,34 +72,76 @@ pub(super) const CURRENT: &str = concat!(
     node_key!()
 );
 
+/// How a mark parameter `$n` (`keep`, `clear` or `now`) sets `column` in an update: `now` the
+/// kept clock, `clear` NULL, and anything else the column as it was.
+macro_rules! mark_update {
+    ($column:literal, $param:literal) => {
+        concat!(
+            $column,
+            " = CASE ",
+            $param,
+            "::text WHEN 'now' THEN ",
+            clock!(),
+            " WHEN 'clear' THEN NULL ELSE ",
+            $column,
+            " END"
+        )
+    };
+}
+
+/// How a mark parameter `$n` sets a column in an insert: `now` the kept clock, and NULL
+/// otherwise.
+macro_rules! mark_insert {
+    ($param:literal) => {
+        concat!(
+            "CASE WHEN ",
+            $param,
+            "::text = 'now' THEN ",
+            clock!(),
+            " END"
+        )
+    };
+}
+
 /// Inserts a row at version 1, unless the key is taken: `$4`–`$15` the row's columns from
-/// `depth` to `admitted`, `$16` the `inadmissible_since` mark (`keep`, `clear` or `now`) and
-/// `$17` `judged_with`. Gives the version, or no row when the key is taken.
+/// `depth` to `admitted`, `$16` the `inadmissible_since` mark (`keep`, `clear` or `now`), `$17`
+/// `judged_with`, `$18`–`$23` the tracker fields from `title` to `tracker_closed_at` (`$21`,
+/// `assignees`, as JSON text), and `$24` and `$25` the `msw_state_since` and `waiting_since`
+/// marks. Gives the version, or no row when the key is taken.
 pub(super) const INSERT_ROW: &str = concat!(
     "INSERT INTO mintswarm.item_dag_nodes (project_id, repository, issue, depth, state, kind, \
      issue_type, labels, author, author_is_bot, surface, owner, unread_blockers, admissible, \
-     admitted, inadmissible_since, judged_with, reconciled_at, row_version) \
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
-     CASE WHEN $16::text = 'now' THEN ",
+     admitted, inadmissible_since, judged_with, reconciled_at, row_version, title, short_title, \
+     msw_state, assignees, tracker_updated_at, tracker_closed_at, msw_state_since, \
+     waiting_since) \
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, ",
+    mark_insert!("$16"),
+    ", $17, ",
     clock!(),
-    " END, $17, ",
-    clock!(),
-    ", 1) ON CONFLICT DO NOTHING RETURNING row_version"
+    ", 1, $18, $19, $20, $21::text::jsonb, $22, $23, ",
+    mark_insert!("$24"),
+    ", ",
+    mark_insert!("$25"),
+    ") ON CONFLICT DO NOTHING RETURNING row_version"
 );
 
-/// Replaces a row at version `$18` and raises its version: the parameters of [`INSERT_ROW`].
-/// Gives the new version, or no row when the row is not at `$18`.
+/// Replaces a row at version `$26` and raises its version: `$4`–`$25` the parameters of
+/// [`INSERT_ROW`]. Gives the new version, or no row when the row is not at `$26`.
 pub(super) const UPDATE_ROW: &str = concat!(
     "UPDATE mintswarm.item_dag_nodes SET depth = $4, state = $5, kind = $6, issue_type = $7, \
      labels = $8, author = $9, author_is_bot = $10, surface = $11, owner = $12, \
-     unread_blockers = $13, admissible = $14, admitted = $15, \
-     inadmissible_since = CASE $16::text WHEN 'now' THEN ",
-    clock!(),
-    " WHEN 'clear' THEN NULL ELSE inadmissible_since END, judged_with = $17, reconciled_at = ",
+     unread_blockers = $13, admissible = $14, admitted = $15, ",
+    mark_update!("inadmissible_since", "$16"),
+    ", judged_with = $17, title = $18, short_title = $19, msw_state = $20, \
+     assignees = $21::text::jsonb, tracker_updated_at = $22, tracker_closed_at = $23, ",
+    mark_update!("msw_state_since", "$24"),
+    ", ",
+    mark_update!("waiting_since", "$25"),
+    ", reconciled_at = ",
     clock!(),
     ", row_version = row_version + 1 WHERE ",
     node_key!(),
-    " AND row_version = $18 RETURNING row_version"
+    " AND row_version = $26 RETURNING row_version"
 );
 
 /// Writes `judged_with` `$5` to a row at version `$4`, stamps it and raises its version, for a
@@ -152,7 +195,9 @@ pub(super) const DEMOTE: &str = concat!(
     "UPDATE mintswarm.item_dag_nodes SET depth = 'stub', state = $4, kind = NULL, \
      issue_type = NULL, labels = '{}', author = NULL, author_is_bot = NULL, surface = NULL, owner = NULL, unread_blockers = 0, \
      admissible = false, admitted = false, inadmissible_since = NULL, judged_with = NULL, \
-     reconciled_at = ",
+     title = NULL, short_title = NULL, msw_state = NULL, msw_state_since = NULL, \
+     assignees = NULL, waiting_since = NULL, tracker_updated_at = NULL, \
+     tracker_closed_at = NULL, reconciled_at = ",
     clock!(),
     ", row_version = row_version + 1 WHERE ",
     node_key!(),
