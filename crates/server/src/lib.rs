@@ -38,6 +38,7 @@ pub mod review;
 pub mod serve;
 pub mod setup;
 pub mod setup_memories;
+pub mod state_sync;
 pub mod token;
 pub mod tool;
 pub mod webhooks;

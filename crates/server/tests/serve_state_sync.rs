@@ -1,0 +1,905 @@
+//! State-sync in `serve`, over the in-memory tracker and a real database: each delivery the host
+//! ingests reaches the project's hand-off and its evaluation, a project is swept once its trust
+//! loads and again after a lost delivery, a held evaluation holds back no delivery, and the
+//! built binary's `state-sync` subcommand plans the evaluations a running plane applies.
+//!
+//! Every wait polls with a bounded deadline. Runs only with `--features pg-tests` and a local
+//! Postgres or container image.
+
+#![cfg(all(test, feature = "pg-tests"))]
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use hmac::{Hmac, KeyInit, Mac};
+use mintswarm_config::{
+    ActionTable, BLOCKED, DONE, PLANNING, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings,
+    StatusMode, Trust, TrustMatch,
+};
+use mintswarm_core::blob::MemoryBlobs;
+use mintswarm_core::executor::{
+    ExecutorReport, HandlerFuture, Handlers, PlaneExecutor, PlaneJobHandler, Timings,
+};
+use mintswarm_core::migrations;
+use mintswarm_core::projects::ProjectRoutes;
+use mintswarm_core::queue::PgJobQueue;
+use mintswarm_core::state_sync::EvaluateHandler;
+use mintswarm_core::state_sync::store::MemoryCheckpoints;
+use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_core::testing::project::record;
+use mintswarm_core::testing::tracker::{FakeTracker, FakeWrite};
+use mintswarm_core::watch::{
+    AdmissionSettings, AppendOutcome, Cursor, Filter, MemoryWatchLog, Page, ProjectAdmission,
+    ProjectSenders, Pruned, Retention, Senders, StoreFailure, TrustError, TrustSource,
+    WEBHOOK_KIND, WatchLog,
+};
+use mintswarm_domain::field::FieldSource;
+use mintswarm_domain::ids::{IssueNumber, ProjectId, RevId};
+use mintswarm_domain::tracker::{Dependency, Direction, Issue, IssueType, Kinds, Login};
+use mintswarm_proto::job::kind::Kind;
+use mintswarm_proto::job::queue::{AttemptFailure, Job, RetrySettings};
+use mintswarm_proto::job::v1::JobKind;
+use mintswarm_proto::watch::v1::{WatchEvent, WatchFilter};
+use mintswarm_server::serve::{Report, host, trust_task};
+use mintswarm_server::state_sync::{
+    Built, DeliveryRelay, LoadSetup, ProjectBuilder, Tables, load_projects,
+};
+use mintswarm_server::webhooks::{Limits, Receiver, Secret, bind, router};
+use serde_json::{Value, json};
+use sha2::Sha256;
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
+use tokio_postgres::NoTls;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const PROJECT: &str = "widgets";
+const REPO: &str = "acme/widgets";
+const MAINTAINER: &str = "maintainer";
+const BEE: &str = "bee[bot]";
+const KEEPER: &str = "keeper[bot]";
+const SECRET: &[u8] = b"a state-sync test secret";
+
+/// Short timings: a 1 s lease renewed every 200 ms, a 200 ms expiry tick and a 100 ms poll.
+const TIMINGS: Timings = Timings {
+    lease: Duration::from_secs(1),
+    renew: Duration::from_millis(200),
+    expiry_tick: Duration::from_millis(200),
+    poll: Duration::from_millis(100),
+    max_running: 4,
+};
+
+/// The bound on every wait.
+const DEADLINE: Duration = Duration::from_secs(20);
+
+type FakeTables = Tables<FakeTracker, MemoryBlobs, MemoryCheckpoints>;
+type Lines = Arc<Mutex<Vec<Value>>>;
+type Reports = Arc<Mutex<Vec<Report>>>;
+
+fn project() -> ProjectId {
+    ProjectId(PROJECT.to_owned())
+}
+
+fn field_source() -> FieldSource {
+    FieldSource::Field {
+        name: "msw-state".to_owned(),
+    }
+}
+
+/// The settings `widgets` loads from its work branch: trusting the maintainer, in field mode.
+fn admission_settings() -> AdmissionSettings {
+    AdmissionSettings {
+        trust: Trust {
+            labels: Vec::new(),
+            authors: vec![Login(MAINTAINER.to_owned())],
+            r#match: TrustMatch::Any,
+        },
+        kinds: Kinds::issue_types([]),
+        grace: Duration::from_secs(600),
+        state: Some(StateSettings {
+            source: field_source(),
+            status: StatusMode::Off,
+            options: REQUIRED_OPTIONS
+                .iter()
+                .map(|name| StateOption {
+                    name: (*name).to_owned(),
+                    status: None,
+                })
+                .collect(),
+        }),
+        actions: ActionTable::default(),
+        commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+    }
+}
+
+/// Seeds trusted issue `number` with `value` and its listed blockers.
+fn seed(fake: &FakeTracker, number: u64, open: bool, value: &str, blockers: &[(u64, bool)]) {
+    let listed: Vec<Dependency> = blockers
+        .iter()
+        .map(|(blocker, open)| Dependency {
+            repository: REPO.to_owned(),
+            number: IssueNumber(*blocker),
+            open: *open,
+        })
+        .collect();
+    fake.add_issue(Issue {
+        number: IssueNumber(number),
+        title: format!("Issue {number}"),
+        body: String::new(),
+        state: if open { "open" } else { "closed" }.to_owned(),
+        labels: Vec::new(),
+        issue_type: Some(IssueType::Implementation),
+        author: Login(MAINTAINER.to_owned()),
+        author_is_bot: false,
+        url: format!("https://github.com/{REPO}/issues/{number}"),
+        sub_issues: 0,
+        blocked_by: listed.len() as u64,
+    });
+    fake.set_dependencies(&IssueNumber(number), Direction::BlockedBy, listed);
+    fake.put_field(&IssueNumber(number), field_source(), value);
+}
+
+/// Builds every project over the one fake tracker.
+struct FakeBuilder {
+    fake: Arc<FakeTracker>,
+}
+
+impl ProjectBuilder for FakeBuilder {
+    type Tracker = FakeTracker;
+    type Blobs = MemoryBlobs;
+    type Store = MemoryCheckpoints;
+
+    fn build(
+        &self,
+        _: &str,
+        _: &AdmissionSettings,
+    ) -> Result<Built<FakeTracker, MemoryBlobs, MemoryCheckpoints>, String> {
+        Ok(Built {
+            tracker: Arc::clone(&self.fake),
+            blobs: Arc::new(MemoryBlobs::new()),
+            store: Arc::new(MemoryCheckpoints::new()),
+            keeper: Login(KEEPER.to_owned()),
+            peers: vec![Login(BEE.to_owned())],
+        })
+    }
+}
+
+/// A trust source that loads [`admission_settings`] at once.
+struct Loads;
+
+impl TrustSource for Loads {
+    async fn load(&self) -> Result<AdmissionSettings, TrustError> {
+        Ok(admission_settings())
+    }
+}
+
+struct World {
+    db: TestDatabase,
+    admin: tokio_postgres::Client,
+    queue: PgJobQueue,
+    fake: Arc<FakeTracker>,
+    tables: FakeTables,
+    relay: DeliveryRelay,
+    admission: ProjectAdmission,
+    lines: Lines,
+    reports: Reports,
+    // Held for the world's life: dropping them stops the tasks.
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+/// A job queue on `db`, whose schema is ready.
+async fn queue_on(db: &TestDatabase) -> PgJobQueue {
+    mintswarm_core::plane::open_job_queue(db.config(), Duration::from_millis(50), |_| {})
+        .expect("the pool settings are valid")
+        .await
+}
+
+fn collect(reports: &Reports) -> impl Fn(&Report) + Send + Sync + 'static {
+    let reports = Arc::clone(reports);
+    move |report: &Report| {
+        reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(report.clone());
+    }
+}
+
+/// A migrated database holding the project `widgets`, the tables and relay, and the relay's
+/// drain running; nothing is loaded yet.
+async fn world() -> World {
+    let (db, _) = pg::migrated_database(migrations::embedded())
+        .await
+        .expect("the test database is migrated");
+    let (admin, connection) = db
+        .config()
+        .connect(NoTls)
+        .await
+        .expect("the test database accepts connections");
+    tokio::spawn(connection);
+    admin
+        .execute(
+            "INSERT INTO mintswarm.projects \
+             (project_id, name, weight, row_version) VALUES ($1, $1, 1, 1)",
+            &[&PROJECT],
+        )
+        .await
+        .expect("the test database answers");
+    let queue = queue_on(&db).await;
+    let fake = FakeTracker::new(Login(KEEPER.to_owned()));
+    fake.set_now("2026-12-12T10:00:00Z");
+    let tables = FakeTables::default();
+    let (relay, drain) = DeliveryRelay::new(tables.hand_offs.clone(), 64);
+    let reports = Reports::default();
+    let drained = tokio::spawn(drain.run(queue.clone(), collect(&reports)));
+    World {
+        db,
+        admin,
+        queue,
+        fake: Arc::new(fake),
+        tables,
+        relay,
+        admission: ProjectAdmission::default(),
+        lines: Lines::default(),
+        reports,
+        tasks: vec![drained],
+    }
+}
+
+impl World {
+    /// Starts the loader on `loaded`, building over the world's fake tracker.
+    fn start_loader(&mut self, loaded: mpsc::UnboundedReceiver<ProjectId>) {
+        let lines = Arc::clone(&self.lines);
+        let setup = LoadSetup {
+            builder: FakeBuilder {
+                fake: Arc::clone(&self.fake),
+            },
+            queue: self.queue.clone(),
+            admission: self.admission.clone(),
+            repositories: HashMap::from([(project(), REPO.to_owned())]),
+            tables: self.tables.clone(),
+            relay: self.relay.clone(),
+            sink: Arc::new(move |line: &str| {
+                lines
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(serde_json::from_str(line).expect("a line is JSON"));
+            }),
+        };
+        let reports = collect(&self.reports);
+        self.tasks.push(tokio::spawn(async move {
+            load_projects(loaded, setup, reports).await;
+        }));
+    }
+
+    /// Loads `widgets` as its trust loop would: its settings set, then its id sent to the
+    /// loader, and waits until its hand-off is in the tables.
+    async fn load(&mut self) {
+        self.admission.set(&project(), admission_settings());
+        let (loaded, ids) = mpsc::unbounded_channel();
+        loaded.send(project()).expect("the loader listens");
+        self.start_loader(ids);
+        until("the project to load", async || {
+            self.tables.hand_offs.get(&project()).is_some()
+        })
+        .await;
+    }
+
+    /// An executor with the state-sync handlers of `kinds`, `evaluate` wrapped by `wrap`.
+    async fn executor(
+        &self,
+        kinds: &[JobKind],
+        wrap: impl FnOnce(Arc<dyn PlaneJobHandler>) -> Arc<dyn PlaneJobHandler>,
+    ) -> PlaneExecutor {
+        let mut all = Handlers::new();
+        self.tables.register(&mut all, &self.queue);
+        let mut handlers = Handlers::new();
+        for kind in kinds {
+            handlers.insert(Kind::Job(*kind), Arc::clone(&all[&Kind::Job(*kind)]));
+        }
+        if kinds.contains(&JobKind::Evaluate) {
+            handlers.insert(
+                Kind::Job(JobKind::Evaluate),
+                wrap(Arc::new(EvaluateHandler::shared(
+                    self.queue.clone(),
+                    self.tables.evaluators.clone(),
+                ))),
+            );
+        }
+        PlaneExecutor::start(
+            queue_on(&self.db).await,
+            self.db.config().clone(),
+            handlers,
+            Vec::new(),
+            RetrySettings::default(),
+            TIMINGS,
+            |_: &ExecutorReport<'_>| {},
+        )
+    }
+
+    /// The state-sync lines of `number`, in order.
+    fn lines_of(&self, number: u64) -> Vec<Value> {
+        self.lines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|line| line["evaluator"] == "state_sync" && line["issue"] == number)
+            .cloned()
+            .collect()
+    }
+
+    /// How many jobs hold the coalesce key `key`.
+    async fn jobs_keyed(&self, key: &str) -> i64 {
+        self.admin
+            .query_one(
+                "SELECT count(*) FROM mintswarm.jobs WHERE coalesce_key = $1",
+                &[&key],
+            )
+            .await
+            .expect("the test database answers")
+            .get(0)
+    }
+
+    /// How many jobs of `kind` are on the queue.
+    async fn jobs(&self, kind: &str) -> i64 {
+        self.admin
+            .query_one(
+                "SELECT count(*) FROM mintswarm.jobs WHERE kind = $1",
+                &[&kind],
+            )
+            .await
+            .expect("the test database answers")
+            .get(0)
+    }
+
+    fn field(&self, number: u64) -> Option<String> {
+        self.fake.field(&IssueNumber(number), &field_source())
+    }
+
+    fn state_sync_reports(&self) -> Vec<(String, &'static str)> {
+        self.reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(|report| match report {
+                Report::StateSync { project, event, .. } => Some((project.clone(), *event)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// Polls `check` every 20 ms until it holds, failing the test after [`DEADLINE`].
+async fn until<F: AsyncFnMut() -> bool>(what: &str, mut check: F) {
+    let start = Instant::now();
+    while !check().await {
+        assert!(start.elapsed() < DEADLINE, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The host.
+
+/// A host task over `store` with the world's relay, and the receiver it ingests from.
+struct Hosted {
+    receiver: Receiver,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Hosted {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn hosted<S: WatchLog + 'static>(world: &World, store: Arc<S>) -> Hosted {
+    let secret = Secret::new(SECRET.to_vec()).expect("the secret is not empty");
+    let (receiver, deliveries) = Receiver::channel(secret, Limits::default());
+    let listener = bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("a port");
+    let routes =
+        ProjectRoutes::new(&[record(PROJECT, &[(REPO, "main")], REPO)]).expect("one project");
+    let reports = collect(&world.reports);
+    let relay = world.relay.clone();
+    let task = tokio::spawn(async move {
+        let _ = host(
+            store,
+            ProjectSenders::new(Senders::new(&Trust::default(), Vec::new()), routes),
+            deliveries,
+            listener,
+            Retention::new(Duration::from_secs(86_400), 1000).expect("valid retention"),
+            Some(relay),
+            reports,
+        )
+        .await;
+    });
+    Hosted { receiver, task }
+}
+
+fn signature(body: &[u8]) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(SECRET).expect("HMAC takes keys of any length");
+    mac.update(body);
+    let hex: String = mac
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("sha256={hex}")
+}
+
+/// Posts the signed delivery `delivery` of `event` with `body` to the keeper's path, and gives
+/// the status.
+async fn post(receiver: &Receiver, event: &str, delivery: &str, body: &Value) -> StatusCode {
+    let body = serde_json::to_vec(body).expect("the body serialises");
+    let request = Request::post("/github/webhook/keeper")
+        .header("x-github-event", event)
+        .header("x-github-delivery", delivery)
+        .header("x-hub-signature-256", signature(&body))
+        .body(Body::from(body))
+        .expect("a request");
+    router(receiver.clone())
+        .oneshot(request)
+        .await
+        .expect("the router answers")
+        .status()
+}
+
+fn repository(name: &str) -> Value {
+    json!({ "full_name": name })
+}
+
+fn sender(login: &str) -> Value {
+    let kind = if login.ends_with("[bot]") {
+        "Bot"
+    } else {
+        "User"
+    };
+    json!({ "login": login, "type": kind })
+}
+
+fn closed(number: u64) -> Value {
+    json!({
+        "action": "closed",
+        "issue": { "number": number },
+        "repository": repository(REPO),
+        "sender": sender(MAINTAINER),
+    })
+}
+
+fn blocked_by_added(blocked: u64, blocking: u64) -> Value {
+    json!({
+        "action": "blocked_by_added",
+        "blocked_issue": { "number": blocked },
+        "blocking_issue": {
+            "number": blocking,
+            "repository_url": format!("https://api.github.com/repos/{REPO}"),
+        },
+        "repository": repository(REPO),
+        "sender": sender(MAINTAINER),
+    })
+}
+
+fn set_to(number: u64, option: &str, by: &str) -> Value {
+    json!({
+        "action": "field_added",
+        "issue": { "number": number },
+        "issue_field": { "field_type": "single_select", "id": 1, "name": "msw-state" },
+        "issue_field_value": { "id": 2, "option": { "id": 3, "name": option }, "value_id": 3 },
+        "repository": repository(REPO),
+        "sender": sender(by),
+    })
+}
+
+fn evaluate_key(number: u64) -> String {
+    format!("evaluate:{PROJECT}:{number}")
+}
+
+/// Every webhook event `store` holds.
+async fn stored(store: &MemoryWatchLog) -> usize {
+    let filter = Filter::new(WatchFilter {
+        kinds: vec![WEBHOOK_KIND.to_owned()],
+        ..WatchFilter::default()
+    })
+    .expect("a valid filter");
+    let page: Page = store
+        .read_after(None, &filter, 1000, false)
+        .await
+        .expect("the store reads");
+    page.events.len()
+}
+
+// ---------------------------------------------------------------------------------------------
+// The acceptance tests.
+
+#[tokio::test]
+async fn each_ingested_delivery_reaches_the_hand_off() {
+    let mut world = world().await;
+    seed(&world.fake, 3, false, PLANNING, &[]);
+    seed(&world.fake, 7, true, QUEUED, &[(4, true)]);
+    seed(&world.fake, 4, true, PLANNING, &[]);
+    seed(&world.fake, 5, true, QUEUED, &[(6, true)]);
+    seed(&world.fake, 6, true, PLANNING, &[]);
+    world.load().await;
+    let _executor = world
+        .executor(&[JobKind::Evaluate], |handler| handler)
+        .await;
+    let store = Arc::new(MemoryWatchLog::new());
+    let host = hosted(&world, Arc::clone(&store)).await;
+
+    for (event, delivery, body) in [
+        ("issues", "d-closed", closed(3)),
+        ("issue_dependencies", "d-linked", blocked_by_added(7, 4)),
+        ("issues", "d-queued", set_to(5, QUEUED, BEE)),
+        ("issues", "d-elsewhere", {
+            let mut body = closed(9);
+            body["repository"] = repository("other/repo");
+            body
+        }),
+        ("ping", "d-ping", json!({ "zen": "Keep it simple." })),
+    ] {
+        assert_eq!(
+            post(&host.receiver, event, delivery, &body).await,
+            StatusCode::ACCEPTED
+        );
+    }
+    until("each delivery's evaluation", async || {
+        world.field(3).as_deref() == Some(DONE)
+            && world.field(7).as_deref() == Some(BLOCKED)
+            && world.field(5).as_deref() == Some(BLOCKED)
+    })
+    .await;
+    for number in [3, 7, 5] {
+        let lines = world.lines_of(number);
+        assert!(!lines.is_empty(), "#{number} was evaluated");
+        assert_eq!(lines[0]["cause"], "triggered", "{lines:?}");
+        // A triggered evaluation's job waits for its settle repeat.
+        assert_eq!(
+            world.jobs_keyed(&evaluate_key(number)).await,
+            1,
+            "#{number}"
+        );
+    }
+    // The unrouted delivery and the ping plan nothing.
+    assert_eq!(world.jobs_keyed(&evaluate_key(9)).await, 0);
+    assert_eq!(world.jobs("JOB_KIND_EVALUATE").await, 3);
+    assert_eq!(
+        world.state_sync_reports(),
+        [(PROJECT.to_owned(), "loaded")],
+        "approvals stay off and nothing failed"
+    );
+}
+
+#[tokio::test]
+async fn a_project_is_swept_when_its_trust_loads() {
+    let mut world = world().await;
+    seed(&world.fake, 3, true, QUEUED, &[]);
+    let (loaded, ids) = mpsc::unbounded_channel();
+    // The trust task runs and sends its id before the loader starts, as before the queue opens.
+    trust_task(
+        Loads,
+        project(),
+        ProjectSenders::new(
+            Senders::new(&Trust::default(), Vec::new()),
+            ProjectRoutes::default(),
+        ),
+        world.admission.clone(),
+        loaded,
+        |_| {},
+    )
+    .await;
+    world.start_loader(ids);
+    let _executor = world
+        .executor(
+            &[JobKind::Evaluate, JobKind::Sweep, JobKind::SweepCommit],
+            |handler| handler,
+        )
+        .await;
+    until("the start sweep's listings", async || {
+        !world.fake.listings().is_empty() && !world.lines_of(3).is_empty()
+    })
+    .await;
+    assert_eq!(world.lines_of(3)[0]["cause"], "sweep");
+    assert_eq!(world.state_sync_reports(), [(PROJECT.to_owned(), "loaded")]);
+}
+
+/// A [`MemoryWatchLog`] whose appends fail permanently.
+struct Failing {
+    inner: MemoryWatchLog,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the append failed")]
+struct AppendFailed;
+
+fn same<T>(result: Result<T, mintswarm_core::watch::WatchError>) -> Result<T, AppendFailed> {
+    result.map_err(|_| AppendFailed)
+}
+
+impl WatchLog for Failing {
+    type Error = AppendFailed;
+
+    fn failure(_: &AppendFailed) -> StoreFailure {
+        StoreFailure::Permanent
+    }
+
+    async fn append(
+        &self,
+        _: WatchEvent,
+        _: Vec<u8>,
+        _: Option<String>,
+        _: SystemTime,
+    ) -> Result<AppendOutcome, AppendFailed> {
+        Err(AppendFailed)
+    }
+
+    fn epoch(&self) -> Uuid {
+        self.inner.epoch()
+    }
+
+    async fn read_after(
+        &self,
+        after: Option<Cursor>,
+        filter: &Filter,
+        limit: usize,
+        include_payload: bool,
+    ) -> Result<Page, AppendFailed> {
+        same(
+            self.inner
+                .read_after(after, filter, limit, include_payload)
+                .await,
+        )
+    }
+
+    async fn head(&self) -> Result<Option<Cursor>, AppendFailed> {
+        same(self.inner.head().await)
+    }
+
+    async fn oldest(&self) -> Result<Option<Cursor>, AppendFailed> {
+        same(self.inner.oldest().await)
+    }
+
+    async fn prune(&self, retention: &Retention, now: SystemTime) -> Result<Pruned, AppendFailed> {
+        same(self.inner.prune(retention, now).await)
+    }
+}
+
+#[tokio::test]
+async fn a_lost_delivery_triggers_a_sweep() {
+    let mut world = world().await;
+    seed(&world.fake, 3, true, QUEUED, &[]);
+    world.load().await;
+    let _executor = world
+        .executor(&[JobKind::Sweep, JobKind::SweepCommit], |handler| handler)
+        .await;
+    until("the start sweep", async || {
+        !world.fake.listings().is_empty()
+    })
+    .await;
+    let started = world.fake.listings().len();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(world.fake.listings().len(), started, "one sweep at start");
+
+    let host = hosted(
+        &world,
+        Arc::new(Failing {
+            inner: MemoryWatchLog::new(),
+        }),
+    )
+    .await;
+    assert_eq!(
+        post(&host.receiver, "issues", "d-lost", &closed(3)).await,
+        StatusCode::ACCEPTED
+    );
+    until("a second sweep", async || {
+        world.fake.listings().len() > started
+    })
+    .await;
+    assert!(world.relay.marked().is_empty(), "the mark is cleared");
+}
+
+/// Wraps a handler: each run waits until `released` holds, counting the runs held.
+struct Held {
+    inner: Arc<dyn PlaneJobHandler>,
+    released: watch::Receiver<bool>,
+    held: Arc<AtomicUsize>,
+}
+
+impl PlaneJobHandler for Held {
+    fn run(&self, job: Job) -> HandlerFuture {
+        let inner = Arc::clone(&self.inner);
+        let mut released = self.released.clone();
+        let held = Arc::clone(&self.held);
+        Box::pin(async move {
+            held.fetch_add(1, Ordering::SeqCst);
+            if released.wait_for(|released| *released).await.is_err() {
+                return Err(AttemptFailure::failed());
+            }
+            inner.run(job).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_held_evaluation_holds_back_no_delivery() {
+    let mut world = world().await;
+    seed(&world.fake, 3, false, PLANNING, &[]);
+    world.load().await;
+    let (release, released) = watch::channel(false);
+    let held = Arc::new(AtomicUsize::new(0));
+    let _executor = world
+        .executor(&[JobKind::Evaluate], |inner| {
+            Arc::new(Held {
+                inner,
+                released,
+                held: Arc::clone(&held),
+            })
+        })
+        .await;
+    let store = Arc::new(MemoryWatchLog::new());
+    let host = hosted(&world, Arc::clone(&store)).await;
+
+    assert_eq!(
+        post(&host.receiver, "issues", "d-0", &closed(3)).await,
+        StatusCode::ACCEPTED
+    );
+    until("the held evaluation", async || {
+        held.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    for number in 10..15 {
+        let delivery = format!("d-{number}");
+        assert_eq!(
+            post(&host.receiver, "issues", &delivery, &closed(number)).await,
+            StatusCode::ACCEPTED
+        );
+    }
+    until("every delivery stored", async || stored(&store).await == 6).await;
+    assert!(world.lines_of(3).is_empty(), "the evaluation is still held");
+
+    release.send_replace(true);
+    until("the held evaluation to complete", async || {
+        world.field(3).as_deref() == Some(DONE)
+    })
+    .await;
+    assert_eq!(world.lines_of(3)[0]["outcome"], "written");
+}
+
+#[tokio::test]
+async fn state_sync_subcommand_blocks_a_queued_issue_and_leaves_an_unchanged_one() {
+    let mut world = world().await;
+    seed(&world.fake, 7, true, QUEUED, &[(4, true)]);
+    seed(&world.fake, 4, true, PLANNING, &[]);
+    seed(&world.fake, 8, true, QUEUED, &[]);
+    world.load().await;
+
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let config = dir.path().join("mintswarm.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "listen: 127.0.0.1:0
+database:
+  url: \"{url}\"
+projects:
+  - project_id: {PROJECT}
+    repositories:
+      - repo_key: acme--widgets
+        repo: {REPO}
+        work_branch: main
+    trackers:
+      - tracker_key: acme--widgets
+        repo: {REPO}
+        mapping: default
+    locations:
+      definitions:
+        repo: {REPO}
+        ref: main
+        path: .mintswarm
+      settings:
+        repo: acme/settings
+        ref: mintswarm-settings
+        path: ''
+    decision_tracker: acme--widgets
+",
+            url = connection_string(world.db.config()).replace('"', "\\\""),
+        ),
+    )
+    .expect("the settings are written");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mintswarm-server"));
+    command
+        .args(["state-sync", "--config"])
+        .arg(&config)
+        .args(["--repo", REPO, "7", "8"])
+        .env("HOME", dir.path())
+        .stdin(Stdio::null());
+    for name in [
+        "MINTSWARM_DATABASE_URL",
+        "MINTSWARM_DATABASE_URL_FILE",
+        "MINTSWARM_DATABASE_PASSWORD",
+        "MINTSWARM_DATABASE_PASSWORD_FILE",
+    ] {
+        command.env_remove(name);
+    }
+    let output = command.output().expect("the binary runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{:?}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let planned: Vec<&str> = stdout.lines().collect();
+    assert_eq!(planned.len(), 2, "{stdout}");
+    assert!(
+        planned[0].starts_with(&format!("planned {} ", evaluate_key(7))),
+        "{stdout}"
+    );
+    assert!(
+        planned[1].starts_with(&format!("planned {} ", evaluate_key(8))),
+        "{stdout}"
+    );
+
+    // The running plane's executor applies them.
+    let _executor = world
+        .executor(&[JobKind::Evaluate], |handler| handler)
+        .await;
+    until("both evaluations", async || {
+        !world.lines_of(7).is_empty()
+            && !world.lines_of(8).is_empty()
+            && world.jobs("JOB_KIND_EVALUATE").await == 0
+    })
+    .await;
+    assert_eq!(world.field(7).as_deref(), Some(BLOCKED));
+    assert_eq!(world.lines_of(8)[0]["outcome"], "unchanged");
+    let wrote_8 = world.fake.writes().into_iter().any(|write| match write {
+        FakeWrite::SetField { issue, .. }
+        | FakeWrite::SetStatus { issue, .. }
+        | FakeWrite::PostComment { issue, .. } => issue == IssueNumber(8),
+        _ => false,
+    });
+    assert!(!wrote_8, "nothing is written for #8");
+}
+
+/// `config` as a libpq key-value connection string.
+fn connection_string(config: &tokio_postgres::Config) -> String {
+    use tokio_postgres::config::Host;
+    let quote = |value: &str| format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"));
+    let mut parts = Vec::new();
+    for host in config.get_hosts() {
+        let host = match host {
+            Host::Tcp(name) => name.clone(),
+            Host::Unix(path) => path.display().to_string(),
+        };
+        parts.push(format!("host={}", quote(&host)));
+    }
+    for port in config.get_ports() {
+        parts.push(format!("port={port}"));
+    }
+    if let Some(user) = config.get_user() {
+        parts.push(format!("user={}", quote(user)));
+    }
+    if let Some(password) = config.get_password() {
+        let password = std::str::from_utf8(password).expect("a UTF-8 password");
+        parts.push(format!("password={}", quote(password)));
+    }
+    if let Some(dbname) = config.get_dbname() {
+        parts.push(format!("dbname={}", quote(dbname)));
+    }
+    parts.join(" ")
+}

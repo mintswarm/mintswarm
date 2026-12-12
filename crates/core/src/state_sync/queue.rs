@@ -3,8 +3,13 @@
 //! per evaluator. Nothing of an evaluation is kept in memory between jobs.
 //!
 //! [`StateSync`] is the hand-off: it holds no tracker, so [`StateSync::on_delivery`] cannot call
-//! one. It reduces the event for state-sync and for approvals and the keeper, merges the entries
-//! of each number with [`Entry::merge`], and coalesces one `evaluate` job per number. A number
+//! one. It reduces the delivery for state-sync, for the pick-up write that sets an issue to
+//! `queued`, and, once [`StateSync::with_approvals`] switches them on, for approvals and the
+//! keeper; it merges the entries of each number with [`Entry::merge`], and coalesces one
+//! `evaluate` job per number at [`TRIGGERED_PRIORITY`]. The sweep plans its evaluations at the
+//! lower [`SWEEP_PRIORITY`], and [`plan_evaluate`] raises a held job to the priority of the
+//! hand-off that merges into it, in the coalesce's transaction, so a triggered evaluation never
+//! waits behind a sweep's backlog. A number
 //! whose job is waiting absorbs the new causes, and becomes ready at once; one whose job is
 //! running gets `rerun`, so it runs once more after the current attempt.
 //!
@@ -14,7 +19,8 @@
 //! causes that arrived during the attempt.
 //!
 //! [`EvaluateHandler`] runs each job: it decodes the payload ([`Entry::from_payload`]) and runs
-//! the project's [`Evaluator`], which fans out, then runs state-sync, then approvals. It plans the
+//! the project's [`Evaluator`], which fans out, then runs state-sync, then approvals when
+//! [`Evaluator::with_approvals`] switches them on. It plans the
 //! issues a fan-out names, fails the attempt when state-sync ended `failed` or `deferred`, or when
 //! the approvals line asks for a `retry` (its check and store of an approval's listed artefacts
 //! failed in a way that may clear), so the queue retries it, and otherwise completes. After a fresh triggered evaluation the job
@@ -26,7 +32,6 @@
 //! raised for it. A pull request's cause is planned, but no evaluator runs on it yet. An entry's
 //! `label` carries the sender of a `plan approved` label to the approvals evaluation.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -39,14 +44,13 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
-    AttemptFailure, Carry, Coalesced, Job, JobQueue, JobScope, NewJob, NewJobScope, ServiceScope,
-    Successors,
+    AttemptFailure, Carry, Coalesced, Job, JobScope, NewJob, NewJobScope, ServiceScope, Successors,
 };
 use mintswarm_proto::job::v1::{Executor, JobKind};
-use mintswarm_proto::watch::v1::WatchEvent;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use super::Served;
 use super::evaluate::{Outcome, Settings, evaluate};
 use super::rule::{BlockerChange, BlockerChangeKind, Cause};
 use super::trigger;
@@ -56,6 +60,7 @@ use crate::blob::BlobStore;
 use crate::executor::{Done, HandlerFuture, PlaneJobHandler};
 use crate::queue::{PgJobQueue, PgJobQueueError};
 use crate::tracker::ReadFailure;
+use crate::watch::Normalised;
 
 /// How long after a fresh triggered evaluation the issue is evaluated once more.
 pub const SETTLE: Duration = Duration::from_secs(60);
@@ -63,6 +68,14 @@ pub const SETTLE: Duration = Duration::from_secs(60);
 /// How long after an `evaluate`, `sweep` or `sweep_commit` job runs out of retries it is
 /// re-opened.
 pub const PENDING_RETRY: Duration = Duration::from_secs(300);
+
+/// The priority of an `evaluate` job a delivery, a fan-out or a person plans: that of every
+/// other plane job.
+pub const TRIGGERED_PRIORITY: i32 = 0;
+
+/// The priority of an `evaluate` job a sweep plans, below every other plane job's, so a sweep's
+/// backlog holds none of them back beyond the evaluations already running.
+pub const SWEEP_PRIORITY: i32 = -1;
 
 /// Where each evaluation's JSON line goes, state-sync's and approvals' alike, told apart by the
 /// line's `evaluator`; by default a `tracing` event of target `state_sync`.
@@ -505,16 +518,19 @@ fn merged(entries: impl IntoIterator<Item = (IssueNumber, Entry)>) -> Vec<(Issue
 }
 
 /// Coalesces `entry` into number `issue`'s `evaluate` job in `project`, ready at once, under a
-/// fresh UUID v7 hand-off id.
+/// fresh UUID v7 hand-off id, at `priority`: [`TRIGGERED_PRIORITY`] or [`SWEEP_PRIORITY`]. A
+/// held job it merges into is raised to `priority` when that is higher, in the coalesce's
+/// transaction, and never lowered.
 pub async fn plan_evaluate(
     queue: &PgJobQueue,
     project: &ProjectId,
     issue: IssueNumber,
     entry: &Entry,
+    priority: i32,
 ) -> Result<Coalesced, PgJobQueueError> {
     let hand_off = Uuid::now_v7().to_string();
     queue
-        .coalesce(NewJob {
+        .coalesce_raising(NewJob {
             coalesce_key: Some(evaluate_key(project, &issue)),
             scope: NewJobScope::Service(ServiceScope {
                 project: project.clone(),
@@ -524,14 +540,14 @@ pub async fn plan_evaluate(
             executor: Executor::Plane,
             requirements: Value::Object(Map::new()),
             payload: entry.to_payload(&hand_off),
-            priority: 0,
+            priority,
             delay: Duration::ZERO,
         })
         .await
 }
 
-/// Plans `entries`, merged per number, each with [`plan_evaluate`]; every number is tried, and
-/// the first error is returned.
+/// Plans `entries`, merged per number, each with [`plan_evaluate`] at [`TRIGGERED_PRIORITY`];
+/// every number is tried, and the first error is returned.
 async fn plan_all(
     queue: &PgJobQueue,
     project: &ProjectId,
@@ -542,7 +558,7 @@ async fn plan_all(
         if entry.is_empty() {
             continue;
         }
-        if let Err(error) = plan_evaluate(queue, project, issue, &entry).await
+        if let Err(error) = plan_evaluate(queue, project, issue, &entry, TRIGGERED_PRIORITY).await
             && first.is_ok()
         {
             first = Err(error);
@@ -557,18 +573,26 @@ pub struct StateSync {
     queue: PgJobQueue,
     project: ProjectId,
     repository: String,
+    /// `tracker.state`'s source, which the pick-up reads.
+    source: FieldSource,
+    /// The keeper's login, whose own writes plan no pick-up.
+    keeper: Login,
     /// The `plan approved` label in labels mode; `None` in field mode.
     plan_approved: Option<String>,
+    /// Whether deliveries are also reduced for approvals and the keeper.
+    approvals: bool,
 }
 
 impl StateSync {
     /// The hand-off of `project`, whose issues are in `repository` (`owner/name`), with the
-    /// state source `source` of `tracker.state`, planning on `queue`.
+    /// state source `source` of `tracker.state`, planning on `queue`; `keeper` is the keeper's
+    /// login, whose writes to `queued` plan nothing. Approvals are off.
     pub fn new(
         queue: PgJobQueue,
         project: ProjectId,
         repository: String,
         source: &FieldSource,
+        keeper: Login,
     ) -> Self {
         let plan_approved = match source {
             FieldSource::Labels { label } => {
@@ -580,32 +604,63 @@ impl StateSync {
             queue,
             project,
             repository,
+            source: source.clone(),
+            keeper,
             plan_approved,
+            approvals: false,
         }
     }
 
-    /// Reduces `event` for state-sync and for approvals and the keeper, and coalesces one
-    /// `evaluate` job per number it names, without any tracker call. Every number is tried; the
-    /// first queue error is returned.
-    pub async fn on_delivery(&self, event: &WatchEvent) -> Result<(), PgJobQueueError> {
-        let state_sync = trigger::reduce(event, &self.repository);
-        let approvals =
-            approvals_trigger::reduce(event, &self.repository, self.plan_approved.as_deref());
-        plan_all(
-            &self.queue,
-            &self.project,
-            state_sync.into_iter().chain(approvals),
-        )
-        .await
+    /// The hand-off with approvals and the keeper switched on: deliveries are also reduced for
+    /// them.
+    #[must_use]
+    pub fn with_approvals(mut self) -> Self {
+        self.approvals = true;
+        self
     }
 
-    /// Coalesces `issue`'s `evaluate` job with `cause`.
+    /// The entries `delivery` gives: state-sync's, the pick-up's and, with approvals switched
+    /// on, theirs, without any tracker call.
+    pub fn reduce(&self, delivery: &Normalised) -> Vec<(IssueNumber, Entry)> {
+        let event = &delivery.event;
+        let mut entries = trigger::reduce(event, &self.repository);
+        entries.extend(trigger::pick_up(
+            delivery,
+            &self.repository,
+            &self.source,
+            &self.keeper,
+        ));
+        if self.approvals {
+            entries.extend(approvals_trigger::reduce(
+                event,
+                &self.repository,
+                self.plan_approved.as_deref(),
+            ));
+        }
+        entries
+    }
+
+    /// Reduces `delivery` with [`StateSync::reduce`] and coalesces one `evaluate` job per number
+    /// it names, at [`TRIGGERED_PRIORITY`]. Every number is tried; the first queue error is
+    /// returned.
+    pub async fn on_delivery(&self, delivery: &Normalised) -> Result<(), PgJobQueueError> {
+        plan_all(&self.queue, &self.project, self.reduce(delivery)).await
+    }
+
+    /// Coalesces `issue`'s `evaluate` job with `cause`, at [`TRIGGERED_PRIORITY`].
     pub async fn enqueue(
         &self,
         issue: IssueNumber,
         cause: Cause,
     ) -> Result<Coalesced, PgJobQueueError> {
-        plan_evaluate(&self.queue, &self.project, issue, &Entry::of(cause)).await
+        plan_evaluate(
+            &self.queue,
+            &self.project,
+            issue,
+            &Entry::of(cause),
+            TRIGGERED_PRIORITY,
+        )
+        .await
     }
 
     /// The project.
@@ -646,6 +701,7 @@ pub struct Evaluator<T, B> {
     blobs: Arc<B>,
     settings: Settings,
     sink: Sink,
+    approvals: bool,
 }
 
 impl<T, B> std::fmt::Debug for Evaluator<T, B> {
@@ -672,7 +728,7 @@ where
     B: BlobStore,
 {
     /// The evaluators of `settings.repository` with `tracker` and `blobs`, writing each line as
-    /// a `tracing` event.
+    /// a `tracing` event, with approvals off.
     ///
     /// `settings.peer_logins` must not repeat `settings.bot`.
     pub fn new(tracker: Arc<T>, blobs: Arc<B>, settings: Settings) -> Self {
@@ -688,7 +744,16 @@ where
             blobs,
             settings,
             sink: Arc::new(|line: &str| tracing::info!(target: "state_sync", "{line}")),
+            approvals: false,
         }
+    }
+
+    /// The evaluators with approvals switched on: an entry's approvals cause is evaluated after
+    /// state-sync.
+    #[must_use]
+    pub fn with_approvals(mut self) -> Self {
+        self.approvals = true;
+        self
     }
 
     /// The evaluators writing each evaluation's line to `sink` instead.
@@ -704,7 +769,8 @@ where
     }
 
     /// Runs each evaluator `entry` has a cause for on `issue`, in order: the fan-out, state-sync,
-    /// then approvals. A PR cause runs nothing yet. The evaluation is tried again when either
+    /// then approvals when they are switched on; with approvals off an approvals cause runs
+    /// nothing. A PR cause runs nothing yet. The evaluation is tried again when either
     /// state-sync or approvals asks for it.
     pub async fn run(&self, issue: IssueNumber, entry: &Entry) -> Evaluated {
         let mut evaluated = Evaluated {
@@ -715,7 +781,7 @@ where
         if let Some(cause) = &entry.cause {
             self.sync(issue.clone(), entry, cause, &mut evaluated).await;
         }
-        if let Some(cause) = entry.approvals {
+        if let Some(cause) = entry.approvals.filter(|_| self.approvals) {
             let line = approvals_evaluate::evaluate(
                 &*self.tracker,
                 &*self.blobs,
@@ -806,14 +872,14 @@ where
 /// Runs `evaluate` jobs with the [`Evaluator`] of each project it serves.
 pub struct EvaluateHandler<T, B> {
     queue: PgJobQueue,
-    evaluators: HashMap<ProjectId, Arc<Evaluator<T, B>>>,
+    evaluators: Served<Evaluator<T, B>>,
     settle: Duration,
 }
 
 impl<T, B> std::fmt::Debug for EvaluateHandler<T, B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EvaluateHandler")
-            .field("projects", &self.evaluators.keys().collect::<Vec<_>>())
+            .field("projects", &self.evaluators.projects())
             .field("settle", &self.settle)
             .finish()
     }
@@ -827,12 +893,20 @@ impl<T, B> EvaluateHandler<T, B> {
         queue: PgJobQueue,
         evaluators: impl IntoIterator<Item = (ProjectId, Evaluator<T, B>)>,
     ) -> Self {
+        let table = Served::default();
+        for (project, evaluator) in evaluators {
+            table.set(&project, evaluator);
+        }
+        Self::shared(queue, table)
+    }
+
+    /// The handler of the projects `evaluators` holds when each job runs, a table its builder
+    /// keeps setting entries in, planning fan-outs on `queue`, with a settle delay of
+    /// [`SETTLE`].
+    pub fn shared(queue: PgJobQueue, evaluators: Served<Evaluator<T, B>>) -> Self {
         Self {
             queue,
-            evaluators: evaluators
-                .into_iter()
-                .map(|(project, evaluator)| (project, Arc::new(evaluator)))
-                .collect(),
+            evaluators,
             settle: SETTLE,
         }
     }
@@ -880,7 +954,7 @@ where
             }) => self
                 .evaluators
                 .get(project)
-                .map(|evaluator| (project.clone(), issue.clone(), Arc::clone(evaluator))),
+                .map(|evaluator| (project.clone(), issue.clone(), evaluator)),
             _ => None,
         };
         Box::pin(async move {

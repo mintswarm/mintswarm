@@ -2,7 +2,9 @@
 //! branch, through the keeper App (design 5.3, 6.2). A project's work branch is that of its first
 //! code repository, as its record gives it. The settings are its trust (`tracker.ingest`), with the
 //! trusted authors its events' senders are classed by, its [`Kinds`] (`tracker.kinds`), its
-//! de-admission grace (`pipeline.deadmission_grace_seconds`) and the commit they were read at.
+//! de-admission grace (`pipeline.deadmission_grace_seconds`), its state and action settings
+//! (`tracker.state`, `tracker.actions`), which state-sync is built from, and the commit they were
+//! read at.
 //!
 //! [`load_admission`] reads the config once, at the work branch's head, through any
 //! [`RepoReads`], and fills every [`AdmissionSettings`] field from that one read.
@@ -28,7 +30,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
-use mintswarm_config::{CONFIG_FILE, DEFINITIONS_DIR, Trust, load_repo_config};
+use mintswarm_config::{
+    ActionTable, CONFIG_FILE, DEFINITIONS_DIR, StateSettings, Trust, load_repo_config,
+};
 use mintswarm_domain::hosting::{RepoReadError, RepoReads};
 use mintswarm_domain::ids::{ProjectId, RevId};
 use mintswarm_domain::tracker::Login;
@@ -63,6 +67,10 @@ pub struct AdmissionSettings {
     pub kinds: Kinds,
     /// `pipeline.deadmission_grace_seconds`.
     pub grace: Duration,
+    /// `tracker.state`, `None` when it is absent.
+    pub state: Option<StateSettings>,
+    /// `tracker.actions`.
+    pub actions: ActionTable,
     /// The work-branch commit the config was read at.
     pub commit: RevId,
 }
@@ -112,6 +120,8 @@ pub async fn load_admission(
         trust: config.trust().clone(),
         kinds: config.kinds().clone(),
         grace: config.deadmission_grace(),
+        state: config.state().cloned(),
+        actions: config.actions().clone(),
         commit: head,
     })
 }

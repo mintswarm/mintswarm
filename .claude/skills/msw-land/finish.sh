@@ -3,7 +3,8 @@
 #   build/job-archive/<issue>/ of the main checkout and runs $MSW_JOB_BACKUP on the worktree when
 #   it is set (either failing keeps the worktree), removes the worktree and the local branch,
 #   fast-forwards the main checkout when it is on the work branch, and writes the Pipeline state
-#   `Done` and the `done` state. The msw-land skill owns it; land and judged-land call it.
+#   `Done`; the plane sets the `done` state when the issue closes. The msw-land skill owns it;
+#   land and judged-land call it.
 # Refuses no-job-dir, before any network call.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
@@ -36,4 +37,3 @@ else
     echo "the main checkout is not on $MSW_WORK_BRANCH; not fast-forwarded"
 fi
 msw_pipeline_state "$issue" "Done; merged (PR #${pr:-?})" "Merged by the keeper (tool land); PR released; worktree removed"
-msw_state "$issue" "done"

@@ -2,6 +2,8 @@
 
 How the control plane judges an approval given on the tracker, binds every artefact the approval covers, and records it. The code is `crates/core/src/approvals/` (judge, write, evaluate) over the renderers and readers of `crates/rules` (`command`, `render/decision`, `output`).
 
+`serve` builds each project's `Evaluator` and `StateSync` with approvals off, for state-sync alone ([state-sync.md](state-sync.md)): neither calls `with_approvals`, so no delivery is reduced for approvals and no approvals cause is evaluated.
+
 ## The binding list
 
 An approval package, for a plan, a design or a decomposition, opens with its marker line and its digest line (`Plan sha256: <hex>`, and the same for the other kinds). Its third line opens a hidden block, the binding list, with one line per artefact the approval covers: its kind, the sha256 of its canonical bytes and its artefact number on the issue.
@@ -70,4 +72,4 @@ The session's `msw-record-approval` skill posts the tool's output as the keeper.
 
 ## Planned
 
-Until [#570](https://github.com/mintswarm/mintswarm/issues/570), nothing outside `crates/core` builds `Evaluator` or `EvaluateHandler`: `mintswarm-server` running the approvals evaluation path, and its wiring to a `PgBlobs` store, are planned.
+Switching approvals on in `mintswarm-server` is planned ([#570](https://github.com/mintswarm/mintswarm/issues/570)).

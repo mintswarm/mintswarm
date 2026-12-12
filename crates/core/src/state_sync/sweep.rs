@@ -1,12 +1,13 @@
 //! The reconcile sweep, design §10: closes and links missed while the plane was down, or lost
 //! in a watch-log gap, are still applied.
 //!
-//! A sweep is a `sweep` job per project, under [`sweep_key`], planned by [`plan_sweep`] at plane
-//! start and on every watch-log gap, and repeating every [`SWEEP_INTERVAL`]. A gap during a sweep
-//! sets the job's `rerun`, so any number of them give exactly one follow-up. The
-//! [`SweepHandler`] lists the trusted issues through a [`Listing`] in the order [`queries`]
-//! gives, plans an `evaluate` job for each with cause [`Cause::Sweep`]
-//! and evaluates nothing itself.
+//! A sweep is a `sweep` job per project, under [`sweep_key`], planned by [`plan_sweep`] when the
+//! project's settings load and whenever a delivery may not have reached the hand-off, and
+//! repeating every [`SWEEP_INTERVAL`]. A plan during a sweep sets the job's `rerun`, so any number
+//! of them give exactly one follow-up. The [`SweepHandler`] lists the trusted issues through a
+//! [`Listing`] in the order [`queries`] gives, plans an `evaluate` job for each with cause
+//! [`Cause::Sweep`] at [`SWEEP_PRIORITY`], below every other plane job, and evaluates nothing
+//! itself.
 //!
 //! When the checkpoint read and every listing answered, no `evaluate` job it planned was
 //! cancelled, and a listing gave a `Date`, it inserts one `sweep_commit` job carrying the first
@@ -18,9 +19,11 @@
 //! sweep lists the old one's issues and every open one, so the old commit is superseded.
 //!
 //! Every handler fails the attempt for a project it does not serve, and its exhausted jobs are
-//! re-opened [`PENDING_RETRY`] later.
+//! re-opened [`PENDING_RETRY`] later. Each reads its projects from a [`Served`] table, which
+//! [`SweepHandler::shared`] and [`SweepCommitHandler::shared`] take from a caller that fills it
+//! as projects load.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,7 +40,8 @@ use mintswarm_proto::job::queue::{
 use mintswarm_proto::job::v1::{BlockReason, Executor, JobKind};
 use serde_json::{Map, Value, json};
 
-use super::queue::{Entry, PENDING_RETRY, plan_evaluate};
+use super::Served;
+use super::queue::{Entry, PENDING_RETRY, SWEEP_PRIORITY, plan_evaluate};
 use super::rule::Cause;
 use super::store::CheckpointStore;
 use crate::executor::{Done, HandlerFuture, PlaneJobHandler};
@@ -55,8 +59,8 @@ pub fn sweep_key(project: &ProjectId) -> String {
     format!("sweep:{}", project.0)
 }
 
-/// Coalesces `project`'s `sweep` job, ready at once: at plane start and on a watch-log gap. A
-/// sweep already running runs once more after it.
+/// Coalesces `project`'s `sweep` job, ready at once: when the project's settings load and when a
+/// delivery may not have reached the hand-off. A sweep already running runs once more after it.
 pub async fn plan_sweep(
     queue: &PgJobQueue,
     project: &ProjectId,
@@ -166,13 +170,13 @@ pub struct SweepProject<L, C> {
 /// Runs `sweep` jobs for each project it serves.
 pub struct SweepHandler<L, C> {
     queue: PgJobQueue,
-    projects: HashMap<ProjectId, Arc<SweepProject<L, C>>>,
+    projects: Served<SweepProject<L, C>>,
 }
 
 impl<L, C> std::fmt::Debug for SweepHandler<L, C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SweepHandler")
-            .field("projects", &self.projects.keys().collect::<Vec<_>>())
+            .field("projects", &self.projects.projects())
             .finish()
     }
 }
@@ -183,13 +187,16 @@ impl<L, C> SweepHandler<L, C> {
         queue: PgJobQueue,
         projects: impl IntoIterator<Item = (ProjectId, SweepProject<L, C>)>,
     ) -> Self {
-        Self {
-            queue,
-            projects: projects
-                .into_iter()
-                .map(|(project, sweep)| (project, Arc::new(sweep)))
-                .collect(),
+        let table = Served::default();
+        for (project, sweep) in projects {
+            table.set(&project, sweep);
         }
+        Self::shared(queue, table)
+    }
+
+    /// The handler of the projects `projects` holds when each job runs, planning on `queue`.
+    pub fn shared(queue: PgJobQueue, projects: Served<SweepProject<L, C>>) -> Self {
+        Self { queue, projects }
     }
 }
 
@@ -259,7 +266,7 @@ where
             }) => self
                 .projects
                 .get(project)
-                .map(|sweep| (project.clone(), Arc::clone(sweep))),
+                .map(|sweep| (project.clone(), sweep)),
             _ => None,
         };
         Box::pin(async move {
@@ -272,7 +279,7 @@ where
             let mut planned = Vec::with_capacity(listed.issues.len());
             let entry = Entry::of(Cause::Sweep);
             for issue in listed.issues {
-                match plan_evaluate(&queue, &project, issue, &entry)
+                match plan_evaluate(&queue, &project, issue, &entry, SWEEP_PRIORITY)
                     .await
                     .map_err(failed)?
                 {
@@ -342,13 +349,13 @@ where
 
 /// Runs `sweep_commit` jobs: stores each one's checkpoint for its project.
 pub struct SweepCommitHandler<C> {
-    projects: HashMap<ProjectId, (String, Arc<C>)>,
+    projects: Served<(String, Arc<C>)>,
 }
 
 impl<C> std::fmt::Debug for SweepCommitHandler<C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SweepCommitHandler")
-            .field("projects", &self.projects.keys().collect::<Vec<_>>())
+            .field("projects", &self.projects.projects())
             .finish()
     }
 }
@@ -357,12 +364,17 @@ impl<C> SweepCommitHandler<C> {
     /// The handler of the projects of `projects`, each with its repository, `owner/name`, which
     /// keys its checkpoint, and its checkpoint store.
     pub fn new(projects: impl IntoIterator<Item = (ProjectId, String, Arc<C>)>) -> Self {
-        Self {
-            projects: projects
-                .into_iter()
-                .map(|(project, repository, store)| (project, (repository, store)))
-                .collect(),
+        let table = Served::default();
+        for (project, repository, store) in projects {
+            table.set(&project, (repository, store));
         }
+        Self::shared(table)
+    }
+
+    /// The handler of the projects `projects` holds when each job runs, each with its
+    /// repository, which keys its checkpoint, and its checkpoint store.
+    pub fn shared(projects: Served<(String, Arc<C>)>) -> Self {
+        Self { projects }
     }
 }
 
@@ -371,10 +383,12 @@ impl<C: CheckpointStore + 'static> PlaneJobHandler for SweepCommitHandler<C> {
     /// serve, a payload with no `since` and a store error each fail the attempt.
     fn run(&self, job: Job) -> HandlerFuture {
         let scope = match &job.scope {
-            JobScope::Service(ServiceScope { project, .. }) => self
-                .projects
-                .get(project)
-                .map(|(repository, store)| (repository.clone(), Arc::clone(store))),
+            JobScope::Service(ServiceScope { project, .. }) => {
+                self.projects.get(project).map(|served| {
+                    let (repository, store) = &*served;
+                    (repository.clone(), Arc::clone(store))
+                })
+            }
             _ => None,
         };
         let since = commit_since(&job.payload).map(str::to_owned);
