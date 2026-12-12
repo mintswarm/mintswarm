@@ -9,7 +9,8 @@
 //!   lifecycle state, its substituted action instance and, for `check_verdict`, its resolved mode
 //!   and threshold;
 //! - **`frames`:** each pipeline's and each sequence call's call list, a sequence called from a
-//!   chain included, its sites in order and its counters by rank;
+//!   chain included, with the sequence call site that expands it, its sites in order and its
+//!   counters by rank, one per call site at each path;
 //! - **`pipelines`:** each pipeline's trigger and state;
 //! - **`actions`**, **`agents`** and **`kinds`:** every namespace definition of each category, by
 //!   name, as written;
@@ -50,8 +51,10 @@ pub struct CompiledProgram {
     /// One entry per call path of the routing table.
     pub calls: BTreeMap<CallPath, ProgramEntry>,
     /// Each call list, by the call path that expands it: a pipeline's name, or a sequence call's
-    /// path.
-    pub frames: BTreeMap<CallPath, ProgramFrame>,
+    /// path. A path may expand more than one call list, a call-list row and a chain call of
+    /// different sequences at one path, so each path holds one frame per sequence call site,
+    /// sorted by their canonical bytes.
+    pub frames: BTreeMap<CallPath, Vec<ProgramFrame>>,
     /// Each pipeline's trigger and state, by name.
     pub pipelines: BTreeMap<Name, ProgramPipeline>,
     /// Every namespace action, by name, as written.
@@ -121,10 +124,13 @@ pub struct ProgramVerdict {
     pub threshold: Option<Resolved<u32>>,
 }
 
-/// A call list: its substituted sites in order, and its counters by rank.
+/// A call list: the sequence call that expands it, its substituted sites in order, and its
+/// counters by rank.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct ProgramFrame {
+    /// The substituted sequence call site that expands it; `None` for a pipeline's call list.
+    pub call: Option<CallSite>,
     /// The sites, in order.
     pub sites: Vec<CallSite>,
     /// The counters, by rank, highest first.
@@ -187,8 +193,7 @@ impl CompiledProgram {
                 .and_then(|call| call.action.clone())
         };
 
-        let mut frames = BTreeMap::new();
-        let mut holders = BTreeMap::new();
+        let mut frames: BTreeMap<CallPath, Vec<ProgramFrame>> = BTreeMap::new();
         for (name, defined) in &namespace.pipelines {
             let path = CallPath(vec![name.clone()]);
             let holder = EntryRef::new(EntryCategory::Pipeline, name.as_str());
@@ -203,27 +208,32 @@ impl CompiledProgram {
                         .map_or_else(|| site.clone(), |row| row.site.clone())
                 })
                 .collect();
-            frames.insert(path.clone(), frame(ir, &holder, sites));
-            holders.insert(path, holder);
+            frames.insert(path, vec![frame(ir, &holder, None, sites)]);
         }
         for call in &expanded {
             if let Some(ActionImpl::Sequence { calls }) =
                 call.action.as_ref().map(|action| &action.impl_)
             {
-                if frames.contains_key(&call.path) {
+                let at = frames.entry(call.path.clone()).or_default();
+                if at.iter().any(|f| f.call.as_ref() == Some(&call.site)) {
                     continue;
                 }
                 let holder = EntryRef::new(EntryCategory::Action, call.site.call.as_str());
-                frames.insert(call.path.clone(), frame(ir, &holder, calls.clone()));
-                holders.insert(call.path.clone(), holder);
+                at.push(frame(ir, &holder, Some(call.site.clone()), calls.clone()));
             }
+        }
+        for at in frames.values_mut() {
+            sort_canonical(at);
         }
         let guards_of = |path: &CallPath, site: &CallSite| {
             let (_, parent) = path.0.split_last()?;
             let parent = CallPath(parent.to_vec());
-            frames.get(&parent)?.sites.contains(site).then_some(())?;
+            let holding = frames
+                .get(&parent)?
+                .iter()
+                .find(|frame| frame.sites.contains(site))?;
             ir.loops
-                .get(holders.get(&parent)?)
+                .get(&frame_holder(&parent, holding)?)
                 .map(|loops| guards(loops, site))
         };
 
@@ -333,9 +343,21 @@ fn guards(loops: &CallListLoops, site: &CallSite) -> Vec<ProgramGuard> {
         .collect()
 }
 
-/// The frame of the call list `holder` holds, with `sites`.
-fn frame(ir: &Ir, holder: &EntryRef, sites: Vec<CallSite>) -> ProgramFrame {
+/// The pipeline or sequence action whose call list `frame`, at `path`, is.
+fn frame_holder(path: &CallPath, frame: &ProgramFrame) -> Option<EntryRef> {
+    match &frame.call {
+        Some(call) => Some(EntryRef::new(EntryCategory::Action, call.call.as_str())),
+        None => Some(EntryRef::new(
+            EntryCategory::Pipeline,
+            path.0.first()?.as_str(),
+        )),
+    }
+}
+
+/// The frame of the call list `holder` holds, expanded by `call`, with `sites`.
+fn frame(ir: &Ir, holder: &EntryRef, call: Option<CallSite>, sites: Vec<CallSite>) -> ProgramFrame {
     ProgramFrame {
+        call,
         sites,
         counters: ir
             .loops

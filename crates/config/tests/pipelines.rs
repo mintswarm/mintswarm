@@ -19,7 +19,8 @@
 //! adversarial fixture fails naming its file, entry and call path; the worked example's program
 //! has one entry per call path with each occurrence's routing, guards, bindings, timeouts, state
 //! and action, `check_verdict` entries hold their resolved mode and threshold, and a sequence
-//! called from a chain has its frame, its guarded site's counter and rank, and the IR's view.
+//! called from a chain has its frame, its guarded site's counter and rank, and the IR's view,
+//! also where a row and a hook call of different sequences meet at one call path.
 
 #![cfg(test)]
 
@@ -1353,7 +1354,9 @@ fn a_chain_called_sequence_has_its_frame_and_guards() {
     let frame = program
         .frames
         .get(&at)
+        .and_then(|frames| frames.first())
         .unwrap_or_else(|| panic!("no frame at p/a/s: {:?}", program.frames.keys()));
+    assert_eq!(program.frames[&at].len(), 1);
     let names: Vec<&Name> = frame
         .sites
         .iter()
@@ -1390,4 +1393,119 @@ fn a_chain_called_sequence_has_its_frame_and_guards() {
         FrameView::from_program(&program, &at).unwrap_or_else(|e| panic!("{e}")),
         FrameView::from_ir(&ir, &at).unwrap_or_else(|e| panic!("{e}"))
     );
+}
+
+/// A row `p/outer/s` calling `inner1` and an `after` hook call `{ call: inner2, as: s }` at the
+/// same call path, each sequence with one guarded site.
+const COLLIDING_SEQUENCES: &str = r#"
+version: 1
+agents:
+  w: {}
+actions:
+  a: { impl: { kind: agent, agent: w }, outcomes: [done, again] }
+  inner1:
+    impl:
+      kind: sequence
+      calls:
+        - { call: a, as: x }
+        - { call: a, as: y, rounds: [{ from: z, max: 2, exceeded: [skip] }] }
+        - { call: a, as: z, outcome: { again: [{ restart: y }] } }
+  inner2:
+    impl:
+      kind: sequence
+      calls:
+        - { call: a, as: q }
+        - { call: a, as: r, rounds: [{ from: t, max: 3, exceeded: [skip] }] }
+        - { call: a, as: t, outcome: { again: [{ restart: r }] } }
+  outer:
+    impl: { kind: sequence, calls: [{ call: inner1, as: s }] }
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: outer
+        after: [{ call: inner2, as: s }]
+"#;
+
+#[test]
+fn a_row_and_a_hook_call_of_different_sequences_at_one_path_keep_both_frames() {
+    let program = compile_fixture("collide.yaml", COLLIDING_SEQUENCES)
+        .unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let ir = load(
+        fixture_input("collide.yaml", COLLIDING_SEQUENCES),
+        &LoadContext::default(),
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+    let at = path("p/outer/s");
+    let frames = &program.frames[&at];
+    let called: BTreeSet<&Name> = frames
+        .iter()
+        .map(|frame| {
+            &frame
+                .call
+                .as_ref()
+                .expect("a sequence frame has its call")
+                .call
+        })
+        .collect();
+    assert_eq!(called, BTreeSet::from([&name("inner1"), &name("inner2")]));
+    for (sequence, guarded, from, max) in [("inner1", "y", "z", 2), ("inner2", "r", "t", 3)] {
+        let loops = ir
+            .loops
+            .get(&EntryRef::new(EntryCategory::Action, sequence))
+            .expect("the sequence has loops");
+        let index = loops
+            .counter(&name(guarded), &name(from))
+            .expect("the guarded site has a counter");
+        let occurrences = &program.calls[&below(&at, guarded)].occurrences;
+        assert!(!occurrences.is_empty(), "{sequence}");
+        for occurrence in occurrences {
+            let guards: Vec<_> = occurrence
+                .guards
+                .iter()
+                .map(|g| (g.from.clone(), g.max, g.counter, g.rank))
+                .collect();
+            assert_eq!(
+                guards,
+                [(name(from), max, index, loops.counters[index].rank)],
+                "{sequence}'s guarded site {guarded}"
+            );
+        }
+        let frame = frames
+            .iter()
+            .find(|frame| {
+                frame
+                    .call
+                    .as_ref()
+                    .is_some_and(|call| call.call == name(sequence))
+            })
+            .expect("the frame of the sequence");
+        assert_eq!(frame.counters, loops.counters, "{sequence}");
+        let call = frame.call.as_ref().expect("its call");
+        assert_eq!(
+            FrameView::from_program_at(&program, &at, call).unwrap_or_else(|e| panic!("{e}")),
+            FrameView::from_ir_at(&ir, &at, call).unwrap_or_else(|e| panic!("{e}")),
+            "{sequence}"
+        );
+    }
+    assert_eq!(
+        FrameView::from_program(&program, &at).unwrap_or_else(|e| panic!("{e}")),
+        FrameView::from_ir(&ir, &at).unwrap_or_else(|e| panic!("{e}")),
+        "both pick the row's call list"
+    );
+    assert_eq!(
+        FrameView::from_ir(&ir, &at)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .sites[1]
+            .name,
+        name("y")
+    );
+}
+
+/// `path`, then `name`.
+fn below(path: &CallPath, name: &str) -> CallPath {
+    let mut path = path.clone();
+    path.0.push(Name::parse(name).unwrap());
+    path
 }

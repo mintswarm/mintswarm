@@ -27,8 +27,8 @@ use std::fmt;
 use super::action::ActionImpl;
 use super::call::{CallSite, Chain, ChainEntry};
 use super::load::{
-    CompiledProgram, Counter, EntryCategory, EntryRef, ExpandedCall, Ir, Reach, Routing,
-    RoutingTable,
+    CompiledProgram, Counter, EntryCategory, EntryRef, ExpandedCall, Ir, ProgramFrame, Reach,
+    Routing, RoutingTable,
 };
 use super::refs::CallPath;
 use super::scalar::{Name, Outcome};
@@ -339,21 +339,30 @@ fn sequence_calls(call: &ExpandedCall) -> Option<&Vec<CallSite>> {
     }
 }
 
-/// The sequence call at `path` with its call list: a row of the call-path table, else a call
-/// held, at any depth, by a row or by a trigger's limit chain.
-fn sequence_call<'a>(ir: &'a Ir, path: &CallPath) -> Option<(&'a ExpandedCall, &'a Vec<CallSite>)> {
+/// The sequence call at `path` with its call list, of call site `site` when one is given: a row
+/// of the call-path table first, else a call held, at any depth, by a row or by a trigger's limit
+/// chain.
+fn sequence_call<'a>(
+    ir: &'a Ir,
+    path: &CallPath,
+    site: Option<&CallSite>,
+) -> Option<(&'a ExpandedCall, &'a Vec<CallSite>)> {
+    let wanted = |call: &ExpandedCall| site.is_none_or(|site| call.site == *site);
     fn held<'a>(
         call: &'a ExpandedCall,
         path: &CallPath,
+        wanted: &dyn Fn(&ExpandedCall) -> bool,
     ) -> Option<(&'a ExpandedCall, &'a Vec<CallSite>)> {
         if call.path == *path
+            && wanted(call)
             && let Some(calls) = sequence_calls(call)
         {
             return Some((call, calls));
         }
-        call.held.iter().find_map(|inner| held(inner, path))
+        call.held.iter().find_map(|inner| held(inner, path, wanted))
     }
     if let Some(row) = ir.table.rows.get(path)
+        && wanted(row)
         && let Some(calls) = sequence_calls(row)
     {
         return Some((row, calls));
@@ -362,21 +371,35 @@ fn sequence_call<'a>(ir: &'a Ir, path: &CallPath) -> Option<(&'a ExpandedCall, &
         .rows
         .values()
         .chain(ir.table.held.values().flatten())
-        .find_map(|call| held(call, path))
+        .find_map(|call| held(call, path, &wanted))
 }
 
 impl FrameView {
     /// The view of the call list that `path` expands: a pipeline's name, or the call path of a
-    /// sequence call in the call-path table, a row or a sequence called from a chain.
+    /// sequence call in the call-path table, a row first, else a sequence called from a chain.
     pub fn from_ir(ir: &Ir, path: &CallPath) -> Result<FrameView, SimError> {
+        FrameView::from_ir_of(ir, path, None)
+    }
+
+    /// The view of the call list that the sequence call site `call` expands at `path`, for a
+    /// path where a row and a chain call of different sequences meet.
+    pub fn from_ir_at(ir: &Ir, path: &CallPath, call: &CallSite) -> Result<FrameView, SimError> {
+        FrameView::from_ir_of(ir, path, Some(call))
+    }
+
+    fn from_ir_of(
+        ir: &Ir,
+        path: &CallPath,
+        site: Option<&CallSite>,
+    ) -> Result<FrameView, SimError> {
         let missing = || SimError::NoCallList(path.clone());
         let (holder, calls) = match path.0.as_slice() {
-            [name] if ir.namespace.pipelines.contains_key(name) => (
+            [name] if site.is_none() && ir.namespace.pipelines.contains_key(name) => (
                 EntryRef::new(EntryCategory::Pipeline, name.as_str()),
                 &ir.namespace.pipelines[name].value.calls,
             ),
             _ => {
-                let (call, calls) = sequence_call(ir, path).ok_or_else(missing)?;
+                let (call, calls) = sequence_call(ir, path, site).ok_or_else(missing)?;
                 (
                     EntryRef::new(EntryCategory::Action, call.site.call.as_str()),
                     calls,
@@ -392,12 +415,58 @@ impl FrameView {
     }
 
     /// The view of the call list that `path` expands in `program`: a pipeline's name, or the
-    /// call path of a sequence call.
+    /// call path of a sequence call, the call-list site of its parent's frame first, as
+    /// [`FrameView::from_ir`] picks the row.
     pub fn from_program(program: &CompiledProgram, path: &CallPath) -> Result<FrameView, SimError> {
-        let frame = program
+        let frames = program
             .frames
             .get(path)
             .ok_or_else(|| SimError::NoCallList(path.clone()))?;
+        let parent = path
+            .0
+            .split_last()
+            .map(|(_, parent)| CallPath(parent.to_vec()));
+        let in_list = |frame: &&ProgramFrame| {
+            let (Some(call), Some(parent)) = (&frame.call, &parent) else {
+                return false;
+            };
+            program
+                .frames
+                .get(parent)
+                .into_iter()
+                .flatten()
+                .any(|holder| holder.sites.contains(call))
+        };
+        let frame = frames
+            .iter()
+            .find(in_list)
+            .or_else(|| frames.first())
+            .ok_or_else(|| SimError::NoCallList(path.clone()))?;
+        FrameView::of_frame(program, path, frame)
+    }
+
+    /// The view of the call list that the sequence call site `call` expands at `path` in
+    /// `program`.
+    pub fn from_program_at(
+        program: &CompiledProgram,
+        path: &CallPath,
+        call: &CallSite,
+    ) -> Result<FrameView, SimError> {
+        let frame = program
+            .frames
+            .get(path)
+            .into_iter()
+            .flatten()
+            .find(|frame| frame.call.as_ref() == Some(call))
+            .ok_or_else(|| SimError::NoCallList(path.clone()))?;
+        FrameView::of_frame(program, path, frame)
+    }
+
+    fn of_frame(
+        program: &CompiledProgram,
+        path: &CallPath,
+        frame: &ProgramFrame,
+    ) -> Result<FrameView, SimError> {
         let builder = Builder {
             source: Source::Program(program),
             counters: &frame.counters,
