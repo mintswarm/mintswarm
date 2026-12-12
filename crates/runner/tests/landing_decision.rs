@@ -343,7 +343,7 @@ impl Sandbox {
 }
 
 /// The decision's arguments for the case `mode`, with `extra` after them.
-fn args<'a>(mode: &str, extra: &[&'a str]) -> Vec<String> {
+fn args(mode: &str, extra: &[&str]) -> Vec<String> {
     let mut args: Vec<String> = [
         "--pr",
         "1",
