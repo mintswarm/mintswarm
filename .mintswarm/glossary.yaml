@@ -1589,3 +1589,59 @@ terms:
     kind: "project"
     see: ["keeper", "control plane"]
     refs: ["api/proto/mintswarm/watch/v1/watch.proto", "crates/server/README.md"]
+
+  - term: "field role"
+    definition: >-
+      A use a tracker field is put to, such as size or priority, keyed under tracker.fields in a
+      tracker mapping. It fixes in code the scale its values are on, its read point and the
+      presets setup offers.
+    kind: "project"
+    see: ["read point"]
+    not: ["tracker fields"]
+    refs: ["crates/domain/src/role.rs", "docs/architecture/field-maps.md"]
+    symbols: ["Role", "RoleDescriptor"]
+
+  - term: "read point"
+    definition: >-
+      The commit that a field role's mapping entry is read at, fixed in code for each role:
+      either the job's pinned base or the head of the settings location.
+    kind: "project"
+    see: ["field role"]
+    refs: ["docs/architecture/field-maps.md#read-points"]
+    symbols: ["ReadPoint"]
+
+  - term: "priority level"
+    definition: >-
+      How urgent a piece of work is on mintswarm's canonical priority scale: low, medium, high
+      or urgent, with medium as the default. A job takes its own level from its issue's priority
+      field, or from its parent's level when the field is unset.
+    kind: "project"
+    see: ["priority share"]
+    refs: ["crates/domain/src/priority.rs"]
+    symbols: ["Priority", "PrioritySource"]
+
+  - term: "priority share"
+    definition: >-
+      A priority level's weight in the stride schedule of a project's phase-2 entries: an
+      integer from 1 to 16, so that each level gets entries in proportion to its share and none
+      waits indefinitely. The default is 8:4:2:1 from urgent down to low.
+    kind: "project"
+    see: ["priority level", "phase 2"]
+    refs: ["crates/domain/src/priority.rs"]
+    symbols: ["ShareState"]
+
+  - term: "phase 1"
+    definition: >-
+      A work item's analyse, decompose and plan stages and their review rounds, scheduled ahead
+      of implementation, cheaply and almost unconditionally.
+    kind: "project"
+    see: ["phase 2"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/298#issuecomment-7126940158"]
+
+  - term: "phase 2"
+    definition: >-
+      A work item's implement, gates, review and address stages and their rounds. Priority
+      order, fair pickup and budget packing apply here, using the size that phase 1 produced.
+    kind: "project"
+    see: ["phase 1", "size", "priority share"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/298#issuecomment-7126940158"]
