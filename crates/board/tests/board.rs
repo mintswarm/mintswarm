@@ -7,8 +7,8 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 
 use support::{
-    Board, Issue, MARKER, MARKER_LOGIN, MINT, NOW, OPEN_LISTING, POLL_SECS, Pull, TITLE_CUT, World,
-    comment_delivery, item, keys, kinds_of, numbers, sorted, time,
+    Board, Capture, Issue, MARKER, MARKER_LOGIN, MINT, NOW, OPEN_LISTING, POLL_SECS, Pull,
+    TITLE_CUT, World, comment_delivery, item, keys, kinds_of, numbers, repo_config, sorted, time,
 };
 
 const ITEM_KEYS: [&str; 11] = [
@@ -678,6 +678,98 @@ async fn checks_are_counted_and_announced() {
     assert_eq!(
         (failed["failed"].as_u64(), failed["total"].as_u64()),
         (Some(2), Some(4))
+    );
+}
+
+/// Whether `view` holds an event of `kind`.
+fn has_event(view: &Value, kind: &str) -> bool {
+    view["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["kind"] == kind)
+}
+
+/// A pull request for item 1 with one CI success and a failed keeper `name`.
+fn keeper_failure(name: &str) -> World {
+    World::with(
+        vec![Issue::new(1).state("in review")],
+        vec![
+            Pull::new(10, "mintswarm/1-x")
+                .runs(&["success"], 0)
+                .keeper_run(name, "completed", Some("failure")),
+        ],
+    )
+}
+
+#[tokio::test]
+async fn a_keeper_review_outside_the_required_list_is_not_checks_failed() {
+    let world = keeper_failure("mintswarm/review").config(&repo_config(&["mintswarm/cla"]));
+    let board = Board::ready(&world, None).await;
+    let view = board.view().await;
+    assert_eq!(
+        item(&view, 1)["pr"]["checks"],
+        json!({"total": 1, "completed": 1, "failed": 0})
+    );
+    assert!(!has_event(&view, "checks_failed"), "{view}");
+}
+
+#[tokio::test]
+async fn a_required_keeper_cla_failure_is_checks_failed() {
+    let mut world = World::with(
+        vec![Issue::new(1).state("in review")],
+        vec![Pull::new(10, "mintswarm/1-x").runs(&["success"], 1)],
+    )
+    .config(&repo_config(&["mintswarm/cla"]));
+    let board = Board::ready(&world, None).await;
+    *world.pull(10) = Pull::new(10, "mintswarm/1-x")
+        .runs(&["success"], 0)
+        .keeper_run("mintswarm/cla", "completed", Some("failure"));
+    board.reconcile(&world, NOW + 60).await;
+    board.running.handle.settled().await;
+    let view = board.view().await;
+    assert_eq!(
+        item(&view, 1)["pr"]["checks"],
+        json!({"total": 2, "completed": 2, "failed": 1})
+    );
+    assert!(has_event(&view, "checks_failed"), "{view}");
+}
+
+#[tokio::test]
+async fn an_absent_config_skips_nothing() {
+    let world = keeper_failure("mintswarm/review");
+    let board = Board::ready(&world, None).await;
+    let view = board.view().await;
+    assert_eq!(
+        item(&view, 1)["pr"]["checks"],
+        json!({"total": 2, "completed": 2, "failed": 1})
+    );
+}
+
+#[tokio::test]
+async fn a_config_that_does_not_load_keeps_the_last_lists() {
+    let capture = Capture::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+    let world = keeper_failure("mintswarm/review").config(&repo_config(&["mintswarm/cla"]));
+    let board = Board::ready(&world, None).await;
+    // Other tests running at once may have cached the warning's interest without this
+    // subscriber.
+    tracing::callsite::rebuild_interest_cache();
+    let broken = world.clone().config("tracker: [not, a, mapping");
+    board.reconcile(&broken, NOW + 60).await;
+    board.running.handle.settled().await;
+    let view = board.view().await;
+    assert_eq!(
+        item(&view, 1)["pr"]["checks"],
+        json!({"total": 1, "completed": 1, "failed": 0})
+    );
+    let lines = capture.lines();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("class=\"config_invalid\"")
+                || line.contains("class=config_invalid")),
+        "{lines:#?}"
     );
 }
 

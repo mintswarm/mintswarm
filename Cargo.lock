@@ -1492,6 +1492,7 @@ dependencies = [
  "axum",
  "futures-util",
  "hmac",
+ "mintswarm-config",
  "mintswarm-core",
  "mintswarm-domain",
  "mintswarm-github",
