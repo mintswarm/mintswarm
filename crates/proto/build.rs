@@ -19,9 +19,9 @@
 //! resolves the imports of the protos that use them, but they are dropped
 //! from the set given to code generation: no Rust module is generated for
 //! `google.api` or `google.rpc`. No generated type refers to `google.api`;
-//! only method options do. No generated type refers to `google.rpc` either:
-//! the Control API's errors carry its `Status` and `ErrorInfo`, and the code
-//! that builds them takes their Rust types from `tonic-types`.
+//! only method options do. No generated type refers to `google.rpc` either;
+//! its files are vendored so that the Control API's error contract can name
+//! `google.rpc.Status` and `ErrorInfo`.
 //!
 //! `ProbeResult.Known.facts` is generated as a `BTreeMap`, the map type of
 //! `domain::probe`.
