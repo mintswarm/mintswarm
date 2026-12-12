@@ -8,8 +8,8 @@
 //!   reach and limit level, its resolved routing, its guards with their counters and ranks, its
 //!   lifecycle state, its substituted action instance and, for `check_verdict`, its resolved mode
 //!   and threshold;
-//! - **`frames`:** each pipeline's and each sequence call's call list, its sites in order and its
-//!   counters by rank;
+//! - **`frames`:** each pipeline's and each sequence call's call list, a sequence called from a
+//!   chain included, its sites in order and its counters by rank;
 //! - **`pipelines`:** each pipeline's trigger and state;
 //! - **`actions`**, **`agents`** and **`kinds`:** every namespace definition of each category, by
 //!   name, as written;
@@ -31,7 +31,7 @@ use super::report::LoadReport;
 use super::resolve::site_name;
 use super::routing::Routing;
 use super::settings::Resolved;
-use super::termination::Counter;
+use super::termination::{CallListLoops, Counter};
 use super::walk::{LimitLevel, Reach};
 use super::{EntryCategory, EntryRef};
 use crate::digest::{canonical_json, sha256_hex};
@@ -85,7 +85,9 @@ pub struct ProgramCall {
     pub limit: LimitLevel,
     /// Its resolved routing.
     pub routing: Routing,
-    /// Its guards, one per `rounds` entry with a counter; empty outside a call list.
+    /// Its guards, one per `rounds` entry with a counter of the call list that holds it, whether
+    /// that list is a pipeline's, a sequence row's or a sequence called from a chain; empty for a
+    /// call in a chain.
     pub guards: Vec<ProgramGuard>,
     /// Its resolved lifecycle state; `None` for a sequence call.
     pub state: Option<WorkState>,
@@ -159,16 +161,11 @@ fn sort_canonical<T: Serialize>(items: &mut [T]) {
     items.sort_by_cached_key(bytes_of);
 }
 
-/// Adds the action instance of `call` and of every call it holds, at their paths and sites.
-fn collect_actions<'a>(
-    call: &'a ExpandedCall,
-    actions: &mut Vec<(&'a CallPath, &'a CallSite, &'a Action)>,
-) {
-    if let Some(action) = &call.action {
-        actions.push((&call.path, &call.site, action));
-    }
+/// Adds `call` and every call it holds, recursively.
+fn collect_calls<'a>(call: &'a ExpandedCall, calls: &mut Vec<&'a ExpandedCall>) {
+    calls.push(call);
     for held in &call.held {
-        collect_actions(held, actions);
+        collect_calls(held, calls);
     }
 }
 
@@ -176,28 +173,66 @@ impl CompiledProgram {
     /// The program of `ir`, which every phase has passed.
     pub fn from_ir(ir: &Ir) -> CompiledProgram {
         let namespace = &ir.namespace;
-        let mut instances = Vec::new();
+        let mut expanded = Vec::new();
         for row in ir.table.rows.values() {
-            collect_actions(row, &mut instances);
+            collect_calls(row, &mut expanded);
         }
         for held in ir.table.held.values().flatten() {
-            collect_actions(held, &mut instances);
+            collect_calls(held, &mut expanded);
         }
         let instance = |path: &CallPath, site: &CallSite| {
-            instances
+            expanded
                 .iter()
-                .find(|(p, s, _)| *p == path && *s == site)
-                .map(|(_, _, action)| (*action).clone())
+                .find(|call| call.path == *path && call.site == *site)
+                .and_then(|call| call.action.clone())
+        };
+
+        let mut frames = BTreeMap::new();
+        let mut holders = BTreeMap::new();
+        for (name, defined) in &namespace.pipelines {
+            let path = CallPath(vec![name.clone()]);
+            let holder = EntryRef::new(EntryCategory::Pipeline, name.as_str());
+            let sites = defined
+                .value
+                .calls
+                .iter()
+                .map(|site| {
+                    ir.table
+                        .rows
+                        .get(&below(&path, site_name(site)))
+                        .map_or_else(|| site.clone(), |row| row.site.clone())
+                })
+                .collect();
+            frames.insert(path.clone(), frame(ir, &holder, sites));
+            holders.insert(path, holder);
+        }
+        for call in &expanded {
+            if let Some(ActionImpl::Sequence { calls }) =
+                call.action.as_ref().map(|action| &action.impl_)
+            {
+                if frames.contains_key(&call.path) {
+                    continue;
+                }
+                let holder = EntryRef::new(EntryCategory::Action, call.site.call.as_str());
+                frames.insert(call.path.clone(), frame(ir, &holder, calls.clone()));
+                holders.insert(call.path.clone(), holder);
+            }
+        }
+        let guards_of = |path: &CallPath, site: &CallSite| {
+            let (_, parent) = path.0.split_last()?;
+            let parent = CallPath(parent.to_vec());
+            frames.get(&parent)?.sites.contains(site).then_some(())?;
+            ir.loops
+                .get(holders.get(&parent)?)
+                .map(|loops| guards(loops, site))
         };
 
         let mut calls = BTreeMap::new();
         for (path, routed) in &ir.routing.calls {
-            let row = ir.table.rows.get(path);
             let mut occurrences: Vec<ProgramCall> = routed
                 .iter()
                 .map(|call| {
-                    let in_list = row.filter(|row| row.site == call.site);
-                    let guards = in_list.map(|row| guards(ir, row)).unwrap_or_default();
+                    let guards = guards_of(path, &call.site).unwrap_or_default();
                     let state = path.0.first().and_then(|pipeline| {
                         ir.reports.get(pipeline)?.states.iter().find_map(|stated| {
                             (stated.path == *path
@@ -229,32 +264,6 @@ impl CompiledProgram {
                 .collect();
             sort_canonical(&mut occurrences);
             calls.insert(path.clone(), ProgramEntry { occurrences });
-        }
-
-        let mut frames = BTreeMap::new();
-        for (name, defined) in &namespace.pipelines {
-            let path = CallPath(vec![name.clone()]);
-            let holder = EntryRef::new(EntryCategory::Pipeline, name.as_str());
-            let sites = defined
-                .value
-                .calls
-                .iter()
-                .map(|site| {
-                    ir.table
-                        .rows
-                        .get(&below(&path, site_name(site)))
-                        .map_or_else(|| site.clone(), |row| row.site.clone())
-                })
-                .collect();
-            frames.insert(path, frame(ir, &holder, sites));
-        }
-        for (path, row) in &ir.table.rows {
-            if let Some(ActionImpl::Sequence { calls }) =
-                row.action.as_ref().map(|action| &action.impl_)
-            {
-                let holder = EntryRef::new(EntryCategory::Action, row.site.call.as_str());
-                frames.insert(path.clone(), frame(ir, &holder, calls.clone()));
-            }
         }
 
         let pipelines = namespace
@@ -308,16 +317,12 @@ fn values<T: Clone>(map: &BTreeMap<Name, Defined<T>>) -> BTreeMap<Name, T> {
         .collect()
 }
 
-/// The guards of the call-list row `row`, read from its holder's loops.
-fn guards(ir: &Ir, row: &ExpandedCall) -> Vec<ProgramGuard> {
-    let Some(loops) = ir.loops.get(&row.entry) else {
-        return Vec::new();
-    };
-    row.site
-        .rounds
+/// The guards of the call-list site `site`, read from the loops of the call list that holds it.
+fn guards(loops: &CallListLoops, site: &CallSite) -> Vec<ProgramGuard> {
+    site.rounds
         .iter()
         .filter_map(|rounds| {
-            let counter = loops.counter(site_name(&row.site), &rounds.from)?;
+            let counter = loops.counter(site_name(site), &rounds.from)?;
             Some(ProgramGuard {
                 from: rounds.from.clone(),
                 max: rounds.max,

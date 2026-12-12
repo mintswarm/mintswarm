@@ -27,7 +27,8 @@ use std::fmt;
 use super::action::ActionImpl;
 use super::call::{CallSite, Chain, ChainEntry};
 use super::load::{
-    CompiledProgram, Counter, EntryCategory, EntryRef, Ir, Reach, Routing, RoutingTable,
+    CompiledProgram, Counter, EntryCategory, EntryRef, ExpandedCall, Ir, Reach, Routing,
+    RoutingTable,
 };
 use super::refs::CallPath;
 use super::scalar::{Name, Outcome};
@@ -330,9 +331,43 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// The call list of `call`'s action instance, when it is a sequence.
+fn sequence_calls(call: &ExpandedCall) -> Option<&Vec<CallSite>> {
+    match call.action.as_ref().map(|action| &action.impl_) {
+        Some(ActionImpl::Sequence { calls }) => Some(calls),
+        _ => None,
+    }
+}
+
+/// The sequence call at `path` with its call list: a row of the call-path table, else a call
+/// held, at any depth, by a row or by a trigger's limit chain.
+fn sequence_call<'a>(ir: &'a Ir, path: &CallPath) -> Option<(&'a ExpandedCall, &'a Vec<CallSite>)> {
+    fn held<'a>(
+        call: &'a ExpandedCall,
+        path: &CallPath,
+    ) -> Option<(&'a ExpandedCall, &'a Vec<CallSite>)> {
+        if call.path == *path
+            && let Some(calls) = sequence_calls(call)
+        {
+            return Some((call, calls));
+        }
+        call.held.iter().find_map(|inner| held(inner, path))
+    }
+    if let Some(row) = ir.table.rows.get(path)
+        && let Some(calls) = sequence_calls(row)
+    {
+        return Some((row, calls));
+    }
+    ir.table
+        .rows
+        .values()
+        .chain(ir.table.held.values().flatten())
+        .find_map(|call| held(call, path))
+}
+
 impl FrameView {
     /// The view of the call list that `path` expands: a pipeline's name, or the call path of a
-    /// sequence call in the call-path table.
+    /// sequence call in the call-path table, a row or a sequence called from a chain.
     pub fn from_ir(ir: &Ir, path: &CallPath) -> Result<FrameView, SimError> {
         let missing = || SimError::NoCallList(path.clone());
         let (holder, calls) = match path.0.as_slice() {
@@ -341,14 +376,9 @@ impl FrameView {
                 &ir.namespace.pipelines[name].value.calls,
             ),
             _ => {
-                let row = ir.table.rows.get(path).ok_or_else(missing)?;
-                let Some(ActionImpl::Sequence { calls }) =
-                    row.action.as_ref().map(|action| &action.impl_)
-                else {
-                    return Err(missing());
-                };
+                let (call, calls) = sequence_call(ir, path).ok_or_else(missing)?;
                 (
-                    EntryRef::new(EntryCategory::Action, row.site.call.as_str()),
+                    EntryRef::new(EntryCategory::Action, call.site.call.as_str()),
                     calls,
                 )
             }

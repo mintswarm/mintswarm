@@ -18,7 +18,8 @@
 //! sha256, while another threshold, agent model or assessment agent changes the sha256; every
 //! adversarial fixture fails naming its file, entry and call path; the worked example's program
 //! has one entry per call path with each occurrence's routing, guards, bindings, timeouts, state
-//! and action, and `check_verdict` entries hold their resolved mode and threshold.
+//! and action, `check_verdict` entries hold their resolved mode and threshold, and a sequence
+//! called from a chain has its frame, its guarded site's counter and rank, and the IR's view.
 
 #![cfg(test)]
 
@@ -1314,4 +1315,79 @@ fn check_verdict_entries_hold_their_resolved_mode_and_threshold() {
             );
         }
     }
+}
+
+/// A pipeline whose call `a` routes `again` to the sequence `s`, called from a chain, whose site
+/// `y` is guarded from `z`.
+const CHAIN_CALLED_SEQUENCE: &str = r#"
+version: 1
+agents:
+  w: {}
+actions:
+  a: { impl: { kind: agent, agent: w }, outcomes: [done, again] }
+  s:
+    impl:
+      kind: sequence
+      calls:
+        - { call: a, as: x }
+        - { call: a, as: y, rounds: [{ from: z, max: 2, exceeded: [skip] }] }
+        - { call: a, as: z, outcome: { again: [{ restart: y }] } }
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - { call: a, outcome: { again: [s] } }
+"#;
+
+#[test]
+fn a_chain_called_sequence_has_its_frame_and_guards() {
+    let program = compile_fixture("chain.yaml", CHAIN_CALLED_SEQUENCE)
+        .unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let ir = load(
+        fixture_input("chain.yaml", CHAIN_CALLED_SEQUENCE),
+        &LoadContext::default(),
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+    let at = path("p/a/s");
+    let frame = program
+        .frames
+        .get(&at)
+        .unwrap_or_else(|| panic!("no frame at p/a/s: {:?}", program.frames.keys()));
+    let names: Vec<&Name> = frame
+        .sites
+        .iter()
+        .map(|site| site.as_.as_ref().unwrap_or(&site.call))
+        .collect();
+    assert_eq!(names, [&name("x"), &name("y"), &name("z")]);
+    let loops = ir
+        .loops
+        .get(&EntryRef::new(EntryCategory::Action, "s"))
+        .expect("the sequence has loops");
+    assert_eq!(frame.counters, loops.counters);
+    let index = loops
+        .counter(&name("y"), &name("z"))
+        .expect("the counter (y, z)");
+    let guarded: Vec<_> = program.calls[&path("p/a/s/y")]
+        .occurrences
+        .iter()
+        .map(|o| {
+            o.guards
+                .iter()
+                .map(|g| (g.from.clone(), g.max, g.counter, g.rank))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(!guarded.is_empty());
+    for guards in guarded {
+        assert_eq!(
+            guards,
+            [(name("z"), 2, index, loops.counters[index].rank)],
+            "the guarded site carries its counter and rank"
+        );
+    }
+    assert_eq!(
+        FrameView::from_program(&program, &at).unwrap_or_else(|e| panic!("{e}")),
+        FrameView::from_ir(&ir, &at).unwrap_or_else(|e| panic!("{e}"))
+    );
 }
