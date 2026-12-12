@@ -180,14 +180,15 @@ pub(crate) fn check_approval(
 }
 
 /// Checks that no steer is on a glossary PR, recording one [`Reason::SteerOnGlossaryPr`] per
-/// steer: a person who comments or reviews takes the PR out of the glossary workflow. A pending
-/// review is not counted.
+/// steer: a person who comments or reviews takes the PR out of the glossary workflow, and it is
+/// proposed again (`.mintswarm/dogfood/github/README.md`, Session procedure, step 18.3). A
+/// pending review is not counted.
 pub(crate) fn check_no_steer(facts: &SteerFacts<'_>, keeper: &Login, reasons: &mut Reasons) {
     for author in steer_authors(facts, keeper, None) {
         reasons.refuse(
             Reason::SteerOnGlossaryPr,
             format!(
-                "a steer by {} is on the PR: it lands on an approval steer, not as a glossary PR",
+                "a steer by {} is on the PR: it is out of the glossary workflow and is proposed again",
                 who(author)
             ),
         );

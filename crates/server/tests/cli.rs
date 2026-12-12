@@ -873,3 +873,84 @@ fn migrate_new_refuses_a_tree_whose_parent_is_missing() {
     );
     assert!(!parent.exists(), "nothing is created");
 }
+
+#[test]
+fn approvals_commands_prints_render_commands() {
+    use mintswarm_rules::command::PackageKind;
+    for (context, kind) in [
+        ("plan", PackageKind::Plan),
+        ("design", PackageKind::Design),
+        ("decomposition", PackageKind::Decomposition),
+    ] {
+        let output = Command::new(BIN)
+            .args(["approvals", "commands", context])
+            .output()
+            .expect("approvals commands runs");
+        assert!(output.status.success(), "{context}: {:?}", output.status);
+        assert_eq!(
+            String::from_utf8(output.stdout).expect("UTF-8"),
+            mintswarm_rules::render::commands(kind),
+            "{context}"
+        );
+    }
+    for context in ["none", "triage", ""] {
+        let output = Command::new(BIN)
+            .args(["approvals", "commands", context])
+            .output()
+            .expect("approvals commands runs");
+        assert_eq!(code(output.status), Some(USAGE), "{context:?}");
+        assert!(output.stdout.is_empty(), "{context:?}");
+    }
+}
+
+#[test]
+fn approvals_refuses_with_exit_2_before_the_database() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let config = write_config(dir.path(), "127.0.0.1:0");
+    let config = config.to_str().expect("a UTF-8 path");
+    for args in [
+        // No number at all.
+        vec!["approvals", "--config", config, "--repo", "acme/widgets"],
+        // No repository.
+        vec!["approvals", "--config", config, "7"],
+        // `commands` with planning arguments.
+        vec!["approvals", "--repo", "acme/widgets", "commands", "plan"],
+        vec!["approvals", "7", "commands", "plan"],
+        // A zero number.
+        vec![
+            "approvals",
+            "--config",
+            config,
+            "--repo",
+            "acme/widgets",
+            "0",
+        ],
+        vec![
+            "approvals",
+            "--config",
+            config,
+            "--repo",
+            "acme/widgets",
+            "--pr",
+            "0",
+        ],
+        // A repository no project names.
+        vec![
+            "approvals",
+            "--config",
+            config,
+            "--repo",
+            "acme/widgets",
+            "7",
+            "--pr",
+            "8",
+        ],
+    ] {
+        let output = in_dir(dir.path())
+            .args(&args)
+            .output()
+            .expect("approvals runs");
+        assert_eq!(code(output.status), Some(USAGE), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+}

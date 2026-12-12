@@ -5,11 +5,14 @@
 //! project's settings load and whenever a delivery may not have reached the hand-off, and
 //! repeating every [`SWEEP_INTERVAL`]. A plan during a sweep sets the job's `rerun`, so any number
 //! of them give exactly one follow-up. The [`SweepHandler`] lists the trusted issues through a
-//! [`Listing`] in the order [`queries`] gives, plans an `evaluate` job for each with cause
-//! [`Cause::Sweep`] at [`SWEEP_PRIORITY`], below every other plane job, and evaluates nothing
-//! itself.
+//! [`Listing`] in the order [`queries`] gives, plans an `evaluate` job for each with
+//! [`Entry::swept`], the state-sync cause [`Cause::Sweep`](super::rule::Cause::Sweep) and the
+//! approvals cause, so a command posted while the plane was down is judged, at
+//! [`SWEEP_PRIORITY`], below every other plane job. It then lists the open pull requests and
+//! plans each one whose head branch names an issue ([`linked_issue`]) with the PR cause
+//! ([`Entry::pull`]), so the keeper evaluates it. It evaluates nothing itself.
 //!
-//! When the checkpoint read and every listing answered, no `evaluate` job it planned was
+//! When the checkpoint read and every listing, the pull request listing included, answered, no `evaluate` job it planned was
 //! cancelled, and a listing gave a `Date`, it inserts one `sweep_commit` job carrying the first
 //! listing's `Date`, blocked by a `pipeline` edge on each `evaluate` job it planned, with live-only
 //! ends, so one already finished blocks nothing. The [`SweepCommitHandler`] runs it once every
@@ -29,9 +32,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mintswarm_config::{Trust, TrustMatch};
-use mintswarm_domain::ids::{JobId, ProjectId};
+use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId};
 use mintswarm_domain::tracker::Login;
-use mintswarm_github::{IssueList, IssueQuery, IssueState};
+use mintswarm_github::{IssueList, IssueQuery, IssueState, PullSummary};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     AttemptFailure, Carry, Coalesced, EdgeEnd, Job, JobQueue, JobScope, NewEdge, NewJob,
@@ -42,9 +45,9 @@ use serde_json::{Map, Value, json};
 
 use super::Served;
 use super::queue::{Entry, PENDING_RETRY, SWEEP_PRIORITY, plan_evaluate};
-use super::rule::Cause;
 use super::store::CheckpointStore;
 use crate::executor::{Done, HandlerFuture, PlaneJobHandler};
+use crate::keeper::checks::linked_issue;
 use crate::queue::{PgJobQueue, PgJobQueueError};
 
 /// How long after a sweep its project is swept again.
@@ -100,7 +103,7 @@ pub fn last_commit(payload: &Value) -> Option<JobId> {
         .map(|id| JobId(id.to_owned()))
 }
 
-/// Lists a repository's issues.
+/// Lists a repository's issues and open pull requests.
 pub trait Listing: Send + Sync {
     /// Why a listing failed.
     type Error: std::error::Error + Send + Sync + 'static;
@@ -110,6 +113,11 @@ pub trait Listing: Send + Sync {
         &self,
         query: &IssueQuery,
     ) -> impl Future<Output = Result<IssueList, Self::Error>> + Send;
+
+    /// The open pull requests, most recently updated first, from at most
+    /// [`MAX_PAGES`](mintswarm_github::MAX_PAGES) pages.
+    fn list_open_pulls(&self)
+    -> impl Future<Output = Result<Vec<PullSummary>, Self::Error>> + Send;
 }
 
 /// The listings of one sweep under `trust`, in order, with the checkpoint `since`.
@@ -202,7 +210,9 @@ impl<L, C> SweepHandler<L, C> {
 
 /// What one sweep's listings gave.
 struct Listed {
-    issues: Vec<mintswarm_domain::ids::IssueNumber>,
+    issues: Vec<IssueNumber>,
+    /// The open pull requests whose head branch names an issue.
+    pulls: Vec<IssueNumber>,
     date: Option<String>,
     clean: bool,
 }
@@ -241,8 +251,24 @@ async fn list<L: Listing, C: CheckpointStore>(sweep: &SweepProject<L, C>) -> Lis
             }
         }
     }
+    let mut pulls = Vec::new();
+    match sweep.listing.list_open_pulls().await {
+        Ok(listed) => {
+            for pull in listed {
+                if linked_issue(&pull.head).is_some() && seen.insert(pull.number.0) {
+                    pulls.push(IssueNumber(pull.number.0));
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!(target: "state_sync", repository, %error,
+                "the sweep's pull request listing failed, so the checkpoint is not moved");
+            clean = false;
+        }
+    }
     Listed {
         issues,
+        pulls,
         date,
         clean,
     }
@@ -276,10 +302,16 @@ where
             let failed = |_| AttemptFailure::failed();
             let listed = list(&sweep).await;
             let mut clean = listed.clean;
-            let mut planned = Vec::with_capacity(listed.issues.len());
-            let entry = Entry::of(Cause::Sweep);
-            for issue in listed.issues {
-                match plan_evaluate(&queue, &project, issue, &entry, SWEEP_PRIORITY)
+            let mut planned = Vec::with_capacity(listed.issues.len() + listed.pulls.len());
+            let swept = Entry::swept();
+            let pull = Entry::pull();
+            let numbers = listed
+                .issues
+                .into_iter()
+                .map(|issue| (issue, &swept))
+                .chain(listed.pulls.into_iter().map(|pr| (pr, &pull)));
+            for (number, entry) in numbers {
+                match plan_evaluate(&queue, &project, number, entry, SWEEP_PRIORITY)
                     .await
                     .map_err(failed)?
                 {

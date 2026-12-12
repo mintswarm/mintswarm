@@ -39,7 +39,7 @@ on gh's stderr, as assign-approvers.py's gh() detects it) ends the chain
 normally. A revisited issue, or more than 10 ancestors, exits 1. Comment
 pages stop at the first page with fewer than 100 items; more than 30 pages
 exit 1. A 404 on a permission read is saved as `null`: no permission, as
-watch-plan-approvals.py treats it. Every other response is saved byte for
+the plane's approval judge treats it. Every other response is saved byte for
 byte, as parent-of-<n>.json, issue-<a>.json, edited-<a>.json,
 comments-<a>.<K>.json and permission-<login>.json (login in lower case),
 with request.json holding `issue`, `ancestors` (the chain, nearest first)
@@ -63,7 +63,7 @@ owner of the next ancestor up, and none when the chain ends without a
 person. The owner is trusted when the login matches an entry of
 `tracker.ingest.trusted.authors` case-insensitively, or when the saved
 permission is `admin` or `write`, or its role_name is `admin`, `maintain` or
-`write`, as watch-plan-approvals.py's can_write() judges it. A 404 (`null`)
+`write`, as the plane's approval judge judges it. A 404 (`null`)
 means no permission.
 
 A decision on an ancestor is one of:

@@ -1,7 +1,8 @@
 //! One approvals evaluation of one issue from fresh reads: read, open the wait, judge, carry
 //! out and log.
 //!
-//! 1. Read the issue with all its comments.
+//! 1. Read the issue with all its comments, and leave out those created before
+//!    `approvals.since` ([`Settings::counts`]) by anyone but the plane's own logins.
 //! 2. Read the `msw-state` value; an unset field is `none`, and the labels pair `awaiting
 //!    approval` and `plan approved` is `plan approved`. A read error or a value state-sync would
 //!    not evaluate stops the evaluation as failed, with no judgement.
@@ -47,8 +48,8 @@
 use mintswarm_config::{AWAITING_APPROVAL, BLOCKED, PLAN_APPROVED};
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{
-    ArtifactReads, AssignmentReason, Assignments, Collaborators, CommentEdits, Comments, Fields,
-    Issue, Issues, Login, Reactions, RepoRole, Statuses,
+    ArtifactReads, AssignmentReason, Assignments, Collaborators, Comment, CommentEdits, Comments,
+    Fields, Issue, Issues, Login, Reactions, RepoRole, Statuses,
 };
 use mintswarm_rules::command::PackageKind;
 use mintswarm_rules::render::decision::Ruling;
@@ -320,7 +321,13 @@ where
     line["state"] = first.as_str().into();
 
     let self_logins = settings.self_logins();
-    let comments = &read.comments;
+    let counted: Vec<Comment> = read
+        .comments
+        .iter()
+        .filter(|comment| settings.counts(comment))
+        .cloned()
+        .collect();
+    let comments = &counted;
     let package = latest_package(comments, &self_logins);
     if let Some(package) = &package {
         line["context"] = package.kind.noun().into();

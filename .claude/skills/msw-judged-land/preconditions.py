@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""The fail-closed checks the judged and approval session skills run before they act.
+"""The fail-closed checks the judged session skills run before they act.
 
     preconditions.py plan --record F --plan F --analysis F --base SHA --qa F --keeper LOGIN --bee LOGIN --cutover TIME --protected F
-    preconditions.py approval --issue N --hand-set --sha SHA --watch F --watch-exit N
-    preconditions.py approval --kind plan|design|decomposition --comment-json F --package-json F --owner LOGIN --permission P
     preconditions.py decomposition --decomposition F --assessment F --floor-exit N
     preconditions.py identities
 
-The msw-judged-land skill owns this file; msw-judged-plan, msw-judged-decomposition and
-msw-record-approval call it from here, so the policy has one copy. Landing is not checked here:
+The msw-judged-land skill owns this file; msw-judged-plan and msw-judged-decomposition call it
+from here, so the policy has one copy, and msw-record-approval and msw-land read the keeper's
+login from its `identities`. Landing is not checked here:
 msw-judged-land runs `mintswarm-server tool land --judged`, which reads its policy from the
 base config.
 
@@ -30,12 +29,7 @@ paths run or trust, and every change to them goes to the maintainer. No waiver c
 mode, and refuses `related-stop`.
 
 `plan` checks the plan approval
-decision record against the plan, the job base, the plan's related list and the issue's comments. `approval` checks a
-tracker approval: for a plan set by hand, the `hand-set` line `watch-plan-approvals.py` printed,
-with its exit 0 or 3 (lines printed, a fact not recorded) and any other exit refused;
-for a plan, a design or a decomposition approved by comment, the cited comment against the issue
-owner and the latest package, with `approve` (or, for a plan, `/approve-plan`) as its first line;
-it prints the approver's login, the package URL and, for `--kind`, the package digest. `decomposition` checks
+decision record against the plan, the job base, the plan's related list and the issue's comments. `decomposition` checks
 the decomposition's related list, the decomposition assessment's envelope, the `envelope` of its frontmatter read through
 `tool frontmatter show` (an absent or null `hard_triggers` read as empty), and the decomposition
 floor's exit. A related list is read from the document's frontmatter through `tool frontmatter
@@ -55,7 +49,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 ASSIGN_APPROVERS = ROOT / ".mintswarm/dogfood/github/assign-approvers.py"
-WATCH_PLAN_APPROVALS = ROOT / ".mintswarm/dogfood/github/watch-plan-approvals.py"
 ANCESTOR_DECISIONS = ROOT / ".mintswarm/dogfood/github/ancestor-decisions.py"
 PLAN_FLOOR = ROOT / ".mintswarm/dogfood/plan-approval/floor.py"
 
@@ -75,15 +68,6 @@ CODES = (
     "unanswered-question",
     # related list
     "related-stop",
-    # approvals
-    "watcher-failed",
-    "no-approval-line",
-    "approver-not-owner",
-    "approver-bot",
-    "approver-no-write",
-    "comment-edited",
-    "comment-before-package",
-    "not-approve",
     # input
     "unreadable-input",
     "usage",
@@ -347,52 +331,6 @@ def plan(args: dict) -> str:
     return ""
 
 
-def approval(args: dict) -> str:
-    if "--kind" in args:
-        return approval_comment(args)
-    # 3 is the watcher's "lines printed, a fact not recorded": its lines stand, and the caller
-    # reports the unrecorded fact.
-    if args["--watch-exit"] not in ("0", "3"):
-        refuse("watcher-failed", f"watch-plan-approvals.py exited {args['--watch-exit']}")
-    issue, sha = args["--issue"], args["--sha"]
-    pattern = re.compile(rf"^hand-set #{re.escape(issue)} by (\S+) package (\S+) sha256 ([0-9a-f]{{64}})$")
-    for line in Path(args["--watch"]).read_text(encoding="utf-8").splitlines():
-        match = pattern.match(line.strip())
-        if match:
-            login, package, digest = match.groups()
-            if digest != sha:
-                refuse("digest-mismatch", f"the approval names the package digest {digest}, not {sha}")
-            return f"{login}\n{package}\n"
-    refuse("no-approval-line", f"watch-plan-approvals.py printed no matching approval for #{issue}")
-
-
-def approval_comment(args: dict) -> str:
-    if args["--kind"] not in ("plan", "design", "decomposition"):
-        raise Usage()
-    comment, package = strict_json(args["--comment-json"]), strict_json(args["--package-json"])
-    user = comment.get("user") or {}
-    login = str(user.get("login") or "")
-    if not login or login.lower().endswith("[bot]") or user.get("type") == "Bot":
-        refuse("approver-bot", f"the comment is by a bot, {login!r}")
-    if login.lower() != args["--owner"].lower():
-        refuse("approver-not-owner", f"the comment is by {login}, not the issue owner {args['--owner']}")
-    if args["--permission"] not in ("write", "maintain", "admin"):
-        refuse("approver-no-write", f"{login} has {args['--permission']} permission, not write or higher")
-    if comment.get("updated_at") != comment.get("created_at"):
-        refuse("comment-edited", "the comment was edited after it was posted")
-    if not str(comment.get("created_at") or "") > str(package.get("created_at") or ""):
-        refuse("comment-before-package", "the comment predates the latest package")
-    first = str(comment.get("body") or "").replace("\r\n", "\n").split("\n", 1)[0].strip()
-    accepted = ("approve", "/approve-plan") if args["--kind"] == "plan" else ("approve",)
-    if first.lower() not in accepted:
-        refuse("not-approve", f"the comment's first line is {first[:40]!r}, not approve")
-    kind = args["--kind"].capitalize()
-    digest = re.search(rf"^{kind} sha256: ([0-9a-f]{{64}})$", str(package.get("body") or ""), re.M)
-    if not digest:
-        raise ValueError("the package names no digest")
-    return f"{login}\n{package['html_url']}\n{digest.group(1)}\n"
-
-
 def decomposition(args: dict) -> str:
     path = args["--assessment"]
     try:
@@ -421,8 +359,8 @@ def load(name: str, path: Path):
 
 def identities(args: dict) -> str:
     bee = load("msw_assign_approvers", ASSIGN_APPROVERS).bee_login()
-    keeper = load("msw_watch_plan_approvals", WATCH_PLAN_APPROVALS).keeper_login()
-    cutover = load("msw_ancestor_decisions", ANCESTOR_DECISIONS).BEE_CUTOVER
+    decisions = load("msw_ancestor_decisions", ANCESTOR_DECISIONS)
+    keeper, cutover = decisions.keeper_login(), decisions.BEE_CUTOVER
     return f"{bee}\n{keeper}\n{cutover}\n"
 
 
@@ -439,14 +377,10 @@ FORMS = {
             (),
         ),
     ],
-    "approval": [
-        (("--issue", "--sha", "--watch", "--watch-exit"), (), ("--hand-set",)),
-        (("--kind", "--comment-json", "--package-json", "--owner", "--permission"), (), ()),
-    ],
     "decomposition": [(("--decomposition", "--assessment", "--floor-exit"), (), ())],
     "identities": [((), (), ())],
 }
-RUN = {"plan": plan, "approval": approval, "decomposition": decomposition, "identities": identities}
+RUN = {"plan": plan, "decomposition": decomposition, "identities": identities}
 
 
 def parse(argv: list) -> tuple:

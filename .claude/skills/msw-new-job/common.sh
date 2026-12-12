@@ -416,7 +416,7 @@ msw_release() {
 # subcommand prints `closes: #ISSUE`, the item root; each failure sets MSW_FACT_FAILED. Returns
 # the subcommand's exit code.
 msw_land() {
-    local pr="$1" sha="$2" issue="$3" slug="$4" record="${5:-}" job kind line number out status=0 merged_at nanos fact
+    local pr="$1" sha="$2" issue="$3" slug="$4" record="${5:-}" job kind line number out status=0 closes
     local -a artefacts=()
     [ -z "$record" ] || artefacts+=(--judged "$record")
     job="$(msw_job_dir "$issue" "$slug")"
@@ -437,7 +437,19 @@ msw_land() {
         rm -f "$out"
         return "$status"
     fi
-    merged_at="$(sed -n 's/^merged_at: //p' "$out")"
+    closes=0
+    if grep -qxF "closes: #$issue" "$out"; then
+        closes=1
+    fi
+    msw_merged_facts "$pr" "$issue" "$(sed -n 's/^merged_at: //p' "$out")" "$closes"
+    rm -f "$out"
+    return 0
+}
+
+# msw_merged_facts PR ISSUE MERGED_AT CLOSES: the facts of a merged job PR: pr_merged at MERGED_AT
+# and, when CLOSES is 1 (the PR closes ISSUE), the item root. Each failure sets MSW_FACT_FAILED.
+msw_merged_facts() {
+    local pr="$1" issue="$2" merged_at="$3" closes="$4" nanos fact
     if nanos="$(python3 -I -c 'import datetime, sys
 moment = datetime.datetime.strptime(sys.argv[1], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
 print(int(moment.timestamp()) * 1_000_000_000)' "$merged_at" 2>/dev/null)"; then
@@ -447,11 +459,9 @@ print(int(moment.timestamp()) * 1_000_000_000)' "$merged_at" 2>/dev/null)"; then
         printf 'fact not recorded: append pr_merged: #%s has no merged_at\n' "$pr" >&2
         MSW_FACT_FAILED=1
     fi
-    if grep -qxF "closes: #$issue" "$out"; then
+    if [ "$closes" = 1 ]; then
         msw_fact root --issue "$issue" --outcome merged --landed-by "$pr" --end "$merged_at" --require-kind implementation
     fi
-    rm -f "$out"
-    return 0
 }
 
 # msw_fact SUBCOMMAND ARGS...: records a fact with `mintswarm-runner tool fact`, then

@@ -3,7 +3,8 @@
 #   (plan-approval/README.md, "Outcomes" and "The approval package"): the assessment, the plan
 #   artefact and the plan's assessment artefact, published through the publish helper, the decision,
 #   the shadow record, the TL;DR, the approval package with NOTE_FILE's lines and the plan's related
-#   list rendered by `tool frontmatter render --key related`, the owner's assignment, the pipeline
+#   list rendered by `tool frontmatter render --key related`, ending with the Commands section
+#   `mintswarm-server approvals commands plan` prints, the owner's assignment, the pipeline
 #   state and `awaiting approval`.
 #   --widened publishes the edited plan as the next plan round and refreshes the held copy landing
 #   reads.
@@ -52,7 +53,8 @@ trap 'rm -rf "$tmp"' EXIT
     cat "$note"
     printf -- '- **Floor:** %s.\n- **Confidence: %s** ([Plan assessment](%s)): %s\n' "$hits" "$confidence" "$ASSESSMENT_URL" "$why"
     printf -- '- **Mode `%s`:** decision **%s** ([decision](%s), [shadow record](%s)).\n' "$mode" "$decision" "$DECISION_URL" "$SHADOW_URL"
-    printf '\n%s\n' "$related"
+    printf '\n%s\n\n' "$related"
+    msw_server approvals commands plan
 } >"$tmp/package.md"
 read -r package_url package_at < <(msw_comment_at "$issue" "$tmp/package.md")
 echo "package $package_url"

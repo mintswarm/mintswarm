@@ -11,8 +11,11 @@
 //!   entries in the tables, says so with a `loaded` line, and plans its start sweep. A project
 //!   whose settings hold no `tracker.state`, or whose builder fails, gets one `off` line and a
 //!   reconcile-only hand-off ([`StateSync::reconcile_only`]): its deliveries plan `reconcile`
-//!   jobs, with no evaluator and no sweep. Approvals stay off: neither the hand-off nor the
-//!   evaluators switch them on. [`keeper_tracker`] builds the
+//!   jobs, with no evaluator and no sweep. Approvals and the keeper are on: the hand-off reduces
+//!   deliveries for them ([`StateSync::with_approvals`]), the evaluators judge approval commands
+//!   ([`Evaluator::with_approvals`]) and evaluate each factory pull request against the
+//!   project's work branch ([`Evaluator::with_keeper`]), and neither judges nor answers a
+//!   comment created before `approvals.since`. [`keeper_tracker`] builds the
 //!   tracker as the keeper: each decision write state-sync makes, the value, its status and the
 //!   blocker note, mints a decision-write token, `issues` and `pull_requests` write and
 //!   `metadata` read, for the project's repository only.
@@ -26,8 +29,11 @@
 //!   channel and the marks hold at a stop is dropped: the next start's sweep lists every issue
 //!   updated since the last checkpoint.
 //! - [`plan_issues`] plans each issue's pair, its `reconcile` and the `evaluate` it blocks, with
-//!   the sweep cause at [`TRIGGERED_PRIORITY`], for a running `serve` that has loaded the project
-//!   to run them, and [`run_one_shot`] is the `state-sync` subcommand around it.
+//!   the caller's entry at [`TRIGGERED_PRIORITY`], and [`plan_pulls`] each pull request's
+//!   `evaluate` alone with the PR cause, for a running `serve` that has loaded the project to
+//!   run them. [`run_one_shot`] is the `state-sync` subcommand around the first, with the sweep
+//!   cause, and [`run_approvals`] the `approvals` subcommand around both, with the sweep's
+//!   entry ([`Entry::swept`]) for an issue.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
@@ -36,10 +42,12 @@ use std::time::Duration;
 
 use mintswarm_core::blob::{BlobStore, PgBlobs};
 use mintswarm_core::executor::{Handlers, PlaneJobHandler};
+use mintswarm_core::keeper::land::MergeTokens;
+use mintswarm_core::keeper::merge::MergeTracker;
 use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::state_sync::queue::{
     Entry, EvaluateHandler, Evaluator, Pair, Sink, StateSync, TRIGGERED_PRIORITY, evaluate_key,
-    plan_pair,
+    plan_evaluate, plan_pair,
 };
 use mintswarm_core::state_sync::rule::Cause;
 use mintswarm_core::state_sync::store::{CheckpointStore, PgCheckpoints};
@@ -58,11 +66,13 @@ use mintswarm_domain::tracker::{
     ArtifactReads, Assignments, Collaborators, CommentEdits, Comments, Fields, Issues, Links,
     Login, Reactions, Statuses, TrackerBase,
 };
+use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
     ClientError, Clock, CommentClient, ContentLimiter, FieldClient, GitHubReads, IssueWrites,
     MergeClient, PullWrites, RetryPolicy, ReviewWrites, StatusClient, TokenClient,
 };
 use mintswarm_proto::job::kind::Kind;
+use mintswarm_proto::job::queue::Coalesced;
 use mintswarm_proto::job::v1::JobKind;
 use tokio::sync::{Notify, mpsc};
 
@@ -341,6 +351,15 @@ impl ProjectBuilder for GitHubBuilder {
     }
 }
 
+/// The repository a project tracks and the branch its factory pull requests merge into.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tracked {
+    /// The repository whose issues the project tracks, `owner/name`.
+    pub repository: String,
+    /// The work branch of the project's code repository.
+    pub work_branch: BranchName,
+}
+
 /// What [`load_projects`] needs beside the loaded-project channel.
 pub struct LoadSetup<P: ProjectBuilder> {
     /// Builds each project's tracker and stores.
@@ -349,8 +368,11 @@ pub struct LoadSetup<P: ProjectBuilder> {
     pub queue: PgJobQueue,
     /// Each project's loaded admission settings, which hold `tracker.state` and the rest.
     pub admission: ProjectAdmission,
-    /// The repository whose issues each project tracks, `owner/name`.
-    pub repositories: HashMap<ProjectId, String>,
+    /// The repository each project tracks and its work branch.
+    pub repositories: HashMap<ProjectId, Tracked>,
+    /// `approvals.since` of the plane's settings: no comment created before it counts, unless
+    /// one of the plane's own logins wrote it; `None` counts every comment.
+    pub commands_since: Option<String>,
     /// The tables to fill.
     pub tables: Tables<P::Tracker, P::Blobs, P::Store>,
     /// The relay, marked for a project whose start sweep cannot be planned.
@@ -362,7 +384,8 @@ pub struct LoadSetup<P: ProjectBuilder> {
 /// Builds the state-sync of each project whose id `loaded` gives, until the channel closes.
 ///
 /// For each it reads the project's loaded settings, builds its tracker and stores with the
-/// builder, sets its evaluators (approvals off), sweep, commit entry and hand-off in the tables,
+/// builder, sets its evaluators (approvals and the keeper on), sweep, commit entry and hand-off
+/// (approvals on) in the tables,
 /// reports a `loaded` [`Report::StateSync`] line and plans its start sweep with [`plan_sweep`],
 /// marking the project on the relay when that fails, with a `sweep_failed` line. A project with
 /// no `tracker.state`, or whose builder fails, gets one `off` line and a reconcile-only hand-off
@@ -386,6 +409,8 @@ pub async fn load_projects<P>(
         + CommentEdits
         + ArtifactReads
         + Listing
+        + MergeTracker
+        + MergeTokens<P::Tracker>
         + Send
         + Sync
         + 'static,
@@ -401,7 +426,11 @@ pub async fn load_projects<P>(
                 error: Some(error),
             });
         };
-        let Some(repository) = setup.repositories.get(&project) else {
+        let Some(Tracked {
+            repository,
+            work_branch,
+        }) = setup.repositories.get(&project)
+        else {
             off("the project tracks no GitHub repository".to_owned());
             continue;
         };
@@ -437,8 +466,11 @@ pub async fn load_projects<P>(
                 trust: settings.trust.clone(),
                 state: state.clone(),
                 actions: settings.actions.clone(),
+                commands_since: setup.commands_since.clone(),
             },
         )
+        .with_approvals()
+        .with_keeper(work_branch.clone())
         .with_sink(Arc::clone(&setup.sink));
         let tables = &setup.tables;
         tables.evaluators.set(&project, evaluator);
@@ -462,7 +494,8 @@ pub async fn load_projects<P>(
                 repository.clone(),
                 &state.source,
                 built.keeper,
-            ),
+            )
+            .with_approvals(),
         );
         report(&Report::StateSync {
             project: project.0.clone(),
@@ -632,44 +665,118 @@ impl RelayDrain {
 }
 
 /// Plans the pair of each of `issues` of `project`, whose issues are in `repository`
-/// (`owner/name`): its `reconcile` and the `evaluate` it blocks, with the sweep cause at
+/// (`owner/name`): its `reconcile` and the `evaluate` it blocks, with `entry` at
 /// [`TRIGGERED_PRIORITY`] ([`plan_pair`]): one evaluation each, after the number's DAG row is
-/// current, with no settle repeat and no blocker report, ahead of any sweep backlog. A running
-/// `serve` that has loaded the project runs them. Stops at the first queue error.
+/// current, with no settle repeat and no blocker report for an entry with the sweep cause,
+/// ahead of any sweep backlog. A running `serve` that has loaded the project runs them. Stops at
+/// the first queue error.
 pub async fn plan_issues(
     queue: &PgJobQueue,
     project: &ProjectId,
     repository: &str,
     issues: &[IssueNumber],
+    entry: &Entry,
 ) -> Result<Vec<(ItemKey, Pair)>, PgJobQueueError> {
-    let entry = Entry::of(Cause::Sweep);
     let mut planned = Vec::with_capacity(issues.len());
     for issue in issues {
         let key = ItemKey::new(project.clone(), repository, issue.clone());
-        let pair = plan_pair(queue, &key, Some(&entry), TRIGGERED_PRIORITY).await?;
+        let pair = plan_pair(queue, &key, Some(entry), TRIGGERED_PRIORITY).await?;
         planned.push((key, pair));
     }
     Ok(planned)
 }
 
-/// The `state-sync` subcommand's exit code for a refusal before the database: a bad argument,
-/// unusable settings, a repository no project names, or a project that tracks no GitHub
-/// repository.
+/// Plans the `evaluate` job of each of `pulls` of `project` alone, with the PR cause
+/// ([`Entry::pull`]) at [`TRIGGERED_PRIORITY`] ([`plan_evaluate`]), as a delivery on a pull
+/// request plans it, so the keeper evaluates it. A running `serve` that has loaded the project
+/// runs them. Stops at the first queue error.
+pub async fn plan_pulls(
+    queue: &PgJobQueue,
+    project: &ProjectId,
+    pulls: &[IssueNumber],
+) -> Result<Vec<(IssueNumber, Coalesced)>, PgJobQueueError> {
+    let entry = Entry::pull();
+    let mut planned = Vec::with_capacity(pulls.len());
+    for pull in pulls {
+        let job = plan_evaluate(queue, project, pull.clone(), &entry, TRIGGERED_PRIORITY).await?;
+        planned.push((pull.clone(), job));
+    }
+    Ok(planned)
+}
+
+/// The `state-sync` and `approvals` subcommands' exit code for a refusal before the database: a
+/// bad argument, unusable settings, a repository no project names, or a project that tracks no
+/// GitHub repository.
 pub const REFUSED: u8 = 2;
 
-/// The `state-sync` subcommand's exit code for a database failure.
+/// The `state-sync` and `approvals` subcommands' exit code for a database failure.
 pub const FAILED: u8 = 1;
 
-/// How often [`run_one_shot`] reads whether the queue's schema is ready.
+/// How often [`run_one_shot`] and [`run_approvals`] read whether the queue's schema is ready.
 const OPEN_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The project of `config` that names `repo`, the repository whose issues it tracks, and its
+/// database, with every refusal a one-shot subcommand makes before the database: a zero number
+/// among `numbers`, a repository no project names, a project that tracks no GitHub repository,
+/// and unusable database settings.
+fn one_shot_target(
+    config: &mintswarm_config::PlaneConfig,
+    repo: &str,
+    numbers: &[u64],
+) -> Result<(ProjectId, String, mintswarm_core::plane::Config), String> {
+    if numbers.contains(&0) {
+        return Err("a number must be at least 1".to_owned());
+    }
+    let routes = mintswarm_core::projects::ProjectRoutes::new(&config.projects)
+        .map_err(|error| error.to_string())?;
+    let project = match routes.route(mintswarm_domain::hosting::Host::Github, repo) {
+        mintswarm_core::projects::Route::Project(project) => project.clone(),
+        _ => return Err(format!("no project names the repository {repo:?}")),
+    };
+    let repository = config
+        .projects
+        .iter()
+        .find(|record| record.id() == &project)
+        .and_then(crate::serve::tracked_repository)
+        .ok_or_else(|| "the project tracks no GitHub repository".to_owned())?;
+    let database =
+        mintswarm_core::plane::database_config(&config.database).map_err(|e| e.to_string())?;
+    Ok((project, repository, database))
+}
+
+/// The lines of the pairs `planned` of `project`: `planned reconcile:<project>:<repository>#<n>
+/// <job id>`, then `planned evaluate:<project>:<n> <job id>`, per issue.
+fn pair_lines(project: &ProjectId, planned: Vec<(ItemKey, Pair)>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (key, pair) in planned {
+        lines.push(format!(
+            "planned {} {}",
+            reconcile_key(&key),
+            pair.reconcile.job().0
+        ));
+        if let Some(evaluate) = &pair.evaluate {
+            lines.push(format!(
+                "planned {} {}",
+                evaluate_key(project, key.issue()),
+                evaluate.job().0
+            ));
+        }
+    }
+    lines
+}
+
+/// Writes `lines` to `stdout`, one per line; whether all were written.
+fn write_lines(stdout: &mut impl Write, lines: &[String]) -> bool {
+    lines.iter().all(|line| writeln!(stdout, "{line}").is_ok())
+}
 
 /// Runs `state-sync` for `issues` of the repository `repo` (`owner/name`) on the plane of
 /// `config`: finds the project that names `repo` and the repository whose issues it tracks, opens
-/// the job queue on its database and plans each issue's pair with [`plan_issues`], writing
-/// `planned reconcile:<project>:<repository>#<n> <job id>`, then `planned evaluate:<project>:<n>
-/// <job id>`, per issue to `stdout`. Gives 0 when done, [`REFUSED`] for a refusal before the
-/// database and [`FAILED`] for a database failure, each with one
-/// `mintswarm-server state-sync: ` line on `stderr`.
+/// the job queue on its database and plans each issue's pair with [`plan_issues`] and the sweep
+/// cause, writing `planned reconcile:<project>:<repository>#<n> <job id>`, then
+/// `planned evaluate:<project>:<n> <job id>`, per issue to `stdout`. Gives 0 when done,
+/// [`REFUSED`] for a refusal before the database and [`FAILED`] for a database failure, each
+/// with one `mintswarm-server state-sync: ` line on `stderr`.
 pub async fn run_one_shot(
     config: &mintswarm_config::PlaneConfig,
     repo: &str,
@@ -682,64 +789,77 @@ pub async fn run_one_shot(
         let _ = writeln!(stderr, "mintswarm-server state-sync: {error}");
         code
     };
-    if issues.contains(&0) {
-        return fail(REFUSED, "an issue number must be at least 1");
-    }
-    let routes = match mintswarm_core::projects::ProjectRoutes::new(&config.projects) {
-        Ok(routes) => routes,
-        Err(error) => return fail(REFUSED, &error.to_string()),
-    };
-    let project = match routes.route(mintswarm_domain::hosting::Host::Github, repo) {
-        mintswarm_core::projects::Route::Project(project) => project.clone(),
-        _ => {
-            return fail(
-                REFUSED,
-                &format!("no project names the repository {repo:?}"),
-            );
-        }
-    };
-    let Some(repository) = config
-        .projects
-        .iter()
-        .find(|record| record.id() == &project)
-        .and_then(crate::serve::tracked_repository)
-    else {
-        return fail(REFUSED, "the project tracks no GitHub repository");
-    };
-    let database = match mintswarm_core::plane::database_config(&config.database) {
-        Ok(database) => database,
-        Err(error) => return fail(REFUSED, &error.to_string()),
+    let (project, repository, database) = match one_shot_target(config, repo, issues) {
+        Ok(target) => target,
+        Err(error) => return fail(REFUSED, &error),
     };
     let queue = match open_queue(&database).await {
         Ok(queue) => queue,
         Err(error) => return fail(FAILED, &error),
     };
     let issues: Vec<IssueNumber> = issues.iter().copied().map(IssueNumber).collect();
-    match plan_issues(&queue, &project, &repository, &issues).await {
+    let entry = Entry::of(Cause::Sweep);
+    match plan_issues(&queue, &project, &repository, &issues, &entry).await {
         Ok(planned) => {
-            for (key, pair) in planned {
-                let mut lines = vec![format!(
-                    "planned {} {}",
-                    reconcile_key(&key),
-                    pair.reconcile.job().0
-                )];
-                if let Some(evaluate) = &pair.evaluate {
-                    lines.push(format!(
-                        "planned {} {}",
-                        evaluate_key(&project, key.issue()),
-                        evaluate.job().0
-                    ));
-                }
-                for line in lines {
-                    if writeln!(stdout, "{line}").is_err() {
-                        return fail(FAILED, "stdout cannot be written");
-                    }
-                }
+            if !write_lines(stdout, &pair_lines(&project, planned)) {
+                return fail(FAILED, "stdout cannot be written");
             }
             0
         }
         Err(error) => fail(FAILED, &crate::serve::chain(&error)),
     }
+}
+
+/// Runs `approvals` for `issues` and the pull requests `pulls` of the repository `repo`
+/// (`owner/name`) on the plane of `config`, as [`run_one_shot`] does: each issue's pair with
+/// the sweep's entry ([`Entry::swept`]), state-sync's sweep cause and the approvals cause, through
+/// [`plan_issues`], writing its two lines, then each pull request's `evaluate` alone with the PR
+/// cause through [`plan_pulls`], writing `planned evaluate:<project>:<n> <job id>`. Gives 0 when
+/// done, [`REFUSED`] for a refusal before the database and [`FAILED`] for a database failure,
+/// each with one `mintswarm-server approvals: ` line on `stderr`.
+pub async fn run_approvals(
+    config: &mintswarm_config::PlaneConfig,
+    repo: &str,
+    issues: &[u64],
+    pulls: &[u64],
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> u8 {
+    let mut fail = |code: u8, error: &str| {
+        // Nothing more can be done when stderr fails too; the exit code still says it.
+        let _ = writeln!(stderr, "mintswarm-server approvals: {error}");
+        code
+    };
+    let numbers: Vec<u64> = issues.iter().chain(pulls).copied().collect();
+    let (project, repository, database) = match one_shot_target(config, repo, &numbers) {
+        Ok(target) => target,
+        Err(error) => return fail(REFUSED, &error),
+    };
+    let queue = match open_queue(&database).await {
+        Ok(queue) => queue,
+        Err(error) => return fail(FAILED, &error),
+    };
+    let issues: Vec<IssueNumber> = issues.iter().copied().map(IssueNumber).collect();
+    let pulls: Vec<IssueNumber> = pulls.iter().copied().map(IssueNumber).collect();
+    let mut lines = match plan_issues(&queue, &project, &repository, &issues, &Entry::swept()).await
+    {
+        Ok(planned) => pair_lines(&project, planned),
+        Err(error) => return fail(FAILED, &crate::serve::chain(&error)),
+    };
+    match plan_pulls(&queue, &project, &pulls).await {
+        Ok(planned) => lines.extend(planned.into_iter().map(|(pull, job)| {
+            format!("planned {} {}", evaluate_key(&project, &pull), job.job().0)
+        })),
+        Err(error) => {
+            // The issues planned before the failure still run; say what was planned.
+            let _ = write_lines(stdout, &lines);
+            return fail(FAILED, &crate::serve::chain(&error));
+        }
+    }
+    if !write_lines(stdout, &lines) {
+        return fail(FAILED, "stdout cannot be written");
+    }
+    0
 }
 
 /// The job queue on `database`, once its schema is ready, or the first reason it is not.

@@ -1,6 +1,6 @@
 # mintswarm-server
 
-The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log, serves that log to watch clients and keeps each issue's `msw-state` in step from them; `state-sync` applies the `msw-state` rule once to the issues it is given, through a running `serve`; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; `tool` runs the plane's jobs and built-ins for one subject, `tool file-tickets` filing an approved decomposition's children as the keeper and `tool land` landing a pull request as the keeper through the keeper's land operation; `cla rows`, `cla record` and `cla mark-evidence` move the plane's CLA records between its database and the files `tool cla check` reads and prints; `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents; and `project setup memories` creates the memory store branch as the bee and protects it with two rulesets made as the envoy's signed-in user.
+The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log, serves that log to watch clients and keeps each issue's `msw-state` in step from them, judges the approvals given on the tracker and merges the factory pull requests a person approved; `state-sync` applies the `msw-state` rule once to the issues it is given, through a running `serve`; `approvals` judges the approvals of the issues and the pull requests it is given once, through a running `serve`, and `approvals commands` prints a package's Commands section; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; `tool` runs the plane's jobs and built-ins for one subject, `tool file-tickets` filing an approved decomposition's children as the keeper and `tool land` landing a pull request as the keeper through the keeper's land operation; `cla rows`, `cla record` and `cla mark-evidence` move the plane's CLA records between its database and the files `tool cla check` reads and prints; `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents; and `project setup memories` creates the memory store branch as the bee and protects it with two rulesets made as the envoy's signed-in user.
 
 ## Running the control plane
 
@@ -60,12 +60,13 @@ It runs until Ctrl-C (SIGINT) or SIGTERM, standby or leader. It then stops servi
 
 ### State-sync
 
-`serve` keeps each tracked issue's `msw-state` in step with its close and its open blockers, as [state-sync.md](../../docs/architecture/state-sync.md) describes. Approvals are not evaluated.
+`serve` keeps each tracked issue's `msw-state` in step with its close and its open blockers, as [state-sync.md](../../docs/architecture/state-sync.md) describes, and on the same `evaluate` jobs judges the approvals given on the tracker and runs the keeper's merge of the factory pull requests a person approved, as [approvals.md](../../docs/architecture/approvals.md) describes.
 
 - **Load.** A `serve` that serves a project with a code repository always holds the keeper. Once a project's trust read succeeds, the instance's executor builds the project's evaluators from the same read's `tracker.state` and `tracker.actions`, writing as the keeper with a decision-write token, `issues` and `pull_requests` write and `metadata` read, for the project's repository only, and says so as `{"at":"…","project":"mintswarm","state_sync":"loaded"}`. A project whose config has no `tracker.state`, or whose tracker cannot be built, gets one `off` line with the reason and no evaluator, and its deliveries are still planned as `reconcile` jobs. A project that tracks no GitHub repository gets one `off` line and nothing else. A change of `tracker.state` on the work branch is read at the next start.
 - **Deliveries.** Each delivery stored for a project is handed to its evaluations off the ingest path, so an evaluation never holds back a `202` or an append. Each delivery plans the `reconcile` of every number it names, which re-reads it into the work-item DAG. A close or reopen, a blocker added or removed, and a `queued` written by anyone but the keeper each also plan one evaluation of the issue, which waits for its `reconcile` and repeats once a minute later.
 - **Sweeps.** A project is swept when it loads, every hour after, and whenever a delivery was answered `202` but may not have reached its evaluations: a delivery reported lost marks every loaded project, and a full hand-off or a failed one marks its own. A sweep that cannot be planned is one `sweep_failed` line and is tried again every 30 seconds; a failed hand-off is one `hand_off_failed` line. Sweep evaluations run below every other plane job. Sweeps and marks cover only projects with an evaluator: the mark of a project without one is cleared with no sweep.
 - **The first full pass.** With no checkpoint yet, the first sweep evaluates every trusted issue, open or closed, and writes `done` on each closed one not already `done`; on a large tracker this takes hours, its rate-limited GitHub calls each waiting up to about 2 minutes. Watch it with `docker compose logs -f serve`; it is over when `mintswarm.state_sync_checkpoint` holds a row for the repository (`docker compose exec postgres psql -U mintswarm -c 'select * from mintswarm.state_sync_checkpoint'`).
+- **Approvals and the keeper.** Every evaluator is built with approvals and the keeper on, for the project's work branch. Comments, the `plan approved` label and pull request events plan an issue's pair or a pull request's evaluation, and each sweep plans every listed issue's approvals and every open pull request whose head branch names an issue. Approval commands created before `approvals.since` are left unanswered.
 - **Evaluation lines.** Each evaluation is one JSON line on stderr, such as `{"evaluator":"state_sync","issue":523,"cause":"triggered","value_before":"queued","value_after":"blocked","outcome":"written",…}`; an evaluation that ends `failed` or `deferred` is retried by the job queue.
 
 ### The settings
@@ -134,6 +135,8 @@ queue:                          # optional: the job queue's settings
 development_runner:             # optional, absent by default: serve the relaxed development RunnerService
   listen: 127.0.0.1:7443        # required: its address and port
   project_id: mintswarm         # required: one of projects, with at least one code repository
+approvals:                      # optional: the plane's approval settings
+  since: 2026-12-12T00:00:00Z   # optional: a UTC time YYYY-MM-DDTHH:MM:SSZ; approval commands created before it are left unanswered, every comment counts when absent
 github:                         # optional: where the plane reaches GitHub, each key GitHub's own value by default
   api: https://api.github.com   # optional: the REST base, an absolute http or https URL, any trailing / trimmed
   web: https://github.com       # optional: the base of the sign-in pages, an absolute http or https URL
@@ -254,6 +257,20 @@ mintswarm-server state-sync --config mintswarm.yaml --repo OWNER/NAME 523 524
 ```
 
 It finds the project that names the repository, plans each issue's pair on the plane's job queue, ahead of any sweep: a `reconcile` of the issue in the repository the project tracks, and one evaluation blocked by it. It prints `planned reconcile:<project>:<repository>#<n> <job id>`, then `planned evaluate:<project>:<n> <job id>`, per issue. It evaluates nothing itself: a running `serve` that has loaded the project runs them, with the keeper's token, one evaluation per issue at a time. It exits 0 once they are planned, 2 for a bad argument, settings that do not load, a repository no project names or a project that tracks no GitHub repository, and 1 when the database fails.
+
+## Judging approvals once
+
+```sh
+mintswarm-server approvals --config mintswarm.yaml --repo OWNER/NAME 523 524 --pr 610
+```
+
+It finds the project that names the repository and plans, on the plane's job queue at the priority of triggered evaluations, each issue's pair, a `reconcile` and the `evaluate` it blocks, with the sweep's state-sync cause and the approvals cause, and each `--pr` pull request's `evaluate` alone, which the keeper runs. It prints `planned reconcile:<project>:<repository>#<n> <job id>`, then `planned evaluate:<project>:<n> <job id>`, per issue, then `planned evaluate:<project>:<n> <job id>` per pull request. It evaluates nothing itself: a running `serve` that has loaded the project runs them. It needs at least one issue or `--pr`, and exits 0 once they are planned, 2 for a bad argument, settings that do not load, a repository no project names or a project that tracks no GitHub repository, and 1 when the database fails.
+
+```sh
+mintswarm-server approvals commands plan
+```
+
+`approvals commands plan|design|decomposition` prints the Commands section of an approval package of that context, as the plane renders it (`render::commands` in `crates/rules`), and reads nothing: the session ends its packages with it. Any other context exits 2.
 
 ## Checking the plane's live files
 

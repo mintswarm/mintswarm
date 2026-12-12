@@ -22,4 +22,4 @@ First, offline, before any tracker call, it reads the landing decision record's 
 
 The command names the script beside this skill through `${CLAUDE_SKILL_DIR}`, so the copy that runs is the one Claude Code loaded this skill from, whatever the shell's directory; the script resolves its helpers from its own location. It refuses with `refused: factory-branch` before any write when its checkout is on a `mintswarm/*` or `mintswarm-glossary/*` branch, which catches an accidental run of a job's copy but not an edited copy: every change to `.claude/skills/` stays with the maintainer through review. A failed or interrupted run is resumed by invoking the skill again.
 
-This skill's directory owns `preconditions.py`, the fail-closed checks the judged plan and decomposition and the approval skills run, with the plan and decomposition paths' threshold and waivers, and `selftest.py`, the `session-skills-selftest` gate.
+This skill's directory owns `preconditions.py`, the fail-closed checks the judged plan and decomposition skills run, with the plan and decomposition paths' threshold and waivers, and `selftest.py`, the `session-skills-selftest` gate.

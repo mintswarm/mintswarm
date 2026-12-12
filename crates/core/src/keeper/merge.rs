@@ -14,15 +14,16 @@
 //!    branch read once, with no retry since the merge is older than this run (step 8);
 //!    otherwise it is [`Outcome::NotReady`]. Nothing else is posted.
 //! 3. A pull request that is not `merge_ready` gets the merge refusal ([`merge_refused`]) only
-//!    when an approval is in play, an open pull request with an `APPROVED` review, and is
-//!    [`Outcome::NotReady`]. Nothing is minted.
+//!    when a person's approval is in play, an open pull request with an `APPROVED` review whose
+//!    author is no bot, and is [`Outcome::NotReady`]. Nothing is minted.
 //! 4. A `merge_ready` pull request is read again, waiting as the land operation does while GitHub
 //!    has not worked out whether it is mergeable. A head other than the evaluated one is
 //!    [`Outcome::HeadMoved`], refused with [`Reason::HeadNotApproved`]. Otherwise every fact
 //!    [`evaluate`] judges is read again: the linked issue and its `msw-state`, the reviews, the
 //!    review threads, the requested reviewers, the approval groups (the CODEOWNERS file at the
 //!    base branch's current tip over the changed files), each approver's role, and the check runs,
-//!    the check suites and the statuses at the head. Only the base config is kept from the
+//!    the check suites and the statuses at the head, through the reader [`read`] shares. Only the
+//!    base config is kept from the
 //!    caller (the repository, the base branch, `tracker.ingest` and the `approve_pr` and
 //!    `merge` rows) with the empty `same_shape`. [`evaluate`] runs again on those fresh facts; its
 //!    reasons, and [`Reason::ChangedDuringChecks`] when a field of the pull request the land
@@ -66,17 +67,20 @@ use std::time::Duration;
 
 use std::collections::BTreeMap;
 
-use mintswarm_domain::approval;
+use mintswarm_config::{ActionTrust, Trust};
+use mintswarm_domain::approval::{self, ApprovalGroup};
 use mintswarm_domain::codeowners;
 use mintswarm_domain::field::{FieldError, FieldRead, FieldRef};
 use mintswarm_domain::hosting::{RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, RevId};
 use mintswarm_domain::tracker::{
-    Assignments, CheckState, CodeOwners, Collaborators, Comment, Comments, Fields, Issues, Login,
-    Merges, Reviews, is_bot, skips_keeper_check,
+    Assignments, CheckRun, CheckState, CheckSuite, CodeOwners, Collaborators, CombinedStatus,
+    Comment, Comments, Fields, Issue, Issues, Login, Merges, PullDetail, RepoRole,
+    RequestedReviewers, Review, ReviewThread, Reviews, is_bot, skips_keeper_check,
 };
+use mintswarm_domain::vcs::BranchName;
 use mintswarm_rules::render::decision::{
-    Marker, answer_of, merge_ready, merge_ready_head, merge_refused, pr_hint, read,
+    Marker, answer_of, merge_ready, merge_ready_head, merge_refused, pr_hint, read as read_marker,
 };
 use serde_json::{Value, json};
 
@@ -323,13 +327,223 @@ impl<T: MergeTracker> Writer<'_, T> {
         let latest = own
             .iter()
             .rev()
-            .find(|comment| read(&comment.body) == Some(Marker::MergeRefused(head.clone())));
+            .find(|comment| read_marker(&comment.body) == Some(Marker::MergeRefused(head.clone())));
         if latest.is_some_and(|comment| normalised(&comment.body) == normalised(&body)) {
             return Ok(false);
         }
         self.post(body, Posted::Refusal).await?;
         Ok(true)
     }
+}
+
+/// The base config a [`Read`] is judged against: the repository, the base branch,
+/// `tracker.ingest` and the `approve_pr` and `merge` rows of `tracker.actions`.
+#[derive(Clone, Copy, Debug)]
+pub struct Config<'a> {
+    /// The repository the plane serves, in `owner/name` form.
+    pub repo: &'a str,
+    /// The branch factory pull requests merge into.
+    pub base: &'a BranchName,
+    /// `tracker.ingest`, which the linked issue must pass.
+    pub ingest: &'a Trust,
+    /// The `approve_pr` row of `tracker.actions`.
+    pub approve_pr: &'a ActionTrust,
+    /// The `merge` row of `tracker.actions`.
+    pub merge: &'a ActionTrust,
+}
+
+impl<'a> Config<'a> {
+    /// The base config of `facts`.
+    fn of(facts: &Facts<'a>) -> Self {
+        Self {
+            repo: facts.repo,
+            base: facts.base,
+            ingest: facts.ingest,
+            approve_pr: facts.approve_pr,
+            merge: facts.merge,
+        }
+    }
+}
+
+/// Every fact [`evaluate`] judges, read from the tracker by [`read`] and owned.
+#[derive(Clone, Debug)]
+pub struct Read {
+    /// The pull request's own fields.
+    pub pull: PullDetail,
+    /// The pull request's conversation comments, in host order.
+    pub comments: Vec<Comment>,
+    /// Every review, in host order.
+    pub reviews: Vec<Review>,
+    /// Every review thread.
+    pub threads: Vec<ReviewThread>,
+    /// The people and teams a review is requested from.
+    pub requested: RequestedReviewers,
+    /// The latest check runs at the head.
+    pub runs: Vec<CheckRun>,
+    /// The check suites at the head.
+    pub suites: Vec<CheckSuite>,
+    /// The commit statuses at the head.
+    pub statuses: CombinedStatus,
+    /// The linked issue and its `msw-state`, `None` for a state that is unset or in conflict;
+    /// `None` when no issue was asked for.
+    pub linked: Option<(Issue, Option<String>)>,
+    /// The base branch's tip the CODEOWNERS file was read at.
+    pub base_rev: RevId,
+    /// The approval groups of the changed paths at `base_rev`.
+    pub groups: Vec<ApprovalGroup>,
+    /// The role of each person who reviewed, bots left out.
+    pub roles: BTreeMap<Login, RepoRole>,
+}
+
+impl Read {
+    /// The facts this read lends, judged against `config`, with the checks read at the head and
+    /// the empty `same_shape`.
+    pub fn facts<'a>(&'a self, config: Config<'a>) -> Facts<'a> {
+        Facts {
+            repo: config.repo,
+            base: config.base,
+            pull: &self.pull,
+            linked: self.linked.as_ref().map(|(issue, state)| LinkedIssue {
+                issue,
+                state: state.as_deref(),
+            }),
+            ingest: config.ingest,
+            approve_pr: config.approve_pr,
+            merge: config.merge,
+            reviews: &self.reviews,
+            comments: &self.comments,
+            threads: &self.threads,
+            requested: &self.requested,
+            checks_at: &self.pull.head,
+            runs: &self.runs,
+            suites: &self.suites,
+            statuses: &self.statuses,
+            groups: &self.groups,
+            roles: &self.roles,
+            same_shape: &[],
+        }
+    }
+}
+
+/// Reads every fact [`evaluate`] judges for `pull`, which the caller has read: its
+/// conversation comments, then what [`merge`]'s re-read reads, `linked`'s issue and its
+/// `msw-state` in `state` among them, and the CODEOWNERS file at `base`'s current tip.
+///
+/// # Errors
+///
+/// [`MergeError::Tracker`] when a read fails, [`MergeError::Field`] when the `msw-state` cannot
+/// be read and [`MergeError::Repo`] when the base branch's tip cannot.
+pub async fn read<T: MergeTracker>(
+    tracker: &T,
+    pull: PullDetail,
+    linked: Option<IssueNumber>,
+    state: &FieldRef,
+    base: &BranchName,
+) -> Result<Read, MergeError<T::Error>> {
+    let comments = tracker
+        .read_issue(IssueNumber(pull.number.0), None)
+        .await
+        .map_err(MergeError::Tracker)?
+        .comments;
+    let mut read = reread(tracker, pull, linked, state, base).await?;
+    read.comments = comments;
+    Ok(read)
+}
+
+/// [`read`] without the conversation comments, which [`merge`] keeps from the caller.
+async fn reread<T: MergeTracker>(
+    tracker: &T,
+    pull: PullDetail,
+    linked: Option<IssueNumber>,
+    state: &FieldRef,
+    base: &BranchName,
+) -> Result<Read, MergeError<T::Error>> {
+    let tracker_error = MergeError::Tracker;
+    let pr = &pull.number;
+    let head = &pull.head;
+    let reviews = tracker
+        .read_reviews(pr.clone())
+        .await
+        .map_err(tracker_error)?;
+    let threads = tracker
+        .read_review_threads(pr.clone())
+        .await
+        .map_err(tracker_error)?;
+    let requested = tracker
+        .read_requested_reviewers(pr.clone())
+        .await
+        .map_err(tracker_error)?;
+    let runs = tracker
+        .read_check_runs(head.clone())
+        .await
+        .map_err(tracker_error)?;
+    let suites = tracker
+        .read_check_suites(head.clone())
+        .await
+        .map_err(tracker_error)?;
+    let statuses = tracker
+        .read_statuses(head.clone())
+        .await
+        .map_err(tracker_error)?;
+    let linked = match linked {
+        Some(number) => {
+            let issue = tracker
+                .read_issue(number.clone(), None)
+                .await
+                .map_err(tracker_error)?
+                .issue;
+            let state = match tracker
+                .read_field(number, state)
+                .await
+                .map_err(MergeError::Field)?
+            {
+                FieldRead::Value(value) => Some(value.name),
+                FieldRead::Unset | FieldRead::Conflict(_) => None,
+            };
+            Some((issue, state))
+        }
+        None => None,
+    };
+    let base_rev = tracker.branch_head(base).await.map_err(MergeError::Repo)?;
+    let owners = tracker
+        .read_codeowners(base_rev.clone())
+        .await
+        .map_err(tracker_error)?
+        .map(|file| codeowners::parse(&file.text).rules)
+        .unwrap_or_default();
+    let files = tracker
+        .read_changed_files(pr.clone())
+        .await
+        .map_err(tracker_error)?;
+    let groups = approval::groups(&owners, files.iter().flat_map(|file| file.paths()));
+    let mut roles = BTreeMap::new();
+    for review in &reviews {
+        if review.author_is_bot
+            || is_bot(&review.author.0, None)
+            || roles.contains_key(&review.author)
+        {
+            continue;
+        }
+        let role = tracker
+            .read_permission(review.author.clone())
+            .await
+            .map_err(tracker_error)?;
+        roles.insert(review.author.clone(), role);
+    }
+    Ok(Read {
+        pull,
+        comments: Vec::new(),
+        reviews,
+        threads,
+        requested,
+        runs,
+        suites,
+        statuses,
+        linked,
+        base_rev,
+        groups,
+        roles,
+    })
 }
 
 /// Merges the pull request of `request.facts` as the module doc describes, with a token from
@@ -438,10 +652,10 @@ where
     }
     if !first.merge_ready {
         let in_play = pull.state == "open"
-            && facts
-                .reviews
-                .iter()
-                .any(|review| review.state == "APPROVED");
+            && facts.reviews.iter().any(|review| {
+                review.state == "APPROVED"
+                    && !(review.author_is_bot || is_bot(&review.author.0, None))
+            });
         let refused = in_play && writer.refuse(own, head, &first.reasons).await?;
         return Ok(Outcome::NotReady {
             reasons: first.reasons.clone(),
@@ -465,98 +679,16 @@ where
         });
     }
     let pr = &pull.number;
-    let reviews = tracker
-        .read_reviews(pr.clone())
-        .await
-        .map_err(tracker_error)?;
-    let threads = tracker
-        .read_review_threads(pr.clone())
-        .await
-        .map_err(tracker_error)?;
-    let requested = tracker
-        .read_requested_reviewers(pr.clone())
-        .await
-        .map_err(tracker_error)?;
-    let runs = tracker
-        .read_check_runs(head.clone())
-        .await
-        .map_err(tracker_error)?;
-    let suites = tracker
-        .read_check_suites(head.clone())
-        .await
-        .map_err(tracker_error)?;
-    let statuses = tracker
-        .read_statuses(head.clone())
-        .await
-        .map_err(tracker_error)?;
-    let linked = match facts.linked {
-        Some(linked) => {
-            let number = linked.issue.number.clone();
-            let issue = tracker
-                .read_issue(number.clone(), None)
-                .await
-                .map_err(tracker_error)?
-                .issue;
-            let state = match tracker
-                .read_field(number, request.state)
-                .await
-                .map_err(MergeError::Field)?
-            {
-                FieldRead::Value(value) => Some(value.name),
-                FieldRead::Unset | FieldRead::Conflict(_) => None,
-            };
-            Some((issue, state))
-        }
-        None => None,
-    };
-    let tip = tracker
-        .branch_head(facts.base)
-        .await
-        .map_err(MergeError::Repo)?;
-    let owners = tracker
-        .read_codeowners(tip.clone())
-        .await
-        .map_err(tracker_error)?
-        .map(|file| codeowners::parse(&file.text).rules)
-        .unwrap_or_default();
-    let files = tracker
-        .read_changed_files(pr.clone())
-        .await
-        .map_err(tracker_error)?;
-    let groups = approval::groups(&owners, files.iter().flat_map(|file| file.paths()));
-    let mut roles = BTreeMap::new();
-    for review in &reviews {
-        if review.author_is_bot
-            || is_bot(&review.author.0, None)
-            || roles.contains_key(&review.author)
-        {
-            continue;
-        }
-        let role = tracker
-            .read_permission(review.author.clone())
-            .await
-            .map_err(tracker_error)?;
-        roles.insert(review.author.clone(), role);
-    }
+    let linked = facts.linked.map(|linked| linked.issue.number.clone());
+    let fresh = reread(tracker, fresh, linked, request.state, facts.base).await?;
     let again = evaluate(&Facts {
-        linked: linked.as_ref().map(|(issue, state)| LinkedIssue {
-            issue,
-            state: state.as_deref(),
-        }),
-        groups: &groups,
-        roles: &roles,
-        pull: &fresh,
-        reviews: &reviews,
-        threads: &threads,
-        requested: &requested,
+        comments: facts.comments,
+        same_shape: facts.same_shape,
         checks_at: head,
-        runs: &runs,
-        suites: &suites,
-        statuses: &statuses,
-        ..*facts
+        ..fresh.facts(Config::of(facts))
     });
     let mut reasons = again.reasons.clone();
-    let changed = snapshot(pull) != snapshot(&fresh) || &tip != request.base_rev;
+    let changed = snapshot(pull) != snapshot(&fresh.pull) || &fresh.base_rev != request.base_rev;
     if changed && !reasons.contains(&Reason::ChangedDuringChecks) {
         reasons.push(Reason::ChangedDuringChecks);
     }
@@ -574,7 +706,8 @@ where
         .iter()
         .any(|comment| merge_ready_head(&comment.body).as_ref() == Some(head))
     {
-        let judged: Vec<CheckState> = runs
+        let judged: Vec<CheckState> = fresh
+            .runs
             .iter()
             .filter(|run| {
                 !skips_keeper_check(
@@ -597,7 +730,16 @@ where
     }
 
     // The merge with its own token, and the read-back.
-    match squash(tracker, tokens, pr, head, &fresh.title, request.retry_delay).await? {
+    match squash(
+        tracker,
+        tokens,
+        pr,
+        head,
+        &fresh.pull.title,
+        request.retry_delay,
+    )
+    .await?
+    {
         Squashed::HeadMoved => {
             writer.refuse(own, head, &[Reason::HeadNotApproved]).await?;
             Ok(Outcome::HeadMoved {
