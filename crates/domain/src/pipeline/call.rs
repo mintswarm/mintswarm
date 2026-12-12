@@ -1,4 +1,5 @@
-//! Call sites, chains, control expressions, `reset`, `rounds` entries and timeout steps.
+//! Call sites, chains, control expressions, `reset`, `rounds` entries, timeout steps and a call
+//! site's `check` key.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -11,6 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::FormError;
 use super::action::{OutcomeMap, StatusMap};
+use super::check::CheckSpec;
 use super::refs::{InputBinding, ParamArg};
 use super::reserved::CONTROL_WORDS;
 use super::scalar::{Duration, NOT_NAMES, Name, Outcome};
@@ -48,6 +50,9 @@ pub struct CallSite {
     /// The attempt timeout of an agent or `command` call.
     #[serde(default)]
     pub timeout: Option<Duration>,
+    /// The keeper check run posted for the call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<CheckSpec>,
     /// The hook run before the action.
     #[serde(default, skip_serializing_if = "Chain::is_empty")]
     pub before: Chain,
@@ -69,6 +74,7 @@ impl CallSite {
             rounds: Vec::new(),
             timeouts: Vec::new(),
             timeout: None,
+            check: None,
             before: Chain::default(),
             after: Chain::default(),
         }
@@ -97,6 +103,8 @@ struct EntryFields {
     timeouts: Option<Vec<TimeoutStep>>,
     #[serde(default)]
     timeout: Option<Duration>,
+    #[serde(default)]
+    check: Option<CheckSpec>,
     #[serde(default)]
     before: Option<Chain>,
     #[serde(default)]
@@ -139,6 +147,7 @@ impl EntryFields {
             || self.rounds.is_some()
             || self.timeouts.is_some()
             || self.timeout.is_some()
+            || self.check.is_some()
             || self.before.is_some()
             || self.after.is_some()
     }
@@ -182,6 +191,7 @@ impl TryFrom<EntryFields> for CallSite {
             rounds: fields.rounds.unwrap_or_default(),
             timeouts: fields.timeouts.unwrap_or_default(),
             timeout: fields.timeout,
+            check: fields.check,
             before: fields.before.unwrap_or_default(),
             after: fields.after.unwrap_or_default(),
         })

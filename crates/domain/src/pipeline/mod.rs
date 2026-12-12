@@ -1,5 +1,5 @@
 //! The pipeline definition language's types: checked scalar forms, agents, custom kinds,
-//! actions, call sites, chains, `rounds` entries and timeouts, and at the document level the root
+//! actions, call sites, chains, `rounds` entries, timeouts and check keys, and at the document level the root
 //! document, pipelines, triggers, import entries and a pipeline pack's `pack.yaml`.
 //!
 //! `docs/architecture/pipelines.md` fixes the spelling these types parse. Every scalar form is a
@@ -108,6 +108,7 @@ pub mod action;
 pub mod agent;
 pub mod builtins;
 pub mod call;
+pub mod check;
 pub mod document;
 pub mod interpolation;
 pub mod load;
@@ -124,6 +125,7 @@ pub use action::{
 };
 pub use agent::{Agent, CustomKind, FrontmatterDecl, KindFormat};
 pub use call::{CallSite, Chain, ChainEntry, Reset, RoundsEntry, TimeoutStep};
+pub use check::{CheckConclusion, CheckName, CheckSpec};
 pub use document::{
     Actions, Document, Import, PackManifest, PackName, PackPath, PackUrl, PackWord, Pipeline,
     SemVer, Tag, Version,
