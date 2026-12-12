@@ -37,6 +37,8 @@
 //! - the entries are the pipeline's first call-list site and its trigger's `limit.exceeded`
 //!   chain.
 //!
+//! Phase 8 searches the same graph from the same entries for reachability ([`reached`]).
+//!
 //! **Safeguards.** A rule fires when a search from the entries reaches the run of a target
 //! without passing the completion of a guard: a guard counts only when its run completes with an
 //! outcome, so a guard that fails, cannot proceed or times out does not, and neither does a
@@ -319,6 +321,21 @@ fn pipeline_report(
         dangerously_auto,
         states,
     }
+}
+
+/// The occurrences of `found`, by index, whose run a search from their pipeline's entries
+/// reaches in its flow graph.
+pub(super) fn reached(ir: &Ir, found: &[Occurrence<'_>]) -> BTreeSet<usize> {
+    ir.namespace
+        .pipelines
+        .keys()
+        .flat_map(|name| {
+            let mine: Vec<usize> = (0..found.len())
+                .filter(|&o| found[o].pipeline == name)
+                .collect();
+            Flow::build(ir, name, found, &mine).search(&|_| false, &|_| true)
+        })
+        .collect()
 }
 
 /// A node of the flow graph.

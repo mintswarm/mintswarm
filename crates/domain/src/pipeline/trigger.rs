@@ -5,6 +5,7 @@
 //! question, not the parser's.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fmt;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
@@ -197,6 +198,82 @@ pub struct IssueTrigger {
     /// The trust intake must have decided.
     #[serde(default)]
     pub trust: Option<Trust>,
+}
+
+/// How one `issue` trigger stands against another under `pipelines.md` §6.8's precedence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Precedence {
+    /// The two are on different issue types, so no item matches both.
+    Unrelated,
+    /// This trigger's label set strictly contains the other's, whatever their trust.
+    Wins,
+    /// The other trigger's label set strictly contains this one's, whatever their trust.
+    Loses,
+    /// The two have the same type, label set and trust.
+    Equal,
+    /// The two are on one type, and their label sets are neither nested nor equal, or are equal
+    /// with a different trust.
+    Ambiguous,
+}
+
+impl IssueTrigger {
+    /// Its labels as a set, compared as written.
+    fn label_set(&self) -> BTreeSet<&str> {
+        self.labels.iter().map(NonEmptyString::as_str).collect()
+    }
+
+    /// Whether it matches an issue of `type_` carrying `labels`, whose intake trust is `trusted`.
+    pub fn matches(&self, type_: &str, labels: &[&str], trusted: bool) -> bool {
+        self.type_.as_str() == type_
+            && self
+                .labels
+                .iter()
+                .all(|label| labels.contains(&label.as_str()))
+            && (self.trust.is_none() || trusted)
+    }
+
+    /// How it stands against `other`.
+    pub fn precedence(&self, other: &IssueTrigger) -> Precedence {
+        if self.type_ != other.type_ {
+            return Precedence::Unrelated;
+        }
+        let (mine, theirs) = (self.label_set(), other.label_set());
+        if mine == theirs {
+            return if self.trust == other.trust {
+                Precedence::Equal
+            } else {
+                Precedence::Ambiguous
+            };
+        }
+        if mine.is_superset(&theirs) {
+            Precedence::Wins
+        } else if mine.is_subset(&theirs) {
+            Precedence::Loses
+        } else {
+            Precedence::Ambiguous
+        }
+    }
+}
+
+/// The key of the trigger of `triggers` that an issue of `type_` carrying `labels`, of intake
+/// trust `trusted`, selects: the matching trigger whose label set strictly contains every other
+/// matching one's. `None` when none matches, or when no matching trigger wins over every other.
+pub fn select_issue<'t, K>(
+    triggers: impl IntoIterator<Item = (K, &'t IssueTrigger)>,
+    type_: &str,
+    labels: &[&str],
+    trusted: bool,
+) -> Option<K> {
+    let matching: Vec<(K, &IssueTrigger)> = triggers
+        .into_iter()
+        .filter(|(_, trigger)| trigger.matches(type_, labels, trusted))
+        .collect();
+    let winner = matching.iter().position(|(_, trigger)| {
+        matching.iter().all(|(_, other)| {
+            std::ptr::eq(*trigger, *other) || trigger.precedence(other) == Precedence::Wins
+        })
+    })?;
+    matching.into_iter().nth(winner).map(|(key, _)| key)
 }
 
 /// `comment: { issue | pr, kind, events, author }`: matches a comment on the subject.
@@ -734,4 +811,78 @@ pub struct Concurrency {
     /// The events that abandon the group's runs; empty when absent.
     #[serde(default)]
     pub cancel_on: Vec<CancelOn>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn issue(type_: &str, labels: &[&str], trusted: bool) -> IssueTrigger {
+        let mut value = json!({ "type": type_, "labels": labels });
+        if trusted {
+            value["trust"] = json!("trusted");
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn each_precedence_arm() {
+        let a = issue("Task", &["a"], false);
+        let ab = issue("Task", &["a", "b"], false);
+        let ac = issue("Task", &["a", "c"], false);
+        assert_eq!(
+            a.precedence(&issue("Bug", &["a"], false)),
+            Precedence::Unrelated
+        );
+        assert_eq!(ab.precedence(&a), Precedence::Wins);
+        assert_eq!(a.precedence(&ab), Precedence::Loses);
+        assert_eq!(ab.precedence(&ac), Precedence::Ambiguous);
+        assert_eq!(
+            ab.precedence(&issue("Task", &["b", "a", "a"], false)),
+            Precedence::Equal
+        );
+        assert_eq!(
+            a.precedence(&issue("Task", &["a"], true)),
+            Precedence::Ambiguous
+        );
+        assert_eq!(
+            issue("Task", &["a", "b"], true).precedence(&a),
+            Precedence::Wins,
+            "the containing label set wins whatever the trust"
+        );
+        assert_eq!(
+            a.precedence(&issue("Task", &["A"], false)),
+            Precedence::Ambiguous,
+            "labels compare as written"
+        );
+    }
+
+    #[test]
+    fn matches_reads_type_labels_and_trust() {
+        let trusted = issue("Task", &["a"], true);
+        assert!(trusted.matches("Task", &["a", "b"], true));
+        assert!(!trusted.matches("Task", &["a", "b"], false));
+        assert!(!trusted.matches("Bug", &["a"], true));
+        assert!(!trusted.matches("Task", &["b"], true));
+        assert!(issue("Task", &[], false).matches("Task", &[], false));
+    }
+
+    #[test]
+    fn select_issue_takes_the_containing_label_set() {
+        let a = issue("Task", &["a"], false);
+        let ab = issue("Task", &["a", "b"], false);
+        let ac = issue("Task", &["a", "c"], false);
+        let both = [("first", &a), ("second", &ab)];
+        assert_eq!(
+            select_issue(both, "Task", &["a", "b"], false),
+            Some("second")
+        );
+        assert_eq!(select_issue(both, "Task", &["a"], false), Some("first"));
+        assert_eq!(select_issue(both, "Task", &["b"], false), None);
+        let clash = [("ab", &ab), ("ac", &ac)];
+        assert_eq!(select_issue(clash, "Task", &["a", "b", "c"], false), None);
+        assert_eq!(select_issue(clash, "Task", &["a", "c"], false), Some("ac"));
+    }
 }

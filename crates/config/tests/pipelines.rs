@@ -6,9 +6,10 @@
 //! pipeline, the one candidate origin, and its load report lists the safeguards each pipeline
 //! leaves out and a state for every non-sequence call path. The adversarial fixtures under
 //! `fixtures/pipelines/adversarial/` each fail the phase they were written for, and the §6.4
-//! four-call construction passes phase 6. The counter simulation of `pipeline::testing` shows
-//! that the four-call construction exits after `max` restarts of B, and that the worked example's
-//! held resets apply on a person's `do_step` and are dropped on `accept` and `stop`.
+//! four-call construction passes phases 6, 8 and 9. The counter simulation of
+//! `pipeline::testing` shows that the four-call construction exits after `max` restarts of B,
+//! and that the worked example's held resets apply on a person's `do_step` and are dropped on
+//! `accept` and `stop`.
 
 #![cfg(test)]
 
@@ -782,6 +783,27 @@ fn counter(view: &FrameView, guarded: &str, from: &str) -> usize {
         .iter()
         .position(|c| c.guarded.as_str() == guarded && c.from.as_str() == from)
         .unwrap_or_else(|| panic!("no counter ({guarded}, {from}): {view:#?}"))
+}
+
+#[test]
+fn the_four_call_construction_passes_phases_8_and_9() {
+    let path = "pipelines/four-call.yaml".to_owned();
+    let project = DocumentSet {
+        documents: vec![(
+            path.clone(),
+            parse_yaml(FOUR_CALL).expect("the fixture is YAML"),
+        )],
+        listing: vec![path],
+    };
+    Driver::through(Phase::SECURITY)
+        .run(
+            LoadInput {
+                project,
+                packs: Vec::new(),
+            },
+            &LoadContext::default(),
+        )
+        .unwrap_or_else(|failure| panic!("{failure}"));
 }
 
 #[test]
