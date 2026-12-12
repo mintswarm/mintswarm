@@ -1,0 +1,1531 @@
+{
+  "components": {
+    "schemas": {
+      "Item": {
+        "properties": {
+          "admissible": {
+            "type": "boolean"
+          },
+          "admitted": {
+            "type": "boolean"
+          },
+          "assignees": {
+            "items": {
+              "$ref": "#/components/schemas/Person"
+            },
+            "type": "array"
+          },
+          "blockers": {
+            "items": {
+              "$ref": "#/components/schemas/ItemRef"
+            },
+            "type": "array"
+          },
+          "blocking": {
+            "items": {
+              "$ref": "#/components/schemas/ItemRef"
+            },
+            "type": "array"
+          },
+          "children": {
+            "items": {
+              "$ref": "#/components/schemas/ItemRef"
+            },
+            "type": "array"
+          },
+          "closedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "components": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "issueType": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "ITEM_KIND_UNSPECIFIED",
+              "ITEM_KIND_DESIGN",
+              "ITEM_KIND_PLAN",
+              "ITEM_KIND_IMPLEMENTATION",
+              "ITEM_KIND_GOAL",
+              "ITEM_KIND_IDEA"
+            ],
+            "type": "string"
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "number": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          },
+          "openState": {
+            "enum": [
+              "ITEM_STATE_UNSPECIFIED",
+              "ITEM_STATE_OPEN",
+              "ITEM_STATE_CLOSED",
+              "ITEM_STATE_GONE",
+              "ITEM_STATE_UNKNOWN"
+            ],
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          },
+          "parent": {
+            "$ref": "#/components/schemas/ItemRef"
+          },
+          "project": {
+            "type": "string"
+          },
+          "pulls": {
+            "items": {
+              "$ref": "#/components/schemas/PullRef"
+            },
+            "type": "array"
+          },
+          "reconciledAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          },
+          "shortTitle": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/LifecycleState"
+          },
+          "title": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "unreadBlockers": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "waitingOn": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "waitingSince": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ItemRef": {
+        "properties": {
+          "number": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          },
+          "openState": {
+            "enum": [
+              "ITEM_STATE_UNSPECIFIED",
+              "ITEM_STATE_OPEN",
+              "ITEM_STATE_CLOSED",
+              "ITEM_STATE_GONE",
+              "ITEM_STATE_UNKNOWN"
+            ],
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          },
+          "stub": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "Job": {
+        "properties": {
+          "assignedRunner": {
+            "type": "string"
+          },
+          "attempts": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "blockedBy": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "createdAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "executor": {
+            "enum": [
+              "EXECUTOR_UNSPECIFIED",
+              "EXECUTOR_PLANE",
+              "EXECUTOR_RUNNER",
+              "EXECUTOR_INTERACTIVE",
+              "EXECUTOR_EXTERNAL"
+            ],
+            "type": "string"
+          },
+          "job": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/JobKindRef"
+          },
+          "leaseExpiresAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "leaseHolder": {
+            "type": "string"
+          },
+          "notBefore": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "number": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          },
+          "openSince": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "pull": {
+            "$ref": "#/components/schemas/PullRef"
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "repository": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "JOB_STATUS_UNSPECIFIED",
+              "JOB_STATUS_OPEN",
+              "JOB_STATUS_LEASED",
+              "JOB_STATUS_FAILED",
+              "JOB_STATUS_CANCELLED"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "JobKindRef": {
+        "properties": {
+          "interactionKind": {
+            "enum": [
+              "INTERACTION_KIND_UNSPECIFIED",
+              "INTERACTION_KIND_ANSWER",
+              "INTERACTION_KIND_APPROVE_DESIGN",
+              "INTERACTION_KIND_APPROVE_DECOMPOSITION",
+              "INTERACTION_KIND_APPROVE_PLAN",
+              "INTERACTION_KIND_REVIEW_PR",
+              "INTERACTION_KIND_EXTERNAL_STEPS",
+              "INTERACTION_KIND_ESCALATION",
+              "INTERACTION_KIND_CANCELLED",
+              "INTERACTION_KIND_CAPACITY"
+            ],
+            "type": "string"
+          },
+          "jobKind": {
+            "enum": [
+              "JOB_KIND_UNSPECIFIED",
+              "JOB_KIND_PREPARE",
+              "JOB_KIND_ANALYSE",
+              "JOB_KIND_RECLASSIFY",
+              "JOB_KIND_DESIGN",
+              "JOB_KIND_DECOMPOSE",
+              "JOB_KIND_FILE_CHILDREN",
+              "JOB_KIND_PLAN",
+              "JOB_KIND_PLAN_FLOOR",
+              "JOB_KIND_ASSESS",
+              "JOB_KIND_DECIDE_PLAN",
+              "JOB_KIND_IMPLEMENT",
+              "JOB_KIND_COMMIT",
+              "JOB_KIND_GATES",
+              "JOB_KIND_SUMMARISE_GATES",
+              "JOB_KIND_PUSH",
+              "JOB_KIND_REVIEW",
+              "JOB_KIND_ADDRESS",
+              "JOB_KIND_LANDING_FLOOR",
+              "JOB_KIND_LANDING_JUDGE",
+              "JOB_KIND_DECIDE_LANDING",
+              "JOB_KIND_LAND",
+              "JOB_KIND_RELEASE",
+              "JOB_KIND_REBASE",
+              "JOB_KIND_RESOLVE",
+              "JOB_KIND_AWAIT_CLOSED",
+              "JOB_KIND_AWAIT_MERGED",
+              "JOB_KIND_EVALUATE",
+              "JOB_KIND_EFFECT",
+              "JOB_KIND_INTERPRET",
+              "JOB_KIND_SWEEP",
+              "JOB_KIND_SWEEP_COMMIT",
+              "JOB_KIND_RECONCILE",
+              "JOB_KIND_REPLAN",
+              "JOB_KIND_PRUNE_ATTEMPTS",
+              "JOB_KIND_GITHUB_STATUS_POLL",
+              "JOB_KIND_PRUNE_JOB_LOG",
+              "JOB_KIND_PRUNE_RUNNERS",
+              "JOB_KIND_PIN",
+              "JOB_KIND_RECONCILE_PULL"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "LifecycleState": {
+        "properties": {
+          "since": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "source": {
+            "enum": [
+              "STATE_SOURCE_UNSPECIFIED",
+              "STATE_SOURCE_TRACKER",
+              "STATE_SOURCE_PLANE"
+            ],
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ListItemsResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/Item"
+            },
+            "type": "array"
+          },
+          "nextPageToken": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ListJobsResponse": {
+        "properties": {
+          "jobs": {
+            "items": {
+              "$ref": "#/components/schemas/Job"
+            },
+            "type": "array"
+          },
+          "nextPageToken": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ListProjectsResponse": {
+        "properties": {
+          "nextPageToken": {
+            "type": "string"
+          },
+          "projects": {
+            "items": {
+              "$ref": "#/components/schemas/Project"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "ListPullsResponse": {
+        "properties": {
+          "nextPageToken": {
+            "type": "string"
+          },
+          "pulls": {
+            "items": {
+              "$ref": "#/components/schemas/Pull"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "ListStageRunsResponse": {
+        "properties": {
+          "nextPageToken": {
+            "type": "string"
+          },
+          "stageRuns": {
+            "items": {
+              "$ref": "#/components/schemas/StageRun"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "Person": {
+        "properties": {
+          "bot": {
+            "type": "boolean"
+          },
+          "login": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "Project": {
+        "properties": {
+          "project": {
+            "type": "string"
+          },
+          "repositories": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "trackerRepository": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "Pull": {
+        "properties": {
+          "approvedBy": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "changesRequestedBy": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "closedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "createdAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "draft": {
+            "type": "boolean"
+          },
+          "headBranch": {
+            "type": "string"
+          },
+          "headItem": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          },
+          "headSha": {
+            "type": "string"
+          },
+          "item": {
+            "$ref": "#/components/schemas/ItemRef"
+          },
+          "mergedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "number": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          },
+          "phase": {
+            "enum": [
+              "PULL_PHASE_UNSPECIFIED",
+              "PULL_PHASE_DRAFT",
+              "PULL_PHASE_READY",
+              "PULL_PHASE_AWAITING_APPROVAL",
+              "PULL_PHASE_CHANGES_REQUESTED",
+              "PULL_PHASE_APPROVED",
+              "PULL_PHASE_MERGED",
+              "PULL_PHASE_CLOSED"
+            ],
+            "type": "string"
+          },
+          "phaseSince": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "readyAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "reconciledAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          },
+          "requestedReviewers": {
+            "items": {
+              "$ref": "#/components/schemas/Person"
+            },
+            "type": "array"
+          },
+          "requestedTeams": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "state": {
+            "enum": [
+              "PULL_STATE_UNSPECIFIED",
+              "PULL_STATE_OPEN",
+              "PULL_STATE_CLOSED",
+              "PULL_STATE_MERGED"
+            ],
+            "type": "string"
+          },
+          "title": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "PullRef": {
+        "properties": {
+          "number": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          },
+          "phase": {
+            "enum": [
+              "PULL_PHASE_UNSPECIFIED",
+              "PULL_PHASE_DRAFT",
+              "PULL_PHASE_READY",
+              "PULL_PHASE_AWAITING_APPROVAL",
+              "PULL_PHASE_CHANGES_REQUESTED",
+              "PULL_PHASE_APPROVED",
+              "PULL_PHASE_MERGED",
+              "PULL_PHASE_CLOSED"
+            ],
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "StageRun": {
+        "properties": {
+          "attempt": {
+            "type": "string"
+          },
+          "endedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "executor": {
+            "enum": [
+              "EXECUTOR_UNSPECIFIED",
+              "EXECUTOR_PLANE",
+              "EXECUTOR_RUNNER",
+              "EXECUTOR_INTERACTIVE",
+              "EXECUTOR_EXTERNAL"
+            ],
+            "type": "string"
+          },
+          "item": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          },
+          "job": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "JOB_KIND_UNSPECIFIED",
+              "JOB_KIND_PREPARE",
+              "JOB_KIND_ANALYSE",
+              "JOB_KIND_RECLASSIFY",
+              "JOB_KIND_DESIGN",
+              "JOB_KIND_DECOMPOSE",
+              "JOB_KIND_FILE_CHILDREN",
+              "JOB_KIND_PLAN",
+              "JOB_KIND_PLAN_FLOOR",
+              "JOB_KIND_ASSESS",
+              "JOB_KIND_DECIDE_PLAN",
+              "JOB_KIND_IMPLEMENT",
+              "JOB_KIND_COMMIT",
+              "JOB_KIND_GATES",
+              "JOB_KIND_SUMMARISE_GATES",
+              "JOB_KIND_PUSH",
+              "JOB_KIND_REVIEW",
+              "JOB_KIND_ADDRESS",
+              "JOB_KIND_LANDING_FLOOR",
+              "JOB_KIND_LANDING_JUDGE",
+              "JOB_KIND_DECIDE_LANDING",
+              "JOB_KIND_LAND",
+              "JOB_KIND_RELEASE",
+              "JOB_KIND_REBASE",
+              "JOB_KIND_RESOLVE",
+              "JOB_KIND_AWAIT_CLOSED",
+              "JOB_KIND_AWAIT_MERGED",
+              "JOB_KIND_EVALUATE",
+              "JOB_KIND_EFFECT",
+              "JOB_KIND_INTERPRET",
+              "JOB_KIND_SWEEP",
+              "JOB_KIND_SWEEP_COMMIT",
+              "JOB_KIND_RECONCILE",
+              "JOB_KIND_REPLAN",
+              "JOB_KIND_PRUNE_ATTEMPTS",
+              "JOB_KIND_GITHUB_STATUS_POLL",
+              "JOB_KIND_PRUNE_JOB_LOG",
+              "JOB_KIND_PRUNE_RUNNERS",
+              "JOB_KIND_PIN",
+              "JOB_KIND_RECONCILE_PULL"
+            ],
+            "type": "string"
+          },
+          "outcome": {
+            "enum": [
+              "ATTEMPT_OUTCOME_KIND_UNSPECIFIED",
+              "ATTEMPT_OUTCOME_KIND_SUCCEEDED",
+              "ATTEMPT_OUTCOME_KIND_FAILED",
+              "ATTEMPT_OUTCOME_KIND_TIMED_OUT",
+              "ATTEMPT_OUTCOME_KIND_STALLED",
+              "ATTEMPT_OUTCOME_KIND_CANCELLED",
+              "ATTEMPT_OUTCOME_KIND_THROTTLED",
+              "ATTEMPT_OUTCOME_KIND_INVALID_OUTPUT",
+              "ATTEMPT_OUTCOME_KIND_MODEL_UNAVAILABLE",
+              "ATTEMPT_OUTCOME_KIND_LOST"
+            ],
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "runner": {
+            "type": "string"
+          },
+          "startedAt": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "UntrustedText": {
+        "properties": {
+          "originalLength": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "text": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "bearerAuth": {
+        "bearerFormat": "JWT",
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "title": "mintswarm Control API",
+    "version": "1"
+  },
+  "openapi": "3.0.3",
+  "paths": {
+    "/v1/jobs/{job}": {
+      "get": {
+        "operationId": "ObserveService.GetJob",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "GetJob",
+        "tags": [
+          "ObserveService"
+        ]
+      }
+    },
+    "/v1/projects": {
+      "get": {
+        "operationId": "ObserveService.ListProjects",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListProjectsResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "ListProjects",
+        "tags": [
+          "ObserveService"
+        ]
+      }
+    },
+    "/v1/projects/{project}/items": {
+      "get": {
+        "operationId": "ObserveService.ListItems",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "states",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "open",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kinds",
+            "required": false,
+            "schema": {
+              "items": {
+                "enum": [
+                  "ITEM_KIND_UNSPECIFIED",
+                  "ITEM_KIND_DESIGN",
+                  "ITEM_KIND_PLAN",
+                  "ITEM_KIND_IMPLEMENTATION",
+                  "ITEM_KIND_GOAL",
+                  "ITEM_KIND_IDEA"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "waiting_on",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "waiting",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "admitted",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "parent",
+            "required": false,
+            "schema": {
+              "description": "64-bit unsigned integer (string-encoded)",
+              "format": "uint64",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "updated_after",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "view",
+            "required": false,
+            "schema": {
+              "enum": [
+                "ITEM_VIEW_UNSPECIFIED",
+                "ITEM_VIEW_BASIC",
+                "ITEM_VIEW_FULL"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListItemsResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "ListItems",
+        "tags": [
+          "ObserveService"
+        ]
+      }
+    },
+    "/v1/projects/{project}/items/{number}": {
+      "get": {
+        "operationId": "ObserveService.GetItem",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "number",
+            "required": true,
+            "schema": {
+              "description": "64-bit unsigned integer (string-encoded)",
+              "format": "uint64",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "view",
+            "required": false,
+            "schema": {
+              "enum": [
+                "ITEM_VIEW_UNSPECIFIED",
+                "ITEM_VIEW_BASIC",
+                "ITEM_VIEW_FULL"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Item"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "GetItem",
+        "tags": [
+          "ObserveService"
+        ]
+      }
+    },
+    "/v1/projects/{project}/jobs": {
+      "get": {
+        "operationId": "ObserveService.ListJobs",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "repository",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "number",
+            "required": false,
+            "schema": {
+              "description": "64-bit unsigned integer (string-encoded)",
+              "format": "uint64",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "pull_repository",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "pull_number",
+            "required": false,
+            "schema": {
+              "description": "64-bit unsigned integer (string-encoded)",
+              "format": "uint64",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "statuses",
+            "required": false,
+            "schema": {
+              "items": {
+                "enum": [
+                  "JOB_STATUS_UNSPECIFIED",
+                  "JOB_STATUS_OPEN",
+                  "JOB_STATUS_LEASED",
+                  "JOB_STATUS_FAILED",
+                  "JOB_STATUS_CANCELLED"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "executors",
+            "required": false,
+            "schema": {
+              "items": {
+                "enum": [
+                  "EXECUTOR_UNSPECIFIED",
+                  "EXECUTOR_PLANE",
+                  "EXECUTOR_RUNNER",
+                  "EXECUTOR_INTERACTIVE",
+                  "EXECUTOR_EXTERNAL"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "class",
+            "required": false,
+            "schema": {
+              "enum": [
+                "JOB_CLASS_UNSPECIFIED",
+                "JOB_CLASS_STAGE",
+                "JOB_CLASS_STEP",
+                "JOB_CLASS_INTERACTION",
+                "JOB_CLASS_SERVICE"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "ready",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListJobsResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "ListJobs",
+        "tags": [
+          "ObserveService"
+        ]
+      }
+    },
+    "/v1/projects/{project}/pulls": {
+      "get": {
+        "operationId": "ObserveService.ListPulls",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "repositories",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "phases",
+            "required": false,
+            "schema": {
+              "items": {
+                "enum": [
+                  "PULL_PHASE_UNSPECIFIED",
+                  "PULL_PHASE_DRAFT",
+                  "PULL_PHASE_READY",
+                  "PULL_PHASE_AWAITING_APPROVAL",
+                  "PULL_PHASE_CHANGES_REQUESTED",
+                  "PULL_PHASE_APPROVED",
+                  "PULL_PHASE_MERGED",
+                  "PULL_PHASE_CLOSED"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "item",
+            "required": false,
+            "schema": {
+              "description": "64-bit unsigned integer (string-encoded)",
+              "format": "uint64",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "linked",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "open",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "updated_after",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListPullsResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "ListPulls",
+        "tags": [
+          "ObserveService"
+        ]
+      }
+    },
+    "/v1/projects/{project}/pulls/{owner}/{repo}/{number}": {
+      "get": {
+        "operationId": "ObserveService.GetPull",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "owner",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "repo",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "number",
+            "required": true,
+            "schema": {
+              "description": "64-bit unsigned integer (string-encoded)",
+              "format": "uint64",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pull"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "GetPull",
+        "tags": [
+          "ObserveService"
+        ]
+      }
+    },
+    "/v1/projects/{project}/runs": {
+      "get": {
+        "operationId": "ObserveService.ListStageRuns",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "item",
+            "required": false,
+            "schema": {
+              "description": "64-bit unsigned integer (string-encoded)",
+              "format": "uint64",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kinds",
+            "required": false,
+            "schema": {
+              "items": {
+                "enum": [
+                  "JOB_KIND_UNSPECIFIED",
+                  "JOB_KIND_PREPARE",
+                  "JOB_KIND_ANALYSE",
+                  "JOB_KIND_RECLASSIFY",
+                  "JOB_KIND_DESIGN",
+                  "JOB_KIND_DECOMPOSE",
+                  "JOB_KIND_FILE_CHILDREN",
+                  "JOB_KIND_PLAN",
+                  "JOB_KIND_PLAN_FLOOR",
+                  "JOB_KIND_ASSESS",
+                  "JOB_KIND_DECIDE_PLAN",
+                  "JOB_KIND_IMPLEMENT",
+                  "JOB_KIND_COMMIT",
+                  "JOB_KIND_GATES",
+                  "JOB_KIND_SUMMARISE_GATES",
+                  "JOB_KIND_PUSH",
+                  "JOB_KIND_REVIEW",
+                  "JOB_KIND_ADDRESS",
+                  "JOB_KIND_LANDING_FLOOR",
+                  "JOB_KIND_LANDING_JUDGE",
+                  "JOB_KIND_DECIDE_LANDING",
+                  "JOB_KIND_LAND",
+                  "JOB_KIND_RELEASE",
+                  "JOB_KIND_REBASE",
+                  "JOB_KIND_RESOLVE",
+                  "JOB_KIND_AWAIT_CLOSED",
+                  "JOB_KIND_AWAIT_MERGED",
+                  "JOB_KIND_EVALUATE",
+                  "JOB_KIND_EFFECT",
+                  "JOB_KIND_INTERPRET",
+                  "JOB_KIND_SWEEP",
+                  "JOB_KIND_SWEEP_COMMIT",
+                  "JOB_KIND_RECONCILE",
+                  "JOB_KIND_REPLAN",
+                  "JOB_KIND_PRUNE_ATTEMPTS",
+                  "JOB_KIND_GITHUB_STATUS_POLL",
+                  "JOB_KIND_PRUNE_JOB_LOG",
+                  "JOB_KIND_PRUNE_RUNNERS",
+                  "JOB_KIND_PIN",
+                  "JOB_KIND_RECONCILE_PULL"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "running",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "ended_after",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListStageRunsResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "ListStageRuns",
+        "tags": [
+          "ObserveService"
+        ]
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "ObserveService"
+    }
+  ]
+}

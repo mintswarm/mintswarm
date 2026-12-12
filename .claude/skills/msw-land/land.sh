@@ -7,12 +7,12 @@
 #   branch: it reads git/ref/heads/<branch> once and, while the branch is still there, up to five
 #   more times 2 s apart, prints `head_branch: deleted`, `head_branch: kept at <sha>` or
 #   `head_branch: unknown (<reason>)`, and deletes a kept or unknown branch as the bee.
-# land.sh --glossary PR : lands a green glossary PR with `mintswarm-server tool land --glossary`
-#   and no steer (step 18), then acts on that tool's own `head_branch:` line the same way, without
-#   reading the branch again.
-# Refuses factory-branch first; pr-not-merged; checks-not-green; branch-not-deleted after the last
-#   write and fact when the head branch could not be deleted; fact-not-recorded when a fact was not
-#   recorded.
+# land.sh --glossary PR : lands a glossary PR with `mintswarm-server tool land --glossary` and no
+#   steer (step 18), whose merge guard 5 judges the head's checks and skips keeper checks outside
+#   tracker.actions.merge.required_checks; then acts on that tool's own `head_branch:` line the
+#   same way, without reading the branch again.
+# Refuses factory-branch first; pr-not-merged; branch-not-deleted after the last write and fact
+#   when the head branch could not be deleted; fact-not-recorded when a fact was not recorded.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
@@ -65,12 +65,6 @@ delete_head() {
 
 if [ "$glossary" = 1 ]; then
     head="$(msw_gh pr view "$pr" --json headRefOid --jq .headRefOid)"
-    checks_exit=0
-    buckets="$(msw_gh pr checks "$pr" --json bucket --jq '[.[].bucket] | unique | join(",")')" || checks_exit=$?
-    case "$checks_exit:$buckets" in
-    0:pass | 0:pass,skipping | 0:skipping,pass) ;;
-    *) msw_refuse checks-not-green "PR #$pr checks are not all green (${buckets:-none})" ;;
-    esac
     msw_server tool land "$pr" --repo "$MSW_REPO" --setup "$MSW_DOGFOOD/project-setup.yaml" \
         --base "origin/$MSW_WORK_BRANCH" --sha "$head" --glossary >"$tmp/land" ||
         { cat "$tmp/land"; msw_fail "tool land did not merge PR #$pr"; }

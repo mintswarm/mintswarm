@@ -4,7 +4,10 @@
 #   decisions and the landing floor (tool landing-floor), all through runner-at-base.sh, then the
 #   landing stage's inputs (rounds, plan, diff, vcs.json). Keep the last review round first
 #   (msw-post-review with --no-address). Records the head in .mintswarm/job/landing-head.
-# Exits 3 while a CI check is pending: a wait, not a refusal; run it again after CI completes.
+# Exits 3 once the facts are assembled, while a check they list is still running (a check run with
+#   no conclusion or a pending commit status). Keeper check runs outside
+#   tracker.actions.merge.required_checks are not in the facts. A wait, not a refusal; run it again
+#   after the checks complete.
 # Refuses no-plan-approval when no keeper `plan approved` record is on the issue; no-job-dir;
 #   pr-not-found.
 set -euo pipefail
@@ -19,11 +22,6 @@ components="$(msw_components "$job")"
 [ -n "$components" ] || msw_fail "inputs/issue.md names no components"
 pr="$(msw_pr "$issue" "$slug")"
 [ -n "$pr" ] || msw_refuse pr-not-found "no PR has the head branch mintswarm/$issue-$slug"
-pending="$(msw_gh pr checks "$pr" --json bucket --jq '[.[] | select(.bucket == "pending")] | length' || true)"
-if [ "${pending:-1}" != 0 ]; then
-    echo "landing-pre: ${pending:-some} CI checks still pending on PR #$pr; collect the facts after CI completes"
-    exit 3
-fi
 msw_fetch
 cd "$worktree"
 head="$(git rev-parse HEAD)"
@@ -55,6 +53,11 @@ done
 msw_tool --head "origin/$MSW_WORK_BRANCH" landing-facts --worktree . assemble --responses "$responses" --pr "$pr" --issue "$issue" \
     --head "$head" --base "$base" --approver "$approver" --approved-at "$approved_at" \
     ${extra[@]+"${extra[@]}"} --rounds "$rounds"
+pending="$(jq '[.checks[] | select((.source == "check-run" and .conclusion == null) or (.source == "status" and .conclusion == "pending"))] | length' .mintswarm/job/inputs/landing/facts.json)" || msw_fail "cannot read the checks of .mintswarm/job/inputs/landing/facts.json"
+if [ "$pending" != 0 ]; then
+    echo "landing-pre: $pending checks still running on PR #$pr's head; run it again after they complete"
+    exit 3
+fi
 msw_ancestors "$issue" "$worktree"
 
 plan=.mintswarm/job/held/artefacts/plan.md
