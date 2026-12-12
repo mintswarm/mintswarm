@@ -1,0 +1,350 @@
+syntax = "proto3";
+
+package mintswarm.control.v1;
+
+import "google/protobuf/timestamp.proto";
+import "mintswarm/job/v1/job.proto";
+import "mintswarm/runner/v1/events.proto";
+import "mintswarm/watch/v1/github.proto";
+
+// The resources of the Control API (design #578, §5 and §6): the projects,
+// their items and pull requests, and the plane's jobs and stage runs, as the
+// `ObserveService` reads return them.
+//
+// Resource names follow `projects/{project}`,
+// `projects/{project}/items/{number}`,
+// `projects/{project}/pulls/{repository}/{number}` and `jobs/{job}`. Adding
+// fields or enum values is a minor change. A breaking change gets a `v2/`
+// package beside this one.
+//
+// Text a GitHub user wrote, such as a title, travels as
+// `mintswarm.watch.v1.UntrustedText`; logins and repository names are
+// GitHub-constrained identifiers and travel as plain strings.
+
+// A project: a `projects` row, with the repository its items are tracked in
+// and the code repositories its pull requests are in.
+message Project {
+  // The project id.
+  string project = 1;
+  // The tracker repository, owner/name in lower case: the project's
+  // decision tracker, whose issues are the project's items.
+  string tracker_repository = 2;
+  // The code repositories, each owner/name in lower case, whose pull
+  // requests are the project's pulls.
+  repeated string repositories = 3;
+}
+
+// Whether an issue is open, as the work-item DAG holds it
+// (`item_dag_nodes.state`).
+enum ItemState {
+  // Not set; never sent.
+  ITEM_STATE_UNSPECIFIED = 0;
+  // The issue is open.
+  ITEM_STATE_OPEN = 1;
+  // The issue is closed.
+  ITEM_STATE_CLOSED = 2;
+  // The issue no longer exists, or is no longer readable as an issue.
+  ITEM_STATE_GONE = 3;
+  // Nobody could read the issue; it counts as open.
+  ITEM_STATE_UNKNOWN = 4;
+}
+
+// An item: one full row of the work-item DAG in the project's tracker
+// repository. A stub, an issue the DAG knows only as an edge's far end,
+// appears only as an `ItemRef`.
+message Item {
+  // The project id.
+  string project = 1;
+  // The tracker repository, owner/name in lower case.
+  string repository = 2;
+  // The issue number.
+  uint64 number = 3;
+  // The issue's web URL.
+  string url = 4;
+  // The DAG's node kind; unset when none applies.
+  ItemKind kind = 5;
+  // The issue's title.
+  mintswarm.watch.v1.UntrustedText title = 6;
+  // `tracker.short_title` as read; empty when unset.
+  string short_title = 7;
+  // Whether the issue is open (`item_dag_nodes.state`).
+  ItemState open_state = 8;
+  // The issue's label names.
+  repeated string labels = 9;
+  // The item's components, from `tracker.components`.
+  repeated string components = 10;
+  // The item's lifecycle state, `msw-state`.
+  LifecycleState state = 11;
+  // The issue's assignees.
+  repeated Person assignees = 12;
+  // The logins of the assignees that are people, not bots: whom the item
+  // waits on.
+  repeated string waiting_on = 13;
+  // Since when the item has waited on a person; unset when it waits on
+  // nobody.
+  google.protobuf.Timestamp waiting_since = 14;
+  // Whether the item may be admitted to the factory.
+  bool admissible = 15;
+  // Whether the item has been admitted to the factory.
+  bool admitted = 16;
+  // The login of the item's owner; empty when none.
+  string owner = 17;
+  // The item's parent; unset when it has none.
+  ItemRef parent = 18;
+  // The items that block this one, each with its state; the blockers that
+  // could not be read are counted in `unread_blockers` instead.
+  repeated ItemRef blockers = 19;
+  // How many blockers could not be read.
+  uint64 unread_blockers = 20;
+  // The item's children; FULL view only.
+  repeated ItemRef children = 21;
+  // The items this one blocks; FULL view only.
+  repeated ItemRef blocking = 22;
+  // The pull requests linked to the item.
+  repeated PullRef pulls = 23;
+  // When the issue was last updated, as the tracker says.
+  google.protobuf.Timestamp updated_at = 24;
+  // When the issue was closed, as the tracker says; unset while it is open.
+  google.protobuf.Timestamp closed_at = 25;
+  // When the plane last read the issue.
+  google.protobuf.Timestamp reconciled_at = 26;
+  // The issue's raw type (§7.2). In issue-types mode, GitHub's type name,
+  // such as `Idea` or `Triage`; in labels mode, the lower-case
+  // `tracker.kinds` key, such as `goal` or `idea`, for mapped entries only.
+  // Empty when none.
+  string issue_type = 27;
+}
+
+// The DAG's node kind of an item. `mintswarm.job.v1.WorkItemKind`, the kind
+// of a work item, is a different enum and is untouched.
+enum ItemKind {
+  // Not set; no kind applies.
+  ITEM_KIND_UNSPECIFIED = 0;
+  // A design issue.
+  ITEM_KIND_DESIGN = 1;
+  // A plan issue.
+  ITEM_KIND_PLAN = 2;
+  // An implementation issue.
+  ITEM_KIND_IMPLEMENTATION = 3;
+  // A milestone-tracking issue; never work (§7.6).
+  ITEM_KIND_GOAL = 4;
+  // An idea; never work (§7.6).
+  ITEM_KIND_IDEA = 5;
+}
+
+// Where an item's lifecycle state comes from.
+enum StateSource {
+  // Not set; never sent.
+  STATE_SOURCE_UNSPECIFIED = 0;
+  // The tracker's state field, as read.
+  STATE_SOURCE_TRACKER = 1;
+  // The plane's projection of the item's jobs (`projection::project`).
+  STATE_SOURCE_PLANE = 2;
+}
+
+// An item's lifecycle state, `msw-state`.
+message LifecycleState {
+  // A `tracker.state.options` name, such as `awaiting approval`.
+  string value = 1;
+  // Where the value comes from.
+  StateSource source = 2;
+  // Since when the item has been in this state, as the plane observed it.
+  google.protobuf.Timestamp since = 3;
+}
+
+// A GitHub account: a person or a bot.
+message Person {
+  // The account's login.
+  string login = 1;
+  // Whether the account is a bot.
+  bool bot = 2;
+}
+
+// A reference to an issue: an item, or a stub the DAG knows only as an
+// edge's far end.
+message ItemRef {
+  // The issue's repository, owner/name in lower case.
+  string repository = 1;
+  // The issue number.
+  uint64 number = 2;
+  // Whether the issue is open.
+  ItemState open_state = 3;
+  // Whether the DAG knows the issue only as an edge's far end.
+  bool stub = 4;
+}
+
+// A reference to a pull request.
+message PullRef {
+  // The pull request's code repository, owner/name in lower case.
+  string repository = 1;
+  // The pull request number.
+  uint64 number = 2;
+  // The pull request's phase.
+  PullPhase phase = 3;
+}
+
+// Whether a pull request is open, as GitHub says.
+enum PullState {
+  // Not set; never sent.
+  PULL_STATE_UNSPECIFIED = 0;
+  // The pull request is open.
+  PULL_STATE_OPEN = 1;
+  // The pull request was closed without being merged.
+  PULL_STATE_CLOSED = 2;
+  // The pull request was merged.
+  PULL_STATE_MERGED = 3;
+}
+
+// A pull request of one of the project's code repositories.
+message Pull {
+  // The project id.
+  string project = 1;
+  // The code repository, owner/name in lower case.
+  string repository = 2;
+  // The pull request number.
+  uint64 number = 3;
+  // The pull request's web URL.
+  string url = 4;
+  // The pull request's title.
+  mintswarm.watch.v1.UntrustedText title = 5;
+  // The linked item; unset when none.
+  ItemRef item = 6;
+  // The issue number the head branch names; 0 when none.
+  uint64 head_item = 7;
+  // The head branch's name.
+  string head_branch = 8;
+  // The head commit's SHA.
+  string head_sha = 9;
+  // Whether the pull request is open, closed or merged.
+  PullState state = 10;
+  // Whether the pull request is a draft.
+  bool draft = 11;
+  // The pull request's phase.
+  PullPhase phase = 12;
+  // The accounts whose review is requested.
+  repeated Person requested_reviewers = 13;
+  // The teams whose review is requested, by slug.
+  repeated string requested_teams = 14;
+  // The person reviewers whose latest review that is not dismissed
+  // approves, by login.
+  repeated string approved_by = 15;
+  // The person reviewers whose latest review that is not dismissed
+  // requests changes, by login.
+  repeated string changes_requested_by = 16;
+  // Since when the pull request has been in its phase, as the plane
+  // observed it.
+  google.protobuf.Timestamp phase_since = 17;
+  // When the plane first wrote the pull request's row or first saw it open
+  // and not a draft.
+  google.protobuf.Timestamp ready_at = 18;
+  // When the pull request was created.
+  google.protobuf.Timestamp created_at = 19;
+  // When the pull request was last updated.
+  google.protobuf.Timestamp updated_at = 20;
+  // When the pull request was merged; unset unless it was.
+  google.protobuf.Timestamp merged_at = 21;
+  // When the pull request was closed; unset while it is open.
+  google.protobuf.Timestamp closed_at = 22;
+  // When the plane last read the pull request.
+  google.protobuf.Timestamp reconciled_at = 23;
+}
+
+// Where a pull request stands on its way to a merge: the first of the values
+// below that applies, in their order from `MERGED` up to `READY` (§7.3).
+enum PullPhase {
+  // Not set; never sent.
+  PULL_PHASE_UNSPECIFIED = 0;
+  // The pull request is a draft.
+  PULL_PHASE_DRAFT = 1;
+  // Open and not a draft, with no pending review request and no review
+  // that requests changes or approves.
+  PULL_PHASE_READY = 2;
+  // A review is requested from a person or a team and is still pending.
+  PULL_PHASE_AWAITING_APPROVAL = 3;
+  // A person reviewer's latest review requests changes.
+  PULL_PHASE_CHANGES_REQUESTED = 4;
+  // A person reviewer's latest review approves.
+  PULL_PHASE_APPROVED = 5;
+  // The pull request was merged.
+  PULL_PHASE_MERGED = 6;
+  // The pull request was closed without being merged.
+  PULL_PHASE_CLOSED = 7;
+}
+
+// The kind of a job: a job kind, or an interaction kind for an interaction
+// job.
+message JobKindRef {
+  // The kind; exactly one is set.
+  oneof kind {
+    // The kind of a job that is not an interaction job.
+    mintswarm.job.v1.JobKind job_kind = 1;
+    // The kind of an interaction job.
+    mintswarm.job.v1.InteractionKind interaction_kind = 2;
+  }
+}
+
+// A job on the plane's queue. The queue is live-only: a finished job is
+// deleted, and is no longer served.
+message Job {
+  // The job's id, `jobs.id` as text.
+  string job = 1;
+  // The project id; empty for a plane-wide job.
+  string project = 2;
+  // The repository of `number`; empty when there is no number.
+  string repository = 3;
+  // The issue of the job's work item, or of a service job; 0 when none.
+  uint64 number = 4;
+  // The pull request a `reconcile_pull` job reads; unset for every other
+  // kind.
+  PullRef pull = 17;
+  // The job's kind.
+  JobKindRef kind = 5;
+  // Who takes the job.
+  mintswarm.job.v1.Executor executor = 6;
+  // The job's stored status.
+  mintswarm.job.v1.JobStatus status = 7;
+  // Whether nothing blocks the job and its `not_before` has passed.
+  bool ready = 8;
+  // The ids of the jobs that block this one.
+  repeated string blocked_by = 9;
+  // How many attempts the job has had.
+  uint32 attempts = 10;
+  // The id of the runner the job is assigned to; empty when none.
+  string assigned_runner = 11;
+  // The holder of the job's lease; empty when it is not leased.
+  string lease_holder = 12;
+  // When the job's lease expires; unset when it is not leased.
+  google.protobuf.Timestamp lease_expires_at = 13;
+  // The earliest time the job may be taken; unset when it may be taken at
+  // once.
+  google.protobuf.Timestamp not_before = 14;
+  // Since when the job has been open.
+  google.protobuf.Timestamp open_since = 15;
+  // When the job was created.
+  google.protobuf.Timestamp created_at = 16;
+}
+
+// One attempt of a stage job: from the attempt log once it has ended, from
+// the leased job while it runs.
+message StageRun {
+  // The attempt's id.
+  string attempt = 1;
+  // The id of the attempt's job.
+  string job = 2;
+  // The project id.
+  string project = 3;
+  // The item's issue number, in the project's tracker repository.
+  uint64 item = 4;
+  // The job's kind, a stage kind.
+  mintswarm.job.v1.JobKind kind = 5;
+  // Who took the job.
+  mintswarm.job.v1.Executor executor = 6;
+  // The id of the runner that ran the attempt.
+  string runner = 7;
+  // When the attempt started.
+  google.protobuf.Timestamp started_at = 8;
+  // When the attempt ended; unset while it runs.
+  google.protobuf.Timestamp ended_at = 9;
+  // How the attempt ended; unset while it runs.
+  mintswarm.runner.v1.AttemptOutcomeKind outcome = 10;
+}

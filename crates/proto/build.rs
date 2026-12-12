@@ -14,11 +14,14 @@
 //! types, such as `google.protobuf.Timestamp`, are `prost-reflect`'s
 //! re-export of `prost-types`.
 //!
-//! The vendored `google.api` files under `api/proto/google/api/` stay in
-//! `descriptors.bin`, so the descriptor pool resolves the imports of the
-//! protos that use them, but they are dropped from the set given to code
-//! generation: no Rust module is generated for `google.api`, since no
-//! generated type refers to one; only method options do.
+//! The vendored googleapis files under `api/proto/google/api/` and
+//! `api/proto/google/rpc/` stay in `descriptors.bin`, so the descriptor pool
+//! resolves the imports of the protos that use them, but they are dropped
+//! from the set given to code generation: no Rust module is generated for
+//! `google.api` or `google.rpc`. No generated type refers to `google.api`;
+//! only method options do. No generated type refers to `google.rpc` either;
+//! its files are vendored so that the Control API's error contract can name
+//! `google.rpc.Status` and `ErrorInfo`.
 //!
 //! `ProbeResult.Known.facts` is generated as a `BTreeMap`, the map type of
 //! `domain::probe`.
@@ -64,8 +67,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
     let mut fds = compiler.file_descriptor_set();
     // Only the HTTP annotations, which are method options, refer to
-    // `google.api`; see the module doc.
-    fds.file.retain(|file| file.package() != "google.api");
+    // `google.api`, and nothing generated refers to `google.rpc`; see the
+    // module doc.
+    fds.file
+        .retain(|file| !matches!(file.package(), "google.api" | "google.rpc"));
 
     let mut config = tonic_prost_build::Config::new();
     // `prost::Name` gives `src/lib.rs` each message's descriptor in the set.

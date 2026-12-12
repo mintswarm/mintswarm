@@ -123,6 +123,7 @@ pub const fn kind_projection(kind: Kind) -> KindProjection {
             | JobKind::GithubStatusPoll
             | JobKind::PruneJobLog
             | JobKind::PruneRunners
+            | JobKind::ReconcilePull
             | JobKind::AwaitClosed
             | JobKind::Unspecified => NotProjected,
         },

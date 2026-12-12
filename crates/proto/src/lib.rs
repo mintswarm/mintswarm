@@ -1,8 +1,9 @@
 //! Rust code generated from the protos under `api/proto/`: the shared
 //! `Secret`, the runner protocol, the runner's local job tools service, the job
-//! vocabulary, the watch protocol and the authentication contract; and the
-//! hand-written job rules in [`job`]: the pipeline table, its planner and its
-//! counters, the queue model, the assigner pass's rules and the kind projection.
+//! vocabulary, the watch protocol, the authentication contract and the Control
+//! API contract; and the hand-written job rules in [`job`]: the pipeline table,
+//! its planner and its counters, the queue model, the assigner pass's rules and
+//! the kind projection.
 //!
 //! It also generates the eight vendored OTLP packages under `api/proto/opentelemetry/`:
 //! `opentelemetry.proto.{common,resource,trace,logs,metrics}.v1` and
@@ -125,9 +126,26 @@ mod mintswarm {
             tonic::include_proto!("mintswarm.auth.v1");
         }
     }
+
+    /// The `mintswarm.control.v1` package.
+    pub mod control {
+        /// Version 1 of the Control API contract (design #578, §6): the
+        /// resources the reads return, `Project`, `Item`, `Pull`, `Job` and
+        /// `StageRun`, with their references and enums (`resources.proto`);
+        /// and `ObserveService`, its requests and responses, `ItemView` and
+        /// `JobClass` (`observe.proto`), with the generated tonic client and
+        /// server. Its titles are `watch::v1::UntrustedText`, and its job
+        /// enums those of `job::v1`.
+        ///
+        /// Like every client in this crate, the client has no `connect(dst)`
+        /// constructor: build one with `ObserveServiceClient::new(channel)`.
+        pub mod v1 {
+            tonic::include_proto!("mintswarm.control.v1");
+        }
+    }
 }
 
-pub use mintswarm::{auth, common, runner, watch};
+pub use mintswarm::{auth, common, control, runner, watch};
 
 pub mod job;
 

@@ -963,17 +963,29 @@ async fn only_service_kinds_may_lack_a_work_item() {
                 service(JobKind::Reconcile, Some(7)),
                 service(JobKind::Replan, Some(7)),
                 service(JobKind::Sweep, None),
+                service(JobKind::ReconcilePull, None),
             ],
             vec![],
         )
         .await
         .unwrap();
-    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs.len(), 4);
     let taken = take(&queue, 10, LEASE).await;
     assert!(taken.iter().all(|taken| matches!(
         &taken.job.scope,
         JobScope::Service(scope) if scope.project.0 == PROJECT
     )));
+    assert!(
+        taken
+            .iter()
+            .any(|taken| taken.job.kind == Kind::Job(JobKind::ReconcilePull)
+                && taken.job.scope
+                    == JobScope::Service(ServiceScope {
+                        project: ProjectId(PROJECT.into()),
+                        issue: None,
+                    })),
+        "{taken:?}"
+    );
 
     let refused = queue
         .insert(vec![service(JobKind::Implement, Some(7))], vec![])
@@ -2128,6 +2140,13 @@ const CLA_UP: &str = include_str!("../migrations/mintswarm/migrations/2026120808
 const CLA_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261208083542_cla.down.sql");
 
+/// The migration that admits the pull request reconcile among the service kinds of
+/// `jobs_service_kind`.
+const RECONCILE_PULL_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261212105750_reconcile_pull_kind.up.sql");
+const RECONCILE_PULL_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261212105750_reconcile_pull_kind.down.sql");
+
 /// The version of an embedded file: the leading 14 digits of its file name.
 fn version_of_file(path: &str) -> &str {
     let file = path.rsplit('/').next().unwrap_or(path);
@@ -2223,6 +2242,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        RECONCILE_PULL_DOWN,
+        "the pull request reconcile kind's down migration",
+    )
+    .await;
     run_migration(&admin, CLA_DOWN, "the CLA records' down migration").await;
     run_migration(
         &admin,
@@ -2282,6 +2307,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     )
     .await;
     run_migration(&admin, CLA_UP, "the CLA records' up migration").await;
+    run_migration(
+        &admin,
+        RECONCILE_PULL_UP,
+        "the pull request reconcile kind's up migration",
+    )
+    .await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
@@ -2928,7 +2959,9 @@ async fn old_kinds_counters_and_escalations_migrate_to_the_generated_names() {
                           attempt, lease_epoch, executor, started_at, ended_at, outcome) \
                           VALUES ($1, $2, 1, $3, 'a', 1, 'plane:x', now(), now(), \
                           'ATTEMPT_OUTCOME_KIND_SUCCEEDED') RETURNING id";
+    // `reconcile_pull` postdates the job kind names migration, which has no old name for it.
     let kinds: Vec<Kind> = specified::<JobKind>()
+        .filter(|kind| *kind != JobKind::ReconcilePull)
         .map(Kind::Job)
         .chain(specified::<InteractionKind>().map(Kind::Interaction))
         .collect();
@@ -3608,7 +3641,14 @@ async fn the_runner_registry_migration_reverts_and_applies_again() {
     let before = catalog_by_name(&admin).await;
     for round in 0..2 {
         // The later migrations are reverted first and applied again last, in version order: the
-        // job kind names' re-adds the CHECKs the registry's adds, over the generated names.
+        // job kind names' re-adds the CHECKs the registry's adds, over the generated names, and
+        // the pull request reconcile kind's re-adds `jobs_service_kind` with its kind.
+        run_migration(
+            &admin,
+            RECONCILE_PULL_DOWN,
+            "the pull request reconcile kind's down migration",
+        )
+        .await;
         run_migration(&admin, JOB_KIND_DOWN, "the job kind names' down migration").await;
         run_migration(
             &admin,
@@ -3653,6 +3693,12 @@ async fn the_runner_registry_migration_reverts_and_applies_again() {
         )
         .await;
         run_migration(&admin, JOB_KIND_UP, "the job kind names' up migration").await;
+        run_migration(
+            &admin,
+            RECONCILE_PULL_UP,
+            "the pull request reconcile kind's up migration",
+        )
+        .await;
         assert_eq!(catalog_by_name(&admin).await, before, "round {round}");
         queue.schema_ready().await.expect("the schema is ready");
         let runners: i64 = admin

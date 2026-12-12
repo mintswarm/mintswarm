@@ -1,0 +1,278 @@
+syntax = "proto3";
+
+package mintswarm.control.v1;
+
+import "google/api/annotations.proto";
+import "google/protobuf/timestamp.proto";
+import "mintswarm/control/v1/resources.proto";
+import "mintswarm/job/v1/job.proto";
+
+// The reads of the Control API (design #578, §6), for the console MCP, the
+// CLI and the UI. Every call is unary and binds `GET`.
+//
+// Paging (§11): `page_size` defaults to 50 and is at most 200; `page_token`
+// is the `next_page_token` of the previous page, an opaque keyset cursor
+// over the sort key and the resource key, stable under inserts. The last
+// page has an empty `next_page_token`.
+//
+// Filtering (§11): the filters of one request are combined with AND, and
+// the values within one repeated filter with OR. An unset filter, a zero
+// number, an empty string or an empty list, matches everything.
+//
+// Errors (§11): a `google.rpc.Status` with an `ErrorInfo` detail whose
+// `reason` is a stable upper-case name, such as `ITEM_NOT_FOUND`.
+// `INVALID_ARGUMENT` for a malformed or foreign `page_token`; `NOT_FOUND`
+// for an unknown project, item, pull request or job; `UNAVAILABLE` when the
+// database is unreachable or the server is shutting down.
+service ObserveService {
+  // Lists the projects.
+  rpc ListProjects(ListProjectsRequest) returns (ListProjectsResponse) {
+    option (google.api.http) = {get: "/v1/projects"};
+  }
+
+  // Lists a project's items, newest `updated_at` first.
+  rpc ListItems(ListItemsRequest) returns (ListItemsResponse) {
+    option (google.api.http) = {get: "/v1/projects/{project}/items"};
+  }
+
+  // Returns one item, with the pull requests linked to it.
+  // buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+  rpc GetItem(GetItemRequest) returns (Item) {
+    option (google.api.http) = {get: "/v1/projects/{project}/items/{number}"};
+  }
+
+  // Lists a project's pull requests.
+  rpc ListPulls(ListPullsRequest) returns (ListPullsResponse) {
+    option (google.api.http) = {get: "/v1/projects/{project}/pulls"};
+  }
+
+  // Returns one pull request.
+  // buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+  rpc GetPull(GetPullRequest) returns (Pull) {
+    option (google.api.http) = {get: "/v1/projects/{project}/pulls/{owner}/{repo}/{number}"};
+  }
+
+  // Lists a project's jobs on the queue. A plane-wide job, which has no
+  // project, is reached only by `GetJob`.
+  rpc ListJobs(ListJobsRequest) returns (ListJobsResponse) {
+    option (google.api.http) = {get: "/v1/projects/{project}/jobs"};
+  }
+
+  // Returns one job, of any project or plane-wide.
+  //
+  // Errors: `NOT_FOUND` once the job is done, since the queue is live-only.
+  // buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+  rpc GetJob(GetJobRequest) returns (Job) {
+    option (google.api.http) = {get: "/v1/jobs/{job}"};
+  }
+
+  // Lists a project's stage runs, newest first: the attempt log's attempts
+  // of stage kinds, and the leased stage jobs. Runs older than the attempt
+  // log's retention are gone, and the response says nothing of them.
+  rpc ListStageRuns(ListStageRunsRequest) returns (ListStageRunsResponse) {
+    option (google.api.http) = {get: "/v1/projects/{project}/runs"};
+  }
+}
+
+// How much of an item a read returns.
+enum ItemView {
+  // Not set: the call's default, `BASIC` for `ListItems` and `FULL` for
+  // `GetItem`.
+  ITEM_VIEW_UNSPECIFIED = 0;
+  // Every field except `children` and `blocking`.
+  ITEM_VIEW_BASIC = 1;
+  // Every field.
+  ITEM_VIEW_FULL = 2;
+}
+
+// The class of a job, by its kind.
+enum JobClass {
+  // Not set: every class.
+  JOB_CLASS_UNSPECIFIED = 0;
+  // A stage job.
+  JOB_CLASS_STAGE = 1;
+  // A step of a work item, landing steps and waits included.
+  JOB_CLASS_STEP = 2;
+  // An interaction job, which waits for a person.
+  JOB_CLASS_INTERACTION = 3;
+  // A service job, which the plane runs for its own upkeep.
+  JOB_CLASS_SERVICE = 4;
+}
+
+// The request of `ListProjects`.
+message ListProjectsRequest {
+  // The page size; 0 for the default.
+  int32 page_size = 1;
+  // The previous page's `next_page_token`; empty for the first page.
+  string page_token = 2;
+}
+
+// One page of projects.
+message ListProjectsResponse {
+  // The projects.
+  repeated Project projects = 1;
+  // The token of the next page; empty on the last page.
+  string next_page_token = 2;
+}
+
+// The request of `ListItems`.
+message ListItemsRequest {
+  // The project id.
+  string project = 1;
+  // Only items whose lifecycle state is one of these `tracker.state.options`
+  // names.
+  repeated string states = 2;
+  // When set, only open items, `ITEM_STATE_OPEN` or `ITEM_STATE_UNKNOWN`,
+  // or only the others.
+  optional bool open = 3;
+  // Only items of one of these kinds.
+  repeated ItemKind kinds = 4;
+  // Only items waiting on this login.
+  string waiting_on = 5;
+  // When set, only items waiting on any person, or only items waiting on
+  // nobody.
+  optional bool waiting = 6;
+  // When set, only admitted items, or only items not admitted.
+  optional bool admitted = 7;
+  // Only the children of this issue number.
+  uint64 parent = 8;
+  // Only items updated after this time.
+  google.protobuf.Timestamp updated_after = 9;
+  // How much of each item to return; `BASIC` when unset.
+  ItemView view = 10;
+  // The page size; 0 for the default.
+  int32 page_size = 11;
+  // The previous page's `next_page_token`; empty for the first page.
+  string page_token = 12;
+}
+
+// One page of items.
+message ListItemsResponse {
+  // The items.
+  repeated Item items = 1;
+  // The token of the next page; empty on the last page.
+  string next_page_token = 2;
+}
+
+// The request of `GetItem`.
+message GetItemRequest {
+  // The project id.
+  string project = 1;
+  // The item's issue number, in the project's tracker repository.
+  uint64 number = 2;
+  // How much of the item to return; `FULL` when unset.
+  ItemView view = 3;
+}
+
+// The request of `ListPulls`.
+message ListPullsRequest {
+  // The project id.
+  string project = 1;
+  // Only pull requests of these code repositories, each owner/name.
+  repeated string repositories = 2;
+  // Only pull requests in one of these phases.
+  repeated PullPhase phases = 3;
+  // Only pull requests linked to this issue number.
+  uint64 item = 4;
+  // When set, only pull requests linked to any item, or only pull requests
+  // linked to none.
+  optional bool linked = 5;
+  // When set, only open pull requests, or only closed and merged ones.
+  optional bool open = 6;
+  // Only pull requests updated after this time.
+  google.protobuf.Timestamp updated_after = 7;
+  // The page size; 0 for the default.
+  int32 page_size = 8;
+  // The previous page's `next_page_token`; empty for the first page.
+  string page_token = 9;
+}
+
+// One page of pull requests.
+message ListPullsResponse {
+  // The pull requests.
+  repeated Pull pulls = 1;
+  // The token of the next page; empty on the last page.
+  string next_page_token = 2;
+}
+
+// The request of `GetPull`.
+message GetPullRequest {
+  // The project id.
+  string project = 1;
+  // The owner of the pull request's code repository.
+  string owner = 2;
+  // The name of the pull request's code repository.
+  string repo = 3;
+  // The pull request number.
+  uint64 number = 4;
+}
+
+// The request of `ListJobs`.
+message ListJobsRequest {
+  // The project id.
+  string project = 1;
+  // Only jobs whose `repository` is this owner/name.
+  string repository = 2;
+  // Only jobs whose `number` is this issue number; it matches issue numbers
+  // only, never a pull request's.
+  uint64 number = 3;
+  // With `pull_number`, the pull filter: only jobs that read the pull
+  // request of this code repository, owner/name. The filter applies only
+  // when both are set.
+  string pull_repository = 4;
+  // With `pull_repository`, the pull filter: only jobs that read the pull
+  // request of this number. The filter applies only when both are set.
+  uint64 pull_number = 5;
+  // Only jobs in one of these statuses.
+  repeated mintswarm.job.v1.JobStatus statuses = 6;
+  // Only jobs taken by one of these executors.
+  repeated mintswarm.job.v1.Executor executors = 7;
+  // Only jobs of this class; every class when unset.
+  JobClass class = 8;
+  // When set, only ready jobs, or only jobs that are not ready.
+  optional bool ready = 9;
+  // The page size; 0 for the default.
+  int32 page_size = 10;
+  // The previous page's `next_page_token`; empty for the first page.
+  string page_token = 11;
+}
+
+// One page of jobs.
+message ListJobsResponse {
+  // The jobs.
+  repeated Job jobs = 1;
+  // The token of the next page; empty on the last page.
+  string next_page_token = 2;
+}
+
+// The request of `GetJob`.
+message GetJobRequest {
+  // The job's id, `jobs.id` as text.
+  string job = 1;
+}
+
+// The request of `ListStageRuns`.
+message ListStageRunsRequest {
+  // The project id.
+  string project = 1;
+  // Only runs of this item's issue number.
+  uint64 item = 2;
+  // Only runs of one of these stage kinds.
+  repeated mintswarm.job.v1.JobKind kinds = 3;
+  // When set, only runs that are still running, or only runs that ended.
+  optional bool running = 4;
+  // Only runs that ended after this time.
+  google.protobuf.Timestamp ended_after = 5;
+  // The page size; 0 for the default.
+  int32 page_size = 6;
+  // The previous page's `next_page_token`; empty for the first page.
+  string page_token = 7;
+}
+
+// One page of stage runs.
+message ListStageRunsResponse {
+  // The stage runs.
+  repeated StageRun stage_runs = 1;
+  // The token of the next page; empty on the last page.
+  string next_page_token = 2;
+}

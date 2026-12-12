@@ -797,6 +797,7 @@ fn only_the_service_jobs_may_lack_a_work_item() {
             Kind::Job(JobKind::GithubStatusPoll),
             Kind::Job(JobKind::PruneJobLog),
             Kind::Job(JobKind::PruneRunners),
+            Kind::Job(JobKind::ReconcilePull),
         ]
     );
 }

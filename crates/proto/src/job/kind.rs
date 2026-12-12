@@ -191,9 +191,9 @@ impl Kind {
     }
 
     /// Whether a job of this kind may have no work item: true for the service jobs only, the
-    /// `evaluate`, `sweep`, `sweep_commit`, `reconcile` and `replan` jobs, whose [`JobScope`] is
-    /// a [`ServiceScope`] instead, and the plane-wide ones ([`Kind::plane_wide`]), whose scope is
-    /// `JobScope::Plane`.
+    /// `evaluate`, `sweep`, `sweep_commit`, `reconcile`, `replan` and `reconcile_pull` jobs,
+    /// whose [`JobScope`] is a [`ServiceScope`] instead, and the plane-wide ones
+    /// ([`Kind::plane_wide`]), whose scope is `JobScope::Plane`.
     ///
     /// [`JobScope`]: crate::job::queue::JobScope
     /// [`ServiceScope`]: crate::job::queue::ServiceScope
@@ -210,6 +210,7 @@ impl Kind {
                     | JobKind::GithubStatusPoll
                     | JobKind::PruneJobLog
                     | JobKind::PruneRunners
+                    | JobKind::ReconcilePull
             )
         )
     }
