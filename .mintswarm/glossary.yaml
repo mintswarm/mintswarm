@@ -1498,3 +1498,13 @@ terms:
     kind: "project"
     see: ["work-item DAG", "msw-state", "short title"]
     refs: ["docs/architecture/item-dag.md"]
+
+  - term: "actor class"
+    definition: >-
+      How the server classes the actor of a plane event for forwarding: MAINTAINER for the
+      project's maintainer, PERSON for any other person, APP for another app or bot, SELF for
+      one of the plane's own GitHub logins, such as the keeper's, and PLANE for the control
+      plane itself.
+    kind: "project"
+    see: ["keeper", "control plane"]
+    refs: ["api/proto/mintswarm/watch/v1/watch.proto", "crates/server/README.md"]
