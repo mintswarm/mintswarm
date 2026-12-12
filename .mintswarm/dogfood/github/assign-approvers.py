@@ -9,7 +9,9 @@
 Dogfooding stand-in for the control plane's "waiting on human" assignee. NUMBER
 is an issue or a PR: the issues endpoints serve both. REASON is one of plan,
 needs_input, pr and external_steps. Every GitHub call goes through bot-gh.sh,
-so as the bee, the runner App (README.md, Roles).
+so as the App $MSW_APP_CONFIG names, the bee by default (README.md, Roles).
+The session runs `assign NUMBER pr` with it set to the keeper's config
+(msw_as_keeper, README.md, Session procedure step 5).
 
 Code owners decide a PR only. For `pr` and `owners` the approvers are a
 minimal covering set of the user code owners of the touched paths, read from

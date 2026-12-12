@@ -3,10 +3,12 @@
 #
 #   keeper-gh.sh ARGS...   for example: keeper-gh.sh api repos/{owner}/{repo}/issues/comments/ID/reactions -f content=+1
 #
-# Its one use is the +1 reaction the session adds to a command comment
+# Its one use is still the +1 reaction the session adds to a command comment
 # (README.md, Session procedure step 14), until #570. Every comment that is
 # evidence is posted as the keeper with mintswarm-server comment instead
-# (README.md, Roles). Everything else stays the bee's, with bot-gh.sh.
+# (README.md, Roles). The keeper's other session writes go through
+# mintswarm-server (token --role keeper, assign, release), or through
+# bot-gh.sh under msw_as_keeper, the skills' common.sh helper.
 #
 # The keeper's config is $MSW_KEEPER_CONFIG, or ~/.config/mintswarm/keeper-app.json
 # when that is unset (common.sh, msw_app_profile keeper). It is refused, and gh is
