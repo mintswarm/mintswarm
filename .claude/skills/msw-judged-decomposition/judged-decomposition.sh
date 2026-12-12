@@ -7,7 +7,8 @@
 #   records through the publish helper, the analysis published again from its result record (which
 #   reuses its round), the verdict, the package with the decomposition's sha256 from its binding
 #   line, the binding list of the decomposition's and the analysis's binding lines and the related
-#   list rendered by `tool frontmatter render --key related`, the keeper's
+#   list rendered by `tool frontmatter render --key related` and the Commands section
+#   `mintswarm-server approvals commands decomposition` prints, the keeper's
 #   `decomposition approved` record, the release, the children and `implementing` (Session
 #   procedure, step 11). The children are filed by `mintswarm-server tool file-tickets`, the plane's
 #   file_tickets built-in, as the keeper; each `fact` line it prints is recorded with `tool fact
@@ -65,7 +66,7 @@ sha="$(printf '%s\n' "$decomposition_binding" | awk '{ print $2 }')"
         "$link" "$assessed" "$confidence"
     printf "%s\n\n" "- **Judged-80:** approved by the session under the maintainer's standing policy at confidence of at least 80."
     printf '%s\n\n' "$related"
-    python3 -I "$MSW_GITHUB/watch-plan-approvals.py" --commands decomposition
+    msw_server approvals commands decomposition
 } >"$tmp/package.md"
 # A rerun reuses the package and the record an earlier run posted, kept beside the children map.
 posted="$job/outputs/decomposition-approval.txt"
