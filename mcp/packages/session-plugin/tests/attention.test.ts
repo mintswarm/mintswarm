@@ -541,6 +541,12 @@ describe("the status line", () => {
     );
   });
 
+  it("percent-encodes a space in the link's target", () => {
+    expect(markdownLink("https://example.com/a b")).toBe(
+      "[https://example.com/a b](https://example.com/a%20b)",
+    );
+  });
+
   it("says first when the listener waits for the runner, then links the items", () => {
     expect(statusLine([], true)).toBe("waiting for the runner");
     expect(statusLine([item(PLAN, 1), item(PR, 2)], true)).toBe(

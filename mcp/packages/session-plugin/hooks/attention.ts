@@ -136,13 +136,23 @@ function waiting(count: number): string {
 /** The status line's notice while the listener has waited for the runner past its grace period. */
 export const WAITING_FOR_RUNNER = "waiting for the runner";
 
+/** `url` as the URL parser writes it, spaces and other unsafe characters percent-encoded. */
+function hrefOf(url: string): string {
+  try {
+    return new URL(url).href;
+  } catch {
+    return url;
+  }
+}
+
 /**
  * `url` as a markdown link whose text is its `shortLabel`: the brackets and backslashes of the
- * text are escaped, and the parentheses of the target percent-encoded, so the link stays whole.
+ * text are escaped, and the target is the parsed URL's `href`, with spaces and other unsafe
+ * characters and its parentheses percent-encoded, so the link stays whole.
  */
 export function markdownLink(url: string): string {
   const text = shortLabel(url).replace(/[\\[\]]/g, "\\$&");
-  const target = url.replace(/\(/g, "%28").replace(/\)/g, "%29");
+  const target = hrefOf(url).replace(/\(/g, "%28").replace(/\)/g, "%29");
   return `[${text}](${target})`;
 }
 
