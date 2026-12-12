@@ -622,7 +622,7 @@ The values, what each one means and the issue status each one sets are `tracker.
 
 ### Runner states
 
-Each fine state of the runner ([#152](https://github.com/mintswarm/mintswarm/issues/152) design, §6) maps to one value.
+Each fine state of the runner ([#152](https://github.com/mintswarm/mintswarm/issues/152) design, §6) maps to one value. The plane writes `blocked` and `done`, as it does for the session; the runner writes neither.
 
 | Runner state | msw-state |
 | --- | --- |
