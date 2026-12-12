@@ -222,7 +222,7 @@ fn names(
 }
 
 /// `name` lower-cased, with `_` mapped to `-` for crates.io.
-fn normal(name: &str, ecosystem: Ecosystem) -> String {
+pub(super) fn normal(name: &str, ecosystem: Ecosystem) -> String {
     let name = name.to_lowercase();
     match ecosystem {
         Ecosystem::Crates => name.replace('_', "-"),

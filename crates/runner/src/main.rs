@@ -293,13 +293,15 @@ enum Tool {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
-    /// Screen the packages prefetch fetched, from their registry metadata, the OSV advisories
-    /// and the typosquat rule, for the review stage's dependency verdict: the port of
-    /// `dependencies/screen.py review`
+    /// Screen the packages a plan declares, from the registries, for the plan approval (plan),
+    /// or the packages prefetch fetched, from their registry metadata, for the review stage's
+    /// dependency verdict (review), each with the OSV advisories and the typosquat rule: the port
+    /// of `dependencies/screen.py`
     #[command(
         name = "screen",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool screen review --dir DIR"
+        override_usage = "mintswarm-runner tool screen plan --plan PATH --root DIR --out FILE\n       \
+                          mintswarm-runner tool screen review --dir DIR"
     )]
     Screen {
         /// The arguments of `screen.py`, checked by the tool itself
@@ -969,7 +971,7 @@ fn main() -> ExitCode {
                 &cwd,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
-                &*screen::live_transport(),
+                &*screen::live_transport(&argv),
                 popular_names::embedded(),
                 screen::today(),
             )

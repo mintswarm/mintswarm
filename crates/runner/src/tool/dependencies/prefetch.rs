@@ -50,6 +50,7 @@ use super::transport::{self, Host, Transport};
 use crate::tool::atomic_write;
 use crate::tool::plan_args::{self, Spec};
 
+pub(super) use self::registry::{Packument, first_max, quote, scalar, sort_key};
 use self::registry::{crate_package, npm_package};
 use self::select::{build_time, crate_selection, npm_selection};
 
@@ -451,7 +452,7 @@ fn entry(package: &Value) -> Option<Entry> {
 }
 
 /// Whether `name` follows the crates.io name rule: `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`.
-fn crate_name(name: &str) -> bool {
+pub(super) fn crate_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     (1..=64).contains(&bytes.len())
         && bytes[0].is_ascii_alphanumeric()
@@ -470,7 +471,7 @@ fn npm_part(part: &str) -> bool {
 }
 
 /// Whether `name` follows the npm name rule: `(@<part>/)?<part>`.
-fn npm_name(name: &str) -> bool {
+pub(super) fn npm_name(name: &str) -> bool {
     match name.strip_prefix('@') {
         Some(scoped) => scoped
             .split_once('/')
@@ -480,7 +481,7 @@ fn npm_name(name: &str) -> bool {
 }
 
 /// Whether `version` follows the version rule: `[0-9A-Za-z][0-9A-Za-z.+-]{0,63}`.
-fn version_rule(version: &str) -> bool {
+pub(super) fn version_rule(version: &str) -> bool {
     let bytes = version.as_bytes();
     (1..=64).contains(&bytes.len())
         && bytes[0].is_ascii_alphanumeric()
