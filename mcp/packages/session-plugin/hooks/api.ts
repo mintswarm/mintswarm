@@ -146,8 +146,8 @@ export interface Host {
   submit(text: string): Promise<SubmitAnswer>;
   /** Keeps a headless session from exiting before `work` settles. */
   hold(work: Promise<void>): void;
-  /** Draws the module's pane again. */
-  redraw(): void;
+  /** Draws the module's pane again; rejects when the host refused. */
+  redraw(): Promise<void>;
 }
 
 /** The handle `$.process.open` answers. */

@@ -344,6 +344,19 @@ export class Supervisor {
     return this.loaded;
   }
 
+  /** Draws the attention pane again; a refused redraw is recorded in `lastError`. */
+  redraw(): void {
+    let drawn: Promise<void>;
+    try {
+      drawn = this.host.redraw();
+    } catch (error) {
+      drawn = Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+    drawn.catch((error: unknown) => {
+      this.record(`the attention pane could not be drawn again: ${messageOf(error)}`);
+    });
+  }
+
   /** The session's attention list, newest last. */
   items(): readonly AttentionItem[] {
     return this.entry.attention ?? [];
@@ -393,7 +406,7 @@ export class Supervisor {
     this.line = { ...this.line, entry: this.entry };
     this.persist();
     await this.writes;
-    this.host.redraw();
+    this.redraw();
     return { listed, count: this.items().length };
   }
 
@@ -409,7 +422,7 @@ export class Supervisor {
     const wasLoaded = this.loaded;
     await this.retrying;
     if (!wasLoaded && this.loaded) {
-      this.host.redraw();
+      this.redraw();
     }
     return this.loaded;
   }

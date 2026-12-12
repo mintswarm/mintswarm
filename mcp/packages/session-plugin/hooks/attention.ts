@@ -72,6 +72,7 @@ export const REMOVE_SPEC: ToolSpec = {
 
 /** `text` on one line: every run of white space or control characters becomes one space. */
 export function oneLine(text: string): string {
+  // The class removes control characters by design, which is what no-control-regex flags.
   // eslint-disable-next-line no-control-regex -- control characters are what it removes
   return text.replace(/[\s\u0000-\u001f\u007f-\u009f]+/g, " ").trim();
 }

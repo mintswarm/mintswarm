@@ -334,6 +334,43 @@ describe("the pane", () => {
     expect(texts(await hooks.render(PANE_EVENT))).toEqual(["plan approval:", PLAN, "Dismiss"]);
   });
 
+  it("records a failed open after an add, and says so in the tool's result", async () => {
+    const { hooks, entry } = await started((engine) => {
+      engine.openAnswer = () => Promise.reject(new Error("the pane is held by another plugin"));
+    });
+    const answer = await hooks.tool(ADD_TOOL, { url: PLAN, why: "plan approval" });
+    expect(answer).toEqual({
+      result: `${PLAN} was added to the attention list; 1 item waits. The attention pane could not be opened: the pane is held by another plugin`,
+    });
+    expect(entry()?.attention?.map((item) => item.url)).toEqual([PLAN]);
+    expect(entry()?.lastError).toBe(
+      "the attention pane could not be opened: the pane is held by another plugin",
+    );
+  });
+
+  it("records a failed open at the start with a stored list", async () => {
+    const { entry } = await started((engine) => {
+      engine.host.store.set(KEY, {
+        ...emptyEntry(engine.host.time),
+        attention: [{ url: PLAN, why: "plan approval", at: 1 }],
+      });
+      engine.openAnswer = () => Promise.reject(new Error("no surface"));
+    });
+    expect(entry()?.lastError).toBe("the attention pane could not be opened: no surface");
+  });
+
+  it("records a refused redraw", async () => {
+    const { hooks, entry } = await started((engine) => {
+      engine.invalidateError = new TypeError("$.ui.invalidate is not a function");
+    });
+    expect(entry()?.lastError).toContain("the attention pane could not be drawn again");
+    await hooks.tool(ADD_TOOL, { url: PLAN, why: "plan approval" });
+    expect(entry()?.attention?.map((item) => item.url)).toEqual([PLAN]);
+    expect(entry()?.lastError).toBe(
+      "the attention pane could not be drawn again: $.ui.invalidate is not a function",
+    );
+  });
+
   it("draws the unread line when the stored entry cannot be read", async () => {
     const { hooks } = await started((engine) => {
       engine.host.storeGet = () => Promise.reject(new Error("store locked"));

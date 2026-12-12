@@ -247,9 +247,10 @@ export class FakeHost implements Host {
     this.held.push(work);
   }
 
-  redraw(): void {
+  redraw(): Promise<void> {
     this.calls.push("redraw");
     this.redraws += 1;
+    return Promise.resolve();
   }
 
   /** The last child opened. */
@@ -308,6 +309,8 @@ export class FakeEngine {
   toolName: (name: string) => string = (name) => `mcp__mintswarm-session__${name}`;
   /** The panes opened, by id, in order. */
   readonly opened: string[] = [];
+  /** What `ui.invalidate` throws, when set. */
+  invalidateError: Error | undefined;
   /** What `ui.open` answers; by default the pane is placed. */
   openAnswer: () => Promise<unknown> = () => Promise.resolve({ isPlaced: true });
   private readonly handles = new Map<string, Child>();
@@ -402,7 +405,10 @@ export class FakeEngine {
           return this.openAnswer();
         },
         invalidate: () => {
-          host.redraw();
+          if (this.invalidateError !== undefined) {
+            throw this.invalidateError;
+          }
+          return host.redraw();
         },
         resolve: () => fakeElements(),
       },

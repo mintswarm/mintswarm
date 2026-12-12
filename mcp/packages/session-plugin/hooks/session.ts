@@ -183,8 +183,8 @@ function hostOf($: Engine): Host {
     hold: (work) => {
       void orNothing(() => $.session.waitUntil(work));
     },
-    redraw: () => {
-      void orNothing(() => $.ui.invalidate("ui.render"));
+    redraw: async () => {
+      await $.ui.invalidate("ui.render");
     },
   };
 }
@@ -196,6 +196,11 @@ async function openPane($: Engine): Promise<Opened> {
   } catch (error) {
     return { failed: messageOf(error) };
   }
+}
+
+/** The `lastError` of a failed open of the attention pane. */
+function openFailure(message: string): string {
+  return `the attention pane could not be opened: ${message}`;
 }
 
 /** Registers one attention tool; why it failed, when it did. */
@@ -264,9 +269,12 @@ async function start($: Engine, e: StartEvent): Promise<void> {
       current.note(message);
     }
     // A pane drawn before the stored list was read draws again with it.
-    host.redraw();
+    current.redraw();
     if (current.items().length > 0) {
-      await openPane($);
+      const opened = await openPane($);
+      if ("failed" in opened) {
+        current.note(openFailure(opened.failed));
+      }
     }
   });
   void orNothing(() => $.session.waitUntil(begun));
@@ -318,8 +326,13 @@ async function attend($: Engine, e: ToolRunEvent, add: boolean): Promise<ToolRun
     return { deny: change.refused };
   }
   if (add) {
-    await openPane($);
-    return { result: addedText(input.url, change.listed, change.count) };
+    const opened = await openPane($);
+    const added = addedText(input.url, change.listed, change.count);
+    if ("failed" in opened) {
+      current.note(openFailure(opened.failed));
+      return { result: `${added} The attention pane could not be opened: ${opened.failed}` };
+    }
+    return { result: added };
   }
   return { result: removedText(input.url, change.listed, change.count) };
 }
