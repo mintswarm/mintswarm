@@ -40,6 +40,9 @@ fn issue(number: u64, author: &str, author_is_bot: bool) -> Issue {
         url: format!("https://github.com/acme/widgets/issues/{number}"),
         sub_issues: 0,
         blocked_by: 0,
+        assignees: Vec::new(),
+        updated_at: None,
+        closed_at: None,
     }
 }
 

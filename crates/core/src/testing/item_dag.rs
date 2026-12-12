@@ -85,6 +85,7 @@ pub fn full_row(key: ItemKey) -> ItemRow {
         unread_blockers: 0,
         admissible: true,
         admitted: false,
+        tracker: None,
     }
 }
 
@@ -101,6 +102,7 @@ fn stub(key: ItemKey, state: ItemState) -> ItemRow {
         unread_blockers: 0,
         admissible: false,
         admitted: false,
+        tracker: None,
     }
 }
 

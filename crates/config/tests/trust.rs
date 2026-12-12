@@ -53,6 +53,9 @@ fn issue(labels: &[&str], author: &str) -> Issue {
         url: "https://example.invalid/issues/1".to_owned(),
         sub_issues: 0,
         blocked_by: 0,
+        assignees: Vec::new(),
+        updated_at: None,
+        closed_at: None,
     }
 }
 

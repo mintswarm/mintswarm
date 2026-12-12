@@ -122,6 +122,9 @@ fn issue(author: &str) -> Issue {
         url: "https://github.com/mintswarm/mintswarm/issues/81".to_owned(),
         sub_issues: 0,
         blocked_by: 0,
+        assignees: Vec::new(),
+        updated_at: None,
+        closed_at: None,
     }
 }
 

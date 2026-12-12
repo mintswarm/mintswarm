@@ -630,6 +630,97 @@ async fn an_issue_author_is_a_bot_by_type_or_by_login() {
 }
 
 #[tokio::test]
+async fn assignees_read_with_their_bot_flags_sorted_and_once() {
+    let responder = Responder::start().await;
+    let mut issue: serde_json::Value = serde_json::from_str(ISSUE_JSON).unwrap();
+    issue["assignees"] = serde_json::json!([
+        { "login": "zmij", "type": "User" },
+        { "login": "helper", "type": "Bot" },
+        { "login": "relay[bot]", "type": "User" },
+        { "login": "zmij", "type": "User" },
+    ]);
+    responder.reply(200, issue.to_string());
+    let read = client(&responder)
+        .read_issue_alone(&token(), ISSUE)
+        .await
+        .unwrap();
+    let assignees: Vec<(&str, bool)> = read
+        .assignees
+        .iter()
+        .map(|assignee| (assignee.login.0.as_str(), assignee.bot))
+        .collect();
+    assert_eq!(
+        assignees,
+        [("helper", true), ("relay[bot]", true), ("zmij", false)]
+    );
+
+    for none in [serde_json::Value::Null, serde_json::json!([])] {
+        issue["assignees"] = none;
+        responder.reply(200, issue.to_string());
+        let read = client(&responder)
+            .read_issue_alone(&token(), ISSUE)
+            .await
+            .unwrap();
+        assert!(read.assignees.is_empty(), "{}", issue["assignees"]);
+    }
+    issue.as_object_mut().unwrap().remove("assignees");
+    responder.reply(200, issue.to_string());
+    let read = client(&responder)
+        .read_issue_alone(&token(), ISSUE)
+        .await
+        .unwrap();
+    assert!(read.assignees.is_empty(), "a missing key reads as none");
+}
+
+#[tokio::test]
+async fn the_tracker_times_read_as_given_and_absent_as_none() {
+    let responder = Responder::start().await;
+    let mut issue: serde_json::Value = serde_json::from_str(ISSUE_JSON).unwrap();
+    issue["closed_at"] = serde_json::json!("2026-11-25T11:00:00Z");
+    responder.reply(200, issue.to_string());
+    let read = client(&responder)
+        .read_issue_alone(&token(), ISSUE)
+        .await
+        .unwrap();
+    assert_eq!(read.updated_at.as_deref(), Some("2026-11-24T10:00:00Z"));
+    assert_eq!(read.closed_at.as_deref(), Some("2026-11-25T11:00:00Z"));
+
+    issue["closed_at"] = serde_json::Value::Null;
+    issue.as_object_mut().unwrap().remove("updated_at");
+    responder.reply(200, issue.to_string());
+    let read = client(&responder)
+        .read_issue_alone(&token(), ISSUE)
+        .await
+        .unwrap();
+    assert_eq!(read.updated_at, None, "a reply without updated_at");
+    assert_eq!(read.closed_at, None, "a null closed_at");
+}
+
+#[tokio::test]
+async fn the_issue_alone_is_one_get_and_no_comments() {
+    let responder = Responder::start().await;
+    responder.reply(200, ISSUE_JSON);
+    let issue = client(&responder)
+        .read_issue_alone(&token(), ISSUE)
+        .await
+        .unwrap();
+    assert_eq!(issue.number, ISSUE);
+    assert_eq!(
+        issue.title,
+        "feat(runner): GitHub REST reads with paging, ETags and rate limiting"
+    );
+    let requests = responder.requests();
+    assert_eq!(paths(&requests), [ISSUE_PATH.to_owned()]);
+    assert_eq!(requests[0].method, "GET");
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.path.contains("/comments"))
+    );
+    assert_token_only_in_authorization(&requests);
+}
+
+#[tokio::test]
 async fn a_comment_author_is_a_bot_by_type_or_by_login() {
     let responder = Responder::start().await;
     let mut bot_typed = comment_json(9, "zmij", "Approve", "2026-11-24T10:00:00Z");

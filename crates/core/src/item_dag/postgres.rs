@@ -160,6 +160,7 @@ async fn read_item(
             .map_err(|_| TrackedItemsError::OutOfRange(format!("unread_blockers {unread}")))?,
         admissible: get(&row, 10)?,
         admitted: get(&row, 11)?,
+        tracker: None,
     };
     Ok(Some(StoredItem {
         item: with_edges(item_row, outgoing, incoming),

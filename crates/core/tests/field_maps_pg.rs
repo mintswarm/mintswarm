@@ -149,6 +149,9 @@ fn issue(number: u64) -> Issue {
         url: String::new(),
         sub_issues: 0,
         blocked_by: 0,
+        assignees: Vec::new(),
+        updated_at: None,
+        closed_at: None,
     }
 }
 

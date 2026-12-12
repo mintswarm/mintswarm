@@ -151,6 +151,13 @@ impl RepoRole {
     }
 }
 
+/// A login an issue is assigned to, with whether it is a bot as [`is_bot`] decides.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Assignee {
+    pub login: Login,
+    pub bot: bool,
+}
+
 /// An issue.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Issue {
@@ -173,6 +180,15 @@ pub struct Issue {
     pub sub_issues: u64,
     /// The total from the issue's dependency summary: the issues that block it.
     pub blocked_by: u64,
+    /// The logins the issue is assigned to, sorted by login, each once.
+    #[serde(default)]
+    pub assignees: Vec<Assignee>,
+    /// When the tracker last updated the issue, RFC 3339; `None` when the read gave none.
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    /// When the issue was closed, RFC 3339; `None` while it is open or was reopened.
+    #[serde(default)]
+    pub closed_at: Option<String>,
 }
 
 /// A comment on an issue or PR.

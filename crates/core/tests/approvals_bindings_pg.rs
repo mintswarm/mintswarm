@@ -156,6 +156,9 @@ fn world(analysis: &str) -> FakeTracker {
         ),
         sub_issues: 0,
         blocked_by: 0,
+        assignees: Vec::new(),
+        updated_at: None,
+        closed_at: None,
     });
     fake.put_field(&issue, field_source(), AWAITING_APPROVAL);
     fake.set_role(Login(fixture::APPROVER.to_owned()), RepoRole::Write);

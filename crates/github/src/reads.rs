@@ -32,8 +32,8 @@ use mintswarm_domain::field::FieldError;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::retry::{Exhausted, RetryPolicy};
 use mintswarm_domain::tracker::{
-    Artifact, ArtifactSummary, Comment, CommentMark, Cursor, Dependency, Direction, Issue,
-    IssueRead, Kinds, Link, LinkKind, Login, ParentIssue, RepoRole, is_bot,
+    Artifact, ArtifactSummary, Assignee, Comment, CommentMark, Cursor, Dependency, Direction,
+    Issue, IssueRead, Kinds, Link, LinkKind, Login, ParentIssue, RepoRole, is_bot,
 };
 
 use crate::etag::{ETAG_CACHE_LIMIT, EtagCache};
@@ -377,6 +377,17 @@ impl GitHubReads {
             comments,
             cursor,
         })
+    }
+
+    /// `issue` alone, from one GET of `issues/{n}`, without its comments.
+    pub async fn read_issue_alone(
+        &self,
+        token: &Token,
+        issue: IssueNumber,
+    ) -> Result<Issue, ReadError> {
+        let path = self.issue_path(issue.0);
+        let body = self.get(token, &path).await?;
+        Ok(self.map_issue(&body, &format!("GET {path}"))?.0)
     }
 
     /// The issue or pull request comment `id` of the repository, from `issues/comments/{id}`;
@@ -847,6 +858,9 @@ impl GitHubReads {
                 "total_blocked_by",
                 endpoint,
             )?,
+            assignees: assignees_at(body, endpoint)?,
+            updated_at: opt_utc_at(body, "updated_at", endpoint)?,
+            closed_at: opt_utc_at(body, "closed_at", endpoint)?,
         };
         Ok((issue, str_at(body, "created_at", endpoint)?))
     }
@@ -1083,6 +1097,32 @@ pub(crate) fn opt_utc_at(
         Some(time) if parse_utc(&time).is_none() => Err(unexpected(endpoint)),
         time => Ok(time),
     }
+}
+
+/// The `assignees` of an issue, sorted by login and each once; `null` or a missing key gives
+/// none.
+fn assignees_at(body: &Value, endpoint: &str) -> Result<Vec<Assignee>, ReadError> {
+    let mut assignees = match body.get("assignees") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(users)) => users
+            .iter()
+            .map(|user| {
+                Ok(Assignee {
+                    login: Login(
+                        user.get("login")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| unexpected(endpoint))?
+                            .to_owned(),
+                    ),
+                    bot: user_is_bot(user),
+                })
+            })
+            .collect::<Result<Vec<_>, ReadError>>()?,
+        Some(_) => return Err(unexpected(endpoint)),
+    };
+    assignees.sort();
+    assignees.dedup_by(|a, b| a.login == b.login);
+    Ok(assignees)
 }
 
 pub(crate) fn map_comment(body: &Value, endpoint: &str) -> Result<Comment, ReadError> {

@@ -323,6 +323,7 @@ fn stub_row(key: ItemKey, state: ItemState) -> ItemRow {
         unread_blockers: 0,
         admissible: false,
         admitted: false,
+        tracker: None,
     }
 }
 

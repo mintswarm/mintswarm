@@ -19,11 +19,12 @@
 //! the trust answer, and writes what [`diff`] gives.
 
 use std::collections::BTreeSet;
+use std::time::SystemTime;
 
 use crate::ids::{IssueNumber, ProjectId};
 use crate::item_graph::{self, EdgeDelta, ItemRef};
 use crate::names::named_enum;
-use crate::tracker::{Dependency, Issue, IssueType, KindSource, Kinds, Login};
+use crate::tracker::{Assignee, Dependency, Issue, IssueType, KindSource, Kinds, Login};
 
 pub use crate::item_graph::{EdgeKind, ItemState};
 
@@ -141,10 +142,35 @@ pub struct ItemProvenance {
     pub owner: Option<Login>,
 }
 
+/// The values a full row keeps as the tracker shows them. They are untrusted text, read as data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackerFields {
+    /// The issue's title.
+    pub title: String,
+    /// The `tracker.short_title` role's value as read; `None` when unset or unread.
+    pub short_title: Option<String>,
+    /// The `tracker.state` role's value (`msw-state`) as read; `None` when unset or unread.
+    pub msw_state: Option<String>,
+    /// The issue's assignees, sorted by login and each once.
+    pub assignees: Vec<Assignee>,
+    /// When the tracker last updated the issue.
+    pub updated_at: Option<SystemTime>,
+    /// When the issue was closed; `None` while it is open or was reopened.
+    pub closed_at: Option<SystemTime>,
+}
+
+impl TrackerFields {
+    /// Whether a person (an assignee that is no bot) is assigned.
+    pub fn person_assigned(&self) -> bool {
+        self.assignees.iter().any(|assignee| !assignee.bot)
+    }
+}
+
 /// The fields of a node row that [`diff`] decides.
 ///
 /// The store's bookkeeping (when the row was judged, since when it is inadmissible, its
-/// version and when it was reconciled) is not here: the store and `reconcile` keep it.
+/// version, when it was reconciled, since when its `msw-state` holds and since when a person
+/// is assigned) is not here: the store and `reconcile` keep it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ItemRow {
     pub key: ItemKey,
@@ -167,6 +193,8 @@ pub struct ItemRow {
     pub admissible: bool,
     /// Whether the issue was admitted to work. [`diff`] never changes it (D2).
     pub admitted: bool,
+    /// The tracker's values of a full row; `None` on a stub.
+    pub tracker: Option<TrackerFields>,
 }
 
 /// An issue a row is blocked by, as the store holds it.
@@ -226,6 +254,8 @@ pub struct ObservedIssue {
     pub unread_blockers: u64,
     /// Its parent, if any.
     pub parent: Option<ItemKey>,
+    /// The tracker's values, in any assignee order, duplicates allowed.
+    pub tracker: TrackerFields,
 }
 
 /// A fresh read of an issue.
@@ -478,6 +508,12 @@ pub fn node_type(kinds: &Kinds, issue: &Issue) -> (Option<String>, Option<NodeKi
     }
 }
 
+/// Whether a full read makes a full row: it is trusted, or the row it replaces was admitted.
+/// [`diff`] decides by the same rule.
+pub fn makes_full_row(trusted: bool, current: Option<&TrackedItem>) -> bool {
+    trusted || current.is_some_and(|item| item.row.admitted)
+}
+
 /// What to write to a node row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RowWrite {
@@ -535,10 +571,15 @@ fn next(current: Option<&TrackedItem>, observed: &Observed) -> Next {
     match observed {
         Observed::Issue(read) => {
             let admitted = current.is_some_and(|item| item.row.admitted);
-            if read.trusted || admitted {
+            if makes_full_row(read.trusted, current) {
                 let mut labels = read.labels.clone();
                 labels.sort();
                 labels.dedup();
+                let mut tracker = read.tracker.clone();
+                tracker.assignees.sort();
+                tracker
+                    .assignees
+                    .dedup_by(|later, earlier| later.login == earlier.login);
                 let row = ItemRow {
                     key: read.key.clone(),
                     depth: Depth::Full,
@@ -550,6 +591,7 @@ fn next(current: Option<&TrackedItem>, observed: &Observed) -> Next {
                     unread_blockers: read.unread_blockers,
                     admissible: admissible(read.trusted, read.kind),
                     admitted,
+                    tracker: Some(tracker),
                 };
                 let project = read.key.project();
                 let blockers = read.blockers.iter().map(|dependency| {
@@ -591,8 +633,9 @@ fn next(current: Option<&TrackedItem>, observed: &Observed) -> Next {
 ///   starts inadmissible). A change of open state gives `Closed` or `Reopened` on a full row,
 ///   and `BlockerStateChanged` on a stub. A kind change between full rows gives
 ///   `KindChanged`, changed blocker targets or a changed count of blockers the read could
-///   not list `BlockersChanged`, and a changed parent `ParentChanged`. Labels alone give none,
-///   and no cause is given for any other row.
+///   not list `BlockersChanged`, and a changed parent `ParentChanged`. Labels or the tracker
+///   fields alone give none (an `Update` with no cause), and no cause is given for any other
+///   row.
 pub fn diff(
     current: Option<&TrackedItem>,
     observed: &Observed,
@@ -712,6 +755,22 @@ mod tests {
             blockers: Vec::new(),
             unread_blockers: 0,
             parent: None,
+            tracker: tracker(),
+        }
+    }
+
+    /// The tracker fields of [`read`]: a title, a person assignee and an update time.
+    fn tracker() -> TrackerFields {
+        TrackerFields {
+            title: "Title".to_owned(),
+            short_title: None,
+            msw_state: None,
+            assignees: vec![Assignee {
+                login: login("zmij"),
+                bot: false,
+            }],
+            updated_at: Some(SystemTime::UNIX_EPOCH),
+            closed_at: None,
         }
     }
 
@@ -757,6 +816,7 @@ mod tests {
                 unread_blockers: 0,
                 admissible: false,
                 admitted: false,
+                tracker: None,
             },
             parent: None,
             blockers: Vec::new(),
@@ -854,6 +914,9 @@ mod tests {
             url: String::new(),
             sub_issues: 0,
             blocked_by: 0,
+            assignees: Vec::new(),
+            updated_at: None,
+            closed_at: None,
         }
     }
 
@@ -1484,5 +1547,144 @@ mod tests {
                 },
             ]))
         );
+    }
+
+    fn assignee(name: &str, bot: bool) -> Assignee {
+        Assignee {
+            login: login(name),
+            bot,
+        }
+    }
+
+    #[test]
+    fn a_full_read_stores_the_tracker_fields() {
+        let unsorted = ObservedIssue {
+            tracker: TrackerFields {
+                short_title: Some("Short".to_owned()),
+                msw_state: Some("planning".to_owned()),
+                assignees: vec![
+                    assignee("zmij", false),
+                    assignee("bee[bot]", true),
+                    assignee("zmij", false),
+                ],
+                closed_at: Some(SystemTime::UNIX_EPOCH),
+                ..tracker()
+            },
+            ..read()
+        };
+        let change = diff(None, &Observed::Issue(unsorted), false);
+        let RowWrite::Insert(row) = &change.row else {
+            panic!("expected an insert, got {:?}", change.row);
+        };
+        let fields = row
+            .tracker
+            .as_ref()
+            .expect("a full row holds tracker fields");
+        assert_eq!(fields.title, "Title");
+        assert_eq!(fields.short_title.as_deref(), Some("Short"));
+        assert_eq!(fields.msw_state.as_deref(), Some("planning"));
+        assert_eq!(
+            fields.assignees,
+            [assignee("bee[bot]", true), assignee("zmij", false)]
+        );
+        assert_eq!(fields.updated_at, Some(SystemTime::UNIX_EPOCH));
+        assert_eq!(fields.closed_at, Some(SystemTime::UNIX_EPOCH));
+        assert!(fields.person_assigned());
+    }
+
+    #[test]
+    fn a_tracker_only_change_is_an_update_with_no_cause() {
+        let changes: [fn(&mut TrackerFields); 6] = [
+            |fields| fields.title = "Retitled".to_owned(),
+            |fields| fields.assignees.push(assignee("other", false)),
+            |fields| {
+                fields.updated_at = Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1))
+            },
+            |fields| fields.closed_at = Some(SystemTime::UNIX_EPOCH),
+            |fields| fields.msw_state = Some("planning".to_owned()),
+            |fields| fields.short_title = Some("Short".to_owned()),
+        ];
+        for admitted in [false, true] {
+            let current = stored(&read(), admitted);
+            for (index, change) in changes.iter().enumerate() {
+                let mut fields = tracker();
+                change(&mut fields);
+                let changed = ObservedIssue {
+                    tracker: fields.clone(),
+                    ..read()
+                };
+                let result = diff(Some(&current), &Observed::Issue(changed), true);
+                let RowWrite::Update(row) = &result.row else {
+                    panic!("change {index}: expected an update, got {:?}", result.row);
+                };
+                assert_eq!(row.tracker.as_ref().map(|t| &t.title), Some(&fields.title));
+                assert!(
+                    result.causes.is_empty(),
+                    "change {index}: {:?}",
+                    result.causes
+                );
+                assert_eq!(result.edges, None, "change {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn stubs_and_demotions_hold_no_tracker_fields() {
+        let open_stub = stub(5, ItemState::Open);
+        let read_stub = Observed::Stub {
+            key: key(5),
+            state: ItemState::Closed,
+        };
+        let RowWrite::Update(row) = diff(Some(&open_stub), &read_stub, false).row else {
+            panic!("a stub's state change updates it");
+        };
+        assert_eq!(row.tracker, None);
+
+        let untrusted = ObservedIssue {
+            key: key(5),
+            state: ItemState::Closed,
+            trusted: false,
+            ..read()
+        };
+        let RowWrite::Update(row) =
+            diff(Some(&open_stub), &Observed::Issue(untrusted.clone()), false).row
+        else {
+            panic!("an untrusted read of a stub updates its state");
+        };
+        assert_eq!(row.tracker, None);
+
+        let full = stored(&read(), false);
+        let demoting = ObservedIssue {
+            trusted: false,
+            ..read()
+        };
+        assert!(matches!(
+            diff(Some(&full), &Observed::Issue(demoting), false).row,
+            RowWrite::Demote { .. }
+        ));
+    }
+
+    #[test]
+    fn makes_full_row_matches_next() {
+        let admitted = stored(&read(), true);
+        let plain = stored(&read(), false);
+        let open_stub = stub(1, ItemState::Open);
+        for trusted in [false, true] {
+            for current in [None, Some(&admitted), Some(&plain), Some(&open_stub)] {
+                let observed = Observed::Issue(ObservedIssue { trusted, ..read() });
+                let full = match diff(current, &observed, false).row {
+                    RowWrite::Insert(row) | RowWrite::Update(row) => row.depth == Depth::Full,
+                    RowWrite::Unchanged => {
+                        current.is_some_and(|item| item.row.depth == Depth::Full)
+                    }
+                    RowWrite::Demote { .. } => false,
+                };
+                assert_eq!(
+                    makes_full_row(trusted, current),
+                    full,
+                    "trusted {trusted}, current {current:?}"
+                );
+            }
+        }
     }
 }

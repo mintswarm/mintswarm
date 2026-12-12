@@ -35,7 +35,7 @@ use std::time::Duration;
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
 use mintswarm_domain::item_dag::{
     self, Depth, Edge, EdgeKind, ItemKey, ItemProvenance, ItemState, Observed, ObservedIssue,
-    ReplanCause, RowWrite, Surface, diff,
+    ReplanCause, RowWrite, Surface, TrackerFields, diff,
 };
 use mintswarm_domain::queue::RetryClass;
 use mintswarm_domain::tracker::{
@@ -400,6 +400,14 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                     unread_blockers: full.issue.blocked_by.saturating_sub(listed),
                     blockers: full.blockers,
                     parent: parent_key.clone(),
+                    tracker: TrackerFields {
+                        title: full.issue.title.clone(),
+                        short_title: None,
+                        msw_state: None,
+                        assignees: full.issue.assignees.clone(),
+                        updated_at: None,
+                        closed_at: None,
+                    },
                 });
                 Some(observed)
             }
@@ -771,6 +779,7 @@ mod tests {
             unread_blockers: 0,
             admissible,
             admitted,
+            tracker: None,
         }
     }
 

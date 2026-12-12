@@ -204,6 +204,9 @@ fn issue(number: u64, value: &str, kind: PackageKind) -> FakeTracker {
         url: format!("https://github.com/{REPO}/issues/{number}"),
         sub_issues: 0,
         blocked_by: 0,
+        assignees: Vec::new(),
+        updated_at: None,
+        closed_at: None,
     });
     fake.put_field(&IssueNumber(number), field_source(), value);
     fake.put_status(&IssueNumber(number), WAITING);
@@ -624,6 +627,9 @@ fn issue_without_artifacts(number: u64, value: &str) -> FakeTracker {
         url: format!("https://github.com/{REPO}/issues/{number}"),
         sub_issues: 0,
         blocked_by: 0,
+        assignees: Vec::new(),
+        updated_at: None,
+        closed_at: None,
     });
     for comment in seeded.comments(&IssueNumber(number)) {
         fake.add_comment(&IssueNumber(number), comment);

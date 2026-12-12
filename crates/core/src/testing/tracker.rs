@@ -71,7 +71,7 @@ use mintswarm_domain::tracker::{
     PullDetail, Reactions, RepoRole, RequestedReviewers, Review, ReviewComment, ReviewThread,
     Reviews, Statuses, SubItem, TrackerBase, is_bot,
 };
-use mintswarm_domain::tracker::{ArtifactReads, AssignmentReason, Assignments};
+use mintswarm_domain::tracker::{ArtifactReads, Assignee, AssignmentReason, Assignments};
 use mintswarm_domain::tracker::{CommentReads, ReviewApprovals, ThreadWrites};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
@@ -419,6 +419,25 @@ impl State {
             .ok_or_else(|| FakeTrackerError::NoSuchIssue {
                 issue: issue.clone(),
             })
+    }
+
+    /// `issue` with its assignees from the fake's assignee state, sorted by login and each
+    /// once, with the bot flags [`is_bot`] gives the logins alone, as `map_issue` maps them.
+    fn with_assignees(&self, mut issue: Issue) -> Issue {
+        let mut assignees: Vec<Assignee> = self
+            .assignees
+            .get(&issue.number)
+            .into_iter()
+            .flatten()
+            .map(|login| Assignee {
+                bot: is_bot(&login.0, None),
+                login: login.clone(),
+            })
+            .collect();
+        assignees.sort();
+        assignees.dedup_by(|later, earlier| later.login == earlier.login);
+        issue.assignees = assignees;
+        issue
     }
 
     /// The issue's field checks: it must be readable and seeded, and carry no injected error.
@@ -1148,7 +1167,7 @@ impl Listing for FakeTracker {
             *left -= 1;
             *left > 0
         });
-        let mut issues: Vec<Issue> = state
+        let issues: Vec<Issue> = state
             .issues
             .values()
             .map(|(issue, _)| issue)
@@ -1180,6 +1199,10 @@ impl Listing for FakeTracker {
             })
             .cloned()
             .collect();
+        let mut issues: Vec<Issue> = issues
+            .into_iter()
+            .map(|issue| state.with_assignees(issue))
+            .collect();
         issues.sort_by_key(|issue| issue.number.0);
         Ok(IssueList {
             issues,
@@ -1205,6 +1228,7 @@ impl Issues for FakeTracker {
         let mut state = self.state();
         state.issue_reads += 1;
         let (read, comments) = state.issue(&issue)?.clone();
+        let read = state.with_assignees(read);
         state.apply_next(ReadKind::Comments, Some(&PrNumber(issue.0)), None);
         let comments: Vec<Comment> = comments
             .iter()
@@ -1254,6 +1278,9 @@ impl Issues for FakeTracker {
             url: format!("fake://issues/{}", number.0),
             sub_issues: 0,
             blocked_by: 0,
+            assignees: Vec::new(),
+            updated_at: None,
+            closed_at: None,
         };
         state
             .issues

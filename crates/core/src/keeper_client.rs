@@ -675,6 +675,9 @@ impl Issues for KeeperClient {
             url: created.url,
             sub_issues: 0,
             blocked_by: 0,
+            assignees: Vec::new(),
+            updated_at: None,
+            closed_at: None,
         })
     }
 
