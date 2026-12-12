@@ -26,11 +26,11 @@
 //! wording: absolute, not a symbolic link, and inside neither the job's worktree, the worktree
 //! nor the main checkout by identity. DIR must be a directory, and each round's entries are read.
 //!
-//! The keeper's checks are read at `--base`, never from the worktree, so a head cannot change
-//! which of its own check runs the facts leave out: the `tracker.actions.merge` row of the
-//! definitions location's config file, the one the setup file
-//! ([`SETUP_FILE`](mintswarm_config::SETUP_FILE)) names, read at
-//! the base and loaded by [`load_repo_config`], as the merge guard reads it. Its `apps` and
+//! The keeper's checks come from the `tracker.actions.merge` row of the definitions location's
+//! config file. The file's path is the one the checkout's setup file
+//! ([`SETUP_FILE`](mintswarm_config::SETUP_FILE)) names, as `config_at` takes
+//! it for the other tools; the file's bytes are read at `--base`, not from the worktree,
+//! and loaded by [`load_repo_config`], as the merge guard loads them. Its `apps` and
 //! `required_checks` go to [`assemble`], which leaves out the check runs of those Apps whose
 //! names the list does not hold. A setup file that is missing or unusable, no config file at the
 //! base, or one that does not load, is refused.
@@ -214,8 +214,9 @@ fn resolve(checkout: &Checkout, reference: &str, name: &str) -> Result<String, U
     Ok(commit)
 }
 
-/// The `tracker.actions.merge` row of the definitions location's config file at the commit
-/// `base`, loaded by [`load_repo_config`].
+/// The `tracker.actions.merge` row of the definitions location's config file, at the path the
+/// checkout's setup file names and with its bytes at the commit `base`, loaded by
+/// [`load_repo_config`].
 fn merge_row(checkout: &Checkout, base: &str) -> Result<ActionTrust, Unusable> {
     let record = record(&checkout.top).map_err(|error| Unusable::new(error.to_string()))?;
     let path = config_file_under(&record.definitions().path);
