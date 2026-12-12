@@ -78,8 +78,9 @@ The table maps every entry under `github/` to the subcommand that replaces it, w
 | `ancestor-decisions.py fetch` | a runner tool by #949, under #839 | no |
 | `ancestor-decisions-selftest.py` | retires with `ancestor-decisions.py`, once #949 lands and the session has switched both modes | no |
 | `artefact-lookups.py` | not a plane stand-in: a repository check that artefacts are located by number, run by `selftest.sh` (github-selftest) | — |
-| `assign-approvers.py assign … pr`, `release … pr`, `owners` | #358, which also routes `mintswarm-server assign pr\|merge` through its choice | no |
-| `assign-approvers.py assign … plan`, `release … plan` (plan, design and decomposition waits) | the waits of #567 (landed in #760), wired into `mintswarm-server serve` by #570 | no |
+| `assign-approvers.py assign … pr`, `owners` | #358, which also routes `mintswarm-server assign pr\|merge` through its choice | no |
+| `assign-approvers.py release … pr` | `mintswarm-server release` (#1094) | yes |
+| `assign-approvers.py assign … plan`, `release … plan` (plan, design and decomposition waits) | `mintswarm-server assign\|release` (#1094) | yes |
 | `assign-approvers.py assign … needs_input`, `assign … external_steps`, `release … needs_input`, `release … external_steps` | `mintswarm-server assign\|release` (#1094) | yes |
 | `bot-gh.sh` | retired with no port, once its last caller is Rust (#839 and #840) | no |
 | `bot-identity.sh` | retired with no port, once no commit on a `mintswarm/*` branch is made outside `tool commit` (#936 already commits as the bee) | no |

@@ -33,7 +33,7 @@ Then `runner-at-base.sh landing-facts --worktree . assemble` writes `.mintswarm/
 
 **Decide.** `decision.py` combines the floor's verdict with the stage's judgement under `pipeline.landing.mode` at the base, writes `.mintswarm/job/outputs/landing.json` and prints the landing record that the session posts on the PR.
 
-**Record the verdict.** When the judgement in `landing.json` is usable, the session runs `msw-state.py verdict set <PR> pr <band> --base <base commit>` (`.mintswarm/dogfood/github/`) with the judgement's band. The PR then carries exactly one `msw-verdict:<band>` label, which replaces any earlier one in one write; PRs have no issue fields, so this is always a label. An unusable judgement records nothing.
+**Record the verdict.** When the judgement in `landing.json` is usable, the session runs `MSW_APP_CONFIG=~/.config/mintswarm/keeper-app.json msw-state.py verdict set <PR> pr <band> --base <base commit>` (`.mintswarm/dogfood/github/`) as the keeper, as Session procedure step 5 there says, with the judgement's band. The PR then carries exactly one `msw-verdict:<band>` label, which replaces any earlier one in one write; PRs have no issue fields, so this is always a label. An unusable judgement records nothing.
 
 ## When the require-human and protected rules hit
 
