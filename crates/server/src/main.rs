@@ -28,6 +28,7 @@ use mintswarm_server::review;
 use mintswarm_server::serve::{self, ServeSettings};
 use mintswarm_server::setup;
 use mintswarm_server::setup_memories;
+use mintswarm_server::state_sync;
 use mintswarm_server::token;
 use mintswarm_server::tool::file_tickets;
 use mintswarm_server::webhooks::{
@@ -105,6 +106,26 @@ enum Command {
     Cla(ClaArgs),
     /// Run one of the plane's jobs or built-ins for one subject, as the plane runs it
     Tool(ToolArgs),
+    /// Apply the msw-state rule once to each issue given: plan one evaluate job per issue on the
+    /// plane's job queue, at the priority of triggered evaluations, and print `planned
+    /// evaluate:<project>:<n> <job id>` per issue. A running `serve` that has loaded the
+    /// project evaluates them, with the keeper's token. Exit 0 when planned, 2 for a bad
+    /// argument, unusable settings or a repository no project names, 1 for a database failure
+    StateSync(StateSyncArgs),
+}
+
+/// The `state-sync` options.
+#[derive(Debug, Args)]
+struct StateSyncArgs {
+    /// The plane's settings file, whose database and projects are used
+    #[arg(long, default_value = DEFAULT_CONFIG)]
+    config: PathBuf,
+    /// The repository the issues are in, OWNER/NAME
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: String,
+    /// The issues to evaluate, by number
+    #[arg(required = true, value_name = "ISSUE")]
+    issues: Vec<u64>,
 }
 
 /// The `tool` options.
@@ -962,6 +983,7 @@ enum MainError {
 
 fn main() -> ExitCode {
     match Cli::parse().command {
+        Command::StateSync(args) => run_state_sync(args),
         Command::Serve(args) => exit_code("serve", run_serve(&args)),
         Command::Migrate(args) => run_migrate(args),
         Command::Webhooks(args) => exit_code("webhooks", run_webhooks(&args)),
@@ -1086,6 +1108,30 @@ fn run_cla(action: ClaAction) -> ExitCode {
     let code = runtime.block_on(cla::run(
         &request,
         &database,
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    ));
+    ExitCode::from(code)
+}
+
+/// Runs `state-sync` with the settings at `args.config`: exit 0, 1 or 2 as the subcommand's
+/// help says.
+fn run_state_sync(args: StateSyncArgs) -> ExitCode {
+    let config = match load_config(&args.config) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("mintswarm-server state-sync: {error}");
+            return ExitCode::from(state_sync::REFUSED);
+        }
+    };
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server state-sync: cannot start the runtime");
+        return ExitCode::from(state_sync::FAILED);
+    };
+    let code = runtime.block_on(state_sync::run_one_shot(
+        &config,
+        &args.repo,
+        &args.issues,
         &mut std::io::stdout().lock(),
         &mut std::io::stderr().lock(),
     ));

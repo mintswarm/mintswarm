@@ -1340,6 +1340,13 @@ def stub_run(script: str, stub: Path, tmp: Path, **env: str) -> tuple:
     return done, log.read_text()
 
 
+def finished(log: str) -> bool:
+    """Whether the stub log ends with finish.sh's Pipeline state `Done`, and no state write: the
+    plane sets `done` when the issue closes."""
+    lines = log.splitlines()
+    return bool(lines) and lines[-1].startswith("pipeline-state 1 Done") and "state 1 done" not in lines
+
+
 def facts(stub: Path) -> list:
     """The argv of each `tool fact` call of the last stub_run, after `fact` and its `--worktree`. A
     call whose `--worktree` breaks the rule, required by root and append, refused by the others, has
@@ -1832,13 +1839,13 @@ def test_land_facts(tmp: Path):
         done, log = stub_run(f'bash "{script}" 5', stub, sub, **env)
         calls = facts(stub)
         if case == "1":
-            ok = done.returncode == 2 and calls == [] and "state 1 done" not in log and job.exists()
+            ok = done.returncode == 2 and calls == [] and "pipeline-state 1 Done" not in log and job.exists()
         else:
             want = ["decision", "--repo", "example/repo", "--issue", "1", "--kind", "landing_approval"]
             want += ["--stage", "landing", "--stage", "review", "--stage", "address"]
             want += ["--url", "https://example.invalid/review", "--time", "2026-12-03T12:00:00Z"]
             want += ["--actor-kind", "human", "--actor", "owner", "--verdict", "approved"]
-            ok = merge_facts(calls) and calls[2:] == [want] and log.endswith("state 1 done\n") and not job.exists()
+            ok = merge_facts(calls) and calls[2:] == [want] and finished(log) and not job.exists()
             ok = ok and "--issue 1 --address-artefact 11 --review-artefact 12" in done.stdout
             if case == "fact":
                 ok = ok and done.returncode == 1 and refused(done) == "fact-not-recorded"
@@ -1891,7 +1898,7 @@ def test_land_review_pages(tmp: Path):
             ok = done.returncode == 1 and refused(done) == "fact-not-recorded" and merge_facts(calls)
             ok = ok and calls[2:] == []
             ok = ok and line in done.stderr
-        ok = ok and log.endswith("state 1 done\n")
+        ok = ok and finished(log)
         check(f"land.sh reviews {name}", ok,
               f"exit {done.returncode}, calls {calls}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
@@ -2241,11 +2248,12 @@ def test_judged_land_facts(tmp: Path):
         ok = call in log and f"--sha {head} --issue 1 --judged 7" in log
         ok = ok and not any(line.startswith(("keeper ", "record")) for line in log.splitlines())
         if land == "1":
-            ok = ok and done.returncode == 1 and calls == [] and "state 1 done" not in log and job.exists()
+            ok = ok and done.returncode == 1 and calls == [] and "pipeline-state 1 Done" not in log and job.exists()
         elif land == "approved":
-            ok = ok and done.returncode == 1 and calls == [want] and "state 1 done" not in log and job.exists()
+            ok = ok and done.returncode == 1 and calls == [want] and "pipeline-state 1 Done" not in log
+            ok = ok and job.exists()
         else:
-            ok = ok and merge_facts(calls) and calls[2:] == [want] and log.endswith("state 1 done\n")
+            ok = ok and merge_facts(calls) and calls[2:] == [want] and finished(log)
             ok = ok and not job.exists() and "approved: https://example.invalid/keeper-review" in done.stdout
             if land == "fact":
                 ok = ok and done.returncode == 1 and refused(done) == "fact-not-recorded"

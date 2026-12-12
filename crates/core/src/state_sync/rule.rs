@@ -16,8 +16,6 @@ pub struct Facts<'a> {
     pub closed: bool,
     /// The issue's open blockers, unlisted ones counted as open (B17); see [`open_blockers`].
     pub open_blockers: u64,
-    /// Whether the issue has sub-issues, which keep a `blocked` parent blocked (B10).
-    pub has_sub_issues: bool,
     /// The issue's current `msw-state` value, a configured name.
     pub current: &'a str,
 }
@@ -103,13 +101,13 @@ fn class(name: &str) -> Class {
 }
 
 /// The next `msw-state` value and whether to report, by the seven rows of design §4, first match
-/// wins (B2, B10, B14, B15, B17).
+/// wins (B2, B14, B15, B17).
 ///
 /// 1. Closed and not `done`: `done`.
 /// 2. Closed: unchanged.
 /// 3. `done`: `blocked` with open blockers, else `queued`.
 /// 4. `queued` with open blockers: `blocked`.
-/// 5. `blocked` with no open blockers and no sub-issues: `queued`.
+/// 5. `blocked` with no open blockers: `queued`.
 /// 6. Active, with a cause that carries a blocker change: unchanged, reported.
 /// 7. Anything else: unchanged, not reported.
 pub fn decide(facts: Facts<'_>, cause: &Cause) -> Decision {
@@ -118,21 +116,15 @@ pub fn decide(facts: Facts<'_>, cause: &Cause) -> Decision {
         Cause::Sweep => false,
         Cause::Triggered { blocker_changes } => !blocker_changes.is_empty(),
     };
-    let (next, report) = match (
-        facts.closed,
-        class(facts.current),
-        blocked,
-        facts.has_sub_issues,
-        changed,
-    ) {
-        (true, Class::Done, _, _, _) => (None, false),
-        (true, _, _, _, _) => (Some(DONE), false),
-        (false, Class::Done, true, _, _) => (Some(BLOCKED), false),
-        (false, Class::Done, false, _, _) => (Some(QUEUED), false),
-        (false, Class::Queued, true, _, _) => (Some(BLOCKED), false),
-        (false, Class::Blocked, false, false, _) => (Some(QUEUED), false),
-        (false, Class::Active, _, _, true) => (None, true),
-        (false, Class::None | Class::Queued | Class::Blocked | Class::Active, _, _, _) => {
+    let (next, report) = match (facts.closed, class(facts.current), blocked, changed) {
+        (true, Class::Done, _, _) => (None, false),
+        (true, _, _, _) => (Some(DONE), false),
+        (false, Class::Done, true, _) => (Some(BLOCKED), false),
+        (false, Class::Done, false, _) => (Some(QUEUED), false),
+        (false, Class::Queued, true, _) => (Some(BLOCKED), false),
+        (false, Class::Blocked, false, _) => (Some(QUEUED), false),
+        (false, Class::Active, _, true) => (None, true),
+        (false, Class::None | Class::Queued | Class::Blocked | Class::Active, _, _) => {
             (None, false)
         }
     };

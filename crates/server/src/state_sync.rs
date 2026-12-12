@@ -1,0 +1,698 @@
+//! State-sync in `serve`: each project's evaluators, built once its settings load, the relay that
+//! hands every ingested delivery to them off the ingest path, the sweeps, and the core of the
+//! one-shot `state-sync` subcommand.
+//!
+//! - [`Tables`] holds what the `evaluate`, `sweep` and `sweep_commit` handlers and the relay
+//!   serve, by project. [`Tables::register`] puts the three handlers on an executor's table
+//!   before any project has loaded; a job of a project not loaded yet fails its attempt and is
+//!   retried.
+//! - [`load_projects`] reads the id of each project whose trust loop has loaded its settings,
+//!   builds the project's tracker, blobs and checkpoints with a [`ProjectBuilder`], sets its
+//!   entries in the tables, says so with a `loaded` line, and plans its start sweep. A project
+//!   whose settings hold no `tracker.state` gets one `off` line and no evaluator. Approvals stay
+//!   off: neither the hand-off nor the evaluators switch them on.
+//! - [`DeliveryRelay`] is the ingest's hand-off: it only tries to put the delivery on a bounded
+//!   channel, so an append never waits on the queue, still less on an evaluation. Its
+//!   [`RelayDrain`] hands each delivery to the project's [`StateSync::on_delivery`]. A full
+//!   channel, a failed hand-off, a failed start sweep and a lost delivery mark the project, or
+//!   for a lost delivery every loaded project, for a sweep; a mark is cleared only once
+//!   [`plan_sweep`] succeeds, and [`SWEEP_RETRY`] later the marks left are tried again. What the
+//!   channel and the marks hold at a stop is dropped: the next start's sweep lists every issue
+//!   updated since the last checkpoint.
+//! - [`plan_issues`] plans one `evaluate` job per issue with the sweep cause at
+//!   [`TRIGGERED_PRIORITY`], for a running `serve` that has loaded the project to evaluate, and
+//!   [`run_one_shot`] is the `state-sync` subcommand around it.
+
+use std::collections::{BTreeSet, HashMap};
+use std::io::Write;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use mintswarm_core::blob::{BlobStore, PgBlobs};
+use mintswarm_core::executor::{Handlers, PlaneJobHandler};
+use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
+use mintswarm_core::state_sync::queue::{
+    Entry, EvaluateHandler, Evaluator, Sink, StateSync, TRIGGERED_PRIORITY, plan_evaluate,
+};
+use mintswarm_core::state_sync::rule::Cause;
+use mintswarm_core::state_sync::store::{CheckpointStore, PgCheckpoints};
+use mintswarm_core::state_sync::sweep::{
+    Listing, SweepCommitHandler, SweepHandler, SweepProject, plan_sweep,
+};
+use mintswarm_core::state_sync::{Served, Settings};
+use mintswarm_core::tracker::ReadFailure;
+use mintswarm_core::tracker::github::{GitHubClients, GitHubTracker};
+use mintswarm_core::watch::{
+    AdmissionLookup, AdmissionSettings, HandOff, Normalised, ProjectAdmission,
+};
+use mintswarm_domain::ids::{IssueNumber, ProjectId};
+use mintswarm_domain::tracker::{
+    ArtifactReads, Assignments, Collaborators, CommentEdits, Comments, Fields, Issues, Links,
+    Login, Reactions, Statuses, TrackerBase,
+};
+use mintswarm_github::{
+    ClientError, Clock, CommentClient, ContentLimiter, FieldClient, GitHubReads, IssueWrites,
+    MergeClient, PullWrites, RetryPolicy, ReviewWrites, StatusClient, TokenClient,
+};
+use mintswarm_proto::job::kind::Kind;
+use mintswarm_proto::job::queue::Coalesced;
+use mintswarm_proto::job::v1::JobKind;
+use tokio::sync::{Notify, mpsc};
+
+use crate::serve::Report;
+
+/// How many deliveries the relay holds before a full channel marks a project for a sweep.
+pub const RELAY_CAPACITY: usize = 1024;
+
+/// How long after a sweep could not be planned the marks left are tried again.
+pub const SWEEP_RETRY: Duration = Duration::from_secs(30);
+
+/// What the state-sync handlers and the relay serve, by project, each table filled as projects
+/// load. A clone is a handle on the same tables.
+pub struct Tables<T, B, C> {
+    /// Each project's evaluators, which the `evaluate` handler runs.
+    pub evaluators: Served<Evaluator<T, B>>,
+    /// Each project's sweep, which the `sweep` handler runs.
+    pub sweeps: Served<SweepProject<T, C>>,
+    /// Each project's repository and checkpoint store, which the `sweep_commit` handler writes.
+    pub commits: Served<(String, Arc<C>)>,
+    /// Each project's hand-off, which the relay gives deliveries to.
+    pub hand_offs: Served<StateSync>,
+}
+
+impl<T, B, C> Clone for Tables<T, B, C> {
+    fn clone(&self) -> Self {
+        Self {
+            evaluators: self.evaluators.clone(),
+            sweeps: self.sweeps.clone(),
+            commits: self.commits.clone(),
+            hand_offs: self.hand_offs.clone(),
+        }
+    }
+}
+
+impl<T, B, C> Default for Tables<T, B, C> {
+    fn default() -> Self {
+        Self {
+            evaluators: Served::default(),
+            sweeps: Served::default(),
+            commits: Served::default(),
+            hand_offs: Served::default(),
+        }
+    }
+}
+
+impl<T, B, C> std::fmt::Debug for Tables<T, B, C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tables")
+            .field("projects", &self.hand_offs.projects())
+            .finish()
+    }
+}
+
+impl<T, B, C> Tables<T, B, C>
+where
+    T: Issues
+        + Links
+        + Fields
+        + Statuses
+        + Comments
+        + Collaborators
+        + Assignments
+        + Reactions
+        + CommentEdits
+        + ArtifactReads
+        + Listing
+        + Send
+        + Sync
+        + 'static,
+    <T as TrackerBase>::Error: ReadFailure,
+    B: BlobStore + 'static,
+    C: CheckpointStore + 'static,
+{
+    /// Puts the `evaluate`, `sweep` and `sweep_commit` handlers over these tables in
+    /// `handlers`, planning on `queue`.
+    pub fn register(&self, handlers: &mut Handlers, queue: &PgJobQueue) {
+        handlers.insert(
+            Kind::Job(JobKind::Evaluate),
+            Arc::new(EvaluateHandler::shared(
+                queue.clone(),
+                self.evaluators.clone(),
+            )) as Arc<dyn PlaneJobHandler>,
+        );
+        handlers.insert(
+            Kind::Job(JobKind::Sweep),
+            Arc::new(SweepHandler::shared(queue.clone(), self.sweeps.clone())),
+        );
+        handlers.insert(
+            Kind::Job(JobKind::SweepCommit),
+            Arc::new(SweepCommitHandler::shared(self.commits.clone())),
+        );
+    }
+}
+
+/// What a [`ProjectBuilder`] gives for one project: the tracker it reads, lists and writes
+/// through, the blob store, the checkpoint store, and the plane's logins.
+pub struct Built<T, B, C> {
+    /// The tracker of the project's repository.
+    pub tracker: Arc<T>,
+    /// Where an approval's listed artefacts are put.
+    pub blobs: Arc<B>,
+    /// Where the sweep's checkpoint is kept.
+    pub store: Arc<C>,
+    /// The keeper's login, which writes, and whose own writes to `queued` plan nothing.
+    pub keeper: Login,
+    /// The plane's other own logins.
+    pub peers: Vec<Login>,
+}
+
+/// What [`ProjectBuilder::build`] gives for a builder `P`.
+pub type BuiltBy<P> = Built<
+    <P as ProjectBuilder>::Tracker,
+    <P as ProjectBuilder>::Blobs,
+    <P as ProjectBuilder>::Store,
+>;
+
+/// Builds what one project's state-sync reads and writes through, once its settings load.
+pub trait ProjectBuilder: Send + Sync + 'static {
+    /// The tracker.
+    type Tracker;
+    /// The blob store.
+    type Blobs;
+    /// The checkpoint store.
+    type Store;
+
+    /// What the project whose issues are in `repository` (`owner/name`) evaluates with, under
+    /// its loaded `settings`, or why it cannot be built.
+    fn build(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+    ) -> Result<BuiltBy<Self>, String>;
+}
+
+/// `serve`'s builder: a keeper [`GitHubTracker`] over the project's repository on the API at
+/// `api_base`, with one keeper token client for every project, and the blobs and checkpoints in
+/// the queue's database.
+pub struct GitHubBuilder {
+    api_base: String,
+    tokens: Arc<TokenClient>,
+    keeper: Login,
+    peers: Vec<Login>,
+    blobs: Arc<PgBlobs>,
+    store: Arc<PgCheckpoints>,
+}
+
+impl std::fmt::Debug for GitHubBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitHubBuilder")
+            .field("api_base", &self.api_base)
+            .field("keeper", &self.keeper)
+            .finish()
+    }
+}
+
+impl GitHubBuilder {
+    /// The builder on the API at `api_base`, minting with `tokens` as the keeper `keeper`, with
+    /// `self_logins` the plane's own logins (the keeper's is dropped from its peers), and the
+    /// queue's database.
+    pub fn new(
+        api_base: &str,
+        tokens: Arc<TokenClient>,
+        keeper: Login,
+        self_logins: &[Login],
+        queue: &PgJobQueue,
+    ) -> Self {
+        let peers = self_logins
+            .iter()
+            .filter(|login| !login.0.eq_ignore_ascii_case(&keeper.0))
+            .cloned()
+            .collect();
+        Self {
+            api_base: api_base.to_owned(),
+            tokens,
+            keeper,
+            peers,
+            blobs: Arc::new(PgBlobs::new(queue.pool().clone())),
+            store: Arc::new(PgCheckpoints::new(queue.pool().clone())),
+        }
+    }
+
+    fn clients(
+        &self,
+        owner: &str,
+        repo: &str,
+        settings: &AdmissionSettings,
+    ) -> Result<GitHubClients, ClientError> {
+        let api = self.api_base.as_str();
+        let retry = RetryPolicy::default();
+        let clock = Clock::system();
+        let limiter = Arc::new(ContentLimiter::new(clock.clone()));
+        Ok(GitHubClients {
+            reads: GitHubReads::new(
+                api,
+                owner,
+                repo,
+                settings.kinds.clone(),
+                settings.trust.authors.clone(),
+                self.keeper.clone(),
+            )?
+            .with_retry(retry),
+            fields: FieldClient::new(api, owner, repo)?.with_retry(retry),
+            statuses: StatusClient::new(api, owner, repo)?.with_retry(retry),
+            comments: CommentClient::new(
+                api,
+                owner,
+                repo,
+                self.keeper.clone(),
+                Arc::clone(&limiter),
+                clock,
+            )?
+            .with_retry(retry),
+            writes: IssueWrites::new(api, owner, repo, Arc::clone(&limiter))?.with_retry(retry),
+            merges: MergeClient::new(api, owner, repo)?.with_retry(retry),
+            pulls: PullWrites::new(api, owner, repo, Arc::clone(&limiter))?.with_retry(retry),
+            reviews: ReviewWrites::new(api, owner, repo, limiter)?.with_retry(retry),
+        })
+    }
+}
+
+impl ProjectBuilder for GitHubBuilder {
+    type Tracker = GitHubTracker<Arc<TokenClient>>;
+    type Blobs = PgBlobs;
+    type Store = PgCheckpoints;
+
+    fn build(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+    ) -> Result<Built<Self::Tracker, PgBlobs, PgCheckpoints>, String> {
+        let (owner, repo) = repository
+            .split_once('/')
+            .ok_or_else(|| format!("the repository {repository:?} is not owner/name"))?;
+        let clients = self
+            .clients(owner, repo, settings)
+            .map_err(|error| crate::serve::chain(&error))?;
+        let own = std::iter::once(self.keeper.clone())
+            .chain(self.peers.iter().cloned())
+            .collect();
+        let tracker = GitHubTracker::new(
+            &self.api_base,
+            owner,
+            repo,
+            Arc::clone(&self.tokens),
+            clients,
+        )
+        .with_own_logins(own);
+        Ok(Built {
+            tracker: Arc::new(tracker),
+            blobs: Arc::clone(&self.blobs),
+            store: Arc::clone(&self.store),
+            keeper: self.keeper.clone(),
+            peers: self.peers.clone(),
+        })
+    }
+}
+
+/// What [`load_projects`] needs beside the loaded-project channel.
+pub struct LoadSetup<P: ProjectBuilder> {
+    /// Builds each project's tracker and stores.
+    pub builder: P,
+    /// The queue the hand-offs and the start sweeps plan on.
+    pub queue: PgJobQueue,
+    /// Each project's loaded admission settings, which hold `tracker.state` and the rest.
+    pub admission: ProjectAdmission,
+    /// The repository whose issues each project tracks, `owner/name`.
+    pub repositories: HashMap<ProjectId, String>,
+    /// The tables to fill.
+    pub tables: Tables<P::Tracker, P::Blobs, P::Store>,
+    /// The relay, marked for a project whose start sweep cannot be planned.
+    pub relay: DeliveryRelay,
+    /// Where each evaluation's line goes.
+    pub sink: Sink,
+}
+
+/// Builds the state-sync of each project whose id `loaded` gives, until the channel closes.
+///
+/// For each it reads the project's loaded settings, builds its tracker and stores with the
+/// builder, sets its evaluators (approvals off), sweep, commit entry and hand-off in the tables,
+/// reports a `loaded` [`Report::StateSync`] line and plans its start sweep with [`plan_sweep`],
+/// marking the project on the relay when that fails, with a `sweep_failed` line. A project with
+/// no tracked GitHub repository, no `tracker.state`, or whose builder fails gets one `off` line
+/// and nothing else.
+pub async fn load_projects<P>(
+    mut loaded: mpsc::UnboundedReceiver<ProjectId>,
+    setup: LoadSetup<P>,
+    report: impl Fn(&Report),
+) where
+    P: ProjectBuilder,
+    P::Tracker: Issues
+        + Links
+        + Fields
+        + Statuses
+        + Comments
+        + Collaborators
+        + Assignments
+        + Reactions
+        + CommentEdits
+        + ArtifactReads
+        + Listing
+        + Send
+        + Sync
+        + 'static,
+    <P::Tracker as TrackerBase>::Error: ReadFailure,
+    P::Blobs: BlobStore + 'static,
+    P::Store: CheckpointStore + 'static,
+{
+    while let Some(project) = loaded.recv().await {
+        let off = |error: String| {
+            report(&Report::StateSync {
+                project: project.0.clone(),
+                event: "off",
+                error: Some(error),
+            });
+        };
+        let Some(repository) = setup.repositories.get(&project) else {
+            off("the project tracks no GitHub repository".to_owned());
+            continue;
+        };
+        let AdmissionLookup::Loaded(settings) = setup.admission.get(&project) else {
+            off("the project's settings have not loaded".to_owned());
+            continue;
+        };
+        let Some(state) = settings.state.clone() else {
+            off("tracker.state is absent".to_owned());
+            continue;
+        };
+        let built = match setup.builder.build(repository, &settings) {
+            Ok(built) => built,
+            Err(error) => {
+                off(error);
+                continue;
+            }
+        };
+        let evaluator = Evaluator::new(
+            Arc::clone(&built.tracker),
+            built.blobs,
+            Settings {
+                repository: repository.clone(),
+                bot: built.keeper.clone(),
+                peer_logins: built.peers,
+                trust: settings.trust.clone(),
+                state: state.clone(),
+                actions: settings.actions.clone(),
+            },
+        )
+        .with_sink(Arc::clone(&setup.sink));
+        let tables = &setup.tables;
+        tables.evaluators.set(&project, evaluator);
+        tables.sweeps.set(
+            &project,
+            SweepProject {
+                repository: repository.clone(),
+                listing: built.tracker,
+                store: Arc::clone(&built.store),
+                trust: settings.trust.clone(),
+            },
+        );
+        tables
+            .commits
+            .set(&project, (repository.clone(), built.store));
+        tables.hand_offs.set(
+            &project,
+            StateSync::new(
+                setup.queue.clone(),
+                project.clone(),
+                repository.clone(),
+                &state.source,
+                built.keeper,
+            ),
+        );
+        report(&Report::StateSync {
+            project: project.0.clone(),
+            event: "loaded",
+            error: None,
+        });
+        if let Err(error) = plan_sweep(&setup.queue, &project).await {
+            report(&Report::StateSync {
+                project: project.0.clone(),
+                event: "sweep_failed",
+                error: Some(crate::serve::chain(&error)),
+            });
+            setup.relay.mark(&project);
+        }
+    }
+}
+
+/// The ingest's hand-off into each loaded project's [`StateSync`], through a bounded channel. A
+/// clone is a handle on the same channel and marks.
+#[derive(Clone)]
+pub struct DeliveryRelay {
+    sender: mpsc::Sender<(ProjectId, Normalised)>,
+    hand_offs: Served<StateSync>,
+    marks: Arc<Mutex<BTreeSet<ProjectId>>>,
+    wake: Arc<Notify>,
+}
+
+impl std::fmt::Debug for DeliveryRelay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeliveryRelay")
+            .field("marks", &self.marked())
+            .finish()
+    }
+}
+
+/// The relay's receiving end, which [`RelayDrain::run`] drains.
+#[derive(Debug)]
+pub struct RelayDrain {
+    receiver: mpsc::Receiver<(ProjectId, Normalised)>,
+    relay: DeliveryRelay,
+}
+
+impl DeliveryRelay {
+    /// A relay into the hand-offs of `hand_offs`, holding up to `capacity` deliveries, and its
+    /// drain.
+    pub fn new(hand_offs: Served<StateSync>, capacity: usize) -> (Self, RelayDrain) {
+        let (sender, receiver) = mpsc::channel(capacity.max(1));
+        let relay = Self {
+            sender,
+            hand_offs,
+            marks: Arc::default(),
+            wake: Arc::new(Notify::new()),
+        };
+        let drain = RelayDrain {
+            receiver,
+            relay: relay.clone(),
+        };
+        (relay, drain)
+    }
+
+    /// The ingest hook: it puts each delivery on the channel without waiting, and marks the
+    /// delivery's project for a sweep when the channel is full or closed.
+    pub fn hand_off(&self) -> HandOff {
+        let relay = self.clone();
+        Arc::new(move |project: &ProjectId, delivery: &Normalised| {
+            if relay
+                .sender
+                .try_send((project.clone(), delivery.clone()))
+                .is_err()
+            {
+                relay.mark(project);
+            }
+        })
+    }
+
+    /// Marks `project` for a sweep, and wakes the drain to plan it.
+    pub fn mark(&self, project: &ProjectId) {
+        self.lock().insert(project.clone());
+        self.wake.notify_one();
+    }
+
+    /// Marks every loaded project for a sweep, for a delivery lost before it was stored, whose
+    /// project is unknown.
+    pub fn mark_loaded(&self) {
+        let loaded = self.hand_offs.projects();
+        if loaded.is_empty() {
+            return;
+        }
+        self.lock().extend(loaded);
+        self.wake.notify_one();
+    }
+
+    /// The projects marked for a sweep.
+    pub fn marked(&self) -> Vec<ProjectId> {
+        self.lock().iter().cloned().collect()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeSet<ProjectId>> {
+        // The set holds plain values, so a panic elsewhere leaves nothing half-written.
+        self.marks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl RelayDrain {
+    /// Hands each delivery to its project's [`StateSync::on_delivery`], skipping a project not
+    /// loaded yet, whose start sweep will cover it; and plans a sweep for each marked, loaded
+    /// project when woken and every [`SWEEP_RETRY`], clearing a mark once its sweep is planned.
+    /// A failed hand-off marks its project, with a `hand_off_failed` line, and a sweep that
+    /// cannot be planned gives a `sweep_failed` line. It runs until dropped.
+    pub async fn run(mut self, queue: PgJobQueue, report: impl Fn(&Report)) {
+        let mut retry = tokio::time::interval(SWEEP_RETRY);
+        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut open = true;
+        loop {
+            tokio::select! {
+                next = self.receiver.recv(), if open => match next {
+                    Some((project, delivery)) => self.relay_one(&project, &delivery, &report).await,
+                    None => open = false,
+                },
+                () = self.relay.wake.notified() => self.sweep_marked(&queue, &report).await,
+                _ = retry.tick() => self.sweep_marked(&queue, &report).await,
+            }
+        }
+    }
+
+    async fn relay_one(
+        &self,
+        project: &ProjectId,
+        delivery: &Normalised,
+        report: &impl Fn(&Report),
+    ) {
+        let Some(hand_off) = self.relay.hand_offs.get(project) else {
+            return;
+        };
+        if let Err(error) = hand_off.on_delivery(delivery).await {
+            report(&Report::StateSync {
+                project: project.0.clone(),
+                event: "hand_off_failed",
+                error: Some(crate::serve::chain(&error)),
+            });
+            self.relay.mark(project);
+        }
+    }
+
+    async fn sweep_marked(&self, queue: &PgJobQueue, report: &impl Fn(&Report)) {
+        for project in self.relay.marked() {
+            if self.relay.hand_offs.get(&project).is_none() {
+                continue;
+            }
+            match plan_sweep(queue, &project).await {
+                Ok(_) => {
+                    self.relay.lock().remove(&project);
+                }
+                Err(error) => report(&Report::StateSync {
+                    project: project.0.clone(),
+                    event: "sweep_failed",
+                    error: Some(crate::serve::chain(&error)),
+                }),
+            }
+        }
+    }
+}
+
+/// Plans one `evaluate` job of `project` for each of `issues`, with the sweep cause at
+/// [`TRIGGERED_PRIORITY`]: one evaluation each, with no settle repeat and no blocker report,
+/// ahead of any sweep backlog. A running `serve` that has loaded the project evaluates them.
+/// Stops at the first queue error.
+pub async fn plan_issues(
+    queue: &PgJobQueue,
+    project: &ProjectId,
+    issues: &[IssueNumber],
+) -> Result<Vec<(IssueNumber, Coalesced)>, PgJobQueueError> {
+    let entry = Entry::of(Cause::Sweep);
+    let mut planned = Vec::with_capacity(issues.len());
+    for issue in issues {
+        let coalesced =
+            plan_evaluate(queue, project, issue.clone(), &entry, TRIGGERED_PRIORITY).await?;
+        planned.push((issue.clone(), coalesced));
+    }
+    Ok(planned)
+}
+
+/// The `state-sync` subcommand's exit code for a refusal before the database: a bad argument,
+/// unusable settings or a repository no project names.
+pub const REFUSED: u8 = 2;
+
+/// The `state-sync` subcommand's exit code for a database failure.
+pub const FAILED: u8 = 1;
+
+/// How often [`run_one_shot`] reads whether the queue's schema is ready.
+const OPEN_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Runs `state-sync` for `issues` of the repository `repo` (`owner/name`) on the plane of
+/// `config`: finds the project that names `repo`, opens the job queue on its database and plans
+/// each issue's `evaluate` job with [`plan_issues`], writing `planned evaluate:<project>:<n>
+/// <job id>` per issue to `stdout`. Gives 0 when done, [`REFUSED`] for a refusal before the
+/// database and [`FAILED`] for a database failure, each with one
+/// `mintswarm-server state-sync: ` line on `stderr`.
+pub async fn run_one_shot(
+    config: &mintswarm_config::PlaneConfig,
+    repo: &str,
+    issues: &[u64],
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> u8 {
+    let mut fail = |code: u8, error: &str| {
+        // Nothing more can be done when stderr fails too; the exit code still says it.
+        let _ = writeln!(stderr, "mintswarm-server state-sync: {error}");
+        code
+    };
+    if issues.contains(&0) {
+        return fail(REFUSED, "an issue number must be at least 1");
+    }
+    let routes = match mintswarm_core::projects::ProjectRoutes::new(&config.projects) {
+        Ok(routes) => routes,
+        Err(error) => return fail(REFUSED, &error.to_string()),
+    };
+    let project = match routes.route(mintswarm_domain::hosting::Host::Github, repo) {
+        mintswarm_core::projects::Route::Project(project) => project.clone(),
+        _ => {
+            return fail(
+                REFUSED,
+                &format!("no project names the repository {repo:?}"),
+            );
+        }
+    };
+    let database = match mintswarm_core::plane::database_config(&config.database) {
+        Ok(database) => database,
+        Err(error) => return fail(REFUSED, &error.to_string()),
+    };
+    let queue = match open_queue(&database).await {
+        Ok(queue) => queue,
+        Err(error) => return fail(FAILED, &error),
+    };
+    let issues: Vec<IssueNumber> = issues.iter().copied().map(IssueNumber).collect();
+    match plan_issues(&queue, &project, &issues).await {
+        Ok(planned) => {
+            for (issue, coalesced) in planned {
+                let line = format!(
+                    "planned evaluate:{}:{} {}",
+                    project.0,
+                    issue.0,
+                    coalesced.job().0
+                );
+                if writeln!(stdout, "{line}").is_err() {
+                    return fail(FAILED, "stdout cannot be written");
+                }
+            }
+            0
+        }
+        Err(error) => fail(FAILED, &crate::serve::chain(&error)),
+    }
+}
+
+/// The job queue on `database`, once its schema is ready, or the first reason it is not.
+async fn open_queue(database: &mintswarm_core::plane::Config) -> Result<PgJobQueue, String> {
+    let (failed, first) = tokio::sync::oneshot::channel();
+    let failed = Mutex::new(Some(failed));
+    let open = mintswarm_core::plane::open_job_queue(database, OPEN_INTERVAL, move |error| {
+        if let Some(failed) = failed.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let _ = failed.send(crate::serve::chain(error));
+        }
+    })
+    .map_err(|error| crate::serve::chain(&error))?;
+    tokio::select! {
+        queue = open => Ok(queue),
+        Ok(error) = first => Err(error),
+    }
+}

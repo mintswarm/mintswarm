@@ -110,7 +110,7 @@ fn rows() -> [Row; 7] {
         },
         Row {
             number: 5,
-            matches: |f, _| f.current == BLOCKED && f.open_blockers == 0 && !f.has_sub_issues,
+            matches: |f, _| f.current == BLOCKED && f.open_blockers == 0,
             next: |_| Some(QUEUED),
             report: false,
         },
@@ -145,11 +145,10 @@ fn oracle(facts: &Facts<'_>, cause: &Cause) -> (u8, Decision) {
     )
 }
 
-fn facts(current: &str, closed: bool, open_blockers: u64, has_sub_issues: bool) -> Facts<'_> {
+fn facts(current: &str, closed: bool, open_blockers: u64) -> Facts<'_> {
     Facts {
         closed,
         open_blockers,
-        has_sub_issues,
         current,
     }
 }
@@ -169,37 +168,35 @@ fn table_matches_design_rows() {
     for name in &names {
         for closed in [false, true] {
             for &blockers in &blocker_counts {
-                for has_sub_issues in [false, true] {
-                    for cause in &causes {
-                        let f = facts(name, closed, blockers, has_sub_issues);
-                        let (row, expected) = oracle(&f, cause);
-                        assert_eq!(decide(f, cause), expected, "row {row}: {f:?}, {cause:?}");
-                        hit.insert(row);
-                        cases += 1;
-                    }
+                for cause in &causes {
+                    let f = facts(name, closed, blockers);
+                    let (row, expected) = oracle(&f, cause);
+                    assert_eq!(decide(f, cause), expected, "row {row}: {f:?}, {cause:?}");
+                    hit.insert(row);
+                    cases += 1;
                 }
             }
         }
     }
-    assert_eq!(cases, names.len() * 2 * 3 * 2 * 2);
+    assert_eq!(cases, names.len() * 2 * 3 * 2);
     assert_eq!(hit, (1..=7).collect::<BTreeSet<u8>>(), "every row is hit");
     pin_named_cases();
 }
 
-/// Pins named cases of design §4: B2, B10, B14 and B15, a reopened `done` parent
-/// and a trigger without blocker changes.
+/// Pins named cases of design §4: B2, B14 and B15, a reopened `done` parent, a trigger
+/// without blocker changes and a `blocked` parent with no open blocker.
 fn pin_named_cases() {
     // A closed `none` issue becomes `done` (B2).
     assert_eq!(
-        decide(facts(NONE, true, 0, false), &Cause::Sweep),
+        decide(facts(NONE, true, 0), &Cause::Sweep),
         Decision {
             next: Some(DONE),
             report: false
         }
     );
-    // A reopened `done` parent with sub-issues and no blockers becomes `queued`.
+    // A reopened `done` parent with no blockers becomes `queued`.
     assert_eq!(
-        decide(facts(DONE, false, 0, true), &Cause::Sweep),
+        decide(facts(DONE, false, 0), &Cause::Sweep),
         Decision {
             next: Some(QUEUED),
             report: false
@@ -210,7 +207,7 @@ fn pin_named_cases() {
     assert!(configured.iter().any(|n| n == ESCALATED));
     for name in [ESCALATED, AWAITING_APPROVAL, LATER_VALUE] {
         assert_eq!(
-            decide(facts(name, false, 1, false), &change()),
+            decide(facts(name, false, 1), &change()),
             Decision {
                 next: None,
                 report: true
@@ -220,17 +217,17 @@ fn pin_named_cases() {
     }
     // A trigger without blocker changes reports nothing.
     assert_eq!(
-        decide(facts(ESCALATED, false, 1, false), &empty_trigger()),
+        decide(facts(ESCALATED, false, 1), &empty_trigger()),
         Decision {
             next: None,
             report: false
         }
     );
-    // Sub-issues keep a `blocked` parent blocked (B10).
+    // A `blocked` issue with no open blocker is released, whatever sub-issues it has.
     assert_eq!(
-        decide(facts(BLOCKED, false, 0, true), &Cause::Sweep),
+        decide(facts(BLOCKED, false, 0), &Cause::Sweep),
         Decision {
-            next: None,
+            next: Some(QUEUED),
             report: false
         }
     );
@@ -264,18 +261,14 @@ fn decide_is_a_fixpoint() {
     for name in &names {
         for closed in [false, true] {
             for &blockers in &blocker_counts {
-                for has_sub_issues in [false, true] {
-                    for cause in &causes {
-                        let first = decide(facts(name, closed, blockers, has_sub_issues), cause);
-                        if let Some(next) = first.next {
-                            let again =
-                                decide(facts(next, closed, blockers, has_sub_issues), cause);
-                            assert_eq!(
-                                again.next, None,
-                                "{name} -> {next}: closed {closed}, blockers {blockers}, \
-                                 sub-issues {has_sub_issues}, {cause:?}"
-                            );
-                        }
+                for cause in &causes {
+                    let first = decide(facts(name, closed, blockers), cause);
+                    if let Some(next) = first.next {
+                        let again = decide(facts(next, closed, blockers), cause);
+                        assert_eq!(
+                            again.next, None,
+                            "{name} -> {next}: closed {closed}, blockers {blockers}, {cause:?}"
+                        );
                     }
                 }
             }

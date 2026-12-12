@@ -1,7 +1,8 @@
 //! The `evaluate` jobs' model without Postgres: the trigger reduction, merged causes, the
 //! payload whose shallow merge gives `Entry::merge`, its decoding with the settle marker, the
 //! completion's base, and the evaluator's fan-out, settle and outcome decisions, with approvals
-//! after state-sync, and the retry an approval's failed artefact read asks for.
+//! after state-sync once switched on, and the retry an approval's failed artefact read asks for;
+//! and the hand-off's reduction, with the pick-up write to `queued` and approvals off by default.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -16,15 +17,17 @@ use mintswarm_config::{
 };
 use mintswarm_core::approvals::trigger::{ApprovalCause, Sender, reduce as approvals_reduce};
 use mintswarm_core::blob::{BlobStore, MemoryBlobs};
+use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::Settings;
+use mintswarm_core::state_sync::StateSync;
 use mintswarm_core::state_sync::queue::{
     Entry, Evaluated, Evaluator, SETTLE, SettleNeed, completion, evaluate_key, settle_marker,
 };
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
-use mintswarm_core::state_sync::trigger::reduce;
+use mintswarm_core::state_sync::trigger::{pick_up, reduce};
 use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_core::tracker::ReadFailure;
-use mintswarm_core::watch::WEBHOOK_KIND;
+use mintswarm_core::watch::{Normalised, Senders, WEBHOOK_KIND, normalise, untrusted};
 use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::field::{FieldError, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
@@ -35,7 +38,7 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_proto::job::queue::Carry;
 use mintswarm_proto::watch::v1::{
-    GitHubWebhook, IssueDependency, ItemKind, ItemRef, Subject, WatchEvent, watch_event,
+    Actor, GitHubWebhook, IssueDependency, ItemKind, ItemRef, Subject, WatchEvent, watch_event,
 };
 use mintswarm_rules::command::{BindingEntry, PackageKind, binding_list};
 use serde_json::{Map, Value, json};
@@ -45,6 +48,8 @@ const OTHER: &str = "someone/else";
 const BOT: &str = "bee[bot]";
 const MAINTAINER: &str = "maintainer";
 const PEER: &str = "bee-keeper[bot]";
+/// The keeper's login, whose own writes to `queued` plan nothing.
+const KEEPER: &str = "Keeper[bot]";
 
 fn field_source() -> FieldSource {
     FieldSource::Field {
@@ -655,14 +660,14 @@ where
     let blobs = Arc::new(MemoryBlobs::new());
     let lines = Arc::new(Mutex::new(Vec::new()));
     let sink_lines = Arc::clone(&lines);
-    let evaluator = Evaluator::new(Arc::clone(&fake), Arc::clone(&blobs), settings()).with_sink(
-        Arc::new(move |line: &str| {
+    let evaluator = Evaluator::new(Arc::clone(&fake), Arc::clone(&blobs), settings())
+        .with_approvals()
+        .with_sink(Arc::new(move |line: &str| {
             sink_lines
                 .lock()
                 .unwrap()
                 .push(serde_json::from_str(line).unwrap());
-        }),
-    );
+        }));
     Rig {
         fake,
         blobs,
@@ -1346,4 +1351,290 @@ async fn a_listed_number_with_no_artefact_is_answered() {
         body.contains("analysis") && body.contains("artefact 9"),
         "{body}"
     );
+}
+
+/// A delivery on issue `number` in [`REPO`] of `issues` `action`, by `actor`, with the raw
+/// `payload` and the normalised `label` detail, if any.
+fn normalised(
+    action: &str,
+    number: u64,
+    actor: &str,
+    payload: Value,
+    label: Option<&str>,
+) -> Normalised {
+    let mut event = issues_event(action, number);
+    event.actor = Some(Actor {
+        login: actor.to_owned(),
+        ..Actor::default()
+    });
+    if let (Some(watch_event::Body::GithubWebhook(webhook)), Some(label)) =
+        (event.body.as_mut(), label)
+    {
+        webhook.detail.insert("label".to_owned(), untrusted(label));
+    }
+    Normalised {
+        event,
+        payload: serde_json::to_vec(&payload).unwrap(),
+    }
+}
+
+/// The raw payload of a `field_added` delivery that sets the field `field` to `option`.
+fn field_added(field: &str, option: &str) -> Value {
+    json!({
+        "action": "field_added",
+        "issue_field": { "field_type": "single_select", "id": 1, "name": field },
+        "issue_field_value": { "id": 2, "option": { "id": 3, "name": option }, "value_id": 3 },
+    })
+}
+
+fn labels_source() -> FieldSource {
+    FieldSource::Labels {
+        label: "msw-state:{option}".to_owned(),
+    }
+}
+
+fn picked(delivery: &Normalised, source: &FieldSource) -> Vec<(IssueNumber, Entry)> {
+    pick_up(delivery, REPO, source, &Login(KEEPER.to_owned()))
+}
+
+#[test]
+fn a_field_write_to_queued_by_anyone_but_the_keeper_is_picked_up() {
+    let queued = field_added("msw-state", QUEUED);
+    assert_eq!(
+        picked(
+            &normalised("field_added", 5, BOT, queued.clone(), None),
+            &field_source()
+        ),
+        [(IssueNumber(5), Entry::triggered(Vec::new()))]
+    );
+    // The field's name is compared ASCII case-insensitively, as GitHub compares it.
+    assert_eq!(
+        picked(
+            &normalised(
+                "field_added",
+                5,
+                MAINTAINER,
+                field_added("MSW-State", QUEUED),
+                None
+            ),
+            &field_source()
+        ),
+        [(IssueNumber(5), Entry::triggered(Vec::new()))]
+    );
+    // The keeper's own write, in any case, gives nothing.
+    for keeper in [KEEPER, "keeper[BOT]"] {
+        assert!(
+            picked(
+                &normalised("field_added", 5, keeper, queued.clone(), None),
+                &field_source()
+            )
+            .is_empty()
+        );
+    }
+}
+
+/// The recorded `issues` `field_added` delivery `tests/fixtures/webhooks/issues.field_added.json`:
+/// `mintswarm-dev[bot]` replacing #512's `msw-state` value `implementing` with `queued`. GitHub
+/// sends a replacement as `field_added` too, with the old value under `changes`.
+fn recorded_field_added() -> Value {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/webhooks/issues.field_added.json");
+    let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    serde_json::from_slice(&bytes).expect("the fixture is JSON")
+}
+
+/// `payload` as an `issues` delivery through the webhook normaliser.
+fn through_the_normaliser(payload: &Value) -> Normalised {
+    let senders = Senders::new(&Trust::default(), vec![Login(KEEPER.to_owned())]);
+    normalise(
+        "00000000-0000-4000-8000-000000000001",
+        "issues",
+        serde_json::to_vec(payload).expect("a JSON value serialises"),
+        &senders,
+    )
+    .expect("the delivery normalises")
+}
+
+#[test]
+fn a_recorded_field_write_to_queued_is_picked_up() {
+    let recorded = recorded_field_added();
+    assert_eq!(recorded["action"], "field_added");
+    assert_eq!(
+        recorded["changes"]["issue_field_value"]["from"]["option"]["name"],
+        "implementing"
+    );
+    let source = field_source();
+    let keeper = Login(KEEPER.to_owned());
+    let want = [(IssueNumber(512), Entry::triggered(Vec::new()))];
+    // A replacement of the value the issue held.
+    assert_eq!(
+        pick_up(&through_the_normaliser(&recorded), REPO, &source, &keeper),
+        want
+    );
+    // A first value, with no `changes`.
+    let mut first = recorded.clone();
+    first.as_object_mut().expect("an object").remove("changes");
+    assert_eq!(
+        pick_up(&through_the_normaliser(&first), REPO, &source, &keeper),
+        want
+    );
+    // The same write to another option, or by the keeper, gives nothing.
+    let mut other = recorded.clone();
+    other["issue_field_value"]["option"]["name"] = json!(BLOCKED);
+    assert!(pick_up(&through_the_normaliser(&other), REPO, &source, &keeper).is_empty());
+    let mut own = recorded;
+    own["sender"]["login"] = json!(KEEPER);
+    assert!(pick_up(&through_the_normaliser(&own), REPO, &source, &keeper).is_empty());
+}
+
+#[test]
+fn another_field_option_or_action_is_not_picked_up() {
+    for (action, payload) in [
+        ("field_added", field_added("msw-state", BLOCKED)),
+        ("field_added", field_added("effort", QUEUED)),
+        ("field_removed", field_added("msw-state", QUEUED)),
+        ("field_added", json!({ "action": "field_added" })),
+    ] {
+        assert!(
+            picked(
+                &normalised(action, 5, BOT, payload.clone(), None),
+                &field_source()
+            )
+            .is_empty(),
+            "{action} {payload}"
+        );
+    }
+    // Another repository gives nothing.
+    let mut elsewhere = normalised(
+        "field_added",
+        5,
+        BOT,
+        field_added("msw-state", QUEUED),
+        None,
+    );
+    if let Some(subject) = elsewhere.event.subject.as_mut() {
+        subject.repository = OTHER.to_owned();
+    }
+    assert!(picked(&elsewhere, &field_source()).is_empty());
+    // In labels mode a field write is not the state's.
+    assert!(
+        picked(
+            &normalised(
+                "field_added",
+                5,
+                BOT,
+                field_added("msw-state", QUEUED),
+                None
+            ),
+            &labels_source()
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn a_queued_label_is_picked_up_in_labels_mode() {
+    let labeled = |label: &str, actor: &str| {
+        picked(
+            &normalised("labeled", 6, actor, json!({}), Some(label)),
+            &labels_source(),
+        )
+    };
+    assert_eq!(
+        labeled("msw-state:queued", BOT),
+        [(IssueNumber(6), Entry::triggered(Vec::new()))]
+    );
+    assert_eq!(
+        labeled("MSW-State:Queued", BOT),
+        [(IssueNumber(6), Entry::triggered(Vec::new()))]
+    );
+    assert!(labeled("msw-state:blocked", BOT).is_empty());
+    assert!(labeled("msw-state:queued", KEEPER).is_empty());
+    assert!(
+        picked(
+            &normalised("unlabeled", 6, BOT, json!({}), Some("msw-state:queued")),
+            &labels_source()
+        )
+        .is_empty()
+    );
+}
+
+/// A queue whose pool never connects: [`StateSync::reduce`] makes no queue call.
+fn idle_queue() -> PgJobQueue {
+    let manager =
+        deadpool_postgres::Manager::new(tokio_postgres::Config::new(), tokio_postgres::NoTls);
+    PgJobQueue::new(deadpool_postgres::Pool::builder(manager).build().unwrap())
+}
+
+fn hand_off(source: &FieldSource) -> StateSync {
+    StateSync::new(
+        idle_queue(),
+        ProjectId("p".to_owned()),
+        REPO.to_owned(),
+        source,
+        Login(KEEPER.to_owned()),
+    )
+}
+
+#[test]
+fn approvals_are_off_until_switched_on() {
+    let label = normalised(
+        "labeled",
+        7,
+        MAINTAINER,
+        json!({}),
+        Some("msw-state:plan approved"),
+    );
+    let comment = Normalised {
+        event: comment_event(7),
+        payload: b"{}".to_vec(),
+    };
+    let off = hand_off(&labels_source());
+    assert!(off.reduce(&label).is_empty());
+    assert!(off.reduce(&comment).is_empty());
+    let on = hand_off(&labels_source()).with_approvals();
+    assert_eq!(on.reduce(&label).len(), 1);
+    assert_eq!(on.reduce(&comment).len(), 1);
+    // State-sync's own reductions run either way.
+    let closed = Normalised {
+        event: issues_event("closed", 7),
+        payload: b"{}".to_vec(),
+    };
+    assert_eq!(off.reduce(&closed), reduce(&closed.event, REPO));
+    let queued = normalised(
+        "field_added",
+        7,
+        BOT,
+        field_added("msw-state", QUEUED),
+        None,
+    );
+    assert_eq!(
+        hand_off(&field_source()).reduce(&queued),
+        [(IssueNumber(7), Entry::triggered(Vec::new()))]
+    );
+}
+
+#[tokio::test]
+async fn an_evaluator_with_approvals_off_runs_state_sync_only() {
+    let fake = Arc::new(tracker());
+    seed(&fake, 4, false, AWAITING_APPROVAL, &[]);
+    let lines = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink_lines = Arc::clone(&lines);
+    let evaluator = Evaluator::new(Arc::clone(&fake), Arc::new(MemoryBlobs::new()), settings())
+        .with_sink(Arc::new(move |line: &str| {
+            sink_lines
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(line).unwrap());
+        }));
+    let entry = delivered(&[issues_event("closed", 4), comment_event(4)], 4);
+    assert!(entry.approvals.is_some());
+    evaluator.run(IssueNumber(4), &entry).await;
+    let evaluators: Vec<Value> = lines
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|line| line["evaluator"].clone())
+        .collect();
+    assert_eq!(evaluators, ["state_sync"]);
 }

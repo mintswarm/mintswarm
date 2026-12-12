@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use mintswarm_config::Trust;
+use mintswarm_config::{ActionTable, Trust};
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::testing::project::record;
 use mintswarm_core::tracker::github::InstallationTokens;
@@ -21,6 +21,7 @@ use mintswarm_core::watch::{
     TRANSIENT_RETRY_MIN, TrustError, TrustReport, TrustSource, WEBHOOK_KIND, WatchLog, load_error,
     trust_loop,
 };
+use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::hosting::{Host, RepoReadError};
 use mintswarm_domain::ids::{IssueNumber, ProjectId, RevId};
 use mintswarm_domain::project::ProjectRecord;
@@ -55,13 +56,29 @@ pipeline:
     footprint: { lines_factor: 1.5 }
 ";
 
-/// [`CONFIG`] with `tracker.kinds` and a 45-second de-admission grace.
+/// [`CONFIG`] with `tracker.kinds`, `tracker.state` in labels mode and a 45-second
+/// de-admission grace.
 const ADMISSION_CONFIG: &str = "tracker:
   kinds:
     source: issue_types
     design:         { issue_type: Design }
     plan:           { issue_type: Plan }
     implementation: { issue_type: Task }
+  state:
+    source: labels
+    label: \"s:{option}\"
+    status: off
+    options:
+      - { name: none }
+      - { name: queued }
+      - { name: blocked }
+      - { name: planning }
+      - { name: awaiting approval }
+      - { name: implementing }
+      - { name: in review }
+      - { name: awaiting merge }
+      - { name: escalated }
+      - { name: done }
   ingest:
     trusted:
       authors: [alice]
@@ -359,7 +376,7 @@ async fn a_trusted_author_on_the_work_branch_is_a_maintainer() {
 }
 
 #[tokio::test]
-async fn the_settings_hold_trust_kinds_grace_and_the_commit_they_were_read_at() {
+async fn the_settings_hold_trust_kinds_grace_state_actions_and_the_commit_they_were_read_at() {
     let github = ScriptedGitHub::start(config_at_head(ADMISSION_CONFIG)).await;
     let tokens = Arc::new(FixedTokens::default());
     let source = trunk_source(&github, &tokens);
@@ -368,6 +385,15 @@ async fn the_settings_hold_trust_kinds_grace_and_the_commit_they_were_read_at() 
     assert_eq!(settings.trust.authors, [login("alice")]);
     assert_eq!(settings.kinds, kinds_of_this_repository());
     assert_eq!(settings.grace, Duration::from_secs(45));
+    let state = settings.state.as_ref().expect("tracker.state is loaded");
+    assert_eq!(
+        state.source,
+        FieldSource::Labels {
+            label: "s:{option}".to_owned()
+        }
+    );
+    assert!(state.option("queued").is_some());
+    assert_eq!(settings.actions, ActionTable::default());
     assert_eq!(settings.commit, RevId(HEAD.to_owned()));
     // One read of the work branch's head and one of the config at that very commit.
     assert_eq!(github.requests(), [branch_request(), contents_request()]);
@@ -507,6 +533,8 @@ fn trusting(name: &str) -> AdmissionSettings {
         },
         kinds: kinds_of_this_repository(),
         grace: Duration::from_secs(600),
+        state: None,
+        actions: ActionTable::default(),
         commit: RevId(HEAD.to_owned()),
     }
 }

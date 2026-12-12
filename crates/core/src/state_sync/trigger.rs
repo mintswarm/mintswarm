@@ -5,13 +5,21 @@
 //! A dependency change gives the blocked issue, with the blocker, its repository and the change
 //! as its cause, so a blocker in another repository is named as one too. Only blocked issues in
 //! the plane's own repository are kept.
+//!
+//! [`pick_up`] reduces the write that sets an issue to `queued`, which the rule then evaluates
+//! with no step of the session's own; it reads the raw payload for a field's name and option,
+//! which the normalised event does not carry.
 
+use mintswarm_config::QUEUED;
+use mintswarm_domain::field::{FieldSource, LabelPattern};
 use mintswarm_domain::ids::IssueNumber;
+use mintswarm_domain::tracker::Login;
 use mintswarm_proto::watch::v1;
+use serde_json::Value;
 
 use super::queue::Entry;
 use super::rule::{BlockerChange, BlockerChangeKind};
-use crate::watch::WEBHOOK_KIND;
+use crate::watch::{Normalised, WEBHOOK_KIND};
 
 /// The entries `event` gives in `repository` (`owner/name`, compared ASCII
 /// case-insensitively), each with its issue; empty for any event that concerns no issue there.
@@ -86,4 +94,78 @@ fn dependency_event(webhook: &v1::GitHubWebhook, repository: &str) -> Option<(Is
         change,
     }]);
     Some((IssueNumber(blocked.number), entry))
+}
+
+/// The entry a pick-up gives: the issue set to `queued` in `repository` (`owner/name`, compared
+/// ASCII case-insensitively), under the state source `source`, by anyone but `keeper`, with a
+/// triggered cause that carries no blocker change; empty for any other delivery.
+///
+/// - In field mode, an `issues` `field_added` delivery whose payload's `issue_field.name` is
+///   the field's name, compared ASCII case-insensitively, and whose
+///   `issue_field_value.option.name` is `queued`.
+/// - In labels mode, an `issues` `labeled` delivery of the `queued` label, compared ASCII
+///   case-insensitively.
+///
+/// A delivery whose actor is `keeper`, compared ASCII case-insensitively, gives nothing: the
+/// plane's own releases to `queued` need no evaluation more.
+pub fn pick_up(
+    delivery: &Normalised,
+    repository: &str,
+    source: &FieldSource,
+    keeper: &Login,
+) -> Vec<(IssueNumber, Entry)> {
+    let event = &delivery.event;
+    if event.kind != WEBHOOK_KIND {
+        return Vec::new();
+    }
+    let Some(v1::watch_event::Body::GithubWebhook(webhook)) = &event.body else {
+        return Vec::new();
+    };
+    let Some(subject) = event.subject.as_ref() else {
+        return Vec::new();
+    };
+    if webhook.event != "issues"
+        || subject.item_kind() != v1::ItemKind::Issue
+        || subject.number == 0
+        || !subject.repository.eq_ignore_ascii_case(repository)
+    {
+        return Vec::new();
+    }
+    let by_keeper = event
+        .actor
+        .as_ref()
+        .is_some_and(|actor| actor.login.eq_ignore_ascii_case(&keeper.0));
+    if by_keeper {
+        return Vec::new();
+    }
+    let queued = match (source, webhook.action.as_str()) {
+        (FieldSource::Field { name }, "field_added") => {
+            field_set_to_queued(&delivery.payload, name)
+        }
+        (FieldSource::Labels { label }, "labeled") => {
+            let wanted = LabelPattern::new(label).map(|pattern| pattern.label(QUEUED));
+            let given = webhook.detail.get("label").map(|text| text.text.as_str());
+            wanted
+                .zip(given)
+                .is_some_and(|(wanted, given)| given.eq_ignore_ascii_case(&wanted))
+        }
+        _ => false,
+    };
+    if queued {
+        vec![(IssueNumber(subject.number), Entry::triggered(Vec::new()))]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Whether the raw `payload` of a `field_added` delivery sets the field `name` to `queued`.
+fn field_set_to_queued(payload: &[u8], name: &str) -> bool {
+    let Ok(payload) = serde_json::from_slice::<Value>(payload) else {
+        return false;
+    };
+    let field = payload.pointer("/issue_field/name").and_then(Value::as_str);
+    let option = payload
+        .pointer("/issue_field_value/option/name")
+        .and_then(Value::as_str);
+    field.is_some_and(|field| field.eq_ignore_ascii_case(name)) && option == Some(QUEUED)
 }

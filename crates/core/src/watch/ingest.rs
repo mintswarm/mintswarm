@@ -7,18 +7,22 @@
 //! [`IngestError::Unrouted`] for its caller to log; one that names no repository, such as a
 //! `ping` or an `installation` event, is stored as any other. The repository is resolved through
 //! the routes of the [`ProjectSenders`], the one map from an event's repository to its project.
+//!
+//! A hand-off set with [`Ingest::with_hand_off`] is given each delivery of a routed project once
+//! it is stored or found a duplicate, with the normalised event and its raw payload.
 
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::hosting::Host;
+use mintswarm_domain::ids::ProjectId;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::service::advance;
 use super::store::{AppendOutcome, StoreFailure, WatchLog};
-use super::{Cursor, ProjectSenders, WatchError, normalise};
+use super::{Cursor, Normalised, ProjectSenders, WatchError, normalise};
 use crate::projects::Route;
 
 /// How long [`Ingest::ingest`] waits between two tries of an append that failed with a
@@ -52,13 +56,28 @@ pub enum IngestError<E: std::error::Error + 'static> {
     Undrained,
 }
 
-/// Ingest over the store `S`: the store, the head watch the watch service wakes on, and how
-/// senders are classed, per project.
-#[derive(Debug)]
+/// What [`Ingest`] hands each stored delivery of a routed project to: the project and the
+/// delivery. It is called on the ingest path, so it must not wait.
+pub type HandOff = Arc<dyn Fn(&ProjectId, &Normalised) + Send + Sync>;
+
+/// Ingest over the store `S`: the store, the head watch the watch service wakes on, how
+/// senders are classed, per project, and the hand-off, if any.
 pub struct Ingest<S> {
     store: Arc<S>,
     head: Arc<watch::Sender<Option<Cursor>>>,
     senders: ProjectSenders,
+    hand_off: Option<HandOff>,
+}
+
+impl<S: std::fmt::Debug> std::fmt::Debug for Ingest<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ingest")
+            .field("store", &self.store)
+            .field("head", &self.head)
+            .field("senders", &self.senders)
+            .field("hand_off", &self.hand_off.is_some())
+            .finish()
+    }
 }
 
 impl<S: WatchLog> Ingest<S> {
@@ -73,7 +92,17 @@ impl<S: WatchLog> Ingest<S> {
             store,
             head,
             senders,
+            hand_off: None,
         }
+    }
+
+    /// The ingest handing each delivery of a routed project to `hand_off`, once it is appended
+    /// or found a duplicate: never for an unrouted delivery, one that names no repository, or
+    /// one that was not stored.
+    #[must_use]
+    pub fn with_hand_off(mut self, hand_off: HandOff) -> Self {
+        self.hand_off = Some(hand_off);
+        self
     }
 
     /// Stores the delivery `delivery` of `event` with the verified raw `body`, received at `at`.
@@ -85,7 +114,8 @@ impl<S: WatchLog> Ingest<S> {
     /// deadline of a stop, `None` before it: each try and each wait races it, and when it wins
     /// the result is [`IngestError::Undrained`]. A dropped append either never committed, and
     /// its connection is closed, or committed, and a redelivery is then a duplicate. On
-    /// [`AppendOutcome::Appended`] the head moves to the new event, never back.
+    /// [`AppendOutcome::Appended`] the head moves to the new event, never back. On either
+    /// outcome, a delivery whose repository routes to a project then goes to the hand-off.
     pub async fn ingest(
         &self,
         delivery: &str,
@@ -101,11 +131,15 @@ impl<S: WatchLog> Ingest<S> {
             .subject
             .as_ref()
             .map_or("", |subject| subject.repository.as_str());
-        if self.senders.routes().route(Host::Github, repository) == Route::Unknown {
-            return Err(IngestError::Unrouted {
-                repository: repository.to_owned(),
-            });
-        }
+        let project = match self.senders.routes().route(Host::Github, repository) {
+            Route::Unknown => {
+                return Err(IngestError::Unrouted {
+                    repository: repository.to_owned(),
+                });
+            }
+            Route::NoRepository => None,
+            Route::Project(project) => Some(project.clone()),
+        };
         let give_up = Instant::now() + APPEND_RETRY_FOR;
         loop {
             let attempt = self.store.append(
@@ -121,6 +155,9 @@ impl<S: WatchLog> Ingest<S> {
                         && let Ok(cursor) = Cursor::new(self.store.epoch(), id)
                     {
                         advance(&self.head, Some(cursor));
+                    }
+                    if let (Some(hand_off), Some(project)) = (&self.hand_off, &project) {
+                        hand_off(project, &normalised);
                     }
                     return Ok(outcome);
                 }

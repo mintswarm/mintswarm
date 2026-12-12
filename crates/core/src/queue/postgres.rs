@@ -344,6 +344,28 @@ impl PgJobQueue {
         })
     }
 
+    /// [`JobQueue::coalesce`], except that a held job it merges into, waiting or leased, also
+    /// takes `job`'s priority when that is higher, in the same locked transaction, so no take
+    /// falls between the merge and the raise. An inserted job has `job`'s priority already, and
+    /// an unchanged holder, cancelled or refused, is left alone. The generic contract, under
+    /// which the holder's priority stays, is unchanged: only `state_sync`'s evaluations call
+    /// this.
+    pub(crate) async fn coalesce_raising(&self, job: NewJob) -> Result<Coalesced, PgJobQueueError> {
+        if job.coalesce_key.is_none() {
+            return Err(PgJobQueueError::NoCoalesceKey(job.kind));
+        }
+        let priority = job.priority;
+        self.locked(async |tx| {
+            let coalesced = Self::coalesce_in(tx, job).await?;
+            if let Coalesced::Merged(id) | Coalesced::Rerun(id) = &coalesced {
+                tx.execute(sql::RAISE_PRIORITY, &[&job_key(id)?, &priority])
+                    .await?;
+            }
+            Ok(coalesced)
+        })
+        .await
+    }
+
     /// Whether the number of `key` has a work item on the queue, read in the caller's locked
     /// transaction `tx`. A work item has a project and a number but no repository, so the
     /// answer is true only when `key`'s repository is `own`, the repository whose issues the

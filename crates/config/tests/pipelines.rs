@@ -1,7 +1,7 @@
 //! `pipelines`: the worked example of the pipeline definition language, read through
 //! `parse_yaml`, deserialises into `domain::pipeline` section by section and as a whole, and holds
 //! the forms the language spells. `read_definitions` and `read_packs` read directories into the
-//! loader's input, and the worked example passes the loader's phases 1 to 6 under the tracker
+//! loader's input, and the worked example passes the loader's phases 1 to 7 under the tracker
 //! action names of the conformance config, its `origin_run` refs read in the `implementation`
 //! pipeline, the one candidate origin. The adversarial fixtures under
 //! `fixtures/pipelines/adversarial/` each fail the phase they were written for, and the §6.4
@@ -17,14 +17,15 @@ use std::path::{Path, PathBuf};
 
 use mintswarm_config::{parse_yaml, read_definitions, read_packs};
 use mintswarm_domain::pipeline::load::{
-    DocumentSet, Driver, EntryCategory, EntryRef, Ir, LimitLevel, LoadContext, LoadErrorCode,
-    LoadFailure, LoadInput, PackInput, Phase, Reach, RouteSource, SourceFile, Target, load,
+    Direction, DocumentSet, Driver, EntryCategory, EntryRef, Ir, LimitLevel, LoadContext,
+    LoadErrorCode, LoadFailure, LoadInput, PackInput, Phase, Reach, RouteSource, SourceFile,
+    Target, load,
 };
 use mintswarm_domain::pipeline::testing::{Ending, EventKind, FrameView, Run, Script, simulate};
 use mintswarm_domain::pipeline::{
-    Action, ActionImpl, Actions, Agent, CallPath, CallSite, Chain, ChainEntry, CustomKind,
-    Document, EvidenceDecl, EvidenceSubject, FrontmatterDecl, Import, Name, Outcome, PackManifest,
-    PackWord, ParamDecl, ParamValue, Pipeline,
+    Action, ActionImpl, Actions, Agent, ArtefactRef, CallPath, CallSite, Chain, ChainEntry,
+    CustomKind, Document, EvidenceDecl, EvidenceSubject, FrontmatterDecl, Import, Name, Outcome,
+    PackManifest, PackWord, ParamDecl, ParamValue, Pipeline,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -39,6 +40,14 @@ const RESET_OUTRANKS_TRANSFER: &str =
     include_str!("fixtures/pipelines/adversarial/reset-outranks-transfer.yaml");
 const EXCEEDED_REENTERS_LOOP: &str =
     include_str!("fixtures/pipelines/adversarial/exceeded-reenters-loop.yaml");
+const STALE_AFTER_RESTART: &str =
+    include_str!("fixtures/pipelines/adversarial/stale-after-restart.yaml");
+const STALE_AFTER_SKIP_TO: &str =
+    include_str!("fixtures/pipelines/adversarial/stale-after-skip-to.yaml");
+const STALE_AFTER_FAILOVER: &str =
+    include_str!("fixtures/pipelines/adversarial/stale-after-failover.yaml");
+const CROSS_RUN_ABSENT_IN_OLDER_ORIGIN: &str =
+    include_str!("fixtures/pipelines/adversarial/cross-run-absent-in-older-origin.yaml");
 const FOUR_CALL: &str = include_str!("fixtures/pipelines/four-call.yaml");
 
 fn fixture() -> Value {
@@ -460,7 +469,7 @@ fn load_worked_example(definitions: &str) -> Result<Ir, LoadFailure> {
 }
 
 #[test]
-fn the_worked_example_passes_phases_1_to_6() {
+fn the_worked_example_passes_phases_1_to_7() {
     let result = load_worked_example(DEFINITIONS);
     let ir = result.unwrap_or_else(|failure| panic!("{failure}"));
     assert_eq!(ir.namespace.pipelines.len(), 7);
@@ -516,16 +525,37 @@ fn the_worked_example_passes_phases_1_to_6() {
             ("write_code".to_owned(), "run_gates".to_owned(), 1),
         ]
     );
+
+    let plan_stage = &ir.assignment.frames[&CallPath::parse("implementation/plan").unwrap()];
+    let verdict = plan_stage
+        .reads
+        .iter()
+        .find(|read| {
+            read.reader == CallPath::parse("implementation/plan/plan_package").unwrap()
+                && read.input == name("verdict")
+        })
+        .unwrap_or_else(|| panic!("`plan_package` reads `verdict`: {:?}", plan_stage.reads));
+    assert_eq!(
+        verdict.reference,
+        ArtefactRef::parse("check_verdict:verdict").unwrap()
+    );
+    assert_eq!(verdict.direction, Direction::Forward);
+    let implementation = &ir.assignment.frames[&CallPath::parse("implementation").unwrap()];
+    assert!(implementation.reaches_open_draft_pr, "through `implement`");
+    assert!(
+        implementation.reaches_rematch,
+        "through `analyse`'s `split`"
+    );
 }
 
-/// Loads the one-document fixture `text` as `pipelines/<file>` through phase 6.
+/// Loads the one-document fixture `text` as `pipelines/<file>` through phase 7.
 fn load_fixture(file: &str, text: &str) -> Result<Ir, LoadFailure> {
     let path = format!("pipelines/{file}");
     let project = DocumentSet {
         documents: vec![(path.clone(), parse_yaml(text).expect("the fixture is YAML"))],
         listing: vec![path],
     };
-    Driver::through(Phase::TERMINATION).run(
+    Driver::through(Phase::ASSIGNMENT).run(
         LoadInput {
             project,
             packs: Vec::new(),
@@ -589,6 +619,63 @@ fn the_exceeded_reentry_fixture_fails_phase_6() {
         Phase::TERMINATION,
         LoadErrorCode::ExceededReentry,
         "p/write",
+    );
+}
+
+#[test]
+fn the_stale_after_restart_fixture_fails_phase_7() {
+    fails_with(
+        "stale-after-restart.yaml",
+        STALE_AFTER_RESTART,
+        Phase::ASSIGNMENT,
+        LoadErrorCode::UnassignedInput,
+        "p/read",
+    );
+}
+
+#[test]
+fn the_stale_after_skip_to_fixture_fails_phase_7() {
+    fails_with(
+        "stale-after-skip-to.yaml",
+        STALE_AFTER_SKIP_TO,
+        Phase::ASSIGNMENT,
+        LoadErrorCode::UnassignedInput,
+        "p/read",
+    );
+}
+
+#[test]
+fn the_stale_after_failover_fixture_fails_phase_7() {
+    fails_with(
+        "stale-after-failover.yaml",
+        STALE_AFTER_FAILOVER,
+        Phase::ASSIGNMENT,
+        LoadErrorCode::UnassignedInput,
+        "p/read",
+    );
+}
+
+#[test]
+fn the_cross_run_absent_in_older_origin_fixture_fails_phase_7_naming_older() {
+    let file = "cross-run-absent-in-older-origin.yaml";
+    fails_with(
+        file,
+        CROSS_RUN_ABSENT_IN_OLDER_ORIGIN,
+        Phase::ASSIGNMENT,
+        LoadErrorCode::CrossRunUnassigned,
+        "p/use",
+    );
+    let failure = load_fixture(file, CROSS_RUN_ABSENT_IN_OLDER_ORIGIN).unwrap_err();
+    let error = &failure.errors[0];
+    assert!(error.message.contains("`older`"), "{error}");
+    assert!(!error.message.contains("`current`"), "{error}");
+    assert_eq!(
+        error.related,
+        [(
+            SourceFile::project(format!("pipelines/{file}")),
+            CallPath::parse("older").unwrap()
+        )],
+        "{error}"
     );
 }
 

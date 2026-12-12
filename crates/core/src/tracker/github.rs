@@ -42,7 +42,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError};
@@ -80,6 +80,17 @@ pub trait InstallationTokens: Send + Sync {
         repo: &str,
         permissions: &Permissions,
     ) -> impl Future<Output = Result<Token, TokenError>> + Send;
+}
+
+impl<T: InstallationTokens> InstallationTokens for Arc<T> {
+    fn token(
+        &self,
+        owner: &str,
+        repo: &str,
+        permissions: &Permissions,
+    ) -> impl Future<Output = Result<Token, TokenError>> + Send {
+        T::token(self, owner, repo, permissions)
+    }
 }
 
 impl InstallationTokens for TokenClient {

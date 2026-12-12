@@ -53,7 +53,7 @@ pub use github::{
     BODY_LIMIT, Normalised, ProjectSenders, SenderClasses, Senders, WEBHOOK_KIND, normalise,
     untrusted,
 };
-pub use ingest::{APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, Ingest, IngestError};
+pub use ingest::{APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, HandOff, Ingest, IngestError};
 pub use memory::MemoryWatchLog;
 pub use postgres::{
     LOCK_IDLE_DEFAULT, LOCK_WAIT_DEFAULT, PRUNE_CHUNK_DEFAULT, PgWatchLog, PgWatchLogError,
