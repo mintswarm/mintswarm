@@ -493,7 +493,7 @@ It reports, as `activity:` findings, a gate whose command the runner's default a
 
 ### Organisation and repository setup for the tracker
 
-- **Issue types.** The organisation's issue types include `Design`, `Plan` and `Task`, the names `tracker.kinds` uses.
+- **Issue types.** The organisation's issue types include `Design`, `Plan` and `Task`, the names `tracker.kinds` uses. `Goal` and `Idea` are optional types, named by `tracker.kinds.goal` and `tracker.kinds.idea`: a Goal is a milestone-tracking issue that is not work and can be used as a target and in the UI, and an Idea is not work.
 - **Issue fields.** An organisation admin creates the organisation issue fields once: `msw-state`, a single select whose options are the names in `tracker.state.options`, `plan approved` included; `msw-plan` and `msw-decomp`, single selects with the options `blocked`, `uncertain`, `needs-review`, `likely-safe` and `safe`, in that order; `msw-short-title`, free text; and `Effort`, a single select with the options in `tracker.fields.size.options`. The bot cannot read the organisation's fields, so once the first issue exists, set each field on it in GitHub and run `python3 .mintswarm/dogfood/github/msw-state.py fields resolve <issue> --base origin/main`, which learns their ids into `~/.config/mintswarm/issue-fields.json`. Where issue fields are not available, every block takes `source: labels` instead.
 - **Issue status.** `tracker.state.status: issue_status` sets GitHub's issue status from the state's `status`: the repository's statuses must include `Todo`, `In progress`, `In review` and `Done`, or set `status: off`.
 - **Labels.** Create `mintswarm`, the trusted label in `tracker.ingest.trusted.labels`, and one `component:<name>` label per component.

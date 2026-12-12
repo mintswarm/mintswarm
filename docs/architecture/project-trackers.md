@@ -30,7 +30,7 @@ A mapping is kept at the settings location as `mappings/<mapping-name>.yaml`, ke
 
 Its sections sit at its root, and all of them are optional, so a mapping with no sections loads and maps nothing:
 
-- `kinds`: how an issue's kind is read, from issue types or labels;
+- `kinds`: how an issue's kind is read, from issue types or labels. Beside the work kinds it takes two optional entries, `goal` and `idea`, named like the work kinds, by issue type or label, and held beside them. A goal is a milestone-tracking issue that is not work and can be used as a target and in the UI; an idea is not work either. The two entries are never consulted when an issue's work kind is resolved, so `file-tickets`, `reclassify` and `tool corpus sync` never see them. Without a `goal` entry a project has no goals, and Goal-typed issues count as work;
 - `components`: how an issue's components are read, from labels or a field;
 - `state`: where an issue's lifecycle state is kept, and the option name and issue status of each state;
 - `plan_verdict` and `decomp_verdict`: where the plan and decomposition assessments' bands are kept;
