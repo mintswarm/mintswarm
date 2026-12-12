@@ -58,7 +58,7 @@ tracker:
     source: field                    # field (organisation issue field, free text) | labels
     field: msw-short-title           # field mode only
     label: "msw-short-title:{option}" # labels mode: at most one per issue
-  # Field mappings per role (size here); each role fixes its read point in code (size: the job's pinned base).
+  # Field mappings per role (size and priority here); each role fixes its read point in code (size: the job's pinned base; priority: the settings head).
   # A field is named, never given by id: its id is resolved from the name and cached, never written here.
   fields:
     size:
@@ -78,6 +78,16 @@ tracker:
         Low:    { range: XS-S,   write: false }
         Medium: { range: M-L,    write: false }
         High:   { range: XL-4XL, write: false, reads_as: 2XL }
+    priority:
+      source: field                  # field | labels | off
+      field: Priority
+      label: "priority:{option}"     # labels mode only
+      default: medium                # also the fallback value
+      options:                       # read only: the plane never writes priority
+        Urgent: { range: urgent, write: false }
+        High:   { range: high,   write: false }
+        Medium: { range: medium, write: false }
+        Low:    { range: low,    write: false }
   ingest:
     trusted:
       labels: [mintswarm]            # maintainer-only; never applied by an issue template
