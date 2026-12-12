@@ -3,15 +3,31 @@
 //!
 //! GitHub lets only the App that created a check run update it, so the run is looked up among
 //! the calling App's own: `commits/{sha}/check-runs` with the run's `check_name`, the App's
-//! `app_id` and `filter=latest`. A run found with the same state, title and summary is left as
-//! it is; one that differs is PATCHed, which sets its fields whatever they held and so is safe to
-//! repeat. With no run found, one is created: a create is not safe to repeat, since GitHub would
-//! make a second run with the same name, so it is sent as [`Retrying::create`](crate::retry)
-//! with the same lookup as its probe. Every write takes a grant of the [`ContentLimiter`] first.
+//! `app_id` and `filter=latest`. A write carries a [`CheckRunContent`]: a title, a summary, and
+//! optionally a text, an external id, a details URL and annotations. A run found with the same
+//! state, title and summary, the same text, external id and details URL where the write sets
+//! them, and an `output.annotations_count` that covers the write's annotations is left as it
+//! is. A run whose fields differ and whose count covers the annotations is PATCHed with the
+//! fields alone, which sets them whatever they held and so is safe to repeat. With no run found,
+//! one is created: a create is not safe to repeat, since GitHub would make a second run with the
+//! same name, so it is sent as [`Retrying::create`](crate::retry) with the same lookup as its
+//! probe. Every write takes a grant of the [`ContentLimiter`] first.
+//!
+//! GitHub appends a request's annotations to the run's, so annotations go in batches of
+//! [`ANNOTATION_BATCH`], each riding a request that also carries the fields: batch k holds
+//! annotations 50·k to 50·k+49, and is sent only while the run's `annotations_count` is 50·k.
+//! The create carries batch 0, and every later batch is a PATCH sent as
+//! [`Retrying::patch_probed`](crate::retry), whose probe reads the run's count again before any
+//! retry: a count that covers the batch is the batch landed, a count of 50·k is the batch not
+//! landed, and any other ends the write. The next batch is the one the reply's count gives, so
+//! a write interrupted after some batches, run again, sends only the rest. A count that matches
+//! no batch ends the write in [`CheckRunError::AnnotationsOutOfStep`], after its fields are set,
+//! rather than resend or drop annotations.
 
 use std::sync::Arc;
 
 use reqwest::StatusCode;
+use serde::Deserialize;
 use serde_json::Value;
 
 use mintswarm_domain::ids::RevId;
@@ -25,9 +41,12 @@ use crate::retry::{Gate, Landing, Probe};
 use crate::secret::Token;
 use crate::token::Permissions;
 
-/// The most characters GitHub takes in a check run's summary.
+/// The most characters a check run's title, summary or text may hold; GitHub's limit on the
+/// summary and the text.
 pub const MAX_SUMMARY_CHARS: usize = 65_535;
 
+/// The most annotations GitHub takes in one request.
+pub const ANNOTATION_BATCH: usize = 50;
 /// The state a check run is set to: running, or done with a conclusion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckRunState {
@@ -60,6 +79,143 @@ impl CheckRunState {
     }
 }
 
+/// The level of an annotation, as GitHub's `annotation_level`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotationLevel {
+    /// A note.
+    Notice,
+    /// A warning.
+    Warning,
+    /// A failure.
+    Failure,
+}
+
+impl AnnotationLevel {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Notice => "notice",
+            Self::Warning => "warning",
+            Self::Failure => "failure",
+        }
+    }
+}
+
+/// One line annotation of a check run: a path, a span of lines, a level, an optional title and
+/// a message. It reads from JSON with these field names and no others.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Annotation {
+    /// The file's path in the repository.
+    pub path: String,
+    /// The first line, from 1.
+    pub start_line: u32,
+    /// The last line, at least `start_line`.
+    pub end_line: u32,
+    /// The level.
+    pub level: AnnotationLevel,
+    /// The title, if any.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// The message.
+    pub message: String,
+}
+
+impl Annotation {
+    /// The annotation in GitHub's shape.
+    fn to_json(&self) -> Value {
+        let mut json = serde_json::json!({
+            "path": self.path,
+            "start_line": self.start_line,
+            "end_line": self.end_line,
+            "annotation_level": self.level.as_str(),
+            "message": self.message,
+        });
+        if let Some(title) = &self.title {
+            json["title"] = title.as_str().into();
+        }
+        json
+    }
+}
+
+/// What a [`CheckRunWrites::set`] writes on a run. An optional field left unset is neither sent
+/// nor compared, so the run keeps what it holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckRunContent {
+    /// The run's `output.title`, at most [`MAX_SUMMARY_CHARS`] characters.
+    pub title: String,
+    /// The run's `output.summary`, at most [`MAX_SUMMARY_CHARS`] characters.
+    pub summary: String,
+    /// The run's `output.text`, at most [`MAX_SUMMARY_CHARS`] characters.
+    pub text: Option<String>,
+    /// The run's `external_id`.
+    pub external_id: Option<String>,
+    /// The run's `details_url`.
+    pub details_url: Option<String>,
+    /// The run's annotations, sent in batches of [`ANNOTATION_BATCH`].
+    pub annotations: Vec<Annotation>,
+}
+
+impl CheckRunContent {
+    /// A content of `title` and `summary` alone.
+    pub fn new(title: impl Into<String>, summary: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            summary: summary.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Refuses a title longer than [`MAX_SUMMARY_CHARS`] ([`CheckRunError::TitleTooLong`]), a
+    /// summary longer than it ([`CheckRunError::SummaryTooLong`]), a text longer than it
+    /// ([`CheckRunError::TextTooLong`]), and an annotation whose `start_line` is 0 or whose
+    /// `end_line` is below its `start_line` ([`CheckRunError::InvalidAnnotation`]).
+    pub fn check(&self) -> Result<(), CheckRunError> {
+        let chars = self.title.chars().count();
+        if chars > MAX_SUMMARY_CHARS {
+            return Err(CheckRunError::TitleTooLong { chars });
+        }
+        let chars = self.summary.chars().count();
+        if chars > MAX_SUMMARY_CHARS {
+            return Err(CheckRunError::SummaryTooLong { chars });
+        }
+        if let Some(text) = &self.text {
+            let chars = text.chars().count();
+            if chars > MAX_SUMMARY_CHARS {
+                return Err(CheckRunError::TextTooLong { chars });
+            }
+        }
+        let bad = |annotation: &Annotation| {
+            annotation.start_line == 0 || annotation.end_line < annotation.start_line
+        };
+        if let Some(index) = self.annotations.iter().position(bad) {
+            return Err(CheckRunError::InvalidAnnotation { index });
+        }
+        Ok(())
+    }
+
+    /// The fields a write sets, with `status` and `conclusion` and without annotations.
+    fn fields(&self, status: &str, conclusion: Option<&str>) -> Value {
+        let mut fields = serde_json::json!({
+            "status": status,
+            "output": { "title": self.title, "summary": self.summary },
+        });
+        if let Some(conclusion) = conclusion {
+            fields["conclusion"] = conclusion.into();
+        }
+        if let Some(text) = &self.text {
+            fields["output"]["text"] = text.as_str().into();
+        }
+        if let Some(external_id) = &self.external_id {
+            fields["external_id"] = external_id.as_str().into();
+        }
+        if let Some(details_url) = &self.details_url {
+            fields["details_url"] = details_url.as_str().into();
+        }
+        fields
+    }
+}
+
 /// What a [`CheckRunWrites::set`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckRunOutcome {
@@ -67,7 +223,7 @@ pub enum CheckRunOutcome {
     Created,
     /// The run of the name was updated.
     Updated,
-    /// The run of the name already had the state, title and summary; nothing was written.
+    /// The run of the name already had the content and the annotations; nothing was written.
     Unchanged,
 }
 
@@ -89,10 +245,47 @@ pub enum CheckRunError {
         /// The summary's length in characters.
         chars: usize,
     },
+    /// The title is longer than [`MAX_SUMMARY_CHARS`], refused before any request.
+    #[error("a title of {chars} characters is longer than {MAX_SUMMARY_CHARS}")]
+    TitleTooLong {
+        /// The title's length in characters.
+        chars: usize,
+    },
+    /// The text is longer than [`MAX_SUMMARY_CHARS`], refused before any request.
+    #[error("a text of {chars} characters is longer than {MAX_SUMMARY_CHARS}")]
+    TextTooLong {
+        /// The text's length in characters.
+        chars: usize,
+    },
+    /// The annotation at `index` has a `start_line` of 0 or an `end_line` below it, refused
+    /// before any request.
+    #[error("annotation {index} has no valid span of lines")]
+    InvalidAnnotation {
+        /// The annotation's place in the content, from 0.
+        index: usize,
+    },
+    /// The run's `annotations_count` matches no batch of the write's annotations, so the write
+    /// neither resends nor drops any; its fields were set.
+    #[error("the run holds {count} annotations, out of step with a write of {annotations}")]
+    AnnotationsOutOfStep {
+        /// The run's `annotations_count`.
+        count: u64,
+        /// How many annotations the write carries.
+        annotations: usize,
+    },
     /// The head is not a full commit id, or GitHub refused or failed a request, by the classes
     /// of the crate's other pull request writes.
     #[error(transparent)]
     Write(#[from] PullWriteError),
+}
+
+/// The run a write's batches go to: its name and head, which the probe's lookup takes, and its
+/// path.
+#[derive(Clone, Copy, Debug)]
+struct RunRef<'a> {
+    name: &'a str,
+    head: &'a RevId,
+    path: &'a str,
 }
 
 /// Sets the check runs of one repository as one App.
@@ -140,77 +333,156 @@ impl CheckRunWrites {
         Permissions::write(["checks"]).and(Permissions::read(["metadata"]))
     }
 
-    /// Sets the check run `name` on commit `head` to `state` with `title` and `summary`: creates
-    /// it when this App has none of the name on the commit, updates the one it has, or leaves it
-    /// when it already holds the same state, title and summary.
+    /// Sets the check run `name` on commit `head` to `state` with `content`: creates it when
+    /// this App has none of the name on the commit, updates the one it has, or leaves it when it
+    /// already holds the content and its annotations, as the module documentation describes.
     ///
-    /// A `head` that is not a full commit id is [`PullWriteError::InvalidRev`], and a summary
-    /// longer than [`MAX_SUMMARY_CHARS`] [`CheckRunError::SummaryTooLong`], both before any
-    /// request. A create whose attempt may have landed is answered by the lookup, so the call
-    /// never makes a second run.
+    /// A `head` that is not a full commit id is [`PullWriteError::InvalidRev`], and a content
+    /// that [`CheckRunContent::check`] refuses is its error, both before any request. A create
+    /// or a batch whose attempt may have landed is answered by the lookup, so the call never
+    /// makes a second run or sends a batch twice.
     pub async fn set(
         &self,
         token: &Token,
         name: &str,
         head: &RevId,
         state: CheckRunState,
-        title: &str,
-        summary: &str,
+        content: &CheckRunContent,
     ) -> Result<CheckRunWrite, CheckRunError> {
         if !is_commit_id(&head.0) {
             return Err(PullWriteError::InvalidRev.into());
         }
-        let chars = summary.chars().count();
-        if chars > MAX_SUMMARY_CHARS {
-            return Err(CheckRunError::SummaryTooLong { chars });
-        }
+        content.check()?;
         let (status, conclusion) = state.status_conclusion();
-        let mut fields = serde_json::json!({
-            "status": status,
-            "output": { "title": title, "summary": summary },
-        });
-        if let Some(conclusion) = conclusion {
-            fields["conclusion"] = conclusion.into();
-        }
+        let fields = content.fields(status, conclusion);
+        let annotations = &content.annotations;
         let lookup = self.lookup_path(name, head);
         let listed = self.success(self.rest.get(&lookup, token, None).await)?;
         let found = first_run(&listed)?;
         if let Some(run) = found {
             let id = run_id(&run, &lookup)?;
-            if same(&run, status, conclusion, title, summary) {
+            let count = annotations_count(&run);
+            let equal = same(&run, status, conclusion, content);
+            let path = format!("{}/{id}", self.runs_path());
+            let pending = count < annotations.len() as u64;
+            if !pending && equal {
                 return Ok(CheckRunWrite {
                     id,
                     outcome: CheckRunOutcome::Unchanged,
                 });
             }
-            let path = format!("{}/{id}", self.runs_path());
-            self.grant().await;
-            let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
-            // Idempotent: the PATCH sets the run's fields whatever they held.
-            let sent = self.rest.patch(&path, token, &fields, gate).await;
-            let reply = self.success(sent)?;
+            if !pending || !count.is_multiple_of(ANNOTATION_BATCH as u64) {
+                let mut id = id;
+                if !equal {
+                    self.grant().await;
+                    let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
+                    // Idempotent: the PATCH sets the run's fields whatever they held, and
+                    // carries no annotations.
+                    let sent = self.rest.patch(&path, token, &fields, gate).await;
+                    id = reply_id(&self.success(sent)?)?;
+                }
+                if pending {
+                    return Err(CheckRunError::AnnotationsOutOfStep {
+                        count,
+                        annotations: annotations.len(),
+                    });
+                }
+                return Ok(CheckRunWrite {
+                    id,
+                    outcome: CheckRunOutcome::Updated,
+                });
+            }
+            let run = RunRef {
+                name,
+                head,
+                path: &path,
+            };
+            let id = self
+                .batches(token, run, &fields, annotations, count)
+                .await?;
             return Ok(CheckRunWrite {
-                id: reply_id(&reply)?,
+                id,
                 outcome: CheckRunOutcome::Updated,
             });
         }
-        fields["name"] = name.into();
-        fields["head_sha"] = head.0.as_str().into();
+        let mut create = fields.clone();
+        create["name"] = name.into();
+        create["head_sha"] = head.0.as_str().into();
+        if !annotations.is_empty() {
+            create["output"]["annotations"] = batch(annotations, 0);
+        }
         let path = self.runs_path();
         self.grant().await;
-        let probe: Probe<'_> = Box::new(move || Box::pin(self.probe(token, name, head)));
+        let probe: Probe<'_> = Box::new(move || Box::pin(self.probe(token, name, head, None)));
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
-        let created = self.rest.create(&path, token, &fields, probe, gate).await;
+        let created = self.rest.create(&path, token, &create, probe, gate).await;
         let reply = self.success(created)?;
+        let id = reply_id(&reply)?;
+        let count = reply_count(&reply, 0, annotations.len())?;
+        if count < annotations.len() as u64 {
+            let path = format!("{path}/{id}");
+            let run = RunRef {
+                name,
+                head,
+                path: &path,
+            };
+            self.batches(token, run, &fields, annotations, count)
+                .await?;
+        }
         Ok(CheckRunWrite {
-            id: reply_id(&reply)?,
+            id,
             outcome: CheckRunOutcome::Created,
         })
     }
 
-    /// Whether an earlier attempt to create run `name` on `head` landed: this App's run of the
-    /// name on the commit. Any failed read is [`Landing::Unknown`].
-    async fn probe(&self, token: &Token, name: &str, head: &RevId) -> Landing {
+    /// Sends the batches of `annotations` from the one `count` gives, each in a probed PATCH of
+    /// `run` with `fields`, and answers the run's id from the last reply.
+    async fn batches(
+        &self,
+        token: &Token,
+        run: RunRef<'_>,
+        fields: &Value,
+        annotations: &[Annotation],
+        mut count: u64,
+    ) -> Result<u64, CheckRunError> {
+        let total = annotations.len();
+        loop {
+            let start = usize::try_from(count).unwrap_or(usize::MAX);
+            let end = (start + ANNOTATION_BATCH).min(total);
+            let mut body = fields.clone();
+            body["output"]["annotations"] = batch(annotations, start);
+            self.grant().await;
+            let probe: Probe<'_> = Box::new(move || {
+                let batch = Some((start as u64, end as u64));
+                Box::pin(self.probe(token, run.name, run.head, batch))
+            });
+            let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
+            // Not idempotent: GitHub appends the batch's annotations, so a retry asks the probe
+            // whether the batch landed.
+            let sent = self
+                .rest
+                .patch_probed(run.path, token, &body, probe, gate)
+                .await;
+            let reply = self.success(sent)?;
+            let id = reply_id(&reply)?;
+            count = reply_count(&reply, start, total)?;
+            if count >= total as u64 {
+                return Ok(id);
+            }
+        }
+    }
+
+    /// Whether an earlier attempt landed. For a create (`batch` `None`): this App's run of
+    /// `name` on `head`, as a 201 reply. For the batch of annotations `start..end`: the run as a
+    /// 200 reply when its count is at least `end`, not landed when it is `start`, and unknown
+    /// otherwise. Any failed read is [`Landing::Unknown`].
+    async fn probe(
+        &self,
+        token: &Token,
+        name: &str,
+        head: &RevId,
+        batch: Option<(u64, u64)>,
+    ) -> Landing {
         let lookup = self.lookup_path(name, head);
         let Ok(reply) = self.rest.get(&lookup, token, None).await else {
             return Landing::Unknown;
@@ -218,16 +490,32 @@ impl CheckRunWrites {
         if !reply.status.is_success() {
             return Landing::Unknown;
         }
-        match first_run(&reply) {
-            Ok(None) => Landing::NotLanded,
-            Ok(Some(run)) => match serde_json::to_vec(&run) {
-                Ok(body) => Landing::Landed(Reply {
-                    status: StatusCode::CREATED,
-                    body,
-                    ..reply
-                }),
-                Err(_) => Landing::Unknown,
-            },
+        let run = match (first_run(&reply), batch) {
+            (Ok(None), None) => return Landing::NotLanded,
+            (Ok(Some(run)), None) => run,
+            (Ok(Some(run)), Some((start, end))) => {
+                let count = annotations_count(&run);
+                if count == start {
+                    return Landing::NotLanded;
+                }
+                if count < end {
+                    return Landing::Unknown;
+                }
+                run
+            }
+            (Ok(None), Some(_)) | (Err(_), _) => return Landing::Unknown,
+        };
+        let status = if batch.is_none() {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        };
+        match serde_json::to_vec(&run) {
+            Ok(body) => Landing::Landed(Reply {
+                status,
+                body,
+                ..reply
+            }),
             Err(_) => Landing::Unknown,
         }
     }
@@ -296,11 +584,57 @@ fn reply_id(reply: &Reply) -> Result<u64, CheckRunError> {
         })
 }
 
-/// Whether `run` already has `status`, `conclusion`, `title` and `summary`.
-fn same(run: &Value, status: &str, conclusion: Option<&str>, title: &str, summary: &str) -> bool {
+/// The annotations of `annotations` from `start`, one batch, in GitHub's shape.
+fn batch(annotations: &[Annotation], start: usize) -> Value {
+    annotations
+        .iter()
+        .skip(start)
+        .take(ANNOTATION_BATCH)
+        .map(Annotation::to_json)
+        .collect()
+}
+
+/// The `output.annotations_count` of `run`, 0 when absent.
+fn annotations_count(run: &Value) -> u64 {
+    run.pointer("/output/annotations_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// The count a batch's reply gives, after the batch from `start` of a write of `total`: one
+/// that covers `total`, or the start of a later batch. A reply that does not advance past
+/// `start`, or that matches no batch, is [`CheckRunError::AnnotationsOutOfStep`].
+fn reply_count(reply: &Reply, start: usize, total: usize) -> Result<u64, CheckRunError> {
+    let count = serde_json::from_slice::<Value>(&reply.body)
+        .map(|run| annotations_count(&run))
+        .unwrap_or(0);
+    let total = total as u64;
+    if count >= total {
+        return Ok(count);
+    }
+    if count <= start as u64 || !count.is_multiple_of(ANNOTATION_BATCH as u64) {
+        return Err(CheckRunError::AnnotationsOutOfStep {
+            count,
+            annotations: total as usize,
+        });
+    }
+    Ok(count)
+}
+
+/// Whether `run` already has `status`, `conclusion`, the content's title and summary, and the
+/// content's text, external id and details URL where it sets them.
+fn same(run: &Value, status: &str, conclusion: Option<&str>, content: &CheckRunContent) -> bool {
     let text = |pointer: &str| run.pointer(pointer).and_then(Value::as_str);
+    let unset_or = |pointer: &str, wanted: &Option<String>| {
+        wanted
+            .as_deref()
+            .is_none_or(|wanted| text(pointer) == Some(wanted))
+    };
     text("/status") == Some(status)
         && text("/conclusion") == conclusion
-        && text("/output/title") == Some(title)
-        && text("/output/summary") == Some(summary)
+        && text("/output/title") == Some(content.title.as_str())
+        && text("/output/summary") == Some(content.summary.as_str())
+        && unset_or("/output/text", &content.text)
+        && unset_or("/external_id", &content.external_id)
+        && unset_or("/details_url", &content.details_url)
 }

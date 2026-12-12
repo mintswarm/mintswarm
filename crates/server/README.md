@@ -366,22 +366,48 @@ The keeper's App config is checked as `comment` checks it. The token is minted i
 ## Setting a check run as the keeper
 
 ```sh
-mintswarm-server check-run --repo OWNER/NAME PR --name NAME --state STATE --summary-file PATH
+mintswarm-server check-run --repo OWNER/NAME PR --name NAME --state STATE --summary-file PATH \
+  [--text-file PATH] [--external-id ID] [--details-url URL] [--annotations-file PATH]
 ```
 
-`check-run` sets the keeper App's check run `NAME` on pull request `PR`'s current head, as GitHub's read of the pull request gives it, to `STATE`, with a fixed title per state and the summary file's text. A run that already holds the name, head, state, title and summary is left as it is, and nothing is written. It prints nothing.
+`check-run` sets the keeper App's check run `NAME` on pull request `PR`'s current head, as GitHub's read of the pull request gives it, to `STATE`, with a fixed title per state, the summary file's text, and the optional text, external id, details URL and annotations. It prints nothing.
 
 - `--repo OWNER/NAME`: the repository.
 - `PR`: the pull request's number, 1 or more.
 - `--name NAME`: the check run's name.
 - `--state STATE`: one of `in_progress`, `success`, `failure`, `action_required`, `neutral` and `skipped`.
 - `--summary-file PATH`: the run's summary, UTF-8.
+- `--text-file PATH`: the run's text, UTF-8.
+- `--external-id ID`: the run's external id.
+- `--details-url URL`: the run's details URL.
+- `--annotations-file PATH`: the run's line annotations, a JSON list in the shape below.
 
-The summary is under the marker guard: a line, trimmed, that opens `<!-- mintswarm:` is refused, as is a summary longer than GitHub's 65,535 characters, both before any request. The keeper's App config is checked as `comment` checks it. The token is minted in process with `checks` write and `pull_requests` and `metadata` read for this repository only; the keeper installation must have accepted `checks` write. Exit codes:
+Each annotation is an object with these keys and no others:
+
+```json
+[
+  {
+    "path": "src/lib.rs",
+    "start_line": 3,
+    "end_line": 5,
+    "level": "warning",
+    "title": "Unchecked index",
+    "message": "The index is not checked."
+  }
+]
+```
+
+`level` is one of `notice`, `warning` and `failure`, and `title` may be left out. `start_line` is 1 or more and `end_line` at least `start_line`.
+
+A run that already holds the name, head, state, title and summary, and the text, external id and details URL where the call gives them, and whose annotation count is at least the number of annotations given, is left as it is, and nothing is written. An optional field the call leaves out is neither sent nor compared, so the run keeps what it holds. The count alone decides the annotations: a run with as many annotations as the call gives, or more, is not sent them again, whatever they say.
+
+GitHub appends the annotations a request carries to the run's, so they go in batches of 50: batch k holds annotations 50·k to 50·k+49, and is sent only while the run's annotation count is 50·k. A new run's create carries the first batch, and each later batch is a request of its own that also carries the other fields. Before any retry of a batch, the run's count is read again: a count that covers the batch is the batch landed, and it is not sent again. A call interrupted after some batches, run again, sends only the rest. A count that matches no batch, for example one left by an earlier call with other annotations, sets the other fields and fails with exit 1 rather than resend or drop annotations.
+
+The summary, the text, and every annotation's title and message are under the marker guard: a line, trimmed, that opens `<!-- mintswarm:` is refused. A summary or text longer than GitHub's 65,535 characters and an annotation with no valid span of lines are refused too, all before any request. The keeper's App config is checked as `comment` checks it. The token is minted in process with `checks` write and `pull_requests` and `metadata` read for this repository only; the keeper installation must have accepted `checks` write. Exit codes:
 
 - `0`: done.
-- `2`: refused before GitHub is reached: a bad argument, a summary file that cannot be read or is not UTF-8, a summary the marker guard refuses or one too long, or a refusal as for `pr snapshot`. One `mintswarm-server check-run: ` line on stderr says why.
-- `1`: a failure while reaching GitHub or answered by it. One `mintswarm-server check-run: ` line on stderr says why.
+- `2`: refused before GitHub is reached: a bad argument, a summary, text or annotations file that cannot be read or is not UTF-8, an annotations file that is not a JSON list of annotations, a summary, text or annotation the marker guard refuses, a summary or text too long, an annotation with no valid span of lines, or a refusal as for `pr snapshot`. One `mintswarm-server check-run: ` line on stderr says why.
+- `1`: a failure while reaching GitHub or answered by it, or a run whose annotation count matches no batch. One `mintswarm-server check-run: ` line on stderr says why.
 
 ## Closing and reopening a pull request as the keeper
 

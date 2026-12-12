@@ -77,9 +77,12 @@ enum Command {
     Label(LabelArgs),
     /// Set the keeper's check run of a name on a pull request's current head, with the config
     /// MSW_KEEPER_CONFIG names, and print nothing: a run that already holds the name, head, state
-    /// and summary is left as it is. Exit 0 when done, 2 for a bad argument, an unusable summary
-    /// file, a summary holding a `<!-- mintswarm:` line or too long, or a refusal before GitHub
-    /// is reached, 1 for anything else
+    /// and content, and whose annotation count covers the annotations, is left as it is.
+    /// Annotations go in batches of 50 that resume from the run's count. Exit 0 when done, 2 for
+    /// a bad argument, an unusable summary, text or annotations file, a summary, text or
+    /// annotation holding a `<!-- mintswarm:` line, a summary or text too long, an annotation
+    /// with no valid span of lines, or a refusal before GitHub is reached, 1 for anything else,
+    /// a run whose annotation count matches no batch among them
     CheckRun(CheckRunArgs),
     /// Approve a pull request's workflow runs that wait for approval as the keeper
     WorkflowRuns(WorkflowRunsArgs),
@@ -801,6 +804,19 @@ struct CheckRunArgs {
     /// The file holding the run's summary, UTF-8
     #[arg(long, value_name = "PATH")]
     summary_file: PathBuf,
+    /// The file holding the run's text, UTF-8
+    #[arg(long, value_name = "PATH")]
+    text_file: Option<PathBuf>,
+    /// The run's external id
+    #[arg(long, value_name = "ID")]
+    external_id: Option<String>,
+    /// The run's details URL
+    #[arg(long, value_name = "URL")]
+    details_url: Option<String>,
+    /// The file holding the run's annotations: a JSON list of objects with `path`, `start_line`,
+    /// `end_line`, `level` (`notice`, `warning` or `failure`), an optional `title` and `message`
+    #[arg(long, value_name = "PATH")]
+    annotations_file: Option<PathBuf>,
 }
 
 /// The states `check-run` can set, in snake case.
@@ -1471,6 +1487,10 @@ fn run_check_run(args: CheckRunArgs) -> ExitCode {
         name: args.name,
         state: args.state.into(),
         summary_file: args.summary_file,
+        text_file: args.text_file,
+        external_id: args.external_id,
+        details_url: args.details_url,
+        annotations_file: args.annotations_file,
     };
     let code = runtime.block_on(check_run::run(
         &request,

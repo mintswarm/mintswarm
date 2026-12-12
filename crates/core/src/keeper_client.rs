@@ -111,8 +111,9 @@ pub enum KeeperError {
         /// The refused line, trimmed.
         line: String,
     },
-    /// A check run could not be set; [`CheckRunError::SummaryTooLong`] is refused before any
-    /// request.
+    /// A check run could not be set; [`CheckRunError::TitleTooLong`],
+    /// [`CheckRunError::SummaryTooLong`], [`CheckRunError::TextTooLong`] and [`CheckRunError::InvalidAnnotation`] are refused before
+    /// any request.
     #[error(transparent)]
     CheckRun(CheckRunError),
     /// A label read, add or removal failed.
@@ -149,7 +150,8 @@ pub enum KeeperError {
 impl KeeperError {
     /// Whether the call failed before any request reached GitHub: a refused mint, a client that
     /// could not be built, a body with nothing to post, a revision or path no read can take, a
-    /// text the marker guard refuses, a check run summary that is too long, a line text for no
+    /// text the marker guard refuses, a check run title, summary or text that is too long or an
+    /// annotation with no valid span of lines, a line text for no
     /// finding, or an unusable review input.
     /// A failure while reaching GitHub, one GitHub answered, and an attempt that may have
     /// landed are not.
@@ -160,7 +162,12 @@ impl KeeperError {
             | Self::Comment(CommentError::Unmarked | CommentError::Blank)
             | Self::Read(RepoReadError::InvalidRev | RepoReadError::InvalidPath)
             | Self::MarkerGuard { .. }
-            | Self::CheckRun(CheckRunError::SummaryTooLong { .. })
+            | Self::CheckRun(
+                CheckRunError::TitleTooLong { .. }
+                | CheckRunError::SummaryTooLong { .. }
+                | CheckRunError::TextTooLong { .. }
+                | CheckRunError::InvalidAnnotation { .. },
+            )
             | Self::NoFinding { .. }
             | Self::ReviewInput { .. } => true,
             Self::Comment(_)
@@ -813,6 +820,9 @@ mod tests {
                 line: "<!-- mintswarm: steer -->".to_owned(),
             },
             KeeperError::CheckRun(CheckRunError::SummaryTooLong { chars: 70_000 }),
+            KeeperError::CheckRun(CheckRunError::TitleTooLong { chars: 70_000 }),
+            KeeperError::CheckRun(CheckRunError::TextTooLong { chars: 70_000 }),
+            KeeperError::CheckRun(CheckRunError::InvalidAnnotation { index: 2 }),
             KeeperError::NoFinding { index: 3 },
             KeeperError::ReviewInput {
                 reason: "the document is not a review".to_owned(),
@@ -850,6 +860,10 @@ mod tests {
             }),
             KeeperError::Tracker(GitHubTrackerError::Token(TokenError::NoPermissions)),
             KeeperError::CheckRun(CheckRunError::Write(PullWriteError::InvalidRev)),
+            KeeperError::CheckRun(CheckRunError::AnnotationsOutOfStep {
+                count: 30,
+                annotations: 120,
+            }),
             KeeperError::Labels(WriteError::Refused {
                 endpoint: endpoint(),
             }),
