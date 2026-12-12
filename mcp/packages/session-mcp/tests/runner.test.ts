@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -33,8 +34,9 @@ describe("the session MCP's daemon lifecycle", () => {
   async function session(
     on: Tree,
     timeouts: Parameters<typeof startInMemory>[1] = {},
+    identity?: Parameters<typeof startInMemory>[2],
   ): Promise<InMemorySession> {
-    const started = await startInMemory(on, timeouts);
+    const started = await startInMemory(on, timeouts, identity);
     sessions.push(started);
     return started;
   }
@@ -282,5 +284,86 @@ describe("the session MCP's daemon lifecycle", () => {
       text: "the runner did not start: the session MCP is shutting down",
     });
     expect(starts(main)).toEqual([]);
+  });
+  describe("after the server restarts", () => {
+    /** The parent the tests' servers run under; another parent is another session. */
+    const parent = { pid: 4242, started: "Sat Dec 12 10:00:00 2026" };
+
+    it("starts the daemon again when the record names its parent", async () => {
+      const main = await tree();
+      const first = await session(main, {}, parent);
+      expect((await first.call("runner_start")).isError).toBe(false);
+      expect(existsSync(main.marker)).toBe(true);
+      await first.close();
+
+      const second = await session(main, {}, parent);
+      const resumed = await second.server.runner.resume();
+      expect(resumed?.ok).toBe(true);
+      expect(starts(main)).toHaveLength(2);
+      const status = await second.call("runner_status");
+      expect(JSON.parse(status.text)).toMatchObject({ started_by_this_session: true });
+      expect(starts(main)[1]?.pid).toBe(second.server.runner.pid);
+    });
+
+    it("starts nothing for another parent, no record or no identity", async () => {
+      const main = await tree();
+      const first = await session(main, {}, parent);
+      expect((await first.call("runner_start")).isError).toBe(false);
+      await first.close();
+
+      const other = await session(main, {}, { ...parent, pid: parent.pid + 1 });
+      expect(await other.server.runner.resume()).toBeUndefined();
+      const unknown = await session(main);
+      expect(await unknown.server.runner.resume()).toBeUndefined();
+      expect(starts(main)).toHaveLength(1);
+
+      const bare = await tree();
+      const fresh = await session(bare, {}, parent);
+      expect(await fresh.server.runner.resume()).toBeUndefined();
+      expect(starts(bare)).toEqual([]);
+    });
+
+    it("starts nothing after runner_stop deleted the record", async () => {
+      const main = await tree();
+      const first = await session(main, {}, parent);
+      expect((await first.call("runner_start")).isError).toBe(false);
+      expect(await first.call("runner_stop")).toEqual({ isError: false, text: "stopped" });
+      expect(existsSync(main.marker)).toBe(false);
+      await first.close();
+
+      const second = await session(main, {}, parent);
+      expect(await second.server.runner.resume()).toBeUndefined();
+      expect(starts(main)).toHaveLength(1);
+    });
+
+    it("waits out a daemon that still holds the lock while it stops", async () => {
+      const main = await tree({ stopDelayMs: 1_000 });
+      const first = await session(main, {}, parent);
+      expect((await first.call("runner_start")).isError).toBe(false);
+      const old = starts(main)[0]?.pid ?? 0;
+      // The old server's shutdown is not awaited: its daemon still holds the lock.
+      const closing = first.close();
+
+      const second = await session(main, {}, parent);
+      const resumed = await second.server.runner.resume();
+      expect(resumed?.ok).toBe(true);
+      await closing;
+      expect(alive(old)).toBe(false);
+      expect(starts(main)).toHaveLength(2);
+      expect(alive(second.server.runner.pid ?? 0)).toBe(true);
+    });
+
+    it("makes no attempt after its bound while another daemon answers, and keeps the record", async () => {
+      const main = await tree();
+      const first = await session(main, {}, parent);
+      expect((await first.call("runner_start")).isError).toBe(false);
+      // The first server's daemon keeps running: the second did not start it.
+      const second = await session(main, { resumeTimeoutMs: 500 }, parent);
+      const resumed = await second.server.runner.resume();
+      expect(resumed?.ok).toBe(false);
+      expect(starts(main)).toHaveLength(1);
+      expect(second.server.runner.pid).toBeUndefined();
+      expect(existsSync(main.marker)).toBe(true);
+    });
   });
 });

@@ -2,16 +2,19 @@
 // through a `#!/bin/sh` wrapper that `exec`s it, so its pid is the one the server spawned.
 //
 //   fake-runner.mjs --fake-state DIR --fake-version V [--fake-ready-delay-ms N]
-//                   [--fake-ignore-sigterm] [--fake-hang-status] --work-dir RUNNER_DIR run
+//                   [--fake-ignore-sigterm] [--fake-hang-status] [--fake-stop-delay-ms N]
+//                   --work-dir RUNNER_DIR run
 //
 // It takes an exclusive lock file in RUNNER_DIR, or prints the runner's lock line and exits 1;
 // serves `Status`, `ProjectFacts`, `SaveMemory` and `Recall` on RUNNER_DIR/run/tools.sock; and
 // prints the runner's ready line. It records each start (its argv after the fake's flags, its pid
 // and version) and each call's binding metadata under the state directory. `ProjectFacts` is
 // `UNAVAILABLE` until a `hello` file exists in the state directory. On SIGTERM it removes its
-// socket and lock and exits 0, unless told to ignore SIGTERM.
+// socket and lock and exits 0, unless told to ignore SIGTERM; with a stop delay it closes its
+// server and removes its socket at once, but keeps its lock for N ms before it exits, as a daemon
+// that is still stopping holds the runner directory's lock.
 import { appendFileSync, existsSync, mkdirSync, openSync, rmSync } from "node:fs";
-import { createServer } from "node:http2";
+import { createServer, type Http2Server } from "node:http2";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { Code, ConnectError, type HandlerContext } from "@connectrpc/connect";
@@ -28,6 +31,7 @@ const { values, positionals } = parseArgs({
     "fake-ready-delay-ms": { type: "string" },
     "fake-ignore-sigterm": { type: "boolean" },
     "fake-hang-status": { type: "boolean" },
+    "fake-stop-delay-ms": { type: "string" },
     "work-dir": { type: "string" },
   },
 });
@@ -66,11 +70,26 @@ function record(method: string, context: HandlerContext): void {
 const socket = join(runnerDir, "run", "tools.sock");
 const lock = join(runnerDir, "fake-runner.lock");
 
-/** Removes the socket and the lock, and exits 0. */
-function stop(): void {
-  rmSync(socket, { force: true });
+const stopDelayMs = Number(values["fake-stop-delay-ms"] ?? "0");
+
+/** The server, once it is created. */
+let server: Http2Server | undefined;
+
+/** Removes the lock and exits 0. */
+function release(): void {
   rmSync(lock, { force: true });
   process.exit(0);
+}
+
+/** Closes the server and removes the socket, then releases the lock after the stop delay. */
+function stop(): void {
+  server?.close();
+  rmSync(socket, { force: true });
+  if (stopDelayMs > 0) {
+    setTimeout(release, stopDelayMs);
+  } else {
+    release();
+  }
 }
 
 process.on("SIGTERM", values["fake-ignore-sigterm"] === true ? () => undefined : stop);
@@ -93,7 +112,7 @@ appendFileSync(
 );
 
 rmSync(socket, { force: true });
-const server = createServer(
+server = createServer(
   connectNodeAdapter({
     routes: (router) => {
       router.service(JobToolsService, {

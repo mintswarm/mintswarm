@@ -9,6 +9,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { build } from "esbuild";
 import { expect } from "vitest";
+import type { ProcessIdentity } from "../src/marker.js";
 import { createServer, type SessionServer } from "../src/server.js";
 
 /** The repository root. */
@@ -59,6 +60,8 @@ export interface FakeOptions {
   readonly readyDelayMs?: number;
   readonly ignoreSigterm?: boolean;
   readonly hangStatus?: boolean;
+  /** How long the fake keeps its lock after SIGTERM, with its socket already gone. */
+  readonly stopDelayMs?: number;
 }
 
 /** How a tree is laid out, and how its fake runner behaves. */
@@ -89,6 +92,8 @@ export interface Tree {
   readonly socket: string;
   /** Where the fake records its starts and calls. */
   readonly state: string;
+  /** The session MCP's restart record, `build/session-mcp/runner.json`. */
+  readonly marker: string;
 }
 
 /** The fake's flags for `options`, after its state directory. */
@@ -103,6 +108,9 @@ function fakeFlags(state: string, options: FakeOptions): string[] {
       : ["--fake-ready-delay-ms", String(options.readyDelayMs)]),
     ...(options.ignoreSigterm === true ? ["--fake-ignore-sigterm"] : []),
     ...(options.hangStatus === true ? ["--fake-hang-status"] : []),
+    ...(options.stopDelayMs === undefined
+      ? []
+      : ["--fake-stop-delay-ms", String(options.stopDelayMs)]),
   ];
 }
 
@@ -139,6 +147,7 @@ export async function makeTree(options: TreeOptions = {}): Promise<Tree> {
     runnerDir,
     socket: join(runnerDir, "run", "tools.sock"),
     state: join(root, "fake-state"),
+    marker: join(root, "build", "session-mcp", "runner.json"),
   };
   mkdirSync(tree.state);
   writeBinary(tree, options);
@@ -221,6 +230,8 @@ export const SHORT_TIMEOUTS = {
   startTimeoutMs: 10_000,
   stopTimeoutMs: 3_000,
   statusTimeoutMs: 1_000,
+  resumeTimeoutMs: 10_000,
+  resumeRetryMs: 100,
 };
 
 /** The text of a tool result with one text block. */
@@ -231,16 +242,22 @@ function answer(result: Record<string, unknown>): ToolAnswer {
   return { isError: result["isError"] === true, text: content[0]?.text ?? "" };
 }
 
-/** Starts `createServer` on `tree` with an in-memory client. */
+/**
+ * Starts `createServer` on `tree` with an in-memory client; with no `identity`, the server writes
+ * and reads no restart record.
+ */
 export async function startInMemory(
   tree: Tree,
   timeouts: Partial<typeof SHORT_TIMEOUTS> = {},
+  identity?: ProcessIdentity,
 ): Promise<InMemorySession> {
   const server = createServer({
     root: tree.root,
     binary: tree.binary,
     runnerDir: tree.runnerDir,
     socket: tree.socket,
+    marker: tree.marker,
+    identity,
     ...SHORT_TIMEOUTS,
     ...timeouts,
   });

@@ -8,11 +8,16 @@ import { callDaemon, type DaemonOutcome } from "@mintswarm/job-mcp/daemon";
 import { errorLine } from "@mintswarm/job-mcp/errors";
 import { failedResult, recall, saveMemory, textResult } from "@mintswarm/job-mcp/server";
 import manifest from "../package.json" with { type: "json" };
+import type { ProcessIdentity } from "./marker.js";
 import { RunnerProcess, type RunnerPaths, type RunnerTimeouts } from "./runner.js";
 import { inputSchema, isToolName, noArgs, TOOLS, type ToolName } from "./tools.js";
 
-/** The paths and the timeouts a session MCP runs its daemon with. */
-export type ServerOptions = RunnerPaths & RunnerTimeouts;
+/**
+ * The paths and the timeouts a session MCP runs its daemon with, and the identity of the process
+ * it runs under, which its restart record names; without one, no record is written or read.
+ */
+export type ServerOptions = RunnerPaths &
+  RunnerTimeouts & { readonly identity?: ProcessIdentity | undefined };
 
 /** A session MCP server and the daemon it owns. */
 export interface SessionServer {
@@ -129,7 +134,7 @@ function serve(call: (name: string, raw: unknown) => Promise<CallToolResult>): M
  * and `recall` calls.
  */
 export function createServer(options: ServerOptions): SessionServer {
-  const runner = new RunnerProcess(options, options);
+  const runner = new RunnerProcess(options, options, options.identity);
   return { mcp: serve((name, raw) => callTool(options, runner, name, raw)), runner };
 }
 
