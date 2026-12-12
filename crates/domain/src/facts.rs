@@ -617,6 +617,7 @@ pub struct Otlp {
 /// The envelope operations [`Fact`] dispatches to.
 trait Envelope {
     fn item(&self) -> &Item;
+    fn instant(&self) -> u64;
     fn span_id(&self, kind: FactKind) -> SpanId;
     fn fact_id(&self, kind: FactKind) -> Option<FactId>;
 
@@ -631,6 +632,10 @@ impl<A> Envelope for RootFact<A> {
         &self.item
     }
 
+    fn instant(&self) -> u64 {
+        self.end
+    }
+
     fn span_id(&self, _: FactKind) -> SpanId {
         ids::root_span_id(self.item.key())
     }
@@ -643,6 +648,10 @@ impl<A> Envelope for RootFact<A> {
 impl<A> Envelope for SpanFact<A> {
     fn item(&self) -> &Item {
         &self.item
+    }
+
+    fn instant(&self) -> u64 {
+        self.end
     }
 
     fn span_id(&self, kind: FactKind) -> SpanId {
@@ -662,6 +671,10 @@ impl<A> Envelope for SpanFact<A> {
 impl<A: Serialize> Envelope for LogFact<A> {
     fn item(&self) -> &Item {
         &self.item
+    }
+
+    fn instant(&self) -> u64 {
+        self.time
     }
 
     fn span_id(&self, _: FactKind) -> SpanId {
@@ -806,6 +819,13 @@ macro_rules! fact_kinds {
             pub fn kind(&self) -> FactKind {
                 match self {
                     $( Fact::$variant(_) => FactKind::$variant, )+
+                }
+            }
+
+            /// How the fact was obtained: every kind carries its provenance.
+            pub fn provenance(&self) -> &catalogue::Provenance {
+                match self {
+                    $( Fact::$variant(fact) => &fact.attributes.provenance, )+
                 }
             }
 
@@ -1065,6 +1085,11 @@ impl Fact {
     /// The fact id of a log record, from its kind's natural key; `None` for spans.
     pub fn fact_id(&self) -> Option<FactId> {
         self.envelope().fact_id(self.kind())
+    }
+
+    /// When the fact happened, in Unix nanoseconds: a log's `time`, a span's or root's `end`.
+    pub fn instant(&self) -> u64 {
+        self.envelope().instant()
     }
 }
 
@@ -1869,6 +1894,16 @@ mod tests {
                 .collect();
             assert_eq!(known, properties, "{kind:?}");
             assert_eq!(required, schema_required, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn instant_and_provenance_follow_the_envelope() {
+        assert_eq!(log_fact().instant(), 1_764_151_200_000_000_000);
+        assert_eq!(span_fact().instant(), 2);
+        assert_eq!(root_fact().instant(), 2);
+        for fact in [log_fact(), span_fact(), root_fact()] {
+            assert_eq!(fact.provenance(), &live());
         }
     }
 }
