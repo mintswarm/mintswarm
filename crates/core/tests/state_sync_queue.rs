@@ -27,7 +27,7 @@ use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::state_sync::trigger::{pick_up, reduce};
 use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_core::tracker::ReadFailure;
-use mintswarm_core::watch::{Normalised, WEBHOOK_KIND, untrusted};
+use mintswarm_core::watch::{Normalised, Senders, WEBHOOK_KIND, normalise, untrusted};
 use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::field::{FieldError, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
@@ -1431,6 +1431,60 @@ fn a_field_write_to_queued_by_anyone_but_the_keeper_is_picked_up() {
             .is_empty()
         );
     }
+}
+
+/// The recorded `issues` `field_added` delivery `tests/fixtures/webhooks/issues.field_added.json`:
+/// `mintswarm-dev[bot]` replacing #512's `msw-state` value `implementing` with `queued`. GitHub
+/// sends a replacement as `field_added` too, with the old value under `changes`.
+fn recorded_field_added() -> Value {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/webhooks/issues.field_added.json");
+    let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    serde_json::from_slice(&bytes).expect("the fixture is JSON")
+}
+
+/// `payload` as an `issues` delivery through the webhook normaliser.
+fn through_the_normaliser(payload: &Value) -> Normalised {
+    let senders = Senders::new(&Trust::default(), vec![Login(KEEPER.to_owned())]);
+    normalise(
+        "00000000-0000-4000-8000-000000000001",
+        "issues",
+        serde_json::to_vec(payload).expect("a JSON value serialises"),
+        &senders,
+    )
+    .expect("the delivery normalises")
+}
+
+#[test]
+fn a_recorded_field_write_to_queued_is_picked_up() {
+    let recorded = recorded_field_added();
+    assert_eq!(recorded["action"], "field_added");
+    assert_eq!(
+        recorded["changes"]["issue_field_value"]["from"]["option"]["name"],
+        "implementing"
+    );
+    let source = field_source();
+    let keeper = Login(KEEPER.to_owned());
+    let want = [(IssueNumber(512), Entry::triggered(Vec::new()))];
+    // A replacement of the value the issue held.
+    assert_eq!(
+        pick_up(&through_the_normaliser(&recorded), REPO, &source, &keeper),
+        want
+    );
+    // A first value, with no `changes`.
+    let mut first = recorded.clone();
+    first.as_object_mut().expect("an object").remove("changes");
+    assert_eq!(
+        pick_up(&through_the_normaliser(&first), REPO, &source, &keeper),
+        want
+    );
+    // The same write to another option, or by the keeper, gives nothing.
+    let mut other = recorded.clone();
+    other["issue_field_value"]["option"]["name"] = json!(BLOCKED);
+    assert!(pick_up(&through_the_normaliser(&other), REPO, &source, &keeper).is_empty());
+    let mut own = recorded;
+    own["sender"]["login"] = json!(KEEPER);
+    assert!(pick_up(&through_the_normaliser(&own), REPO, &source, &keeper).is_empty());
 }
 
 #[test]
