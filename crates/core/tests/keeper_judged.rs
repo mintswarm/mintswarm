@@ -26,7 +26,7 @@ use mintswarm_core::keeper::land::{HeldToken, LandError, Outcome};
 use mintswarm_core::testing::tracker::{FakeChange, FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
-    Artifact, ChangedFile, CheckRun, CheckState, CheckSuite, CombinedStatus, Issue, Login,
+    Artifact, ChangedFile, CheckRun, CheckState, CheckSuite, CombinedStatus, Comment, Issue, Login,
     PullDetail, ReviewThread,
 };
 use mintswarm_domain::vcs::BranchName;
@@ -48,52 +48,6 @@ const ADDRESS_1: &str = "---\nstatus: complete\nartefact: address\nquestions: []
     responses:\n\
     \x20 - { finding: F1, response: fixed, commit: abc1234, detail: Fixed. }\n\
     ---\n# Address round 1: the judged landing\n\n1 fixed, 0 disputed, 0 left.\n";
-
-/// The globs of `pipeline.landing.protected_paths` in `.mintswarm/config.yaml`.
-const PROTECTED: [&str; 42] = [
-    ".claude/skills/**",
-    ".claude/settings.json",
-    ".mintswarm/config.yaml",
-    ".mintswarm/stages.md",
-    ".mintswarm/stages/**",
-    ".claude/agents/**",
-    ".mintswarm/dogfood/render-agents.py",
-    ".mintswarm/dogfood/landing/**",
-    ".mintswarm/dogfood/plan-approval/**",
-    ".mintswarm/dogfood/decomposition-approval/**",
-    ".mintswarm/dogfood/dependencies/**",
-    ".mintswarm/dogfood/save-output.py",
-    ".mintswarm/dogfood/runner-at-base.sh",
-    ".mintswarm/dogfood/project-setup.py",
-    ".mintswarm/dogfood/project-setup.yaml",
-    "crates/core/src/keeper/**",
-    "crates/core/src/tracker/github.rs",
-    "crates/core/src/mint.rs",
-    "crates/core/src/watch/trust.rs",
-    "crates/github/src/token.rs",
-    "crates/github/src/pulls.rs",
-    "crates/github/src/reads.rs",
-    "crates/github/src/pull_writes.rs",
-    "crates/github/src/merges.rs",
-    "crates/server/src/land.rs",
-    "crates/server/src/main.rs",
-    ".mintswarm/dogfood/github/keeper-gh.sh",
-    ".mintswarm/dogfood/github/bot-gh.sh",
-    ".mintswarm/dogfood/github/common.sh",
-    ".mintswarm/dogfood/github/key-store.sh",
-    ".mintswarm/dogfood/github/assign-approvers.py",
-    ".mintswarm/dogfood/github/watch-plan-approvals.py",
-    ".mintswarm/dogfood/github/ancestor-decisions.py",
-    ".mintswarm/dogfood/github/reclassify.py",
-    ".github/CODEOWNERS",
-    ".github/workflows/**",
-    "AGENTS.md",
-    "CLAUDE.md",
-    "crates/core/src/keeper.rs",
-    "crates/config/src/schema.rs",
-    "crates/rules/src/glob.rs",
-    "crates/github/src/reviews.rs",
-];
 
 /// Each check name of the retired `test_landing` and `test_rename`, as the base selftest printed
 /// it, with the test here that holds the case now.
@@ -364,15 +318,36 @@ fn record_url() -> String {
     format!("https://github.com/{REPO}/issues/{PR}/artifacts/{RECORD}")
 }
 
+/// The judged landing policy of the config crate's conformance fixture, which mirrors the live
+/// `.mintswarm/config.yaml`.
 fn policy() -> Policy {
-    Policy {
-        threshold: 80,
-        waived_floor_rules: vec![
-            "require-human-paths".to_owned(),
-            "require-human-components".to_owned(),
-        ],
-        waived_hard_triggers: vec!["credentials".to_owned()],
-        protected_paths: PROTECTED.map(str::to_owned).to_vec(),
+    Policy::from_config(&load_repo_config(REPO_CONFIG).unwrap()).unwrap()
+}
+
+/// A conversation comment on the pull request.
+fn comment(id: u64, author: &str, bot: bool, body: &str, at: &str) -> Comment {
+    Comment {
+        id,
+        author: login(author),
+        author_is_bot: bot,
+        body: body.to_owned(),
+        created_at: at.to_owned(),
+        updated_at: at.to_owned(),
+        url: format!("https://github.com/{REPO}/pull/{PR}#issuecomment-{id}"),
+    }
+}
+
+/// The ci/legacy commit status at `state`.
+fn statuses(state: &str) -> CombinedStatus {
+    CombinedStatus {
+        state: state.to_owned(),
+        total_count: 1,
+        statuses: vec![CheckState {
+            name: "ci/legacy".to_owned(),
+            conclusion: Some(state.to_owned()),
+            source: "status".to_owned(),
+            app: None,
+        }],
     }
 }
 
@@ -490,6 +465,9 @@ struct Spec {
     files: Vec<ChangedFile>,
     runs: Vec<CheckRun>,
     suites: Vec<CheckSuite>,
+    statuses: CombinedStatus,
+    /// The pull request's conversation comments.
+    comments: Vec<Comment>,
     dry_run: bool,
     policy: Policy,
 }
@@ -507,6 +485,8 @@ fn passing() -> Spec {
             conclusion: Some("success".to_owned()),
             latest_check_runs_count: 2,
         }],
+        statuses: statuses("success"),
+        comments: Vec::new(),
         dry_run: false,
         policy: policy(),
     }
@@ -590,19 +570,10 @@ fn seed(spec: &Spec) -> FakeTracker {
     fake.set_changed_files(&pr, spec.files.clone());
     fake.set_check_runs(&sha(), spec.runs.clone());
     fake.set_check_suites(&sha(), spec.suites.clone());
-    fake.set_statuses(
-        &sha(),
-        CombinedStatus {
-            state: "success".to_owned(),
-            total_count: 1,
-            statuses: vec![CheckState {
-                name: "ci/legacy".to_owned(),
-                conclusion: Some("success".to_owned()),
-                source: "status".to_owned(),
-                app: None,
-            }],
-        },
-    );
+    fake.set_statuses(&sha(), spec.statuses.clone());
+    for comment in &spec.comments {
+        fake.add_comment(&IssueNumber(PR), comment.clone());
+    }
     fake.set_now("2026-11-23T12:00:00Z");
     fake
 }
@@ -742,6 +713,32 @@ async fn waived_floor_rules_and_hard_triggers_pass() {
 }
 
 #[tokio::test]
+async fn an_earlier_runs_approval_steer_of_the_head_and_bot_comments_do_not_refuse() {
+    // A judged run whose merge refused left its approval steer; a run again lands. A bee's
+    // comment is no steer.
+    let spec = Spec {
+        comments: vec![
+            comment(
+                504,
+                KEEPER,
+                true,
+                &steer_body(&sha(), &policy(), &record_url()),
+                "2026-11-23T11:00:00Z",
+            ),
+            comment(505, BEE, true, "Pushed the fix.", "2026-11-23T11:30:00Z"),
+        ],
+        ..passing()
+    };
+    let (result, _) = run_spec(&spec).await;
+    let report = result.unwrap();
+    assert!(
+        matches!(report.outcome, Outcome::Merged(_)),
+        "{:?}",
+        report.outcome
+    );
+}
+
+#[tokio::test]
 async fn each_refusal_writes_nothing() {
     let mut cases: Vec<(String, Spec, Vec<Reason>)> = Vec::new();
     let mut add = |name: &str, spec: Spec, reasons: &[Reason]| {
@@ -876,6 +873,53 @@ async fn each_refusal_writes_nothing() {
     let mut suite = passing();
     suite.suites[0].conclusion = Some("failure".to_owned());
     add("a failed suite", suite, &[Reason::SuiteNotSucceeded]);
+    for state in ["failure", "pending"] {
+        add(
+            &format!("a {state} commit status"),
+            Spec {
+                statuses: statuses(state),
+                ..passing()
+            },
+            &[Reason::StatusNotSucceeded],
+        );
+    }
+    // a steer on the PR
+    add(
+        "a person's comment",
+        Spec {
+            comments: vec![comment(501, "zmij", false, "hold", "2026-11-23T11:00:00Z")],
+            ..passing()
+        },
+        &[Reason::SteerOnJudgedPr],
+    );
+    add(
+        "a steer the keeper relayed",
+        Spec {
+            comments: vec![comment(
+                502,
+                KEEPER,
+                true,
+                &format!("{STEER}\nWait for the release."),
+                "2026-11-23T11:00:00Z",
+            )],
+            ..passing()
+        },
+        &[Reason::SteerOnJudgedPr],
+    );
+    add(
+        "a keeper approval steer of another head",
+        Spec {
+            comments: vec![comment(
+                503,
+                KEEPER,
+                true,
+                &format!("{STEER}\n{APPROVAL}\nApproved head: {}\n", "c".repeat(40)),
+                "2026-11-23T11:00:00Z",
+            )],
+            ..passing()
+        },
+        &[Reason::SteerOnJudgedPr],
+    );
     for (name, spec, reasons) in &cases {
         refuses(name, spec, reasons).await;
     }
@@ -905,7 +949,9 @@ async fn every_refusal_is_listed_at_once() {
 
 #[tokio::test]
 async fn a_protected_change_is_refused_with_a_clean_floor_and_no_triggers() {
-    for glob in PROTECTED {
+    let globs = policy().protected_paths;
+    assert_eq!(globs.len(), 44, "{globs:?}");
+    for glob in globs {
         let path = glob.replace("**", "x.txt");
         let spec = Spec {
             files: vec![changed(&path, None)],
