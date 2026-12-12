@@ -98,7 +98,7 @@ fn command(action: &Action) -> bool {
 
 /// The action-valued parameter a built-in's inputs are taken from, when `site` gives it as a
 /// literal.
-fn assessment<'s>(site: &'s CallSite) -> Option<&'s str> {
+fn assessment(site: &CallSite) -> Option<&str> {
     let signature = builtins::signature(site.call.as_str())?;
     let Inputs::OfParam(param) = signature.inputs else {
         return None;
