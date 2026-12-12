@@ -2,11 +2,12 @@ import { describe, expect, it } from "vitest";
 import type { Entry } from "../hooks/api";
 import { statusText } from "../hooks/command";
 import { emptyEntry, readEntry } from "../hooks/entry";
-import { RESUBMIT_NOTE } from "../hooks/render";
+import { RESUBMIT_NOTE, runnerBackToast } from "../hooks/render";
 import {
   BATCH_CAP_MS,
   BATCH_MS,
   MIN_VERSION,
+  RUNNER_GRACE_MS,
   Supervisor,
   atLeast,
   backoffMs,
@@ -399,26 +400,115 @@ describe("the version check", () => {
 describe("the project facts and the runner's state from the listener", () => {
   const waiting = { status: "waiting", message: "the runner is not running: ENOENT" } as const;
 
-  it("reports waiting lines once in lastError, the log and a toast, and the recovery once", async () => {
+  it("reports nothing for a wait for the runner shorter than the grace period", async () => {
     const host = new FakeHost();
     host.opening = [];
-    const { stored, supervisor } = await begun({ host, stored: { toasts: true } });
+    const { stored, supervisor } = await begun({ host, stored: { toasts: true, prompts: true } });
     expect(supervisor.report().status).toBe("waiting for project facts");
+    const statuses = host.statuses.length;
     for (let n = 0; n < 3; n += 1) {
       host.child().line(waiting);
+      await host.advance(RUNNER_GRACE_MS / 4);
     }
-    await flush();
-    expect(stored().lastError).toContain("cannot read the project facts from the runner");
-    expect(stored().lastError).toContain("not running");
-    expect(host.logs.filter((line) => line.includes("project facts"))).toHaveLength(1);
-    expect(host.toasts.filter((toast) => toast.includes("project facts"))).toHaveLength(1);
-    expect(host.children).toHaveLength(1);
     host.child().line(RUNNER_LINE);
     host.child().line(FACTS_LINE);
     host.child().line({ status: "connected" });
-    await flush();
-    expect(host.toasts.filter((toast) => toast.includes("flowing again"))).toHaveLength(1);
+    await host.advance(RUNNER_GRACE_MS);
+    expect(stored().lastError).toBeUndefined();
+    expect(host.toasts).toEqual([]);
+    expect(host.submissions).toEqual([]);
+    expect(stored().pending).toEqual([]);
+    expect(host.statuses.length).toBe(statuses);
     expect(supervisor.report().status).toBe("connected");
+  });
+
+  describe("past the grace period", () => {
+    /** A started supervisor whose listener has written waiting lines for longer than the grace. */
+    async function waited(
+      stored: Partial<Entry>,
+      options: Parameters<typeof make>[0] = {},
+    ): Promise<ReturnType<typeof make>> {
+      const host = new FakeHost();
+      host.opening = [];
+      const made = await begun({ host, stored, ...options });
+      host.child().line(waiting);
+      await host.advance(RUNNER_GRACE_MS / 2);
+      host.child().line(waiting);
+      await host.advance(RUNNER_GRACE_MS / 2);
+      await made.supervisor.settled();
+      return made;
+    }
+
+    it("tells the session once, with a prompt, a toast and the status line", async () => {
+      const { host, stored } = await waited({ toasts: true, prompts: true });
+      await host.advance(BATCH_MS);
+      expect(host.submissions).toHaveLength(1);
+      expect(host.submissions[0]).toContain("runner_start");
+      expect(host.submissions[0]).toContain(waiting.message);
+      expect(host.toasts).toHaveLength(1);
+      expect(host.toasts[0]).toContain(waiting.message);
+      expect(stored().lastError).toContain(waiting.message);
+      expect(host.statuses.at(-1)).toBe("mintswarm: waiting for the runner");
+
+      // More waiting lines and a restart of the listener report nothing more about the runner.
+      host.child().line(waiting);
+      host.child().exit(1);
+      await host.advance(RUNNER_GRACE_MS * 2);
+      host.child().line(waiting);
+      await host.advance(RUNNER_GRACE_MS * 2);
+      expect(host.children.length).toBeGreaterThan(1);
+      expect(host.submissions).toHaveLength(1);
+      expect(host.toasts.filter((toast) => toast.includes(waiting.message))).toHaveLength(1);
+      expect(host.statuses.at(-1)).toBe("mintswarm: waiting for the runner");
+    });
+
+    it("adds no prompt line with prompts off, and no toast with toasts off or headless", async () => {
+      const quiet = await waited({ toasts: true, prompts: false });
+      await quiet.host.advance(BATCH_MS);
+      expect(quiet.host.submissions).toEqual([]);
+      expect(quiet.stored().pending).toEqual([]);
+      expect(quiet.host.toasts).toHaveLength(1);
+
+      const untoasted = await waited({ toasts: false, prompts: true });
+      await untoasted.host.advance(BATCH_MS);
+      expect(untoasted.host.toasts).toEqual([]);
+      expect(untoasted.host.submissions).toHaveLength(1);
+
+      const headless = await waited({ toasts: true, prompts: true }, { interactive: false });
+      expect(headless.host.toasts).toEqual([]);
+      expect(headless.host.statuses.at(-1)).toBe("mintswarm: waiting for the runner");
+    });
+
+    it("keeps the attention count on the status line, and gives it back at the facts line", async () => {
+      const attention = [
+        { url: "https://github.com/o/n/issues/1", why: "a", at: 1 },
+        { url: "https://github.com/o/n/issues/2", why: "b", at: 2 },
+      ];
+      const { host } = await waited({ toasts: true, attention });
+      expect(host.statuses.at(-1)).toBe(
+        "mintswarm: waiting for the runner; 2 waiting on you, /msw-attention",
+      );
+      host.child().line(FACTS_LINE);
+      await flush();
+      expect(host.statuses.at(-1)).toBe("mintswarm: 2 waiting on you, /msw-attention");
+    });
+
+    it("clears the status line at the facts line, toasts the recovery once, and reports a new wait again", async () => {
+      const { host } = await waited({ toasts: true });
+      expect(host.toasts).toHaveLength(1);
+      host.child().line(RUNNER_LINE);
+      host.child().line(FACTS_LINE);
+      host.child().line({ status: "connected" });
+      await flush();
+      expect(host.statuses.at(-1)).toBeUndefined();
+      expect(host.toasts).toHaveLength(2);
+      expect(host.toasts[1]).toBe(runnerBackToast());
+
+      host.child().line(waiting);
+      await host.advance(RUNNER_GRACE_MS);
+      expect(host.toasts).toHaveLength(3);
+      expect(host.statuses.at(-1)).toBe("mintswarm: waiting for the runner");
+    });
   });
 
   it("drops an event that comes before the facts, without moving the cursor", async () => {

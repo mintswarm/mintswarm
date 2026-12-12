@@ -22,7 +22,7 @@ export const TOOLS = {
   },
   runner_restart: {
     description:
-      "Stop the runner daemon this session started and start the checkout's built runner again, so a rebuilt binary runs.",
+      "Stop the runner daemon this session started and start the checkout's built runner again, so a rebuilt binary runs. /msw-reload, or /reload-plugins, typed by the person, also restarts the session MCP and the listener on their newest builds and brings this session's daemon back on the newest binary.",
     args: noArgs,
     readOnly: false,
   },

@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { PlaneConnectionState } from "@gen/mintswarm/runner/local/v1/job_tools_pb";
 import { callDaemon, type DaemonOutcome } from "@mintswarm/job-mcp/daemon";
+import { RestartMarker, type ProcessIdentity } from "./marker.js";
 
 /** The line the daemon writes on stderr once its socket is bound. */
 const READY_PREFIX = "mintswarm-runner: running in ";
@@ -19,6 +20,8 @@ export interface RunnerPaths {
   readonly runnerDir: string;
   /** The daemon's `run/tools.sock`. */
   readonly socket: string;
+  /** The restart record, `build/session-mcp/runner.json`, apart from the runner directory. */
+  readonly marker: string;
 }
 
 /** How long the lifecycle waits for each step. */
@@ -29,6 +32,10 @@ export interface RunnerTimeouts {
   readonly stopTimeoutMs: number;
   /** For each lifecycle `Status` call and `runner_status`. */
   readonly statusTimeoutMs: number;
+  /** How long a start again after the server's restart keeps trying; no attempt begins after it. */
+  readonly resumeTimeoutMs: number;
+  /** The wait between two attempts of a start again. */
+  readonly resumeRetryMs: number;
 }
 
 /** The daemon's status, as `runner_status`, `runner_start` and `runner_restart` answer it. */
@@ -82,6 +89,11 @@ async function within(promise: Promise<void>, ms: number): Promise<boolean> {
   }
 }
 
+/** A failure's message. */
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /** `ms` as seconds, such as `30 s`. */
 function seconds(ms: number): string {
   return `${String(ms / 1000)} s`;
@@ -94,9 +106,15 @@ function planeConnection(state: PlaneConnectionState): string {
 
 /**
  * The runner daemon a session MCP owns: at most one child, started from the checkout's built
- * binary and stopped with SIGTERM, then SIGKILL. `start`, `stop` and `restart` run one at a time;
- * `shutdown` bypasses them, refuses every pending and later one, and stops the child at once.
- * The server acts only on its own child: the runner records no pid.
+ * binary and stopped with SIGTERM, then SIGKILL. `start`, `stop`, `restart` and `resume` run one
+ * at a time; `shutdown` bypasses them, refuses every pending and later one, and stops the child
+ * at once. The server acts only on its own child: the runner itself still records no pid.
+ *
+ * The restart record names the process the server runs under, its parent, by pid and start time.
+ * A start or restart that leaves this server's child running writes it, and a stop deletes it;
+ * a shutdown leaves it, so a server restarted under the same parent, as on a plugin reload,
+ * finds it at `resume` and starts the session's daemon again. A new session has another parent
+ * and starts nothing.
  */
 export class RunnerProcess {
   private child: Child | undefined;
@@ -106,10 +124,14 @@ export class RunnerProcess {
   private readonly shutdownStarted: Promise<void>;
   private beginShutdown: () => void = () => undefined;
 
+  private readonly marker: RestartMarker;
+
   constructor(
     private readonly paths: RunnerPaths,
     private readonly timeouts: RunnerTimeouts,
+    private readonly identity?: ProcessIdentity,
   ) {
+    this.marker = new RestartMarker(paths.marker);
     this.shutdownStarted = new Promise((resolve) => {
       this.beginShutdown = resolve;
     });
@@ -122,12 +144,40 @@ export class RunnerProcess {
 
   /** Starts the daemon, or answers the status of this server's running one. */
   start(): Promise<DaemonOutcome<StatusAnswer>> {
-    return this.serialise("the runner did not start", () => this.startNow());
+    return this.serialise("the runner did not start", async () =>
+      this.recorded(await this.startNow()),
+    );
   }
 
-  /** Stops this server's daemon. */
+  /**
+   * Stops this server's daemon. When the restart record names this server's parent, it is
+   * deleted first, whatever the outcome; a record another session wrote is left alone.
+   */
   stop(): Promise<DaemonOutcome<"stopped">> {
-    return this.serialise("the runner did not stop", () => this.stopNow());
+    return this.serialise("the runner did not stop", () => {
+      this.forget();
+      return this.stopNow();
+    });
+  }
+
+  /**
+   * Starts the daemon again after this server's restart, when the restart record names its
+   * parent: answers nothing when it does not. It tries until a start succeeds, a shutdown begins,
+   * or the resume timeout has passed since it began, waiting between attempts while a daemon this
+   * server did not start still answers, as the old server's daemon does while it stops, and after
+   * any failed start, as on the lock that daemon still holds. No attempt begins after the timeout;
+   * the last failure is then one stderr line, and the record stays.
+   */
+  resume(): Promise<DaemonOutcome<StatusAnswer> | undefined> {
+    const what = "the session MCP did not start the runner again";
+    if (this.closing) {
+      return Promise.resolve(shuttingDown(what));
+    }
+    const run = this.chain.then(() =>
+      this.closing ? shuttingDown<StatusAnswer>(what) : this.resumeNow(what),
+    );
+    this.chain = run.catch(() => undefined);
+    return run;
   }
 
   /** Stops this server's daemon, if one runs, and starts the binary again. */
@@ -146,7 +196,7 @@ export class RunnerProcess {
       if (this.closing) {
         return shuttingDown("the runner did not restart");
       }
-      return this.startNow();
+      return this.recorded(await this.startNow());
     });
   }
 
@@ -197,6 +247,72 @@ export class RunnerProcess {
    */
   private isClosing(): boolean {
     return this.closing;
+  }
+
+  /** The loop of `resume`, run in turn with the other lifecycle calls. */
+  private async resumeNow(what: string): Promise<DaemonOutcome<StatusAnswer> | undefined> {
+    if (!this.marker.matches(this.identity)) {
+      return undefined;
+    }
+    const begun = Date.now();
+    let last: string;
+    for (;;) {
+      const probe = await this.callStatus();
+      if (this.isClosing()) {
+        return shuttingDown(what);
+      }
+      if (probe.ok && this.child === undefined) {
+        last = "the running daemon was not started by this session";
+      } else {
+        const started = this.recorded(await this.startNow());
+        if (started.ok || this.isClosing()) {
+          return started.ok ? started : shuttingDown(what);
+        }
+        last = started.line;
+      }
+      const pause = timer(this.timeouts.resumeRetryMs);
+      const event = await Promise.race([
+        pause.elapsed.then(() => "retry" as const),
+        this.shutdownStarted.then(() => "shutdown" as const),
+      ]);
+      pause.cancel();
+      if (event === "shutdown") {
+        return shuttingDown(what);
+      }
+      if (Date.now() - begun >= this.timeouts.resumeTimeoutMs) {
+        const line = `${what}: ${last}`;
+        process.stderr.write(`${line}\n`);
+        return { ok: false, line };
+      }
+    }
+  }
+
+  /** Writes the restart record after a start that left this server's child running. */
+  private recorded(outcome: DaemonOutcome<StatusAnswer>): DaemonOutcome<StatusAnswer> {
+    if (outcome.ok && outcome.value.started_by_this_session && this.identity !== undefined) {
+      try {
+        this.marker.write(this.identity);
+      } catch (error) {
+        process.stderr.write(
+          `the session MCP could not write its restart record ${this.paths.marker}: ${messageOf(error)}\n`,
+        );
+      }
+    }
+    return outcome;
+  }
+
+  /** Deletes the restart record when it names this server's parent; a failure is one stderr line. */
+  private forget(): void {
+    if (!this.marker.matches(this.identity)) {
+      return;
+    }
+    try {
+      this.marker.remove();
+    } catch (error) {
+      process.stderr.write(
+        `the session MCP could not delete its restart record ${this.paths.marker}: ${messageOf(error)}\n`,
+      );
+    }
   }
 
   /** Runs `step` after every lifecycle call before it, refusing it once shutting down. */

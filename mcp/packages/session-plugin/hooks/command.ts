@@ -1,5 +1,5 @@
 // The `/msw-events` command: its arguments, the check that a call came from the person, and the
-// status it shows. Claude Code does not let the model run a mod's command (its Skill tool refuses
+// status it shows; and the `/msw-reload` command, which reloads the plugins. Claude Code does not let the model run a mod's command (its Skill tool refuses
 // one), and a call whose origin names another source, such as another plugin, is refused too.
 import type { StatusResponseJson } from "./api";
 import type { Setting } from "./entry";
@@ -77,6 +77,54 @@ export function fromPerson(origin: unknown): boolean {
 export function refusal(origin: unknown): string {
   const kind = (origin as { kind?: unknown } | null)?.kind;
   return `/${COMMAND} changes this session's settings only when the person types it; a call from ${typeof kind === "string" ? kind : "elsewhere"} was refused and changed nothing.`;
+}
+
+/** The reload command's name, without the slash. */
+export const RELOAD = "msw-reload";
+
+/** What the command menu shows for the reload command. */
+export const RELOAD_DESCRIPTION =
+  "Reload the plugins, so the session MCP, the listener and this session's runner daemon come back on their newest builds.";
+
+/** The built-in command the reload command runs. */
+export const RELOAD_PLUGINS = "reload-plugins";
+
+/** What the reload command answers at once. */
+export const RELOADING = "mintswarm: reloading the plugins";
+
+/** The answer to a reload call that did not come from the person. */
+export function reloadRefusal(origin: unknown): string {
+  const kind = (origin as { kind?: unknown } | null)?.kind;
+  return `/${RELOAD} reloads the plugins only when the person types it; a call from ${typeof kind === "string" ? kind : "elsewhere"} was refused and reloaded nothing.`;
+}
+
+/** The report of a refused run of the built-in reload. */
+export function reloadFailed(message: string): string {
+  return `mintswarm: /${RELOAD_PLUGINS} was refused: ${message}; type /${RELOAD_PLUGINS} to reload by hand`;
+}
+
+/**
+ * Schedules one run of the built-in reload after the command's hook has returned, since a run
+ * inside the hook the person waits on is refused, and answers at once. A rejected run hands its
+ * message to `failed`; a run that succeeds unloads the module, so nothing more is said.
+ */
+export function reload(
+  run: (request: { command: string }) => Promise<unknown>,
+  after: (ms: number, callback: () => void) => unknown,
+  failed: (message: string) => void,
+): string {
+  after(0, () => {
+    let ran: Promise<unknown>;
+    try {
+      ran = run({ command: RELOAD_PLUGINS });
+    } catch (error) {
+      ran = Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+    ran.catch((error: unknown) => {
+      failed(error instanceof Error ? error.message : String(error));
+    });
+  });
+  return RELOADING;
 }
 
 /** A duration in plain words, for the cursor's age. */

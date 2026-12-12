@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { COMMAND as ATTENTION } from "../hooks/attention";
-import { COMMAND, fromPerson, parse, runnerText, statusText } from "../hooks/command";
+import {
+  COMMAND,
+  RELOAD,
+  RELOADING,
+  fromPerson,
+  parse,
+  runnerText,
+  statusText,
+} from "../hooks/command";
 import { emptyEntry, readEntry } from "../hooks/entry";
 import { DEFAULT_PLANE, chunkOf, planeUrl, register, submitAnswer } from "../hooks/session";
 import { FakeEngine, FakeHost, RUNNER_LINE, flush } from "./fake-mod";
@@ -34,9 +42,9 @@ describe("the command's arguments", () => {
 });
 
 describe("person-only", () => {
-  it("registers /msw-events and /msw-attention at the session's start", async () => {
+  it("registers /msw-events, /msw-attention and /msw-reload at the session's start", async () => {
     const { engine } = await started();
-    expect(engine.registered).toEqual([COMMAND, ATTENTION]);
+    expect(engine.registered).toEqual([COMMAND, ATTENTION, RELOAD]);
   });
 
   it("changes a setting on the person's own input", async () => {
@@ -64,7 +72,7 @@ describe("person-only", () => {
       expect(answer.text, kind).toContain("refused and changed nothing");
       expect(host.store.get(KEY), kind).toEqual(before);
       expect(host.children, kind).toEqual([]);
-      expect(engine.registered).toEqual([COMMAND, ATTENTION]);
+      expect(engine.registered).toEqual([COMMAND, ATTENTION, RELOAD]);
     }
   });
 
@@ -82,6 +90,57 @@ describe("person-only", () => {
     expect(entry()?.lastError).toContain(
       "could not be registered: a command named msw-events is already registered",
     );
+  });
+});
+
+describe("/msw-reload", () => {
+  it("answers at once and runs reload-plugins once, after its hook has returned", async () => {
+    const { hooks, engine, host } = await started();
+    const answer = await hooks.command({ args: "", origin: { kind: "human" } }, RELOAD);
+    expect(answer.text).toBe(RELOADING);
+    expect(engine.ran).toEqual([]);
+    await host.advance(0);
+    expect(engine.ran).toEqual([{ command: "reload-plugins" }]);
+    await host.advance(10_000);
+    expect(engine.ran).toHaveLength(1);
+  });
+
+  it("reports a refused reload in lastError, the log and one toast, naming the fallback", async () => {
+    const { hooks, engine, host, entry } = await started((made) => {
+      made.runAnswer = () => Promise.reject(new Error("the session is busy"));
+    });
+    await hooks.command({ args: "" }, RELOAD);
+    await host.advance(0);
+    await flush();
+    const error = entry()?.lastError ?? "";
+    expect(error).toContain("the session is busy");
+    expect(error).toContain("/reload-plugins");
+    expect(host.logs.filter((line) => line.includes("the session is busy"))).toHaveLength(1);
+    const toasts = host.toasts.filter((toast) => toast.includes("the session is busy"));
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0]).toContain("/reload-plugins");
+    expect(engine.ran).toHaveLength(1);
+  });
+
+  it("refuses a call that did not come from the person, and schedules nothing", async () => {
+    for (const kind of ["plugin", "model"]) {
+      const { hooks, engine, host } = await started();
+      const armed = host.armed().length;
+      const answer = await hooks.command({ args: "", origin: { kind } }, RELOAD);
+      expect(answer.text, kind).toContain("refused");
+      expect(answer.text, kind).not.toBe(RELOADING);
+      expect(host.armed(), kind).toHaveLength(armed);
+      await host.advance(10_000);
+      expect(engine.ran, kind).toEqual([]);
+    }
+  });
+
+  it("records a refused registration of /msw-reload in lastError", async () => {
+    const { entry, engine } = await started((made) => {
+      made.refusedCommand = RELOAD;
+    });
+    expect(engine.registered).toEqual([COMMAND, ATTENTION]);
+    expect(entry()?.lastError).toContain(`/${RELOAD} could not be registered`);
   });
 });
 

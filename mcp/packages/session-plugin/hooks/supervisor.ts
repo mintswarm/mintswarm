@@ -33,7 +33,13 @@ import {
   type Setting,
 } from "./entry";
 import { statusLine } from "./attention";
-import { TOAST_PREFIX, batchText } from "./render";
+import {
+  TOAST_PREFIX,
+  batchText,
+  runnerBackToast,
+  runnerWaitLine,
+  runnerWaitToast,
+} from "./render";
 
 /** The oldest Claude Code the module was checked against: `$.process.open` and command origins. */
 export const MIN_VERSION = "2.1.340";
@@ -43,6 +49,15 @@ export const BATCH_MS = 2_000;
 
 /** The longest a prompt line waits for a batch, however often more lines arrive. */
 export const BATCH_CAP_MS = 10_000;
+
+/**
+ * How long the listener may wait for the runner before the session is told. The listener reads
+ * the runner again after `min(30, 2^attempt × 1.25)` s at worst, so at about 0, 1.25, 3.75, 8.75,
+ * 18.75, 38.75, 68.75 and 98.75 s after its first failed reading. A normal reload, the old daemon
+ * stopping (15 s) and the new one starting (30 s), 45 s in all, is seen by the reading at 68.75 s
+ * at the latest; 90 s leaves margin over that reading, so a normal reload is never reported.
+ */
+export const RUNNER_GRACE_MS = 90_000;
 
 /** A line leaves `pending` once a submission holding it is refused this many times. */
 export const REFUSALS_MAX = 2;
@@ -207,6 +222,13 @@ export class Supervisor {
    */
   private shortfall: string | undefined;
   private failing = false;
+  /**
+   * The listener's wait for the runner, from its first `waiting` line to the next `facts` line:
+   * the runner's last message, the grace timer, and whether the wait was reported. It outlives
+   * the listener's own restarts, apart from `failing`, which covers reconnects and exits only.
+   */
+  private runnerWait:
+    { message: string; readonly timer: { cancel(): void }; reported: boolean } | undefined;
   private stopReported = false;
   private housekeepingWaits = false;
   /** The ids of lines that were in flight when the session last stopped. */
@@ -359,7 +381,7 @@ export class Supervisor {
     drawn.catch((error: unknown) => {
       this.record(`the attention pane could not be drawn again: ${messageOf(error)}`);
     });
-    this.showStatus(statusLine(this.items().length));
+    this.showStatus(statusLine(this.items().length, this.runnerWait?.reported === true));
   }
 
   /** Sets the plugin's status line, its only one; a refusal is recorded in `lastError`. */
@@ -615,6 +637,7 @@ export class Supervisor {
   /** Stops the listener outright: the child, the restart and the batch timer; reports start over. */
   private stopListener(): void {
     this.closeChild();
+    this.endRunnerWait(false);
     this.batch?.cancel();
     this.batch = undefined;
     this.batchSince = undefined;
@@ -634,6 +657,55 @@ export class Supervisor {
         void this.startListener();
       }
     });
+  }
+
+  /**
+   * The grace period of a wait for the runner is over: the wait is reported once, in `lastError`,
+   * the log, a toast, a pending prompt line with prompts on, and the status line.
+   */
+  private reportRunnerWait(): void {
+    const wait = this.runnerWait;
+    if (wait === undefined || wait.reported) {
+      return;
+    }
+    wait.reported = true;
+    this.record(
+      `no events are delivered: the listener has not reached the runner for ${String(RUNNER_GRACE_MS / 1000)} s (${wait.message})`,
+    );
+    this.toast(runnerWaitToast(wait.message));
+    if (this.entry.prompts === true) {
+      const now = this.host.now();
+      const pending = {
+        id: `runner-${String(now)}`,
+        text: runnerWaitLine(wait.message, RUNNER_GRACE_MS),
+      };
+      this.entry = { ...this.entry, pending: [...this.entry.pending, pending], touched_at: now };
+      this.line = { ...this.line, entry: this.entry };
+      this.persist();
+      this.scheduleBatch();
+    }
+    this.showStatus(statusLine(this.items().length, true));
+  }
+
+  /**
+   * Ends a wait for the runner: its timer is cancelled, and a reported wait gets its status line
+   * back; with `recovered`, as at a `facts` line, the recovery is also logged and toasted once.
+   */
+  private endRunnerWait(recovered: boolean): void {
+    const wait = this.runnerWait;
+    if (wait === undefined) {
+      return;
+    }
+    this.runnerWait = undefined;
+    wait.timer.cancel();
+    if (!wait.reported) {
+      return;
+    }
+    if (recovered) {
+      this.host.log("the listener reaches the runner again");
+      this.toast(runnerBackToast());
+    }
+    this.showStatus(statusLine(this.items().length));
   }
 
   /** Records the first failure since the last recovery: `lastError`, the log and a toast. */
@@ -733,6 +805,7 @@ export class Supervisor {
     if ("facts" in line) {
       this.facts = parseFacts(line.facts);
       this.status = "starting";
+      this.endRunnerWait(true);
       return;
     }
     if ("status" in line) {
@@ -766,7 +839,10 @@ export class Supervisor {
     }
   }
 
-  /** A `status` line: failures are reported once, recovery once, and `stopped` once. */
+  /**
+   * A `status` line: failures are reported once, recovery once, and `stopped` once; a `waiting`
+   * line is reported only once the wait outlasts its grace period.
+   */
   private onStatus(line: Extract<ListenerLine, { status: string }>): void {
     switch (line.status) {
       case "connected":
@@ -787,9 +863,17 @@ export class Supervisor {
           },
           at: this.host.now(),
         };
-        this.fail(
-          `no events are delivered: the listener cannot read the project facts from the runner (${line.message})`,
-        );
+        if (this.runnerWait === undefined) {
+          this.runnerWait = {
+            message: line.message,
+            timer: this.host.after(RUNNER_GRACE_MS, () => {
+              this.reportRunnerWait();
+            }),
+            reported: false,
+          };
+        } else {
+          this.runnerWait.message = line.message;
+        }
         return;
       case "reconnecting":
         this.status = "reconnecting";

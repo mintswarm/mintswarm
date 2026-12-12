@@ -254,7 +254,7 @@ describe("the pipeline from the watch stream to the session", () => {
       "--plane",
       "http://plane",
     ]);
-    await until(() => entry()?.lastError?.includes("project facts") === true);
+    await until(() => current.report().runner?.kind === "waiting");
     expect(current.report().status).toBe("waiting for project facts");
     expect(plane.requests).toEqual([]);
     await until(() => plane.requests.length === 1);
@@ -262,6 +262,8 @@ describe("the pipeline from the watch stream to the session", () => {
     expect(current.report().runner?.kind).toBe("state");
     expect(plane.requests[0]?.start).toEqual({ case: "startAt", value: StartAt.NOW });
     await until(() => current.report().status === "connected");
+    // A wait shorter than the grace period is never reported.
+    expect(entry()?.lastError).toBeUndefined();
     plane.comment(2);
     await until(() => current.report().entry.pending.length === 1);
     await host.advance(2000);

@@ -2,17 +2,23 @@
 import { constants } from "node:os";
 import { join } from "node:path";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { parentIdentity } from "./marker.js";
 import type { RunnerTimeouts } from "./runner.js";
 import { createRefusingServer, createServer } from "./server.js";
 
 /**
  * How long the daemon gets to write its ready line, to exit after SIGTERM (its own grace and its
- * runtime's shutdown timeout, 5 s each, with margin), and to answer a lifecycle `Status` call.
+ * runtime's shutdown timeout, 5 s each, with margin), and to answer a lifecycle `Status` call;
+ * and how long a start again after a restart keeps trying, once a second: 45 s covers the old
+ * server's daemon stopping (up to the 15 s stop timeout) and one 30 s start, so the worst case is
+ * 45 s plus one start timeout, 75 s.
  */
 const TIMEOUTS: RunnerTimeouts = {
   startTimeoutMs: 30_000,
   stopTimeoutMs: 15_000,
   statusTimeoutMs: 2_000,
+  resumeTimeoutMs: 45_000,
+  resumeRetryMs: 1_000,
 };
 
 /** The signals that stop the daemon and then the server. */
@@ -36,7 +42,9 @@ function runnerBinary(root: string, binDir: string | undefined): string | null {
 /**
  * Serves the session MCP on stdio from the working directory, the session's project directory.
  * When `MSW_BIN_DIR` is set but empty, every tool refuses and no daemon is started. Otherwise the
- * daemon this server starts is stopped when stdin closes, on a signal, and on any other exit.
+ * daemon this server starts is stopped when stdin closes, on a signal, and on any other exit; and
+ * once connected, the server starts it again when its restart record names this server's parent,
+ * the Claude Code process it ran under before its restart.
  */
 async function main(): Promise<void> {
   const root = process.cwd();
@@ -46,11 +54,19 @@ async function main(): Promise<void> {
     return;
   }
   const runnerDir = join(root, "build", "runner");
+  const identity = parentIdentity();
+  if (identity === undefined) {
+    process.stderr.write(
+      "the session MCP cannot read its parent process, so it will not start the runner again after a restart\n",
+    );
+  }
   const { mcp, runner } = createServer({
     root,
     binary,
     runnerDir,
     socket: join(runnerDir, "run", "tools.sock"),
+    marker: join(root, "build", "session-mcp", "runner.json"),
+    identity,
     ...TIMEOUTS,
   });
   let exiting = false;
@@ -76,6 +92,7 @@ async function main(): Promise<void> {
     runner.killNow();
   });
   await mcp.connect(new StdioServerTransport());
+  void runner.resume();
 }
 
 await main();

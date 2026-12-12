@@ -2,7 +2,8 @@
 // This file only adapts Claude Code's `$` to the supervisor's host and registers the hooks; every
 // `$` call is made plainly at its call site, as the mod loader requires. The module runs the
 // session listener and reads only its lines, serves its own two attention tools to the model and
-// draws the attention pane; it calls no MCP server.
+// draws the attention pane; its `/msw-reload` runs one built-in command, `reload-plugins`, through
+// `$.command.run`. It calls no MCP server.
 import {
   ADD_SPEC,
   ADD_TOOL,
@@ -39,11 +40,16 @@ import type {
 import {
   COMMAND,
   DESCRIPTION,
+  RELOAD,
+  RELOAD_DESCRIPTION,
   USAGE,
   changed,
   fromPerson,
   parse,
   refusal,
+  reload,
+  reloadFailed,
+  reloadRefusal,
   statusText,
 } from "./command";
 import { Supervisor } from "./supervisor";
@@ -252,10 +258,15 @@ async function start($: Engine, e: StartEvent): Promise<void> {
   } catch (error) {
     refused.push(`/${COMMAND} could not be registered: ${messageOf(error)}`);
   }
-  try {
-    await $.command.register({ name: ATTENTION, description: ATTENTION_DESCRIPTION });
-  } catch (error) {
-    refused.push(`/${ATTENTION} could not be registered: ${messageOf(error)}`);
+  for (const [name, description] of [
+    [ATTENTION, ATTENTION_DESCRIPTION],
+    [RELOAD, RELOAD_DESCRIPTION],
+  ] as const) {
+    try {
+      await $.command.register({ name, description });
+    } catch (error) {
+      refused.push(`/${name} could not be registered: ${messageOf(error)}`);
+    }
   }
   for (const [spec, full] of [
     [ADD_SPEC, ADD_TOOL],
@@ -351,6 +362,31 @@ async function openAttention($: Engine): Promise<string> {
 }
 
 /**
+ * `/msw-reload`: from the person's own input, answers at once and runs the built-in
+ * `reload-plugins` after the hook has returned; a refused run is noted and toasted.
+ */
+function reloadPlugins($: Engine, e: CommandEvent): string {
+  if (!fromPerson(e.origin)) {
+    return reloadRefusal(e.origin);
+  }
+  const current = supervisor;
+  current?.rebind(hostOf($));
+  return reload(
+    (request) => $.command.run(request),
+    (ms, callback) => $.clock.after(ms, callback),
+    (message) => {
+      const text = reloadFailed(message);
+      if (current === undefined) {
+        void orNothing(() => $.ui.log(text));
+      } else {
+        current.note(text);
+      }
+      void orNothing(() => $.ui.toast(text));
+    },
+  );
+}
+
+/**
  * The attention pane's drawing. It only reads the list: the supervisor keeps the host of the last
  * session, command or tool hook, since a drawing's `$` is bounded by its drawing, and a press on
  * `Dismiss` writes through that host.
@@ -393,6 +429,7 @@ export function register(on: On): void {
   });
   on("command.run", { command: COMMAND }, async ($, e) => ({ text: await run($, e) }));
   on("command.run", { command: ATTENTION }, async ($) => ({ text: await openAttention($) }));
+  on("command.run", { command: RELOAD }, ($, e) => Promise.resolve({ text: reloadPlugins($, e) }));
   on("tool.run", { tool: ADD_TOOL }, ($, e) => attend($, e, true));
   on("tool.run", { tool: REMOVE_TOOL }, ($, e) => attend($, e, false));
   on("ui.render", { component: "Pane", requestId: PANE }, ($, e) =>

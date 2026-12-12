@@ -7,6 +7,9 @@ import {
   gapLine,
   gapToast,
   promptLine,
+  runnerBackToast,
+  runnerWaitLine,
+  runnerWaitToast,
   toastText,
 } from "../hooks/render";
 import { decide } from "../hooks/rules";
@@ -197,5 +200,30 @@ describe("notes", () => {
     expect(text.indexOf("- line a")).toBeGreaterThan(text.indexOf("- line b"));
     expect(batchText([{ id: "a", text: "- line a" }], new Set())).not.toContain(RESUBMIT_NOTE);
     expect(text.startsWith("mintswarm:")).toBe(true);
+  });
+});
+
+describe("the runner's texts", () => {
+  it("render the waiting line on one line, with the duration it is given", () => {
+    const line = runnerWaitLine("the socket is missing\nat build/runner", 90_000);
+    expect(line).not.toContain("\n");
+    expect(line).toContain("for 90 s");
+    expect(line).toContain("the socket is missing at build/runner");
+    expect(line).toContain("runner_status");
+    expect(line).toContain("runner_start");
+    expect(runnerWaitLine("x", 180_000)).toContain("for 3 min");
+  });
+
+  it("cut a long message to 200 characters", () => {
+    const line = runnerWaitLine("a".repeat(500), 90_000);
+    expect(line).toContain(`(${"a".repeat(200)})`);
+    expect(line).not.toContain("a".repeat(201));
+  });
+
+  it("render the toasts with the prefix", () => {
+    const toast = runnerWaitToast("down\nhard");
+    expect(toast.startsWith("mintswarm: ")).toBe(true);
+    expect(toast).toContain("down hard");
+    expect(runnerBackToast().startsWith("mintswarm: ")).toBe(true);
   });
 });

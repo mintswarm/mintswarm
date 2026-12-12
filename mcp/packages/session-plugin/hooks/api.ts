@@ -230,6 +230,8 @@ export interface Engine {
       description: string;
       argumentHint?: string;
     }): Promise<unknown>;
+    /** Runs a slash command as if the person typed it, built-in ones included. */
+    run(request: { command: string; args?: string }): Promise<{ readonly text?: string }>;
   };
   readonly tool: { register(spec: ToolSpec): Promise<{ readonly tool: string }> };
   readonly prompt: { submit(request: { text: string }): Promise<unknown> };

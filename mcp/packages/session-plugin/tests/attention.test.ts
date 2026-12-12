@@ -12,6 +12,7 @@ import {
   REMOVE_TOOL,
   UNREAD,
   oneLine,
+  statusLine,
 } from "../hooks/attention";
 import type { On } from "../hooks/api";
 import { emptyEntry, markItem, readEntry, unmarkItem } from "../hooks/entry";
@@ -451,5 +452,16 @@ describe("the pane", () => {
       });
     });
     expect(stored.engine.opened).toEqual([PANE]);
+  });
+});
+
+describe("the status line", () => {
+  it("shows the count, or nothing, and says first when the listener waits for the runner", () => {
+    expect(statusLine(0)).toBeUndefined();
+    expect(statusLine(2)).toBe("mintswarm: 2 waiting on you, /msw-attention");
+    expect(statusLine(0, true)).toBe("mintswarm: waiting for the runner");
+    expect(statusLine(2, true)).toBe(
+      "mintswarm: waiting for the runner; 2 waiting on you, /msw-attention",
+    );
   });
 });

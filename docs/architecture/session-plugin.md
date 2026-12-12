@@ -13,7 +13,7 @@ The plugin is `mcp/packages/session-plugin/`, installed from the root marketplac
 - [`hooks/entry.ts`](../../mcp/packages/session-plugin/hooks/entry.ts): the store entry and what one listener line does to it, as pure functions.
 - [`hooks/rules.ts`](../../mcp/packages/session-plugin/hooks/rules.ts): the rule table and the opt-in table.
 - [`hooks/render.ts`](../../mcp/packages/session-plugin/hooks/render.ts): toasts, prompt lines and batches.
-- [`hooks/command.ts`](../../mcp/packages/session-plugin/hooks/command.ts): `/msw-events`.
+- [`hooks/command.ts`](../../mcp/packages/session-plugin/hooks/command.ts): `/msw-events` and `/msw-reload`.
 - [`hooks/attention.ts`](../../mcp/packages/session-plugin/hooks/attention.ts): the attention list's two tools, their answers, `/msw-attention` and the pane's drawing.
 - [`hooks/api.ts`](../../mcp/packages/session-plugin/hooks/api.ts): the types the module shares, and the part of Claude Code's mod API it uses, declared by hand.
 - [`listener/`](../../mcp/packages/session-plugin/listener/): the session listener. [`build.mjs`](../../mcp/packages/session-plugin/build.mjs) bundles it to `build/mcp/session-plugin/listener.mjs`.
@@ -26,7 +26,7 @@ The plugin is `mcp/packages/session-plugin/`, installed from the root marketplac
 - **The listener talks to the outside.** It reads the runner daemon's [job tools service](job-tools.md) for the project's facts and the runner's state, and the plane's watch stream for events.
 - **The session MCP serves the model only.** Its `project_facts` and `runner_status` tools are for the agent.
 - **The module serves its own tools.** It registers `attention_add` and `attention_remove` for the model with `$.tool.register` and answers their calls itself, and it draws one pane, `msw-attention`.
-- **No plugin or MCP code calls an MCP.** The module makes no MCP call and no network call of its own.
+- **No plugin or MCP code calls an MCP.** The module makes no MCP call and no network call of its own. `/msw-reload` runs one built-in command, `reload-plugins`, through `$.command.run`, and calls no MCP.
 - **`/msw-events` is deterministic command code.** It reads and changes the session's settings and shows its state.
 
 ## The session listener
@@ -66,10 +66,10 @@ Every message is in protobuf's JSON form.
 
 The module registers these hooks:
 
-- **`session.start`** checks the Claude Code version, loads the session's entry, applies `MSW_SESSION_EVENTS`, runs housekeeping, submits the pending lines, registers `/msw-events`, `/msw-attention` and the two attention tools, opens the listener when a setting is on, and opens the attention pane when the stored list is not empty. The work runs after the hook returns, under `$.session.waitUntil`.
+- **`session.start`** checks the Claude Code version, loads the session's entry, applies `MSW_SESSION_EVENTS`, runs housekeeping, submits the pending lines, registers `/msw-events`, `/msw-attention`, `/msw-reload` and the two attention tools, opens the listener when a setting is on, and opens the attention pane when the stored list is not empty. The work runs after the hook returns, under `$.session.waitUntil`.
 - **`classic.SessionStart`** follows a new session key after `/clear` or `/branch`.
 - **`session.end`** and **`classic.SessionEnd`** close the listener's stdin, except on the reason `clear`, after which the session goes on.
-- **`command.run`** for `/msw-events`, and for `/msw-attention`.
+- **`command.run`** for `/msw-events`, for `/msw-attention`, and for `/msw-reload`.
 - **`tool.run`** for `mcp__mintswarm-session__attention_add` and for `mcp__mintswarm-session__attention_remove`.
 - **`ui.render`** for the `msw-attention` pane.
 
@@ -111,6 +111,8 @@ Each listener line gives one new entry, written in one store write, in order beh
 - while a thrown submission holds prompt delivery, a line saying it is suspended until the next session start, with the submission's message, kept in memory only;
 - the runner's state from the listener's last `runner` line, as its version and its plane connection, and after a later `waiting` line that state with `no project facts:` and the line's message, each with the latest line's age, or `no runner line yet`.
 
+**`/msw-reload`** reloads the plugins in one step, so the session MCP and the listener come back on their newest builds and the session MCP's restart record brings back the runner daemon this session had started, on the newest binary (see [job-tools.md](job-tools.md#the-session-mcp)). A call whose origin is not the person's input is refused, as for `/msw-events`, and schedules nothing. Otherwise it answers at once `mintswarm: reloading the plugins`, and runs `reload-plugins` from a `$.clock.after` callback after the hook has returned, since a run made inside the hook the person waits on is refused. A refused run is recorded in `lastError`, logged and toasted, naming `/reload-plugins` as the fallback the person can type. A reload that succeeds unloads the module, so nothing more is said. The bundles come from the plugin's root when it holds them and otherwise from the checkout's `build/mcp/`, so in a checkout a reload picks up a local rebuild; the module's own hooks are read from the plugin's root, so a changed module reaches the session after the marketplace copy updates.
+
 ## Attention list
 
 The session attention list holds the items the session has marked for the maintainer's approval or attention. The [session procedure](../../.mintswarm/dogfood/github/README.md#session-procedure) says when the session marks and unmarks an item.
@@ -121,7 +123,7 @@ The session attention list holds the items the session has marked for the mainta
 - **Refusals.** A change waits for the `session.start` work. When the stored entry was never read, the start runs again first, as for a setting change; if the entry still cannot be read, the tool answers `{ deny }` with the refusal, which is kept in `lastError`, and nothing changes. Before the module has started in the session, both tools deny with `mintswarm: the session module has not started in this session.`, and the pane and `/msw-attention` say so.
 - **Registration.** A refused tool registration, or one the host lists under a name other than `mcp__mintswarm-session__<name>`, is recorded in `lastError`.
 - **The pane.** The module opens the pane when an item is added and at `session.start` when the stored list is not empty; those opens are placed from 144 columns. `/msw-attention` opens it at any width, and answers whether the pane is open, not placed yet (with the reason), or could not be opened (with the failure's message). The pane draws one row per item, newest last, with its reason, its URL in a text of its own that wraps rather than being cut, and a `Dismiss` button, or one line saying nothing waits. Until the stored entry has been read, whether the read is still pending or failed, it draws one line saying the attention list is not read yet. Every change draws it again with `$.ui.invalidate("ui.render")`, and so do the end of the `session.start` work and a retried start that reads the entry, so a pane drawn before the stored list was read shows it. A failed automatic open, after an add or at `session.start`, and a refused redraw are recorded in `lastError`; an add whose open failed says so in its result, and the item stays added.
-- **The status line.** While items wait, the module pins one line under the prompt with `$.ui.status`, `mintswarm: <count> waiting on you, /msw-attention`, which is the plugin's only status line. It is set whenever the list changes and once the start has read the entry, and cleared with `undefined` when the list is empty or the session ends other than by `/clear`. A status the host refuses is recorded in `lastError`.
+- **The status line.** While items wait, the module pins one line under the prompt with `$.ui.status`, `mintswarm: <count> waiting on you, /msw-attention`, which is the plugin's only status line. While a wait for the runner is reported (see [Failure handling](#failure-handling)), the line is `mintswarm: waiting for the runner`, or `mintswarm: waiting for the runner; <count> waiting on you, /msw-attention` while items wait, and it goes back to the count, or clears, at the next `facts` line. It is set whenever the list changes and once the start has read the entry, and cleared with `undefined` when the list is empty or the session ends other than by `/clear`. A status the host refuses is recorded in `lastError`.
 - **Trust.** `why` is the model's own text, shown to the person only, made one line (white space and the C0 and C1 control characters become one space) and never sent back to the model.
 
 ## Rules
@@ -164,7 +166,8 @@ The work branch comes from the facts, never from a constant; `dependency-change`
 
 ## Failure handling
 
-- **Reporting once.** The first failure since the last recovery, a `waiting` line, a `reconnecting` line or a listener exit, is recorded in `lastError`, logged, and toasted when toasts are on. Further failures are not reported again until the next `connected`, which is toasted once as a recovery.
+- **Reporting once.** The first failure since the last recovery, a `reconnecting` line or a listener exit, is recorded in `lastError`, logged, and toasted when toasts are on. Further failures are not reported again until the next `connected`, which is toasted once as a recovery.
+- **The runner out of reach.** The first `waiting` line arms a 90 s grace period, which outlives the listener's own restarts; a shorter wait reports nothing. The listener reads the runner again after `min(30, 2^attempt × 1.25)` s at worst, so at about 0, 1.25, 3.75, 8.75, 18.75, 38.75, 68.75 and 98.75 s after its first failed reading, and a normal reload, 15 s for the old daemon to stop and 30 s for the new one to start, is seen by the reading at 68.75 s; 90 s leaves margin over it. Once the grace is over, the wait is reported once per outage: in `lastError` and the log, with a toast when toasts are on, with one pending prompt line naming `runner_status` and `runner_start` when prompts are on, and on the status line. The next `facts` line ends the wait: a reported one is logged and toasted once as a recovery, and the status line goes back to the attention count, or clears. Turning the listener off ends a wait too.
 - **Restarts.** A listener that exits with a failure is restarted from the stored cursor after the same backoff as the listener's own, reset at `CAUGHT_UP`. A clean exit, code 0, which comes only when its stdin closes or its parent is gone, as when Claude Code closes it at the session's end, is an end: it is not reported and not restarted.
 - **An unread entry.** When the stored entry cannot be read at `session.start`, the failure is logged and kept in `lastError` in memory for `/msw-events`, and nothing is written over the stored entry. A setting change made while the start is still running waits for it. A later setting change first runs the start again, and changes that come together share that one run; if the entry still cannot be read, the change is refused with a message, kept in `lastError` in memory, and no listener is opened, since its cursor and pending lines could not be stored.
 - **Stopping.** A `stopped` line is reported once, and the listener is not restarted until a setting changes or the session reloads.
