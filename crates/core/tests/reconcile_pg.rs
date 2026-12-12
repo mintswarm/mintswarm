@@ -1523,19 +1523,54 @@ async fn a_stub_and_a_foreign_number_make_no_field_read_and_hold_no_tracker_fiel
 }
 
 #[tokio::test]
-async fn a_field_finding_stores_null_and_the_run_succeeds() {
+async fn stored_field_values_survive_a_field_finding_on_a_later_read() {
     let fx = Fixture::new().await;
     field_mode(&fx);
     fx.tracker.add_issue(trusted(1));
+    fx.tracker
+        .put_field(&IssueNumber(1), state_field(), "planning");
+    fx.tracker
+        .put_field(&IssueNumber(1), short_title_field(), "Reads");
+    fx.run(1).await.unwrap();
+    let first = fx.row(&key(1)).await.unwrap();
+
+    // A refusal of the field read classifies as `field_missing`, as a deleted field does.
+    fx.tracker.fail_fields(
+        &IssueNumber(1),
+        FieldError::Field(FieldFinding::FieldMissing),
+    );
+    let mut retitled = trusted(1);
+    retitled.title = "Retitled".to_owned();
+    fx.tracker.add_issue(retitled);
+    fx.run(1).await.unwrap();
+
+    let after = fx.row(&key(1)).await.unwrap();
+    let tracker = after.item.row.tracker.as_ref().unwrap();
+    assert_eq!(tracker.title, "Retitled", "the run still writes the row");
+    assert_eq!(tracker.msw_state.as_deref(), Some("planning"));
+    assert_eq!(tracker.short_title.as_deref(), Some("Reads"));
+    assert_eq!(after.msw_state_since, first.msw_state_since);
+    assert_eq!(fx.tracker.named_field_reads(), 2);
+}
+
+#[tokio::test]
+async fn a_first_read_that_hits_a_field_finding_stores_null() {
+    let fx = Fixture::new().await;
+    field_mode(&fx);
+    fx.tracker.add_issue(trusted(1));
+    fx.tracker
+        .put_field(&IssueNumber(1), state_field(), "planning");
     fx.tracker.fail_fields(
         &IssueNumber(1),
         FieldError::Field(FieldFinding::FieldMissing),
     );
     fx.run(1).await.unwrap();
-    let tracker = fx.row(&key(1)).await.unwrap().item.row.tracker.unwrap();
+    let stored = fx.row(&key(1)).await.unwrap();
+    let tracker = stored.item.row.tracker.unwrap();
     assert_eq!(tracker.msw_state, None);
     assert_eq!(tracker.short_title, None);
     assert_eq!(tracker.title, "Issue 1");
+    assert_eq!(stored.msw_state_since, Some(stored.reconciled_at));
 }
 
 #[tokio::test]
