@@ -61,13 +61,14 @@ use mintswarm_github::{
     CommentClient, CommentError, FieldClient, FieldPass, GitHubFieldCatalogue, GitHubReads,
     GitHubRepoReads, IssueList, IssueQuery, IssueWrites, MergeClient, MergeError, NOTE_MARKER,
     Permissions, PullWriteError, PullWrites, ReadError, ReviewEvent, ReviewWrites, STEER_MARKER,
-    StatusClient, StatusError, Token, TokenClient, TokenError, WriteError, releasable,
+    StatusClient, StatusError, Token, TokenClient, TokenError, WriteError, is_commit_id,
+    is_readable_path, releasable,
 };
 use mintswarm_rules::render::decision::{Marker, answer_of};
 
-use crate::pins::github::token_read_error;
 use crate::state_sync::sweep::Listing;
 use crate::tracker::{ReadFailure, ReadFailureKind};
+use crate::watch::token_read_error;
 
 /// The operator's step for a field whose id cannot be resolved, as the deferral log names it.
 const FIELD_IDS_STEP: &str = "set the field on one issue by hand so its values show the field's \
@@ -773,7 +774,8 @@ impl<T: InstallationTokens> GitHubTracker<T> {
 }
 
 /// The repository reads, each with a token minted for the call with
-/// [`GitHubRepoReads::permissions`].
+/// [`GitHubRepoReads::permissions`]. An invalid branch name, a revision that is not a full commit
+/// id and a path the host cannot name are refused before a token is minted.
 impl<T: InstallationTokens> RepoReads for GitHubTracker<T> {
     /// An invalid branch name is refused as [`RepoReadError::InvalidBranch`] before a token is
     /// minted.
@@ -799,6 +801,12 @@ impl<T: InstallationTokens> RepoReads for GitHubTracker<T> {
         rev: &RevId,
         path: &RepoPath,
     ) -> Result<Option<Vec<u8>>, RepoReadError> {
+        if !is_commit_id(&rev.0) {
+            return Err(RepoReadError::InvalidRev);
+        }
+        if !is_readable_path(path) {
+            return Err(RepoReadError::InvalidPath);
+        }
         let token = self.repo_token().await?;
         self.clients
             .reads

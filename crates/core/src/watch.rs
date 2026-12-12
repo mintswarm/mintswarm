@@ -72,7 +72,7 @@ pub use trust::{
     AdmissionLookup, AdmissionSettings, BEE_CONFIG_VAR, GitHubTrustSource, KEEPER_CONFIG_VAR,
     KeeperConfigError, LoadTrustError, PERMANENT_RETRY, ProjectAdmission, TRANSIENT_RETRY_MIN,
     TrustError, TrustReport, TrustSource, bee_configs, bee_paths, keeper_config, load_admission,
-    load_error, token_error, trust_loop,
+    load_error, token_error, token_read_error, trust_loop,
 };
 
 /// A watch request or value that breaks the shared rules.

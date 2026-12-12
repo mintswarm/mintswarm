@@ -479,6 +479,22 @@ async fn a_repository_read_classes_its_token_error() {
         .await
         .unwrap_err();
     assert_eq!(error, RepoReadError::InvalidBranch);
+    let path = RepoPath(b"CODEOWNERS".to_vec());
+    let error = transient
+        .read_file(&RevId("master".into()), &path)
+        .await
+        .unwrap_err();
+    assert_eq!(error, RepoReadError::InvalidRev);
+    let error = transient
+        .read_file(&RevId("f".repeat(40)), &RepoPath(b"a/../b".to_vec()))
+        .await
+        .unwrap_err();
+    assert_eq!(error, RepoReadError::InvalidPath);
+    let error = transient
+        .read_file(&RevId("f".repeat(40)), &path)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, RepoReadError::Transport(_)), "{error:?}");
     assert!(responder.requests().is_empty());
 }
 
