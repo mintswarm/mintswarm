@@ -31,7 +31,7 @@ One evaluation reads the issue, its blockers and its value afresh, skips an issu
 3. `done` (reopened): `blocked` with open blockers, else `queued`.
 4. `queued` with open blockers: `blocked`.
 5. `blocked` with no open blockers: `queued`.
-6. Any other value, with a blocker change as its cause: unchanged, and the blocker note on the issue is updated.
+6. An active value, with a blocker change as its cause: unchanged, and the blocker note on the issue is updated.
 7. Anything else: unchanged.
 
 `blocked` means waiting on open blocked-by dependencies only: a decomposed parent is never blocked by its sub-issues, and stays `implementing` while they are worked on. Every value other than `none`, `queued`, `blocked` and `done` is active and never overwritten.
