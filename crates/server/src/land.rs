@@ -4,9 +4,11 @@
 //!
 //! Before anything is minted it checks the arguments, reads the work branch of `--repo` from the
 //! project setup file `--setup`, checks the keeper's App config (`MSW_KEEPER_CONFIG`, refused as
-//! the other keeper subcommands refuse it) and that a bee config loads, and reads
-//! `tracker.actions.merge.apps` from `.mintswarm/config.yaml` at `--base` in the git repository
-//! of the working directory: the keeper's slug must be among them.
+//! the other keeper subcommands refuse it) and that a bee config loads, and reads the
+//! `tracker.actions.merge` row from `.mintswarm/config.yaml` at `--base` in the git repository
+//! of the working directory: the keeper's slug must be among its `apps`. The land operation's
+//! check guard skips the suites of those Apps and their runs outside the row's
+//! `required_checks`.
 //!
 //! On success it prints, for a merge, `merged #PR at SHA` and the lines `merge_commit_sha:`,
 //! `merged_by:`, `merged_at:` and `closes:` (`#ISSUE` when a body line, trimmed, is exactly
@@ -26,7 +28,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
-use mintswarm_config::{Action, load_project_setup, load_repo_config};
+use mintswarm_config::{Action, ActionTrust, load_project_setup, load_repo_config};
 use mintswarm_core::keeper::land::{
     self, KeeperTrackerError, LandError, Mode, Outcome, Report, Request as LandRequest,
     TrackerToken, closes, keeper_tracker,
@@ -56,7 +58,8 @@ pub struct Request {
     pub repo: String,
     /// The project setup file the work branch is read from.
     pub setup: PathBuf,
-    /// The revision whose `.mintswarm/config.yaml` gives merge.apps, such as `origin/master`.
+    /// The revision whose `.mintswarm/config.yaml` gives the merge row, its `apps` and
+    /// `required_checks`, such as `origin/master`.
     pub base: String,
     /// The head the maintainer approved, 40 lowercase hex characters.
     pub sha: String,
@@ -294,11 +297,11 @@ async fn act(
     }
     let work_branch = work_branch(request)?;
     let keeper = keeper_tracker(owner, name, source, lookup, key_env)?;
-    let apps = merge_apps(request)?;
-    if !apps.contains(&keeper.slug) {
+    let merge_row = merge_row(request)?;
+    if !merge_row.apps.contains(&keeper.slug) {
         return Err(CommandError::NotMergeApp {
             slug: keeper.slug,
-            apps,
+            apps: merge_row.apps,
             base: request.base.clone(),
         });
     }
@@ -319,6 +322,7 @@ async fn act(
         mode,
         keeper: &keeper.keeper,
         bee: &keeper.bee,
+        merge: &merge_row,
         dry_run: request.dry_run,
         retry_delay: Duration::from_secs_f64(request.retry_delay),
     };
@@ -359,9 +363,9 @@ fn work_branch(request: &Request) -> Result<BranchName, CommandError> {
         })
 }
 
-/// `tracker.actions.merge.apps` of `.mintswarm/config.yaml` at `--base`, read with `git show`
+/// The `tracker.actions.merge` row of `.mintswarm/config.yaml` at `--base`, read with `git show`
 /// in the working directory.
-fn merge_apps(request: &Request) -> Result<Vec<String>, CommandError> {
+fn merge_row(request: &Request) -> Result<ActionTrust, CommandError> {
     let unreadable = || CommandError::ConfigAt {
         base: request.base.clone(),
         dir: request.work_dir.clone(),
@@ -381,5 +385,5 @@ fn merge_apps(request: &Request) -> Result<Vec<String>, CommandError> {
         base: request.base.clone(),
         source,
     })?;
-    Ok(config.actions().get(Action::Merge).apps.clone())
+    Ok(config.actions().get(Action::Merge).clone())
 }

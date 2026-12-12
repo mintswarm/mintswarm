@@ -46,6 +46,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use mintswarm_config::{ActionTrust, People};
 use mintswarm_core::keeper::checks::Reason;
 use mintswarm_core::keeper::land::{
     HeldToken, LandError, Mode, Outcome, Report, Request, closes, land,
@@ -63,6 +64,10 @@ use mintswarm_github::Token;
 
 const REPO: &str = "mintswarm/mintswarm";
 const KEEPER: &str = "mintswarm-dev-keeper[bot]";
+/// The keeper's App slug, the one App of the `merge` row.
+const KEEPER_APP: &str = "mintswarm-dev-keeper";
+/// The keeper check the `merge` row requires.
+const CLA: &str = "mintswarm/cla";
 const BEE: &str = "mintswarm-dev-bee[bot]";
 const MERGE_TOKEN: &str = "ghs_MergeT0kenForTheKeeper";
 const PR: u64 = 90;
@@ -207,7 +212,18 @@ struct Spec {
     changes: Vec<FakeChange>,
     merges: Vec<FakeMerge>,
     keeper: String,
+    /// The `merge` row of `tracker.actions`.
+    merge: ActionTrust,
     dry_run: bool,
+}
+
+/// The `merge` row the base config gives: the keeper's App, requiring `mintswarm/cla`.
+fn merge_row() -> ActionTrust {
+    ActionTrust {
+        people: People::None,
+        apps: vec![KEEPER_APP.to_owned()],
+        required_checks: vec![CLA.to_owned()],
+    }
 }
 
 /// A factory pull request that passes every guard, approved at its head by the keeper's steer.
@@ -270,6 +286,7 @@ fn passing() -> Spec {
         changes: Vec::new(),
         merges: Vec::new(),
         keeper: KEEPER.to_owned(),
+        merge: merge_row(),
         dry_run: false,
     }
 }
@@ -460,6 +477,7 @@ async fn run_spec(spec: &Spec) -> (Result<Report, LandError<FakeTrackerError>>, 
         mode,
         keeper: &keeper,
         bee: &bee,
+        merge: &spec.merge,
         dry_run: spec.dry_run,
         retry_delay: Duration::ZERO,
     };
@@ -2051,6 +2069,7 @@ async fn a_refused_thread_write_fails_the_landing_and_writes_nothing_after_it() 
         },
         keeper: &keeper,
         bee: &bee,
+        merge: &spec.merge,
         dry_run: false,
         retry_delay: Duration::ZERO,
     };
@@ -2140,4 +2159,39 @@ async fn a_closed_pr_or_a_moved_head_gets_no_thread_write() {
             .iter()
             .any(|refusal| refusal.reason == Reason::HeadNotApproved)
     );
+}
+
+#[tokio::test]
+async fn land_skips_unrequired_keeper_runs_and_flags_required_ones() {
+    let keeper_run = |id: u64, name: &str, conclusion: &str| CheckRun {
+        id,
+        name: name.to_owned(),
+        status: "completed".to_owned(),
+        conclusion: Some(conclusion.to_owned()),
+        app: Some(KEEPER_APP.to_owned()),
+        suite: Some(20),
+    };
+    let with_keeper_runs = |runs: Vec<CheckRun>| {
+        let mut spec = passing();
+        let mut keeper_suite = suite(20, KEEPER_APP, u64::try_from(runs.len()).unwrap());
+        keeper_suite.conclusion = Some("failure".to_owned());
+        spec.runs.extend(runs);
+        spec.suites.push(keeper_suite);
+        spec
+    };
+    check_case(
+        "a keeper run at failure outside required_checks lands",
+        &with_keeper_runs(vec![keeper_run(20, "mintswarm/review", "failure")]),
+        Expect::Merged,
+    )
+    .await;
+    check_case(
+        "a required keeper run at action_required refuses",
+        &with_keeper_runs(vec![
+            keeper_run(20, "mintswarm/review", "failure"),
+            keeper_run(21, CLA, "action_required"),
+        ]),
+        Expect::Refused(&[Reason::RunNotSucceeded]),
+    )
+    .await;
 }
