@@ -59,7 +59,8 @@ It checks, with no network and no credential:
   fail on a job without `inputs/artefacts/analysis.result.json`, publishing, posting and
   recording nothing;
 - `.claude/settings.json`: its top-level keys are only `permissions`, holding only the allow list,
-  and `extraKnownMarketplaces`, with no `enabledPlugins`; and its allow list;
+  `extraKnownMarketplaces`, and `enabledPlugins`, which enables only the session plugin; and its
+  allow list;
 - a scan of every tracked file under `.claude/` but this one for home and scratch paths, personal
   tokens, digit runs, GitHub node ids and CODEOWNERS logins.
 
@@ -2470,10 +2471,15 @@ def test_settings():
     settings = json.loads((ROOT / ".claude" / "settings.json").read_text())
     allow = settings.get("permissions", {}).get("allow", [])
     check(
-        "settings.json holds only permissions.allow and extraKnownMarketplaces",
-        sorted(settings) == ["extraKnownMarketplaces", "permissions"] and list(settings["permissions"]) == ["allow"],
+        "settings.json holds only permissions.allow, extraKnownMarketplaces and enabledPlugins",
+        sorted(settings) == ["enabledPlugins", "extraKnownMarketplaces", "permissions"]
+        and list(settings["permissions"]) == ["allow"],
     )
-    check("settings.json enables no plugin", "enabledPlugins" not in settings)
+    check(
+        "settings.json enables only the session plugin",
+        settings.get("enabledPlugins") == {"mintswarm-session@mintswarm": True},
+        str(settings.get("enabledPlugins")),
+    )
     rules = {f"Skill({s})" for s in MERGING + NON_MERGING} | {f"Skill({s} *)" for s in MERGING + NON_MERGING}
     check("settings.json allows every skill", rules <= set(allow), str(sorted(rules - set(allow))))
     bash_ok = {f"Bash(bash .claude/skills/{s}/{e} *)" for s in NON_MERGING for e in entry_scripts(s)}
