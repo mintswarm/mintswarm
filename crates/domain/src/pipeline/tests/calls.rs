@@ -1,12 +1,13 @@
-//! Call sites, chains, control expressions, `rounds` and timeouts, the malformed forms at each
-//! action-level discriminated position, and the schemas.
+//! Call sites, chains, control expressions, `rounds`, timeouts and check keys, the malformed
+//! forms at each action-level discriminated position, and the schemas.
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::pipeline::{
-    Action, CallSite, Chain, ChainEntry, CustomKind, Duration, DurationUnit, InputBinding,
-    InputDecl, Name, Outcome, OutputDecl, ParamArg, Reset, RoundsEntry, StatusKey, TimeoutStep,
+    Action, CallSite, Chain, ChainEntry, CheckConclusion, CheckName, CheckSpec, CustomKind,
+    Duration, DurationUnit, FileRef, InputBinding, InputDecl, Name, Outcome, OutputDecl, ParamArg,
+    Reset, RoundsEntry, StatusKey, TimeoutStep,
 };
 
 fn read<T: DeserializeOwned>(value: Value) -> T {
@@ -113,6 +114,102 @@ fn call_site_keys_deserialise() {
     ));
 }
 
+fn review_check() -> Value {
+    json!({
+        "name": "mintswarm/review",
+        "title": "@mintswarm/pipeline/templates/checks/review-title.md",
+        "summary": "@mintswarm/pipeline/templates/checks/review-summary.md",
+        "conclusions": { "no_findings": "success", "change_request": "failure", "default": "neutral" },
+        "from": "write_code",
+        "annotations": "findings",
+    })
+}
+
+#[test]
+fn check_key_deserialises() {
+    let site: CallSite =
+        read(json!({ "call": "review", "as": "review_code", "check": review_check() }));
+    let check = site.check.expect("the site has a check");
+    assert_eq!(check.name, CheckName::parse("mintswarm/review").unwrap());
+    assert_eq!(check.name.as_str(), "mintswarm/review");
+    assert_eq!(
+        check.title,
+        FileRef::parse("@mintswarm/pipeline/templates/checks/review-title.md").unwrap()
+    );
+    assert_eq!(
+        check.summary,
+        Some(FileRef::parse("@mintswarm/pipeline/templates/checks/review-summary.md").unwrap())
+    );
+    assert_eq!(check.conclusions.len(), 3);
+    assert_eq!(
+        check.conclusions[&name("no_findings")],
+        CheckConclusion::Success
+    );
+    assert_eq!(
+        check.conclusions[&name("change_request")],
+        CheckConclusion::Failure
+    );
+    assert_eq!(
+        check.conclusions[&name("default")],
+        CheckConclusion::Neutral
+    );
+    assert_eq!(check.from, Some(name("write_code")));
+    assert_eq!(check.annotations, Some(name("findings")));
+
+    let minimal: CheckSpec = read(json!({
+        "name": "mintswarm/landing",
+        "title": "checks/landing-title.md",
+        "conclusions": { "hit": "failure", "above_threshold": "success", "low": "action_required", "default": "in_progress" },
+    }));
+    assert_eq!(minimal.summary, None);
+    assert_eq!(minimal.from, None);
+    assert_eq!(minimal.annotations, None);
+    assert_eq!(
+        minimal.conclusions[&name("low")],
+        CheckConclusion::ActionRequired
+    );
+    assert_eq!(
+        minimal.conclusions[&name("default")],
+        CheckConclusion::InProgress
+    );
+    let written = serde_json::to_value(&minimal).unwrap();
+    for key in ["summary", "from", "annotations"] {
+        assert!(written.get(key).is_none(), "{key} was written: {written}");
+    }
+
+    let bare: CallSite = read(json!({ "call": "run_gates" }));
+    assert_eq!(bare.check, None);
+    let written = serde_json::to_value(&bare).unwrap();
+    assert!(
+        written.get("check").is_none(),
+        "check was written: {written}"
+    );
+}
+
+#[test]
+fn check_names_and_conclusions_refused() {
+    for bad in [
+        "review",
+        "mintswarm/",
+        "mintswarm/Review",
+        "mintswarm/true",
+        "other/review",
+    ] {
+        assert!(CheckName::parse(bad).is_err(), "{bad} was accepted");
+        let mut check = review_check();
+        check["name"] = json!(bad);
+        refused::<CheckSpec>(check);
+    }
+    let mut check = review_check();
+    check["conclusions"] = json!({ "no_findings": "skipped" });
+    refused::<CheckSpec>(check);
+    for key in ["name", "title", "conclusions"] {
+        let mut check = review_check();
+        check.as_object_mut().unwrap().remove(key);
+        refused::<CheckSpec>(check);
+    }
+}
+
 #[test]
 fn unknown_keys_refused() {
     refused::<CallSite>(json!({
@@ -126,6 +223,11 @@ fn unknown_keys_refused() {
     refused::<TimeoutStep>(json!({ "after": "2d", "then": [], "extra": 1 }));
     refused::<Reset>(json!({ "call": "a", "rounds": "b", "extra": 1 }));
     refused::<Chain>(json!([{ "reset": { "call": "a", "rounds": "b", "extra": 1 } }]));
+    let mut check = review_check();
+    check["extra"] = json!(1);
+    refused::<CheckSpec>(check.clone());
+    refused::<CallSite>(json!({ "call": "review", "check": check }));
+    refused::<Chain>(json!([{ "restart": "write_code", "check": review_check() }]));
 }
 
 #[test]
@@ -280,6 +382,9 @@ fn schemas_generate() {
     assert_eq!(agent["additionalProperties"], json!(false));
     let kind = schemars::schema_for!(CustomKind).to_value();
     assert_eq!(kind["additionalProperties"], json!(false));
+    let check = schemars::schema_for!(CheckSpec).to_value();
+    assert_eq!(check["additionalProperties"], json!(false));
+    assert_eq!(check["required"], json!(["name", "title", "conclusions"]));
 
     let entry = schemars::schema_for!(ChainEntry).to_value();
     let branches = entry["oneOf"].as_array().unwrap();
