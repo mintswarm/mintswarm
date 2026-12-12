@@ -11,8 +11,9 @@
 //! - The age is `age_seconds` in JSON Lines and CSV, and in Markdown days and hours, hours,
 //!   minutes, or `<1m`.
 //! - Gaps are `name=count` joined by `;`, or `none`; in JSON Lines an object of counts.
-//! - CSV quotes a field holding a comma, a quote or a line break, doubling its quotes
-//!   (RFC 4180), and ends each record with CRLF.
+//! - CSV quotes a field holding a comma, a quote or a line break, doubling its quotes, as
+//!   RFC 4180 does, and ends each record with LF, so a committed report holds no trailing
+//!   carriage return.
 
 use std::fmt::Write;
 use std::str::FromStr;
@@ -209,7 +210,7 @@ pub fn csv(report: &Report, at: u64) -> String {
     let mut out = String::new();
     let mut record = |fields: Vec<String>| {
         let quoted: Vec<String> = fields.iter().map(|field| quote(field)).collect();
-        let _ = write!(out, "{}\r\n", quoted.join(","));
+        let _ = writeln!(out, "{}", quoted.join(","));
     };
     record(COLUMNS.iter().map(|name| (*name).to_owned()).collect());
     for row in &report.rows {

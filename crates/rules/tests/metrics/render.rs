@@ -119,7 +119,8 @@ fn jsonl_gives_age_seconds_and_unknown_as_the_string() {
 #[test]
 fn csv_gives_age_seconds_and_unknown_as_unknown() {
     let text = csv(&sample(), at());
-    let mut lines = text.split("\r\n");
+    let mut lines = text.lines();
+    assert!(!text.contains('\r'));
     assert_eq!(
         lines.next().unwrap(),
         "group,status,stage,figure,value,numerator,denominator,reconstructed,gaps,newest,age_seconds"
