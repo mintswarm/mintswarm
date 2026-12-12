@@ -40,8 +40,10 @@
 //! an uncaught status, so neither path goes on. A timeout chain that ends in no control expression
 //! lets the wait go on. An `open_draft_pr` call reaches once both `before` hooks have fallen
 //! through. An action instance's `rewind` chain runs as an own chain: its frame can be abandoned
-//! at any position, so it reads with an empty must-set and every reference backward, and its
-//! control expressions and reaching points add nothing to the frame.
+//! at any position, so it reads with an empty must-set and every reference backward, at the outputs
+//! current or produced at any position's entry or after any position's call, and its control
+//! expressions and reaching points add nothing to the frame. An action's own `on_status` reads the
+//! same state.
 //!
 //! A binding reads the frame its chain reads. A reference to an output of an earlier position,
 //! or of the reader's root from its `after` hooks, its outcome chains or an `exceeded` chain
@@ -52,9 +54,10 @@
 //! (`unproduced_input`). A `$in.<name>` of an optional input binds only an optional input, and a
 //! provider is present. Each placeholder of a template binding is read as a binding of the input
 //! the template binds, and a placeholder that names nothing is `unknown_reference`. An output's
-//! `required_when` that names no input of its action is `unknown_required_when`. The direct calls
-//! of a trigger's limit chain read a frame that holds nothing, so their placeholders that name
-//! anything are `unknown_reference` and their cross-run refs are judged with the others. A
+//! `required_when` that names no input of its action is `unknown_required_when`. The calls of a
+//! trigger's limit chain, and every chain below them, read a frame that holds nothing, so their
+//! placeholders that name a call site's output are `unknown_reference` and their cross-run refs
+//! are judged with the others. A
 //! placeholder of a human action's `prompt` that names no input of the action, or names a call
 //! site's output, is `unknown_reference`, once per definition.
 //!
@@ -194,6 +197,12 @@ impl State {
         before != (self.must.len(), self.may.len(), self.produced.len())
     }
 
+    /// Adds `other`'s current and produced outputs to the may-sets, leaving the must-set.
+    fn absorb(&mut self, other: &State) {
+        self.may.extend(other.may.iter().cloned());
+        self.produced.extend(other.produced.iter().cloned());
+    }
+
     /// The state with `outputs` added.
     fn with(&self, outputs: &State) -> State {
         let mut state = self.clone();
@@ -249,6 +258,9 @@ struct Analysed {
     path: CallPath,
     exits: BTreeMap<Outcome, State>,
     points: [Vec<Point>; 2],
+    /// Every output current or produced at some state the frame can be abandoned at: a
+    /// position's entry, or the state after its call. Its must-set is empty.
+    abandoned: State,
 }
 
 /// Where a reader sits in the call list its references read: the root's index, and whether the
@@ -334,6 +346,7 @@ struct FrameCx<'a> {
     reads: Vec<BindingRead>,
     points: [Vec<Point>; 2],
     restarts: Vec<(usize, usize)>,
+    abandoned: State,
 }
 
 /// Phase 7: fills `ir.assignment`, and returns every error the assignment checks find.
@@ -489,9 +502,11 @@ impl<'a> Analyser<'a> {
         }
     }
 
-    /// Checks the bindings of the direct calls of the pipeline `name`'s limit chain `chain`,
-    /// whose frame holds nothing: their cross-run refs are judged with the others, and their
-    /// placeholders that name anything are refused.
+    /// Runs the calls of the pipeline `name`'s limit chain `chain` in a frame that holds
+    /// nothing, with their routing chains, hooks, timeouts and their instances' own chains, on a
+    /// throwaway frame whose paths and reaching points are discarded: their cross-run refs are
+    /// judged with the others, and their placeholders that name a call site's output are
+    /// refused.
     fn limit_bindings(
         &mut self,
         name: &Name,
@@ -513,6 +528,7 @@ impl<'a> Analyser<'a> {
             reads: Vec::new(),
             points: [Vec::new(), Vec::new()],
             restarts: Vec::new(),
+            abandoned: State::default(),
         };
         let cx = Cx {
             root: 0,
@@ -540,8 +556,9 @@ impl<'a> Analyser<'a> {
                 continue;
             };
             let path = child_path(&root, site);
-            let callee = self.callee(site, find(held, &path, site));
-            self.bindings(&mut fx, &cx, site, &path, callee);
+            let expanded = find(held, &path, site);
+            let callee = self.callee(site, expanded);
+            self.invoke(&mut fx, &cx, site, &path, expanded, callee, false);
         }
     }
 
@@ -620,6 +637,7 @@ impl<'a> Analyser<'a> {
             reads: Vec::new(),
             points: [Vec::new(), Vec::new()],
             restarts: Vec::new(),
+            abandoned: State::default(),
         };
         let mut entries: Vec<Option<State>> = vec![None; count];
         if count > 0 {
@@ -647,6 +665,7 @@ impl<'a> Analyser<'a> {
             let Some(entry) = entry else {
                 continue;
             };
+            fx.abandoned.absorb(entry);
             fx.gotos.clear();
             self.position(&mut fx, index, entry);
             for (target, state) in std::mem::take(&mut fx.gotos) {
@@ -699,6 +718,7 @@ impl<'a> Analyser<'a> {
             path: fx.path,
             exits: fx.exits,
             points: fx.points,
+            abandoned: fx.abandoned,
         });
         self.frames.len() - 1
     }
@@ -920,6 +940,11 @@ impl<'a> Analyser<'a> {
                 Some((outcome, cx.flow.with(&outputs)))
             })
             .collect();
+        if root && fx.checking {
+            for (_, state) in &produced {
+                fx.abandoned.absorb(state);
+            }
+        }
         let Some((_, first)) = produced.first() else {
             return Vec::new();
         };
@@ -1058,8 +1083,9 @@ impl<'a> Analyser<'a> {
                 },
             ),
             Own::Status | Own::Rewind => {
-                let mut state = joined();
-                state.must.clear();
+                let state = child
+                    .map(|child| self.frames[child].abandoned.clone())
+                    .unwrap_or_default();
                 (
                     state,
                     Anchor {
@@ -1159,9 +1185,10 @@ impl<'a> Analyser<'a> {
         match control {
             ChainEntry::Skip if cx.guarded.is_some() => fx.gotos.push((root + 1, cx.flow.clone())),
             ChainEntry::Skip => {
-                let site = site_name(&fx.calls[root]);
-                let state = cx.flow.without(&fx.path, &BTreeSet::from([site]));
-                fx.gotos.push((root + 1, state));
+                if let Some(site) = fx.calls.get(root) {
+                    let sites = BTreeSet::from([site_name(site)]);
+                    fx.gotos.push((root + 1, cx.flow.without(&fx.path, &sites)));
+                }
             }
             ChainEntry::SkipTo(target) => {
                 if let Some(target) = position(fx.calls, target) {
