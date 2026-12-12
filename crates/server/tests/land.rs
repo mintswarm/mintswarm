@@ -515,6 +515,53 @@ async fn a_refused_repository_read_mint_prints_unknown_never_deleted() {
 }
 
 #[tokio::test]
+async fn a_refused_first_mint_then_a_granted_one_reads_the_head_with_the_granted_token() {
+    // The head read's mint is refused, the base read's is granted, and the confirming head read
+    // reuses that token: the branch, still there, is kept, never taken for deleted.
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let server = Responder::start().await;
+    script_merge(&server);
+    server.reply(200, r#"{"id": 4242}"#);
+    server.reply(
+        422,
+        r#"{"message": "The permissions requested are not granted to this installation."}"#,
+    );
+    script_mint(&server, REPO_TOKEN);
+    server.reply(200, branch("develop", MERGE_COMMIT));
+    server.reply(200, branch(&format!("mintswarm/{PR}-land"), SHA));
+    let outcome = run(&home, &server, &request(&home, &repository)).await;
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        format!("{}head_branch: kept at {SHA}\n", merged_lines())
+    );
+    let summary = outcome.summary();
+    assert_eq!(
+        summary[summary.len() - 2..],
+        [base_branch_read(), head_branch_read()]
+    );
+    // One refused mint and one granted: the confirming read minted nothing.
+    assert_eq!(
+        post_merge_mints(&outcome),
+        vec![repo_read_set(), repo_read_set()]
+    );
+    let branch_reads: Vec<&Request> = outcome
+        .requests
+        .iter()
+        .filter(|request| request.path.contains("/branches/"))
+        .collect();
+    assert_eq!(branch_reads.len(), 2);
+    for read in branch_reads {
+        assert_eq!(
+            read.header("authorization"),
+            Some(format!("Bearer {REPO_TOKEN}").as_str())
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_landing_on_develop_sends_one_squash_put_with_the_keepers_merge_token() {
     let home = Home::new();
     home.put_keeper();

@@ -36,6 +36,13 @@
 //!    [`HeadBranch::Kept`]. A head read that finds nothing counts as deleted only when the pull
 //!    request's base branch then reads and the head still does not: a missing branch and a read
 //!    the credential cannot make answer alike, so a refused read is never taken for a deletion.
+//!    This holds because the confirming head read uses the credential the base read just
+//!    succeeded with: the GitHub tracker's repository-read token, which its `TokenClient` caches
+//!    once minted and never caches when refused. A tracker whose reads each mint afresh would
+//!    lose it. `crates/server/tests/land.rs` pins it:
+//!    `a_head_branch_gone_after_the_merge_prints_deleted` checks one mint for the three reads,
+//!    and `a_refused_first_mint_then_a_granted_one_reads_the_head_with_the_granted_token` the
+//!    refused-then-granted order.
 //!    Any other failed read is [`HeadBranch::Unknown`]. The merge stands whatever is found.
 //!
 //! [`check`] runs steps 1 to 5 as a dry run does, writing nothing, with the judged steer guard in
@@ -665,6 +672,14 @@ where
 /// read, and when that succeeds the head is read once more, so only a second
 /// [`RepoReadError::Inaccessible`] is [`HeadBranch::Deleted`] and a head that reads then is
 /// [`HeadBranch::Kept`]. Any other failed read is [`HeadBranch::Unknown`], with its class.
+///
+/// A refused read is never taken for a deletion only when the confirming head read uses the same
+/// credential the base read succeeded with. On the GitHub tracker it does: the repository-read
+/// token is cached by `TokenClient` once minted, and a refused mint is not cached, so the third
+/// read reuses the base read's token. `crates/server/tests/land.rs` pins this in
+/// `a_head_branch_gone_after_the_merge_prints_deleted` (one mint for the three reads) and
+/// `a_refused_first_mint_then_a_granted_one_reads_the_head_with_the_granted_token`. A `tracker`
+/// whose reads each mint a new credential would break it.
 pub(super) async fn head_branch<T: RepoReads>(
     tracker: &T,
     pull: &PullDetail,
