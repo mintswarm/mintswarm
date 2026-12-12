@@ -3,6 +3,8 @@
 //! `MemoryWatchLog` or a scripted store, each on its own loopback socket, with a gRPC client. With `--features pg-tests`, the built binary's `serve` reconciles
 //! a `mintswarm.yaml` in the project record's shape into a test database.
 
+mod support;
+
 use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -17,12 +19,12 @@ use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::testing::project::record;
 use mintswarm_core::watch::{
     AppendOutcome, BEE_CONFIG_VAR, Cursor, Filter, KEEPER_CONFIG_VAR, MemoryWatchLog, Page,
-    ProjectAdmission, ProjectSenders, Pruned, Retention, SenderClasses, Senders, StoreFailure,
-    WEBHOOK_KIND, WatchLog,
+    ProjectAdmission, ProjectSenders, Pruned, Retention, Senders, StoreFailure, WEBHOOK_KIND,
+    WatchLog,
 };
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::tracker::Login;
-use mintswarm_github::{AppConfig, KeyStoreEnv};
+use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_proto::watch::v1::ActorClass;
 use mintswarm_proto::watch::v1::watch_service_client::WatchServiceClient;
 use mintswarm_proto::watch::v1::{
@@ -30,8 +32,9 @@ use mintswarm_proto::watch::v1::{
     subscribe_request, subscribe_response,
 };
 use mintswarm_server::serve::{
-    Lost, Report, ServeError, ServeSettings, check_development_runner, development_listen, host,
-    host_when_open, router, routes, run, spawn_trust,
+    Keeper, KeeperError, Lost, Report, ServeError, ServeSettings, check_development_runner,
+    development_listen, host, host_when_open, load_keeper, needs_keeper, router, routes, run,
+    spawn_trust,
 };
 use mintswarm_server::webhooks::{Limits, Receiver, Secret, SecretSource, bind};
 use sha2::Sha256;
@@ -240,14 +243,15 @@ struct Plane {
 }
 
 async fn plane<S: WatchLog + 'static>(store: Arc<S>, limits: Limits) -> Plane {
-    routed_plane(store, limits, ProjectRoutes::default()).await
+    routed_plane(store, limits, ProjectRoutes::default(), Senders::default()).await
 }
 
-/// [`plane`], routing deliveries with `routes`.
+/// [`plane`], routing deliveries with `routes` and classing their senders with `senders`.
 async fn routed_plane<S: WatchLog + 'static>(
     store: Arc<S>,
     limits: Limits,
     project_routes: ProjectRoutes,
+    senders: Senders,
 ) -> Plane {
     let (receiver, deliveries) = Receiver::channel(secret(), limits);
     let webhook_listener = bind(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -263,7 +267,7 @@ async fn routed_plane<S: WatchLog + 'static>(
     let reports = Reports::default();
     let host = tokio::spawn(host(
         store,
-        ProjectSenders::new(Senders::default(), project_routes),
+        ProjectSenders::new(senders, project_routes),
         deliveries,
         watch_listener,
         retention(),
@@ -594,13 +598,6 @@ async fn a_close_before_the_store_opens_reports_the_queue_as_undrained() {
     assert_eq!(undrained(&reports), ["d-1"]);
 }
 
-/// An App config with `app_id` and `slug`, its key in the file store.
-fn app_config(app_id: u64, slug: &str) -> String {
-    format!(
-        r#"{{"app_id": {app_id}, "slug": "{slug}", "client_id": "Iv1{slug}", "keychain_service": "{slug}", "key_store": "file"}}"#
-    )
-}
-
 /// Project `id` whose one code repository, `acme/<id>`, has the work branch `trunk`.
 fn project(id: &str) -> ProjectRecord {
     let repository = format!("acme/{id}");
@@ -615,15 +612,149 @@ fn closed_api_base() -> String {
     format!("http://{addr}")
 }
 
-/// `spawn_trust` with the variables `vars`, `home` and two projects, and what it reported.
-fn trust_with(
-    home: &std::path::Path,
+/// `load_keeper` on `api_base` over `home`, with only the variables `vars` set.
+async fn load_with(
+    api_base: &str,
+    home: &support::Home,
     vars: &[(&str, &std::path::Path)],
-) -> (tokio::task::JoinSet<()>, ProjectSenders, Vec<Report>) {
+) -> Result<Keeper, KeeperError> {
     let vars: Vec<(String, std::ffi::OsString)> = vars
         .iter()
         .map(|(name, path)| ((*name).to_owned(), path.as_os_str().to_owned()))
         .collect();
+    load_keeper(
+        api_base,
+        move |name| {
+            vars.iter()
+                .find(|(var, _)| var == name)
+                .map(|(_, value)| value.clone())
+        },
+        home.key_env(),
+        &home.tools,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_keeper_config_that_is_the_bees_or_absent_is_refused_as_config() {
+    let home = support::Home::new();
+    let bee = home.config("bee-app.json");
+    let same_slug = home.put_config("keeper.json", 9, support::BEE_SLUG, "Iv23liSameSlug");
+    let absent = home.config("absent.json");
+    let api = closed_api_base();
+
+    let error = load_with(
+        &api,
+        &home,
+        &[(KEEPER_CONFIG_VAR, &bee), (BEE_CONFIG_VAR, &bee)],
+    )
+    .await
+    .expect_err("the bee's path is refused");
+    assert!(
+        matches!(
+            error,
+            KeeperError::Config(mintswarm_core::watch::KeeperConfigError::BeePath { .. })
+        ),
+        "{error:?}"
+    );
+    let error = load_with(
+        &api,
+        &home,
+        &[(KEEPER_CONFIG_VAR, &same_slug), (BEE_CONFIG_VAR, &bee)],
+    )
+    .await
+    .expect_err("the bee's slug is refused");
+    assert!(
+        matches!(
+            error,
+            KeeperError::Config(mintswarm_core::watch::KeeperConfigError::BeeSlug { .. })
+        ),
+        "{error:?}"
+    );
+    let error = load_with(&api, &home, &[(KEEPER_CONFIG_VAR, &absent)])
+        .await
+        .expect_err("an absent config is refused");
+    assert!(
+        matches!(
+            error,
+            KeeperError::Config(mintswarm_core::watch::KeeperConfigError::Load { .. })
+        ),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_keeper_key_missing_from_its_store_is_key_read() {
+    let home = support::Home::new();
+    home.put_config(
+        "keeper-app.json",
+        support::KEEPER_APP_ID,
+        support::KEEPER_SLUG,
+        support::KEEPER_CLIENT,
+    );
+    let error = load_with(&closed_api_base(), &home, &[])
+        .await
+        .expect_err("a missing key is refused");
+    assert!(matches!(error, KeeperError::KeyRead(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_keeper_key_that_is_not_an_rsa_pem_is_key_check() {
+    let home = support::Home::new();
+    home.put_config(
+        "keeper-app.json",
+        support::KEEPER_APP_ID,
+        support::KEEPER_SLUG,
+        support::KEEPER_CLIENT,
+    );
+    home.put_key(
+        support::KEEPER_SLUG,
+        support::KEEPER_CLIENT,
+        b"not a private key",
+    );
+    let error = load_with(&closed_api_base(), &home, &[])
+        .await
+        .expect_err("a key that does not sign is refused");
+    assert!(matches!(error, KeeperError::KeyCheck(_)), "{error:?}");
+    // The key is never echoed.
+    assert!(!format!("{error:?}").contains("not a private key"));
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn a_keeper_config_without_a_key_store_is_key_store_off_macos() {
+    let home = support::Home::new();
+    let config = serde_json::json!({
+        "app_id": support::KEEPER_APP_ID,
+        "slug": support::KEEPER_SLUG,
+        "client_id": support::KEEPER_CLIENT,
+        "keychain_service": support::KEEPER_SLUG,
+    });
+    std::fs::write(home.config("keeper-app.json"), config.to_string())
+        .expect("the keeper config is written");
+    let error = load_with(&closed_api_base(), &home, &[])
+        .await
+        .expect_err("a config without a key store is refused");
+    assert!(
+        matches!(
+            error,
+            KeeperError::KeyStore(mintswarm_github::ConfigError::NoKeyStore)
+        ),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_keeper_of_its_own_loads_without_a_request_and_starts_one_loop_per_project() {
+    let home = support::Home::new();
+    home.put_keeper();
+    let server = Responder::start().await;
+    let keeper = load_with(&server.base, &home, &[])
+        .await
+        .expect("the keeper loads");
+    assert_eq!(keeper.bot, Login("mintswarm-dev-keeper[bot]".to_owned()));
+    assert!(server.requests().is_empty(), "loading sends no request");
+
     let projects = [project("widgets"), project("gadgets")];
     let senders = ProjectSenders::new(
         Senders::new(
@@ -632,92 +763,73 @@ fn trust_with(
         ),
         ProjectRoutes::new(&projects).expect("no repository is shared"),
     );
-    let reports = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&reports);
-    let loops = spawn_trust(
+    let mut loops = spawn_trust(
         &closed_api_base(),
         &projects,
         &senders,
         &ProjectAdmission::default(),
         &tokio::sync::mpsc::unbounded_channel().0,
-        move |name| {
-            vars.iter()
-                .find(|(var, _)| var == name)
-                .map(|(_, value)| value.clone())
-        },
-        Ok(KeyStoreEnv::new(home.to_owned())),
-        move |report: &Report| {
-            seen.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(report.clone());
-        },
+        &keeper.tokens,
+        &keeper.bot,
+        |_: &Report| {},
     );
-    let reports = reports
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    (loops, senders, reports)
-}
-
-fn unavailable(reports: &[Report]) -> usize {
-    reports
-        .iter()
-        .filter(|report| matches!(report, Report::TrustUnavailable(_)))
-        .count()
-}
-
-#[tokio::test]
-async fn a_keeper_config_that_is_the_bees_is_refused_and_every_project_stays_self_only() {
-    let dir = tempfile::TempDir::new().expect("a temporary directory");
-    let home = dir.path();
-    let bee = home.join("bee.json");
-    std::fs::write(&bee, app_config(1, "acme-bee")).expect("the bee config is written");
-    let same_slug = home.join("keeper.json");
-    std::fs::write(&same_slug, app_config(1, "acme-bee")).expect("the keeper config is written");
-    let absent = home.join("absent.json");
-    let cases: [(&str, Vec<(&str, &std::path::Path)>); 3] = [
-        (
-            "the bee's path",
-            vec![(KEEPER_CONFIG_VAR, &bee), (BEE_CONFIG_VAR, &bee)],
-        ),
-        (
-            "the bee's slug",
-            vec![(KEEPER_CONFIG_VAR, &same_slug), (BEE_CONFIG_VAR, &bee)],
-        ),
-        ("an absent config", vec![(KEEPER_CONFIG_VAR, &absent)]),
-    ];
-    for (case, vars) in cases {
-        let (loops, senders, reports) = trust_with(home, &vars);
-        assert_eq!(unavailable(&reports), 1, "{case}: {reports:?}");
-        assert_eq!(reports.len(), 1, "{case}: {reports:?}");
-        assert!(loops.is_empty(), "{case}");
-        assert_eq!(
-            senders.class_of("acme/widgets", "maintainer", false),
-            ActorClass::Person,
-            "{case}"
-        );
-        assert_eq!(
-            senders.class_of("acme/widgets", "plane[bot]", true),
-            ActorClass::Self_,
-            "{case}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn a_keeper_config_of_its_own_starts_one_loop_per_project() {
-    let dir = tempfile::TempDir::new().expect("a temporary directory");
-    let home = dir.path();
-    let bee = AppConfig::default_path(home);
-    std::fs::create_dir_all(bee.parent().expect("a parent")).expect("the directory is made");
-    std::fs::write(&bee, app_config(1, "acme-bee")).expect("the bee config is written");
-    let keeper = AppConfig::keeper_path(home);
-    std::fs::write(&keeper, app_config(2, "acme-keeper")).expect("the keeper config is written");
-    let (mut loops, _senders, reports) = trust_with(home, &[]);
-    assert_eq!(unavailable(&reports), 0, "{reports:?}");
     assert_eq!(loops.len(), 2);
     loops.abort_all();
     while loops.join_next().await.is_some() {}
+}
+
+#[test]
+fn the_keeper_is_needed_only_with_a_project_that_has_a_code_repository() {
+    assert!(!needs_keeper(&[]));
+    assert!(needs_keeper(&[project("widgets")]));
+}
+
+#[tokio::test]
+async fn a_delivery_from_either_self_login_is_classed_self() {
+    let routes = ProjectRoutes::new(&[project("widgets")]).expect("one project");
+    let senders = Senders::new(
+        &mintswarm_config::Trust::default(),
+        vec![
+            Login("mintswarm-dev-keeper[bot]".to_owned()),
+            Login("mintswarm-dev-bee[bot]".to_owned()),
+        ],
+    );
+    let plane = routed_plane(
+        Arc::new(MemoryWatchLog::new()),
+        Limits::default(),
+        routes,
+        senders,
+    )
+    .await;
+    let mut stream = subscribe(plane.watch).await;
+    for (delivery, login) in [
+        ("d-keeper", "mintswarm-dev-keeper[bot]"),
+        ("d-bee", "mintswarm-dev-bee[bot]"),
+    ] {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "action": "opened",
+            "sender": { "login": login, "type": "Bot" },
+            "repository": { "full_name": "acme/widgets" },
+        }))
+        .expect("the body serialises");
+        let signed = signature(&body);
+        assert_eq!(
+            post_body(
+                plane.webhook,
+                "/github/webhook/keeper",
+                delivery,
+                &body,
+                &signed
+            )
+            .await,
+            202
+        );
+        let event = next_event(&mut stream).await;
+        assert_eq!(delivery_of(&event), delivery);
+        let actor = event.actor.expect("an actor");
+        assert_eq!(actor.login, login);
+        assert_eq!(actor.class(), ActorClass::Self_, "{login}");
+    }
 }
 
 /// A signed `issues` delivery body on `repository`.
@@ -745,7 +857,13 @@ fn dropped(reports: &Reports) -> Vec<String> {
 async fn a_delivery_from_an_unknown_repository_is_reported_and_not_stored() {
     let store = Arc::new(MemoryWatchLog::new());
     let routes = ProjectRoutes::new(&[project("widgets")]).expect("one project");
-    let plane = routed_plane(Arc::clone(&store), Limits::default(), routes).await;
+    let plane = routed_plane(
+        Arc::clone(&store),
+        Limits::default(),
+        routes,
+        Senders::default(),
+    )
+    .await;
     let mut stream = subscribe(plane.watch).await;
     for (delivery, repository) in [("d-1", "acme/unknown"), ("d-2", "acme/widgets")] {
         let body = on_repository(repository);
@@ -873,10 +991,12 @@ mod pg_tests {
     /// How long `serve` may take to report ready.
     const READY_WITHIN: Duration = Duration::from_secs(30);
 
-    /// A `serve` child, killed when dropped, and the thread that collects its stderr.
+    /// A `serve` child, killed when dropped, the thread that collects its stderr, and the home
+    /// it runs in, kept until the child is killed.
     struct Serving {
         child: Child,
         stderr: Option<std::thread::JoinHandle<String>>,
+        _home: Option<super::support::Home>,
     }
 
     impl Serving {
@@ -895,6 +1015,7 @@ mod pg_tests {
             Self {
                 child,
                 stderr: Some(stderr),
+                _home: None,
             }
         }
 
@@ -925,6 +1046,15 @@ mod pg_tests {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+    }
+
+    /// A home in `dir`, a system temporary directory outside any git work tree, as the binary's
+    /// real `git` needs for the `file` key store, with the bee's and the keeper's App configs and
+    /// their keys, each 0600 in a 0700 `keys/`.
+    fn keeper_home(dir: &tempfile::TempDir) -> super::support::Home {
+        let home = super::support::Home::new_in(dir.path());
+        home.put_keeper();
+        home
     }
 
     /// A loopback port nothing listens on.
@@ -1014,13 +1144,13 @@ projects:
         );
         let config = dir.path().join("mintswarm.yaml");
         std::fs::write(&config, text).expect("the settings are written");
+        let home = keeper_home(&dir);
         let mut command = Command::new(BIN);
         command
             .current_dir(dir.path())
             .args(["serve", "--watch-listen", "127.0.0.1:0", "--config"])
             .arg(&config)
-            .env("HOME", dir.path())
-            .env("MSW_KEEPER_CONFIG", dir.path().join("absent-keeper.json"))
+            .env("HOME", home.path())
             .env("MSW_APP_CONFIG", dir.path().join("absent-bee.json"))
             .env("MSW_WEBHOOK_SECRET", "it's a secret to everybody")
             .stdin(Stdio::null())
@@ -1100,13 +1230,13 @@ github_status:
         );
         let config = dir.path().join("mintswarm.yaml");
         std::fs::write(&config, text).expect("the settings are written");
+        let home = keeper_home(dir);
         let mut command = Command::new(BIN);
         command
             .current_dir(dir.path())
             .args(["serve", "--watch-listen", "127.0.0.1:0", "--config"])
             .arg(&config)
-            .env("HOME", dir.path())
-            .env("MSW_KEEPER_CONFIG", dir.path().join("absent-keeper.json"))
+            .env("HOME", home.path())
             .env("MSW_APP_CONFIG", dir.path().join("absent-bee.json"))
             .env("MSW_WEBHOOK_SECRET", "it's a secret to everybody")
             .stdin(Stdio::null())
@@ -1121,7 +1251,9 @@ github_status:
         ] {
             command.env_remove(name);
         }
-        Serving::spawn(&mut command)
+        let mut serving = Serving::spawn(&mut command);
+        serving._home = Some(home);
+        serving
     }
 
     /// Waits until `serve` on `listen` answers `/readyz` with `200`.
