@@ -1,0 +1,40 @@
+# `verdict-settings.yaml` with the order of every mapping's entries changed: the top-level
+# sections, the agents, the actions and their keys, and each call site's keys.
+pipelines:
+  p:
+    calls:
+      - call: write
+      - params:
+          threshold: $setting.approval.plan.threshold
+          mode: $setting.approval.plan.mode
+          assessment: assess
+        as: first
+        call: check_verdict
+      - as: second
+        params:
+          mode: $setting.approval.plan.mode
+          threshold: $setting.approval.plan.threshold
+          assessment: assess
+        call: check_verdict
+      - params: { threshold: 70, assessment: assess, mode: judged }
+        call: check_verdict
+        as: third
+    state: implementing
+    trigger: { issue: { labels: [a, b], type: Task } }
+
+actions:
+  assess:
+    outputs: { verdict: verdict }
+    impl: { agent: assessor, kind: agent }
+  write:
+    outputs: { plan: plan }
+    impl: { agent: writer, kind: agent }
+
+artefacts:
+  plan: {}
+
+agents:
+  assessor: { model: m2 }
+  writer: { model: m1 }
+
+version: 1
