@@ -556,6 +556,8 @@ fn seed(spec: &Spec) -> FakeTracker {
         created_at: "2026-11-23T10:00:00Z".to_owned(),
         merged_at: None,
         merged_by: None,
+        updated_at: None,
+        closed_at: None,
     });
     fake.set_reviews(&pr, Vec::new());
     fake.set_review_comments(&pr, Vec::new());

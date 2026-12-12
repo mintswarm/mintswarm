@@ -270,6 +270,8 @@ fn seed_ready_pull(fake: &FakeTracker, pr: u64, issue: u64) -> RevId {
         created_at: "2026-12-12T08:00:00Z".to_owned(),
         merged_at: None,
         merged_by: None,
+        updated_at: None,
+        closed_at: None,
     });
     fake.put_file(&base, ".github/CODEOWNERS", &format!("* @{MAINTAINER}\n"));
     fake.set_branch_head(&BranchName(WORK_BRANCH.to_owned()), base);

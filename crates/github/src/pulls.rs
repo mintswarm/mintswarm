@@ -167,8 +167,8 @@ impl GitHubReads {
     }
 
     /// Pull request `pr`'s own fields: its head and base, state, labels, whether it can be
-    /// merged or was, how many files it changes, its opener, body and creation time, and when
-    /// and by whom it was merged.
+    /// merged or was, how many files it changes, its opener, body and creation time, when and
+    /// by whom it was merged, and when it was last updated and closed.
     pub async fn read_pull(&self, token: &Token, pr: PrNumber) -> Result<PullDetail, ReadError> {
         let path = self.pull_path(&pr);
         let pull = self.get(token, &path).await?;
@@ -205,7 +205,8 @@ impl GitHubReads {
             .collect()
     }
 
-    /// The people and teams a review of pull request `pr` is requested from.
+    /// The people and teams a review of pull request `pr` is requested from, with the people
+    /// that are bots.
     pub async fn read_requested_reviewers(
         &self,
         token: &Token,
@@ -219,14 +220,20 @@ impl GitHubReads {
                 .and_then(Value::as_array)
                 .ok_or_else(|| unexpected(&endpoint))
         };
+        let users = list("users")?;
         Ok(RequestedReviewers {
-            users: list("users")?
+            users: users
                 .iter()
                 .map(|user| str_at(user, "login", &endpoint).map(Login))
                 .collect::<Result<_, _>>()?,
             teams: list("teams")?
                 .iter()
                 .map(|team| str_at(team, "slug", &endpoint))
+                .collect::<Result<_, _>>()?,
+            bots: users
+                .iter()
+                .filter(|user| user_is_bot(user))
+                .map(|user| str_at(user, "login", &endpoint).map(Login))
                 .collect::<Result<_, _>>()?,
         })
     }
@@ -595,6 +602,8 @@ fn map_pull(body: &Value, endpoint: &str) -> Result<PullDetail, ReadError> {
         created_at: text_at(body, "created_at", endpoint)?,
         merged_at: opt_utc_at(body, "merged_at", endpoint)?,
         merged_by: opt_login_at(body, "merged_by", endpoint)?,
+        updated_at: opt_utc_at(body, "updated_at", endpoint)?,
+        closed_at: opt_utc_at(body, "closed_at", endpoint)?,
     })
 }
 

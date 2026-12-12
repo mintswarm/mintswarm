@@ -1154,6 +1154,8 @@ fn pull(pr: u64, branch: &str) -> PullDetail {
         created_at: "2026-11-24T09:00:00Z".to_owned(),
         merged_at: None,
         merged_by: None,
+        updated_at: None,
+        closed_at: None,
     }
 }
 

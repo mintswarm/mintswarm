@@ -659,6 +659,9 @@ pub struct RequestedReviewers {
     pub users: Vec<Login>,
     /// Team slugs.
     pub teams: Vec<String>,
+    /// The logins among `users` that are bots, as [`is_bot`] decides.
+    #[serde(default)]
+    pub bots: Vec<Login>,
 }
 
 /// A check run on a commit.
@@ -771,6 +774,13 @@ pub struct PullDetail {
     pub merged_at: Option<String>,
     /// The login that merged it; `None` unless it was merged.
     pub merged_by: Option<Login>,
+    /// When the host last updated it, as `YYYY-MM-DDTHH:MM:SSZ`; `None` when the read gives
+    /// none.
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    /// When it was closed, merged included, as `YYYY-MM-DDTHH:MM:SSZ`; `None` while it is open.
+    #[serde(default)]
+    pub closed_at: Option<String>,
 }
 
 /// A pull request merged, with its merge commit.
