@@ -27,14 +27,14 @@ use std::num::NonZeroU64;
 
 use mintswarm_domain::cla::{LabelEvent, LabelEventKind, PrSnapshot};
 use mintswarm_domain::data_kinds::{CommentRefData, WorkflowRun, WorkflowRunsData};
-use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::hosting::RepoReadError;
+use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{Comment, Login, PullDetail};
 use mintswarm_github::{
     CheckRunContent, CheckRunState, CheckRunWrite, CheckRunWrites, CompareStatus, Comparison,
-    EditHistoryReads, LabelEventReads, LabelWrites, Permissions, PullCommitReads,
-    PullRequestReads, PullStateWrites, ReadError, ReopenOutcome, Token, WaitingRun, WorkflowRuns,
-    is_commit_id, normalised_body,
+    EditHistoryReads, LabelEventReads, LabelWrites, Permissions, PullCommitReads, PullRequestReads,
+    PullStateWrites, ReadError, ReopenOutcome, Token, WaitingRun, WorkflowRuns, is_commit_id,
+    normalised_body,
 };
 use mintswarm_rules::template::decode;
 
@@ -376,10 +376,7 @@ impl KeeperClient {
             Err(error) => Err(KeeperError::PullRead(error)),
         };
         let onto = read(self.reads.compare(token, &commit.0, &pull.head).await)?;
-        if !matches!(
-            onto.status,
-            CompareStatus::Ahead | CompareStatus::Identical
-        ) {
+        if !matches!(onto.status, CompareStatus::Ahead | CompareStatus::Identical) {
             return Err(refused());
         }
         let off_base = read(self.reads.compare(token, &pull.base.0, commit).await)?;
@@ -656,7 +653,10 @@ mod tests {
 
     #[test]
     fn a_check_run_title_is_decoded_once() {
-        let title = check_title(Some("&#60;Round 2&#62; &#38;#60; &amp;"), CheckRunState::Success);
+        let title = check_title(
+            Some("&#60;Round 2&#62; &#38;#60; &amp;"),
+            CheckRunState::Success,
+        );
         assert_eq!(title.unwrap(), "<Round 2> &#60; &amp;");
     }
 

@@ -17,12 +17,12 @@ mod support;
 
 use std::time::Duration;
 
+use mintswarm_core::keeper::pr::state_title;
 use mintswarm_core::mint::MintSource;
 use mintswarm_domain::cla::PrSnapshot;
 use mintswarm_domain::data_kinds::PullRequestData;
 use mintswarm_github::test_fixtures::cla;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
-use mintswarm_core::keeper::pr::state_title;
 use mintswarm_github::{CheckRunState, MAX_SUMMARY_CHARS, RetryPolicy};
 use mintswarm_server::{check_run, label, pr};
 use serde_json::json;
