@@ -11,10 +11,11 @@ use super::settings::VerdictCall;
 use super::termination::LoopTable;
 use super::{
     EntryRef, LoadContext, LoadError, LoadFailure, LoadInput, SourceFile, assignment, parse,
-    report, resolve, routing, termination, typecheck,
+    report, resolve, routing, security, termination, typecheck, wellformed,
 };
 use crate::pipeline::action::Action;
 use crate::pipeline::agent::{Agent, CustomKind};
+use crate::pipeline::builtins::PROVIDER_TABLE;
 use crate::pipeline::document::{Import, PackManifest, PackWord, Pipeline};
 use crate::pipeline::refs::CallPath;
 use crate::pipeline::scalar::Name;
@@ -41,6 +42,11 @@ impl Phase {
     /// Phase 7: check definite assignment and revision position, cross-run refs in each candidate
     /// origin included, and record each frame instance's per-exit assigned sets.
     pub const ASSIGNMENT: Phase = Phase(7);
+    /// Phase 8: check reachability, a way out of every human call, the sequences' declared
+    /// outputs on `done` and the issue triggers' precedence.
+    pub const WELL_FORMED: Phase = Phase(8);
+    /// Phase 9: check that no credential-bearing provider reaches a `command` action.
+    pub const SECURITY: Phase = Phase(9);
     /// Phase 10: the report, always last.
     pub const REPORT: Phase = Phase(10);
 }
@@ -69,15 +75,15 @@ impl Driver {
         }
     }
 
-    /// The standard driver: the checks of phases 1 to 7 and the report registered.
+    /// The standard driver: the checks of phases 1 to 9 and the report registered.
     pub fn standard() -> Driver {
         Driver::through(Phase::REPORT)
     }
 
-    /// A driver with the standard checks of phases 1 to 7 and the report up to `last`, `last`
-    /// included, and the later phases empty.
+    /// A driver with the standard checks of phases 1 to 9 and the report up to `last`, `last`
+    /// included, and the later phases empty. Phase 9 reads the [`PROVIDER_TABLE`].
     pub fn through(last: Phase) -> Driver {
-        let standard: [(Phase, fn() -> Check); 8] = [
+        let standard: [(Phase, fn() -> Check); 10] = [
             (Phase::PARSE, || Box::new(parse::parse)),
             (Phase::RESOLVE, || Box::new(resolve::resolve)),
             (Phase::EXPAND, || Box::new(expand::expand)),
@@ -85,6 +91,10 @@ impl Driver {
             (Phase::ROUTING, || Box::new(routing::routing)),
             (Phase::TERMINATION, || Box::new(termination::termination)),
             (Phase::ASSIGNMENT, || Box::new(assignment::assignment)),
+            (Phase::WELL_FORMED, || Box::new(wellformed::well_formed)),
+            (Phase::SECURITY, || {
+                security::credentials_under_command(&PROVIDER_TABLE)
+            }),
             (Phase::REPORT, || Box::new(report::report)),
         ];
         let mut driver = Driver::new();
@@ -94,6 +104,14 @@ impl Driver {
             }
         }
         driver
+    }
+
+    /// The driver with every check of `phase` removed, the phase kept empty.
+    pub fn without(mut self, phase: Phase) -> Driver {
+        if let Some(checks) = self.phases.get_mut(&phase) {
+            checks.clear();
+        }
+        self
     }
 
     /// Adds `check` to the end of `phase`, creating the phase if it is new.

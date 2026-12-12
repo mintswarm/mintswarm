@@ -3,7 +3,9 @@
 //! "no approval before implementation", with one case per edge of the flow graph; and the
 //! `check_verdict` call sites whose mode resolves to `dangerously-auto`.
 //!
-//! These tests load through [`Driver::standard`], every phase built.
+//! These tests load through [`Driver::standard`] without phase 8: several cases leave a call
+//! site unreachable on purpose (a `skip_to` past `check_review`, a `stop` before later sites),
+//! which phase 8 refuses as `unreachable_call`, while the report's flow is what they test.
 
 #![cfg(test)]
 
@@ -73,7 +75,7 @@ fn run_with(settings: Value, actions: Value, pipelines: Value) -> Result<Ir, Loa
     let context = LoadContext::default()
         .with_tracker_actions(["approve_pr"])
         .with_settings(settings);
-    Driver::standard().run(
+    Driver::standard().without(Phase::WELL_FORMED).run(
         LoadInput {
             project,
             packs: Vec::new(),

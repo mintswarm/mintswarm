@@ -111,12 +111,17 @@ pub struct FrameAssignment {
     pub reaches_rematch: bool,
     /// Every artefact reference a binding or a template placeholder of the frame reads.
     pub reads: Vec<BindingRead>,
+    /// The sequence's declared outputs that some instance at this path requires, at its call
+    /// site, but leaves unassigned on some path to `done`: a required output, or one whose
+    /// `required_when` input the call site binds, whose `from` is not assigned there, or which
+    /// has no `from`. Empty for a pipeline, and for an instance that never reaches `done`.
+    pub unassigned_on_done: BTreeSet<Name>,
 }
 
 impl FrameAssignment {
     /// Joins `other`, another instance at the same call path, into `self`: an exit's assigned
     /// sets are intersected where both reach it and kept where one does, the reaching flags are
-    /// joined, and the reads are merged.
+    /// joined, and the reads and the outputs left unassigned on `done` are merged.
     fn join(&mut self, other: FrameAssignment) {
         for (outcome, set) in other.exits {
             match self.exits.get_mut(&outcome) {
@@ -131,6 +136,7 @@ impl FrameAssignment {
         }
         self.reaches_open_draft_pr |= other.reaches_open_draft_pr;
         self.reaches_rematch |= other.reaches_rematch;
+        self.unassigned_on_done.extend(other.unassigned_on_done);
         for read in other.reads {
             if !self.reads.contains(&read) {
                 self.reads.push(read);
@@ -707,6 +713,7 @@ impl<'a> Analyser<'a> {
             reaches_open_draft_pr: !fx.points[Reaching::OpenDraftPr as usize].is_empty(),
             reaches_rematch: !fx.points[Reaching::Rematch as usize].is_empty(),
             reads: fx.reads,
+            unassigned_on_done: BTreeSet::new(),
         };
         match self.table.frames.get_mut(&fx.path) {
             Some(shared) => shared.join(assignment),
@@ -822,6 +829,52 @@ impl<'a> Analyser<'a> {
         }
     }
 
+    /// Records in the table entry of the sequence instance `child`, called at `site` in `cx`,
+    /// each declared output of `action` that the call requires but that some path to the
+    /// instance's `done` leaves unassigned; nothing when no path reaches `done`.
+    fn unassigned_on_done(
+        &mut self,
+        child: usize,
+        site: &CallSite,
+        action: &'a Action,
+        cx: &Cx<'_, 'a>,
+    ) {
+        let done = Outcome::parse("done").expect("`done` is an outcome");
+        let frame = &self.frames[child];
+        let Some(exit) = frame.exits.get(&done) else {
+            return;
+        };
+        let missing: BTreeSet<Name> = action
+            .outputs
+            .iter()
+            .filter(|(_, decl)| {
+                !decl.optional
+                    && decl
+                        .required_when
+                        .as_ref()
+                        .is_none_or(|input| self.bound(site, input, cx))
+            })
+            .filter(|(_, decl)| {
+                decl.from.as_ref().is_none_or(|from| {
+                    !exit
+                        .must
+                        .contains(&(below(&frame.path, &from.call), from.output.clone()))
+                })
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let path = frame.path.clone();
+        self.table
+            .frames
+            .entry(path)
+            .or_default()
+            .unassigned_on_done
+            .extend(missing);
+    }
+
     /// Runs the call `site` at `path` in the context `cx`, as a call-list position when `root`
     /// is true and as a chain call otherwise: its hooks, its bindings, its execution, its own
     /// chains and its routing. The states of its outcome chains that fall through.
@@ -861,6 +914,9 @@ impl<'a> Analyser<'a> {
             (Some(call), Some(action)) => self.sequence(call, action),
             _ => None,
         };
+        if let (Some(child), Some(action), true) = (child, instance, fx.checking) {
+            self.unassigned_on_done(child, site, action, cx);
+        }
         if let Some(child) = child {
             for reaching in [Reaching::OpenDraftPr, Reaching::Rematch] {
                 if !self.frames[child].points[reaching as usize].is_empty() {
