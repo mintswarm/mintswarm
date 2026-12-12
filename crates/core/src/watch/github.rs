@@ -8,9 +8,9 @@
 //! repositories. A completed `check_suite` names its pull requests by number in the `detail`
 //! key `pull_requests`, since it has no subject number.
 //!
-//! Beside `event` and `action`, the attributes carry four facts that [`normalise`] validates
+//! Beside `event` and `action`, the attributes carry six facts that [`normalise`] validates
 //! against a closed set or a fixed form, each set only when its value passes: `conclusion`,
-//! `head_sha`, `pull_requests` and `review_state`. The rest of the GitHub-written text stays in
+//! `head_sha`, `pull_requests`, `review_state`, `app` and `check_name`. The rest of the GitHub-written text stays in
 //! `detail` as untrusted text, the branch names `head_branch` and `ref` included, which are only
 //! form-checked.
 //!
@@ -560,6 +560,21 @@ fn branch_form(name: &str) -> Option<&str> {
     valid.then_some(name)
 }
 
+/// `slug` when it is 1 to 255 bytes, each ASCII `[a-z0-9-]`, and does not start with `-`: the
+/// form of a GitHub App slug.
+fn slug_form(slug: &str) -> Option<&str> {
+    let allowed = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+    let valid =
+        (1..=255).contains(&slug.len()) && slug.bytes().all(allowed) && !slug.starts_with('-');
+    valid.then_some(slug)
+}
+
+/// `name` when it is 1 to 255 bytes, each printable ASCII from 0x20 to 0x7e.
+fn check_name_form(name: &str) -> Option<&str> {
+    let valid = (1..=255).contains(&name.len()) && name.bytes().all(|b| (0x20..=0x7e).contains(&b));
+    valid.then_some(name)
+}
+
 /// The validated attributes beside `event` and `action`, each set only when its value passes
 /// its check:
 ///
@@ -571,7 +586,10 @@ fn branch_form(name: &str) -> Option<&str> {
 ///   `check_suite.pull_requests[].number` that are unsigned integers, joined by `,`, when there
 ///   are from one to [`PULL_REQUESTS_LIMIT`] of them;
 /// - `review_state`, for a submitted `pull_request_review`: its `review.state` through
-///   [`closed_set`] with [`REVIEW_STATES`], when it is a string.
+///   [`closed_set`] with [`REVIEW_STATES`], when it is a string;
+/// - `app`, for a completed `check_suite` or `check_run`: the delivering App's slug, its
+///   `app.slug`, through [`slug_form`];
+/// - `check_name`, for a completed `check_run`: the run's `name` through [`check_name_form`].
 fn facts(event: &str, action: &str, payload: &Map<String, Value>) -> HashMap<String, String> {
     let mut facts = HashMap::new();
     let mut set = |key: &str, value: Option<&str>| {
@@ -587,6 +605,23 @@ fn facts(event: &str, action: &str, payload: &Map<String, Value>) -> HashMap<Str
                 .get(event)
                 .and_then(|c| text_at(c.get("conclusion")))
                 .map(|value| closed_set(value, CONCLUSIONS)),
+        );
+        set(
+            "app",
+            payload
+                .get(event)
+                .and_then(|c| c.get("app"))
+                .and_then(|a| text_at(a.get("slug")))
+                .and_then(slug_form),
+        );
+    }
+    if event == "check_run" && completed {
+        set(
+            "check_name",
+            payload
+                .get("check_run")
+                .and_then(|c| text_at(c.get("name")))
+                .and_then(check_name_form),
         );
     }
     if event == "push" {
