@@ -624,6 +624,9 @@ fn dogfood_entries(sandbox: &Sandbox) -> Vec<String> {
         .collect()
 }
 
+/// The command needs no dogfood script: its one input from `.mintswarm/dogfood/` is the untracked
+/// `project-setup.yaml`, which names where the config is read from (the approved plan, assumption
+/// q1).
 #[test]
 fn works_with_no_dogfood_script() {
     let sandbox = Sandbox::new();
