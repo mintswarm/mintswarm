@@ -224,6 +224,15 @@ pub fn token_error(error: &TokenError) -> TrustError {
     }
 }
 
+/// A token error as a read error: [`RepoReadError::Transport`] when [`token_error`] classes it
+/// as transient, so it is retried, and [`RepoReadError::Inaccessible`] otherwise.
+pub fn token_read_error(error: &TokenError) -> RepoReadError {
+    match token_error(error) {
+        TrustError::Transient { class, .. } => RepoReadError::Transport(class.to_owned()),
+        TrustError::Permanent { .. } => RepoReadError::Inaccessible,
+    }
+}
+
 /// A [`load_admission`] error, classed: [`RepoReadError::RateLimited`], with its `retry_after`, and
 /// [`RepoReadError::Transport`] are transient, every other is permanent.
 pub fn load_error(error: &LoadTrustError) -> TrustError {
@@ -584,8 +593,39 @@ mod tests {
     use super::{
         BEE_CONFIG_VAR, KeeperConfigError, LoadTrustError, PERMANENT_RETRY, TRANSIENT_RETRY_MIN,
         TrustError, bee_configs, bee_paths, keeper_config, lexical, load_error, same_path,
-        token_error,
+        token_error, token_read_error,
     };
+
+    #[test]
+    fn a_transient_token_error_is_a_transport_error() {
+        let exhausted = TokenError::Exhausted(Exhausted {
+            endpoint: "POST /app/installations/1/access_tokens".to_owned(),
+            attempts: 3,
+            last: Failure::Timeout,
+        });
+        assert!(matches!(
+            token_read_error(&exhausted),
+            RepoReadError::Transport(_)
+        ));
+    }
+
+    #[test]
+    fn a_permanent_token_error_is_inaccessible() {
+        for error in [
+            TokenError::NoPermissions,
+            TokenError::Client,
+            TokenError::InvalidName {
+                what: "owner",
+                value: "a b".to_owned(),
+            },
+        ] {
+            assert_eq!(
+                token_read_error(&error),
+                RepoReadError::Inaccessible,
+                "{error:?}"
+            );
+        }
+    }
 
     fn is_transient(error: &TrustError) -> bool {
         matches!(error, TrustError::Transient { .. })

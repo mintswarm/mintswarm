@@ -13,7 +13,8 @@
 //! [`evaluate`] is pure: the caller reads every fact from the tracker and passes it in
 //! [`Facts`]; nothing here reads, posts or merges. The [`Outcome`] carries every failing guard
 //! as a [`Reason`] class, each at most once and in guard order, so a reply keyed on the reason
-//! set does not depend on how the guards are written. The approvals are collected by the
+//! set does not depend on how the guards are written. [`Reason::summary`] is the reason set's
+//! rendered key: the text a merge refusal lists for each reason. The approvals are collected by the
 //! private `approvals` module, which states when an approval stands.
 
 use std::collections::BTreeMap;
@@ -74,7 +75,9 @@ pub struct Facts<'a> {
     pub merge: &'a ActionTrust,
     /// Every review of the pull request, in host order.
     pub reviews: &'a [Review],
-    /// The pull request's conversation comments, read only for the Approve hint.
+    /// The pull request's conversation comments, read for the Approve hint and, by
+    /// [`keeper::merge`](crate::keeper::merge), for the keeper's own merge-ready records,
+    /// merge refusals and answers.
     pub comments: &'a [Comment],
     /// Every review thread of the pull request.
     ///
@@ -216,6 +219,78 @@ pub enum Reason {
     ProtectedPath,
     /// A field of the pull request changed between the checks and the merge.
     ChangedDuringChecks,
+}
+
+impl Reason {
+    /// The reason as one short sentence without a closing full stop: the text a merge refusal
+    /// lists, and so the key of the reason set it was posted for.
+    pub fn summary(self) -> &'static str {
+        match self {
+            Reason::NoLinkedIssue => "the branch links no issue",
+            Reason::IssueUntrusted => "the linked issue is not trusted",
+            Reason::IssueNotAwaitingMerge => "the linked issue is not awaiting merge",
+            Reason::NotOpen => "the pull request is not open",
+            Reason::Draft => "the pull request is a draft",
+            Reason::WrongBase => "the pull request targets another base",
+            Reason::NotFactoryBranch => "the head branch is not a factory branch",
+            Reason::ForkHead => "the head branch is not in this repository",
+            Reason::Hold => "the pull request carries the hold label",
+            Reason::MergeabilityUnknown => {
+                "GitHub has not worked out whether the pull request is mergeable"
+            }
+            Reason::NotMergeable => "GitHub reports the pull request not mergeable",
+            Reason::Conflict => "the pull request conflicts with its base",
+            Reason::ChecksNotAtHead => "the checks were read at another commit than the head",
+            Reason::NoGatesCheck => "the gates check is missing",
+            Reason::SuiteMissing => "the gates check's suite is missing",
+            Reason::ForeignGateRun => "a run in the gates suite is by another App",
+            Reason::SuiteNotSucceeded => "a check suite has not succeeded",
+            Reason::RunNotSucceeded => "a check run has not succeeded",
+            Reason::NoGlossaryCheck => "the glossary check has not succeeded",
+            Reason::TooManyStatuses => "there are more statuses than one page shows",
+            Reason::StatusNotSucceeded => "a commit status has not succeeded",
+            Reason::UnresolvedThreads => "a review thread is unresolved",
+            Reason::ReviewRerequested => "a review was requested again",
+            Reason::ApprovalsNotTrusted => "no approval is trusted",
+            Reason::NotCovered => "the approvals do not cover every approval group",
+            Reason::ShapeChanged => "an approval was not shown to keep the approved shape",
+            Reason::HeadNotApproved => "the head moved since it was checked",
+            Reason::ForeignIssue => "the head branch names another issue",
+            Reason::NoApprovalSteer => "no approval steer names the head",
+            Reason::ApprovalWithdrawn => "a later steer withdraws the approval",
+            Reason::NotOpenedByBee => "the glossary pull request was not opened by the bee",
+            Reason::NoChangedFiles => "the glossary pull request changes no file",
+            Reason::NonGlossaryFile => {
+                "the glossary pull request changes a file outside the glossary"
+            }
+            Reason::NoGlossaryMarker => "the glossary pull request's body has no glossary marker",
+            Reason::SourceNotSingle => {
+                "the glossary pull request does not cite exactly one source comment"
+            }
+            Reason::SourceUnreadable => "the glossary pull request's source comment cannot be read",
+            Reason::SourceNotRecord => {
+                "the glossary pull request's source is not an approval record"
+            }
+            Reason::SourceByBot => "the glossary pull request's source was written by another bot",
+            Reason::SourceNotPermitted => {
+                "the glossary pull request's source author may not approve it"
+            }
+            Reason::SourceNotBefore => {
+                "the glossary pull request's source was not written before it"
+            }
+            Reason::SteerOnGlossaryPr => "a steer is on the glossary pull request",
+            Reason::SteerOnJudgedPr => "a steer is on the pull request",
+            Reason::RecordTool => "the landing decision record does not read as one",
+            Reason::RecordHead => "the landing decision record judged another pull request or head",
+            Reason::FloorFailed => "the landing floor is not usable",
+            Reason::FloorHit => "a landing floor rule hit",
+            Reason::HardTrigger => "the landing judgement holds a hard trigger",
+            Reason::LowConfidence => "the landing judgement's confidence is too low",
+            Reason::NoChanges => "the pull request changes no file",
+            Reason::ProtectedPath => "the pull request changes a protected path",
+            Reason::ChangedDuringChecks => "the pull request changed during the checks",
+        }
+    }
 }
 
 /// One failing guard: its class and a sentence naming what failed, the run, status, steer

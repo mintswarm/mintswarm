@@ -9,6 +9,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use mintswarm_core::keeper::land::{MergeTokens, TrackerToken};
 use mintswarm_core::keeper_client::KeeperClient;
 use mintswarm_core::state_sync::sweep::Listing;
 use mintswarm_core::tracker::github::{
@@ -18,7 +19,7 @@ use mintswarm_core::tracker::{ReadFailure, ReadFailureKind};
 use mintswarm_domain::field::{
     FieldError, FieldFinding, FieldRead, FieldRef, FieldSource, FieldValue,
 };
-use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, RepoReadError};
+use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     ArtifactReads, AssignmentReason, Assignments, CodeOwners, Collaborators, CommentEdits,
@@ -26,11 +27,12 @@ use mintswarm_domain::tracker::{
     Merges, ParentIssue, Reactions, RepoRole, RequestedReviewers, ReviewApprovals, ReviewThread,
     Reviews, Statuses, SubItem, ThreadWrites,
 };
-use mintswarm_domain::vcs::RepoPath;
+use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
-    Clock, CommentClient, CommentError, ContentLimiter, FieldClient, GitHubReads, GitHubRepoReads,
-    IssueQuery, IssueState, IssueWrites, Kinds, MergeClient, NOTE_MARKER, Permissions, PullWrites,
-    RetryPolicy, ReviewWrites, StatusClient, Token, TokenError, WriteError,
+    Clock, CommentClient, CommentError, ContentLimiter, Exhausted, Failure, FieldClient,
+    GitHubReads, GitHubRepoReads, IssueQuery, IssueState, IssueWrites, Kinds, MergeClient,
+    NOTE_MARKER, Permissions, PullWrites, RetryPolicy, ReviewWrites, StatusClient, Token,
+    TokenError, WriteError,
 };
 use mintswarm_rules::render::decision::refusal;
 use serde_json::Value;
@@ -139,19 +141,27 @@ const NOT_FOUND: &str = r#"{"message":"Not Found","status":"404"}"#;
 /// The permission sets the token source was asked for, in order.
 type Asked = Arc<Mutex<Vec<Permissions>>>;
 
+/// The repositories the token source was asked for, as `owner/name`, in order.
+type Scoped = Arc<Mutex<Vec<String>>>;
+
 /// A token source that hands out one fixed token and records each set of permissions asked
-/// for.
+/// for, and the repository it was asked for.
 struct FixedTokens {
     asked: Asked,
+    scoped: Scoped,
 }
 
 impl InstallationTokens for FixedTokens {
     async fn token(
         &self,
-        _owner: &str,
-        _repo: &str,
+        owner: &str,
+        repo: &str,
         permissions: &Permissions,
     ) -> Result<Token, TokenError> {
+        self.scoped
+            .lock()
+            .expect("poisoned")
+            .push(format!("{owner}/{repo}"));
         self.asked
             .lock()
             .expect("poisoned")
@@ -183,7 +193,8 @@ fn tracker(responder: &Responder) -> GitHubTracker<FixedTokens> {
 
 /// A tracker over `responder`, and what its token source was asked for.
 fn recording_tracker(responder: &Responder) -> (GitHubTracker<FixedTokens>, Asked) {
-    tracker_with(responder, Clock::system(), single_attempt())
+    let (tracker, asked, _) = tracker_with(responder, Clock::system(), single_attempt());
+    (tracker, asked)
 }
 
 /// A tracker whose comment client probes at the fixed [`NOW`] and tries a create twice, with
@@ -199,15 +210,37 @@ fn probing_tracker(responder: &Responder) -> GitHubTracker<FixedTokens> {
 }
 
 /// A tracker over `responder` whose comment client times its probes by `clock` and retries
-/// with `comments`; every other client makes a single attempt.
+/// with `comments`; every other client makes a single attempt; with what its token source was
+/// asked for, and for which repositories.
 fn tracker_with(
     responder: &Responder,
     clock: Clock,
     comments: RetryPolicy,
-) -> (GitHubTracker<FixedTokens>, Asked) {
+) -> (GitHubTracker<FixedTokens>, Asked, Scoped) {
+    let asked = Asked::default();
+    let scoped = Scoped::default();
+    let tokens = FixedTokens {
+        asked: Arc::clone(&asked),
+        scoped: Arc::clone(&scoped),
+    };
+    (
+        GitHubTracker::new(
+            responder.base.as_str(),
+            "acme",
+            "widgets",
+            tokens,
+            clients(responder, clock, comments),
+        ),
+        asked,
+        scoped,
+    )
+}
+
+/// The clients of a tracker over `responder`, as [`tracker_with`] describes them.
+fn clients(responder: &Responder, clock: Clock, comments: RetryPolicy) -> GitHubClients {
     let base = responder.base.as_str();
     let limiter = Arc::new(ContentLimiter::new(clock.clone()));
-    let clients = GitHubClients {
+    GitHubClients {
         reads: GitHubReads::new(
             base,
             "acme",
@@ -249,15 +282,21 @@ fn tracker_with(
         reviews: ReviewWrites::new(base, "acme", "widgets", limiter)
             .unwrap()
             .with_retry(single_attempt()),
-    };
-    let asked = Asked::default();
-    let tokens = FixedTokens {
-        asked: Arc::clone(&asked),
-    };
-    (
-        GitHubTracker::new(base, "acme", "widgets", tokens, clients),
-        asked,
-    )
+    }
+}
+
+/// A token source whose every token fails with the error its function makes.
+struct FailingTokens(fn() -> TokenError);
+
+impl InstallationTokens for FailingTokens {
+    async fn token(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _permissions: &Permissions,
+    ) -> Result<Token, TokenError> {
+        Err((self.0)())
+    }
 }
 
 fn effort() -> FieldRef {
@@ -361,6 +400,102 @@ fn reads_ask_for_read_only_sets_and_decision_writes_for_exactly_the_decision_wri
         KeeperClient::write_permissions(),
         Permissions::decision_write()
     );
+}
+
+#[tokio::test]
+async fn merge_token_asks_for_merge_only_on_the_one_repository() {
+    let responder = Responder::start().await;
+    let (tracker, asked, scoped) = tracker_with(&responder, Clock::system(), single_attempt());
+    tracker.merge_token().await.unwrap();
+    assert_eq!(*asked.lock().unwrap(), vec![Permissions::merge()]);
+    assert_eq!(*scoped.lock().unwrap(), vec!["acme/widgets".to_owned()]);
+    let tokens = TrackerToken(&tracker);
+    for _ in 0..2 {
+        MergeTokens::<GitHubTracker<FixedTokens>>::merge_token(&tokens)
+            .await
+            .unwrap();
+    }
+    assert_eq!(asked.lock().unwrap().len(), 3);
+    assert!(
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|permissions| *permissions == Permissions::merge())
+    );
+    assert_eq!(scoped.lock().unwrap().len(), 3);
+    assert!(responder.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_branch_tip_is_read_with_a_contents_read_token() {
+    let responder = Responder::start().await;
+    let tip = "f".repeat(40);
+    responder.reply(
+        200,
+        format!(r#"{{"name":"master","commit":{{"sha":"{tip}"}}}}"#),
+    );
+    let (tracker, asked) = recording_tracker(&responder);
+    let head = tracker
+        .branch_head(&BranchName("master".into()))
+        .await
+        .unwrap();
+    assert_eq!(head, RevId(tip));
+    assert_eq!(*asked.lock().unwrap(), vec![GitHubRepoReads::permissions()]);
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/repos/acme/widgets/branches/master");
+}
+
+#[tokio::test]
+async fn a_repository_read_classes_its_token_error() {
+    let responder = Responder::start().await;
+    let failing = |make: fn() -> TokenError| {
+        GitHubTracker::new(
+            responder.base.as_str(),
+            "acme",
+            "widgets",
+            FailingTokens(make),
+            clients(&responder, Clock::system(), single_attempt()),
+        )
+    };
+    let master = BranchName("master".into());
+    let permanent: [fn() -> TokenError; 2] = [|| TokenError::NoPermissions, || TokenError::Client];
+    for make in permanent {
+        let error = failing(make).branch_head(&master).await.unwrap_err();
+        assert_eq!(error, RepoReadError::Inaccessible);
+    }
+    let transient = failing(|| {
+        TokenError::Exhausted(Exhausted {
+            endpoint: "POST /app/installations/1/access_tokens".to_owned(),
+            attempts: 3,
+            last: Failure::Timeout,
+        })
+    });
+    let error = transient.branch_head(&master).await.unwrap_err();
+    assert!(matches!(error, RepoReadError::Transport(_)), "{error:?}");
+    let error = transient
+        .branch_head(&BranchName("a..b".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(error, RepoReadError::InvalidBranch);
+    let path = RepoPath(b"CODEOWNERS".to_vec());
+    let error = transient
+        .read_file(&RevId("master".into()), &path)
+        .await
+        .unwrap_err();
+    assert_eq!(error, RepoReadError::InvalidRev);
+    let error = transient
+        .read_file(&RevId("f".repeat(40)), &RepoPath(b"a/../b".to_vec()))
+        .await
+        .unwrap_err();
+    assert_eq!(error, RepoReadError::InvalidPath);
+    let error = transient
+        .read_file(&RevId("f".repeat(40)), &path)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, RepoReadError::Transport(_)), "{error:?}");
+    assert!(responder.requests().is_empty());
 }
 
 #[tokio::test]

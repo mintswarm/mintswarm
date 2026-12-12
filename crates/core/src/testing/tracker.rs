@@ -31,6 +31,9 @@
 //! pull request's reviews, by the bot at the fake's current time. A test may make one login's
 //! permission read fail with [`FakeTracker::fail_permission`].
 //!
+//! It implements [`RepoReads`] over the seeded files and the branch tips
+//! [`FakeTracker::set_branch_head`] sets, so a test can move the base branch.
+//!
 //! It also implements the sweep's [`Listing`]: each listing is recorded, and answered with the
 //! seeded issues that match its state, labels and creator, dated with the fake's current time.
 //! An [`Issue`] carries no update time, so `since` leaves out only the issues the fake knows an
@@ -56,7 +59,7 @@ use std::time::Duration;
 use mintswarm_domain::field::{
     FieldError, FieldFinding, FieldRead, FieldRef, FieldSource, FieldValue,
 };
-use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile};
+use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     Artifact, ChangedFile, CheckRun, CheckSuite, CodeOwners, Collaborators, CombinedStatus,
@@ -67,7 +70,7 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_domain::tracker::{ArtifactReads, AssignmentReason, Assignments};
 use mintswarm_domain::tracker::{CommentReads, ReviewApprovals, ThreadWrites};
-use mintswarm_domain::vcs::RepoPath;
+use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
     AssignedEvent, IssueList, IssueQuery, IssueState, Token, is_commit_id, releasable,
 };
@@ -348,6 +351,8 @@ struct State {
     commit_statuses: HashMap<RevId, CombinedStatus>,
     /// The repository's file texts, by commit and path.
     files: HashMap<(RevId, String), String>,
+    /// The tip of each branch, as [`RepoReads::branch_head`] answers it.
+    branch_heads: HashMap<BranchName, RevId>,
     /// The scripted merges of each pull request, answered first to last.
     merges: HashMap<PrNumber, Vec<FakeMerge>>,
     /// The scripted read changes, by the read that applies them and the pull request they
@@ -638,6 +643,7 @@ impl FakeTracker {
                 check_suites: HashMap::new(),
                 commit_statuses: HashMap::new(),
                 files: HashMap::new(),
+                branch_heads: HashMap::new(),
                 merges: HashMap::new(),
                 changes: HashMap::new(),
                 failing_permissions: HashSet::new(),
@@ -918,6 +924,11 @@ impl FakeTracker {
         self.state()
             .files
             .insert((rev.clone(), path.to_owned()), text.to_owned());
+    }
+
+    /// Sets the tip of `branch` to `rev`, as a push to it would.
+    pub fn set_branch_head(&self, branch: &BranchName, rev: RevId) {
+        self.state().branch_heads.insert(branch.clone(), rev);
     }
 
     /// Moves `pr`'s current head to `head`, as a push to its branch would.
@@ -1722,6 +1733,39 @@ impl Reviews for FakeTracker {
             });
         state.apply_next(ReadKind::Statuses, None, Some(&sha));
         Ok(status)
+    }
+}
+
+/// The seeded branch tips and file texts. A branch with no tip seeded, and the default branch,
+/// which the fake does not model, are [`RepoReadError::Inaccessible`]; a `rev` that is not a full
+/// commit id is [`RepoReadError::InvalidRev`].
+impl RepoReads for FakeTracker {
+    async fn branch_head(&self, branch: &BranchName) -> Result<RevId, RepoReadError> {
+        self.state()
+            .branch_heads
+            .get(branch)
+            .cloned()
+            .ok_or(RepoReadError::Inaccessible)
+    }
+
+    async fn default_branch(&self) -> Result<BranchName, RepoReadError> {
+        Err(RepoReadError::Inaccessible)
+    }
+
+    async fn read_file(
+        &self,
+        rev: &RevId,
+        path: &RepoPath,
+    ) -> Result<Option<Vec<u8>>, RepoReadError> {
+        if !is_commit_id(&rev.0) {
+            return Err(RepoReadError::InvalidRev);
+        }
+        let path = String::from_utf8_lossy(&path.0).into_owned();
+        Ok(self
+            .state()
+            .files
+            .get(&(rev.clone(), path))
+            .map(|text| text.clone().into_bytes()))
     }
 }
 

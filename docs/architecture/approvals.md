@@ -70,6 +70,34 @@ An old record, with only a digest line and no `decision` entry, writes no decisi
 
 The session's `msw-record-approval` skill posts the tool's output as the keeper.
 
+## The keeper's merge
+
+A factory pull request is approved by a GitHub review, never by a comment. `keeper::merge` (`crates/core/src/keeper/merge.rs`) runs on a pull request evaluation, over the facts the caller read, and decides with `keeper::checks::evaluate`. It works in this order:
+
+1. Each `Approve` comment by a person gets one hint reply, keyed `<!-- mintswarm: answer <comment id> -->`, linking the pull request's files page, where the review is given. It is posted once, a merged pull request included, and no merge follows from it.
+2. A merged pull request is the completion pass: when a keeper merge-ready record names its head, its assignees are released. Nothing else is posted.
+3. A pull request that is not merge-ready gets a merge refusal only when an approval is in play: it is open and has an `APPROVED` review. Nothing is minted.
+4. A merge-ready pull request is read again, waiting while GitHub works out whether it is mergeable. A head other than the evaluated one is refused with `HeadNotApproved`. Otherwise every fact `evaluate` judges is read again: the linked issue and its `msw-state`, the reviews, the review threads, the requested reviewers, the approval groups (the CODEOWNERS file at the base branch's current tip, over the changed files), each approver's role on the repository, and the check runs, the check suites and the statuses at the head. Only the base config is kept from the caller (the repository, the base branch, `tracker.ingest`, and the `approve_pr` and `merge` rows), with the empty `same_shape`. `evaluate` then runs again on those fresh facts. A failing guard, a pull request field that changed, or a base tip other than the one the caller read the CODEOWNERS file at (`ChangedDuringChecks`), is refused, and no record, token or merge follows. The keeper bypasses the ruleset, so GitHub does not check its merge again.
+5. The merge-ready record, `<!-- mintswarm: merge ready -->`, names the head on its `Head:` line, the approving reviews and the checks guard 5 judges. It is posted once per head, so a run after a crash between the record and the merge posts no second one.
+6. One merge token is minted for the call, the squash merge is pinned to the head and titled `<title> (#N)`, and the token is dropped. A moved head is refused with `HeadNotApproved` and a merge GitHub refuses with `NotMergeable`. A failure that may have landed is answered by the read-back, never by a second merge.
+7. The read-back: merged at the recorded head releases the pull request's assignees; merged at another head is reported and releases nothing.
+
+The merge token is an installation token of the keeper App with `Permissions::merge` only, scoped to the one repository (`GitHubTracker::merge_token`, through `keeper::land::TrackerToken`). Every other write uses the narrower decision-write token.
+
+A merge refusal, `<!-- mintswarm: merge refused <head sha> -->`, lists each reason as its `Reason::summary`. It is posted once per head and reason set: it is skipped only when the keeper's latest refusal at that head already has the same body, so a reason set that comes back after another one is posted again.
+
+The outcome maps onto the job table's `ReviewPr` wait:
+
+| Outcome | Events |
+| --- | --- |
+| merged | `PrApproved`, then `Merged` (`MergedHeadMatches`) |
+| merged at another head | `PrApproved`, then `Merged` (`MergedHeadDiffers`), escalated as `MergedHeadMismatch` |
+| head moved after the record | `PrApproved`, then `HeadMoved`, back to `ReviewPr` |
+| refused after the record | `PrApproved`, then `MergeRefused`, escalated |
+| refused before the record, or not ready | none; the next evaluation decides |
+
+Each run also gives one JSON line, `evaluator: keeper-merge`.
+
 ## Planned
 
-Switching approvals on in `mintswarm-server` is planned ([#570](https://github.com/mintswarm/mintswarm/issues/570)).
+Switching approvals on in `mintswarm-server`, and running the keeper's merge on pull request evaluations, are planned ([#570](https://github.com/mintswarm/mintswarm/issues/570)).

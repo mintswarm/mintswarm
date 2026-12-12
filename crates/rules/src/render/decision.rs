@@ -12,7 +12,8 @@
 //! - [`set_back`]: the reply when a hand-set approval is set back to
 //!   [`AWAITING_APPROVAL`](mintswarm_config::AWAITING_APPROVAL);
 //! - [`merge_ready`] and [`merge_refused`]: the merge records on a pull request, for a head of
-//!   40 or 64 lowercase hexadecimal characters only;
+//!   40 or 64 lowercase hexadecimal characters only, and [`merge_ready_head`], which reads the
+//!   head a merge-ready record names back;
 //! - [`shadow_line`] and [`decide_shadow`]: the maintainer's decision in a shadow record, in
 //!   place of [`PENDING_DECISION`];
 //! - [`decide_artifact`]: the maintainer's decision appended to the `Plan approval decision`
@@ -416,11 +417,12 @@ pub fn hint(answer: u64, hint: &Hint, kind: Option<PackageKind>) -> String {
     )
 }
 
-/// The answer to an approve command on a pull request: a pull request is approved by a review.
-pub fn pr_hint(answer: u64) -> String {
+/// The answer to an approve command on a pull request: a pull request is approved by a review,
+/// given on `review_url`, the pull request's files page.
+pub fn pr_hint(answer: u64, review_url: &str) -> String {
     format!(
         "{}\nA pull request is approved by a GitHub review of its head commit; an `{}` comment is \
-         no approval.\n",
+         no approval.\n\nGive the [review]({review_url}).\n",
         Marker::Answer(answer).lines(),
         Command::Approve.word()
     )
@@ -452,7 +454,7 @@ pub fn merge_ready(head: &RevId, reviews: &[Review], checks: &[CheckState]) -> O
         return None;
     }
     let mut out = Marker::MergeReady.lines();
-    out.push_str(&format!("\nHead: {}\n", span(&head.0)));
+    out.push_str(&format!("\n{HEAD_LINE}{}\n", span(&head.0)));
     let mut rows: Vec<String> = reviews
         .iter()
         .map(|review| {
@@ -478,6 +480,30 @@ pub fn merge_ready(head: &RevId, reviews: &[Review], checks: &[CheckState]) -> O
         }
     }
     Some(out)
+}
+
+/// What opens the head line of a merge-ready record, before the head's span.
+const HEAD_LINE: &str = "Head: ";
+
+/// The head a merge-ready record names: the head of `body` when [`read`] takes it as
+/// [`Marker::MergeReady`] and its first line after the marker that is not blank is the `Head:`
+/// line, holding a head of 40 or 64 lowercase hexadecimal characters in a code span; nothing for
+/// any other body.
+pub fn merge_ready_head(body: &str) -> Option<RevId> {
+    if read(body)? != Marker::MergeReady {
+        return None;
+    }
+    let text = body.replace("\r\n", "\n");
+    let line = text
+        .split('\n')
+        .map(py_strip)
+        .skip(1)
+        .find(|line| !line.is_empty())?;
+    head_of(
+        line.strip_prefix(HEAD_LINE)?
+            .strip_prefix('`')?
+            .strip_suffix('`')?,
+    )
 }
 
 /// The merge refusal at `head`: one line per reason; nothing when `head` is not 40 or 64

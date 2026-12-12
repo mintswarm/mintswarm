@@ -12,11 +12,11 @@ use mintswarm_domain::hosting::{Host, RepoReadError, RepoReads};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::tracker::Login;
 use mintswarm_domain::vcs::{BranchName, RepoPath};
-use mintswarm_github::{GitHubReads, GitHubRepoReads, Kinds, Token, TokenError};
+use mintswarm_github::{GitHubReads, GitHubRepoReads, Kinds, Token};
 
 use super::{HostedRepo, PinHost};
 use crate::tracker::github::InstallationTokens;
-use crate::watch::{TrustError, token_error};
+use crate::watch::token_read_error;
 
 /// The pin host on GitHub, as the App whose installation tokens `T` mints.
 #[derive(Debug)]
@@ -64,15 +64,6 @@ impl<T: InstallationTokens> GitHubPinHost<T> {
     }
 }
 
-/// A token error as a read error: [`RepoReadError::Transport`] when [`token_error`] classes it
-/// as transient, so it is retried, and [`RepoReadError::Inaccessible`] otherwise.
-fn token_read_error(error: &TokenError) -> RepoReadError {
-    match token_error(error) {
-        TrustError::Transient { class, .. } => RepoReadError::Transport(class.to_owned()),
-        TrustError::Permanent { .. } => RepoReadError::Inaccessible,
-    }
-}
-
 impl<T: InstallationTokens> PinHost for GitHubPinHost<T> {
     async fn branch_head(
         &self,
@@ -91,44 +82,5 @@ impl<T: InstallationTokens> PinHost for GitHubPinHost<T> {
     ) -> Result<Option<Vec<u8>>, RepoReadError> {
         let (reads, token) = self.reads(repo).await?;
         reads.repo_reads(&token).read_file(rev, path).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use mintswarm_domain::hosting::RepoReadError;
-    use mintswarm_github::{Exhausted, Failure, TokenError};
-
-    use super::token_read_error;
-
-    #[test]
-    fn a_transient_token_error_is_a_transport_error() {
-        let exhausted = TokenError::Exhausted(Exhausted {
-            endpoint: "POST /app/installations/1/access_tokens".to_owned(),
-            attempts: 3,
-            last: Failure::Timeout,
-        });
-        assert!(matches!(
-            token_read_error(&exhausted),
-            RepoReadError::Transport(_)
-        ));
-    }
-
-    #[test]
-    fn a_permanent_token_error_is_inaccessible() {
-        for error in [
-            TokenError::NoPermissions,
-            TokenError::Client,
-            TokenError::InvalidName {
-                what: "owner",
-                value: "a b".to_owned(),
-            },
-        ] {
-            assert_eq!(
-                token_read_error(&error),
-                RepoReadError::Inaccessible,
-                "{error:?}"
-            );
-        }
     }
 }

@@ -45,7 +45,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead, FieldRef, FieldSource};
-use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError};
+use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::retry::{Exhausted, Failure};
 use mintswarm_domain::tracker::{
@@ -56,16 +56,19 @@ use mintswarm_domain::tracker::{
     ReviewComment, ReviewThread, Reviews, Statuses, SubItem, TrackerBase,
 };
 use mintswarm_domain::tracker::{CommentReads, ReviewApprovals, ThreadWrites};
+use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
     CommentClient, CommentError, FieldClient, FieldPass, GitHubFieldCatalogue, GitHubReads,
-    IssueList, IssueQuery, IssueWrites, MergeClient, MergeError, NOTE_MARKER, Permissions,
-    PullWriteError, PullWrites, ReadError, ReviewEvent, ReviewWrites, STEER_MARKER, StatusClient,
-    StatusError, Token, TokenClient, TokenError, WriteError, releasable,
+    GitHubRepoReads, IssueList, IssueQuery, IssueWrites, MergeClient, MergeError, NOTE_MARKER,
+    Permissions, PullWriteError, PullWrites, ReadError, ReviewEvent, ReviewWrites, STEER_MARKER,
+    StatusClient, StatusError, Token, TokenClient, TokenError, WriteError, is_commit_id,
+    is_readable_path, releasable,
 };
 use mintswarm_rules::render::decision::{Marker, answer_of};
 
 use crate::state_sync::sweep::Listing;
 use crate::tracker::{ReadFailure, ReadFailureKind};
+use crate::watch::token_read_error;
 
 /// The operator's step for a field whose id cannot be resolved, as the deferral log names it.
 const FIELD_IDS_STEP: &str = "set the field on one issue by hand so its values show the field's \
@@ -755,6 +758,61 @@ impl<T: InstallationTokens> CodeOwners for GitHubTracker<T> {
     async fn read_changed_files(&self, pr: PrNumber) -> Result<Vec<ChangedFile>, Self::Error> {
         let token = self.read_token().await?;
         Ok(self.clients.reads.read_changed_files(&token, pr).await?)
+    }
+}
+
+impl<T: InstallationTokens> GitHubTracker<T> {
+    /// The call's token for a repository read, its error classed as
+    /// [`token_read_error`] classes it: a transient one is [`RepoReadError::Transport`], retried,
+    /// and a permanent one [`RepoReadError::Inaccessible`].
+    async fn repo_token(&self) -> Result<Token, RepoReadError> {
+        self.tokens
+            .token(&self.owner, &self.repo, &GitHubRepoReads::permissions())
+            .await
+            .map_err(|error| token_read_error(&error))
+    }
+}
+
+/// The repository reads, each with a token minted for the call with
+/// [`GitHubRepoReads::permissions`]. An invalid branch name, a revision that is not a full commit
+/// id and a path the host cannot name are refused before a token is minted.
+impl<T: InstallationTokens> RepoReads for GitHubTracker<T> {
+    /// An invalid branch name is refused as [`RepoReadError::InvalidBranch`] before a token is
+    /// minted.
+    async fn branch_head(&self, branch: &BranchName) -> Result<RevId, RepoReadError> {
+        if !BranchName::is_valid(&branch.0) {
+            return Err(RepoReadError::InvalidBranch);
+        }
+        let token = self.repo_token().await?;
+        self.clients
+            .reads
+            .repo_reads(&token)
+            .branch_head(branch)
+            .await
+    }
+
+    async fn default_branch(&self) -> Result<BranchName, RepoReadError> {
+        let token = self.repo_token().await?;
+        self.clients.reads.repo_reads(&token).default_branch().await
+    }
+
+    async fn read_file(
+        &self,
+        rev: &RevId,
+        path: &RepoPath,
+    ) -> Result<Option<Vec<u8>>, RepoReadError> {
+        if !is_commit_id(&rev.0) {
+            return Err(RepoReadError::InvalidRev);
+        }
+        if !is_readable_path(path) {
+            return Err(RepoReadError::InvalidPath);
+        }
+        let token = self.repo_token().await?;
+        self.clients
+            .reads
+            .repo_reads(&token)
+            .read_file(rev, path)
+            .await
     }
 }
 
