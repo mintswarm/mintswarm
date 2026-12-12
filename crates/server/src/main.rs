@@ -128,13 +128,18 @@ enum ToolAction {
     FileTickets(FileTicketsArgs),
     /// Land pull request PR as the keeper, with the config MSW_KEEPER_CONFIG names, through the
     /// keeper's land operation: at the head --sha the maintainer approved, on its approval steer,
-    /// or with --glossary a glossary PR on the source it cites. Answered bot review threads are
-    /// resolved first, every fact is read again right before the squash merge, and with
-    /// --dry-run nothing is written. Exit 0 when merged or when a dry run passed, 1 when refused,
-    /// when the merge call is refused or for a failure reaching GitHub, 2 for a bad argument,
-    /// setup, keeper or bee config, a --base whose .mintswarm/config.yaml does not read or whose
-    /// tracker.actions.merge.apps does not name the keeper, or a refusal before GitHub is
-    /// reached
+    /// or with --glossary a glossary PR on the source it cites, or with --judged N in the
+    /// maintainer's place, under the judged landing policy of the config at --base, when the
+    /// landing decision record (artefact N of --issue) and the pull request pass every check;
+    /// only then are the answered threads resolved and the keeper's approving review, minted
+    /// with pull_requests write and metadata read for that call alone, and the approval steer
+    /// posted, and printed as `approved:`, `approved_at:`, `approved_by:` and `steer:` lines.
+    /// Answered bot review threads are resolved first, every fact is read again right before the
+    /// squash merge, and with --dry-run nothing is written. Exit 0 when merged or when a dry run
+    /// passed, 1 when refused, when the merge call is refused or for a failure reaching GitHub,
+    /// 2 for a bad argument, setup, keeper or bee config, a --base whose .mintswarm/config.yaml
+    /// does not read, whose tracker.actions.merge.apps does not name the keeper or, with
+    /// --judged, that gives no judged landing policy, or a refusal before GitHub is reached
     Land(LandArgs),
 }
 
@@ -176,7 +181,8 @@ struct LandArgs {
     #[arg(long, value_name = "FILE")]
     setup: PathBuf,
     /// The revision of the working directory's repository whose .mintswarm/config.yaml gives
-    /// tracker.actions.merge.apps, such as origin/WORK, WORK being the work branch
+    /// tracker.actions.merge.apps and, with --judged, the judged landing policy, such as
+    /// origin/WORK, WORK being the work branch
     #[arg(long, value_name = "REF", allow_hyphen_values = true)]
     base: String,
     /// The head commit the maintainer approved, 40 lowercase hex characters
@@ -194,6 +200,16 @@ struct LandArgs {
     /// Land a glossary PR on its cited source, with no approval steer
     #[arg(long)]
     glossary: bool,
+    /// Approve and land in the maintainer's place under the judged landing policy of the config
+    /// at --base, on the landing decision record published as artefact N of --issue
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "issue",
+        conflicts_with = "glossary",
+        value_parser = RangedU64ValueParser::<u64>::new().range(1..)
+    )]
+    judged: Option<u64>,
     /// Check everything, write nothing
     #[arg(long)]
     dry_run: bool,
@@ -1093,6 +1109,7 @@ fn run_land(args: LandArgs) -> ExitCode {
         address: args.address_artefact,
         review: args.review_artefact,
         glossary: args.glossary,
+        judged: args.judged,
         dry_run: args.dry_run,
         retry_delay: args.retry_delay,
         work_dir: PathBuf::from("."),

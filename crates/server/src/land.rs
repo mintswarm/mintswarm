@@ -2,13 +2,26 @@
 //! approved, or a glossary PR on the source it cites, through the keeper's land operation
 //! ([`mintswarm_core::keeper::land`]), with tokens minted in process for each call.
 //!
+//! With `--judged N` it runs the keeper's judged approval
+//! ([`mintswarm_core::keeper::judged`]) instead: it checks the landing decision record, artefact
+//! `N` of `--issue`, and the pull request against the judged landing policy, and only when every
+//! check holds resolves the answered threads, posts the keeper's approving review and the
+//! approval steer, and lands through the same land operation. The approving review is the one
+//! call that mints a token with the reviews permission set, `pull_requests` write and `metadata`
+//! read, and only after every check passed on a run that is not a dry run.
+//!
 //! Before anything is minted it checks the arguments, reads the work branch of `--repo` from the
 //! project setup file `--setup`, checks the keeper's App config (`MSW_KEEPER_CONFIG`, refused as
-//! the other keeper subcommands refuse it) and that a bee config loads, and reads
-//! `tracker.actions.merge.apps` from `.mintswarm/config.yaml` at `--base` in the git repository
-//! of the working directory: the keeper's slug must be among them.
+//! the other keeper subcommands refuse it) and that a bee config loads, and loads
+//! `.mintswarm/config.yaml` at `--base` in the git repository of the working directory, once:
+//! the keeper's slug must be among its `tracker.actions.merge.apps`, and with `--judged` it gives
+//! the policy: `approval.landing` in `judged` mode with its threshold, and the waived floor
+//! rules, waived hard triggers and protected paths of `pipeline.landing`. No config in the
+//! worktree or at the head is read.
 //!
-//! On success it prints, for a merge, `merged #PR at SHA` and the lines `merge_commit_sha:`,
+//! On success it prints, after a judged approval, the lines `approved:` (the review's URL),
+//! `approved_at:`, `approved_by:` and `steer:` (the steer's URL), whether or not the merge then
+//! went through; for a merge, `merged #PR at SHA` and the lines `merge_commit_sha:`,
 //! `merged_by:`, `merged_at:` and `closes:` (`#ISSUE` when a body line, trimmed, is exactly
 //! `Closes #ISSUE`, else `none`); for a dry run that passed, one line saying nothing was merged.
 //! Each thread it resolves, or a dry run would, is one `resolved:` or `would resolve:` line.
@@ -17,8 +30,9 @@
 //! Exit 0 when merged, or when a dry run passed. Exit 1 when a guard refused, the merge call was
 //! refused (the kill switch), or reaching GitHub failed or GitHub refused. Exit 2 for a bad
 //! argument, an unusable setup file, a refused keeper or bee config, a `--base` naming no
-//! revision or no usable config, a keeper slug not in merge.apps, and any other refusal before
-//! GitHub is reached. No token is ever printed.
+//! revision or no usable config, a keeper slug not in merge.apps, with `--judged` a config that
+//! gives no judged landing policy, and any other refusal before GitHub is reached. No token is
+//! ever printed.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -26,11 +40,15 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
-use mintswarm_config::{Action, load_project_setup, load_repo_config};
-use mintswarm_core::keeper::land::{
-    self, KeeperTrackerError, LandError, Mode, Outcome, Report, Request as LandRequest,
-    TrackerToken, closes, keeper_tracker,
+use mintswarm_config::{Action, RepoConfig, load_project_setup, load_repo_config};
+use mintswarm_core::keeper::judged::{
+    self, Approval, Policy, PolicyError, Request as JudgedRequest,
 };
+use mintswarm_core::keeper::land::{
+    self, KeeperTrackerError, LandError, Mode, Outcome, Request as LandRequest, TrackerToken,
+    closes, keeper_tracker,
+};
+use mintswarm_core::keeper::threads::Answered;
 use mintswarm_core::mint::MintSource;
 use mintswarm_core::tracker::github::GitHubTrackerError;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
@@ -68,6 +86,9 @@ pub struct Request {
     pub review: Vec<u64>,
     /// Whether the pull request is a glossary PR.
     pub glossary: bool,
+    /// The landing decision record, an artefact of the issue by number, under which the keeper
+    /// approves and lands the pull request in the maintainer's place; requires `issue`.
+    pub judged: Option<u64>,
     /// Whether to check everything and write nothing.
     pub dry_run: bool,
     /// The wait between reads of a pull request whose mergeability is not known, in seconds.
@@ -89,6 +110,8 @@ enum CommandError {
     Base,
     #[error("--issue N is required outside --glossary, a positive number")]
     Issue,
+    #[error("--judged N needs --issue and no --glossary, N a positive number")]
+    Judged,
     #[error("--retry-delay must be a number of seconds, not negative")]
     Delay,
     #[error("cannot read the project setup {}", path.display())]
@@ -129,6 +152,12 @@ enum CommandError {
         slug: String,
         apps: Vec<String>,
         base: String,
+    },
+    #[error(".mintswarm/config.yaml at '{base}' gives no judged landing policy")]
+    Policy {
+        base: String,
+        #[source]
+        source: PolicyError,
     },
     #[error(transparent)]
     Land(#[from] LandError<GitHubTrackerError>),
@@ -174,12 +203,19 @@ pub async fn run(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> u8 {
-    let (report, closes_issue) = match act(request, source, lookup, key_env).await {
+    let done = match act(request, source, lookup, key_env).await {
         Ok(done) => done,
         Err(error) => return fail(stderr, &error),
     };
+    let Done {
+        outcome,
+        resolved,
+        skipped,
+        approval,
+        closes: closes_issue,
+    } = &done;
     // Nothing more can be done when stderr fails; the exit code still says it.
-    for line in &report.skipped {
+    for line in skipped {
         let _ = writeln!(stderr, "mintswarm-server {NAME}: {line}");
     }
     let mut out = String::new();
@@ -188,14 +224,23 @@ pub async fn run(
     } else {
         "resolved"
     };
-    for answer in &report.resolved {
+    for answer in resolved {
         out.push_str(&format!(
             "{verb}: {} ({})\n",
             answer.thread,
             answer.finding.as_deref().unwrap_or("no finding")
         ));
     }
-    let code = match &report.outcome {
+    if let Some(Approval { review, steer }) = approval {
+        out.push_str(&format!("approved: {}\n", review.url));
+        out.push_str(&format!(
+            "approved_at: {}\n",
+            review.submitted_at.as_deref().unwrap_or("none")
+        ));
+        out.push_str(&format!("approved_by: {}\n", review.author.0));
+        out.push_str(&format!("steer: {}\n", steer.url));
+    }
+    let code = match outcome {
         Outcome::Refused(refusals) => {
             for refusal in refusals {
                 let _ = writeln!(
@@ -266,13 +311,24 @@ fn is_sha(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// The report, and the issue a merge may close (`None` in glossary mode).
+/// What a run did, from the land operation's report or the judged approval's.
+struct Done {
+    outcome: Outcome,
+    resolved: Vec<Answered>,
+    skipped: Vec<String>,
+    /// The keeper's review and steer, once a judged approval posted them.
+    approval: Option<Approval>,
+    /// The issue a merge may close (`None` in glossary mode).
+    closes: Option<u64>,
+}
+
+/// What the run did.
 async fn act(
     request: &Request,
     source: &MintSource,
     lookup: impl Fn(&str) -> Option<OsString>,
     key_env: Result<KeyStoreEnv, KeyStoreError>,
-) -> Result<(Report, Option<u64>), CommandError> {
+) -> Result<Done, CommandError> {
     let (owner, name) =
         split_repo(&request.repo).ok_or_else(|| CommandError::Repo(request.repo.clone()))?;
     if request.pr == 0 {
@@ -289,12 +345,18 @@ async fn act(
         (false, Some(issue)) if issue > 0 => Some(issue),
         (false, _) => return Err(CommandError::Issue),
     };
+    let judged = match (request.judged, issue) {
+        (None, _) => None,
+        (Some(number), Some(issue)) if number > 0 => Some((issue, number)),
+        (Some(_), _) => return Err(CommandError::Judged),
+    };
     if !request.retry_delay.is_finite() || request.retry_delay < 0.0 {
         return Err(CommandError::Delay);
     }
     let work_branch = work_branch(request)?;
     let keeper = keeper_tracker(owner, name, source, lookup, key_env)?;
-    let apps = merge_apps(request)?;
+    let config = base_config(request)?;
+    let apps = config.actions().get(Action::Merge).apps.clone();
     if !apps.contains(&keeper.slug) {
         return Err(CommandError::NotMergeApp {
             slug: keeper.slug,
@@ -302,7 +364,46 @@ async fn act(
             base: request.base.clone(),
         });
     }
+    let policy = match judged {
+        Some(_) => Some(
+            Policy::from_config(&config).map_err(|source| CommandError::Policy {
+                base: request.base.clone(),
+                source,
+            })?,
+        ),
+        None => None,
+    };
     let sha = RevId(request.sha.clone());
+    if let (Some((issue, record)), Some(policy)) = (judged, &policy) {
+        let judged_request = JudgedRequest {
+            repo: &request.repo,
+            base: &work_branch,
+            pr: PrNumber(request.pr),
+            sha: &sha,
+            issue: IssueNumber(issue),
+            address: &request.address,
+            review: &request.review,
+            record,
+            policy,
+            keeper: &keeper.keeper,
+            bee: &keeper.bee,
+            dry_run: request.dry_run,
+            retry_delay: Duration::from_secs_f64(request.retry_delay),
+        };
+        let report = judged::approve_judged(
+            &keeper.tracker,
+            &TrackerToken(&keeper.tracker),
+            &judged_request,
+        )
+        .await?;
+        return Ok(Done {
+            outcome: report.outcome,
+            resolved: report.resolved,
+            skipped: report.skipped,
+            approval: report.approval,
+            closes: Some(issue),
+        });
+    }
     let mode = match issue {
         Some(issue) => Mode::Issue {
             issue: IssueNumber(issue),
@@ -328,7 +429,13 @@ async fn act(
         &land_request,
     )
     .await?;
-    Ok((report, issue))
+    Ok(Done {
+        outcome: report.outcome,
+        resolved: report.resolved,
+        skipped: report.skipped,
+        approval: None,
+        closes: issue,
+    })
 }
 
 /// The work branch of `--repo` in the setup file, the repository compared ignoring ASCII case.
@@ -359,9 +466,9 @@ fn work_branch(request: &Request) -> Result<BranchName, CommandError> {
         })
 }
 
-/// `tracker.actions.merge.apps` of `.mintswarm/config.yaml` at `--base`, read with `git show`
-/// in the working directory.
-fn merge_apps(request: &Request) -> Result<Vec<String>, CommandError> {
+/// `.mintswarm/config.yaml` at `--base`, read with `git show` in the working directory and
+/// loaded.
+fn base_config(request: &Request) -> Result<RepoConfig, CommandError> {
     let unreadable = || CommandError::ConfigAt {
         base: request.base.clone(),
         dir: request.work_dir.clone(),
@@ -377,9 +484,8 @@ fn merge_apps(request: &Request) -> Result<Vec<String>, CommandError> {
         return Err(unreadable());
     }
     let text = String::from_utf8(shown.stdout).map_err(|_| unreadable())?;
-    let config = load_repo_config(&text).map_err(|source| CommandError::Config {
+    load_repo_config(&text).map_err(|source| CommandError::Config {
         base: request.base.clone(),
         source,
-    })?;
-    Ok(config.actions().get(Action::Merge).apps.clone())
+    })
 }
