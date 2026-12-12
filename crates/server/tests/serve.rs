@@ -1115,6 +1115,8 @@ database:
   url: \"{url}\"
 github_status:
   endpoint: http://127.0.0.1:{closed}/components.json
+github:
+  api: http://127.0.0.1:1
 projects:
   - project_id: widgets
     repositories:
@@ -1223,6 +1225,8 @@ database:
   url: \"{url}\"
 github_status:
   endpoint: http://127.0.0.1:{closed}/components.json
+github:
+  api: http://127.0.0.1:1
 {projects}{extra}",
             url = connection_string(db.config()).replace('"', "\\\""),
             closed = free_port(),

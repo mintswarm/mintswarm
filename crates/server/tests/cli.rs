@@ -210,6 +210,15 @@ const WIDGETS: &str = "projects:
     decision_tracker: acme--widgets
 ";
 
+/// A `github` mapping whose API is the loopback port 1, which nothing listens on and no test
+/// binds, so a `serve` that holds a keeper never reaches the real GitHub API.
+fn loopback_github() -> String {
+    format!("github:\n  api: {CLOSED_API}\n")
+}
+
+/// A loopback API base nothing answers: port 1 is privileged, so no test binds it.
+const CLOSED_API: &str = "http://127.0.0.1:1";
+
 /// A home in `dir`, a system temporary directory outside any git work tree, as the binary's real
 /// `git` needs for the `file` key store, with the bee's App config and its key.
 fn home_in(dir: &tempfile::TempDir) -> support::Home {
@@ -227,8 +236,9 @@ fn serve_listens_on_any_address() {
         &config,
         format!(
             "listen: 0.0.0.0:{listen}\ndatabase:\n  url: postgres://mintswarm@127.0.0.1:{}/mintswarm\n\
-             {WIDGETS}development_runner:\n  listen: 0.0.0.0:{runner}\n  project_id: widgets\n",
-            closed_port()
+             {}{WIDGETS}development_runner:\n  listen: 0.0.0.0:{runner}\n  project_id: widgets\n",
+            closed_port(),
+            loopback_github()
         ),
     )
     .expect("the settings are written");
@@ -255,13 +265,14 @@ fn serve_listens_on_any_address() {
     stop_cleanly(&mut child);
 }
 
-/// Writes `mintswarm.yaml` in `dir` listening on `listen`, with a database nothing serves and the
-/// project `widgets`, which has a code repository.
+/// Writes `mintswarm.yaml` in `dir` listening on `listen`, with a database and a GitHub API
+/// nothing serves, and the project `widgets`, which has a code repository.
 fn write_project_config(dir: &std::path::Path, listen: &str) -> std::path::PathBuf {
     let path = dir.join("mintswarm.yaml");
     let text = format!(
-        "listen: {listen}\ndatabase:\n  url: postgres://mintswarm@127.0.0.1:{}/mintswarm\n{WIDGETS}",
-        closed_port()
+        "listen: {listen}\ndatabase:\n  url: postgres://mintswarm@127.0.0.1:{}/mintswarm\n{}{WIDGETS}",
+        closed_port(),
+        loopback_github()
     );
     std::fs::write(&path, text).expect("the settings are written");
     path
