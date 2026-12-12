@@ -37,6 +37,7 @@ mintswarm-core = { path = "../core" }
 mintswarm-domain = { path = "../domain" }
 mintswarm-github = { path = "../github" }
 mintswarm-proto = { path = "../proto" }
+mintswarm-rules = { path = "../rules" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
