@@ -90,8 +90,9 @@ function isFullUrl(url: string): boolean {
 const GITHUB_ITEM = /^\/[^/]+\/[^/]+\/(issues|pull)\/([1-9][0-9]*)\/?$/;
 
 /**
- * The short text a pane row draws for `url`: `#N` for a GitHub issue, `PR #N` for a pull
- * request, a fragment such as a comment's left out; any other URL as it stands.
+ * The short text an item's link shows, in the pane and on the status line: `#N` for a GitHub
+ * issue, `PR#N` for a pull request, a fragment such as a comment's left out; any other URL as it
+ * stands.
  */
 export function shortLabel(url: string): string {
   let parsed: URL;
@@ -107,7 +108,7 @@ export function shortLabel(url: string): string {
   if (match === null) {
     return url;
   }
-  return match[1] === "pull" ? `PR #${match[2] ?? ""}` : `#${match[2] ?? ""}`;
+  return match[1] === "pull" ? `PR#${match[2] ?? ""}` : `#${match[2] ?? ""}`;
 }
 
 /** What a tool call gives: its `url` and `why`, one line each, or why the call is refused. */
@@ -132,20 +133,33 @@ function waiting(count: number): string {
   return count === 1 ? "1 item waits" : `${String(count)} items wait`;
 }
 
-/** The status line's text while the listener has waited for the runner past its grace period. */
-export const WAITING_FOR_RUNNER = "mintswarm: waiting for the runner";
+/** The status line's notice while the listener has waited for the runner past its grace period. */
+export const WAITING_FOR_RUNNER = "waiting for the runner";
 
 /**
- * The plugin's status line while `count` items wait, or nothing to clear it; while the listener
- * waits for the runner, it says so first and keeps the count after it.
+ * `url` as a markdown link whose text is its `shortLabel`: the brackets and backslashes of the
+ * text are escaped, and the parentheses of the target percent-encoded, so the link stays whole.
  */
-export function statusLine(count: number, waitingForRunner = false): string | undefined {
+export function markdownLink(url: string): string {
+  const text = shortLabel(url).replace(/[\\[\]]/g, "\\$&");
+  const target = url.replace(/\(/g, "%28").replace(/\)/g, "%29");
+  return `[${text}](${target})`;
+}
+
+/**
+ * The plugin's status line: every waiting item as a markdown link, in list order and separated
+ * by one space, or nothing to clear it when none waits; while the listener waits for the runner,
+ * its notice comes first and the links follow it. Claude Code puts the plugin's name before it.
+ */
+export function statusLine(
+  items: readonly AttentionItem[],
+  waitingForRunner = false,
+): string | undefined {
+  const links = items.map((item) => markdownLink(item.url)).join(" ");
   if (waitingForRunner) {
-    return count === 0
-      ? WAITING_FOR_RUNNER
-      : `${WAITING_FOR_RUNNER}; ${String(count)} waiting on you, /${COMMAND}`;
+    return links === "" ? WAITING_FOR_RUNNER : `${WAITING_FOR_RUNNER}; ${links}`;
   }
-  return count === 0 ? undefined : `mintswarm: ${String(count)} waiting on you, /${COMMAND}`;
+  return links === "" ? undefined : links;
 }
 
 /** What `attention_add` answers. */

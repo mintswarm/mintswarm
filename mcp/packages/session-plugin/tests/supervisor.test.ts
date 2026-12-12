@@ -448,7 +448,7 @@ describe("the project facts and the runner's state from the listener", () => {
       expect(host.toasts).toHaveLength(1);
       expect(host.toasts[0]).toContain(waiting.message);
       expect(stored().lastError).toContain(waiting.message);
-      expect(host.statuses.at(-1)).toBe("mintswarm: waiting for the runner");
+      expect(host.statuses.at(-1)).toBe("waiting for the runner");
 
       // More waiting lines and a restart of the listener report nothing more about the runner.
       host.child().line(waiting);
@@ -459,7 +459,7 @@ describe("the project facts and the runner's state from the listener", () => {
       expect(host.children.length).toBeGreaterThan(1);
       expect(host.submissions).toHaveLength(1);
       expect(host.toasts.filter((toast) => toast.includes(waiting.message))).toHaveLength(1);
-      expect(host.statuses.at(-1)).toBe("mintswarm: waiting for the runner");
+      expect(host.statuses.at(-1)).toBe("waiting for the runner");
     });
 
     it("adds no prompt line with prompts off, and no toast with toasts off or headless", async () => {
@@ -476,21 +476,20 @@ describe("the project facts and the runner's state from the listener", () => {
 
       const headless = await waited({ toasts: true, prompts: true }, { interactive: false });
       expect(headless.host.toasts).toEqual([]);
-      expect(headless.host.statuses.at(-1)).toBe("mintswarm: waiting for the runner");
+      expect(headless.host.statuses.at(-1)).toBe("waiting for the runner");
     });
 
-    it("keeps the attention count on the status line, and gives it back at the facts line", async () => {
+    it("keeps the attention links on the status line, and gives them back at the facts line", async () => {
       const attention = [
         { url: "https://github.com/o/n/issues/1", why: "a", at: 1 },
         { url: "https://github.com/o/n/issues/2", why: "b", at: 2 },
       ];
       const { host } = await waited({ toasts: true, attention });
-      expect(host.statuses.at(-1)).toBe(
-        "mintswarm: waiting for the runner; 2 waiting on you, /msw-attention",
-      );
+      const links = "[#1](https://github.com/o/n/issues/1) [#2](https://github.com/o/n/issues/2)";
+      expect(host.statuses.at(-1)).toBe(`waiting for the runner; ${links}`);
       host.child().line(FACTS_LINE);
       await flush();
-      expect(host.statuses.at(-1)).toBe("mintswarm: 2 waiting on you, /msw-attention");
+      expect(host.statuses.at(-1)).toBe(links);
     });
 
     it("clears the status line at the facts line, toasts the recovery once, and reports a new wait again", async () => {
@@ -507,7 +506,7 @@ describe("the project facts and the runner's state from the listener", () => {
       host.child().line(waiting);
       await host.advance(RUNNER_GRACE_MS);
       expect(host.toasts).toHaveLength(3);
-      expect(host.statuses.at(-1)).toBe("mintswarm: waiting for the runner");
+      expect(host.statuses.at(-1)).toBe("waiting for the runner");
     });
   });
 
