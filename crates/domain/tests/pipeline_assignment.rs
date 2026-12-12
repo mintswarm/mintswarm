@@ -596,6 +596,55 @@ fn a_limit_chain_placeholder_names_nothing() {
 }
 
 #[test]
+fn a_rewind_chain_reads_what_abandoned_paths_produce() {
+    let extra = json!({
+        "s": sequence(
+            json!([
+                { "call": "w" },
+                { "call": "gate", "outcome": { "default": ["stop"] } },
+            ]),
+            json!({ "rewind": [{ "call": "o", "with": { "plan": "w:plan" } }] }),
+        ),
+    });
+    loads(
+        with(extra),
+        json!({ "p": pipeline(json!([{ "call": "s" }])) }),
+    );
+}
+
+/// The pipeline `p` running `w`, its limit chain `exceeded`.
+fn limited(exceeded: Value) -> Value {
+    let mut p = pipeline(json!([{ "call": "w" }]));
+    p["trigger"]["limit"] = json!({ "per": "pr", "group": "g", "max": 1, "exceeded": exceeded });
+    p
+}
+
+#[test]
+fn a_placeholder_below_a_limit_chain_call_names_nothing() {
+    let exceeded = json!([{ "call": "gate", "outcome": { "default": [
+        { "call": "post_comment", "with": { "body": { "template": "See {w:plan}" } } },
+    ] } }]);
+    fails(
+        actions(),
+        json!({ "p": limited(exceeded) }),
+        LoadErrorCode::UnknownReference,
+        "p/gate/post_comment",
+    );
+    let extra = json!({
+        "x": agent(json!({ "after": [
+            { "call": "post_comment", "with": { "body": { "template": "See {nope:plan}" } } },
+        ] })),
+    });
+    let error = fails(
+        with(extra),
+        json!({ "p": limited(json!(["x"])) }),
+        LoadErrorCode::UnknownReference,
+        "p/x/post_comment",
+    );
+    assert_eq!(error.entry.as_ref().unwrap().to_string(), "action x");
+}
+
+#[test]
 fn a_human_prompt_placeholder_naming_no_input_is_refused() {
     let extra = json!({
         "asking": {
