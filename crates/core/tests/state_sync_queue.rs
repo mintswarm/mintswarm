@@ -124,6 +124,7 @@ fn seed(fake: &FakeTracker, number: u64, open: bool, value: &str, blockers: &[(u
         author: Login(MAINTAINER.to_owned()),
         author_is_bot: false,
         url: format!("https://github.com/{REPO}/issues/{number}"),
+        state_reason: None,
         sub_issues: 0,
         blocked_by: listed.len() as u64,
     });
@@ -1303,6 +1304,7 @@ async fn the_owner_and_role_are_read_only_for_an_approve() {
         author: Login("helper[bot]".to_owned()),
         author_is_bot: true,
         url: format!("https://github.com/{REPO}/issues/9"),
+        state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
     });
@@ -1718,6 +1720,7 @@ fn seed_ready_pull(fake: &FakeTracker, pr: u64, issue: u64) -> RevId {
         author: Login(BOT.to_owned()),
         author_is_bot: true,
         url: format!("https://github.com/{REPO}/pull/{pr}"),
+        state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
     });

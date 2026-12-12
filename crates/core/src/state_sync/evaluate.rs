@@ -1,6 +1,7 @@
 //! One evaluation of one issue from fresh reads, design §7 steps 1–6, with its blocker note.
 //!
-//! 1. Read the issue; an untrusted one is skipped.
+//! 1. Read the issue; an untrusted one, or one closed as not planned, is skipped, with no value
+//!    or status written.
 //! 2. For an open issue, read its blockers; unlisted ones count as open (B17).
 //! 3. Read the `msw-state` value; an unset field is `none`, and an unconfigured value is logged
 //!    and not written.
@@ -76,8 +77,8 @@ pub enum Outcome {
     Written,
     /// It completed with nothing to write or post.
     Unchanged,
-    /// The issue is not evaluated: it is untrusted, or holds an unconfigured value. Nothing was
-    /// written.
+    /// The issue is not evaluated: it is untrusted, closed as not planned, or holds an
+    /// unconfigured value. Nothing was written.
     Skipped,
     /// The value moved between its reads twice, so nothing was written.
     Deferred,
@@ -307,6 +308,11 @@ where
             .map_err(|error| Stop::Failed(format!("issue read: {error}")))?;
         if !settings.trust.trusts(&read.issue) {
             return Err(Stop::Skipped("the issue is not trusted".to_owned()));
+        }
+        if read.issue.closed_as_not_planned() {
+            return Err(Stop::Skipped(
+                "the issue is closed as not planned".to_owned(),
+            ));
         }
         let closed = !read.issue.state.eq_ignore_ascii_case("open");
 

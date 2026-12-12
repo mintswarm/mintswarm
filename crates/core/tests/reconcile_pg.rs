@@ -98,6 +98,7 @@ fn issue(number: u64, labels: &[&str], kind: Option<IssueType>, author: &str) ->
         author: login(author),
         author_is_bot: author.ends_with("[bot]"),
         url: format!("https://github.com/{REPO}/issues/{number}"),
+        state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
     }

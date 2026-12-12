@@ -180,6 +180,7 @@ fn passing() -> World {
             author: login(OWNER),
             author_is_bot: false,
             url: format!("https://github.com/{REPO}/issues/{ISSUE}"),
+            state_reason: None,
             sub_issues: 0,
             blocked_by: 0,
         },

@@ -99,6 +99,7 @@ fn issue(number: u64, open: bool, blocked_by: u64, sub_issues: u64) -> Issue {
         author: Login(MAINTAINER.to_owned()),
         author_is_bot: false,
         url: format!("https://github.com/{REPO}/issues/{number}"),
+        state_reason: None,
         sub_issues,
         blocked_by,
     }
@@ -864,4 +865,41 @@ async fn the_outcome_mapping() {
     assert_eq!(set_fields(&writes, 5), vec![Some(QUEUED.to_owned())]);
     assert!(set_statuses(&writes, 5).is_empty());
     assert_eq!(evaluation.line["wrote"], serde_json::json!(["value"]));
+}
+
+/// Seeds closed issue `number` with the close reason `reason`, the value `value` and the status
+/// `status`.
+fn seed_closed(fake: &FakeTracker, number: u64, reason: &str, value: &str, status: &str) {
+    seed(fake, number, false, value, &[], 0);
+    let mut closed = issue(number, false, 0, 0);
+    closed.state_reason = Some(reason.to_owned());
+    fake.add_issue(closed);
+    fake.put_status(&IssueNumber(number), status);
+}
+
+#[tokio::test]
+async fn an_issue_closed_as_not_planned_is_left_alone() {
+    let settings = settings(StatusMode::IssueStatus);
+    let causes = [Cause::Sweep, no_change()];
+    for value in [NONE, QUEUED, DONE] {
+        for cause in &causes {
+            let fake = tracker();
+            seed_closed(&fake, 5, "not_planned", value, "Not planned");
+            let evaluation = evaluate(&fake, &settings, IssueNumber(5), cause).await;
+            assert_eq!(evaluation.outcome, Outcome::Skipped, "{value}");
+            assert!(fake.writes().is_empty(), "{value}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_issue_closed_as_completed_goes_to_done() {
+    let settings = settings(StatusMode::IssueStatus);
+    let fake = tracker();
+    seed_closed(&fake, 5, "completed", NONE, "In progress");
+    let evaluation = evaluate(&fake, &settings, IssueNumber(5), &Cause::Sweep).await;
+    assert_eq!(evaluation.outcome, Outcome::Written);
+    let writes = fake.writes();
+    assert_eq!(set_fields(&writes, 5), vec![Some(DONE.to_owned())]);
+    assert_eq!(set_statuses(&writes, 5), vec!["Done".to_owned()]);
 }

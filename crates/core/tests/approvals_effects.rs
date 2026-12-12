@@ -203,6 +203,7 @@ fn issue(number: u64, value: &str, kind: PackageKind) -> FakeTracker {
         author: Login(MAINTAINER.to_owned()),
         author_is_bot: false,
         url: format!("https://github.com/{REPO}/issues/{number}"),
+        state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
     });
@@ -623,6 +624,7 @@ fn issue_without_artifacts(number: u64, value: &str) -> FakeTracker {
         author: Login(MAINTAINER.to_owned()),
         author_is_bot: false,
         url: format!("https://github.com/{REPO}/issues/{number}"),
+        state_reason: None,
         sub_issues: 0,
         blocked_by: 0,
     });
