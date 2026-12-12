@@ -725,7 +725,7 @@ fn one_shot_target(
     numbers: &[u64],
 ) -> Result<(ProjectId, String, mintswarm_core::plane::Config), String> {
     if numbers.contains(&0) {
-        return Err("an issue number must be at least 1".to_owned());
+        return Err("a number must be at least 1".to_owned());
     }
     let routes = mintswarm_core::projects::ProjectRoutes::new(&config.projects)
         .map_err(|error| error.to_string())?;
