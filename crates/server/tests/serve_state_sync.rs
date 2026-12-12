@@ -43,13 +43,14 @@ use mintswarm_core::watch::{
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, ProjectId, RevId};
 use mintswarm_domain::tracker::{Dependency, Direction, Issue, IssueType, Kinds, Login};
+use mintswarm_domain::vcs::BranchName;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{AttemptFailure, Job, RetrySettings, Successors};
 use mintswarm_proto::job::v1::JobKind;
 use mintswarm_proto::watch::v1::{WatchEvent, WatchFilter};
 use mintswarm_server::serve::{Report, host, trust_task};
 use mintswarm_server::state_sync::{
-    Built, DeliveryRelay, LoadSetup, ProjectBuilder, Tables, load_projects,
+    Built, DeliveryRelay, LoadSetup, ProjectBuilder, Tables, Tracked, load_projects,
 };
 use mintswarm_server::webhooks::{Limits, Receiver, Secret, bind, router};
 use serde_json::{Value, json};
@@ -270,7 +271,14 @@ impl World {
             },
             queue: self.queue.clone(),
             admission: self.admission.clone(),
-            repositories: HashMap::from([(project(), REPO.to_owned())]),
+            repositories: HashMap::from([(
+                project(),
+                Tracked {
+                    repository: REPO.to_owned(),
+                    work_branch: BranchName("main".to_owned()),
+                },
+            )]),
+            commands_since: None,
             tables: self.tables.clone(),
             relay: self.relay.clone(),
             sink: Arc::new(move |line: &str| {
@@ -340,6 +348,16 @@ impl World {
     }
 
     /// The state-sync lines of `number`, in order.
+    fn approvals_lines(&self) -> Vec<Value> {
+        self.lines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|line| line["evaluator"] == "approvals")
+            .cloned()
+            .collect()
+    }
+
     fn lines_of(&self, number: u64) -> Vec<Value> {
         self.lines
             .lock()
@@ -608,7 +626,16 @@ async fn each_ingested_delivery_reaches_the_hand_off() {
     assert_eq!(
         world.state_sync_reports(),
         [(PROJECT.to_owned(), "loaded")],
-        "approvals stay off and nothing failed"
+        "nothing failed"
+    );
+    let approvals = world.approvals_lines();
+    assert!(
+        approvals.iter().any(|line| line["issue"] == 3),
+        "the close is judged by approvals: {approvals:?}"
+    );
+    assert!(
+        approvals.iter().all(|line| line["outcome"] != "failed"),
+        "{approvals:?}"
     );
 }
 

@@ -11,8 +11,11 @@
 //!   entries in the tables, says so with a `loaded` line, and plans its start sweep. A project
 //!   whose settings hold no `tracker.state`, or whose builder fails, gets one `off` line and a
 //!   reconcile-only hand-off ([`StateSync::reconcile_only`]): its deliveries plan `reconcile`
-//!   jobs, with no evaluator and no sweep. Approvals stay off: neither the hand-off nor the
-//!   evaluators switch them on. [`keeper_tracker`] builds the
+//!   jobs, with no evaluator and no sweep. Approvals and the keeper are on: the hand-off reduces
+//!   deliveries for them ([`StateSync::with_approvals`]), the evaluators judge approval commands
+//!   ([`Evaluator::with_approvals`]) and evaluate each factory pull request against the
+//!   project's work branch ([`Evaluator::with_keeper`]), and neither judges nor answers a
+//!   comment created before `approvals.since`. [`keeper_tracker`] builds the
 //!   tracker as the keeper: each decision write state-sync makes, the value, its status and the
 //!   blocker note, mints a decision-write token, `issues` and `pull_requests` write and
 //!   `metadata` read, for the project's repository only.
@@ -26,8 +29,11 @@
 //!   channel and the marks hold at a stop is dropped: the next start's sweep lists every issue
 //!   updated since the last checkpoint.
 //! - [`plan_issues`] plans each issue's pair, its `reconcile` and the `evaluate` it blocks, with
-//!   the sweep cause at [`TRIGGERED_PRIORITY`], for a running `serve` that has loaded the project
-//!   to run them, and [`run_one_shot`] is the `state-sync` subcommand around it.
+//!   the caller's entry at [`TRIGGERED_PRIORITY`], and [`plan_pulls`] each pull request's
+//!   `evaluate` alone with the PR cause, for a running `serve` that has loaded the project to
+//!   run them. [`run_one_shot`] is the `state-sync` subcommand around the first, with the sweep
+//!   cause, and [`run_approvals`] the `approvals` subcommand around both, with the sweep's
+//!   entry ([`Entry::swept`]) for an issue.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
@@ -36,6 +42,8 @@ use std::time::Duration;
 
 use mintswarm_core::blob::{BlobStore, PgBlobs};
 use mintswarm_core::executor::{Handlers, PlaneJobHandler};
+use mintswarm_core::keeper::land::MergeTokens;
+use mintswarm_core::keeper::merge::MergeTracker;
 use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::state_sync::queue::{
     Entry, EvaluateHandler, Evaluator, Pair, Sink, StateSync, TRIGGERED_PRIORITY, evaluate_key,
@@ -58,6 +66,7 @@ use mintswarm_domain::tracker::{
     ArtifactReads, Assignments, Collaborators, CommentEdits, Comments, Fields, Issues, Links,
     Login, Reactions, Statuses, TrackerBase,
 };
+use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
     ClientError, Clock, CommentClient, ContentLimiter, FieldClient, GitHubReads, IssueWrites,
     MergeClient, PullWrites, RetryPolicy, ReviewWrites, StatusClient, TokenClient,
@@ -341,6 +350,15 @@ impl ProjectBuilder for GitHubBuilder {
     }
 }
 
+/// The repository a project tracks and the branch its factory pull requests merge into.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tracked {
+    /// The repository whose issues the project tracks, `owner/name`.
+    pub repository: String,
+    /// The work branch of the project's code repository.
+    pub work_branch: BranchName,
+}
+
 /// What [`load_projects`] needs beside the loaded-project channel.
 pub struct LoadSetup<P: ProjectBuilder> {
     /// Builds each project's tracker and stores.
@@ -349,8 +367,11 @@ pub struct LoadSetup<P: ProjectBuilder> {
     pub queue: PgJobQueue,
     /// Each project's loaded admission settings, which hold `tracker.state` and the rest.
     pub admission: ProjectAdmission,
-    /// The repository whose issues each project tracks, `owner/name`.
-    pub repositories: HashMap<ProjectId, String>,
+    /// The repository each project tracks and its work branch.
+    pub repositories: HashMap<ProjectId, Tracked>,
+    /// `approvals.since` of the plane's settings: no comment created before it counts, unless
+    /// one of the plane's own logins wrote it; `None` counts every comment.
+    pub commands_since: Option<String>,
     /// The tables to fill.
     pub tables: Tables<P::Tracker, P::Blobs, P::Store>,
     /// The relay, marked for a project whose start sweep cannot be planned.
@@ -362,7 +383,8 @@ pub struct LoadSetup<P: ProjectBuilder> {
 /// Builds the state-sync of each project whose id `loaded` gives, until the channel closes.
 ///
 /// For each it reads the project's loaded settings, builds its tracker and stores with the
-/// builder, sets its evaluators (approvals off), sweep, commit entry and hand-off in the tables,
+/// builder, sets its evaluators (approvals and the keeper on), sweep, commit entry and hand-off
+/// (approvals on) in the tables,
 /// reports a `loaded` [`Report::StateSync`] line and plans its start sweep with [`plan_sweep`],
 /// marking the project on the relay when that fails, with a `sweep_failed` line. A project with
 /// no `tracker.state`, or whose builder fails, gets one `off` line and a reconcile-only hand-off
@@ -386,6 +408,8 @@ pub async fn load_projects<P>(
         + CommentEdits
         + ArtifactReads
         + Listing
+        + MergeTracker
+        + MergeTokens<P::Tracker>
         + Send
         + Sync
         + 'static,
@@ -401,7 +425,11 @@ pub async fn load_projects<P>(
                 error: Some(error),
             });
         };
-        let Some(repository) = setup.repositories.get(&project) else {
+        let Some(Tracked {
+            repository,
+            work_branch,
+        }) = setup.repositories.get(&project)
+        else {
             off("the project tracks no GitHub repository".to_owned());
             continue;
         };
@@ -437,9 +465,11 @@ pub async fn load_projects<P>(
                 trust: settings.trust.clone(),
                 state: state.clone(),
                 actions: settings.actions.clone(),
-                commands_since: None,
+                commands_since: setup.commands_since.clone(),
             },
         )
+        .with_approvals()
+        .with_keeper(work_branch.clone())
         .with_sink(Arc::clone(&setup.sink));
         let tables = &setup.tables;
         tables.evaluators.set(&project, evaluator);
@@ -463,7 +493,8 @@ pub async fn load_projects<P>(
                 repository.clone(),
                 &state.source,
                 built.keeper,
-            ),
+            )
+            .with_approvals(),
         );
         report(&Report::StateSync {
             project: project.0.clone(),
