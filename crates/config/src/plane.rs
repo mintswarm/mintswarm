@@ -614,14 +614,15 @@ fn projects(
     let mut records: Vec<ProjectRecord> = Vec::with_capacity(items.len());
     let mut priority = BTreeMap::new();
     for (index, item) in items.iter().enumerate() {
-        let record = project_record(item, &path.index(index))?;
+        let entry = path.index(index);
+        let record = project_record(item, &entry)?;
         if records.iter().any(|earlier| earlier.id() == record.id()) {
             return Err(Error::schema(
-                &path.index(index).key("project_id"),
+                &entry.key("project_id"),
                 "is already used by an earlier entry",
             ));
         }
-        let settings = priority_settings(mapping(item, path)?, &path.index(index))?;
+        let settings = priority_settings(mapping(item, &entry)?, &entry)?;
         priority.insert(record.id().clone(), settings);
         records.push(record);
     }
