@@ -182,11 +182,14 @@ export interface Elements {
   readonly Box: ElementConstructor<{
     readonly flexDirection?: "row" | "column";
     readonly gap?: number;
+    readonly flexGrow?: number;
+    readonly flexShrink?: number;
   }>;
   readonly Text: ElementConstructor<{
     readonly dimColor?: boolean;
     readonly wrap?: "wrap" | "truncate";
   }>;
+  readonly Link: ElementConstructor<{ readonly href: string }>;
   readonly Button: ElementConstructor<{
     readonly key?: string;
     readonly onPress: () => unknown;

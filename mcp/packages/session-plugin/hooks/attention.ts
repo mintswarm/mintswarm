@@ -86,6 +86,31 @@ function isFullUrl(url: string): boolean {
   }
 }
 
+/** A GitHub issue's or pull request's path: owner, repository, kind and number. */
+const GITHUB_ITEM = /^\/[^/]+\/[^/]+\/(issues|pull)\/([1-9][0-9]*)\/?$/;
+
+/**
+ * The short text an item's link shows, in the pane and on the status line: `#N` for a GitHub
+ * issue, `PR#N` for a pull request, a fragment such as a comment's left out; any other URL as it
+ * stands.
+ */
+export function shortLabel(url: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return url;
+  }
+  if (parsed.protocol !== "https:" || parsed.host !== "github.com" || parsed.search !== "") {
+    return url;
+  }
+  const match = GITHUB_ITEM.exec(parsed.pathname);
+  if (match === null) {
+    return url;
+  }
+  return match[1] === "pull" ? `PR#${match[2] ?? ""}` : `#${match[2] ?? ""}`;
+}
+
 /** What a tool call gives: its `url` and `why`, one line each, or why the call is refused. */
 export type ItemInput =
   { readonly url: string; readonly why: string } | { readonly refused: string };
@@ -108,20 +133,43 @@ function waiting(count: number): string {
   return count === 1 ? "1 item waits" : `${String(count)} items wait`;
 }
 
-/** The status line's text while the listener has waited for the runner past its grace period. */
-export const WAITING_FOR_RUNNER = "mintswarm: waiting for the runner";
+/** The status line's notice while the listener has waited for the runner past its grace period. */
+export const WAITING_FOR_RUNNER = "waiting for the runner";
+
+/** `url` as the URL parser writes it, spaces and other unsafe characters percent-encoded. */
+function hrefOf(url: string): string {
+  try {
+    return new URL(url).href;
+  } catch {
+    return url;
+  }
+}
 
 /**
- * The plugin's status line while `count` items wait, or nothing to clear it; while the listener
- * waits for the runner, it says so first and keeps the count after it.
+ * `url` as a markdown link whose text is its `shortLabel`: the brackets and backslashes of the
+ * text are escaped, and the target is the parsed URL's `href`, with spaces and other unsafe
+ * characters and its parentheses percent-encoded, so the link stays whole.
  */
-export function statusLine(count: number, waitingForRunner = false): string | undefined {
+export function markdownLink(url: string): string {
+  const text = shortLabel(url).replace(/[\\[\]]/g, "\\$&");
+  const target = hrefOf(url).replace(/\(/g, "%28").replace(/\)/g, "%29");
+  return `[${text}](${target})`;
+}
+
+/**
+ * The plugin's status line: every waiting item as a markdown link, in list order and separated
+ * by one space, or nothing to clear it when none waits; while the listener waits for the runner,
+ * its notice comes first and the links follow it. Claude Code puts the plugin's name before it.
+ */
+export function statusLine(
+  items: readonly AttentionItem[],
+  waitingForRunner = false,
+): string | undefined {
+  const links = items.map((item) => markdownLink(item.url)).join(" ");
   if (waitingForRunner) {
-    return count === 0
-      ? WAITING_FOR_RUNNER
-      : `${WAITING_FOR_RUNNER}; ${String(count)} waiting on you, /${COMMAND}`;
+    return links === "" ? WAITING_FOR_RUNNER : `${WAITING_FOR_RUNNER}; ${links}`;
   }
-  return count === 0 ? undefined : `mintswarm: ${String(count)} waiting on you, /${COMMAND}`;
+  return links === "" ? undefined : links;
 }
 
 /** What `attention_add` answers. */
@@ -163,17 +211,18 @@ export type PaneView =
   | { readonly kind: "not started" };
 
 /**
- * The pane's element tree: one row per item, newest last, with its reason, its URL in a text of
- * its own that wraps rather than lose its number, and a `Dismiss` button that calls `dismiss`
- * with its URL; one line when nothing waits, when the entry is unread, or when the module has
- * not started.
+ * The pane's element tree: one row per item, newest last, with a short clickable reference to
+ * the item first, a link whose `href` is the URL and whose text is its `shortLabel`, which never
+ * wraps or shrinks; then its reason, which takes the remaining width and is cut to one line; then
+ * a `Dismiss` button that calls `dismiss` with its URL. One line when nothing waits, when the
+ * entry is unread, or when the module has not started.
  */
 export function paneTree(
   elements: Elements,
   view: PaneView,
   dismiss: (url: string) => unknown,
 ): RenderNode {
-  const { Box, Text, Button } = elements;
+  const { Box, Text, Link, Button } = elements;
   if (view.kind !== "items") {
     const line = view.kind === "unread" ? UNREAD : NOT_STARTED;
     return Box({
@@ -194,8 +243,15 @@ export function paneTree(
         flexDirection: "row",
         gap: 1,
         children: [
-          Text({ wrap: "truncate", children: `${oneLine(item.why)}:` }),
-          Text({ children: oneLine(item.url) }),
+          Box({
+            flexShrink: 0,
+            children: [Link({ href: item.url, children: shortLabel(oneLine(item.url)) })],
+          }),
+          Box({
+            flexGrow: 1,
+            flexShrink: 1,
+            children: [Text({ wrap: "truncate", children: oneLine(item.why) })],
+          }),
           Button({
             key: item.url,
             onPress: () => dismiss(item.url),

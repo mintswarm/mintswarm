@@ -290,11 +290,14 @@ export interface FakeElement {
 }
 
 /** The fake element constructors: each answers its type and props as plain data. */
-function fakeElements(): Record<"Box" | "Text" | "Button", (props: object) => FakeElement> {
+function fakeElements(): Record<
+  "Box" | "Text" | "Link" | "Button",
+  (props: object) => FakeElement
+> {
   const of =
     (type: string) =>
     (props: object): FakeElement => ({ type, props: { ...props } });
-  return { Box: of("Box"), Text: of("Text"), Button: of("Button") };
+  return { Box: of("Box"), Text: of("Text"), Link: of("Link"), Button: of("Button") };
 }
 
 /** A fake `$` over a fake host, with the calls the wiring makes recorded. */
