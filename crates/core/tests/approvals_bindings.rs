@@ -65,6 +65,7 @@ fn settings() -> Settings {
     let owner = ActionTrust {
         people: People::IssueOwner,
         apps: Vec::new(),
+        required_checks: Vec::new(),
     };
     Settings {
         repository: REPO.to_owned(),

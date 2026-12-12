@@ -16,8 +16,8 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use mintswarm_config::load_repo_config;
 use mintswarm_config::test_fixtures::REPO_CONFIG;
+use mintswarm_config::{Action, ActionTrust, load_repo_config};
 use mintswarm_core::keeper::checks::Reason;
 use mintswarm_core::keeper::judged::{
     Policy, PolicyError, Report, Request, approve_judged, steer_body,
@@ -578,6 +578,15 @@ fn seed(spec: &Spec) -> FakeTracker {
     fake
 }
 
+/// The `merge` row of the reference config, as the server reads it at the base.
+fn merge_row() -> ActionTrust {
+    load_repo_config(REPO_CONFIG)
+        .expect("the reference config loads")
+        .actions()
+        .get(Action::Merge)
+        .clone()
+}
+
 async fn run_spec(spec: &Spec) -> (Result<Report, LandError<FakeTrackerError>>, FakeTracker) {
     let fake = seed(spec);
     let base = BranchName("master".to_owned());
@@ -585,6 +594,7 @@ async fn run_spec(spec: &Spec) -> (Result<Report, LandError<FakeTrackerError>>, 
     let bee = login(BEE);
     let head = sha();
     let address = [ADDRESS];
+    let merge = merge_row();
     let request = Request {
         repo: REPO,
         base: &base,
@@ -597,6 +607,7 @@ async fn run_spec(spec: &Spec) -> (Result<Report, LandError<FakeTrackerError>>, 
         policy: &spec.policy,
         keeper: &keeper,
         bee: &bee,
+        merge: &merge,
         dry_run: spec.dry_run,
         retry_delay: Duration::ZERO,
     };
@@ -1091,6 +1102,7 @@ async fn a_head_that_moves_after_the_writes_leaves_the_approval_reported() {
     let bee = login(BEE);
     let head = sha();
     let address = [ADDRESS];
+    let merge = merge_row();
     let request = Request {
         repo: REPO,
         base: &base,
@@ -1103,6 +1115,7 @@ async fn a_head_that_moves_after_the_writes_leaves_the_approval_reported() {
         policy: &spec.policy,
         keeper: &keeper,
         bee: &bee,
+        merge: &merge,
         dry_run: false,
         retry_delay: Duration::ZERO,
     };

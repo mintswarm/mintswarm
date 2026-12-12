@@ -18,8 +18,9 @@
 //!    compared before the merge, so a `blocked` turning `clean` refuses nothing. Resolutions
 //!    stay when a later guard refuses.
 //! 5. The check runs and suites, the statuses and the threads, as
-//!    [`evaluate`](super::checks::evaluate) checks them, and the approval steer ([`steers`])
-//!    or, in glossary mode, the glossary conditions ([`glossary`]) and no steer.
+//!    [`evaluate`](super::checks::evaluate) checks them, skipping the keeper Apps' suites and
+//!    their runs outside the `required_checks` of [`Request::merge`]; and the approval steer
+//!    ([`steers`]) or, in glossary mode, the glossary conditions ([`glossary`]) and no steer.
 //! 6. A dry run stops here. Otherwise every fact is read again, and the pull request's state,
 //!    draft flag, title, base, head ref, head sha, head repository, labels (sorted),
 //!    `mergeable` and `mergeable_state` must not have changed ([`Reason::ChangedDuringChecks`]),
@@ -44,6 +45,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use mintswarm_config::ActionTrust;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     ArtifactReads, ChangedFile, CodeOwners, Collaborators, CommentReads, Issues, Login,
@@ -104,6 +106,9 @@ pub struct Request<'a> {
     pub keeper: &'a Login,
     /// The bee's bot login.
     pub bee: &'a Login,
+    /// The `merge` row of `tracker.actions`, read at the base: guard 5 skips the suites of its
+    /// `apps`, the keeper Apps, and their runs outside its `required_checks`.
+    pub merge: &'a ActionTrust,
     /// Whether to check everything and write nothing.
     pub dry_run: bool,
     /// The wait between reads of a pull request whose mergeability is not known yet.
@@ -289,7 +294,7 @@ async fn check_rest<T: LandTracker>(
     let glossary = matches!(request.mode, Mode::Glossary);
     let runs = tracker.read_check_runs(request.sha.clone()).await?;
     let suites = tracker.read_check_suites(request.sha.clone()).await?;
-    check_runs(&runs, &suites, glossary, reasons);
+    check_runs(&runs, &suites, request.merge, glossary, reasons);
     check_statuses(&tracker.read_statuses(request.sha.clone()).await?, reasons);
     let mut threads = tracker.read_review_threads(request.pr.clone()).await?;
     for thread in &mut threads {

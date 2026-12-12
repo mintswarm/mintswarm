@@ -175,20 +175,26 @@ const TRACKER: &str = "/tracker";
 /// The App the repository trusts to merge, and only to merge.
 const KEEPER: &str = "mintswarm-dev-keeper";
 
+/// The keeper check the repository requires for a merge.
+const CLA: &str = "mintswarm/cla";
+
 /// The row the repository's own config gives `action`.
 fn repository_row(action: Action) -> ActionTrust {
     match action {
         Action::ApprovePlan | Action::ApproveDesign | Action::ApproveDecomposition => ActionTrust {
             people: People::IssueOwner,
             apps: Vec::new(),
+            required_checks: Vec::new(),
         },
         Action::ApprovePr => ActionTrust {
             people: People::Codeowners,
             apps: Vec::new(),
+            required_checks: Vec::new(),
         },
         Action::Merge => ActionTrust {
             people: People::None,
             apps: vec![KEEPER.to_owned()],
+            required_checks: vec![CLA.to_owned()],
         },
     }
 }
@@ -201,16 +207,22 @@ fn people_name(people: People) -> &'static str {
         .expect("every rule has a name")
 }
 
-/// `tracker.actions` as JSON, one row per action from `row`.
+/// `tracker.actions` as JSON, one row per action from `row`; `required_checks` is written only
+/// when it is not empty.
 fn actions_value(mut row: impl FnMut(Action) -> ActionTrust) -> Value {
     let rows = Action::ALL
         .iter()
         .map(|&action| {
-            let ActionTrust { people, apps } = row(action);
-            (
-                action.as_str().to_owned(),
-                json!({ "people": people_name(people), "apps": apps }),
-            )
+            let ActionTrust {
+                people,
+                apps,
+                required_checks,
+            } = row(action);
+            let mut value = json!({ "people": people_name(people), "apps": apps });
+            if !required_checks.is_empty() {
+                value["required_checks"] = json!(required_checks);
+            }
+            (action.as_str().to_owned(), value)
         })
         .collect::<serde_json::Map<_, _>>();
     Value::Object(rows)
@@ -277,6 +289,7 @@ fn absent_actions_trust_no_one() {
             &ActionTrust {
                 people: People::None,
                 apps: Vec::new(),
+                required_checks: Vec::new(),
             }
         );
     }
@@ -359,6 +372,74 @@ fn app_outside_merge_is_refused() {
         } else {
             assert_eq!(refused_at(&text), format!("{}.apps", actions_path(action)));
         }
+    }
+}
+
+#[test]
+fn merge_row_loads_required_checks() {
+    let text = with_actions(|actions| {
+        row(actions, Action::Merge).insert(
+            "required_checks".to_owned(),
+            json!([CLA, "mintswarm/landing"]),
+        );
+    });
+    let config = load_repo_config(&text).expect("the config loads");
+    assert_eq!(
+        config.actions().get(Action::Merge).required_checks,
+        [CLA, "mintswarm/landing"]
+    );
+}
+
+#[test]
+fn required_checks_absent_is_empty() {
+    let text = with_actions(|actions| {
+        row(actions, Action::Merge).remove("required_checks");
+    });
+    let config = load_repo_config(&text).expect("the config loads");
+    for action in Action::ALL {
+        assert!(
+            config.actions().get(action).required_checks.is_empty(),
+            "{action:?}"
+        );
+    }
+}
+
+#[test]
+fn required_checks_outside_merge_is_refused() {
+    for action in Action::ALL {
+        if action == Action::Merge {
+            continue;
+        }
+        for value in [json!([CLA]), json!([])] {
+            let text = with_actions(|actions| {
+                row(actions, action).insert("required_checks".to_owned(), value.clone());
+            });
+            assert_eq!(
+                refused_at(&text),
+                format!("{}.required_checks", actions_path(action)),
+                "{value}"
+            );
+        }
+    }
+}
+
+#[test]
+fn required_checks_entries_are_checked() {
+    for value in [
+        json!([1]),
+        json!([""]),
+        json!([CLA, CLA]),
+        json!(CLA),
+        Value::Null,
+    ] {
+        let text = with_actions(|actions| {
+            row(actions, Action::Merge).insert("required_checks".to_owned(), value.clone());
+        });
+        assert_eq!(
+            refused_at(&text),
+            format!("{}.required_checks", actions_path(Action::Merge)),
+            "{value}"
+        );
     }
 }
 

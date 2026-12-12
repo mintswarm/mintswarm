@@ -128,6 +128,7 @@ fn owner_rows() -> ActionTable {
     let owner = ActionTrust {
         people: People::IssueOwner,
         apps: Vec::new(),
+        required_checks: Vec::new(),
     };
     ActionTable::default()
         .with(Action::ApprovePlan, owner.clone())

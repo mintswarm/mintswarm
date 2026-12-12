@@ -2,7 +2,8 @@
 //! commits hold `.mintswarm/config.yaml`: a landing on work branch `develop` of `acme/widgets`
 //! sends one squash `PUT` authorised by the keeper's merge token, a dry run sends no `PUT` and
 //! no mutation, a refusal prints one `refused:` line per refusal, and every usage and config
-//! refusal exits 2 with nothing sent. No token or key reaches the output.
+//! refusal exits 2 with nothing sent. No token or key reaches the output. The merge row read at
+//! `--base` reaches the check guard: a keeper run outside its `required_checks` passes.
 //!
 //! These carry the token and config cases of the retired Python landing script's selftest: the bee's file or
 //! slug as the keeper's config, a slug not in merge.apps at `--base`, a malformed slug, no
@@ -824,6 +825,60 @@ async fn a_thread_write_refused_forbidden_exits_1_merging_nothing() {
         mints[2]["permissions"],
         serde_json::json!({"pull_requests": "write", "contents": "write", "metadata": "read"})
     );
+}
+
+#[tokio::test]
+async fn a_landing_skips_keeper_runs_outside_required_checks_at_base() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let merge_row = format!("apps: [{KEEPER_SLUG}] }}");
+    assert!(REPO_CONFIG.contains(&merge_row));
+    let required = commit(
+        repository.dir.path(),
+        &REPO_CONFIG.replace(
+            &merge_row,
+            &format!("apps: [{KEEPER_SLUG}], required_checks: [mintswarm/cla] }}"),
+        ),
+    );
+    // A keeper run still in progress, outside the list, in a keeper suite still running.
+    let runs = serde_json::json!({"total_count": 3, "check_runs": [
+        {"id": 1, "name": "gates", "status": "completed", "conclusion": "success",
+         "app": {"slug": "github-actions"}, "check_suite": {"id": 70}},
+        {"id": 2, "name": "rust-lint", "status": "completed", "conclusion": "success",
+         "app": {"slug": "github-actions"}, "check_suite": {"id": 70}},
+        {"id": 3, "name": "mintswarm/review", "status": "in_progress", "conclusion": null,
+         "app": {"slug": KEEPER_SLUG}, "check_suite": {"id": 80}},
+    ]})
+    .to_string();
+    let suites = serde_json::json!({"total_count": 2, "check_suites": [
+        {"id": 70, "app": {"slug": "github-actions"}, "status": "completed",
+         "conclusion": "success", "latest_check_runs_count": 2},
+        {"id": 80, "app": {"slug": KEEPER_SLUG}, "status": "in_progress",
+         "conclusion": null, "latest_check_runs_count": 1},
+    ]})
+    .to_string();
+    let server = Responder::start().await;
+    script_mint(&server, READ_TOKEN);
+    server.reply(200, pull(false));
+    server.reply(200, NO_THREADS);
+    server.reply(200, runs);
+    server.reply(200, suites);
+    server.reply(200, STATUSES);
+    server.reply(200, NO_THREADS);
+    script_mint(&server, ISSUES_TOKEN);
+    server.reply(200, issue());
+    server.reply(200, comments(SHA));
+    server.reply(200, "[]");
+    server.reply(200, "[]");
+    let request = land::Request {
+        base: required,
+        dry_run: true,
+        ..request(&home, &repository)
+    };
+    let outcome = run(&home, &server, &request).await;
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    assert!(outcome.puts().is_empty());
 }
 
 // --- judged ---------------------------------------------------------------------------------

@@ -17,7 +17,8 @@
 //! the keeper's slug must be among its `tracker.actions.merge.apps`, and with `--judged` it gives
 //! the policy: `approval.landing` in `judged` mode with its threshold, and the waived floor
 //! rules, waived hard triggers and protected paths of `pipeline.landing`. No config in the
-//! worktree or at the head is read.
+//! worktree or at the head is read. On both paths the land operation's check guard skips the
+//! suites of the merge row's Apps and their runs outside the row's `required_checks`.
 //!
 //! On success it prints, after a judged approval, the lines `approved:` (the review's URL),
 //! `approved_at:`, `approved_by:` and `steer:` (the steer's URL), whether or not the merge then
@@ -74,7 +75,8 @@ pub struct Request {
     pub repo: String,
     /// The project setup file the work branch is read from.
     pub setup: PathBuf,
-    /// The revision whose `.mintswarm/config.yaml` gives merge.apps, such as `origin/master`.
+    /// The revision whose `.mintswarm/config.yaml` gives the merge row, its `apps` and
+    /// `required_checks`, such as `origin/master`.
     pub base: String,
     /// The head the maintainer approved, 40 lowercase hex characters.
     pub sha: String,
@@ -356,11 +358,11 @@ async fn act(
     let work_branch = work_branch(request)?;
     let keeper = keeper_tracker(owner, name, source, lookup, key_env)?;
     let config = base_config(request)?;
-    let apps = config.actions().get(Action::Merge).apps.clone();
-    if !apps.contains(&keeper.slug) {
+    let merge_row = config.actions().get(Action::Merge);
+    if !merge_row.apps.contains(&keeper.slug) {
         return Err(CommandError::NotMergeApp {
             slug: keeper.slug,
-            apps,
+            apps: merge_row.apps.clone(),
             base: request.base.clone(),
         });
     }
@@ -387,6 +389,7 @@ async fn act(
             policy,
             keeper: &keeper.keeper,
             bee: &keeper.bee,
+            merge: merge_row,
             dry_run: request.dry_run,
             retry_delay: Duration::from_secs_f64(request.retry_delay),
         };
@@ -420,6 +423,7 @@ async fn act(
         mode,
         keeper: &keeper.keeper,
         bee: &keeper.bee,
+        merge: merge_row,
         dry_run: request.dry_run,
         retry_delay: Duration::from_secs_f64(request.retry_delay),
     };

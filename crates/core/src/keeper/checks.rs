@@ -23,7 +23,7 @@ use mintswarm_domain::approval::ApprovalGroup;
 use mintswarm_domain::ids::{IssueNumber, RevId};
 use mintswarm_domain::tracker::{
     CheckRun, CheckSuite, CombinedStatus, Comment, Issue, Login, PullDetail, RepoRole,
-    RequestedReviewers, Review, ReviewThread,
+    RequestedReviewers, Review, ReviewThread, is_keeper_app, skips_keeper_check,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_rules::approver::Cover;
@@ -69,6 +69,9 @@ pub struct Facts<'a> {
     pub ingest: &'a Trust,
     /// The `approve_pr` row of `tracker.actions`.
     pub approve_pr: &'a ActionTrust,
+    /// The `merge` row of `tracker.actions`, read at the base: its `apps` are the keeper Apps,
+    /// whose suites and runs outside its `required_checks` guard 5 skips.
+    pub merge: &'a ActionTrust,
     /// Every review of the pull request, in host order.
     pub reviews: &'a [Review],
     /// The pull request's conversation comments, read only for the Approve hint.
@@ -315,6 +318,8 @@ impl Reasons {
 /// 5. A `gates` run by `github-actions`, the CI aggregate check, has its suite among the
 ///    commit's, every run of that suite is by `github-actions`, and every suite with runs and
 ///    every run completed with `success`; a `skipped` one passes only outside the gates suite.
+///    The keeper checks, the suites and runs by an App of the `merge` row, are skipped, but
+///    for the runs its `required_checks` names.
 /// 6. One page shows every status, and every status is `success`.
 /// 7. No review thread is unresolved and no review is requested again.
 /// 8. The approvals that count cover every approval group.
@@ -329,7 +334,7 @@ pub fn evaluate(facts: &Facts<'_>) -> Outcome {
         &mut reasons,
     );
     reasons.push_if(facts.checks_at != &facts.pull.head, Reason::ChecksNotAtHead);
-    check_runs(facts.runs, facts.suites, false, &mut reasons);
+    check_runs(facts.runs, facts.suites, facts.merge, false, &mut reasons);
     check_statuses(facts.statuses, &mut reasons);
     check_reviews(facts, &mut reasons);
     let collected = approvals::collect(facts);
@@ -446,9 +451,14 @@ fn succeeded(status: Option<&str>, conclusion: Option<&str>) -> bool {
 /// and every run must have completed with `success`, a `skipped` one passing only outside the
 /// gates suite. With `glossary`, a completed, successful `glossary` run by `github-actions` is
 /// needed too.
+///
+/// The keeper checks are skipped: a suite by an App of `merge.apps` is not judged, nor is a
+/// run by one of those Apps whose name `merge.required_checks` does not hold. A listed run is
+/// judged like any other, and a listed name with no run passes.
 pub(crate) fn check_runs(
     runs: &[CheckRun],
     suites: &[CheckSuite],
+    merge: &ActionTrust,
     glossary: bool,
     reasons: &mut Reasons,
 ) {
@@ -511,10 +521,9 @@ pub(crate) fn check_runs(
     let skipped_outside = |conclusion: Option<&str>, suite: Option<u64>| {
         conclusion == Some("skipped") && !gate_suites.contains(&suite)
     };
-    for suite in suites
-        .iter()
-        .filter(|suite| suite.latest_check_runs_count > 0)
-    {
+    for suite in suites.iter().filter(|suite| {
+        suite.latest_check_runs_count > 0 && !is_keeper_app(suite.app.as_deref(), &merge.apps)
+    }) {
         let label = format!(
             "the check suite {} of {}",
             suite.id,
@@ -540,7 +549,14 @@ pub(crate) fn check_runs(
             );
         }
     }
-    for run in runs {
+    for run in runs.iter().filter(|run| {
+        !skips_keeper_check(
+            run.app.as_deref(),
+            &run.name,
+            &merge.apps,
+            &merge.required_checks,
+        )
+    }) {
         if run.status != "completed" {
             reasons.refuse(
                 Reason::RunNotSucceeded,

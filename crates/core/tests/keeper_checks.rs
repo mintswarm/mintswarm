@@ -30,6 +30,10 @@ const LATER: &str = "2026-11-27T11:00:00Z";
 const EARLIER: &str = "2026-11-27T09:00:00Z";
 const STEER_MARKER: &str = "<!-- mintswarm: steer -->";
 const APPROVAL_MARKER: &str = "<!-- mintswarm: steer approval -->";
+/// The keeper App, the one App of the `merge` row.
+const KEEPER_APP: &str = "mintswarm-dev-keeper";
+/// The keeper check the `merge` row requires.
+const CLA: &str = "mintswarm/cla";
 
 fn sha(c: char) -> RevId {
     RevId(std::iter::repeat_n(c, 40).collect())
@@ -53,6 +57,7 @@ struct World {
     state: Option<String>,
     ingest: Trust,
     approve_pr: ActionTrust,
+    merge: ActionTrust,
     reviews: Vec<Review>,
     comments: Vec<Comment>,
     threads: Vec<ReviewThread>,
@@ -181,6 +186,12 @@ fn passing() -> World {
         approve_pr: ActionTrust {
             people: People::Codeowners,
             apps: Vec::new(),
+            required_checks: Vec::new(),
+        },
+        merge: ActionTrust {
+            people: People::None,
+            apps: vec![KEEPER_APP.to_owned()],
+            required_checks: vec![CLA.to_owned()],
         },
         reviews: vec![review(1, OWNER, "APPROVED", APPROVED_AT, head())],
         comments: Vec::new(),
@@ -220,6 +231,7 @@ fn facts(world: &World) -> Facts<'_> {
         }),
         ingest: &world.ingest,
         approve_pr: &world.approve_pr,
+        merge: &world.merge,
         reviews: &world.reviews,
         comments: &world.comments,
         threads: &world.threads,
@@ -935,4 +947,157 @@ fn the_head_repository_is_compared_ignoring_ascii_case() {
         w.repo = "acme/widgets".to_owned();
         w.pull.head_repo = Some("Acme/Widgets".to_owned());
     }));
+}
+
+/// A check run by `app` in `suite`, `status` and `conclusion` as given.
+fn app_run(
+    id: u64,
+    name: &str,
+    app: Option<&str>,
+    suite: u64,
+    status: &str,
+    conclusion: Option<&str>,
+) -> CheckRun {
+    CheckRun {
+        id,
+        name: name.to_owned(),
+        status: status.to_owned(),
+        conclusion: conclusion.map(str::to_owned),
+        app: app.map(str::to_owned),
+        suite: Some(suite),
+    }
+}
+
+/// A keeper suite `id` holding `runs` runs, still in progress.
+fn keeper_suite(id: u64, runs: u64) -> CheckSuite {
+    let mut keeper = suite(id, KEEPER_APP, runs);
+    keeper.status = Some("in_progress".to_owned());
+    keeper.conclusion = None;
+    keeper
+}
+
+#[test]
+fn unrequired_keeper_runs_that_did_not_succeed_pass() {
+    assert_ready(&outcome(|w| {
+        w.runs.extend([
+            app_run(
+                20,
+                "mintswarm/review",
+                Some(KEEPER_APP),
+                20,
+                "completed",
+                Some("failure"),
+            ),
+            app_run(
+                21,
+                "mintswarm/address",
+                Some(KEEPER_APP),
+                20,
+                "in_progress",
+                None,
+            ),
+            app_run(
+                22,
+                "mintswarm/landing",
+                Some(KEEPER_APP),
+                20,
+                "completed",
+                Some("action_required"),
+            ),
+        ]);
+        w.suites.push(keeper_suite(20, 3));
+    }));
+}
+
+#[test]
+fn a_required_keeper_run_at_action_required_is_flagged() {
+    let outcome = outcome(|w| {
+        w.runs.push(app_run(
+            20,
+            CLA,
+            Some(KEEPER_APP),
+            20,
+            "completed",
+            Some("action_required"),
+        ));
+        w.suites.push(suite(20, KEEPER_APP, 1));
+    });
+    assert_refused(&outcome, &[Reason::RunNotSucceeded]);
+    assert_eq!(outcome.reasons, [Reason::RunNotSucceeded]);
+}
+
+#[test]
+fn a_run_by_another_app_is_flagged_whatever_its_name() {
+    for name in ["mintswarm/review", CLA] {
+        for app in [Some("other-ci"), None] {
+            let outcome = outcome(|w| {
+                w.runs
+                    .push(app_run(20, name, app, 20, "completed", Some("failure")));
+                w.suites.push(suite(20, "other-ci", 1));
+            });
+            assert_eq!(
+                outcome.reasons,
+                [Reason::RunNotSucceeded],
+                "{name} by {app:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_keeper_suite_is_not_flagged_but_its_required_run_is() {
+    let with_cla = |conclusion: &str| {
+        let conclusion = conclusion.to_owned();
+        outcome(move |w| {
+            w.runs.extend([
+                app_run(
+                    20,
+                    "mintswarm/review",
+                    Some(KEEPER_APP),
+                    20,
+                    "completed",
+                    Some("failure"),
+                ),
+                app_run(
+                    21,
+                    CLA,
+                    Some(KEEPER_APP),
+                    20,
+                    "completed",
+                    Some(&conclusion),
+                ),
+            ]);
+            let mut keeper = suite(20, KEEPER_APP, 2);
+            keeper.conclusion = Some("failure".to_owned());
+            w.suites.push(keeper);
+        })
+    };
+    assert_eq!(with_cla("failure").reasons, [Reason::RunNotSucceeded]);
+    assert_ready(&with_cla("success"));
+}
+
+#[test]
+fn an_absent_required_check_passes() {
+    let world = passing();
+    assert!(world.merge.required_checks.iter().any(|name| name == CLA));
+    assert!(!world.runs.iter().any(|run| run.name == CLA));
+    assert_ready(&evaluate(&facts(&world)));
+}
+
+#[test]
+fn a_non_keeper_suite_that_did_not_succeed_is_still_flagged() {
+    let outcome = outcome(|w| {
+        let mut other = suite(20, "other-ci", 1);
+        other.conclusion = Some("failure".to_owned());
+        w.suites.push(other);
+        w.runs.push(app_run(
+            20,
+            "mintswarm/review",
+            Some("other-ci"),
+            20,
+            "completed",
+            Some("success"),
+        ));
+    });
+    assert_eq!(outcome.reasons, [Reason::SuiteNotSucceeded]);
 }

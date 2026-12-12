@@ -617,6 +617,26 @@ pub struct CheckSuite {
     pub latest_check_runs_count: u64,
 }
 
+/// Whether a check run or suite was made by a keeper App: its App slug, `app`, is one of
+/// `keeper_apps`, the slugs `tracker.actions.merge.apps` lists. Slugs compare exactly; a run or
+/// suite with no App is never the keeper's.
+pub fn is_keeper_app(app: Option<&str>, keeper_apps: &[String]) -> bool {
+    app.is_some_and(|app| keeper_apps.iter().any(|keeper| keeper == app))
+}
+
+/// Whether a check reader skips the check run named `name`, made by the App `app`: it is a keeper
+/// check (see [`is_keeper_app`]) whose name `required`, the names
+/// `tracker.actions.merge.required_checks` lists, does not hold. Names compare exactly. A run by
+/// any other App, or by none, is never skipped.
+pub fn skips_keeper_check(
+    app: Option<&str>,
+    name: &str,
+    keeper_apps: &[String],
+    required: &[String],
+) -> bool {
+    is_keeper_app(app, keeper_apps) && !required.iter().any(|listed| listed == name)
+}
+
 /// The commit statuses on a commit, combined.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CombinedStatus {

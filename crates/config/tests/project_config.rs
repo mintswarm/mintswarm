@@ -575,26 +575,14 @@ fn deep_merge(into: &mut Value, from: &Value) {
     }
 }
 
-#[test]
-fn transitional_config_matches_split_documents() {
-    let project = one_repo();
-    let pairs = keeper_pairs();
-    let a = repo_key("a");
-
-    // Through the transitional path.
-    let mut transitional = FakeReader::default();
-    transitional.put(
-        project.definitions(),
-        DEFINITIONS_PIN,
-        "config.yaml",
-        CONFIG_YAML,
-    );
-    transitional.put(project.settings(), SETTINGS_PIN, "config.yaml", CONFIG_YAML);
-    let from_config = load_with(&transitional, &project, Some(&pairs)).expect("config.yaml loads");
-
-    // Through the documents built from it.
-    let file = parse_yaml(CONFIG_YAML).expect("the config is YAML");
-    let documents = split(&file, Some(&pairs)).expect("the config splits");
+/// A reader with the documents `split` builds from the config `file` for `project`, the App
+/// pairs `pairs` naming its slugs' roles.
+fn split_documents(
+    project: &ProjectRecord,
+    file: &Value,
+    pairs: &[(String, AppRole)],
+) -> FakeReader {
+    let documents = split(file, Some(pairs)).expect("the config splits");
     let text = |kind| {
         let document = documents
             .document(kind)
@@ -638,6 +626,29 @@ fn transitional_config_matches_split_documents() {
         "repository-settings/a.yaml",
         &text(DocumentKind::RepositorySettings),
     );
+    ordinary
+}
+
+#[test]
+fn transitional_config_matches_split_documents() {
+    let project = one_repo();
+    let pairs = keeper_pairs();
+    let a = repo_key("a");
+
+    // Through the transitional path.
+    let mut transitional = FakeReader::default();
+    transitional.put(
+        project.definitions(),
+        DEFINITIONS_PIN,
+        "config.yaml",
+        CONFIG_YAML,
+    );
+    transitional.put(project.settings(), SETTINGS_PIN, "config.yaml", CONFIG_YAML);
+    let from_config = load_with(&transitional, &project, Some(&pairs)).expect("config.yaml loads");
+
+    // Through the documents built from it.
+    let file = parse_yaml(CONFIG_YAML).expect("the config is YAML");
+    let ordinary = split_documents(&project, &file, &pairs);
     let from_documents = load(&ordinary, &project).expect("the documents load");
 
     // Key by key, each document is the same on both paths.
@@ -2176,4 +2187,50 @@ fn approval_knob_with_a_bad_mode_threshold_or_key_is_refused() {
         let text = error.to_string();
         assert!(text.contains(at), "{approval}: {text}");
     }
+}
+
+#[test]
+fn split_carries_required_checks_to_the_repository_settings() {
+    let project = one_repo();
+    let pairs = keeper_pairs();
+    let a = repo_key("a");
+    let mut file = parse_yaml(CONFIG_YAML).expect("the config is YAML");
+    file.pointer_mut("/tracker/actions/merge")
+        .and_then(Value::as_object_mut)
+        .expect("config.yaml has a merge row")
+        .insert("required_checks".to_owned(), json!(["mintswarm/cla"]));
+    let text = serde_json::to_string_pretty(&file).expect("JSON");
+
+    // Through the transitional path.
+    let mut transitional = FakeReader::default();
+    transitional.put(project.definitions(), DEFINITIONS_PIN, "config.yaml", &text);
+    transitional.put(project.settings(), SETTINGS_PIN, "config.yaml", &text);
+    let from_config = load_with(&transitional, &project, Some(&pairs)).expect("config.yaml loads");
+
+    // Through the documents built from it.
+    let from_documents =
+        load(&split_documents(&project, &file, &pairs), &project).expect("the documents load");
+
+    let required = |config: &ProjectConfig| {
+        config
+            .repository_actions(&a)
+            .expect("the actions map their Apps")
+            .expect("the repository has actions")
+            .get(Action::Merge)
+            .required_checks
+            .clone()
+    };
+    assert_eq!(required(&from_config), ["mintswarm/cla"]);
+    assert_eq!(required(&from_documents), ["mintswarm/cla"]);
+    assert_eq!(
+        from_config.repository_actions(&a),
+        from_documents.repository_actions(&a)
+    );
+    let settings = from_documents
+        .repository_settings(&a)
+        .expect("the repository settings document");
+    assert_eq!(
+        settings.value().pointer("/actions/merge/required_checks"),
+        Some(&json!(["mintswarm/cla"]))
+    );
 }

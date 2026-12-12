@@ -28,6 +28,7 @@ pub mod policy;
 
 use std::time::Duration;
 
+use mintswarm_config::ActionTrust;
 use mintswarm_domain::hosting::artefact_url;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{Comment, Comments, Login, Review, ReviewApprovals};
@@ -66,6 +67,9 @@ pub struct Request<'a> {
     pub keeper: &'a Login,
     /// The bee's bot login.
     pub bee: &'a Login,
+    /// The `merge` row of `tracker.actions`, read at the base, which the land operation's check
+    /// guard reads ([`land::Request::merge`]).
+    pub merge: &'a ActionTrust,
     /// Whether to check everything and write nothing.
     pub dry_run: bool,
     /// The wait between reads of a pull request whose mergeability is not known yet.
@@ -87,6 +91,7 @@ impl<'a> Request<'a> {
             },
             keeper: self.keeper,
             bee: self.bee,
+            merge: self.merge,
             dry_run: self.dry_run,
             retry_delay: self.retry_delay,
         }
