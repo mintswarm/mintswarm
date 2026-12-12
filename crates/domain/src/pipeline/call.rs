@@ -51,8 +51,9 @@ pub struct CallSite {
     #[serde(default)]
     pub timeout: Option<Duration>,
     /// The keeper check run posted for the call.
+    // Boxed, so that a call site, and every chain entry with it, grows by a pointer only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub check: Option<CheckSpec>,
+    pub check: Option<Box<CheckSpec>>,
     /// The hook run before the action.
     #[serde(default, skip_serializing_if = "Chain::is_empty")]
     pub before: Chain,
@@ -104,7 +105,7 @@ struct EntryFields {
     #[serde(default)]
     timeout: Option<Duration>,
     #[serde(default)]
-    check: Option<CheckSpec>,
+    check: Option<Box<CheckSpec>>,
     #[serde(default)]
     before: Option<Chain>,
     #[serde(default)]
@@ -232,6 +233,10 @@ pub struct Reset {
 
 /// One entry of a chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a call site is the usual chain entry, read in place by every loader phase"
+)]
 pub enum ChainEntry {
     /// A call site, or a bare action name with no arguments.
     Call(CallSite),
