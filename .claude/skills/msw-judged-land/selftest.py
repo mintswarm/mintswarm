@@ -1598,6 +1598,15 @@ def test_record_approval(tmp: Path):
         ok = done.returncode == 1 and refused(done) == "not-a-record" and facts(stub) == [] and log == ""
         check(f"record-approval refuses not-a-record for {name}", ok,
               f"exit {done.returncode}, refused {refused(done)}, log {log[-200:]!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+    for kind in ("plan", "decomposition"):
+        body = decision_body(kind, "approved", None, "keeper").replace(
+            "at `2026-12-08T10:00:00Z`.", "at `2026-12-08T10:00:00Z` under the maintainer's standing judged-80 policy."
+        )
+        url = keeper_record(stub, body)
+        done, log = stub_run(f'bash "{script}" 1 x "{url}"', stub, tmp)
+        ok = done.returncode == 0 and done.stdout.startswith("skipped: ") and facts(stub) == [] and log == ""
+        check(f"record-approval skips the judged-80 {kind} record a judged skill posted, recording nothing", ok,
+              f"exit {done.returncode}, {done.stdout.strip()[:200]!r}, log {log[-200:]!r}, {done.stderr.strip()[:200]}")  # fmt: skip
     done, log = stub_run(f'bash "{script}" 1 x likely-safe', stub, tmp)
     check("record-approval fails with exit 2 on an argument that is no comment URL",
           done.returncode == 2 and refused(done) is None and log == "" and facts(stub) == [],

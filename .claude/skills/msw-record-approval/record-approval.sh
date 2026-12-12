@@ -9,6 +9,9 @@
 #   for a record with no answer marker (a label), the record's own URL and time; for an approved
 #   decomposition also the decomposed item root; for an approved plan it then sets the Pipeline
 #   state and msw-state `implementing`. A fact not recorded refuses fact-not-recorded at the end.
+#   A record msw-judged-plan or msw-judged-decomposition posted, whose ruling line ends `under the
+#   maintainer's standing judged-80 policy.`, is skipped: it prints `skipped:` and records nothing,
+#   since that skill recorded its facts.
 # Refuses factory-branch first; no-job-dir; not-a-record unless the comment is the keeper's, on
 #   ISSUE, with a decision marker, an approver line and a package line.
 set -euo pipefail
@@ -46,6 +49,10 @@ answer = re.fullmatch(r"<!-- mintswarm: answer ([1-9][0-9]*) -->", lines[2] if l
 ruled = next((m for m in (re.fullmatch(r"\*\*\w+ (approved|rejected)\*\* by (\x60+)([^\x60]+)\2 at (\x60+)([^\x60]+)\4\.", line)
                           for line in lines) if m), None)
 package = next((line[len("- Package: "):] for line in lines if line.startswith("- Package: ")), "")
+judged = r"\*\*\w+ approved\*\* by (\x60+)[^\x60]+\1 at (\x60+)[^\x60]+\2 under the maintainer\x27s standing judged-80 policy\."
+if marker.group(2) == "approved" and any(re.fullmatch(judged, line) for line in lines):
+    print("judged")
+    sys.exit(0)
 if not ruled or ruled.group(1) != marker.group(2) or not package:
     sys.exit(0)
 print("\x1f".join([marker.group(1), marker.group(2), answer.group(1) if answer else "", ruled.group(3).strip(), package,
@@ -53,6 +60,10 @@ print("\x1f".join([marker.group(1), marker.group(2), answer.group(1) if answer e
 ' "$tmp/record.json" "$keeper" "$issue")"
 [ -n "$fields" ] ||
     msw_refuse not-a-record "$url is not a keeper approval or rejection record on #$issue"
+if [ "$fields" = judged ]; then
+    echo "skipped: $url is a judged-80 record; the judged skill recorded its facts"
+    exit 0
+fi
 IFS=$'\x1f' read -r kind ruling answer approver package record_url record_at <<<"$fields"
 echo "record $record_url ($kind $ruling by $approver)"
 
