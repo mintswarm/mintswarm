@@ -55,11 +55,11 @@
 //! provider is present. Each placeholder of a template binding is read as a binding of the input
 //! the template binds, and a placeholder that names nothing is `unknown_reference`. An output's
 //! `required_when` that names no input of its action is `unknown_required_when`. The calls of a
-//! trigger's limit chain, and every chain below them, read a frame that holds nothing, so their
-//! placeholders that name a call site's output are `unknown_reference` and their cross-run refs
-//! are judged with the others. A
-//! placeholder of a human action's `prompt` that names no input of the action, or names a call
-//! site's output, is `unknown_reference`, once per definition.
+//! trigger's limit chain, and the routing chains, hooks and timeouts below them, read a frame that
+//! holds nothing, so their placeholders that name a call site's output are `unknown_reference`;
+//! each called action's own chains read its own frame, as elsewhere. Their cross-run refs are
+//! judged with the others. A placeholder of a human action's `prompt` that names no input of the
+//! action, or names a call site's output, is `unknown_reference`, once per definition.
 //!
 //! A cross-run ref is judged in each candidate origin of phase 4 that reaches its provider: an
 //! `open_draft_pr` call for `origin_run`, a `rematch` for `previous_run`. A trigger's limit chain
