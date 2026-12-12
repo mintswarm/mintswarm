@@ -10,9 +10,13 @@ import type {
   ListenerLine,
   On,
   ProcessHandle,
+  RenderEvent,
+  RenderNode,
   StartEvent,
   SubmitAnswer,
   Timer,
+  ToolRunAnswer,
+  ToolSpec,
   WatchEventJson,
 } from "../hooks/api";
 
@@ -105,6 +109,8 @@ export class FakeHost implements Host {
   readonly submissions: string[] = [];
   readonly children: FakeChild[] = [];
   readonly held: Promise<void>[] = [];
+  /** How many times the pane was asked to draw again. */
+  redraws = 0;
   /** The paths `exists` was asked about. */
   readonly checked: string[] = [];
   /**
@@ -241,6 +247,11 @@ export class FakeHost implements Host {
     this.held.push(work);
   }
 
+  redraw(): void {
+    this.calls.push("redraw");
+    this.redraws += 1;
+  }
+
   /** The last child opened. */
   child(): FakeChild {
     const child = this.children.at(-1);
@@ -256,7 +267,26 @@ export interface Hooks {
   start(e: StartEvent): Promise<void>;
   classicStart(): Promise<void>;
   end(e: EndEvent): Promise<void>;
-  command(e: Omit<CommandEvent, "command">): Promise<{ text: string }>;
+  /** Runs a command's hook: `/msw-events` unless `name` says otherwise. */
+  command(e: Omit<CommandEvent, "command">, name?: string): Promise<{ text: string }>;
+  /** Runs the `tool.run` hook on the tool's full name `name`, with `input` as its arguments. */
+  tool(name: string, input: Record<string, unknown>): Promise<ToolRunAnswer>;
+  /** Runs the `ui.render` hook on the pane `requestId`. */
+  render(e: RenderEvent): Promise<RenderNode>;
+}
+
+/** A plain element, as the fake `$.ui.resolve` builds them. */
+export interface FakeElement {
+  readonly type: string;
+  readonly props: Record<string, unknown>;
+}
+
+/** The fake element constructors: each answers its type and props as plain data. */
+function fakeElements(): Record<"Box" | "Text" | "Button", (props: object) => FakeElement> {
+  const of =
+    (type: string) =>
+    (props: object): FakeElement => ({ type, props: { ...props } });
+  return { Box: of("Box"), Text: of("Text"), Button: of("Button") };
 }
 
 /** A fake `$` over a fake host, with the calls the wiring makes recorded. */
@@ -269,7 +299,15 @@ export class FakeEngine {
     userConfig: { plane_watch_url: { default: "http://127.0.0.1:9999" } },
   });
   registerError: Error | undefined;
+  /** The commands registered, by name. */
   readonly registered: string[] = [];
+  /** The tools registered, by their specs. */
+  readonly tools: ToolSpec[] = [];
+  toolError: Error | undefined;
+  /** The full name a tool registration answers; by default `mcp__mintswarm-session__<name>`. */
+  toolName: (name: string) => string = (name) => `mcp__mintswarm-session__${name}`;
+  /** The panes opened, by id, in order. */
+  readonly opened: string[] = [];
   private readonly handles = new Map<string, Child>();
 
   constructor(host: FakeHost = new FakeHost()) {
@@ -335,6 +373,15 @@ export class FakeEngine {
           return Promise.resolve();
         },
       },
+      tool: {
+        register: (spec) => {
+          if (this.toolError !== undefined) {
+            return Promise.reject(this.toolError);
+          }
+          this.tools.push(spec);
+          return Promise.resolve({ tool: this.toolName(spec.name) });
+        },
+      },
       prompt: {
         submit: async ({ text }) => {
           const answer = await host.submit(text);
@@ -348,6 +395,14 @@ export class FakeEngine {
         log: (text) => {
           host.log(text);
         },
+        open: ({ id }) => {
+          this.opened.push(id);
+          return Promise.resolve({ isPlaced: true });
+        },
+        invalidate: () => {
+          host.redraw();
+        },
+        resolve: () => fakeElements(),
       },
       clock: { after: (ms, callback) => host.after(ms, callback) },
     };
@@ -355,9 +410,12 @@ export class FakeEngine {
 
   /** Registers `register`'s hooks against this engine. */
   hooks(register: (on: On) => void): Hooks {
+    // Keyed by event and matcher, so hooks on one event with different matchers coexist.
     const found = new Map<string, unknown>();
+    const keyOf = (event: string, matcher?: unknown): string =>
+      matcher === undefined ? event : `${event} ${JSON.stringify(matcher)}`;
     const on = ((event: string, second: unknown, third?: unknown) => {
-      found.set(event, third ?? second);
+      found.set(third === undefined ? keyOf(event) : keyOf(event, second), third ?? second);
     }) as On;
     register(on);
     const pass = (e: unknown): Promise<unknown> => Promise.resolve(e);
@@ -377,14 +435,29 @@ export class FakeEngine {
         await call("session.end", e);
         await call("classic.SessionEnd", e);
       },
-      command: async (e) => {
-        const hook = found.get("command.run") as (
+      command: async (e, name = "msw-events") => {
+        const hook = found.get(keyOf("command.run", { command: name })) as (
           engine: Engine,
           event: CommandEvent,
         ) => Promise<{ text: string }>;
-        const answer = await hook(this.engine(), { command: "msw-events", ...e });
+        const answer = await hook(this.engine(), { command: name, ...e });
         await flush();
         return answer;
+      },
+      tool: async (name, input) => {
+        const hook = found.get(keyOf("tool.run", { tool: name })) as (
+          engine: Engine,
+          event: unknown,
+        ) => Promise<ToolRunAnswer>;
+        const answer = await hook(this.engine(), { ...input, tool: name });
+        await flush();
+        return answer;
+      },
+      render: async (e) => {
+        const hook = found.get(
+          keyOf("ui.render", { component: e.component, requestId: e.requestId }),
+        ) as (engine: Engine, event: RenderEvent) => Promise<RenderNode>;
+        return hook(this.engine(), e);
       },
     };
   }

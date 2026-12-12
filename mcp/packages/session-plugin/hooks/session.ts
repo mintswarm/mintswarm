@@ -1,7 +1,24 @@
 // The mintswarm-session plugin's module. Claude Code calls register when it loads the plugin.
 // This file only adapts Claude Code's `$` to the supervisor's host and registers the hooks; every
 // `$` call is made plainly at its call site, as the mod loader requires. The module runs the
-// session listener and reads only its lines; it calls no MCP server.
+// session listener and reads only its lines, serves its own two attention tools to the model and
+// draws the attention pane; it calls no MCP server.
+import {
+  ADD_SPEC,
+  ADD_TOOL,
+  COMMAND as ATTENTION,
+  DESCRIPTION as ATTENTION_DESCRIPTION,
+  NOT_STARTED,
+  PANE,
+  REMOVE_SPEC,
+  REMOVE_TOOL,
+  TITLE,
+  addedText,
+  itemInput,
+  openedText,
+  paneTree,
+  removedText,
+} from "./attention";
 import type {
   Child,
   Chunk,
@@ -10,8 +27,13 @@ import type {
   Engine,
   Host,
   On,
+  RenderEvent,
+  RenderNode,
   StartEvent,
   SubmitAnswer,
+  ToolRunAnswer,
+  ToolRunEvent,
+  ToolSpec,
 } from "./api";
 import {
   COMMAND,
@@ -160,7 +182,27 @@ function hostOf($: Engine): Host {
     hold: (work) => {
       void orNothing(() => $.session.waitUntil(work));
     },
+    redraw: () => {
+      void orNothing(() => $.ui.invalidate("ui.render"));
+    },
   };
+}
+
+/** Opens the attention pane; its answer, or nothing when the call failed. */
+function openPane($: Engine): Promise<unknown> {
+  return orNothing(() => $.ui.open({ id: PANE, title: TITLE }));
+}
+
+/** Registers one attention tool; why it failed, when it did. */
+async function registerTool($: Engine, spec: ToolSpec, full: string): Promise<string | undefined> {
+  try {
+    const { tool } = await $.tool.register(spec);
+    return tool === full
+      ? undefined
+      : `the ${spec.name} tool was registered as ${tool}, not ${full}, so its calls are not served`;
+  } catch (error) {
+    return `the ${spec.name} tool could not be registered: ${messageOf(error)}`;
+  }
 }
 
 /** `session.start`: a new supervisor for the session, which loads its entry and starts. */
@@ -187,7 +229,7 @@ async function start($: Engine, e: StartEvent): Promise<void> {
     env: await orNothing(() => $.env.get("MSW_SESSION_EVENTS")),
   });
   supervisor = current;
-  let refused: string | undefined;
+  const refused: string[] = [];
   try {
     await $.command.register({
       name: COMMAND,
@@ -195,12 +237,29 @@ async function start($: Engine, e: StartEvent): Promise<void> {
       argumentHint: "[toasts|prompts on|off]",
     });
   } catch (error) {
-    refused = `/${COMMAND} could not be registered: ${messageOf(error)}`;
+    refused.push(`/${COMMAND} could not be registered: ${messageOf(error)}`);
+  }
+  try {
+    await $.command.register({ name: ATTENTION, description: ATTENTION_DESCRIPTION });
+  } catch (error) {
+    refused.push(`/${ATTENTION} could not be registered: ${messageOf(error)}`);
+  }
+  for (const [spec, full] of [
+    [ADD_SPEC, ADD_TOOL],
+    [REMOVE_SPEC, REMOVE_TOOL],
+  ] as const) {
+    const failure = await registerTool($, spec, full);
+    if (failure !== undefined) {
+      refused.push(failure);
+    }
   }
   // Not awaited: the hook returns first, so a resubmission never waits on the turn it holds.
-  const begun = current.begin().then(() => {
-    if (refused !== undefined) {
-      current.note(refused);
+  const begun = current.begin().then(async () => {
+    for (const message of refused) {
+      current.note(message);
+    }
+    if (current.items().length > 0) {
+      await openPane($);
     }
   });
   void orNothing(() => $.session.waitUntil(begun));
@@ -236,6 +295,51 @@ async function run($: Engine, e: CommandEvent): Promise<string> {
   return statusText(current.report());
 }
 
+/** `attention_add` and `attention_remove`: a change to the list, answered to the model. */
+async function attend($: Engine, e: ToolRunEvent, add: boolean): Promise<ToolRunAnswer> {
+  const current = supervisor;
+  if (current === undefined) {
+    return { deny: NOT_STARTED };
+  }
+  current.rebind(hostOf($));
+  const input = itemInput(e, add);
+  if ("refused" in input) {
+    return { deny: input.refused };
+  }
+  const change = add ? await current.mark(input.url, input.why) : await current.unmark(input.url);
+  if ("refused" in change) {
+    return { deny: change.refused };
+  }
+  if (add) {
+    await openPane($);
+    return { result: addedText(input.url, change.listed, change.count) };
+  }
+  return { result: removedText(input.url, change.listed, change.count) };
+}
+
+/** `/msw-attention`: opens the pane, which the person's command places at any width. */
+async function openAttention($: Engine): Promise<string> {
+  const current = supervisor;
+  if (current === undefined) {
+    return `/${ATTENTION}: ${NOT_STARTED}`;
+  }
+  current.rebind(hostOf($));
+  return openedText(await openPane($), current.items().length);
+}
+
+/** The attention pane's drawing. */
+function drawPane($: Engine, e: RenderEvent): RenderNode {
+  const current = supervisor;
+  const elements = $.ui.resolve(e);
+  if (current === undefined) {
+    return paneTree(elements, { kind: "not started" }, () => undefined);
+  }
+  current.rebind(hostOf($));
+  return paneTree(elements, { kind: "items", items: current.items() }, (url) =>
+    current.unmark(url),
+  );
+}
+
 /** Registers the module's hooks. */
 export function register(on: On): void {
   on("session.start", async ($, e, next) => {
@@ -261,4 +365,10 @@ export function register(on: On): void {
     return next(e);
   });
   on("command.run", { command: COMMAND }, async ($, e) => ({ text: await run($, e) }));
+  on("command.run", { command: ATTENTION }, async ($) => ({ text: await openAttention($) }));
+  on("tool.run", { tool: ADD_TOOL }, ($, e) => attend($, e, true));
+  on("tool.run", { tool: REMOVE_TOOL }, ($, e) => attend($, e, false));
+  on("ui.render", { component: "Pane", requestId: PANE }, ($, e) =>
+    Promise.resolve(drawPane($, e)),
+  );
 }

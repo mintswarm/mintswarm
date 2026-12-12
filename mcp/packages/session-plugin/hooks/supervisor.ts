@@ -4,6 +4,7 @@
 // through the injected host, and the plane and the runner only through the listener's lines: the
 // project facts come from its `facts` line, and the runner's state from its `runner` line.
 import type {
+  AttentionItem,
   Child,
   Entry,
   Host,
@@ -21,11 +22,13 @@ import {
   handleEvent,
   handleMark,
   isOn,
+  markItem,
   planeOf,
   readEntry,
   readPlane,
   setSetting,
   staleEntries,
+  unmarkItem,
   type LineState,
   type Setting,
 } from "./entry";
@@ -95,6 +98,13 @@ export interface Report {
   /** Why prompt delivery waits for the next session start, when a submission threw. */
   readonly suspended?: string;
 }
+
+/**
+ * What a change to the attention list did: refused, with the message to answer, or made, with
+ * whether the URL was listed before and how many items wait now.
+ */
+export type AttentionChange =
+  { readonly refused: string } | { readonly listed: boolean; readonly count: number };
 
 /** The delay before retry `attempt`: 1, 2, 4 seconds and so on, up to 30, with a quarter jitter. */
 export function backoffMs(attempt: number, random: number): number {
@@ -327,6 +337,55 @@ export class Supervisor {
       this.scheduleBatch();
     }
     return undefined;
+  }
+
+  /** The session's attention list, newest last. */
+  items(): readonly AttentionItem[] {
+    return this.entry.attention ?? [];
+  }
+
+  /** Adds `url` to the attention list, or replaces its item when it is listed. */
+  async mark(url: string, why: string): Promise<AttentionChange> {
+    return this.changeAttention(
+      `${url} was not added`,
+      (entry, now) => markItem(entry, { url, why, at: now }, now),
+      url,
+    );
+  }
+
+  /** Removes `url` from the attention list; a URL not listed changes nothing. */
+  async unmark(url: string): Promise<AttentionChange> {
+    return this.changeAttention(
+      `${url} was not removed`,
+      (entry, now) => unmarkItem(entry, url, now),
+      url,
+    );
+  }
+
+  /**
+   * One change to the attention list. It waits for the `session.start` work, and when the stored
+   * entry was never read it runs the start again; if the entry still cannot be read, the change
+   * is refused and recorded, as a setting change is. Otherwise the entry is stored, in order
+   * behind earlier writes, and the pane is drawn again.
+   */
+  private async changeAttention(
+    refusal: string,
+    change: (entry: Entry, now: number) => Entry,
+    url: string,
+  ): Promise<AttentionChange> {
+    await this.starting;
+    if (!this.loaded && !(await this.retryStart())) {
+      const message = `the session's stored entry cannot be read, so ${refusal}: ${this.entry.lastError ?? "unknown failure"}`;
+      this.record(message);
+      return { refused: `mintswarm: ${message}` };
+    }
+    const listed = this.items().some((item) => item.url === url);
+    this.entry = change(this.entry, this.host.now());
+    this.line = { ...this.line, entry: this.entry };
+    this.persist();
+    await this.writes;
+    this.host.redraw();
+    return { listed, count: this.items().length };
   }
 
   /**
