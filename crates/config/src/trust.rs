@@ -321,6 +321,9 @@ pub struct ActionTrust {
     /// `apps`: App slugs, without the `[bot]` suffix their logins carry; empty in every row
     /// but [`Action::Merge`].
     pub apps: Vec<String>,
+    /// `required_checks`: the names of the keeper checks, the check runs `apps` make, that must
+    /// be `success` for a merge; empty in every row but [`Action::Merge`].
+    pub required_checks: Vec<String>,
 }
 
 /// `tracker.actions`, typed: one row for every [`Action`], so no row can be missing. The default
@@ -348,7 +351,11 @@ impl ActionTable {
     /// ```
     /// use mintswarm_config::{Action, ActionTable, ActionTrust, People};
     ///
-    /// let owner = ActionTrust { people: People::IssueOwner, apps: Vec::new() };
+    /// let owner = ActionTrust {
+    ///     people: People::IssueOwner,
+    ///     apps: Vec::new(),
+    ///     required_checks: Vec::new(),
+    /// };
     /// let table = ActionTable::default()
     ///     .with(Action::ApprovePlan, owner.clone())
     ///     .with(Action::ApproveDesign, owner.clone())
@@ -372,6 +379,9 @@ pub struct RoleActionTrust {
     /// `apps`: App roles; empty in every row but [`Action::Merge`], whose only allowed role is
     /// [`AppRole::Keeper`].
     pub apps: Vec<AppRole>,
+    /// `required_checks`: the names of the keeper checks that must be `success` for a merge;
+    /// empty in every row but [`Action::Merge`].
+    pub required_checks: Vec<String>,
 }
 
 /// A role-named actions block, typed: one row for every [`Action`], an absent row trusting no
