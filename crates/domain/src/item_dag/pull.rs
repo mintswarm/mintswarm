@@ -205,7 +205,9 @@ impl PullFacts {
 ///
 /// Bot reviews are ignored. For each person, the latest of their `APPROVED`,
 /// `CHANGES_REQUESTED` and `DISMISSED` reviews decides, and counts unless it is `DISMISSED`,
-/// so a dismissal withdraws that person's decision as the host's own review decision does.
+/// so a dismissal withdraws that person's decision as the host's own review decision does: an
+/// approval followed by a dismissed change request leaves no decision, never the earlier
+/// approval. This is option (a) of the analysis's question q1, which the plan adopted.
 /// `COMMENTED` and `PENDING` reviews never replace a decisive one.
 pub fn review_decisions(reviews: &[Review]) -> (Vec<Login>, Vec<Login>) {
     let mut latest: BTreeMap<&Login, &str> = BTreeMap::new();
@@ -571,10 +573,19 @@ mod tests {
             review("bee[bot]", "APPROVED", true),
             review("erin", "CHANGES_REQUESTED", false),
             review("erin", "APPROVED", false),
+            // A change request dismissed after an approval withdraws the decision: the earlier
+            // approval does not come back.
+            review("frank", "APPROVED", false),
+            review("frank", "DISMISSED", false),
         ];
         let (approved, changes) = review_decisions(&reviews);
         assert_eq!(approved, vec![login("carol"), login("erin")]);
         assert_eq!(changes, vec![login("alice")]);
+        let frank = login("frank");
+        assert!(
+            !approved.contains(&frank) && !changes.contains(&frank),
+            "a dismissed change request after an approval leaves no decision"
+        );
     }
 
     fn detail() -> PullDetail {
