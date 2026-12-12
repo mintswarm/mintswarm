@@ -1,0 +1,31 @@
+# Spike-only cargo-deny configuration (#1639): never lands. The licences are those of the base
+# lock, as `cargo deny list` reports them. cargo-deny 0.18.3 knows neither `FSL-1.1-ALv2`, the
+# workspace's own licence, nor `LGPL-2.1-or-later` as a bare term, so the workspace's crates marked
+# `publish = false` are skipped instead (the others stay unlicensed to cargo-deny: a base finding),
+# and LGPL, offered only as an alternative to MIT by r-efi, is left out. The advisories check is run
+# apart: cargo-deny 0.18.3 cannot parse the CVSS 4.0 scores in the local advisory database.
+
+[licenses]
+private = { ignore = true }
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

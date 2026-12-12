@@ -1,0 +1,37 @@
+[package]
+name = "mintswarm-transcode-spike"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+# The spike of #1639: a tonic service behind structured-proxy in embedded mode. Never lands.
+
+[dependencies]
+# structured-proxy 9.1.0 declares rust-version 1.99 against the workspace's 1.89, so every cargo
+# command on this crate needs `--ignore-rust-version`. No default features: `rust_crypto` brings
+# the proxy's own JWT verification, which embedded mode with a tonic interceptor does not use.
+structured-proxy = { version = "=9.1.0", default-features = false }
+tonic-types = "0.14.5"
+anyhow = "1"
+prost = { workspace = true }
+prost-reflect = { workspace = true }
+serde_json = { workspace = true }
+tonic = { workspace = true }
+tonic-prost = { workspace = true }
+tokio = { workspace = true, features = ["net"] }
+tokio-stream = { workspace = true }
+
+[dev-dependencies]
+futures-util = { workspace = true }
+reqwest = { workspace = true, features = ["json", "stream"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }
+tonic = { workspace = true, features = ["transport"] }
+
+[build-dependencies]
+protox = { workspace = true }
+tonic-prost-build = { workspace = true }
+
+[lints]
+workspace = true

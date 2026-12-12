@@ -8,6 +8,7 @@ members = [
     "crates/tenets",
     "crates/glossary",
     "crates/core",
+    "crates/core/transcode-spike",
     "crates/server",
     "crates/board",
     "crates/runner",

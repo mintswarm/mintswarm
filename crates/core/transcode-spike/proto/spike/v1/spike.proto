@@ -1,0 +1,45 @@
+// The spike service of #1639: one unary and one server-streaming RPC, transcoded by
+// structured-proxy in embedded mode. Never lands.
+syntax = "proto3";
+
+package spike.v1;
+
+import "google/api/annotations.proto";
+
+// Echoes text back, and counts up to a number as a stream.
+service SpikeService {
+  // Returns the request's text; `text == "missing"` fails with `NOT_FOUND`
+  // carrying a `google.rpc.ErrorInfo`.
+  rpc Echo(EchoRequest) returns (EchoResponse) {
+    option (google.api.http) = {
+      post: "/v1/echo"
+      body: "*"
+    };
+  }
+
+  // Streams the numbers from 1 to `n`.
+  rpc Count(CountRequest) returns (stream CountResponse) {
+    option (google.api.http) = {get: "/v1/count/{n}"};
+  }
+}
+
+// The text to echo.
+message EchoRequest {
+  string text = 1;
+}
+
+// The echoed text, and whether the interceptor ran before the handler.
+message EchoResponse {
+  string text = 1;
+  bool intercepted = 2;
+}
+
+// How far to count.
+message CountRequest {
+  uint32 n = 1;
+}
+
+// One number of the count.
+message CountResponse {
+  uint32 value = 1;
+}
