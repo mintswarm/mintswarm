@@ -5,7 +5,8 @@
 #   transcript, saved with tool save-output --round N.
 #   analysis: publishes the analysis artefact from its result record through the publish helper,
 #   writes the short title, sets the pipeline state to Planning.
-#   plan: runs the dependency screen and the plan floor once (kept as floor-run1.json), sets planning.
+#   plan: runs the dependency screen (tool screen plan) and the plan floor once (kept as floor-run1.json),
+#   sets planning.
 # Refuses document-invalid, no-job-dir.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
@@ -45,10 +46,7 @@ plan)
     base="$(msw_job_base "$job")"
     components="$(msw_components "$job")"
     [ -n "$components" ] || msw_fail "inputs/issue.md names no components"
-    if [ -f /etc/ssl/cert.pem ]; then
-        export SSL_CERT_FILE="${SSL_CERT_FILE:-/etc/ssl/cert.pem}"
-    fi
-    (cd "$worktree" && python3 -I "$MSW_DOGFOOD/dependencies/screen.py" plan --plan .mintswarm/job/inputs/artefacts/plan.md \
+    (cd "$worktree" && msw_tool --head "origin/$(msw_work_branch)" screen plan --plan .mintswarm/job/inputs/artefacts/plan.md \
         --root . --out .mintswarm/job/outputs/screen.json | tail -1)
     floor=0
     (cd "$worktree" && msw_tool --head "origin/$(msw_work_branch)" plan-floor --worktree . --plan .mintswarm/job/inputs/artefacts/plan.md --components "$components" \
