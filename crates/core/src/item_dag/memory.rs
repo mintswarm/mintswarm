@@ -1,5 +1,5 @@
-//! [`MemoryItemDag`], the work-item DAG in memory, for tests and for planners that run without
-//! Postgres.
+//! [`MemoryItemDag`], the work-item DAG in memory, its node rows, edges and pull rows, for tests
+//! and for planners that run without Postgres.
 //!
 //! The committed state sits behind a short [`RwLock`]. A locked transaction holds the writer
 //! mutex for its whole life, as the Postgres store holds `JOB_QUEUE_LOCK_KEY`, works on a copy
@@ -11,12 +11,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::SystemTime;
 
+use mintswarm_domain::item_dag::pull::{PullKey, PullRowWrite};
 use mintswarm_domain::item_dag::{Depth, Edge, ItemKey, ItemRow, ItemState, RowWrite};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::{
-    ItemDag, ItemWrite, LockedItems, Mark, StoredItem, TrackedItems, TrackedItemsError, Written,
-    check, check_against, open_blockers_of, stub_row, with_edges,
+    ItemDag, ItemWrite, LockedItems, Mark, PullWrite, StoredItem, StoredPull, TrackedItems,
+    TrackedItemsError, Written, check, check_against, check_pull, open_blockers_of, stub_row,
+    with_edges, written_pull, written_row,
 };
 use crate::store::RowVersion;
 
@@ -32,14 +34,104 @@ struct Node {
     reconciled_at: SystemTime,
 }
 
-/// The rows and each row's outgoing edges.
+/// The rows, each row's outgoing edges, and the pull rows.
 #[derive(Clone, Debug, Default)]
 struct State {
     rows: BTreeMap<ItemKey, Node>,
     edges: BTreeMap<ItemKey, BTreeSet<Edge>>,
+    pulls: BTreeMap<PullKey, StoredPull>,
 }
 
 impl State {
+    /// Links the pull rows of `key`'s project whose `head_item` is its issue and that are
+    /// linked to nothing to `key`, raising their versions and stamping them.
+    fn link_pulls(&mut self, key: &ItemKey, now: SystemTime) {
+        for pull in self.pulls.values_mut() {
+            let row = &mut pull.row;
+            if row.key.project() == key.project()
+                && row.head_item.as_ref() == Some(key.issue())
+                && row.item.is_none()
+            {
+                row.item = Some(key.clone());
+                pull.version = pull.version.next();
+                pull.reconciled_at = now;
+            }
+        }
+    }
+
+    /// Clears the links of the pull rows linked to `key`, raising their versions and stamping
+    /// them.
+    fn unlink_pulls(&mut self, key: &ItemKey, now: SystemTime) {
+        for pull in self.pulls.values_mut() {
+            if pull.row.item.as_ref() == Some(key) {
+                pull.row.item = None;
+                pull.version = pull.version.next();
+                pull.reconciled_at = now;
+            }
+        }
+    }
+
+    fn write_pull(
+        &mut self,
+        write: PullWrite,
+        now: SystemTime,
+    ) -> Result<RowVersion, TrackedItemsError> {
+        check_pull(&write)?;
+        if let Some(item) = written_pull(&write).and_then(|row| row.item.as_ref())
+            && self
+                .rows
+                .get(item)
+                .is_none_or(|node| node.row.depth != Depth::Full)
+        {
+            return Err(TrackedItemsError::Invalid(
+                "a pull row links only to a full row".to_owned(),
+            ));
+        }
+        let mark = |mark: Mark, was: Option<SystemTime>| match mark {
+            Mark::Keep => was,
+            Mark::Clear => None,
+            Mark::Now => Some(now),
+        };
+        match write.row {
+            PullRowWrite::Insert(row) => {
+                if self.pulls.contains_key(&write.key) {
+                    return Err(TrackedItemsError::Conflict);
+                }
+                self.pulls.insert(
+                    write.key,
+                    StoredPull {
+                        row,
+                        version: RowVersion::FIRST,
+                        phase_since: now,
+                        ready_at: mark(write.ready_at, None),
+                        reconciled_at: now,
+                    },
+                );
+                Ok(RowVersion::FIRST)
+            }
+            PullRowWrite::Update(_) | PullRowWrite::Unchanged => {
+                let pull = self
+                    .pulls
+                    .get_mut(&write.key)
+                    .ok_or(TrackedItemsError::NotFound)?;
+                if Some(pull.version) != write.expected {
+                    return Err(TrackedItemsError::Conflict);
+                }
+                if let PullRowWrite::Update(row) = write.row {
+                    pull.row = row;
+                    // `check_pull` refuses a cleared `phase_since`.
+                    if write.phase_since == Mark::Now {
+                        pull.phase_since = now;
+                    }
+                    pull.ready_at = mark(write.ready_at, pull.ready_at);
+                    pull.version = pull.version.next();
+                }
+                pull.reconciled_at = now;
+                Ok(pull.version)
+            }
+        }
+    }
+
     /// Whether any edge points at `key`.
     fn pointed_at(&self, key: &ItemKey) -> bool {
         self.edges
@@ -87,8 +179,14 @@ impl State {
             .collect()
     }
 
-    /// Deletes `key`'s row with every edge from or to it, as the cascade does.
+    /// Deletes `key`'s row with every edge from or to it, as the cascade does, and clears the
+    /// links to it, as the foreign key's `ON DELETE SET NULL` does, raising no version.
     fn delete(&mut self, key: &ItemKey) {
+        for pull in self.pulls.values_mut() {
+            if pull.row.item.as_ref() == Some(key) {
+                pull.row.item = None;
+            }
+        }
         self.rows.remove(key);
         self.edges.remove(key);
         for edges in self.edges.values_mut() {
@@ -162,8 +260,13 @@ impl State {
             }
         };
 
+        if written_row(&write).is_some_and(|row| row.depth == Depth::Full) {
+            self.link_pulls(&key, now);
+        }
+
         let mut written = Written::default();
         let old_targets = if let RowWrite::Demote { state } = write.row {
+            self.unlink_pulls(&key, now);
             let old_targets = self.take_outgoing(&key);
             if self.pointed_at(&key) {
                 let node = self.rows.get_mut(&key).ok_or(TrackedItemsError::NotFound)?;
@@ -308,6 +411,22 @@ impl TrackedItems for MemoryLockedItems {
         let written = next.write(write, self.now)?;
         self.state = next;
         Ok(written)
+    }
+
+    async fn pull(&mut self, key: &PullKey) -> Result<Option<StoredPull>, TrackedItemsError> {
+        Ok(self.state.pulls.get(key).cloned())
+    }
+
+    async fn write_pull(&mut self, write: PullWrite) -> Result<RowVersion, TrackedItemsError> {
+        // A refused write leaves the copy as it was.
+        let mut next = self.state.clone();
+        let version = next.write_pull(write, self.now)?;
+        self.state = next;
+        Ok(version)
+    }
+
+    async fn delete_pull(&mut self, key: &PullKey) -> Result<bool, TrackedItemsError> {
+        Ok(self.state.pulls.remove(key).is_some())
     }
 }
 

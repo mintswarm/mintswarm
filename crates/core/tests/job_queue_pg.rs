@@ -2388,7 +2388,10 @@ async fn schema_ready_needs_the_reconcile_pull_kind() {
         "the pull request reconcile kind's up migration",
     )
     .await;
-    queue.schema_ready().await.expect("the schema is ready again");
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
 }
 
 /// Whether each of the CLA records' tables exists.

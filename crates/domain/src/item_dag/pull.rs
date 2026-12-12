@@ -243,7 +243,10 @@ pub fn phase(facts: &PullFacts) -> PullPhase {
     }
     if facts.draft {
         PullPhase::Draft
-    } else if facts.requested_reviewers.iter().any(|reviewer| !reviewer.bot)
+    } else if facts
+        .requested_reviewers
+        .iter()
+        .any(|reviewer| !reviewer.bot)
         || !facts.requested_teams.is_empty()
     {
         PullPhase::AwaitingApproval

@@ -1,7 +1,7 @@
-//! The work-item DAG's store (design §4.1, §4.3 and §7.1 of #831): the node rows of
-//! `mintswarm.item_dag_nodes`, full or stub, and the `parent` and `blocked_by` edges of
-//! `mintswarm.item_dag_edges`, kept by [`PgItemDag`] in Postgres or by [`MemoryItemDag`] in
-//! memory.
+//! The work-item DAG's store (design §4.1, §4.3 and §7.1 of #831, §7.3 of #578): the node rows
+//! of `mintswarm.item_dag_nodes`, full or stub, the `parent` and `blocked_by` edges of
+//! `mintswarm.item_dag_edges`, and the pull rows of `mintswarm.item_dag_pulls`, kept by
+//! [`PgItemDag`] in Postgres or by [`MemoryItemDag`] in memory.
 //!
 //! - **Locked transactions.** Every write runs in a locked transaction an [`ItemDag`] begins,
 //!   a [`LockedItems`] handle that the caller commits. In Postgres it is the job queue's
@@ -16,6 +16,14 @@
 //!   `row_version`, the replacement of the row's outgoing edges, the stubs for absent targets,
 //!   the demotion of a full row, and the deletion of every stub no edge points at any more, in
 //!   that order and in the same transaction.
+//!
+//! - **Pull rows.** [`TrackedItems::write_pull`] applies one [`PullWrite`] to
+//!   `mintswarm.item_dag_pulls` by `row_version`, and [`TrackedItems::delete_pull`] deletes a
+//!   row. A pull row's link names a full node row of its `head_item`: an `Insert` or `Update`
+//!   of a full node row links the project's unlinked pull rows whose `head_item` is its issue,
+//!   and a demotion clears the links to the row before it becomes a stub or is deleted, each
+//!   raising the pull row's version and stamping it. Only the project's tracker repository holds
+//!   full rows, so matching `head_item` on the written key's repository is exact.
 //!
 //! A conflict ([`TrackedItemsError::Conflict`], [`TrackedItemsError::NotFound`]) and a malformed
 //! write ([`TrackedItemsError::Invalid`], [`TrackedItemsError::OutOfRange`]) are found before
@@ -33,6 +41,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::time::SystemTime;
 
+use mintswarm_domain::item_dag::pull::{PullKey, PullRow, PullRowWrite};
 use mintswarm_domain::item_dag::{
     Depth, Edge, EdgeKind, ItemKey, ItemRow, ItemState, RowWrite, TrackedItem,
 };
@@ -158,6 +167,40 @@ pub struct Written {
     pub deleted: BTreeSet<ItemKey>,
 }
 
+/// A pull row as the store reads it: the row and the store's bookkeeping.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredPull {
+    pub row: PullRow,
+    /// The row's version.
+    pub version: RowVersion,
+    /// Since when the row has held its phase.
+    pub phase_since: SystemTime,
+    /// When the pull request was first seen open and not a draft; `None` until it was.
+    pub ready_at: Option<SystemTime>,
+    /// When a write last stamped the row, one that changed nothing or only its link included.
+    pub reconciled_at: SystemTime,
+}
+
+/// One write of a pull row.
+///
+/// An `Insert` stamps `phase_since` now and must say [`Mark::Now`] for it; an `Update` keeps or
+/// stamps it, and never clears it. `ready_at` takes any mark. An `Unchanged` write stamps only
+/// `reconciled_at` and keeps both marks whatever they say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullWrite {
+    /// The row written.
+    pub key: PullKey,
+    /// The row write, as `pull_diff` gives it.
+    pub row: PullRowWrite,
+    /// The version the row is expected at: `None` for an `Insert`, required for any other
+    /// write.
+    pub expected: Option<RowVersion>,
+    /// How the write sets `phase_since`.
+    pub phase_since: Mark,
+    /// How the write sets `ready_at`.
+    pub ready_at: Mark,
+}
+
 /// Why a [`TrackedItems`] or [`ItemDag`] call failed.
 #[derive(Debug, thiserror::Error)]
 pub enum TrackedItemsError {
@@ -241,6 +284,25 @@ pub trait TrackedItems: Send {
         &mut self,
         write: ItemWrite,
     ) -> impl Future<Output = Result<Written, TrackedItemsError>> + Send;
+
+    /// The pull row with `key`, or `None` when no row has the key.
+    fn pull(
+        &mut self,
+        key: &PullKey,
+    ) -> impl Future<Output = Result<Option<StoredPull>, TrackedItemsError>> + Send;
+
+    /// Applies `write` by version and gives the row's version after it. A link to a key that is
+    /// not a full row in the transaction is [`TrackedItemsError::Invalid`].
+    fn write_pull(
+        &mut self,
+        write: PullWrite,
+    ) -> impl Future<Output = Result<RowVersion, TrackedItemsError>> + Send;
+
+    /// Deletes the pull row with `key`, and gives whether a row went.
+    fn delete_pull(
+        &mut self,
+        key: &PullKey,
+    ) -> impl Future<Output = Result<bool, TrackedItemsError>> + Send;
 }
 
 /// A locked transaction of an [`ItemDag`]. Dropping it without [`commit`](Self::commit) rolls
@@ -427,6 +489,63 @@ fn check_against(write: &ItemWrite, stored: Depth) -> Result<(), TrackedItemsErr
         ),
         _ => Ok(()),
     }
+}
+
+/// The row an `Insert` or `Update` of a pull row writes.
+fn written_pull(write: &PullWrite) -> Option<&PullRow> {
+    match &write.row {
+        PullRowWrite::Insert(row) | PullRowWrite::Update(row) => Some(row),
+        PullRowWrite::Unchanged => None,
+    }
+}
+
+/// A `u64` number as a `bigint`.
+fn number_bigint(what: &str, number: u64) -> Result<i64, TrackedItemsError> {
+    i64::try_from(number).map_err(|_| TrackedItemsError::OutOfRange(format!("{what} {number}")))
+}
+
+/// Checks the parts of a pull row `write` that need no stored row, as both stores do before
+/// writing anything:
+///
+/// - an `Insert` carries no expected version and stamps `phase_since`, and every other write
+///   carries one and never clears `phase_since`;
+/// - an `Insert` or `Update` row has the write's key, and a link in the key's project that names
+///   the row's `head_item`;
+/// - every number fits a `bigint` ([`TrackedItemsError::OutOfRange`]).
+///
+/// Whether the link names a full row needs the node rows, so each store checks it.
+fn check_pull(write: &PullWrite) -> Result<(), TrackedItemsError> {
+    let invalid = |why: &str| Err(TrackedItemsError::Invalid(why.to_owned()));
+    match (&write.row, write.expected) {
+        (PullRowWrite::Insert(_), Some(_)) => return invalid("an insert expects no version"),
+        (PullRowWrite::Insert(_), None) if write.phase_since != Mark::Now => {
+            return invalid("an insert stamps phase_since");
+        }
+        (PullRowWrite::Insert(_), None) => {}
+        (_, None) => return invalid("a write of a stored row needs its expected version"),
+        (_, Some(_)) => {}
+    }
+    if write.phase_since == Mark::Clear {
+        return invalid("phase_since is never cleared");
+    }
+    number_bigint("pull", write.key.number().0)?;
+    if let Some(row) = written_pull(write) {
+        if row.key != write.key {
+            return invalid("the row's key is not the write's key");
+        }
+        if let Some(head_item) = &row.head_item {
+            number_bigint("head_item", head_item.0)?;
+        }
+        if let Some(item) = &row.item {
+            if item.project() != write.key.project() {
+                return invalid("a link points into another project");
+            }
+            if row.head_item.as_ref() != Some(item.issue()) {
+                return invalid("a link names another issue than the head item");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
