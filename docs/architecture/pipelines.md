@@ -1103,6 +1103,7 @@ external_pr:                           # planned (#1418)
   - With refusal events, `{ provided: refusal }` is the event's artefact.
   - With refusal events, `{ provided: origin_run, ref: … }` reads an artefact of the opening run ([6.5](#65-binding-and-definite-assignment)).
   - For every `pr` trigger, refusal or lifecycle, `{ provided: pr }` is the PR as read at admission ([6.5](#65-binding-and-definite-assignment); planned).
+  - The keeper's part of `checks_failed` (planned, with the engine) comes only from completed `check_run` watch facts whose `app` is in `tracker.actions.merge.apps` and whose `check_name` is in `tracker.actions.merge.required_checks`. Every other keeper run is ignored, and so is every completed `check_suite` fact whose `app` is a keeper App's. Runs and suites of other Apps, such as CI, count as they are.
 
   Planned ([#1418](https://github.com/mintswarm/mintswarm/issues/1418)), `pr` gains lifecycle events beside the refusal events:
 
