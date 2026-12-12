@@ -15,10 +15,12 @@ use mintswarm_config::{ActionTable, Trust, TrustMatch};
 use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
 use mintswarm_core::executor::replan::Replan;
 use mintswarm_core::executor::{Done, PlaneJobHandler};
+use mintswarm_core::item_dag::trigger::reconcile_job;
 use mintswarm_core::item_dag::{ItemDag, PgItemDag, StoredItem};
 use mintswarm_core::migrations;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::queue::PgJobQueue;
+use mintswarm_core::state_sync::queue::PENDING_RETRY;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
 use mintswarm_core::testing::tracker::FakeTracker;
@@ -26,9 +28,7 @@ use mintswarm_core::watch::{
     AdmissionSettings, ProjectAdmission, ProjectSenders, Senders, TRANSIENT_RETRY_MIN,
 };
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RevId};
-use mintswarm_domain::item_dag::{
-    Depth, ItemKey, ItemState, ReplanCause, Surface, reconcile_key, reconcile_payload,
-};
+use mintswarm_domain::item_dag::{Depth, ItemKey, ItemState, ReplanCause, Surface};
 use mintswarm_domain::tracker::{
     Dependency, Direction, Issue, IssueType, Kinds, Link, LinkKind, Login,
 };
@@ -218,7 +218,7 @@ impl Fixture {
     /// Coalesces the `reconcile` job of `key`.
     async fn plan(&self, key: &ItemKey) -> Coalesced {
         self.queue
-            .coalesce(reconcile_job(key))
+            .coalesce(reconcile_job(key, 0))
             .await
             .expect("the test store answers")
     }
@@ -358,23 +358,6 @@ impl Fixture {
             rows("SELECT n::text FROM mintswarm.item_dag_nodes n ORDER BY n::text").await,
             rows("SELECT e::text FROM mintswarm.item_dag_edges e ORDER BY e::text").await,
         )
-    }
-}
-
-/// The `reconcile` job of `key`.
-fn reconcile_job(key: &ItemKey) -> NewJob {
-    NewJob {
-        scope: NewJobScope::Service(ServiceScope {
-            project: key.project().clone(),
-            issue: Some(key.issue().clone()),
-        }),
-        kind: Kind::Job(JobKind::Reconcile),
-        executor: Executor::Plane,
-        requirements: json!({}),
-        payload: Value::Object(reconcile_payload(key)),
-        priority: 0,
-        delay: Duration::ZERO,
-        coalesce_key: Some(reconcile_key(key)),
     }
 }
 
@@ -1063,4 +1046,60 @@ async fn a_mixed_case_tracked_repository_reads_own_issues_as_own() {
             causes([ReplanCause::BlockerStateChanged])
         )]
     );
+}
+
+#[tokio::test]
+async fn an_exhausted_reconcile_reopens_after_pending_retry() {
+    let fx = Fixture::new().await;
+    let handler = fx.handler();
+    assert_eq!(handler.reopen_exhausted(), Some(PENDING_RETRY));
+    let planned = fx.plan(&key(1)).await;
+    let id: i64 = planned.job().0.parse().expect("a job id is a number");
+    let retries = mintswarm_domain::queue::Retries::default();
+    let mut decision = None;
+    for _ in 0..retries.max_attempts {
+        fx.admin
+            .execute(
+                "UPDATE mintswarm.jobs SET not_before = now() WHERE id = $1",
+                &[&id],
+            )
+            .await
+            .expect("the test store answers");
+        let taken = fx.take(JobKind::Reconcile).await;
+        let failed = fx
+            .queue
+            .fail(taken.fence, AttemptFailure::failed(), Value::Null, retries)
+            .await
+            .expect("the test store answers");
+        let mintswarm_proto::job::queue::Fenced::Accepted(failed) = failed else {
+            panic!("the fence is current");
+        };
+        decision = Some(failed);
+        if failed == mintswarm_domain::queue::RetryDecision::Escalate {
+            break;
+        }
+    }
+    assert_eq!(
+        decision,
+        Some(mintswarm_domain::queue::RetryDecision::Escalate)
+    );
+    let reopened = fx
+        .queue
+        .repeat_exhausted_kind(Kind::Job(JobKind::Reconcile), retries, PENDING_RETRY)
+        .await
+        .expect("the test store answers");
+    assert_eq!(reopened, [planned.job().clone()]);
+    let row = fx
+        .admin
+        .query_one(
+            "SELECT attempts, extract(epoch FROM not_before - now())::float8 \
+             FROM mintswarm.jobs WHERE id = $1",
+            &[&id],
+        )
+        .await
+        .expect("the reconcile is there");
+    assert_eq!(row.get::<_, i32>(0), 0);
+    let wait: f64 = row.get(1);
+    let pending = PENDING_RETRY.as_secs_f64();
+    assert!(wait >= pending - 5.0 && wait <= pending + 5.0, "{wait}");
 }
