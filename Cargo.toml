@@ -4,6 +4,7 @@ members = [
     "crates/config",
     "crates/github",
     "crates/proto",
+    "crates/transcode",
     "crates/rules",
     "crates/tenets",
     "crates/glossary",
@@ -43,6 +44,7 @@ ed25519-dalek = "2.2.0"
 fastembed = { version = "=7.1.0", default-features = false }
 flate2 = "1.1.11"
 hmac = "0.13.0"
+http = "1.5.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
 jsonwebtoken = "9.3.1" # first user: hold simple_asn1 0.6.3 and time 0.3.41 in Cargo.lock, or move the toolchain to 1.88
@@ -64,6 +66,9 @@ sha2 = "0.11.0"
 signal-hook = "0.3.18"
 # The vec0 virtual table of the runner corpus, compiled from C with `cc`.
 sqlite-vec = "0.1.9"
+# Only mintswarm-transcode may take it: it is the one crate that names the transcoder. 9.1.0
+# declares Rust 1.99. No default features: `rust_crypto` brings the proxy's own JWT verifier.
+structured-proxy = { version = "=9.1.0", default-features = false }
 tar = { version = "0.4.46", default-features = false }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
@@ -76,6 +81,7 @@ tonic = "0.14.5" # 0.14.6 and later need Rust 1.88; move with the toolchain
 tonic-build = "0.14.5"
 tonic-prost = "0.14.5"
 tonic-prost-build = "0.14.5"
+tonic-types = "0.14.5"
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
 tracing = "0.1.44"
 unicase = "2.10.0"

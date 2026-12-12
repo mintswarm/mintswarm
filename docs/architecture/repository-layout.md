@@ -67,6 +67,7 @@ mintswarm/
 │   ├── tenets/             # tenet validation, pipeline schemas, rendering
 │   ├── glossary/           # glossary checks, `mintswarm-glossary`
 │   ├── proto/              # protos and job rules
+│   ├── transcode/          # gRPC and HTTP JSON transcoder
 │   ├── core/               # control plane library
 │   │   └── migrations/     # append-only SQL migrations
 │   ├── server/             # `mintswarm-server` binary
@@ -178,6 +179,7 @@ Not in this repository: the commercial crates, the Node BFF and the deployment c
   - `config` ← `runner`
   - `proto` ← `core`
   - `proto` ← `runner`
+  - `proto` ← `transcode`
   - `github` ← `core`
   - `github` ← `runner`
   - `github` ← `server`
@@ -188,14 +190,15 @@ Not in this repository: the commercial crates, the Node BFF and the deployment c
   - `core` ← `board`
   - `runner` ← `server`
   - `runner` ← `cli`
+  - `transcode` ← `server`
 
   `core` and `runner` never depend on each other; anything they share goes down a level. `proto` never depends on `github`.
 - **Extension traits** (`Tenancy`, `AuthProvider`, `SecretStore`, `UsageSink`) live in `core::ext` with the self-hosted implementations. They get their own crate only if the private repository needs them without the rest of core.
 - **Split a crate when it earns it:** an adapter or the probe engine becomes its own crate when a second consumer appears or compile time hurts.
 - **TypeScript:** packages are `@mintswarm/<dir>`. `web/` and `mcp/` are separate pnpm workspaces, and MCP servers live in `mcp/`. Node and pnpm versions are pinned in `web/`, and `mcp/` uses the same pnpm. In `web/`, only `packages/*` are publishable; `apps/*` are private. `@mintswarm/console-mcp` is the console MCP: it depends on no workspace crate; its one contract edge is `api/proto` ← `@mintswarm/console-mcp`, through the generated client. `@mintswarm/session-plugin` is the `mintswarm-session` Claude Code plugin, installed from the root marketplace in `.claude-plugin/marketplace.json`, and also published as the release's plugin archive by `cargo xtask pack plugin`; its two contract edges are `api/proto` ← `@mintswarm/session-plugin`, through the generated watch client its session listener uses, and through the generated client of the runner's local service, which it reaches through `@mintswarm/job-mcp`'s exported modules. `@mintswarm/job-mcp` is the job MCP; its one contract edge is `api/proto` ← `@mintswarm/job-mcp`, through the generated client of the runner's local service. `@mintswarm/session-mcp` is the session MCP; its one contract edge is `api/proto` ← `@mintswarm/session-mcp`, through the same generated client, which it reaches through `@mintswarm/job-mcp`'s exported modules.
 - **Protos** (`api/proto/`): `buf lint` runs in CI; `buf breaking` is off until the runner–plane exchange is live (#483). Rust is generated in `build.rs` of `crates/proto`, and the domain `ArtefactKind` in `build.rs` of `crates/domain` from `runner/v1/artefact.proto`, which also generates the data messages' string and null rule table from it, `data.proto` and `events.proto`; neither is committed. TypeScript is generated from the protos by `buf.gen.yaml` into `build/gen/es/` and is not committed. Messages exposed over HTTP are written with the proto3 JSON mapping in mind. The `runner/v1` protocol is described in [runner-protocol.md](runner-protocol.md). The `auth/v1` and `common/v1` contracts are described in [authentication.md](authentication.md). The runner's local `runner/local/v1` service is described in [job-tools.md](job-tools.md). The googleapis files under `google/api/` and `google/rpc/` are vendored unchanged from googleapis at commit `fc38bc195c0db21fbf363f2b6d824b191e7496d1`; `buf lint` ignores them, and no Rust is generated for them. The OTLP protos under `opentelemetry/proto/` and their Apache-2.0 `LICENSE` are vendored unchanged by `opentelemetry/vendor.py` at the tag recorded in `opentelemetry/VENDOR`; `buf lint` and the whitespace check ignore them, and only `proto::otlp` uses their generated types.
-- **HTTP routes** come from `google.api.http` annotations, never from hand-written handlers. The event stream for the browser (`text/event-stream`), if the transcoder cannot serve a server-streaming RPC as SSE, the health probes `/healthz` and `/readyz` of `mintswarm-server serve`, the webhook receiver routes `/github/webhook` and `/github/webhook/{bee,keeper,envoy}` of `mintswarm-server serve` and `mintswarm-server webhooks`, and `/api/board`, `/api/webhooks` and `/healthz` of `mintswarm-board`, whose response is defined by serde types in the crate, are the exceptions.
-- **The transcoding layer is isolated.** HTTP JSON is transcoded in process by one module in core; nothing outside it names the transcoding crate, so it can be replaced.
+- **HTTP routes** come from `google.api.http` annotations, never from hand-written handlers. The event stream for the browser (`text/event-stream`), if the transcoder cannot serve a server-streaming RPC as SSE, the health probes `/healthz` and `/readyz` of `mintswarm-server serve`, the OpenAPI document `/openapi.json` and the health probes `/health`, `/health/live`, `/health/ready` and `/health/startup` of `mintswarm-transcode`, the webhook receiver routes `/github/webhook` and `/github/webhook/{bee,keeper,envoy}` of `mintswarm-server serve` and `mintswarm-server webhooks`, and `/api/board`, `/api/webhooks` and `/healthz` of `mintswarm-board`, whose response is defined by serde types in the crate, are the exceptions.
+- **The transcoding layer is isolated.** HTTP JSON is transcoded in process by one crate, `crates/transcode`; nothing outside it names the transcoding library, so it can be replaced.
 - **Generated contracts are committed:** `api/openapi/` (from the protos) and `api/schemas/` (from the protos, generated in `crates/proto`, written by `mintswarm-server check --stage-result-schema PATH --write`, `--frontmatter-schemas DIR --write` and `--data-schemas DIR --write`, and drift-checked by the `plane-check` gate, and from Rust types, via `cargo xtask schemas --api api`). CI regenerates both and fails on drift. TypeScript in `web/packages/api` is generated from `api/openapi/` and not committed.
 - **Commercial BFF:** implements the same proto services, so the UI never gets more than the console MCP.
 - **Versioning:** a breaking change to any contract gets a new version directory (`v2/`) beside the old one until the old version is retired.
@@ -211,7 +214,7 @@ Reasoning and rejected alternatives: [#3, repository layout](https://github.com/
 
 - One repository for Rust, TypeScript and Docker: contract changes stay one PR.
 - Contracts under `api/`; proto is the only hand-written API contract; OpenAPI and TypeScript are generated from it.
-- The browser speaks HTTP JSON, transcoded in process from `google.api.http` annotations; we start with structured-proxy in embedded mode.
+- The browser speaks HTTP JSON, transcoded in process from `google.api.http` annotations; we start with structured-proxy in embedded mode inside `crates/transcode`.
 - Separate `mintswarm-server` and `mintswarm` binaries, so client machines carry no server code.
 - `cargo xtask` for repository tasks.
 - No decision records in the repository: it holds the current and approved target state, the tracker holds the reasoning.

@@ -1,0 +1,35 @@
+[package]
+name = "mintswarm-transcode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# `Method`, `StatusCode`, `HeaderValue` and `CONTENT_TYPE` for the `/openapi.json` route.
+http = { workspace = true }
+# The descriptor pool the routes and the OpenAPI document are built from.
+prost-reflect = { workspace = true, features = ["serde"] }
+# The OpenAPI document, and the `OpenApiConfig` built from the API's title and version.
+serde_json = { workspace = true }
+# The transcoder, in embedded mode; no other crate names it.
+structured-proxy = { workspace = true }
+thiserror = { workspace = true }
+# `net` for the `TcpListener` the service is served on.
+tokio = { workspace = true, features = ["net"] }
+# `Routes`, the services served, and `async_trait` for the route handler.
+tonic = { workspace = true }
+
+[dev-dependencies]
+# The `control.v1` `ObserveService` the tests serve, and its descriptor pool.
+mintswarm-proto = { path = "../proto" }
+# The HTTP JSON calls of `tests/transcode.rs`.
+reqwest = { workspace = true }
+# `ErrorInfo` details on the test service's errors, and their decoding on the gRPC side.
+tonic-types = { workspace = true }
+# The tests' runtime, and `sync` for the oneshot shutdown channel.
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
+
+[lints]
+workspace = true
