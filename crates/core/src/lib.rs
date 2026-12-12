@@ -21,7 +21,8 @@
 //! integration. [`field_maps`] keeps each field role's drift state, reads a role at its read
 //! point, checks every field read and write passively and falls back to the role's default.
 //! [`cla`] stores the CLA signatures found on a project's pull requests and the time each of
-//! their commits was first seen.
+//! their commits was first seen. [`priority`] holds the `priority_changed` event and the effective
+//! level's encoding in `jobs.priority`.
 
 pub mod approvals;
 pub mod assigner;
@@ -39,6 +40,7 @@ pub mod migrations;
 pub mod mint;
 pub mod pins;
 pub mod plane;
+pub mod priority;
 pub mod projects;
 pub mod queue;
 pub mod reclassify;

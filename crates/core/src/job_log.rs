@@ -22,6 +22,8 @@
 //! - **Retention.** [`PgJobLog::prune`] folds each (job, attempt) whose newest event is older
 //!   than the cut into one `job_log_summaries` row, in one statement, and deletes its events.
 //!   Runner-level events are never folded.
+//! - **Reading.** [`PgJobLog::events`] reads a job's events of one kind back, in `item_seq`
+//!   order.
 
 use std::fmt;
 use std::str::FromStr;
@@ -138,6 +140,10 @@ const PRUNE: &str = "WITH aged AS (\
          RETURNING 1) \
      SELECT (SELECT count(*) FROM del), (SELECT count(*) FROM up)";
 
+/// Every event of job `$1` of kind `$2`, in `item_seq` order.
+const EVENTS: &str = "SELECT item_seq, job_id, project_id, issue, at, recorded_at, kind, body \
+     FROM mintswarm.job_log WHERE job_id = $1::bigint AND kind = $2::text ORDER BY item_seq";
+
 /// Why a [`PgJobLog`] call failed.
 #[derive(Debug, thiserror::Error)]
 pub enum PgJobLogError {
@@ -240,6 +246,27 @@ impl Appended {
             Self::Stored { item_seq } | Self::Duplicate { item_seq } => item_seq,
         }
     }
+}
+
+/// An event as the log keeps it, read back by [`PgJobLog::events`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoggedEvent {
+    /// The event's place in the log.
+    pub item_seq: Uuid,
+    /// The job the event belongs to.
+    pub job_id: i64,
+    /// The job's project, when the event names one.
+    pub project_id: Option<ProjectId>,
+    /// The job's tracker number, when the event names one.
+    pub issue: Option<IssueNumber>,
+    /// When the source says the event happened.
+    pub at: Option<SystemTime>,
+    /// When the log stored the event.
+    pub recorded_at: SystemTime,
+    /// The event's kind.
+    pub kind: String,
+    /// The event's body, as stored.
+    pub body: Vec<u8>,
 }
 
 /// What a retention run did.
@@ -559,6 +586,38 @@ impl PgJobLog {
         Ok(row.and_then(|row| u64::try_from(row.get::<_, i64>(0)).ok()))
     }
 
+    /// Every committed event of job `job_id` of kind `kind`, in `item_seq` order.
+    pub async fn events(&self, job_id: i64, kind: &str) -> Result<Vec<LoggedEvent>, PgJobLogError> {
+        let client = self.pool.get().await.map_err(PgJobLogError::Pool)?;
+        let rows = client
+            .query(EVENTS, &[&job_id, &kind])
+            .await
+            .map_err(PgJobLogError::Query)?;
+        rows.iter()
+            .map(|row| {
+                let issue = row
+                    .try_get::<_, Option<i64>>("issue")?
+                    .and_then(|issue| u64::try_from(issue).ok())
+                    .map(IssueNumber);
+                Ok(LoggedEvent {
+                    item_seq: row.try_get("item_seq")?,
+                    job_id: row.try_get("job_id")?,
+                    project_id: row
+                        .try_get::<_, Option<String>>("project_id")?
+                        .map(ProjectId),
+                    issue,
+                    at: row.try_get("at")?,
+                    recorded_at: row.try_get("recorded_at")?,
+                    kind: row.try_get("kind")?,
+                    body: row
+                        .try_get::<_, Option<Vec<u8>>>("body")?
+                        .unwrap_or_default(),
+                })
+            })
+            .collect::<Result<_, tokio_postgres::Error>>()
+            .map_err(PgJobLogError::Query)
+    }
+
     /// Folds each (job, attempt) whose newest event was recorded more than `retention` before
     /// `now` into its `job_log_summaries` row, new or merged, and deletes those events, in one
     /// statement: nothing is deleted without being counted. An event committed after the
@@ -589,8 +648,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        ACKED, ADVANCE_HEAD, INSERT, ISOLATION, LOCK_HEAD, LOCK_WAIT, NOTIFY, Notification, PRUNE,
-        PgJobLogError, STORED, WATERMARK, to_bigint,
+        ACKED, ADVANCE_HEAD, EVENTS, INSERT, ISOLATION, LOCK_HEAD, LOCK_WAIT, NOTIFY, Notification,
+        PRUNE, PgJobLogError, STORED, WATERMARK, to_bigint,
     };
 
     const ALL: &[&str] = &[
@@ -604,6 +663,7 @@ mod tests {
         WATERMARK,
         ACKED,
         PRUNE,
+        EVENTS,
     ];
 
     #[test]
