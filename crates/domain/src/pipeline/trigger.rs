@@ -10,10 +10,11 @@ use std::fmt;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::ser::SerializeMap as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::FormError;
-use super::call::Chain;
+use super::call::{Chain, one_key};
 use super::scalar::Name;
 
 /// A string that is never empty: an issue type, a label, a branch name or a glob.
@@ -147,6 +148,26 @@ impl TryFrom<TriggerFields> for Trigger {
     }
 }
 
+/// Writes the trigger as a definition spells it: its one subject key, beside `limit` and
+/// `concurrency` when given.
+impl Serialize for Trigger {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        match &self.on {
+            TriggerOn::Issue(issue) => map.serialize_entry("issue", issue)?,
+            TriggerOn::Comment(comment) => map.serialize_entry("comment", comment)?,
+            TriggerOn::Pr(pr) => map.serialize_entry("pr", pr)?,
+        }
+        if let Some(limit) = &self.limit {
+            map.serialize_entry("limit", limit)?;
+        }
+        if let Some(concurrency) = &self.concurrency {
+            map.serialize_entry("concurrency", concurrency)?;
+        }
+        map.end()
+    }
+}
+
 impl JsonSchema for Trigger {
     fn schema_name() -> Cow<'static, str> {
         "Trigger".into()
@@ -178,7 +199,7 @@ impl JsonSchema for Trigger {
 }
 
 /// The trust an `issue` trigger requires, as intake trust decides it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Trust {
     /// `trusted`.
@@ -186,7 +207,7 @@ pub enum Trust {
 }
 
 /// `issue: { type, labels, trust }`: matches an issue of the type, with all the labels.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IssueTrigger {
     /// The issue type, as the tracker's type source gives it.
@@ -196,7 +217,7 @@ pub struct IssueTrigger {
     #[serde(default)]
     pub labels: Vec<NonEmptyString>,
     /// The trust intake must have decided.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust: Option<Trust>,
 }
 
@@ -343,6 +364,23 @@ impl TryFrom<CommentFields> for CommentTrigger {
     }
 }
 
+/// Writes the trigger as `{ issue | pr, kind, events, author }`, with `events` only when given.
+impl Serialize for CommentTrigger {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        match &self.subject {
+            CommentSubject::Issue(issue) => map.serialize_entry("issue", issue)?,
+            CommentSubject::Pr(pr) => map.serialize_entry("pr", pr)?,
+        }
+        map.serialize_entry("kind", &self.kind)?;
+        if let Some(events) = &self.events {
+            map.serialize_entry("events", events)?;
+        }
+        map.serialize_entry("author", &self.author)?;
+        map.end()
+    }
+}
+
 impl JsonSchema for CommentTrigger {
     fn schema_name() -> Cow<'static, str> {
         "CommentTrigger".into()
@@ -375,7 +413,7 @@ impl JsonSchema for CommentTrigger {
 }
 
 /// A `comment` trigger's `issue` subject.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CommentIssue {
     /// The issue type.
@@ -387,7 +425,7 @@ pub struct CommentIssue {
 }
 
 /// Where a PR's head is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PrSource {
     /// The head is in a fork.
@@ -397,7 +435,7 @@ pub enum PrSource {
 }
 
 /// A PR's state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PrState {
     /// `open`.
@@ -407,11 +445,11 @@ pub enum PrState {
 }
 
 /// A `comment` trigger's `pr` subject.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CommentPr {
     /// Where the PR's head is; either when absent.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<PrSource>,
     /// The PR's target branch, a name or a glob; the work branch when absent.
     #[serde(default)]
@@ -424,7 +462,7 @@ pub struct CommentPr {
 }
 
 /// A comment event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CommentEvent {
     /// `created`.
@@ -481,6 +519,17 @@ impl<'de> Deserialize<'de> for CommentKind {
         }
 
         deserializer.deserialize_any(KindVisitor)
+    }
+}
+
+/// Writes `review`, `any` or `{ command: <word> }`.
+impl Serialize for CommentKind {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            CommentKind::Review => serializer.serialize_str("review"),
+            CommentKind::Any => serializer.serialize_str("any"),
+            CommentKind::Command(word) => one_key(serializer, "command", word),
+        }
     }
 }
 
@@ -566,6 +615,17 @@ fn action_form(name: Schema) -> Schema {
     })
 }
 
+/// Writes `any`, `pr_author` or `{ action: <tracker action> }`.
+impl Serialize for Author {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Author::Action(action) => one_key(serializer, "action", action),
+            Author::Any => serializer.serialize_str("any"),
+            Author::PrAuthor => serializer.serialize_str("pr_author"),
+        }
+    }
+}
+
 impl JsonSchema for Author {
     fn schema_name() -> Cow<'static, str> {
         "Author".into()
@@ -621,6 +681,16 @@ impl<'de> Deserialize<'de> for Authors {
     }
 }
 
+/// Writes one author form as itself and a list as a list.
+impl Serialize for Authors {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Authors::One(author) => author.serialize(serializer),
+            Authors::Any(authors) => authors.serialize(serializer),
+        }
+    }
+}
+
 impl JsonSchema for Authors {
     fn schema_name() -> Cow<'static, str> {
         "Authors".into()
@@ -636,7 +706,7 @@ impl JsonSchema for Authors {
 }
 
 /// A `pr` trigger's event: a refusal event or a lifecycle event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PrEvent {
     /// Refusal: required checks failed.
@@ -699,6 +769,16 @@ impl<'de> Deserialize<'de> for Sender {
     }
 }
 
+/// Writes `keeper` or `{ action: <tracker action> }`.
+impl Serialize for Sender {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Sender::Keeper => serializer.serialize_str("keeper"),
+            Sender::Action(action) => one_key(serializer, "action", action),
+        }
+    }
+}
+
 impl JsonSchema for Sender {
     fn schema_name() -> Cow<'static, str> {
         "Sender".into()
@@ -718,7 +798,7 @@ fn pr_events<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<PrEvent>,
 }
 
 /// `pr: { events, head, source, base, label, sender }`: matches an event on a PR.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PrTrigger {
     /// The events it matches, never empty.
@@ -729,7 +809,7 @@ pub struct PrTrigger {
     #[serde(default)]
     pub head: Option<NonEmptyString>,
     /// Where the PR's head is; either when absent.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<PrSource>,
     /// The PR's target branch, a name or a glob; the work branch when absent.
     #[serde(default)]
@@ -738,12 +818,12 @@ pub struct PrTrigger {
     #[serde(default)]
     pub label: Option<NonEmptyString>,
     /// Who may have added the label.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender: Option<Vec<Sender>>,
 }
 
 /// What a `limit` counts per.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LimitPer {
     /// Per PR.
@@ -764,7 +844,7 @@ fn at_least_one<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Er
 
 /// `limit: { per, group, max, exceeded }`: the bound on the runs admitted per subject, counted
 /// across the pipelines sharing the group.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Limit {
     /// What it counts per.
@@ -780,7 +860,7 @@ pub struct Limit {
 }
 
 /// What `concurrency` scopes ownership to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ConcurrencyPer {
     /// The work item, the issue that opened the PR.
@@ -790,7 +870,7 @@ pub enum ConcurrencyPer {
 }
 
 /// An event that abandons a group's runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CancelOn {
     /// The PR's head moved past a run's head.
@@ -800,7 +880,7 @@ pub enum CancelOn {
 }
 
 /// `concurrency: { per, group, cancel_on }`: who owns the subject while a run is admitted.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Concurrency {
     /// What ownership is scoped to.
@@ -809,7 +889,7 @@ pub struct Concurrency {
     #[serde(default)]
     pub group: Option<Name>,
     /// The events that abandon the group's runs; empty when absent.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cancel_on: Vec<CancelOn>,
 }
 

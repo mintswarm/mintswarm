@@ -64,10 +64,10 @@ pub struct Document {
     /// The format version, `1`.
     pub version: Version,
     /// The agents, by name.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<Name, Agent>,
     /// The custom artefact kinds, by name.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub artefacts: BTreeMap<Name, CustomKind>,
     /// The actions, by name.
     #[serde(default)]
@@ -121,7 +121,7 @@ pub struct Pipeline {
     /// The call list.
     pub calls: Vec<CallSite>,
     /// The state of its call sites.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<WorkState>,
 }
 

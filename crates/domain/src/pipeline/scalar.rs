@@ -256,7 +256,7 @@ string_form!(
 
 /// A `command` action's `exit_codes`: each listed exit code's outcome. An exit code that isn't
 /// listed gives the status `failed`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct ExitCodes(pub BTreeMap<ExitCode, Outcome>);
 
