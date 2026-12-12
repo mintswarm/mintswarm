@@ -23,8 +23,12 @@ changes it.
 
 Checks:
 
-- config: the checkout's pipeline.landing has the expected values, and
+- config: the checkout's pipeline.landing has the expected values, its
+  protected_paths a non-empty list of distinct strings, and
   plan-approval/floor.py accepts the real config (exit 0 or 1, a verdict);
+- judged keys: validate_landing accepts waived_floor_rules,
+  waived_hard_triggers and protected_paths as a list of strings, absent or
+  null, and refuses any other value naming the key;
 - verdict shape, on every case that exits 0 or 1: the verdict's keys in
   order, the 12 rule identifiers in order across `rules` and
   `not_evaluated`, results and reasons, `verdict` against the rules and the
@@ -245,6 +249,8 @@ EXPECTED_LANDING = {
         ]
     },
     "footprint": {"lines_factor": 1.5},
+    "waived_floor_rules": ["require-human-paths", "require-human-components"],
+    "waived_hard_triggers": ["credentials"],
 }
 HISTORIC = {
     "bb7f812": ("plan-20.md", "docs", {}),
@@ -822,8 +828,17 @@ class Runner:
 
 def check_config(sb: Sandbox, commits: dict) -> None:
     config = yq_json(CONFIG)
-    landing = (config.get("pipeline") or {}).get("landing")
+    landing = dict((config.get("pipeline") or {}).get("landing") or {})
+    protected = landing.pop("protected_paths", None)
     T.check("config: pipeline.landing values", landing == EXPECTED_LANDING, json.dumps(landing))
+    T.check(
+        "config: pipeline.landing.protected_paths is a non-empty list of distinct strings",
+        isinstance(protected, list)
+        and protected
+        and all(isinstance(p, str) and p.strip() for p in protected)
+        and len(set(protected)) == len(protected),
+        json.dumps(protected),
+    )
     plan = sb.write_plan("plan floor on the real config", (FIXTURES / "plan-20.md").read_bytes())
     target = sb.repo / PLAN_VERDICT
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -2477,6 +2492,41 @@ def check_min_confidence() -> None:
         )
 
 
+def check_judged_keys() -> None:
+    """validate_landing, called directly, on the keeper's judged landing keys: a list of strings,
+    absent or null passes, and anything else is refused naming the key."""
+    floor = load_module("msw_landing_floor_for_selftest", FLOOR)
+    floor.P = floor.load_plan_floor()
+    config = yq_json(CONFIG)
+    components = config["components"]
+    for key in floor.JUDGED_KEYS:
+        for name, value in (("a list", ["a", "b/**"]), ("an empty list", []), ("null", None), ("absent", ...)):
+            given = copy.deepcopy(config)
+            if value is ...:
+                given["pipeline"]["landing"].pop(key, None)
+            else:
+                given["pipeline"]["landing"][key] = value
+            try:
+                floor.validate_landing(given, components)
+                message = None
+            except (floor.InputError, floor.P.InputError) as exc:
+                message = str(exc)
+            T.check(f"{key}: {name} passes", message is None, repr(message))
+        for name, value in (("a string", "credentials"), ("a list with a number", ["a", 1]), ("a mapping", {})):
+            given = copy.deepcopy(config)
+            given["pipeline"]["landing"][key] = value
+            try:
+                floor.validate_landing(given, components)
+                message = None
+            except (floor.InputError, floor.P.InputError) as exc:
+                message = str(exc)
+            T.check(
+                f"{key}: {name} is refused",
+                message == f"config: pipeline.landing.{key} must be a list of strings",
+                repr(message),
+            )
+
+
 def check_isolation(r: Runner, sb: Sandbox) -> None:
     sentinel = b'{"sentinel": "the plan floor\'s verdict"}\n'
     target = sb.repo / PLAN_VERDICT
@@ -2804,6 +2854,7 @@ def main() -> int:
         check_object_store(runner, sb)
     check_facts_contract()
     check_min_confidence()
+    check_judged_keys()
     check_stdlib()
     print(f"{T.passed} passed, {T.failed} failed")
     return 0 if T.failed == 0 else 1
