@@ -1714,6 +1714,7 @@ fn seed_ready_pull(fake: &FakeTracker, pr: u64, issue: u64) -> RevId {
         state: "open".to_owned(),
         labels: Vec::new(),
         issue_type: None,
+        type_name: None,
         author: Login(BOT.to_owned()),
         author_is_bot: true,
         url: format!("https://github.com/{REPO}/pull/{pr}"),
