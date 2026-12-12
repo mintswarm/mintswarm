@@ -66,7 +66,7 @@ impl<T: InstallationTokens> GitHubPinHost<T> {
 
 /// A token error as a read error: [`RepoReadError::Transport`] when [`token_error`] classes it
 /// as transient, so it is retried, and [`RepoReadError::Inaccessible`] otherwise.
-fn token_read_error(error: &TokenError) -> RepoReadError {
+pub(crate) fn token_read_error(error: &TokenError) -> RepoReadError {
     match token_error(error) {
         TrustError::Transient { class, .. } => RepoReadError::Transport(class.to_owned()),
         TrustError::Permanent { .. } => RepoReadError::Inaccessible,

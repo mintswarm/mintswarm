@@ -65,6 +65,7 @@ use mintswarm_github::{
 };
 use mintswarm_rules::render::decision::{Marker, answer_of};
 
+use crate::pins::github::token_read_error;
 use crate::state_sync::sweep::Listing;
 use crate::tracker::{ReadFailure, ReadFailureKind};
 
@@ -760,19 +761,26 @@ impl<T: InstallationTokens> CodeOwners for GitHubTracker<T> {
 }
 
 impl<T: InstallationTokens> GitHubTracker<T> {
-    /// The call's token for a repository read, its error as a repository read error.
+    /// The call's token for a repository read, its error classed as
+    /// [`token_read_error`] classes it: a transient one is [`RepoReadError::Transport`], retried,
+    /// and a permanent one [`RepoReadError::Inaccessible`].
     async fn repo_token(&self) -> Result<Token, RepoReadError> {
         self.tokens
             .token(&self.owner, &self.repo, &GitHubRepoReads::permissions())
             .await
-            .map_err(|error| RepoReadError::Transport(error.to_string()))
+            .map_err(|error| token_read_error(&error))
     }
 }
 
 /// The repository reads, each with a token minted for the call with
 /// [`GitHubRepoReads::permissions`].
 impl<T: InstallationTokens> RepoReads for GitHubTracker<T> {
+    /// An invalid branch name is refused as [`RepoReadError::InvalidBranch`] before a token is
+    /// minted.
     async fn branch_head(&self, branch: &BranchName) -> Result<RevId, RepoReadError> {
+        if !BranchName::is_valid(&branch.0) {
+            return Err(RepoReadError::InvalidBranch);
+        }
         let token = self.repo_token().await?;
         self.clients
             .reads

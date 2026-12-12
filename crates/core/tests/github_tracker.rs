@@ -29,9 +29,10 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
-    Clock, CommentClient, CommentError, ContentLimiter, FieldClient, GitHubReads, GitHubRepoReads,
-    IssueQuery, IssueState, IssueWrites, Kinds, MergeClient, NOTE_MARKER, Permissions, PullWrites,
-    RetryPolicy, ReviewWrites, StatusClient, Token, TokenError, WriteError,
+    Clock, CommentClient, CommentError, ContentLimiter, Exhausted, Failure, FieldClient,
+    GitHubReads, GitHubRepoReads, IssueQuery, IssueState, IssueWrites, Kinds, MergeClient,
+    NOTE_MARKER, Permissions, PullWrites, RetryPolicy, ReviewWrites, StatusClient, Token,
+    TokenError, WriteError,
 };
 use mintswarm_rules::render::decision::refusal;
 use serde_json::Value;
@@ -216,9 +217,30 @@ fn tracker_with(
     clock: Clock,
     comments: RetryPolicy,
 ) -> (GitHubTracker<FixedTokens>, Asked, Scoped) {
+    let asked = Asked::default();
+    let scoped = Scoped::default();
+    let tokens = FixedTokens {
+        asked: Arc::clone(&asked),
+        scoped: Arc::clone(&scoped),
+    };
+    (
+        GitHubTracker::new(
+            responder.base.as_str(),
+            "acme",
+            "widgets",
+            tokens,
+            clients(responder, clock, comments),
+        ),
+        asked,
+        scoped,
+    )
+}
+
+/// The clients of a tracker over `responder`, as [`tracker_with`] describes them.
+fn clients(responder: &Responder, clock: Clock, comments: RetryPolicy) -> GitHubClients {
     let base = responder.base.as_str();
     let limiter = Arc::new(ContentLimiter::new(clock.clone()));
-    let clients = GitHubClients {
+    GitHubClients {
         reads: GitHubReads::new(
             base,
             "acme",
@@ -260,18 +282,21 @@ fn tracker_with(
         reviews: ReviewWrites::new(base, "acme", "widgets", limiter)
             .unwrap()
             .with_retry(single_attempt()),
-    };
-    let asked = Asked::default();
-    let scoped = Scoped::default();
-    let tokens = FixedTokens {
-        asked: Arc::clone(&asked),
-        scoped: Arc::clone(&scoped),
-    };
-    (
-        GitHubTracker::new(base, "acme", "widgets", tokens, clients),
-        asked,
-        scoped,
-    )
+    }
+}
+
+/// A token source whose every token fails with the error its function makes.
+struct FailingTokens(fn() -> TokenError);
+
+impl InstallationTokens for FailingTokens {
+    async fn token(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _permissions: &Permissions,
+    ) -> Result<Token, TokenError> {
+        Err((self.0)())
+    }
 }
 
 fn effort() -> FieldRef {
@@ -420,6 +445,41 @@ async fn a_branch_tip_is_read_with_a_contents_read_token() {
     let requests = responder.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].path, "/repos/acme/widgets/branches/master");
+}
+
+#[tokio::test]
+async fn a_repository_read_classes_its_token_error() {
+    let responder = Responder::start().await;
+    let failing = |make: fn() -> TokenError| {
+        GitHubTracker::new(
+            responder.base.as_str(),
+            "acme",
+            "widgets",
+            FailingTokens(make),
+            clients(&responder, Clock::system(), single_attempt()),
+        )
+    };
+    let master = BranchName("master".into());
+    let permanent: [fn() -> TokenError; 2] = [|| TokenError::NoPermissions, || TokenError::Client];
+    for make in permanent {
+        let error = failing(make).branch_head(&master).await.unwrap_err();
+        assert_eq!(error, RepoReadError::Inaccessible);
+    }
+    let transient = failing(|| {
+        TokenError::Exhausted(Exhausted {
+            endpoint: "POST /app/installations/1/access_tokens".to_owned(),
+            attempts: 3,
+            last: Failure::Timeout,
+        })
+    });
+    let error = transient.branch_head(&master).await.unwrap_err();
+    assert!(matches!(error, RepoReadError::Transport(_)), "{error:?}");
+    let error = transient
+        .branch_head(&BranchName("a..b".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(error, RepoReadError::InvalidBranch);
+    assert!(responder.requests().is_empty());
 }
 
 #[tokio::test]
