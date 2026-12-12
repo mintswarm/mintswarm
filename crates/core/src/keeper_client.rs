@@ -282,10 +282,10 @@ impl KeeperClient {
         Ok(self)
     }
 
-    /// The permissions every keeper write mints: `issues` and `pull_requests` write, and
-    /// `metadata` read.
+    /// The permissions every keeper write mints, the decision-write set
+    /// [`Permissions::decision_write`]: `issues` and `pull_requests` write, and `metadata` read.
     pub fn write_permissions() -> Permissions {
-        Permissions::write(["issues", "pull_requests"]).and(Permissions::read(["metadata"]))
+        Permissions::decision_write()
     }
 
     /// The keeper's bot login, `<slug>[bot]` from its checked config.

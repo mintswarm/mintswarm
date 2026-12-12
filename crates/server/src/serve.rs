@@ -10,13 +10,21 @@
 //! The projects of the settings give the [`ProjectRoutes`], built on every instance before
 //! anything binds: a repository two projects name stops `serve`. Ingest classes a delivery's
 //! sender by the project its repository routes to, and drops and reports a delivery from a
-//! repository no project names. Beside them, [`spawn_trust`] starts one trust loop per project,
-//! which reads the project's trusted authors from its first code repository's work branch
-//! through the keeper App; until a project's read succeeds, its senders are SELF-only. [`spawn_executor`] waits for the job queue and then
-//! runs the instance's plane executor, on standbys and the leader alike, which prunes the
-//! attempt log, folds the job log's old attempts into summaries, polls GitHub's status page,
-//! runs `reconcile` jobs through a second keeper token client ([`keeper_tokens`]) and completes
-//! `replan` jobs, and the instance's assigner loop, which assigns runner jobs to runners.
+//! repository no project names.
+//!
+//! Before anything connects or binds, `serve` loads the keeper App with [`load_keeper`]: its
+//! config, found as `MSW_KEEPER_CONFIG` names it, and its private key, read once from the key
+//! store the config names, checked by signing an App JWT and then held in the process's memory
+//! only. When it serves a project with a code repository ([`needs_keeper`]) and the keeper
+//! cannot be loaded, it does not start ([`ServeError::Keeper`]); with no such project it starts
+//! without the keeper. The one keeper token client serves everything the plane reads and
+//! writes as the keeper. [`spawn_trust`] starts one trust loop per project, which reads the
+//! project's trusted authors from its first code repository's work branch through the keeper
+//! App; until a project's read succeeds, its senders are SELF-only. [`spawn_executor`] waits for
+//! the job queue and then runs the instance's plane executor, on standbys and the leader alike,
+//! which prunes the attempt log, folds the job log's old attempts into summaries, polls GitHub's
+//! status page, runs `reconcile` jobs and completes `replan` jobs, and the instance's assigner
+//! loop, which assigns runner jobs to runners.
 //!
 //! State-sync runs from the same process ([`crate::state_sync`]): each project's trust loop
 //! sends the project's id once its settings load, and the executor's task, once the queue
@@ -79,10 +87,11 @@ use mintswarm_core::projects::{ProjectRoutes, SharedRepository};
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::registry::PgRegistry;
 use mintswarm_core::runner_service::{self, BeeTokens, DevelopmentRunnerService};
+use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::watch::{
-    GitHubTrustSource, Ingest, IngestError, ProjectAdmission, ProjectSenders, Retention, Senders,
-    TrustReport, TrustSource, WatchLog, WatchService, follow_head, keeper_config,
-    prune_periodically, serve_grpc, trust_loop,
+    GitHubTrustSource, Ingest, IngestError, KeeperConfigError, ProjectAdmission, ProjectSenders,
+    Retention, Senders, TrustReport, TrustSource, WatchLog, WatchService, follow_head,
+    keeper_config, prune_periodically, serve_grpc, trust_loop,
 };
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::ProjectId;
@@ -90,7 +99,8 @@ use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::status_page::StatusPageClient;
 use mintswarm_github::{
-    ClientError, Clock, KeyStoreEnv, KeyStoreError, RetryPolicy, TokenClient, Tools,
+    ClientError, Clock, ConfigError, JwtError, KeyStoreEnv, KeyStoreError, RetryPolicy,
+    TokenClient, TokenError, Tools, app_jwt, read_key,
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{AssignSettings, RetrySettings};
@@ -136,6 +146,14 @@ pub enum ServeError {
     /// Two projects of the settings name one repository.
     #[error("the projects of mintswarm.yaml cannot be served: {0}")]
     Projects(SharedRepository),
+    /// A project of the settings has a code repository, so the plane needs the keeper App, and
+    /// the keeper cannot be loaded.
+    #[error(
+        "a project of mintswarm.yaml has a code repository, so serve needs the keeper App, which \
+         cannot be used: {}",
+        chain(.0)
+    )]
+    Keeper(KeeperError),
     /// The webhook secret could not be loaded.
     #[error(transparent)]
     Secret(webhooks::SecretError),
@@ -243,8 +261,6 @@ pub enum Report {
     HeadRecovered,
     /// The watch log did not open, for this reason, and is tried again every second.
     StoreWaiting(String),
-    /// No trust can be read, for this reason, so every project stays SELF-only.
-    TrustUnavailable(String),
     /// A project's trust read failed with a class other than its previous try's.
     TrustFailing {
         /// The project's id.
@@ -518,14 +534,6 @@ impl Report {
             Self::StoreWaiting(error) => {
                 serde_json::to_string(&store("waiting_to_open", Some(error)))
             }
-            Self::TrustUnavailable(error) => serde_json::to_string(&TrustLine {
-                at: format_rfc3339_utc(SystemTime::now()),
-                project: None,
-                trust: "unavailable",
-                class: None,
-                error: Some(error),
-                authors: None,
-            }),
             Self::TrustFailing {
                 project,
                 class,
@@ -929,60 +937,38 @@ async fn drain<S: WatchLog, E: Error + Send + Sync + 'static>(
 
 /// Starts one trust loop per record of `projects`, each reading the project's trust from the
 /// head of its first code repository's work branch on the API at `api_base` as the keeper App,
-/// setting its entries in `senders` and `admission` once it loads, and then sending the project's
-/// id on `loaded` ([`trust_task`]). The loops run until the returned set is dropped.
+/// whose installation tokens `tokens` mints and whose bot login is `bot`, setting its entries in
+/// `senders` and `admission` once it loads, and then sending the project's id on `loaded`
+/// ([`trust_task`]). The loops run until the returned set is dropped.
 ///
-/// With no project it does nothing. The keeper's configuration is found with [`keeper_config`],
-/// through `lookup` and the home of `key_env`. When `key_env` failed, the configuration is
-/// refused or the token client cannot be built, it reports one [`Report::TrustUnavailable`],
-/// starts nothing and leaves every project SELF-only. Each loop's reports become
-/// [`Report::TrustFailing`] and [`Report::TrustLoaded`]; a project with no code repository gets
-/// one [`Report::TrustFailing`] of class `no_repository`, and one whose reads cannot be built one
-/// of class `client`, and neither gets a loop.
+/// With no project it does nothing. Each loop's reports become [`Report::TrustFailing`] and
+/// [`Report::TrustLoaded`]; a project with no code repository gets one [`Report::TrustFailing`]
+/// of class `no_repository` ([`no_repository`]), and one whose reads cannot be built one of class
+/// `client`, and neither gets a loop.
 #[expect(
     clippy::too_many_arguments,
     reason = "each is one input or table of the trust loops"
 )]
-pub fn spawn_trust(
+pub fn spawn_trust<T: InstallationTokens + 'static>(
     api_base: &str,
     projects: &[ProjectRecord],
     senders: &ProjectSenders,
     admission: &ProjectAdmission,
     loaded: &mpsc::UnboundedSender<ProjectId>,
-    lookup: impl Fn(&str) -> Option<OsString>,
-    key_env: Result<KeyStoreEnv, KeyStoreError>,
+    tokens: &Arc<T>,
+    bot: &Login,
     report: impl Fn(&Report) + Clone + Send + Sync + 'static,
 ) -> JoinSet<()> {
     let mut loops = JoinSet::new();
-    if projects.is_empty() {
-        return loops;
-    }
-    let unavailable = |error: &dyn Error| {
-        report(&Report::TrustUnavailable(format!(
-            "every project stays SELF-only: {}",
-            chain(error)
-        )));
-    };
-    let (tokens, bot) = match keeper_tokens(api_base, lookup, key_env) {
-        Ok(found) => found,
-        Err(error) => {
-            unavailable(&*error);
-            return loops;
-        }
-    };
     for project in projects {
         let id = project.id().0.clone();
         let Some(repository) = project.repositories().first() else {
-            report(&Report::TrustFailing {
-                project: id,
-                class: "no_repository",
-                error: "the project has no code repository to read its trust from".to_owned(),
-            });
+            report(&no_repository(project));
             continue;
         };
         let source = match GitHubTrustSource::new(
             api_base,
-            Arc::clone(&tokens),
+            Arc::clone(tokens),
             &repository.repository,
             repository.setup.work_branch.clone(),
             bot.clone(),
@@ -1007,6 +993,16 @@ pub fn spawn_trust(
         ));
     }
     loops
+}
+
+/// The [`Report::TrustFailing`] of class `no_repository` for `project`, which has no code
+/// repository to read its trust from and so gets no trust loop.
+pub fn no_repository(project: &ProjectRecord) -> Report {
+    Report::TrustFailing {
+        project: project.id().0.clone(),
+        class: "no_repository",
+        error: "the project has no code repository to read its trust from".to_owned(),
+    }
 }
 
 /// One project's trust task: [`trust_loop`] over `source`, whose reports become
@@ -1039,18 +1035,79 @@ pub async fn trust_task(
     let _ = loaded.send(project);
 }
 
-/// The keeper App's installation-token client on the API at `api_base`, with its bot login. Its
-/// configuration is found with [`keeper_config`], through `lookup` and the home of `key_env`.
-/// Fails when `key_env` failed, the configuration is refused or the client cannot be built.
-pub fn keeper_tokens(
+/// The keeper App as `serve` holds it: its installation-token client, which mints from the
+/// private key held in the process's memory only, and its bot login.
+#[derive(Debug, Clone)]
+pub struct Keeper {
+    /// The keeper's installation-token client.
+    pub tokens: Arc<TokenClient>,
+    /// The keeper's bot login, `<slug>[bot]`.
+    pub bot: Login,
+}
+
+/// Why the keeper App could not be loaded, one variant per step of [`load_keeper`]. No variant
+/// carries the key.
+#[derive(Debug, thiserror::Error)]
+pub enum KeeperError {
+    /// The key store's environment could not be set up.
+    #[error("cannot set up the key store's environment for the keeper App")]
+    Env(#[source] KeyStoreError),
+    /// The keeper's config is refused or does not load.
+    #[error("the keeper App's config cannot be used")]
+    Config(#[source] KeeperConfigError),
+    /// The keeper's config names no key store this platform can use.
+    #[error("the keeper App's config names no usable key store")]
+    KeyStore(#[source] ConfigError),
+    /// The keeper's private key cannot be read from its key store.
+    #[error("cannot read the keeper App's private key")]
+    KeyRead(#[source] KeyStoreError),
+    /// The keeper's private key does not sign an App JWT.
+    #[error("the keeper App's private key does not sign an App JWT")]
+    KeyCheck(#[source] JwtError),
+    /// The keeper's token client cannot be built.
+    #[error("cannot build the keeper App's token client")]
+    Client(#[source] TokenError),
+}
+
+/// Loads the keeper App for the API at `api_base`: finds its config with [`keeper_config`],
+/// through `lookup` and the home of `key_env`, takes the key store the config names, reads the
+/// private key from it once with `tools`, checks that the key signs an App JWT at the current
+/// time, and builds the token client that mints from that key held in memory, as the App id.
+/// It sends no request. A key rotated in the store is used from the next start.
+pub async fn load_keeper(
     api_base: &str,
     lookup: impl Fn(&str) -> Option<OsString>,
     key_env: Result<KeyStoreEnv, KeyStoreError>,
-) -> Result<(Arc<TokenClient>, Login), Box<dyn Error + Send + Sync>> {
-    let key_env = key_env?;
-    let (path, keeper) = keeper_config(lookup, &key_env.home)?;
-    let tokens = TokenClient::new(api_base, path, Tools::default(), key_env, Clock::system())?;
-    Ok((Arc::new(tokens), keeper.bot_login()))
+    tools: &Tools,
+) -> Result<Keeper, KeeperError> {
+    let env = key_env.map_err(KeeperError::Env)?;
+    let (_, config) = keeper_config(lookup, &env.home).map_err(KeeperError::Config)?;
+    let store = config.key_store().map_err(KeeperError::KeyStore)?;
+    let key = read_key(
+        store,
+        &config.keychain_service,
+        &config.client_id,
+        tools,
+        &env,
+    )
+    .await
+    .map_err(KeeperError::KeyRead)?;
+    let clock = Clock::system();
+    app_jwt(&config, &key, clock.now()).map_err(KeeperError::KeyCheck)?;
+    let tokens = TokenClient::with_app_key(api_base, config.app_id, key, clock)
+        .map_err(KeeperError::Client)?;
+    Ok(Keeper {
+        tokens: Arc::new(tokens),
+        bot: config.bot_login(),
+    })
+}
+
+/// Whether serving `projects` needs the keeper App: whether any of them has a code repository,
+/// whose settings, trust and tracker are read and written only through the keeper.
+pub fn needs_keeper(projects: &[ProjectRecord]) -> bool {
+    projects
+        .iter()
+        .any(|project| !project.repositories().is_empty())
 }
 
 /// The GitHub repository whose issues `project` tracks: the locator of its decision tracker,
@@ -1075,7 +1132,8 @@ pub struct ReconcileSetup<R> {
     pub senders: ProjectSenders,
     /// The repository whose issues each project tracks, `owner/name`.
     pub projects: HashMap<ProjectId, String>,
-    /// The tracker reads; `None` when they cannot be had, as without the keeper App.
+    /// The tracker reads; `None` without the keeper App, which `serve` holds whenever it serves
+    /// a project with a code repository.
     pub reads: Option<Arc<R>>,
 }
 
@@ -1083,7 +1141,8 @@ pub struct ReconcileSetup<R> {
 /// through and the project records it pins items of.
 #[derive(Debug)]
 pub struct PinSetup<H> {
-    /// The hosting reads; `None` when they cannot be had, as without the keeper App.
+    /// The hosting reads; `None` without the keeper App, which `serve` holds whenever it serves
+    /// a project with a code repository.
     pub host: Option<Arc<H>>,
     /// The projects the plane serves.
     pub projects: Vec<ProjectRecord>,
@@ -1110,9 +1169,9 @@ pub struct StateSyncSetup {
     pub admission: ProjectAdmission,
     /// The repository whose issues each project tracks, `owner/name`.
     pub repositories: HashMap<ProjectId, String>,
-    /// The keeper's token client and bot login; `None` when they cannot be had, and no project
-    /// loads.
-    pub keeper: Option<(Arc<TokenClient>, Login)>,
+    /// The keeper; `None` when `serve` serves no project with a code repository and could not
+    /// load it, and then no project loads.
+    pub keeper: Option<Keeper>,
     /// The plane's own logins.
     pub self_logins: Vec<Login>,
     /// The API the keeper's trackers call.
@@ -1278,10 +1337,15 @@ fn start_state_sync(
                 .await
         }
     });
-    if let Some((tokens, keeper)) = setup.keeper {
+    if let Some(keeper) = setup.keeper {
         setup.tables.register(handlers, queue);
-        let builder =
-            GitHubBuilder::new(&setup.api_base, tokens, keeper, &setup.self_logins, queue);
+        let builder = GitHubBuilder::new(
+            &setup.api_base,
+            keeper.tokens,
+            keeper.bot,
+            &setup.self_logins,
+            queue,
+        );
         let load = LoadSetup {
             builder,
             queue: queue.clone(),
@@ -1303,7 +1367,9 @@ fn start_state_sync(
 ///
 /// In order, it checks the development runner setting with [`check_development_runner`] before
 /// anything connects, builds the [`ProjectRoutes`] of `config.projects`, refusing a repository
-/// two projects name, builds the client of GitHub's status page from `config.github_status`,
+/// two projects name, loads the keeper with [`load_keeper`] when there are projects, refusing to
+/// start with [`ServeError::Keeper`] when it cannot and [`needs_keeper`] holds, builds the client
+/// of GitHub's status page from `config.github_status`,
 /// loads the webhook secret, opens the delivery log when one is set, binds both addresses and,
 /// when [`development_listen`] gives one, the development runner's, printing one line on stderr
 /// for each address bound, serves the development `RunnerService` there, serves [`routes`] on
@@ -1313,7 +1379,8 @@ fn start_state_sync(
 /// watch all the same.
 ///
 /// Beside the host task it starts the trust loops with [`spawn_trust`], as the keeper App on
-/// `config.github.api` ([`GITHUB_API`](mintswarm_github::GITHUB_API) by default), and the plane
+/// `config.github.api` ([`GITHUB_API`](mintswarm_github::GITHUB_API) by default), with the one
+/// keeper token client that `reconcile`, `pin` and state-sync use too, and the plane
 /// executor with [`spawn_executor`] once the job queue opens, which prunes the attempt log, folds
 /// the job log's old attempts, polls GitHub's status page and runs `reconcile`, `replan` and
 /// `pin` jobs, beside the assigner loop under `config.queue`, and holds them until it returns.
@@ -1364,6 +1431,25 @@ async fn serve_plane(
 ) -> Result<(), ServeError> {
     check_development_runner(&config)?;
     let project_routes = ProjectRoutes::new(&config.projects).map_err(ServeError::Projects)?;
+    let keeper = if config.projects.is_empty() {
+        None
+    } else {
+        match load_keeper(
+            &config.github.api,
+            |var| std::env::var_os(var),
+            KeyStoreEnv::from_process(),
+            &Tools::default(),
+        )
+        .await
+        {
+            Ok(keeper) => Some(keeper),
+            Err(error) if needs_keeper(&config.projects) => {
+                return Err(ServeError::Keeper(error));
+            }
+            // No project has a code repository, so nothing reads or writes as the keeper.
+            Err(_) => None,
+        }
+    };
     let status_page = StatusPageClient::new(config.github_status.endpoint.clone())
         .map_err(ServeError::StatusPage)?;
     let database = plane::database_config(&config.database)?;
@@ -1438,33 +1524,30 @@ async fn serve_plane(
     let (loaded, loaded_ids) = mpsc::unbounded_channel();
     let tables = Tables::default();
     let (relay, drain) = DeliveryRelay::new(tables.hand_offs.clone(), RELAY_CAPACITY);
-    let _trust = spawn_trust(
-        &config.github.api,
-        &config.projects,
-        &senders,
-        &admission,
-        &loaded,
-        |var| std::env::var_os(var),
-        KeyStoreEnv::from_process(),
-        write_report,
-    );
-    // A second keeper client for the `reconcile` reads and the `pin` host; when it cannot be
-    // built, `spawn_trust` has already reported why.
-    let keeper = if config.projects.is_empty() {
-        None
-    } else {
-        keeper_tokens(
+    let _trust = match &keeper {
+        Some(keeper) => spawn_trust(
             &config.github.api,
-            |var| std::env::var_os(var),
-            KeyStoreEnv::from_process(),
-        )
-        .ok()
+            &config.projects,
+            &senders,
+            &admission,
+            &loaded,
+            &keeper.tokens,
+            &keeper.bot,
+            write_report,
+        ),
+        // Without the keeper no project has a code repository to read its trust from.
+        None => {
+            for project in &config.projects {
+                write_report(&no_repository(project));
+            }
+            JoinSet::new()
+        }
     };
-    let reads = keeper.as_ref().map(|(tokens, bot)| {
+    let reads = keeper.as_ref().map(|keeper| {
         Arc::new(GitHubReconcileReads::new(
             &config.github.api,
-            Arc::clone(tokens),
-            bot.clone(),
+            Arc::clone(&keeper.tokens),
+            keeper.bot.clone(),
         ))
     });
     let repositories: HashMap<ProjectId, String> = config
@@ -1486,8 +1569,13 @@ async fn serve_plane(
         api_base: config.github.api.clone(),
     };
     let pins = PinSetup {
-        host: keeper
-            .map(|(tokens, bot)| Arc::new(GitHubPinHost::new(&config.github.api, tokens, bot))),
+        host: keeper.map(|keeper| {
+            Arc::new(GitHubPinHost::new(
+                &config.github.api,
+                keeper.tokens,
+                keeper.bot,
+            ))
+        }),
         projects: config.projects.clone(),
     };
     let reconcile = ReconcileSetup {
@@ -2208,10 +2296,6 @@ mod tests {
     #[test]
     fn each_trust_report_is_one_json_line_with_its_keys() {
         let cases = [
-            (
-                Report::TrustUnavailable("no keeper".to_owned()),
-                serde_json::json!({ "project": null, "trust": "unavailable", "error": "no keeper" }),
-            ),
             (
                 Report::TrustFailing {
                     project: "widgets".to_owned(),
