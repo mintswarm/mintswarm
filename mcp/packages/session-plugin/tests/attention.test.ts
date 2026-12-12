@@ -487,6 +487,8 @@ describe("the short label", () => {
   it("is #N for an issue and PR #N for a pull request", () => {
     expect(shortLabel("https://github.com/example/project/issues/1710")).toBe("#1710");
     expect(shortLabel("https://github.com/example/project/pull/1711")).toBe("PR #1711");
+    expect(shortLabel("https://github.com/example/project/issues/1710/")).toBe("#1710");
+    expect(shortLabel("https://github.com/example/project/pull/1711/")).toBe("PR #1711");
   });
 
   it("keeps the same label for a URL with a fragment", () => {
