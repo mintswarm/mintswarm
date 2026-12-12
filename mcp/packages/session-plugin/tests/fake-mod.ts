@@ -307,8 +307,14 @@ export class FakeEngine {
     userConfig: { plane_watch_url: { default: "http://127.0.0.1:9999" } },
   });
   registerError: Error | undefined;
+  /** The one command whose registration is refused, when set; `registerError` refuses them all. */
+  refusedCommand: string | undefined;
   /** The commands registered, by name. */
   readonly registered: string[] = [];
+  /** The commands `$.command.run` was asked to run, in order. */
+  readonly ran: { command: string; args?: string }[] = [];
+  /** What `$.command.run` answers; by default the command runs and shows nothing. */
+  runAnswer: () => Promise<{ readonly text?: string }> = () => Promise.resolve({});
   /** The tools registered, by their specs. */
   readonly tools: ToolSpec[] = [];
   toolError: Error | undefined;
@@ -381,8 +387,15 @@ export class FakeEngine {
           if (this.registerError !== undefined) {
             return Promise.reject(this.registerError);
           }
+          if (this.refusedCommand === name) {
+            return Promise.reject(new Error(`a command named ${name} is already registered`));
+          }
           this.registered.push(name);
           return Promise.resolve();
+        },
+        run: (request) => {
+          this.ran.push({ ...request });
+          return this.runAnswer();
         },
       },
       tool: {
