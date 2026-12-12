@@ -991,7 +991,64 @@
       },
       "footprint": {
         "lines_factor": 1.5
-      }
+      },
+      "waived_floor_rules": [
+        "require-human-paths",
+        "require-human-components"
+      ],
+      "waived_hard_triggers": [
+        "credentials"
+      ],
+      "protected_paths": [
+        ".claude/skills/**",
+        ".claude/settings.json",
+        ".mintswarm/config.yaml",
+        ".mintswarm/stages.md",
+        ".mintswarm/stages/**",
+        ".claude/agents/**",
+        ".mintswarm/dogfood/render-agents.py",
+        ".mintswarm/dogfood/landing/**",
+        ".mintswarm/dogfood/plan-approval/**",
+        ".mintswarm/dogfood/decomposition-approval/**",
+        ".mintswarm/dogfood/dependencies/**",
+        ".mintswarm/dogfood/save-output.py",
+        ".mintswarm/dogfood/runner-at-base.sh",
+        ".mintswarm/dogfood/project-setup.py",
+        ".mintswarm/dogfood/project-setup.yaml",
+        "crates/core/src/keeper/**",
+        "crates/core/src/tracker/github.rs",
+        "crates/core/src/mint.rs",
+        "crates/core/src/watch/trust.rs",
+        "crates/github/src/token.rs",
+        "crates/github/src/pulls.rs",
+        "crates/github/src/reads.rs",
+        "crates/github/src/pull_writes.rs",
+        "crates/github/src/merges.rs",
+        "crates/server/src/land.rs",
+        "crates/server/src/main.rs",
+        ".mintswarm/dogfood/github/keeper-gh.sh",
+        ".mintswarm/dogfood/github/bot-gh.sh",
+        ".mintswarm/dogfood/github/common.sh",
+        ".mintswarm/dogfood/github/key-store.sh",
+        ".mintswarm/dogfood/github/assign-approvers.py",
+        ".mintswarm/dogfood/github/watch-plan-approvals.py",
+        ".mintswarm/dogfood/github/ancestor-decisions.py",
+        ".mintswarm/dogfood/github/reclassify.py",
+        ".github/CODEOWNERS",
+        ".github/workflows/**",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "crates/core/src/keeper.rs",
+        "crates/config/src/schema.rs",
+        "crates/rules/src/glob.rs",
+        "crates/github/src/reviews.rs"
+      ]
+    }
+  },
+  "approval": {
+    "landing": {
+      "mode": "judged",
+      "threshold": 80
     }
   },
   "tenets": {
