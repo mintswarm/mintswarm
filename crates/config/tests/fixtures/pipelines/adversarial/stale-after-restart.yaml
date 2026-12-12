@@ -1,0 +1,50 @@
+# Design §16, "stale forward references after `restart`": the first pass jumps from `start` over
+# `revise` to `write`, so `read` gets that pass's plan. `review`'s `change` restarts `revise`,
+# which makes every revision at or below it stale, `write`'s plan included. In the restarted pass
+# `revise` may answer `unchanged` and jump `write`, so `read`'s required `plan` has no current
+# revision, though a reading of the latest revision would bind it to the stale pass-1 plan. Only
+# the restart reaches that `skip_to`, so the refusal rests on the restart's staleness. Phase 7
+# refuses the binding at `p/read`.
+version: 1
+
+agents:
+  coder: {}
+
+artefacts:
+  plan: {}
+
+actions:
+  start:
+    impl: { kind: agent, agent: coder }
+  revise:
+    impl: { kind: agent, agent: coder }
+    outcomes: [changed, unchanged]
+  write:
+    impl: { kind: agent, agent: coder }
+    outputs: { plan: plan }
+  review:
+    impl: { kind: agent, agent: coder }
+    inputs: { plan: plan }
+    outcomes: [pass, change]
+  read:
+    impl: { kind: agent, agent: coder }
+    inputs: { plan: plan }
+
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    calls:
+      - call: start
+        outcome:
+          done: [{ skip_to: write }]
+      - call: revise
+        outcome:
+          unchanged: [{ skip_to: read }]
+        rounds: [{ from: review, max: 2, exceeded: [stop] }]
+      - call: write
+      - call: review
+        with: { plan: write:plan }
+        outcome:
+          change: [{ restart: revise }]
+      - call: read
+        with: { plan: write:plan }

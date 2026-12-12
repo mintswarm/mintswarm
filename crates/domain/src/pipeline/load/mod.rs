@@ -15,8 +15,13 @@
 //! phase 5 checks routing and resolves every call occurrence's routing per outcome and status
 //! into the routing table ([`RoutingTable`]); phase 6 checks termination: a guard on every
 //! backward transfer, counter rank, the shape of `exceeded` chains and an acyclic invocation
-//! graph, and records each call list's counters and ranks in the loop table ([`LoopTable`]).
+//! graph, and records each call list's counters and ranks in the loop table ([`LoopTable`]);
+//! phase 7 checks definite assignment and revision position over the resolved routing, every
+//! binding and template placeholder against the outputs assigned on the paths to its reader and
+//! every cross-run ref in each candidate origin that reaches its provider, and records each frame
+//! instance's per-exit assigned sets in the assignment table ([`AssignmentTable`]).
 
+mod assignment;
 mod driver;
 mod expand;
 mod graph;
@@ -36,6 +41,7 @@ use std::fmt;
 
 use serde_json::Value;
 
+pub use assignment::{AssignmentTable, BindingRead, Direction, ExitSet, FrameAssignment};
 pub use driver::{
     Check, Defined, Driver, GivenPack, Ir, Namespace, ParsedDocument, Phase, ResolvedCall, Target,
 };
@@ -227,7 +233,7 @@ pub enum LoadErrorCode {
     /// A human action's `who` that names no tracker action of the context.
     UnknownTrackerAction,
     /// A cross-run ref that a candidate origin pipeline lacks or types otherwise, or that has no
-    /// candidate origin.
+    /// candidate origin, or none that reaches its provider.
     CrossRunRef,
     /// A `$setting.<path>` argument whose path the context's settings do not hold.
     UnknownSetting,
@@ -260,6 +266,15 @@ pub enum LoadErrorCode {
     ExceededReentry,
     /// An action that runs itself, through calls or action-valued parameters.
     InvocationCycle,
+    /// A required input bound to a reference that may be absent or stale on some path to it.
+    UnassignedInput,
+    /// An optional input bound to a reference that no path to it produces.
+    UnproducedInput,
+    /// An output's `required_when` that names no input of its action.
+    UnknownRequiredWhen,
+    /// A cross-run ref that may be unassigned on some path of a candidate origin to its
+    /// provider point.
+    CrossRunUnassigned,
 }
 
 impl LoadErrorCode {
@@ -309,6 +324,10 @@ impl LoadErrorCode {
             LoadErrorCode::ResetRank => "reset_rank",
             LoadErrorCode::ExceededReentry => "exceeded_reentry",
             LoadErrorCode::InvocationCycle => "invocation_cycle",
+            LoadErrorCode::UnassignedInput => "unassigned_input",
+            LoadErrorCode::UnproducedInput => "unproduced_input",
+            LoadErrorCode::UnknownRequiredWhen => "unknown_required_when",
+            LoadErrorCode::CrossRunUnassigned => "cross_run_unassigned",
         }
     }
 }
@@ -481,7 +500,7 @@ impl fmt::Display for LoadFailure {
 
 impl std::error::Error for LoadFailure {}
 
-/// Loads `input` through the standard phases ([`Driver::standard`]), phases 1 to 6.
+/// Loads `input` through the standard phases ([`Driver::standard`]), phases 1 to 7.
 pub fn load(input: LoadInput, context: &LoadContext) -> Result<Ir, LoadFailure> {
     Driver::standard().run(input, context)
 }

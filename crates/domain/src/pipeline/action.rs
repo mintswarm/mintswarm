@@ -359,7 +359,7 @@ pub struct OutputDecl {
     pub kind: Name,
     /// Whether it may be absent.
     pub optional: bool,
-    /// The outcome under which it must be present, when it is otherwise optional.
+    /// The input whose binding at run time makes it required; otherwise it is optional.
     pub required_when: Option<Name>,
     /// The call-site output a sequence's output is taken from.
     pub from: Option<ArtefactRef>,

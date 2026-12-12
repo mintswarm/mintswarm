@@ -1,0 +1,36 @@
+# Design §16, "stale forward references after a failover": a failover restarts the frame at the
+# first call site after the last push, `triage`, which makes `summarise`'s earlier revision stale.
+# `triage`'s `quick` then jumps `summarise`, so `read`'s required `notes` has no current revision,
+# though a reading of the latest revision would bind it to the one from before the failover. The
+# failover adds no path (pipelines.md §6.5): the same `skip_to` leaves `notes` absent in an
+# ordinary pass, and phase 7 refuses the binding at `p/read` by that rule.
+version: 1
+
+agents:
+  coder: {}
+
+artefacts:
+  notes: {}
+
+actions:
+  triage:
+    impl: { kind: agent, agent: coder }
+    outcomes: [full, quick]
+  summarise:
+    impl: { kind: agent, agent: coder }
+    outputs: { notes: notes }
+  read:
+    impl: { kind: agent, agent: coder }
+    inputs: { notes: notes }
+
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    calls:
+      - call: push
+      - call: triage
+        outcome:
+          quick: [{ skip_to: read }]
+      - call: summarise
+      - call: read
+        with: { notes: summarise:notes }
