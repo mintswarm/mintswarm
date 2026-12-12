@@ -10,7 +10,8 @@
 //!    unless a keeper comment already answers it, on every path, a merged pull request's
 //!    included. A merge never follows from a comment: only the reviews decide.
 //! 2. A pull request that is merged already is the completion pass: when a keeper merge-ready
-//!    record names its head, its assignees are released and it is [`Outcome::Merged`];
+//!    record names its head, its assignees are released and it is [`Outcome::Merged`], its head
+//!    branch read once, with no retry since the merge is older than this run (step 8);
 //!    otherwise it is [`Outcome::NotReady`]. Nothing else is posted.
 //! 3. A pull request that is not `merge_ready` gets the merge refusal ([`merge_refused`]) only
 //!    when an approval is in play, an open pull request with an `APPROVED` review, and is
@@ -39,6 +40,9 @@
 //! 7. The read-back: merged at the recorded head is [`Outcome::Merged`], and the pull request's
 //!    assignees are released; merged at another head is [`Outcome::MergedAtOtherHead`], and they
 //!    are not.
+//! 8. Both merged outcomes carry what became of the head branch ([`HeadBranch`]), read as the
+//!    land operation's squash reads it: deleted, kept at a commit, or unknown for a read that
+//!    failed. The merge stands whatever is found.
 //!
 //! A merge refusal is posted once per head and reason set: it is skipped only when the keeper's
 //! latest merge refusal at that head, the last of [`Facts::comments`] in host order, already has
@@ -55,7 +59,8 @@
 //! - a refusal before the record, and [`Outcome::NotReady`]: no event; the job stays in
 //!   `ReviewPr`, and the next evaluation decides.
 //!
-//! Each run also gives one JSON line ([`Report::line`]).
+//! Each run also gives one JSON line ([`Report::line`]), whose `head_branch` is the head branch's
+//! fact for a merged outcome (`deleted`, `kept` or `unknown`) and `null` for any other.
 
 use std::time::Duration;
 
@@ -76,7 +81,9 @@ use mintswarm_rules::render::decision::{
 use serde_json::{Value, json};
 
 use super::checks::{self, Facts, LinkedIssue, Reason, evaluate};
-use super::land::{LandError, MergeTokens, Squashed, settled, snapshot, squash};
+use super::land::{
+    HeadBranch, LandError, MergeTokens, Squashed, head_branch, settled, snapshot, squash,
+};
 
 /// What [`merge`] is asked to do.
 #[derive(Clone, Copy, Debug)]
@@ -123,6 +130,8 @@ pub enum Outcome {
         head: RevId,
         /// The merge commit, as it reads back.
         merge_commit: Option<RevId>,
+        /// What became of the head branch.
+        head_branch: HeadBranch,
     },
     /// The pull request reads merged, but at another head than the recorded one; its assignees
     /// were not released.
@@ -131,6 +140,8 @@ pub enum Outcome {
         head: RevId,
         /// The head it was merged at.
         merged: RevId,
+        /// What became of the head branch.
+        head_branch: HeadBranch,
     },
     /// The head moved away from the evaluated one; nothing was merged.
     HeadMoved {
@@ -179,6 +190,15 @@ impl Outcome {
         }
     }
 
+    /// What became of the head branch, for a merged outcome.
+    fn head_branch(&self) -> Option<&HeadBranch> {
+        match self {
+            Outcome::Merged { head_branch, .. }
+            | Outcome::MergedAtOtherHead { head_branch, .. } => Some(head_branch),
+            _ => None,
+        }
+    }
+
     /// The reasons the outcome carries.
     fn reasons(&self) -> &[Reason] {
         match self {
@@ -219,8 +239,9 @@ pub struct Report {
     /// The comments it posted, in order.
     pub posted: Vec<Posted>,
     /// `evaluator` (`keeper-merge`), `pr`, `head`, `merge_ready` (on the caller's facts),
-    /// `reasons` (the outcome's), `outcome`, `recorded`, `posted` (each comment's kind) and
-    /// `hints` (the Approve comments answered).
+    /// `reasons` (the outcome's), `outcome`, `recorded`, `posted` (each comment's kind), `hints`
+    /// (the Approve comments answered) and `head_branch` (the head branch's fact for a merged
+    /// outcome, else `null`).
     pub line: Value,
 }
 
@@ -369,6 +390,7 @@ where
         "recorded": outcome.recorded(),
         "posted": writer.posted.iter().map(|posted| posted.name()).collect::<Vec<_>>(),
         "hints": hints,
+        "head_branch": outcome.head_branch().map(HeadBranch::name),
     });
     Ok(Report {
         outcome,
@@ -402,9 +424,11 @@ where
                 .release(writer.issue.clone())
                 .await
                 .map_err(MergeError::Tracker)?;
+            let head_branch = head_branch(tracker, pull, 0, request.retry_delay).await;
             return Ok(Outcome::Merged {
                 head: head.clone(),
                 merge_commit: pull.merge_commit.clone(),
+                head_branch,
             });
         }
         return Ok(Outcome::NotReady {
@@ -573,7 +597,7 @@ where
     }
 
     // The merge with its own token, and the read-back.
-    match squash(tracker, tokens, pr, head, &fresh.title).await? {
+    match squash(tracker, tokens, pr, head, &fresh.title, request.retry_delay).await? {
         Squashed::HeadMoved => {
             writer.refuse(own, head, &[Reason::HeadNotApproved]).await?;
             Ok(Outcome::HeadMoved {
@@ -590,19 +614,21 @@ where
                 recorded: true,
             })
         }
-        Squashed::Merged(merged) if &merged.head == head => {
+        Squashed::Merged { pull, head_branch } if &pull.head == head => {
             tracker
                 .release(writer.issue.clone())
                 .await
                 .map_err(MergeError::Tracker)?;
             Ok(Outcome::Merged {
                 head: head.clone(),
-                merge_commit: merged.merge_commit,
+                merge_commit: pull.merge_commit,
+                head_branch,
             })
         }
-        Squashed::Merged(merged) => Ok(Outcome::MergedAtOtherHead {
+        Squashed::Merged { pull, head_branch } => Ok(Outcome::MergedAtOtherHead {
             head: head.clone(),
-            merged: merged.head,
+            merged: pull.head,
+            head_branch,
         }),
     }
 }

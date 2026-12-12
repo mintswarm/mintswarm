@@ -30,6 +30,20 @@
 //!    [`Reason::NotMergeable`]; neither merged anything. A failure that may have landed is
 //!    answered by reading the pull request back. A merge counts only when the pull request then
 //!    reads merged.
+//! 8. The head branch is read through the repository reads, with the tracker's read-only
+//!    repository token, and the merged outcome says what was found ([`HeadBranch`]). A branch still there is read again up to [`HEAD_BRANCH_RETRIES`] times,
+//!    [`Request::retry_delay`] apart, while GitHub deletes it after the merge, and is then
+//!    [`HeadBranch::Kept`]. A head read that finds nothing counts as deleted only when the pull
+//!    request's base branch then reads and the head still does not: a missing branch and a read
+//!    the credential cannot make answer alike, so a refused read is never taken for a deletion.
+//!    This holds because the confirming head read uses the credential the base read just
+//!    succeeded with: the GitHub tracker's repository-read token, which its `TokenClient` caches
+//!    once minted and never caches when refused. A tracker whose reads each mint afresh would
+//!    lose it. `crates/server/tests/land.rs` pins it:
+//!    `a_head_branch_gone_after_the_merge_prints_deleted` checks one mint for the three reads,
+//!    and `a_refused_first_mint_then_a_granted_one_reads_the_head_with_the_granted_token` the
+//!    refused-then-granted order.
+//!    Any other failed read is [`HeadBranch::Unknown`]. The merge stands whatever is found.
 //!
 //! [`check`] runs steps 1 to 5 as a dry run does, writing nothing, with the judged steer guard in
 //! place of the approval steer guard: no steer but the keeper's approval steer of the head may be
@@ -46,6 +60,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mintswarm_config::ActionTrust;
+use mintswarm_domain::hosting::{RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     ArtifactReads, ChangedFile, CodeOwners, Collaborators, CommentReads, Issues, Login,
@@ -72,6 +87,42 @@ use crate::watch::bee_configs;
 
 /// How many times a pull request whose mergeability GitHub has not worked out is read again.
 pub const MERGEABLE_RETRIES: usize = 5;
+
+/// How many times a head branch still there after a fresh merge is read again, while GitHub
+/// deletes it.
+pub const HEAD_BRANCH_RETRIES: usize = 5;
+
+/// What the head branch's read after a merge found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeadBranch {
+    /// The branch is gone from the remote: its read found nothing, after a read of the base
+    /// branch succeeded.
+    Deleted,
+    /// The branch is still there, at this commit.
+    Kept(RevId),
+    /// The branch could not be read, for this reason.
+    Unknown(RepoReadError),
+}
+
+impl HeadBranch {
+    /// The fact's name: `deleted`, `kept` or `unknown`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            HeadBranch::Deleted => "deleted",
+            HeadBranch::Kept(_) => "kept",
+            HeadBranch::Unknown(_) => "unknown",
+        }
+    }
+}
+
+/// A merged pull request, as it reads back, and what became of its head branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Landed {
+    /// The pull request, as it reads back.
+    pub pull: PullDetail,
+    /// What the head branch's read found.
+    pub head_branch: HeadBranch,
+}
 
 /// What is landed: a factory pull request for an issue, or a glossary PR.
 #[derive(Clone, Debug)]
@@ -122,8 +173,8 @@ pub enum Outcome {
     Refused(Vec<Refusal>),
     /// A dry run passed every guard; nothing was merged.
     Passed,
-    /// The pull request was merged, as it reads back.
-    Merged(Box<PullDetail>),
+    /// The pull request was merged, as it reads back, with what became of its head branch.
+    Merged(Box<Landed>),
 }
 
 /// What [`land`] did.
@@ -190,6 +241,7 @@ pub trait LandTracker:
     + CodeOwners
     + ArtifactReads
     + Merges
+    + RepoReads
     + TrackerBase
 {
 }
@@ -203,6 +255,7 @@ impl<T> LandTracker for T where
         + CodeOwners
         + ArtifactReads
         + Merges
+        + RepoReads
         + TrackerBase
 {
 }
@@ -519,8 +572,20 @@ where
 {
     let refused = |reason, detail: String| Outcome::Refused(vec![Refusal { reason, detail }]);
     Ok(
-        match squash(tracker, tokens, &request.pr, request.sha, title).await? {
-            Squashed::Merged(merged) => Outcome::Merged(merged),
+        match squash(
+            tracker,
+            tokens,
+            &request.pr,
+            request.sha,
+            title,
+            request.retry_delay,
+        )
+        .await?
+        {
+            Squashed::Merged { pull, head_branch } => Outcome::Merged(Box::new(Landed {
+                pull: *pull,
+                head_branch,
+            })),
             Squashed::HeadMoved => refused(
                 Reason::HeadNotApproved,
                 format!(
@@ -542,7 +607,12 @@ where
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Squashed {
     /// The pull request was merged, as it reads back.
-    Merged(Box<PullDetail>),
+    Merged {
+        /// The pull request, as it reads back.
+        pull: Box<PullDetail>,
+        /// What the head branch's read found.
+        head_branch: HeadBranch,
+    },
     /// GitHub refused the merge: the head is no longer the sha; nothing was merged.
     HeadMoved,
     /// GitHub refused the merge as not mergeable; nothing was merged.
@@ -551,7 +621,9 @@ pub(super) enum Squashed {
 
 /// The squash merge of `pr` pinned to `sha` and titled `TITLE (#PR)`, with one token from
 /// `tokens`, dropped when this returns, and its read-back: a merge that answered, or failed in
-/// a way that may have landed, counts only when the pull request then reads merged.
+/// a way that may have landed, counts only when the pull request then reads merged. A merged
+/// pull request's head branch is then read as [`head_branch`] reads it, with
+/// [`HEAD_BRANCH_RETRIES`] retries `delay` apart.
 ///
 /// # Errors
 ///
@@ -564,9 +636,10 @@ pub(super) async fn squash<T, M>(
     pr: &PrNumber,
     sha: &RevId,
     title: &str,
+    delay: Duration,
 ) -> Result<Squashed, LandError<T::Error>>
 where
-    T: Merges + Reviews,
+    T: Merges + Reviews + RepoReads,
     M: MergeTokens<T>,
 {
     let token = tokens.merge_token().await.map_err(LandError::Tracker)?;
@@ -586,7 +659,53 @@ where
     if !merged.merged {
         return Err(LandError::NotMerged { pr: pr.0 });
     }
-    Ok(Squashed::Merged(Box::new(merged)))
+    let head_branch = head_branch(tracker, &merged, HEAD_BRANCH_RETRIES, delay).await;
+    Ok(Squashed::Merged {
+        pull: Box::new(merged),
+        head_branch,
+    })
+}
+
+/// What became of `pull`'s head branch after its merge. A branch that reads is read again up to
+/// `retries` times, `delay` apart, and is [`HeadBranch::Kept`] at its last commit if it still
+/// reads. A read that finds it [`RepoReadError::Inaccessible`] is confirmed: the base branch is
+/// read, and when that succeeds the head is read once more, so only a second
+/// [`RepoReadError::Inaccessible`] is [`HeadBranch::Deleted`] and a head that reads then is
+/// [`HeadBranch::Kept`]. Any other failed read is [`HeadBranch::Unknown`], with its class.
+///
+/// A refused read is never taken for a deletion only when the confirming head read uses the same
+/// credential the base read succeeded with. On the GitHub tracker it does: the repository-read
+/// token is cached by `TokenClient` once minted, and a refused mint is not cached, so the third
+/// read reuses the base read's token. `crates/server/tests/land.rs` pins this in
+/// `a_head_branch_gone_after_the_merge_prints_deleted` (one mint for the three reads) and
+/// `a_refused_first_mint_then_a_granted_one_reads_the_head_with_the_granted_token`. A `tracker`
+/// whose reads each mint a new credential would break it.
+pub(super) async fn head_branch<T: RepoReads>(
+    tracker: &T,
+    pull: &PullDetail,
+    retries: usize,
+    delay: Duration,
+) -> HeadBranch {
+    let mut attempt = 0;
+    loop {
+        match tracker.branch_head(&pull.branch).await {
+            Ok(sha) if attempt >= retries => return HeadBranch::Kept(sha),
+            Ok(_) => {
+                attempt += 1;
+                tokio::time::sleep(delay).await;
+            }
+            Err(RepoReadError::Inaccessible) => break,
+            Err(error) => return HeadBranch::Unknown(error),
+        }
+    }
+    if let Err(error) = tracker.branch_head(&pull.base).await {
+        return HeadBranch::Unknown(error);
+    }
+    match tracker.branch_head(&pull.branch).await {
+        Err(RepoReadError::Inaccessible) => HeadBranch::Deleted,
+        Ok(sha) => HeadBranch::Kept(sha),
+        Err(error) => HeadBranch::Unknown(error),
+    }
 }
 
 /// The GitHub tracker [`land`] runs on as the keeper, with the logins its guards name.

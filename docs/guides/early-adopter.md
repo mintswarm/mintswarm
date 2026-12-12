@@ -277,9 +277,10 @@ These need the organisation's admin rights, so no script runs them. The "Keeper"
 
 1. **The work branch's ruleset.** In the repository's settings, Rules, Rulesets, have a ruleset that targets `main` and requires a pull request. Add the keeper to its bypass list, set to "For pull requests only": that is what lets the keeper's `mintswarm-server tool land` merge. Removing it again is the kill switch.
 2. **Pull requests.** Allow squash merging, which `mintswarm-server tool land` uses, and turn on automatic deletion of head branches.
-3. **`mintswarm-glossary-branches`.** A ruleset that targets `refs/heads/mintswarm-glossary/**`, with the rules creation, update, deletion and non_fast_forward, and the bee as its only bypass actor, set to "Always". `mintswarm-server tool land --glossary` trusts a glossary PR because only the bee can write its branch. Never add the keeper.
+3. **`mintswarm-glossary-branches`.** A ruleset that targets `refs/heads/mintswarm-glossary/**`, with the rules creation, update and non_fast_forward, and the bee as its only bypass actor, set to "Always". `mintswarm-server tool land --glossary` trusts a glossary PR because only the bee can write its branch. Never add the keeper.
 4. **The `mintswarm/**` ruleset.** A ruleset that targets `refs/heads/mintswarm/**` in the same way, with the bee as its only bypass actor, so that only the bee writes factory branches. Never add the keeper: it lands PRs and never writes branches.
-5. **Code owners.** `request-review.py` and `assign-approvers.py` choose reviewers from CODEOWNERS and exit 2 when a changed path has no user code owner. Commit a `.github/CODEOWNERS` that covers every path, such as `* @alice`.
+5. **`mintswarm-branch-deletion`.** A ruleset that targets both `refs/heads/mintswarm/**` and `refs/heads/mintswarm-glossary/**` with the deletion rule only, and the bee and the keeper as its bypass actors, set to "Always". GitHub deletes a merged PR's head branch as the actor that merged it, and a ruleset's bypass list covers every rule in it, so deletion sits apart: the keeper may delete the branches of the PRs it merges, and still cannot create or push one. `mintswarm-server tool land` prints `head_branch: deleted` once GitHub has deleted it.
+6. **Code owners.** `request-review.py` and `assign-approvers.py` choose reviewers from CODEOWNERS and exit 2 when a changed path has no user code owner. Commit a `.github/CODEOWNERS` that covers every path, such as `* @alice`.
 
 ### Bot identity
 

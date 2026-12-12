@@ -24,7 +24,12 @@
 //! `approved_at:`, `approved_by:` and `steer:` (the steer's URL), whether or not the merge then
 //! went through; for a merge, `merged #PR at SHA` and the lines `merge_commit_sha:`,
 //! `merged_by:`, `merged_at:` and `closes:` (`#ISSUE` when a body line, trimmed, is exactly
-//! `Closes #ISSUE`, else `none`); for a dry run that passed, one line saying nothing was merged.
+//! `Closes #ISSUE`, else `none`), then one `head_branch:` line saying what became of the head
+//! branch: `deleted`, `kept at SHA` when it is still there after the bounded wait, or
+//! `unknown (REASON)` when it could not be read, the reads made with the keeper's read-only
+//! repository token, with `contents` and `metadata` read (the merge still stands and exits 0);
+//! for a dry run that passed, one line
+//! saying nothing was merged.
 //! Each thread it resolves, or a dry run would, is one `resolved:` or `would resolve:` line.
 //! Each refusal is one `refused:` line on stderr, followed by one saying the PR was not merged.
 //!
@@ -46,8 +51,8 @@ use mintswarm_core::keeper::judged::{
     self, Approval, Policy, PolicyError, Request as JudgedRequest,
 };
 use mintswarm_core::keeper::land::{
-    self, KeeperTrackerError, LandError, Mode, Outcome, Request as LandRequest, TrackerToken,
-    closes, keeper_tracker,
+    self, HeadBranch, KeeperTrackerError, LandError, Mode, Outcome, Request as LandRequest,
+    TrackerToken, closes, keeper_tracker,
 };
 use mintswarm_core::keeper::threads::Answered;
 use mintswarm_core::mint::MintSource;
@@ -265,7 +270,8 @@ pub async fn run(
             ));
             0
         }
-        Outcome::Merged(merged) => {
+        Outcome::Merged(landed) => {
+            let merged = &landed.pull;
             let none = || "none".to_owned();
             out.push_str(&format!("merged #{} at {}\n", request.pr, request.sha));
             out.push_str(&format!(
@@ -290,6 +296,11 @@ pub async fn run(
                 .filter(|issue| closes(&merged.body, &IssueNumber(*issue)))
                 .map_or_else(none, |issue| format!("#{issue}"));
             out.push_str(&format!("closes: {closed}\n"));
+            out.push_str(&match &landed.head_branch {
+                HeadBranch::Deleted => "head_branch: deleted\n".to_owned(),
+                HeadBranch::Kept(sha) => format!("head_branch: kept at {}\n", sha.0),
+                HeadBranch::Unknown(error) => format!("head_branch: unknown ({error})\n"),
+            });
             0
         }
     };

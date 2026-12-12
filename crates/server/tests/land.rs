@@ -3,7 +3,9 @@
 //! sends one squash `PUT` authorised by the keeper's merge token, a dry run sends no `PUT` and
 //! no mutation, a refusal prints one `refused:` line per refusal, and every usage and config
 //! refusal exits 2 with nothing sent. No token or key reaches the output. The merge row read at
-//! `--base` reaches the check guard: a keeper run outside its `required_checks` passes.
+//! `--base` reaches the check guard: a keeper run outside its `required_checks` passes. After a
+//! merge the head branch is read with a read-only repository token and printed as `deleted`,
+//! `kept at SHA` or `unknown (...)`, a refused read never counting as a deletion.
 //!
 //! These carry the token and config cases of the retired Python landing script's selftest: the bee's file or
 //! slug as the keeper's config, a slug not in merge.apps at `--base`, a malformed slug, no
@@ -44,6 +46,7 @@ const READ_TOKEN: &str = "ghs_ReadT0kenForTheKeeper0123456789";
 const ISSUES_TOKEN: &str = "ghs_IssuesT0kenForTheKeeper012345678";
 const MERGE_TOKEN: &str = "ghs_MergeT0kenForTheKeeper0123456789";
 const THREAD_TOKEN: &str = "ghs_ThreadT0kenForTheKeeper012345678";
+const REPO_TOKEN: &str = "ghs_RepoT0kenForTheKeeper01234567890";
 const MERGE_COMMIT: &str = "6dcb09b5b57875f334f61aebed695e2e4193db5e";
 const PREFIX: &str = "mintswarm-server tool land: ";
 
@@ -212,6 +215,7 @@ async fn run(home: &Home, server: &Responder, request: &land::Request) -> Outcom
         ISSUES_TOKEN.to_owned(),
         MERGE_TOKEN.to_owned(),
         THREAD_TOKEN.to_owned(),
+        REPO_TOKEN.to_owned(),
         pem.clone(),
     ];
     needles.extend(windows(&pem_body(private_key())));
@@ -338,6 +342,225 @@ fn mint_requests() -> Vec<String> {
     ]
 }
 
+/// The head branch read after a merge.
+fn head_branch_read() -> String {
+    format!("GET /repos/{REPO}/branches/mintswarm/{PR}-land")
+}
+
+/// The base branch read that confirms a missing head branch.
+fn base_branch_read() -> String {
+    format!("GET /repos/{REPO}/branches/develop")
+}
+
+/// A branch as GitHub answers its read, at `sha`.
+fn branch(name: &str, sha: &str) -> String {
+    serde_json::json!({"name": name, "commit": {"sha": sha}}).to_string()
+}
+
+/// Scripts the head branch reads of a merge whose branch GitHub deleted: the repository-read
+/// mint, the head read finding nothing, the base read, and the confirming head read.
+fn script_deleted(server: &Responder) {
+    script_mint(server, REPO_TOKEN);
+    server.reply(404, r#"{"message": "Branch not found"}"#);
+    server.reply(200, branch("develop", MERGE_COMMIT));
+    server.reply(404, r#"{"message": "Branch not found"}"#);
+}
+
+/// The requests of [`script_deleted`].
+fn deleted_reads() -> Vec<String> {
+    let mut reads = mint_requests();
+    reads.extend([head_branch_read(), base_branch_read(), head_branch_read()]);
+    reads
+}
+
+/// The merged lines `tool land` prints before `head_branch:`.
+fn merged_lines() -> String {
+    format!(
+        "merged #{PR} at {SHA}\nmerge_commit_sha: {MERGE_COMMIT}\nmerged_by: {}\n\
+         merged_at: 2026-12-02T10:00:00Z\ncloses: #{PR}\n",
+        keeper_login()
+    )
+}
+
+/// Scripts a plain landing up to the merge's read-back, the head branch reads left to the caller.
+fn script_merge(server: &Responder) {
+    script_passing(server, SHA);
+    server.reply(200, pull(false));
+    script_checks(server, false, SHA);
+    script_mint(server, MERGE_TOKEN);
+    server.reply(
+        200,
+        format!(r#"{{"sha": "{MERGE_COMMIT}", "merged": true, "message": "m"}}"#),
+    );
+    server.reply(200, pull(true));
+}
+
+/// The permissions each token minted after the merge's asked for.
+fn post_merge_mints(outcome: &Outcome) -> Vec<serde_json::Value> {
+    let merge = outcome
+        .requests
+        .iter()
+        .position(|request| request.method == "PUT")
+        .unwrap();
+    outcome.requests[merge..]
+        .iter()
+        .filter(|request| request.path.ends_with("/access_tokens"))
+        .map(|request| {
+            serde_json::from_str::<serde_json::Value>(&request.body).unwrap()["permissions"].clone()
+        })
+        .collect()
+}
+
+fn repo_read_set() -> serde_json::Value {
+    serde_json::json!({"contents": "read", "metadata": "read"})
+}
+
+#[tokio::test]
+async fn a_head_branch_gone_after_the_merge_prints_deleted() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let server = Responder::start().await;
+    script_merge(&server);
+    script_deleted(&server);
+    let outcome = run(&home, &server, &request(&home, &repository)).await;
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        format!("{}head_branch: deleted\n", merged_lines())
+    );
+    let summary = outcome.summary();
+    assert_eq!(summary[summary.len() - 5..], deleted_reads()[..]);
+    assert_eq!(post_merge_mints(&outcome), vec![repo_read_set()]);
+}
+
+#[tokio::test]
+async fn a_head_branch_still_there_prints_kept_at_its_sha() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let server = Responder::start().await;
+    script_merge(&server);
+    script_mint(&server, REPO_TOKEN);
+    for _ in 0..6 {
+        server.reply(200, branch(&format!("mintswarm/{PR}-land"), SHA));
+    }
+    let outcome = run(&home, &server, &request(&home, &repository)).await;
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        format!("{}head_branch: kept at {SHA}\n", merged_lines())
+    );
+    let reads = outcome
+        .summary()
+        .iter()
+        .filter(|line| **line == head_branch_read())
+        .count();
+    assert_eq!(reads, 6);
+    assert!(!outcome.summary().contains(&base_branch_read()));
+    assert_eq!(post_merge_mints(&outcome), vec![repo_read_set()]);
+}
+
+#[tokio::test]
+async fn a_gone_head_branch_with_a_refused_base_read_prints_unknown() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let server = Responder::start().await;
+    script_merge(&server);
+    script_mint(&server, REPO_TOKEN);
+    server.reply(404, r#"{"message": "Branch not found"}"#);
+    server.reply(
+        403,
+        r#"{"message": "Resource not accessible by integration"}"#,
+    );
+    let outcome = run(&home, &server, &request(&home, &repository)).await;
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    let last = outcome.stdout.lines().last().unwrap();
+    assert!(last.starts_with("head_branch: unknown ("), "{last}");
+    assert!(outcome.stdout.starts_with(&merged_lines()));
+    let summary = outcome.summary();
+    assert_eq!(
+        summary[summary.len() - 2..],
+        [head_branch_read(), base_branch_read()]
+    );
+    assert_eq!(post_merge_mints(&outcome), vec![repo_read_set()]);
+}
+
+#[tokio::test]
+async fn a_refused_repository_read_mint_prints_unknown_never_deleted() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let server = Responder::start().await;
+    script_merge(&server);
+    // Every repository-read mint is refused: the head read and the base read alike.
+    for _ in 0..2 {
+        server.reply(200, r#"{"id": 4242}"#);
+        server.reply(
+            422,
+            r#"{"message": "The permissions requested are not granted to this installation."}"#,
+        );
+    }
+    let outcome = run(&home, &server, &request(&home, &repository)).await;
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    let last = outcome.stdout.lines().last().unwrap();
+    assert!(last.starts_with("head_branch: unknown ("), "{last}");
+    assert!(!outcome.summary().contains(&head_branch_read()));
+    assert!(!outcome.summary().contains(&base_branch_read()));
+    assert_eq!(
+        post_merge_mints(&outcome),
+        vec![repo_read_set(), repo_read_set()]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_first_mint_then_a_granted_one_reads_the_head_with_the_granted_token() {
+    // The head read's mint is refused, the base read's is granted, and the confirming head read
+    // reuses that token: the branch, still there, is kept, never taken for deleted.
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let server = Responder::start().await;
+    script_merge(&server);
+    server.reply(200, r#"{"id": 4242}"#);
+    server.reply(
+        422,
+        r#"{"message": "The permissions requested are not granted to this installation."}"#,
+    );
+    script_mint(&server, REPO_TOKEN);
+    server.reply(200, branch("develop", MERGE_COMMIT));
+    server.reply(200, branch(&format!("mintswarm/{PR}-land"), SHA));
+    let outcome = run(&home, &server, &request(&home, &repository)).await;
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        format!("{}head_branch: kept at {SHA}\n", merged_lines())
+    );
+    let summary = outcome.summary();
+    assert_eq!(
+        summary[summary.len() - 2..],
+        [base_branch_read(), head_branch_read()]
+    );
+    // One refused mint and one granted: the confirming read minted nothing.
+    assert_eq!(
+        post_merge_mints(&outcome),
+        vec![repo_read_set(), repo_read_set()]
+    );
+    let branch_reads: Vec<&Request> = outcome
+        .requests
+        .iter()
+        .filter(|request| request.path.contains("/branches/"))
+        .collect();
+    assert_eq!(branch_reads.len(), 2);
+    for read in branch_reads {
+        assert_eq!(
+            read.header("authorization"),
+            Some(format!("Bearer {REPO_TOKEN}").as_str())
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_landing_on_develop_sends_one_squash_put_with_the_keepers_merge_token() {
     let home = Home::new();
@@ -353,16 +576,13 @@ async fn a_landing_on_develop_sends_one_squash_put_with_the_keepers_merge_token(
         r#"{"sha": "6dcb09b5b57875f334f61aebed695e2e4193db5e", "merged": true, "message": "m"}"#,
     );
     server.reply(200, pull(true));
+    script_deleted(&server);
     let outcome = run(&home, &server, &request(&home, &repository)).await;
     assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
     assert_eq!(outcome.stderr, "");
     assert_eq!(
         outcome.stdout,
-        format!(
-            "merged #{PR} at {SHA}\nmerge_commit_sha: {MERGE_COMMIT}\nmerged_by: {}\n\
-             merged_at: 2026-12-02T10:00:00Z\ncloses: #{PR}\n",
-            keeper_login()
-        )
+        format!("{}head_branch: deleted\n", merged_lines())
     );
     let pull_read = format!("GET /repos/{REPO}/pulls/{PR}");
     let mut expected = mint_requests();
@@ -377,6 +597,7 @@ async fn a_landing_on_develop_sends_one_squash_put_with_the_keepers_merge_token(
     expected.extend(mint_requests());
     expected.push(format!("PUT /repos/{REPO}/pulls/{PR}/merge"));
     expected.push(pull_read);
+    expected.extend(deleted_reads());
     assert_eq!(outcome.summary(), expected);
     let puts = outcome.puts();
     assert_eq!(puts.len(), 1);
@@ -401,6 +622,8 @@ async fn a_landing_on_develop_sends_one_squash_put_with_the_keepers_merge_token(
         mint_bodies[2]["permissions"],
         serde_json::json!({"contents": "write", "pull_requests": "write", "metadata": "read"})
     );
+    // The head branch is read with a read-only repository token.
+    assert_eq!(mint_bodies[3]["permissions"], repo_read_set());
     assert_eq!(
         mint_bodies[1]["permissions"],
         serde_json::json!({"issues": "read", "metadata": "read"})
@@ -1062,6 +1285,7 @@ async fn judged_mints_the_review_token_within_the_keeper_grant() {
         format!(r#"{{"sha": "{MERGE_COMMIT}", "merged": true, "message": "m"}}"#),
     );
     server.reply(200, pull(true));
+    script_deleted(&server);
     let outcome = run(&home, &server, &judged_request(&home, &repository)).await;
     assert_eq!(
         outcome.code,
@@ -1075,7 +1299,8 @@ async fn judged_mints_the_review_token_within_the_keeper_grant() {
         format!(
             "approved: {REVIEW_URL}\napproved_at: {REVIEWED_AT}\napproved_by: {}\n\
              steer: {STEER_URL}\nmerged #{PR} at {SHA}\nmerge_commit_sha: {MERGE_COMMIT}\n\
-             merged_by: {}\nmerged_at: 2026-12-02T10:00:00Z\ncloses: #{PR}\n",
+             merged_by: {}\nmerged_at: 2026-12-02T10:00:00Z\ncloses: #{PR}\n\
+             head_branch: deleted\n",
             keeper_login(),
             keeper_login()
         )
@@ -1127,6 +1352,7 @@ async fn judged_mints_the_review_token_within_the_keeper_grant() {
             // The steer comment, a decision write, with the decision-write set.
             &serde_json::json!({"issues": "write", "pull_requests": "write", "metadata": "read"}),
             &serde_json::json!({"contents": "write", "pull_requests": "write", "metadata": "read"}),
+            &repo_read_set(),
         ]
     );
     let mut expected = judged_check_requests();

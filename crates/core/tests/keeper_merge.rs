@@ -12,12 +12,13 @@ use std::time::Duration;
 
 use mintswarm_config::{AWAITING_MERGE, ActionTrust, People, Trust, TrustMatch};
 use mintswarm_core::keeper::checks::{Facts, LinkedIssue, Reason};
-use mintswarm_core::keeper::land::MergeTokens;
+use mintswarm_core::keeper::land::{HeadBranch, MergeTokens};
 use mintswarm_core::keeper::merge::{MergeError, Outcome, Posted, Report, Request, merge};
 use mintswarm_core::testing::tracker::{FakeMerge, FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_domain::approval::{ApprovalGroup, Eligibility, GroupKey};
 use mintswarm_domain::codeowners::Owner;
 use mintswarm_domain::field::{FieldRef, FieldSource};
+use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     ChangedFile, CheckRun, CheckState, CheckSuite, CombinedStatus, Comment, Issue, Login, Merged,
@@ -826,7 +827,92 @@ async fn a_merge_that_may_have_landed_and_did_is_read_back() {
         Outcome::Merged {
             head: head(),
             merge_commit: Some(commit),
+            head_branch: HeadBranch::Deleted,
         }
     );
     assert_eq!(releases(&fake), 1);
+}
+
+/// The head branch of [`passing`].
+fn head_ref() -> BranchName {
+    passing().pull.branch
+}
+
+#[tokio::test]
+async fn the_line_says_what_became_of_the_head_branch() {
+    // Unseeded, the head reads as gone, and the base branch reads: deleted.
+    let world = passing();
+    let fake = fake_of(&world);
+    let report = run_merge(&fake, &CountingTokens::default(), &world)
+        .await
+        .unwrap();
+    assert!(matches!(
+        report.outcome,
+        Outcome::Merged {
+            head_branch: HeadBranch::Deleted,
+            ..
+        }
+    ));
+    assert_eq!(report.line["head_branch"], "deleted");
+
+    // Still there after the wait: kept.
+    let world = passing();
+    let fake = fake_of(&world);
+    fake.set_branch_head(&head_ref(), head());
+    let report = run_merge(&fake, &CountingTokens::default(), &world)
+        .await
+        .unwrap();
+    assert_eq!(report.line["head_branch"], "kept");
+
+    // A read that fails in transport: unknown, and the merge stands.
+    let world = passing();
+    let fake = fake_of(&world);
+    fake.script_branch_reads(
+        &head_ref(),
+        vec![Err(RepoReadError::Transport(
+            "the request failed".to_owned(),
+        ))],
+    );
+    let report = run_merge(&fake, &CountingTokens::default(), &world)
+        .await
+        .unwrap();
+    assert!(matches!(report.outcome, Outcome::Merged { .. }));
+    assert_eq!(report.line["head_branch"], "unknown");
+
+    // Nothing merged: null, and no branch read.
+    let mut world = passing();
+    world.threads = vec![thread("T1", false)];
+    let fake = fake_of(&world);
+    let report = run_merge(&fake, &CountingTokens::default(), &world)
+        .await
+        .unwrap();
+    assert!(matches!(report.outcome, Outcome::NotReady { .. }));
+    assert!(report.line["head_branch"].is_null());
+    assert_eq!(fake.branch_reads(&head_ref()), 0);
+}
+
+#[tokio::test]
+async fn the_completion_pass_reads_the_head_branch_once() {
+    let world = passing();
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    fake.set_branch_head(&head_ref(), head());
+    run_merge(&fake, &tokens, &world).await.unwrap();
+    let before = fake.branch_reads(&head_ref());
+    let merged = World {
+        pull: fake.pull(&PrNumber(PR)).unwrap(),
+        ..reread(&world, &fake)
+    };
+    let report = run_merge(&fake, &tokens, &merged).await.unwrap();
+    assert_eq!(fake.branch_reads(&head_ref()) - before, 1);
+    assert_eq!(
+        report.outcome,
+        Outcome::Merged {
+            head: head(),
+            merge_commit: merged.pull.merge_commit.clone(),
+            head_branch: HeadBranch::Kept(head()),
+        }
+    );
+    assert_eq!(report.line["head_branch"], "kept");
+    assert_eq!(merges(&fake).len(), 1);
 }
