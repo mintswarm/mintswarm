@@ -44,5 +44,8 @@
       },
       "autoUpdate": true
     }
+  },
+  "enabledPlugins": {
+    "mintswarm-session@mintswarm": true
   }
 }
