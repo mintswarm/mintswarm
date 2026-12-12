@@ -10,8 +10,10 @@
 //! 2. It reads the changed files and checks them ([`policy::check_files`]): at least one, and
 //!    none protected, on either side of a rename.
 //! 3. It runs [`land::check`], the land operation's pull, head, check, status and thread guards
-//!    with the answered threads counted as resolved, writing nothing and skipping only the
-//!    approval steer guard, since the steer is what it posts.
+//!    with the answered threads counted as resolved, writing nothing, and with the judged steer
+//!    guard in place of the approval steer guard: no steer but the keeper's approval steer of
+//!    the head may be on the PR, since that steer is what it posts and any other is for the
+//!    maintainer.
 //!
 //! Any refusal ends it with [`Outcome::Refused`], every refusal listed and nothing written; a
 //! dry run that passes ends with [`Outcome::Passed`] and nothing written. Otherwise it writes, in

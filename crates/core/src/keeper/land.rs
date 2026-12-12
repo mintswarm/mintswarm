@@ -30,9 +30,11 @@
 //!    answered by reading the pull request back. A merge counts only when the pull request then
 //!    reads merged.
 //!
-//! [`check`] runs steps 1 to 5 as a dry run does, writing nothing, without the approval steer
-//! guard: the keeper's judged approval ([`judged`](super::judged)) runs it before its first write,
-//! since the steer it checks is the one the judged approval then posts.
+//! [`check`] runs steps 1 to 5 as a dry run does, writing nothing, with the judged steer guard in
+//! place of the approval steer guard: no steer but the keeper's approval steer of the head may be
+//! on the PR. The keeper's judged approval ([`judged`](super::judged)) runs it before its first
+//! write, since the approval steer is the one it then posts, and any other steer, a person's
+//! comment or review whenever it was made, takes the PR to the maintainer.
 //!
 //! [`keeper_tracker`] builds the GitHub tracker the operation runs on as the keeper, checking the
 //! keeper's App config before anything is minted.
@@ -263,13 +265,14 @@ fn check_head(request: &Request<'_>, pull: &PullDetail, reasons: &mut Reasons) {
     }
 }
 
-/// Whether the approval steer guard runs.
+/// Which steer guard runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Steer {
-    /// It runs, as every landing needs.
+    /// The approval steer guard, as every landing needs.
     Check,
-    /// It is skipped, for [`check`] alone.
-    Skip,
+    /// For [`check`] alone, before the keeper approves in the maintainer's place: no steer but
+    /// the keeper's approval steer of the head may be on the PR.
+    Judged,
 }
 
 /// Guard 5 onwards: the checks, statuses and threads at the approved head, and the approval
@@ -312,6 +315,8 @@ async fn check_rest<T: LandTracker>(
         steers::check_no_steer(&facts, request.keeper, reasons);
     } else if steer == Steer::Check {
         steers::check_approval(&facts, request.sha, request.keeper, reasons);
+    } else {
+        steers::check_judged(&facts, request.sha, request.keeper, reasons);
     }
     Ok(())
 }
@@ -379,8 +384,10 @@ where
     Ok(report)
 }
 
-/// Steps 1 to 5 of [`land`] as a dry run makes them, writing nothing, without the approval steer
-/// guard: [`Outcome::Passed`] when every other guard holds, else [`Outcome::Refused`]. The
+/// Steps 1 to 5 of [`land`] as a dry run makes them, writing nothing, with the judged steer guard
+/// in place of the approval steer guard: no steer but the keeper's approval steer of the head may
+/// be on the PR, a person's comment or review included, whenever it was made.
+/// [`Outcome::Passed`] when every guard holds, else [`Outcome::Refused`]. The
 /// answered threads it counts as resolved are in [`Report::resolved`].
 ///
 /// # Errors
@@ -394,7 +401,7 @@ pub async fn check<T: LandTracker>(
         dry_run: true,
         ..request.clone()
     };
-    Ok(guard(tracker, &request, Steer::Skip).await?.0)
+    Ok(guard(tracker, &request, Steer::Judged).await?.0)
 }
 
 /// Steps 1 to 5 of [`land`], with the approval steer guard as `steer` says: the report, and the

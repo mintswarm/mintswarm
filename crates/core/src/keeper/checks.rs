@@ -190,6 +190,9 @@ pub enum Reason {
     SourceNotBefore,
     /// A steer is on a glossary PR, which takes it out of the glossary workflow.
     SteerOnGlossaryPr,
+    /// A steer other than the keeper's approval steer of the head is on a PR the keeper would
+    /// approve in the maintainer's place.
+    SteerOnJudgedPr,
     /// A judged landing's record does not read as a landing decision record, or names another
     /// tool or version.
     RecordTool,
