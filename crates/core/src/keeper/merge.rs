@@ -1,0 +1,515 @@
+//! The keeper's merge of a factory pull request, design #548 §8: it turns
+//! [`evaluate`]'s verdict on the caller's [`Facts`] into the keeper's
+//! writes, the Approve hints, the merge refusal, the merge-ready record, the squash merge and
+//! the release of the pull request's assignees, each made once.
+//!
+//! [`merge`] evaluates the facts itself, so nothing is minted unless `merge_ready` holds, and
+//! works in this order:
+//!
+//! 1. Every Approve command comment gets the hint reply ([`pr_hint`]), pointing at the review,
+//!    unless a keeper comment already answers it, on every path, a merged pull request's
+//!    included. A merge never follows from a comment: only the reviews decide.
+//! 2. A pull request that is merged already is the completion pass: when a keeper merge-ready
+//!    record names its head, its assignees are released and it is [`Outcome::Merged`];
+//!    otherwise it is [`Outcome::NotReady`]. Nothing else is posted.
+//! 3. A pull request that is not `merge_ready` gets the merge refusal ([`merge_refused`]) only
+//!    when an approval is in play, an open pull request with an `APPROVED` review, and is
+//!    [`Outcome::NotReady`]. Nothing is minted.
+//! 4. A `merge_ready` pull request is read again, waiting as the land operation does while GitHub
+//!    has not worked out whether it is mergeable. A head other than the evaluated one is
+//!    [`Outcome::HeadMoved`], refused with [`Reason::HeadNotApproved`]. Otherwise the reviews,
+//!    the review threads, the requested reviewers, the check runs, the check suites and the
+//!    statuses are read again at the head, and [`evaluate`] runs again on those fresh facts; its
+//!    reasons, and [`Reason::ChangedDuringChecks`] when a field of the pull request the land
+//!    operation compares changed, are refused as [`Outcome::Refused`]. The keeper bypasses the
+//!    ruleset, so GitHub does not check its merge again: no record, token or merge follows a
+//!    fresh refusal.
+//! 5. The merge-ready record ([`merge_ready`]) names the head, the approving reviews and the
+//!    checks guard 5 judges; it is not posted again when a keeper record already names the head.
+//! 6. One merge token, the squash merge pinned to the head and titled `TITLE (#PR)`, and the
+//!    token dropped, through the land operation's squash. A head that moved is
+//!    [`Outcome::HeadMoved`] and a merge GitHub refuses is [`Outcome::Refused`]
+//!    ([`Reason::NotMergeable`]), both with the merge refusal. A failure that may have landed is
+//!    answered by the read-back, never by a second merge.
+//! 7. The read-back: merged at the recorded head is [`Outcome::Merged`], and the pull request's
+//!    assignees are released; merged at another head is [`Outcome::MergedAtOtherHead`], and they
+//!    are not.
+//!
+//! A merge refusal is posted once per head and reason set: it is skipped only when the keeper's
+//! latest merge refusal at that head, the last of [`Facts::comments`] in host order, already has
+//! that body, compared with CRLF read as LF and trailing whitespace trimmed. Each reason is
+//! listed as its [`Reason::summary`].
+//!
+//! The job table (`mintswarm_proto::job::table`, from the `ReviewPr` wait) takes the outcome so:
+//!
+//! - [`Outcome::Merged`]: `PrApproved` on `MergeReady`, then `Merged` on `MergedHeadMatches`;
+//! - [`Outcome::MergedAtOtherHead`]: `PrApproved`, then `Merged` on `MergedHeadDiffers`,
+//!   escalated as `MergedHeadMismatch`;
+//! - [`Outcome::HeadMoved`] after the record: `PrApproved`, then `HeadMoved`, back to `ReviewPr`;
+//! - [`Outcome::Refused`] after the record: `PrApproved`, then `MergeRefused`, escalated;
+//! - a refusal before the record, and [`Outcome::NotReady`]: no event; the job stays in
+//!   `ReviewPr`, and the next evaluation decides.
+//!
+//! Each run also gives one JSON line ([`Report::line`]).
+
+use std::time::Duration;
+
+use mintswarm_domain::ids::{IssueNumber, RevId};
+use mintswarm_domain::tracker::{
+    Assignments, CheckState, Comment, Comments, Login, Merges, Reviews, skips_keeper_check,
+};
+use mintswarm_rules::render::decision::{
+    Marker, answer_of, merge_ready, merge_ready_head, merge_refused, pr_hint, read,
+};
+use serde_json::{Value, json};
+
+use super::checks::{self, Facts, Reason, evaluate};
+use super::land::{LandError, MergeTokens, Squashed, settled, snapshot, squash};
+
+/// What [`merge`] is asked to do.
+#[derive(Clone, Copy, Debug)]
+pub struct Request<'a> {
+    /// The facts the caller read, the keeper's own earlier comments among
+    /// [`Facts::comments`]. `same_shape` is empty until the approval-shape fact is computed.
+    pub facts: Facts<'a>,
+    /// The keeper's bot login: the comments it wrote are its own.
+    pub keeper: &'a Login,
+    /// The wait between reads of a pull request whose mergeability is not known yet.
+    pub retry_delay: Duration,
+}
+
+/// The capabilities [`merge`] reads and writes through.
+pub trait MergeTracker: Reviews + Comments + Assignments + Merges {}
+
+impl<T> MergeTracker for T where T: Reviews + Comments + Assignments + Merges {}
+
+/// How a merge ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The pull request is merged at the recorded head, and its assignees were released.
+    Merged {
+        /// The head.
+        head: RevId,
+        /// The merge commit, as it reads back.
+        merge_commit: Option<RevId>,
+    },
+    /// The pull request reads merged, but at another head than the recorded one; its assignees
+    /// were not released.
+    MergedAtOtherHead {
+        /// The recorded head.
+        head: RevId,
+        /// The head it was merged at.
+        merged: RevId,
+    },
+    /// The head moved away from the evaluated one; nothing was merged.
+    HeadMoved {
+        /// The evaluated head.
+        head: RevId,
+        /// Whether the merge-ready record was posted: the move was found by the merge call.
+        recorded: bool,
+    },
+    /// A guard refused at the re-read, or GitHub refused the merge; nothing was merged.
+    Refused {
+        /// The evaluated head.
+        head: RevId,
+        /// Every reason, in guard order.
+        reasons: Vec<Reason>,
+        /// Whether the merge-ready record was posted: the merge call refused.
+        recorded: bool,
+    },
+    /// The pull request is not ready to merge on the caller's facts, or merged without a
+    /// keeper record at its head; nothing was minted.
+    NotReady {
+        /// Every reason, in guard order; empty for a merged pull request.
+        reasons: Vec<Reason>,
+        /// Whether a merge refusal was posted.
+        refused: bool,
+    },
+}
+
+impl Outcome {
+    /// The outcome's name in the JSON line.
+    fn name(&self) -> &'static str {
+        match self {
+            Outcome::Merged { .. } => "merged",
+            Outcome::MergedAtOtherHead { .. } => "merged_at_other_head",
+            Outcome::HeadMoved { .. } => "head_moved",
+            Outcome::Refused { .. } => "refused",
+            Outcome::NotReady { .. } => "not_ready",
+        }
+    }
+
+    /// Whether the merge-ready record was posted before the outcome.
+    fn recorded(&self) -> bool {
+        match self {
+            Outcome::Merged { .. } | Outcome::MergedAtOtherHead { .. } => true,
+            Outcome::HeadMoved { recorded, .. } | Outcome::Refused { recorded, .. } => *recorded,
+            Outcome::NotReady { .. } => false,
+        }
+    }
+
+    /// The reasons the outcome carries.
+    fn reasons(&self) -> &[Reason] {
+        match self {
+            Outcome::HeadMoved { .. } => &[Reason::HeadNotApproved],
+            Outcome::Refused { reasons, .. } | Outcome::NotReady { reasons, .. } => reasons,
+            Outcome::Merged { .. } | Outcome::MergedAtOtherHead { .. } => &[],
+        }
+    }
+}
+
+/// A comment [`merge`] posted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Posted {
+    /// The hint reply to the Approve comment of this id.
+    Hint(u64),
+    /// A merge refusal.
+    Refusal,
+    /// The merge-ready record.
+    Record,
+}
+
+impl Posted {
+    /// The comment's name in the JSON line.
+    fn name(self) -> &'static str {
+        match self {
+            Posted::Hint(_) => "hint",
+            Posted::Refusal => "merge_refused",
+            Posted::Record => "merge_ready",
+        }
+    }
+}
+
+/// What [`merge`] did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Report {
+    /// How it ended.
+    pub outcome: Outcome,
+    /// The comments it posted, in order.
+    pub posted: Vec<Posted>,
+    /// `evaluator` (`keeper-merge`), `pr`, `head`, `merge_ready` (on the caller's facts),
+    /// `reasons` (the outcome's), `outcome`, `recorded`, `posted` (each comment's kind) and
+    /// `hints` (the Approve comments answered).
+    pub line: Value,
+}
+
+/// Why [`merge`] could not finish.
+#[derive(Debug, thiserror::Error)]
+pub enum MergeError<E: std::error::Error + 'static> {
+    /// A tracker read or write failed, or the merge token could not be had.
+    #[error(transparent)]
+    Tracker(E),
+    /// The merge failed in a way that is no refusal and did not land; nothing was merged.
+    #[error("the merge failed; nothing was merged: {0}")]
+    Merge(#[source] E),
+    /// The merge answered, or may have landed, but the pull request does not read merged.
+    #[error("the merge call answered, but #{pr} is not merged")]
+    NotMerged {
+        /// The pull request.
+        pr: u64,
+    },
+    /// The head is not 40 or 64 lowercase hexadecimal characters, so no merge-ready record can
+    /// name it; nothing was posted or merged.
+    #[error("the head {} cannot be recorded", head.0)]
+    UnrecordableHead {
+        /// The head.
+        head: RevId,
+    },
+}
+
+impl<E: std::error::Error + 'static> From<LandError<E>> for MergeError<E> {
+    fn from(error: LandError<E>) -> Self {
+        match error {
+            LandError::Tracker(error) => MergeError::Tracker(error),
+            LandError::Merge(error) => MergeError::Merge(error),
+            LandError::NotMerged { pr } => MergeError::NotMerged { pr },
+        }
+    }
+}
+
+/// `body` as two bodies are compared: CRLF read as LF, and trailing whitespace trimmed.
+fn normalised(body: &str) -> String {
+    body.replace("\r\n", "\n").trim_end().to_owned()
+}
+
+/// The writes of one run: the tracker, the pull request's issue number and what was posted.
+struct Writer<'t, T> {
+    tracker: &'t T,
+    issue: IssueNumber,
+    posted: Vec<Posted>,
+}
+
+impl<T: MergeTracker> Writer<'_, T> {
+    /// Posts `body` as `kind`.
+    async fn post(&mut self, body: String, kind: Posted) -> Result<(), MergeError<T::Error>> {
+        self.tracker
+            .post_comment(self.issue.clone(), body)
+            .await
+            .map_err(MergeError::Tracker)?;
+        self.posted.push(kind);
+        Ok(())
+    }
+
+    /// Posts the merge refusal at `head` for `reasons`, unless `own`'s latest refusal at that
+    /// head already has its body; whether it was posted.
+    async fn refuse(
+        &mut self,
+        own: &[&Comment],
+        head: &RevId,
+        reasons: &[Reason],
+    ) -> Result<bool, MergeError<T::Error>> {
+        let texts: Vec<&str> = reasons.iter().map(|reason| reason.summary()).collect();
+        let Some(body) = merge_refused(head, &texts) else {
+            return Ok(false);
+        };
+        let latest = own
+            .iter()
+            .rev()
+            .find(|comment| read(&comment.body) == Some(Marker::MergeRefused(head.clone())));
+        if latest.is_some_and(|comment| normalised(&comment.body) == normalised(&body)) {
+            return Ok(false);
+        }
+        self.post(body, Posted::Refusal).await?;
+        Ok(true)
+    }
+}
+
+/// Merges the pull request of `request.facts` as the module doc describes, with a token from
+/// `tokens` minted for the one merge call.
+///
+/// # Errors
+///
+/// [`MergeError::Tracker`] when a read, a comment, the release or the merge token fails,
+/// [`MergeError::Merge`] when the merge fails and cannot have landed, [`MergeError::NotMerged`]
+/// when the pull request does not read merged after a merge that answered or may have landed,
+/// and [`MergeError::UnrecordableHead`] for a head no record can name. A refusal is no error.
+pub async fn merge<T, M>(
+    tracker: &T,
+    tokens: &M,
+    request: &Request<'_>,
+) -> Result<Report, MergeError<T::Error>>
+where
+    T: MergeTracker,
+    M: MergeTokens<T>,
+{
+    let facts = &request.facts;
+    let pull = facts.pull;
+    let own: Vec<&Comment> = facts
+        .comments
+        .iter()
+        .filter(|comment| comment.author.0.eq_ignore_ascii_case(&request.keeper.0))
+        .collect();
+    let first = evaluate(facts);
+    let mut writer = Writer {
+        tracker,
+        issue: IssueNumber(pull.number.0),
+        posted: Vec::new(),
+    };
+    let mut hints = Vec::new();
+    for hint in &first.hints {
+        if own
+            .iter()
+            .any(|comment| answer_of(&comment.body) == Some(hint.comment))
+        {
+            continue;
+        }
+        writer
+            .post(
+                pr_hint(hint.comment, &hint.review_url),
+                Posted::Hint(hint.comment),
+            )
+            .await?;
+        hints.push(hint.comment);
+    }
+    let outcome = decide(tracker, tokens, request, &own, &first, &mut writer).await?;
+    let line = json!({
+        "evaluator": "keeper-merge",
+        "pr": pull.number.0,
+        "head": first.head.0,
+        "merge_ready": first.merge_ready,
+        "reasons": outcome.reasons().iter().map(|reason| format!("{reason:?}")).collect::<Vec<_>>(),
+        "outcome": outcome.name(),
+        "recorded": outcome.recorded(),
+        "posted": writer.posted.iter().map(|posted| posted.name()).collect::<Vec<_>>(),
+        "hints": hints,
+    });
+    Ok(Report {
+        outcome,
+        posted: writer.posted,
+        line,
+    })
+}
+
+/// Steps 2 to 7 of [`merge`], after the hints.
+async fn decide<T, M>(
+    tracker: &T,
+    tokens: &M,
+    request: &Request<'_>,
+    own: &[&Comment],
+    first: &checks::Outcome,
+    writer: &mut Writer<'_, T>,
+) -> Result<Outcome, MergeError<T::Error>>
+where
+    T: MergeTracker,
+    M: MergeTokens<T>,
+{
+    let facts = &request.facts;
+    let pull = facts.pull;
+    let head = &first.head;
+    if pull.merged {
+        if own
+            .iter()
+            .any(|comment| merge_ready_head(&comment.body).as_ref() == Some(head))
+        {
+            tracker
+                .release(writer.issue.clone())
+                .await
+                .map_err(MergeError::Tracker)?;
+            return Ok(Outcome::Merged {
+                head: head.clone(),
+                merge_commit: pull.merge_commit.clone(),
+            });
+        }
+        return Ok(Outcome::NotReady {
+            reasons: Vec::new(),
+            refused: false,
+        });
+    }
+    if !first.merge_ready {
+        let in_play = pull.state == "open"
+            && facts
+                .reviews
+                .iter()
+                .any(|review| review.state == "APPROVED");
+        let refused = in_play && writer.refuse(own, head, &first.reasons).await?;
+        return Ok(Outcome::NotReady {
+            reasons: first.reasons.clone(),
+            refused,
+        });
+    }
+    if merge_ready(head, &[], &[]).is_none() {
+        return Err(MergeError::UnrecordableHead { head: head.clone() });
+    }
+
+    // The re-read: the PR, then every fact evaluate judges, at the evaluated head.
+    let tracker_error = MergeError::Tracker;
+    let fresh = settled(tracker, &pull.number, request.retry_delay)
+        .await
+        .map_err(tracker_error)?;
+    if &fresh.head != head {
+        writer.refuse(own, head, &[Reason::HeadNotApproved]).await?;
+        return Ok(Outcome::HeadMoved {
+            head: head.clone(),
+            recorded: false,
+        });
+    }
+    let pr = &pull.number;
+    let reviews = tracker
+        .read_reviews(pr.clone())
+        .await
+        .map_err(tracker_error)?;
+    let threads = tracker
+        .read_review_threads(pr.clone())
+        .await
+        .map_err(tracker_error)?;
+    let requested = tracker
+        .read_requested_reviewers(pr.clone())
+        .await
+        .map_err(tracker_error)?;
+    let runs = tracker
+        .read_check_runs(head.clone())
+        .await
+        .map_err(tracker_error)?;
+    let suites = tracker
+        .read_check_suites(head.clone())
+        .await
+        .map_err(tracker_error)?;
+    let statuses = tracker
+        .read_statuses(head.clone())
+        .await
+        .map_err(tracker_error)?;
+    let again = evaluate(&Facts {
+        pull: &fresh,
+        reviews: &reviews,
+        threads: &threads,
+        requested: &requested,
+        checks_at: head,
+        runs: &runs,
+        suites: &suites,
+        statuses: &statuses,
+        ..*facts
+    });
+    let mut reasons = again.reasons.clone();
+    if snapshot(pull) != snapshot(&fresh) && !reasons.contains(&Reason::ChangedDuringChecks) {
+        reasons.push(Reason::ChangedDuringChecks);
+    }
+    if !reasons.is_empty() {
+        writer.refuse(own, head, &reasons).await?;
+        return Ok(Outcome::Refused {
+            head: head.clone(),
+            reasons,
+            recorded: false,
+        });
+    }
+
+    // The record, once per head.
+    if !own
+        .iter()
+        .any(|comment| merge_ready_head(&comment.body).as_ref() == Some(head))
+    {
+        let judged: Vec<CheckState> = runs
+            .iter()
+            .filter(|run| {
+                !skips_keeper_check(
+                    run.app.as_deref(),
+                    &run.name,
+                    &facts.merge.apps,
+                    &facts.merge.required_checks,
+                )
+            })
+            .map(|run| CheckState {
+                name: run.name.clone(),
+                conclusion: run.conclusion.clone(),
+                source: "check-run".to_owned(),
+                app: run.app.clone(),
+            })
+            .collect();
+        let record = merge_ready(head, &again.approvals, &judged)
+            .ok_or_else(|| MergeError::UnrecordableHead { head: head.clone() })?;
+        writer.post(record, Posted::Record).await?;
+    }
+
+    // The merge with its own token, and the read-back.
+    match squash(tracker, tokens, pr, head, &fresh.title).await? {
+        Squashed::HeadMoved => {
+            writer.refuse(own, head, &[Reason::HeadNotApproved]).await?;
+            Ok(Outcome::HeadMoved {
+                head: head.clone(),
+                recorded: true,
+            })
+        }
+        Squashed::NotMergeable => {
+            let reasons = vec![Reason::NotMergeable];
+            writer.refuse(own, head, &reasons).await?;
+            Ok(Outcome::Refused {
+                head: head.clone(),
+                reasons,
+                recorded: true,
+            })
+        }
+        Squashed::Merged(merged) if &merged.head == head => {
+            tracker
+                .release(writer.issue.clone())
+                .await
+                .map_err(MergeError::Tracker)?;
+            Ok(Outcome::Merged {
+                head: head.clone(),
+                merge_commit: merged.merge_commit,
+            })
+        }
+        Squashed::Merged(merged) => Ok(Outcome::MergedAtOtherHead {
+            head: head.clone(),
+            merged: merged.head,
+        }),
+    }
+}

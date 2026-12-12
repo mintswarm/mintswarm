@@ -13,10 +13,17 @@
 //! approval steer holds, it resolves the answered threads, posts the keeper's approving review
 //! through [`ReviewApprovals`](mintswarm_domain::tracker::ReviewApprovals) and the approval
 //! steer, then lands through [`land`]. [`review`] stays unable to approve.
+//!
+//! [`merge`] is the keeper's merge on the plane's reviews: it answers Approve comments with the
+//! hint, and when [`checks::evaluate`] finds the pull request merge-ready, on the caller's facts
+//! and again on a fresh read of each, posts the merge-ready record and squash-merges at the head
+//! with a merge token minted for the one call; a refusal is answered once per head and reason
+//! set.
 
 pub mod checks;
 pub mod judged;
 pub mod land;
+pub mod merge;
 pub mod pr;
 pub mod review;
 pub mod threads;
