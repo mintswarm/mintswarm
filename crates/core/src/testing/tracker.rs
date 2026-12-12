@@ -4,7 +4,7 @@
 //! [`FakeTracker`] implements the capability traits the GitHub tracker does ([`Issues`], [`Links`],
 //! [`Fields`], [`Statuses`], [`Comments`], [`Assignments`], [`Reactions`], [`CommentEdits`],
 //! [`ArtifactReads`], [`Collaborators`], [`Reviews`], [`CodeOwners`], [`CommentReads`],
-//! [`ThreadWrites`] and [`Merges`]), and refuses
+//! [`ThreadWrites`], [`ReviewApprovals`] and [`Merges`]), and refuses
 //! what it does: an option the role's map does not list, a status the repository does not have, a
 //! comment without a key line (whatever its mark; the note marker is not needed), a CODEOWNERS read
 //! at a revision that is not a full commit id, and `fetch_ready` and `set_issue_type`, which it
@@ -27,7 +27,8 @@
 //! [`FakeTracker::script_reads`]: each scripted read answers what is seeded, then applies the
 //! next queued change, as a host changing between the plane's reads would. A thread's reply and
 //! resolution is recorded, and resolves the seeded thread, unless the test made it refuse that
-//! thread with [`FakeTracker::refuse_thread`]. A test may make one login's
+//! thread with [`FakeTracker::refuse_thread`]. An approving review is recorded and added to the
+//! pull request's reviews, by the bot at the fake's current time. A test may make one login's
 //! permission read fail with [`FakeTracker::fail_permission`].
 //!
 //! It also implements the sweep's [`Listing`]: each listing is recorded, and answered with the
@@ -65,7 +66,7 @@ use mintswarm_domain::tracker::{
     Reviews, Statuses, SubItem, TrackerBase, is_bot,
 };
 use mintswarm_domain::tracker::{ArtifactReads, AssignmentReason, Assignments};
-use mintswarm_domain::tracker::{CommentReads, ThreadWrites};
+use mintswarm_domain::tracker::{CommentReads, ReviewApprovals, ThreadWrites};
 use mintswarm_domain::vcs::RepoPath;
 use mintswarm_github::{
     AssignedEvent, IssueList, IssueQuery, IssueState, Token, is_commit_id, releasable,
@@ -117,6 +118,12 @@ pub enum FakeWrite {
     },
     /// [`ThreadWrites::reply_and_resolve`].
     ResolveThread { thread: String, body: String },
+    /// [`ReviewApprovals::approve`].
+    ApproveReview {
+        pr: PrNumber,
+        sha: RevId,
+        body: String,
+    },
     /// The issue [`Issues::create_sub_item`] filed, with what it was filed with.
     CreateIssue {
         parent: IssueNumber,
@@ -1779,6 +1786,37 @@ impl ThreadWrites for FakeTracker {
             body,
         });
         Ok(())
+    }
+}
+
+impl ReviewApprovals for FakeTracker {
+    /// Adds an `APPROVED` review by the bot at `sha` to the seeded pull request `pr`'s reviews,
+    /// at the fake's current time, and records the write; a pull request that was not seeded is
+    /// [`FakeTrackerError::NoSuchPull`].
+    async fn approve(&self, pr: PrNumber, sha: RevId, body: String) -> Result<Review, Self::Error> {
+        let mut state = self.state();
+        state.pull(&pr)?;
+        let count = state.reviews.get(&pr).map_or(0, Vec::len);
+        let id = 900_000_u64.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+        let review = Review {
+            id,
+            author: self.bot.clone(),
+            state: "APPROVED".to_owned(),
+            submitted_at: Some(state.now.clone()),
+            commit: Some(sha.clone()),
+            url: format!("fake://pulls/{}#review-{id}", pr.0),
+            author_is_bot: is_bot(&self.bot.0, None),
+            body: body.clone(),
+        };
+        state
+            .reviews
+            .entry(pr.clone())
+            .or_default()
+            .push(review.clone());
+        state
+            .writes
+            .push(FakeWrite::ApproveReview { pr, sha, body });
+        Ok(review)
     }
 }
 

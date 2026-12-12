@@ -47,7 +47,7 @@ use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
     AppConfig, BEE_CONFIG_VAR, ClientError, Clock, CommentClient, ConfigError, ContentLimiter,
     FieldClient, GitHubReads, IssueWrites, KeyStoreEnv, KeyStoreError, Kinds, MergeClient,
-    PullWrites, StatusClient, Token, TokenClient, valid_slug,
+    PullWrites, ReviewWrites, StatusClient, Token, TokenClient, valid_slug,
 };
 
 use super::checks::glossary::{self, GLOSSARY_BRANCH_PREFIX, SourceKind};
@@ -602,7 +602,8 @@ pub fn keeper_tracker(
         .with_retry(source.retry),
         writes: IssueWrites::new(api, owner, repo, Arc::clone(&limiter))?.with_retry(source.retry),
         merges: MergeClient::new(api, owner, repo)?.with_retry(source.retry),
-        pulls: PullWrites::new(api, owner, repo, limiter)?.with_retry(source.retry),
+        pulls: PullWrites::new(api, owner, repo, Arc::clone(&limiter))?.with_retry(source.retry),
+        reviews: ReviewWrites::new(api, owner, repo, limiter)?.with_retry(source.retry),
     };
     Ok(KeeperTracker {
         tracker: GitHubTracker::new(api, owner, repo, tokens, clients),
