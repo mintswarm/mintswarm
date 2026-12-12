@@ -1,0 +1,752 @@
+//! The keeper's merge against the fake tracker: one passing world, seeded both into the caller's
+//! facts and into the fake, changed one thing per case. The fake's writes and a counting token
+//! source show what was posted, minted and merged. Facts that change after the caller's reads
+//! show the re-read before any record or mint. Cases check write sequences and reason classes,
+//! never wording.
+// Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
+#![cfg(test)]
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use mintswarm_config::{AWAITING_MERGE, ActionTrust, People, Trust, TrustMatch};
+use mintswarm_core::keeper::checks::{Facts, LinkedIssue, Reason};
+use mintswarm_core::keeper::land::MergeTokens;
+use mintswarm_core::keeper::merge::{MergeError, Outcome, Posted, Report, Request, merge};
+use mintswarm_core::testing::tracker::{FakeMerge, FakeTracker, FakeTrackerError, FakeWrite};
+use mintswarm_domain::approval::{ApprovalGroup, Eligibility, GroupKey};
+use mintswarm_domain::codeowners::Owner;
+use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
+use mintswarm_domain::tracker::{
+    CheckRun, CheckState, CheckSuite, CombinedStatus, Comment, Issue, Login, Merged, PullDetail,
+    RepoRole, RequestedReviewers, Review, ReviewThread,
+};
+use mintswarm_domain::vcs::BranchName;
+use mintswarm_github::{AssignedEvent, Token};
+use mintswarm_rules::render::decision::{Marker, answer_of, merge_ready_head, read};
+
+const REPO: &str = "mintswarm/mintswarm";
+const OWNER: &str = "zmij";
+const KEEPER: &str = "mintswarm-dev-keeper[bot]";
+const KEEPER_APP: &str = "mintswarm-dev-keeper";
+const PR: u64 = 700;
+const ISSUE: u64 = 569;
+const TITLE: &str = "feat(core): keeper merge";
+const APPROVED_AT: &str = "2026-12-01T10:00:00Z";
+const LATER: &str = "2026-12-01T11:00:00Z";
+
+fn sha(c: char) -> RevId {
+    RevId(std::iter::repeat_n(c, 40).collect())
+}
+
+fn head() -> RevId {
+    sha('a')
+}
+
+fn pr_url() -> String {
+    format!("https://github.com/{REPO}/pull/{PR}")
+}
+
+fn login(name: &str) -> Login {
+    Login(name.to_owned())
+}
+
+/// Everything the merge reads, owned.
+#[derive(Clone, Debug)]
+struct World {
+    repo: String,
+    base: BranchName,
+    pull: PullDetail,
+    issue: Issue,
+    state: String,
+    ingest: Trust,
+    approve_pr: ActionTrust,
+    merge: ActionTrust,
+    reviews: Vec<Review>,
+    comments: Vec<Comment>,
+    threads: Vec<ReviewThread>,
+    requested: RequestedReviewers,
+    runs: Vec<CheckRun>,
+    suites: Vec<CheckSuite>,
+    statuses: CombinedStatus,
+    groups: Vec<ApprovalGroup>,
+    roles: BTreeMap<Login, RepoRole>,
+    same_shape: Vec<RevId>,
+}
+
+fn review(id: u64, author: &str, state: &str, at: &str, commit: RevId) -> Review {
+    Review {
+        id,
+        author: login(author),
+        state: state.to_owned(),
+        submitted_at: Some(at.to_owned()),
+        commit: Some(commit),
+        url: format!("{}#pullrequestreview-{id}", pr_url()),
+        author_is_bot: author.ends_with("[bot]"),
+        body: String::new(),
+    }
+}
+
+fn person_comment(id: u64, body: &str) -> Comment {
+    Comment {
+        id,
+        author: login(OWNER),
+        author_is_bot: false,
+        body: body.to_owned(),
+        created_at: LATER.to_owned(),
+        updated_at: LATER.to_owned(),
+        url: format!("{}#issuecomment-{id}", pr_url()),
+    }
+}
+
+fn run(id: u64, name: &str, suite: Option<u64>) -> CheckRun {
+    CheckRun {
+        id,
+        name: name.to_owned(),
+        status: "completed".to_owned(),
+        conclusion: Some("success".to_owned()),
+        app: Some("github-actions".to_owned()),
+        suite,
+    }
+}
+
+fn thread(id: &str, resolved: bool) -> ReviewThread {
+    ReviewThread {
+        id: id.to_owned(),
+        resolved,
+        first_author: None,
+        first_body: None,
+    }
+}
+
+/// A pull request that passes every guard, approved at the head by its one code owner.
+fn passing() -> World {
+    World {
+        repo: REPO.to_owned(),
+        base: BranchName("master".to_owned()),
+        pull: PullDetail {
+            number: PrNumber(PR),
+            url: pr_url(),
+            title: TITLE.to_owned(),
+            state: "open".to_owned(),
+            draft: false,
+            base: BranchName("master".to_owned()),
+            branch: BranchName(format!("mintswarm/{ISSUE}-keeper-merge")),
+            head: head(),
+            head_repo: Some(REPO.to_owned()),
+            labels: vec!["mintswarm".to_owned()],
+            mergeable: Some(true),
+            mergeable_state: Some("clean".to_owned()),
+            merged: false,
+            merge_commit: None,
+            changed_files: 5,
+            author: None,
+            body: String::new(),
+            created_at: "2026-12-01T09:00:00Z".to_owned(),
+            merged_at: None,
+            merged_by: None,
+        },
+        issue: Issue {
+            number: IssueNumber(ISSUE),
+            title: TITLE.to_owned(),
+            body: String::new(),
+            state: "open".to_owned(),
+            labels: vec!["mintswarm".to_owned()],
+            issue_type: None,
+            author: login(OWNER),
+            author_is_bot: false,
+            url: format!("https://github.com/{REPO}/issues/{ISSUE}"),
+            sub_issues: 0,
+            blocked_by: 0,
+        },
+        state: AWAITING_MERGE.to_owned(),
+        ingest: Trust {
+            labels: vec!["mintswarm".to_owned()],
+            authors: Vec::new(),
+            r#match: TrustMatch::Any,
+        },
+        approve_pr: ActionTrust {
+            people: People::Codeowners,
+            apps: Vec::new(),
+            required_checks: Vec::new(),
+        },
+        merge: ActionTrust {
+            people: People::None,
+            apps: vec![KEEPER_APP.to_owned()],
+            required_checks: Vec::new(),
+        },
+        reviews: vec![review(1, OWNER, "APPROVED", APPROVED_AT, head())],
+        comments: Vec::new(),
+        threads: vec![thread("T1", true)],
+        requested: RequestedReviewers::default(),
+        runs: vec![run(1, "gates", Some(7)), run(2, "rust-lint", Some(7))],
+        suites: vec![CheckSuite {
+            id: 7,
+            app: Some("github-actions".to_owned()),
+            status: Some("completed".to_owned()),
+            conclusion: Some("success".to_owned()),
+            latest_check_runs_count: 2,
+        }],
+        statuses: CombinedStatus {
+            state: "success".to_owned(),
+            total_count: 1,
+            statuses: vec![CheckState {
+                name: "ci/legacy".to_owned(),
+                conclusion: Some("success".to_owned()),
+                source: "status".to_owned(),
+                app: None,
+            }],
+        },
+        groups: vec![ApprovalGroup {
+            key: GroupKey::Rule {
+                line: 1,
+                pattern: String::new(),
+            },
+            eligible: Eligibility::Owners(vec![Owner::User(login(OWNER))]),
+            paths: vec!["file.rs".to_owned()],
+        }],
+        roles: BTreeMap::from([(login(OWNER), RepoRole::Admin)]),
+        same_shape: Vec::new(),
+    }
+}
+
+impl World {
+    fn facts(&self) -> Facts<'_> {
+        Facts {
+            repo: &self.repo,
+            base: &self.base,
+            pull: &self.pull,
+            linked: Some(LinkedIssue {
+                issue: &self.issue,
+                state: Some(&self.state),
+            }),
+            ingest: &self.ingest,
+            approve_pr: &self.approve_pr,
+            merge: &self.merge,
+            reviews: &self.reviews,
+            comments: &self.comments,
+            threads: &self.threads,
+            requested: &self.requested,
+            checks_at: &self.pull.head,
+            runs: &self.runs,
+            suites: &self.suites,
+            statuses: &self.statuses,
+            groups: &self.groups,
+            roles: &self.roles,
+            same_shape: &self.same_shape,
+        }
+    }
+
+    /// Seeds the fake with the world as it stands, the PR's conversation comments excepted.
+    fn seed(&self, fake: &FakeTracker) {
+        let pr = PrNumber(PR);
+        fake.add_pull(self.pull.clone());
+        fake.set_reviews(&pr, self.reviews.clone());
+        fake.set_review_threads(&pr, self.threads.clone());
+        fake.set_requested_reviewers(&pr, self.requested.clone());
+        fake.set_check_runs(&self.pull.head, self.runs.clone());
+        fake.set_check_suites(&self.pull.head, self.suites.clone());
+        fake.set_statuses(&self.pull.head, self.statuses.clone());
+    }
+}
+
+/// A fake seeded with `world`, with the PR's issue and one assignee the keeper assigned.
+fn fake_of(world: &World) -> FakeTracker {
+    let fake = FakeTracker::new(login(KEEPER)).with_own_logins(vec![login(KEEPER)]);
+    fake.add_issue(Issue {
+        number: IssueNumber(PR),
+        url: pr_url(),
+        ..world.issue.clone()
+    });
+    for comment in &world.comments {
+        fake.add_comment(&IssueNumber(PR), comment.clone());
+    }
+    fake.seed_assignment(
+        &IssueNumber(PR),
+        AssignedEvent {
+            assignee: login("reviewer"),
+            actor: Some(login(KEEPER)),
+            assigner: Some(login(KEEPER)),
+            app: None,
+            created_at: Some(APPROVED_AT.to_owned()),
+            id: Some(1),
+        },
+    );
+    world.seed(&fake);
+    fake
+}
+
+/// A token source that counts its mints.
+#[derive(Debug, Default)]
+struct CountingTokens(AtomicUsize);
+
+impl CountingTokens {
+    fn count(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+impl MergeTokens<FakeTracker> for CountingTokens {
+    async fn merge_token(&self) -> Result<Token, FakeTrackerError> {
+        let n = self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(Token::new(format!("ghs_merge{n}"), u64::MAX))
+    }
+}
+
+async fn run_merge(
+    fake: &FakeTracker,
+    tokens: &CountingTokens,
+    world: &World,
+) -> Result<Report, MergeError<FakeTrackerError>> {
+    let keeper = login(KEEPER);
+    let request = Request {
+        facts: world.facts(),
+        keeper: &keeper,
+        retry_delay: Duration::ZERO,
+    };
+    merge(fake, tokens, &request).await
+}
+
+/// `world` with the fake's comments on the PR as its conversation comments, as the next
+/// evaluation reads them.
+fn reread(world: &World, fake: &FakeTracker) -> World {
+    World {
+        comments: fake.comments(&IssueNumber(PR)),
+        ..world.clone()
+    }
+}
+
+fn posted(fake: &FakeTracker) -> Vec<String> {
+    fake.writes()
+        .into_iter()
+        .filter_map(|write| match write {
+            FakeWrite::PostComment { body, .. } => Some(body),
+            _ => None,
+        })
+        .collect()
+}
+
+fn records(fake: &FakeTracker) -> usize {
+    posted(fake)
+        .iter()
+        .filter(|body| read(body) == Some(Marker::MergeReady))
+        .count()
+}
+
+fn refusals(fake: &FakeTracker, at: &RevId) -> usize {
+    posted(fake)
+        .iter()
+        .filter(|body| read(body) == Some(Marker::MergeRefused(at.clone())))
+        .count()
+}
+
+fn merges(fake: &FakeTracker) -> Vec<(RevId, String)> {
+    fake.writes()
+        .into_iter()
+        .filter_map(|write| match write {
+            FakeWrite::Merge { sha, title, .. } => Some((sha, title)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn releases(fake: &FakeTracker) -> usize {
+    fake.writes()
+        .iter()
+        .filter(|write| matches!(write, FakeWrite::Release { .. }))
+        .count()
+}
+
+/// That nothing was recorded, minted or merged.
+fn assert_untouched(fake: &FakeTracker, tokens: &CountingTokens) {
+    assert_eq!(records(fake), 0, "{:?}", fake.writes());
+    assert_eq!(tokens.count(), 0);
+    assert!(merges(fake).is_empty(), "{:?}", fake.writes());
+}
+
+#[tokio::test]
+async fn merge_ready_pr_is_recorded_merged_read_back_and_released() {
+    let world = passing();
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    let report = run_merge(&fake, &tokens, &world).await.unwrap();
+    let writes = fake.writes();
+    assert_eq!(writes.len(), 3, "{writes:?}");
+    let FakeWrite::PostComment { body, .. } = &writes[0] else {
+        panic!("the record first: {writes:?}");
+    };
+    assert_eq!(read(body), Some(Marker::MergeReady));
+    assert_eq!(merge_ready_head(body), Some(head()));
+    let FakeWrite::Merge { sha, title, .. } = &writes[1] else {
+        panic!("the merge second: {writes:?}");
+    };
+    assert_eq!(sha, &head());
+    assert_eq!(title, &format!("{TITLE} (#{PR})"));
+    assert_eq!(
+        writes[2],
+        FakeWrite::Release {
+            issue: IssueNumber(PR),
+            logins: vec![login("reviewer")],
+        }
+    );
+    let pull = fake.pull(&PrNumber(PR)).unwrap();
+    assert!(pull.merged);
+    assert_eq!(pull.head, head());
+    assert!(matches!(report.outcome, Outcome::Merged { head: ref at, .. } if at == &head()));
+    assert_eq!(report.posted, vec![Posted::Record]);
+    assert_eq!(report.line["evaluator"], "keeper-merge");
+    assert_eq!(report.line["outcome"], "merged");
+    assert_eq!(tokens.count(), 1);
+}
+
+#[tokio::test]
+async fn one_token_per_merge_call() {
+    let world = passing();
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    run_merge(&fake, &tokens, &world).await.unwrap();
+    assert_eq!(tokens.count(), merges(&fake).len());
+    assert_eq!(tokens.count(), 1);
+
+    // A crash after the record: the merge's fate is lost, and the next run merges with no
+    // second record.
+    let world = passing();
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    fake.script_merge(&PrNumber(PR), FakeMerge::Lost { landed: false });
+    let error = run_merge(&fake, &tokens, &world).await.unwrap_err();
+    assert!(matches!(error, MergeError::Merge(_)), "{error:?}");
+    assert_eq!(records(&fake), 1);
+    let again = reread(&world, &fake);
+    let report = run_merge(&fake, &tokens, &again).await.unwrap();
+    assert!(
+        matches!(report.outcome, Outcome::Merged { .. }),
+        "{report:?}"
+    );
+    assert_eq!(records(&fake), 1, "{:?}", fake.writes());
+    assert_eq!(merges(&fake).len(), 2);
+    assert_eq!(tokens.count(), merges(&fake).len());
+}
+
+#[tokio::test]
+async fn no_token_when_not_merge_ready() {
+    let cases: Vec<(&str, Box<dyn Fn(&mut World)>)> = vec![
+        (
+            "an unresolved thread",
+            Box::new(|world| world.threads = vec![thread("T1", false)]),
+        ),
+        (
+            "a hold label",
+            Box::new(|world| world.pull.labels.push("hold".to_owned())),
+        ),
+        (
+            "an Approve comment alone",
+            Box::new(|world| {
+                world.reviews = Vec::new();
+                world.comments = vec![person_comment(90, "Approve")];
+            }),
+        ),
+    ];
+    for (name, change) in cases {
+        let mut world = passing();
+        change(&mut world);
+        let fake = fake_of(&world);
+        let tokens = CountingTokens::default();
+        let report = run_merge(&fake, &tokens, &world).await.unwrap();
+        assert!(
+            matches!(report.outcome, Outcome::NotReady { .. }),
+            "{name}: {report:?}"
+        );
+        assert_untouched(&fake, &tokens);
+        assert_eq!(report.line["merge_ready"], false, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn changes_requested_after_reads_refuses_before_record() {
+    let world = passing();
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    // The approver's own later Request changes review withdraws the approval (#548 decision 10).
+    fake.set_reviews(
+        &PrNumber(PR),
+        vec![
+            review(1, OWNER, "APPROVED", APPROVED_AT, head()),
+            review(2, OWNER, "CHANGES_REQUESTED", LATER, head()),
+        ],
+    );
+    let report = run_merge(&fake, &tokens, &world).await.unwrap();
+    let Outcome::Refused {
+        reasons, recorded, ..
+    } = &report.outcome
+    else {
+        panic!("refused: {report:?}");
+    };
+    assert!(!recorded);
+    assert!(reasons.contains(&Reason::NotCovered), "{reasons:?}");
+    assert_eq!(refusals(&fake, &head()), 1);
+    assert_untouched(&fake, &tokens);
+    assert_eq!(report.line["merge_ready"], true);
+}
+
+#[tokio::test]
+async fn facts_failing_after_reads_refuse_before_record() {
+    let mut failed = run(2, "rust-lint", Some(7));
+    failed.conclusion = Some("failure".to_owned());
+    let cases: Vec<(&str, Reason, Box<dyn Fn(&FakeTracker)>)> = vec![
+        (
+            "an unresolved thread",
+            Reason::UnresolvedThreads,
+            Box::new(|fake| fake.set_review_threads(&PrNumber(PR), vec![thread("T1", false)])),
+        ),
+        (
+            "a failed check run",
+            Reason::RunNotSucceeded,
+            Box::new(move |fake| {
+                fake.set_check_runs(&head(), vec![run(1, "gates", Some(7)), failed.clone()]);
+            }),
+        ),
+        (
+            "a re-requested review",
+            Reason::ReviewRerequested,
+            Box::new(|fake| {
+                fake.set_requested_reviewers(
+                    &PrNumber(PR),
+                    RequestedReviewers {
+                        users: vec![login(OWNER)],
+                        ..RequestedReviewers::default()
+                    },
+                );
+            }),
+        ),
+        (
+            "a hold label",
+            Reason::Hold,
+            Box::new(|fake| {
+                let mut pull = fake.pull(&PrNumber(PR)).unwrap();
+                pull.labels.push("hold".to_owned());
+                fake.add_pull(pull);
+            }),
+        ),
+    ];
+    for (name, reason, change) in cases {
+        let world = passing();
+        let fake = fake_of(&world);
+        let tokens = CountingTokens::default();
+        change(&fake);
+        let report = run_merge(&fake, &tokens, &world).await.unwrap();
+        let Outcome::Refused {
+            reasons, recorded, ..
+        } = &report.outcome
+        else {
+            panic!("{name}: refused: {report:?}");
+        };
+        assert!(!recorded, "{name}");
+        assert!(reasons.contains(&reason), "{name}: {reasons:?}");
+        assert_eq!(refusals(&fake, &head()), 1, "{name}");
+        assert_untouched(&fake, &tokens);
+    }
+}
+
+#[tokio::test]
+async fn head_moved_before_merge_is_refused_once() {
+    let world = passing();
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    fake.move_head(&PrNumber(PR), sha('c'));
+    let report = run_merge(&fake, &tokens, &world).await.unwrap();
+    assert_eq!(
+        report.outcome,
+        Outcome::HeadMoved {
+            head: head(),
+            recorded: false,
+        }
+    );
+    assert_eq!(refusals(&fake, &head()), 1);
+    assert_eq!(posted(&fake).len(), 1);
+    assert_untouched(&fake, &tokens);
+    assert_eq!(report.line["reasons"][0], "HeadNotApproved");
+
+    // The same facts again, with the refusal among the comments: nothing more.
+    let again = reread(&world, &fake);
+    run_merge(&fake, &tokens, &again).await.unwrap();
+    assert_eq!(posted(&fake).len(), 1);
+    assert_untouched(&fake, &tokens);
+}
+
+#[tokio::test]
+async fn head_moved_during_merge_is_refused_once() {
+    let world = passing();
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    fake.script_merge(&PrNumber(PR), FakeMerge::HeadMoved { head: sha('c') });
+    let report = run_merge(&fake, &tokens, &world).await.unwrap();
+    assert_eq!(
+        report.outcome,
+        Outcome::HeadMoved {
+            head: head(),
+            recorded: true,
+        }
+    );
+    assert_eq!(records(&fake), 1);
+    assert_eq!(refusals(&fake, &head()), 1);
+    assert_eq!(merges(&fake).len(), 1);
+    assert_eq!(tokens.count(), 1);
+    assert!(!fake.pull(&PrNumber(PR)).unwrap().merged);
+    assert_eq!(releases(&fake), 0);
+
+    // A refused call.
+    let world = passing();
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    fake.script_merge(&PrNumber(PR), FakeMerge::NotMergeable);
+    let report = run_merge(&fake, &tokens, &world).await.unwrap();
+    assert_eq!(
+        report.outcome,
+        Outcome::Refused {
+            head: head(),
+            reasons: vec![Reason::NotMergeable],
+            recorded: true,
+        }
+    );
+    assert_eq!(refusals(&fake, &head()), 1);
+    assert_eq!(tokens.count(), 1);
+    assert!(!fake.pull(&PrNumber(PR)).unwrap().merged);
+    assert_eq!(releases(&fake), 0);
+}
+
+#[tokio::test]
+async fn refusal_once_per_head_and_reason_set() {
+    let mut world = passing();
+    world.threads = vec![thread("T1", false)];
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    run_merge(&fake, &tokens, &world).await.unwrap();
+    assert_eq!(refusals(&fake, &head()), 1);
+
+    // Same head, same reasons.
+    let world = reread(&world, &fake);
+    let report = run_merge(&fake, &tokens, &world).await.unwrap();
+    assert_eq!(
+        report.outcome,
+        Outcome::NotReady {
+            reasons: vec![Reason::UnresolvedThreads],
+            refused: false,
+        }
+    );
+    assert_eq!(refusals(&fake, &head()), 1);
+
+    // Same head, another reason set.
+    let mut held = reread(&world, &fake);
+    held.pull.labels.push("hold".to_owned());
+    run_merge(&fake, &tokens, &held).await.unwrap();
+    assert_eq!(refusals(&fake, &head()), 2);
+
+    // Back to the first set: the latest refusal at the head lists the hold, so one more.
+    let back = reread(&world, &fake);
+    run_merge(&fake, &tokens, &back).await.unwrap();
+    assert_eq!(refusals(&fake, &head()), 3);
+    let back = reread(&world, &fake);
+    run_merge(&fake, &tokens, &back).await.unwrap();
+    assert_eq!(refusals(&fake, &head()), 3);
+
+    // A new head.
+    let mut moved = reread(&world, &fake);
+    moved.pull.head = sha('d');
+    run_merge(&fake, &tokens, &moved).await.unwrap();
+    assert_eq!(refusals(&fake, &sha('d')), 1);
+    assert_eq!(refusals(&fake, &head()), 3);
+    assert_untouched(&fake, &tokens);
+}
+
+#[tokio::test]
+async fn approve_comment_gets_one_hint() {
+    let mut world = passing();
+    world.reviews = Vec::new();
+    world.comments = vec![person_comment(90, "Approve")];
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    let report = run_merge(&fake, &tokens, &world).await.unwrap();
+    let bodies = posted(&fake);
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    assert_eq!(answer_of(&bodies[0]), Some(90));
+    assert!(
+        bodies[0].contains(&format!("({}/files)", pr_url())),
+        "{}",
+        bodies[0]
+    );
+    assert_eq!(report.posted, vec![Posted::Hint(90)]);
+    assert_eq!(report.line["hints"][0], 90);
+    assert_eq!(refusals(&fake, &head()), 0);
+    assert_untouched(&fake, &tokens);
+
+    let again = reread(&world, &fake);
+    run_merge(&fake, &tokens, &again).await.unwrap();
+    assert_eq!(posted(&fake).len(), 1);
+    assert_untouched(&fake, &tokens);
+}
+
+#[tokio::test]
+async fn merged_pr_gets_the_hint_and_the_release_only() {
+    // A first run merges; the completion pass on the merged PR answers a later Approve.
+    let world = passing();
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    run_merge(&fake, &tokens, &world).await.unwrap();
+    fake.add_comment(&IssueNumber(PR), person_comment(91, "Approve"));
+    fake.seed_assignment(
+        &IssueNumber(PR),
+        AssignedEvent {
+            assignee: login("later"),
+            actor: Some(login(KEEPER)),
+            assigner: Some(login(KEEPER)),
+            app: None,
+            created_at: Some(LATER.to_owned()),
+            id: Some(2),
+        },
+    );
+    let before = fake.writes().len();
+    let merged = World {
+        pull: fake.pull(&PrNumber(PR)).unwrap(),
+        ..reread(&world, &fake)
+    };
+    let report = run_merge(&fake, &tokens, &merged).await.unwrap();
+    let writes = &fake.writes()[before..];
+    assert_eq!(writes.len(), 2, "{writes:?}");
+    let FakeWrite::PostComment { body, .. } = &writes[0] else {
+        panic!("the hint first: {writes:?}");
+    };
+    assert_eq!(answer_of(body), Some(91));
+    assert!(matches!(writes[1], FakeWrite::Release { .. }), "{writes:?}");
+    assert!(
+        matches!(report.outcome, Outcome::Merged { .. }),
+        "{report:?}"
+    );
+    assert_eq!(tokens.count(), 1);
+    assert_eq!(merges(&fake).len(), 1);
+}
+
+#[tokio::test]
+async fn a_merge_that_may_have_landed_and_did_is_read_back() {
+    let world = passing();
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    let commit = sha('e');
+    fake.script_merge(
+        &PrNumber(PR),
+        FakeMerge::LostButMerged(Merged {
+            sha: commit.clone(),
+        }),
+    );
+    let report = run_merge(&fake, &tokens, &world).await.unwrap();
+    assert_eq!(merges(&fake).len(), 1);
+    assert_eq!(
+        report.outcome,
+        Outcome::Merged {
+            head: head(),
+            merge_commit: Some(commit),
+        }
+    );
+    assert_eq!(releases(&fake), 1);
+}
