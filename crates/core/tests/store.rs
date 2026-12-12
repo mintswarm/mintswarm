@@ -92,6 +92,16 @@ async fn a_pass_above_i64_max_is_out_of_range() {
     spec::a_pass_above_i64_max_is_out_of_range(memory_with_project).await;
 }
 
+#[tokio::test]
+async fn insert_over_a_stored_share_conflicts() {
+    spec::insert_over_a_stored_share_conflicts(memory_with_project).await;
+}
+
+#[tokio::test]
+async fn update_of_a_missing_share_is_not_found() {
+    spec::update_of_a_missing_share_is_not_found(memory_with_project).await;
+}
+
 /// A schedule with the default shares whose every level has pass `pass`, active.
 fn all_at(pass: u64) -> ShareState {
     ShareState::from_parts([1, 2, 4, 8], [ClassState { pass, active: true }; 4])

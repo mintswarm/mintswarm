@@ -25,6 +25,8 @@
 //! - [`missing_rows_load_as_the_base`]
 //! - [`writer_after_a_concurrent_share_commit_conflicts`]
 //! - [`a_pass_above_i64_max_is_out_of_range`]
+//! - [`insert_over_a_stored_share_conflicts`]
+//! - [`update_of_a_missing_share_is_not_found`]
 
 use std::future::Future;
 
@@ -541,4 +543,58 @@ where
     tx.commit().await.expect("commit after out-of-range");
     let loaded = load(&store, &project).await;
     assert_same_classes(&loaded.state, &schedule(4));
+}
+
+/// A save that expects no rows over a stored schedule gets a conflict, the transaction stays
+/// usable, and the stored rows are unchanged.
+pub async fn insert_over_a_stored_share_conflicts<S, F, Fut>(make: F)
+where
+    S: Store,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = (S, ProjectId)>,
+{
+    let (store, project) = make().await;
+    let mut tx = begin(&store).await;
+    tx.save_share(&project, &schedule(1), &[None; 4])
+        .await
+        .expect("save_share of new rows");
+    tx.commit().await.expect("commit of a seed");
+
+    let mut tx = begin(&store).await;
+    let error = tx
+        .save_share(&project, &schedule(2), &[None; 4])
+        .await
+        .expect_err("an insert over stored rows");
+    assert_conflict(error);
+    let loaded = tx
+        .load_share(&project, &base())
+        .await
+        .expect("load_share after a conflict");
+    assert_same_classes(&loaded.state, &schedule(1));
+    tx.rollback().await.expect("rollback");
+
+    let loaded = load(&store, &project).await;
+    assert_same_classes(&loaded.state, &schedule(1));
+    assert_eq!(loaded.versions, [Some(RowVersion::FIRST); 4]);
+}
+
+/// A save that expects stored rows for a project with none gets not-found, not a conflict.
+pub async fn update_of_a_missing_share_is_not_found<S, F, Fut>(make: F)
+where
+    S: Store,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = (S, ProjectId)>,
+{
+    let (store, project) = make().await;
+    let mut tx = begin(&store).await;
+    let error = tx
+        .save_share(&project, &schedule(1), &[Some(RowVersion::FIRST); 4])
+        .await
+        .expect_err("an update of missing rows");
+    assert!(
+        matches!(error, StoreError::NotFound),
+        "expected not-found, got {error:?}"
+    );
+    tx.rollback().await.expect("rollback");
+    assert_eq!(load(&store, &project).await.versions, [None; 4]);
 }

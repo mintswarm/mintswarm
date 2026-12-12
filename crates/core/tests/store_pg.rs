@@ -1,7 +1,7 @@
 //! The store specification, `mintswarm_core::testing::store`, run against `PgStore`, and the
 //! Postgres store's own guarantees: a dropped transaction never goes back to the pool, and a
 //! database error or a call dropped part-way aborts the transaction, and a share save blocked by
-//! another transaction's rows conflicts once that one commits. Runs only with
+//! another transaction's rows, or by its first save, conflicts once that one commits. Runs only with
 //! `--features pg-tests` and a local Postgres or container image.
 
 #![cfg(all(test, feature = "pg-tests"))]
@@ -138,6 +138,16 @@ async fn a_pass_above_i64_max_is_out_of_range() {
     spec::a_pass_above_i64_max_is_out_of_range(postgres_with_project).await;
 }
 
+#[tokio::test]
+async fn insert_over_a_stored_share_conflicts() {
+    spec::insert_over_a_stored_share_conflicts(postgres_with_project).await;
+}
+
+#[tokio::test]
+async fn update_of_a_missing_share_is_not_found() {
+    spec::update_of_a_missing_share_is_not_found(postgres_with_project).await;
+}
+
 /// A schedule with the default shares whose every level has pass `pass`, active.
 fn all_at(pass: u64) -> ShareState {
     ShareState::from_parts([1, 2, 4, 8], [ClassState { pass, active: true }; 4])
@@ -187,6 +197,41 @@ async fn a_blocked_share_save_conflicts_once_the_other_commits() {
     tx.commit().await.unwrap();
     assert_eq!(loaded.state, all_at(2));
     assert_eq!(loaded.versions, [Some(RowVersion(2)); 4]);
+}
+
+#[tokio::test]
+async fn a_blocked_first_share_save_conflicts_once_the_other_commits() {
+    let (store, project) = postgres_with_project().await;
+    let mut a = store.begin().await.unwrap();
+    let mut b = store.begin().await.unwrap();
+    a.save_share(&project, &all_at(2), &[None; 4])
+        .await
+        .unwrap();
+
+    // B's insert waits on A's uncommitted rows, on a connection and a task of its own.
+    let blocked = {
+        let project = project.clone();
+        tokio::spawn(async move {
+            let saved = b.save_share(&project, &all_at(3), &[None; 4]).await;
+            (b, saved)
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!blocked.is_finished(), "B's save waits for A");
+    a.commit().await.unwrap();
+    let (b, saved) = tokio::time::timeout(Duration::from_secs(5), blocked)
+        .await
+        .expect("B's save ends once A commits")
+        .expect("B's task does not panic");
+    let error = saved.unwrap_err();
+    assert!(matches!(error, StoreError::Conflict), "{error:?}");
+    b.rollback().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    let loaded = tx.load_share(&project, &all_at(0)).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(loaded.state, all_at(2));
+    assert_eq!(loaded.versions, [Some(RowVersion::FIRST); 4]);
 }
 
 #[tokio::test]
