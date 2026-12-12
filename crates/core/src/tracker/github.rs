@@ -66,6 +66,7 @@ use mintswarm_github::{
 };
 use mintswarm_rules::render::decision::{Marker, answer_of};
 
+use crate::keeper::land::{MergeTokens, TrackerToken};
 use crate::state_sync::sweep::Listing;
 use crate::tracker::{ReadFailure, ReadFailureKind};
 use crate::watch::token_read_error;
@@ -861,6 +862,14 @@ impl<T: InstallationTokens> ReviewApprovals for GitHubTracker<T> {
                 self.clients.comments.bot(),
             )
             .await?)
+    }
+}
+
+/// The tracker as its own merge token source, for the keeper's evaluation: a token minted for
+/// each merge call, as [`TrackerToken`] mints it.
+impl<T: InstallationTokens> MergeTokens<GitHubTracker<T>> for GitHubTracker<T> {
+    async fn merge_token(&self) -> Result<Token, GitHubTrackerError> {
+        MergeTokens::<Self>::merge_token(&TrackerToken(self)).await
     }
 }
 

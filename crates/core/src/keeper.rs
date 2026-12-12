@@ -18,9 +18,12 @@
 //! hint, and when [`checks::evaluate`] finds the pull request merge-ready, on the caller's facts
 //! and again on a fresh read of each, posts the merge-ready record and squash-merges at the head
 //! with a merge token minted for the one call; a refusal is answered once per head and reason
-//! set.
+//! set. [`evaluate`] is the keeper's evaluation of one pull request on its `evaluate` job: it
+//! reads the facts through [`merge::read`] and runs [`merge`] with a merge token the tracker
+//! mints itself.
 
 pub mod checks;
+pub mod evaluate;
 pub mod judged;
 pub mod land;
 pub mod merge;

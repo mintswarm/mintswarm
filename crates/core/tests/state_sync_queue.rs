@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use mintswarm_config::{
-    AWAITING_APPROVAL, Action, ActionTable, ActionTrust, BLOCKED, DONE, PLANNING, People, QUEUED,
-    REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustMatch,
+    AWAITING_APPROVAL, AWAITING_MERGE, Action, ActionTable, ActionTrust, BLOCKED, DONE, PLANNING,
+    People, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustMatch,
 };
 use mintswarm_core::approvals::trigger::{ApprovalCause, Sender, reduce as approvals_reduce};
 use mintswarm_core::blob::{BlobStore, MemoryBlobs};
@@ -30,12 +30,14 @@ use mintswarm_core::tracker::ReadFailure;
 use mintswarm_core::watch::{Normalised, Senders, WEBHOOK_KIND, normalise, untrusted};
 use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::field::{FieldError, FieldRead, FieldRef, FieldSource};
-use mintswarm_domain::ids::{IssueNumber, ProjectId};
+use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::tracker::{
-    Artifact, ArtifactReads, AssignmentReason, Assignments, Collaborators, Comment, CommentEdits,
-    Comments, Cursor, Dependency, Direction, Fields, Issue, IssueRead, IssueType, Issues, Link,
-    LinkKind, Links, Login, ParentIssue, Reactions, RepoRole, Statuses, SubItem, TrackerBase,
+    Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CheckRun, CheckSuite,
+    Collaborators, CombinedStatus, Comment, CommentEdits, Comments, Cursor, Dependency, Direction,
+    Fields, Issue, IssueRead, IssueType, Issues, Link, LinkKind, Links, Login, ParentIssue,
+    PullDetail, Reactions, RepoRole, RequestedReviewers, Review, Statuses, SubItem, TrackerBase,
 };
+use mintswarm_domain::vcs::BranchName;
 use mintswarm_proto::job::queue::Carry;
 use mintswarm_proto::watch::v1::{
     Actor, GitHubWebhook, IssueDependency, ItemKind, ItemRef, Subject, WatchEvent, watch_event,
@@ -81,6 +83,7 @@ fn settings() -> Settings {
                 .collect(),
         },
         actions: owner_rows(),
+        commands_since: None,
     }
 }
 
@@ -1665,4 +1668,218 @@ async fn an_evaluator_with_approvals_off_runs_state_sync_only() {
         .map(|line| line["evaluator"].clone())
         .collect();
     assert_eq!(evaluators, ["state_sync"]);
+}
+
+/// Seeds a ready factory pull request `pr` on the branch of issue `issue`, which is trusted and
+/// `awaiting merge`: open, mergeable, approved at its head by the maintainer, its one code
+/// owner, with every thread resolved and green checks, as the keeper's merge guard asks.
+fn seed_ready_pull(fake: &FakeTracker, pr: u64, issue: u64) -> RevId {
+    let head = RevId("a".repeat(40));
+    let base = RevId("f".repeat(40));
+    let number = PrNumber(pr);
+    seed(fake, issue, true, AWAITING_MERGE, &[]);
+    fake.add_issue(Issue {
+        number: IssueNumber(pr),
+        title: "feat(core): a change".to_owned(),
+        body: String::new(),
+        state: "open".to_owned(),
+        labels: Vec::new(),
+        issue_type: None,
+        author: Login(BOT.to_owned()),
+        author_is_bot: true,
+        url: format!("https://github.com/{REPO}/pull/{pr}"),
+        sub_issues: 0,
+        blocked_by: 0,
+    });
+    fake.add_pull(PullDetail {
+        number: number.clone(),
+        url: format!("https://github.com/{REPO}/pull/{pr}"),
+        title: "feat(core): a change".to_owned(),
+        state: "open".to_owned(),
+        draft: false,
+        base: BranchName("master".to_owned()),
+        branch: BranchName(format!("mintswarm/{issue}-a-change")),
+        head: head.clone(),
+        head_repo: Some(REPO.to_owned()),
+        labels: Vec::new(),
+        mergeable: Some(true),
+        mergeable_state: Some("clean".to_owned()),
+        merged: false,
+        merge_commit: None,
+        changed_files: 1,
+        author: None,
+        body: String::new(),
+        created_at: "2026-11-24T09:00:00Z".to_owned(),
+        merged_at: None,
+        merged_by: None,
+    });
+    fake.set_role(Login(MAINTAINER.to_owned()), RepoRole::Write);
+    fake.put_file(&base, ".github/CODEOWNERS", &format!("* @{MAINTAINER}\n"));
+    fake.set_branch_head(&BranchName("master".to_owned()), base);
+    fake.set_changed_files(
+        &number,
+        vec![ChangedFile {
+            path: "file.rs".to_owned(),
+            previous_path: None,
+            status: "modified".to_owned(),
+        }],
+    );
+    fake.set_reviews(
+        &number,
+        vec![Review {
+            id: 1,
+            author: Login(MAINTAINER.to_owned()),
+            state: "APPROVED".to_owned(),
+            submitted_at: Some("2026-11-24T10:00:00Z".to_owned()),
+            commit: Some(head.clone()),
+            url: format!("https://github.com/{REPO}/pull/{pr}#pullrequestreview-1"),
+            author_is_bot: false,
+            body: String::new(),
+        }],
+    );
+    fake.set_review_threads(&number, Vec::new());
+    fake.set_requested_reviewers(&number, RequestedReviewers::default());
+    fake.set_check_runs(
+        &head,
+        vec![CheckRun {
+            id: 1,
+            name: "gates".to_owned(),
+            status: "completed".to_owned(),
+            conclusion: Some("success".to_owned()),
+            app: Some("github-actions".to_owned()),
+            suite: Some(7),
+        }],
+    );
+    fake.set_check_suites(
+        &head,
+        vec![CheckSuite {
+            id: 7,
+            app: Some("github-actions".to_owned()),
+            status: Some("completed".to_owned()),
+            conclusion: Some("success".to_owned()),
+            latest_check_runs_count: 1,
+        }],
+    );
+    fake.set_statuses(
+        &head,
+        CombinedStatus {
+            state: "success".to_owned(),
+            total_count: 0,
+            statuses: Vec::new(),
+        },
+    );
+    head
+}
+
+/// The settings with the `approve_pr` row trusting code owners and the keeper's `merge` row.
+fn keeper_settings() -> Settings {
+    let mut settings = settings();
+    settings.actions = owner_rows()
+        .with(
+            Action::ApprovePr,
+            ActionTrust {
+                people: People::Codeowners,
+                apps: Vec::new(),
+                required_checks: Vec::new(),
+            },
+        )
+        .with(
+            Action::Merge,
+            ActionTrust {
+                people: People::None,
+                apps: vec!["bee".to_owned()],
+                required_checks: Vec::new(),
+            },
+        );
+    settings
+}
+
+#[tokio::test]
+async fn a_pull_entry_runs_the_keeper_to_a_merge() {
+    let fake = Arc::new(tracker());
+    let head = seed_ready_pull(&fake, 40, 4);
+    let lines = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink_lines = Arc::clone(&lines);
+    let evaluator = Evaluator::new(
+        Arc::clone(&fake),
+        Arc::new(MemoryBlobs::new()),
+        keeper_settings(),
+    )
+    .with_approvals()
+    .with_keeper(BranchName("master".to_owned()))
+    .with_sink(Arc::new(move |line: &str| {
+        sink_lines
+            .lock()
+            .unwrap()
+            .push(serde_json::from_str(line).unwrap());
+    }));
+    let evaluated = evaluator.run(IssueNumber(40), &Entry::pull()).await;
+    assert!(!evaluated.retry, "{:?}", lines.lock().unwrap());
+
+    let lines = lines.lock().unwrap().clone();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["evaluator"], "keeper-merge");
+    assert_eq!(lines[0]["outcome"], "merged", "{lines:?}");
+    let merged: Vec<RevId> = fake
+        .writes()
+        .into_iter()
+        .filter_map(|write| match write {
+            FakeWrite::Merge { sha, .. } => Some(sha),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(merged, vec![head]);
+}
+
+#[tokio::test]
+async fn without_the_keeper_a_pull_entry_runs_nothing() {
+    let fake = Arc::new(tracker());
+    seed_ready_pull(&fake, 40, 4);
+    let evaluator = Evaluator::new(
+        Arc::clone(&fake),
+        Arc::new(MemoryBlobs::new()),
+        keeper_settings(),
+    )
+    .with_approvals();
+    let evaluated = evaluator.run(IssueNumber(40), &Entry::pull()).await;
+    assert!(!evaluated.retry);
+    assert!(fake.writes().is_empty(), "{:?}", fake.writes());
+}
+
+#[tokio::test]
+async fn a_command_created_before_commands_since_is_left_unanswered() {
+    for (since, answered) in [("2026-11-24T10:06:00Z", false), ("2026-11-24T10:05:00Z", true)] {
+        let fake = Arc::new(tracker());
+        seed(&fake, 4, true, AWAITING_APPROVAL, &[]);
+        fake.set_role(Login(MAINTAINER.to_owned()), RepoRole::Write);
+        fake.add_comment(&IssueNumber(4), plan_package(10, 4));
+        add_plan(&fake, 4);
+        fake.add_comment(&IssueNumber(4), comment_on(11, 4, MAINTAINER, 5, "approve"));
+        let lines = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink_lines = Arc::clone(&lines);
+        let mut settings = settings();
+        settings.commands_since = Some(since.to_owned());
+        let evaluator = Evaluator::new(Arc::clone(&fake), Arc::new(MemoryBlobs::new()), settings)
+            .with_approvals()
+            .with_sink(Arc::new(move |line: &str| {
+                sink_lines
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_str(line).unwrap());
+            }));
+        evaluator
+            .run(IssueNumber(4), &Entry::approvals(ApprovalCause::Triggered))
+            .await;
+
+        let lines = lines.lock().unwrap().clone();
+        assert_eq!(lines.len(), 1, "{since}: {lines:?}");
+        // The plane's own package counts whatever its time.
+        assert_eq!(lines[0]["sha256"], SHA, "{since}");
+        let judged = lines[0]["judged"].as_array().unwrap();
+        assert_eq!(!judged.is_empty(), answered, "{since}: {lines:?}");
+        assert_eq!(fake.reacted(11), answered, "{since}");
+        if !answered {
+            assert!(fake.writes().is_empty(), "{since}: {:?}", fake.writes());
+        }
+    }
 }

@@ -437,6 +437,7 @@ pub async fn load_projects<P>(
                 trust: settings.trust.clone(),
                 state: state.clone(),
                 actions: settings.actions.clone(),
+                commands_since: None,
             },
         )
         .with_sink(Arc::clone(&setup.sink));

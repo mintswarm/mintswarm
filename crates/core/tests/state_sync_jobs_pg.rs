@@ -416,6 +416,7 @@ fn settings(repository: &str) -> Settings {
                 .collect(),
         },
         actions: mintswarm_config::ActionTable::default(),
+        commands_since: None,
     }
 }
 

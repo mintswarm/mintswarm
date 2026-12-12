@@ -78,6 +78,7 @@ use mintswarm_github::{
     AssignedEvent, IssueList, IssueQuery, IssueState, Token, is_commit_id, releasable,
 };
 
+use crate::keeper::land::MergeTokens;
 use crate::state_sync::sweep::Listing;
 use crate::tracker::github::comment_key;
 use crate::tracker::{ReadFailure, ReadFailureKind};
@@ -295,12 +296,14 @@ pub enum FakeTrackerError {
 }
 
 impl ReadFailure for FakeTrackerError {
-    /// [`FakeTrackerError::NoSuchIssue`] and [`FakeTrackerError::NoSuchArtifact`] are `NotFound`,
-    /// as GitHub's 404 is, [`FakeTrackerError::RateLimited`] is `RateLimited` with its wait, and
+    /// [`FakeTrackerError::NoSuchIssue`], [`FakeTrackerError::NoSuchPull`] and
+    /// [`FakeTrackerError::NoSuchArtifact`] are `NotFound`, as GitHub's 404 is, [`FakeTrackerError::RateLimited`] is `RateLimited` with its wait, and
     /// anything else, [`FakeTrackerError::ArtifactReadFailed`] included, is `Other`.
     fn read_failure(&self) -> ReadFailureKind {
         match self {
-            Self::NoSuchIssue { .. } | Self::NoSuchArtifact { .. } => ReadFailureKind::NotFound,
+            Self::NoSuchIssue { .. } | Self::NoSuchPull { .. } | Self::NoSuchArtifact { .. } => {
+                ReadFailureKind::NotFound
+            }
             Self::RateLimited { wait, .. } => ReadFailureKind::RateLimited { retry_after: *wait },
             _ => ReadFailureKind::Other,
         }
@@ -1899,6 +1902,14 @@ impl ReviewApprovals for FakeTracker {
             .writes
             .push(FakeWrite::ApproveReview { pr, sha, body });
         Ok(review)
+    }
+}
+
+/// The fake as its own merge token source: the one fixed token, as
+/// [`HeldToken`](crate::keeper::land::HeldToken) gives it.
+impl MergeTokens<FakeTracker> for FakeTracker {
+    async fn merge_token(&self) -> Result<Token, FakeTrackerError> {
+        Ok(Token::new("ghs_fake_merge".to_owned(), u64::MAX))
     }
 }
 
