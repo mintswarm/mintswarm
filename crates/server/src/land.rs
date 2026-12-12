@@ -26,8 +26,9 @@
 //! `merged_by:`, `merged_at:` and `closes:` (`#ISSUE` when a body line, trimmed, is exactly
 //! `Closes #ISSUE`, else `none`), then one `head_branch:` line saying what became of the head
 //! branch: `deleted`, `kept at SHA` when it is still there after the bounded wait, or
-//! `unknown (REASON)` when it could not be read, each read with a read-only repository token
-//! minted for the call (the merge still stands and exits 0); for a dry run that passed, one line
+//! `unknown (REASON)` when it could not be read, the reads made with the keeper's read-only
+//! repository token, with `contents` and `metadata` read (the merge still stands and exits 0);
+//! for a dry run that passed, one line
 //! saying nothing was merged.
 //! Each thread it resolves, or a dry run would, is one `resolved:` or `would resolve:` line.
 //! Each refusal is one `refused:` line on stderr, followed by one saying the PR was not merged.
