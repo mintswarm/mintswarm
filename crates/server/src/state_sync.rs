@@ -11,8 +11,9 @@
 //!   entries in the tables, says so with a `loaded` line, and plans its start sweep. A project
 //!   whose settings hold no `tracker.state` gets one `off` line and no evaluator. Approvals stay
 //!   off: neither the hand-off nor the evaluators switch them on. [`keeper_tracker`] builds the
-//!   tracker as the keeper: every write it makes mints a decision-write token, `issues` and
-//!   `pull_requests` write and `metadata` read, for the project's repository only.
+//!   tracker as the keeper: each decision write state-sync makes, the value, its status and the
+//!   blocker note, mints a decision-write token, `issues` and `pull_requests` write and
+//!   `metadata` read, for the project's repository only.
 //! - [`DeliveryRelay`] is the ingest's hand-off: it only tries to put the delivery on a bounded
 //!   channel, so an append never waits on the queue, still less on an evaluation. Its
 //!   [`RelayDrain`] hands each delivery to the project's [`StateSync::on_delivery`]. A full
@@ -195,8 +196,8 @@ pub trait ProjectBuilder: Send + Sync + 'static {
 
 /// `serve`'s builder: a keeper [`GitHubTracker`] over the project's repository on the API at
 /// `api_base`, built by [`keeper_tracker`], with one keeper token client for every project, and
-/// the blobs and checkpoints in the queue's database. Every write it makes mints a
-/// decision-write token for the project's repository.
+/// the blobs and checkpoints in the queue's database. Its tokens are minted as
+/// [`keeper_tracker`] says.
 pub struct GitHubBuilder {
     api_base: String,
     tokens: Arc<TokenClient>,
@@ -244,9 +245,12 @@ impl GitHubBuilder {
 
 /// The keeper's [`GitHubTracker`] over `repository` (`owner/name`) on the API at `api_base`,
 /// under its loaded `settings`, minting with `tokens` as the keeper `keeper`, and trusting
-/// `keeper` and `peers` as the plane's own logins. Its reads ask for read-only sets, and every
-/// write it makes mints a decision-write token ([`mintswarm_github::Permissions::decision_write`])
-/// for `repository` only.
+/// `keeper` and `peers` as the plane's own logins. Every token is for `repository` only. Its
+/// reads ask for read-only sets, and its decision writes, such as field values, statuses, notes,
+/// records and assignees, for the decision-write set
+/// ([`mintswarm_github::Permissions::decision_write`]). An approving review asks for
+/// [`mintswarm_github::ReviewWrites::permissions`], a review thread's reply or resolution for
+/// [`GitHubTracker::thread_permissions`], and a merge uses the token its caller passes in.
 pub fn keeper_tracker<T: InstallationTokens>(
     api_base: &str,
     tokens: Arc<T>,

@@ -1124,7 +1124,7 @@ async fn judged_mints_the_review_token_within_the_keeper_grant() {
                 "pull_requests": "read", "statuses": "read",
             }),
             &serde_json::json!({"pull_requests": "write", "metadata": "read"}),
-            // The record comment, a decision write, with the decision-write set.
+            // The steer comment, a decision write, with the decision-write set.
             &serde_json::json!({"issues": "write", "pull_requests": "write", "metadata": "read"}),
             &serde_json::json!({"contents": "write", "pull_requests": "write", "metadata": "read"}),
         ]
