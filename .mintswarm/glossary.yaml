@@ -1489,3 +1489,12 @@ terms:
     see: ["merge-ready record", "keeper"]
     refs: ["crates/core/src/keeper/merge.rs"]
     symbols: ["merge_refused"]
+
+  - term: "tracker fields"
+    definition: >-
+      The values a full row of the work-item DAG keeps as the tracker shows them (title, short
+      title, msw-state, assignees, and the update and close times), with the plane's stamps of
+      when msw-state last changed and since when a person has been assigned.
+    kind: "project"
+    see: ["work-item DAG", "msw-state", "short title"]
+    refs: ["docs/architecture/item-dag.md"]
