@@ -678,7 +678,7 @@ systemctl --user enable --now mintswarm-serve
 journalctl --user -u mintswarm-serve -f
 ```
 
-- `MSW_KEEPER_CONFIG` names the keeper's config, which `serve` uses to read `tracker.ingest.trusted.authors` from your work branch and to tell the keeper's own events, classed SELF, from a person's. The keeper is the plane's App, so its bot login is the plane's own.
+- `MSW_KEEPER_CONFIG` names the keeper's config, which `serve` uses to read `tracker.ingest.trusted.authors` from your work branch and to tell the keeper's own events, classed SELF, from a person's. The keeper is the plane's App, so its bot login is the plane's own. `serve` reads the keeper's key once at start, and does not start without the keeper's config and key while it serves a project with a code repository.
 - The `--key-store`, `--key-service` and `--key-account` flags must match the `put` above. Without them `serve` reads the secret from `MSW_WEBHOOK_SECRET`, and exits 1 when that is unset.
 - A key store that needs a session, such as a locked GNOME Keyring, must be unlocked before the unit starts.
 - On start it prints `listening on http://127.0.0.1:8080` and `serving the watch on http://127.0.0.1:8788`. `curl -s http://127.0.0.1:8080/readyz` answers `ready` once it holds the lock and has applied its migrations.
