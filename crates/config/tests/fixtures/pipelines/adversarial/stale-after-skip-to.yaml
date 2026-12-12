@@ -1,0 +1,46 @@
+# Design §16, "stale forward references after `skip_to`": the first pass jumps from `start` over
+# `triage` to `write`, so `read` gets the plan of that pass. `check`'s `fail` restarts `triage`,
+# which makes every revision at or below it stale, and `triage`'s `minor` then jumps `write`: in
+# that pass `read`'s required `plan` has no current revision, though a reading of the latest
+# revision would bind it to the stale pass-1 plan. Phase 7 refuses the binding at `p/read`.
+version: 1
+
+agents:
+  coder: {}
+
+artefacts:
+  plan: {}
+
+actions:
+  start:
+    impl: { kind: agent, agent: coder }
+  triage:
+    impl: { kind: agent, agent: coder }
+    outcomes: [major, minor]
+  write:
+    impl: { kind: agent, agent: coder }
+    outputs: { plan: plan }
+  check:
+    impl: { kind: agent, agent: coder }
+    outcomes: [pass, fail]
+  read:
+    impl: { kind: agent, agent: coder }
+    inputs: { plan: plan }
+
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    calls:
+      - call: start
+        outcome:
+          done: [{ skip_to: write }]
+      - call: triage
+        outcome:
+          minor: [{ skip_to: read }]
+        rounds: [{ from: check, max: 2, exceeded: [stop] }]
+      - call: write
+      - call: check
+        outcome:
+          fail: [{ restart: triage }]
+      - call: read
+        with: { plan: write:plan }

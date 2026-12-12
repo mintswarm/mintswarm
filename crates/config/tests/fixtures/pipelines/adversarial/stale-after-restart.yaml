@@ -1,0 +1,40 @@
+# Design §16, "stale forward references after `restart`": `review`'s `change` restarts `write`,
+# which may answer `unchanged` and `skip` itself in the new pass. Its pass-1 plan is then stale,
+# since the restart's target is at or above it, and no current revision is left for `read`, whose
+# required `plan` a reading of the latest revision would bind to that pass-1 plan. Phase 7 refuses
+# the binding at `p/read`.
+version: 1
+
+agents:
+  coder: {}
+
+artefacts:
+  plan: {}
+
+actions:
+  write:
+    impl: { kind: agent, agent: coder }
+    outputs: { plan: plan }
+    outcomes: [written, unchanged]
+  review:
+    impl: { kind: agent, agent: coder }
+    inputs: { plan: { kind: plan, optional: true } }
+    outcomes: [pass, change]
+  read:
+    impl: { kind: agent, agent: coder }
+    inputs: { plan: plan }
+
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    calls:
+      - call: write
+        outcome:
+          unchanged: [skip]
+        rounds: [{ from: review, max: 2, exceeded: [stop] }]
+      - call: review
+        with: { plan: write:plan }
+        outcome:
+          change: [{ restart: write }]
+      - call: read
+        with: { plan: write:plan }
