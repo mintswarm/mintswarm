@@ -395,6 +395,7 @@ fn the_fixture_journal_reports_as_committed() {
         check(&dir.join(format!("{day}.jsonl")), &lines);
     }
     let before = snapshot(&dir);
+    // gate-inputs: crates/runner/tests/fixtures/metrics/**
     let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
     let journal = "tests/fixtures/metrics/journal";
     let mut items = Vec::new();
