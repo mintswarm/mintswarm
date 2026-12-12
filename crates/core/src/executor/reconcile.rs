@@ -32,6 +32,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use mintswarm_domain::field::FieldError;
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
 use mintswarm_domain::item_dag::{
     self, Depth, Edge, EdgeKind, ItemKey, ItemProvenance, ItemState, Observed, ObservedIssue,
@@ -93,6 +94,27 @@ pub trait ReconcileReads: Send + Sync {
         settings: &AdmissionSettings,
         issue: IssueNumber,
     ) -> impl Future<Output = Result<Option<ParentIssue>, Self::Error>> + Send;
+
+    /// The raw values of the organisation issue fields `names` on the issue, one per name and
+    /// in order, each `None` when unset; one read of its field values.
+    fn read_named_fields(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        issue: IssueNumber,
+        names: &[String],
+    ) -> impl Future<Output = Result<Vec<Option<String>>, FieldError>> + Send;
+}
+
+/// A tracker's read of organisation issue fields by name, for [`TrackerReads`].
+pub trait NamedFieldReads: Send + Sync {
+    /// The raw values of the fields `names` on `issue`, one per name and in order, each `None`
+    /// when unset.
+    fn read_named_fields(
+        &self,
+        issue: IssueNumber,
+        names: &[String],
+    ) -> impl Future<Output = Result<Vec<Option<String>>, FieldError>> + Send;
 }
 
 /// [`ReconcileReads`] over one repository's tracker, whatever repository and settings the run
@@ -111,7 +133,7 @@ impl<T> TrackerReads<T> {
 
 impl<T> ReconcileReads for TrackerReads<T>
 where
-    T: Issues + Links + Collaborators,
+    T: Issues + Links + Collaborators + NamedFieldReads,
     T::Error: ReadFailure,
 {
     type Error = T::Error;
@@ -143,6 +165,16 @@ where
         issue: IssueNumber,
     ) -> Result<Option<ParentIssue>, T::Error> {
         self.tracker.read_parent(issue).await
+    }
+
+    async fn read_named_fields(
+        &self,
+        _repository: &str,
+        _settings: &AdmissionSettings,
+        issue: IssueNumber,
+        names: &[String],
+    ) -> Result<Vec<Option<String>>, FieldError> {
+        self.tracker.read_named_fields(issue, names).await
     }
 }
 

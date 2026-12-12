@@ -2,16 +2,19 @@
 //!
 //! It keeps one [`GitHubReads`] per repository, built from the project's loaded settings: issue
 //! types resolve through their [`Kinds`](mintswarm_github::Kinds), and their trusted authors are
-//! the client's. The client is kept until the settings' commit changes, so its rate-limit pause
-//! holds across runs. Each read asks the App for a read-only installation token for the
-//! repository.
+//! the client's. Beside it sits one [`FieldClient`] for the repository's organisation issue
+//! fields, whose ETag cache revalidates each read with `If-None-Match`. Both are kept until the
+//! settings' commit changes, so the rate-limit pause and the cache hold across runs. Each read
+//! asks the App for a read-only installation token for the repository, and the issue is read
+//! without its comments.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use mintswarm_domain::field::FieldError;
 use mintswarm_domain::ids::{IssueNumber, RevId};
 use mintswarm_domain::tracker::{Dependency, Direction, Issue, Login, ParentIssue};
-use mintswarm_github::{GitHubReads, ReadError, Token};
+use mintswarm_github::{FieldClient, GitHubReads, ReadError, Token, TokenError};
 
 use super::ReconcileReads;
 use crate::tracker::github::{GitHubTrackerError, InstallationTokens};
@@ -22,8 +25,15 @@ pub struct GitHubReconcileReads<T> {
     tokens: Arc<T>,
     api_base: String,
     bot: Login,
-    /// Each repository's client, with the settings' commit it was built from.
-    clients: Mutex<HashMap<String, (RevId, Arc<GitHubReads>)>>,
+    /// Each repository's clients, with the settings' commit they were built from.
+    clients: Mutex<HashMap<String, Clients>>,
+}
+
+/// One repository's clients, built from the settings at `commit`.
+struct Clients {
+    commit: RevId,
+    reads: Arc<GitHubReads>,
+    fields: Arc<FieldClient>,
 }
 
 impl<T> std::fmt::Debug for GitHubReconcileReads<T> {
@@ -47,44 +57,66 @@ impl<T: InstallationTokens> GitHubReconcileReads<T> {
         }
     }
 
-    /// The client of `repository` (`owner/name`) for `settings`, built again when the settings'
-    /// commit changed, and a read-only token for it.
+    /// The clients of `repository` (`owner/name`) for `settings`, built again when the
+    /// settings' commit changed; a client that cannot be built is a transport error.
+    fn clients(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+    ) -> Result<(Arc<GitHubReads>, Arc<FieldClient>), String> {
+        let (owner, repo) = split(repository);
+        // A writer only replaces one entry, so a poisoned table is still consistent.
+        let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(kept) = clients.get(repository)
+            && kept.commit == settings.commit
+        {
+            return Ok((Arc::clone(&kept.reads), Arc::clone(&kept.fields)));
+        }
+        let reads = GitHubReads::new(
+            &self.api_base,
+            owner,
+            repo,
+            settings.kinds.clone(),
+            settings.trust.authors.clone(),
+            self.bot.clone(),
+        )
+        .map_err(|error| error.to_string())?;
+        let fields = FieldClient::new(&self.api_base, owner, repo).map_err(|e| e.to_string())?;
+        let kept = Clients {
+            commit: settings.commit.clone(),
+            reads: Arc::new(reads),
+            fields: Arc::new(fields),
+        };
+        let pair = (Arc::clone(&kept.reads), Arc::clone(&kept.fields));
+        clients.insert(repository.to_owned(), kept);
+        Ok(pair)
+    }
+
+    /// A read-only installation token for `repository`.
+    async fn read_token(&self, repository: &str) -> Result<Token, TokenError> {
+        let (owner, repo) = split(repository);
+        self.tokens
+            .token(owner, repo, &GitHubReads::permissions())
+            .await
+    }
+
+    /// The reads client of `repository` for `settings`, and a read-only token for it.
     async fn client(
         &self,
         repository: &str,
         settings: &AdmissionSettings,
     ) -> Result<(Arc<GitHubReads>, Token), GitHubTrackerError> {
-        let (owner, repo) = repository.split_once('/').unwrap_or((repository, ""));
-        let client = {
-            // A writer only replaces one entry, so a poisoned table is still consistent.
-            let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
-            match clients.get(repository) {
-                Some((commit, client)) if *commit == settings.commit => Arc::clone(client),
-                _ => {
-                    let client = GitHubReads::new(
-                        &self.api_base,
-                        owner,
-                        repo,
-                        settings.kinds.clone(),
-                        settings.trust.authors.clone(),
-                        self.bot.clone(),
-                    )
-                    .map_err(|error| ReadError::Transport(error.to_string()))?;
-                    let client = Arc::new(client);
-                    clients.insert(
-                        repository.to_owned(),
-                        (settings.commit.clone(), Arc::clone(&client)),
-                    );
-                    client
-                }
-            }
-        };
-        let token = self
-            .tokens
-            .token(owner, repo, &GitHubReads::permissions())
-            .await?;
-        Ok((client, token))
+        let (reads, _) = self
+            .clients(repository, settings)
+            .map_err(ReadError::Transport)?;
+        let token = self.read_token(repository).await?;
+        Ok((reads, token))
     }
+}
+
+/// `owner/name` split at its slash.
+fn split(repository: &str) -> (&str, &str) {
+    repository.split_once('/').unwrap_or((repository, ""))
 }
 
 impl<T: InstallationTokens> ReconcileReads for GitHubReconcileReads<T> {
@@ -97,7 +129,7 @@ impl<T: InstallationTokens> ReconcileReads for GitHubReconcileReads<T> {
         issue: IssueNumber,
     ) -> Result<Issue, GitHubTrackerError> {
         let (client, token) = self.client(repository, settings).await?;
-        Ok(client.read_issue(&token, issue, None).await?.issue)
+        Ok(client.read_issue_alone(&token, issue).await?)
     }
 
     async fn read_blockers(
@@ -120,5 +152,32 @@ impl<T: InstallationTokens> ReconcileReads for GitHubReconcileReads<T> {
     ) -> Result<Option<ParentIssue>, GitHubTrackerError> {
         let (client, token) = self.client(repository, settings).await?;
         Ok(client.read_parent(&token, issue).await?)
+    }
+
+    /// One pass of the repository's [`FieldClient`] with a read-only token: the issue's
+    /// `issue-field-values` are fetched once, revalidated against the client's ETag cache.
+    async fn read_named_fields(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        issue: IssueNumber,
+        names: &[String],
+    ) -> Result<Vec<Option<String>>, FieldError> {
+        let (_, fields) = self
+            .clients(repository, settings)
+            .map_err(FieldError::Transport)?;
+        let token = self
+            .read_token(repository)
+            .await
+            .map_err(|error| match error {
+                TokenError::Exhausted(exhausted) => FieldError::Exhausted(exhausted),
+                other => FieldError::Transport(other.to_string()),
+            })?;
+        let pass = fields.pass(&token);
+        let mut values = Vec::with_capacity(names.len());
+        for name in names {
+            values.push(pass.read_named(issue.clone(), name).await?);
+        }
+        Ok(values)
     }
 }
