@@ -2490,6 +2490,17 @@ async fn the_priority_store_migration_adds_the_columns_and_the_table_and_a_secon
         "jobs_priority_read",
         "an own level without a source",
     );
+    assert_check_violation(
+        admin
+            .execute(
+                "INSERT INTO mintswarm.jobs (project_id, kind, executor, priority_from) \
+                 VALUES ($1, 'JOB_KIND_RECONCILE', 'EXECUTOR_PLANE', 5)",
+                &[&PROJECT],
+            )
+            .await,
+        "jobs_priority_from",
+        "a parent issue without a source",
+    );
 
     let catalogued = catalog(&admin).await;
     let again = migrations::apply(db.config(), &tree_through(PRIORITY_STORE))

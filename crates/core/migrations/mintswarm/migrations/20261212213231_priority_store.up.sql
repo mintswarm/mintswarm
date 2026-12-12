@@ -17,7 +17,7 @@ ALTER TABLE jobs
         CHECK ((priority_own IS NULL) = (priority_source IS NULL)
                AND (priority_own IS NULL) = (priority_read_at IS NULL)),
     ADD CONSTRAINT jobs_priority_from
-        CHECK (priority_from IS NULL OR priority_source = 'parent'),
+        CHECK (priority_from IS NULL OR priority_source IS NOT DISTINCT FROM 'parent'),
     ADD CONSTRAINT jobs_priority_value
         CHECK (priority_value IS NULL OR priority_own IS NOT NULL);
 
