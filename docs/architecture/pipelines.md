@@ -602,8 +602,9 @@ The YAML reader yields each key as a string. A key is valid only as a decimal in
 - **Derived states.** `none`, `queued`, `blocked` and `done` come from the queue's derived predicates and the run's end, and a definition that declares one is refused.
 - **Resolution.** Every non-sequence action resolves to one state:
   - the action's own `state` wins; a built-in's fixed state, such as `merge` as `awaiting merge` and `await_children` as `implementing`, and a human action's default of `awaiting approval` count as its own;
-  - otherwise the nearest enclosing sequence's `state` applies;
-  - an action that resolves to none is refused.
+  - otherwise the state of the nearest enclosing sequence that declares one applies, walking outward up to the pipeline's own `state`;
+  - a sequence's own chains (its hooks, its outcome and status maps and its `rewind`) take the state around its call, not its own, which is for its call sites;
+  - an action that resolves to none is refused at its call path (`no_state`).
 - **Storage.** The compiled program stores the state per call path.
 
 ```yaml
@@ -1158,6 +1159,9 @@ The checker is planned, with the language:
      - **unambiguous groups:** no two pipelines in one concurrency group can match the same event;
      - **no label cycle:** the label graph has an edge from pipeline P to pipeline Q when P's program reaches `add_label` or `remove_label` with a label that Q's trigger fires on, and a cycle is a load error. Labels are load-time strings, so the graph is static;
   9. check security: capabilities within the ceiling and the permission grants, no credential-bearing provider bound to a `command` action, and merges only through the `merge` built-in;
-  10. report the safeguards each pipeline leaves out and the lifecycle state of every action.
+  10. report, per pipeline, the safeguards it leaves out, its `dangerously-auto` call sites and the resolved [lifecycle state](#lifecycle-state) of every non-sequence call path, refusing a call that resolves to none (`no_state`). It reads only what phases 1 to 6 keep. Each safeguard is a fixed rule over the pipeline's flow, searched from its first call and from its trigger's `limit.exceeded` chain, with a hook's failure as a status of its call site ([6.2](#62-routing)):
+     - **no review before merge:** some path reaches a `merge` call without passing a `check_review` or `check_verdict` call;
+     - **no approval before implementation:** some path reaches a call that resolves to `implementing` without passing a human call that resolves to `awaiting approval`;
+     - **`dangerously-auto`:** every `check_verdict` call whose mode, literal or read through a `$setting` reference, resolves to `dangerously-auto`, listed by call path.
 
   The output is the compiled program: a flat table of call sites keyed by call path, with their resolved routing, guards, ranks, bindings, timeouts and states, serialised canonically and stored as a blob under its sha256.
