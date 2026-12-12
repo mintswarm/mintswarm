@@ -1,7 +1,8 @@
 //! State-sync in `serve`, over the in-memory tracker and a real database: each delivery the host
 //! ingests reaches the project's hand-off and its evaluation, a project is swept once its trust
-//! loads and again after a lost delivery, a held evaluation holds back no delivery, and the
-//! built binary's `state-sync` subcommand plans the evaluations a running plane applies.
+//! loads and again after a lost delivery, a held evaluation holds back no delivery, a project
+//! without `tracker.state` gets `reconcile` jobs only and no sweep, and the built binary's
+//! `state-sync` subcommand plans the pairs a running plane applies.
 //!
 //! Every wait polls with a bounded deadline. Runs only with `--features pg-tests` and a local
 //! Postgres or container image.
@@ -24,7 +25,7 @@ use mintswarm_config::{
 };
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::{
-    ExecutorReport, HandlerFuture, Handlers, PlaneExecutor, PlaneJobHandler, Timings,
+    Done, ExecutorReport, HandlerFuture, Handlers, PlaneExecutor, PlaneJobHandler, Timings,
 };
 use mintswarm_core::migrations;
 use mintswarm_core::projects::ProjectRoutes;
@@ -43,7 +44,7 @@ use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, ProjectId, RevId};
 use mintswarm_domain::tracker::{Dependency, Direction, Issue, IssueType, Kinds, Login};
 use mintswarm_proto::job::kind::Kind;
-use mintswarm_proto::job::queue::{AttemptFailure, Job, RetrySettings};
+use mintswarm_proto::job::queue::{AttemptFailure, Job, RetrySettings, Successors};
 use mintswarm_proto::job::v1::JobKind;
 use mintswarm_proto::watch::v1::{WatchEvent, WatchFilter};
 use mintswarm_server::serve::{Report, host, trust_task};
@@ -285,10 +286,15 @@ impl World {
         }));
     }
 
-    /// Loads `widgets` as its trust loop would: its settings set, then its id sent to the
-    /// loader, and waits until its hand-off is in the tables.
+    /// Loads `widgets` with [`admission_settings`], as [`World::load_with`] does.
     async fn load(&mut self) {
-        self.admission.set(&project(), admission_settings());
+        self.load_with(admission_settings()).await;
+    }
+
+    /// Loads `widgets` as its trust loop would: its `settings` set, then its id sent to the
+    /// loader, and waits until its hand-off is in the tables.
+    async fn load_with(&mut self, settings: AdmissionSettings) {
+        self.admission.set(&project(), settings);
         let (loaded, ids) = mpsc::unbounded_channel();
         loaded.send(project()).expect("the loader listens");
         self.start_loader(ids);
@@ -298,7 +304,9 @@ impl World {
         .await;
     }
 
-    /// An executor with the state-sync handlers of `kinds`, `evaluate` wrapped by `wrap`.
+    /// An executor with the state-sync handlers of `kinds`, `evaluate` wrapped by `wrap`, and,
+    /// with `evaluate`, a `reconcile` handler that completes at once, so each evaluation a
+    /// delivery blocks on its number's `reconcile` runs.
     async fn executor(
         &self,
         kinds: &[JobKind],
@@ -318,6 +326,7 @@ impl World {
                     self.tables.evaluators.clone(),
                 ))),
             );
+            handlers.insert(Kind::Job(JobKind::Reconcile), Arc::new(Reconciled));
         }
         PlaneExecutor::start(
             queue_on(&self.db).await,
@@ -379,6 +388,20 @@ impl World {
                 _ => None,
             })
             .collect()
+    }
+}
+
+/// A `reconcile` handler that completes at once.
+struct Reconciled;
+
+impl PlaneJobHandler for Reconciled {
+    fn run(&self, _: Job) -> HandlerFuture {
+        Box::pin(async {
+            Ok(Done {
+                usage: Value::Null,
+                successors: Successors::default(),
+            })
+        })
     }
 }
 
@@ -508,6 +531,10 @@ fn set_to(number: u64, option: &str, by: &str) -> Value {
 
 fn evaluate_key(number: u64) -> String {
     format!("evaluate:{PROJECT}:{number}")
+}
+
+fn reconcile_key(number: u64) -> String {
+    format!("reconcile:{PROJECT}:{REPO}#{number}")
 }
 
 /// Every webhook event `store` holds.
@@ -845,15 +872,41 @@ projects:
         String::from_utf8_lossy(&output.stderr)
     );
     let planned: Vec<&str> = stdout.lines().collect();
-    assert_eq!(planned.len(), 2, "{stdout}");
-    assert!(
-        planned[0].starts_with(&format!("planned {} ", evaluate_key(7))),
-        "{stdout}"
-    );
-    assert!(
-        planned[1].starts_with(&format!("planned {} ", evaluate_key(8))),
-        "{stdout}"
-    );
+    assert_eq!(planned.len(), 4, "{stdout}");
+    for (index, key) in [
+        reconcile_key(7),
+        evaluate_key(7),
+        reconcile_key(8),
+        evaluate_key(8),
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(
+            planned[index].starts_with(&format!("planned {key} ")),
+            "{stdout}"
+        );
+    }
+    // Each pair is at the priority of triggered evaluations, its evaluate blocked by its
+    // reconcile.
+    for number in [7, 8] {
+        let row = world
+            .admin
+            .query_one(
+                "SELECT r.priority, e.priority, \
+                 (SELECT count(*) FROM mintswarm.job_blocks b \
+                  WHERE b.blocked_id = e.id AND b.blocker_id = r.id \
+                  AND b.reason = 'BLOCK_REASON_PIPELINE') \
+                 FROM mintswarm.jobs r, mintswarm.jobs e \
+                 WHERE r.coalesce_key = $1 AND e.coalesce_key = $2",
+                &[&reconcile_key(number), &evaluate_key(number)],
+            )
+            .await
+            .expect("both jobs are on the queue");
+        assert_eq!(row.get::<_, i32>(0), 0, "#{number}");
+        assert_eq!(row.get::<_, i32>(1), 0, "#{number}");
+        assert_eq!(row.get::<_, i64>(2), 1, "#{number}");
+    }
 
     // The running plane's executor applies them.
     let _executor = world
@@ -874,6 +927,70 @@ projects:
         _ => false,
     });
     assert!(!wrote_8, "nothing is written for #8");
+}
+
+#[tokio::test]
+async fn a_project_without_tracker_state_gets_reconcile_jobs_only() {
+    let mut world = world().await;
+    world
+        .load_with(AdmissionSettings {
+            state: None,
+            ..admission_settings()
+        })
+        .await;
+    let store = Arc::new(MemoryWatchLog::new());
+    let host = hosted(&world, Arc::clone(&store)).await;
+    for (event, delivery, body) in [
+        ("issues", "d-closed", closed(3)),
+        ("issue_dependencies", "d-linked", blocked_by_added(7, 4)),
+    ] {
+        assert_eq!(
+            post(&host.receiver, event, delivery, &body).await,
+            StatusCode::ACCEPTED
+        );
+    }
+    until("the reconcile jobs", async || {
+        world.jobs("JOB_KIND_RECONCILE").await == 3
+    })
+    .await;
+    for number in [3, 7, 4] {
+        assert_eq!(
+            world.jobs_keyed(&reconcile_key(number)).await,
+            1,
+            "#{number}"
+        );
+    }
+    assert_eq!(world.jobs("JOB_KIND_EVALUATE").await, 0);
+    assert_eq!(world.jobs("JOB_KIND_SWEEP").await, 0);
+    assert_eq!(world.state_sync_reports(), [(PROJECT.to_owned(), "off")]);
+}
+
+#[tokio::test]
+async fn a_mark_on_a_reconcile_only_project_plans_no_sweep() {
+    let mut world = world().await;
+    world
+        .load_with(AdmissionSettings {
+            state: None,
+            ..admission_settings()
+        })
+        .await;
+    let hand_off = world.tables.hand_offs.get(&project());
+    assert!(
+        hand_off.is_some_and(|hand_off| !hand_off.evaluates()),
+        "a reconcile-only hand-off is loaded, so a lost delivery marks it"
+    );
+    world.relay.mark_loaded();
+    until("the lost delivery's mark to clear", async || {
+        world.relay.marked().is_empty()
+    })
+    .await;
+    world.relay.mark(&project());
+    until("the project's mark to clear", async || {
+        world.relay.marked().is_empty()
+    })
+    .await;
+    assert_eq!(world.jobs("JOB_KIND_SWEEP").await, 0);
+    assert_eq!(world.state_sync_reports(), [(PROJECT.to_owned(), "off")]);
 }
 
 /// `config` as a libpq key-value connection string.

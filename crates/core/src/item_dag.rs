@@ -21,10 +21,13 @@
 //! write ([`TrackedItemsError::Invalid`], [`TrackedItemsError::OutOfRange`]) are found before
 //! anything is written, and leave the transaction usable. A database error poisons it: its
 //! commit rolls back and gives [`TrackedItemsError::Aborted`].
+//!
+//! [`trigger`] reduces a delivery to the numbers whose `reconcile` jobs it plans.
 
 mod memory;
 pub(crate) mod postgres;
 mod sql;
+pub mod trigger;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;

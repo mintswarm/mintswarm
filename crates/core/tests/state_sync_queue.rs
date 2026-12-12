@@ -17,6 +17,7 @@ use mintswarm_config::{
 };
 use mintswarm_core::approvals::trigger::{ApprovalCause, Sender, reduce as approvals_reduce};
 use mintswarm_core::blob::{BlobStore, MemoryBlobs};
+use mintswarm_core::item_dag::trigger::{PickUp, Target, reduce};
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::Settings;
 use mintswarm_core::state_sync::StateSync;
@@ -24,7 +25,6 @@ use mintswarm_core::state_sync::queue::{
     Entry, Evaluated, Evaluator, SETTLE, SettleNeed, completion, evaluate_key, settle_marker,
 };
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
-use mintswarm_core::state_sync::trigger::{pick_up, reduce};
 use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_core::tracker::ReadFailure;
 use mintswarm_core::watch::{Normalised, Senders, WEBHOOK_KIND, normalise, untrusted};
@@ -203,6 +203,33 @@ fn entry(cause: Cause, fan_out: bool) -> Entry {
     entry
 }
 
+/// The entries of `targets`, each with its number, leaving out the targets without one.
+fn entries_of(targets: Vec<Target>) -> Vec<(IssueNumber, Entry)> {
+    targets
+        .into_iter()
+        .filter_map(|target| Some((target.item.issue().clone(), target.entry?)))
+        .collect()
+}
+
+/// State-sync's entries of `event` in [`REPO`], as a delivery with an empty raw payload and no
+/// pick-up.
+fn reduced(event: &WatchEvent) -> Vec<(IssueNumber, Entry)> {
+    let delivery = Normalised {
+        event: event.clone(),
+        payload: b"{}".to_vec(),
+    };
+    entries_of(reduce(&delivery, REPO, None))
+}
+
+/// The pick-up's entries of `delivery` in [`REPO`] under `source`, with `keeper` the keeper.
+fn pick_up(
+    delivery: &Normalised,
+    source: &FieldSource,
+    keeper: &Login,
+) -> Vec<(IssueNumber, Entry)> {
+    entries_of(reduce(delivery, REPO, Some(PickUp { source, keeper })))
+}
+
 #[test]
 fn issue_events_reduce_to_the_issue_marked_for_fan_out() {
     // The change the fan-out gives comes from the issue's state at fan-out time, not the action.
@@ -260,7 +287,7 @@ fn issue_events_reduce_to_the_issue_marked_for_fan_out() {
         ),
     ];
     for (event, expected) in cases {
-        assert_eq!(reduce(&event, REPO), expected, "{event:?}");
+        assert_eq!(reduced(&event), expected, "{event:?}");
     }
 }
 
@@ -303,7 +330,7 @@ fn dependency_events_reduce_to_the_blocked_issue() {
             .map(|change| (IssueNumber(6), entry(triggered(&[(3, change)]), false)))
             .into_iter()
             .collect();
-        assert_eq!(reduce(&event, REPO), expected, "{event:?}");
+        assert_eq!(reduced(&event), expected, "{event:?}");
     }
 
     // A blocker in another repository is a change named with its own repository, so it is
@@ -318,13 +345,13 @@ fn dependency_events_reduce_to_the_blocked_issue() {
             }],
         };
         let expected = vec![(IssueNumber(6), entry(cause, false))];
-        assert_eq!(reduce(&event, REPO), expected, "{event:?}");
+        assert_eq!(reduced(&event), expected, "{event:?}");
     }
 
     // A blocking side without a repository is in this one.
     let event = link("blocked_by_added", side(REPO, 6), side("", 3));
     let expected = vec![(IssueNumber(6), entry(triggered(&[(3, added)]), false))];
-    assert_eq!(reduce(&event, REPO), expected, "{event:?}");
+    assert_eq!(reduced(&event), expected, "{event:?}");
 }
 
 #[test]
@@ -720,7 +747,7 @@ fn posts(writes: &[FakeWrite], number: u64) -> usize {
 fn delivered(events: &[WatchEvent], number: u64) -> Entry {
     let mut out = Entry::none();
     for event in events {
-        for (issue, entry) in reduce(event, REPO)
+        for (issue, entry) in reduced(event)
             .into_iter()
             .chain(approvals_reduce(event, REPO, None))
         {
@@ -1395,7 +1422,7 @@ fn labels_source() -> FieldSource {
 }
 
 fn picked(delivery: &Normalised, source: &FieldSource) -> Vec<(IssueNumber, Entry)> {
-    pick_up(delivery, REPO, source, &Login(KEEPER.to_owned()))
+    pick_up(delivery, source, &Login(KEEPER.to_owned()))
 }
 
 #[test]
@@ -1469,23 +1496,23 @@ fn a_recorded_field_write_to_queued_is_picked_up() {
     let want = [(IssueNumber(512), Entry::triggered(Vec::new()))];
     // A replacement of the value the issue held.
     assert_eq!(
-        pick_up(&through_the_normaliser(&recorded), REPO, &source, &keeper),
+        pick_up(&through_the_normaliser(&recorded), &source, &keeper),
         want
     );
     // A first value, with no `changes`.
     let mut first = recorded.clone();
     first.as_object_mut().expect("an object").remove("changes");
     assert_eq!(
-        pick_up(&through_the_normaliser(&first), REPO, &source, &keeper),
+        pick_up(&through_the_normaliser(&first), &source, &keeper),
         want
     );
     // The same write to another option, or by the keeper, gives nothing.
     let mut other = recorded.clone();
     other["issue_field_value"]["option"]["name"] = json!(BLOCKED);
-    assert!(pick_up(&through_the_normaliser(&other), REPO, &source, &keeper).is_empty());
+    assert!(pick_up(&through_the_normaliser(&other), &source, &keeper).is_empty());
     let mut own = recorded;
     own["sender"]["login"] = json!(KEEPER);
-    assert!(pick_up(&through_the_normaliser(&own), REPO, &source, &keeper).is_empty());
+    assert!(pick_up(&through_the_normaliser(&own), &source, &keeper).is_empty());
 }
 
 #[test]
@@ -1591,17 +1618,17 @@ fn approvals_are_off_until_switched_on() {
         payload: b"{}".to_vec(),
     };
     let off = hand_off(&labels_source());
-    assert!(off.reduce(&label).is_empty());
-    assert!(off.reduce(&comment).is_empty());
+    assert!(entries_of(off.reduce(&label)).is_empty());
+    assert!(entries_of(off.reduce(&comment)).is_empty());
     let on = hand_off(&labels_source()).with_approvals();
-    assert_eq!(on.reduce(&label).len(), 1);
-    assert_eq!(on.reduce(&comment).len(), 1);
+    assert_eq!(entries_of(on.reduce(&label)).len(), 1);
+    assert_eq!(entries_of(on.reduce(&comment)).len(), 1);
     // State-sync's own reductions run either way.
     let closed = Normalised {
         event: issues_event("closed", 7),
         payload: b"{}".to_vec(),
     };
-    assert_eq!(off.reduce(&closed), reduce(&closed.event, REPO));
+    assert_eq!(entries_of(off.reduce(&closed)), reduced(&closed.event));
     let queued = normalised(
         "field_added",
         7,
@@ -1610,7 +1637,7 @@ fn approvals_are_off_until_switched_on() {
         None,
     );
     assert_eq!(
-        hand_off(&field_source()).reduce(&queued),
+        entries_of(hand_off(&field_source()).reduce(&queued)),
         [(IssueNumber(7), Entry::triggered(Vec::new()))]
     );
 }

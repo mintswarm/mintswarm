@@ -3,7 +3,8 @@
 //! across instances, a delivery during a lease, a close and a dependency change within one
 //! delivery, fan-out under retries and the settle repeat, the sweep and its commit, a dropped
 //! instance's evaluation retried, a project an instance does not serve, and the sweep's lower
-//! priority, which a triggered hand-off raises.
+//! priority, which a triggered hand-off raises; and the pair each delivery plans, a `reconcile`
+//! and the `evaluate` it blocks, read from the queue before any executor runs.
 //!
 //! Every wait polls with a bounded deadline; the timings are short, with margins for a loaded
 //! machine. Runs only with `--features pg-tests` and a local Postgres or container image.
@@ -21,12 +22,16 @@ use mintswarm_config::{
     Trust, TrustMatch,
 };
 use mintswarm_core::blob::MemoryBlobs;
-use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, PlaneJobHandler, Timings};
+use mintswarm_core::executor::{
+    Done, ExecutorReport, HandlerFuture, Handlers, PlaneExecutor, PlaneJobHandler, Timings,
+};
+use mintswarm_core::item_dag::trigger::reconcile_job;
 use mintswarm_core::migrations;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::Settings;
 use mintswarm_core::state_sync::queue::{
-    Entry, EvaluateHandler, Evaluator, SWEEP_PRIORITY, StateSync, TRIGGERED_PRIORITY, plan_evaluate,
+    Entry, EvaluateHandler, Evaluator, SWEEP_PRIORITY, StateSync, TRIGGERED_PRIORITY, evaluate_key,
+    plan_evaluate, plan_pair,
 };
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::state_sync::store::{CheckpointStore, PgCheckpoints};
@@ -35,9 +40,10 @@ use mintswarm_core::state_sync::sweep::{
 };
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError};
-use mintswarm_core::watch::{Normalised, WEBHOOK_KIND};
+use mintswarm_core::watch::{Normalised, WEBHOOK_KIND, untrusted};
 use mintswarm_domain::field::{FieldError, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
+use mintswarm_domain::item_dag::{ItemKey, reconcile_key};
 use mintswarm_domain::queue::Retries;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, Collaborators, Comment, CommentEdits,
@@ -47,11 +53,13 @@ use mintswarm_domain::tracker::{
 use mintswarm_github::{IssueList, IssueQuery};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
-    Coalesced, Holder, JobQueue, JobScope, RetrySettings, ServiceScope, TakeFilter,
+    Coalesced, Holder, Job, JobQueue, JobScope, LoggedOutcome, RetrySettings, ServiceScope,
+    Successors, TakeFilter, Taken,
 };
 use mintswarm_proto::job::v1::{Executor, JobKind};
+use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use mintswarm_proto::watch::v1::{
-    GitHubWebhook, IssueDependency, ItemKind, ItemRef, Subject, WatchEvent, watch_event,
+    Actor, GitHubWebhook, IssueDependency, ItemKind, ItemRef, Subject, WatchEvent, watch_event,
 };
 use serde_json::Value;
 use tokio::time::Instant;
@@ -674,6 +682,7 @@ impl World {
         );
         handlers.insert(Kind::Job(JobKind::Sweep), Arc::new(sweep));
         handlers.insert(Kind::Job(JobKind::SweepCommit), Arc::new(commit));
+        handlers.insert(Kind::Job(JobKind::Reconcile), Arc::new(Reconciled));
         PlaneExecutor::start(
             queue,
             self.db.config().clone(),
@@ -756,6 +765,21 @@ impl World {
             .tracker
             .inner
             .field(&IssueNumber(number), &field_source())
+    }
+}
+
+/// A `reconcile` handler that completes at once, so the `evaluate` each delivery blocks on its
+/// number's `reconcile` runs.
+struct Reconciled;
+
+impl PlaneJobHandler for Reconciled {
+    fn run(&self, _: Job) -> HandlerFuture {
+        Box::pin(async {
+            Ok(Done {
+                usage: Value::Null,
+                successors: Successors::default(),
+            })
+        })
     }
 }
 
@@ -1280,4 +1304,403 @@ async fn a_triggered_evaluation_is_taken_ahead_of_a_sweep_backlog() {
         })
     );
     assert_eq!(taken[0].job.priority, TRIGGERED_PRIORITY);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The pair: each read from the queue with no executor running.
+
+/// A job as the queue holds it.
+#[derive(Debug)]
+struct Row {
+    id: i64,
+    priority: i32,
+    xmin: String,
+    payload: Value,
+}
+
+impl World {
+    /// The job holding coalesce key `key`, if any.
+    async fn row(&self, key: &str) -> Option<Row> {
+        self.admin
+            .query_opt(
+                "SELECT id, priority, xmin::text, payload::text FROM mintswarm.jobs \
+                 WHERE coalesce_key = $1",
+                &[&key],
+            )
+            .await
+            .expect("the test database answers")
+            .map(|row| Row {
+                id: row.get(0),
+                priority: row.get(1),
+                xmin: row.get(2),
+                payload: serde_json::from_str(row.get::<_, &str>(3)).expect("a payload is JSON"),
+            })
+    }
+
+    /// The reasons of the edges "`blocked` blocked by `blocker`".
+    async fn edges(&self, blocked: &Row, blocker: &Row) -> Vec<String> {
+        self.admin
+            .query(
+                "SELECT reason FROM mintswarm.job_blocks WHERE blocked_id = $1 AND blocker_id = $2",
+                &[&blocked.id, &blocker.id],
+            )
+            .await
+            .expect("the test database answers")
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
+    }
+
+    /// How many edges the queue holds.
+    async fn all_edges(&self) -> i64 {
+        self.count("SELECT count(*) FROM mintswarm.job_blocks", &[])
+            .await
+    }
+
+    /// The `reconcile` row of `number` in the world's first project's repository.
+    async fn reconcile_of(&self, number: u64) -> Option<Row> {
+        self.row(&reconcile_key(&key(number))).await
+    }
+
+    /// The `evaluate` row of `number` in the world's first project.
+    async fn evaluate_of(&self, number: u64) -> Option<Row> {
+        self.row(&evaluate_key(&self.p.project, &IssueNumber(number)))
+            .await
+    }
+
+    /// Asserts that `number` has its pair, planned in one transaction, with one `pipeline`
+    /// edge from the `evaluate` to the `reconcile`, and gives the `evaluate`.
+    async fn pair_of(&self, number: u64) -> Row {
+        let reconcile = self.reconcile_of(number).await.expect("the reconcile");
+        let evaluate = self.evaluate_of(number).await.expect("the evaluate");
+        assert_eq!(
+            self.edges(&evaluate, &reconcile).await,
+            ["BLOCK_REASON_PIPELINE"],
+            "#{number}"
+        );
+        assert_eq!(reconcile.xmin, evaluate.xmin, "#{number}: one transaction");
+        assert_eq!(reconcile.priority, TRIGGERED_PRIORITY);
+        assert_eq!(evaluate.priority, TRIGGERED_PRIORITY);
+        evaluate
+    }
+
+    /// Takes at most one ready job of `kind`.
+    async fn take_one(&self, kind: JobKind) -> Option<Taken> {
+        self.queue
+            .take(
+                TakeFilter {
+                    executor: Executor::Plane,
+                    runner: None,
+                    kinds: Some(vec![Kind::Job(kind)]),
+                    limit: 1,
+                    retries: retries(),
+                },
+                Holder::Plane("test".to_owned()),
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("the take answers")
+            .pop()
+    }
+
+    /// Completes `taken` with no successors.
+    async fn complete(&self, taken: Taken) {
+        self.queue
+            .complete(
+                taken.fence,
+                LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
+                Value::Null,
+                Successors::default(),
+            )
+            .await
+            .expect("the completion answers");
+    }
+}
+
+/// The DAG key of `number` in the world's first project's repository.
+fn key(number: u64) -> ItemKey {
+    ItemKey::new(ProjectId(PROJECT.to_owned()), REPO, IssueNumber(number))
+}
+
+/// `event` by `actor`, with the raw `payload`.
+fn by(mut event: WatchEvent, actor: &str, payload: &Value) -> Normalised {
+    event.actor = Some(Actor {
+        login: actor.to_owned(),
+        ..Actor::default()
+    });
+    Normalised {
+        event,
+        payload: serde_json::to_vec(payload).expect("a payload serialises"),
+    }
+}
+
+/// The raw payload of a `field_added` delivery that sets `msw-state` to `queued`.
+fn set_to_queued() -> Value {
+    serde_json::json!({
+        "action": "field_added",
+        "issue_field": { "field_type": "single_select", "id": 1, "name": "msw-state" },
+        "issue_field_value": { "id": 2, "option": { "id": 3, "name": QUEUED }, "value_id": 3 },
+    })
+}
+
+#[tokio::test]
+async fn a_close_or_reopen_plans_the_pair_in_one_transaction() {
+    let world = world().await;
+    let hand_off = world.hand_off(&world.p);
+    hand_off
+        .on_delivery(&delivery(closed(3)))
+        .await
+        .expect("the hand-off plans");
+    let evaluate = world.pair_of(3).await;
+    assert!(
+        evaluate.payload.get("fan_out").is_some(),
+        "{:?}",
+        evaluate.payload
+    );
+    hand_off
+        .on_delivery(&delivery(webhook("issues", "reopened", REPO, 4, None)))
+        .await
+        .expect("the hand-off plans");
+    world.pair_of(4).await;
+    assert_eq!(world.all_edges().await, 2);
+}
+
+#[tokio::test]
+async fn a_dependency_change_gives_the_blocked_issue_the_pair() {
+    let world = world().await;
+    world
+        .hand_off(&world.p)
+        .on_delivery(&delivery(linked(7, 3)))
+        .await
+        .expect("the hand-off plans");
+    let evaluate = world.pair_of(7).await;
+    assert!(
+        evaluate
+            .payload
+            .get(format!("blocker:{REPO}#3:added"))
+            .is_some(),
+        "{:?}",
+        evaluate.payload
+    );
+    // The blocker gets its reconcile alone.
+    assert!(world.reconcile_of(3).await.is_some());
+    assert!(world.evaluate_of(3).await.is_none());
+    assert_eq!(world.all_edges().await, 1);
+}
+
+#[tokio::test]
+async fn a_pick_up_by_anyone_but_the_keeper_plans_the_pair() {
+    let world = world().await;
+    let field_added = || webhook("issues", "field_added", REPO, 5, None);
+    let hand_off = world.hand_off(&world.p);
+    hand_off
+        .on_delivery(&by(field_added(), MAINTAINER, &set_to_queued()))
+        .await
+        .expect("the hand-off plans");
+    world.pair_of(5).await;
+
+    // The keeper's same write plans nothing: a field write alone is no reconcile subject.
+    hand_off
+        .on_delivery(&by(
+            webhook("issues", "field_added", REPO, 6, None),
+            "keeper[bot]",
+            &set_to_queued(),
+        ))
+        .await
+        .expect("the hand-off plans");
+    assert!(world.evaluate_of(6).await.is_none());
+    assert!(world.reconcile_of(6).await.is_none());
+
+    // In labels mode the keeper's `labeled` of `queued` is reconciled, with no evaluate.
+    let labels = StateSync::new(
+        PgJobQueue::new(pool_on(&world.db)),
+        world.p.project.clone(),
+        REPO.to_owned(),
+        &FieldSource::Labels {
+            label: "msw-state:{option}".to_owned(),
+        },
+        Login("keeper[bot]".to_owned()),
+    );
+    let mut event = webhook("issues", "labeled", REPO, 8, None);
+    if let Some(watch_event::Body::GithubWebhook(webhook)) = event.body.as_mut() {
+        webhook
+            .detail
+            .insert("label".to_owned(), untrusted("msw-state:queued"));
+    }
+    labels
+        .on_delivery(&by(event, "keeper[bot]", &serde_json::json!({})))
+        .await
+        .expect("the hand-off plans");
+    assert!(world.reconcile_of(8).await.is_some());
+    assert!(world.evaluate_of(8).await.is_none());
+    assert_eq!(world.all_edges().await, 1);
+}
+
+#[tokio::test]
+async fn a_pull_request_plans_its_evaluate_alone_and_a_comment_the_pair() {
+    let world = world().await;
+    let hand_off = world.hand_off(&world.p);
+    let mut pushed = webhook("pull_request", "synchronize", REPO, 9, None);
+    if let Some(subject) = pushed.subject.as_mut() {
+        subject.item_kind = ItemKind::PullRequest.into();
+    }
+    hand_off
+        .on_delivery(&delivery(pushed))
+        .await
+        .expect("the hand-off plans");
+    let evaluate = world
+        .evaluate_of(9)
+        .await
+        .expect("the pull request's evaluate");
+    assert!(
+        evaluate.payload.get("pull").is_some(),
+        "{:?}",
+        evaluate.payload
+    );
+    assert!(world.reconcile_of(9).await.is_none());
+    assert_eq!(world.all_edges().await, 0);
+
+    hand_off
+        .on_delivery(&delivery(commented(7)))
+        .await
+        .expect("the hand-off plans");
+    world.pair_of(7).await;
+}
+
+#[tokio::test]
+async fn an_edit_plans_a_reconcile_alone() {
+    let world = world().await;
+    world
+        .hand_off(&world.p)
+        .on_delivery(&delivery(webhook("issues", "edited", REPO, 7, None)))
+        .await
+        .expect("the hand-off plans");
+    assert!(world.reconcile_of(7).await.is_some());
+    assert_eq!(world.jobs("JOB_KIND_EVALUATE").await, 0);
+    assert_eq!(world.jobs("JOB_KIND_RECONCILE").await, 1);
+}
+
+#[tokio::test]
+async fn planning_the_pair_twice_leaves_one_edge() {
+    let world = world().await;
+    let hand_off = world.hand_off(&world.p);
+    for _ in 0..2 {
+        hand_off
+            .on_delivery(&delivery(closed(3)))
+            .await
+            .expect("the hand-off plans");
+    }
+    world.pair_of(3).await;
+    assert_eq!(world.all_edges().await, 1);
+    assert_eq!(world.jobs("JOB_KIND_RECONCILE").await, 1);
+    assert_eq!(world.jobs("JOB_KIND_EVALUATE").await, 1);
+}
+
+#[tokio::test]
+async fn a_triggered_pair_raises_a_held_sweep_planned_reconcile_and_evaluate() {
+    let world = world().await;
+    let reconcile = world
+        .queue
+        .coalesce(reconcile_job(&key(7), SWEEP_PRIORITY))
+        .await
+        .expect("the reconcile is planned");
+    let evaluate = plan_at(&world, 7, &Entry::of(Cause::Sweep), SWEEP_PRIORITY).await;
+    assert_eq!(world.priority(reconcile.job()).await, SWEEP_PRIORITY);
+    assert_eq!(world.priority(evaluate.job()).await, SWEEP_PRIORITY);
+
+    let pair = plan_pair(
+        &world.queue,
+        &key(7),
+        Some(&Entry::triggered(Vec::new())),
+        TRIGGERED_PRIORITY,
+    )
+    .await
+    .expect("the pair is planned");
+    assert_eq!(pair.reconcile, Coalesced::Merged(reconcile.job().clone()));
+    assert_eq!(
+        pair.evaluate,
+        Some(Coalesced::Merged(evaluate.job().clone()))
+    );
+    assert_eq!(world.priority(reconcile.job()).await, TRIGGERED_PRIORITY);
+    assert_eq!(world.priority(evaluate.job()).await, TRIGGERED_PRIORITY);
+    assert_eq!(world.all_edges().await, 1);
+}
+
+#[tokio::test]
+async fn a_cancelled_reconcile_gets_no_edge() {
+    let world = world().await;
+    let reconcile = world
+        .queue
+        .coalesce(reconcile_job(&key(7), TRIGGERED_PRIORITY))
+        .await
+        .expect("the reconcile is planned");
+    let id: i64 = reconcile.job().0.parse().expect("a job id is a number");
+    world
+        .admin
+        .execute(
+            "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_CANCELLED' WHERE id = $1",
+            &[&id],
+        )
+        .await
+        .expect("the test database answers");
+    let pair = plan_pair(
+        &world.queue,
+        &key(7),
+        Some(&Entry::triggered(Vec::new())),
+        TRIGGERED_PRIORITY,
+    )
+    .await
+    .expect("the pair is planned");
+    assert_eq!(
+        pair.reconcile,
+        Coalesced::Unchanged(reconcile.job().clone())
+    );
+    assert!(
+        matches!(pair.evaluate, Some(Coalesced::Inserted(_))),
+        "{pair:?}"
+    );
+    assert_eq!(world.all_edges().await, 0);
+}
+
+#[tokio::test]
+async fn an_evaluate_waits_for_a_leased_reconcile_and_its_rerun() {
+    let world = world().await;
+    let entry = Entry::triggered(Vec::new());
+    plan_pair(&world.queue, &key(7), Some(&entry), TRIGGERED_PRIORITY)
+        .await
+        .expect("the pair is planned");
+    let leased = world
+        .take_one(JobKind::Reconcile)
+        .await
+        .expect("the reconcile is ready");
+    let again = plan_pair(&world.queue, &key(7), Some(&entry), TRIGGERED_PRIORITY)
+        .await
+        .expect("the pair is planned");
+    assert_eq!(again.reconcile, Coalesced::Rerun(leased.job.id.clone()));
+    assert!(
+        matches!(again.evaluate, Some(Coalesced::Merged(_))),
+        "{again:?}"
+    );
+    assert_eq!(world.all_edges().await, 1);
+
+    assert!(world.take_one(JobKind::Evaluate).await.is_none());
+    // The rerun re-opens the reconcile, which still blocks the evaluate.
+    world.complete(leased).await;
+    assert!(world.take_one(JobKind::Evaluate).await.is_none());
+    let rerun = world
+        .take_one(JobKind::Reconcile)
+        .await
+        .expect("the rerun is ready");
+    world.complete(rerun).await;
+    let evaluate = world
+        .take_one(JobKind::Evaluate)
+        .await
+        .expect("the evaluate is ready once its reconcile is done");
+    assert_eq!(
+        evaluate.job.scope,
+        JobScope::Service(ServiceScope {
+            project: world.p.project.clone(),
+            issue: Some(IssueNumber(7)),
+        })
+    );
 }

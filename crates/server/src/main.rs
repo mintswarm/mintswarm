@@ -112,11 +112,13 @@ enum Command {
     Cla(ClaArgs),
     /// Run one of the plane's jobs or built-ins for one subject, as the plane runs it
     Tool(ToolArgs),
-    /// Apply the msw-state rule once to each issue given: plan one evaluate job per issue on the
-    /// plane's job queue, at the priority of triggered evaluations, and print `planned
-    /// evaluate:<project>:<n> <job id>` per issue. A running `serve` that has loaded the
-    /// project evaluates them, with the keeper's token. Exit 0 when planned, 2 for a bad
-    /// argument, unusable settings or a repository no project names, 1 for a database failure
+    /// Apply the msw-state rule once to each issue given: plan each issue's pair on the plane's
+    /// job queue, a reconcile job and the evaluate job it blocks, at the priority of triggered
+    /// evaluations, and print `planned reconcile:<project>:<repository>#<n> <job id>`, then
+    /// `planned evaluate:<project>:<n> <job id>`, per issue. A running `serve` that has loaded
+    /// the project runs them, with the keeper's token. Exit 0 when planned, 2 for a bad
+    /// argument, unusable settings, a repository no project names or a project that tracks no
+    /// GitHub repository, 1 for a database failure
     StateSync(StateSyncArgs),
 }
 

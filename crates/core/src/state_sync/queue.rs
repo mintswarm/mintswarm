@@ -3,15 +3,25 @@
 //! per evaluator. Nothing of an evaluation is kept in memory between jobs.
 //!
 //! [`StateSync`] is the hand-off: it holds no tracker, so [`StateSync::on_delivery`] cannot call
-//! one. It reduces the delivery for state-sync, for the pick-up write that sets an issue to
-//! `queued`, and, once [`StateSync::with_approvals`] switches them on, for approvals and the
-//! keeper; it merges the entries of each number with [`Entry::merge`], and coalesces one
-//! `evaluate` job per number at [`TRIGGERED_PRIORITY`]. The sweep plans its evaluations at the
-//! lower [`SWEEP_PRIORITY`], and [`plan_evaluate`] raises a held job to the priority of the
-//! hand-off that merges into it, in the coalesce's transaction, so a triggered evaluation never
-//! waits behind a sweep's backlog. A number
-//! whose job is waiting absorbs the new causes, and becomes ready at once; one whose job is
-//! running gets `rerun`, so it runs once more after the current attempt.
+//! one. It reduces the delivery with [`trigger::reduce`] to the numbers it names, with the
+//! entries of state-sync and of the pick-up write that sets an issue to `queued`, and, once
+//! [`StateSync::with_approvals`] switches them on, of approvals and the keeper, each number's
+//! entries merged with [`Entry::merge`]. It plans each number at [`TRIGGERED_PRIORITY`]:
+//!
+//! - **The pair.** A number with an entry gets its `reconcile` and its `evaluate`, blocked by the
+//!   `reconcile` through a `pipeline` edge, in one transaction ([`plan_pair`]), so the
+//!   evaluation runs once the number's DAG row is current. `reconcile` never plans `evaluate`.
+//! - **The `reconcile` alone.** A number with no entry, which state-sync does not act on, gets
+//!   its `reconcile` only, as does every number of a hand-off without an evaluator
+//!   ([`StateSync::reconcile_only`]), for a project without `tracker.state`.
+//! - **The `evaluate` alone.** A pull request, whose entry has the PR cause only, gets its
+//!   `evaluate` only.
+//!
+//! The sweep plans its evaluations at the lower [`SWEEP_PRIORITY`], and [`plan_evaluate`] and
+//! [`plan_pair`] raise a held job to the priority of the planner that merges into it, in the
+//! coalesce's transaction, so a triggered evaluation never waits behind a sweep's backlog. A
+//! number whose job is waiting absorbs the new causes, and becomes ready at once; one whose job
+//! is running gets `rerun`, so it runs once more after the current attempt.
 //!
 //! An [`Entry`] travels as the job's payload ([`Entry::to_payload`]), with one top-level key per
 //! cause, each holding the id of the hand-off that set it, so the queue's shallow merge of
@@ -38,6 +48,8 @@ use std::time::{Duration, SystemTime};
 use mintswarm_config::PLAN_APPROVED;
 use mintswarm_domain::field::{FieldSource, LabelPattern};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
+use mintswarm_domain::item_dag::ItemKey;
+use mintswarm_domain::item_graph::ItemRef;
 use mintswarm_domain::tracker::{
     ArtifactReads, Assignments, Collaborators, CommentEdits, Comments, Direction, Fields, Issues,
     Links, Login, Reactions, Statuses,
@@ -53,11 +65,11 @@ use uuid::Uuid;
 use super::Served;
 use super::evaluate::{Outcome, Settings, evaluate};
 use super::rule::{BlockerChange, BlockerChangeKind, Cause};
-use super::trigger;
 use crate::approvals::evaluate as approvals_evaluate;
 use crate::approvals::trigger::{self as approvals_trigger, ApprovalCause, Sender};
 use crate::blob::BlobStore;
 use crate::executor::{Done, HandlerFuture, PlaneJobHandler};
+use crate::item_dag::trigger::{self, PickUp, Target, reconcile_job};
 use crate::queue::{PgJobQueue, PgJobQueueError};
 use crate::tracker::ReadFailure;
 use crate::watch::Normalised;
@@ -517,6 +529,30 @@ fn merged(entries: impl IntoIterator<Item = (IssueNumber, Entry)>) -> Vec<(Issue
     out
 }
 
+/// The `evaluate` job of number `issue` in `project` carrying `entry`, under a fresh UUID v7
+/// hand-off id, at `priority`, ready at once.
+pub fn evaluate_job(
+    project: &ProjectId,
+    issue: IssueNumber,
+    entry: &Entry,
+    priority: i32,
+) -> NewJob {
+    let hand_off = Uuid::now_v7().to_string();
+    NewJob {
+        coalesce_key: Some(evaluate_key(project, &issue)),
+        scope: NewJobScope::Service(ServiceScope {
+            project: project.clone(),
+            issue: Some(issue),
+        }),
+        kind: Kind::Job(JobKind::Evaluate),
+        executor: Executor::Plane,
+        requirements: Value::Object(Map::new()),
+        payload: entry.to_payload(&hand_off),
+        priority,
+        delay: Duration::ZERO,
+    }
+}
+
 /// Coalesces `entry` into number `issue`'s `evaluate` job in `project`, ready at once, under a
 /// fresh UUID v7 hand-off id, at `priority`: [`TRIGGERED_PRIORITY`] or [`SWEEP_PRIORITY`]. A
 /// held job it merges into is raised to `priority` when that is higher, in the coalesce's
@@ -528,22 +564,40 @@ pub async fn plan_evaluate(
     entry: &Entry,
     priority: i32,
 ) -> Result<Coalesced, PgJobQueueError> {
-    let hand_off = Uuid::now_v7().to_string();
     queue
-        .coalesce_raising(NewJob {
-            coalesce_key: Some(evaluate_key(project, &issue)),
-            scope: NewJobScope::Service(ServiceScope {
-                project: project.clone(),
-                issue: Some(issue),
-            }),
-            kind: Kind::Job(JobKind::Evaluate),
-            executor: Executor::Plane,
-            requirements: Value::Object(Map::new()),
-            payload: entry.to_payload(&hand_off),
-            priority,
-            delay: Duration::ZERO,
-        })
+        .coalesce_raising(evaluate_job(project, issue, entry, priority))
         .await
+}
+
+/// What [`plan_pair`] did to each of its jobs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pair {
+    /// The number's `reconcile` job.
+    pub reconcile: Coalesced,
+    /// The number's `evaluate` job; `None` when no entry was given.
+    pub evaluate: Option<Coalesced>,
+}
+
+/// Coalesces the `reconcile` job of `key` and, with `entry` given, `entry` into the `evaluate`
+/// job of `key`'s project and number, under a fresh UUID v7 hand-off id, both at `priority`, in
+/// one transaction. The `evaluate` is blocked by the `reconcile` through a `pipeline` edge,
+/// added unless either job's holder is cancelled or refused, and never twice. A held job is
+/// raised to `priority` when that is higher, and never lowered, and a leased one gets `rerun`.
+pub async fn plan_pair(
+    queue: &PgJobQueue,
+    key: &ItemKey,
+    entry: Option<&Entry>,
+    priority: i32,
+) -> Result<Pair, PgJobQueueError> {
+    let evaluate =
+        entry.map(|entry| evaluate_job(key.project(), key.issue().clone(), entry, priority));
+    let (reconcile, evaluate) = queue
+        .coalesce_pair(reconcile_job(key, priority), evaluate)
+        .await?;
+    Ok(Pair {
+        reconcile,
+        evaluate,
+    })
 }
 
 /// Plans `entries`, merged per number, each with [`plan_evaluate`] at [`TRIGGERED_PRIORITY`];
@@ -567,20 +621,27 @@ async fn plan_all(
     first
 }
 
-/// The hand-off into one project's `evaluate` jobs.
+/// The hand-off into one project's `reconcile` and `evaluate` jobs.
 #[derive(Clone, Debug)]
 pub struct StateSync {
     queue: PgJobQueue,
     project: ProjectId,
     repository: String,
+    /// What the evaluations read; `None` for a hand-off without an evaluator.
+    evaluating: Option<Evaluating>,
+    /// Whether deliveries are also reduced for approvals and the keeper.
+    approvals: bool,
+}
+
+/// What a hand-off with an evaluator reads.
+#[derive(Clone, Debug)]
+struct Evaluating {
     /// `tracker.state`'s source, which the pick-up reads.
     source: FieldSource,
     /// The keeper's login, whose own writes plan no pick-up.
     keeper: Login,
     /// The `plan approved` label in labels mode; `None` in field mode.
     plan_approved: Option<String>,
-    /// Whether deliveries are also reduced for approvals and the keeper.
-    approvals: bool,
 }
 
 impl StateSync {
@@ -604,47 +665,122 @@ impl StateSync {
             queue,
             project,
             repository,
-            source: source.clone(),
-            keeper,
-            plan_approved,
+            evaluating: Some(Evaluating {
+                source: source.clone(),
+                keeper,
+                plan_approved,
+            }),
+            approvals: false,
+        }
+    }
+
+    /// The hand-off of `project`, whose issues are in `repository` (`owner/name`), without an
+    /// evaluator, planning on `queue`: each delivery plans `reconcile` jobs only, for a project
+    /// without `tracker.state`.
+    pub fn reconcile_only(queue: PgJobQueue, project: ProjectId, repository: String) -> Self {
+        Self {
+            queue,
+            project,
+            repository,
+            evaluating: None,
             approvals: false,
         }
     }
 
     /// The hand-off with approvals and the keeper switched on: deliveries are also reduced for
-    /// them.
+    /// them. A hand-off without an evaluator stays without one.
     #[must_use]
     pub fn with_approvals(mut self) -> Self {
         self.approvals = true;
         self
     }
 
-    /// The entries `delivery` gives: state-sync's, the pick-up's and, with approvals switched
-    /// on, theirs, without any tracker call.
-    pub fn reduce(&self, delivery: &Normalised) -> Vec<(IssueNumber, Entry)> {
-        let event = &delivery.event;
-        let mut entries = trigger::reduce(event, &self.repository);
-        entries.extend(trigger::pick_up(
-            delivery,
-            &self.repository,
-            &self.source,
-            &self.keeper,
-        ));
-        if self.approvals {
-            entries.extend(approvals_trigger::reduce(
-                event,
-                &self.repository,
-                self.plan_approved.as_deref(),
-            ));
-        }
-        entries
+    /// Whether the hand-off plans `evaluate` jobs: false for [`StateSync::reconcile_only`].
+    pub fn evaluates(&self) -> bool {
+        self.evaluating.is_some()
     }
 
-    /// Reduces `delivery` with [`StateSync::reduce`] and coalesces one `evaluate` job per number
-    /// it names, at [`TRIGGERED_PRIORITY`]. Every number is tried; the first queue error is
+    /// The targets `delivery` gives, without any tracker call: [`trigger::reduce`]'s, with the
+    /// pick-up's entries, and, with approvals switched on, theirs merged into their numbers'
+    /// targets in the repository, which are added when absent. Without an evaluator no target
+    /// has an entry.
+    pub fn reduce(&self, delivery: &Normalised) -> Vec<Target> {
+        let Some(evaluating) = &self.evaluating else {
+            let mut targets = trigger::reduce(delivery, &self.repository, None);
+            for target in &mut targets {
+                target.entry = None;
+            }
+            return targets;
+        };
+        let pick_up = PickUp {
+            source: &evaluating.source,
+            keeper: &evaluating.keeper,
+        };
+        let mut targets = trigger::reduce(delivery, &self.repository, Some(pick_up));
+        if self.approvals {
+            for (issue, entry) in approvals_trigger::reduce(
+                &delivery.event,
+                &self.repository,
+                evaluating.plan_approved.as_deref(),
+            ) {
+                let item = ItemRef::new(self.repository.as_str(), issue);
+                match targets.iter_mut().find(|target| target.item == item) {
+                    Some(Target {
+                        entry: Some(known), ..
+                    }) => known.merge(entry),
+                    Some(target) => target.entry = Some(entry),
+                    None => targets.push(Target {
+                        item,
+                        entry: Some(entry),
+                    }),
+                }
+            }
+        }
+        targets
+    }
+
+    /// Reduces `delivery` with [`StateSync::reduce`] and plans each target at
+    /// [`TRIGGERED_PRIORITY`]: the pair ([`plan_pair`]) for one with an entry, the `reconcile`
+    /// alone for one without, and the `evaluate` alone ([`plan_evaluate`]) for a pull request,
+    /// whose entry has the PR cause only. Every target is tried; the first queue error is
     /// returned.
     pub async fn on_delivery(&self, delivery: &Normalised) -> Result<(), PgJobQueueError> {
-        plan_all(&self.queue, &self.project, self.reduce(delivery)).await
+        let mut first = Ok(());
+        for target in self.reduce(delivery) {
+            if let Err(error) = self.plan(target).await
+                && first.is_ok()
+            {
+                first = Err(error);
+            }
+        }
+        first
+    }
+
+    /// Plans one target as [`StateSync::on_delivery`] says.
+    async fn plan(&self, target: Target) -> Result<(), PgJobQueueError> {
+        let entry = target.entry.filter(|entry| !entry.is_empty());
+        if let Some(entry) = &entry
+            && entry.pull
+            && entry.cause.is_none()
+            && entry.approvals.is_none()
+        {
+            plan_evaluate(
+                &self.queue,
+                &self.project,
+                target.item.issue().clone(),
+                entry,
+                TRIGGERED_PRIORITY,
+            )
+            .await?;
+            return Ok(());
+        }
+        let key = ItemKey::new(
+            self.project.clone(),
+            target.item.repository(),
+            target.item.issue().clone(),
+        );
+        plan_pair(&self.queue, &key, entry.as_ref(), TRIGGERED_PRIORITY).await?;
+        Ok(())
     }
 
     /// Coalesces `issue`'s `evaluate` job with `cause`, at [`TRIGGERED_PRIORITY`].

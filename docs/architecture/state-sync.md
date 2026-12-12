@@ -4,7 +4,8 @@ State-sync keeps each tracked issue's `msw-state` value in step with what the tr
 
 The code:
 
-- [`crates/core/src/state_sync.rs`](../../crates/core/src/state_sync.rs) and its modules: the triggers (`trigger.rs`), the rule (`rule.rs`), one evaluation (`evaluate.rs`), the hand-off and the `evaluate` handler (`queue.rs`), the sweep (`sweep.rs`), its checkpoint (`store.rs`) and the blocker notes (`report.rs`).
+- [`crates/core/src/state_sync.rs`](../../crates/core/src/state_sync.rs) and its modules: the rule (`rule.rs`), one evaluation (`evaluate.rs`), the hand-off and the `evaluate` handler (`queue.rs`), the sweep (`sweep.rs`), its checkpoint (`store.rs`) and the blocker notes (`report.rs`).
+- [`crates/core/src/item_dag/trigger.rs`](../../crates/core/src/item_dag/trigger.rs): the triggers, the delivery reduction shared with the work-item DAG's `reconcile` jobs.
 - [`crates/server/src/state_sync.rs`](../../crates/server/src/state_sync.rs): what `serve` builds each project from, the delivery relay, and the `state-sync` subcommand.
 - [`crates/core/src/watch/ingest.rs`](../../crates/core/src/watch/ingest.rs): the ingest's hand-off hook.
 
@@ -12,15 +13,19 @@ Approvals and the keeper's evaluations run on the same `evaluate` jobs ([approva
 
 ## Triggers
 
-`serve` builds a project's state-sync once its trust loop has read `.mintswarm/config.yaml` at the head of the project's work branch: the same read gives `tracker.ingest`, `tracker.state` and `tracker.actions`. A project whose config has no `tracker.state` gets no evaluator. Each delivery the ingest stores for a project, or finds already stored, goes to a bounded relay, never waiting on it, and the relay's task hands it to the project's `StateSync`, which reduces it, with no tracker call, to the issues it concerns and coalesces one `evaluate` job per issue:
+`serve` builds a project's state-sync once its trust loop has read `.mintswarm/config.yaml` at the head of the project's work branch: the same read gives `tracker.ingest`, `tracker.state` and `tracker.actions`. Each delivery the ingest stores for a project, or finds already stored, goes to a bounded relay, never waiting on it, and the relay's task hands it to the project's `StateSync`. The hand-off reduces it with `item_dag::trigger::reduce`, with no tracker call, to the numbers it names, each a `reconcile` target of the [work-item DAG](item-dag.md#reconciliation), some with the entry of an evaluation. Each number with an entry gets **the pair**: its `reconcile` and its `evaluate`, coalesced in one transaction, with the `evaluate` blocked by the `reconcile` through a `BLOCK_REASON_PIPELINE` edge, so the evaluation runs once the number's DAG row is current. A number without one gets its `reconcile` alone. The reductions that give an entry:
 
-- **A close or reopen** (`issues` `closed`, `reopened`) of an issue in the project's repository gives that issue, marked for fan-out: its evaluation first plans an evaluation of each issue it blocks, with the close or reopen as their blocker change.
-- **A dependency change** (`issue_dependencies` `blocked_by_added`, `blocked_by_removed`, `blocking_added`, `blocking_removed`) gives the blocked issue, with the blocker added or removed as its cause.
-- **The pick-up**: a write that sets the issue to `queued`, an `issues` `field_added` delivery whose payload names the state field and the option `queued` in field mode, or a `labeled` delivery of the `queued` label in labels mode. A write by the keeper's own login is ignored, so the plane's own releases to `queued` plan nothing more; the bee's, which are the session's, trigger.
+- **A close or reopen** (`issues` `closed`, `reopened`) of an issue in the project's repository gives that issue the pair, marked for fan-out: its evaluation first plans an evaluation of each issue it blocks, with the close or reopen as their blocker change. The fan-out plans those evaluations alone, with no `reconcile`.
+- **A dependency change** (`issue_dependencies` `blocked_by_added`, `blocked_by_removed`, `blocking_added`, `blocking_removed`) gives the blocked issue the pair, with the blocker added or removed as its cause; the blocker gets its `reconcile` alone.
+- **The pick-up**: a write that sets the issue to `queued`, an `issues` `field_added` delivery whose payload names the state field and the option `queued` in field mode, or a `labeled` delivery of the `queued` label in labels mode, gives the issue the pair. A write by the keeper's own login gives no evaluation, so the plane's own releases to `queued` plan nothing more; the bee's, which are the session's, trigger.
 
-A triggered evaluation repeats once, a minute later, on the same job, to settle a value that moved under it. The `mintswarm-server state-sync <issue>…` subcommand plans one evaluation of each issue it names, with the sweep's cause, so with no repeat and no blocker note; it evaluates nothing itself, and a running `serve` that has loaded the project applies it.
+The other `issues` actions the DAG reads (`opened`, `edited`, `labeled`, `unlabeled`, `typed`, `untyped`, `deleted`, `transferred`), and every `sub_issues` and `issue_dependencies` delivery, plan a `reconcile` of every number they name. Only numbers in the project's repository get an `evaluate`.
 
-Pull requests, comments and the `plan approved` label are reduced only for approvals, which are off.
+`serve` builds the hand-off for every project with a tracked GitHub repository. A project whose config has no `tracker.state`, or whose tracker cannot be built, reports its state-sync `off` and gets a reconcile-only hand-off: its deliveries plan `reconcile` jobs only, and it has no evaluator and no sweep.
+
+A triggered evaluation repeats once, a minute later, on the same job, to settle a value that moved under it. The `mintswarm-server state-sync <issue>…` subcommand plans the pair of each issue it names, keyed by the repository the project tracks, at priority 0, its evaluation with the sweep's cause, so with no repeat and no blocker note; it evaluates nothing itself, and a running `serve` that has loaded the project applies it.
+
+Pull requests, comments and the `plan approved` label are reduced only for approvals, which are off. Once on, a pull request gets its `evaluate` alone, and an issue its pair.
 
 ## Rule
 
@@ -43,11 +48,11 @@ A sweep reconciles what deliveries missed. Each project has one `sweep` job, pla
 - a delivery lost before it was stored, whose project is unknown, marks every loaded project;
 - a full relay, or a hand-off that failed, marks the delivery's project.
 
-A mark is cleared once its sweep is planned, and the marks left are tried again every 30 seconds. Marks and relayed deliveries are held in memory only, so a stop drops them; the next start's sweep covers them.
+A mark is cleared once its sweep is planned, and the marks left are tried again every 30 seconds; the mark of a project without an evaluator is cleared with no sweep. Marks and relayed deliveries are held in memory only, so a stop drops them; the next start's sweep covers them.
 
 The sweep lists the trusted issues. With no checkpoint, the first sweep is a full pass over every trusted issue, open or closed, which writes `done` on each closed issue not already `done`. With one, it lists the open trusted issues and every trusted issue updated since the checkpoint. It plans an evaluation of each, and once every one of them has finished a `sweep_commit` job stores the new checkpoint in `mintswarm.state_sync_checkpoint`.
 
-Sweep evaluations run at priority -1, below every other plane job, so the plane's other work takes each freed executor slot ahead of a sweep's backlog. A triggered hand-off that merges into a sweep-planned evaluation raises it to priority 0 in the same transaction.
+Sweep evaluations run at priority -1, below every other plane job, so the plane's other work takes each freed executor slot ahead of a sweep's backlog. A triggered hand-off that merges into a sweep-planned evaluation, or a sweep-planned `reconcile`, raises it to priority 0 in the same transaction.
 
 ## Write path
 
@@ -60,7 +65,7 @@ Every write goes as the keeper App, through a tracker client built per project o
 
 ## Planned
 
-- The job DAG's `reconcile` jobs take over the relay and the subcommand ([#855](https://github.com/mintswarm/mintswarm/issues/855)), the DAG's own sweep replaces this one ([#858](https://github.com/mintswarm/mintswarm/issues/858)), and the value is derived from the work item's jobs instead of the rule ([#815](https://github.com/mintswarm/mintswarm/issues/815)).
+- The DAG's own sweep replaces this one ([#858](https://github.com/mintswarm/mintswarm/issues/858)), and the value is derived from the work item's jobs instead of the rule ([#815](https://github.com/mintswarm/mintswarm/issues/815)).
 - Approvals and the keeper's evaluations on the same jobs ([#570](https://github.com/mintswarm/mintswarm/issues/570)).
 
 ## Decisions

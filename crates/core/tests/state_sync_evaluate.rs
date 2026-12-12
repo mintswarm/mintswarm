@@ -15,14 +15,14 @@ use mintswarm_config::{
 };
 use mintswarm_core::approvals::trigger::reduce as approvals_reduce;
 use mintswarm_core::blob::MemoryBlobs;
+use mintswarm_core::item_dag::trigger::{Target, reduce};
 use mintswarm_core::state_sync::evaluate::evaluate;
 use mintswarm_core::state_sync::queue::{Entry, Evaluator};
 use mintswarm_core::state_sync::report;
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
-use mintswarm_core::state_sync::trigger::reduce;
 use mintswarm_core::state_sync::{Outcome, Settings};
 use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError, FakeWrite};
-use mintswarm_core::watch::WEBHOOK_KIND;
+use mintswarm_core::watch::{Normalised, WEBHOOK_KIND};
 use mintswarm_domain::field::{
     FieldError, FieldFinding, FieldRead, FieldRef, FieldSource, FieldValue,
 };
@@ -228,11 +228,24 @@ fn shallow(ours: &Value, theirs: &Value) -> Value {
     Value::Object(out)
 }
 
+/// State-sync's entries of `event` in [`REPO`], as a delivery with an empty raw payload and no
+/// pick-up, each with its number.
+fn state_sync_entries(event: &WatchEvent) -> Vec<(IssueNumber, Entry)> {
+    let delivery = Normalised {
+        event: event.clone(),
+        payload: b"{}".to_vec(),
+    };
+    reduce(&delivery, REPO, None)
+        .into_iter()
+        .filter_map(|target: Target| Some((target.item.issue().clone(), target.entry?)))
+        .collect()
+}
+
 impl Plane {
     /// Plans what `event` gives for state-sync and approvals, merged per number.
     fn on_delivery(&mut self, event: &WatchEvent) {
         let mut merged: Vec<(IssueNumber, Entry)> = Vec::new();
-        for (issue, entry) in reduce(event, REPO)
+        for (issue, entry) in state_sync_entries(event)
             .into_iter()
             .chain(approvals_reduce(event, REPO, None))
         {

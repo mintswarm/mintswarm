@@ -3,7 +3,7 @@
 //!
 //! The reduction is pure: it reads only the event, never the tracker. Its entries go into the
 //! number's one `evaluate` job, beside the state-sync causes
-//! [`state_sync::trigger`](crate::state_sync::trigger) gives. An issue gets an approvals cause,
+//! [`item_dag::trigger`](crate::item_dag::trigger) gives. An issue gets an approvals cause,
 //! a pull request the PR cause; both share the repository's number space.
 //!
 //! The plane's own comments and reviews, a `SELF` sender's, plan nothing, with one exception:

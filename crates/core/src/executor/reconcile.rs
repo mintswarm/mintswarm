@@ -22,6 +22,8 @@
 //!    back (D7).
 //!
 //! A run that finds nothing changed only stamps the row's `reconciled_at` and enqueues nothing.
+//! A job that runs out of retries is re-opened [`PENDING_RETRY`] later, since no escalation can
+//! be raised for it.
 
 pub mod github;
 
@@ -55,6 +57,7 @@ use crate::item_dag::{
     Bookkeeping, ItemDag, ItemWrite, Mark, PgItemDag, StoredItem, TrackedItems, TrackedItemsError,
 };
 use crate::queue::{LockedTx, PgJobQueue, PgJobQueueError, TxError, TxFailure};
+use crate::state_sync::queue::PENDING_RETRY;
 use crate::tracker::{ReadFailure, ReadFailureKind};
 use crate::watch::{
     AdmissionLookup, AdmissionSettings, ProjectAdmission, ProjectSenders, SenderClasses,
@@ -579,6 +582,10 @@ impl<R: ReconcileReads + 'static> PlaneJobHandler for Reconcile<R> {
     fn run(&self, job: Job) -> HandlerFuture {
         let handler = self.clone();
         Box::pin(async move { handler.reconcile(&job).await })
+    }
+
+    fn reopen_exhausted(&self) -> Option<Duration> {
+        Some(PENDING_RETRY)
     }
 }
 
