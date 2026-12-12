@@ -17,7 +17,7 @@
 //! clock at its first reply, issue artifacts, and pull requests with their reviews, review
 //! comments, review threads (a read-only GraphQL query), requested reviewers and changed files,
 //! the files a comparison of a branch with a commit changes as [`FilePatch`]es with their patches,
-//! and the check runs, check suites and statuses on a commit, paged, revalidated with ETags and
+//! how a commit stands to a branch or commit as a [`Comparison`], and the check runs, check suites and statuses on a commit, paged, revalidated with ETags and
 //! paused by `retry-after`. The raw-reply reads give an issue's parent, the issue, one page of
 //! its comments, a login's permission and the body's `lastEditedAt` (a read-only GraphQL query)
 //! as the JSON GitHub sent, for a caller that saves them. [`GitHubReads::list_issue_summaries`] and
@@ -193,7 +193,7 @@ pub use pull_commits::{MAX_PR_COMMITS, PullCommitReads, PullCommits};
 pub use pull_request::PullRequestReads;
 pub use pull_state::{PullStateWrites, ReopenOutcome};
 pub use pull_writes::{OpenedPull, PullWriteError, PullWrites};
-pub use pulls::{FilePatch, PullState, PullSummary};
+pub use pulls::{CompareStatus, Comparison, FilePatch, PullState, PullSummary};
 pub use reads::{
     GitHubReads, IssueList, IssueQuery, IssueState, IssueSummary, MAX_PAGES, NOTE_MARKER, PER_PAGE,
     ReadError, STEER_MARKER, comment_mark,

@@ -7,7 +7,8 @@
 //! [`GitHubReads::list_pulls`] lists open or closed pull requests as [`PullSummary`]s, most
 //! recently updated first, up to a number of pages, and [`GitHubReads::list_open_pulls_from`]
 //! the open ones from one head branch. [`GitHubReads::read_diff`] reads the files a comparison of
-//! a branch with a commit changes, each as a [`FilePatch`] with its patch.
+//! a branch with a commit changes, each as a [`FilePatch`] with its patch, and
+//! [`GitHubReads::compare`] how a commit stands to a branch or commit, as a [`Comparison`].
 
 use serde_json::Value;
 
@@ -65,6 +66,28 @@ pub struct FilePatch {
     pub path: String,
     /// The file's hunks; `None` when GitHub lists the file without a patch.
     pub patch: Option<String>,
+}
+
+/// How the head of a comparison stands to its base, as GitHub's compare API says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompareStatus {
+    /// The head descends from the base and holds commits the base does not.
+    Ahead,
+    /// The base descends from the head and holds commits the head does not.
+    Behind,
+    /// The head and the base are the same commit.
+    Identical,
+    /// Each holds commits the other does not.
+    Diverged,
+}
+
+/// A comparison of a head with a base: its status, and how many commits the head holds that
+/// the base does not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Comparison {
+    pub status: CompareStatus,
+    /// The commits the head holds that the base does not, from `ahead_by`.
+    pub ahead_by: u64,
 }
 
 /// A pull request as a listing shows it, without its title, body or any login.
@@ -370,6 +393,37 @@ impl GitHubReads {
                 })
             })
             .collect()
+    }
+
+    /// How commit `head` stands to `base`, a branch or a commit, read with one
+    /// `GET /repos/{owner}/{repo}/compare/{base}...{head}?per_page=1`: its status and its
+    /// `ahead_by`. A status GitHub does not document, or a reply without `ahead_by`, is
+    /// [`ReadError::Unexpected`]; an unknown base or head is [`ReadError::NotFound`].
+    pub async fn compare(
+        &self,
+        token: &Token,
+        base: &str,
+        head: &RevId,
+    ) -> Result<Comparison, ReadError> {
+        let path = format!(
+            "{}/compare/{}...{}?per_page=1",
+            self.repo_path(),
+            path_segment(base),
+            path_segment(&head.0)
+        );
+        let endpoint = format!("GET {path}");
+        let body = self.get(token, &path).await?;
+        let status = match str_at(&body, "status", &endpoint)?.as_str() {
+            "ahead" => CompareStatus::Ahead,
+            "behind" => CompareStatus::Behind,
+            "identical" => CompareStatus::Identical,
+            "diverged" => CompareStatus::Diverged,
+            _ => return Err(unexpected(&endpoint)),
+        };
+        Ok(Comparison {
+            status,
+            ahead_by: u64_at(&body, "ahead_by", &endpoint)?,
+        })
     }
 
     /// The pull requests in `state`, most recently updated first, from at most `max_pages`

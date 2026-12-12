@@ -1,6 +1,6 @@
 //! The pull request reads against a scripted local server answering with replies recorded in
-//! the shape of GitHub's REST and GraphQL APIs, from `fixtures/pulls/pr-400.json`, and a
-//! hand-written comparison for the diff read.
+//! the shape of GitHub's REST and GraphQL APIs, from `fixtures/pulls/pr-400.json`, and
+//! hand-written comparisons for the diff and compare reads.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -13,7 +13,8 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
-    FilePatch, GitHubReads, Kinds, PullState, PullSummary, ReadError, RetryPolicy, Token,
+    CompareStatus, Comparison, FilePatch, GitHubReads, Kinds, PullState, PullSummary, ReadError,
+    RetryPolicy, Token,
 };
 use serde_json::Value;
 use support::{Request, Responder};
@@ -875,6 +876,68 @@ async fn a_diff_reads_each_files_patch() {
         )]
     );
     assert_gets_with_the_token(&requests);
+}
+
+const COMMIT: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+/// The comparison of `base` with [`COMMIT`] when GitHub answers `status` and `body`.
+async fn comparison(status: u16, body: Value) -> (Result<Comparison, ReadError>, Vec<Request>) {
+    let responder = Responder::start().await;
+    responder.reply(status, body.to_string());
+    let result = client(&responder)
+        .compare(&token(), "feature/gears", &RevId(COMMIT.into()))
+        .await;
+    (result, responder.requests())
+}
+
+#[tokio::test]
+async fn a_comparison_carries_each_status_and_its_ahead_by() {
+    for (text, status, ahead_by) in [
+        ("ahead", CompareStatus::Ahead, 3),
+        ("behind", CompareStatus::Behind, 0),
+        ("identical", CompareStatus::Identical, 0),
+        ("diverged", CompareStatus::Diverged, 2),
+    ] {
+        let reply = serde_json::json!({
+            "status": text,
+            "ahead_by": ahead_by,
+            "behind_by": 1,
+            "commits": [],
+            "files": [],
+        });
+        let (result, requests) = comparison(200, reply).await;
+        assert_eq!(result, Ok(Comparison { status, ahead_by }), "{text}");
+        assert_eq!(
+            paths(&requests),
+            [format!(
+                "/repos/acme/widgets/compare/feature%2Fgears...{COMMIT}?per_page=1"
+            )]
+        );
+        assert_gets_with_the_token(&requests);
+    }
+}
+
+#[tokio::test]
+async fn a_comparison_with_an_unknown_status_or_no_ahead_by_is_unexpected() {
+    for reply in [
+        serde_json::json!({ "status": "sideways", "ahead_by": 1 }),
+        serde_json::json!({ "status": "ahead" }),
+    ] {
+        let (result, _) = comparison(200, reply).await;
+        assert!(
+            matches!(result, Err(ReadError::Unexpected { .. })),
+            "{result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_comparison_of_an_unknown_commit_is_not_found() {
+    let (result, _) = comparison(404, serde_json::json!({ "message": "Not Found" })).await;
+    assert!(
+        matches!(result, Err(ReadError::NotFound { .. })),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]
