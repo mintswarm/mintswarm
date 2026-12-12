@@ -29,11 +29,16 @@
 //! The tracker fields plan no `replan`: a change in them alone raises the row's version only.
 //! `msw_state_since` and `waiting_since` are stamped by the rules of `tracker_marks`.
 //!
+//! A full row the write inserts or promotes links the pull rows whose head branch names it,
+//! and a demotion clears those links: the DAG store does both inside the row write. The pull
+//! rows themselves are written by the `reconcile_pull` handler in [`pull`].
+//!
 //! A run that finds nothing changed only stamps the row's `reconciled_at` and enqueues nothing.
 //! A job that runs out of retries is re-opened [`PENDING_RETRY`] later, since no escalation can
 //! be raised for it.
 
 pub mod github;
+pub mod pull;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
