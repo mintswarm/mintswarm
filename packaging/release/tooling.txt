@@ -22,7 +22,8 @@
 .mintswarm/dogfood/
 !.mintswarm/dogfood/project-setup.yaml
 
-# Read by .mintswarm/dogfood/dependencies/screen.py, the plan's dependency screen.
+# Read at run time by .mintswarm/dogfood/dependencies/screen.py and its self-test; the runner's
+# `tool screen plan` embeds its own copy at build time.
 defaults/dependencies/popular-names.json
 
 # The adopter's CI workflows, and the yq action the gates workflow uses; `pack` writes the
