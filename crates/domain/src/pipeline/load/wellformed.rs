@@ -170,9 +170,9 @@ fn no_way_out(ir: &Ir, found: &[Occurrence<'_>]) -> Vec<LoadError> {
 }
 
 /// An `unassigned_sequence_output` per sequence and output phase 7 records as unassigned on
-/// `done`, at its first instance path, the others related.
+/// `done`, at its first instance path, the others related, each in the file that holds its call.
 fn sequence_outputs(ir: &Ir, found: &[Occurrence<'_>]) -> Vec<LoadError> {
-    let sequences: BTreeMap<&CallPath, &Name> = found
+    let sequences: BTreeMap<&CallPath, (&Name, &SourceFile)> = found
         .iter()
         .filter(|o| {
             matches!(
@@ -183,15 +183,18 @@ fn sequence_outputs(ir: &Ir, found: &[Occurrence<'_>]) -> Vec<LoadError> {
                 })
             )
         })
-        .map(|o| (&o.path, &o.site.call))
+        .map(|o| (&o.path, (&o.site.call, o.file)))
         .collect();
-    let mut groups: BTreeMap<(&Name, &Name), Vec<&CallPath>> = BTreeMap::new();
+    let mut groups: BTreeMap<(&Name, &Name), Vec<(&CallPath, &SourceFile)>> = BTreeMap::new();
     for (path, frame) in &ir.assignment.frames {
-        let Some(&sequence) = sequences.get(path) else {
+        let Some(&(sequence, held_in)) = sequences.get(path) else {
             continue;
         };
         for output in &frame.unassigned_on_done {
-            groups.entry((sequence, output)).or_default().push(path);
+            groups
+                .entry((sequence, output))
+                .or_default()
+                .push((path, held_in));
         }
     }
     groups
@@ -200,7 +203,7 @@ fn sequence_outputs(ir: &Ir, found: &[Occurrence<'_>]) -> Vec<LoadError> {
             let file = ir.namespace.actions.get(sequence)?.file.clone();
             let related = paths[1..]
                 .iter()
-                .map(|path| (file.clone(), (*path).clone()))
+                .map(|(path, held_in)| ((*held_in).clone(), (*path).clone()))
                 .collect();
             Some(
                 LoadError::new(
@@ -212,7 +215,7 @@ fn sequence_outputs(ir: &Ir, found: &[Occurrence<'_>]) -> Vec<LoadError> {
                     ),
                 )
                 .with_entry(EntryRef::new(EntryCategory::Action, sequence.as_str()))
-                .with_call_path(paths[0].clone())
+                .with_call_path(paths[0].0.clone())
                 .with_related(related),
             )
         })

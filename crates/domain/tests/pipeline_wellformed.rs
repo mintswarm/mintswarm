@@ -305,6 +305,65 @@ fn an_unassigned_sequence_output_fails() {
 }
 
 #[test]
+fn an_unassigned_sequence_output_names_each_instance_in_its_own_file() {
+    // `s` and `outer`, which calls it, are defined in `a.yaml`; the pipeline that calls both is
+    // in `b.yaml`. Each related place is the file that holds that instance's call.
+    let output = json!({ "kind": "plan", "from": "w:plan" });
+    let mut actions = base_actions();
+    for (name, action) in skipping(output).as_object().unwrap() {
+        actions[name] = action.clone();
+    }
+    actions["outer"] = sequence(json!([{ "call": "s" }]), json!({}));
+    let definitions = json!({
+        "version": 1,
+        "agents": { "g": {} },
+        "artefacts": { "plan": {} },
+        "actions": actions,
+    });
+    let calls = json!([{ "call": "s" }, { "call": "s", "as": "again" }, { "call": "outer" }]);
+    let pipelines = json!({ "version": 1, "pipelines": only(calls) });
+    let other = "pipelines/b.yaml";
+    let failure = Driver::through(Phase::WELL_FORMED)
+        .run(
+            LoadInput {
+                project: DocumentSet {
+                    documents: vec![
+                        (FILE.to_owned(), definitions),
+                        (other.to_owned(), pipelines),
+                    ],
+                    listing: vec![FILE.to_owned(), other.to_owned()],
+                },
+                packs: Vec::new(),
+            },
+            &LoadContext::default().with_tracker_actions(["approve_pr"]),
+        )
+        .expect_err("the load fails");
+    assert_eq!(failure.phase, Phase::WELL_FORMED, "{failure}");
+    assert_eq!(failure.errors.len(), 1, "{failure}");
+    let error = &failure.errors[0];
+    assert_eq!(error.code, LoadErrorCode::UnassignedSequenceOutput);
+    assert_eq!(
+        error.file,
+        SourceFile::project(FILE),
+        "the sequence's definition"
+    );
+    assert_eq!(error.entry.as_ref().unwrap().to_string(), "action s");
+    assert_eq!(error.call_path.to_string(), "p/again");
+    let related: Vec<(SourceFile, String)> = error
+        .related
+        .iter()
+        .map(|(file, path)| (file.clone(), path.to_string()))
+        .collect();
+    assert_eq!(
+        related,
+        [
+            (SourceFile::project(FILE), "p/outer/s".to_owned()),
+            (SourceFile::project(other), "p/s".to_owned()),
+        ]
+    );
+}
+
+#[test]
 fn a_required_output_without_from_fails() {
     let actions = json!({
         "s": sequence(json!([{ "call": "w" }]), json!({ "outputs": { "plan": "plan" } })),
