@@ -1,4 +1,5 @@
-//! The glossary checks: reading a repository's glossary and reporting its problems.
+//! The glossary checks and edits: reading a repository's glossary and reporting its problems,
+//! applying glossary changes to a glossary text, and writing a glossary PR's title and body.
 //!
 //! The format is defined by the types in `mintswarm_domain::glossary`, which also check the
 //! rules that span entries. This crate reads the files of the glossary forms it is given, each a
