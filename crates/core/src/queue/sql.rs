@@ -2,7 +2,8 @@
 //! transaction control included, and nowhere else.
 //!
 //! Each time a statement stamps or compares `lease_expires_at`, `not_before`, `open_since`,
-//! `assigned_at`, `lease_granted_at`, `refused_at` or `last_seen`, it reads the Postgres clock:
+//! `assigned_at`, `lease_granted_at`, `refused_at`, `phase2_ready_at` or `last_seen`, it reads
+//! the Postgres clock:
 //!
 //! - in a locking transaction, the one reading [`CLOCK`] takes right after the lock is granted
 //!   and keeps for the rest of the transaction, read back as `clock!()`. All of a primitive's
@@ -119,6 +120,44 @@ macro_rules! runner_budget_exhausted {
     };
 }
 
+/// Whether the work item `$item` has started its phase 2: it holds no implement job, of kind
+/// `$implement`, that was never leased, and holds a job of one of the phase-2 kinds `$kinds`.
+/// False for a job with no work item.
+macro_rules! item_started {
+    ($item:literal, $kinds:literal, $implement:literal) => {
+        concat!(
+            "(",
+            $item,
+            " IS NOT NULL AND NOT EXISTS (SELECT 1 FROM mintswarm.jobs i \
+             WHERE i.work_item_id = ",
+            $item,
+            " AND i.kind = ",
+            $implement,
+            "::text AND i.last_executor IS NULL) \
+             AND EXISTS (SELECT 1 FROM mintswarm.jobs p WHERE p.work_item_id = ",
+            $item,
+            " AND p.kind = ANY(",
+            $kinds,
+            "::text[])))"
+        )
+    };
+}
+
+/// The columns the claim order classes an assigner candidate by, after its `capacity` blocker:
+/// none for `plain`, and for `classed` its `phase2_ready_at` and whether its work item has
+/// started its phase 2, `$6` the phase-2 kinds and `$7` the implement kind.
+macro_rules! class_columns {
+    (plain) => {
+        ""
+    };
+    (classed) => {
+        concat!(
+            ", j.phase2_ready_at, ",
+            item_started!("j.work_item_id", "$6", "$7")
+        )
+    };
+}
+
 /// The runner jobs an assigner pass handles, at the clock, with the job aliased `j`, its work
 /// item `w` and its assigned runner's presence row `r`: `$1` the default `max_attempts`, `$2`
 /// and `$3` the per-kind overrides' kinds and maxima, `$4` the liveness window and `$5` the
@@ -130,7 +169,7 @@ macro_rules! runner_budget_exhausted {
 /// blocker, when its runner is not live, when its runner is live but does not fit as far as SQL
 /// sees (state, mode, project, throttle, budget), or when it is stale.
 macro_rules! assign_candidates_from {
-    ($clock:ident) => {
+    ($clock:ident, $columns:ident) => {
         concat!(
             "WITH overrides(kind, max_attempts) AS (\
              SELECT * FROM unnest($2::text[], $3::bigint[])) \
@@ -139,8 +178,9 @@ macro_rules! assign_candidates_from {
             ", coalesce(j.project_id, w.project_id), coalesce(j.issue, w.issue), ",
             assignment_stale!($clock),
             ", (SELECT min(b.blocker_id) FROM mintswarm.job_blocks b \
-             WHERE b.blocked_id = j.id AND b.reason = 'BLOCK_REASON_CAPACITY') \
-             FROM mintswarm.jobs j \
+             WHERE b.blocked_id = j.id AND b.reason = 'BLOCK_REASON_CAPACITY')",
+            class_columns!($columns),
+            " FROM mintswarm.jobs j \
              LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
              LEFT JOIN overrides o ON o.kind = j.kind \
              LEFT JOIN mintswarm.runners r ON r.runner_id = j.assigned_runner \
@@ -323,6 +363,98 @@ pub(super) const TAKE: &str = concat!(
      FROM picked WHERE j.id = picked.id \
      RETURNING ",
     job_columns!()
+);
+
+/// The kept clock of a locking transaction, read back as a `timestamptz`: the `now` a runner
+/// take ranks its candidates at.
+pub(super) const KEPT_CLOCK: &str = concat!("SELECT ", clock!());
+
+/// Stamps `phase2_ready_at` at the kept clock on every implement job, of kind `$4`, that has none
+/// and is ready but for its own `capacity` edge, as the assigner reads readiness: a runner job,
+/// `open` or `failed`, past `not_before`, not refused, not exhausted (`$1` the default
+/// `max_attempts`, `$2` and `$3` the per-kind overrides' kinds and maxima), in a work item that
+/// is not paused. A stamp is never moved: a retry, an expiry or a level change keeps it.
+pub(super) const STAMP_PHASE2_READY: &str = concat!(
+    "UPDATE mintswarm.jobs j SET phase2_ready_at = ",
+    clock!(),
+    " WHERE j.kind = $4::text AND j.phase2_ready_at IS NULL \
+     AND j.executor = 'EXECUTOR_RUNNER' \
+     AND j.status IN ('JOB_STATUS_OPEN', 'JOB_STATUS_FAILED') \
+     AND j.not_before <= ",
+    clock!(),
+    " AND j.refused_at IS NULL \
+     AND NOT coalesce((SELECT w.paused FROM mintswarm.work_items w \
+     WHERE w.id = j.work_item_id), false) \
+     AND j.attempts < coalesce((SELECT o.max_attempts \
+     FROM unnest($2::text[], $3::bigint[]) AS o(kind, max_attempts) \
+     WHERE o.kind = j.kind), $1::bigint) \
+     AND NOT EXISTS (SELECT 1 FROM mintswarm.job_blocks b \
+     WHERE b.blocked_id = j.id AND b.reason <> 'BLOCK_REASON_CAPACITY')"
+);
+
+/// The candidates of a runner's take, at the kept clock: every runner job ready as [`TAKE`]
+/// reads readiness, of the kinds `$5` or any kind when NULL, in the projects of runner `$1`'s
+/// ready assignments, whoever it is assigned to. `$2` is the default `max_attempts`, `$3` and
+/// `$4` the per-kind overrides' kinds and maxima, `$6` the phase-2 kinds and `$7` the implement
+/// kind. Each row gives the job's key, kind, project, priority, `open_since`,
+/// `phase2_ready_at`, assigned runner and whether its work item has started its phase 2, in no
+/// particular order: the take ranks them.
+pub(super) const TAKE_CANDIDATES: &str = concat!(
+    "WITH overrides(kind, max_attempts) AS (\
+     SELECT * FROM unnest($3::text[], $4::bigint[])), \
+     ready AS (\
+     SELECT j.id, j.kind, coalesce(j.project_id, w.project_id) AS project, j.priority, \
+     j.open_since, j.phase2_ready_at, j.assigned_runner, j.work_item_id \
+     FROM mintswarm.jobs j \
+     LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
+     LEFT JOIN overrides o ON o.kind = j.kind \
+     WHERE j.executor = 'EXECUTOR_RUNNER' \
+     AND j.status IN ('JOB_STATUS_OPEN', 'JOB_STATUS_FAILED') \
+     AND j.not_before <= ",
+    clock!(),
+    " AND NOT coalesce(w.paused, false) \
+     AND j.refused_at IS NULL \
+     AND j.attempts < coalesce(o.max_attempts, $2::bigint) \
+     AND NOT EXISTS (SELECT 1 FROM mintswarm.job_blocks b WHERE b.blocked_id = j.id) \
+     AND ($5::text[] IS NULL OR j.kind = ANY($5::text[]))) \
+     SELECT r.id, r.kind, r.project, r.priority, r.open_since, r.phase2_ready_at, \
+     r.assigned_runner, ",
+    item_started!("r.work_item_id", "$6", "$7"),
+    " FROM ready r \
+     WHERE r.project IN (SELECT a.project FROM ready a WHERE a.assigned_runner = $1::text)"
+);
+
+/// Grants the jobs `$1` as [`TAKE`] grants what it picks: `$2` the holder, `$3` the lease in
+/// seconds. The caller checked their readiness under the same lock. The rows come back in no
+/// particular order.
+pub(super) const GRANT_IDS: &str = concat!(
+    "UPDATE mintswarm.jobs j SET status = 'JOB_STATUS_LEASED', lease_epoch = j.lease_epoch + 1, \
+     lease_holder = $2, last_executor = $2, lease_attempt = gen_random_uuid()::text, \
+     lease_granted_at = ",
+    clock!(),
+    ", lease_expires_at = ",
+    clock!(),
+    " + make_interval(secs => $3) \
+     WHERE j.id = ANY($1::bigint[]) \
+     RETURNING ",
+    job_columns!()
+);
+
+/// Project `$1`'s stored stride schedule: each stored level's name, pass and active flag.
+pub(super) const LOAD_PRIORITY_SHARE: &str = "SELECT level, pass, active \
+     FROM mintswarm.priority_share WHERE project_id = $1::text";
+
+/// Saves every level of project `$1`'s stride schedule, `$2` the levels' names, `$3` their passes
+/// and `$4` their active flags: a level with no row is inserted, and a stored one is updated,
+/// at the kept clock, with its `row_version` one more.
+pub(super) const SAVE_PRIORITY_SHARE: &str = concat!(
+    "INSERT INTO mintswarm.priority_share AS s (project_id, level, pass, active, updated_at) \
+     SELECT $1::text, l.level, l.pass, l.active, ",
+    clock!(),
+    " FROM unnest($2::text[], $3::bigint[], $4::boolean[]) AS l(level, pass, active) \
+     ON CONFLICT (project_id, level) DO UPDATE SET pass = excluded.pass, \
+     active = excluded.active, updated_at = excluded.updated_at, \
+     row_version = s.row_version + 1"
 );
 
 /// The leased job fenced by attempt `$1` and epoch `$2`, with the project and number its attempt
@@ -638,14 +770,19 @@ pub(super) const RUNNER_ROW: &str = concat!(
 
 /// The lock-free probe of the assigner pass: whether any runner job counts, as
 /// `assign_candidates_from!` selects them, at `statement_timestamp()`.
-pub(super) const ANY_TO_ASSIGN: &str =
-    concat!("SELECT EXISTS (", assign_candidates_from!(statement), ")");
+pub(super) const ANY_TO_ASSIGN: &str = concat!(
+    "SELECT EXISTS (",
+    assign_candidates_from!(statement, plain),
+    ")"
+);
 
 /// The runner jobs an assigner pass handles, at the kept clock, as `assign_candidates_from!`
 /// selects them: the job columns, then the job's project, its number, whether its assignment is
-/// stale and its `capacity` blocker, by priority and then age in the open list.
+/// stale, its `capacity` blocker, its `phase2_ready_at` and whether its work item has started
+/// its phase 2, `$6` the phase-2 kinds and `$7` the implement kind. The rows go by priority and
+/// then age in the open list; the pass puts them in the claim order itself.
 pub(super) const ASSIGN_CANDIDATES: &str = concat!(
-    assign_candidates_from!(kept),
+    assign_candidates_from!(kept, classed),
     " ORDER BY j.priority DESC, j.open_since, j.id"
 );
 
@@ -797,6 +934,12 @@ pub(super) const ALL: &[&str] = &[
     DELETE_JOBS,
     DELETE_EMPTY_WORK_ITEMS,
     TAKE,
+    KEPT_CLOCK,
+    STAMP_PHASE2_READY,
+    TAKE_CANDIDATES,
+    GRANT_IDS,
+    LOAD_PRIORITY_SHARE,
+    SAVE_PRIORITY_SHARE,
     FENCED_JOB,
     RERUN,
     REPEAT,
@@ -851,6 +994,7 @@ mod tests {
         "assigned_at",
         "lease_granted_at",
         "refused_at",
+        "phase2_ready_at",
         "last_seen",
     ];
 
