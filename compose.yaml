@@ -52,9 +52,8 @@ services:
     volumes:
       - ./build/webhooks:/var/log/mintswarm
       - ${HOME}/.config/mintswarm/compose:/home/msw/.config/mintswarm:ro
-    # The API listener, 8788, and the development runner, 7443, on the host's
-    # loopback only: nothing checks who calls them. listen, 8787, is reached only
-    # through ngrok.
+    # The API listener and the development runner, on the host's loopback only:
+    # nothing checks who calls them. listen, 8787, is reached only through ngrok.
     ports:
       - 127.0.0.1:8788:8788
       - 127.0.0.1:7443:7443
