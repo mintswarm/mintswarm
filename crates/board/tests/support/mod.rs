@@ -144,8 +144,8 @@ pub struct Pull {
     pub updated_at: u64,
     /// Its reviews' states, such as `APPROVED` or `PENDING`.
     pub reviews: Vec<String>,
-    /// Its head's check runs: `(status, conclusion)`, such as `("completed", Some("success"))`.
-    pub checks: Vec<(String, Option<String>)>,
+    /// Its head's check runs.
+    pub checks: Vec<Run>,
     /// GitHub's `mergeable`: `None` while it computes it.
     pub mergeable: Option<bool>,
 }
@@ -172,14 +172,34 @@ impl Pull {
         format!("{:040}", self.number)
     }
 
-    /// Check runs on its head: `done` completed with `conclusion` and `running` still in progress.
+    /// Check runs on its head by `github-actions`, named `check <n>` by their place: `done`
+    /// completed with `conclusion` and `running` still in progress.
     #[must_use]
     pub fn runs(mut self, done: &[&str], running: usize) -> Self {
         self.checks = done
             .iter()
-            .map(|conclusion| ("completed".to_owned(), Some((*conclusion).to_owned())))
-            .chain((0..running).map(|_| ("in_progress".to_owned(), None)))
+            .map(|conclusion| ("completed", Some(*conclusion)))
+            .chain((0..running).map(|_| ("in_progress", None)))
+            .enumerate()
+            .map(|(at, (status, conclusion))| Run {
+                name: format!("check {at}"),
+                app: "github-actions".to_owned(),
+                status: status.to_owned(),
+                conclusion: conclusion.map(str::to_owned),
+            })
             .collect();
+        self
+    }
+
+    /// One more check run on its head, named `name` and made by [`KEEPER_APP`].
+    #[must_use]
+    pub fn keeper_run(mut self, name: &str, status: &str, conclusion: Option<&str>) -> Self {
+        self.checks.push(Run {
+            name: name.to_owned(),
+            app: KEEPER_APP.to_owned(),
+            status: status.to_owned(),
+            conclusion: conclusion.map(str::to_owned),
+        });
         self
     }
 
@@ -205,16 +225,104 @@ impl Pull {
     }
 }
 
+/// One check run on a pull request's head.
+#[derive(Clone, Debug)]
+pub struct Run {
+    pub name: String,
+    /// The slug of the App that made it.
+    pub app: String,
+    /// For example `completed` or `in_progress`.
+    pub status: String,
+    pub conclusion: Option<String>,
+}
+
+/// The keeper App's slug the test configs name.
+pub const KEEPER_APP: &str = "mintswarm-dev-keeper";
+
+/// The repository's default branch.
+pub const DEFAULT_BRANCH: &str = "master";
+
+/// The head commit of [`DEFAULT_BRANCH`].
+pub const DEFAULT_HEAD: &str = "abcdef0123456789abcdef0123456789abcdef01";
+
+/// The smallest repository config the loader accepts, with the merge row trusting
+/// [`KEEPER_APP`] and requiring `required`.
+pub fn repo_config(required: &[&str]) -> String {
+    let required = required
+        .iter()
+        .map(|name| format!("\"{name}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "tracker:
+  ingest:
+    trusted:
+      authors: [alice]
+  actions:
+    approve_plan:          {{ people: issue_owner, apps: [] }}
+    approve_design:        {{ people: issue_owner, apps: [] }}
+    approve_decomposition: {{ people: issue_owner, apps: [] }}
+    approve_pr:            {{ people: codeowners,  apps: [] }}
+    merge:                 {{ people: none, apps: [{KEEPER_APP}], required_checks: [{required}] }}
+components:
+  core:
+    paths: [\"x/**\"]
+pipeline:
+  plan:
+    approval:
+      mode: human
+      limits: {{ files: 10, lines: 500, new_files: 3 }}
+  landing:
+    mode: human
+    footprint: {{ lines_factor: 1.5 }}
+"
+    )
+}
+
+/// `bytes` in standard base64 with padding.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let word = chunk.iter().enumerate().fold(0u32, |word, (at, byte)| {
+            word | u32::from(*byte) << (16 - 8 * at)
+        });
+        for at in 0..4 {
+            if at <= chunk.len() {
+                out.push(char::from(
+                    ALPHABET[(word >> (18 - 6 * at) & 0x3f) as usize],
+                ));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 /// The repository as the scripted GitHub shows it.
 #[derive(Clone, Debug, Default)]
 pub struct World {
     pub issues: Vec<Issue>,
     pub pulls: Vec<Pull>,
+    /// The text of `.mintswarm/config.yaml` at [`DEFAULT_HEAD`]; absent when `None`.
+    pub config: Option<String>,
 }
 
 impl World {
     pub fn with(issues: Vec<Issue>, pulls: Vec<Pull>) -> Self {
-        Self { issues, pulls }
+        Self {
+            issues,
+            pulls,
+            config: None,
+        }
+    }
+
+    /// The world with `config` as its repository config.
+    #[must_use]
+    pub fn config(mut self, config: &str) -> Self {
+        self.config = Some(config.to_owned());
+        self
     }
 
     pub fn issue(&mut self, number: u64) -> &mut Issue {
@@ -263,6 +371,30 @@ impl World {
                 json!({"token": "ghs_board_test_token", "expires_at": "2099-01-01T00:00:00Z"}),
             ),
         );
+        routes.insert(
+            format!("GET {repo}"),
+            (
+                200,
+                json!({"full_name": REPO, "default_branch": DEFAULT_BRANCH}),
+            ),
+        );
+        routes.insert(
+            format!("GET {repo}/branches/{DEFAULT_BRANCH}"),
+            (
+                200,
+                json!({"name": DEFAULT_BRANCH, "commit": {"sha": DEFAULT_HEAD}}),
+            ),
+        );
+        if let Some(config) = &self.config {
+            routes.insert(
+                format!("GET {repo}/contents/.mintswarm/config.yaml?ref={DEFAULT_HEAD}"),
+                (
+                    200,
+                    json!({"type": "file", "encoding": "base64", "size": config.len(),
+                           "path": ".mintswarm/config.yaml", "content": base64(config.as_bytes())}),
+                ),
+            );
+        }
         let listing = |filter: &dyn Fn(&Issue) -> bool| {
             Value::Array(
                 self.issues
@@ -376,9 +508,9 @@ impl World {
                 .checks
                 .iter()
                 .enumerate()
-                .map(|(at, (status, conclusion))| {
-                    json!({"id": 5000 + at, "name": format!("check {at}"), "status": status,
-                           "conclusion": conclusion, "app": {"slug": "github-actions"},
+                .map(|(at, run)| {
+                    json!({"id": 5000 + at, "name": run.name, "status": run.status,
+                           "conclusion": run.conclusion, "app": {"slug": run.app},
                            "check_suite": {"id": 77}})
                 })
                 .collect::<Vec<_>>();

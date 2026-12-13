@@ -806,6 +806,66 @@ fn check_suite_completed_gives_validated_facts() {
         Some(str_at(&payload, "/check_suite/head_branch"))
     );
     assert_eq!(attribute(event, "review_state"), None);
+    assert_eq!(
+        attribute(event, "app"),
+        Some(str_at(&payload, "/check_suite/app/slug"))
+    );
+    assert_eq!(attribute(event, "check_name"), None);
+}
+
+#[test]
+fn check_run_completed_gives_app_and_name() {
+    let out = check(
+        "check_run",
+        "completed",
+        json!({
+            "conclusion": "failure",
+            "name": "mintswarm/review",
+            "app": {"slug": "mintswarm-dev-keeper"},
+        }),
+    );
+    assert_eq!(attribute(&out, "app"), Some("mintswarm-dev-keeper"));
+    assert_eq!(attribute(&out, "check_name"), Some("mintswarm/review"));
+}
+
+#[test]
+fn app_and_check_name_outside_their_form_are_absent() {
+    let long = "a".repeat(256);
+    for slug in [
+        json!("Mintswarm-Dev-Keeper"),
+        json!(""),
+        json!(long),
+        json!("keeper\u{1b}"),
+        json!("keeper[bot]"),
+        json!("-keeper"),
+        json!(3),
+    ] {
+        for event in ["check_suite", "check_run"] {
+            let out = check(event, "completed", json!({"app": {"slug": slug}}));
+            assert_eq!(attribute(&out, "app"), None, "{event} {slug}");
+        }
+    }
+    for name in [
+        json!(""),
+        json!(long),
+        json!("review\n"),
+        json!("re\u{1b}view"),
+        json!("révision"),
+        json!(null),
+    ] {
+        let out = check("check_run", "completed", json!({"name": name}));
+        assert_eq!(attribute(&out, "check_name"), None, "{name}");
+    }
+    let named = json!({"name": "mintswarm/review", "app": {"slug": "mintswarm-dev-keeper"}});
+    for event in ["check_suite", "check_run"] {
+        for action in ["requested", "in_progress", "rerequested"] {
+            let out = check(event, action, named.clone());
+            assert_eq!(attribute(&out, "app"), None, "{event} {action}");
+            assert_eq!(attribute(&out, "check_name"), None, "{event} {action}");
+        }
+    }
+    let suite = check("check_suite", "completed", named);
+    assert_eq!(attribute(&suite, "check_name"), None);
 }
 
 #[test]

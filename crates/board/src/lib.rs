@@ -1,5 +1,5 @@
 //! `mintswarm-board`: a read-only departures board of one repository's work items, served from
-//! tracker state alone and held in memory.
+//! tracker state and the repository config's merge row, and held in memory.
 //!
 //! One refresh task owns all of the board's state, a [`Projection`](state::Projection) holding
 //! the one item graph, and after each refresh publishes the `/api/board` body, which the HTTP
@@ -10,7 +10,11 @@
 //! one warning with the error's class.
 //!
 //! Every refresh runs the [`reconcile`] listings and the per-item reads its scope needs, using
-//! only GETs and the installation-token mint. [`Handle::settled`] waits until every refresh asked
+//! only GETs and the installation-token mint. Before its reads, each refresh loads the
+//! [`KeeperChecks`](reconcile::KeeperChecks) from the repository config's merge row, which the
+//! checks count skips keeper runs by. A config that is absent empties them; one that does not
+//! load keeps the last ones loaded. Either logs one warning with its class, and neither fails
+//! the refresh. [`Handle::settled`] waits until every refresh asked
 //! for before the call has finished.
 //!
 //! The routes are in [`http`], the response's shape in [`view`] and the events in [`events`].
@@ -35,7 +39,12 @@ use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::config::Config;
-use crate::reconcile::{Listings, ReadPlan, Reader, ReaderError, RefreshError, Snapshot};
+use mintswarm_core::watch::LoadTrustError;
+use mintswarm_github::Token;
+
+use crate::reconcile::{
+    KeeperChecks, Listings, ReadPlan, Reader, ReaderError, RefreshError, Snapshot,
+};
 use crate::state::Projection;
 
 pub use crate::reconcile::Scope;
@@ -78,6 +87,7 @@ pub fn start(config: Config, api_base: &str, clock: Clock) -> Result<Running, Bo
             projection,
             clock,
             handle: handle.clone(),
+            keeper: KeeperChecks::default(),
         },
     ));
     let router = http::router(
@@ -247,13 +257,14 @@ async fn drive(handle: Handle, mut refresher: impl Refresh) {
     }
 }
 
-/// The board's refresher: the reader, the projection and the clock, and the handle it
-/// publishes partial views through while a long refresh reads.
+/// The board's refresher: the reader, the projection and the clock, the handle it publishes
+/// partial views through while a long refresh reads, and the keeper checks last loaded.
 struct Board {
     reader: Reader,
     projection: Projection,
     clock: Clock,
     handle: Handle,
+    keeper: KeeperChecks,
 }
 
 /// `listings` without the issues a projection does not show yet (`tracks` is false) and a
@@ -308,6 +319,33 @@ fn batches(listings: &Listings, plan: ReadPlan) -> Vec<ReadPlan> {
 }
 
 impl Board {
+    /// Loads the keeper checks from the repository config with `token`. An absent config
+    /// empties them, and a config that cannot be read, is not text or is not valid keeps the
+    /// last ones; each logs one warning with its class, and the refresh goes on.
+    async fn load_keeper(&mut self, token: &Token) {
+        let error = match self.reader.keeper_checks(token).await {
+            Ok(keeper) => {
+                self.keeper = keeper;
+                return;
+            }
+            Err(error) => error,
+        };
+        let class = match error {
+            LoadTrustError::Missing => {
+                self.keeper = KeeperChecks::default();
+                "config_missing"
+            }
+            LoadTrustError::Read(_) => "config_read",
+            LoadTrustError::NotText => "config_not_text",
+            LoadTrustError::Config(_) => "config_invalid",
+        };
+        tracing::warn!(
+            class,
+            %error,
+            "the repository config did not load; the refresh goes on"
+        );
+    }
+
     /// Refreshes the narrow scopes asked for while a long refresh reads, between its batches,
     /// so a delivery shows within one batch rather than after the whole read.
     async fn serve_narrow(&mut self) {
@@ -328,6 +366,7 @@ impl Board {
     async fn re_read(&mut self) -> Result<(), RefreshError> {
         let now = self.clock.now();
         let token = self.reader.token().await?;
+        self.load_keeper(&token).await;
         let listings = self.reader.list(&token, now).await?;
         let mut shadow = self.projection.shadow(now);
         let plan = shadow.plan(&listings, &Scope::All);
@@ -336,7 +375,7 @@ impl Board {
         let mut read = BTreeSet::new();
         for (index, batch) in batches.into_iter().enumerate() {
             read.extend(batch.issues.keys().copied());
-            let reads = self.reader.read(&token, &batch, now).await?;
+            let reads = self.reader.read(&token, &batch, &self.keeper, now).await?;
             let listed = if index == last {
                 listings.clone()
             } else {
@@ -365,6 +404,7 @@ impl Board {
         }
         let now = self.clock.now();
         let token = self.reader.token().await?;
+        self.load_keeper(&token).await;
         let listings = self.reader.list(&token, now).await?;
         let plan = self.projection.plan(&listings, &scope);
         let batches = batches(&listings, plan);
@@ -372,7 +412,7 @@ impl Board {
         let mut read = BTreeSet::new();
         for (index, batch) in batches.into_iter().enumerate() {
             read.extend(batch.issues.keys().copied());
-            let reads = self.reader.read(&token, &batch, now).await?;
+            let reads = self.reader.read(&token, &batch, &self.keeper, now).await?;
             // Each batch confirms the view when it is applied, not when the read began: a full
             // re-read takes minutes, and the page judges the board stale by `generated_at`.
             let applied = self.clock.now();

@@ -15,7 +15,7 @@ import "mintswarm/watch/v1/common.proto";
 // `event` and `action`.
 //
 // Beside them, `attributes` holds the keys below, each set only when its
-// value passes the server's check. These four are validated against a closed
+// value passes the server's check. These six are validated against a closed
 // set or a fixed form, and safe to show:
 //
 // - `conclusion`, for a completed `check_suite` or `check_run`: one of
@@ -27,7 +27,12 @@ import "mintswarm/watch/v1/common.proto";
 // - `pull_requests`, for a completed `check_suite`: decimal numbers joined
 //   by `,`, at most 64 of them; with more, the key is absent;
 // - `review_state`, for a submitted `pull_request_review`: `approved`,
-//   `changes_requested`, `commented`, `dismissed` or `other`.
+//   `changes_requested`, `commented`, `dismissed` or `other`;
+// - `app`, for a completed `check_suite` or `check_run`: the delivering App's
+//   slug, 1 to 255 lower-case letters, digits and hyphens, not starting with
+//   a hyphen, without `[bot]`;
+// - `check_name`, for a completed `check_run`: the run's name, 1 to 255
+//   printable ASCII bytes.
 message GitHubWebhook {
   // The X-GitHub-Delivery GUID; unique in the store.
   string delivery = 1;

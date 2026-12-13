@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { workspace = true }
+mintswarm-config = { path = "../config" }
 mintswarm-core = { path = "../core" }
 mintswarm-domain = { path = "../domain" }
 mintswarm-github = { path = "../github" }

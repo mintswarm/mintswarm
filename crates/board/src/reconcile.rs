@@ -9,15 +9,23 @@
 //! reviews; and, when the plan asks for it, one unlabelled listing of the issues updated in the
 //! last [`RECENT_SECS`], for the state of blockers that are no board items.
 //!
+//! Each refresh also reads the merge row of the repository config, `.mintswarm/config.yaml` at
+//! the head of the default branch, through [`load_admission`]: the repository, that branch and
+//! the file's contents. Its `apps` and `required_checks` are the [`KeeperChecks`] the checks
+//! count skips by.
+//!
 //! One [`Reader`] lives as long as the service, so its clients' ETag caches persist.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::{StreamExt, stream};
+use mintswarm_config::Action;
+use mintswarm_core::watch::{LoadTrustError, load_admission};
 use mintswarm_domain::field::FieldError;
+use mintswarm_domain::hosting::RepoReads;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::time::format_utc_seconds;
-use mintswarm_domain::tracker::{CheckRun, Dependency, Direction, Login};
+use mintswarm_domain::tracker::{CheckRun, Dependency, Direction, Login, skips_keeper_check};
 use mintswarm_github::{
     ClientError, Clock, FieldClient, GitHubReads, IssueQuery, IssueState, IssueSummary, Kinds,
     MAX_PAGES, Permissions, PullState, PullSummary, ReadError, Token, TokenClient, TokenError,
@@ -91,6 +99,17 @@ impl Scope {
             Self::Changed(numbers) | Self::Named(numbers) => numbers.contains(&number),
         }
     }
+}
+
+/// The keeper's checks as the repository config's merge row names them: the keeper App slugs,
+/// `tracker.actions.merge.apps`, and the keeper check names that are required,
+/// `tracker.actions.merge.required_checks`. The default, empty, skips no run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeeperChecks {
+    /// The keeper App slugs.
+    pub apps: Vec<String>,
+    /// The required keeper check names.
+    pub required: Vec<String>,
 }
 
 /// What the listings found.
@@ -226,7 +245,7 @@ impl Reader {
             tokens,
             reads,
             fields,
-            permissions: Permissions::read(["issues", "pull_requests", "metadata"]),
+            permissions: Permissions::read(["contents", "issues", "pull_requests", "metadata"]),
         })
     }
 
@@ -236,6 +255,19 @@ impl Reader {
             .tokens
             .token(&self.owner, &self.repo, &self.permissions)
             .await?)
+    }
+
+    /// The merge row of `.mintswarm/config.yaml` at the head of the repository's default
+    /// branch, as [`KeeperChecks`].
+    pub async fn keeper_checks(&self, token: &Token) -> Result<KeeperChecks, LoadTrustError> {
+        let repo = self.reads.repo_reads(token);
+        let branch = repo.default_branch().await.map_err(LoadTrustError::Read)?;
+        let settings = load_admission(&repo, &branch).await?;
+        let merge = settings.actions.get(Action::Merge);
+        Ok(KeeperChecks {
+            apps: merge.apps.clone(),
+            required: merge.required_checks.clone(),
+        })
     }
 
     /// The four listings at `now`.
@@ -288,11 +320,12 @@ impl Reader {
         })
     }
 
-    /// The reads `plan` names, at `now`.
+    /// The reads `plan` names, at `now`, counting checks without the runs `keeper` skips.
     pub async fn read(
         &self,
         token: &Token,
         plan: &ReadPlan,
+        keeper: &KeeperChecks,
         now: u64,
     ) -> Result<Reads, RefreshError> {
         let pass = self.fields.pass(token);
@@ -389,7 +422,9 @@ impl Reader {
             // Checks are shown, never acted on: a failed read leaves the last count in place.
             match runs {
                 Ok(runs) => {
-                    reads.checks.insert(number, (sha, count_checks(&runs)));
+                    reads
+                        .checks
+                        .insert(number, (sha, count_checks(&runs, keeper)));
                 }
                 Err(error) => {
                     tracing::warn!(pr = number, %error, "the checks read failed");
@@ -420,11 +455,21 @@ fn labelled(state: IssueState, since: Option<String>) -> IssueQuery {
     }
 }
 
-/// `runs`, the latest check run of each name on a head, counted.
-pub fn count_checks(runs: &[CheckRun]) -> Checks {
-    let completed = runs.iter().filter(|run| run.status == "completed");
+/// `runs`, the latest check run of each name on a head, counted, without the runs
+/// [`skips_keeper_check`] skips by `keeper`: keeper runs whose name is not required count in
+/// none of the three numbers.
+pub fn count_checks(runs: &[CheckRun], keeper: &KeeperChecks) -> Checks {
+    let counted = runs.iter().filter(|run| {
+        !skips_keeper_check(
+            run.app.as_deref(),
+            &run.name,
+            &keeper.apps,
+            &keeper.required,
+        )
+    });
+    let completed = counted.clone().filter(|run| run.status == "completed");
     Checks {
-        total: runs.len() as u64,
+        total: counted.count() as u64,
         completed: completed.clone().count() as u64,
         failed: completed
             .filter(|run| {
@@ -531,5 +576,95 @@ mod tests {
         assert!(Scope::changed().reads_changed() && Scope::All.reads_changed());
         assert!(!named(&[1]).reads_changed());
         assert!(!named(&[1]).covers(5));
+    }
+
+    fn run(name: &str, app: &str, status: &str, conclusion: Option<&str>) -> CheckRun {
+        CheckRun {
+            id: 1,
+            name: name.to_owned(),
+            status: status.to_owned(),
+            conclusion: conclusion.map(str::to_owned),
+            app: Some(app.to_owned()),
+            suite: None,
+        }
+    }
+
+    fn keeper() -> KeeperChecks {
+        KeeperChecks {
+            apps: vec!["mintswarm-dev-keeper".to_owned()],
+            required: vec!["mintswarm/cla".to_owned()],
+        }
+    }
+
+    fn counts(total: u64, completed: u64, failed: u64) -> Checks {
+        Checks {
+            total,
+            completed,
+            failed,
+        }
+    }
+
+    #[test]
+    fn keeper_runs_outside_the_required_list_are_not_counted() {
+        let runs = [
+            run("build", "github-actions", "completed", Some("success")),
+            run(
+                "mintswarm/review",
+                "mintswarm-dev-keeper",
+                "completed",
+                Some("failure"),
+            ),
+            run(
+                "mintswarm/gates",
+                "mintswarm-dev-keeper",
+                "in_progress",
+                None,
+            ),
+        ];
+        assert_eq!(count_checks(&runs, &keeper()), counts(1, 1, 0));
+    }
+
+    #[test]
+    fn a_required_keeper_run_counts() {
+        let runs = [run(
+            "mintswarm/cla",
+            "mintswarm-dev-keeper",
+            "completed",
+            Some("failure"),
+        )];
+        assert_eq!(count_checks(&runs, &keeper()), counts(1, 1, 1));
+    }
+
+    #[test]
+    fn other_apps_runs_are_unchanged() {
+        let runs = [run(
+            "mintswarm/review",
+            "github-actions",
+            "completed",
+            Some("failure"),
+        )];
+        assert_eq!(count_checks(&runs, &keeper()), counts(1, 1, 1));
+    }
+
+    #[test]
+    fn empty_lists_skip_nothing() {
+        let runs = [
+            run(
+                "mintswarm/review",
+                "mintswarm-dev-keeper",
+                "completed",
+                Some("failure"),
+            ),
+            run(
+                "mintswarm/gates",
+                "mintswarm-dev-keeper",
+                "in_progress",
+                None,
+            ),
+        ];
+        assert_eq!(
+            count_checks(&runs, &KeeperChecks::default()),
+            counts(2, 1, 1)
+        );
     }
 }
