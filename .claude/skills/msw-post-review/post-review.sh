@@ -6,6 +6,13 @@
 #   publishing, lays the review and its result record out under inputs/artefacts with tool
 #   job-inputs, for the next address round. The review artefact's binding line is appended to the
 #   job's .mintswarm/job/review-bindings, so the keeper's land operation reads the round by number.
+#   Before keeping the round it sets the keeper check mintswarm/review on the job worktree's HEAD,
+#   the reviewed commit keep.sh keeps: success when the frontmatter's findings are empty, null or
+#   absent, failure otherwise, with each PATH:LINE finding as an annotation (fmt-review.py
+#   annotations), the review frontmatter as the text and the review artefact as the details URL;
+#   a failed post is reported and the script goes on. After keeping it, it writes ROUND to
+#   .mintswarm/job/address-due, the round the next address round answers (msw-check, msw-address),
+#   or with --no-address removes that file.
 # Refuses round-mismatch unless outputs/review.md is that round; no-result-record without
 #   outputs/review.result.json; no-job-dir; pr-not-found.
 set -euo pipefail
@@ -42,12 +49,35 @@ printf '%s\n' "$binding" >>"$job/review-bindings"
 echo "artefact $binding"
 posted="$(msw_gh api --paginate "repos/{owner}/{repo}/pulls/$pr/reviews?per_page=100" \
     --jq ".[] | select(.body | contains(\"Review round $round\")) | .id" | wc -l | tr -d ' ')"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
 if [ "$posted" -gt 0 ]; then
     echo "PR #$pr already has review round $round; not posted again"
 else
-    tmp="$(mktemp -d)"
-    trap 'rm -rf "$tmp"' EXIT
     python3 -I "$MSW_SKILLS/msw-post-review/fmt-review.py" payload "$review" "$issue" "$round" "$url" "$tmp/review.json"
     python3 -I "$MSW_SKILLS/msw-post-review/fmt-review.py" post "$tmp/review.json" "$pr"
 fi
+name="mintswarm-$issue-$slug"
+sha="$(git -C "$(msw_worktree "$issue" "$slug")" rev-parse HEAD)" || msw_fail "cannot read the job worktree's HEAD"
+mkdir "$tmp/check"
+if (cd "$MSW_ROOT" && msw_tool --head "origin/$MSW_WORK_BRANCH" frontmatter show "$review") >"$tmp/check/review.json"; then
+    state=failure
+    [ "$(jq '(.findings // []) | length' "$tmp/check/review.json")" != 0 ] || state=success
+    annotations=""
+    if python3 -I "$MSW_SKILLS/msw-post-review/fmt-review.py" annotations "$review" "$tmp/check/annotations.json" &&
+        [ "$(jq length "$tmp/check/annotations.json")" != 0 ]; then
+        annotations="$tmp/check/annotations.json"
+    fi
+    msw_check_session "$tmp/check/session.json" "job=$name" "round:=$round" "cap=$(msw_review_cap)" "state=$state"
+    msw_check_run "$pr" mintswarm/review "$state" "$sha" "$name/review-$round" "$url" "$annotations" \
+        "$tmp/check/review.json" review-title.md review-summary.md "session=$tmp/check/session.json" \
+        "review=$tmp/check/review.json"
+else
+    printf 'check not posted: mintswarm/review on %s (the review frontmatter does not read)\n' "$sha" >&2
+fi
 bash "$(msw_helper keep.sh)" "$issue" "$slug" ${keep[@]+"${keep[@]}"}
+if [ "${#keep[@]}" -eq 0 ]; then
+    printf '%s\n' "$round" >"$job/address-due"
+else
+    rm -f "$job/address-due"
+fi

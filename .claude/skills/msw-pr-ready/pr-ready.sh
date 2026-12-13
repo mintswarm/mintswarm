@@ -3,6 +3,14 @@
 #   review from the code owners and assigns them (Session procedure, steps 3 and 4), then writes
 #   the Pipeline state and `awaiting merge`. Last, it records the package's decision_requested
 #   (landing_approval) with msw_fact, and exits 1 (fact-not-recorded) when it was not recorded.
+#   After the assignment it sets the keeper check mintswarm/landing on the landing head with
+#   msw_landing_verdict: success when the judged landing's dry run (tool land --judged N --dry-run
+#   on the record landing-post.sh keeps) passes, the auto-approval band, and action_required
+#   otherwise, when the PR goes to the maintainer; with the landing artefact of
+#   outputs/landing-artefact.binding as the details URL and landing.json as the text. This is the
+#   first landing pass's verdict, as the PR was a draft when landing-post.sh ran. It posts nothing
+#   after a floor hit (landing-post.sh posted failure) or without outputs/landing-record.binding,
+#   printing why. A failed post is reported and the script goes on.
 # Refuses pr-not-found when the job has no PR; no-job-dir.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
@@ -23,6 +31,7 @@ echo "package $package_url"
 msw_gh pr ready "$pr"
 python3 -I "$MSW_GITHUB/request-review.py" "$pr" --branch "$branch" --base "$base"
 msw_as_keeper python3 -I "$MSW_GITHUB/assign-approvers.py" assign "$pr" pr --base "$base" --branch "$branch"
+msw_landing_verdict "$pr" "$issue" "$slug"
 msw_pipeline_state "$issue" "Awaiting approval, PR #$pr" "Reviews done; approval package posted; PR ready; review requested; assigned"
 msw_state "$issue" "awaiting merge"
 msw_fact request --issue "$issue" --kind landing_approval --stage landing --stage review --stage address \

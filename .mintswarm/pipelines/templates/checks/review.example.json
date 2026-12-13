@@ -1,0 +1,11 @@
+{
+  "status": "complete",
+  "artefact": "review",
+  "questions": [],
+  "reason": "",
+  "findings": [
+    { "id": "F1", "severity": "major", "location": "crates/runner/src/tool/keep_round.rs:120", "claim": "The round is kept before the head is checked." },
+    { "id": "F2", "severity": "minor", "location": "docs/architecture/pipelines.md:352", "claim": "The title row names no cap." },
+    { "id": "F3", "severity": "nit", "location": "", "claim": "A comment says `kept` twice." }
+  ]
+}

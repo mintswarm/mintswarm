@@ -3,6 +3,8 @@
     "allow": [
       "Skill(msw-address)",
       "Skill(msw-address *)",
+      "Skill(msw-check)",
+      "Skill(msw-check *)",
       "Skill(msw-commit)",
       "Skill(msw-commit *)",
       "Skill(msw-judged-decomposition)",

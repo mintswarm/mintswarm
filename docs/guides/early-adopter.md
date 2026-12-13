@@ -198,7 +198,7 @@ ls -d .claude/skills/msw-*/ | xargs -n 1 basename | jq -R . | jq -s '
     + ["Bash(bash .claude/skills/msw-package-request/package-request.sh *)"])}}' > .claude/settings.json
 ```
 
-It lists `Skill(<name>)` and `Skill(<name> *)` for each of the sixteen skills, and the one `Bash` rule that `msw-package-request` needs, as mintswarm's own `.claude/settings.json` does.
+It lists `Skill(<name>)` and `Skill(<name> *)` for each of the seventeen skills, and the one `Bash` rule that `msw-package-request` needs, as mintswarm's own `.claude/settings.json` does.
 
 ### Commit and push
 
