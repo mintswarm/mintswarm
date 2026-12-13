@@ -64,6 +64,7 @@ A request's other fields are query parameters over HTTP JSON, such as `GET /v1/p
 - **Config.** A TOML file at `--config PATH`, else `$XDG_CONFIG_HOME/mintswarm/cli.toml`, else `$HOME/.config/mintswarm/cli.toml`. A default path that does not exist reads as empty; a `--config` file that does not exist is an error. Unknown keys are refused. Its keys:
   - `address`: the API listener, an `http` URI, `http://127.0.0.1:8788` by default. Any other scheme, `https` included, and a bare `host:port` are refused.
   - `project`: the project the commands use.
+  - `timeout`: the whole seconds a command waits for the plane's answer, connect included, 30 by default and at least 1. Any other value is a config error.
 - **Global flags.** `--config PATH`, and `--project NAME`, which overrides the config's `project`. A command that needs a project and has neither is a usage error.
 
 | Command | RPC | Request fields |
@@ -87,7 +88,7 @@ Every list also takes `--page-size N` and `--page-token T`. `--waiting` and `--l
 | the gRPC code, such as `NOT_FOUND`, then the `ErrorInfo` reason when there is one, such as `NOT_FOUND ITEM_NOT_FOUND` | 1 | the plane answered the call with an error, `UNAVAILABLE` included |
 | `INTERNAL` | 1 | the CLI could not write the answer |
 | `USAGE`, `CONFIG` | 2 | a bad command line or config; clap's own parse errors keep clap's output |
-| `UNREACHABLE` | 3 | nothing answered at `address` within the 5-second connect timeout |
+| `UNREACHABLE` | 3 | nothing answered at `address`: the connect failed, within its 5-second connect timeout, or no answer came within `timeout` |
 
 ## Authentication
 
