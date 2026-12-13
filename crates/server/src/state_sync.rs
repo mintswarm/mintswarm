@@ -3,15 +3,19 @@
 //! one-shot `state-sync` subcommand.
 //!
 //! - [`Tables`] holds what the `evaluate`, `sweep` and `sweep_commit` handlers and the relay
-//!   serve, by project. [`Tables::register`] puts the three handlers on an executor's table
-//!   before any project has loaded; a job of a project not loaded yet fails its attempt and is
-//!   retried.
+//!   serve, by project, and which projects are swept. [`Tables::register`] puts the three
+//!   handlers on an executor's table before any project has loaded, the sweep's over the
+//!   work-item DAG, the code repositories' pull listing and the projects' admission settings; a
+//!   job of a project not loaded yet fails its attempt and is retried.
 //! - [`load_projects`] reads the id of each project whose trust loop has loaded its settings,
 //!   builds the project's tracker, blobs and checkpoints with a [`ProjectBuilder`], sets its
-//!   entries in the tables, says so with a `loaded` line, and plans its start sweep. A project
-//!   whose settings hold no `tracker.state`, or whose builder fails, gets one `off` line and a
-//!   reconcile-only hand-off ([`StateSync::reconcile_only`]): its deliveries plan `reconcile`
-//!   jobs, with no evaluator and no sweep. Approvals and the keeper are on: the hand-off reduces
+//!   sweep and commit entries in the tables, and, with `tracker.state`, its evaluators and
+//!   hand-off, says so with a `loaded` line, and plans its start sweep. A project whose settings
+//!   hold no `tracker.state` gets one `off` line and a reconcile-only hand-off
+//!   ([`StateSync::reconcile_only`]), with no evaluator: its deliveries plan `reconcile` jobs,
+//!   and it is still swept, its sweep planning `reconcile` and `reconcile_pull` jobs and no
+//!   `evaluate`. A project whose builder fails gets one `off` line and a reconcile-only hand-off,
+//!   and is not swept. Approvals and the keeper are on: the hand-off reduces
 //!   deliveries for them ([`StateSync::with_approvals`]), the evaluators judge approval commands
 //!   ([`Evaluator::with_approvals`]) and evaluate each factory pull request against the
 //!   project's work branch ([`Evaluator::with_keeper`]), and neither judges nor answers a
@@ -25,7 +29,8 @@
 //!   a `reconcile` of every number it names, and an evaluation as the `evaluate` that number's
 //!   `reconcile` blocks. A full channel, a failed hand-off, a failed start sweep and a lost
 //!   delivery mark the project, or for a lost delivery every loaded project, for a sweep; a mark
-//!   is cleared once [`plan_sweep`] succeeds, or at once for a project without an evaluator, and [`SWEEP_RETRY`] later the marks left are tried again. What the
+//!   is cleared once [`plan_sweep`] succeeds, or at once for a project that is not swept, one
+//!   whose builder failed, and [`SWEEP_RETRY`] later the marks left are tried again. What the
 //!   channel and the marks hold at a stop is dropped: the next start's sweep lists every issue
 //!   updated since the last checkpoint.
 //! - [`plan_issues`] plans each issue's pair, its `reconcile` and the `evaluate` it blocks, with
@@ -42,6 +47,10 @@ use std::time::Duration;
 
 use mintswarm_core::blob::{BlobStore, PgBlobs};
 use mintswarm_core::executor::{Handlers, PlaneJobHandler};
+use mintswarm_core::item_dag::ItemDag;
+use mintswarm_core::item_dag::sweep::{
+    PullListing, SweepCommitHandler, SweepHandler, SweepProject, plan_sweep,
+};
 use mintswarm_core::keeper::land::MergeTokens;
 use mintswarm_core::keeper::merge::MergeTracker;
 use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
@@ -51,9 +60,6 @@ use mintswarm_core::state_sync::queue::{
 };
 use mintswarm_core::state_sync::rule::Cause;
 use mintswarm_core::state_sync::store::{CheckpointStore, PgCheckpoints};
-use mintswarm_core::state_sync::sweep::{
-    SweepCommitHandler, SweepHandler, SweepProject, plan_sweep,
-};
 use mintswarm_core::state_sync::{Served, Settings};
 use mintswarm_core::tracker::github::{GitHubClients, GitHubTracker, InstallationTokens};
 use mintswarm_core::tracker::{Listing, ReadFailure};
@@ -95,6 +101,9 @@ pub struct Tables<T, B, C> {
     pub commits: Served<(String, Arc<C>)>,
     /// Each project's hand-off, which the relay gives deliveries to.
     pub hand_offs: Served<StateSync>,
+    /// The projects that are swept, set beside their sweeps: the relay plans a sweep for their
+    /// marks.
+    pub swept: Served<()>,
 }
 
 impl<T, B, C> Clone for Tables<T, B, C> {
@@ -104,6 +113,7 @@ impl<T, B, C> Clone for Tables<T, B, C> {
             sweeps: self.sweeps.clone(),
             commits: self.commits.clone(),
             hand_offs: self.hand_offs.clone(),
+            swept: self.swept.clone(),
         }
     }
 }
@@ -115,6 +125,7 @@ impl<T, B, C> Default for Tables<T, B, C> {
             sweeps: Served::default(),
             commits: Served::default(),
             hand_offs: Served::default(),
+            swept: Served::default(),
         }
     }
 }
@@ -148,8 +159,20 @@ where
     C: CheckpointStore + 'static,
 {
     /// Puts the `evaluate`, `sweep` and `sweep_commit` handlers over these tables in
-    /// `handlers`, planning on `queue`.
-    pub fn register(&self, handlers: &mut Handlers, queue: &PgJobQueue) {
+    /// `handlers`, planning on `queue`; the sweep reads the work-item DAG `dag` and lists the
+    /// code repositories' pull requests with `pulls`, under each project's settings in
+    /// `admission`.
+    pub fn register<D, P>(
+        &self,
+        handlers: &mut Handlers,
+        queue: &PgJobQueue,
+        dag: D,
+        pulls: Arc<P>,
+        admission: ProjectAdmission,
+    ) where
+        D: ItemDag + 'static,
+        P: PullListing + 'static,
+    {
         handlers.insert(
             Kind::Job(JobKind::Evaluate),
             Arc::new(EvaluateHandler::shared(
@@ -159,7 +182,13 @@ where
         );
         handlers.insert(
             Kind::Job(JobKind::Sweep),
-            Arc::new(SweepHandler::shared(queue.clone(), self.sweeps.clone())),
+            Arc::new(SweepHandler::shared(
+                queue.clone(),
+                dag,
+                pulls,
+                admission,
+                self.sweeps.clone(),
+            )),
         );
         handlers.insert(
             Kind::Job(JobKind::SweepCommit),
@@ -351,13 +380,17 @@ impl ProjectBuilder for GitHubBuilder {
     }
 }
 
-/// The repository a project tracks and the branch its factory pull requests merge into.
+/// The repository a project tracks, the branch its factory pull requests merge into, and its
+/// code repositories, whose pull requests the sweep lists.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tracked {
     /// The repository whose issues the project tracks, `owner/name`.
     pub repository: String,
     /// The work branch of the project's code repository.
     pub work_branch: BranchName,
+    /// The project's code repositories hosted on GitHub, `owner/name`, as
+    /// [`crate::serve::code_repositories`] gives them.
+    pub code_repositories: Vec<String>,
 }
 
 /// What [`load_projects`] needs beside the loaded-project channel.
@@ -368,7 +401,7 @@ pub struct LoadSetup<P: ProjectBuilder> {
     pub queue: PgJobQueue,
     /// Each project's loaded admission settings, which hold `tracker.state` and the rest.
     pub admission: ProjectAdmission,
-    /// The repository each project tracks and its work branch.
+    /// The repository each project tracks, its work branch and its code repositories.
     pub repositories: HashMap<ProjectId, Tracked>,
     /// `approvals.since` of the plane's settings: no comment created before it counts, unless
     /// one of the plane's own logins wrote it; `None` counts every comment.
@@ -384,14 +417,15 @@ pub struct LoadSetup<P: ProjectBuilder> {
 /// Builds the state-sync of each project whose id `loaded` gives, until the channel closes.
 ///
 /// For each it reads the project's loaded settings, builds its tracker and stores with the
-/// builder, sets its evaluators (approvals and the keeper on), sweep, commit entry and hand-off
-/// (approvals on) in the tables,
-/// reports a `loaded` [`Report::StateSync`] line and plans its start sweep with [`plan_sweep`],
-/// marking the project on the relay when that fails, with a `sweep_failed` line. A project with
-/// no `tracker.state`, or whose builder fails, gets one `off` line and a reconcile-only hand-off
-/// ([`StateSync::reconcile_only`]), with no evaluator, sweep, commit entry or start sweep. A
-/// project with no tracked GitHub repository, or whose settings have not loaded, gets one `off`
-/// line and nothing else.
+/// builder, and sets its sweep (over its code repositories), commit entry and swept entry in the
+/// tables. With `tracker.state` it also sets its evaluators (approvals and the keeper on) and
+/// hand-off (approvals on), and reports a `loaded` [`Report::StateSync`] line; without it, it
+/// reports one `off` line and sets a reconcile-only hand-off ([`StateSync::reconcile_only`]),
+/// and its sweep plans no `evaluate`. Either way it plans the start sweep with [`plan_sweep`],
+/// marking the project on the relay when that fails, with a `sweep_failed` line. A project
+/// whose builder fails gets one `off` line and a reconcile-only hand-off, with no evaluator,
+/// sweep, commit entry or start sweep. A project with no tracked GitHub repository, or whose
+/// settings have not loaded, gets one `off` line and nothing else.
 pub async fn load_projects<P>(
     mut loaded: mpsc::UnboundedReceiver<ProjectId>,
     setup: LoadSetup<P>,
@@ -429,6 +463,7 @@ pub async fn load_projects<P>(
         let Some(Tracked {
             repository,
             work_branch,
+            code_repositories,
         }) = setup.repositories.get(&project)
         else {
             off("the project tracks no GitHub repository".to_owned());
@@ -445,16 +480,33 @@ pub async fn load_projects<P>(
                 StateSync::reconcile_only(setup.queue.clone(), project.clone(), repository.clone()),
             );
         };
-        let Some(state) = settings.state.clone() else {
-            reconcile_only("tracker.state is absent".to_owned());
-            continue;
-        };
         let built = match setup.builder.build(repository, &settings) {
             Ok(built) => built,
             Err(error) => {
                 reconcile_only(error);
                 continue;
             }
+        };
+        let tables = &setup.tables;
+        tables.sweeps.set(
+            &project,
+            SweepProject {
+                repository: repository.clone(),
+                listing: Arc::clone(&built.tracker),
+                store: Arc::clone(&built.store),
+                trust: settings.trust.clone(),
+                code_repositories: code_repositories.clone(),
+                evaluates: settings.state.is_some(),
+            },
+        );
+        tables
+            .commits
+            .set(&project, (repository.clone(), Arc::clone(&built.store)));
+        tables.swept.set(&project, ());
+        let Some(state) = settings.state.clone() else {
+            reconcile_only("tracker.state is absent".to_owned());
+            start_sweep(&setup, &project, &report).await;
+            continue;
         };
         let evaluator = Evaluator::new(
             Arc::clone(&built.tracker),
@@ -472,20 +524,7 @@ pub async fn load_projects<P>(
         .with_approvals()
         .with_keeper(work_branch.clone())
         .with_sink(Arc::clone(&setup.sink));
-        let tables = &setup.tables;
         tables.evaluators.set(&project, evaluator);
-        tables.sweeps.set(
-            &project,
-            SweepProject {
-                repository: repository.clone(),
-                listing: built.tracker,
-                store: Arc::clone(&built.store),
-                trust: settings.trust.clone(),
-            },
-        );
-        tables
-            .commits
-            .set(&project, (repository.clone(), built.store));
         tables.hand_offs.set(
             &project,
             StateSync::new(
@@ -502,14 +541,24 @@ pub async fn load_projects<P>(
             event: "loaded",
             error: None,
         });
-        if let Err(error) = plan_sweep(&setup.queue, &project).await {
-            report(&Report::StateSync {
-                project: project.0.clone(),
-                event: "sweep_failed",
-                error: Some(crate::serve::chain(&error)),
-            });
-            setup.relay.mark(&project);
-        }
+        start_sweep(&setup, &project, &report).await;
+    }
+}
+
+/// Plans the start sweep of `project` with [`plan_sweep`], marking the project on the relay
+/// when that fails, with a `sweep_failed` line.
+async fn start_sweep<P: ProjectBuilder>(
+    setup: &LoadSetup<P>,
+    project: &ProjectId,
+    report: &impl Fn(&Report),
+) {
+    if let Err(error) = plan_sweep(&setup.queue, project).await {
+        report(&Report::StateSync {
+            project: project.0.clone(),
+            event: "sweep_failed",
+            error: Some(crate::serve::chain(&error)),
+        });
+        setup.relay.mark(project);
     }
 }
 
@@ -519,6 +568,7 @@ pub async fn load_projects<P>(
 pub struct DeliveryRelay {
     sender: mpsc::Sender<(ProjectId, Normalised)>,
     hand_offs: Served<StateSync>,
+    swept: Served<()>,
     marks: Arc<Mutex<BTreeSet<ProjectId>>>,
     wake: Arc<Notify>,
 }
@@ -539,13 +589,18 @@ pub struct RelayDrain {
 }
 
 impl DeliveryRelay {
-    /// A relay into the hand-offs of `hand_offs`, holding up to `capacity` deliveries, and its
-    /// drain.
-    pub fn new(hand_offs: Served<StateSync>, capacity: usize) -> (Self, RelayDrain) {
+    /// A relay into the hand-offs of `hand_offs`, planning a sweep for a marked project of
+    /// `swept`, holding up to `capacity` deliveries, and its drain.
+    pub fn new(
+        hand_offs: Served<StateSync>,
+        swept: Served<()>,
+        capacity: usize,
+    ) -> (Self, RelayDrain) {
         let (sender, receiver) = mpsc::channel(capacity.max(1));
         let relay = Self {
             sender,
             hand_offs,
+            swept,
             marks: Arc::default(),
             wake: Arc::new(Notify::new()),
         };
@@ -601,9 +656,10 @@ impl DeliveryRelay {
 
 impl RelayDrain {
     /// Hands each delivery to its project's [`StateSync::on_delivery`], skipping a project not
-    /// loaded yet, whose start sweep will cover it; and plans a sweep for each marked, loaded
-    /// project when woken and every [`SWEEP_RETRY`], clearing a mark once its sweep is planned.
-    /// The mark of a project without an evaluator is cleared with no sweep.
+    /// loaded yet, whose start sweep will cover it; and plans a sweep for each marked project
+    /// that is swept when woken and every [`SWEEP_RETRY`], clearing a mark once its sweep is
+    /// planned. The mark of a loaded project that is not swept, one whose builder failed, is
+    /// cleared with no sweep.
     /// A failed hand-off marks its project, with a `hand_off_failed` line, and a sweep that
     /// cannot be planned gives a `sweep_failed` line. It runs until dropped.
     pub async fn run(mut self, queue: PgJobQueue, report: impl Fn(&Report)) {
@@ -643,11 +699,10 @@ impl RelayDrain {
 
     async fn sweep_marked(&self, queue: &PgJobQueue, report: &impl Fn(&Report)) {
         for project in self.relay.marked() {
-            let Some(hand_off) = self.relay.hand_offs.get(&project) else {
-                continue;
-            };
-            if !hand_off.evaluates() {
-                self.relay.lock().remove(&project);
+            if self.relay.swept.get(&project).is_none() {
+                if self.relay.hand_offs.get(&project).is_some() {
+                    self.relay.lock().remove(&project);
+                }
                 continue;
             }
             match plan_sweep(queue, &project).await {
