@@ -1766,3 +1766,13 @@ terms:
     see: ["job", "stage", "interaction job", "service job"]
     refs: ["api/proto/mintswarm/control/v1/observe.proto"]
     symbols: ["JobClass"]
+
+  - term: "kept round"
+    definition: >-
+      A gates or review round whose documents the session has copied, with the commit they
+      judged, into the job's runner-state rounds directory under its round number, before the
+      next round overwrites them; the landing stage and the session's keeper checks read rounds
+      from there.
+    kind: "project"
+    see: ["gate round", "review round", "keeper check"]
+    refs: ["crates/runner/src/tool/keep_round.rs"]
