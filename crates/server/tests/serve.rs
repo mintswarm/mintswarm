@@ -32,9 +32,9 @@ use mintswarm_proto::watch::v1::{
     subscribe_request, subscribe_response,
 };
 use mintswarm_server::serve::{
-    Keeper, KeeperError, Lost, Report, ServeError, ServeSettings, check_development_runner,
-    development_listen, host, host_when_open, load_keeper, needs_keeper, router, routes, run,
-    spawn_trust,
+    ApiListener, Keeper, KeeperError, Lost, Report, ServeError, ServeSettings,
+    check_development_runner, development_listen, host, host_when_open, load_keeper, needs_keeper,
+    router, routes, run, spawn_trust,
 };
 use mintswarm_server::webhooks::{Limits, Receiver, Secret, SecretSource, bind};
 use sha2::Sha256;
@@ -257,11 +257,11 @@ async fn routed_plane<S: WatchLog + 'static>(
     let webhook_listener = bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
         .expect("a port");
-    let watch_listener = bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+    let api_listener = bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
         .expect("a port");
     let webhook = webhook_listener.local_addr().expect("bound");
-    let watch = watch_listener.local_addr().expect("bound");
+    let watch = api_listener.local_addr().expect("bound");
     let (_readiness, readiness) = watch::channel(Readiness::default());
     tokio::spawn(axum::serve(webhook_listener, routes(readiness, receiver.clone())).into_future());
     let reports = Reports::default();
@@ -269,7 +269,7 @@ async fn routed_plane<S: WatchLog + 'static>(
         store,
         ProjectSenders::new(senders, project_routes),
         deliveries,
-        watch_listener,
+        ApiListener::watch_only(api_listener),
         retention(),
         None,
         collect(&reports),
@@ -333,7 +333,7 @@ async fn client(addr: SocketAddr) -> Result<WatchServiceClient<Channel>, tonic::
 
 /// A `Subscribe` stream of `github.webhook` events from the oldest, read up to its first mark.
 async fn subscribe(addr: SocketAddr) -> Streaming<SubscribeResponse> {
-    let mut client = client(addr).await.expect("the watch listener accepts");
+    let mut client = client(addr).await.expect("the API listener accepts");
     let request = SubscribeRequest {
         filter: Some(WatchFilter {
             kinds: vec![WEBHOOK_KIND.to_owned()],
@@ -429,9 +429,7 @@ async fn grpc_fails_on_the_webhook_port_and_works_on_the_watch_port() {
         Err(_) => false,
     };
     assert!(!on_webhook, "gRPC fails on the webhook port");
-    let mut watch = client(plane.watch)
-        .await
-        .expect("the watch listener accepts");
+    let mut watch = client(plane.watch).await.expect("the API listener accepts");
     watch
         .get_server_info(GetServerInfoRequest::default())
         .await
@@ -566,7 +564,7 @@ async fn a_close_before_the_store_opens_reports_the_queue_as_undrained() {
         std::future::pending::<MemoryWatchLog>(),
         ProjectSenders::new(Senders::default(), ProjectRoutes::default()),
         deliveries,
-        listener,
+        ApiListener::watch_only(listener),
         retention(),
         None,
         collect(&reports),
@@ -955,7 +953,7 @@ async fn run_refuses_projects_that_share_a_repository_before_binding() {
     );
     let config = load_plane_config(&text, |_| None).expect("each entry is valid on its own");
     let settings = ServeSettings {
-        watch_listen: "127.0.0.1:0".parse().expect("an address"),
+        api_listen: "127.0.0.1:0".parse().expect("an address"),
         retention: retention(),
         secret: SecretSource::Env {
             var: "MSW_TEST_UNSET_SECRET".to_owned(),
@@ -1150,7 +1148,7 @@ projects:
         let mut command = Command::new(BIN);
         command
             .current_dir(dir.path())
-            .args(["serve", "--watch-listen", "127.0.0.1:0", "--config"])
+            .args(["serve", "--api-listen", "127.0.0.1:0", "--config"])
             .arg(&config)
             .env("HOME", home.path())
             .env("MSW_APP_CONFIG", dir.path().join("absent-bee.json"))
@@ -1212,11 +1210,13 @@ projects:
     }
 
     /// Writes a `mintswarm.yaml` for the test database `db` listening on `listen`, with the
-    /// project `widgets` and `extra` appended, and spawns `serve` on it in `dir`.
+    /// project `widgets` and `extra` appended, and spawns `serve` on it in `dir`, its API
+    /// listener on `api`.
     fn spawn_serve(
         db: &pg::TestDatabase,
         dir: &tempfile::TempDir,
         listen: SocketAddr,
+        api: SocketAddr,
         extra: &str,
     ) -> Serving {
         let text = format!(
@@ -1238,7 +1238,10 @@ github:
         let mut command = Command::new(BIN);
         command
             .current_dir(dir.path())
-            .args(["serve", "--watch-listen", "127.0.0.1:0", "--config"])
+            .arg("serve")
+            .arg("--api-listen")
+            .arg(api.to_string())
+            .arg("--config")
             .arg(&config)
             .env("HOME", home.path())
             .env("MSW_APP_CONFIG", dir.path().join("absent-bee.json"))
@@ -1291,7 +1294,8 @@ github:
         let db = pg::database().await.expect("a test database");
         let dir = tempfile::TempDir::new().expect("a temporary directory");
         let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
-        let mut serving = spawn_serve(&db, &dir, listen, "");
+        let api = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let mut serving = spawn_serve(&db, &dir, listen, api, "");
         wait_ready(&mut serving, listen).await;
         let stderr = serving.kill();
         assert!(!stderr.contains("development RunnerService"), "{stderr}");
@@ -1299,9 +1303,66 @@ github:
         assert_eq!(bound.len(), 2, "{stderr}");
         assert!(bound[0].contains("listening on http://"), "{stderr}");
         assert!(
-            bound[1].contains("serving the watch on http://"),
+            bound[1].contains(&format!("serving the API on http://{api}")),
             "{stderr}"
         );
+    }
+
+    #[tokio::test]
+    async fn serve_answers_observe_and_watch_on_api_listen() {
+        use mintswarm_proto::control::v1::observe_service_client::ObserveServiceClient;
+        use mintswarm_proto::control::v1::{ListProjectsRequest, ListProjectsResponse};
+        use mintswarm_proto::watch::v1::GetServerInfoRequest;
+        use mintswarm_proto::watch::v1::watch_service_client::WatchServiceClient;
+        use prost_reflect::DynamicMessage;
+        use tonic::transport::Endpoint;
+
+        let db = pg::database().await.expect("a test database");
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let api = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let mut serving = spawn_serve(&db, &dir, listen, api, "");
+        wait_ready(&mut serving, listen).await;
+
+        let channel = Endpoint::from_shared(format!("http://{api}"))
+            .expect("a URL")
+            .connect()
+            .await
+            .expect("the API listener accepts connections");
+        WatchServiceClient::new(channel.clone())
+            .get_server_info(GetServerInfoRequest::default())
+            .await
+            .expect("the watch answers GetServerInfo on the API listener");
+        let over_grpc = ObserveServiceClient::new(channel)
+            .list_projects(ListProjectsRequest::default())
+            .await
+            .expect("ObserveService answers ListProjects over gRPC")
+            .into_inner();
+
+        let response = reqwest::get(format!("http://{api}/v1/projects"))
+            .await
+            .expect("the API listener answers HTTP");
+        let status = response.status().as_u16();
+        let body = response.text().await.expect("a body");
+        assert_eq!(status, 200, "{body}");
+        let descriptor = mintswarm_proto::descriptor_pool()
+            .expect("the descriptors decode")
+            .get_message_by_name("mintswarm.control.v1.ListProjectsResponse")
+            .expect("a ListProjectsResponse descriptor");
+        let mut json = serde_json::Deserializer::from_str(&body);
+        let over_http: ListProjectsResponse = DynamicMessage::deserialize(descriptor, &mut json)
+            .expect("ProtoJSON")
+            .transcode_to()
+            .expect("a ListProjectsResponse");
+        drop(serving.kill());
+
+        assert_eq!(over_http, over_grpc);
+        let projects: Vec<&str> = over_grpc
+            .projects
+            .iter()
+            .map(|project| project.project.as_str())
+            .collect();
+        assert_eq!(projects, ["widgets"]);
     }
 
     #[tokio::test]
@@ -1314,10 +1375,12 @@ github:
         let dir = tempfile::TempDir::new().expect("a temporary directory");
         let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
         let runner = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let api = SocketAddr::from(([127, 0, 0, 1], free_port()));
         let mut serving = spawn_serve(
             &db,
             &dir,
             listen,
+            api,
             &format!("development_runner:\n  listen: {runner}\n  project_id: widgets\n"),
         );
         wait_ready(&mut serving, listen).await;

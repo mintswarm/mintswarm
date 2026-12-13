@@ -6,10 +6,13 @@
 //!
 //! - `rpc` names the list read, and `project` the project it read (empty for `ListProjects`);
 //! - `filter` is the hex SHA-256 of the read's canonical filter form ([`item_filter_form`],
-//!   [`pull_filter_form`]), so a token is refused under any other filter;
-//! - `after` is the cursor: `{ "u", "i" }` for items, `{ "u", "r", "n" }` for pulls and
-//!   `{ "p" }` for projects, `u` being integer microseconds or `null`. A number above a
-//!   `bigint`, or a time a `timestamptz` cannot hold, is refused, since no stored row has one.
+//!   [`pull_filter_form`], [`job_filter_form`], [`run_filter_form`]), so a token is refused
+//!   under any other filter;
+//! - `after` is the cursor: `{ "u", "i" }` for items, `{ "u", "r", "n" }` for pulls,
+//!   `{ "p" }` for projects, `{ "j" }` for jobs, the job id, and `{ "s", "a" }` for stage runs,
+//!   the start in integer microseconds and the attempt id, `u` being integer microseconds or
+//!   `null`. A number above a `bigint`, a time a `timestamptz` cannot hold, or an empty attempt
+//!   id is refused, since no stored row has one.
 //!
 //! The page size and the view are not bound: a client may change them between pages. The token
 //! is not signed: it names only where a page starts, and a forged one reads nothing the caller
@@ -21,7 +24,10 @@ use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use super::{JobFilter, RunFilter};
 use crate::item_dag::{ItemCursor, ItemFilter, PullCursor, PullFilter, micros};
+use crate::queue::RunCursor;
+use mintswarm_proto::control::v1 as pb;
 
 /// The record version this module writes and reads.
 const VERSION: u64 = 1;
@@ -49,6 +55,8 @@ pub(crate) enum Rpc {
     Projects,
     Items,
     Pulls,
+    Jobs,
+    StageRuns,
 }
 
 impl Rpc {
@@ -57,6 +65,8 @@ impl Rpc {
             Self::Projects => "ListProjects",
             Self::Items => "ListItems",
             Self::Pulls => "ListPulls",
+            Self::Jobs => "ListJobs",
+            Self::StageRuns => "ListStageRuns",
         }
     }
 }
@@ -67,6 +77,9 @@ pub(crate) enum After {
     Project(ProjectId),
     Item(ItemCursor),
     Pull(PullCursor),
+    /// The id of the previous page's last job.
+    Job(i64),
+    Run(RunCursor),
 }
 
 /// A token that is malformed, of an unknown version, or of another read, project or filter.
@@ -138,6 +151,66 @@ pub(crate) fn pull_filter_form(filter: &PullFilter) -> Value {
     ])
 }
 
+/// The canonical form of a job filter: every field, repeated values sorted and once, the
+/// repositories in ASCII lower case and unset fields `null`. The pull filter is `null` unless
+/// both its parts are set, and a class of `JOB_CLASS_UNSPECIFIED`, every class, is `null` as
+/// an unset class is.
+pub(crate) fn job_filter_form(filter: &JobFilter) -> Value {
+    let (pull_repository, pull_number) = match &filter.pull {
+        Some((repository, number)) => (json!(repository.to_ascii_lowercase()), json!(number)),
+        None => (Value::Null, Value::Null),
+    };
+    sorted(vec![
+        (
+            "class",
+            json!(
+                filter
+                    .class
+                    .filter(|class| *class != pb::JobClass::Unspecified)
+                    .map(|class| class.as_str_name())
+            ),
+        ),
+        (
+            "executors",
+            set(filter
+                .executors
+                .iter()
+                .map(|executor| executor.as_str_name())),
+        ),
+        ("number", json!(filter.number)),
+        ("pull_number", pull_number),
+        ("pull_repository", pull_repository),
+        ("ready", json!(filter.ready)),
+        (
+            "repository",
+            json!(
+                filter
+                    .repository
+                    .as_ref()
+                    .map(|repository| repository.to_ascii_lowercase())
+            ),
+        ),
+        (
+            "statuses",
+            set(filter.statuses.iter().map(|status| status.as_str_name())),
+        ),
+    ])
+}
+
+/// The canonical form of a stage-run filter: every field, the kinds sorted and once, times in
+/// whole microseconds and unset fields `null`.
+pub(crate) fn run_filter_form(filter: &RunFilter) -> Value {
+    sorted(vec![
+        ("ended_after", json!(filter.ended_after.map(micros))),
+        ("item", json!(filter.item.as_ref().map(|item| item.0))),
+        (
+            "kinds",
+            set(filter.kinds.iter().map(|kind| kind.as_str_name())),
+        ),
+        ("running", json!(filter.running)),
+    ])
+}
+
 /// The hex SHA-256 of `form`'s JSON text.
 fn digest(form: &Value) -> String {
     Sha256::digest(form.to_string().as_bytes())
@@ -156,6 +229,8 @@ pub(crate) fn encode(rpc: Rpc, project: &str, form: &Value, after: &After) -> St
             "r": cursor.repository,
             "n": cursor.number.0,
         }),
+        After::Job(id) => json!({ "j": id }),
+        After::Run(cursor) => json!({ "s": cursor.started_at, "a": cursor.attempt }),
     };
     let record = sorted(vec![
         ("after", after),
@@ -224,6 +299,23 @@ pub(crate) fn decode(
             repository: text(after, "r")?,
             number: PrNumber(number(after, "n")?),
         }),
+        Rpc::Jobs => After::Job(
+            after
+                .get("j")
+                .and_then(Value::as_i64)
+                .filter(|id| *id >= 0)
+                .ok_or(InvalidToken)?,
+        ),
+        Rpc::StageRuns => After::Run(RunCursor {
+            started_at: after
+                .get("s")
+                .and_then(Value::as_i64)
+                .filter(|micros| timestamptz_holds(*micros))
+                .ok_or(InvalidToken)?,
+            attempt: Some(text(after, "a")?)
+                .filter(|attempt| !attempt.is_empty())
+                .ok_or(InvalidToken)?,
+        }),
     })
 }
 
@@ -233,6 +325,8 @@ mod tests {
 
     use mintswarm_domain::item_dag::NodeKind;
     use mintswarm_domain::item_dag::pull::PullPhase;
+    use mintswarm_proto::control::v1::JobClass;
+    use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus};
 
     use super::*;
 
@@ -279,6 +373,26 @@ mod tests {
                 }),
             ),
         ];
+        let cursors = cursors.into_iter().chain([
+            (Rpc::Jobs, "p", After::Job(42)),
+            (Rpc::Jobs, "p", After::Job(i64::MAX)),
+            (
+                Rpc::StageRuns,
+                "p",
+                After::Run(RunCursor {
+                    started_at: -7,
+                    attempt: "a-1".to_owned(),
+                }),
+            ),
+            (
+                Rpc::StageRuns,
+                "p",
+                After::Run(RunCursor {
+                    started_at: TIMESTAMPTZ_MAX_MICROS,
+                    attempt: "0f".to_owned(),
+                }),
+            ),
+        ]);
         for (rpc, project, after) in cursors {
             let token = encode(rpc, project, &items(), &after);
             assert!(
@@ -333,6 +447,124 @@ mod tests {
             digest(&item_filter_form(&one)),
             digest(&items()),
             "another filter has another digest"
+        );
+    }
+
+    #[test]
+    fn job_and_run_filters_differing_in_order_duplicates_or_case_share_a_digest() {
+        let one = JobFilter {
+            repository: Some("O/R".to_owned()),
+            pull: Some(("O/Code".to_owned(), 5)),
+            statuses: vec![JobStatus::Open, JobStatus::Failed],
+            executors: vec![Executor::Runner, Executor::Plane],
+            ..JobFilter::default()
+        };
+        let other = JobFilter {
+            repository: Some("o/r".to_owned()),
+            pull: Some(("o/code".to_owned(), 5)),
+            statuses: vec![JobStatus::Failed, JobStatus::Open, JobStatus::Open],
+            executors: vec![Executor::Plane, Executor::Runner],
+            ..JobFilter::default()
+        };
+        assert_eq!(
+            digest(&job_filter_form(&one)),
+            digest(&job_filter_form(&other))
+        );
+        let unset = digest(&job_filter_form(&JobFilter::default()));
+        let every = JobFilter {
+            class: Some(JobClass::Unspecified),
+            ..JobFilter::default()
+        };
+        assert_eq!(
+            digest(&job_filter_form(&every)),
+            unset,
+            "every class is unset"
+        );
+        let staged = JobFilter {
+            class: Some(JobClass::Stage),
+            ..JobFilter::default()
+        };
+        assert_ne!(digest(&job_filter_form(&staged)), unset);
+        let runs = |kinds: Vec<JobKind>| {
+            digest(&run_filter_form(&RunFilter {
+                kinds,
+                ended_after: Some(SystemTime::UNIX_EPOCH + Duration::from_nanos(1_500)),
+                ..RunFilter::default()
+            }))
+        };
+        assert_eq!(
+            runs(vec![JobKind::Plan, JobKind::Review]),
+            runs(vec![JobKind::Review, JobKind::Plan, JobKind::Plan])
+        );
+        assert_ne!(runs(vec![JobKind::Plan]), runs(vec![JobKind::Review]));
+    }
+
+    #[test]
+    fn malformed_job_and_run_cursors_are_refused() {
+        let jobs = job_filter_form(&JobFilter::default());
+        let runs = run_filter_form(&RunFilter::default());
+        let record = |rpc: &str, form: &Value, after: Value| {
+            URL_SAFE_NO_PAD.encode(
+                json!({
+                    "v": 1, "rpc": rpc, "project": "p", "filter": digest(form),
+                    "after": after,
+                })
+                .to_string(),
+            )
+        };
+        let job = |after: Value| decode(&record("ListJobs", &jobs, after), Rpc::Jobs, "p", &jobs);
+        let run = |after: Value| {
+            decode(
+                &record("ListStageRuns", &runs, after),
+                Rpc::StageRuns,
+                "p",
+                &runs,
+            )
+        };
+        assert_eq!(job(json!({ "j": 3 })), Ok(After::Job(3)));
+        assert_eq!(
+            run(json!({ "s": 1, "a": "x" })),
+            Ok(After::Run(RunCursor {
+                started_at: 1,
+                attempt: "x".to_owned(),
+            }))
+        );
+        let refused = [
+            ("negative job", job(json!({ "j": -1 }))),
+            ("huge job", job(json!({ "j": u64::MAX }))),
+            ("text job", job(json!({ "j": "3" }))),
+            ("no job", job(json!({}))),
+            ("empty attempt", run(json!({ "s": 1, "a": "" }))),
+            ("no attempt", run(json!({ "s": 1 }))),
+            ("null start", run(json!({ "s": null, "a": "x" }))),
+            (
+                "late start",
+                run(json!({ "s": TIMESTAMPTZ_MAX_MICROS + 1, "a": "x" })),
+            ),
+            ("early start", run(json!({ "s": i64::MIN, "a": "x" }))),
+        ];
+        for (what, result) in refused {
+            assert_eq!(result, Err(InvalidToken), "{what}");
+        }
+        let token = encode(Rpc::Jobs, "p", &jobs, &After::Job(3));
+        assert_eq!(
+            decode(&token, Rpc::StageRuns, "p", &jobs),
+            Err(InvalidToken),
+            "another RPC"
+        );
+        assert_eq!(
+            decode(&token, Rpc::Jobs, "q", &jobs),
+            Err(InvalidToken),
+            "another project"
+        );
+        let ready = job_filter_form(&JobFilter {
+            ready: Some(true),
+            ..JobFilter::default()
+        });
+        assert_eq!(
+            decode(&token, Rpc::Jobs, "p", &ready),
+            Err(InvalidToken),
+            "another filter"
         );
     }
 

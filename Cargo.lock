@@ -1753,6 +1753,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "mintswarm-cli"
+version = "0.1.0-rc.1"
+dependencies = [
+ "clap",
+ "mintswarm-proto",
+ "prost",
+ "prost-reflect",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "toml",
+ "tonic",
+ "tonic-types",
+]
+
+[[package]]
 name = "mintswarm-config"
 version = "0.1.0-rc.1"
 dependencies = [
@@ -1932,6 +1951,8 @@ dependencies = [
  "mintswarm-proto",
  "mintswarm-rules",
  "mintswarm-transcode",
+ "prost-reflect",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sha2 0.11.0",

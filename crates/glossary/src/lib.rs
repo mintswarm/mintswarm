@@ -1,4 +1,5 @@
-//! The glossary checks: reading a repository's glossary and reporting its problems.
+//! The glossary checks and edits: reading a repository's glossary and reporting its problems,
+//! applying glossary changes to a glossary text, and writing a glossary PR's title and body.
 //!
 //! The format is defined by the types in `mintswarm_domain::glossary`, which also check the
 //! rules that span entries. This crate reads the files of the glossary forms it is given, each a
@@ -7,9 +8,13 @@
 //! not an error, so every file's problems are reported in one run. It is a library linked by
 //! `mintswarm-glossary`, by `mintswarm-runner` and by `mintswarm-rules`.
 //!
+//! - [`apply`](mod@apply): applying glossary changes and writing a glossary PR's title and body.
 //! - [`changes`]: the changes file `tool glossary propose --changes` reads.
 
+pub mod apply;
 pub mod changes;
+
+pub use apply::{MARKER, Summary, apply, body, decode, entry_block, title};
 
 use std::path::{Path, PathBuf};
 

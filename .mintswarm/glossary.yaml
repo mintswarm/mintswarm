@@ -1571,8 +1571,10 @@ terms:
   - term: "stride schedule"
     definition: >-
       A project's per-level passes and active flags, which order phase-2 entries so that each
-      priority level gets its configured share and none waits indefinitely.
+      priority level gets entries in proportion to its priority share and none waits
+      indefinitely.
     kind: "project"
+    see: ["priority share", "phase-2 entry"]
     refs: ["crates/domain/src/priority.rs"]
     symbols: ["ShareState", "ClassState"]
 
@@ -1628,29 +1630,33 @@ terms:
 
   - term: "priority share"
     definition: >-
-      A priority level's weight in the stride schedule of a project's phase-2 entries: an
-      integer from 1 to 16, so that each level gets entries in proportion to its share and none
-      waits indefinitely. The default is 8:4:2:1 from urgent down to low.
+      A priority level's weight in the stride schedule of a project's phase-2 entries: its
+      priority score up to the project's priority knee, and logarithmic past it, so that each
+      level gets entries in proportion to its share and none waits indefinitely. With the
+      default scores and knee the shares are 8:4:2:1 from urgent down to low.
     kind: "project"
-    see: ["priority level", "phase 2"]
+    see: ["priority level", "phase 2", "priority score", "priority knee"]
     refs: ["crates/domain/src/priority.rs"]
     symbols: ["ShareState"]
 
   - term: "phase 1"
     definition: >-
-      A work item's analyse, decompose and plan stages and their review rounds, scheduled ahead
-      of implementation, cheaply and almost unconditionally.
+      Every stage of a work item before its first implement dispatch: analyse, design,
+      decompose, plan, assess and their review rounds, and every stage of a design or plan item.
+      It is ordered strictly by priority score and runs ahead of implementation, cheaply and
+      almost unconditionally.
     kind: "project"
-    see: ["phase 2"]
-    refs: ["https://github.com/mintswarm/mintswarm/issues/298#issuecomment-7126940158"]
+    see: ["phase 2", "priority score"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/298#issuecomment-7126940158", "https://github.com/mintswarm/mintswarm/issues/298/artifacts/4"]
 
   - term: "phase 2"
     definition: >-
-      A work item's implement, gates, review and address stages and their rounds. Priority
-      order, fair pickup and budget packing apply here, using the size that phase 1 produced.
+      A work item's work from its first implement dispatch to landing: implement, gates, review
+      and address stages and their rounds. Priority order, fair pickup and budget packing apply
+      to its entries, using the size that phase 1 produced.
     kind: "project"
-    see: ["phase 1", "size", "priority share"]
-    refs: ["https://github.com/mintswarm/mintswarm/issues/298#issuecomment-7126940158"]
+    see: ["phase 1", "size", "priority share", "phase-2 entry"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/298#issuecomment-7126940158", "https://github.com/mintswarm/mintswarm/issues/298/artifacts/4"]
 
   - term: "pick-up"
     definition: >-
@@ -1766,3 +1772,92 @@ terms:
     see: ["job", "stage", "interaction job", "service job"]
     refs: ["api/proto/mintswarm/control/v1/observe.proto"]
     symbols: ["JobClass"]
+
+  - term: "kept round"
+    definition: >-
+      A gates or review round whose documents the session has copied, with the commit they
+      judged, into the job's runner-state rounds directory under its round number, before the
+      next round overwrites them; the landing stage and the session's keeper checks read rounds
+      from there.
+    kind: "project"
+    see: ["gate round", "review round", "keeper check"]
+    refs: ["crates/runner/src/tool/keep_round.rs"]
+
+  - term: "API listener"
+    definition: >-
+      The one address of mintswarm-server serve, set by --api-listen and 127.0.0.1:8788 by
+      default, that answers the Control API and mintswarm.watch.v1 over gRPC and the Control API
+      over HTTP JSON.
+    kind: "project"
+    see: ["Control API", "transcoding"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/578"]
+    replaces: ["watch listener"]
+
+  - term: "mintswarm CLI"
+    aliases: ["CLI"]
+    definition: >-
+      The client application, the mintswarm binary, that people run to talk to the control plane
+      through the Control API, as the console MCP and the UI do; it carries no server or runner
+      code.
+    kind: "project"
+    see: ["Control API", "API listener"]
+    refs: ["docs/architecture/control-api.md", "https://github.com/mintswarm/mintswarm/issues/578"]
+
+  - term: "priority score"
+    definition: >-
+      A job's weight in its project's served order: phase-1 stages are ordered strictly by it
+      and phase-2 entries are weighted by it through the priority knee. Until the plane computes
+      it from the dependency graph, it is the configured score of the job's effective level,
+      urgent 8, high 4, medium 2 and low 1 by default, an unset level reading as medium.
+    kind: "project"
+    see: ["effective level", "priority share", "priority knee", "stride schedule"]
+    refs: ["crates/domain/src/priority.rs", "crates/config/src/plane.rs"]
+    symbols: ["priority_scores"]
+
+  - term: "priority knee"
+    definition: >-
+      A project's score above which the stride weight of a phase-2 entry grows logarithmically
+      instead of with its priority score: a score s up to the knee K weighs s, and past it K
+      times one plus the natural logarithm of s over K. The default is 16.
+    kind: "project"
+    see: ["priority score", "priority share"]
+    refs: ["crates/config/src/plane.rs", "crates/domain/src/priority.rs"]
+    symbols: ["priority_knee"]
+
+  - term: "phase-2 entry"
+    aliases: ["phase-2 admission"]
+    definition: >-
+      A work item's first implement dispatch, the one start of its phase 2 that the stride
+      schedule orders and charges; its candidates are the implement jobs of items whose phase 2
+      has not started.
+    kind: "project"
+    see: ["phase 2", "stride schedule", "continuation"]
+    not: ["admission"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/298/artifacts/4"]
+    symbols: ["EntryCandidate"]
+
+  - term: "continuation"
+    definition: >-
+      A job of a work item whose phase 2 has started, such as its gates, review or address
+      rounds or an implement retry, which a claim serves before any phase-1 stage or phase-2
+      entry and never charges to a priority share.
+    kind: "project"
+    see: ["phase 2", "phase-2 entry", "claim"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/298/artifacts/4"]
+
+  - term: "phase-2 guard"
+    definition: >-
+      A project's longest wait for the phase-2 entry next in line, 30 minutes by default, after
+      which that entry goes before waiting phase-1 stages.
+    kind: "project"
+    see: ["phase-2 entry", "phase 1"]
+    refs: ["crates/config/src/plane.rs"]
+    symbols: ["phase2_guard"]
+
+  - term: "claim"
+    definition: >-
+      A runner's request for work, in which it takes up to its free slots of the jobs the plane
+      has assigned to it, in the project's served order, each under a lease.
+    kind: "project"
+    see: ["runner", "lease", "continuation"]
+    refs: ["docs/architecture/job-queue.md#assignment"]

@@ -198,7 +198,7 @@ ls -d .claude/skills/msw-*/ | xargs -n 1 basename | jq -R . | jq -s '
     + ["Bash(bash .claude/skills/msw-package-request/package-request.sh *)"])}}' > .claude/settings.json
 ```
 
-It lists `Skill(<name>)` and `Skill(<name> *)` for each of the sixteen skills, and the one `Bash` rule that `msw-package-request` needs, as mintswarm's own `.claude/settings.json` does.
+It lists `Skill(<name>)` and `Skill(<name> *)` for each of the seventeen skills, and the one `Bash` rule that `msw-package-request` needs, as mintswarm's own `.claude/settings.json` does.
 
 ### Commit and push
 
@@ -648,7 +648,7 @@ development_runner:
 
 Replace `12345678` with the bee's installation id: in the organisation's settings, GitHub Apps, the bee's **Configure** page, whose URL ends in `/installations/<id>`. `serve` mints bee tokens from that installation for the code repository and the memory store, with the bee's App config from `MSW_APP_CONFIG` in the unit below.
 
-Keep `listen`, `--watch-listen` and `development_runner.listen` on loopback: nothing checks who calls them, and anyone who reaches the development runner can mint the project's tokens. The database password comes from `MINTSWARM_DATABASE_PASSWORD_FILE` in the unit below, so it is not in the file. [The settings](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/crates/server/README.md#the-settings) in `crates/server/README.md` lists every key.
+Keep `listen`, `--api-listen` (from the first pre-release after `v0.1.0-rc.1`; see the note under the unit) and `development_runner.listen` on loopback: nothing checks who calls them, and anyone who reaches the development runner can mint the project's tokens. The database password comes from `MINTSWARM_DATABASE_PASSWORD_FILE` in the unit below, so it is not in the file. [The settings](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/crates/server/README.md#the-settings) in `crates/server/README.md` lists every key.
 
 ### The systemd user unit
 
@@ -665,7 +665,7 @@ Environment=MSW_APP_CONFIG=%h/.config/mintswarm/acme/widgets/bee-app.json
 Environment=MINTSWARM_DATABASE_PASSWORD_FILE=%h/.config/mintswarm/acme/widgets/db-password
 ExecStart=%h/.local/lib/mintswarm/v0.1.0-rc.1/mintswarm-server serve \
   --config %h/.config/mintswarm/acme/widgets/serve.yaml \
-  --watch-listen 127.0.0.1:8788 \
+  --api-listen 127.0.0.1:8788 \
   --self-login acme-mintswarm-keeper[bot] \
   --key-store secret-service --key-service mintswarm-webhook --key-account acme-widgets
 Restart=always
@@ -685,7 +685,8 @@ journalctl --user -u mintswarm-serve -f
 - `MSW_KEEPER_CONFIG` names the keeper's config, which `serve` uses to read `tracker.ingest.trusted.authors` from your work branch and to tell the keeper's own events, classed SELF, from a person's. The keeper is the plane's App, so its bot login is the plane's own. `serve` reads the keeper's key once at start, and does not start without the keeper's config and key while it serves a project with a code repository.
 - The `--key-store`, `--key-service` and `--key-account` flags must match the `put` above. Without them `serve` reads the secret from `MSW_WEBHOOK_SECRET`, and exits 1 when that is unset.
 - A key store that needs a session, such as a locked GNOME Keyring, must be unlocked before the unit starts.
-- On start it prints `listening on http://127.0.0.1:8080` and `serving the watch on http://127.0.0.1:8788`. `curl -s http://127.0.0.1:8080/readyz` answers `ready` once it holds the lock and has applied its migrations.
+- `--api-listen` and the `serving the API on` line apply from the first pre-release after `v0.1.0-rc.1`. That tag's `serve` serves only the watch on 8788, under a flag and a line of its own that [its README](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/crates/server/README.md#webhooks-and-the-watch) names; with it, use those in the unit.
+- On start it prints `listening on http://127.0.0.1:8080` and `serving the API on http://127.0.0.1:8788`. `curl -s http://127.0.0.1:8080/readyz` answers `ready` once it holds the lock and has applied its migrations.
 
 Besides the watch log, `serve` migrates the database, prunes the log to seven days or 10000 events by default, and polls GitHub's status page into the same database.
 
@@ -730,7 +731,7 @@ cd ~/src/widgets
 claude plugin install mintswarm-session@mintswarm --scope local
 ```
 
-- **`plane_watch_url`** is the plugin's one option: the watch it reads. Set it in the plugin's options in `/plugin`, which stores it under `pluginConfigs`. Its default, `http://127.0.0.1:8788`, already matches the unit's `--watch-listen`.
+- **`plane_watch_url`** is the plugin's one option: the watch it reads. Set it in the plugin's options in `/plugin`, which stores it under `pluginConfigs`. Its default, `http://127.0.0.1:8788`, already matches the unit's `--api-listen`, which serves the watch from the first pre-release after `v0.1.0-rc.1` (see the note under the unit).
 - **The job MCP.** The per-job agents (section 8) run the job MCP from `build/mcp/job-mcp/` of your main checkout. Link it to the plugin's bundle:
 
   ```sh

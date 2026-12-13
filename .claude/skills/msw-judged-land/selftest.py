@@ -69,6 +69,20 @@ It checks, with no network and no credential:
   duplicate row refuses `related-stop`, posting nothing and recording no fact; and both scripts
   fail on a job without `inputs/artefacts/analysis.result.json`, publishing, posting and
   recording nothing;
+- the keeper stage checks, through a stubbed `mintswarm-server check-run` that logs each post:
+  `mintswarm/gates` from `ship.sh` and `address.sh` on the head of a gates round kept there,
+  `success` or `failure` by its report, and none without one; `mintswarm/review` `in_progress`
+  from `msw-check` and its conclusion from `post-review.sh`, `success` for empty, `null` or absent
+  findings and `failure` with the located findings as annotations by severity, a finding with no
+  line or a marker line left out, and the `address-due` mark it writes or removes;
+  `mintswarm/address` from `msw-check` and `address.sh` only for a round that answers the newest
+  kept review round (not without `address-due`, for another round, after `review-10` beside
+  `review-9`, or after a merge triage); `mintswarm/landing` `in_progress` from `landing-pre.sh`
+  (none on its `no-plan-approval` refusal), `failure` from `landing-post.sh` on an unwaived or
+  unusable floor with `landing.json` unchanged, `success` or `action_required` from
+  `pr-ready.sh` by the judged dry run, and from `landing-post.sh` by the same dry run on a
+  repeat pass over a ready PR (none on a draft); a failed post reported with exit 0; the text cap's fallback
+  lines; every logged title on one line; and the README skill table naming each post;
 - `.claude/settings.json`: its top-level keys are only `permissions`, holding only the allow list,
   `extraKnownMarketplaces`, and `enabledPlugins`, which enables only the session plugin; and its
   allow list;
@@ -76,7 +90,10 @@ It checks, with no network and no credential:
   tokens, digit runs, GitHub node ids and CODEOWNERS logins.
 
 With MSW_IMPL=rust and MSW_RUST_BIN a mintswarm-runner binary, it runs only the fact cases and the
-band and decomposition-precondition cases, which then read the frontmatter through that binary. It passes `fact request` and `fact decision` to that binary on a
+band and decomposition-precondition cases, which then read the frontmatter through that binary, and
+the check template cases: each template under `.mintswarm/pipelines/templates/checks/` rendered over
+its samples with the real `tool template render --strict`, and `msw_check_run` through `check.sh` and
+`address.sh` with that render and only `mintswarm-server` stubbed. It passes `fact request` and `fact decision` to that binary on a
 temporary MINTSWARM_JOURNAL seeded with real `stage_run_started` and `confidence_scored` lines,
 then reads each line's eventName and attribute keys; `root` and `append --issue`, which read the
 tracker, stay logged only. Without MSW_IMPL=rust, a fake `frontmatter show` answers the band, plan-precondition and decomposition-precondition cases
@@ -117,6 +134,7 @@ NON_MERGING = (
     "msw-package-request",
     "msw-landing-pre",
     "msw-landing-post",
+    "msw-check",
 )
 # The session procedures the issue names, and the further ones, each to its skill.
 PROCEDURES = {
@@ -136,6 +154,7 @@ PROCEDURES = {
     "land, with its glossary mode": "msw-land",
     "judged decomposition": "msw-judged-decomposition",
     "record a hand-posted package": "msw-package-request",
+    "keeper check at a stage's dispatch": "msw-check",
 }
 # The session's hand-written scripts and helpers, each to the checked-in file that replaces it.
 REPLACED = {
@@ -782,7 +801,7 @@ def entry_scripts(skill: str) -> list:
 
 def test_structure():
     skills = sorted(p.name for p in SKILLS.iterdir() if p.is_dir() and p.name.startswith("msw-"))
-    check("16 msw-* skills", skills == sorted(MERGING + NON_MERGING), str(skills))
+    check("17 msw-* skills", skills == sorted(MERGING + NON_MERGING), str(skills))
     check("no .claude/skills/lib/", not (SKILLS / "lib").exists())
     owners = helpers()
     forms = {}
@@ -1021,6 +1040,17 @@ msw_server() {
         return
         ;;
     release) return ;;
+    check-run)
+        # one JSON line per post in $MSW_STUB/checks.jsonl: the arguments and the summary, text
+        # and annotations files' contents; exits $MSW_STUB_CHECK (0 by default)
+        python3 -I -c 'import json, sys
+argv = sys.argv[2:]
+def read(name):
+    return open(argv[argv.index(name) + 1]).read() if name in argv else None
+print(json.dumps({"argv": argv, "summary": read("--summary-file"), "text": read("--text-file"),
+                  "annotations": read("--annotations-file")}))' check-run "${@:2}" >>"$MSW_STUB/checks.jsonl"
+        return "${MSW_STUB_CHECK:-0}"
+        ;;
     approvals)
         printf '<details><summary>Commands</summary>\n\n%s commands\n\n</details>\n' "$3"
         return
@@ -1082,6 +1112,27 @@ msw_stub_tickets() {
     if [ "$code" = 3 ]; then echo "outcome: partial"; else echo "outcome: done"; fi
     return "$code"
 }
+# msw_stub_template template render ARGS...: tool template render. With $MSW_STUB_REAL, that
+# binary's render; else it prints the one line `title of <the template's file name>`. Either way
+# the session data bound as `session=FILE` goes to $MSW_STUB/sessions.jsonl as one compact line.
+msw_stub_template() {
+    local arg prev="" template=""
+    for arg in "$@"; do
+        case "$prev" in
+        --template) template="$arg" ;;
+        --with)
+            case "$arg" in session=*) python3 -I -c 'import json, sys; print(json.dumps(json.load(open(sys.argv[1]))))' \
+                "${arg#session=}" >>"$MSW_STUB/sessions.jsonl" ;; esac
+            ;;
+        esac
+        prev="$arg"
+    done
+    if [ -n "${MSW_STUB_REAL:-}" ]; then
+        "$MSW_STUB_REAL" tool "$@"
+        return
+    fi
+    printf 'title of %s' "$(basename "$template")"
+}
 # msw_tool --head REF TOOL [--worktree DIR] ARGS...: a worker tool without --worktree or a
 # path-only tool with one fails the case; the --worktree is then dropped but for fact:
 # save-output ARGS...: msw_stub_save; job-inputs RECORD: logs the record's name,
@@ -1093,9 +1144,12 @@ msw_stub_tickets() {
 # address N ARGS...: logs `address N` and prints the step lines, the address-artefact step's binding
 # line naming artefact 1N, failing the step after it with exit 2 when $MSW_STUB_ADDRESS_FAIL is set,
 # or failing before it with no binding line when $MSW_STUB_ADDRESS_EARLY is set;
-# new-packages ARGS...: nothing;
+# new-packages ARGS...: nothing; ship ARGS...: logs `ship`; landing-facts fetch|assemble ARGS...: logs
+# it, and assemble writes facts holding one running check, so landing-pre.sh waits with exit 3;
+# template render ARGS...: msw_stub_template;
 # landing-decision --worktree DIR ARGS...: logs `landing-decision` and its arguments, --worktree
-# included, writes a landing.json whose judgement band is likely-safe and prints a comment;
+# included, writes $MSW_STUB_LANDING (else STUB_LANDING, a clean floor and the judgement band
+# likely-safe) as landing.json and prints a comment;
 # fact [--worktree DIR] ARGS...: one JSON line in $MSW_STUB/facts.jsonl, ARGS with DIR beside them;
 # the call numbered $MSW_STUB_FACT_FAIL exits 2; with $MSW_STUB_REAL, request and decision run on
 # that binary too.
@@ -1109,7 +1163,7 @@ msw_tool() {
     # as the binary: a worker tool needs --worktree right after its name, a path-only tool refuses
     # it; then it goes, but for fact, which keeps its own for the fact log to check
     case "${1:-}" in
-    save-output | artefact | artefact-name | size | frontmatter | check | prefetch | screen)
+    save-output | artefact | artefact-name | size | frontmatter | check | prefetch | screen | template)
         [ "${2:-}" != --worktree ] || msw_fail "path-only tool $1 given --worktree: $*"
         ;;
     fact | corpus | related | tracker) ;;
@@ -1117,10 +1171,14 @@ msw_tool() {
         [ "${2:-}" = --worktree ] && [ -n "${3:-}" ] || msw_fail "worker tool ${1:-} without --worktree: $*"
         ;;
     esac
+    if [ "${1:-}" = template ]; then
+        msw_stub_template "$@"
+        return
+    fi
     if [ "${1:-}" = landing-decision ]; then
         msw_stub_log "$*"
         mkdir -p .mintswarm/job/outputs
-        printf '%s\n' '{"layers": {"judgement": {"band": "likely-safe"}}}' >.mintswarm/job/outputs/landing.json
+        printf '%s\n' "${MSW_STUB_LANDING:-$STUB_LANDING}" >.mintswarm/job/outputs/landing.json
         printf '### Landing decision\n'
         return 1
     fi
@@ -1145,6 +1203,19 @@ msw_tool() {
         return
     fi
     if [ "${1:-}" = new-packages ]; then return; fi
+    if [ "${1:-}" = ship ]; then
+        msw_stub_log "ship"
+        return
+    fi
+    if [ "${1:-}" = landing-facts ]; then
+        msw_stub_log "landing-facts $2"
+        if [ "$2" = assemble ]; then
+            mkdir -p .mintswarm/job/inputs/landing
+            printf '%s\n' '{"checks": [{"name": "ci", "conclusion": null, "source": "check-run", "app": "ci"}]}' \
+                >.mintswarm/job/inputs/landing/facts.json
+        fi
+        return
+    fi
     if [ "${1:-}" = frontmatter ] && [ "${2:-}" = render ]; then
         if [ -n "${MSW_STUB_REAL:-}" ]; then
             "$MSW_STUB_REAL" tool "$@"
@@ -1210,6 +1281,7 @@ msw_gh() {
     *headRefOid*) if [ -f "$MSW_STUB/head" ]; then cat "$MSW_STUB/head"; else printf '%040d\n' 5; fi ;;
     *headRefName*) if [ -f "$MSW_STUB/head-branch" ]; then cat "$MSW_STUB/head-branch"; else echo mintswarm/1-x; fi ;;
     *reviewDecision*) echo "APPROVED CLEAN draft=false" ;;
+    *"--json isDraft "*) if [ -f "$MSW_STUB/draft" ]; then cat "$MSW_STUB/draft"; else echo true; fi ;;
     *"--json reviews"*) echo 2026-12-03T12:00:00Z ;;
     "pr list"*) echo 5 ;;
     "pr ready"*) msw_stub_log "ready $3" ;;
@@ -1248,6 +1320,16 @@ STUBS += f"STUB_RELATED='{STUB_RELATED}'\n"
 # The digest the stubbed publish helpers print in every binding line.
 STUB_SHA = "ab" * 32
 STUBS += f"MSW_STUB_SHA={STUB_SHA}\n"
+# The landing.json the stubbed landing decision writes by default: a clean floor, likely-safe.
+STUB_LANDING = json.dumps(
+    {
+        "layers": {
+            "floor": {"status": "usable", "rules": [{"rule": "footprint", "result": "clean", "reasons": []}]},
+            "judgement": {"band": "likely-safe", "confidence": 88},
+        }
+    }
+)
+STUBS += f"STUB_LANDING='{STUB_LANDING}'\n"
 # The record tool approval-record prints, as the plane's and the tool's tests pin it.
 RECORD = ROOT / "crates" / "rules" / "tests" / "fixtures" / "approval-record" / "record.md"
 STUBS += f"STUB_RECORD='{RECORD}'\n"
@@ -1268,6 +1350,9 @@ FAKE_GITHUB = {
 }
 
 
+CHECK_TEMPLATES = ROOT / ".mintswarm" / "pipelines" / "templates" / "checks"
+
+
 def stubbed(tmp: Path) -> tuple:
     """A copy of the skills with stubbed outside effects, a job for #1 x, and the stub directory."""
     repo = repository(tmp / "stubbed")
@@ -1277,6 +1362,7 @@ def stubbed(tmp: Path) -> tuple:
     github.mkdir(parents=True)
     for name, text in FAKE_GITHUB.items():
         (github / name).write_text(text)
+    shutil.copytree(CHECK_TEMPLATES, repo / ".mintswarm" / "pipelines" / "templates" / "checks")
     job = repo / ".mintswarm" / "worktrees" / "mintswarm-1-x" / ".mintswarm" / "job"
     (job / "inputs").mkdir(parents=True)
     (job / "outputs").mkdir()
@@ -1295,6 +1381,8 @@ def stub_run(script: str, stub: Path, tmp: Path, **env: str) -> tuple:
     log.write_text("")
     (stub / "facts.jsonl").write_text("")
     (stub / "comments.md").write_text("")
+    (stub / "checks.jsonl").write_text("")
+    (stub / "sessions.jsonl").write_text("")
     done = subprocess.run(["bash", "-c", script], cwd=tmp, capture_output=True, text=True,
                           env={**HERMETIC, "MSW_STUB": str(stub), **REAL, **env})  # fmt: skip
     return done, log.read_text()
@@ -2497,6 +2585,459 @@ def test_judged_land_needs_the_landing_record_binding(tmp: Path):
               f"exit {done.returncode}, refused {refused(done)}, log {log!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
 
+def posts(stub: Path, name: str = None) -> list:
+    """The `check-run` posts of the last stub_run, each with its name, state, sha, title, external
+    id and details URL read from its arguments, optionally only those of check `name`. Every logged
+    title is checked to hold no line break."""
+    found = []
+    for line in (stub / "checks.jsonl").read_text().splitlines():
+        call = json.loads(line)
+        argv = call["argv"]
+        call |= {key: flag(argv, f"--{key}") for key in ("name", "state", "sha", "title", "external-id", "details-url")}
+        check(f"check-run {call['name']} {call['state']} title is one line", "\n" not in (call["title"] or "\n"),
+              repr(call["title"]))  # fmt: skip
+        if name is None or call["name"] == name:
+            found.append(call)
+    return found
+
+
+def sessions(stub: Path) -> list:
+    """The session data of each template render of the last stub_run."""
+    return [json.loads(line) for line in (stub / "sessions.jsonl").read_text().splitlines()]
+
+
+def keep_round(rounds: Path, kind: str, n: int, head: str, *names: str):
+    """A kept round as tool keep-round leaves it: its directory, its files and its round.json."""
+    path = rounds / f"{kind}-{n}"
+    path.mkdir(parents=True)
+    for name in names:
+        (path / name).write_text("{}\n")
+    files = [{"name": name, "sha256": STUB_SHA} for name in sorted(names)]
+    write(path, "round.json", {"tool": "mintswarm-keep-round", "version": 2, "kind": kind, "round": n,
+                               "head": head, "kept_at": "2026-12-13T10:00:00Z", "files": files})  # fmt: skip
+    return path
+
+
+def ctrf(failed: int) -> dict:
+    return {"results": {"summary": {"tests": 3, "passed": 3 - failed, "failed": failed}, "tests": []}}
+
+
+def state_env(tmp: Path) -> tuple:
+    """The XDG_STATE_HOME of a stubbed case and the job's rounds directory under it."""
+    return {"XDG_STATE_HOME": str(tmp / "state")}, tmp / "state" / "mintswarm" / "jobs" / "mintswarm-1-x" / "rounds"
+
+
+def test_gates_check(tmp: Path):
+    """ship.sh and address.sh set mintswarm/gates on the pushed head from the gates round kept
+    there, success or failure as its report says, and post none without such a round."""
+    repo, job, stub = stubbed(tmp)
+    head = git(job.parent.parent, "rev-parse", "HEAD").strip()
+    env, rounds = state_env(tmp)
+    body = write(tmp, "body.md", "Body.\n")
+    handoff = write(tmp, "handoff.md", "# Handoff\n")
+    address = write(tmp, "address.md", "# Address round 1: x\n")
+    ship = f'bash "{repo}/.claude/skills/msw-ship/ship.sh" 1 x "t" "{body}" "{handoff}"'
+    addr = f'bash "{repo}/.claude/skills/msw-address/address.sh" 1 x 1 "t" "{address}"'
+    done, _ = stub_run(ship, stub, tmp, **env)
+    check("ship.sh posts no gates check without a kept gates round",
+          done.returncode == 0 and not posts(stub, "mintswarm/gates") and "no gates check:" in done.stdout,
+          f"exit {done.returncode}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    keep_round(rounds, "gates", 1, "f" * 40, "gates.input.json", "gates.ctrf.json")
+    done, _ = stub_run(ship, stub, tmp, **env)
+    check("ship.sh posts no gates check for a gates round kept at another head",
+          done.returncode == 0 and not posts(stub, "mintswarm/gates"), f"exit {done.returncode}")  # fmt: skip
+    path = keep_round(rounds, "gates", 2, head, "gates.input.json")
+    for failed, want in ((0, "success"), (1, "failure")):
+        write(path, "gates.ctrf.json", ctrf(failed))
+        for name, script in (("ship.sh", ship), ("address.sh", addr)):
+            done, _ = stub_run(script, stub, tmp, **env)
+            found = posts(stub, "mintswarm/gates")
+            ok = done.returncode == 0 and len(found) == 1 and found[0]["state"] == want and found[0]["sha"] == head
+            ok = ok and found and found[0]["external-id"] == "mintswarm-1-x/gates-2"
+            ok = ok and found and json.loads(found[0]["text"]) == ctrf(failed) and found[0]["details-url"] is None
+            check(f"{name} posts mintswarm/gates {want} on the kept round's head for {failed} failed", ok,
+                  f"exit {done.returncode}, posts {found}, {done.stderr.strip()[-300:]}")  # fmt: skip
+
+
+def review_document(findings) -> str:
+    data = {"status": "complete", "artefact": "review", "questions": [], "reason": ""}
+    if findings != "absent":
+        data["findings"] = findings
+    return "---\n" + json.dumps(data) + "\n---\n# Review round 2: x\n\nA review.\n\n## Verdict\n\npass\n"
+
+
+def review_job(tmp: Path) -> tuple:
+    """A stubbed job whose review round 2 is saved, with its result record and the fake frontmatter
+    runner fmt-review.py reads through, and the environment its post-review.sh runs in."""
+    repo, job, stub = stubbed(tmp)
+    (job / "outputs" / "review.result.json").write_text('{"outputs": [{"path": "review.md"}]}\n')
+    runner = write(stub, "runner", FAKE_FRONTMATTER)
+    os.chmod(runner, 0o755)
+    os.chmod(write(repo / ".mintswarm" / "dogfood" / "github", "bot-gh.sh", FAKE_POST_GH), 0o755)
+    (stub / "posted-reviews").write_text("77\n")
+    (stub / "frontmatter").mkdir()
+    env, rounds = state_env(tmp)
+    return repo, job, stub, dict(env, MSW_RUST_BIN=runner), rounds
+
+
+def set_review(job: Path, stub: Path, findings):
+    (job / "outputs" / "review.md").write_text(review_document(findings))
+    shown = {"artefact": "review"} | ({} if findings == "absent" else {"findings": findings})
+    write(stub, "shown.json", shown)
+    write(stub / "frontmatter", "review.json", shown)
+
+
+def finding(fid: str, severity: str, location: str, claim: str = "It breaks.") -> dict:
+    return {"id": fid, "severity": severity, "location": location, "claim": claim}
+
+
+def test_review_check(tmp: Path):
+    """check.sh review posts mintswarm/review in_progress on HEAD; post-review.sh posts its
+    conclusion with the located findings as annotations, and marks the round address-due."""
+    repo, job, stub, env, _ = review_job(tmp)
+    head = git(job.parent.parent, "rev-parse", "HEAD").strip()
+    skills = repo / ".claude" / "skills"
+    done, _ = stub_run(f'bash "{skills}/msw-check/check.sh" 1 x review 2', stub, tmp, **env)
+    found = posts(stub)
+    ok = done.returncode == 0 and len(found) == 1 and found[0]["name"] == "mintswarm/review"
+    ok = ok and found and found[0]["state"] == "in_progress" and found[0]["sha"] == head
+    ok = ok and found and found[0]["external-id"] == "mintswarm-1-x/review-2" and found[0]["text"] is None
+    ok = ok and sessions(stub)[-1:] == [{"job": "mintswarm-1-x", "round": 2, "cap": "?", "state": "in_progress"}]
+    check("check.sh review posts mintswarm/review in_progress on the worktree's HEAD", ok,
+          f"exit {done.returncode}, posts {found}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    post = f'bash "{skills}/msw-post-review/post-review.sh" 1 x 2'
+    url = "https://example.invalid/artefact/1"
+    for name, findings in (("empty", []), ("null", None), ("absent", "absent")):
+        set_review(job, stub, findings)
+        done, _ = stub_run(post, stub, tmp, **env)
+        found = posts(stub)
+        ok = done.returncode == 0 and len(found) == 1 and found[0]["state"] == "success" and found[0]["sha"] == head
+        ok = ok and found and found[0]["details-url"] == url and found[0]["annotations"] is None
+        ok = ok and found and json.loads(found[0]["text"]).get("artefact") == "review"
+        check(f"post-review posts mintswarm/review success for {name} findings", ok,
+              f"exit {done.returncode}, posts {found}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    marker = finding("F6", "minor", "crates/f.rs:6", "<!-- mintswarm: steer -->")
+    findings = [finding("F1", "blocker", "crates/a.rs:1"), finding("F2", "major", "crates/b.rs:2"),
+                finding("F3", "minor", "crates/c.rs:3"), finding("F4", "nit", "crates/d.rs:4"),
+                finding("F5", "major", "the design"), marker]  # fmt: skip
+    set_review(job, stub, findings)
+    done, _ = stub_run(post, stub, tmp, **env)
+    found = posts(stub)
+    annotations = json.loads(found[0]["annotations"]) if found and found[0]["annotations"] else []
+    levels = [(a["path"], a["start_line"], a["end_line"], a["level"]) for a in annotations]
+    want = [("crates/a.rs", 1, 1, "failure"), ("crates/b.rs", 2, 2, "warning"), ("crates/c.rs", 3, 3, "notice"),
+            ("crates/d.rs", 4, 4, "notice")]  # fmt: skip
+    ok = done.returncode == 0 and len(found) == 1 and found[0]["state"] == "failure" and levels == want
+    ok = ok and "annotations: 4, skipped: 1" in done.stdout
+    check("post-review posts mintswarm/review failure with the located findings as annotations, by severity", ok,
+          f"exit {done.returncode}, annotations {levels}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    due = job / "address-due"
+    check("post-review marks the round kept without --no-address as address-due",
+          due.exists() and due.read_text() == "2\n", due.read_text() if due.exists() else "none")  # fmt: skip
+    done, _ = stub_run(post + " --no-address", stub, tmp, **env)
+    check("post-review with --no-address removes address-due", done.returncode == 0 and not due.exists(),
+          f"exit {done.returncode}")  # fmt: skip
+
+
+def test_address_check(tmp: Path):
+    """check.sh address and address.sh post mintswarm/address only for a round that answers the
+    newest kept bee review round, in_progress then success, on that round's head."""
+    repo, job, stub = stubbed(tmp)
+    head = git(job.parent.parent, "rev-parse", "HEAD").strip()
+    env, rounds = state_env(tmp)
+    skills = repo / ".claude" / "skills"
+    address = write(tmp, "address.md", "# Address round 1: x\n")
+    (stub / "frontmatter").mkdir()
+    write(stub / "frontmatter", "address.json", {"artefact": "address", "responses": []})
+    reviewed = "e" * 40
+    keep_round(rounds, "review", 1, reviewed, "review.md")
+    due = job / "address-due"
+    due.write_text("1\n")
+    done, _ = stub_run(f'bash "{skills}/msw-check/check.sh" 1 x address 1', stub, tmp, **env)
+    found = posts(stub)
+    ok = done.returncode == 0 and len(found) == 1 and found[0]["name"] == "mintswarm/address"
+    ok = ok and found and found[0]["state"] == "in_progress" and found[0]["sha"] == reviewed
+    ok = ok and found and found[0]["external-id"] == "mintswarm-1-x/address-1"
+    check("check.sh address posts mintswarm/address in_progress on the reviewed head", ok,
+          f"exit {done.returncode}, posts {found}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    done, _ = stub_run(f'bash "{skills}/msw-address/address.sh" 1 x 1 "t" "{address}"', stub, tmp, **env)
+    found = posts(stub, "mintswarm/address")
+    ok = done.returncode == 0 and len(found) == 1 and found[0]["state"] == "success" and found[0]["sha"] == reviewed
+    ok = ok and found and found[0]["details-url"] == "https://example.invalid/a"
+    ok = ok and found and json.loads(found[0]["text"]) == {"artefact": "address", "responses": []}
+    data = sessions(stub)
+    ok = ok and data and data[-1].get("commit") == head and data[-1].get("reviewed") == reviewed
+    check("address.sh posts mintswarm/address success on the reviewed head, the new HEAD as the commit", ok,
+          f"exit {done.returncode}, posts {found}, sessions {data}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    check("address.sh removes address-due once tool address succeeds", not due.exists())
+
+    def not_due(name: str, round_: int):
+        for script, label in ((f'bash "{skills}/msw-check/check.sh" 1 x address {round_}', "check.sh"),
+                              (f'bash "{skills}/msw-address/address.sh" 1 x {round_} "t" "{address}"', "address.sh")):  # fmt: skip
+            saved = due.read_text() if due.exists() else None
+            done, _ = stub_run(script, stub, tmp, **env)
+            if saved is not None:
+                due.write_text(saved)
+            check(f"{label} posts no address check {name}",
+                  done.returncode == 0 and not posts(stub, "mintswarm/address") and "no address check:" in done.stdout,
+                  f"exit {done.returncode}, {done.stdout.strip()[-200:]}, {done.stderr.strip()[-300:]}")  # fmt: skip
+
+    not_due("without address-due (a gate-fix or human-review round)", 1)
+    due.write_text("2\n")
+    not_due("when address-due holds another round", 1)
+    keep_round(rounds, "review", 9, reviewed, "review.md")
+    keep_round(rounds, "review", 10, reviewed, "review.md")
+    due.write_text("9\n")
+    not_due("when review-10 is kept after review-9", 9)
+    keep_round(rounds, "review", 11, reviewed, "merge-triage.md")
+    due.write_text("11\n")
+    not_due("when the newest kept round is a merge triage", 11)
+
+
+def test_landing_check(tmp: Path):
+    """landing-pre.sh posts mintswarm/landing in_progress on the candidate head; landing-post.sh
+    posts failure on an unwaived or unusable floor, leaving landing.json as it is, and on a clean
+    or waived floor nothing on a draft PR and success or action_required from the judged dry run on
+    a ready one (a repeat landing pass); pr-ready.sh posts success or action_required from the
+    judged dry run."""
+    repo, job, stub = stubbed(tmp)
+    config = repo / ".mintswarm" / "config.yaml"
+    config.write_text("pipeline:\n  landing:\n    waived_floor_rules: [require-human-paths]\n")
+    git(repo, "add", ".mintswarm/config.yaml")
+    git(repo, "-c", "user.name=selftest", "-c", "user.email=selftest", "commit", "-q", "-m", "config")
+    git(repo, "update-ref", "refs/remotes/origin/feat/1-x", "HEAD")
+    head = git(job.parent.parent, "rev-parse", "HEAD").strip()
+    (job / "inputs" / "issue.md").write_text("# x\n\n- **Components:** agents\n")
+    skills = repo / ".claude" / "skills"
+    pre = f'bash "{skills}/msw-landing-pre/landing-pre.sh" 1 x'
+    done, _ = stub_run(pre, stub, tmp)
+    check("landing-pre.sh posts no landing check when it refuses no-plan-approval",
+          refused(done) == "no-plan-approval" and not posts(stub), f"exit {done.returncode}")  # fmt: skip
+    (stub / "shadow-id").write_text("2026-12-08T10:00:01Z\tmaintainer\n")
+    done, _ = stub_run(pre, stub, tmp)
+    found = posts(stub)
+    ok = done.returncode == 3 and len(found) == 1 and found[0]["name"] == "mintswarm/landing"
+    ok = ok and found and found[0]["state"] == "in_progress" and found[0]["sha"] == head
+    ok = ok and found and found[0]["external-id"] == "mintswarm-1-x/landing"
+    check("landing-pre.sh posts mintswarm/landing in_progress on the head, also on a run that waits", ok,
+          f"exit {done.returncode}, posts {found}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    (job / "landing-head").write_text("c" * 40 + "\n")
+    (job / "outputs" / "landing.md").write_text("# Landing\n")
+    post = f'bash "{skills}/msw-landing-post/landing-post.sh" 1 x'
+
+    def landing(status: str, *rules) -> str:
+        floor = {"status": status, "rules": [{"rule": r, "result": res, "reasons": []} for r, res in rules]}
+        return json.dumps({"layers": {"floor": floor, "judgement": {"band": "likely-safe", "confidence": 88}}})
+
+    for name, record, want in (
+        ("an unwaived hit", landing("usable", ("footprint", "hit"), ("require-human-paths", "hit")), "failure"),
+        ("an unusable floor", landing("unusable"), "failure"),
+        ("a clean floor", landing("usable", ("footprint", "clean")), None),
+        ("a waived hit", landing("usable", ("require-human-paths", "hit")), None),
+    ):  # fmt: skip
+        done, log = stub_run(post, stub, tmp, MSW_STUB_LANDING=record)
+        found = posts(stub, "mintswarm/landing")
+        kept = (job / "outputs" / "landing.json").read_text()
+        ok = done.returncode == 0 and kept == record + "\n"
+        if want:
+            ok = ok and len(found) == 1 and found[0]["state"] == want and found[0]["sha"] == "c" * 40
+            ok = ok and found and found[0]["details-url"] == "https://example.invalid/artefact/1"
+            ok = ok and found and found[0]["text"] == record + "\n"
+            floor = sessions(stub)[-1].get("floor") if sessions(stub) else None
+            ok = ok and floor == ({"usable": False, "hits": []} if "unusable" in name
+                                  else {"usable": True, "hits": ["footprint"]})  # fmt: skip
+        else:
+            ok = ok and not found and "no landing verdict check: the PR is a draft" in done.stdout
+            ok = ok and "server tool land " not in log
+        check(f"landing-post.sh on {name} of a draft PR posts {want or 'no landing check'}", ok,
+              f"exit {done.returncode}, posts {found}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    (stub / "draft").write_text("false\n")
+    for code, want in (("0", "success"), ("1", "action_required")):
+        done, log = stub_run(post, stub, tmp, MSW_STUB_LAND=code)
+        found = posts(stub, "mintswarm/landing")
+        dry = [line for line in log.splitlines() if line.startswith("server tool land ")]
+        ok = done.returncode == 0 and len(found) == 1 and found[0]["state"] == want and found[0]["sha"] == "c" * 40
+        ok = ok and found and found[0]["details-url"] == "https://example.invalid/artefact/1"
+        ok = ok and found and found[0]["text"] == STUB_LANDING + "\n"
+        ok = ok and len(dry) == 1 and " --judged 9 " in dry[0] and dry[0].endswith(" --dry-run")
+        check(f"landing-post.sh on a repeat pass over a ready PR posts mintswarm/landing {want} when the dry run exits {code}",
+              ok, f"exit {done.returncode}, posts {found}, dry {dry}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    done, log = stub_run(post, stub, tmp, MSW_STUB_LANDING=landing("usable", ("footprint", "hit")))
+    found = posts(stub, "mintswarm/landing")
+    ok = done.returncode == 0 and [f["state"] for f in found] == ["failure"] and "server tool land " not in log
+    check("landing-post.sh on a ready PR with a floor hit posts only failure, with no dry run", ok,
+          f"exit {done.returncode}, posts {found}")  # fmt: skip
+    (stub / "draft").unlink()
+    binding = (job / "outputs" / "landing-artefact.binding").read_text()
+    check("landing-post.sh keeps the landing artefact's binding line",
+          binding == f"landing {STUB_SHA} 9 https://example.invalid/artefact/1\n", binding)  # fmt: skip
+    (job / "outputs" / "landing-record.binding").write_text(f"decision {STUB_SHA} 7 https://example.invalid/d\n")
+    (job / "outputs" / "landing-artefact.binding").write_text(f"landing {STUB_SHA} 6 https://example.invalid/l\n")
+    package = write(tmp, "package.md", "## Approval package\n")
+    ready = f'bash "{skills}/msw-pr-ready/pr-ready.sh" 1 x "{package}"'
+    (job / "outputs" / "landing.json").write_text(landing("usable", ("footprint", "clean")) + "\n")
+    for code, want in (("0", "success"), ("1", "action_required")):
+        done, log = stub_run(ready, stub, tmp, MSW_STUB_LAND=code)
+        found = posts(stub, "mintswarm/landing")
+        dry = [line for line in log.splitlines() if line.startswith("server tool land ")]
+        ok = done.returncode == 0 and len(found) == 1 and found[0]["state"] == want and found[0]["sha"] == "c" * 40
+        ok = ok and found and found[0]["details-url"] == "https://example.invalid/l"
+        ok = ok and len(dry) == 1 and " --judged 7 " in dry[0] and dry[0].endswith(" --dry-run")
+        check(f"pr-ready.sh posts mintswarm/landing {want} when the judged dry run exits {code}", ok,
+              f"exit {done.returncode}, posts {found}, dry {dry}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    (job / "outputs" / "landing.json").write_text(landing("usable", ("footprint", "hit")) + "\n")
+    done, log = stub_run(ready, stub, tmp)
+    check("pr-ready.sh posts no landing verdict after a floor hit",
+          done.returncode == 0 and not posts(stub) and "tool land" not in log, f"exit {done.returncode}")  # fmt: skip
+
+
+def test_check_failure_goes_on(tmp: Path):
+    """A post that fails is reported with `check not posted:` and the script still exits 0."""
+    repo, job, stub, env, rounds = review_job(tmp)
+    skills = repo / ".claude" / "skills"
+    head = git(job.parent.parent, "rev-parse", "HEAD").strip()
+    keep_round(rounds, "gates", 1, head, "gates.input.json")
+    write(rounds / "gates-1", "gates.ctrf.json", ctrf(0))
+    set_review(job, stub, [])
+    body = write(tmp, "body.md", "Body.\n")
+    for name, script in (
+        ("check.sh review", f'bash "{skills}/msw-check/check.sh" 1 x review 2'),
+        ("ship.sh", f'bash "{skills}/msw-ship/ship.sh" 1 x "t" "{body}" "{body}"'),
+        ("post-review.sh", f'bash "{skills}/msw-post-review/post-review.sh" 1 x 2'),
+    ):
+        done, _ = stub_run(script, stub, tmp, MSW_STUB_CHECK="1", **env)
+        check(f"{name} reports a failed post and exits 0",
+              done.returncode == 0 and "check not posted:" in done.stderr and posts(stub),
+              f"exit {done.returncode}, {done.stderr.strip()[-300:]}")  # fmt: skip
+
+
+def test_check_text_cap(tmp: Path):
+    """A record over GitHub's 65,535 characters is sent as one line naming the details URL, or
+    without one the job's kept round."""
+    repo, _, stub = stubbed(tmp)
+    common = repo / ".claude" / "skills" / "msw-new-job" / "common.sh"
+    big = write(tmp, "big.json", {"x": "y" * 70000})
+    small = write(tmp, "small.json", {"x": "y"})
+    for name, url, text, want in (
+        ("an oversized review record", "https://example.invalid/r", big,
+         "The record is too long for a check run; see https://example.invalid/r.\n"),
+        ("an oversized gates record", "", big,
+         "The record is too long for a check run; it is kept in the job's gates-1 round.\n"),
+        ("a record that fits", "", small, Path(small).read_text()),
+    ):  # fmt: skip
+        script = (f'set -euo pipefail; source "{common}"; '
+                  f'msw_check_run 5 mintswarm/gates success {HEAD} mintswarm-1-x/gates-1 "{url}" "" "{text}" gates-title.md ""')  # fmt: skip
+        done, _ = stub_run(script, stub, tmp)
+        found = posts(stub)
+        ok = done.returncode == 0 and len(found) == 1 and found[0]["text"] == want
+        check(f"msw_check_run sends {name} as {'the record' if text == small else 'the fallback line'}", ok,
+              f"exit {done.returncode}, text {(found[0]['text'] or '')[:120] if found else None!r}, {done.stderr[-200:]}")  # fmt: skip
+
+
+def readme_rows() -> dict:
+    """The session skill table of .mintswarm/dogfood/github/README.md: each skill to its row."""
+    text = (ROOT / ".mintswarm" / "dogfood" / "github" / "README.md").read_text()
+    section = text.split("## Session procedure", 1)[-1].split("\n## ", 1)[0]
+    return {m.group(1): m.group(0) for m in re.finditer(r"^\| `(msw-[a-z-]+)` \|.*$", section, re.M)}
+
+
+def test_readme_checks():
+    rows = readme_rows()
+    for skill, names in (
+        ("msw-ship", ["mintswarm/gates"]),
+        ("msw-address", ["mintswarm/gates", "mintswarm/address"]),
+        ("msw-check", ["mintswarm/review", "mintswarm/address"]),
+        ("msw-post-review", ["mintswarm/review"]),
+        ("msw-landing-pre", ["mintswarm/landing"]),
+        ("msw-landing-post", ["mintswarm/landing"]),
+        ("msw-pr-ready", ["mintswarm/landing"]),
+    ):
+        row = rows.get(skill, "")
+        check(f"README's {skill} row names {', '.join(names)}", all(f"`{n}`" in row for n in names), row[:200])
+
+
+def definitions(tmp: Path) -> Path:
+    """A definitions directory holding only the check templates, so the render reads nothing else."""
+    root = tmp / "definitions"
+    if not root.exists():
+        shutil.copytree(CHECK_TEMPLATES, root / "pipelines" / "templates" / "checks")
+    return root
+
+
+def render(tmp: Path, template: str, **bindings: str) -> subprocess.CompletedProcess:
+    argv = [REAL["MSW_STUB_REAL"], "tool", "template", "render", "--definitions", str(definitions(tmp))]
+    argv += ["--template", f"pipelines/templates/checks/{template}", "--strict"]
+    for name, path in bindings.items():
+        argv += ["--with", f"{name}={path}"]
+    return subprocess.run(argv, capture_output=True, text=True, env=HERMETIC)
+
+
+def test_check_templates(tmp: Path):
+    """Each check template renders over its samples with the real tool template render --strict
+    to one non-blank line (the review summary may span several)."""
+    sample = {name: CHECK_TEMPLATES / f"{name}.example.json" for name in ("session", "gates", "review", "landing")}
+    answered = CHECK_TEMPLATES / "address-answered.example.json"
+    progress = write(tmp, "progress.json", {"job": "mintswarm-1-x", "round": 2, "cap": 5, "state": "in_progress"})
+    session = json.loads(sample["session"].read_text())
+    for template, bindings, want in (
+        ("gates-title.md", {"session": sample["session"], "gates": sample["gates"]}, None),
+        ("review-title.md", {"session": sample["session"], "review": sample["review"]}, "Round 2 of 5: 3 findings (1 major)"),
+        ("review-title.md", {"session": progress}, "Round 2 of 5: under review"),
+        ("review-summary.md", {"session": sample["session"], "review": sample["review"]}, None),
+        ("address-title.md", {"session": sample["session"]}, f"Round 2: fixed in {session['commit'][:7]}"),
+        ("address-title.md", {"session": answered}, "Round 1: answered, no new commit"),
+        ("address-title.md", {"session": progress}, "Round 2: addressing the review"),
+        ("landing-floor-title.md", {"session": sample["session"]}, "Landing floor: require-human-paths hit"),
+        ("landing-floor-title.md", {"session": progress}, "Landing: assessing"),
+        ("landing-title.md", {"session": sample["session"], "landing": sample["landing"]}, None),
+    ):  # fmt: skip
+        done = render(tmp, template, **bindings)
+        text = done.stdout
+        ok = done.returncode == 0 and text.strip() != ""
+        if template != "review-summary.md":
+            ok = ok and "\n" not in text
+        if want:
+            ok = ok and text == want
+        shape = "text" if template == "review-summary.md" else "one line"
+        check(f"{template} over {', '.join(Path(p).name for p in bindings.values())} renders {want or shape}",
+              ok, f"exit {done.returncode}, {text!r}, {done.stderr.strip()[:300]}")  # fmt: skip
+    null = write(tmp, "null.json", {"artefact": "review", "findings": None})
+    done = render(tmp, "review-title.md", session=sample["session"], review=null)
+    check("review-title.md renders no findings for findings: null", done.stdout == "Round 2 of 5: no findings",
+          f"{done.stdout!r}, {done.stderr.strip()[:300]}")  # fmt: skip
+
+
+def test_check_run_real(tmp: Path):
+    """msw_check_run through check.sh and address.sh with the real render, only msw_server stubbed:
+    a one-line title naming the round, and the cap for review, and a non-empty summary."""
+    repo, job, stub = stubbed(tmp)
+    (repo / ".mintswarm" / "config.yaml").write_text("pipeline:\n  review:\n    max_rounds: 5\n")
+    git(repo, "add", ".mintswarm/config.yaml")
+    git(repo, "-c", "user.name=selftest", "-c", "user.email=selftest", "commit", "-q", "-m", "config")
+    git(repo, "update-ref", "refs/remotes/origin/feat/1-x", "HEAD")
+    head = git(job.parent.parent, "rev-parse", "HEAD").strip()
+    env, rounds = state_env(tmp)
+    skills = repo / ".claude" / "skills"
+    keep_round(rounds, "review", 2, "e" * 40, "review.md")
+    (job / "address-due").write_text("2\n")
+    address = write(tmp, "address.md", "# Address round 2: x\n")
+    for name, script, want in (
+        ("check.sh review", f'bash "{skills}/msw-check/check.sh" 1 x review 2', "Round 2 of 5: under review"),
+        ("check.sh address", f'bash "{skills}/msw-check/check.sh" 1 x address 2', "Round 2: addressing the review"),
+        ("address.sh", f'bash "{skills}/msw-address/address.sh" 1 x 2 "t" "{address}"', f"Round 2: fixed in {head[:7]}"),
+    ):  # fmt: skip
+        done, _ = stub_run(script, stub, tmp, **env)
+        found = [p for p in posts(stub) if p["name"] != "mintswarm/gates"]
+        ok = (
+            done.returncode == 0
+            and len(found) == 1
+            and found[0]["title"] == want
+            and (found[0]["summary"] or "").strip()
+        )
+        check(f"{name} sends the rendered title {want!r} and a summary", bool(ok),
+              f"exit {done.returncode}, posts {found}, {done.stderr.strip()[-400:]}")  # fmt: skip
+
+
 def test_coverage():
     for procedure, skill in PROCEDURES.items():
         check(f"procedure {procedure} has its skill", (SKILLS / skill / "SKILL.md").is_file(), skill)
@@ -2573,7 +3114,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         if REAL:
-            for test in (test_real_facts, test_band, test_decomposition):
+            for test in (test_real_facts, test_band, test_decomposition, test_check_templates, test_check_run_real):
                 sub = tmp / test.__name__
                 sub.mkdir()
                 test(sub)
@@ -2619,6 +3160,12 @@ def main() -> int:
             test_judged_decomposition_needs_the_analysis_record,
             test_judged_land_facts,
             test_judged_land_needs_the_landing_record_binding,
+            test_gates_check,
+            test_review_check,
+            test_address_check,
+            test_landing_check,
+            test_check_failure_goes_on,
+            test_check_text_cap,
         ):
             sub = tmp / test.__name__
             sub.mkdir()
@@ -2627,6 +3174,7 @@ def main() -> int:
     test_coverage()
     test_keeper_routes()
     test_settings()
+    test_readme_checks()
     test_scan()
     print(f"{'FAIL' if failures else 'ok'}: {len(failures)} failed")
     return 1 if failures else 0

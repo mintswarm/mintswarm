@@ -12,6 +12,7 @@ members = [
     "crates/server",
     "crates/board",
     "crates/runner",
+    "crates/cli",
     "xtask",
 ]
 resolver = "3"

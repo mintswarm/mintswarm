@@ -2181,6 +2181,11 @@ const ITEM_DAG_PULLS_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261212215211_item_dag_pulls.up.sql");
 const ITEM_DAG_PULLS_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261212215211_item_dag_pulls.down.sql");
+/// The migration that adds the attempt log's index by project, issue and end.
+const JOB_ATTEMPTS_ITEM_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261213110026_job_attempts_item.up.sql");
+const JOB_ATTEMPTS_ITEM_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261213110026_job_attempts_item.down.sql");
 
 /// The migration that admits the priority read among the service kinds of `jobs_service_kind`
 /// and lets `priority_from` name the issue a raised level came from.
@@ -2284,6 +2289,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        JOB_ATTEMPTS_ITEM_DOWN,
+        "the attempt log item index's down migration",
+    )
+    .await;
     run_migration(
         &admin,
         PRIORITY_READS_DOWN,
@@ -2408,6 +2419,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
         &admin,
         PRIORITY_READS_UP,
         "the priority reads' up migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        JOB_ATTEMPTS_ITEM_UP,
+        "the attempt log item index's up migration",
     )
     .await;
     assert_eq!(catalog(&admin).await, before);

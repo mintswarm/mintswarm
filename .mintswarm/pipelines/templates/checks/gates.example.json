@@ -1,0 +1,9 @@
+{
+  "reportFormat": "CTRF",
+  "specVersion": "0.0.0",
+  "results": {
+    "tool": { "name": "mintswarm-gates" },
+    "summary": { "tests": 12, "passed": 11, "failed": 1, "skipped": 0, "pending": 0, "other": 0, "start": 0, "stop": 0, "duration": 0 },
+    "tests": []
+  }
+}

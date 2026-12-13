@@ -22,7 +22,7 @@ use mintswarm_core::watch::{
     MemoryWatchLog, ProjectSenders, Retention, Senders, WEBHOOK_KIND, WatchLog,
 };
 use mintswarm_proto::watch::v1::WatchEvent;
-use mintswarm_server::serve::{ServeError, host};
+use mintswarm_server::serve::{ApiListener, ServeError, host};
 use mintswarm_server::webhooks::{Limits, Receiver, Secret, bind};
 use serde_json::Value;
 use tempfile::TempDir;
@@ -86,7 +86,7 @@ async fn start_host(store: &Arc<MemoryWatchLog>) -> Host {
         Arc::clone(store),
         ProjectSenders::new(Senders::default(), ProjectRoutes::default()),
         deliveries,
-        listener,
+        ApiListener::watch_only(listener),
         retention,
         None,
         |_| {},

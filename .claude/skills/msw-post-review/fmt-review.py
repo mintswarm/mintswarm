@@ -3,6 +3,7 @@
 
     fmt-review.py payload REVIEW_MD ISSUE ROUND ARTEFACT_URL OUT_JSON
     fmt-review.py post OUT_JSON PR
+    fmt-review.py annotations REVIEW_MD OUT_JSON
 
 `payload` writes {"body", "comments"} to OUT_JSON: a compact body (verdict line, criteria
 checklist, the findings section `tool frontmatter render --key findings` prints, evidence and the
@@ -13,7 +14,13 @@ checkout); a document the tool refuses, or that is not a review, is not posted. 
 body as a COMMENT review on PR, then each inline comment on the PR's head commit; a comment
 GitHub cannot place on the diff is anchored to its file instead, and one it cannot place at all
 is listed on stdout. Every GitHub call goes through bot-gh.sh of the checkout this file sits in.
-Exits 1 when the review cannot be posted, 2 on usage.
+`annotations` writes the `mintswarm/review` check's annotations to OUT_JSON, the list
+`mintswarm-server check-run --annotations-file` takes: one for each frontmatter finding whose
+location is PATH:LINE, at `failure` for a blocker, `warning` for a major and `notice` otherwise,
+titled `<id> · <severity>` with the claim as its message. Findings that are `null` or absent are
+none; a finding whose title or message has a line opening `<!-- mintswarm:`, which check-run's
+marker guard refuses, is left out. It prints the counts written and skipped.
+Exits 1 when the review cannot be posted or read, 2 on usage.
 """
 
 import json
@@ -27,6 +34,8 @@ ROOT = Path(__file__).resolve().parents[3]
 BOT_GH = ROOT / ".mintswarm" / "dogfood" / "github" / "bot-gh.sh"
 ICON = {"pass": "✅", "changes_required": "🔁", "changes": "🔁"}
 SEVERITY = {"blocker": "🛑", "major": "🟠", "minor": "🟡", "nit": "⚪"}
+LEVEL = {"blocker": "failure", "major": "warning", "minor": "notice", "nit": "notice"}
+MARKER = "<!-- mintswarm:"
 
 
 def mark(verdict: str) -> str:
@@ -90,6 +99,40 @@ def read_findings(path: str) -> tuple:
     if rendered.returncode != 0:
         raise ValueError(f"tool frontmatter render refused {path}: {rendered.stderr.strip()[:300]}")
     return rendered.stdout, findings
+
+
+def read_frontmatter(path: str) -> dict:
+    """The frontmatter of the document at path, through `tool frontmatter show`; raises ValueError
+    when the tool refuses it or it is not a mapping."""
+    shown = subprocess.run(runner("show", path), capture_output=True, text=True)
+    if shown.returncode != 0:
+        raise ValueError(f"tool frontmatter show refused {path}: {shown.stderr.strip()[:300]}")
+    frontmatter = json.loads(shown.stdout)
+    if not isinstance(frontmatter, dict):
+        raise ValueError(f"{path} has no frontmatter mapping")
+    return frontmatter
+
+
+def annotations(findings) -> tuple:
+    """(the check annotations, the count left out for a marker line) of a findings list; `None`
+    is no findings."""
+    written, skipped = [], 0
+    for f in findings or []:
+        if not isinstance(f, dict):
+            continue
+        location = re.match(r"^([^:\s]+):(\d+)$", str(f.get("location", "")))
+        if not location or int(location.group(2)) < 1:
+            continue
+        title = f"{f.get('id')} · {f.get('severity')}"
+        message = str(f.get("claim", "")) or title
+        if any(line.strip().startswith(MARKER) for line in (title + "\n" + message).splitlines()):
+            skipped += 1
+            continue
+        line = int(location.group(2))
+        level = LEVEL.get(f.get("severity"), "notice")
+        written.append({"path": location.group(1), "start_line": line, "end_line": line, "level": level,
+                        "title": title, "message": message})  # fmt: skip
+    return written, skipped
 
 
 def payload(md: str, rendered: str, findings: list, issue: str, rnd: str, url: str) -> dict:
@@ -190,6 +233,15 @@ def main(argv: list) -> int:
         review = payload(Path(md_path).read_text(), rendered, findings, issue, rnd, url)
         Path(out).write_text(json.dumps(review))
         print(f"inline comments: {len(review['comments'])}")
+        return 0
+    if argv[:1] == ["annotations"] and len(argv) == 3:
+        try:
+            found, skipped = annotations(read_frontmatter(argv[1]).get("findings"))
+        except (OSError, ValueError) as exc:
+            sys.stderr.write(f"fmt-review.py: {exc}\n")
+            return 1
+        Path(argv[2]).write_text(json.dumps(found))
+        print(f"annotations: {len(found)}, skipped: {skipped}")
         return 0
     if argv[:1] == ["post"] and len(argv) == 3:
         return post(json.loads(Path(argv[1]).read_text()), argv[2])

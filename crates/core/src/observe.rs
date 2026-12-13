@@ -1,16 +1,31 @@
-//! The project, item and pull reads of the Control API's `ObserveService` (design #578, §6 and
-//! §11), served from the work-item DAG's lock-free reads.
+//! The Control API's `ObserveService` (design #578, §6 and §11): its project, item and pull
+//! reads, served from the work-item DAG's lock-free reads, and its job and stage-run reads,
+//! served from the job queue's ([`JobReads`]).
 //!
-//! [`ObserveService`] holds a DAG store, the projects' loaded [`ProjectAdmission`] settings and
-//! the [`GitHost`] its URLs name. Each handler is one store read, so each answer is one snapshot
-//! of the DAG and its project tables:
+//! [`ObserveService`] holds a DAG store, a job store, the [`RetrySettings`] the executor runs
+//! under, the projects' loaded [`ProjectAdmission`] settings and the [`GitHost`] its URLs name.
+//! Each handler is one store read, so each answer is one snapshot of the DAG and its project
+//! tables, or of the queue and its attempt log:
 //!
 //! - `ListProjects` pages the projects by id;
 //! - `ListItems` pages a project's full rows in its tracker repository, newest
 //!   `tracker_updated_at` first, under the request's filters (AND across filters, OR within
 //!   one), `BASIC` by default;
 //! - `GetItem` reads one row, `FULL` by default, with its linked pulls;
-//! - `ListPulls` and `GetPull` read the project's pull rows.
+//! - `ListPulls` and `GetPull` read the project's pull rows;
+//! - `ListJobs` reads the project's whole live queue and serves it newest id first, under the
+//!   request's filters, applied to the jobs as served: their class, place and readiness come
+//!   from the queue's own rules, `Job::ready` judged with the executor's retry settings on the
+//!   snapshot's Postgres clock;
+//! - `GetJob` reads one live job, of any project or plane-wide;
+//! - `ListStageRuns` pages the leased stage jobs and the attempt log's attempts of stage kinds,
+//!   newest start first.
+//!
+//! A job's place follows §6: a work item's job names the tracker repository and its issue; a
+//! `reconcile` or `replan` job its payload's repository and its number; an `evaluate` job the
+//! tracker repository and its number; a `reconcile_pull` job no number, only its `pull`; and
+//! `sweep`, `sweep_commit` and plane-wide jobs nothing. A repository and a number are served
+//! together or not at all, so a payload naming no repository serves neither.
 //!
 //! Paging: `page_size` 0 reads as [`PAGE_SIZE_DEFAULT`], a larger size is capped at
 //! [`PAGE_SIZE_MAX`], and a negative one is `INVALID_ARGUMENT`. `page_token` is the keyset
@@ -19,7 +34,8 @@
 //! the order and can be missed on that pass.
 //!
 //! Errors are `google.rpc.Status` with an `ErrorInfo` in [`ERROR_DOMAIN`]: `NOT_FOUND` with
-//! `PROJECT_NOT_FOUND`, `ITEM_NOT_FOUND` (a stub too) or `PULL_NOT_FOUND`, `INVALID_ARGUMENT`
+//! `PROJECT_NOT_FOUND`, `ITEM_NOT_FOUND` (a stub too), `PULL_NOT_FOUND` or `JOB_NOT_FOUND` (a
+//! finished job too, or an id that is not the decimal of a `bigint`), `INVALID_ARGUMENT`
 //! with `PAGE_TOKEN_INVALID`, `PAGE_SIZE_INVALID` or `FILTER_INVALID`, `UNAVAILABLE` with
 //! `DATABASE_UNAVAILABLE` when no connection could be had or it closed, and `INTERNAL` with
 //! `DATABASE_FAILED` for any other store error. Numbers and times are checked against what the
@@ -29,21 +45,26 @@
 //!
 //! An item's lifecycle state is its `msw-state` as read, source `TRACKER`, and its components
 //! come from its labels under the project's `tracker.components` pattern, none while the
-//! project's settings have not loaded. The handlers are inherent: the generated
-//! `ObserveService` trait also needs the job reads, and `serve` hosts the service.
+//! project's settings have not loaded. The service implements the generated `ObserveService`
+//! trait by forwarding each RPC to its handler; `serve` hosts it.
 
 mod page_token;
 
 pub use page_token::{TIMESTAMPTZ_MAX_MICROS, TIMESTAMPTZ_MIN_MICROS};
 
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::time::SystemTime;
 
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId};
-use mintswarm_domain::item_dag::pull::{PullKey, PullPhase, PullState};
-use mintswarm_domain::item_dag::{Depth, ItemState, NodeKind};
+use mintswarm_domain::item_dag::pull::{PullKey, PullPhase, PullState, reconcile_pull_target};
+use mintswarm_domain::item_dag::{Depth, ItemState, NodeKind, reconcile_target};
 use mintswarm_proto::control::v1 as pb;
+use mintswarm_proto::job::kind::Kind;
+use mintswarm_proto::job::planner::executor_of;
+use mintswarm_proto::job::queue::{Holder, JobScope, RetrySettings};
+use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus};
 use mintswarm_proto::prost_types::Timestamp;
 use tonic::{Code, Request, Response, Status};
 use tonic_types::{ErrorDetails, StatusExt};
@@ -52,6 +73,7 @@ use crate::item_dag::{
     ItemCursor, ItemDag, ItemFilter, ItemQuery, ItemSelect, ListedItem, ListedPull, NodeRef,
     ProjectQuery, ProjectView, PullCursor, PullFilter, PullQuery, TrackedItemsError, micros,
 };
+use crate::queue::{JobReads, JobSelect, ListedJob, PgJobQueueError, RunCursor, RunQuery, RunRow};
 use crate::watch::{AdmissionLookup, ComponentLabels, ProjectAdmission, untrusted};
 use page_token::{After, Rpc};
 
@@ -64,12 +86,76 @@ pub const PAGE_SIZE_MAX: usize = 200;
 /// The `ErrorInfo` domain of every error the service gives.
 pub const ERROR_DOMAIN: &str = "mintswarm.dev";
 
-/// The Control API's project, item and pull reads over a DAG store `D`.
+/// The Control API's reads over a DAG store `D` and a job store `Q`.
 #[derive(Debug, Clone)]
-pub struct ObserveService<D> {
+pub struct ObserveService<D, Q> {
     dag: D,
+    jobs: Q,
+    retries: RetrySettings,
     admission: ProjectAdmission,
     git: GitHost,
+}
+
+/// A `ListJobs` request's filters, checked: AND across fields, OR within one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct JobFilter {
+    /// Only jobs whose repository is this, in ASCII lower case.
+    pub(crate) repository: Option<String>,
+    /// Only jobs whose issue number is this.
+    pub(crate) number: Option<u64>,
+    /// Only jobs that read this pull request, its repository in ASCII lower case; set only when
+    /// the request sets both parts.
+    pub(crate) pull: Option<(String, u64)>,
+    /// Only jobs in one of these statuses.
+    pub(crate) statuses: Vec<JobStatus>,
+    /// Only jobs taken by one of these executors.
+    pub(crate) executors: Vec<Executor>,
+    /// Only jobs of this class; `None` for every class, never `JOB_CLASS_UNSPECIFIED`.
+    pub(crate) class: Option<pb::JobClass>,
+    /// Only ready jobs, or only jobs that are not ready.
+    pub(crate) ready: Option<bool>,
+}
+
+impl JobFilter {
+    /// Whether the served `job`, of class `class`, passes every filter.
+    fn passes(&self, class: pb::JobClass, job: &pb::Job) -> bool {
+        self.class.is_none_or(|wanted| wanted == class)
+            && self
+                .repository
+                .as_ref()
+                .is_none_or(|repository| job.repository == *repository)
+            && self.number.is_none_or(|number| job.number == number)
+            && self.pull.as_ref().is_none_or(|(repository, number)| {
+                job.pull
+                    .as_ref()
+                    .is_some_and(|pull| pull.repository == *repository && pull.number == *number)
+            })
+            && (self.statuses.is_empty()
+                || self
+                    .statuses
+                    .iter()
+                    .any(|status| *status as i32 == job.status))
+            && (self.executors.is_empty()
+                || self
+                    .executors
+                    .iter()
+                    .any(|executor| *executor as i32 == job.executor))
+            && self.ready.is_none_or(|ready| job.ready == ready)
+    }
+}
+
+/// A `ListStageRuns` request's filters, checked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RunFilter {
+    /// Only runs of this issue number.
+    pub(crate) item: Option<IssueNumber>,
+    /// Only runs of these stage kinds, sorted and each once; all of [`JobKind::STAGES`] when
+    /// the request names none.
+    pub(crate) kinds: Vec<JobKind>,
+    /// Only running runs, or only ended ones.
+    pub(crate) running: Option<bool>,
+    /// Only runs that ended after this time.
+    pub(crate) ended_after: Option<SystemTime>,
 }
 
 /// A `google.rpc.Status` of `code` with an `ErrorInfo` of `reason` and `metadata`.
@@ -120,6 +206,21 @@ fn store_error(failure: TrackedItemsError) -> Status {
         TrackedItemsError::Postgres(error) => error.is_closed(),
         _ => false,
     };
+    read_failed(unreachable, &failure)
+}
+
+/// A job store error, mapped as [`store_error`] maps a DAG store's.
+fn jobs_error(failure: PgJobQueueError) -> Status {
+    let unreachable = match &failure {
+        PgJobQueueError::Pool(_) => true,
+        PgJobQueueError::Postgres(error) => error.is_closed(),
+        _ => false,
+    };
+    read_failed(unreachable, &failure)
+}
+
+/// `UNAVAILABLE` for a store that is `unreachable`, `INTERNAL` otherwise, logging `failure`.
+fn read_failed(unreachable: bool, failure: &dyn Display) -> Status {
     tracing::warn!(error = %failure, "an observe read failed");
     if unreachable {
         error(
@@ -286,12 +387,171 @@ fn full_view(view: i32, full: bool) -> bool {
     }
 }
 
-impl<D: ItemDag> ObserveService<D> {
-    /// The service over `dag`, with components from `admission` and URLs on `git`
+/// The class a job of `kind` belongs to: interaction for an interaction kind, stage for a
+/// stage kind, service for the kinds that may lack a work item and for `effect` and
+/// `interpret`, and step for every other kind, the landing steps, waits and pins included.
+fn job_class(kind: Kind) -> pb::JobClass {
+    match kind {
+        Kind::Interaction(_) => pb::JobClass::Interaction,
+        Kind::Job(job) if job.is_stage() => pb::JobClass::Stage,
+        Kind::Job(JobKind::Effect | JobKind::Interpret) => pb::JobClass::Service,
+        kind if kind.may_lack_work_item() => pb::JobClass::Service,
+        Kind::Job(_) => pb::JobClass::Step,
+    }
+}
+
+fn kind_ref(kind: Kind) -> pb::JobKindRef {
+    pb::JobKindRef {
+        kind: Some(match kind {
+            Kind::Job(kind) => pb::job_kind_ref::Kind::JobKind(kind as i32),
+            Kind::Interaction(kind) => pb::job_kind_ref::Kind::InteractionKind(kind as i32),
+        }),
+    }
+}
+
+/// A repository and number served together: both, or neither when either is missing.
+fn place(repository: &str, number: Option<&IssueNumber>) -> (String, u64) {
+    match number {
+        Some(number) if !repository.is_empty() => (repository.to_owned(), number.0),
+        _ => (String::new(), 0),
+    }
+}
+
+/// The repository, number and pull `listed` serves (§6).
+fn job_place(listed: &ListedJob) -> (String, u64, Option<pb::PullRef>) {
+    let job = &listed.job;
+    let issue = listed.issue.as_ref();
+    let (repository, number) = match (&job.scope, job.kind) {
+        (JobScope::Item(_), _) | (JobScope::Service(_), Kind::Job(JobKind::Evaluate)) => {
+            place(&listed.tracker_repository, issue)
+        }
+        (JobScope::Service(scope), Kind::Job(JobKind::Reconcile | JobKind::Replan)) => issue
+            .and_then(|issue| reconcile_target(&scope.project, issue, &job.payload))
+            .map_or_else(
+                || (String::new(), 0),
+                |key| place(key.repository(), Some(key.issue())),
+            ),
+        (JobScope::Service(scope), Kind::Job(JobKind::ReconcilePull)) => {
+            let pull = issue
+                .and_then(|issue| reconcile_pull_target(&scope.project, issue, &job.payload))
+                .map(|key| pb::PullRef {
+                    repository: key.repository().to_owned(),
+                    number: key.number().0,
+                    phase: listed
+                        .pull_phase
+                        .map_or(pb::PullPhase::Unspecified, pull_phase)
+                        as i32,
+                });
+            return (String::new(), 0, pull);
+        }
+        (JobScope::Service(_) | JobScope::Plane, _) => (String::new(), 0),
+    };
+    (repository, number, None)
+}
+
+/// `listed` as the Control API serves it, its readiness judged under `retries` at `now`.
+fn job_proto(listed: &ListedJob, retries: &RetrySettings, now: SystemTime) -> pb::Job {
+    let job = &listed.job;
+    let (repository, number, pull) = job_place(listed);
+    let ready = job.ready(
+        !listed.blocked_by.is_empty(),
+        listed.paused,
+        retries.for_kind(job.kind),
+        now,
+    );
+    pb::Job {
+        job: job.id.0.clone(),
+        project: listed
+            .project
+            .as_ref()
+            .map(|project| project.0.clone())
+            .unwrap_or_default(),
+        repository,
+        number,
+        pull,
+        kind: Some(kind_ref(job.kind)),
+        executor: job.executor as i32,
+        status: job.status as i32,
+        ready,
+        blocked_by: listed.blocked_by.iter().map(|id| id.0.clone()).collect(),
+        attempts: job.attempts,
+        assigned_runner: job
+            .assigned_runner
+            .as_ref()
+            .map(|runner| runner.0.clone())
+            .unwrap_or_default(),
+        lease_holder: job
+            .lease
+            .as_ref()
+            .map(|lease| lease.holder.to_string())
+            .unwrap_or_default(),
+        lease_expires_at: job.lease.as_ref().map(|lease| timestamp(lease.expires_at)),
+        not_before: (job.not_before > now).then(|| timestamp(job.not_before)),
+        open_since: Some(timestamp(job.open_since)),
+        created_at: Some(timestamp(job.created_at)),
+    }
+}
+
+fn stage_run_proto(run: &RunRow) -> pb::StageRun {
+    pb::StageRun {
+        attempt: run.attempt.0.clone(),
+        job: run.job.0.clone(),
+        project: run.project.0.clone(),
+        item: run.item.as_ref().map_or(0, |item| item.0),
+        kind: run.kind as i32,
+        executor: executor_of(Kind::Job(run.kind)) as i32,
+        runner: match &run.holder {
+            Holder::Runner(runner) => runner.0.clone(),
+            Holder::Plane(_) => String::new(),
+        },
+        started_at: Some(timestamp(run.started_at)),
+        ended_at: run.ended.map(|(at, _)| timestamp(at)),
+        outcome: run.ended.map_or(0, |(_, outcome)| outcome as i32),
+    }
+}
+
+/// The `bigint` a job id names: its canonical decimal, digits only and no leading zero;
+/// `None` for any other text.
+fn job_key(id: &str) -> Option<i64> {
+    let canonical = !id.is_empty()
+        && id.bytes().all(|byte| byte.is_ascii_digit())
+        && (id == "0" || !id.starts_with('0'));
+    canonical.then(|| id.parse().ok()).flatten()
+}
+
+/// The values of the repeated enum filter `field`, each a value of `E` other than
+/// `unspecified`; any other is `FILTER_INVALID`.
+fn enum_filter<E: TryFrom<i32> + PartialEq + Copy>(
+    values: &[i32],
+    unspecified: E,
+    field: &str,
+) -> Result<Vec<E>, Status> {
+    values
+        .iter()
+        .map(|value| {
+            E::try_from(*value)
+                .ok()
+                .filter(|value| *value != unspecified)
+                .ok_or_else(|| invalid_filter(field))
+        })
+        .collect()
+}
+
+impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
+    /// The service over `dag` and `jobs`, judging job readiness under `retries`, the settings
+    /// the executor runs under, with components from `admission` and URLs on `git`
     /// (`GitHost::default()`, `github.com`, when none is configured).
-    pub fn new(dag: D, admission: ProjectAdmission, git: GitHost) -> Self {
+    pub fn new(
+        dag: D,
+        jobs: Q,
+        retries: RetrySettings,
+        admission: ProjectAdmission,
+        git: GitHost,
+    ) -> Self {
         Self {
             dag,
+            jobs,
+            retries,
             admission,
             git,
         }
@@ -693,5 +953,232 @@ impl<D: ItemDag> ObserveService<D> {
         }
         let pull = listed.rows.first().ok_or_else(not_found)?;
         Ok(Response::new(self.pull_proto(pull)))
+    }
+
+    /// `ListJobs`: a page of the project's live jobs, newest id first.
+    pub async fn list_jobs(
+        &self,
+        request: Request<pb::ListJobsRequest>,
+    ) -> Result<Response<pb::ListJobsResponse>, Status> {
+        let request = request.into_inner();
+        let limit = page_size(request.page_size)?;
+        let class = match pb::JobClass::try_from(request.class) {
+            Ok(pb::JobClass::Unspecified) => None,
+            Ok(class) => Some(class),
+            Err(_) => return Err(invalid_filter("class")),
+        };
+        let pull_number = number_filter(request.pull_number, "pull_number")?;
+        let filter = JobFilter {
+            repository: (!request.repository.is_empty())
+                .then(|| request.repository.to_ascii_lowercase()),
+            number: number_filter(request.number, "number")?.map(|number| number.0),
+            pull: match pull_number {
+                Some(number) if !request.pull_repository.is_empty() => {
+                    Some((request.pull_repository.to_ascii_lowercase(), number.0))
+                }
+                _ => None,
+            },
+            statuses: enum_filter(&request.statuses, JobStatus::Unspecified, "statuses")?,
+            executors: enum_filter(&request.executors, Executor::Unspecified, "executors")?,
+            class,
+            ready: request.ready,
+        };
+        let form = page_token::job_filter_form(&filter);
+        let after = match after(&request.page_token, Rpc::Jobs, &request.project, &form)? {
+            Some(After::Job(id)) => Some(id),
+            Some(_) => return Err(invalid_token()),
+            None => None,
+        };
+        let project = ProjectId(request.project.clone());
+        let listed = self
+            .jobs
+            .jobs(&JobSelect::Project(project.clone()))
+            .await
+            .map_err(jobs_error)?;
+        if !listed.known {
+            return Err(project_not_found(&project));
+        }
+        let mut jobs: Vec<(i64, pb::Job)> = listed
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let id = job_key(&row.job.id.0)?;
+                let job = job_proto(row, &self.retries, listed.now);
+                filter
+                    .passes(job_class(row.job.kind), &job)
+                    .then_some((id, job))
+            })
+            .filter(|(id, _)| after.is_none_or(|after| *id < after))
+            .collect();
+        jobs.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(*id));
+        let more = jobs.len() > limit;
+        jobs.truncate(limit);
+        let next_page_token = match jobs.last() {
+            Some((last, _)) if more => {
+                page_token::encode(Rpc::Jobs, &request.project, &form, &After::Job(*last))
+            }
+            _ => String::new(),
+        };
+        Ok(Response::new(pb::ListJobsResponse {
+            jobs: jobs.into_iter().map(|(_, job)| job).collect(),
+            next_page_token,
+        }))
+    }
+
+    /// `GetJob`: one live job, of any project or plane-wide.
+    pub async fn get_job(
+        &self,
+        request: Request<pb::GetJobRequest>,
+    ) -> Result<Response<pb::Job>, Status> {
+        let request = request.into_inner();
+        let not_found = || {
+            error(
+                Code::NotFound,
+                "JOB_NOT_FOUND",
+                "no such job",
+                &[("job", request.job.clone())],
+            )
+        };
+        // No row has an id that is not the decimal of a `bigint`.
+        let id = job_key(&request.job).ok_or_else(not_found)?;
+        let listed = self
+            .jobs
+            .jobs(&JobSelect::One(id))
+            .await
+            .map_err(jobs_error)?;
+        let job = listed.rows.first().ok_or_else(not_found)?;
+        Ok(Response::new(job_proto(job, &self.retries, listed.now)))
+    }
+
+    /// `ListStageRuns`: a page of the project's stage runs, newest start first.
+    pub async fn list_stage_runs(
+        &self,
+        request: Request<pb::ListStageRunsRequest>,
+    ) -> Result<Response<pb::ListStageRunsResponse>, Status> {
+        let request = request.into_inner();
+        let limit = page_size(request.page_size)?;
+        let mut kinds = request
+            .kinds
+            .iter()
+            .map(|kind| {
+                JobKind::try_from(*kind)
+                    .ok()
+                    .filter(|kind| kind.is_stage())
+                    .ok_or_else(|| invalid_filter("kinds"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if kinds.is_empty() {
+            kinds = JobKind::STAGES.to_vec();
+        }
+        kinds.sort_unstable();
+        kinds.dedup();
+        let filter = RunFilter {
+            item: number_filter(request.item, "item")?,
+            kinds,
+            running: request.running,
+            ended_after: time_bound(request.ended_after.as_ref(), "ended_after")?,
+        };
+        let form = page_token::run_filter_form(&filter);
+        let after = match after(&request.page_token, Rpc::StageRuns, &request.project, &form)? {
+            Some(After::Run(cursor)) => Some(cursor),
+            Some(_) => return Err(invalid_token()),
+            None => None,
+        };
+        let project = ProjectId(request.project.clone());
+        let listed = self
+            .jobs
+            .stage_runs(&RunQuery {
+                project: project.clone(),
+                item: filter.item.clone(),
+                kinds: filter.kinds.clone(),
+                running: filter.running,
+                ended_after: filter.ended_after,
+                after,
+                limit,
+            })
+            .await
+            .map_err(jobs_error)?;
+        if !listed.known {
+            return Err(project_not_found(&project));
+        }
+        let next_page_token = match listed.rows.last() {
+            Some(last) if listed.more => page_token::encode(
+                Rpc::StageRuns,
+                &request.project,
+                &form,
+                &After::Run(RunCursor {
+                    started_at: micros(last.started_at),
+                    attempt: last.attempt.0.clone(),
+                }),
+            ),
+            _ => String::new(),
+        };
+        Ok(Response::new(pb::ListStageRunsResponse {
+            stage_runs: listed.rows.iter().map(stage_run_proto).collect(),
+            next_page_token,
+        }))
+    }
+}
+
+#[tonic::async_trait]
+impl<D, Q> pb::observe_service_server::ObserveService for ObserveService<D, Q>
+where
+    D: ItemDag + 'static,
+    Q: JobReads + 'static,
+{
+    async fn list_projects(
+        &self,
+        request: Request<pb::ListProjectsRequest>,
+    ) -> Result<Response<pb::ListProjectsResponse>, Status> {
+        Self::list_projects(self, request).await
+    }
+
+    async fn list_items(
+        &self,
+        request: Request<pb::ListItemsRequest>,
+    ) -> Result<Response<pb::ListItemsResponse>, Status> {
+        Self::list_items(self, request).await
+    }
+
+    async fn get_item(
+        &self,
+        request: Request<pb::GetItemRequest>,
+    ) -> Result<Response<pb::Item>, Status> {
+        Self::get_item(self, request).await
+    }
+
+    async fn list_pulls(
+        &self,
+        request: Request<pb::ListPullsRequest>,
+    ) -> Result<Response<pb::ListPullsResponse>, Status> {
+        Self::list_pulls(self, request).await
+    }
+
+    async fn get_pull(
+        &self,
+        request: Request<pb::GetPullRequest>,
+    ) -> Result<Response<pb::Pull>, Status> {
+        Self::get_pull(self, request).await
+    }
+
+    async fn list_jobs(
+        &self,
+        request: Request<pb::ListJobsRequest>,
+    ) -> Result<Response<pb::ListJobsResponse>, Status> {
+        Self::list_jobs(self, request).await
+    }
+
+    async fn get_job(
+        &self,
+        request: Request<pb::GetJobRequest>,
+    ) -> Result<Response<pb::Job>, Status> {
+        Self::get_job(self, request).await
+    }
+
+    async fn list_stage_runs(
+        &self,
+        request: Request<pb::ListStageRunsRequest>,
+    ) -> Result<Response<pb::ListStageRunsResponse>, Status> {
+        Self::list_stage_runs(self, request).await
     }
 }

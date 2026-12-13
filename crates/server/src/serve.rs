@@ -2,10 +2,12 @@
 //!
 //! It loads the webhook secret, binds both sockets and serves [`routes`], the health routes and the webhook receiver, on the
 //! listen address. It then spawns the host task, which opens the watch log, ingests the
-//! receiver's deliveries into it, prunes it, follows its head and serves the watch service on
-//! the watch address, and only after that starts the plane under its leader lock. So every
-//! instance, standby or leader, receives from its start, and ingests and serves the watch once
-//! the store opens; Postgres coordinates them.
+//! receiver's deliveries into it, prunes it, follows its head and serves the API listener
+//! ([`ApiListener`]): the watch service and, once a read pool of its own opens on the job
+//! queue, the Control API's `ObserveService`, both over gRPC and the Control API over HTTP JSON
+//! too, through `mintswarm_transcode`. Only after that does it start the plane under its leader
+//! lock. So every instance, standby or leader, receives from its start, and ingests and serves
+//! the API once the stores open; Postgres coordinates them.
 //!
 //! The projects of the settings give the [`ProjectRoutes`], built on every instance before
 //! anything binds: a repository two projects name stops `serve`. Ingest classes a delivery's
@@ -51,7 +53,7 @@
 //! A stop shuts the health and webhook server down within [`Limits::stop_deadline`], closes
 //! the receiver's queue, and gives the host task, and the log writer, one more
 //! [`Limits::stop_deadline`], plus [`STOP_MARGIN`], to drain the queue into the store and the
-//! log, report what is left and stop the watch listener.
+//! log, report what is left and stop the API listener.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -61,6 +63,7 @@ use std::future::{Future, IntoFuture};
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -85,6 +88,7 @@ use mintswarm_core::github_status::PgGithubStatus;
 use mintswarm_core::item_dag::PgItemDag;
 use mintswarm_core::job_log::PgJobLog;
 use mintswarm_core::mint::{MintSource, bee_token_client};
+use mintswarm_core::observe::ObserveService;
 use mintswarm_core::pins::github::GitHubPinHost;
 use mintswarm_core::pins::{PgPins, PinHost};
 use mintswarm_core::plane::{self, DatabaseConfigError, Intervals, Leader, Readiness, StartError};
@@ -98,7 +102,7 @@ use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::watch::{
     GitHubTrustSource, Ingest, IngestError, KeeperConfigError, ProjectAdmission, ProjectSenders,
     Retention, Senders, TrustReport, TrustSource, WatchLog, WatchService, follow_head,
-    keeper_config, prune_periodically, serve_grpc, trust_loop,
+    keeper_config, prune_periodically, trust_loop,
 };
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::ProjectId;
@@ -110,15 +114,20 @@ use mintswarm_github::{
     ClientError, Clock, ConfigError, JwtError, KeyStoreEnv, KeyStoreError, RetryPolicy,
     TokenClient, TokenError, Tools, app_jwt, read_key,
 };
+use mintswarm_proto::control::v1::observe_service_server::ObserveServiceServer;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{AssignSettings, RetrySettings};
 use mintswarm_proto::job::v1::JobKind;
+use mintswarm_proto::watch::v1::watch_service_server::WatchServiceServer;
+use mintswarm_transcode::Transcoder;
 use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::Instant;
+use tonic::service::Routes;
 
+use crate::control_api;
 use crate::state_sync::{
     DeliveryRelay, GitHubBuilder, LoadSetup, PrioritySetup, RELAY_CAPACITY, RelayDrain, Tables,
     Tracked, load_projects,
@@ -134,12 +143,12 @@ const HEAD_POLL: Duration = Duration::from_secs(1);
 /// How often the host tries to open the watch log until its tables exist.
 const OPEN_INTERVAL: Duration = Duration::from_secs(1);
 
-/// How long the host gives the watch listener to stop once the queue is drained, past the
+/// How long the host gives the API listener to stop once the queue is drained, past the
 /// drain deadline when the drain ran up to it.
 const LISTENER_STOP: Duration = Duration::from_secs(1);
 
 /// How long [`finish`] waits for the host task past the drain deadline, so the host's reports
-/// and the watch listener's stop, bounded by [`LISTENER_STOP`], always run.
+/// and the API listener's stop, bounded by [`LISTENER_STOP`], always run.
 const STOP_MARGIN: Duration = Duration::from_secs(2);
 
 /// Why `serve` could not run or stopped with an error.
@@ -196,7 +205,7 @@ pub enum ServeError {
     /// The watch log was recreated under this instance; a restart reads the new epoch.
     #[error("the watch log store was recreated; restart serve to use it")]
     StoreRecreated,
-    /// The watch listener or the host task failed.
+    /// The API listener or the host task failed.
     #[error("the watch failed: {reason}")]
     Watch {
         /// Why, in our words.
@@ -206,12 +215,12 @@ pub enum ServeError {
     },
 }
 
-/// What `serve` gives the watch: where it listens, the retention, and the receiver's secret,
-/// bounds and the plane's own logins.
+/// What `serve` gives the watch: where the API listener listens, the retention, and the
+/// receiver's secret, bounds and the plane's own logins.
 #[derive(Debug, Clone)]
 pub struct ServeSettings {
-    /// The watch listener's address.
-    pub watch_listen: SocketAddr,
+    /// The API listener's address.
+    pub api_listen: SocketAddr,
     /// The watch log's retention.
     pub retention: Retention,
     /// Where the webhook secret is read from.
@@ -740,7 +749,7 @@ pub async fn host_when_open<S: WatchLog + 'static>(
     open: impl Future<Output = S>,
     senders: ProjectSenders,
     mut deliveries: Deliveries,
-    watch_listener: TcpListener,
+    api: ApiListener,
     retention: Retention,
     relay: Option<DeliveryRelay>,
     report: impl Fn(&Report) + Send + Sync + 'static,
@@ -759,7 +768,7 @@ pub async fn host_when_open<S: WatchLog + 'static>(
         Arc::new(store),
         senders,
         deliveries,
-        watch_listener,
+        api,
         retention,
         relay,
         report,
@@ -782,23 +791,23 @@ fn marking(
 }
 
 /// Runs the watch over `store`: ingest of `deliveries` until the queue is closed and drained,
-/// pruning to `retention`, the head follower, and the watch service on `watch_listener`.
+/// pruning to `retention`, the head follower, and the API listener `api` ([`serve_api`]).
 ///
 /// With `relay`, each delivery stored or found a duplicate for a project goes to the relay's
 /// hand-off, and each delivery reported lost marks every loaded project for a sweep.
 ///
 /// Each delivery not stored is reported, and once the drain deadline has passed every one left
 /// is reported as undrained. It then stops the follower and the pruning, which ends the open
-/// `Subscribe` streams with UNAVAILABLE, and gives the watch listener [`LISTENER_STOP`] past
-/// the deadline, or past the drain when that ended later, to stop. It fails with
-/// [`ServeError::StoreRecreated`] when the store was recreated, and with [`ServeError::Watch`]
-/// when the watch listener ends; either way it first closes the queue and reports every
-/// delivery left as undrained.
+/// `Subscribe` streams with UNAVAILABLE, and gives the API listener [`LISTENER_STOP`] past
+/// the deadline, or past the drain when that ended later, to stop; whatever it still serves
+/// then is aborted. It fails with [`ServeError::StoreRecreated`] when the store was recreated,
+/// and with [`ServeError::Watch`] when the API listener ends or cannot be served; either way it
+/// first closes the queue and reports every delivery left as undrained.
 pub async fn host<S: WatchLog + 'static>(
     store: Arc<S>,
     senders: ProjectSenders,
     mut deliveries: Deliveries,
-    watch_listener: TcpListener,
+    api: ApiListener,
     retention: Retention,
     relay: Option<DeliveryRelay>,
     report: impl Fn(&Report) + Send + Sync + 'static,
@@ -808,9 +817,9 @@ pub async fn host<S: WatchLog + 'static>(
     let (head, watched) = watch::channel(None);
     let head = Arc::new(head);
     let service = WatchService::new(Arc::clone(&store), retention.clone(), watched);
-    let (grpc_stop, grpc_stopped) = oneshot::channel::<()>();
-    let mut grpc = tokio::spawn(serve_grpc(watch_listener, service, async {
-        let _ = grpc_stopped.await;
+    let (api_stop, api_stopped) = oneshot::channel::<()>();
+    let mut served = tokio::spawn(serve_api(api, service, async {
+        let _ = api_stopped.await;
     }));
     let pruning = tokio::spawn(prune_periodically(Arc::clone(&store), retention, {
         let report = Arc::clone(&report);
@@ -838,7 +847,7 @@ pub async fn host<S: WatchLog + 'static>(
         &ingest,
         &mut deliveries,
         &mut following,
-        &mut grpc,
+        &mut served,
         &*report,
     )
     .await;
@@ -855,25 +864,116 @@ pub async fn host<S: WatchLog + 'static>(
         following.abort();
         let _ = (&mut following).await;
     }
-    let _ = grpc_stop.send(());
-    if !grpc.is_finished() {
+    let _ = api_stop.send(());
+    if !served.is_finished() {
         let deadline = deliveries.deadline().unwrap_or_else(Instant::now);
         let bound = deadline.max(Instant::now()) + LISTENER_STOP;
-        if tokio::time::timeout_at(bound, &mut grpc).await.is_err() {
-            grpc.abort();
+        if tokio::time::timeout_at(bound, &mut served).await.is_err() {
+            served.abort();
         }
     }
     result
 }
 
-/// Ingests `deliveries` until the queue is closed and drained, or the follower or the watch
+/// The Control API's reads over the plane's Postgres stores, as the API listener serves them.
+pub type PgObserve = ObserveService<PgItemDag, PgJobQueue>;
+
+/// The `ObserveService` over `queue`'s pool: the work-item DAG's reads and the queue's, with
+/// job readiness judged under the executor's default retry settings, components from
+/// `admission` and URLs on `git`.
+pub fn observe_service(queue: PgJobQueue, admission: ProjectAdmission, git: GitHost) -> PgObserve {
+    ObserveService::new(
+        PgItemDag::new(queue.pool().clone()),
+        queue,
+        RetrySettings::default(),
+        admission,
+        git,
+    )
+}
+
+/// The API listener: the bound socket that answers `mintswarm.watch.v1` over gRPC and, with an
+/// observe service, the Control API's `ObserveService` over gRPC and over HTTP JSON at its
+/// annotated routes, through `mintswarm_transcode`.
+pub struct ApiListener {
+    listener: TcpListener,
+    observe: Option<Pin<Box<dyn Future<Output = PgObserve> + Send>>>,
+}
+
+impl std::fmt::Debug for ApiListener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiListener")
+            .field("listener", &self.listener)
+            .field("observe", &self.observe.is_some())
+            .finish()
+    }
+}
+
+impl ApiListener {
+    /// `listener` serving the watch alone, once the watch log opens.
+    pub fn watch_only(listener: TcpListener) -> Self {
+        Self {
+            listener,
+            observe: None,
+        }
+    }
+
+    /// `listener` serving the watch and the service `observe` resolves to, once the watch log
+    /// has opened and `observe` has resolved; calls wait in the listener's backlog until then.
+    pub fn with_observe(
+        listener: TcpListener,
+        observe: impl Future<Output = PgObserve> + Send + 'static,
+    ) -> Self {
+        Self {
+            listener,
+            observe: Some(Box::pin(observe)),
+        }
+    }
+}
+
+/// Serves `api` with `watch` until `stop` resolves: it waits for the observe service, if any,
+/// while racing `stop`, then builds the routes once and serves them through the transcoder,
+/// with the Control API's descriptors and identity. Fails with [`ServeError::Watch`] when the
+/// transcoder cannot be built or the listener fails.
+async fn serve_api<S: WatchLog + 'static>(
+    api: ApiListener,
+    watch: WatchService<S>,
+    stop: impl Future<Output = ()> + Send,
+) -> Result<(), ServeError> {
+    let api_failed = |reason, source: Box<dyn Error + Send + Sync>| ServeError::Watch {
+        reason,
+        source: Some(source),
+    };
+    tokio::pin!(stop);
+    let mut routes = Routes::new(WatchServiceServer::new(watch));
+    if let Some(observe) = api.observe {
+        let observe = tokio::select! {
+            observe = observe => observe,
+            () = &mut stop => return Ok(()),
+        };
+        routes = routes.add_service(ObserveServiceServer::new(observe));
+    }
+    let pool = mintswarm_proto::descriptor_pool()
+        .map_err(|error| api_failed("the API listener's descriptors are unusable", error.into()))?
+        .clone();
+    let service = Transcoder::new(pool, control_api::info())
+        .service(routes)
+        .map_err(|error| {
+            api_failed("the API listener's transcoder does not build", error.into())
+        })?;
+    service
+        .serve(api.listener, stop)
+        .await
+        .map_err(|error| api_failed("the API listener failed", error.into()))
+}
+
+/// Ingests `deliveries` until the queue is closed and drained, or the follower or the API
 /// listener ends, or the store was recreated. An ingest still running when the queue closes,
 /// such as one retrying its append, ends at the drain deadline as undrained.
-async fn drain<S: WatchLog, E: Error + Send + Sync + 'static>(
+async fn drain<S: WatchLog>(
     ingest: &Ingest<S>,
     deliveries: &mut Deliveries,
     following: &mut JoinHandle<Result<Infallible, S::Error>>,
-    grpc: &mut JoinHandle<Result<(), E>>,
+    served: &mut JoinHandle<Result<(), ServeError>>,
     report: &(dyn Fn(&Report) + Send + Sync),
 ) -> Result<(), ServeError> {
     let watch_failed = |reason, source| ServeError::Watch { reason, source };
@@ -884,10 +984,10 @@ async fn drain<S: WatchLog, E: Error + Send + Sync + 'static>(
                 Ok(Ok(never)) => match never {},
                 Err(_) => watch_failed("the head follower failed", None),
             },
-            served = grpc => match served {
-                Ok(Ok(())) => watch_failed("the watch listener ended without being stopped", None),
-                Ok(Err(error)) => watch_failed("the watch listener failed", Some(Box::new(error) as _)),
-                Err(_) => watch_failed("the watch listener's task failed", None),
+            ended = served => match ended {
+                Ok(Ok(())) => watch_failed("the API listener ended without being stopped", None),
+                Ok(Err(error)) => error,
+                Err(_) => watch_failed("the API listener's task failed", None),
             },
         }
     };
@@ -1470,13 +1570,14 @@ fn start_state_sync(
 /// two projects name, loads the keeper with [`load_keeper`] when there are projects, refusing to
 /// start with [`ServeError::Keeper`] when it cannot and [`needs_keeper`] holds, builds the client
 /// of GitHub's status page from `config.github_status`,
-/// loads the webhook secret, opens the delivery log when one is set, binds both addresses and,
-/// when [`development_listen`] gives one, the development runner's, printing one line on stderr
-/// for each address bound, serves the development `RunnerService` there, serves [`routes`] on
-/// the listen address, spawns the host task, which waits for the watch log and then runs
-/// [`host`], and only then starts the plane as [`plane::start`] does: while it waits for the
-/// leader lock it is a standby, whose `/readyz` answers `503`, but it receives and serves the
-/// watch all the same.
+/// loads the webhook secret, opens the delivery log when one is set, binds the listen address
+/// and the API listener's and, when [`development_listen`] gives one, the development runner's,
+/// printing one line on stderr for each address bound, serves the development `RunnerService`
+/// there, serves [`routes`] on the listen address, spawns the host task, which waits for the
+/// watch log and then runs [`host`], its API listener serving `ObserveService` too once a read
+/// pool of its own, opened with [`plane::open_job_queue`], finds the queue's schema, and only
+/// then starts the plane as [`plane::start`] does: while it waits for the leader lock it is a
+/// standby, whose `/readyz` answers `503`, but it receives and serves the API all the same.
 ///
 /// Beside the host task it starts the trust loops with [`spawn_trust`], as the keeper App on
 /// `config.github.api` ([`GITHUB_API`](mintswarm_github::GITHUB_API) by default), with the one
@@ -1566,10 +1667,12 @@ async fn serve_plane(
     // Each project's priority scores, knee and guard order its runner takes and assigner passes.
     let priority = config.priority.clone();
     let open_queue = async move { open_queue.await.with_priority(priority) };
+    // The API listener's read pool: the executor's queue reports the wait already.
+    let open_reads = plane::open_job_queue(&database, OPEN_INTERVAL, |_| {})?;
     let listener = webhooks::bind(config.listen)
         .await
         .map_err(ServeError::Listen)?;
-    let watch_listener = webhooks::bind(settings.watch_listen)
+    let api_listener = webhooks::bind(settings.api_listen)
         .await
         .map_err(ServeError::Listen)?;
     let development_listener = match development_listen(&config) {
@@ -1577,9 +1680,9 @@ async fn serve_plane(
         None => None,
     };
     let addr = listener.local_addr().unwrap_or(config.listen);
-    let watch_addr = watch_listener.local_addr().unwrap_or(settings.watch_listen);
+    let api_addr = api_listener.local_addr().unwrap_or(settings.api_listen);
     eprintln!("mintswarm-server serve: listening on http://{addr}");
-    eprintln!("mintswarm-server serve: serving the watch on http://{watch_addr}");
+    eprintln!("mintswarm-server serve: serving the API on http://{api_addr}");
     if let Some(log) = &log {
         eprintln!(
             "mintswarm-server serve: appending deliveries to {}",
@@ -1724,11 +1827,16 @@ async fn serve_plane(
         },
         write_report,
     );
+    let observe = {
+        let admission = admission.clone();
+        let git = config.github.git.clone();
+        async move { observe_service(open_reads.await, admission, git) }
+    };
     let mut host = tokio::spawn(host_when_open(
         open,
         senders,
         deliveries,
-        watch_listener,
+        ApiListener::with_observe(api_listener, observe),
         settings.retention,
         Some(relay),
         write_report,
@@ -2030,8 +2138,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        Log, Lost, Report, STOP_MARGIN, ServeError, ServeSettings, Task, code_repositories, finish,
-        host, host_when_open, mint_source, run_with_log,
+        ApiListener, Log, Lost, Report, STOP_MARGIN, ServeError, ServeSettings, Task,
+        code_repositories, finish, host, host_when_open, mint_source, run_with_log,
     };
     use crate::webhooks::{self, DeliveryLog, Limits, Receiver, Secret, SecretSource};
 
@@ -2129,7 +2237,7 @@ mod tests {
                 std::future::pending::<MemoryWatchLog>(),
                 ProjectSenders::new(Senders::default(), ProjectRoutes::default()),
                 deliveries,
-                listener,
+                ApiListener::watch_only(listener),
                 retention,
                 None,
                 |_| {},
@@ -2302,7 +2410,7 @@ mod tests {
             Arc::new(Retrying::default()),
             ProjectSenders::new(Senders::default(), ProjectRoutes::default()),
             deliveries,
-            listener,
+            ApiListener::watch_only(listener),
             retention,
             None,
             move |report: &Report| {
@@ -2408,7 +2516,7 @@ mod tests {
         )
         .expect("the config loads");
         let settings = ServeSettings {
-            watch_listen: "127.0.0.1:0".parse().expect("an address"),
+            api_listen: "127.0.0.1:0".parse().expect("an address"),
             retention: Retention::new(Duration::from_secs(60), 10).expect("valid"),
             secret: SecretSource::Env {
                 var: "PATH".to_owned(),

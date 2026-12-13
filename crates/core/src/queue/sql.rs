@@ -1,5 +1,7 @@
-//! Every SQL text [`PgJobQueue`](super::PgJobQueue) and [`LockedTx`](super::LockedTx) send, the
-//! transaction control included, and nowhere else.
+//! Every SQL text [`PgJobQueue`](super::PgJobQueue), [`LockedTx`](super::LockedTx) and
+//! [`Snapshot`](super::locked::Snapshot) send, the transaction control included, and nowhere
+//! else. The work-item DAG's lock-free reads run in the same `Snapshot`, so its
+//! [`SNAPSHOT_BEGIN`] and [`ROLLBACK`] are here too.
 //!
 //! Each time a statement stamps or compares `lease_expires_at`, `not_before`, `open_since`,
 //! `assigned_at`, `lease_granted_at`, `refused_at`, `phase2_ready_at` or `last_seen`, it reads
@@ -10,14 +12,18 @@
 //!   stamps are one instant, and a wait for the lock neither shortens a lease nor back-dates a
 //!   stamp, as `now()`, the transaction's start, before the lock wait, would;
 //! - in the lock-free [`RENEW`], [`ANY_EXPIRED`], [`PRUNE_ATTEMPTS`], [`ANY_TO_ASSIGN`], the
-//!   presence writes and [`RUNNER_ROW`], `statement_timestamp()`, the time that statement began.
+//!   presence writes, [`RUNNER_ROW`] and the Control API's [`JOBS_PROJECT`] and [`JOB_ONE`],
+//!   `statement_timestamp()`, the time that statement began.
 //!
 //! A window is written `<clock> + make_interval(secs => -$n::double precision) < column`, with
 //! the bound in seconds. A runner-supplied time is read only after `rfc3339!` holds, inside a
 //! `CASE`.
 //!
 //! A bound parameter only ever reaches a stamped column as a duration added to one of the two,
-//! as `… + make_interval(secs => $n)`. The tests at the end of this file check that rule over
+//! as `… + make_interval(secs => $n)`. The one bound time a statement compares is
+//! [`STAGE_RUNS`]'s keyset, with the union's `started_at` alias and never with a stamped column:
+//! it is a Postgres reading the plane served on the previous page and sets only where the page
+//! starts. The tests at the end of this file check that rule over
 //! `ALL`, check which statements read which clock, check that only [`PLANE_TIME`], a statement
 //! on its own, reads `now()`, and check that `postgres.rs`, `locked.rs` and the work-item DAG's
 //! `item_dag/postgres.rs` hold no SQL text of their own.
@@ -56,6 +62,18 @@ macro_rules! at_clock {
     };
     (statement) => {
         "statement_timestamp()"
+    };
+}
+
+/// The time the parameter `$p` holds as whole microseconds since the Unix epoch, as a
+/// `timestamptz`: a bound time for a keyset or a filter, never a stamp.
+macro_rules! micros {
+    ($p:literal) => {
+        concat!(
+            "(timestamptz 'epoch' + ",
+            $p,
+            "::bigint * interval '1 microsecond')"
+        )
     };
 }
 
@@ -228,6 +246,10 @@ macro_rules! assignment_stale {
 /// Opens a locking transaction.
 pub(super) const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 
+/// Opens a lock-free read, a [`Snapshot`](super::locked::Snapshot): one read-only snapshot, so
+/// the read's statements see one committed state. [`ROLLBACK`] ends it.
+pub(super) const SNAPSHOT_BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
+
 /// The transaction's local lock wait and idle limit, in milliseconds, as `$1` and `$2`: the
 /// same as `SET LOCAL`, with the values bound.
 pub(super) const SETTINGS: &str = "SELECT set_config('lock_timeout', $1, true), \
@@ -251,7 +273,7 @@ pub(super) const NOTIFY: &str = "NOTIFY msw_jobs";
 /// Ends a transaction.
 pub(super) const COMMIT: &str = "COMMIT";
 
-/// Abandons a transaction.
+/// Abandons a transaction, or ends a snapshot.
 pub(super) const ROLLBACK: &str = "ROLLBACK";
 
 /// The plane's clock. It runs as a statement on its own, so `now()` here is that statement's
@@ -913,10 +935,116 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
          WHERE schema = ''mintswarm'' AND version = ''20261205134030'') AS ready', \
          false, true, '')))[1]::text::boolean END";
 
+/// The listed columns of a job `j` with its work item `w`, after `job_columns!()`: the coalesced
+/// project and issue, the work item's pause flag, the blockers' ids in ascending order, and for
+/// a `reconcile_pull` job the phase of the pull row its payload's repository and its number
+/// name, NULL for every other kind or while there is no such row.
+macro_rules! listed_job_columns {
+    () => {
+        concat!(
+            "SELECT ",
+            job_columns!(),
+            ", coalesce(j.project_id, w.project_id), coalesce(j.issue, w.issue), \
+             coalesce(w.paused, false), \
+             ARRAY(SELECT b.blocker_id FROM mintswarm.job_blocks b \
+             WHERE b.blocked_id = j.id ORDER BY b.blocker_id), \
+             (SELECT pr.phase FROM mintswarm.item_dag_pulls pr \
+             WHERE j.kind = 'JOB_KIND_RECONCILE_PULL' AND pr.project_id = j.project_id \
+             AND pr.repository = lower(j.payload ->> 'repository') AND pr.number = j.issue)"
+        )
+    };
+}
+
+/// The decision tracker's locator of the project `p`, in ASCII lower case; empty when there is
+/// none.
+macro_rules! tracker_repository {
+    () => {
+        "coalesce((SELECT lower(t.locator) FROM mintswarm.project_trackers t \
+         WHERE t.project_id = p.project_id AND t.tracker_key = p.decision_tracker), '')"
+    };
+}
+
+/// The project `$1` of a lock-free job or stage-run read, the read's first statement: always
+/// one row, the statement's own clock, whether the project exists, and its tracker repository.
+pub(super) const JOBS_PROJECT: &str = concat!(
+    "SELECT statement_timestamp(), EXISTS (SELECT 1 FROM mintswarm.projects p \
+     WHERE p.project_id = $1), \
+     coalesce((SELECT ",
+    tracker_repository!(),
+    " FROM mintswarm.projects p WHERE p.project_id = $1), '')"
+);
+
+/// Every live job of project `$1`, through its work item or its own scope, with the listed
+/// columns.
+pub(super) const JOBS_OF_PROJECT: &str = concat!(
+    listed_job_columns!(),
+    " FROM mintswarm.jobs j \
+     LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
+     WHERE j.project_id = $1 OR w.project_id = $1"
+);
+
+/// The job `$1`, of any project or plane-wide, with the listed columns, its project's tracker
+/// repository and the statement's own clock.
+pub(super) const JOB_ONE: &str = concat!(
+    listed_job_columns!(),
+    ", coalesce((SELECT ",
+    tracker_repository!(),
+    " FROM mintswarm.projects p WHERE p.project_id = coalesce(j.project_id, w.project_id)), ''), \
+     statement_timestamp() \
+     FROM mintswarm.jobs j \
+     LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
+     WHERE j.id = $1"
+);
+
+/// A page of project `$1`'s stage runs: the leased jobs of the stage kinds `$2` and their
+/// attempt-log rows with an attempt outcome, `$3` the issue number or NULL, `$4` true for
+/// running ones only, false for ended ones only, or NULL, `$5` the end bound in microseconds
+/// or NULL, which leaves the running ones out, `$6` and `$7` the previous page's last start, in
+/// microseconds, and attempt, or NULL, and `$8` the limit. Every filter is inside both branches.
+/// A leased job's attempt starts at its `lease_granted_at` and a logged one at its `started_at`,
+/// the same instant once the attempt ends, so both are the union's `started_at` and an attempt
+/// that ends between pages keeps its place.
+///
+/// The keyset compares a bound time with the union's `started_at` alias, never with
+/// `lease_granted_at`. The bound time is a Postgres reading the plane served as the previous
+/// page's last start, and it sets only where the page starts: it never stamps a column and
+/// never decides a lease, a retry or readiness.
+pub(super) const STAGE_RUNS: &str = concat!(
+    "SELECT r.attempt, r.job_id, r.project_id, r.issue, r.kind, r.holder, r.started_at, \
+     r.ended_at, r.outcome FROM (\
+     SELECT j.lease_attempt AS attempt, j.id AS job_id, w.project_id AS project_id, \
+     w.issue AS issue, j.kind AS kind, j.lease_holder AS holder, \
+     j.lease_granted_at AS started_at, CAST(NULL AS timestamptz) AS ended_at, CAST(NULL AS text) AS outcome \
+     FROM mintswarm.jobs j JOIN mintswarm.work_items w ON w.id = j.work_item_id \
+     WHERE j.status = 'JOB_STATUS_LEASED' AND w.project_id = $1::text \
+     AND j.kind = ANY($2::text[]) \
+     AND ($3::bigint IS NULL OR w.issue = $3::bigint) \
+     AND ($4::boolean IS NULL OR $4::boolean) \
+     AND $5::bigint IS NULL \
+     UNION ALL \
+     SELECT a.attempt, a.job_id, a.project_id, a.issue, a.kind, a.executor, a.started_at, \
+     a.ended_at, a.outcome \
+     FROM mintswarm.job_attempts a \
+     WHERE a.project_id = $1::text AND a.kind = ANY($2::text[]) \
+     AND ($3::bigint IS NULL OR a.issue = $3::bigint) \
+     AND ($4::boolean IS NULL OR NOT $4::boolean) \
+     AND a.outcome LIKE 'ATTEMPT\\_OUTCOME\\_KIND\\_%' \
+     AND ($5::bigint IS NULL OR a.ended_at > ",
+    micros!("$5"),
+    ")) r \
+     WHERE ($6::bigint IS NULL OR r.started_at < ",
+    micros!("$6"),
+    " OR (r.started_at = ",
+    micros!("$6"),
+    " AND r.attempt COLLATE \"C\" < $7::text COLLATE \"C\")) \
+     ORDER BY r.started_at DESC, r.attempt COLLATE \"C\" DESC LIMIT $8"
+);
+
 /// Every SQL text above, for the checks below.
 #[cfg(test)]
 pub(super) const ALL: &[&str] = &[
     BEGIN,
+    SNAPSHOT_BEGIN,
     SETTINGS,
     LOCK,
     CLOCK,
@@ -972,6 +1100,10 @@ pub(super) const ALL: &[&str] = &[
     ASSIGN_JOB,
     LOG_REASSIGNED,
     SCHEMA_READY,
+    JOBS_PROJECT,
+    JOBS_OF_PROJECT,
+    JOB_ONE,
+    STAGE_RUNS,
 ];
 
 #[cfg(test)]
@@ -981,9 +1113,9 @@ mod tests {
     use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 
     use super::{
-        ALL, ANY_EXPIRED, ANY_TO_ASSIGN, CLOCK, EXPIRE, LOG_REASSIGNED, PLANE_TIME,
-        PRESENCE_HEARTBEAT, PRESENCE_HELLO, PRUNE_ATTEMPTS, RENEW, RUNNER_ROW, RUNNER_STATS,
-        SCHEMA_READY,
+        ALL, ANY_EXPIRED, ANY_TO_ASSIGN, CLOCK, EXPIRE, JOB_ONE, JOBS_PROJECT, LOG_REASSIGNED,
+        PLANE_TIME, PRESENCE_HEARTBEAT, PRESENCE_HELLO, PRUNE_ATTEMPTS, RENEW, RUNNER_ROW,
+        RUNNER_STATS, SCHEMA_READY, STAGE_RUNS,
     };
 
     /// The columns only the plane's clock may stamp or be compared with.
@@ -1280,6 +1412,8 @@ mod tests {
                 PRESENCE_HEARTBEAT,
                 RUNNER_ROW,
                 ANY_TO_ASSIGN,
+                JOBS_PROJECT,
+                JOB_ONE,
             ]
             .contains(&sql);
             assert_eq!(sql.contains(STATEMENT), lock_free || sql == CLOCK, "{sql}");
@@ -1288,6 +1422,27 @@ mod tests {
             }
         }
         assert!(CLOCK.contains("'mintswarm.clock'") && KEPT.contains("'mintswarm.clock'"));
+    }
+
+    /// The stage-run keyset compares a bound time only with the union's `started_at` alias,
+    /// outside both branches, and the log branch serves only attempt outcomes.
+    #[test]
+    fn the_stage_run_keyset_compares_only_the_union_start() {
+        let (branches, keyset) = STAGE_RUNS
+            .rsplit_once(") r ")
+            .expect("STAGE_RUNS selects from the union r");
+        assert!(keyset.contains("r.started_at < (timestamptz 'epoch' + $6::bigint"));
+        assert!(!keyset.contains("lease_granted_at"), "{keyset}");
+        assert!(
+            !branches.contains("$6") && !branches.contains("$7"),
+            "{branches}"
+        );
+        assert!(
+            branches.contains("j.lease_granted_at AS started_at"),
+            "{branches}"
+        );
+        assert!(branches.contains("a.outcome LIKE 'ATTEMPT\\_OUTCOME\\_KIND\\_%'"));
+        assert!(branches.contains("'JOB_STATUS_LEASED'"), "{branches}");
     }
 
     #[test]
