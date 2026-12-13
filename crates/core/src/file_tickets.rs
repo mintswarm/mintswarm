@@ -62,7 +62,7 @@ use mintswarm_rules::output::canonical;
 use mintswarm_rules::pr_labels;
 use mintswarm_rules::render::decision::{self, Bound, Marker, Ruling};
 
-use crate::state_sync::sweep::Listing;
+use crate::tracker::Listing;
 
 pub use mintswarm_github::LISTING_WAITS;
 

@@ -7,7 +7,9 @@
 //! fields, whose ETag cache revalidates each read with `If-None-Match`. Both are kept until the
 //! settings' commit changes, so the rate-limit pause and the cache hold across runs. Each read
 //! asks the App for a read-only installation token for the repository, and the issue is read
-//! without its comments. The pull reads use the same clients, one per code repository.
+//! without its comments. The pull reads use the same clients, one per code repository, and so
+//! does the sweep's [`PullListing`], which lists a code repository's open or closed pull
+//! requests.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -17,10 +19,13 @@ use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     Dependency, Direction, Issue, Login, ParentIssue, PullDetail, RequestedReviewers, Review,
 };
-use mintswarm_github::{FieldClient, GitHubReads, ReadError, Token, TokenError};
+use mintswarm_github::{
+    FieldClient, GitHubReads, PullState, PullSummary, ReadError, Token, TokenError,
+};
 
 use super::ReconcileReads;
 use super::pull::PullReads;
+use crate::item_dag::sweep::PullListing;
 use crate::tracker::github::{GitHubTrackerError, InstallationTokens};
 use crate::watch::AdmissionSettings;
 
@@ -217,5 +222,20 @@ impl<T: InstallationTokens> PullReads for GitHubReconcileReads<T> {
     ) -> Result<RequestedReviewers, GitHubTrackerError> {
         let (client, token) = self.client(repository, settings).await?;
         Ok(client.read_requested_reviewers(&token, pr).await?)
+    }
+}
+
+impl<T: InstallationTokens> PullListing for GitHubReconcileReads<T> {
+    type Error = GitHubTrackerError;
+
+    async fn list_pulls(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        state: PullState,
+        max_pages: u32,
+    ) -> Result<Vec<PullSummary>, GitHubTrackerError> {
+        let (client, token) = self.client(repository, settings).await?;
+        Ok(client.list_pulls(&token, state, max_pages).await?)
     }
 }

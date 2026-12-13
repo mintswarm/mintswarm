@@ -1,12 +1,13 @@
-//! The reconcile sweep's listings with and without a checkpoint, under each trust, and its keys
-//! and payloads. The sweep and its commit as jobs are in `state_sync_jobs_pg.rs`.
+//! The sweep's listings with and without a checkpoint, under each trust, and its keys
+//! and payloads. The sweep and its commit as jobs are in `item_dag_sweep_pg.rs` and
+//! `state_sync_jobs_pg.rs`.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
 use std::time::Duration;
 
 use mintswarm_config::{Trust, TrustMatch};
-use mintswarm_core::state_sync::sweep::{
+use mintswarm_core::item_dag::sweep::{
     SWEEP_INTERVAL, commit_payload, commit_since, last_commit, queries, sweep_key,
 };
 use mintswarm_domain::ids::{JobId, ProjectId};

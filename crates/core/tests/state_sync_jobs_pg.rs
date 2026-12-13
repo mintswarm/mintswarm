@@ -27,6 +27,8 @@ use mintswarm_core::executor::reconcile::pull::reconcile_pull_job;
 use mintswarm_core::executor::{
     Done, ExecutorReport, HandlerFuture, Handlers, PlaneExecutor, PlaneJobHandler, Timings,
 };
+use mintswarm_core::item_dag::PgItemDag;
+use mintswarm_core::item_dag::sweep::{SweepCommitHandler, SweepHandler, SweepProject, plan_sweep};
 use mintswarm_core::item_dag::trigger::reconcile_job;
 use mintswarm_core::migrations;
 use mintswarm_core::queue::PgJobQueue;
@@ -37,21 +39,20 @@ use mintswarm_core::state_sync::queue::{
 };
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::state_sync::store::{CheckpointStore, PgCheckpoints};
-use mintswarm_core::state_sync::sweep::{
-    Listing, SweepCommitHandler, SweepHandler, SweepProject, plan_sweep,
-};
 use mintswarm_core::testing::pg::{self, TestDatabase};
-use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError};
-use mintswarm_core::watch::{Normalised, WEBHOOK_KIND, untrusted};
-use mintswarm_domain::field::{FieldError, FieldRead, FieldRef, FieldSource};
+use mintswarm_core::testing::tracker::{FakePulls, FakeTracker, FakeTrackerError};
+use mintswarm_core::tracker::Listing;
+use mintswarm_core::watch::{Normalised, ProjectAdmission, WEBHOOK_KIND, untrusted};
+use mintswarm_domain::field::{FieldChange, FieldError, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::item_dag::pull::{PullKey, reconcile_pull_key};
 use mintswarm_domain::item_dag::{ItemKey, reconcile_key};
 use mintswarm_domain::queue::Retries;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, Collaborators, Comment, CommentEdits,
-    Comments, Cursor, Dependency, Direction, Fields, Issue, IssueRead, IssueType, Issues, Link,
-    Links, Login, ParentIssue, PullDetail, Reactions, RepoRole, Statuses, SubItem, TrackerBase,
+    Comments, Cursor, Dependency, Direction, FieldHistory, Fields, Issue, IssueRead, IssueType,
+    Issues, Link, Links, Login, ParentIssue, PullDetail, Reactions, RepoRole, Statuses, SubItem,
+    TrackerBase,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{IssueList, IssueQuery, PullSummary};
@@ -369,6 +370,16 @@ impl CommentEdits for Hooked {
     }
 }
 
+impl FieldHistory for Hooked {
+    async fn read_field_history(
+        &self,
+        issue: IssueNumber,
+        field: &FieldRef,
+    ) -> Result<Vec<FieldChange>, Self::Error> {
+        self.inner.read_field_history(issue, field).await
+    }
+}
+
 impl ArtifactReads for Hooked {
     async fn read_artifact(
         &self,
@@ -670,6 +681,9 @@ impl World {
         .with_settle(settle);
         let sweep = SweepHandler::new(
             queue.clone(),
+            PgItemDag::new(queue.pool().clone()),
+            Arc::new(FakePulls::new()),
+            ProjectAdmission::default(),
             served.iter().map(|served| {
                 (
                     served.project.clone(),
@@ -678,6 +692,8 @@ impl World {
                         listing: Arc::clone(&served.tracker),
                         store: Arc::clone(&served.store),
                         trust: trust(),
+                        code_repositories: Vec::new(),
+                        evaluates: true,
                     },
                 )
             }),
@@ -1169,6 +1185,9 @@ impl World {
         let queue = PgJobQueue::new(pool_on(&self.db));
         let sweep = SweepHandler::new(
             queue.clone(),
+            PgItemDag::new(queue.pool().clone()),
+            Arc::new(FakePulls::new()),
+            ProjectAdmission::default(),
             [(
                 served.project.clone(),
                 SweepProject {
@@ -1176,6 +1195,8 @@ impl World {
                     listing: Arc::clone(&served.tracker),
                     store: Arc::clone(&served.store),
                     trust: trust(),
+                    code_repositories: Vec::new(),
+                    evaluates: true,
                 },
             )],
         );

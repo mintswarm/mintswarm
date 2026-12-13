@@ -1,0 +1,73 @@
+{
+  "data": {
+    "repository": {
+      "issue": {
+        "timelineItems": {
+          "totalCount": 6,
+          "pageInfo": {
+            "hasNextPage": false,
+            "endCursor": "Y3Vyc29yOnYyOpPPAAABomvfWGgBqzM5MTQ2OTY2ODI4"
+          },
+          "nodes": [
+            {
+              "__typename": "IssueFieldAddedEvent",
+              "createdAt": "2026-12-12T19:17:54Z",
+              "issueField": {
+                "__typename": "IssueFieldSingleSelect",
+                "name": "msw-state"
+              },
+              "value": "analysing"
+            },
+            {
+              "__typename": "IssueFieldAddedEvent",
+              "createdAt": "2026-12-12T19:21:26Z",
+              "issueField": {
+                "__typename": "IssueFieldText"
+              },
+              "value": "Watch check facts"
+            },
+            {
+              "__typename": "IssueFieldChangedEvent",
+              "createdAt": "2026-12-12T19:21:33Z",
+              "issueField": {
+                "__typename": "IssueFieldSingleSelect",
+                "name": "msw-state"
+              },
+              "previousValue": "analysing",
+              "newValue": "planning"
+            },
+            {
+              "__typename": "IssueFieldAddedEvent",
+              "createdAt": "2026-12-12T19:33:46Z",
+              "issueField": {
+                "__typename": "IssueFieldSingleSelect",
+                "name": "msw-plan"
+              },
+              "value": "likely-safe"
+            },
+            {
+              "__typename": "IssueFieldChangedEvent",
+              "createdAt": "2026-12-12T19:34:00Z",
+              "issueField": {
+                "__typename": "IssueFieldSingleSelect",
+                "name": "msw-state"
+              },
+              "previousValue": "planning",
+              "newValue": "awaiting approval"
+            },
+            {
+              "__typename": "IssueFieldChangedEvent",
+              "createdAt": "2026-12-12T20:08:49Z",
+              "issueField": {
+                "__typename": "IssueFieldSingleSelect",
+                "name": "msw-state"
+              },
+              "previousValue": "awaiting approval",
+              "newValue": "in review"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

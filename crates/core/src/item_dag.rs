@@ -9,11 +9,14 @@
 //!   statement that reads or writes (D7); in memory, a writer mutex held for the whole
 //!   transaction. Reads on the handle see its own writes.
 //! - **Lock-free reads.** [`ItemDag::item`] and [`ItemDag::open_blockers`] serve callers
-//!   outside a transaction, and [`ItemDag::projects`], [`ItemDag::list`], [`ItemDag::pulls`]
-//!   and [`ItemDag::pull`] serve the Control API's reads. They take no lock and read the last
-//!   committed state, each call in one snapshot: in Postgres one `REPEATABLE READ READ ONLY`
-//!   transaction, in memory one read of the committed state. Such a read can be stale once it
-//!   returns: a caller that writes on its strength reads again under the lock.
+//!   outside a transaction, as do the sweep's two project-wide reads: [`ItemDag::active_set`],
+//!   the rows a sweep reconciles whatever the tracker lists, and [`ItemDag::pull_stamps`], the
+//!   times and link of every pull row; [`ItemDag::projects`], [`ItemDag::list`],
+//!   [`ItemDag::pulls`] and [`ItemDag::pull`] serve the Control API's reads. They take no lock
+//!   and read the last committed state, each call in one snapshot: in Postgres one
+//!   `REPEATABLE READ READ ONLY` transaction, in memory one read of the committed state. Such a
+//!   read can be stale once it returns: a caller that writes on its strength reads again under
+//!   the lock.
 //! - **Pages.** Items are ordered newest `tracker_updated_at` first, rows without one last, and
 //!   then by issue number, highest first; pulls newest `updated_at` first, rows without one
 //!   last, and then by repository in byte order and number; projects by id in byte order. A
@@ -38,11 +41,14 @@
 //! anything is written, and leave the transaction usable. A database error poisons it: its
 //! commit rolls back and gives [`TrackedItemsError::Aborted`].
 //!
-//! [`trigger`] reduces a delivery to the numbers whose `reconcile` jobs it plans.
+//! [`trigger`] reduces a delivery to the numbers whose `reconcile` jobs it plans, and [`sweep`]
+//! plans them for what the tracker lists and the DAG holds, as its first fill and its backstop
+//! for missed deliveries.
 
 mod memory;
 pub(crate) mod postgres;
 pub(crate) mod sql;
+pub mod sweep;
 pub mod trigger;
 
 use std::cmp::Ordering;
@@ -190,6 +196,28 @@ pub struct StoredPull {
     pub ready_at: Option<SystemTime>,
     /// When a write last stamped the row, one that changed nothing or only its link included.
     pub reconciled_at: SystemTime,
+}
+
+/// A row of a project's active set, as [`ItemDag::active_set`] gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveItem {
+    /// The row's key.
+    pub key: ItemKey,
+    /// Whether the row is full; a stub that blocks an admitted open row is not.
+    pub full: bool,
+}
+
+/// A pull row's times and link, as [`ItemDag::pull_stamps`] gives them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullStamp {
+    /// The row's key.
+    pub key: PullKey,
+    /// When the tracker last updated the pull request, as the row holds it.
+    pub updated_at: Option<SystemTime>,
+    /// When the pull request was closed, as the row holds it; `None` while it is open.
+    pub closed_at: Option<SystemTime>,
+    /// Whether the row is linked to a full node row.
+    pub linked: bool,
 }
 
 /// A project as the Control API reads it, from `projects`, `project_trackers` and
@@ -696,6 +724,21 @@ pub trait ItemDag: Send + Sync {
         &self,
         key: &ItemKey,
     ) -> impl Future<Output = Result<Option<u64>, TrackedItemsError>> + Send;
+
+    /// The active set of `project` over the last committed state, without the lock: every row
+    /// with `admitted` or `admissible` set, and every stub that a row admitted and in state
+    /// `open` names as its `blocked_by` target, each once, sorted by key.
+    fn active_set(
+        &self,
+        project: &ProjectId,
+    ) -> impl Future<Output = Result<Vec<ActiveItem>, TrackedItemsError>> + Send;
+
+    /// Every pull row of `project` with its times and link, over the last committed state,
+    /// without the lock, sorted by key.
+    fn pull_stamps(
+        &self,
+        project: &ProjectId,
+    ) -> impl Future<Output = Result<Vec<PullStamp>, TrackedItemsError>> + Send;
 
     /// A page of projects, in one snapshot.
     fn projects(

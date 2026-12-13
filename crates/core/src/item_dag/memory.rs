@@ -17,14 +17,15 @@ use std::time::SystemTime;
 
 use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::item_dag::pull::{PullKey, PullRowWrite};
-use mintswarm_domain::item_dag::{Depth, Edge, ItemKey, ItemRow, ItemState, RowWrite};
+use mintswarm_domain::item_dag::{Depth, Edge, EdgeKind, ItemKey, ItemRow, ItemState, RowWrite};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::{
-    ItemDag, ItemQuery, ItemSelect, ItemWrite, Listed, ListedItem, ListedPull, LockedItems, Mark,
-    NodeRef, ProjectQuery, ProjectView, PullQuery, PullWrite, StoredItem, StoredPull, TrackedItems,
-    TrackedItemsError, Written, check, check_against, check_pull, item_after, item_order,
-    open_blockers_of, pull_after, pull_order, stub_row, with_edges, written_pull, written_row,
+    ActiveItem, ItemDag, ItemQuery, ItemSelect, ItemWrite, Listed, ListedItem, ListedPull,
+    LockedItems, Mark, NodeRef, ProjectQuery, ProjectView, PullQuery, PullStamp, PullWrite,
+    StoredItem, StoredPull, TrackedItems, TrackedItemsError, Written, check, check_against,
+    check_pull, item_after, item_order, open_blockers_of, pull_after, pull_order, stub_row,
+    with_edges, written_pull, written_row,
 };
 use crate::store::RowVersion;
 
@@ -291,6 +292,59 @@ impl State {
                 Ok(pull.version)
             }
         }
+    }
+
+    /// The active set of `project`, sorted by key: its admitted or admissible rows, and the
+    /// stubs an admitted open row names as its `blocked_by` targets.
+    fn active_set(&self, project: &ProjectId) -> Vec<ActiveItem> {
+        let mut keys: BTreeSet<&ItemKey> = self
+            .rows
+            .iter()
+            .filter(|(key, node)| {
+                key.project() == project && (node.row.admitted || node.row.admissible)
+            })
+            .map(|(key, _)| key)
+            .collect();
+        for (source, edges) in &self.edges {
+            let admitted_open = self
+                .rows
+                .get(source)
+                .is_some_and(|node| node.row.admitted && node.row.state == ItemState::Open);
+            if source.project() != project || !admitted_open {
+                continue;
+            }
+            keys.extend(edges.iter().filter_map(|edge| {
+                let blocking_stub = edge.kind == EdgeKind::BlockedBy
+                    && self
+                        .rows
+                        .get(&edge.to)
+                        .is_some_and(|node| node.row.depth == Depth::Stub);
+                blocking_stub.then_some(&edge.to)
+            }));
+        }
+        keys.into_iter()
+            .filter_map(|key| {
+                let node = self.rows.get(key)?;
+                Some(ActiveItem {
+                    key: key.clone(),
+                    full: node.row.depth == Depth::Full,
+                })
+            })
+            .collect()
+    }
+
+    /// Every pull row of `project` with its times and link, sorted by key.
+    fn pull_stamps(&self, project: &ProjectId) -> Vec<PullStamp> {
+        self.pulls
+            .iter()
+            .filter(|(key, _)| key.project() == project)
+            .map(|(key, pull)| PullStamp {
+                key: key.clone(),
+                updated_at: pull.row.facts.updated_at,
+                closed_at: pull.row.facts.closed_at,
+                linked: pull.row.item.is_some(),
+            })
+            .collect()
     }
 
     /// Whether any edge points at `key`.
@@ -574,6 +628,14 @@ impl ItemDag for MemoryItemDag {
         Ok(self
             .read(|state| state.item(key))
             .map(|stored| open_blockers_of(&stored.item)))
+    }
+
+    async fn active_set(&self, project: &ProjectId) -> Result<Vec<ActiveItem>, TrackedItemsError> {
+        Ok(self.read(|state| state.active_set(project)))
+    }
+
+    async fn pull_stamps(&self, project: &ProjectId) -> Result<Vec<PullStamp>, TrackedItemsError> {
+        Ok(self.read(|state| state.pull_stamps(project)))
     }
 
     async fn projects(

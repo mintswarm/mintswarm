@@ -1182,7 +1182,8 @@ pub struct PinSetup<H> {
 
 /// What the plane executor's state-sync handlers and loader need beside the job queue: the
 /// tables they share with the relay, the relay and its drain, the loaded-project channel, each
-/// project's settings and tracked repository, and the keeper.
+/// project's settings and tracked repository, the keeper, and the tracker reads the sweep lists
+/// pull requests with.
 #[derive(Debug)]
 pub struct StateSyncSetup {
     /// The tables the handlers read and the loader fills.
@@ -1206,6 +1207,9 @@ pub struct StateSyncSetup {
     pub self_logins: Vec<Login>,
     /// The API the keeper's trackers call.
     pub api_base: String,
+    /// The reads the sweep lists the code repositories' pull requests with, the same as
+    /// [`ReconcileSetup::reads`]; `None` without the keeper App.
+    pub reads: Option<Arc<GitHubReconcileReads<TokenClient>>>,
 }
 
 /// What the plane executor's handlers need beside the job queue and its settings: the status
@@ -1403,9 +1407,10 @@ fn start_priority<H: PinHost + 'static>(
     }
 }
 
-/// Registers state-sync's handlers in `handlers`, and starts the relay's drain and, with the
-/// keeper, the loader, on `queue`, which fills `priority` when given; dropping the returned set
-/// stops them.
+/// Registers state-sync's handlers in `handlers`, the sweep's over the work-item DAG in the
+/// queue's database and the tracker reads, and starts the relay's drain and, with the keeper and
+/// the reads, the loader, on `queue`, which fills `priority` when given; dropping the returned
+/// set stops them.
 fn start_state_sync(
     setup: StateSyncSetup,
     priority: Option<PrioritySetup<KeeperTracker>>,
@@ -1424,8 +1429,14 @@ fn start_state_sync(
                 .await
         }
     });
-    if let Some(keeper) = setup.keeper {
-        setup.tables.register(handlers, queue);
+    if let (Some(keeper), Some(reads)) = (setup.keeper, setup.reads) {
+        setup.tables.register(
+            handlers,
+            queue,
+            PgItemDag::new(queue.pool().clone()),
+            reads,
+            setup.admission.clone(),
+        );
         let builder = GitHubBuilder::new(
             &setup.api_base,
             keeper.tokens,
@@ -1612,7 +1623,11 @@ async fn serve_plane(
     // Made before the trust loops, so an id sent before the job queue opens waits here.
     let (loaded, loaded_ids) = mpsc::unbounded_channel();
     let tables = Tables::default();
-    let (relay, drain) = DeliveryRelay::new(tables.hand_offs.clone(), RELAY_CAPACITY);
+    let (relay, drain) = DeliveryRelay::new(
+        tables.hand_offs.clone(),
+        tables.swept.clone(),
+        RELAY_CAPACITY,
+    );
     let _trust = match &keeper {
         Some(keeper) => spawn_trust(
             &config.github.api,
@@ -1673,6 +1688,7 @@ async fn serve_plane(
         keeper: keeper.clone(),
         self_logins,
         api_base: config.github.api.clone(),
+        reads: reads.clone(),
     };
     let pins = PinSetup {
         host: keeper.map(|keeper| {
@@ -2610,7 +2626,8 @@ mod tests {
                 .expect("the pool settings are valid")
                 .await;
         let tables = super::Tables::default();
-        let (relay, drain) = super::DeliveryRelay::new(tables.hand_offs.clone(), 4);
+        let (relay, drain) =
+            super::DeliveryRelay::new(tables.hand_offs.clone(), tables.swept.clone(), 4);
         let setup = super::StateSyncSetup {
             tables,
             relay,
@@ -2622,6 +2639,7 @@ mod tests {
             keeper: None,
             self_logins: Vec::new(),
             api_base: "https://api.invalid".to_owned(),
+            reads: None,
         };
         let mut handlers = super::Handlers::new();
         let report = Arc::new(|_: &Report| {});

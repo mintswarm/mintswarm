@@ -1,0 +1,141 @@
+[
+  {
+    "id": 8001,
+    "node_id": "LE_1",
+    "event": "labeled",
+    "actor": {
+      "login": "mintswarm-dev-keeper[bot]",
+      "id": 3001,
+      "type": "Bot"
+    },
+    "created_at": "2026-12-12T19:17:54Z",
+    "label": {
+      "name": "msw-state:analysing",
+      "color": "ededed"
+    },
+    "performed_via_github_app": {
+      "slug": "mintswarm-dev-keeper"
+    }
+  },
+  {
+    "id": 8002,
+    "node_id": "LE_2",
+    "event": "labeled",
+    "actor": {
+      "login": "zmij",
+      "id": 2001,
+      "type": "User"
+    },
+    "created_at": "2026-12-12T19:18:00Z",
+    "label": {
+      "name": "mintswarm",
+      "color": "0e8a16"
+    },
+    "performed_via_github_app": null
+  },
+  {
+    "url": "https://api.github.com/repos/acme/widgets/issues/comments/7001",
+    "html_url": "https://github.com/acme/widgets/issues/7#issuecomment-7001",
+    "id": 7001,
+    "node_id": "IC_1",
+    "user": {
+      "login": "zmij",
+      "id": 2001,
+      "type": "User"
+    },
+    "created_at": "2026-12-12T19:20:00Z",
+    "updated_at": "2026-12-12T19:20:00Z",
+    "body": "Looks right.",
+    "author_association": "MEMBER",
+    "event": "commented",
+    "actor": {
+      "login": "zmij",
+      "id": 2001,
+      "type": "User"
+    }
+  },
+  {
+    "id": 8003,
+    "node_id": "LE_3",
+    "event": "unlabeled",
+    "actor": {
+      "login": "mintswarm-dev-keeper[bot]",
+      "id": 3001,
+      "type": "Bot"
+    },
+    "created_at": "2026-12-12T19:21:33Z",
+    "label": {
+      "name": "msw-state:analysing",
+      "color": "ededed"
+    },
+    "performed_via_github_app": {
+      "slug": "mintswarm-dev-keeper"
+    }
+  },
+  {
+    "id": 8004,
+    "node_id": "LE_4",
+    "event": "labeled",
+    "actor": {
+      "login": "mintswarm-dev-keeper[bot]",
+      "id": 3001,
+      "type": "Bot"
+    },
+    "created_at": "2026-12-12T19:21:33Z",
+    "label": {
+      "name": "msw-state:planning",
+      "color": "ededed"
+    },
+    "performed_via_github_app": {
+      "slug": "mintswarm-dev-keeper"
+    }
+  },
+  {
+    "id": 8005,
+    "node_id": "LE_5",
+    "event": "unlabeled",
+    "actor": {
+      "login": "zmij",
+      "id": 2001,
+      "type": "User"
+    },
+    "created_at": "2026-12-12T19:30:00Z",
+    "label": {
+      "name": "component:core",
+      "color": "c5def5"
+    },
+    "performed_via_github_app": null
+  },
+  {
+    "id": 8006,
+    "node_id": "LE_6",
+    "event": "labeled",
+    "actor": {
+      "login": "zmij",
+      "id": 2001,
+      "type": "User"
+    },
+    "created_at": "2026-12-12T19:34:00Z",
+    "label": {
+      "name": "MSW-State:awaiting approval",
+      "color": "ededed"
+    },
+    "performed_via_github_app": null
+  },
+  {
+    "id": 8007,
+    "node_id": "LE_7",
+    "event": "unlabeled",
+    "actor": {
+      "login": "zmij",
+      "id": 2001,
+      "type": "User"
+    },
+    "created_at": "2026-12-12T19:34:00Z",
+    "label": {
+      "name": "msw-state:planning",
+      "color": "ededed"
+    },
+    "performed_via_github_app": null
+  }
+]

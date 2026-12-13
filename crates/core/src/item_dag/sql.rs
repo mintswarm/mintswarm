@@ -317,6 +317,24 @@ pub(super) const UNLINK_PULLS: &str = concat!(
      WHERE project_id = $1 AND item_repository = $2 AND item_issue = $3"
 );
 
+/// The active set of project `$1`: each row with `admitted` or `admissible` set, and each stub
+/// an admitted row in state `open` names as its `blocked_by` target, as its repository, issue
+/// and depth, each once.
+pub(super) const ACTIVE_SET: &str = "SELECT repository, issue, depth \
+     FROM mintswarm.item_dag_nodes WHERE project_id = $1 AND (admitted OR admissible) \
+     UNION SELECT n.repository, n.issue, n.depth FROM mintswarm.item_dag_nodes n \
+     JOIN mintswarm.item_dag_edges e ON e.project_id = n.project_id \
+     AND e.dst_repository = n.repository AND e.dst_issue = n.issue \
+     JOIN mintswarm.item_dag_nodes s ON s.project_id = e.project_id \
+     AND s.repository = e.src_repository AND s.issue = e.src_issue \
+     WHERE n.project_id = $1 AND n.depth = 'stub' AND e.kind = 'blocked_by' \
+     AND s.admitted AND s.state = 'open'";
+
+/// Every pull row of project `$1`: its repository, number, `updated_at` and `closed_at`, and
+/// whether it is linked.
+pub(super) const PULL_STAMPS: &str = "SELECT repository, number, updated_at, closed_at, \
+     item_issue IS NOT NULL FROM mintswarm.item_dag_pulls WHERE project_id = $1";
+
 /// A time bound as integer microseconds since the Unix epoch, `$n::bigint`, as a `timestamptz`.
 macro_rules! micros {
     ($param:literal) => {
@@ -504,6 +522,8 @@ const ALL: &[&str] = &[
     DELETE_PULL,
     LINK_PULLS,
     UNLINK_PULLS,
+    ACTIVE_SET,
+    PULL_STAMPS,
     PROJECT,
     PROJECTS_PAGE,
     ITEMS_PAGE,

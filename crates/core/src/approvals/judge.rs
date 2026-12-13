@@ -1,8 +1,8 @@
 //! The approval judge, design #548 §6.3: every command comment of an issue, judged in one pass.
 //!
 //! [`judge`] is pure: the caller reads the issue, its comments, its owner and that owner's
-//! role, and its `msw-state` value, and passes them in [`Facts`]; nothing here reads or
-//! writes. Each `approve` or `reject` a person posted is judged by the nine ordered checks of
+//! role, its `msw-state` value and, when needed, that value's history, and passes them in
+//! [`Facts`]; nothing here reads or writes. Each `approve` or `reject` a person posted is judged by the nine ordered checks of
 //! §6.3, and the first that fails is its [`Refusal`]; one that passes every check is bound to
 //! the current approval package's kind, URL, comment id and sha256. A `reject` that names a
 //! target stage and passes all nine is refused by a tenth check, because the plane does not act
@@ -26,13 +26,26 @@
 //! command; any other that holds a command line is judged as a bot's. A command one of them
 //! already answers gives no outcome, so a delivery seen twice is answered once.
 //!
+//! Check 5 asks whether the issue was `awaiting approval` when the command was posted, not when
+//! it is judged. While the value is `awaiting approval` it passes at once. Otherwise it replays
+//! the `msw-state` history, [`Facts::history`], to the command's time. The history is used only
+//! when it is [`placed`], its whole replay reading as the current value. The command passes when
+//! the issue was `awaiting approval` both before the command's second and after every change in
+//! it, so a change in the same second fails closed. A history not read, or not placed, judges
+//! the current value. A replay reads as a value thus: no option is `none`, one option is that
+//! option, the `awaiting approval` and `plan approved` pair is `plan approved`, and any other set
+//! reads as no value.
+//!
 //! Comments are taken in `(created_at, id)` order. "Predates" and "edited" compare the RFC 3339
 //! strings as the tracker gives them.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 
-use mintswarm_config::{AWAITING_APPROVAL, Action, ActionTable, People, Stage, Trust};
+use mintswarm_config::{
+    AWAITING_APPROVAL, Action, ActionTable, NONE, PLAN_APPROVED, People, Stage, Trust,
+};
+use mintswarm_domain::field::{FieldChange, options_after};
 use mintswarm_domain::tracker::{Comment, Issue, Login, RepoRole, is_bot};
 use mintswarm_rules::approver::{NotApprover, issue_approver};
 use mintswarm_rules::command::{
@@ -66,6 +79,10 @@ pub struct Facts<'a> {
     pub approver: Approver<'a>,
     /// The `msw-state` value, `none` when unset.
     pub state: &'a str,
+    /// The `msw-state` changes in timeline order, which check 5 replays to a command's time
+    /// when `state` is not `awaiting approval`; `None` when they were not read, as they are read
+    /// only on need.
+    pub history: Option<&'a [FieldChange]>,
     /// `tracker.actions`, whose row for the package's kind check 3 reads.
     pub actions: &'a ActionTable,
     /// The plane's own logins, whose comments are its packages, records and answers.
@@ -263,6 +280,51 @@ pub struct Judged {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("an approve or reject needs the issue's owner, which was not read")]
 pub struct ApproverNotRead;
+
+/// The value a set of `msw-state` options reads as: `none` for none, the one option, `plan
+/// approved` for the labels pair `awaiting approval` and `plan approved`, and `None` for any
+/// other set.
+fn value_of(options: &BTreeSet<String>) -> Option<String> {
+    let names: Vec<&str> = options.iter().map(String::as_str).collect();
+    match names.as_slice() {
+        [] => Some(NONE.to_owned()),
+        [one] => Some((*one).to_owned()),
+        [AWAITING_APPROVAL, PLAN_APPROVED] => Some(PLAN_APPROVED.to_owned()),
+        _ => None,
+    }
+}
+
+/// Whether `history`, replayed whole, reads as `state`: only then does check 5 trust it to place
+/// a command.
+pub fn placed(history: &[FieldChange], state: &str) -> bool {
+    value_of(&options_after(history)).as_deref() == Some(state)
+}
+
+/// Check 5 for a command posted at `at`, RFC 3339.
+fn awaiting_at(facts: &Facts<'_>, at: &str) -> Result<(), Refusal> {
+    if facts.state == AWAITING_APPROVAL {
+        return Ok(());
+    }
+    let Some(history) = facts.history.filter(|history| placed(history, facts.state)) else {
+        return Err(Refusal::NotAwaiting(facts.state.to_owned()));
+    };
+    let before = value_of(&options_after(
+        history.iter().filter(|change| change.at.as_str() < at),
+    ));
+    let through = value_of(&options_after(
+        history.iter().filter(|change| change.at.as_str() <= at),
+    ));
+    let awaiting = |value: &Option<String>| value.as_deref() == Some(AWAITING_APPROVAL);
+    if awaiting(&before) && awaiting(&through) {
+        return Ok(());
+    }
+    // The value at the command's time: the one its second left, or, when that second moved the
+    // issue into `awaiting approval`, the one before it.
+    let value = if awaiting(&through) { before } else { through };
+    Err(Refusal::NotAwaiting(
+        value.unwrap_or_else(|| facts.state.to_owned()),
+    ))
+}
 
 /// The order comments are taken in.
 fn order(comment: &Comment) -> (&str, u64) {
@@ -597,9 +659,9 @@ fn checks(
     if let Err(refusal) = person_checks(facts, &comment.author, bot, action)? {
         return Ok(Err(refusal));
     }
-    // Check 5.
-    if facts.state != AWAITING_APPROVAL {
-        return Ok(Err(Refusal::NotAwaiting(facts.state.to_owned())));
+    // Check 5, at the command's time.
+    if let Err(refusal) = awaiting_at(facts, &comment.created_at) {
+        return Ok(Err(refusal));
     }
     // Check 6.
     let Some((package, binding)) = current else {

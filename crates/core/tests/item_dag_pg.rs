@@ -22,7 +22,8 @@ use mintswarm_core::observe::{TIMESTAMPTZ_MAX_MICROS, TIMESTAMPTZ_MIN_MICROS};
 use mintswarm_core::queue::JOB_QUEUE_LOCK_KEY;
 use mintswarm_core::store::RowVersion;
 use mintswarm_core::testing::item_dag::{
-    self as spec, ITEMS_PAGE_SQL, PROJECT, PULL_ONE_SQL, PULLS_PAGE_SQL, full_row, key,
+    self as spec, ITEMS_PAGE_SQL, OTHER_PROJECT, PROJECT, PULL_ONE_SQL, PULLS_PAGE_SQL, full_row,
+    key,
 };
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{PrNumber, ProjectId};
@@ -76,6 +77,21 @@ async fn setup() -> (TestDatabase, PgItemDag, Client) {
 
 async fn postgres() -> PgItemDag {
     setup().await.1
+}
+
+/// The DAG on a database from [`setup`] that holds the second project too, for the sweep's
+/// project-wide cases; the other cases read the projects, so their database holds only the one.
+async fn postgres_with_other_project() -> PgItemDag {
+    let (_, dag, admin) = setup().await;
+    admin
+        .execute(
+            "INSERT INTO mintswarm.projects \
+             (project_id, name, weight, row_version) VALUES ($1, $1, 1, 1)",
+            &[&OTHER_PROJECT],
+        )
+        .await
+        .expect("the test database answers");
+    dag
 }
 
 #[tokio::test]
@@ -670,6 +686,17 @@ async fn lock_wait_running_out_is_retryable() {
         .expect("the key is free")
         .unwrap();
     tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn active_set_holds_admitted_admissible_and_blocking_stubs() {
+    spec::active_set_holds_admitted_admissible_and_blocking_stubs(postgres_with_other_project)
+        .await;
+}
+
+#[tokio::test]
+async fn pull_stamps_give_each_pull_row_with_its_times_and_link() {
+    spec::pull_stamps_give_each_pull_row_with_its_times_and_link(postgres_with_other_project).await;
 }
 
 /// The session waiting on a lock in the query `text`, holding a snapshot, once there is one.

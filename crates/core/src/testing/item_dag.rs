@@ -2,8 +2,9 @@
 //!
 //! Each case is a `pub async fn` that takes a factory making an empty store, whose database
 //! holds a project [`PROJECT`] as [`project_view`] reads it, with a decision tracker whose
-//! locator is `o/r` and one code repository `o/r` on GitHub, and panics when the store breaks
-//! the contract. Every backend's
+//! locator is `o/r` and one code repository `o/r` on GitHub (and, for the sweep's project-wide
+//! cases only, a second project [`OTHER_PROJECT`]), and panics when the store breaks the
+//! contract. Every backend's
 //! test file runs every case, one test each. The read cases read through both entry points, a
 //! locked transaction and the lock-free reads, and require them to agree:
 //!
@@ -43,6 +44,12 @@
 //! - [`a_demotion_that_deletes_the_row_clears_pull_links`]
 //! - [`a_link_to_no_full_row_is_invalid_and_delete_pull_reports_the_row`]
 //!
+//! The sweep's project-wide cases read without the lock, and write rows of [`OTHER_PROJECT`]
+//! too, which neither read gives for [`PROJECT`]:
+//!
+//! - [`active_set_holds_admitted_admissible_and_blocking_stubs`]
+//! - [`pull_stamps_give_each_pull_row_with_its_times_and_link`]
+//!
 //! The Control API's reads (`projects`, `list`, `pulls` and `pull`) read the committed state
 //! without the lock:
 //!
@@ -71,10 +78,10 @@ use mintswarm_domain::item_dag::{
 use mintswarm_domain::tracker::{Assignee, Login};
 
 use crate::item_dag::{
-    Bookkeeping, ItemCursor, ItemDag, ItemFilter, ItemQuery, ItemSelect, ItemWrite, Listed,
-    ListedItem, ListedPull, LockedItems, Mark, NodeRef, ProjectQuery, ProjectView, PullCursor,
-    PullFilter, PullQuery, PullWrite, StoredItem, StoredPull, TrackedItems, TrackedItemsError,
-    Written,
+    ActiveItem, Bookkeeping, ItemCursor, ItemDag, ItemFilter, ItemQuery, ItemSelect, ItemWrite,
+    Listed, ListedItem, ListedPull, LockedItems, Mark, NodeRef, ProjectQuery, ProjectView,
+    PullCursor, PullFilter, PullQuery, PullStamp, PullWrite, StoredItem, StoredPull, TrackedItems,
+    TrackedItemsError, Written,
 };
 use crate::store::RowVersion;
 
@@ -90,6 +97,11 @@ pub const PULL_ONE_SQL: &str = crate::item_dag::sql::PULL_ONE;
 
 /// The project every case writes in; a Postgres database must hold it in `projects`.
 pub const PROJECT: &str = "p";
+
+/// A second project, whose rows the project-wide reads of [`PROJECT`] never give; a Postgres
+/// database must hold it in `projects` too for the sweep's project-wide cases, and only for
+/// them, as the project reads give every project the database holds.
+pub const OTHER_PROJECT: &str = "q";
 
 /// The project's repository: its decision tracker's locator and its code repository.
 const REPO: &str = "o/r";
@@ -1743,6 +1755,137 @@ where
     assert!(!tx.delete_pull(&pull_key(5)).await.expect("a second delete"));
     tx.commit().await.expect("commit of the delete");
     assert_eq!(read_pull(&dag, &pull_key(5)).await, None);
+}
+
+/// `active_set` gives each admitted or admissible row, full, and each stub an admitted open row
+/// is blocked by, in any repository, each once and sorted by key. A row that is neither, a full
+/// blocker that is neither, a stub blocking only an admitted closed row or a row that is not
+/// admitted, and every row of another project are left out.
+pub async fn active_set_holds_admitted_admissible_and_blocking_stubs<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    let row = |issue, admitted, admissible, state| ItemRow {
+        admitted,
+        admissible,
+        state,
+        ..full_row(key(issue))
+    };
+    let other = |issue| {
+        ItemKey::new(
+            ProjectId(OTHER_PROJECT.to_owned()),
+            REPO,
+            IssueNumber(issue),
+        )
+    };
+    seed(
+        &dag,
+        [
+            insert(row(3, false, false, ItemState::Open), []),
+            insert(
+                row(1, true, false, ItemState::Open),
+                [
+                    blocked_by(key(10)),
+                    blocked_by(key_in(OTHER, 13)),
+                    blocked_by(key(3)),
+                ],
+            ),
+            insert(row(2, false, true, ItemState::Open), [blocked_by(key(12))]),
+            insert(
+                row(4, true, false, ItemState::Closed),
+                [blocked_by(key(11))],
+            ),
+            insert(row(5, false, false, ItemState::Open), [blocked_by(key(14))]),
+            insert(
+                ItemRow {
+                    admitted: true,
+                    ..full_row(other(1))
+                },
+                [blocked_by(other(10))],
+            ),
+            insert(full_row(other(2)), []),
+        ],
+    )
+    .await;
+    let mut expected = vec![
+        ActiveItem {
+            key: key(1),
+            full: true,
+        },
+        ActiveItem {
+            key: key(2),
+            full: true,
+        },
+        ActiveItem {
+            key: key(4),
+            full: true,
+        },
+        ActiveItem {
+            key: key(10),
+            full: false,
+        },
+        ActiveItem {
+            key: key_in(OTHER, 13),
+            full: false,
+        },
+    ];
+    expected.sort_by(|a, b| a.key.cmp(&b.key));
+    let project = ProjectId(PROJECT.to_owned());
+    assert_eq!(
+        dag.active_set(&project).await.expect("the active set"),
+        expected
+    );
+    let empty = ProjectId("none".to_owned());
+    assert_eq!(dag.active_set(&empty).await.expect("an empty set"), []);
+}
+
+/// `pull_stamps` gives every pull row of the project, sorted by key, with its `updated_at`, its
+/// `closed_at` and whether it is linked, and no row of another project.
+pub async fn pull_stamps_give_each_pull_row_with_its_times_and_link<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    seed(&dag, [insert(full_row(key(12)), [])]).await;
+    let closed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_900);
+    let mut closed = pull_facts("feat/13-x");
+    closed.state = PullState::Closed;
+    closed.closed_at = Some(closed_at);
+    closed.updated_at = None;
+    let other = PullKey::new(ProjectId(OTHER_PROJECT.to_owned()), REPO, PrNumber(4));
+    for row in [
+        pull_row(2, "feat/12-x", Some(key(12))),
+        PullRow::new(pull_key(1), closed, None),
+        PullRow::new(other, pull_facts("feat/12-x"), None),
+    ] {
+        write_pull_alone(&dag, insert_pull(row, Mark::Now))
+            .await
+            .expect("a pull insert");
+    }
+    let updated_at = pull_facts("feat/12-x").updated_at;
+    let project = ProjectId(PROJECT.to_owned());
+    assert_eq!(
+        dag.pull_stamps(&project).await.expect("the pull stamps"),
+        vec![
+            PullStamp {
+                key: pull_key(1),
+                updated_at: None,
+                closed_at: Some(closed_at),
+                linked: false,
+            },
+            PullStamp {
+                key: pull_key(2),
+                updated_at,
+                closed_at: None,
+                linked: true,
+            },
+        ]
+    );
 }
 
 /// The project id of the cases.

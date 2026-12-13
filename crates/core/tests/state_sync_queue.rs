@@ -29,13 +29,14 @@ use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError, FakeWrite}
 use mintswarm_core::tracker::ReadFailure;
 use mintswarm_core::watch::{Normalised, Senders, WEBHOOK_KIND, normalise, untrusted};
 use mintswarm_domain::artefact::ArtefactKind;
-use mintswarm_domain::field::{FieldError, FieldRead, FieldRef, FieldSource};
+use mintswarm_domain::field::{FieldChange, FieldError, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CheckRun, CheckSuite,
     Collaborators, CombinedStatus, Comment, CommentEdits, Comments, Cursor, Dependency, Direction,
-    Fields, Issue, IssueRead, IssueType, Issues, Link, LinkKind, Links, Login, ParentIssue,
-    PullDetail, Reactions, RepoRole, RequestedReviewers, Review, Statuses, SubItem, TrackerBase,
+    FieldHistory, Fields, Issue, IssueRead, IssueType, Issues, Link, LinkKind, Links, Login,
+    ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers, Review, Statuses, SubItem,
+    TrackerBase,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_proto::job::queue::Carry;
@@ -716,7 +717,8 @@ where
         + Assignments
         + Reactions
         + CommentEdits
-        + ArtifactReads,
+        + ArtifactReads
+        + FieldHistory,
     T::Error: ReadFailure,
 {
     let fake = Arc::new(fake);
@@ -1060,6 +1062,16 @@ impl CommentEdits for FailFirstBlocking {
         body: String,
     ) -> Result<Artifact, Self::Error> {
         self.inner.update_artifact(issue, number, body).await
+    }
+}
+
+impl FieldHistory for FailFirstBlocking {
+    async fn read_field_history(
+        &self,
+        issue: IssueNumber,
+        field: &FieldRef,
+    ) -> Result<Vec<FieldChange>, Self::Error> {
+        self.inner.read_field_history(issue, field).await
     }
 }
 
