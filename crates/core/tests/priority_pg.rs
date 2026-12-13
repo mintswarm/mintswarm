@@ -358,7 +358,10 @@ impl Env {
         for job in jobs {
             let row = self
                 .admin
-                .query_one("SELECT xmin::text FROM mintswarm.jobs WHERE id = $1", &[job])
+                .query_one(
+                    "SELECT xmin::text FROM mintswarm.jobs WHERE id = $1",
+                    &[job],
+                )
                 .await
                 .expect("the job is there");
             xmins.push(row.get(0));
