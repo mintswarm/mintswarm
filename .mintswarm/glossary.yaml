@@ -1664,3 +1664,20 @@ terms:
     see: ["work-item DAG", "pull request phase"]
     refs: ["docs/architecture/item-dag.md#pull-request-reconciliation"]
     symbols: ["PullRow"]
+
+  - term: "Control API"
+    definition: >-
+      The plane's API for clients (the console MCP, the CLI and the UI), defined once as the
+      mintswarm.control.v1 gRPC services with HTTP bindings and served as gRPC and HTTP JSON.
+    kind: "project"
+    see: ["control plane", "work-item DAG"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/578"]
+    symbols: ["ObserveService"]
+
+  - term: "lock-free read"
+    definition: >-
+      A read of the work-item DAG outside a locked transaction: it takes no lock and sees the
+      last committed state, in Postgres in one REPEATABLE READ READ ONLY snapshot per call.
+    kind: "project"
+    see: ["work-item DAG"]
+    refs: ["docs/architecture/item-dag.md#the-reads"]
