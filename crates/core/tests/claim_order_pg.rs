@@ -522,3 +522,13 @@ async fn one_projects_order_never_reorders_another() {
     assert_eq!(share_rows(&admin, PROJECT).await, p);
     assert_eq!(share_rows(&admin, OTHER_PROJECT).await, q);
 }
+
+#[tokio::test]
+async fn projects_merge_by_score_not_by_id() {
+    let (_db, queue, admin) = setup().await;
+    let low = insert_for(&queue, &admin, "a", 1, JobKind::Analyse, Priority::Low).await;
+    let urgent = insert_in(&queue, OTHER_PROJECT, 1, JobKind::Analyse, Priority::Urgent).await;
+    set_assigned(&admin, &urgent, "a").await;
+    assert_eq!(claim(&queue, "a", 1).await, std::slice::from_ref(&urgent));
+    assert_eq!(claim(&queue, "a", 1).await, std::slice::from_ref(&low));
+}

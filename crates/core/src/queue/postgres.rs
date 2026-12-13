@@ -18,7 +18,7 @@ use mintswarm_config::PrioritySettings;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
 use mintswarm_domain::item_dag::ItemKey;
 use mintswarm_domain::plane::Fence;
-use mintswarm_domain::priority::{EntryCandidate, ShareState};
+use mintswarm_domain::priority::{EntryCandidate, Priority, ShareState};
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::assignment::{self, Candidate, StatsTable, capacity_key};
 use mintswarm_proto::job::claim_order::{
@@ -507,7 +507,8 @@ impl PgJobQueue {
     ///
     /// A runner's take serves its assignments in the claim order: it stamps `phase2_ready_at`,
     /// ranks every ready runner job of the projects of its ready assignments with
-    /// [`claim_order::ranked`], admits up to the limit of those assigned to it, grants them, and
+    /// [`claim_order::ranked`], project by project, merges the projects' lists with
+    /// [`claim_order::merged`], admits up to the limit of those assigned to it, grants them, and
     /// charges each admitted phase-2 entry to its level in the project's stride schedule, saved
     /// in the same transaction. A take that admits no entry leaves the schedule as stored. The
     /// grants come back in claim order. A plane take goes by priority, then age in the open
@@ -668,31 +669,42 @@ impl PgJobQueue {
                 .get(&candidate.job)
                 .is_some_and(|runner| runner.as_ref().map(|r| r.0.as_str()) == Some(claim.runner))
         };
-        let mut granted: Vec<JobId> = Vec::new();
+        let mut states = BTreeMap::new();
         for (project, candidates) in &by_project {
-            let left = usize::try_from(claim.limit)
-                .unwrap_or(usize::MAX)
-                .saturating_sub(granted.len());
-            if left == 0 {
-                break;
-            }
             let settings = self.settings_of(project);
-            let mut state = observed_share(tx, project, &settings, candidates).await?;
-            let ranked = claim_order::ranked(candidates, &state, settings.phase2_guard, now);
-            let admitted = claim_order::admit(&ranked, mine, |_| true, left);
-            if !admitted.charges.is_empty() {
-                for &level in &admitted.charges {
-                    state.charge(level, 1);
-                }
-                let (names, passes, active) = rows::share_arrays(&state)?;
-                tx.execute(
-                    sql::SAVE_PRIORITY_SHARE,
-                    &[&project.0, &names, &passes, &active],
-                )
-                .await?;
-            }
-            granted.extend(admitted.jobs);
+            let state = observed_share(tx, project, &settings, candidates).await?;
+            states.insert(project.clone(), (state, settings.phase2_guard));
         }
+        let order = merged_order(&by_project, &states, now);
+        let limit = usize::try_from(claim.limit).unwrap_or(usize::MAX);
+        let admitted = claim_order::admit(&order, mine, |_| true, limit);
+        let mut charged: BTreeMap<ProjectId, Vec<Priority>> = BTreeMap::new();
+        for job in &admitted.jobs {
+            if let Some(candidate) = order.iter().find(|c| &c.job == job)
+                && candidate.class == ClaimClass::Entry
+                && let Some(project) = &candidate.project
+            {
+                charged
+                    .entry(project.clone())
+                    .or_default()
+                    .push(candidate.level);
+            }
+        }
+        for (project, levels) in charged {
+            let Some((state, _)) = states.get_mut(&project) else {
+                continue;
+            };
+            for level in levels {
+                state.charge(level, 1);
+            }
+            let (names, passes, active) = rows::share_arrays(state)?;
+            tx.execute(
+                sql::SAVE_PRIORITY_SHARE,
+                &[&project.0, &names, &passes, &active],
+            )
+            .await?;
+        }
+        let granted = admitted.jobs;
         if granted.is_empty() {
             return Ok(Vec::new());
         }
@@ -1119,9 +1131,9 @@ async fn candidates_in(
     .collect()
 }
 
-/// The assigner's candidates in the claim order, project by project, each project's ranked
-/// under its settings in `priority` and its stored stride schedule at `now`; the schedule is
-/// read and not changed. Candidates with no project follow, in the order read.
+/// The assigner's candidates in the claim order: each project's ranked under its settings in
+/// `priority` and its stored stride schedule at `now`, and the projects' lists merged with
+/// [`claim_order::merged`]; the schedules are read and not changed. Candidates with no project follow, in the order read.
 async fn claim_ordered(
     tx: &LockedTx,
     read: Vec<(Candidate, ClaimCandidate)>,
@@ -1140,18 +1152,37 @@ async fn claim_ordered(
             None => unscoped.push(candidate),
         }
     }
-    let mut ordered = Vec::with_capacity(jobs.len() + unscoped.len());
+    let mut states = BTreeMap::new();
     for (project, candidates) in &by_project {
         let settings = priority.get(project).cloned().unwrap_or_default();
         let state = observed_share(tx, project, &settings, candidates).await?;
-        for claim in claim_order::ranked(candidates, &state, settings.phase2_guard, now) {
-            if let Some(candidate) = jobs.remove(&claim.job) {
-                ordered.push(candidate);
-            }
+        states.insert(project.clone(), (state, settings.phase2_guard));
+    }
+    let mut ordered = Vec::with_capacity(jobs.len() + unscoped.len());
+    for claim in merged_order(&by_project, &states, now) {
+        if let Some(candidate) = jobs.remove(&claim.job) {
+            ordered.push(candidate);
         }
     }
     ordered.extend(unscoped);
     Ok(ordered)
+}
+
+/// Each project's candidates ranked under its schedule and guard in `states`, merged across
+/// projects with [`claim_order::merged`], so no project goes first by its id.
+fn merged_order<'a>(
+    by_project: &'a BTreeMap<ProjectId, Vec<ClaimCandidate>>,
+    states: &BTreeMap<ProjectId, (ShareState, Duration)>,
+    now: SystemTime,
+) -> Vec<&'a ClaimCandidate> {
+    let lists = by_project
+        .iter()
+        .filter_map(|(project, candidates)| {
+            let (state, guard) = states.get(project)?;
+            Some((claim_order::ranked(candidates, state, *guard, now), state))
+        })
+        .collect();
+    claim_order::merged(lists, now)
 }
 
 /// One assigner pass in the open transaction: the `phase2_ready_at` stamps, the reads, the
