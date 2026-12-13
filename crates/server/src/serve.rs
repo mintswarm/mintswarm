@@ -73,12 +73,14 @@ use mintswarm_core::assigner::{ASSIGN_TICK, Assigner, AssignerReport};
 use mintswarm_core::blob::PgBlobs;
 use mintswarm_core::executor::github_status::GithubStatusPoll;
 use mintswarm_core::executor::pin::PinHandler;
+use mintswarm_core::executor::priority_read::{PriorityReadHandler, PriorityReads};
 use mintswarm_core::executor::prune::{PruneAttempts, PruneJobLog, PruneRunners};
 use mintswarm_core::executor::reconcile::github::GitHubReconcileReads;
 use mintswarm_core::executor::reconcile::pull::{PullReads, ReconcilePull};
 use mintswarm_core::executor::reconcile::{Reconcile, ReconcileReads};
 use mintswarm_core::executor::replan::Replan;
 use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, RepeatingJob, Timings};
+use mintswarm_core::field_maps::{PgFieldMaps, TracingWarnings};
 use mintswarm_core::github_status::PgGithubStatus;
 use mintswarm_core::item_dag::PgItemDag;
 use mintswarm_core::job_log::PgJobLog;
@@ -86,10 +88,12 @@ use mintswarm_core::mint::{MintSource, bee_token_client};
 use mintswarm_core::pins::github::GitHubPinHost;
 use mintswarm_core::pins::{PgPins, PinHost};
 use mintswarm_core::plane::{self, DatabaseConfigError, Intervals, Leader, Readiness, StartError};
+use mintswarm_core::priority::PgPriority;
 use mintswarm_core::projects::{ProjectRoutes, SharedRepository};
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::registry::PgRegistry;
 use mintswarm_core::runner_service::{self, BeeTokens, DevelopmentRunnerService};
+use mintswarm_core::state_sync::Served;
 use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::watch::{
     GitHubTrustSource, Ingest, IngestError, KeeperConfigError, ProjectAdmission, ProjectSenders,
@@ -116,8 +120,8 @@ use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use crate::state_sync::{
-    DeliveryRelay, GitHubBuilder, LoadSetup, RELAY_CAPACITY, RelayDrain, Tables, Tracked,
-    load_projects,
+    DeliveryRelay, GitHubBuilder, LoadSetup, PrioritySetup, RELAY_CAPACITY, RelayDrain, Tables,
+    Tracked, load_projects,
 };
 use crate::webhooks::{
     self, App, Deliveries, Delivery, DeliveryLog, Limits, Receiver, SecretSource, Writer,
@@ -1182,11 +1186,7 @@ pub struct PinSetup<H> {
 #[derive(Debug)]
 pub struct StateSyncSetup {
     /// The tables the handlers read and the loader fills.
-    pub tables: Tables<
-        mintswarm_core::tracker::github::GitHubTracker<Arc<TokenClient>>,
-        PgBlobs,
-        mintswarm_core::state_sync::store::PgCheckpoints,
-    >,
+    pub tables: Tables<KeeperTracker, PgBlobs, mintswarm_core::state_sync::store::PgCheckpoints>,
     /// The relay the host hands deliveries to.
     pub relay: DeliveryRelay,
     /// The relay's drain.
@@ -1232,7 +1232,9 @@ pub struct HandlerSetup<R, H> {
 /// `reconcile` handler and, sharing its reads, the `reconcile_pull` handler over the queue's
 /// database, and, when `handlers.pins.host` is set, the `pin`
 /// handler, which reads through that host and keeps its pins, blobs and job-log events in the
-/// queue's database. It runs the relay's drain, and, with the keeper, registers the `evaluate`,
+/// queue's database, and the `priority_read` handler, reading through the same host, whose
+/// projects the loader fills; with it, `reconcile` marks each number it reconciles on its
+/// project's `priority_read`. It runs the relay's drain, and, with the keeper, registers the `evaluate`,
 /// `sweep` and `sweep_commit` handlers over `handlers.state_sync`'s tables and runs the loader
 /// that builds each project's state-sync with a [`GitHubBuilder`] as its trust loads, each
 /// evaluation line going to stderr. It plans the four repeating jobs, and uses the default retry
@@ -1279,7 +1281,12 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
         );
         let mut handlers = Handlers::new();
         handlers.insert(Kind::Job(JobKind::Replan), Arc::new(Replan));
-        let _state_sync = start_state_sync(state_sync, &queue, &mut handlers, &report);
+        let priority = pins
+            .host
+            .as_ref()
+            .map(|host| start_priority(host, &pins.projects, &queue, &mut handlers));
+        let priority_reads = priority.is_some();
+        let _state_sync = start_state_sync(state_sync, priority, &queue, &mut handlers, &report);
         if let Some(reads) = reconcile.reads {
             handlers.insert(
                 Kind::Job(JobKind::ReconcilePull),
@@ -1290,17 +1297,20 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
                     reconcile.projects.clone(),
                 )),
             );
-            handlers.insert(
-                Kind::Job(JobKind::Reconcile),
-                Arc::new(Reconcile::new(
-                    queue.clone(),
-                    PgItemDag::new(queue.pool().clone()),
-                    reads,
-                    reconcile.admission,
-                    reconcile.senders,
-                    reconcile.projects,
-                )),
+            let handler = Reconcile::new(
+                queue.clone(),
+                PgItemDag::new(queue.pool().clone()),
+                reads,
+                reconcile.admission,
+                reconcile.senders,
+                reconcile.projects,
             );
+            let handler = if priority_reads {
+                handler.with_priority_reads()
+            } else {
+                handler
+            };
+            handlers.insert(Kind::Job(JobKind::Reconcile), Arc::new(handler));
         }
         if let Some(host) = pins.host {
             handlers.insert(
@@ -1358,10 +1368,47 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
     task
 }
 
+/// The keeper's tracker, whose field client the priority reads share with state-sync.
+type KeeperTracker = mintswarm_core::tracker::github::GitHubTracker<Arc<TokenClient>>;
+
+/// Registers the `priority_read` handler in `handlers`, reading through `host` and keeping its
+/// levels, field maps, blobs and events in `queue`'s database, warning of drift on `tracing`,
+/// and gives what the loader fills for it from `projects`.
+fn start_priority<H: PinHost + 'static>(
+    host: &Arc<H>,
+    projects: &[ProjectRecord],
+    queue: &PgJobQueue,
+    handlers: &mut Handlers,
+) -> PrioritySetup<KeeperTracker> {
+    let pool = queue.pool();
+    let reads = PriorityReads::new(
+        PgPriority::new(queue.clone(), PgJobLog::new(pool.clone())),
+        PgFieldMaps::new(pool.clone()),
+        PgPins::new(queue.clone()),
+        Arc::clone(host),
+        Arc::new(PgBlobs::new(pool.clone())),
+        Arc::new(TracingWarnings),
+    );
+    let served = Served::default();
+    handlers.insert(
+        Kind::Job(JobKind::PriorityRead),
+        Arc::new(PriorityReadHandler::shared(reads, served.clone())),
+    );
+    PrioritySetup {
+        records: projects
+            .iter()
+            .map(|record| (record.id().clone(), record.clone()))
+            .collect(),
+        projects: served,
+    }
+}
+
 /// Registers state-sync's handlers in `handlers`, and starts the relay's drain and, with the
-/// keeper, the loader, on `queue`; dropping the returned set stops them.
+/// keeper, the loader, on `queue`, which fills `priority` when given; dropping the returned set
+/// stops them.
 fn start_state_sync(
     setup: StateSyncSetup,
+    priority: Option<PrioritySetup<KeeperTracker>>,
     queue: &PgJobQueue,
     handlers: &mut Handlers,
     report: &Arc<impl Fn(&Report) + Send + Sync + 'static>,
@@ -1395,6 +1442,7 @@ fn start_state_sync(
             tables: setup.tables,
             relay: setup.relay,
             sink: Arc::new(|line: &str| eprintln!("{line}")),
+            priority,
         };
         let report = Arc::clone(report);
         tasks.spawn(async move {
@@ -2577,7 +2625,7 @@ mod tests {
         };
         let mut handlers = super::Handlers::new();
         let report = Arc::new(|_: &Report| {});
-        let tasks = super::start_state_sync(setup, &queue, &mut handlers, &report);
+        let tasks = super::start_state_sync(setup, None, &queue, &mut handlers, &report);
         assert!(
             handlers.is_empty(),
             "{:?}",

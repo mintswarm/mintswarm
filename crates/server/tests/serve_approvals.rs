@@ -459,6 +459,7 @@ impl World {
             tables: self.tables.clone(),
             relay: self.relay.clone(),
             sink: Arc::new(|_: &str| {}),
+            priority: None,
         };
         let reports = collect(&self.reports);
         self.tasks.push(tokio::spawn(async move {

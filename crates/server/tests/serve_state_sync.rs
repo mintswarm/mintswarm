@@ -32,8 +32,8 @@ use mintswarm_core::executor::{
 use mintswarm_core::migrations;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::queue::PgJobQueue;
-use mintswarm_core::state_sync::EvaluateHandler;
 use mintswarm_core::state_sync::store::MemoryCheckpoints;
+use mintswarm_core::state_sync::{EvaluateHandler, Served};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
 use mintswarm_core::testing::tracker::{FakeTracker, FakeWrite};
@@ -52,7 +52,7 @@ use mintswarm_proto::job::v1::JobKind;
 use mintswarm_proto::watch::v1::{WatchEvent, WatchFilter};
 use mintswarm_server::serve::{Report, host, trust_task};
 use mintswarm_server::state_sync::{
-    Built, DeliveryRelay, LoadSetup, ProjectBuilder, Tables, Tracked, load_projects,
+    Built, DeliveryRelay, LoadSetup, PrioritySetup, ProjectBuilder, Tables, Tracked, load_projects,
 };
 use mintswarm_server::webhooks::{Limits, Receiver, Secret, bind, router};
 use serde_json::{Value, json};
@@ -273,6 +273,15 @@ async fn world() -> World {
 impl World {
     /// Starts the loader on `loaded`, building over the world's fake tracker.
     fn start_loader(&mut self, loaded: mpsc::UnboundedReceiver<ProjectId>) {
+        self.start_loader_with(loaded, None);
+    }
+
+    /// Starts the loader on `loaded`, filling `priority` when given.
+    fn start_loader_with(
+        &mut self,
+        loaded: mpsc::UnboundedReceiver<ProjectId>,
+        priority: Option<PrioritySetup<FakeTracker>>,
+    ) {
         let lines = Arc::clone(&self.lines);
         let setup = LoadSetup {
             builder: FakeBuilder {
@@ -297,6 +306,7 @@ impl World {
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(serde_json::from_str(line).expect("a line is JSON"));
             }),
+            priority,
         };
         let reports = collect(&self.reports);
         self.tasks.push(tokio::spawn(async move {
@@ -1119,4 +1129,45 @@ fn connection_string(config: &tokio_postgres::Config) -> String {
         parts.push(format!("dbname={}", quote(dbname)));
     }
     parts.join(" ")
+}
+
+/// A priority setup holding the record of `widgets`.
+fn priority_setup() -> PrioritySetup<FakeTracker> {
+    PrioritySetup {
+        records: HashMap::from([(project(), record(PROJECT, &[(REPO, "main")], REPO))]),
+        projects: Served::default(),
+    }
+}
+
+#[tokio::test]
+async fn a_loaded_project_gets_one_priority_read_with_the_setup_only() {
+    for (with, state) in [(true, Some(())), (true, None), (false, Some(()))] {
+        let mut world = world().await;
+        let settings = AdmissionSettings {
+            state: state.and(admission_settings().state),
+            ..admission_settings()
+        };
+        world.admission.set(&project(), settings);
+        let (loaded, ids) = mpsc::unbounded_channel();
+        loaded.send(project()).expect("the loader listens");
+        let setup = with.then(priority_setup);
+        let served = setup.as_ref().map(|setup| setup.projects.clone());
+        world.start_loader_with(ids, setup);
+        until("the project to load", async || {
+            world.tables.hand_offs.get(&project()).is_some()
+        })
+        .await;
+        if with {
+            until("the priority read", async || {
+                world.jobs("JOB_KIND_PRIORITY_READ").await == 1
+            })
+            .await;
+            let served = served.expect("a table");
+            let entry = served.get(&project()).expect("an entry");
+            assert_eq!(entry.repository, REPO);
+        } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(world.jobs("JOB_KIND_PRIORITY_READ").await, 0);
+        }
+    }
 }

@@ -43,6 +43,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use mintswarm_core::blob::{BlobStore, PgBlobs};
+use mintswarm_core::executor::priority_read::{PriorityProject, plan_priority_read};
 use mintswarm_core::executor::{Handlers, PlaneJobHandler};
 use mintswarm_core::keeper::land::MergeTokens;
 use mintswarm_core::keeper::merge::MergeTracker;
@@ -64,6 +65,7 @@ use mintswarm_core::watch::{
 };
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
 use mintswarm_domain::item_dag::{ItemKey, reconcile_key};
+use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::tracker::{
     ArtifactReads, Assignments, Collaborators, CommentEdits, Comments, Fields, Issues, Links,
     Login, Reactions, Statuses, TrackerBase,
@@ -385,6 +387,62 @@ pub struct LoadSetup<P: ProjectBuilder> {
     pub relay: DeliveryRelay,
     /// Where each evaluation's line goes.
     pub sink: Sink,
+    /// The priority reads, when the plane runs `priority_read` jobs: each loaded project's
+    /// entry goes in its table, with the project's own tracker, and its `priority_read` is
+    /// planned.
+    pub priority: Option<PrioritySetup<P::Tracker>>,
+}
+
+/// What the loader needs for the priority reads (#323): each project's record, whose decision
+/// tracker's `priority` role is read, and the table the `priority_read` handler reads.
+pub struct PrioritySetup<F> {
+    /// The record of each project the plane serves.
+    pub records: HashMap<ProjectId, ProjectRecord>,
+    /// The `priority_read` handler's projects, which the loader fills.
+    pub projects: Served<PriorityProject<F>>,
+}
+
+impl<F> std::fmt::Debug for PrioritySetup<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrioritySetup")
+            .field("records", &self.records.len())
+            .field("projects", &self.projects.projects())
+            .finish()
+    }
+}
+
+/// Starts the priority reads of `project`, whose issues are in `repository`, as `setup` serves
+/// them: its entry, reading the field through `tracker`, the project's shared keeper tracker,
+/// so its ETag cache outlives each run, and its `priority_read` job, planned on `queue`. A
+/// project with no record does nothing; a plan that fails gives a `priority_failed` line, and
+/// the next load plans it again.
+async fn start_priority_reads<F>(
+    setup: &PrioritySetup<F>,
+    queue: &PgJobQueue,
+    project: &ProjectId,
+    repository: &str,
+    tracker: Arc<F>,
+    report: &impl Fn(&Report),
+) {
+    let Some(record) = setup.records.get(project) else {
+        return;
+    };
+    setup.projects.set(
+        project,
+        PriorityProject {
+            record: record.clone(),
+            tracker: record.decision_tracker().clone(),
+            repository: repository.to_owned(),
+            fields: tracker,
+        },
+    );
+    if let Err(error) = plan_priority_read(queue, project).await {
+        report(&Report::StateSync {
+            project: project.0.clone(),
+            event: "priority_failed",
+            error: Some(crate::serve::chain(&error)),
+        });
+    }
 }
 
 /// Builds the state-sync of each project whose id `loaded` gives, until the channel closes.
@@ -394,7 +452,10 @@ pub struct LoadSetup<P: ProjectBuilder> {
 /// (approvals on, planning `reconcile_pull` for the pull requests of its code repositories) in
 /// the tables,
 /// reports a `loaded` [`Report::StateSync`] line and plans its start sweep with [`plan_sweep`],
-/// marking the project on the relay when that fails, with a `sweep_failed` line. A project with
+/// marking the project on the relay when that fails, with a `sweep_failed` line. With
+/// [`LoadSetup::priority`], it also sets the project's priority entry over its built tracker
+/// and plans its `priority_read`, for a reconcile-only project with no `tracker.state` too. A
+/// project with
 /// no `tracker.state`, or whose builder fails, gets one `off` line and a reconcile-only hand-off
 /// ([`StateSync::reconcile_only`]), with no evaluator, sweep, commit entry or start sweep, which
 /// plans `reconcile_pull` too. A project with no tracked GitHub repository, or whose settings have not loaded, gets one `off`
@@ -456,6 +517,19 @@ pub async fn load_projects<P>(
         };
         let Some(state) = settings.state.clone() else {
             reconcile_only("tracker.state is absent".to_owned());
+            if let Some(priority) = &setup.priority
+                && let Ok(built) = setup.builder.build(repository, &settings)
+            {
+                start_priority_reads(
+                    priority,
+                    &setup.queue,
+                    &project,
+                    repository,
+                    built.tracker,
+                    &report,
+                )
+                .await;
+            }
             continue;
         };
         let built = match setup.builder.build(repository, &settings) {
@@ -481,6 +555,17 @@ pub async fn load_projects<P>(
         .with_approvals()
         .with_keeper(work_branch.clone())
         .with_sink(Arc::clone(&setup.sink));
+        if let Some(priority) = &setup.priority {
+            start_priority_reads(
+                priority,
+                &setup.queue,
+                &project,
+                repository,
+                Arc::clone(&built.tracker),
+                &report,
+            )
+            .await;
+        }
         let tables = &setup.tables;
         tables.evaluators.set(&project, evaluator);
         tables.sweeps.set(
