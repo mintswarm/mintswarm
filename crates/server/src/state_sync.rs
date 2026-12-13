@@ -72,8 +72,8 @@ use mintswarm_core::watch::{
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
 use mintswarm_domain::item_dag::{ItemKey, reconcile_key};
 use mintswarm_domain::tracker::{
-    ArtifactReads, Assignments, Collaborators, CommentEdits, Comments, Fields, Issues, Links,
-    Login, Reactions, Statuses, TrackerBase,
+    ArtifactReads, Assignments, Collaborators, CommentEdits, Comments, FieldHistory, Fields,
+    Issues, Links, Login, Reactions, Statuses, TrackerBase,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
@@ -153,6 +153,7 @@ where
         + Reactions
         + CommentEdits
         + ArtifactReads
+        + FieldHistory
         + Listing
         + Send
         + Sync
@@ -446,6 +447,7 @@ pub async fn load_projects<P>(
         + Reactions
         + CommentEdits
         + ArtifactReads
+        + FieldHistory
         + Listing
         + MergeTracker
         + MergeTokens<P::Tracker>

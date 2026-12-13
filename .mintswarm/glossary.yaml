@@ -1557,11 +1557,14 @@ terms:
 
   - term: "effective level"
     definition: >-
-      The priority level a job is ordered by in its project's queue, held in jobs.priority as
-      low 0 up to urgent 3.
+      The priority level a job is ordered by in its project's queue: the highest of its own
+      level and the effective levels of the open jobs of the same project that it blocks, held
+      in jobs.priority as low 0 up to urgent 3. Only work-item jobs carry one: a service job,
+      such as a sweep's reconcile, keeps its own priority outside that scale.
     kind: "project"
-    see: ["own level", "job"]
-    refs: ["https://github.com/mintswarm/mintswarm/issues/298/artifacts/4"]
+    see: ["own level", "job", "blocker"]
+    refs: ["crates/core/src/priority.rs", "https://github.com/mintswarm/mintswarm/issues/298/artifacts/4"]
+    symbols: ["effective_rank"]
 
   - term: "stride schedule"
     definition: >-
@@ -1690,3 +1693,12 @@ terms:
     kind: "project"
     see: ["sweep", "work-item DAG", "admission"]
     refs: ["docs/architecture/item-dag.md"]
+
+  - term: "current package"
+    definition: >-
+      The latest approval package on an issue, when its digest line reads; it is the only
+      package a command can decide, and a command posted before it predates it.
+    kind: "project"
+    see: ["approval package", "approval record", "command"]
+    refs: ["crates/core/src/approvals/judge.rs"]
+    symbols: ["latest_package"]

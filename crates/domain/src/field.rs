@@ -3,7 +3,7 @@
 //! A [`FieldMap`] is built from a raw [`FieldMapSpec`] and enforces the invariants of design
 //! §4.1. The tracker sees only a non-generic [`FieldRef`], so its adapter never needs the scale.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::future::Future;
 
@@ -348,6 +348,45 @@ impl FieldRead {
             Self::Unset | Self::Value(_) => None,
         }
     }
+}
+
+/// One change of a role's field on an issue, as the tracker's timeline lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldChange {
+    /// When the change was made, RFC 3339 as the tracker gives it.
+    pub at: String,
+    /// What changed.
+    pub kind: FieldChangeKind,
+}
+
+/// What one [`FieldChange`] did to the field's options.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldChangeKind {
+    /// The option was given to the issue: a label added, or a field set to it.
+    Added(String),
+    /// The option was taken away: a label removed, or a field changed from it. `None` clears
+    /// the field, whatever it held.
+    Removed(Option<String>),
+}
+
+/// The options an issue holds after `changes`, replayed in order from none: an add inserts its
+/// option, a named removal removes it (an absent option is no error), and a clear empties the
+/// set.
+pub fn options_after<'a>(changes: impl IntoIterator<Item = &'a FieldChange>) -> BTreeSet<String> {
+    let mut options = BTreeSet::new();
+    for change in changes {
+        match &change.kind {
+            FieldChangeKind::Added(option) => {
+                options.insert(option.clone());
+            }
+            FieldChangeKind::Removed(Some(option)) => {
+                options.remove(option);
+            }
+            FieldChangeKind::Removed(None) => options.clear(),
+        }
+    }
+    options
 }
 
 /// The placeholder a labels-mode pattern holds once, for the option's name.

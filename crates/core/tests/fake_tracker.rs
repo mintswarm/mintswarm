@@ -6,16 +6,17 @@
 use mintswarm_core::testing::tracker::{FakeMerge, FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_core::tracker::Listing;
 use mintswarm_domain::field::{
-    FieldError, FieldFinding, FieldRead, FieldRef, FieldSource, FieldValue,
+    FieldChange, FieldChangeKind, FieldError, FieldFinding, FieldRead, FieldRef, FieldSource,
+    FieldValue,
 };
 use mintswarm_domain::hosting::CodeOwnersFile;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, Assignee, AssignmentReason, Assignments, ChangedFile, CheckRun,
     CheckState, CheckSuite, CodeOwners, Collaborators, CombinedStatus, Comment, CommentEdits,
-    Comments, Cursor, Dependency, Direction, Fields, Issue, IssueType, Issues, Link, LinkKind,
-    Links, Login, MergeOutcome, Merged, Merges, ParentIssue, PullDetail, Reactions, RepoRole,
-    RequestedReviewers, Review, ReviewComment, ReviewThread, Reviews, Statuses, SubItem,
+    Comments, Cursor, Dependency, Direction, FieldHistory, Fields, Issue, IssueType, Issues, Link,
+    LinkKind, Links, Login, MergeOutcome, Merged, Merges, ParentIssue, PullDetail, Reactions,
+    RepoRole, RequestedReviewers, Review, ReviewComment, ReviewThread, Reviews, Statuses, SubItem,
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{AssignedEvent, IssueList, IssueQuery, IssueState, NOTE_MARKER, Token};
@@ -97,8 +98,10 @@ where
         + Collaborators
         + Reviews
         + CodeOwners
+        + FieldHistory
         + Merges<MergeToken = Token>,
 {
+    tracker.read_field_history(ISSUE, &effort()).await.unwrap();
     tracker.read_check_runs(RevId(HEAD.into())).await.unwrap();
     tracker.read_codeowners(RevId(HEAD.into())).await.unwrap();
     tracker.read_issue(ISSUE, None).await.unwrap();
@@ -1368,4 +1371,37 @@ async fn issue_reads_and_listings_carry_the_assignees_sorted_once_with_bot_flags
         .unwrap();
     assert_eq!(listed.issues.len(), 1);
     assert_eq!(listed.issues[0].assignees, expected);
+}
+
+#[tokio::test]
+async fn the_field_history_is_served_as_seeded_and_fails_as_injected() {
+    let fake = fake();
+    assert!(
+        fake.read_field_history(ISSUE, &effort())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let changes = vec![
+        FieldChange {
+            at: "2026-12-01T10:00:00Z".into(),
+            kind: FieldChangeKind::Added("S".into()),
+        },
+        FieldChange {
+            at: "2026-12-01T11:00:00Z".into(),
+            kind: FieldChangeKind::Removed(Some("S".into())),
+        },
+        FieldChange {
+            at: "2026-12-01T11:00:00Z".into(),
+            kind: FieldChangeKind::Added("M".into()),
+        },
+    ];
+    fake.put_field_history(&ISSUE, effort_source(), changes.clone());
+    assert_eq!(
+        fake.read_field_history(ISSUE, &effort()).await.unwrap(),
+        changes
+    );
+    fake.fail_field_history(&ISSUE, FakeTrackerError::ListingFailed);
+    assert!(fake.read_field_history(ISSUE, &effort()).await.is_err());
+    assert_eq!(fake.field_history_reads(), 3);
 }

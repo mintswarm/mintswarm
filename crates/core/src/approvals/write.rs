@@ -32,9 +32,14 @@
 //!
 //! An evaluation with no fresh decision finds the record a crash may have left with
 //! [`recorded`], and runs the shared steps for it. The shared steps run only inside a window,
-//! while `msw-state` is `awaiting approval` or the decision's target, so nothing a later stage
-//! set is undone; each is guarded by a read or is idempotent, so a step already done writes
-//! nothing.
+//! [`in_window`]: while `msw-state` is `awaiting approval` or the decision's target, so nothing
+//! a later stage set is undone; each is guarded by a read or is idempotent, so a step already
+//! done writes nothing.
+//!
+//! A fresh decision outside the window, a command posted while the issue was `awaiting
+//! approval` and judged after the value moved on, runs [`plan_steps`] only, step 6: its record
+//! is posted, but the value, the status and the release stay inside the window. The completion
+//! pass keeps the window, so a crash between a late record and its plan steps is not finished.
 //!
 //! A refusal, a help and a near miss each get one answer, [`answer`], and no reaction.
 //!
@@ -81,7 +86,8 @@ pub(crate) struct Effects {
     /// Why the sequence was deferred: the value moved out of the window before its write.
     pub(crate) deferred: Option<String>,
     /// Whether the evaluation failed in a way that may clear, so its job is tried again: a
-    /// [`check_and_store`] that [`Checked::Failed`].
+    /// [`check_and_store`] that [`Checked::Failed`], or a failed read of the `msw-state`
+    /// history.
     pub(crate) retry: bool,
 }
 
@@ -338,6 +344,12 @@ pub(crate) async fn answer<T: Comments>(
     Ok(())
 }
 
+/// Whether `state` is in the window the shared steps of a `kind` decision ruled `ruling` run
+/// in: `awaiting approval`, or the decision's target.
+pub(crate) fn in_window(state: &str, kind: PackageKind, ruling: Ruling) -> bool {
+    state == AWAITING_APPROVAL || state == target_of(kind, ruling)
+}
+
 /// Steps 4 to 6 for `decided`, only while `state`, the value the evaluation read, is in its
 /// window. A tracker error stops the sequence and is its detail; a value that moved out of the
 /// window before its write defers it.
@@ -354,8 +366,8 @@ where
     T: Fields + Statuses + Assignments + CommentEdits + ArtifactReads,
 {
     let target = target_of(decided.kind, decided.ruling);
-    let in_window = |value: &str| value == AWAITING_APPROVAL || value == target;
-    if !in_window(state) {
+    let window = |value: &str| in_window(value, decided.kind, decided.ruling);
+    if !window(state) {
         return Ok(());
     }
     if !set_value(
@@ -363,7 +375,7 @@ where
         settings,
         issue,
         target,
-        &in_window,
+        &window,
         Some(decided.ruling),
         effects,
     )
@@ -376,6 +388,22 @@ where
         .await
         .map_err(|error| format!("release: {error}"))?;
     effects.release_called = true;
+    plan_steps(tracker, settings, issue, comments, decided, effects).await
+}
+
+/// Step 6 for `decided`: for a plan package with a Mode line only, the shadow line in shadow
+/// mode and the decision artefact. Nothing for any other package.
+pub(crate) async fn plan_steps<T>(
+    tracker: &T,
+    settings: &Settings,
+    issue: &IssueNumber,
+    comments: &[Comment],
+    decided: &Decided<'_>,
+    effects: &mut Effects,
+) -> Result<(), String>
+where
+    T: CommentEdits + ArtifactReads,
+{
     if decided.kind != PackageKind::Plan {
         return Ok(());
     }

@@ -1,7 +1,7 @@
 //! The GitHub tracker: the capability traits the plane uses ([`Issues`], [`Links`], [`Fields`],
 //! [`Statuses`], [`Comments`], [`Assignments`], [`Reactions`], [`CommentEdits`],
 //! [`ArtifactReads`], [`Collaborators`], [`Reviews`], [`CodeOwners`], [`CommentReads`],
-//! [`ThreadWrites`], [`ReviewApprovals`] and [`Merges`]) over the
+//! [`ThreadWrites`], [`ReviewApprovals`], [`FieldHistory`] and [`Merges`]) over the
 //! `mintswarm-github` clients, design §9, and the sweep's [`Listing`] of issues.
 //!
 //! A comment is posted as a keyed comment, keyed by its [`comment_key`]: a record's or answer's
@@ -12,8 +12,8 @@
 //!
 //! Every issue call asks its [`InstallationTokens`] for one installation token, writing issues
 //! and reading the repository's metadata, and opens a fresh pass of the client it uses, so each
-//! call reads GitHub again. An issue read, a comment read and an artefact read ask instead for an
-//! issues-read token, [`GitHubTracker::issue_read_permissions`], and the pull request, check,
+//! call reads GitHub again. An issue read, a comment read, an artefact read and a field history
+//! read ask instead for an issues-read token, [`GitHubTracker::issue_read_permissions`], and the pull request, check,
 //! CODEOWNERS and collaborator permission reads for a read-only token,
 //! [`GitHubTracker::read_permissions`]. A thread's reply and resolution asks for the merge's
 //! permission set, [`GitHubTracker::thread_permissions`], since resolving a conversation needs
@@ -44,6 +44,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use mintswarm_domain::field::FieldChange;
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
@@ -55,7 +56,7 @@ use mintswarm_domain::tracker::{
     MergeOutcome, Merges, ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers, Review,
     ReviewComment, ReviewThread, Reviews, Statuses, SubItem, TrackerBase,
 };
-use mintswarm_domain::tracker::{CommentReads, ReviewApprovals, ThreadWrites};
+use mintswarm_domain::tracker::{CommentReads, FieldHistory, ReviewApprovals, ThreadWrites};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
     CommentClient, CommentError, FieldClient, FieldPass, GitHubFieldCatalogue, GitHubReads,
@@ -832,6 +833,26 @@ impl<T: InstallationTokens> CommentReads for GitHubTracker<T> {
             .token(&self.owner, &self.repo, &Self::issue_read_permissions())
             .await?;
         Ok(self.clients.reads.read_issue_comment(&token, id).await?)
+    }
+}
+
+impl<T: InstallationTokens> FieldHistory for GitHubTracker<T> {
+    /// The label events of the field's pattern in labels mode, and the issue field's events in
+    /// field mode, read with an issues-read token.
+    async fn read_field_history(
+        &self,
+        issue: IssueNumber,
+        field: &FieldRef,
+    ) -> Result<Vec<FieldChange>, Self::Error> {
+        let token = self
+            .tokens
+            .token(&self.owner, &self.repo, &Self::issue_read_permissions())
+            .await?;
+        let reads = &self.clients.reads;
+        Ok(match &field.source {
+            FieldSource::Labels { label } => reads.read_label_history(&token, issue, label).await?,
+            FieldSource::Field { name } => reads.read_field_history(&token, issue, name).await?,
+        })
     }
 }
 
