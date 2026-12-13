@@ -4,8 +4,8 @@
 //! [`Priority`] is a canonical [`Scale`], so a tracker field maps onto it through a
 //! [`FieldMap<Priority>`]. [`own_level`] turns one read of that field into a job's own level and
 //! the source it came from. [`ShareState`] holds one pass per level and orders the candidates of
-//! a claim by stride scheduling, so that the levels share the entries by their configured shares
-//! and no level waits indefinitely.
+//! a claim by stride scheduling, so that the levels share the entries by their priority scores,
+//! weighted through the priority knee, and no level waits indefinitely.
 
 use std::fmt;
 
@@ -126,14 +126,18 @@ where
         .collect()
 }
 
-/// The numerator of every stride: divisible by each share from 1 to 16, so strides are exact.
+/// The numerator of every stride: divisible by each score from 1 to 16, so strides at or below
+/// the knee are exact.
 pub const STRIDE_SCALE: u64 = 720_720;
 
-/// The smallest share a level may have.
-pub const MIN_SHARE: u32 = 1;
+/// The smallest score a level may have.
+pub const MIN_SCORE: u32 = 1;
 
-/// The largest share a level may have.
-pub const MAX_SHARE: u32 = 16;
+/// The largest score a level may have.
+pub const MAX_SCORE: u32 = 16;
+
+/// The priority knee a schedule has unless [`ShareState::with_knee`] sets another.
+pub const DEFAULT_KNEE: u32 = 16;
 
 /// One job that is ready to enter phase 2.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,79 +164,138 @@ pub struct ClassState {
 /// Why a [`ShareState`] cannot be built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShareError {
-    /// A level's share lies outside [`MIN_SHARE`] to [`MAX_SHARE`].
+    /// A level's score lies outside [`MIN_SCORE`] to [`MAX_SCORE`].
     OutOfRange {
         /// The level.
         level: Priority,
-        /// Its share.
-        share: u32,
+        /// Its score.
+        score: u32,
     },
+    /// The knee is 0.
+    ZeroKnee,
 }
 
 impl fmt::Display for ShareError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::OutOfRange { level, share } => write!(
+            Self::OutOfRange { level, score } => write!(
                 f,
-                "the share {share} of {level} lies outside {MIN_SHARE} to {MAX_SHARE}"
+                "the score {score} of {level} lies outside {MIN_SCORE} to {MAX_SCORE}"
             ),
+            Self::ZeroKnee => f.write_str("the priority knee must be at least 1"),
         }
     }
 }
 
 impl std::error::Error for ShareError {}
 
+/// The stride weight of `score` under `knee`: the score itself up to the knee, and
+/// `knee · (1 + ln(score / knee))` past it, so the weight grows logarithmically above the knee
+/// with the same slope at it.
+pub fn weight(score: u32, knee: u32) -> f64 {
+    let (score, knee) = (f64::from(score), f64::from(knee.max(1)));
+    if score <= knee {
+        score
+    } else {
+        knee * (1.0 + (score / knee).ln())
+    }
+}
+
+/// The stride of `score` under `knee`: [`STRIDE_SCALE`] over its [`weight`], rounded, and
+/// exact at or below the knee.
+fn stride_of(score: u32, knee: u32) -> u64 {
+    if score <= knee {
+        STRIDE_SCALE / u64::from(score.max(1))
+    } else {
+        // The weight is above 1, so the stride is below STRIDE_SCALE and fits a u64.
+        let stride = (STRIDE_SCALE as f64 / weight(score, knee)).round() as u64;
+        stride.max(1)
+    }
+}
+
 /// The stride schedule of one project's phase-2 entries (design §6.2 and §8.1).
 ///
-/// Arrays are indexed in [`Priority::ALL`] order: low, medium, high, urgent. A claim follows
-/// this order: [`observe`](Self::observe) with its candidates, then [`ranked`](Self::ranked),
-/// then [`charge`](Self::charge) for the entry it admits, and for that entry only. A cost of 0
-/// counts as 1.
+/// Arrays are indexed in [`Priority::ALL`] order: low, medium, high, urgent. Each level has a
+/// priority score, and its share of the entries is the score's [`weight`] under the schedule's
+/// knee. A claim follows this order: [`observe`](Self::observe) with its candidates, then
+/// [`ranked`](Self::ranked), then [`charge`](Self::charge) for the entry it admits, and for that
+/// entry only. A cost of 0 counts as 1.
 ///
 /// A level that becomes active again has its pass raised to the smallest pass among the levels
 /// that stay active, so it banks no credit while idle. When no level stays active, the largest
 /// pass stands in for the last one charged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShareState {
-    shares: [u32; 4],
+    scores: [u32; 4],
+    knee: u32,
+    strides: [u64; 4],
     classes: [ClassState; 4],
 }
 
 impl Default for ShareState {
-    /// Shares 8:4:2:1 from urgent down to low, every pass 0 and every level inactive.
+    /// Scores 8, 4, 2 and 1 from urgent down to low under the default knee, so shares 8:4:2:1,
+    /// every pass 0 and every level inactive.
     fn default() -> Self {
-        Self {
-            shares: [1, 2, 4, 8],
-            classes: [ClassState::default(); 4],
-        }
+        Self::from_parts([1, 2, 4, 8], [ClassState::default(); 4])
+            .expect("the default scores are valid")
     }
 }
 
 impl ShareState {
-    /// A fresh schedule with these shares, in low, medium, high, urgent order.
-    pub fn new(shares: [u32; 4]) -> Result<Self, ShareError> {
-        Self::from_parts(shares, [ClassState::default(); 4])
+    /// A fresh schedule with these scores, in low, medium, high, urgent order, under the
+    /// default knee.
+    pub fn new(scores: [u32; 4]) -> Result<Self, ShareError> {
+        Self::from_parts(scores, [ClassState::default(); 4])
     }
 
-    /// A schedule restored from persisted shares and level states, both in low, medium, high,
-    /// urgent order.
-    pub fn from_parts(shares: [u32; 4], classes: [ClassState; 4]) -> Result<Self, ShareError> {
-        for (&level, &share) in Priority::ALL.iter().zip(&shares) {
-            if !(MIN_SHARE..=MAX_SHARE).contains(&share) {
-                return Err(ShareError::OutOfRange { level, share });
+    /// A schedule restored from configured scores and persisted level states, both in low,
+    /// medium, high, urgent order, under the default knee.
+    pub fn from_parts(scores: [u32; 4], classes: [ClassState; 4]) -> Result<Self, ShareError> {
+        for (&level, &score) in Priority::ALL.iter().zip(&scores) {
+            if !(MIN_SCORE..=MAX_SCORE).contains(&score) {
+                return Err(ShareError::OutOfRange { level, score });
             }
         }
-        Ok(Self { shares, classes })
+        Ok(Self {
+            scores,
+            knee: DEFAULT_KNEE,
+            strides: scores.map(|score| stride_of(score, DEFAULT_KNEE)),
+            classes,
+        })
     }
 
-    /// The level's share.
-    pub fn share(&self, level: Priority) -> u32 {
-        self.shares[level.index()]
+    /// The schedule under `knee`, its strides recomputed; a knee of 0 is refused.
+    pub fn with_knee(self, knee: u32) -> Result<Self, ShareError> {
+        if knee == 0 {
+            return Err(ShareError::ZeroKnee);
+        }
+        Ok(Self {
+            knee,
+            strides: self.scores.map(|score| stride_of(score, knee)),
+            ..self
+        })
+    }
+
+    /// The schedule's levels with `classes`, in low, medium, high, urgent order, keeping its
+    /// scores and knee.
+    #[must_use]
+    pub fn with_classes(self, classes: [ClassState; 4]) -> Self {
+        Self { classes, ..self }
+    }
+
+    /// The level's priority score.
+    pub fn score(&self, level: Priority) -> u32 {
+        self.scores[level.index()]
+    }
+
+    /// The schedule's priority knee.
+    pub fn knee(&self) -> u32 {
+        self.knee
     }
 
     /// The level's stride: how far its pass advances per unit of cost.
     pub fn stride(&self, level: Priority) -> u64 {
-        STRIDE_SCALE / u64::from(self.share(level))
+        self.strides[level.index()]
     }
 
     /// The level's place in the schedule.

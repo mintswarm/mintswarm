@@ -5,8 +5,8 @@ use mintswarm_domain::field::{
 };
 use mintswarm_domain::ids::JobId;
 use mintswarm_domain::priority::{
-    ClassState, EntryCandidate, Priority, PrioritySource, STRIDE_SCALE, ShareError, ShareState,
-    own_level, setup_preset,
+    ClassState, DEFAULT_KNEE, EntryCandidate, Priority, PrioritySource, STRIDE_SCALE, ShareError,
+    ShareState, own_level, setup_preset, weight,
 };
 use mintswarm_domain::scale::{Scale, ScaleRange, Size};
 
@@ -179,13 +179,15 @@ fn setup_preset_matches_level_names_ignoring_case() {
 }
 
 #[test]
-fn shares_are_validated_and_strides_exact() {
+fn scores_are_validated_and_strides_exact() {
     let state = ShareState::default();
-    let shares: Vec<_> = Priority::ALL.iter().map(|&l| state.share(l)).collect();
-    assert_eq!(shares, [1, 2, 4, 8]);
+    let scores: Vec<_> = Priority::ALL.iter().map(|&l| state.score(l)).collect();
+    assert_eq!(scores, [1, 2, 4, 8]);
+    assert_eq!(state.knee(), DEFAULT_KNEE);
+    assert_eq!(DEFAULT_KNEE, 16);
     for &level in Priority::ALL {
         assert_eq!(
-            state.stride(level) * u64::from(state.share(level)),
+            state.stride(level) * u64::from(state.score(level)),
             STRIDE_SCALE
         );
         assert_eq!(state.class(level), ClassState::default());
@@ -195,17 +197,77 @@ fn shares_are_validated_and_strides_exact() {
         ShareState::new([1, 0, 4, 8]),
         Err(ShareError::OutOfRange {
             level: Priority::Medium,
-            share: 0
+            score: 0
         })
     );
     assert_eq!(
         ShareState::new([1, 2, 4, 17]),
         Err(ShareError::OutOfRange {
             level: Priority::Urgent,
-            share: 17
+            score: 17
         })
     );
-    assert!(ShareState::new([16, 16, 16, 16]).is_ok());
+    let flat = ShareState::new([16, 16, 16, 16]).unwrap();
+    for &level in Priority::ALL {
+        assert_eq!(flat.stride(level) * 16, STRIDE_SCALE);
+    }
+}
+
+#[test]
+fn the_knee_weighs_scores_past_it_logarithmically() {
+    assert_eq!(weight(3, 16), 3.0);
+    assert_eq!(weight(16, 16), 16.0);
+    assert_eq!(weight(8, 4), 4.0 * (1.0 + 2.0_f64.ln()));
+    assert!(weight(16, 4) < 16.0 && weight(16, 4) > weight(8, 4));
+
+    let state = ShareState::default().with_knee(4).unwrap();
+    assert_eq!(state.knee(), 4);
+    for &level in &[Priority::Low, Priority::Medium, Priority::High] {
+        assert_eq!(
+            state.stride(level) * u64::from(state.score(level)),
+            STRIDE_SCALE
+        );
+    }
+    let urgent = (STRIDE_SCALE as f64 / (4.0 * (1.0 + 2.0_f64.ln()))).round() as u64;
+    assert_eq!(state.stride(Priority::Urgent), urgent);
+
+    assert_eq!(
+        ShareState::default().with_knee(0),
+        Err(ShareError::ZeroKnee)
+    );
+    assert_eq!(
+        ShareState::default().with_knee(DEFAULT_KNEE).unwrap(),
+        ShareState::default()
+    );
+}
+
+/// The first letter of each level admitted over `claims` claims of a full backlog under
+/// `state`.
+fn admitted_over(mut state: ShareState, claims: usize) -> String {
+    let mut candidates = backlog(Priority::ALL, 200);
+    (0..claims)
+        .map(|_| match admit(&mut state, &mut candidates) {
+            Priority::Low => 'l',
+            Priority::Medium => 'm',
+            Priority::High => 'h',
+            Priority::Urgent => 'u',
+        })
+        .collect()
+}
+
+/// How many of each letter `sequence` holds, as urgent, high, medium and low.
+fn tally(sequence: &str) -> [usize; 4] {
+    ['u', 'h', 'm', 'l'].map(|letter| sequence.chars().filter(|&c| c == letter).count())
+}
+
+#[test]
+fn fifteen_backlogged_picks_follow_the_knee_weighted_shares() {
+    let default = admitted_over(ShareState::default(), 15);
+    assert_eq!(default, "uhmluuhuuhmuuhu");
+    assert_eq!(tally(&default), [8, 4, 2, 1]);
+
+    let knee = admitted_over(ShareState::default().with_knee(4).unwrap(), 15);
+    assert_eq!(tally(&knee), [7, 5, 2, 1], "{knee}");
 }
 
 #[test]
