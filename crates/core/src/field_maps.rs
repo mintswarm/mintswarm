@@ -1415,27 +1415,70 @@ where
     B: BlobStore,
     W: OperatorWarnings,
 {
+    read_role_observed::<R, F, H, B, W>(context, fields, job, item, issue, last_good)
+        .await
+        .map(|(reading, _)| reading)
+}
+
+/// [`read_role`], also giving the [`FieldRead`] the tracker answered, `None` when the read
+/// returned an error or was not made because the mapping could not be resolved.
+pub async fn read_role_observed<R, F, H, B, W>(
+    context: &FieldMapsContext<'_, H, B, W>,
+    fields: &F,
+    job: &ObservingJob,
+    item: &WorkItemId,
+    issue: IssueNumber,
+    last_good: Option<R::Scale>,
+) -> Option<(FieldReading<R::Scale>, Option<FieldRead>)>
+where
+    R: Role,
+    F: Fields,
+    H: PinHost,
+    B: BlobStore,
+    W: OperatorWarnings,
+{
     let resolved = match resolved::<R, H, B, W>(context, item).await {
         Ok(Some(resolved)) => resolved,
         Ok(None) => return None,
-        Err(()) => return Some(FieldReading::Unresolved { last_good }),
+        Err(()) => return Some((FieldReading::Unresolved { last_good }, None)),
     };
-    let revision_read = revision_before(context, &resolved).await;
+    Some(read_resolved_observed(context, &resolved, fields, job, issue, last_good).await)
+}
+
+/// Reads the field of the mapping `resolved`, which the caller resolved once with [`resolve`],
+/// on `issue` for `job`: reads the row's revision, reads the field through `fields`, checks and
+/// records the read against that revision, and warns of each new finding after the commit, as
+/// [`read_role`] does. Gives the reading and the [`FieldRead`] the tracker answered, `None` when
+/// the read returned an error.
+pub async fn read_resolved_observed<S, F, H, B, W>(
+    context: &FieldMapsContext<'_, H, B, W>,
+    resolved: &Resolved<S>,
+    fields: &F,
+    job: &ObservingJob,
+    issue: IssueNumber,
+    last_good: Option<S>,
+) -> (FieldReading<S>, Option<FieldRead>)
+where
+    S: Scale,
+    F: Fields,
+    W: OperatorWarnings,
+{
+    let revision_read = revision_before(context, resolved).await;
     let result = fields
         .read_field(issue.clone(), &resolved.map.field_ref())
         .await;
+    let read = result.as_ref().ok().cloned();
     let observation = Observation::Read { issue, result };
-    Some(
-        check(
-            context,
-            &resolved,
-            job,
-            observation,
-            revision_read,
-            last_good,
-        )
-        .await,
+    let reading = check(
+        context,
+        resolved,
+        job,
+        observation,
+        revision_read,
+        last_good,
     )
+    .await;
+    (reading, read)
 }
 
 /// Writes `option` of role `R` on `issue` for `job` of work item `item`, `None` clearing the
