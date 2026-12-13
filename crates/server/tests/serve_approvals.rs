@@ -451,6 +451,7 @@ impl World {
                 Tracked {
                     repository: REPO.to_owned(),
                     work_branch: BranchName(WORK_BRANCH.to_owned()),
+                    code_repositories: vec![],
                 },
             )]),
             commands_since: None,

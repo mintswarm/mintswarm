@@ -11,7 +11,9 @@
 //!   entries in the tables, says so with a `loaded` line, and plans its start sweep. A project
 //!   whose settings hold no `tracker.state`, or whose builder fails, gets one `off` line and a
 //!   reconcile-only hand-off ([`StateSync::reconcile_only`]): its deliveries plan `reconcile`
-//!   jobs, with no evaluator and no sweep. Approvals and the keeper are on: the hand-off reduces
+//!   and `reconcile_pull` jobs, with no evaluator and no sweep. Either hand-off is given the
+//!   project's GitHub code repositories ([`StateSync::with_code_repositories`]), whose pull
+//!   requests' deliveries plan `reconcile_pull`. Approvals and the keeper are on: the hand-off reduces
 //!   deliveries for them ([`StateSync::with_approvals`]), the evaluators judge approval commands
 //!   ([`Evaluator::with_approvals`]) and evaluate each factory pull request against the
 //!   project's work branch ([`Evaluator::with_keeper`]), and neither judges nor answers a
@@ -22,8 +24,8 @@
 //! - [`DeliveryRelay`] is the ingest's hand-off: it only tries to put the delivery on a bounded
 //!   channel, so an append never waits on the queue, still less on an evaluation. Its
 //!   [`RelayDrain`] hands each delivery to the project's [`StateSync::on_delivery`], which plans
-//!   a `reconcile` of every number it names, and an evaluation as the `evaluate` that number's
-//!   `reconcile` blocks. A full channel, a failed hand-off, a failed start sweep and a lost
+//!   a `reconcile` of every number it names, an evaluation as the `evaluate` that number's
+//!   `reconcile` blocks, and a `reconcile_pull` of a pull request in a code repository. A full channel, a failed hand-off, a failed start sweep and a lost
 //!   delivery mark the project, or for a lost delivery every loaded project, for a sweep; a mark
 //!   is cleared once [`plan_sweep`] succeeds, or at once for a project without an evaluator, and [`SWEEP_RETRY`] later the marks left are tried again. What the
 //!   channel and the marks hold at a stop is dropped: the next start's sweep lists every issue
@@ -351,13 +353,17 @@ impl ProjectBuilder for GitHubBuilder {
     }
 }
 
-/// The repository a project tracks and the branch its factory pull requests merge into.
+/// The repository a project tracks, the branch its factory pull requests merge into, and its
+/// code repositories, whose pull requests deliveries reconcile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tracked {
     /// The repository whose issues the project tracks, `owner/name`.
     pub repository: String,
     /// The work branch of the project's code repository.
     pub work_branch: BranchName,
+    /// The project's code repositories hosted on GitHub, `owner/name`, as
+    /// [`crate::serve::code_repositories`] gives them.
+    pub code_repositories: Vec<String>,
 }
 
 /// What [`load_projects`] needs beside the loaded-project channel.
@@ -368,7 +374,7 @@ pub struct LoadSetup<P: ProjectBuilder> {
     pub queue: PgJobQueue,
     /// Each project's loaded admission settings, which hold `tracker.state` and the rest.
     pub admission: ProjectAdmission,
-    /// The repository each project tracks and its work branch.
+    /// The repository each project tracks, its work branch and its code repositories.
     pub repositories: HashMap<ProjectId, Tracked>,
     /// `approvals.since` of the plane's settings: no comment created before it counts, unless
     /// one of the plane's own logins wrote it; `None` counts every comment.
@@ -385,12 +391,13 @@ pub struct LoadSetup<P: ProjectBuilder> {
 ///
 /// For each it reads the project's loaded settings, builds its tracker and stores with the
 /// builder, sets its evaluators (approvals and the keeper on), sweep, commit entry and hand-off
-/// (approvals on) in the tables,
+/// (approvals on, planning `reconcile_pull` for the pull requests of its code repositories) in
+/// the tables,
 /// reports a `loaded` [`Report::StateSync`] line and plans its start sweep with [`plan_sweep`],
 /// marking the project on the relay when that fails, with a `sweep_failed` line. A project with
 /// no `tracker.state`, or whose builder fails, gets one `off` line and a reconcile-only hand-off
-/// ([`StateSync::reconcile_only`]), with no evaluator, sweep, commit entry or start sweep. A
-/// project with no tracked GitHub repository, or whose settings have not loaded, gets one `off`
+/// ([`StateSync::reconcile_only`]), with no evaluator, sweep, commit entry or start sweep, which
+/// plans `reconcile_pull` too. A project with no tracked GitHub repository, or whose settings have not loaded, gets one `off`
 /// line and nothing else.
 pub async fn load_projects<P>(
     mut loaded: mpsc::UnboundedReceiver<ProjectId>,
@@ -429,6 +436,7 @@ pub async fn load_projects<P>(
         let Some(Tracked {
             repository,
             work_branch,
+            code_repositories,
         }) = setup.repositories.get(&project)
         else {
             off("the project tracks no GitHub repository".to_owned());
@@ -442,7 +450,8 @@ pub async fn load_projects<P>(
             off(error);
             setup.tables.hand_offs.set(
                 &project,
-                StateSync::reconcile_only(setup.queue.clone(), project.clone(), repository.clone()),
+                StateSync::reconcile_only(setup.queue.clone(), project.clone(), repository.clone())
+                    .with_code_repositories(code_repositories.clone()),
             );
         };
         let Some(state) = settings.state.clone() else {
@@ -495,7 +504,8 @@ pub async fn load_projects<P>(
                 &state.source,
                 built.keeper,
             )
-            .with_approvals(),
+            .with_approvals()
+            .with_code_repositories(code_repositories.clone()),
         );
         report(&Report::StateSync {
             project: project.0.clone(),
