@@ -99,6 +99,7 @@ fn admission_settings() -> AdmissionSettings {
         actions: ActionTable::default(),
         commit: RevId("c".repeat(40)),
         short_title: None,
+        components: None,
     }
 }
 
