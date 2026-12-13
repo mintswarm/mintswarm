@@ -1786,11 +1786,11 @@ terms:
   - term: "API listener"
     definition: >-
       The one address of mintswarm-server serve, set by --api-listen and 127.0.0.1:8788 by
-      default, that answers the Control API and mintswarm.watch.v1 over gRPC and the Control API
-      over HTTP JSON.
+      default, that answers the Control API and mintswarm.watch.v1 over gRPC, and the Control
+      API and the watch's Subscribe over HTTP JSON.
     kind: "project"
     see: ["Control API", "transcoding"]
-    refs: ["https://github.com/mintswarm/mintswarm/issues/578"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/578", "docs/architecture/control-api.md#transport"]
     replaces: ["watch listener"]
 
   - term: "mintswarm CLI"
