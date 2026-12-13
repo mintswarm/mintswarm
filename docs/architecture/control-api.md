@@ -1,0 +1,71 @@
+# The Control API
+
+The Control API, `mintswarm.control.v1`, is the one surface the console MCP, the `mintswarm` CLI and the UI read the factory through. `mintswarm-server serve` answers it, with the watch, `mintswarm.watch.v1`, on one address: the API listener. The design is [#578](https://github.com/mintswarm/mintswarm/issues/578).
+
+## Where it lives
+
+- [`api/proto/mintswarm/control/v1/`](../../api/proto/mintswarm/control/v1/): the contract. `observe.proto` declares `ObserveService` and its requests, and `resources.proto` the resources they return. Each read's `google.api.http` annotation names its HTTP route.
+- [`crates/core/src/observe.rs`](../../crates/core/src/observe.rs): `ObserveService`, over the work-item DAG's and the job queue's lock-free reads.
+- [`crates/transcode/`](../../crates/transcode/): `mintswarm-transcode`, which serves a tonic `Routes` as gRPC and as HTTP JSON on one port, and builds the OpenAPI document.
+- [`crates/server/src/serve.rs`](../../crates/server/src/serve.rs): `ApiListener` and `serve_api`, which build the routes and serve them through the transcoder.
+- [`crates/server/src/control_api.rs`](../../crates/server/src/control_api.rs): the API's title and version, and the OpenAPI document that `mintswarm-server check --openapi` writes and checks.
+
+## The services
+
+| Service | Group | Served |
+| --- | --- | --- |
+| `ObserveService` | observe: projects, items, pull requests, jobs and stage runs | Yes, on the API listener, over gRPC and HTTP JSON. Its directive read is added by [#1651](https://github.com/mintswarm/mintswarm/issues/1651), and `ListReady` and `GetPlan` by [#1631](https://github.com/mintswarm/mintswarm/issues/1631) (see [Reserved for the scheduler](#reserved-for-the-scheduler)). |
+| `ControlService` | control: steering, interrupting, resuming, cancelling, retrying, claiming and handing over items, and acknowledging directives | Not declared yet. [#1651](https://github.com/mintswarm/mintswarm/issues/1651) adds `AcknowledgeDirective`, and [#1625](https://github.com/mintswarm/mintswarm/issues/1625) the rest. |
+| `AttentionService` | answer and approve: the attention list, responses, drafts, approvals, comments and rejections | Not declared yet; [#1625](https://github.com/mintswarm/mintswarm/issues/1625) adds it. |
+| `IntakeService` | intake: drafting, validating, searching and submitting tickets | Not declared yet; [#1653](https://github.com/mintswarm/mintswarm/issues/1653) adds it. |
+| `OperateService` | operating the plane: runner registration and revocation, project adoption and release, secrets and reports, under `/v1/admin/` | Not declared yet; [#1654](https://github.com/mintswarm/mintswarm/issues/1654) adds it. |
+
+Reads bind `GET`. Writes bind `POST` with `body: "*"`, on a custom verb where the action is not a create, such as `POST /v1/projects/{project}/items/{number}:interrupt`.
+
+## Transport
+
+- **One listener.** `serve --api-listen <addr>`, `127.0.0.1:8788` by default, binds the API listener at start. Its routes hold `mintswarm.watch.v1.WatchService` and `mintswarm.control.v1.ObserveService`, served through `crates/transcode`: both over gRPC on cleartext HTTP/2, and `ObserveService` also over HTTP/1.1 and HTTP/2 as HTTP JSON at its annotated routes. `watch.v1` has no annotations, so it is gRPC only. The webhook receiver and the plane's own `/healthz` and `/readyz` stay on `listen`, 8787.
+- **The transcoder's own routes.** Beside the annotated routes it answers `/openapi.json`, the OpenAPI document of the annotated RPCs, and `/health`, `/health/live`, `/health/ready` and `/health/startup`. `/health/ready` answers `503`, since the routes hold no `grpc.health.v1` service; the probes to use are `listen`'s. Every other HTTP path gets `404`.
+- **When it serves.** The listener serves once the watch log has opened and the read pool has found the job queue's schema, which the leader's migrations make; until then calls wait in the listener's backlog. The read pool is a second pool of up to 8 connections per instance, opened with `plane::open_job_queue`, so API reads never take the executor's connections.
+- **Connections.** A connection idle for 60 seconds is closed, a stream in progress keeping it open. No HTTP/2 keepalive pings are sent, so a `Subscribe` stream whose client vanished stays open until TCP notices.
+- **Stopping.** On a stop the head follower ends, which ends the open `Subscribe` streams with `UNAVAILABLE`, and the listener is given 1 second past the drain deadline to stop; whatever it still serves then is cut.
+
+## The routes
+
+The POC serves `ObserveService`'s eight reads. Each is unary and answers from lock-free reads of the plane's own state, never from the tracker: the [work-item DAG](item-dag.md#the-reads) for projects, items and pull requests, and the [job queue](job-queue.md#the-reads) for jobs and stage runs. Each call reads one snapshot.
+
+| RPC | HTTP route | Answers |
+| --- | --- | --- |
+| `ListProjects` | `GET /v1/projects` | the projects, by id |
+| `ListItems` | `GET /v1/projects/{project}/items` | a page of the project's items, the full rows of its tracker repository, newest `updated_at` first |
+| `GetItem` | `GET /v1/projects/{project}/items/{number}` | one item, with the pull requests linked to it |
+| `ListPulls` | `GET /v1/projects/{project}/pulls` | a page of the project's pull requests, newest `updated_at` first |
+| `GetPull` | `GET /v1/projects/{project}/pulls/{owner}/{repo}/{number}` | one pull request |
+| `ListJobs` | `GET /v1/projects/{project}/jobs` | the project's live jobs, newest first |
+| `GetJob` | `GET /v1/jobs/{job}` | one live job, of any project or plane-wide |
+| `ListStageRuns` | `GET /v1/projects/{project}/runs` | a page of the stage runs, running and ended, newest start first |
+
+A request's other fields are query parameters over HTTP JSON, such as `GET /v1/projects/widgets/pulls?open=true`.
+
+## Rules
+
+- **Paging.** `page_size` is 50 when unset or 0, and a larger size is capped at 200; a negative one is `INVALID_ARGUMENT`. `page_token` is the previous page's `next_page_token`, an opaque keyset cursor over the sort key and the resource key, bound to its call, project and filters, so a page never repeats a row inserted while a client pages. The last page has an empty `next_page_token`. A malformed or foreign token is `INVALID_ARGUMENT`.
+- **Filtering.** Filters are typed request fields: the filters of one request are combined with AND, and the values within one repeated field with OR. An unset filter, a zero number, an empty string or an empty list matches everything. There is no expression language.
+- **Idempotency.** Every write carries a client `request_id`, a UUID; the plane keeps the identity and `request_id` with the result for 24 hours and answers a replay with the first result. A write that changes a versioned resource also takes its `etag`, and a stale one is `ABORTED`. The POC serves no write.
+- **Errors.** An error is a `google.rpc.Status`, answered over HTTP JSON with its standard HTTP status, carrying an `ErrorInfo` detail in the domain `mintswarm.dev` whose `reason` is a stable upper-case name, such as `ITEM_NOT_FOUND`. The codes are `INVALID_ARGUMENT`, `NOT_FOUND`, `ABORTED`, `FAILED_PRECONDITION`, `PERMISSION_DENIED`, `UNAUTHENTICATED`, `RESOURCE_EXHAUSTED` and `UNAVAILABLE`, the last when the database cannot be reached or the server is stopping, which a client retries.
+- **JSON.** HTTP JSON is ProtoJSON as the transcoder writes it: camelCase names, enum names, 64-bit integers as strings, and default values written. Untrusted text keeps the `UntrustedText` wrapper of `watch/v1/github.proto`.
+- **Versioning.** Additive changes stay in `v1`; a breaking change gets `control/v2/` beside it.
+
+## Authentication
+
+None. The API listener is for loopback only: nothing checks who calls it, so publish it on `127.0.0.1` only, as `compose.yaml` does. Authentication and authority are added by [#1654](https://github.com/mintswarm/mintswarm/issues/1654).
+
+## Reserved for the scheduler
+
+[#1631](https://github.com/mintswarm/mintswarm/issues/1631) designs the scheduler and adds these to `observe.proto` and `watch.proto`, additively in `v1`. None is declared yet.
+
+- **`ListReady`**, `GET /v1/projects/{project}/ready`: the ranked ready list towards an optional `target`, or across the whole graph without one, each entry with its rank key and why it is ready.
+- **`GetPlan`**, `GET /v1/projects/{project}/plan`: the whole plan towards the same optional `target`, with its lanes.
+- **`plane.ready_set_changed`**, a `watch.v1` kind keyed by the target whose ready set changed, or by the whole graph.
+
+A target is an item's repository and number. It may be any full row of the work-item DAG, of any kind or none: goals are optional and nothing depends on them. A target with no full row is `NOT_FOUND`. Both calls answer from the DAG's lock-free reads and the queue, never from the tracker, and the rank comes from the graph's edges only.
