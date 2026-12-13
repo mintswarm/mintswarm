@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{ActionTable, StateOption, StateSettings, StatusMode, Trust, TrustMatch};
+use mintswarm_core::executor::priority_read::plan_priority_read;
 use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
 use mintswarm_core::executor::replan::Replan;
 use mintswarm_core::executor::{Done, PlaneJobHandler};
@@ -1685,6 +1686,13 @@ async fn priority_read_row(fx: &Fixture) -> Option<(String, Value, String)> {
         })
 }
 
+/// Plans the project's `priority_read`, as the loader does for a project it serves.
+async fn plan_reads(fx: &Fixture) {
+    plan_priority_read(&fx.queue, &ProjectId(PROJECT.to_owned()))
+        .await
+        .expect("the priority_read is planned");
+}
+
 /// The keys of a payload.
 fn payload_keys(payload: &Value) -> Vec<String> {
     payload
@@ -1696,6 +1704,7 @@ fn payload_keys(payload: &Value) -> Vec<String> {
 #[tokio::test]
 async fn a_reconcile_marks_the_issue_on_the_projects_priority_read() {
     let fx = Fixture::new().await;
+    plan_reads(&fx).await;
     fx.tracker.add_issue(trusted(1));
     let handler = fx.handler().with_priority_reads();
     fx.run_with(&handler, &key(1)).await.unwrap();
@@ -1726,6 +1735,7 @@ async fn a_reconcile_marks_the_issue_on_the_projects_priority_read() {
 #[tokio::test]
 async fn a_mark_already_held_by_the_waiting_job_costs_no_write() {
     let fx = Fixture::new().await;
+    plan_reads(&fx).await;
     fx.tracker.add_issue(trusted(1));
     let handler = fx.handler().with_priority_reads();
     fx.run_with(&handler, &key(1)).await.unwrap();
@@ -1739,6 +1749,7 @@ async fn a_mark_already_held_by_the_waiting_job_costs_no_write() {
 #[tokio::test]
 async fn a_leased_priority_read_takes_the_mark_again_for_its_next_run() {
     let fx = Fixture::new().await;
+    plan_reads(&fx).await;
     fx.tracker.add_issue(trusted(1));
     let handler = fx.handler().with_priority_reads();
     fx.run_with(&handler, &key(1)).await.unwrap();
@@ -1760,6 +1771,15 @@ async fn a_leased_priority_read_takes_the_mark_again_for_its_next_run() {
         .get(0);
     assert!(rerun);
     drop(taken);
+}
+
+#[tokio::test]
+async fn a_reconcile_with_no_planned_priority_read_inserts_none() {
+    let fx = Fixture::new().await;
+    fx.tracker.add_issue(trusted(1));
+    let handler = fx.handler().with_priority_reads();
+    fx.run_with(&handler, &key(1)).await.unwrap();
+    assert_eq!(priority_read_row(&fx).await, None);
 }
 
 #[tokio::test]

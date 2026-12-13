@@ -186,11 +186,13 @@ impl PgPriority {
     }
 
     /// Coalesces `job`, a project's `priority_read`, with payload `{mark: <the clock>}` in the
-    /// caller's locked transaction `tx`, unless the job holding its key is waiting with `mark`
-    /// already in its payload, which costs no write. A leased holder is coalesced all the
-    /// same: its attempt may have read the issue before the change, and the new value differs
-    /// from the payload it took, so its completion carries the mark into its next run. Gives
-    /// whether it wrote.
+    /// caller's locked transaction `tx`, unless no job holds its key, or the holder is waiting
+    /// with `mark` already in its payload, either of which costs no write. With no holder the
+    /// project's reads are not served here: the loader plans the job of every project it
+    /// serves, and the job repeats for good, so a mark never inserts one. A leased holder is
+    /// coalesced all the same: its attempt may have read the issue before the change, and the
+    /// new value differs from the payload it took, so its completion carries the mark into its
+    /// next run. Gives whether it wrote.
     pub(crate) async fn mark_in(
         tx: &LockedTx,
         mut job: NewJob,
@@ -199,12 +201,13 @@ impl PgPriority {
         let Some(key) = job.coalesce_key.clone() else {
             return Err(PgJobQueueError::NoCoalesceKey(job.kind));
         };
-        if let Some(row) = tx.query_opt(sql::MARKED, &[&key, &mark]).await? {
-            let status: String = row.try_get(0).map_err(PgJobQueueError::Postgres)?;
-            let marked: bool = row.try_get(1).map_err(PgJobQueueError::Postgres)?;
-            if marked && status != "JOB_STATUS_LEASED" {
-                return Ok(false);
-            }
+        let Some(row) = tx.query_opt(sql::MARKED, &[&key, &mark]).await? else {
+            return Ok(false);
+        };
+        let status: String = row.try_get(0).map_err(PgJobQueueError::Postgres)?;
+        let marked: bool = row.try_get(1).map_err(PgJobQueueError::Postgres)?;
+        if marked && status != "JOB_STATUS_LEASED" {
+            return Ok(false);
         }
         let value: i64 = tx
             .query_one(sql::MARK_VALUE, &[])
