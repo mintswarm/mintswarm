@@ -44,6 +44,7 @@
 pub mod github_status;
 pub mod listen;
 pub mod pin;
+pub mod priority_read;
 pub mod prune;
 pub mod reconcile;
 pub mod replan;

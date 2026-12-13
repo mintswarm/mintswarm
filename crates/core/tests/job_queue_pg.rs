@@ -964,12 +964,13 @@ async fn only_service_kinds_may_lack_a_work_item() {
                 service(JobKind::Replan, Some(7)),
                 service(JobKind::Sweep, None),
                 service(JobKind::ReconcilePull, None),
+                service(JobKind::PriorityRead, None),
             ],
             vec![],
         )
         .await
         .unwrap();
-    assert_eq!(jobs.len(), 4);
+    assert_eq!(jobs.len(), 5);
     let taken = take(&queue, 10, LEASE).await;
     assert!(taken.iter().all(|taken| matches!(
         &taken.job.scope,
@@ -984,6 +985,12 @@ async fn only_service_kinds_may_lack_a_work_item() {
                         project: ProjectId(PROJECT.into()),
                         issue: None,
                     })),
+        "{taken:?}"
+    );
+    assert!(
+        taken
+            .iter()
+            .any(|taken| taken.job.kind == Kind::Job(JobKind::PriorityRead)),
         "{taken:?}"
     );
 
@@ -2180,6 +2187,13 @@ const JOB_ATTEMPTS_ITEM_UP: &str =
 const JOB_ATTEMPTS_ITEM_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261213110026_job_attempts_item.down.sql");
 
+/// The migration that admits the priority read among the service kinds of `jobs_service_kind`
+/// and lets `priority_from` name the issue a raised level came from.
+const PRIORITY_READS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261213020659_priority_reads.up.sql");
+const PRIORITY_READS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261213020659_priority_reads.down.sql");
+
 /// The version of an embedded file: the leading 14 digits of its file name.
 fn version_of_file(path: &str) -> &str {
     let file = path.rsplit('/').next().unwrap_or(path);
@@ -2279,6 +2293,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
         &admin,
         JOB_ATTEMPTS_ITEM_DOWN,
         "the attempt log item index's down migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        PRIORITY_READS_DOWN,
+        "the priority reads' down migration",
     )
     .await;
     run_migration(
@@ -2397,6 +2417,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     run_migration(&admin, ITEM_DAG_PULLS_UP, "the DAG pull rows' up migration").await;
     run_migration(
         &admin,
+        PRIORITY_READS_UP,
+        "the priority reads' up migration",
+    )
+    .await;
+    run_migration(
+        &admin,
         JOB_ATTEMPTS_ITEM_UP,
         "the attempt log item index's up migration",
     )
@@ -2425,10 +2451,128 @@ async fn schema_ready_needs_the_reconcile_pull_kind() {
         "the pull request reconcile kind's up migration",
     )
     .await;
+    run_migration(
+        &admin,
+        PRIORITY_READS_UP,
+        "the priority reads' up migration",
+    )
+    .await;
     queue
         .schema_ready()
         .await
         .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_priority_read_kind() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        PRIORITY_READS_DOWN,
+        "the priority reads' down migration",
+    )
+    .await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(
+        &admin,
+        PRIORITY_READS_UP,
+        "the priority reads' up migration",
+    )
+    .await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+/// Inserts a work-item job of issue `issue` with the priority columns given, as raw SQL that the
+/// CHECKs judge: `own` and `source` by name, `priority` as `jobs.priority` holds it.
+async fn insert_priority_row(
+    admin: &Client,
+    issue: i64,
+    own: Option<&str>,
+    source: Option<&str>,
+    priority: i32,
+    from: Option<i64>,
+) -> Result<u64, tokio_postgres::Error> {
+    admin
+        .execute(
+            "WITH item AS (INSERT INTO mintswarm.work_items (project_id, issue, kind)              VALUES ($1, $2, 'WORK_ITEM_KIND_IMPLEMENTATION') RETURNING id)              INSERT INTO mintswarm.jobs (work_item_id, kind, executor, priority, priority_own,              priority_source, priority_from, priority_read_at)              SELECT id, 'JOB_KIND_IMPLEMENT', 'EXECUTOR_RUNNER', $3, $4, $5, $6,              CASE WHEN $4::text IS NULL THEN NULL ELSE statement_timestamp() END FROM item",
+            &[&PROJECT, &issue, &priority, &own, &source, &from],
+        )
+        .await
+}
+
+#[tokio::test]
+async fn priority_from_names_a_parent_or_the_issue_that_raised_the_level() {
+    let (_db, _queue, admin) = setup().await;
+    insert_priority_row(&admin, 1, Some("high"), Some("parent"), 2, Some(9))
+        .await
+        .expect("a parent-sourced row names its parent");
+    insert_priority_row(&admin, 2, Some("low"), Some("tracker"), 3, Some(7))
+        .await
+        .expect("a raised row names the issue that raised it");
+    assert_check_violation(
+        insert_priority_row(&admin, 3, None, None, 1, Some(7)).await,
+        "jobs_priority_from",
+        "no own level",
+    );
+    assert_check_violation(
+        admin
+            .execute(
+                "UPDATE mintswarm.jobs SET priority_source = NULL WHERE priority_from = 7",
+                &[],
+            )
+            .await,
+        "jobs_priority_read",
+        "a NULL source with an own level",
+    );
+    assert_check_violation(
+        insert_priority_row(&admin, 4, Some("high"), Some("tracker"), 2, Some(7)).await,
+        "jobs_priority_from",
+        "source tracker at the own rank",
+    );
+}
+
+#[tokio::test]
+async fn the_priority_reads_down_migration_clears_priority_from_on_raised_rows() {
+    let (_db, _queue, admin) = setup().await;
+    insert_priority_row(&admin, 1, Some("low"), Some("tracker"), 3, Some(7))
+        .await
+        .expect("a raised tracker row");
+    insert_priority_row(&admin, 2, Some("medium"), Some("parent"), 2, Some(8))
+        .await
+        .expect("a raised parent row");
+    insert_priority_row(&admin, 3, Some("high"), Some("parent"), 2, Some(9))
+        .await
+        .expect("an unraised parent row");
+    run_migration(
+        &admin,
+        PRIORITY_READS_DOWN,
+        "the priority reads' down migration",
+    )
+    .await;
+    let from: Vec<(i64, Option<i64>)> = admin
+        .query(
+            "SELECT w.issue, j.priority_from FROM mintswarm.jobs j              JOIN mintswarm.work_items w ON w.id = j.work_item_id ORDER BY w.issue",
+            &[],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(from, [(1, None), (2, None), (3, Some(9))]);
+    run_migration(
+        &admin,
+        PRIORITY_READS_UP,
+        "the priority reads' up migration",
+    )
+    .await;
 }
 
 /// The columns of `mintswarm.table`, each as `name type nullable`, in column order.
@@ -3229,9 +3373,10 @@ async fn old_kinds_counters_and_escalations_migrate_to_the_generated_names() {
                           attempt, lease_epoch, executor, started_at, ended_at, outcome) \
                           VALUES ($1, $2, 1, $3, 'a', 1, 'plane:x', now(), now(), \
                           'ATTEMPT_OUTCOME_KIND_SUCCEEDED') RETURNING id";
-    // `reconcile_pull` postdates the job kind names migration, which has no old name for it.
+    // `reconcile_pull` and `priority_read` postdate the job kind names migration, which has no
+    // old name for them.
     let kinds: Vec<Kind> = specified::<JobKind>()
-        .filter(|kind| *kind != JobKind::ReconcilePull)
+        .filter(|kind| !matches!(kind, JobKind::ReconcilePull | JobKind::PriorityRead))
         .map(Kind::Job)
         .chain(specified::<InteractionKind>().map(Kind::Interaction))
         .collect();
@@ -3912,7 +4057,14 @@ async fn the_runner_registry_migration_reverts_and_applies_again() {
     for round in 0..2 {
         // The later migrations are reverted first and applied again last, in version order: the
         // job kind names' re-adds the CHECKs the registry's adds, over the generated names, and
-        // the pull request reconcile kind's re-adds `jobs_service_kind` with its kind.
+        // the pull request reconcile kind's and the priority reads' re-add `jobs_service_kind`
+        // with their kinds.
+        run_migration(
+            &admin,
+            PRIORITY_READS_DOWN,
+            "the priority reads' down migration",
+        )
+        .await;
         run_migration(
             &admin,
             RECONCILE_PULL_DOWN,
@@ -3967,6 +4119,12 @@ async fn the_runner_registry_migration_reverts_and_applies_again() {
             &admin,
             RECONCILE_PULL_UP,
             "the pull request reconcile kind's up migration",
+        )
+        .await;
+        run_migration(
+            &admin,
+            PRIORITY_READS_UP,
+            "the priority reads' up migration",
         )
         .await;
         assert_eq!(catalog_by_name(&admin).await, before, "round {round}");

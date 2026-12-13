@@ -348,6 +348,10 @@ enum JobKind {
   // A per-PR service job, which has no work item: brings one pull request's
   // row in line with GitHub (#1646).
   JOB_KIND_RECONCILE_PULL = 39;
+  // A per-project service job, which has no work item: reads the priority of
+  // the project's open work-item jobs and resolves their effective levels, then
+  // plans itself again (#323).
+  JOB_KIND_PRIORITY_READ = 40;
 }
 
 // The kind of an interaction job: a job that waits for a person, completed by

@@ -298,7 +298,8 @@
               "JOB_KIND_PRUNE_JOB_LOG",
               "JOB_KIND_PRUNE_RUNNERS",
               "JOB_KIND_PIN",
-              "JOB_KIND_RECONCILE_PULL"
+              "JOB_KIND_RECONCILE_PULL",
+              "JOB_KIND_PRIORITY_READ"
             ],
             "type": "string"
           }
@@ -630,7 +631,8 @@
               "JOB_KIND_PRUNE_JOB_LOG",
               "JOB_KIND_PRUNE_RUNNERS",
               "JOB_KIND_PIN",
-              "JOB_KIND_RECONCILE_PULL"
+              "JOB_KIND_RECONCILE_PULL",
+              "JOB_KIND_PRIORITY_READ"
             ],
             "type": "string"
           },
@@ -1447,7 +1449,8 @@
                   "JOB_KIND_PRUNE_JOB_LOG",
                   "JOB_KIND_PRUNE_RUNNERS",
                   "JOB_KIND_PIN",
-                  "JOB_KIND_RECONCILE_PULL"
+                  "JOB_KIND_RECONCILE_PULL",
+                  "JOB_KIND_PRIORITY_READ"
                 ],
                 "type": "string"
               },
