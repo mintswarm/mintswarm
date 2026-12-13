@@ -270,11 +270,12 @@ pub(super) fn share_over(base: &ShareState, rows: &[Row]) -> Result<ShareState, 
     Ok(base.clone().with_classes(classes))
 }
 
+/// The arrays `sql::SAVE_PRIORITY_SHARE` unnests: each level's name, pass and active flag.
+pub(super) type ShareArrays = (Vec<&'static str>, Vec<i64>, Vec<bool>);
+
 /// The three arrays `sql::SAVE_PRIORITY_SHARE` unnests for `state`: each level's name, pass and
 /// active flag, in `Priority::ALL` order.
-pub(super) fn share_arrays(
-    state: &ShareState,
-) -> Result<(Vec<&'static str>, Vec<i64>, Vec<bool>), PgJobQueueError> {
+pub(super) fn share_arrays(state: &ShareState) -> Result<ShareArrays, PgJobQueueError> {
     let mut names = Vec::with_capacity(4);
     let mut passes = Vec::with_capacity(4);
     let mut active = Vec::with_capacity(4);
