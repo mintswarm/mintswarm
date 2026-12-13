@@ -1645,3 +1645,22 @@ terms:
     kind: "project"
     see: ["phase 1", "size", "priority share"]
     refs: ["https://github.com/mintswarm/mintswarm/issues/298#issuecomment-7126940158"]
+
+  - term: "pick-up"
+    definition: >-
+      The write that sets an issue's msw-state to queued, by anyone but the keeper, which
+      state-sync evaluates at once as the start of the issue's work.
+    kind: "project"
+    see: ["msw-state", "keeper"]
+    refs: ["crates/core/src/item_dag/trigger.rs", "docs/architecture/state-sync.md"]
+    symbols: ["PickUp"]
+
+  - term: "pull row"
+    definition: >-
+      The work-item DAG's record of one pull request of a project's code repositories, with its
+      draft, review and merge facts, its phase and its link to the item its head branch names,
+      written by the reconcile_pull job.
+    kind: "project"
+    see: ["work-item DAG", "pull request phase"]
+    refs: ["docs/architecture/item-dag.md#pull-request-reconciliation"]
+    symbols: ["PullRow"]
