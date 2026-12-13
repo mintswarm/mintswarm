@@ -573,8 +573,14 @@ pub async fn load_projects<P>(
             .commits
             .set(&project, (repository.clone(), Arc::clone(&built.store)));
         tables.swept.set(&project, ());
-        start_priority_reads(&setup, &project, repository, Arc::clone(&built.tracker), &report)
-            .await;
+        start_priority_reads(
+            &setup,
+            &project,
+            repository,
+            Arc::clone(&built.tracker),
+            &report,
+        )
+        .await;
         let Some(state) = settings.state.clone() else {
             reconcile_only("tracker.state is absent".to_owned());
             start_sweep(&setup, &project, &report).await;
