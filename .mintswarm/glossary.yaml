@@ -1664,3 +1664,12 @@ terms:
     see: ["work-item DAG", "pull request phase"]
     refs: ["docs/architecture/item-dag.md#pull-request-reconciliation"]
     symbols: ["PullRow"]
+
+  - term: "current package"
+    definition: >-
+      The latest approval package on an issue, when its digest line reads; it is the only
+      package a command can decide, and a command posted before it predates it.
+    kind: "project"
+    see: ["approval package", "approval record", "command"]
+    refs: ["crates/core/src/approvals/judge.rs"]
+    symbols: ["latest_package"]
