@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{ActionTable, StateOption, StateSettings, StatusMode, Trust, TrustMatch};
+use mintswarm_core::executor::priority_read::plan_priority_read;
 use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
 use mintswarm_core::executor::replan::Replan;
 use mintswarm_core::executor::{Done, PlaneJobHandler};
@@ -1663,4 +1664,128 @@ async fn a_reconcile_links_pull_rows_and_its_demotion_clears_them() {
     assert_eq!(unlinked.row.item, None);
     assert_eq!(unlinked.row.head_item, Some(IssueNumber(12)));
     assert_eq!(unlinked.version, linked.version.next());
+}
+
+/// The `priority_read` job's status, payload and `xmin`, the last of which changes on every
+/// write of the row; `None` when there is none.
+async fn priority_read_row(fx: &Fixture) -> Option<(String, Value, String)> {
+    fx.admin
+        .query_opt(
+            "SELECT status, payload::text, xmin::text FROM mintswarm.jobs \
+             WHERE kind = 'JOB_KIND_PRIORITY_READ' AND coalesce_key = 'priority_read:p'",
+            &[],
+        )
+        .await
+        .expect("the test store answers")
+        .map(|row| {
+            (
+                row.get(0),
+                serde_json::from_str(row.get::<_, &str>(1)).expect("a JSON payload"),
+                row.get(2),
+            )
+        })
+}
+
+/// Plans the project's `priority_read`, as the loader does for a project it serves.
+async fn plan_reads(fx: &Fixture) {
+    plan_priority_read(&fx.queue, &ProjectId(PROJECT.to_owned()))
+        .await
+        .expect("the priority_read is planned");
+}
+
+/// The keys of a payload.
+fn payload_keys(payload: &Value) -> Vec<String> {
+    payload
+        .as_object()
+        .map(|object| object.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_reconcile_marks_the_issue_on_the_projects_priority_read() {
+    let fx = Fixture::new().await;
+    plan_reads(&fx).await;
+    fx.tracker.add_issue(trusted(1));
+    let handler = fx.handler().with_priority_reads();
+    fx.run_with(&handler, &key(1)).await.unwrap();
+    let (status, payload, _) = priority_read_row(&fx).await.expect("a priority_read job");
+    assert_eq!(status, "JOB_STATUS_OPEN");
+    assert_eq!(payload_keys(&payload), ["issue:1"]);
+    let scope: (Option<String>, Option<i64>, Option<i64>) = {
+        let row = fx
+            .admin
+            .query_one(
+                "SELECT project_id, issue, work_item_id FROM mintswarm.jobs \
+                 WHERE kind = 'JOB_KIND_PRIORITY_READ'",
+                &[],
+            )
+            .await
+            .expect("the test store answers");
+        (row.get(0), row.get(1), row.get(2))
+    };
+    assert_eq!(scope, (Some(PROJECT.to_owned()), None, None));
+
+    // A close is marked too.
+    fx.tracker.add_issue(closed(trusted(2)));
+    fx.run_with(&handler, &key(2)).await.unwrap();
+    let (_, payload, _) = priority_read_row(&fx).await.expect("a priority_read job");
+    assert_eq!(payload_keys(&payload), ["issue:1", "issue:2"]);
+}
+
+#[tokio::test]
+async fn a_mark_already_held_by_the_waiting_job_costs_no_write() {
+    let fx = Fixture::new().await;
+    plan_reads(&fx).await;
+    fx.tracker.add_issue(trusted(1));
+    let handler = fx.handler().with_priority_reads();
+    fx.run_with(&handler, &key(1)).await.unwrap();
+    let before = priority_read_row(&fx).await.expect("a priority_read job");
+
+    fx.run_with(&handler, &key(1)).await.unwrap();
+    let after = priority_read_row(&fx).await.expect("a priority_read job");
+    assert_eq!(after, before, "the job's row is not written again");
+}
+
+#[tokio::test]
+async fn a_leased_priority_read_takes_the_mark_again_for_its_next_run() {
+    let fx = Fixture::new().await;
+    plan_reads(&fx).await;
+    fx.tracker.add_issue(trusted(1));
+    let handler = fx.handler().with_priority_reads();
+    fx.run_with(&handler, &key(1)).await.unwrap();
+    let taken = fx.take(JobKind::PriorityRead).await;
+    let (_, held, _) = priority_read_row(&fx).await.expect("a priority_read job");
+
+    fx.run_with(&handler, &key(1)).await.unwrap();
+    let (status, payload, _) = priority_read_row(&fx).await.expect("a priority_read job");
+    assert_eq!(status, "JOB_STATUS_LEASED");
+    assert_ne!(payload["issue:1"], held["issue:1"], "a new mark value");
+    let rerun: bool = fx
+        .admin
+        .query_one(
+            "SELECT rerun FROM mintswarm.jobs WHERE kind = 'JOB_KIND_PRIORITY_READ'",
+            &[],
+        )
+        .await
+        .expect("the test store answers")
+        .get(0);
+    assert!(rerun);
+    drop(taken);
+}
+
+#[tokio::test]
+async fn a_reconcile_with_no_planned_priority_read_inserts_none() {
+    let fx = Fixture::new().await;
+    fx.tracker.add_issue(trusted(1));
+    let handler = fx.handler().with_priority_reads();
+    fx.run_with(&handler, &key(1)).await.unwrap();
+    assert_eq!(priority_read_row(&fx).await, None);
+}
+
+#[tokio::test]
+async fn without_priority_reads_a_reconcile_marks_nothing() {
+    let fx = Fixture::new().await;
+    fx.tracker.add_issue(trusted(1));
+    fx.run(1).await.unwrap();
+    assert_eq!(priority_read_row(&fx).await, None);
 }

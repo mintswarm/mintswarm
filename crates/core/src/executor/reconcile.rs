@@ -33,7 +33,10 @@
 //! and a demotion clears those links: the DAG store does both inside the row write. The pull
 //! rows themselves are written by the `reconcile_pull` handler in [`pull`].
 //!
-//! A run that finds nothing changed only stamps the row's `reconciled_at` and enqueues nothing.
+//! A run that finds nothing changed only stamps the row's `reconciled_at` and enqueues no
+//! `replan`. Built [`Reconcile::with_priority_reads`], every run for a number in the project's
+//! repository, closes included, also marks it on the project's `priority_read` job in the same
+//! locked transaction, which costs no write when the waiting job holds the mark already.
 //! A job that runs out of retries is re-opened [`PENDING_RETRY`] later, since no escalation can
 //! be raised for it.
 
@@ -67,7 +70,7 @@ use mintswarm_proto::watch::v1::ActorClass;
 use mintswarm_rules::approver::item_owner;
 use serde_json::{Value, json};
 
-use super::{Done, HandlerFuture, PlaneJobHandler};
+use super::{Done, HandlerFuture, PlaneJobHandler, priority_read};
 use crate::item_dag::postgres::PgTrackedItems;
 use crate::item_dag::{
     Bookkeeping, ItemDag, ItemWrite, Mark, PgItemDag, StoredItem, TrackedItems, TrackedItemsError,
@@ -201,6 +204,7 @@ pub struct Reconcile<R> {
     admission: ProjectAdmission,
     senders: ProjectSenders,
     repositories: Arc<HashMap<ProjectId, String>>,
+    priority_reads: bool,
 }
 
 impl<R> std::fmt::Debug for Reconcile<R> {
@@ -209,6 +213,7 @@ impl<R> std::fmt::Debug for Reconcile<R> {
             .field("queue", &self.queue)
             .field("dag", &self.dag)
             .field("repositories", &self.repositories)
+            .field("priority_reads", &self.priority_reads)
             .finish_non_exhaustive()
     }
 }
@@ -222,6 +227,7 @@ impl<R> Clone for Reconcile<R> {
             admission: self.admission.clone(),
             senders: self.senders.clone(),
             repositories: Arc::clone(&self.repositories),
+            priority_reads: self.priority_reads,
         }
     }
 }
@@ -253,7 +259,17 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
             admission,
             senders,
             repositories: Arc::new(repositories),
+            priority_reads: false,
         }
+    }
+
+    /// The handler that also marks each number of the project's repository it reconciles,
+    /// closes included, on the project's `priority_read` job in its locked transaction
+    /// ([`priority_read::mark_issue_in`]), so the issue's priority is read at once. Only for a
+    /// plane that runs `priority_read` jobs.
+    pub fn with_priority_reads(mut self) -> Self {
+        self.priority_reads = true;
+        self
     }
 
     /// Runs the `reconcile` job `job`; see the module documentation.
@@ -626,6 +642,9 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
         let count = targets.0.len();
         for (target, causes) in targets.0 {
             PgJobQueue::coalesce_in(tx, replan_job(&target, &causes)).await?;
+        }
+        if self.priority_reads && key.repository() == own {
+            priority_read::mark_issue_in(tx, key.project(), key.issue()).await?;
         }
         Ok(count)
     }

@@ -401,6 +401,8 @@ struct State {
     issue_reads: usize,
     /// How many times [`NamedFieldReads::read_named_fields`] was called.
     named_field_reads: usize,
+    /// How many times [`Fields::read_field`] was called.
+    field_reads: usize,
     /// How many times [`Links::read_dependencies`] was called.
     dependency_reads: usize,
     /// Every listing asked for, in order.
@@ -709,6 +711,7 @@ impl FakeTracker {
                 permission_reads: 0,
                 parent_reads: 0,
                 issue_reads: 0,
+                field_reads: 0,
                 named_field_reads: 0,
                 dependency_reads: 0,
                 listings: Vec::new(),
@@ -1125,6 +1128,11 @@ impl FakeTracker {
     /// How many times [`Issues::read_issue`] was called.
     pub fn issue_reads(&self) -> usize {
         self.state().issue_reads
+    }
+
+    /// How many times [`Fields::read_field`] was called, failed calls included.
+    pub fn field_reads(&self) -> usize {
+        self.state().field_reads
     }
 
     /// How many times [`NamedFieldReads::read_named_fields`] was called.
@@ -1773,6 +1781,7 @@ impl Fields for FakeTracker {
         field: &FieldRef,
     ) -> Result<FieldRead, FieldError> {
         let mut state = self.state();
+        state.field_reads += 1;
         state.field_check(&issue)?;
         let key = (issue, field.source.clone());
         if let Some(names) = state.conflicts.get(&key) {
