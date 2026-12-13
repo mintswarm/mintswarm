@@ -205,7 +205,7 @@ impl Fixture {
 
     async fn plan(&self, key: &PullKey) -> Coalesced {
         self.queue
-            .coalesce(reconcile_pull_job(key))
+            .coalesce(reconcile_pull_job(key, 0))
             .await
             .expect("the test store answers")
     }
