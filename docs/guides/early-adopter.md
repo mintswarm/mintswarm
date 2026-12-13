@@ -648,7 +648,7 @@ development_runner:
 
 Replace `12345678` with the bee's installation id: in the organisation's settings, GitHub Apps, the bee's **Configure** page, whose URL ends in `/installations/<id>`. `serve` mints bee tokens from that installation for the code repository and the memory store, with the bee's App config from `MSW_APP_CONFIG` in the unit below.
 
-Keep `listen`, `--api-listen` and `development_runner.listen` on loopback: nothing checks who calls them, and anyone who reaches the development runner can mint the project's tokens. The database password comes from `MINTSWARM_DATABASE_PASSWORD_FILE` in the unit below, so it is not in the file. [The settings](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/crates/server/README.md#the-settings) in `crates/server/README.md` lists every key.
+Keep `listen`, `--api-listen` (from the first pre-release after `v0.1.0-rc.1`; see the note under the unit) and `development_runner.listen` on loopback: nothing checks who calls them, and anyone who reaches the development runner can mint the project's tokens. The database password comes from `MINTSWARM_DATABASE_PASSWORD_FILE` in the unit below, so it is not in the file. [The settings](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/crates/server/README.md#the-settings) in `crates/server/README.md` lists every key.
 
 ### The systemd user unit
 
