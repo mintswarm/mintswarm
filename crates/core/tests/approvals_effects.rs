@@ -1,21 +1,23 @@
 //! The effects of approvals on `FakeTracker`, design #548 §6.4: their order on a plan approval,
-//! the values each decision sets, duplicates, completion after a crash, the answers, and the
-//! event on each decision's line.
+//! the values each decision sets, duplicates, completion after a crash, the answers, the event on
+//! each decision's line, and a decision judged after the value moved on, by the `msw-state`
+//! history.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
 use mintswarm_config::{
-    AWAITING_APPROVAL, AWAITING_MERGE, Action, ActionTable, ActionTrust, NONE, PLAN_APPROVED,
-    PLANNING, People, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustMatch,
+    AWAITING_APPROVAL, AWAITING_MERGE, Action, ActionTable, ActionTrust, IN_REVIEW, NONE,
+    PLAN_APPROVED, PLANNING, People, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode,
+    Trust, TrustMatch,
 };
 use mintswarm_core::approvals::evaluate::evaluate;
 use mintswarm_core::approvals::trigger::ApprovalCause;
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::state_sync::Settings;
 use mintswarm_core::state_sync::queue::{Entry, Evaluator};
-use mintswarm_core::testing::tracker::{FakeTracker, FakeWrite};
+use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_domain::artefact::ArtefactKind;
-use mintswarm_domain::field::FieldSource;
+use mintswarm_domain::field::{FieldChange, FieldChangeKind, FieldSource};
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::records::Decision;
 use mintswarm_domain::records::Json;
@@ -821,4 +823,107 @@ async fn approvals_on_a_closed_issue_write_nothing() {
     let line = run(&fake, 22).await;
     assert!(fake.writes().contains(&set_status(22)), "{line}");
     assert_eq!(line["outcome"], "judged", "{line}");
+}
+
+// A decision judged after the value moved on.
+
+/// The `msw-state` history of #1612's shape: `planning`, `awaiting approval` from the package's
+/// minute, then `in review` at minute 30.
+fn moved_on() -> Vec<FieldChange> {
+    let change = |minute, kind| FieldChange {
+        at: time(minute),
+        kind,
+    };
+    vec![
+        change(0, FieldChangeKind::Added(PLANNING.to_owned())),
+        change(1, FieldChangeKind::Removed(Some(PLANNING.to_owned()))),
+        change(1, FieldChangeKind::Added(AWAITING_APPROVAL.to_owned())),
+        change(
+            30,
+            FieldChangeKind::Removed(Some(AWAITING_APPROVAL.to_owned())),
+        ),
+        change(30, FieldChangeKind::Added(IN_REVIEW.to_owned())),
+    ]
+}
+
+#[tokio::test]
+async fn a_late_approve_in_review_posts_its_record_and_plan_artefacts() {
+    let fake = issue(20, IN_REVIEW, PackageKind::Plan);
+    fake.put_field_history(&IssueNumber(20), field_source(), moved_on());
+    command(&fake, 20, COMMAND, MAINTAINER, 5, "approve");
+    let line = run(&fake, 20).await;
+
+    let writes = fake.writes();
+    assert_eq!(
+        kinds(&writes),
+        ["React", "PostComment", "EditComment", "UpdateArtifact"],
+        "{line}"
+    );
+    // The record binds the package the command answered, with its digest and binding list.
+    assert_eq!(
+        writes[1],
+        FakeWrite::PostComment {
+            issue: IssueNumber(20),
+            body: record_body(20, PackageKind::Plan, Ruling::Approved),
+        }
+    );
+    let tree = decided_artifact(&fake, 20);
+    let maintainer = key(&tree, "maintainer").unwrap();
+    assert_eq!(
+        key(maintainer, "ruling"),
+        Some(&Json::String("approved".to_owned()))
+    );
+    // Nothing a later stage set is undone.
+    assert_eq!(
+        fake.field(&IssueNumber(20), &field_source()).as_deref(),
+        Some(IN_REVIEW)
+    );
+    assert_eq!(line["release_called"], false, "{line}");
+    assert_eq!(line["history"], "placed", "{line}");
+    assert_eq!(line["outcome"], "judged", "{line}");
+    assert_eq!(line["judged"][0]["verdict"], "approve", "{line}");
+    assert_eq!(line["event"], v1::Event::Approved.as_str_name());
+    assert_eq!(
+        line["wrote"],
+        json!(["store", "react", "record", "shadow", "artifact"])
+    );
+}
+
+#[tokio::test]
+async fn the_history_is_read_only_when_a_command_needs_it() {
+    // Awaiting approval: the value now is the value at the command's time.
+    let fake = issue(21, AWAITING_APPROVAL, PackageKind::Plan);
+    command(&fake, 21, COMMAND, MAINTAINER, 5, "approve");
+    let line = run(&fake, 21).await;
+    assert_eq!(fake.field_history_reads(), 0, "{line}");
+    assert_eq!(line["history"], "not_read");
+
+    // No command still to answer.
+    let fake = issue(21, IN_REVIEW, PackageKind::Plan);
+    let line = run(&fake, 21).await;
+    assert_eq!(fake.field_history_reads(), 0, "{line}");
+    assert_eq!(line["history"], "not_read");
+}
+
+#[tokio::test]
+async fn a_failed_history_read_retries_with_nothing_written() {
+    let fake = issue(22, IN_REVIEW, PackageKind::Plan);
+    fake.fail_field_history(&IssueNumber(22), FakeTrackerError::ListingFailed);
+    command(&fake, 22, COMMAND, MAINTAINER, 5, "approve");
+    let line = run(&fake, 22).await;
+    assert!(fake.writes().is_empty(), "{line}");
+    assert_eq!(fake.field_history_reads(), 1);
+    assert_eq!(line["outcome"], "failed", "{line}");
+    assert_eq!(line["retry"], true, "{line}");
+}
+
+#[tokio::test]
+async fn an_incomplete_history_refuses_on_the_current_value() {
+    let fake = issue(23, IN_REVIEW, PackageKind::Plan);
+    command(&fake, 23, COMMAND, MAINTAINER, 5, "approve");
+    let line = run(&fake, 23).await;
+    assert_eq!(line["history"], "incomplete", "{line}");
+    assert_eq!(line["judged"][0]["check"], 5, "{line}");
+    assert_eq!(kinds(&fake.writes()), ["PostComment"], "{line}");
+    assert_eq!(line["retry"], false, "{line}");
 }
