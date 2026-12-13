@@ -28,17 +28,17 @@ const VERSION: u64 = 1;
 /// The list read a token belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Rpc {
-    ListProjects,
-    ListItems,
-    ListPulls,
+    Projects,
+    Items,
+    Pulls,
 }
 
 impl Rpc {
     fn as_str(self) -> &'static str {
         match self {
-            Self::ListProjects => "ListProjects",
-            Self::ListItems => "ListItems",
-            Self::ListPulls => "ListPulls",
+            Self::Projects => "ListProjects",
+            Self::Items => "ListItems",
+            Self::Pulls => "ListPulls",
         }
     }
 }
@@ -65,7 +65,7 @@ fn set<'a>(values: impl IntoIterator<Item = &'a str>) -> Value {
 
 /// `object` with its entries inserted in key order, whatever map order `serde_json` keeps.
 fn sorted(mut entries: Vec<(&str, Value)>) -> Value {
-    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    entries.sort_by_key(|(key, _)| *key);
     let mut map = Map::new();
     for (key, value) in entries {
         map.insert(key.to_owned(), value);
@@ -187,12 +187,12 @@ pub(crate) fn decode(
         None => Err(InvalidToken),
     };
     Ok(match rpc {
-        Rpc::ListProjects => After::Project(ProjectId(text(after, "p")?)),
-        Rpc::ListItems => After::Item(ItemCursor {
+        Rpc::Projects => After::Project(ProjectId(text(after, "p")?)),
+        Rpc::Items => After::Item(ItemCursor {
             updated_at: updated()?,
             issue: IssueNumber(number(after, "i")?),
         }),
-        Rpc::ListPulls => After::Pull(PullCursor {
+        Rpc::Pulls => After::Pull(PullCursor {
             updated_at: updated()?,
             repository: text(after, "r")?,
             number: PrNumber(number(after, "n")?),
@@ -216,13 +216,9 @@ mod tests {
     #[test]
     fn a_round_trip_keeps_each_cursor() {
         let cursors = [
+            (Rpc::Projects, "", After::Project(ProjectId("p".to_owned()))),
             (
-                Rpc::ListProjects,
-                "",
-                After::Project(ProjectId("p".to_owned())),
-            ),
-            (
-                Rpc::ListItems,
+                Rpc::Items,
                 "p",
                 After::Item(ItemCursor {
                     updated_at: Some(-5),
@@ -230,7 +226,7 @@ mod tests {
                 }),
             ),
             (
-                Rpc::ListItems,
+                Rpc::Items,
                 "p",
                 After::Item(ItemCursor {
                     updated_at: None,
@@ -238,7 +234,7 @@ mod tests {
                 }),
             ),
             (
-                Rpc::ListPulls,
+                Rpc::Pulls,
                 "p",
                 After::Pull(PullCursor {
                     updated_at: Some(1_800_000_000_000_000),
@@ -247,7 +243,7 @@ mod tests {
                 }),
             ),
             (
-                Rpc::ListPulls,
+                Rpc::Pulls,
                 "p",
                 After::Pull(PullCursor {
                     updated_at: None,
@@ -319,7 +315,7 @@ mod tests {
             updated_at: Some(1),
             issue: IssueNumber(2),
         });
-        let token = encode(Rpc::ListItems, "p", &items(), &after);
+        let token = encode(Rpc::Items, "p", &items(), &after);
         let record = |value: Value| URL_SAFE_NO_PAD.encode(value.to_string());
         let unknown_version = record(json!({
             "v": 2, "rpc": "ListItems", "project": "p", "filter": digest(&items()),
@@ -336,33 +332,24 @@ mod tests {
         let refused = [
             (
                 "bad base64",
-                decode("not base64!", Rpc::ListItems, "p", &items()),
+                decode("not base64!", Rpc::Items, "p", &items()),
             ),
             (
                 "bad JSON",
-                decode(&URL_SAFE_NO_PAD.encode("{"), Rpc::ListItems, "p", &items()),
+                decode(&URL_SAFE_NO_PAD.encode("{"), Rpc::Items, "p", &items()),
             ),
             (
                 "not a record",
-                decode(&record(json!([1])), Rpc::ListItems, "p", &items()),
+                decode(&record(json!([1])), Rpc::Items, "p", &items()),
             ),
             (
                 "unknown version",
-                decode(&unknown_version, Rpc::ListItems, "p", &items()),
+                decode(&unknown_version, Rpc::Items, "p", &items()),
             ),
-            (
-                "bad cursor",
-                decode(&bad_cursor, Rpc::ListItems, "p", &items()),
-            ),
-            ("another RPC", decode(&token, Rpc::ListPulls, "p", &items())),
-            (
-                "another project",
-                decode(&token, Rpc::ListItems, "q", &items()),
-            ),
-            (
-                "another filter",
-                decode(&token, Rpc::ListItems, "p", &narrowed),
-            ),
+            ("bad cursor", decode(&bad_cursor, Rpc::Items, "p", &items())),
+            ("another RPC", decode(&token, Rpc::Pulls, "p", &items())),
+            ("another project", decode(&token, Rpc::Items, "q", &items())),
+            ("another filter", decode(&token, Rpc::Items, "p", &narrowed)),
         ];
         for (what, result) in refused {
             assert_eq!(result, Err(InvalidToken), "{what}");

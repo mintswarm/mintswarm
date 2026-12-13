@@ -1354,7 +1354,7 @@ mod tests {
 
     #[test]
     fn item_keyset_orders_newest_first_then_issue_down_with_no_time_last() {
-        let mut rows = vec![
+        let mut rows = [
             listed(1, None),
             listed(2, Some(at(5))),
             listed(3, Some(at(7))),
@@ -1392,7 +1392,7 @@ mod tests {
 
     #[test]
     fn pull_keyset_orders_newest_first_then_repository_bytes_and_number() {
-        let mut rows = vec![
+        let mut rows = [
             pull("o/r", 2, Some(at(5))),
             pull("o/R2", 1, None),
             pull("o/a", 9, Some(at(5))),

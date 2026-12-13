@@ -433,7 +433,7 @@ impl<D: ItemDag> ObserveService<D> {
         let request = request.into_inner();
         let limit = page_size(request.page_size)?;
         let form = serde_json::Value::Object(serde_json::Map::new());
-        let after = match after(&request.page_token, Rpc::ListProjects, "", &form)? {
+        let after = match after(&request.page_token, Rpc::Projects, "", &form)? {
             Some(After::Project(project)) => Some(project),
             Some(_) => return Err(invalid_token()),
             None => None,
@@ -445,7 +445,7 @@ impl<D: ItemDag> ObserveService<D> {
             .map_err(store_error)?;
         let next_page_token = match listed.rows.last() {
             Some(last) if listed.more => page_token::encode(
-                Rpc::ListProjects,
+                Rpc::Projects,
                 "",
                 &form,
                 &After::Project(last.project.clone()),
@@ -482,7 +482,7 @@ impl<D: ItemDag> ObserveService<D> {
             updated_after: time_bound(request.updated_after.as_ref(), "updated_after")?,
         };
         let form = page_token::item_filter_form(&filter);
-        let after = match after(&request.page_token, Rpc::ListItems, &request.project, &form)? {
+        let after = match after(&request.page_token, Rpc::Items, &request.project, &form)? {
             Some(After::Item(cursor)) => Some(cursor),
             Some(_) => return Err(invalid_token()),
             None => None,
@@ -508,7 +508,7 @@ impl<D: ItemDag> ObserveService<D> {
         let components = self.components(&project);
         let next_page_token = match listed.rows.last() {
             Some(last) if listed.more => page_token::encode(
-                Rpc::ListItems,
+                Rpc::Items,
                 &request.project,
                 &form,
                 &After::Item(ItemCursor::of(&last.stored)),
@@ -593,7 +593,7 @@ impl<D: ItemDag> ObserveService<D> {
             updated_after: time_bound(request.updated_after.as_ref(), "updated_after")?,
         };
         let form = page_token::pull_filter_form(&filter);
-        let after = match after(&request.page_token, Rpc::ListPulls, &request.project, &form)? {
+        let after = match after(&request.page_token, Rpc::Pulls, &request.project, &form)? {
             Some(After::Pull(cursor)) => Some(cursor),
             Some(_) => return Err(invalid_token()),
             None => None,
@@ -614,7 +614,7 @@ impl<D: ItemDag> ObserveService<D> {
         }
         let next_page_token = match listed.rows.last() {
             Some(last) if listed.more => page_token::encode(
-                Rpc::ListPulls,
+                Rpc::Pulls,
                 &request.project,
                 &form,
                 &After::Pull(PullCursor::of(&last.stored)),
