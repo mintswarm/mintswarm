@@ -14,15 +14,18 @@ use std::time::{Duration, Instant};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::item_dag::{
-    ItemDag, ItemFilter, ItemQuery, ItemSelect, ItemWrite, LockedItems, PgItemDag, TrackedItems,
-    TrackedItemsError,
+    ItemDag, ItemFilter, ItemQuery, ItemSelect, ItemWrite, LockedItems, PgItemDag, PullFilter,
+    PullQuery, TrackedItems, TrackedItemsError,
 };
 use mintswarm_core::migrations;
 use mintswarm_core::queue::JOB_QUEUE_LOCK_KEY;
 use mintswarm_core::store::RowVersion;
-use mintswarm_core::testing::item_dag::{self as spec, ITEMS_PAGE_SQL, PROJECT, full_row, key};
+use mintswarm_core::testing::item_dag::{
+    self as spec, ITEMS_PAGE_SQL, PROJECT, PULL_ONE_SQL, PULLS_PAGE_SQL, full_row, key,
+};
 use mintswarm_core::testing::pg::{self, TestDatabase};
-use mintswarm_domain::ids::ProjectId;
+use mintswarm_domain::ids::{PrNumber, ProjectId};
+use mintswarm_domain::item_dag::pull::{PullKey, PullPhase};
 use mintswarm_domain::item_dag::{Edge, EdgeKind, ItemRow, ItemState, NodeKind, RowWrite};
 use tokio_postgres::{Client, NoTls};
 
@@ -668,13 +671,13 @@ async fn lock_wait_running_out_is_retryable() {
     tx.rollback().await.unwrap();
 }
 
-/// The session waiting on a lock in the item page query, holding a snapshot, once there is one.
+/// The session waiting on a lock in the query `text`, holding a snapshot, once there is one.
 ///
 /// `pg_stat_activity.query` is cut at `track_activity_query_size`, 1024 bytes by default, and
-/// the page query is longer, so an exact match would never hit: the poll matches the shown text
-/// as a prefix of the full one. `backend_xmin` shows only that the session holds a snapshot; the
-/// prefix match is what pins the wait to the page query.
-async fn page_waiter(observer: &Client) -> i32 {
+/// the page queries are longer, so an exact match would never hit: the poll matches the shown
+/// text as a prefix of the full one. `backend_xmin` shows only that the session holds a
+/// snapshot; the prefix match is what pins the wait to the query.
+async fn query_waiter(observer: &Client, text: &str) -> i32 {
     let begun = Instant::now();
     loop {
         let row = observer
@@ -682,17 +685,14 @@ async fn page_waiter(observer: &Client) -> i32 {
                 "SELECT pid FROM pg_stat_activity \
                  WHERE datname = current_database() AND wait_event_type = 'Lock' \
                  AND query <> '' AND starts_with($1, query) AND backend_xmin IS NOT NULL",
-                &[&ITEMS_PAGE_SQL],
+                &[&text],
             )
             .await
             .expect("the test database answers");
         if let Some(row) = row {
             return row.get(0);
         }
-        assert!(
-            begun.elapsed() < DEADLINE,
-            "no reader waits in the item page query"
-        );
+        assert!(begun.elapsed() < DEADLINE, "no reader waits in {text}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -726,7 +726,7 @@ async fn list_reads_one_snapshot() {
         let read = read.clone();
         tokio::spawn(async move { dag.list(&read).await })
     };
-    page_waiter(&observer).await;
+    query_waiter(&observer, ITEMS_PAGE_SQL).await;
     assert!(!reader.is_finished(), "the reader did not wait");
     admin
         .batch_execute(&format!(
@@ -789,4 +789,102 @@ async fn list_reads_one_snapshot() {
     assert_eq!(title(first).as_deref(), Some("Retitled"));
     assert_eq!(first.blocking.len(), 1);
     assert_eq!(first.pulls.len(), 1);
+}
+
+/// The state of node row #1 and the phase of pull #5 as `pulls` (`one` false) or `pull` (`one`
+/// true) read them.
+async fn pull_moment(dag: &PgItemDag, one: bool) -> (Option<ItemState>, PullPhase) {
+    let listed = if one {
+        dag.pull(&PullKey::new(
+            ProjectId(PROJECT.to_owned()),
+            "o/r",
+            PrNumber(5),
+        ))
+        .await
+    } else {
+        dag.pulls(&PullQuery {
+            project: ProjectId(PROJECT.to_owned()),
+            filter: PullFilter::default(),
+            after: None,
+            limit: 10,
+        })
+        .await
+    }
+    .expect("a pull read");
+    let pull = listed.rows.first().expect("pull #5 is read");
+    (
+        pull.item.as_ref().map(|item| item.state),
+        pull.stored.row.phase,
+    )
+}
+
+/// `pulls` and `pull` read one snapshot, as `list` does: an admin holding `item_dag_pulls` makes
+/// the reader wait in its pull query, after the project query fixed its snapshot; the admin
+/// then closes the linked node row and moves the pull to draft, and commits. The pull query and
+/// the linked rows' query both run after that commit, and the answer still shows the open row
+/// and the ready pull.
+#[tokio::test]
+async fn pull_reads_read_one_snapshot() {
+    let (db, dag, admin) = setup().await;
+    let observer = self::admin(&db).await;
+    seed(&dag, [insert(1, [])]).await;
+    admin
+        .batch_execute(&format!(
+            "INSERT INTO mintswarm.item_dag_pulls (project_id, repository, number, title, \
+             head_branch, head_sha, state, draft, head_item, item_repository, item_issue, \
+             phase, phase_since, reconciled_at, row_version) \
+             VALUES ('{PROJECT}', 'o/r', 5, 'A pull', 'feat/1-x', 'abc', 'open', false, 1, \
+             'o/r', 1, 'ready', timestamptz 'epoch', timestamptz 'epoch', 1)"
+        ))
+        .await
+        .expect("the pull row is seeded");
+    for (one, text) in [(false, PULLS_PAGE_SQL), (true, PULL_ONE_SQL)] {
+        assert_eq!(
+            pull_moment(&dag, one).await,
+            (Some(ItemState::Open), PullPhase::Ready)
+        );
+        admin
+            .batch_execute("BEGIN; LOCK TABLE mintswarm.item_dag_pulls IN ACCESS EXCLUSIVE MODE")
+            .await
+            .expect("the test database answers");
+        let reader = {
+            let dag = dag.clone();
+            tokio::spawn(async move { pull_moment(&dag, one).await })
+        };
+        query_waiter(&observer, text).await;
+        assert!(!reader.is_finished(), "the reader did not wait");
+        admin
+            .batch_execute(&format!(
+                "UPDATE mintswarm.item_dag_nodes SET state = 'closed' \
+                 WHERE project_id = '{PROJECT}' AND issue = 1; \
+                 UPDATE mintswarm.item_dag_pulls SET phase = 'draft' \
+                 WHERE project_id = '{PROJECT}' AND number = 5; \
+                 COMMIT"
+            ))
+            .await
+            .expect("the admin's writes commit");
+        let read = tokio::time::timeout(DEADLINE, reader)
+            .await
+            .expect("the reader finishes once the lock goes")
+            .unwrap();
+        assert_eq!(
+            read,
+            (Some(ItemState::Open), PullPhase::Ready),
+            "the answer mixes moments"
+        );
+        // The writes are there for the next read, so the first one saw the earlier moment.
+        assert_eq!(
+            pull_moment(&dag, one).await,
+            (Some(ItemState::Closed), PullPhase::Draft)
+        );
+        admin
+            .batch_execute(&format!(
+                "UPDATE mintswarm.item_dag_nodes SET state = 'open' \
+                 WHERE project_id = '{PROJECT}' AND issue = 1; \
+                 UPDATE mintswarm.item_dag_pulls SET phase = 'ready' \
+                 WHERE project_id = '{PROJECT}' AND number = 5"
+            ))
+            .await
+            .expect("the rows are reset");
+    }
 }

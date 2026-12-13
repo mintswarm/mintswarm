@@ -445,7 +445,7 @@ pub(super) const PULLS_OF_ITEMS: &str = concat!(
 /// whether linked, `$6` whether open and `$7` a lower bound on `updated_at`, each ignored when
 /// NULL. `$8` (microseconds, NULL for no
 /// time), `$9` (the repository) and `$10` (the number, NULL for the first page) are the cursor.
-pub(super) const PULLS_PAGE: &str = concat!(
+pub(crate) const PULLS_PAGE: &str = concat!(
     pull_columns!(),
     " WHERE project_id = $1 \
      AND ($2::text[] IS NULL OR repository = ANY($2::text[])) \
@@ -467,7 +467,7 @@ pub(super) const PULLS_PAGE: &str = concat!(
 );
 
 /// The pull row of a key, with the columns of [`PULLS_PAGE`].
-pub(super) const PULL_ONE: &str = concat!(pull_columns!(), " WHERE ", pull_key!());
+pub(crate) const PULL_ONE: &str = concat!(pull_columns!(), " WHERE ", pull_key!());
 
 /// The state and depth of the node rows of project `$1` with the keys `$2` (repositories) and
 /// `$3` (issue numbers), each with its key.

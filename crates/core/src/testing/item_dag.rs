@@ -82,6 +82,12 @@ use crate::store::RowVersion;
 /// wait in it.
 pub const ITEMS_PAGE_SQL: &str = crate::item_dag::sql::ITEMS_PAGE;
 
+/// The SQL text of the Postgres store's pull page query, as [`ITEMS_PAGE_SQL`].
+pub const PULLS_PAGE_SQL: &str = crate::item_dag::sql::PULLS_PAGE;
+
+/// The SQL text of the Postgres store's one-pull query, as [`ITEMS_PAGE_SQL`].
+pub const PULL_ONE_SQL: &str = crate::item_dag::sql::PULL_ONE;
+
 /// The project every case writes in; a Postgres database must hold it in `projects`.
 pub const PROJECT: &str = "p";
 
