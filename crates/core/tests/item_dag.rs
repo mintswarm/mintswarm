@@ -224,3 +224,31 @@ async fn a_second_writer_waits_for_the_first() {
         .unwrap();
     second.rollback().await.unwrap();
 }
+
+#[tokio::test]
+async fn with_project_folds_sorts_and_dedupes_repositories() {
+    use mintswarm_core::item_dag::{ProjectQuery, ProjectView};
+    use mintswarm_domain::hosting::Host;
+    use mintswarm_domain::ids::ProjectId;
+    let dag = MemoryItemDag::new().with_project(ProjectView {
+        project: ProjectId("p".to_owned()),
+        tracker_locator: "o/r".to_owned(),
+        repositories: ["O/R", "a/b", "o/r"]
+            .map(|repository| (Host::Github, repository.to_owned()))
+            .into(),
+    });
+    let listed = dag
+        .projects(&ProjectQuery {
+            after: None,
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        listed.rows[0].repositories,
+        [
+            (Host::Github, "a/b".to_owned()),
+            (Host::Github, "o/r".to_owned())
+        ]
+    );
+}

@@ -510,14 +510,18 @@ impl MemoryItemDag {
     }
 
     /// The store with `project` among the projects its Control API reads serve, replacing an
-    /// earlier one of the same id. Its repositories are folded to ASCII lower case and kept in
-    /// byte order, as Postgres reads them.
+    /// earlier one of the same id. Its repositories are folded to ASCII lower case, kept in
+    /// byte order of name and host, and each once: Postgres holds a repository once per host
+    /// (`project_repositories_repository`), so the two stores give the same list.
     #[must_use]
     pub fn with_project(self, mut project: ProjectView) -> Self {
         for (_, repository) in &mut project.repositories {
             repository.make_ascii_lowercase();
         }
-        project.repositories.sort_by(|(_, a), (_, b)| a.cmp(b));
+        project
+            .repositories
+            .sort_by(|(a_host, a), (b_host, b)| a.cmp(b).then(a_host.name().cmp(b_host.name())));
+        project.repositories.dedup();
         self.committed
             .write()
             .unwrap_or_else(PoisonError::into_inner)
