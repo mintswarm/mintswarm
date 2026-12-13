@@ -127,12 +127,13 @@ projects:                       # optional: the projects the plane serves
       branch: mintswarm-memories        # optional: mintswarm-memories by default
       installation_id: 12345678         # optional
     decision_tracker: mintswarm--mintswarm   # required: a tracker with the tracking role, where Decision issues are filed
-    priority_shares:            # optional: each priority level's share of the phase-2 entries, 8:4:2:1 by default; the ordering that uses them is planned (#324)
+    priority_scores:            # optional: each priority level's score, which orders phase-1 stages and weighs phase-2 entries, 8, 4, 2 and 1 by default
       urgent: 8                 # required in the mapping, as is each level: an integer from 1 to 16
       high: 4
       medium: 2
       low: 1
-    phase2_guard: 1800          # optional: whole seconds from 1 to 86400 (one day), 1800 by default; the guard that uses it is planned (#324)
+    priority_knee: 16           # optional: a whole number from 1 to 1024, 16 by default; a score up to the knee weighs as itself in the phase-2 stride, past it logarithmically
+    phase2_guard: 1800          # optional: whole seconds from 1 to 86400 (one day), 1800 by default; the longest the next phase-2 entry waits behind phase-1 stages
 github_status:                  # optional: how the plane polls GitHub's status page
   interval: 60                  # optional: whole seconds between polls, from 1 to 86400 (one day), 60 by default
   endpoint: https://www.githubstatus.com/api/v2/components.json   # optional: an absolute http or https URL, this one by default
@@ -153,7 +154,7 @@ github:                         # optional: where the plane reaches GitHub, each
 
 Any other key is refused at every level, so an entry with a top-level `repo` or `work_branch`, the shape before projects had several repositories, is refused as an unknown key. An invalid `work_branch` is refused with its name, and an entry that breaks a rule of the project record, such as a decision tracker that is not one of its trackers, an installation id it does not list, a source tracker without a `target`, a target that is not one of its tracking trackers, or two installations on one account with the same `role`, with the rule. A project's mode is not a key. Installations need `role` added before [#911](https://github.com/mintswarm/mintswarm/issues/911) lands to stay trusted for App actions such as the keeper's merge, and a later change makes it required.
 
-On each start the leader reconciles the entries into the project tables in one transaction, writing only what differs, as [the project record](../../docs/architecture/projects.md) describes. A project without a row is added as `observed`; a stored project keeps its mode. Its name, owner, weight and decision tracker are updated when they changed, its repositories, trackers and locations are added, changed and removed to match the entry, with each tracker's target, and its installations are added, a stored account and role taking the file's. A project whose entry was removed from the file is left as it is. `priority_shares` and `phase2_guard` are not stored: the plane takes them from the file at each start. Two projects naming one repository, in the file or against a stored project the file no longer names, and two entries giving one installation two accounts or two roles, a role given in one and not the other counting as two, stop the start with an error naming both; nothing is written.
+On each start the leader reconciles the entries into the project tables in one transaction, writing only what differs, as [the project record](../../docs/architecture/projects.md) describes. A project without a row is added as `observed`; a stored project keeps its mode. Its name, owner, weight and decision tracker are updated when they changed, its repositories, trackers and locations are added, changed and removed to match the entry, with each tracker's target, and its installations are added, a stored account and role taking the file's. A project whose entry was removed from the file is left as it is. `priority_scores`, `priority_knee` and `phase2_guard` are not stored: the plane takes them from the file at each start, and its runner takes and assigner passes order each project's jobs by them, as [the claim order](../../docs/architecture/job-queue.md#claim-order) describes. Two projects naming one repository, in the file or against a stored project the file no longer names, and two entries giving one installation two accounts or two roles, a role given in one and not the other counting as two, stop the start with an error naming both; nothing is written.
 
 These variables override keys of the file, and a key given only by its variable need not be in the file:
 
