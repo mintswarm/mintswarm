@@ -380,7 +380,7 @@ pub fn capacity_key(job: &JobId) -> String {
 
 /// A job id's place in the store's order: a decimal id by its value, as the store's `bigint`
 /// key orders it, so `9` comes before `10`, and before any other id, which goes by its text.
-fn id_order(id: &JobId) -> (bool, u64, &str) {
+pub(crate) fn id_order(id: &JobId) -> (bool, u64, &str) {
     match id.0.parse::<u64>() {
         Ok(value) if id.0.bytes().all(|b| b.is_ascii_digit()) => (false, value, &id.0),
         _ => (true, 0, &id.0),
@@ -391,8 +391,10 @@ fn id_order(id: &JobId) -> (bool, u64, &str) {
 /// assignments it could claim now in `pending` (those `take` would grant it), and the
 /// statistics.
 ///
-/// Candidates go by priority, higher first, then by `open_since`, then by id, a decimal id by
-/// its value as the store orders it. A runner's free capacity starts at its `workers_free` less
+/// Candidates go in the order given: the store passes them in the claim order
+/// ([`claim_order::merged`](crate::job::claim_order::merged)), each project's ranked list merged
+/// with the others', so the free capacity goes to the jobs a claim would serve first. A runner's free capacity starts at its
+/// `workers_free` less
 /// its pending assignments and goes down by one with each job the pass gives it, and up by one
 /// with each claimable one it moves away, one with no `capacity` blocker. The balance may go
 /// below zero, so a move away first pays off a backlog, and scoring reads a negative balance as
@@ -410,14 +412,6 @@ pub fn decide(
     pending: &BTreeMap<RunnerId, u32>,
     stats: &StatsTable,
 ) -> Decision {
-    let mut order: Vec<&Candidate> = candidates.iter().collect();
-    order.sort_by(|a, b| {
-        b.job
-            .priority
-            .cmp(&a.job.priority)
-            .then(a.job.open_since.cmp(&b.job.open_since))
-            .then(id_order(&a.job.id).cmp(&id_order(&b.job.id)))
-    });
     let mut free: HashMap<&RunnerId, i64> = runners
         .iter()
         .map(|runner| {
@@ -427,7 +421,7 @@ pub fn decide(
         })
         .collect();
     let mut decision = Decision::default();
-    for candidate in order {
+    for candidate in candidates {
         let job = &candidate.job;
         let requirements = Requirements::read(&job.requirements);
         let project = candidate.project.as_ref();

@@ -1664,6 +1664,9 @@ async fn serve_plane(
     let open_queue = plane::open_job_queue(&database, OPEN_INTERVAL, |error| {
         write_report(&Report::QueueWaiting(chain(error)));
     })?;
+    // Each project's priority scores, knee and guard order its runner takes and assigner passes.
+    let priority = config.priority.clone();
+    let open_queue = async move { open_queue.await.with_priority(priority) };
     // The API listener's read pool: the executor's queue reports the wait already.
     let open_reads = plane::open_job_queue(&database, OPEN_INTERVAL, |_| {})?;
     let listener = webhooks::bind(config.listen)

@@ -148,10 +148,10 @@ async fn update_of_a_missing_share_is_not_found() {
     spec::update_of_a_missing_share_is_not_found(postgres_with_project).await;
 }
 
-/// A schedule with the default shares whose every level has pass `pass`, active.
+/// A schedule with the default scores whose every level has pass `pass`, active.
 fn all_at(pass: u64) -> ShareState {
     ShareState::from_parts([1, 2, 4, 8], [ClassState { pass, active: true }; 4])
-        .expect("the default shares are valid")
+        .expect("the default scores are valid")
 }
 
 #[tokio::test]

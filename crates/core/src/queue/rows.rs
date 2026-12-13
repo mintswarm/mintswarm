@@ -10,8 +10,11 @@ use mintswarm_domain::ids::WorkItemId;
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
 use mintswarm_domain::item_dag::pull::PullPhase;
 use mintswarm_domain::plane::{HarnessInfo, ProbeSummary, RunnerInfo, RunnerMode, RunnerState};
+use mintswarm_domain::priority::{ClassState, Priority, ShareState};
+use mintswarm_domain::scale::Scale;
 use mintswarm_domain::work::StepKind;
 use mintswarm_proto::job::assignment::{RunnerPresence, RunnerStats};
+use mintswarm_proto::job::claim_order::{ClaimCandidate, classify, level_of};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{Holder, Job, JobScope, Lease, ServiceScope};
 use mintswarm_proto::job::v1::{
@@ -226,6 +229,66 @@ pub(super) fn job(row: &Row) -> Result<Job, PgJobQueueError> {
         lease_epoch: LeaseEpoch(from_bigint(get(row, 23)?, "lease_epoch")?),
         refused_at: get(row, 25)?,
     })
+}
+
+/// One row of `sql::TAKE_CANDIDATES`: the job's key, the job as the claim order reads it, and
+/// its assigned runner.
+pub(super) fn take_candidate(
+    row: &Row,
+) -> Result<(i64, ClaimCandidate, Option<RunnerId>), PgJobQueueError> {
+    let key: i64 = get(row, 0)?;
+    let kind = kind(&get::<String>(row, 1)?)?;
+    let started: bool = get(row, 7)?;
+    let candidate = ClaimCandidate {
+        job: job_id(key),
+        project: get::<Option<String>>(row, 2)?.map(ProjectId),
+        class: classify(kind, started),
+        level: level_of(get(row, 3)?),
+        open_since: get(row, 4)?,
+        phase2_ready_at: get(row, 5)?,
+    };
+    Ok((key, candidate, get::<Option<String>>(row, 6)?.map(RunnerId)))
+}
+
+/// `base` with each level of the rows of `sql::LOAD_PRIORITY_SHARE` laid over its own: a level
+/// with no row keeps `base`'s pass and active flag.
+pub(super) fn share_over(base: &ShareState, rows: &[Row]) -> Result<ShareState, PgJobQueueError> {
+    let mut classes = [ClassState::default(); 4];
+    for (class, &level) in classes.iter_mut().zip(Priority::ALL) {
+        *class = base.class(level);
+    }
+    for row in rows {
+        let name: String = get(row, 0)?;
+        let level = <Priority as Scale>::parse(&name)
+            .ok_or_else(|| out_of_range(format!("priority level {name:?}")))?;
+        let i = Priority::ALL
+            .iter()
+            .position(|&known| known == level)
+            .ok_or_else(|| out_of_range(format!("priority level {name:?}")))?;
+        classes[i] = ClassState {
+            pass: from_bigint(get(row, 1)?, "pass")?,
+            active: get(row, 2)?,
+        };
+    }
+    Ok(base.clone().with_classes(classes))
+}
+
+/// The arrays `sql::SAVE_PRIORITY_SHARE` unnests: each level's name, pass and active flag.
+pub(super) type ShareArrays = (Vec<&'static str>, Vec<i64>, Vec<bool>);
+
+/// The three arrays `sql::SAVE_PRIORITY_SHARE` unnests for `state`: each level's name, pass and
+/// active flag, in `Priority::ALL` order.
+pub(super) fn share_arrays(state: &ShareState) -> Result<ShareArrays, PgJobQueueError> {
+    let mut names = Vec::with_capacity(4);
+    let mut passes = Vec::with_capacity(4);
+    let mut active = Vec::with_capacity(4);
+    for &level in Priority::ALL {
+        let class = state.class(level);
+        names.push(level.as_str());
+        passes.push(to_bigint(class.pass, "pass")?);
+        active.push(class.active);
+    }
+    Ok((names, passes, active))
 }
 
 /// The lease grant time of a job row: its `lease_granted_at` job column, index 24.

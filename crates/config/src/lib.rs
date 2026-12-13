@@ -62,9 +62,9 @@ pub use pipelines::{LoadContextFromConfig, PipelinesReadError, read_definitions,
 pub use plane::{
     ApprovalsSettings, DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_ASSIGNMENT_TIMEOUT,
     DEFAULT_GITHUB_STATUS_ENDPOINT, DEFAULT_GITHUB_STATUS_INTERVAL, DEFAULT_PHASE2_GUARD,
-    DatabaseSettings, DevelopmentRunner, FILE_SUFFIX, GithubStatusSettings, Host, LISTEN_ENV,
-    MAX_ASSIGNMENT_TIMEOUT, MAX_GITHUB_STATUS_INTERVAL, MAX_PHASE2_GUARD, PlaneConfig,
-    PrioritySettings, QueueSettings, Secret, load_plane_config,
+    DEFAULT_PRIORITY_KNEE, DatabaseSettings, DevelopmentRunner, FILE_SUFFIX, GithubStatusSettings,
+    Host, LISTEN_ENV, MAX_ASSIGNMENT_TIMEOUT, MAX_GITHUB_STATUS_INTERVAL, MAX_PHASE2_GUARD,
+    MAX_PRIORITY_KNEE, PlaneConfig, PrioritySettings, QueueSettings, Secret, load_plane_config,
 };
 pub use probes::{
     DEFAULT_PROBE_TIMEOUT, DetectMethod, ProbeDefinition, ProbeOrigin, load_probe_definition,

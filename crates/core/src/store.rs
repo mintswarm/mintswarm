@@ -81,7 +81,7 @@ pub struct Stored<R> {
 /// A project's stride schedule as stored, with each level's row version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredShare {
-    /// The schedule: the base's shares, with each stored level's pass and active flag.
+    /// The schedule: the base's scores and knee, with each stored level's pass and active flag.
     pub state: ShareState,
     /// Each level's row version, in `Priority::ALL` order, or `None` for a level that has no
     /// row.
@@ -99,13 +99,9 @@ fn share_passes(state: &ShareState) -> Result<[i64; 4], StoreError> {
     Ok(passes)
 }
 
-/// `base`'s shares with `classes`, in `Priority::ALL` order.
+/// `base`'s scores and knee with `classes`, in `Priority::ALL` order.
 fn share_with(base: &ShareState, classes: [ClassState; 4]) -> ShareState {
-    let mut shares = [0; 4];
-    for (share, &level) in shares.iter_mut().zip(Priority::ALL) {
-        *share = base.share(level);
-    }
-    ShareState::from_parts(shares, classes).expect("the shares come from a valid schedule")
+    base.clone().with_classes(classes)
 }
 
 /// A record type kept in one table of the `mintswarm` schema, with a key column, its other
@@ -196,7 +192,7 @@ pub trait Transaction: Send {
         expected: RowVersion,
     ) -> impl Future<Output = Result<RowVersion, StoreError>> + Send;
 
-    /// The stride schedule of `project`: `base`'s shares, with each stored level's pass and
+    /// The stride schedule of `project`: `base`'s scores and knee, with each stored level's pass and
     /// active flag laid over `base`'s, and each level's row version. A level with no row keeps
     /// `base`'s state and has no version.
     fn load_share(

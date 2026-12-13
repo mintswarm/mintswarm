@@ -14,14 +14,16 @@ use mintswarm_config::{
     ApprovalsSettings, DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_ASSIGNMENT_TIMEOUT,
     DEFAULT_GIT_HOST, DEFAULT_GITHUB_API, DEFAULT_GITHUB_STATUS_ENDPOINT,
     DEFAULT_GITHUB_STATUS_INTERVAL, DEFAULT_GITHUB_WEB, DEFAULT_MEMORY_BRANCH,
-    DEFAULT_PHASE2_GUARD, DevelopmentRunner, Error, GithubSettings, GithubStatusSettings, Host,
-    LISTEN_ENV, MAX_ASSIGNMENT_TIMEOUT, MAX_GITHUB_STATUS_INTERVAL, MAX_PHASE2_GUARD, PlaneConfig,
-    PrioritySettings, QueueSettings, load_plane_config,
+    DEFAULT_PHASE2_GUARD, DEFAULT_PRIORITY_KNEE, DevelopmentRunner, Error, GithubSettings,
+    GithubStatusSettings, Host, LISTEN_ENV, MAX_ASSIGNMENT_TIMEOUT, MAX_GITHUB_STATUS_INTERVAL,
+    MAX_PHASE2_GUARD, MAX_PRIORITY_KNEE, PlaneConfig, PrioritySettings, QueueSettings,
+    load_plane_config,
 };
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{
     GitHubUserId, InstallationId, MappingName, ProjectId, RepoKey, TrackerKey,
 };
+use mintswarm_domain::priority::{Priority, ShareState};
 use mintswarm_domain::project::{
     AppRole, CodeRepository, Installation, Location, MemoryBackend, MemoryStore, Owner, OwnerKind,
     ProjectMode, ProjectParts, ProjectRecord, ProjectRecordError, Tracker, TrackerRole,
@@ -1186,54 +1188,95 @@ fn priority_of(text: &str) -> PrioritySettings {
     config.priority[&ProjectId("a".into())].clone()
 }
 
-/// A `priority_shares` mapping of the given lines, indented as an entry's key.
-fn shares(lines: &str) -> String {
-    entry(&format!("    priority_shares:\n{lines}"))
+/// A `priority_scores` mapping of the given lines, indented as an entry's key.
+fn scores(lines: &str) -> String {
+    entry(&format!("    priority_scores:\n{lines}"))
 }
 
 #[test]
-fn absent_priority_keys_resolve_to_8_4_2_1_and_30_minutes() {
+fn absent_priority_keys_resolve_to_8_4_2_1_a_knee_of_16_and_30_minutes() {
     let settings = priority_of(&entry(""));
     assert_eq!(settings, PrioritySettings::default());
-    assert_eq!(settings.shares, [1, 2, 4, 8]);
+    assert_eq!(settings.scores, [1, 2, 4, 8]);
+    assert_eq!(settings.knee, 16);
+    assert_eq!(DEFAULT_PRIORITY_KNEE, 16);
     assert_eq!(settings.phase2_guard, Duration::from_secs(1800));
     assert_eq!(DEFAULT_PHASE2_GUARD, Duration::from_secs(1800));
+    assert_eq!(settings.share_state(), ShareState::default());
     assert!(load(MINIMAL).expect("loads").priority.is_empty());
 }
 
 #[test]
-fn priority_shares_are_taken_by_level() {
-    let settings = priority_of(&shares(
+fn priority_scores_are_taken_by_level() {
+    let settings = priority_of(&scores(
         "      urgent: 16\n      high: 3\n      medium: 2\n      low: 1\n",
     ));
-    assert_eq!(settings.shares, [1, 2, 3, 16]);
+    assert_eq!(settings.scores, [1, 2, 3, 16]);
+    assert_eq!(settings.knee, DEFAULT_PRIORITY_KNEE);
     assert_eq!(settings.phase2_guard, DEFAULT_PHASE2_GUARD);
+    let state = settings.share_state();
+    assert_eq!(state.score(Priority::High), 3);
+    assert_eq!(state.score(Priority::Urgent), 16);
 }
 
 #[test]
-fn priority_shares_out_of_range_or_with_a_missing_or_unknown_level_are_refused() {
-    let at = |level: &str| format!("projects[0].priority_shares.{level}");
+fn priority_scores_out_of_range_or_with_a_missing_or_unknown_level_are_refused() {
+    let at = |level: &str| format!("projects[0].priority_scores.{level}");
     let rest = "      high: 4\n      medium: 2\n      low: 1\n";
     for urgent in ["0", "17", "-1", "1.5", "\"8\""] {
         schema_error_at(
-            load(&shares(&format!("      urgent: {urgent}\n{rest}"))),
+            load(&scores(&format!("      urgent: {urgent}\n{rest}"))),
             &at("urgent"),
         );
     }
+    for low in ["1", "16"] {
+        let settings = priority_of(&scores(&format!(
+            "      urgent: 8\n      high: 4\n      medium: 2\n      low: {low}\n"
+        )));
+        assert_eq!(settings.scores[0].to_string(), low);
+    }
     schema_error_at(
-        load(&shares("      urgent: 8\n      high: 4\n      medium: 2\n")),
+        load(&scores("      urgent: 8\n      high: 4\n      medium: 2\n")),
         &at("low"),
     );
     schema_error_at(
-        load(&shares(&format!(
+        load(&scores(&format!(
             "      urgent: 8\n{rest}      critical: 3\n"
         ))),
         &at("critical"),
     );
     schema_error_at(
-        load(&entry("    priority_shares: 8\n")),
+        load(&entry("    priority_scores: 8\n")),
+        "projects[0].priority_scores",
+    );
+}
+
+#[test]
+fn priority_knee_is_a_whole_number_from_1_to_1024() {
+    for knee in ["0", "-1", "1025", "1.5", "\"16\"", "sixteen"] {
+        schema_error_at(
+            load(&entry(&format!("    priority_knee: {knee}\n"))),
+            "projects[0].priority_knee",
+        );
+    }
+    let low = priority_of(&entry("    priority_knee: 1\n"));
+    assert_eq!(low.knee, 1);
+    assert_eq!(low.scores, PrioritySettings::default().scores);
+    assert_eq!(low.share_state().knee(), 1);
+    let high = priority_of(&entry("    priority_knee: 1024\n"));
+    assert_eq!(high.knee, MAX_PRIORITY_KNEE);
+    assert_eq!(MAX_PRIORITY_KNEE, 1024);
+}
+
+#[test]
+fn priority_shares_is_an_unknown_key() {
+    let error = schema_error_at(
+        load(&entry(
+            "    priority_shares:\n      urgent: 8\n      high: 4\n      medium: 2\n      low: 1\n",
+        )),
         "projects[0].priority_shares",
     );
+    assert_eq!(error.message(), "unknown key", "{error}");
 }
 
 #[test]
@@ -1246,7 +1289,7 @@ fn a_phase2_guard_that_is_not_whole_seconds_is_refused() {
     }
     let settings = priority_of(&entry("    phase2_guard: 600\n"));
     assert_eq!(settings.phase2_guard, Duration::from_secs(600));
-    assert_eq!(settings.shares, PrioritySettings::default().shares);
+    assert_eq!(settings.scores, PrioritySettings::default().scores);
     let day = priority_of(&entry("    phase2_guard: 86400\n"));
     assert_eq!(day.phase2_guard, MAX_PHASE2_GUARD);
 }
