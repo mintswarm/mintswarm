@@ -3,8 +3,8 @@
 //! code repository, as its record gives it. The settings are its trust (`tracker.ingest`), with the
 //! trusted authors its events' senders are classed by, its [`Kinds`] (`tracker.kinds`), its
 //! de-admission grace (`pipeline.deadmission_grace_seconds`), its state and action settings
-//! (`tracker.state`, `tracker.actions`), which state-sync is built from, and the commit they were
-//! read at.
+//! (`tracker.state`, `tracker.actions`), which state-sync is built from, the label pattern of its
+//! components (`tracker.components`, [`ComponentLabels`]), and the commit they were read at.
 //!
 //! [`load_admission`] reads the config once, at the work branch's head, through any
 //! [`RepoReads`], and fills every [`AdmissionSettings`] field from that one read.
@@ -74,8 +74,63 @@ pub struct AdmissionSettings {
     pub short_title: Option<FieldSource>,
     /// `tracker.actions`.
     pub actions: ActionTable,
+    /// `tracker.components` in labels mode; `None` in field mode, when the block is absent, and
+    /// when its label pattern does not hold `{name}` exactly once.
+    pub components: Option<ComponentLabels>,
     /// The work-branch commit the config was read at.
     pub commit: RevId,
+}
+
+/// The label pattern `tracker.components` names an item's components by in labels mode, such
+/// as `component:{name}`: the text before and after its one `{name}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentLabels {
+    /// The text before `{name}`.
+    pub prefix: String,
+    /// The text after `{name}`.
+    pub suffix: String,
+}
+
+impl ComponentLabels {
+    /// The pattern `pattern`, or `None` unless it holds `{name}` exactly once.
+    pub fn parse(pattern: &str) -> Option<Self> {
+        let (prefix, suffix) = pattern.split_once("{name}")?;
+        if suffix.contains("{name}") {
+            return None;
+        }
+        Some(Self {
+            prefix: prefix.to_owned(),
+            suffix: suffix.to_owned(),
+        })
+    }
+
+    /// The component names `labels` carry under the pattern, in label order and each once; a
+    /// label whose name would be empty names none.
+    pub fn of(&self, labels: &[String]) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for label in labels {
+            let name = label
+                .strip_prefix(self.prefix.as_str())
+                .and_then(|rest| rest.strip_suffix(self.suffix.as_str()));
+            if let Some(name) = name
+                && !name.is_empty()
+                && !names.iter().any(|known| known == name)
+            {
+                names.push(name.to_owned());
+            }
+        }
+        names
+    }
+}
+
+/// `tracker.components` of the validated config `config` in labels mode, as [`ComponentLabels`].
+/// The config crate checks the block only as strings, so the pattern is read here.
+fn component_labels(config: &serde_json::Value) -> Option<ComponentLabels> {
+    let block = config.get("tracker")?.get("components")?;
+    if block.get("source")?.as_str()? != "labels" {
+        return None;
+    }
+    ComponentLabels::parse(block.get("label")?.as_str()?)
 }
 
 /// Why [`load_admission`] could not load the admission settings.
@@ -126,6 +181,7 @@ pub async fn load_admission(
         state: config.state().cloned(),
         short_title: config.short_title().cloned(),
         actions: config.actions().clone(),
+        components: component_labels(config.value()),
         commit: head,
     })
 }

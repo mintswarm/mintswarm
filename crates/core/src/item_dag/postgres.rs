@@ -9,11 +9,16 @@
 //!   transaction's connection, and the lock-free reads, in a pooled read-only snapshot that
 //!   takes no lock. A snapshot dropped while open takes its connection out of the pool and
 //!   closes it, so no transaction is left open on a pooled connection.
+//! - A Control API read runs all its queries in one snapshot, the project query first: the
+//!   page, the page's outgoing edges, its incoming edges when asked for, and its linked pull
+//!   rows, or for a pull page the state and depth of the rows its pulls are linked to, each
+//!   over the whole page at once.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Object, Pool};
+use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId};
 use mintswarm_domain::item_dag::pull::{
     PullFacts, PullKey, PullPhase, PullRow, PullRowWrite, PullState, RequestedReviewer,
@@ -29,9 +34,10 @@ use tokio_postgres::types::{FromSql, ToSql};
 
 use super::sql;
 use super::{
-    ActiveItem, ItemDag, ItemWrite, LockedItems, PullStamp, PullWrite, StoredItem, StoredPull,
-    TrackedItems, TrackedItemsError, Written, check, check_against, check_pull, issue_bigint,
-    number_bigint, open_blockers_of, unread_integer, with_edges, written_pull,
+    ActiveItem, ItemDag, ItemQuery, ItemSelect, ItemWrite, Listed, ListedItem, ListedPull,
+    LockedItems, NodeRef, ProjectQuery, ProjectView, PullQuery, PullStamp, PullWrite, StoredItem,
+    StoredPull, TrackedItems, TrackedItemsError, Written, check, check_against, check_pull,
+    issue_bigint, number_bigint, open_blockers_of, unread_integer, with_edges, written_pull,
 };
 use crate::queue::{LockBounds, LockedTx, TxFailure};
 use crate::store::RowVersion;
@@ -129,12 +135,23 @@ async fn read_item(
             ))
         })
         .collect::<Result<Vec<_>, TrackedItemsError>>()?;
-    let author: Option<String> = get(&row, 5)?;
+    Ok(Some(stored_item(&row, key, outgoing, incoming)?))
+}
+
+/// The stored row of `key` from `row`, whose columns start with `sql::node_columns!`, with the
+/// edges `outgoing` and `incoming`.
+fn stored_item(
+    row: &Row,
+    key: &ItemKey,
+    outgoing: impl IntoIterator<Item = (EdgeKind, ItemKey, ItemState, Depth)>,
+    incoming: impl IntoIterator<Item = (EdgeKind, ItemKey)>,
+) -> Result<StoredItem, TrackedItemsError> {
+    let author: Option<String> = get(row, 5)?;
     let provenance = author
         .map(|author| {
-            let author_is_bot: Option<bool> = get(&row, 6)?;
-            let surface: Option<&str> = get(&row, 7)?;
-            let owner: Option<String> = get(&row, 8)?;
+            let author_is_bot: Option<bool> = get(row, 6)?;
+            let surface: Option<&str> = get(row, 7)?;
+            let owner: Option<String> = get(row, 8)?;
             let missing = |column: &str| {
                 TrackedItemsError::OutOfRange(format!("{column} missing beside an author"))
             };
@@ -151,10 +168,10 @@ async fn read_item(
             })
         })
         .transpose()?;
-    let title: Option<String> = get(&row, 16)?;
+    let title: Option<String> = get(row, 16)?;
     let tracker = title
         .map(|title| {
-            let assignees: Option<&str> = get(&row, 20)?;
+            let assignees: Option<&str> = get(row, 20)?;
             let assignees: Vec<Assignee> = match assignees {
                 Some(text) => serde_json::from_str(text)
                     .map_err(|_| TrackedItemsError::OutOfRange(format!("assignees {text}")))?,
@@ -162,40 +179,40 @@ async fn read_item(
             };
             Ok::<_, TrackedItemsError>(TrackerFields {
                 title,
-                short_title: get(&row, 17)?,
-                msw_state: get(&row, 18)?,
+                short_title: get(row, 17)?,
+                msw_state: get(row, 18)?,
                 assignees,
-                updated_at: get(&row, 22)?,
-                closed_at: get(&row, 23)?,
+                updated_at: get(row, 22)?,
+                closed_at: get(row, 23)?,
             })
         })
         .transpose()?;
-    let unread: i32 = get(&row, 9)?;
+    let unread: i32 = get(row, 9)?;
     let item_row = ItemRow {
         key: key.clone(),
-        depth: named(Depth::ALL, Depth::as_str, get(&row, 0)?, "depth")?,
-        state: named(ItemState::ALL, ItemState::as_str, get(&row, 1)?, "state")?,
-        kind: get::<Option<&str>>(&row, 2)?
+        depth: named(Depth::ALL, Depth::as_str, get(row, 0)?, "depth")?,
+        state: named(ItemState::ALL, ItemState::as_str, get(row, 1)?, "state")?,
+        kind: get::<Option<&str>>(row, 2)?
             .map(|kind| named(NodeKind::ALL, NodeKind::as_str, kind, "kind"))
             .transpose()?,
-        issue_type: get(&row, 3)?,
-        labels: get(&row, 4)?,
+        issue_type: get(row, 3)?,
+        labels: get(row, 4)?,
         provenance,
         unread_blockers: u64::try_from(unread)
             .map_err(|_| TrackedItemsError::OutOfRange(format!("unread_blockers {unread}")))?,
-        admissible: get(&row, 10)?,
-        admitted: get(&row, 11)?,
+        admissible: get(row, 10)?,
+        admitted: get(row, 11)?,
         tracker,
     };
-    Ok(Some(StoredItem {
+    Ok(StoredItem {
         item: with_edges(item_row, outgoing, incoming),
-        inadmissible_since: get(&row, 12)?,
-        msw_state_since: get(&row, 19)?,
-        waiting_since: get(&row, 21)?,
-        judged_with: get(&row, 13)?,
-        reconciled_at: get(&row, 14)?,
-        version: RowVersion(get(&row, 15)?),
-    }))
+        inadmissible_since: get(row, 12)?,
+        msw_state_since: get(row, 19)?,
+        waiting_since: get(row, 21)?,
+        judged_with: get(row, 13)?,
+        reconciled_at: get(row, 14)?,
+        version: RowVersion(get(row, 15)?),
+    })
 }
 
 /// The active set of `project`, read on `client`, sorted by key.
@@ -257,48 +274,49 @@ async fn read_pull(
 ) -> Result<Option<StoredPull>, TrackedItemsError> {
     let (project, repository, number) = pull_at(key)?;
     let params: [&(dyn ToSql + Sync); 3] = [&project, &repository, &number];
-    let Some(row) = query(client, sql::PULL_ROW, &params)
+    query(client, sql::PULL_ROW, &params)
         .await?
-        .into_iter()
-        .next()
-    else {
-        return Ok(None);
-    };
-    let reviewers: &str = get(&row, 5)?;
+        .first()
+        .map(|row| stored_pull(row, key))
+        .transpose()
+}
+
+/// The stored pull row of `key` from `row`, whose columns start with those of
+/// [`sql::PULL_ROW`].
+fn stored_pull(row: &Row, key: &PullKey) -> Result<StoredPull, TrackedItemsError> {
+    let reviewers: &str = get(row, 5)?;
     let requested_reviewers: Vec<RequestedReviewer> = serde_json::from_str(reviewers)
         .map_err(|_| TrackedItemsError::OutOfRange(format!("requested_reviewers {reviewers}")))?;
     let logins = |index| -> Result<Vec<Login>, TrackedItemsError> {
-        Ok(get::<Vec<String>>(&row, index)?
+        Ok(get::<Vec<String>>(row, index)?
             .into_iter()
             .map(Login)
             .collect())
     };
     let facts = PullFacts {
-        title: get(&row, 0)?,
-        head_branch: get(&row, 1)?,
-        head_sha: get(&row, 2)?,
+        title: get(row, 0)?,
+        head_branch: get(row, 1)?,
+        head_sha: get(row, 2)?,
         state: named(
             PullState::ALL,
             PullState::as_str,
-            get(&row, 3)?,
+            get(row, 3)?,
             "pull state",
         )?,
-        draft: get(&row, 4)?,
+        draft: get(row, 4)?,
         requested_reviewers,
-        requested_teams: get(&row, 6)?,
+        requested_teams: get(row, 6)?,
         approved_by: logins(7)?,
         changes_requested_by: logins(8)?,
-        created_at: get(&row, 9)?,
-        updated_at: get(&row, 10)?,
-        merged_at: get(&row, 11)?,
-        closed_at: get(&row, 12)?,
+        created_at: get(row, 9)?,
+        updated_at: get(row, 10)?,
+        merged_at: get(row, 11)?,
+        closed_at: get(row, 12)?,
     };
-    let head_item = get::<Option<i64>>(&row, 13)?
-        .map(issue_number)
-        .transpose()?;
+    let head_item = get::<Option<i64>>(row, 13)?.map(issue_number).transpose()?;
     let item = match (
-        get::<Option<String>>(&row, 14)?,
-        get::<Option<i64>>(&row, 15)?,
+        get::<Option<String>>(row, 14)?,
+        get::<Option<i64>>(row, 15)?,
     ) {
         (Some(repository), Some(issue)) => Some(key_of(key.project(), repository, issue)?),
         (None, None) => None,
@@ -308,19 +326,352 @@ async fn read_pull(
             ));
         }
     };
-    Ok(Some(StoredPull {
+    Ok(StoredPull {
         row: PullRow {
             key: key.clone(),
             facts,
             head_item,
             item,
-            phase: named(PullPhase::ALL, PullPhase::as_str, get(&row, 16)?, "phase")?,
+            phase: named(PullPhase::ALL, PullPhase::as_str, get(row, 16)?, "phase")?,
         },
-        phase_since: get(&row, 17)?,
-        ready_at: get(&row, 18)?,
-        reconciled_at: get(&row, 19)?,
-        version: RowVersion(get(&row, 20)?),
-    }))
+        phase_since: get(row, 17)?,
+        ready_at: get(row, 18)?,
+        reconciled_at: get(row, 19)?,
+        version: RowVersion(get(row, 20)?),
+    })
+}
+
+/// A pull row of `project` read with the columns of [`sql::PULLS_PAGE`], its key from its last
+/// two.
+fn listed_pull(row: &Row, project: &ProjectId) -> Result<StoredPull, TrackedItemsError> {
+    let number: i64 = get(row, 22)?;
+    let number = u64::try_from(number)
+        .map_err(|_| TrackedItemsError::OutOfRange(format!("pull {number}")))?;
+    let key = PullKey::new(project.clone(), get::<String>(row, 21)?, PrNumber(number));
+    stored_pull(row, &key)
+}
+
+/// The host named `text` in `project_repositories`.
+fn host_named(text: &str) -> Result<Host, TrackedItemsError> {
+    [Host::Github]
+        .into_iter()
+        .find(|host| host.name() == text)
+        .ok_or_else(|| TrackedItemsError::OutOfRange(format!("host {text:?}")))
+}
+
+/// A project from a row of [`sql::PROJECT`] or [`sql::PROJECTS_PAGE`].
+fn project_view(row: &Row) -> Result<ProjectView, TrackedItemsError> {
+    let hosts: Vec<String> = get(row, 2)?;
+    let repositories: Vec<String> = get(row, 3)?;
+    Ok(ProjectView {
+        project: ProjectId(get(row, 0)?),
+        tracker_locator: get(row, 1)?,
+        repositories: hosts
+            .iter()
+            .zip(repositories)
+            .map(|(host, repository)| Ok((host_named(host)?, repository)))
+            .collect::<Result<_, TrackedItemsError>>()?,
+    })
+}
+
+/// The project `project`, read first in a Control API read.
+async fn read_project(
+    client: &Object,
+    project: &ProjectId,
+) -> Result<Option<ProjectView>, TrackedItemsError> {
+    query(client, sql::PROJECT, &[&project.0])
+        .await?
+        .first()
+        .map(project_view)
+        .transpose()
+}
+
+/// A page limit, with the one row past it that tells whether more follow, as a `bigint`.
+fn limit_bigint(limit: usize) -> i64 {
+    i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX)
+}
+
+async fn read_projects(
+    client: &Object,
+    page: &ProjectQuery,
+) -> Result<Listed<ProjectView>, TrackedItemsError> {
+    let after = page.after.as_ref().map(|after| after.0.as_str());
+    let rows = query(
+        client,
+        sql::PROJECTS_PAGE,
+        &[&after, &limit_bigint(page.limit)],
+    )
+    .await?
+    .iter()
+    .map(project_view)
+    .collect::<Result<Vec<_>, _>>()?;
+    Ok(Listed::page(None, rows, page.limit))
+}
+
+/// An edge of a page row: the row's issue, the edge's kind, and the far end with its state and
+/// depth, from a row of [`sql::OUTGOING_OF`] or [`sql::INCOMING_OF`].
+type PageEdge = (i64, EdgeKind, ItemKey, ItemState, Depth);
+
+async fn page_edges(
+    client: &Object,
+    text: &str,
+    project: &ProjectId,
+    repository: &str,
+    issues: &[i64],
+) -> Result<BTreeMap<i64, Vec<PageEdge>>, TrackedItemsError> {
+    let mut edges: BTreeMap<i64, Vec<PageEdge>> = BTreeMap::new();
+    for edge in query(client, text, &[&project.0, &repository, &issues]).await? {
+        let issue: i64 = get(&edge, 0)?;
+        edges.entry(issue).or_default().push((
+            issue,
+            named(EdgeKind::ALL, EdgeKind::as_str, get(&edge, 1)?, "edge kind")?,
+            key_of(project, get(&edge, 2)?, get(&edge, 3)?)?,
+            named(ItemState::ALL, ItemState::as_str, get(&edge, 4)?, "state")?,
+            named(Depth::ALL, Depth::as_str, get(&edge, 5)?, "depth")?,
+        ));
+    }
+    Ok(edges)
+}
+
+/// The references of the edges of `kind` among `edges`, sorted by key.
+fn refs_of(edges: &[PageEdge], kind: EdgeKind) -> Vec<NodeRef> {
+    let mut refs: Vec<NodeRef> = edges
+        .iter()
+        .filter(|edge| edge.1 == kind)
+        .map(|(_, _, key, state, depth)| NodeRef {
+            key: key.clone(),
+            state: *state,
+            depth: *depth,
+        })
+        .collect();
+    refs.sort_by(|a, b| a.key.cmp(&b.key));
+    refs
+}
+
+/// The names of `values`, or NULL when there are none.
+fn names_or_null<T: Copy>(values: &[T], name: fn(T) -> &'static str) -> Option<Vec<&'static str>> {
+    (!values.is_empty()).then(|| values.iter().map(|value| name(*value)).collect())
+}
+
+async fn read_list(
+    client: &Object,
+    read: &ItemQuery,
+) -> Result<Listed<ListedItem>, TrackedItemsError> {
+    let Some(project) = read_project(client, &read.project).await? else {
+        return Ok(Listed::unknown());
+    };
+    let repository = project.tracker_repository();
+    if repository.is_empty() {
+        return Ok(Listed::page(Some(project), Vec::new(), 0));
+    }
+    let id = &read.project.0;
+    let (rows, limit) = match &read.select {
+        ItemSelect::One(issue) => {
+            let issue = number_bigint("issue", issue.0)?;
+            let rows = query(client, sql::ITEM_ONE, &[id, &repository, &issue]).await?;
+            (rows, 1)
+        }
+        ItemSelect::Page {
+            filter,
+            after,
+            limit,
+        } => {
+            let states: Option<Vec<&str>> = (!filter.states.is_empty())
+                .then(|| filter.states.iter().map(String::as_str).collect());
+            let kinds = names_or_null(&filter.kinds, NodeKind::as_str);
+            let parent = filter
+                .parent
+                .as_ref()
+                .map(|parent| number_bigint("parent", parent.0))
+                .transpose()?;
+            let updated = after.as_ref().and_then(|after| after.updated_at);
+            let issue = after
+                .as_ref()
+                .map(|after| number_bigint("issue", after.issue.0))
+                .transpose()?;
+            let rows = query(
+                client,
+                sql::ITEMS_PAGE,
+                &[
+                    id,
+                    &repository,
+                    &states,
+                    &filter.open,
+                    &kinds,
+                    &filter.waiting_on,
+                    &filter.waiting,
+                    &filter.admitted,
+                    &parent,
+                    &filter.updated_after,
+                    &updated,
+                    &issue,
+                    &limit_bigint(*limit),
+                ],
+            )
+            .await?;
+            (rows, *limit)
+        }
+    };
+    let issues = rows
+        .iter()
+        .map(|row| get(row, 24))
+        .collect::<Result<Vec<i64>, _>>()?;
+    let mut outgoing = page_edges(
+        client,
+        sql::OUTGOING_OF,
+        &read.project,
+        &repository,
+        &issues,
+    )
+    .await?;
+    let mut incoming = if read.incoming {
+        page_edges(
+            client,
+            sql::INCOMING_OF,
+            &read.project,
+            &repository,
+            &issues,
+        )
+        .await?
+    } else {
+        BTreeMap::new()
+    };
+    let mut pulls: BTreeMap<i64, Vec<StoredPull>> = BTreeMap::new();
+    for row in query(client, sql::PULLS_OF_ITEMS, &[id, &repository, &issues]).await? {
+        let issue: i64 = get(&row, 15)?;
+        pulls
+            .entry(issue)
+            .or_default()
+            .push(listed_pull(&row, &read.project)?);
+    }
+    let listed = rows
+        .iter()
+        .zip(issues)
+        .map(|(row, issue)| {
+            let key = key_of(&read.project, repository.clone(), issue)?;
+            let out = outgoing.remove(&issue).unwrap_or_default();
+            let inc = incoming.remove(&issue).unwrap_or_default();
+            let stored = stored_item(
+                row,
+                &key,
+                out.iter()
+                    .map(|(_, kind, key, state, depth)| (*kind, key.clone(), *state, *depth)),
+                inc.iter().map(|(_, kind, key, _, _)| (*kind, key.clone())),
+            )?;
+            Ok(ListedItem {
+                stored,
+                parent: refs_of(&out, EdgeKind::Parent).into_iter().next(),
+                children: refs_of(&inc, EdgeKind::Parent),
+                blocking: refs_of(&inc, EdgeKind::BlockedBy),
+                pulls: pulls.remove(&issue).unwrap_or_default(),
+            })
+        })
+        .collect::<Result<Vec<_>, TrackedItemsError>>()?;
+    Ok(Listed::page(Some(project), listed, limit))
+}
+
+/// `pulls` of `project`, each with the reference of its linked row, read on `client`.
+async fn with_links(
+    client: &Object,
+    project: &ProjectId,
+    pulls: Vec<StoredPull>,
+) -> Result<Vec<ListedPull>, TrackedItemsError> {
+    let (repositories, issues): (Vec<&str>, Vec<i64>) = pulls
+        .iter()
+        .filter_map(|pull| pull.row.item.as_ref())
+        .map(|key| Ok((key.repository(), issue_bigint(key)?)))
+        .collect::<Result<Vec<_>, TrackedItemsError>>()?
+        .into_iter()
+        .unzip();
+    let mut nodes: BTreeMap<ItemKey, NodeRef> = BTreeMap::new();
+    if !issues.is_empty() {
+        for row in query(client, sql::NODES_OF, &[&project.0, &repositories, &issues]).await? {
+            let key = key_of(project, get(&row, 0)?, get(&row, 1)?)?;
+            let node = NodeRef {
+                key: key.clone(),
+                state: named(ItemState::ALL, ItemState::as_str, get(&row, 2)?, "state")?,
+                depth: named(Depth::ALL, Depth::as_str, get(&row, 3)?, "depth")?,
+            };
+            nodes.insert(key, node);
+        }
+    }
+    Ok(pulls
+        .into_iter()
+        .map(|stored| ListedPull {
+            item: stored
+                .row
+                .item
+                .as_ref()
+                .and_then(|key| nodes.get(key).cloned()),
+            stored,
+        })
+        .collect())
+}
+
+async fn read_pulls(
+    client: &Object,
+    read: &PullQuery,
+) -> Result<Listed<ListedPull>, TrackedItemsError> {
+    let Some(project) = read_project(client, &read.project).await? else {
+        return Ok(Listed::unknown());
+    };
+    let filter = &read.filter;
+    let tracker_repository = project.tracker_repository();
+    let repositories: Option<Vec<&str>> = (!filter.repositories.is_empty())
+        .then(|| filter.repositories.iter().map(String::as_str).collect());
+    let phases = names_or_null(&filter.phases, PullPhase::as_str);
+    let item = filter
+        .item
+        .as_ref()
+        .map(|item| number_bigint("item", item.0))
+        .transpose()?;
+    let after = read.after.as_ref();
+    let updated = after.and_then(|after| after.updated_at);
+    let repository = after.map(|after| after.repository.as_str());
+    let number = after
+        .map(|after| number_bigint("pull", after.number.0))
+        .transpose()?;
+    let rows = query(
+        client,
+        sql::PULLS_PAGE,
+        &[
+            &read.project.0,
+            &repositories,
+            &phases,
+            &item,
+            &filter.linked,
+            &filter.open,
+            &filter.updated_after,
+            &updated,
+            &repository,
+            &number,
+            &limit_bigint(read.limit),
+            &tracker_repository,
+        ],
+    )
+    .await?
+    .iter()
+    .map(|row| listed_pull(row, &read.project))
+    .collect::<Result<Vec<_>, _>>()?;
+    let rows = with_links(client, &read.project, rows).await?;
+    Ok(Listed::page(Some(project), rows, read.limit))
+}
+
+async fn read_pull_listed(
+    client: &Object,
+    key: &PullKey,
+) -> Result<Listed<ListedPull>, TrackedItemsError> {
+    let Some(project) = read_project(client, key.project()).await? else {
+        return Ok(Listed::unknown());
+    };
+    let (id, repository, number) = pull_at(key)?;
+    let rows = query(client, sql::PULL_ONE, &[&id, &repository, &number])
+        .await?
+        .iter()
+        .map(|row| stored_pull(row, key))
+        .collect::<Result<Vec<_>, _>>()?;
+    let rows = with_links(client, key.project(), rows).await?;
+    Ok(Listed::page(Some(project), rows, 1))
 }
 
 /// The column values of a pull row, from `title` to `phase`, as [`sql::INSERT_PULL`] and
@@ -1005,6 +1356,33 @@ impl ItemDag for PgItemDag {
     async fn pull_stamps(&self, project: &ProjectId) -> Result<Vec<PullStamp>, TrackedItemsError> {
         let snapshot = Snapshot::begin(&self.pool).await?;
         let result = read_pull_stamps(snapshot.client(), project).await;
+        snapshot.end(result).await
+    }
+
+    async fn projects(
+        &self,
+        query: &ProjectQuery,
+    ) -> Result<Listed<ProjectView>, TrackedItemsError> {
+        let snapshot = Snapshot::begin(&self.pool).await?;
+        let result = read_projects(snapshot.client(), query).await;
+        snapshot.end(result).await
+    }
+
+    async fn list(&self, query: &ItemQuery) -> Result<Listed<ListedItem>, TrackedItemsError> {
+        let snapshot = Snapshot::begin(&self.pool).await?;
+        let result = read_list(snapshot.client(), query).await;
+        snapshot.end(result).await
+    }
+
+    async fn pulls(&self, query: &PullQuery) -> Result<Listed<ListedPull>, TrackedItemsError> {
+        let snapshot = Snapshot::begin(&self.pool).await?;
+        let result = read_pulls(snapshot.client(), query).await;
+        snapshot.end(result).await
+    }
+
+    async fn pull(&self, key: &PullKey) -> Result<Listed<ListedPull>, TrackedItemsError> {
+        let snapshot = Snapshot::begin(&self.pool).await?;
+        let result = read_pull_listed(snapshot.client(), key).await;
         snapshot.end(result).await
     }
 }

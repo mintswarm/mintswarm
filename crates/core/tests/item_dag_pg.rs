@@ -10,17 +10,24 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::item_dag::{
-    ItemDag, ItemWrite, LockedItems, PgItemDag, TrackedItems, TrackedItemsError,
+    ItemCursor, ItemDag, ItemFilter, ItemQuery, ItemSelect, ItemWrite, LockedItems, PgItemDag,
+    PullCursor, PullFilter, PullQuery, TrackedItems, TrackedItemsError,
 };
 use mintswarm_core::migrations;
+use mintswarm_core::observe::{TIMESTAMPTZ_MAX_MICROS, TIMESTAMPTZ_MIN_MICROS};
 use mintswarm_core::queue::JOB_QUEUE_LOCK_KEY;
 use mintswarm_core::store::RowVersion;
-use mintswarm_core::testing::item_dag::{self as spec, OTHER_PROJECT, PROJECT, full_row, key};
+use mintswarm_core::testing::item_dag::{
+    self as spec, ITEMS_PAGE_SQL, OTHER_PROJECT, PROJECT, PULL_ONE_SQL, PULLS_PAGE_SQL, full_row,
+    key,
+};
 use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_domain::ids::{PrNumber, ProjectId};
+use mintswarm_domain::item_dag::pull::{PullKey, PullPhase};
 use mintswarm_domain::item_dag::{Edge, EdgeKind, ItemRow, ItemState, NodeKind, RowWrite};
 use tokio_postgres::{Client, NoTls};
 
@@ -39,23 +46,26 @@ async fn admin(db: &TestDatabase) -> Client {
     client
 }
 
-/// A fresh migrated database holding the two projects, the DAG on it, and an admin
-/// connection.
+/// A fresh migrated database holding the project, with its decision tracker and code
+/// repository, the DAG on it, and an admin connection.
 async fn setup() -> (TestDatabase, PgItemDag, Client) {
     let (db, _) = pg::migrated_database(migrations::embedded())
         .await
         .expect("the test database is migrated");
     let admin = admin(&db).await;
-    for project in [PROJECT, OTHER_PROJECT] {
-        admin
-            .execute(
-                "INSERT INTO mintswarm.projects \
-                 (project_id, name, weight, row_version) VALUES ($1, $1, 1, 1)",
-                &[&project],
-            )
-            .await
-            .expect("the test database answers");
-    }
+    admin
+        .batch_execute(&format!(
+            "INSERT INTO mintswarm.projects \
+             (project_id, name, weight, row_version, decision_tracker) \
+             VALUES ('{PROJECT}', '{PROJECT}', 1, 1, 'issues'); \
+             INSERT INTO mintswarm.project_trackers \
+             (project_id, tracker_key, kind, locator, role, mapping) \
+             VALUES ('{PROJECT}', 'issues', 'github', 'o/r', 'tracking', 'default'); \
+             INSERT INTO mintswarm.project_repositories (project_id, repo_key, host, repository) \
+             VALUES ('{PROJECT}', 'code', 'github', 'o/r');"
+        ))
+        .await
+        .expect("the test database answers");
     let pool = Pool::builder(Manager::new(db.config().clone(), NoTls))
         .max_size(4)
         .wait_timeout(Some(Duration::from_secs(5)))
@@ -67,6 +77,21 @@ async fn setup() -> (TestDatabase, PgItemDag, Client) {
 
 async fn postgres() -> PgItemDag {
     setup().await.1
+}
+
+/// The DAG on a database from [`setup`] that holds the second project too, for the sweep's
+/// project-wide cases; the other cases read the projects, so their database holds only the one.
+async fn postgres_with_other_project() -> PgItemDag {
+    let (_, dag, admin) = setup().await;
+    admin
+        .execute(
+            "INSERT INTO mintswarm.projects \
+             (project_id, name, weight, row_version) VALUES ($1, $1, 1, 1)",
+            &[&OTHER_PROJECT],
+        )
+        .await
+        .expect("the test database answers");
+    dag
 }
 
 #[tokio::test]
@@ -222,6 +247,46 @@ async fn a_demotion_that_deletes_the_row_clears_pull_links() {
 #[tokio::test]
 async fn a_link_to_no_full_row_is_invalid_and_delete_pull_reports_the_row() {
     spec::a_link_to_no_full_row_is_invalid_and_delete_pull_reports_the_row(postgres).await;
+}
+
+#[tokio::test]
+async fn projects_list_and_page() {
+    spec::projects_list_and_page(postgres).await;
+}
+
+#[tokio::test]
+async fn list_returns_full_rows_newest_first_with_edges_and_pulls() {
+    spec::list_returns_full_rows_newest_first_with_edges_and_pulls(postgres).await;
+}
+
+#[tokio::test]
+async fn list_refs_carry_state_and_depth() {
+    spec::list_refs_carry_state_and_depth(postgres).await;
+}
+
+#[tokio::test]
+async fn list_filters_narrow_and_combine() {
+    spec::list_filters_narrow_and_combine(postgres).await;
+}
+
+#[tokio::test]
+async fn list_pages_repeat_no_row_under_inserts() {
+    spec::list_pages_repeat_no_row_under_inserts(postgres).await;
+}
+
+#[tokio::test]
+async fn pulls_filter_order_and_page() {
+    spec::pulls_filter_order_and_page(postgres).await;
+}
+
+#[tokio::test]
+async fn lock_free_pull_matches_the_locked_read() {
+    spec::lock_free_pull_matches_the_locked_read(postgres).await;
+}
+
+#[tokio::test]
+async fn reads_of_an_unknown_project_or_key_find_nothing() {
+    spec::reads_of_an_unknown_project_or_key_find_nothing(postgres).await;
 }
 
 /// The column names of `array`, a catalogue query's one `text[]` result.
@@ -625,10 +690,277 @@ async fn lock_wait_running_out_is_retryable() {
 
 #[tokio::test]
 async fn active_set_holds_admitted_admissible_and_blocking_stubs() {
-    spec::active_set_holds_admitted_admissible_and_blocking_stubs(postgres).await;
+    spec::active_set_holds_admitted_admissible_and_blocking_stubs(postgres_with_other_project)
+        .await;
 }
 
 #[tokio::test]
 async fn pull_stamps_give_each_pull_row_with_its_times_and_link() {
-    spec::pull_stamps_give_each_pull_row_with_its_times_and_link(postgres).await;
+    spec::pull_stamps_give_each_pull_row_with_its_times_and_link(postgres_with_other_project).await;
+}
+
+/// The session waiting on a lock in the query `text`, holding a snapshot, once there is one.
+///
+/// `pg_stat_activity.query` is cut at `track_activity_query_size`, 1024 bytes by default, and
+/// the page queries are longer, so an exact match would never hit: the poll matches the shown
+/// text as a prefix of the full one. `backend_xmin` shows only that the session holds a
+/// snapshot; the prefix match is what pins the wait to the query.
+async fn query_waiter(observer: &Client, text: &str) -> i32 {
+    let begun = Instant::now();
+    loop {
+        let row = observer
+            .query_opt(
+                "SELECT pid FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                 AND query <> '' AND starts_with($1, query) AND backend_xmin IS NOT NULL",
+                &[&text],
+            )
+            .await
+            .expect("the test database answers");
+        if let Some(row) = row {
+            return row.get(0);
+        }
+        assert!(begun.elapsed() < DEADLINE, "no reader waits in {text}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A list read takes its snapshot with its first query, the project query, which names no DAG
+/// table. An admin holding `item_dag_edges` makes the reader wait in the page query, which names
+/// it; the admin then retitles a row, adds an edge and a linked pull row, and commits. The page,
+/// edge and pull queries all run after that commit, and the answer still shows the moment
+/// before it throughout. If the project query came to name `item_dag_edges`, the reader would
+/// wait there instead and the poll would run out, failing rather than passing vacuously.
+#[tokio::test]
+async fn list_reads_one_snapshot() {
+    let (db, dag, admin) = setup().await;
+    let observer = self::admin(&db).await;
+    seed(&dag, [insert(1, []), insert(2, [])]).await;
+    let read = ItemQuery {
+        project: ProjectId(PROJECT.to_owned()),
+        select: ItemSelect::Page {
+            filter: ItemFilter::default(),
+            after: None,
+            limit: 10,
+        },
+        incoming: true,
+    };
+    admin
+        .batch_execute("BEGIN; LOCK TABLE mintswarm.item_dag_edges IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("the test database answers");
+    let reader = {
+        let dag = dag.clone();
+        let read = read.clone();
+        tokio::spawn(async move { dag.list(&read).await })
+    };
+    query_waiter(&observer, ITEMS_PAGE_SQL).await;
+    assert!(!reader.is_finished(), "the reader did not wait");
+    admin
+        .batch_execute(&format!(
+            "UPDATE mintswarm.item_dag_nodes SET title = 'Retitled' \
+             WHERE project_id = '{PROJECT}' AND issue = 1; \
+             INSERT INTO mintswarm.item_dag_edges \
+             (project_id, kind, src_repository, src_issue, dst_repository, dst_issue) \
+             VALUES ('{PROJECT}', 'blocked_by', 'o/r', 2, 'o/r', 1); \
+             INSERT INTO mintswarm.item_dag_pulls (project_id, repository, number, title, \
+             head_branch, head_sha, state, draft, head_item, item_repository, item_issue, \
+             phase, phase_since, reconciled_at, row_version) \
+             VALUES ('{PROJECT}', 'o/r', 5, 'A pull', 'feat/1-x', 'abc', 'open', false, 1, \
+             'o/r', 1, 'ready', timestamptz 'epoch', timestamptz 'epoch', 1); \
+             COMMIT"
+        ))
+        .await
+        .expect("the admin's writes commit");
+    let listed = tokio::time::timeout(DEADLINE, reader)
+        .await
+        .expect("the reader finishes once the lock goes")
+        .unwrap()
+        .expect("the list read");
+    let first = listed
+        .rows
+        .iter()
+        .find(|item| item.stored.item.row.key == key(1))
+        .expect("#1 is listed");
+    let second = listed
+        .rows
+        .iter()
+        .find(|item| item.stored.item.row.key == key(2))
+        .expect("#2 is listed");
+    let title = |item: &mintswarm_core::item_dag::ListedItem| {
+        item.stored
+            .item
+            .row
+            .tracker
+            .as_ref()
+            .map(|tracker| tracker.title.clone())
+    };
+    assert_eq!(
+        title(first).as_deref(),
+        Some("A title"),
+        "the title mixes moments"
+    );
+    assert!(first.blocking.is_empty(), "the new edge was seen");
+    assert!(
+        second.stored.item.blockers.is_empty(),
+        "the new edge was seen"
+    );
+    assert!(first.pulls.is_empty(), "the new pull row was seen");
+
+    // The writes are there for the next read, so the first one saw the earlier moment.
+    let after = dag.list(&read).await.expect("a second list read");
+    let first = after
+        .rows
+        .iter()
+        .find(|item| item.stored.item.row.key == key(1))
+        .expect("#1 is listed");
+    assert_eq!(title(first).as_deref(), Some("Retitled"));
+    assert_eq!(first.blocking.len(), 1);
+    assert_eq!(first.pulls.len(), 1);
+}
+
+/// The state of node row #1 and the phase of pull #5 as `pulls` (`one` false) or `pull` (`one`
+/// true) read them.
+async fn pull_moment(dag: &PgItemDag, one: bool) -> (Option<ItemState>, PullPhase) {
+    let listed = if one {
+        dag.pull(&PullKey::new(
+            ProjectId(PROJECT.to_owned()),
+            "o/r",
+            PrNumber(5),
+        ))
+        .await
+    } else {
+        dag.pulls(&PullQuery {
+            project: ProjectId(PROJECT.to_owned()),
+            filter: PullFilter::default(),
+            after: None,
+            limit: 10,
+        })
+        .await
+    }
+    .expect("a pull read");
+    let pull = listed.rows.first().expect("pull #5 is read");
+    (
+        pull.item.as_ref().map(|item| item.state),
+        pull.stored.row.phase,
+    )
+}
+
+/// `pulls` and `pull` read one snapshot, as `list` does: an admin holding `item_dag_pulls` makes
+/// the reader wait in its pull query, after the project query fixed its snapshot; the admin
+/// then closes the linked node row and moves the pull to draft, and commits. The pull query and
+/// the linked rows' query both run after that commit, and the answer still shows the open row
+/// and the ready pull.
+#[tokio::test]
+async fn pull_reads_read_one_snapshot() {
+    let (db, dag, admin) = setup().await;
+    let observer = self::admin(&db).await;
+    seed(&dag, [insert(1, [])]).await;
+    admin
+        .batch_execute(&format!(
+            "INSERT INTO mintswarm.item_dag_pulls (project_id, repository, number, title, \
+             head_branch, head_sha, state, draft, head_item, item_repository, item_issue, \
+             phase, phase_since, reconciled_at, row_version) \
+             VALUES ('{PROJECT}', 'o/r', 5, 'A pull', 'feat/1-x', 'abc', 'open', false, 1, \
+             'o/r', 1, 'ready', timestamptz 'epoch', timestamptz 'epoch', 1)"
+        ))
+        .await
+        .expect("the pull row is seeded");
+    for (one, text) in [(false, PULLS_PAGE_SQL), (true, PULL_ONE_SQL)] {
+        assert_eq!(
+            pull_moment(&dag, one).await,
+            (Some(ItemState::Open), PullPhase::Ready)
+        );
+        admin
+            .batch_execute("BEGIN; LOCK TABLE mintswarm.item_dag_pulls IN ACCESS EXCLUSIVE MODE")
+            .await
+            .expect("the test database answers");
+        let reader = {
+            let dag = dag.clone();
+            tokio::spawn(async move { pull_moment(&dag, one).await })
+        };
+        query_waiter(&observer, text).await;
+        assert!(!reader.is_finished(), "the reader did not wait");
+        admin
+            .batch_execute(&format!(
+                "UPDATE mintswarm.item_dag_nodes SET state = 'closed' \
+                 WHERE project_id = '{PROJECT}' AND issue = 1; \
+                 UPDATE mintswarm.item_dag_pulls SET phase = 'draft' \
+                 WHERE project_id = '{PROJECT}' AND number = 5; \
+                 COMMIT"
+            ))
+            .await
+            .expect("the admin's writes commit");
+        let read = tokio::time::timeout(DEADLINE, reader)
+            .await
+            .expect("the reader finishes once the lock goes")
+            .unwrap();
+        assert_eq!(
+            read,
+            (Some(ItemState::Open), PullPhase::Ready),
+            "the answer mixes moments"
+        );
+        // The writes are there for the next read, so the first one saw the earlier moment.
+        assert_eq!(
+            pull_moment(&dag, one).await,
+            (Some(ItemState::Closed), PullPhase::Draft)
+        );
+        admin
+            .batch_execute(&format!(
+                "UPDATE mintswarm.item_dag_nodes SET state = 'open' \
+                 WHERE project_id = '{PROJECT}' AND issue = 1; \
+                 UPDATE mintswarm.item_dag_pulls SET phase = 'ready' \
+                 WHERE project_id = '{PROJECT}' AND number = 5"
+            ))
+            .await
+            .expect("the rows are reset");
+    }
+}
+
+/// The ends of the times `ObserveService` passes on, as filters and as cursors, are each a time
+/// the store's page reads convert to a `timestamptz`.
+#[tokio::test]
+async fn page_reads_take_the_ends_of_the_time_range() {
+    let dag = postgres().await;
+    let project = ProjectId(PROJECT.to_owned());
+    for micros in [TIMESTAMPTZ_MIN_MICROS, TIMESTAMPTZ_MAX_MICROS] {
+        let magnitude = Duration::from_micros(micros.unsigned_abs());
+        let at = if micros < 0 {
+            SystemTime::UNIX_EPOCH - magnitude
+        } else {
+            SystemTime::UNIX_EPOCH + magnitude
+        };
+        dag.list(&ItemQuery {
+            project: project.clone(),
+            select: ItemSelect::Page {
+                filter: ItemFilter {
+                    updated_after: Some(at),
+                    ..ItemFilter::default()
+                },
+                after: Some(ItemCursor {
+                    updated_at: Some(micros),
+                    issue: key(1).issue().clone(),
+                }),
+                limit: 10,
+            },
+            incoming: true,
+        })
+        .await
+        .unwrap_or_else(|error| panic!("the item page at {micros}: {error}"));
+        dag.pulls(&PullQuery {
+            project: project.clone(),
+            filter: PullFilter {
+                updated_after: Some(at),
+                ..PullFilter::default()
+            },
+            after: Some(PullCursor {
+                updated_at: Some(micros),
+                repository: "o/r".to_owned(),
+                number: PrNumber(1),
+            }),
+            limit: 10,
+        })
+        .await
+        .unwrap_or_else(|error| panic!("the pull page at {micros}: {error}"));
+    }
 }

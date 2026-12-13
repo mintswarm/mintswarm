@@ -7,7 +7,10 @@
 //!   the locked transaction kept, read back as `clock!()`, never with a bound time. Outside a
 //!   locked transaction the setting is unset or empty, so a write statement sent there fails.
 //! - The lock-free reads run in one [`SNAPSHOT_BEGIN`] transaction, which [`ROLLBACK`] ends,
-//!   and stamp nothing.
+//!   and stamp nothing. A Control API read sends its project query ([`PROJECT`] or
+//!   [`PROJECTS_PAGE`]) first, so the snapshot is fixed before any DAG table is named.
+//! - The text sort keys of the Control API's pages compare under `COLLATE "C"`, byte order, as
+//!   the memory store sorts, whatever the database's default collation.
 //! - A key is `$1` the project, `$2` the repository and `$3` the issue number, or the pull
 //!   request number for a pull row.
 //!
@@ -332,6 +335,166 @@ pub(super) const ACTIVE_SET: &str = "SELECT repository, issue, depth \
 pub(super) const PULL_STAMPS: &str = "SELECT repository, number, updated_at, closed_at, \
      item_issue IS NOT NULL FROM mintswarm.item_dag_pulls WHERE project_id = $1";
 
+/// A time bound as integer microseconds since the Unix epoch, `$n::bigint`, as a `timestamptz`.
+macro_rules! micros {
+    ($param:literal) => {
+        concat!(
+            "(timestamptz 'epoch' + ",
+            $param,
+            "::bigint * interval '1 microsecond')"
+        )
+    };
+}
+
+/// The columns of a project, `p` its `projects` row: its id, the locator of its decision
+/// tracker (empty when none), and its code repositories' hosts and names, in ASCII lower case
+/// and byte order.
+macro_rules! project_columns {
+    () => {
+        "SELECT p.project_id, coalesce((SELECT t.locator FROM mintswarm.project_trackers t \
+         WHERE t.project_id = p.project_id AND t.tracker_key = p.decision_tracker), ''), \
+         ARRAY(SELECT r.host FROM mintswarm.project_repositories r \
+         WHERE r.project_id = p.project_id \
+         ORDER BY lower(r.repository) COLLATE \"C\", r.repo_key COLLATE \"C\"), \
+         ARRAY(SELECT lower(r.repository) FROM mintswarm.project_repositories r \
+         WHERE r.project_id = p.project_id \
+         ORDER BY lower(r.repository) COLLATE \"C\", r.repo_key COLLATE \"C\") \
+         FROM mintswarm.projects p"
+    };
+}
+
+/// The project `$1`. It names only the project tables, never a DAG table.
+pub(super) const PROJECT: &str = concat!(project_columns!(), " WHERE p.project_id = $1");
+
+/// A page of projects after the id `$1` (none when NULL), at most `$2`, in byte order of id.
+pub(super) const PROJECTS_PAGE: &str = concat!(
+    project_columns!(),
+    " WHERE ($1::text IS NULL OR p.project_id COLLATE \"C\" > $1::text COLLATE \"C\") \
+     ORDER BY p.project_id COLLATE \"C\" LIMIT $2"
+);
+
+/// The columns of a node row `n` read by the Control API: [`node_columns`] and then its issue.
+macro_rules! listed_columns {
+    () => {
+        concat!(
+            "SELECT ",
+            node_columns!(),
+            ", issue FROM mintswarm.item_dag_nodes n"
+        )
+    };
+}
+
+/// A page of the full rows of project `$1` in repository `$2`, newest `tracker_updated_at`
+/// first, rows without one last, then by issue, highest first; at most `$13`. The filters are
+/// `$3` `msw_state` values, `$4` whether the state counts as open, `$5` kinds, `$6` a person
+/// assignee's login (case-insensitive), `$7` whether `waiting_since` is set, `$8` `admitted`,
+/// `$9` the issue of the `parent` edge's target in the row's repository and `$10` a lower
+/// bound on `tracker_updated_at`, each ignored when NULL. `$11` (microseconds, NULL for no time)
+/// and `$12` (the issue, NULL for the first page) are the cursor.
+pub(crate) const ITEMS_PAGE: &str = concat!(
+    listed_columns!(),
+    " WHERE n.project_id = $1 AND n.repository = $2 AND n.depth = 'full' \
+     AND ($3::text[] IS NULL OR n.msw_state = ANY($3::text[])) \
+     AND ($4::boolean IS NULL OR (n.state IN ('open', 'unknown')) = $4::boolean) \
+     AND ($5::text[] IS NULL OR n.kind = ANY($5::text[])) \
+     AND ($6::text IS NULL OR EXISTS (SELECT 1 FROM jsonb_array_elements(n.assignees) a \
+     WHERE lower(a->>'login') = lower($6::text) AND NOT (a->>'bot')::boolean)) \
+     AND ($7::boolean IS NULL OR (n.waiting_since IS NOT NULL) = $7::boolean) \
+     AND ($8::boolean IS NULL OR n.admitted = $8::boolean) \
+     AND ($9::bigint IS NULL OR EXISTS (SELECT 1 FROM mintswarm.item_dag_edges e \
+     WHERE e.project_id = n.project_id AND e.kind = 'parent' \
+     AND e.src_repository = n.repository AND e.src_issue = n.issue \
+     AND e.dst_repository = n.repository AND e.dst_issue = $9::bigint)) \
+     AND ($10::timestamptz IS NULL OR n.tracker_updated_at > $10::timestamptz) \
+     AND ($12::bigint IS NULL OR CASE WHEN $11::bigint IS NULL \
+     THEN n.tracker_updated_at IS NULL AND n.issue < $12::bigint \
+     ELSE n.tracker_updated_at < ",
+    micros!("$11"),
+    " OR (n.tracker_updated_at = ",
+    micros!("$11"),
+    " AND n.issue < $12::bigint) OR n.tracker_updated_at IS NULL END) \
+     ORDER BY n.tracker_updated_at DESC NULLS LAST, n.issue DESC LIMIT $13"
+);
+
+/// The row of a key, full or stub, with the columns of [`ITEMS_PAGE`].
+pub(super) const ITEM_ONE: &str = concat!(
+    listed_columns!(),
+    " WHERE n.project_id = $1 AND n.repository = $2 AND n.issue = $3"
+);
+
+/// The outgoing edges of the rows of project `$1` in repository `$2` with the issues `$3`: each
+/// with its source's issue, its kind, its target, and the target's state and depth.
+pub(super) const OUTGOING_OF: &str = "SELECT e.src_issue, e.kind, e.dst_repository, e.dst_issue, \
+     n.state, n.depth FROM mintswarm.item_dag_edges e JOIN mintswarm.item_dag_nodes n \
+     ON n.project_id = e.project_id AND n.repository = e.dst_repository \
+     AND n.issue = e.dst_issue \
+     WHERE e.project_id = $1 AND e.src_repository = $2 AND e.src_issue = ANY($3::bigint[])";
+
+/// The incoming edges of the rows of project `$1` in repository `$2` with the issues `$3`: each
+/// with its target's issue, its kind, its source, and the source's state and depth.
+pub(super) const INCOMING_OF: &str = "SELECT e.dst_issue, e.kind, e.src_repository, e.src_issue, \
+     n.state, n.depth FROM mintswarm.item_dag_edges e JOIN mintswarm.item_dag_nodes n \
+     ON n.project_id = e.project_id AND n.repository = e.src_repository \
+     AND n.issue = e.src_issue \
+     WHERE e.project_id = $1 AND e.dst_repository = $2 AND e.dst_issue = ANY($3::bigint[])";
+
+/// The columns of a pull row read by the Control API: those of [`PULL_ROW`], then its
+/// repository and number.
+macro_rules! pull_columns {
+    () => {
+        "SELECT title, head_branch, head_sha, state, draft, requested_reviewers::text, \
+         requested_teams, approved_by, changes_requested_by, created_at, updated_at, merged_at, \
+         closed_at, head_item, item_repository, item_issue, phase, phase_since, ready_at, \
+         reconciled_at, row_version, repository, number FROM mintswarm.item_dag_pulls"
+    };
+}
+
+/// The pull rows of project `$1` linked to the rows in repository `$2` with the issues `$3`, by
+/// repository in byte order and number.
+pub(super) const PULLS_OF_ITEMS: &str = concat!(
+    pull_columns!(),
+    " WHERE project_id = $1 AND item_repository = $2 AND item_issue = ANY($3::bigint[]) \
+     ORDER BY repository COLLATE \"C\", number"
+);
+
+/// A page of the pull rows of project `$1`, newest `updated_at` first, rows without one last,
+/// then by repository in byte order and number; at most `$11`. The filters are `$2`
+/// repositories, `$3` phases, `$4` the linked issue in the tracker repository `$12`, `$5`
+/// whether linked, `$6` whether open and `$7` a lower bound on `updated_at`, each ignored when
+/// NULL. `$8` (microseconds, NULL for no
+/// time), `$9` (the repository) and `$10` (the number, NULL for the first page) are the cursor.
+pub(crate) const PULLS_PAGE: &str = concat!(
+    pull_columns!(),
+    " WHERE project_id = $1 \
+     AND ($2::text[] IS NULL OR repository = ANY($2::text[])) \
+     AND ($3::text[] IS NULL OR phase = ANY($3::text[])) \
+     AND ($4::bigint IS NULL OR (item_repository = $12::text AND item_issue = $4::bigint)) \
+     AND ($5::boolean IS NULL OR (item_issue IS NOT NULL) = $5::boolean) \
+     AND ($6::boolean IS NULL OR (state = 'open') = $6::boolean) \
+     AND ($7::timestamptz IS NULL OR updated_at > $7::timestamptz) \
+     AND ($10::bigint IS NULL OR CASE WHEN $8::bigint IS NULL \
+     THEN updated_at IS NULL \
+     AND (repository COLLATE \"C\", number) > ($9::text COLLATE \"C\", $10::bigint) \
+     ELSE updated_at < ",
+    micros!("$8"),
+    " OR (updated_at = ",
+    micros!("$8"),
+    " AND (repository COLLATE \"C\", number) > ($9::text COLLATE \"C\", $10::bigint)) \
+     OR updated_at IS NULL END) \
+     ORDER BY updated_at DESC NULLS LAST, repository COLLATE \"C\", number LIMIT $11"
+);
+
+/// The pull row of a key, with the columns of [`PULLS_PAGE`].
+pub(crate) const PULL_ONE: &str = concat!(pull_columns!(), " WHERE ", pull_key!());
+
+/// The state and depth of the node rows of project `$1` with the keys `$2` (repositories) and
+/// `$3` (issue numbers), each with its key.
+pub(super) const NODES_OF: &str = "SELECT n.repository, n.issue, n.state, n.depth \
+     FROM mintswarm.item_dag_nodes n \
+     JOIN unnest($2::text[], $3::bigint[]) AS c(repository, issue) \
+     ON n.repository = c.repository AND n.issue = c.issue \
+     WHERE n.project_id = $1";
+
 /// Every SQL text above, for the checks below.
 #[cfg(test)]
 const ALL: &[&str] = &[
@@ -361,13 +524,23 @@ const ALL: &[&str] = &[
     UNLINK_PULLS,
     ACTIVE_SET,
     PULL_STAMPS,
+    PROJECT,
+    PROJECTS_PAGE,
+    ITEMS_PAGE,
+    ITEM_ONE,
+    OUTGOING_OF,
+    INCOMING_OF,
+    PULLS_OF_ITEMS,
+    PULLS_PAGE,
+    PULL_ONE,
+    NODES_OF,
 ];
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ALL, BUMP, DEMOTE, INSERT_PULL, INSERT_ROW, INSERT_STUB, LINK_PULLS, STAMP, STAMP_PULL,
-        UNLINK_PULLS, UPDATE_PULL, UPDATE_ROW,
+        ALL, BUMP, DEMOTE, INSERT_PULL, INSERT_ROW, INSERT_STUB, LINK_PULLS, PROJECT,
+        PROJECTS_PAGE, STAMP, STAMP_PULL, UNLINK_PULLS, UPDATE_PULL, UPDATE_ROW,
     };
 
     /// The statements that stamp a row.
@@ -404,9 +577,23 @@ mod tests {
     }
 
     #[test]
+    fn the_project_queries_name_no_dag_table() {
+        for text in [PROJECT, PROJECTS_PAGE] {
+            assert!(!text.contains("item_dag_"), "{text}");
+        }
+    }
+
+    #[test]
     fn every_statement_names_its_tables_in_full() {
         for text in ALL {
-            for table in ["item_dag_nodes", "item_dag_edges", "item_dag_pulls"] {
+            for table in [
+                "item_dag_nodes",
+                "item_dag_edges",
+                "item_dag_pulls",
+                "projects",
+                "project_trackers",
+                "project_repositories",
+            ] {
                 for (at, _) in text.match_indices(table) {
                     assert!(
                         text[..at].ends_with("mintswarm."),

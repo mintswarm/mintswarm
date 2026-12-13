@@ -1,7 +1,9 @@
 //! The work-item DAG specification: the cases every [`ItemDag`] passes, whatever its backend.
 //!
 //! Each case is a `pub async fn` that takes a factory making an empty store, whose database
-//! holds the projects [`PROJECT`] and [`OTHER_PROJECT`], and panics when the store breaks the
+//! holds a project [`PROJECT`] as [`project_view`] reads it, with a decision tracker whose
+//! locator is `o/r` and one code repository `o/r` on GitHub (and, for the sweep's project-wide
+//! cases only, a second project [`OTHER_PROJECT`]), and panics when the store breaks the
 //! contract. Every backend's
 //! test file runs every case, one test each. The read cases read through both entry points, a
 //! locked transaction and the lock-free reads, and require them to agree:
@@ -47,14 +49,27 @@
 //!
 //! - [`active_set_holds_admitted_admissible_and_blocking_stubs`]
 //! - [`pull_stamps_give_each_pull_row_with_its_times_and_link`]
+//!
+//! The Control API's reads (`projects`, `list`, `pulls` and `pull`) read the committed state
+//! without the lock:
+//!
+//! - [`projects_list_and_page`]
+//! - [`list_returns_full_rows_newest_first_with_edges_and_pulls`]
+//! - [`list_refs_carry_state_and_depth`]
+//! - [`list_filters_narrow_and_combine`]
+//! - [`list_pages_repeat_no_row_under_inserts`]
+//! - [`pulls_filter_order_and_page`]
+//! - [`lock_free_pull_matches_the_locked_read`]
+//! - [`reads_of_an_unknown_project_or_key_find_nothing`]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::time::{Duration, SystemTime};
 
+use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId};
 use mintswarm_domain::item_dag::pull::{
-    PullFacts, PullKey, PullRow, PullRowWrite, PullState, RequestedReviewer,
+    PullFacts, PullKey, PullPhase, PullRow, PullRowWrite, PullState, RequestedReviewer,
 };
 use mintswarm_domain::item_dag::{
     Blocker, Depth, Edge, EdgeKind, ItemKey, ItemProvenance, ItemRow, ItemState, NodeKind,
@@ -63,20 +78,42 @@ use mintswarm_domain::item_dag::{
 use mintswarm_domain::tracker::{Assignee, Login};
 
 use crate::item_dag::{
-    ActiveItem, Bookkeeping, ItemDag, ItemWrite, LockedItems, Mark, PullStamp, PullWrite,
-    StoredItem, StoredPull, TrackedItems, TrackedItemsError, Written,
+    ActiveItem, Bookkeeping, ItemCursor, ItemDag, ItemFilter, ItemQuery, ItemSelect, ItemWrite,
+    Listed, ListedItem, ListedPull, LockedItems, Mark, NodeRef, ProjectQuery, ProjectView,
+    PullCursor, PullFilter, PullQuery, PullStamp, PullWrite, StoredItem, StoredPull, TrackedItems,
+    TrackedItemsError, Written,
 };
 use crate::store::RowVersion;
+
+/// The SQL text of the Postgres store's item page query, for a test that watches a reader
+/// wait in it.
+pub const ITEMS_PAGE_SQL: &str = crate::item_dag::sql::ITEMS_PAGE;
+
+/// The SQL text of the Postgres store's pull page query, as [`ITEMS_PAGE_SQL`].
+pub const PULLS_PAGE_SQL: &str = crate::item_dag::sql::PULLS_PAGE;
+
+/// The SQL text of the Postgres store's one-pull query, as [`ITEMS_PAGE_SQL`].
+pub const PULL_ONE_SQL: &str = crate::item_dag::sql::PULL_ONE;
 
 /// The project every case writes in; a Postgres database must hold it in `projects`.
 pub const PROJECT: &str = "p";
 
 /// A second project, whose rows the project-wide reads of [`PROJECT`] never give; a Postgres
-/// database must hold it in `projects` too.
+/// database must hold it in `projects` too for the sweep's project-wide cases, and only for
+/// them, as the project reads give every project the database holds.
 pub const OTHER_PROJECT: &str = "q";
 
-/// The project's repository.
+/// The project's repository: its decision tracker's locator and its code repository.
 const REPO: &str = "o/r";
+
+/// The project as the Control API's reads give it.
+pub fn project_view() -> ProjectView {
+    ProjectView {
+        project: ProjectId(PROJECT.to_owned()),
+        tracker_locator: REPO.to_owned(),
+        repositories: vec![(Host::Github, REPO.to_owned())],
+    }
+}
 
 /// Another repository, for stubs outside the project's own.
 const OTHER: &str = "o/other";
@@ -1849,4 +1886,816 @@ where
             },
         ]
     );
+}
+
+/// The project id of the cases.
+fn project() -> ProjectId {
+    ProjectId(PROJECT.to_owned())
+}
+
+/// A full row of `issue` updated at `seconds` since the Unix epoch, or never.
+fn updated_row(issue: u64, seconds: Option<u64>) -> ItemRow {
+    let mut row = full_row(key(issue));
+    if let Some(tracker) = &mut row.tracker {
+        tracker.updated_at =
+            seconds.map(|seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
+    }
+    row
+}
+
+/// A page read of the project's items.
+fn page(filter: ItemFilter, after: Option<ItemCursor>, limit: usize) -> ItemQuery {
+    ItemQuery {
+        project: project(),
+        select: ItemSelect::Page {
+            filter,
+            after,
+            limit,
+        },
+        incoming: false,
+    }
+}
+
+/// The read of one item, with its incoming edges when `incoming` is set.
+fn one(issue: u64, incoming: bool) -> ItemQuery {
+    ItemQuery {
+        project: project(),
+        select: ItemSelect::One(IssueNumber(issue)),
+        incoming,
+    }
+}
+
+async fn list<D: ItemDag>(dag: &D, query: &ItemQuery) -> Listed<ListedItem> {
+    dag.list(query).await.expect("a list read")
+}
+
+/// The issue numbers of a list read's rows, in order.
+fn issues(listed: &Listed<ListedItem>) -> Vec<u64> {
+    listed
+        .rows
+        .iter()
+        .map(|item| item.stored.item.row.key.issue().0)
+        .collect()
+}
+
+/// The issues of the page `filter` gives, read whole.
+async fn filtered<D: ItemDag>(dag: &D, filter: ItemFilter) -> Vec<u64> {
+    issues(&list(dag, &page(filter, None, 100)).await)
+}
+
+fn node_ref(key: ItemKey, state: ItemState, depth: Depth) -> NodeRef {
+    NodeRef { key, state, depth }
+}
+
+/// The project reads: the project with its decision tracker's locator and code repositories,
+/// paged by id in byte order.
+pub async fn projects_list_and_page<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    let read = |after: Option<&str>, limit| ProjectQuery {
+        after: after.map(|after| ProjectId(after.to_owned())),
+        limit,
+    };
+    let all = dag
+        .projects(&read(None, 10))
+        .await
+        .expect("a projects read");
+    assert_eq!(all.rows, [project_view()]);
+    assert!(!all.more);
+    assert_eq!(all.project, None);
+    let first = dag.projects(&read(None, 0)).await.expect("a projects read");
+    assert!(first.rows.is_empty());
+    assert!(first.more, "a page of none still tells a project follows");
+    let before = dag
+        .projects(&read(Some("a"), 1))
+        .await
+        .expect("a projects read");
+    assert_eq!(before.rows, [project_view()]);
+    assert!(!before.more);
+    let after = dag
+        .projects(&read(Some(PROJECT), 1))
+        .await
+        .expect("a projects read");
+    assert!(after.rows.is_empty());
+    assert!(!after.more);
+}
+
+/// A page holds the project's full rows in its tracker repository, newest `tracker_updated_at`
+/// first, rows without one last, never a stub or a row of another repository; each row is the
+/// stored row with its parent's reference and its linked pull rows.
+pub async fn list_returns_full_rows_newest_first_with_edges_and_pulls<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    let mut other = full_row(key_in(OTHER, 5));
+    other.tracker = updated_row(5, Some(1_000)).tracker;
+    seed(
+        &dag,
+        [
+            insert(updated_row(1, Some(100)), []),
+            insert(updated_row(2, Some(300)), []),
+            insert(updated_row(3, None), []),
+            insert(
+                updated_row(4, Some(200)),
+                [edge(EdgeKind::Parent, key(2)), blocked_by(key(9))],
+            ),
+            insert(other, []),
+        ],
+    )
+    .await;
+    write_pull_alone(
+        &dag,
+        insert_pull(pull_row(7, "feat/4-x", Some(key(4))), Mark::Now),
+    )
+    .await
+    .expect("a linked pull insert");
+    write_pull_alone(
+        &dag,
+        insert_pull(pull_row(6, "feat/4-y", Some(key(4))), Mark::Now),
+    )
+    .await
+    .expect("a linked pull insert");
+
+    let listed = list(&dag, &page(ItemFilter::default(), None, 10)).await;
+    assert_eq!(listed.project, Some(project_view()));
+    assert_eq!(issues(&listed), [2, 4, 1, 3]);
+    assert!(!listed.more);
+    let fourth = &listed.rows[1];
+    let mut stored = stored(&dag, &key(4)).await;
+    stored.item.children.clear();
+    stored.item.blocking.clear();
+    assert_eq!(fourth.stored, stored);
+    assert_eq!(
+        fourth.parent,
+        Some(node_ref(key(2), ItemState::Open, Depth::Full))
+    );
+    assert!(fourth.children.is_empty() && fourth.blocking.is_empty());
+    let pulls: Vec<StoredPull> = vec![
+        stored_pull(&dag, &pull_key(6)).await,
+        stored_pull(&dag, &pull_key(7)).await,
+    ];
+    assert_eq!(fourth.pulls, pulls);
+    assert!(listed.rows[0].pulls.is_empty());
+
+    let second = list(&dag, &one(2, true)).await;
+    assert_eq!(issues(&second), [2]);
+    assert_eq!(
+        second.rows[0].children,
+        [node_ref(key(4), ItemState::Open, Depth::Full)]
+    );
+    assert_eq!(second.rows[0].stored, self::stored(&dag, &key(2)).await);
+    let limited = list(&dag, &page(ItemFilter::default(), None, 2)).await;
+    assert_eq!(issues(&limited), [2, 4]);
+    assert!(limited.more);
+}
+
+/// The references of a listed row carry their rows' state and depth: a stub parent, a child
+/// and a closed row it blocks; BASIC reads leave the children and blocking out.
+pub async fn list_refs_carry_state_and_depth<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    let mut main = insert(full_row(key(1)), [edge(EdgeKind::Parent, key(2))]);
+    main.stub_states = BTreeMap::from([(key(2), ItemState::Closed)]);
+    let blocked = ItemRow {
+        state: ItemState::Closed,
+        ..full_row(key(4))
+    };
+    seed(
+        &dag,
+        [
+            main,
+            insert(full_row(key(3)), [edge(EdgeKind::Parent, key(1))]),
+            insert(blocked, [blocked_by(key(1))]),
+        ],
+    )
+    .await;
+    let full = list(&dag, &one(1, true)).await;
+    let item = &full.rows[0];
+    assert_eq!(
+        item.parent,
+        Some(node_ref(key(2), ItemState::Closed, Depth::Stub))
+    );
+    assert_eq!(
+        item.children,
+        [node_ref(key(3), ItemState::Open, Depth::Full)]
+    );
+    assert_eq!(
+        item.blocking,
+        [node_ref(key(4), ItemState::Closed, Depth::Full)]
+    );
+    let basic = list(&dag, &one(1, false)).await;
+    let item = &basic.rows[0];
+    assert_eq!(
+        item.parent,
+        Some(node_ref(key(2), ItemState::Closed, Depth::Stub))
+    );
+    assert!(item.children.is_empty() && item.blocking.is_empty());
+    let stub = list(&dag, &one(2, true)).await;
+    assert_eq!(stub.rows[0].stored.item.row.depth, Depth::Stub);
+    assert_eq!(
+        stub.rows[0].children,
+        [node_ref(key(1), ItemState::Open, Depth::Full)]
+    );
+}
+
+/// Each item filter narrows a page, the filters AND across fields and the values of one OR.
+pub async fn list_filters_narrow_and_combine<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    let person = |login: &str, bot| Assignee {
+        login: Login(login.to_owned()),
+        bot,
+    };
+    let row = |issue: u64,
+               seconds: u64,
+               msw_state: Option<&str>,
+               state: ItemState,
+               kind: NodeKind,
+               assignee: Assignee,
+               admitted: bool| {
+        let mut row = updated_row(issue, Some(seconds));
+        row.state = state;
+        row.kind = Some(kind);
+        row.admitted = admitted;
+        if let Some(tracker) = &mut row.tracker {
+            tracker.msw_state = msw_state.map(str::to_owned);
+            tracker.assignees = vec![assignee];
+        }
+        row
+    };
+    let waiting = |mut write: ItemWrite| {
+        write.bookkeeping.waiting_since = Mark::Now;
+        write
+    };
+    seed(
+        &dag,
+        [
+            waiting(insert(
+                row(
+                    1,
+                    100,
+                    Some("queued"),
+                    ItemState::Open,
+                    NodeKind::Implementation,
+                    person("zmij", false),
+                    true,
+                ),
+                [],
+            )),
+            insert(
+                row(
+                    2,
+                    200,
+                    Some("done"),
+                    ItemState::Closed,
+                    NodeKind::Plan,
+                    person("bee[bot]", true),
+                    false,
+                ),
+                [edge(EdgeKind::Parent, key(1))],
+            ),
+            waiting(insert(
+                row(
+                    3,
+                    300,
+                    None,
+                    ItemState::Unknown,
+                    NodeKind::Design,
+                    person("Alice", false),
+                    false,
+                ),
+                [edge(EdgeKind::Parent, key(1))],
+            )),
+        ],
+    )
+    .await;
+    let after = |seconds| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
+    let cases: Vec<(ItemFilter, Vec<u64>)> = vec![
+        (ItemFilter::default(), vec![3, 2, 1]),
+        (
+            ItemFilter {
+                states: vec!["queued".to_owned()],
+                ..Default::default()
+            },
+            vec![1],
+        ),
+        (
+            ItemFilter {
+                states: vec!["queued".to_owned(), "done".to_owned()],
+                ..Default::default()
+            },
+            vec![2, 1],
+        ),
+        (
+            ItemFilter {
+                open: Some(true),
+                ..Default::default()
+            },
+            vec![3, 1],
+        ),
+        (
+            ItemFilter {
+                open: Some(false),
+                ..Default::default()
+            },
+            vec![2],
+        ),
+        (
+            ItemFilter {
+                kinds: vec![NodeKind::Plan],
+                ..Default::default()
+            },
+            vec![2],
+        ),
+        (
+            ItemFilter {
+                kinds: vec![NodeKind::Plan, NodeKind::Design],
+                ..Default::default()
+            },
+            vec![3, 2],
+        ),
+        (
+            ItemFilter {
+                waiting_on: Some("alice".to_owned()),
+                ..Default::default()
+            },
+            vec![3],
+        ),
+        (
+            ItemFilter {
+                waiting_on: Some("zmij".to_owned()),
+                ..Default::default()
+            },
+            vec![1],
+        ),
+        (
+            ItemFilter {
+                waiting_on: Some("bee[bot]".to_owned()),
+                ..Default::default()
+            },
+            vec![],
+        ),
+        (
+            ItemFilter {
+                waiting: Some(true),
+                ..Default::default()
+            },
+            vec![3, 1],
+        ),
+        (
+            ItemFilter {
+                waiting: Some(false),
+                ..Default::default()
+            },
+            vec![2],
+        ),
+        (
+            ItemFilter {
+                admitted: Some(true),
+                ..Default::default()
+            },
+            vec![1],
+        ),
+        (
+            ItemFilter {
+                admitted: Some(false),
+                ..Default::default()
+            },
+            vec![3, 2],
+        ),
+        (
+            ItemFilter {
+                parent: Some(IssueNumber(1)),
+                ..Default::default()
+            },
+            vec![3, 2],
+        ),
+        (
+            ItemFilter {
+                parent: Some(IssueNumber(2)),
+                ..Default::default()
+            },
+            vec![],
+        ),
+        (
+            ItemFilter {
+                updated_after: after(150),
+                ..Default::default()
+            },
+            vec![3, 2],
+        ),
+        (
+            ItemFilter {
+                updated_after: after(300),
+                ..Default::default()
+            },
+            vec![],
+        ),
+        (
+            ItemFilter {
+                open: Some(true),
+                parent: Some(IssueNumber(1)),
+                ..Default::default()
+            },
+            vec![3],
+        ),
+        (
+            ItemFilter {
+                kinds: vec![NodeKind::Implementation, NodeKind::Design],
+                waiting: Some(true),
+                admitted: Some(false),
+                ..Default::default()
+            },
+            vec![3],
+        ),
+    ];
+    for (index, (filter, expected)) in cases.into_iter().enumerate() {
+        assert_eq!(filtered(&dag, filter).await, expected, "case {index}");
+    }
+}
+
+/// Paging a list through its cursors while rows are inserted before, at and after the cursor
+/// returns no row twice, and every row that was there throughout.
+pub async fn list_pages_repeat_no_row_under_inserts<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    seed(
+        &dag,
+        [
+            insert(updated_row(1, Some(100)), []),
+            insert(updated_row(2, Some(200)), []),
+            insert(updated_row(3, Some(200)), []),
+            insert(updated_row(4, None), []),
+            insert(updated_row(5, None), []),
+            insert(updated_row(6, Some(50)), []),
+        ],
+    )
+    .await;
+    let inserts = [
+        updated_row(10, Some(500)),
+        updated_row(11, Some(200)),
+        updated_row(12, Some(10)),
+        updated_row(13, None),
+        updated_row(14, Some(150)),
+    ];
+    let mut inserts = inserts.into_iter();
+    let mut seen: Vec<u64> = Vec::new();
+    let mut after = None;
+    for _ in 0..20 {
+        let listed = list(&dag, &page(ItemFilter::default(), after.clone(), 2)).await;
+        seen.extend(issues(&listed));
+        after = listed.rows.last().map(|item| ItemCursor::of(&item.stored));
+        if !listed.more {
+            break;
+        }
+        if let Some(row) = inserts.next() {
+            seed(&dag, [insert(row, [])]).await;
+        }
+    }
+    let unique: BTreeSet<u64> = seen.iter().copied().collect();
+    assert_eq!(unique.len(), seen.len(), "a row came twice: {seen:?}");
+    for issue in [1, 2, 3, 4, 5, 6] {
+        assert!(
+            unique.contains(&issue),
+            "#{issue} was never served: {seen:?}"
+        );
+    }
+    let whole = issues(&list(&dag, &page(ItemFilter::default(), None, 100)).await);
+    let mut ordered = seen.clone();
+    ordered.retain(|issue| whole.contains(issue));
+    let mut expected = whole.clone();
+    expected.retain(|issue| seen.contains(issue));
+    assert_eq!(ordered, expected, "the pages keep the list's order");
+}
+
+/// The pull row of `number` in `repository`, on `branch` and linked to `item`, with `change`
+/// applied to its facts.
+fn pull_in(
+    repository: &str,
+    number: u64,
+    branch: &str,
+    item: Option<ItemKey>,
+    change: impl FnOnce(&mut PullFacts),
+) -> PullRow {
+    let mut facts = pull_facts(branch);
+    change(&mut facts);
+    PullRow::new(
+        PullKey::new(project(), repository, PrNumber(number)),
+        facts,
+        item,
+    )
+}
+
+async fn pulls_read<D: ItemDag>(
+    dag: &D,
+    filter: PullFilter,
+    after: Option<PullCursor>,
+    limit: usize,
+) -> Listed<ListedPull> {
+    dag.pulls(&PullQuery {
+        project: project(),
+        filter,
+        after,
+        limit,
+    })
+    .await
+    .expect("a pulls read")
+}
+
+/// The keys of a pulls read's rows, in order.
+fn pull_keys(listed: &Listed<ListedPull>) -> Vec<(String, u64)> {
+    listed
+        .rows
+        .iter()
+        .map(|pull| {
+            (
+                pull.stored.row.key.repository().to_owned(),
+                pull.stored.row.key.number().0,
+            )
+        })
+        .collect()
+}
+
+fn keys(pairs: &[(&str, u64)]) -> Vec<(String, u64)> {
+    pairs
+        .iter()
+        .map(|(repository, number)| ((*repository).to_owned(), *number))
+        .collect()
+}
+
+/// Pull pages are ordered newest `updated_at` first, rows without one last, then by
+/// repository in byte order and number; each filter narrows them and the filters combine, the
+/// item filter naming an issue of the tracker repository only; the cursor pages through them
+/// with no row twice.
+pub async fn pulls_filter_order_and_page<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    // A full row of the same number outside the tracker repository, with a pull linked to it,
+    // which the item filter must not match.
+    seed(
+        &dag,
+        [
+            insert(full_row(key(12)), []),
+            insert(full_row(key_in(OTHER, 12)), []),
+        ],
+    )
+    .await;
+    let at = |seconds| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
+    let rows = [
+        pull_in(REPO, 1, "feat/12-x", Some(key(12)), |facts| {
+            facts.updated_at = at(300)
+        }),
+        pull_in(REPO, 2, "feat/13-x", None, |facts| {
+            facts.updated_at = at(200);
+            facts.draft = true;
+        }),
+        pull_in("o/code", 1, "feat/12-y", Some(key(12)), |facts| {
+            facts.updated_at = at(200);
+            facts.state = PullState::Closed;
+        }),
+        pull_in("o/code", 2, "main", None, |facts| facts.updated_at = None),
+        pull_in("o/b", 3, "main", None, |facts| facts.updated_at = at(100)),
+        pull_in("o/x", 4, "feat/12-z", Some(key_in(OTHER, 12)), |facts| {
+            facts.updated_at = None
+        }),
+    ];
+    for row in rows {
+        write_pull_alone(&dag, insert_pull(row, Mark::Now))
+            .await
+            .expect("a pull insert");
+    }
+    let all = pulls_read(&dag, PullFilter::default(), None, 10).await;
+    assert_eq!(all.project, Some(project_view()));
+    assert_eq!(
+        pull_keys(&all),
+        keys(&[
+            (REPO, 1),
+            ("o/code", 1),
+            (REPO, 2),
+            ("o/b", 3),
+            ("o/code", 2),
+            ("o/x", 4)
+        ])
+    );
+    assert_eq!(all.rows[2].stored.row.phase, PullPhase::Draft);
+    assert_eq!(all.rows[1].stored.row.phase, PullPhase::Closed);
+    // Each linked row comes with its reference, read in the same snapshot.
+    assert_eq!(
+        all.rows[0].item,
+        Some(node_ref(key(12), ItemState::Open, Depth::Full))
+    );
+    assert_eq!(all.rows[2].item, None);
+    let after = |seconds| at(seconds);
+    let cases: Vec<(PullFilter, Vec<(&str, u64)>)> = vec![
+        (
+            PullFilter {
+                repositories: vec!["o/code".to_owned()],
+                ..Default::default()
+            },
+            vec![("o/code", 1), ("o/code", 2)],
+        ),
+        (
+            PullFilter {
+                repositories: vec!["o/b".to_owned(), REPO.to_owned()],
+                ..Default::default()
+            },
+            vec![(REPO, 1), (REPO, 2), ("o/b", 3)],
+        ),
+        (
+            PullFilter {
+                phases: vec![PullPhase::Draft],
+                ..Default::default()
+            },
+            vec![(REPO, 2)],
+        ),
+        (
+            PullFilter {
+                phases: vec![PullPhase::Draft, PullPhase::Closed],
+                ..Default::default()
+            },
+            vec![("o/code", 1), (REPO, 2)],
+        ),
+        (
+            PullFilter {
+                item: Some(IssueNumber(12)),
+                ..Default::default()
+            },
+            vec![(REPO, 1), ("o/code", 1)],
+        ),
+        (
+            PullFilter {
+                item: Some(IssueNumber(13)),
+                ..Default::default()
+            },
+            vec![],
+        ),
+        (
+            PullFilter {
+                linked: Some(false),
+                ..Default::default()
+            },
+            vec![(REPO, 2), ("o/b", 3), ("o/code", 2)],
+        ),
+        (
+            PullFilter {
+                open: Some(false),
+                ..Default::default()
+            },
+            vec![("o/code", 1)],
+        ),
+        (
+            PullFilter {
+                updated_after: after(150),
+                ..Default::default()
+            },
+            vec![(REPO, 1), ("o/code", 1), (REPO, 2)],
+        ),
+        (
+            PullFilter {
+                linked: Some(true),
+                open: Some(true),
+                ..Default::default()
+            },
+            vec![(REPO, 1), ("o/x", 4)],
+        ),
+    ];
+    for (index, (filter, expected)) in cases.into_iter().enumerate() {
+        assert_eq!(
+            pull_keys(&pulls_read(&dag, filter, None, 10).await),
+            keys(&expected),
+            "case {index}"
+        );
+    }
+    let mut seen = Vec::new();
+    let mut cursor = None;
+    for _ in 0..10 {
+        let page = pulls_read(&dag, PullFilter::default(), cursor.clone(), 2).await;
+        seen.extend(pull_keys(&page));
+        cursor = page.rows.last().map(|pull| PullCursor::of(&pull.stored));
+        if !page.more {
+            break;
+        }
+    }
+    assert_eq!(seen, pull_keys(&all));
+}
+
+/// The lock-free `pull` gives the project and the row exactly as the locked read does, its
+/// version and stamps included.
+pub async fn lock_free_pull_matches_the_locked_read<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    seed(&dag, [insert(full_row(key(12)), [])]).await;
+    let row = pull_row(1, "feat/12-x", Some(key(12)));
+    write_pull_alone(&dag, insert_pull(row.clone(), Mark::Now))
+        .await
+        .expect("a pull insert");
+    let mut retitled = row.clone();
+    retitled.facts.title = "Retitled".to_owned();
+    write_pull_alone(
+        &dag,
+        update_pull(retitled, RowVersion::FIRST, Mark::Now, Mark::Keep),
+    )
+    .await
+    .expect("a pull update");
+    let locked = stored_pull(&dag, &row.key).await;
+    let free = dag.pull(&row.key).await.expect("a lock-free pull read");
+    assert_eq!(free.project, Some(project_view()));
+    assert_eq!(
+        free.rows,
+        [ListedPull {
+            stored: locked,
+            item: Some(node_ref(key(12), ItemState::Open, Depth::Full)),
+        }]
+    );
+    assert!(!free.more);
+}
+
+/// Every read of an unknown project finds no project and no rows; an absent item or pull of the
+/// known project finds the project and no rows.
+pub async fn reads_of_an_unknown_project_or_key_find_nothing<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    seed(&dag, [insert(full_row(key(1)), [])]).await;
+    write_pull_alone(
+        &dag,
+        insert_pull(pull_row(1, "feat/1-x", Some(key(1))), Mark::Now),
+    )
+    .await
+    .expect("a pull insert");
+    let nowhere = ProjectId("nowhere".to_owned());
+    let unknown = |listed_project: Option<ProjectView>, empty: bool, what: &str| {
+        assert_eq!(listed_project, None, "{what} found a project");
+        assert!(empty, "{what} found rows");
+    };
+    let items = list(
+        &dag,
+        &ItemQuery {
+            project: nowhere.clone(),
+            ..page(ItemFilter::default(), None, 10)
+        },
+    )
+    .await;
+    unknown(items.project, items.rows.is_empty(), "list");
+    let item = list(
+        &dag,
+        &ItemQuery {
+            project: nowhere.clone(),
+            ..one(1, true)
+        },
+    )
+    .await;
+    unknown(item.project, item.rows.is_empty(), "one item");
+    let pulls = dag
+        .pulls(&PullQuery {
+            project: nowhere.clone(),
+            filter: PullFilter::default(),
+            after: None,
+            limit: 10,
+        })
+        .await
+        .expect("a pulls read");
+    unknown(pulls.project, pulls.rows.is_empty(), "pulls");
+    let pull = dag
+        .pull(&PullKey::new(nowhere, REPO, PrNumber(1)))
+        .await
+        .expect("a pull read");
+    unknown(pull.project, pull.rows.is_empty(), "pull");
+
+    let absent = list(&dag, &one(99, true)).await;
+    assert_eq!(absent.project, Some(project_view()));
+    assert!(absent.rows.is_empty());
+    let absent = dag.pull(&pull_key(99)).await.expect("a pull read");
+    assert_eq!(absent.project, Some(project_view()));
+    assert!(absent.rows.is_empty());
 }

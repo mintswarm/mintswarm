@@ -84,6 +84,7 @@ fn settings() -> AdmissionSettings {
         state: None,
         short_title: None,
         actions: ActionTable::default(),
+        components: None,
         commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
     }
 }

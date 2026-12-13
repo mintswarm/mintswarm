@@ -11,9 +11,18 @@
 //! - **Lock-free reads.** [`ItemDag::item`] and [`ItemDag::open_blockers`] serve callers
 //!   outside a transaction, as do the sweep's two project-wide reads: [`ItemDag::active_set`],
 //!   the rows a sweep reconciles whatever the tracker lists, and [`ItemDag::pull_stamps`], the
-//!   times and link of every pull row. They take no lock and read the last committed state, in
-//!   Postgres in one read-only snapshot. Such a read can be stale once it returns: a caller that
-//!   writes on its strength reads again under the lock.
+//!   times and link of every pull row; [`ItemDag::projects`], [`ItemDag::list`],
+//!   [`ItemDag::pulls`] and [`ItemDag::pull`] serve the Control API's reads. They take no lock
+//!   and read the last committed state, each call in one snapshot: in Postgres one
+//!   `REPEATABLE READ READ ONLY` transaction, in memory one read of the committed state. Such a
+//!   read can be stale once it returns: a caller that writes on its strength reads again under
+//!   the lock.
+//! - **Pages.** Items are ordered newest `tracker_updated_at` first, rows without one last, and
+//!   then by issue number, highest first; pulls newest `updated_at` first, rows without one
+//!   last, and then by repository in byte order and number; projects by id in byte order. A
+//!   page starts after its keyset cursor, so rows inserted while a client pages are never
+//!   served twice. [`ItemFilter::matches`], [`PullFilter::matches`], [`item_after`] and
+//!   [`pull_after`] are the rules both stores apply, Postgres in SQL.
 //! - **Writes.** [`TrackedItems::write`] applies one [`ItemWrite`]: the row write by
 //!   `row_version`, the replacement of the row's outgoing edges, the stubs for absent targets,
 //!   the demotion of a full row, and the deletion of every stub no edge points at any more, in
@@ -38,18 +47,20 @@
 
 mod memory;
 pub(crate) mod postgres;
-mod sql;
+pub(crate) mod sql;
 pub mod sweep;
 pub mod trigger;
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use mintswarm_domain::ids::ProjectId;
-use mintswarm_domain::item_dag::pull::{PullKey, PullRow, PullRowWrite};
+use mintswarm_domain::hosting::Host;
+use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId};
+use mintswarm_domain::item_dag::pull::{PullKey, PullPhase, PullRow, PullRowWrite, PullState};
 use mintswarm_domain::item_dag::{
-    Depth, Edge, EdgeKind, ItemKey, ItemRow, ItemState, RowWrite, TrackedItem,
+    Depth, Edge, EdgeKind, ItemKey, ItemRow, ItemState, NodeKind, RowWrite, TrackedItem,
 };
 
 use crate::queue::{TxError, TxFailure};
@@ -207,6 +218,357 @@ pub struct PullStamp {
     pub closed_at: Option<SystemTime>,
     /// Whether the row is linked to a full node row.
     pub linked: bool,
+}
+
+/// A project as the Control API reads it, from `projects`, `project_trackers` and
+/// `project_repositories`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectView {
+    pub project: ProjectId,
+    /// The `locator` of the `project_trackers` row that `projects.decision_tracker` names, as
+    /// stored; empty when the project has no decision tracker, or it names no row.
+    pub tracker_locator: String,
+    /// The code repositories, each with its host and its repository in ASCII lower case, in
+    /// byte order.
+    pub repositories: Vec<(Host, String)>,
+}
+
+impl ProjectView {
+    /// The repository the project's full rows are in: the tracker locator in ASCII lower case,
+    /// as [`ItemKey::new`] folds it; empty when there is none.
+    pub fn tracker_repository(&self) -> String {
+        self.tracker_locator.to_ascii_lowercase()
+    }
+}
+
+/// A page of projects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectQuery {
+    /// The last project of the previous page; `None` for the first page.
+    pub after: Option<ProjectId>,
+    /// The most projects the page holds.
+    pub limit: usize,
+}
+
+/// A reference to a node row, with its state and depth.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeRef {
+    pub key: ItemKey,
+    pub state: ItemState,
+    pub depth: Depth,
+}
+
+/// Which items of a project a [`ItemDag::list`] reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ItemSelect {
+    /// The row of this issue in the project's tracker repository, full or stub.
+    One(IssueNumber),
+    /// A page of the project's full rows in its tracker repository that `filter` matches.
+    Page {
+        filter: ItemFilter,
+        /// The cursor of the previous page's last row; `None` for the first page.
+        after: Option<ItemCursor>,
+        /// The most rows the page holds.
+        limit: usize,
+    },
+}
+
+/// A read of a project's items.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemQuery {
+    pub project: ProjectId,
+    pub select: ItemSelect,
+    /// Whether each row's `children` and `blocking` are read too.
+    pub incoming: bool,
+}
+
+/// The filters of an item page: AND across the fields, OR within one; an empty list or `None`
+/// matches every row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ItemFilter {
+    /// `msw-state` values.
+    pub states: Vec<String>,
+    /// Whether the state counts as open ([`ItemState::counts_open`]).
+    pub open: Option<bool>,
+    pub kinds: Vec<NodeKind>,
+    /// A person assignee's login, in ASCII lower case, compared case-insensitively.
+    pub waiting_on: Option<String>,
+    /// Whether a person is assigned (`waiting_since` is set).
+    pub waiting: Option<bool>,
+    pub admitted: Option<bool>,
+    /// The issue the row's `parent` edge points at, in the row's repository.
+    pub parent: Option<IssueNumber>,
+    /// Only rows whose `tracker_updated_at` is later, compared in whole microseconds.
+    pub updated_after: Option<SystemTime>,
+}
+
+impl ItemFilter {
+    /// Whether `stored` passes every filter.
+    pub fn matches(&self, stored: &StoredItem) -> bool {
+        let row = &stored.item.row;
+        let tracker = row.tracker.as_ref();
+        let msw_state = tracker.and_then(|tracker| tracker.msw_state.as_deref());
+        (self.states.is_empty()
+            || msw_state.is_some_and(|state| self.states.iter().any(|s| s == state)))
+            && self.open.is_none_or(|open| row.state.counts_open() == open)
+            && (self.kinds.is_empty() || row.kind.is_some_and(|kind| self.kinds.contains(&kind)))
+            && self.waiting_on.as_ref().is_none_or(|login| {
+                tracker.is_some_and(|tracker| {
+                    tracker.assignees.iter().any(|assignee| {
+                        !assignee.bot && assignee.login.0.eq_ignore_ascii_case(login)
+                    })
+                })
+            })
+            && self
+                .waiting
+                .is_none_or(|waiting| stored.waiting_since.is_some() == waiting)
+            && self
+                .admitted
+                .is_none_or(|admitted| row.admitted == admitted)
+            && self.parent.as_ref().is_none_or(|parent| {
+                stored.item.parent.as_ref().is_some_and(|key| {
+                    key.repository() == row.key.repository() && key.issue() == parent
+                })
+            })
+            && self.updated_after.is_none_or(|after| {
+                tracker
+                    .and_then(|tracker| tracker.updated_at)
+                    .is_some_and(|at| micros(at) > micros(after))
+            })
+    }
+}
+
+/// Where an item page ends: its last row's sort key and key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemCursor {
+    /// `tracker_updated_at` in whole microseconds since the Unix epoch; `None` when unset.
+    pub updated_at: Option<i64>,
+    pub issue: IssueNumber,
+}
+
+impl ItemCursor {
+    /// The cursor of `stored`.
+    pub fn of(stored: &StoredItem) -> Self {
+        Self {
+            updated_at: item_updated(stored),
+            issue: stored.item.row.key.issue().clone(),
+        }
+    }
+}
+
+/// A page of a project's pull rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullQuery {
+    pub project: ProjectId,
+    pub filter: PullFilter,
+    /// The cursor of the previous page's last row; `None` for the first page.
+    pub after: Option<PullCursor>,
+    /// The most rows the page holds.
+    pub limit: usize,
+}
+
+/// The filters of a pull page: AND across the fields, OR within one; an empty list or `None`
+/// matches every row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PullFilter {
+    /// Code repositories, `owner/name` in ASCII lower case.
+    pub repositories: Vec<String>,
+    pub phases: Vec<PullPhase>,
+    /// The issue number of the node row the pull row is linked to, in the project's tracker
+    /// repository.
+    pub item: Option<IssueNumber>,
+    /// Whether the pull row is linked to a node row.
+    pub linked: Option<bool>,
+    /// Whether the pull request is open.
+    pub open: Option<bool>,
+    /// Only rows whose `updated_at` is later, compared in whole microseconds.
+    pub updated_after: Option<SystemTime>,
+}
+
+impl PullFilter {
+    /// Whether `stored` passes every filter, `tracker_repository` being the project's tracker
+    /// repository in ASCII lower case (empty when it has none).
+    pub fn matches(&self, stored: &StoredPull, tracker_repository: &str) -> bool {
+        let row = &stored.row;
+        (self.repositories.is_empty()
+            || self
+                .repositories
+                .iter()
+                .any(|repository| repository == row.key.repository()))
+            && (self.phases.is_empty() || self.phases.contains(&row.phase))
+            && self.item.as_ref().is_none_or(|item| {
+                row.item.as_ref().is_some_and(|key| {
+                    !tracker_repository.is_empty()
+                        && key.repository() == tracker_repository
+                        && key.issue() == item
+                })
+            })
+            && self
+                .linked
+                .is_none_or(|linked| row.item.is_some() == linked)
+            && self
+                .open
+                .is_none_or(|open| (row.facts.state == PullState::Open) == open)
+            && self.updated_after.is_none_or(|after| {
+                row.facts
+                    .updated_at
+                    .is_some_and(|at| micros(at) > micros(after))
+            })
+    }
+}
+
+/// Where a pull page ends: its last row's sort key and key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullCursor {
+    /// `updated_at` in whole microseconds since the Unix epoch; `None` when unset.
+    pub updated_at: Option<i64>,
+    /// `owner/name` in ASCII lower case.
+    pub repository: String,
+    pub number: PrNumber,
+}
+
+impl PullCursor {
+    /// The cursor of `stored`.
+    pub fn of(stored: &StoredPull) -> Self {
+        Self {
+            updated_at: pull_updated(stored),
+            repository: stored.row.key.repository().to_owned(),
+            number: stored.row.key.number().clone(),
+        }
+    }
+}
+
+/// A node row as a [`ItemDag::list`] reads it: the stored row, with its parent's state and
+/// depth, its children and the rows it blocks (each sorted by key, and read only when the query
+/// asks for them), and the pull rows linked to it, by repository in byte order and number.
+/// Unless the query asks for the incoming edges, the stored row's `children` and `blocking` are
+/// empty too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedItem {
+    pub stored: StoredItem,
+    pub parent: Option<NodeRef>,
+    pub children: Vec<NodeRef>,
+    pub blocking: Vec<NodeRef>,
+    pub pulls: Vec<StoredPull>,
+}
+
+/// A pull row as [`ItemDag::pulls`] and [`ItemDag::pull`] read it: the stored row, with the
+/// reference of the node row it is linked to, read in the same snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedPull {
+    pub stored: StoredPull,
+    pub item: Option<NodeRef>,
+}
+
+/// What a lock-free read of the Control API gives: the project, the rows, and whether a page
+/// has more rows after them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed<T> {
+    /// The project read; `None` for an unknown project, whose `rows` are then empty, and for a
+    /// read of projects.
+    pub project: Option<ProjectView>,
+    pub rows: Vec<T>,
+    /// Whether rows follow the page's last; a page reads one row past its limit to tell.
+    pub more: bool,
+}
+
+impl<T> Listed<T> {
+    /// The read of an unknown project.
+    fn unknown() -> Self {
+        Self {
+            project: None,
+            rows: Vec::new(),
+            more: false,
+        }
+    }
+
+    /// The page of `project` from `rows`, read with one row past `limit`.
+    fn page(project: Option<ProjectView>, mut rows: Vec<T>, limit: usize) -> Self {
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        Self {
+            project,
+            rows,
+            more,
+        }
+    }
+}
+
+/// `at` in whole microseconds since the Unix epoch, rounded down, as a `timestamptz` keeps it;
+/// saturating at the ends of `i64`.
+pub fn micros(at: SystemTime) -> i64 {
+    match at.duration_since(UNIX_EPOCH) {
+        Ok(since) => i64::try_from(since.as_micros()).unwrap_or(i64::MAX),
+        Err(before) => {
+            let before = before.duration();
+            let whole = i64::try_from(before.as_micros()).unwrap_or(i64::MAX);
+            let part = i64::from(before.subsec_nanos() % 1_000 != 0);
+            whole.saturating_add(part).saturating_neg()
+        }
+    }
+}
+
+/// The sort time of an item: its `tracker_updated_at` in whole microseconds.
+fn item_updated(stored: &StoredItem) -> Option<i64> {
+    stored
+        .item
+        .row
+        .tracker
+        .as_ref()
+        .and_then(|tracker| tracker.updated_at)
+        .map(micros)
+}
+
+/// The sort time of a pull row: its `updated_at` in whole microseconds.
+fn pull_updated(stored: &StoredPull) -> Option<i64> {
+    stored.row.facts.updated_at.map(micros)
+}
+
+/// Newest first, with no time last.
+fn newest_first(a: Option<i64>, b: Option<i64>) -> Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => b.cmp(&a),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+/// The item order: `tracker_updated_at DESC NULLS LAST, issue DESC`.
+pub fn item_order(a: &StoredItem, b: &StoredItem) -> Ordering {
+    newest_first(item_updated(a), item_updated(b))
+        .then_with(|| b.item.row.key.issue().cmp(a.item.row.key.issue()))
+}
+
+/// Whether `stored` comes after `cursor` in the item order.
+pub fn item_after(cursor: &ItemCursor, stored: &StoredItem) -> bool {
+    let issue = stored.item.row.key.issue();
+    match (cursor.updated_at, item_updated(stored)) {
+        (Some(u), Some(t)) => t < u || (t == u && issue < &cursor.issue),
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => issue < &cursor.issue,
+    }
+}
+
+/// The pull order: `updated_at DESC NULLS LAST`, then repository in byte order and number.
+pub fn pull_order(a: &StoredPull, b: &StoredPull) -> Ordering {
+    newest_first(pull_updated(a), pull_updated(b)).then_with(|| {
+        (a.row.key.repository(), a.row.key.number())
+            .cmp(&(b.row.key.repository(), b.row.key.number()))
+    })
+}
+
+/// Whether `stored` comes after `cursor` in the pull order.
+pub fn pull_after(cursor: &PullCursor, stored: &StoredPull) -> bool {
+    let key = (stored.row.key.repository(), stored.row.key.number());
+    let at = (cursor.repository.as_str(), &cursor.number);
+    match (cursor.updated_at, pull_updated(stored)) {
+        (Some(u), Some(t)) => t < u || (t == u && key > at),
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => key > at,
+    }
 }
 
 /// One write of a pull row.
@@ -377,6 +739,33 @@ pub trait ItemDag: Send + Sync {
         &self,
         project: &ProjectId,
     ) -> impl Future<Output = Result<Vec<PullStamp>, TrackedItemsError>> + Send;
+
+    /// A page of projects, in one snapshot.
+    fn projects(
+        &self,
+        query: &ProjectQuery,
+    ) -> impl Future<Output = Result<Listed<ProjectView>, TrackedItemsError>> + Send;
+
+    /// The project and its items `query` selects, with their references and linked pull rows,
+    /// in one snapshot.
+    fn list(
+        &self,
+        query: &ItemQuery,
+    ) -> impl Future<Output = Result<Listed<ListedItem>, TrackedItemsError>> + Send;
+
+    /// The project and a page of its pull rows, each with the reference of its linked row, in
+    /// one snapshot.
+    fn pulls(
+        &self,
+        query: &PullQuery,
+    ) -> impl Future<Output = Result<Listed<ListedPull>, TrackedItemsError>> + Send;
+
+    /// The key's project and its pull row, at most one, as [`TrackedItems::pull`] reads it, with
+    /// the reference of its linked row, in one snapshot.
+    fn pull(
+        &self,
+        key: &PullKey,
+    ) -> impl Future<Output = Result<Listed<ListedPull>, TrackedItemsError>> + Send;
 }
 
 /// The B17 rule over a read item: its blockers whose state counts as open, plus the blockers
@@ -593,8 +982,11 @@ fn check_pull(write: &PullWrite) -> Result<(), TrackedItemsError> {
 
 #[cfg(test)]
 mod tests {
-    use mintswarm_domain::ids::{IssueNumber, ProjectId};
-    use mintswarm_domain::item_dag::Edge;
+    use std::time::Duration;
+
+    use mintswarm_domain::item_dag::pull::{PullFacts, PullRow};
+    use mintswarm_domain::item_dag::{Edge, TrackerFields};
+    use mintswarm_domain::tracker::{Assignee, Login};
 
     use super::*;
 
@@ -727,5 +1119,378 @@ mod tests {
         .map(|(state, issue)| (EdgeKind::BlockedBy, key("p", issue), state, Depth::Stub));
         let item = with_edges(row, outgoing, []);
         assert_eq!(open_blockers_of(&item), 4);
+    }
+
+    fn at(micros: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_micros(micros)
+    }
+
+    /// A full row of `issue` in state `state`, with `msw_state`, assignees, and an update time.
+    fn listed(issue: u64, updated: Option<SystemTime>) -> StoredItem {
+        let mut row = full(key("p", issue));
+        row.kind = Some(NodeKind::Implementation);
+        row.tracker = Some(TrackerFields {
+            title: "t".to_owned(),
+            short_title: None,
+            msw_state: Some("queued".to_owned()),
+            assignees: vec![
+                Assignee {
+                    login: Login("Alice".to_owned()),
+                    bot: false,
+                },
+                Assignee {
+                    login: Login("bee[bot]".to_owned()),
+                    bot: true,
+                },
+            ],
+            updated_at: updated,
+            closed_at: None,
+        });
+        StoredItem {
+            item: with_edges(row, [], []),
+            version: RowVersion::FIRST,
+            judged_with: None,
+            inadmissible_since: None,
+            msw_state_since: None,
+            waiting_since: Some(at(1)),
+            reconciled_at: at(2),
+        }
+    }
+
+    #[test]
+    fn item_filter_narrows_by_each_field_and_combines() {
+        let item = listed(1, Some(at(10)));
+        let mut parented = listed(2, Some(at(10)));
+        parented.item.parent = Some(key("p", 9));
+        let pass = |filter: ItemFilter, stored: &StoredItem| filter.matches(stored);
+        assert!(pass(ItemFilter::default(), &item));
+        let cases: [(ItemFilter, bool); 18] = [
+            (
+                ItemFilter {
+                    states: vec!["queued".to_owned()],
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                ItemFilter {
+                    states: vec!["done".to_owned()],
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                ItemFilter {
+                    states: vec!["done".to_owned(), "queued".to_owned()],
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                ItemFilter {
+                    open: Some(true),
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                ItemFilter {
+                    open: Some(false),
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                ItemFilter {
+                    kinds: vec![NodeKind::Implementation],
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                ItemFilter {
+                    kinds: vec![NodeKind::Plan],
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                ItemFilter {
+                    kinds: vec![NodeKind::Plan, NodeKind::Implementation],
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                ItemFilter {
+                    waiting_on: Some("alice".to_owned()),
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                ItemFilter {
+                    waiting_on: Some("ALICE".to_owned()),
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                ItemFilter {
+                    waiting_on: Some("bee[bot]".to_owned()),
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                ItemFilter {
+                    waiting: Some(true),
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                ItemFilter {
+                    waiting: Some(false),
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                ItemFilter {
+                    admitted: Some(false),
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                ItemFilter {
+                    admitted: Some(true),
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                ItemFilter {
+                    updated_after: Some(at(9)),
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                ItemFilter {
+                    updated_after: Some(at(10)),
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                ItemFilter {
+                    open: Some(true),
+                    admitted: Some(true),
+                    ..Default::default()
+                },
+                false,
+            ),
+        ];
+        for (index, (filter, expected)) in cases.into_iter().enumerate() {
+            assert_eq!(pass(filter, &item), expected, "case {index}");
+        }
+        let parent = |issue| ItemFilter {
+            parent: Some(IssueNumber(issue)),
+            ..Default::default()
+        };
+        assert!(pass(parent(9), &parented));
+        assert!(!pass(parent(8), &parented));
+        assert!(!pass(parent(9), &item));
+        // A time below a microsecond is cut off before comparing.
+        let nanos = UNIX_EPOCH + Duration::from_nanos(10_500);
+        let after = ItemFilter {
+            updated_after: Some(nanos),
+            ..Default::default()
+        };
+        assert!(!pass(after, &item));
+    }
+
+    fn pull(repository: &str, number: u64, updated: Option<SystemTime>) -> StoredPull {
+        let facts = PullFacts {
+            title: "p".to_owned(),
+            head_branch: "feat/1-x".to_owned(),
+            head_sha: "0".repeat(40),
+            state: PullState::Open,
+            draft: false,
+            requested_reviewers: Vec::new(),
+            requested_teams: Vec::new(),
+            approved_by: Vec::new(),
+            changes_requested_by: Vec::new(),
+            created_at: None,
+            updated_at: updated,
+            merged_at: None,
+            closed_at: None,
+        };
+        StoredPull {
+            row: PullRow::new(
+                PullKey::new(ProjectId("p".to_owned()), repository, PrNumber(number)),
+                facts,
+                None,
+            ),
+            version: RowVersion::FIRST,
+            phase_since: at(1),
+            ready_at: None,
+            reconciled_at: at(1),
+        }
+    }
+
+    #[test]
+    fn pull_filter_narrows_by_each_field_and_combines() {
+        let unlinked = pull("o/r", 1, Some(at(10)));
+        let mut linked = pull("o/code", 2, Some(at(10)));
+        linked.row.item = Some(key("p", 1));
+        let pass = |filter: PullFilter, stored: &StoredPull| filter.matches(stored, "o/r");
+        let repositories = |names: &[&str]| PullFilter {
+            repositories: names.iter().map(|name| (*name).to_owned()).collect(),
+            ..Default::default()
+        };
+        assert!(pass(PullFilter::default(), &unlinked));
+        assert!(pass(repositories(&["o/r"]), &unlinked));
+        assert!(!pass(repositories(&["o/code"]), &unlinked));
+        assert!(pass(repositories(&["o/code", "o/r"]), &unlinked));
+        let phases = |phases: Vec<PullPhase>| PullFilter {
+            phases,
+            ..Default::default()
+        };
+        assert!(pass(phases(vec![PullPhase::Ready]), &unlinked));
+        assert!(!pass(phases(vec![PullPhase::Draft]), &unlinked));
+        assert!(pass(
+            phases(vec![PullPhase::Draft, PullPhase::Ready]),
+            &unlinked
+        ));
+        let item = |issue| PullFilter {
+            item: Some(IssueNumber(issue)),
+            ..Default::default()
+        };
+        assert!(pass(item(1), &linked));
+        assert!(!pass(item(2), &linked));
+        assert!(!pass(item(1), &unlinked));
+        // The item is in the tracker repository: a link elsewhere with the number is no match.
+        assert!(!item(1).matches(&linked, "o/other"));
+        assert!(!item(1).matches(&linked, ""));
+        let mut elsewhere = linked.clone();
+        elsewhere.row.item = Some(ItemKey::new(
+            ProjectId("p".to_owned()),
+            "o/other",
+            IssueNumber(1),
+        ));
+        assert!(!pass(item(1), &elsewhere));
+        let linked_filter = |linked| PullFilter {
+            linked: Some(linked),
+            ..Default::default()
+        };
+        assert!(pass(linked_filter(true), &linked));
+        assert!(!pass(linked_filter(true), &unlinked));
+        assert!(pass(linked_filter(false), &unlinked));
+        let open = |open| PullFilter {
+            open: Some(open),
+            ..Default::default()
+        };
+        assert!(pass(open(true), &unlinked));
+        assert!(!pass(open(false), &unlinked));
+        let after = |micros| PullFilter {
+            updated_after: Some(at(micros)),
+            ..Default::default()
+        };
+        assert!(pass(after(9), &unlinked));
+        assert!(!pass(after(10), &unlinked));
+        let both = PullFilter {
+            linked: Some(true),
+            open: Some(true),
+            ..Default::default()
+        };
+        assert!(pass(both.clone(), &linked));
+        assert!(!pass(both, &unlinked));
+    }
+
+    #[test]
+    fn item_keyset_orders_newest_first_then_issue_down_with_no_time_last() {
+        let mut rows = [
+            listed(1, None),
+            listed(2, Some(at(5))),
+            listed(3, Some(at(7))),
+            listed(4, Some(at(5))),
+            listed(5, None),
+        ];
+        rows.sort_by(item_order);
+        let issues: Vec<u64> = rows.iter().map(|row| row.item.row.key.issue().0).collect();
+        assert_eq!(issues, [3, 4, 2, 5, 1]);
+        // Each row comes after every earlier row's cursor, and after no later one's.
+        for (index, row) in rows.iter().enumerate() {
+            for (other, earlier) in rows.iter().enumerate() {
+                assert_eq!(
+                    item_after(&ItemCursor::of(earlier), row),
+                    other < index,
+                    "row {index} after cursor {other}"
+                );
+            }
+        }
+        // A tie on the time is broken by the issue, highest first.
+        let tie = ItemCursor {
+            updated_at: Some(5),
+            issue: IssueNumber(4),
+        };
+        assert!(item_after(&tie, &listed(2, Some(at(5)))));
+        assert!(!item_after(&tie, &listed(6, Some(at(5)))));
+        // A cursor without a time is among the rows without one.
+        let untimed = ItemCursor {
+            updated_at: None,
+            issue: IssueNumber(5),
+        };
+        assert!(item_after(&untimed, &listed(1, None)));
+        assert!(!item_after(&untimed, &listed(1, Some(at(1)))));
+    }
+
+    #[test]
+    fn pull_keyset_orders_newest_first_then_repository_bytes_and_number() {
+        let mut rows = [
+            pull("o/r", 2, Some(at(5))),
+            pull("o/R2", 1, None),
+            pull("o/a", 9, Some(at(5))),
+            pull("o/r", 1, Some(at(5))),
+            pull("o/r", 3, Some(at(8))),
+            pull("o/b", 1, None),
+        ];
+        rows.sort_by(pull_order);
+        let keys: Vec<(String, u64)> = rows
+            .iter()
+            .map(|row| (row.row.key.repository().to_owned(), row.row.key.number().0))
+            .collect();
+        let expected = [
+            ("o/r", 3),
+            ("o/a", 9),
+            ("o/r", 1),
+            ("o/r", 2),
+            ("o/b", 1),
+            ("o/r2", 1),
+        ]
+        .map(|(repository, number)| (repository.to_owned(), number));
+        assert_eq!(keys, expected);
+        for (index, row) in rows.iter().enumerate() {
+            for (other, earlier) in rows.iter().enumerate() {
+                assert_eq!(
+                    pull_after(&PullCursor::of(earlier), row),
+                    other < index,
+                    "row {index} after cursor {other}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn micros_round_down_to_whole_microseconds() {
+        assert_eq!(micros(UNIX_EPOCH + Duration::from_nanos(10_999)), 10);
+        assert_eq!(micros(UNIX_EPOCH), 0);
+        assert_eq!(micros(UNIX_EPOCH - Duration::from_nanos(1)), -1);
+        assert_eq!(micros(UNIX_EPOCH - Duration::from_micros(3)), -3);
+        let cursor = ItemCursor::of(&listed(1, Some(UNIX_EPOCH + Duration::from_nanos(5_999))));
+        assert_eq!(cursor.updated_at, Some(5));
     }
 }
