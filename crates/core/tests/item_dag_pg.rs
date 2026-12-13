@@ -10,14 +10,15 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::item_dag::{
-    ItemDag, ItemFilter, ItemQuery, ItemSelect, ItemWrite, LockedItems, PgItemDag, PullFilter,
-    PullQuery, TrackedItems, TrackedItemsError,
+    ItemCursor, ItemDag, ItemFilter, ItemQuery, ItemSelect, ItemWrite, LockedItems, PgItemDag,
+    PullCursor, PullFilter, PullQuery, TrackedItems, TrackedItemsError,
 };
 use mintswarm_core::migrations;
+use mintswarm_core::observe::{TIMESTAMPTZ_MAX_MICROS, TIMESTAMPTZ_MIN_MICROS};
 use mintswarm_core::queue::JOB_QUEUE_LOCK_KEY;
 use mintswarm_core::store::RowVersion;
 use mintswarm_core::testing::item_dag::{
@@ -886,5 +887,53 @@ async fn pull_reads_read_one_snapshot() {
             ))
             .await
             .expect("the rows are reset");
+    }
+}
+
+/// The ends of the times `ObserveService` passes on, as filters and as cursors, are each a time
+/// the store's page reads convert to a `timestamptz`.
+#[tokio::test]
+async fn page_reads_take_the_ends_of_the_time_range() {
+    let dag = postgres().await;
+    let project = ProjectId(PROJECT.to_owned());
+    for micros in [TIMESTAMPTZ_MIN_MICROS, TIMESTAMPTZ_MAX_MICROS] {
+        let magnitude = Duration::from_micros(micros.unsigned_abs());
+        let at = if micros < 0 {
+            SystemTime::UNIX_EPOCH - magnitude
+        } else {
+            SystemTime::UNIX_EPOCH + magnitude
+        };
+        dag.list(&ItemQuery {
+            project: project.clone(),
+            select: ItemSelect::Page {
+                filter: ItemFilter {
+                    updated_after: Some(at),
+                    ..ItemFilter::default()
+                },
+                after: Some(ItemCursor {
+                    updated_at: Some(micros),
+                    issue: key(1).issue().clone(),
+                }),
+                limit: 10,
+            },
+            incoming: true,
+        })
+        .await
+        .unwrap_or_else(|error| panic!("the item page at {micros}: {error}"));
+        dag.pulls(&PullQuery {
+            project: project.clone(),
+            filter: PullFilter {
+                updated_after: Some(at),
+                ..PullFilter::default()
+            },
+            after: Some(PullCursor {
+                updated_at: Some(micros),
+                repository: "o/r".to_owned(),
+                number: PrNumber(1),
+            }),
+            limit: 10,
+        })
+        .await
+        .unwrap_or_else(|error| panic!("the pull page at {micros}: {error}"));
     }
 }

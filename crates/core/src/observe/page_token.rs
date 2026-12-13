@@ -27,14 +27,20 @@ use crate::item_dag::{ItemCursor, ItemFilter, PullCursor, PullFilter, micros};
 const VERSION: u64 = 1;
 
 /// The earliest time a `timestamptz` holds, 4714-11-24 BC 00:00 UTC, in microseconds since the
-/// Unix epoch. The latest lies beyond `i64::MAX` microseconds.
-const TIMESTAMPTZ_MIN_MICROS: i64 = -210_866_803_200_000_000;
+/// Unix epoch.
+pub const TIMESTAMPTZ_MIN_MICROS: i64 = -210_866_803_200_000_000;
 
-/// Whether a `timestamptz` holds the time `micros` microseconds after the Unix epoch.
-/// `i64::MAX` is refused too: it is what [`micros`](crate::item_dag::micros) saturates to for
-/// a time beyond any it can count.
+/// The latest time the store's reads take, the last microsecond of 294246 UTC, in microseconds
+/// since the Unix epoch. A `timestamptz` holds later times, but the Postgres store turns a
+/// cursor into one as `bigint * interval '1 microsecond'`, a `float8` product that is refused
+/// once it rounds to 2^63; every value up to this bound converts, and is a valid `timestamptz`.
+pub const TIMESTAMPTZ_MAX_MICROS: i64 = 9_223_371_244_799_999_999;
+
+/// Whether the store's reads take the time `micros` microseconds after the Unix epoch: from
+/// [`TIMESTAMPTZ_MIN_MICROS`] to [`TIMESTAMPTZ_MAX_MICROS`]. `i64::MAX`, which
+/// [`micros`](crate::item_dag::micros) saturates to, is beyond it.
 pub(crate) fn timestamptz_holds(micros: i64) -> bool {
-    (TIMESTAMPTZ_MIN_MICROS..i64::MAX).contains(&micros)
+    (TIMESTAMPTZ_MIN_MICROS..=TIMESTAMPTZ_MAX_MICROS).contains(&micros)
 }
 
 /// The list read a token belongs to.
@@ -355,6 +361,7 @@ mod tests {
         let huge_issue = out_of_range(json!({ "u": 1, "i": u64::MAX }));
         let negative_issue = out_of_range(json!({ "u": 1, "i": -1 }));
         let early = out_of_range(json!({ "u": i64::MIN, "i": 2 }));
+        let late = out_of_range(json!({ "u": TIMESTAMPTZ_MAX_MICROS + 1, "i": 2 }));
         let narrowed = item_filter_form(&ItemFilter {
             open: Some(true),
             ..ItemFilter::default()
@@ -383,6 +390,7 @@ mod tests {
                 decode(&negative_issue, Rpc::Items, "p", &items()),
             ),
             ("too early", decode(&early, Rpc::Items, "p", &items())),
+            ("too late", decode(&late, Rpc::Items, "p", &items())),
             ("another RPC", decode(&token, Rpc::Pulls, "p", &items())),
             ("another project", decode(&token, Rpc::Items, "q", &items())),
             ("another filter", decode(&token, Rpc::Items, "p", &narrowed)),

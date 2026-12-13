@@ -34,6 +34,8 @@
 
 mod page_token;
 
+pub use page_token::{TIMESTAMPTZ_MAX_MICROS, TIMESTAMPTZ_MIN_MICROS};
+
 use std::collections::HashMap;
 use std::time::SystemTime;
 

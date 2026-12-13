@@ -1026,6 +1026,17 @@ async fn numbers_and_times_beyond_the_store_are_refused() {
         Code::InvalidArgument,
         "FILTER_INVALID",
     );
+    // Just under `i64::MAX` microseconds: a timestamptz, but beyond what the store takes.
+    let mut late = items_request();
+    late.updated_after = Some(Timestamp {
+        seconds: 9_223_372_036_854,
+        nanos: 775_000_000,
+    });
+    assert_status(
+        service.list_items(Request::new(late)).await,
+        Code::InvalidArgument,
+        "FILTER_INVALID",
+    );
 
     let mut first = items_request();
     first.page_size = 1;
@@ -1044,6 +1055,10 @@ async fn numbers_and_times_beyond_the_store_are_refused() {
         (
             "a time before any timestamptz",
             with_cursor(&token, "u", i64::MIN.into()),
+        ),
+        (
+            "a time beyond what the store takes",
+            with_cursor(&token, "u", (i64::MAX - 1).into()),
         ),
     ];
     for (what, token) in refused {
