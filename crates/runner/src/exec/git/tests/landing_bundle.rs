@@ -1,6 +1,7 @@
 //! The landing floor's reads: the fresh object store with a head, the single merge base and the
-//! root listings, the `--unified=0` hunks mapped to the raw changes, and the landing bundle with
-//! the facts read, on job repositories whose trees are built with plumbing.
+//! root listings, the `--unified=0` hunks mapped to the raw changes, the landing bundle with the
+//! facts read, and the landing decision's binding, on job repositories whose trees are built with
+//! plumbing.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -13,7 +14,9 @@ use mintswarm_rules::binding::digest;
 use mintswarm_rules::landing_floor::{self, Hunk};
 use tempfile::TempDir;
 
-use super::super::bundle::{BundleError, LandingInputs, landing_floor_bundle, read_facts};
+use super::super::bundle::{
+    BundleError, LandingInputs, landing_decision_binding, landing_floor_bundle, read_facts,
+};
 use super::super::diff::{self, Block};
 use super::super::read;
 use super::super::{FreshStore, FreshStoreError, GitError};
@@ -920,4 +923,64 @@ fn the_bundle_keeps_the_references_as_given() {
         }
     );
     assert_eq!(bundle.base.reference, base);
+}
+
+// --- the landing decision's binding ---------------------------------------------------------
+
+#[test]
+fn the_decision_binding_resolves_both_and_reads_the_config_at_the_base() {
+    let repo = Repo::new();
+    let (base, head) = landing_case(&repo);
+    // a loosened config in the working tree too
+    std::fs::create_dir_all(repo.work.join(mintswarm_config::DEFINITIONS_DIR)).unwrap();
+    repo.write(&config_path(), b"loosened: worktree\n");
+    let fresh = repo.fresh(&base, &head).unwrap();
+    let binding = landing_decision_binding(
+        fresh.store(),
+        &config_path(),
+        fresh.base().clone(),
+        fresh.head().unwrap().clone(),
+    )
+    .unwrap();
+    assert_eq!(binding.config.path, config_path());
+    assert_eq!(binding.config.bytes, config("shadow").as_bytes());
+    assert_eq!(binding.base.commit.0, base);
+    assert_eq!(binding.head.commit.0, head);
+    assert_eq!(binding.merge_base, Some(RevId(base)));
+}
+
+#[test]
+fn the_decision_binding_of_unrelated_histories_has_no_merge_base() {
+    let repo = Repo::new();
+    let one = repo.commit(&[file(&config_path(), config("shadow").as_bytes())], &[]);
+    let other = repo.commit(&[file("g", b"2\n")], &[]);
+    let fresh = repo.fresh(&one, &other).unwrap();
+    let binding = landing_decision_binding(
+        fresh.store(),
+        &config_path(),
+        fresh.base().clone(),
+        fresh.head().unwrap().clone(),
+    )
+    .unwrap();
+    assert_eq!(binding.merge_base, None);
+    assert_eq!(binding.head.commit.0, other);
+}
+
+#[test]
+fn the_decision_binding_refuses_a_base_with_no_config() {
+    let repo = Repo::new();
+    let base = repo.commit(&[file("f", b"1\n")], &[]);
+    let head = repo.commit(&[file("f", b"2\n")], &[&base]);
+    let fresh = repo.fresh(&base, &head).unwrap();
+    let refused = landing_decision_binding(
+        fresh.store(),
+        &config_path(),
+        fresh.base().clone(),
+        fresh.head().unwrap().clone(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(refused, BundleError::NoConfig { .. }),
+        "{refused:?}"
+    );
 }

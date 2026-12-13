@@ -369,6 +369,65 @@ pub fn landing_floor_bundle(
     })
 }
 
+/// What the landing decision binds to, read from a fresh store holding the base and the head: the
+/// config at the base, both resolved commits and their merge base.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LandingBinding {
+    /// The config's source document at the base commit, at its own path.
+    pub config: Item,
+    /// The base ref as given and the commit it resolves to.
+    pub base: BaseRef,
+    /// The head ref as given and the commit it resolves to.
+    pub head: BaseRef,
+    /// Git's single merge base of the two, `None` when they share no history.
+    pub merge_base: Option<RevId>,
+}
+
+/// The landing decision's binding for the change from `base` to `head`, both commits in `store`:
+/// both commits resolved, the config at the path `config` at the base ([`BundleError::NoConfig`]
+/// when there is none), and the merge base, `None` for unrelated histories, which
+/// `landing/decision.py` records as a floor layer that cannot match rather than refusing.
+pub fn landing_decision_binding(
+    store: &GitStore,
+    config: &str,
+    base: BaseRef,
+    head: BaseRef,
+) -> Result<LandingBinding, BundleError> {
+    let base_commit = store
+        .resolve(&base.commit.0)
+        .map_err(|source| BundleError::Base {
+            reference: base.reference.clone(),
+            commit: base.commit.0.clone(),
+            source,
+        })?;
+    let at = |what: &'static str, commit: &RevId| {
+        let commit = commit.0.clone();
+        move |source| BundleError::Store {
+            what,
+            commit,
+            source,
+        }
+    };
+    let head_commit = store
+        .resolve(&head.commit.0)
+        .map_err(at("head", &head.commit))?;
+    let bytes = config_at(store, config, &base_commit)?;
+    let merge_base = read::merge_base(store, &base_commit, &head_commit)
+        .map_err(at("merge base", &head_commit))?;
+    Ok(LandingBinding {
+        config: Item::new(config, bytes),
+        base: BaseRef {
+            reference: base.reference,
+            commit: base_commit,
+        },
+        head: BaseRef {
+            reference: head.reference,
+            commit: head_commit,
+        },
+        merge_base,
+    })
+}
+
 /// Bytes of blobs by their id.
 type BlobBytes = BTreeMap<String, Vec<u8>>;
 

@@ -241,14 +241,15 @@ fn is_repo(text: &str) -> bool {
 }
 
 /// A file the decision reads, as `decision.py` reads it: missing when it does not exist,
-/// unreadable on any other error, a directory included.
-enum Read {
+/// unreadable on any other error, a directory included. [`super::landing_decision`] reads its
+/// verdict and landing document with it too.
+pub(super) enum Read {
     Missing,
     Unreadable,
     Bytes(Vec<u8>),
 }
 
-fn read_input(path: &Path) -> Read {
+pub(super) fn read_input(path: &Path) -> Read {
     match std::fs::read(path) {
         Ok(bytes) => Read::Bytes(bytes),
         Err(error) if error.kind() == ErrorKind::NotFound => Read::Missing,
@@ -256,7 +257,7 @@ fn read_input(path: &Path) -> Read {
     }
 }
 
-fn as_input(read: &Read) -> Input<'_> {
+pub(super) fn as_input(read: &Read) -> Input<'_> {
     match read {
         Read::Missing => Input::Missing,
         Read::Unreadable => Input::Unreadable,
@@ -264,14 +265,16 @@ fn as_input(read: &Read) -> Input<'_> {
     }
 }
 
-fn decision_name(decision: Decision) -> &'static str {
+/// A decision's name in the records.
+pub(super) fn decision_name(decision: Decision) -> &'static str {
     match decision {
         Decision::Auto => "auto",
         Decision::Human => "human",
     }
 }
 
-fn band_name(band: Band) -> &'static str {
+/// A band's name in the records.
+pub(super) fn band_name(band: Band) -> &'static str {
     match band {
         Band::Safe => "safe",
         Band::LikelySafe => "likely-safe",

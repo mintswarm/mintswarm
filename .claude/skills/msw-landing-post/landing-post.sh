@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # landing-post.sh ISSUE SLUG : steps 5 and 6 of the landing sequence (landing/decision.py): the
-#   landing decision from a fresh base-ref copy, the landing stage's `landing` artefact and the
+#   landing decision (tool landing-decision through runner-at-base.sh), the landing stage's `landing` artefact and the
 #   landing decision record as a `decision` artefact, both published with their kind given through
 #   the publish helper, the PR comment as the bee and the PR's verdict band (Session procedure,
 #   step 16). The decision record's binding line is kept in outputs/landing-record.binding, which
@@ -23,15 +23,13 @@ head="$(cat "$job/landing-head")"
 msw_setup
 cd "$worktree"
 base="$(msw_job_base "$job")"
-copy="$(mktemp -d)"
 tmp="$(mktemp -d)"
-trap 'rm -rf "$copy" "$tmp"' EXIT
-git archive "$base" .mintswarm/dogfood | tar -x -C "$copy"
+trap 'rm -rf "$tmp"' EXIT
 plan=.mintswarm/job/held/artefacts/plan.md
 [ -f "$plan" ] || plan=.mintswarm/job/inputs/artefacts/plan.md
 decision=0
-python3 -I "$copy/.mintswarm/dogfood/landing/decision.py" --pr "$pr" --components "$components" --plan "$plan" \
-    --base "$base" --head "$head" --facts .mintswarm/job/inputs/landing/facts.json \
+msw_tool --head "origin/$MSW_WORK_BRANCH" landing-decision --worktree . --pr "$pr" --components "$components" \
+    --plan "$plan" --base "$base" --head "$head" --facts .mintswarm/job/inputs/landing/facts.json \
     --landing .mintswarm/job/outputs/landing.md >"$tmp/comment.md" || decision=$?
 echo "landing decision exit $decision"
 [ -f .mintswarm/job/outputs/landing.json ] || msw_fail "the landing decision wrote no landing.json"

@@ -42,6 +42,10 @@
 //! [`landing_floor`] is the port of `landing/floor.py`: it checks a finished change against its
 //! approved plan over [`mintswarm_rules::landing_floor`], from one fresh object store holding the
 //! base and the head, and is checked by `rust-test` rather than a self-test.
+//! [`landing_decision`] is the port of `landing/decision.py` and its judgement layer,
+//! `landing/judgement.py`: it combines the landing floor's verdict and the landing stage's
+//! document into the landing decision over [`mintswarm_rules::landing_decision`], and is checked
+//! by `rust-test`.
 //!
 //! [`dependencies`] holds the dependency tools: [`dependencies::new_packages`] is the port of
 //! `dependencies/new-packages.py`, which lists the packages a change adds or upgrades,
@@ -161,7 +165,7 @@
 //! directory as its checkout. The worker tools require it: msw-vcs, plan-floor,
 //! decomposition-floor, plan-decision, pr-labels, cla, gate-select, gate-launch, glossary, gate-paths,
 //! run-gates, commit, report-gates, keep-round, job-inputs, new-packages, landing-facts,
-//! landing-floor, pr, push, field, ship, address, ancestor-decisions, render-agents, job-agent,
+//! landing-floor, landing-decision, pr, push, field, ship, address, ancestor-decisions, render-agents, job-agent,
 //! readiness and guideline-pack. The path-only tools, which open no checkout and resolve their path operands
 //! against the current directory, refuse it: save-output, artefact, artefact-name, approval-record, size,
 //! frontmatter, check, template, prefetch, screen and metrics. corpus, fact and related decide per subcommand:
@@ -196,6 +200,7 @@ pub mod guideline_pack;
 pub mod job_agent;
 pub mod job_inputs;
 pub mod keep_round;
+pub mod landing_decision;
 pub mod landing_facts;
 pub mod landing_floor;
 pub mod metrics;
