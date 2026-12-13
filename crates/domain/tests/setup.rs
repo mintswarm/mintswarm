@@ -19,7 +19,7 @@ fn an_invalid_work_branch_is_refused() {
 }
 
 fn with_required_ci(required_ci: Option<Vec<String>>) -> ProjectSetup {
-    let mut setup = ProjectSetup::new(BranchName("master".into())).unwrap();
+    let mut setup = ProjectSetup::new(BranchName("master".into())).expect("a valid work branch");
     setup.required_ci = required_ci;
     setup
 }
