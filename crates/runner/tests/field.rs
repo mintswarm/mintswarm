@@ -1,5 +1,6 @@
 //! `mintswarm-runner tool field` against a scripted local GitHub, in temporary git repositories
-//! whose configs are committed at a base, with a setup file for `acme/widgets` in the work tree:
+//! whose configs are committed at a base with a setup file for `acme/widgets`, which the tool
+//! reads at the base, never from the work tree:
 //! `field::set` is called with an environment closure and the responder's address, so the
 //! caller's `MSW_TOKEN`, field id cache and `HOME` play no part. The documents form, with
 //! `settings.yaml` and `mappings/default.yaml` at the base, carries a mapping in either state
@@ -47,7 +48,7 @@ pipeline:
     footprint: { lines_factor: 1.5 }
 ";
 
-/// The setup file's path in the work tree.
+/// The setup file's path in the tree.
 const SETUP_FILE: &str = ".mintswarm/dogfood/project-setup.yaml";
 
 /// A setup file for `acme/widgets` on `master`, with both locations at `.mintswarm`.
@@ -163,6 +164,7 @@ impl Fixture {
             base: String::new(),
         };
         fixture.write(SETUP_FILE, SETUP);
+        fixture.git(&["add", SETUP_FILE]);
         fixture.base = fixture.commit_config(text);
         fixture
     }
@@ -1167,10 +1169,32 @@ async fn no_dogfood_script_runs() {
 }
 
 #[tokio::test]
-async fn without_a_setup_file_the_tool_exits_2_and_sends_nothing() {
-    let fixture = Fixture::new(LABELS);
-    fs::remove_file(fixture.dir().join(SETUP_FILE)).unwrap();
+async fn without_a_setup_file_at_the_base_the_tool_exits_2_and_sends_nothing() {
+    let mut fixture = Fixture::new(LABELS);
+    fixture.git(&["rm", "-q", "--cached", SETUP_FILE]);
+    fixture.git(&["commit", "-q", "-m", "no setup"]);
+    fixture.base = fixture.git(&["rev-parse", "HEAD"]);
+    assert!(fixture.dir().join(SETUP_FILE).is_file());
     refused(&fixture, &["state", "set", "implementing"]).await;
+}
+
+#[tokio::test]
+async fn a_setup_file_in_the_work_tree_that_this_reader_refuses_is_not_read() {
+    let fixture = Fixture::new(LABELS);
+    fixture.write(
+        SETUP_FILE,
+        &SETUP.replace(
+            "work_branch: master }",
+            "work_branch: master, no_such_key: 1 }",
+        ),
+    );
+    assert_ne!(
+        fs::read_to_string(fixture.dir().join(SETUP_FILE)).unwrap(),
+        SETUP
+    );
+    let responder = Responder::start().await;
+    let ran = state_in_labels_mode(&fixture, &responder).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
 }
 
 /// The lifecycle options of a flat state, each with no status.

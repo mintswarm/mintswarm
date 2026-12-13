@@ -9,11 +9,16 @@
 //!
 //! The record comes from the setup file ([`SETUP_FILE`]) in the checkout, through
 //! [`load_project_setup`] and
-//! [`ProjectDraft::into_record`](mintswarm_domain::project::ProjectDraft::into_record), or from a
-//! setup file at any path ([`record_from`]). The checkout's repository is the code repository whose
-//! work branch holds the definitions location in tree; a record whose definitions are out of tree
-//! is refused, since the git location reader serves in-tree locations only. Both locations are read
-//! at the one commit the tool reads at ([`pins`]), through the git location reader
+//! [`ProjectDraft::into_record`](mintswarm_domain::project::ProjectDraft::into_record), from a
+//! setup file at any path ([`record_from`]), or from the setup file at a commit of the git store
+//! ([`record_at`]), which the tools that must not take a job's own setup changes read: the
+//! `base-config` step and `tool commit --work-branch` at the work branch, `tool gate-select` and
+//! `tool gate-launch` at the merge base, and `tool field` and the fact item's config
+//! ([`base_config`](super::fact::item::base_config)) at the base commit they read the config at.
+//! The checkout's repository is the code repository whose work branch holds the definitions
+//! location in tree; a record whose definitions are out of tree is refused, since the git location
+//! reader serves in-tree locations only. Both locations are read at the one commit the tool reads
+//! at ([`pins`]), through the git location reader
 //! ([`load_blocking`]) or any other ([`load_blocking_with`]), such as the working-tree reader `tool
 //! gate-paths` reads through ([`WorkingTreeReader`]).
 //!
@@ -48,6 +53,17 @@ pub(crate) enum SetupError {
     Unusable(String),
 }
 
+impl SetupError {
+    /// The message for a record read at `at`, such as `origin/master` ([`record_at`]): `no
+    /// <setup file> at <at>` when the file is missing there, and the reader's own otherwise.
+    pub(crate) fn at(self, at: &str) -> String {
+        match self {
+            Self::Missing => format!("no {SETUP_FILE} at {at}"),
+            Self::Unusable(message) => message,
+        }
+    }
+}
+
 impl fmt::Display for SetupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -66,9 +82,8 @@ pub(crate) fn record(top: &Path) -> Result<ProjectRecord, SetupError> {
 /// is not there is [`SetupError::Missing`], and a file that cannot be read otherwise is worded
 /// with [`read_phrase`].
 pub(crate) fn record_from(path: &Path, shown: &str) -> Result<ProjectRecord, SetupError> {
-    let text = match std::fs::read(path) {
-        Ok(bytes) => String::from_utf8(bytes)
-            .map_err(|_| SetupError::Unusable(format!("{shown} is not UTF-8")))?,
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(SetupError::Missing);
         }
@@ -79,6 +94,32 @@ pub(crate) fn record_from(path: &Path, shown: &str) -> Result<ProjectRecord, Set
             )));
         }
     };
+    record_of(bytes, shown)
+}
+
+/// The project record of the setup file ([`SETUP_FILE`]) at `commit` in `store`, read from the
+/// git store as a blob, never from a work tree; messages name it as `SETUP_FILE at <at>`, such as
+/// `origin/master`. A commit whose tree has no such file is [`SetupError::Missing`], and a git
+/// failure is logged and worded as `the VCS failed`.
+pub(crate) fn record_at(
+    store: &GitStore,
+    commit: &RevId,
+    at: &str,
+) -> Result<ProjectRecord, SetupError> {
+    let bytes = store
+        .read_blob(commit, &RepoPath(SETUP_FILE.as_bytes().to_vec()))
+        .map_err(|error| {
+            tracing::warn!(error = %error, "the VCS failed");
+            SetupError::Unusable("the VCS failed".to_owned())
+        })?
+        .ok_or(SetupError::Missing)?;
+    record_of(bytes, &format!("{SETUP_FILE} at {at}"))
+}
+
+/// The project record of the setup file's `bytes`, which messages name as `shown`.
+fn record_of(bytes: Vec<u8>, shown: &str) -> Result<ProjectRecord, SetupError> {
+    let text = String::from_utf8(bytes)
+        .map_err(|_| SetupError::Unusable(format!("{shown} is not UTF-8")))?;
     load_project_setup(&text)
         .map_err(|error| SetupError::Unusable(format!("{shown}: {error}")))?
         .into_record()

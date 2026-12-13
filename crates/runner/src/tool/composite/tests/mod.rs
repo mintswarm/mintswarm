@@ -122,6 +122,18 @@ pipeline:
     )
 }
 
+/// The fixture's setup file for `acme/widgets` on `master`, with a key on its repository entry
+/// that this reader refuses, as a job that adds a setup key leaves it.
+pub(crate) fn refused_setup() -> String {
+    let setup = setup_yaml("acme/widgets", "master");
+    let refused = setup.replace(
+        "work_branch: master }",
+        "work_branch: master, no_such_key: 1 }",
+    );
+    assert_ne!(refused, setup);
+    refused
+}
+
 /// What a run gave.
 pub(crate) struct Ran {
     pub code: u8,
@@ -141,8 +153,8 @@ impl Ran {
 }
 
 /// A job: a bare remote holding `master` with the config, the setup file and `status.txt`, a
-/// checkout on [`BRANCH`] forked from it with `src.txt` staged, the job's files, and a bee
-/// config.
+/// checkout on [`BRANCH`] forked from it, its `origin/master` at the fork, with `src.txt` staged,
+/// the job's files, and a bee config.
 pub(crate) struct Job {
     pub dir: TempDir,
     pub env: HashMap<String, OsString>,
@@ -201,6 +213,7 @@ impl Job {
         );
         let remote = job.remote_url();
         job.git(&["push", "--quiet", &remote, "HEAD:refs/heads/master"]);
+        job.git(&["update-ref", "refs/remotes/origin/master", &job.fork]);
         job.git(&["checkout", "--quiet", "-b", BRANCH]);
         job.stage("src.txt", "work\n");
         for (path, text) in [
@@ -318,6 +331,30 @@ impl Job {
 
     /// Commits `files` on the remote's `master` from a clone of it, as Ada; the new commit.
     pub(crate) fn advance_master(&self, files: &[(&str, &str)]) -> String {
+        let other = self.master_clone();
+        for (path, text) in files {
+            let file = other.join(path);
+            std::fs::create_dir_all(file.parent().expect("a parent")).expect("the parent");
+            std::fs::write(&file, text).expect("the file");
+            run(&other, &["add", "--", path], ADA);
+        }
+        run(&other, &["commit", "--quiet", "-m", "master moves"], ADA);
+        run(&other, &["push", "--quiet", "origin", "HEAD:master"], ADA);
+        run(&other, &["rev-parse", "HEAD"], ADA)
+    }
+
+    /// Removes `path` from the remote's `master` from a clone of it, as Ada; the new commit.
+    pub(crate) fn remove_on_master(&self, path: &str) -> String {
+        let other = self.master_clone();
+        run(&other, &["rm", "--quiet", "--", path], ADA);
+        run(&other, &["commit", "--quiet", "-m", "master drops"], ADA);
+        run(&other, &["push", "--quiet", "origin", "HEAD:master"], ADA);
+        run(&other, &["rev-parse", "HEAD"], ADA)
+    }
+
+    /// The clone of the remote's `master` that [`Job::advance_master`] commits from, made on
+    /// first use.
+    fn master_clone(&self) -> PathBuf {
         let other = self.dir.path().join("other");
         if !other.exists() {
             run(
@@ -333,15 +370,7 @@ impl Job {
                 ADA,
             );
         }
-        for (path, text) in files {
-            let file = other.join(path);
-            std::fs::create_dir_all(file.parent().expect("a parent")).expect("the parent");
-            std::fs::write(&file, text).expect("the file");
-            run(&other, &["add", "--", path], ADA);
-        }
-        run(&other, &["commit", "--quiet", "-m", "master moves"], ADA);
-        run(&other, &["push", "--quiet", "origin", "HEAD:master"], ADA);
-        run(&other, &["rev-parse", "HEAD"], ADA)
+        other
     }
 
     /// Where `branch` is on the remote, if anywhere.

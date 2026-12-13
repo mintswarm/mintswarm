@@ -92,8 +92,8 @@ exit {exit}
 
 /// A repository whose first commit, the merge base, holds the config, `a/x` and `helpers`, each
 /// a file name under [`HELPERS`] and its text; a base line after it and a head line `pr` from it
-/// with one commit that changes `a/x`. When the trees do not track [`SETUP`], it is written
-/// untracked and excluded.
+/// with one commit that changes `a/x`. When `helpers` hold no [`SETUP`], the merge base holds
+/// [`SETUP_TEXT`] there, which the fallback reads the project record from.
 struct Fixture {
     repo: TempDir,
     /// A directory for the record and other files outside the repository.
@@ -108,11 +108,22 @@ struct Fixture {
 
 impl Fixture {
     fn new(helpers: &[(&str, &str)]) -> Fixture {
-        Fixture::with_head_config(helpers, None)
+        Fixture::build(helpers, None, true)
     }
 
     /// As [`Fixture::new`], the head commit also writing `config` to the config when given.
     fn with_head_config(helpers: &[(&str, &str)], config: Option<&str>) -> Fixture {
+        Fixture::build(helpers, config, true)
+    }
+
+    /// As [`Fixture::new`], with no [`SETUP`] at the merge base unless `helpers` hold one.
+    fn without_setup(helpers: &[(&str, &str)]) -> Fixture {
+        Fixture::build(helpers, None, false)
+    }
+
+    /// The fixture of `helpers`, the head's `config` when given, and [`SETUP_TEXT`] at the merge
+    /// base when `setup` and `helpers` hold no [`SETUP`].
+    fn build(helpers: &[(&str, &str)], config: Option<&str>, setup: bool) -> Fixture {
         let repo = TempDir::new().expect("a temporary repository");
         let status = Command::new("git")
             .args(["-c", "init.defaultBranch=work", "init", "-q"])
@@ -133,6 +144,13 @@ impl Fixture {
         for (name, text) in helpers {
             fixture.write(&format!("{HELPERS}/{name}"), text);
         }
+        if setup
+            && !helpers
+                .iter()
+                .any(|(name, _)| format!("{HELPERS}/{name}") == SETUP)
+        {
+            fixture.write(SETUP, SETUP_TEXT);
+        }
         fixture.git(&["add", "."]);
         fixture.root = fixture.commit("root");
         fixture.write("base-only", "base\n");
@@ -145,13 +163,6 @@ impl Fixture {
         }
         fixture.git(&["add", "."]);
         fixture.head = fixture.commit("change a");
-        if !helpers
-            .iter()
-            .any(|(name, _)| format!("{HELPERS}/{name}") == SETUP)
-        {
-            fixture.write(".git/info/exclude", &format!("/{SETUP}\n"));
-            fixture.write(SETUP, SETUP_TEXT);
-        }
         fixture
     }
 
@@ -312,6 +323,16 @@ fn no_helper_at_the_merge_base_prints_the_fallback() {
 }
 
 #[test]
+fn the_fallback_reads_the_setup_file_at_the_merge_base_not_the_work_tree() {
+    let fixture = Fixture::new(&[]);
+    let refused = SETUP_TEXT.replace("work_branch: work }", "work_branch: work, no_such_key: 1 }");
+    assert_ne!(refused, SETUP_TEXT);
+    fixture.write(SETUP, &refused);
+    let document = document(&fixture.run(&["--head", "HEAD"]));
+    assert_every_gate(&document, FALLBACK);
+}
+
+#[test]
 fn no_protocol_in_common_prints_the_fallback() {
     for listed in ["3", "", "one two"] {
         let fixture = Fixture::new(&[("gate-select.sh", &stub(listed, true, 0))]);
@@ -414,7 +435,7 @@ fn the_helper_files_are_copied_once() {
 
 #[test]
 fn a_file_the_merge_base_lacks_is_not_written() {
-    let fixture = Fixture::new(&[("gate-select.sh", &stub("1 2", true, 0))]);
+    let fixture = Fixture::without_setup(&[("gate-select.sh", &stub("1 2", true, 0))]);
     document(&fixture.run(&[]));
     let dir = fixture.launch_dir();
     assert!(dir.join("gate-select.sh").is_file());

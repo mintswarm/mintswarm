@@ -225,7 +225,7 @@ enum Tool {
     #[command(
         name = "commit",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool commit --worktree DIR [-m MSG]... [--config PATH] [--hook] [-- PATHS...]"
+        override_usage = "mintswarm-runner tool commit --worktree DIR [-m MSG]... [--config PATH] [--work-branch BRANCH] [--hook] [-- PATHS...]"
     )]
     Commit {
         /// The tool's arguments, checked by the tool itself

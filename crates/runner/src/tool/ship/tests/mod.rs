@@ -19,7 +19,7 @@ use super::{closing_line, pipeline_state, run_with, steps};
 use crate::tool::artefact::PIPELINE_STATE;
 use crate::tool::composite::tests::{
     ADA, BOT, BRANCH, HANDOFF, Job, NOW, REVIEW, Ran, TITLE, artefacts, assert_exit, body, config,
-    issue, methods_and_paths, transcript,
+    issue, methods_and_paths, refused_setup, transcript,
 };
 
 const LOOKUP_PATH: &str =
@@ -332,11 +332,47 @@ async fn an_untracked_file_outside_the_job_refuses_before_committing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_checkout_without_the_setup_file_stops_at_base_config() {
+async fn a_work_branch_without_the_setup_file_stops_at_base_config() {
+    let job = Job::new("true");
+    job.remove_on_master(SETUP_FILE);
+    let ran = job.ship("http://127.0.0.1:9", &[]).await;
+    assert_stopped(&ran, "base-config", 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_without_the_setup_file_still_passes_base_config() {
     let job = Job::new("true");
     job.git(&["rm", "--quiet", SETUP_FILE]);
     let ran = job.ship("http://127.0.0.1:9", &[]).await;
-    assert_stopped(&ran, "base-config", 2);
+    assert!(
+        ran.steps().contains(&"base-config"),
+        "{}\n{}",
+        ran.stdout,
+        ran.stderr
+    );
+    assert_eq!(
+        job.read(".mintswarm/job/inputs/base-config.yaml"),
+        config("true")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setup_file_this_reader_refuses_in_the_job_still_ships() {
+    let job = Job::new("true");
+    job.stage(SETUP_FILE, &refused_setup());
+    let responder = Responder::start().await;
+    script_from_pr(&responder, true);
+    let ran = job.ship(&responder.base, &[]).await;
+    assert_exit(&ran, 0);
+    assert_eq!(ran.steps(), DOCUMENTED);
+    assert_eq!(
+        job.git(&["show", &format!("HEAD:{SETUP_FILE}")]),
+        refused_setup().trim_end()
+    );
+    assert_eq!(
+        job.read(".mintswarm/job/inputs/base-config.yaml"),
+        config("true")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
