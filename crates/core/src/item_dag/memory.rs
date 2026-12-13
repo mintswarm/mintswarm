@@ -21,8 +21,8 @@ use mintswarm_domain::item_dag::{Depth, Edge, ItemKey, ItemRow, ItemState, RowWr
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::{
-    ItemDag, ItemQuery, ItemSelect, ItemWrite, Listed, ListedItem, LockedItems, Mark, NodeRef,
-    ProjectQuery, ProjectView, PullQuery, PullWrite, StoredItem, StoredPull, TrackedItems,
+    ItemDag, ItemQuery, ItemSelect, ItemWrite, Listed, ListedItem, ListedPull, LockedItems, Mark,
+    NodeRef, ProjectQuery, ProjectView, PullQuery, PullWrite, StoredItem, StoredPull, TrackedItems,
     TrackedItemsError, Written, check, check_against, check_pull, item_after, item_order,
     open_blockers_of, pull_after, pull_order, stub_row, with_edges, written_pull, written_row,
 };
@@ -155,7 +155,15 @@ impl State {
         }
     }
 
-    fn pulls(&self, query: &PullQuery) -> Listed<StoredPull> {
+    /// `stored` with the reference of its linked row.
+    fn listed_pull(&self, stored: StoredPull) -> ListedPull {
+        ListedPull {
+            item: stored.row.item.as_ref().and_then(|key| self.node_ref(key)),
+            stored,
+        }
+    }
+
+    fn pulls(&self, query: &PullQuery) -> Listed<ListedPull> {
         let Some(project) = self.projects.get(&query.project) else {
             return Listed::unknown();
         };
@@ -174,14 +182,24 @@ impl State {
             .collect();
         rows.sort_by(pull_order);
         rows.truncate(query.limit.saturating_add(1));
+        let rows = rows
+            .into_iter()
+            .map(|stored| self.listed_pull(stored))
+            .collect();
         Listed::page(Some(project.clone()), rows, query.limit)
     }
 
-    fn pull(&self, key: &PullKey) -> Listed<StoredPull> {
+    fn pull(&self, key: &PullKey) -> Listed<ListedPull> {
         let Some(project) = self.projects.get(key.project()) else {
             return Listed::unknown();
         };
-        let rows = self.pulls.get(key).cloned().into_iter().collect();
+        let rows = self
+            .pulls
+            .get(key)
+            .cloned()
+            .map(|stored| self.listed_pull(stored))
+            .into_iter()
+            .collect();
         Listed::page(Some(project.clone()), rows, 1)
     }
 
@@ -562,11 +580,11 @@ impl ItemDag for MemoryItemDag {
         Ok(self.read(|state| state.list(query)))
     }
 
-    async fn pulls(&self, query: &PullQuery) -> Result<Listed<StoredPull>, TrackedItemsError> {
+    async fn pulls(&self, query: &PullQuery) -> Result<Listed<ListedPull>, TrackedItemsError> {
         Ok(self.read(|state| state.pulls(query)))
     }
 
-    async fn pull(&self, key: &PullKey) -> Result<Listed<StoredPull>, TrackedItemsError> {
+    async fn pull(&self, key: &PullKey) -> Result<Listed<ListedPull>, TrackedItemsError> {
         Ok(self.read(|state| state.pull(key)))
     }
 }

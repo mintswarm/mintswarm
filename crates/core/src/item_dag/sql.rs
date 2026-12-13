@@ -468,6 +468,14 @@ pub(super) const PULLS_PAGE: &str = concat!(
 /// The pull row of a key, with the columns of [`PULLS_PAGE`].
 pub(super) const PULL_ONE: &str = concat!(pull_columns!(), " WHERE ", pull_key!());
 
+/// The state and depth of the node rows of project `$1` with the keys `$2` (repositories) and
+/// `$3` (issue numbers), each with its key.
+pub(super) const NODES_OF: &str = "SELECT n.repository, n.issue, n.state, n.depth \
+     FROM mintswarm.item_dag_nodes n \
+     JOIN unnest($2::text[], $3::bigint[]) AS c(repository, issue) \
+     ON n.repository = c.repository AND n.issue = c.issue \
+     WHERE n.project_id = $1";
+
 /// Every SQL text above, for the checks below.
 #[cfg(test)]
 const ALL: &[&str] = &[
@@ -504,6 +512,7 @@ const ALL: &[&str] = &[
     PULLS_OF_ITEMS,
     PULLS_PAGE,
     PULL_ONE,
+    NODES_OF,
 ];
 
 #[cfg(test)]

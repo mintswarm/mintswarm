@@ -419,6 +419,14 @@ pub struct ListedItem {
     pub pulls: Vec<StoredPull>,
 }
 
+/// A pull row as [`ItemDag::pulls`] and [`ItemDag::pull`] read it: the stored row, with the
+/// reference of the node row it is linked to, read in the same snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedPull {
+    pub stored: StoredPull,
+    pub item: Option<NodeRef>,
+}
+
 /// What a lock-free read of the Control API gives: the project, the rows, and whether a page
 /// has more rows after them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -697,18 +705,19 @@ pub trait ItemDag: Send + Sync {
         query: &ItemQuery,
     ) -> impl Future<Output = Result<Listed<ListedItem>, TrackedItemsError>> + Send;
 
-    /// The project and a page of its pull rows, in one snapshot.
+    /// The project and a page of its pull rows, each with the reference of its linked row, in
+    /// one snapshot.
     fn pulls(
         &self,
         query: &PullQuery,
-    ) -> impl Future<Output = Result<Listed<StoredPull>, TrackedItemsError>> + Send;
+    ) -> impl Future<Output = Result<Listed<ListedPull>, TrackedItemsError>> + Send;
 
-    /// The key's project and its pull row, at most one, as [`TrackedItems::pull`] reads it, in
-    /// one snapshot.
+    /// The key's project and its pull row, at most one, as [`TrackedItems::pull`] reads it, with
+    /// the reference of its linked row, in one snapshot.
     fn pull(
         &self,
         key: &PullKey,
-    ) -> impl Future<Output = Result<Listed<StoredPull>, TrackedItemsError>> + Send;
+    ) -> impl Future<Output = Result<Listed<ListedPull>, TrackedItemsError>> + Send;
 }
 
 /// The B17 rule over a read item: its blockers whose state counts as open, plus the blockers

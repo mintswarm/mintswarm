@@ -11,7 +11,8 @@
 //!   closes it, so no transaction is left open on a pooled connection.
 //! - A Control API read runs all its queries in one snapshot, the project query first: the
 //!   page, the page's outgoing edges, its incoming edges when asked for, and its linked pull
-//!   rows, each over the whole page at once.
+//!   rows, or for a pull page the state and depth of the rows its pulls are linked to, each
+//!   over the whole page at once.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
@@ -33,8 +34,8 @@ use tokio_postgres::types::{FromSql, ToSql};
 
 use super::sql;
 use super::{
-    ItemDag, ItemQuery, ItemSelect, ItemWrite, Listed, ListedItem, LockedItems, NodeRef,
-    ProjectQuery, ProjectView, PullQuery, PullWrite, StoredItem, StoredPull, TrackedItems,
+    ItemDag, ItemQuery, ItemSelect, ItemWrite, Listed, ListedItem, ListedPull, LockedItems,
+    NodeRef, ProjectQuery, ProjectView, PullQuery, PullWrite, StoredItem, StoredPull, TrackedItems,
     TrackedItemsError, Written, check, check_against, check_pull, issue_bigint, number_bigint,
     open_blockers_of, unread_integer, with_edges, written_pull,
 };
@@ -526,10 +527,48 @@ async fn read_list(
     Ok(Listed::page(Some(project), listed, limit))
 }
 
+/// `pulls` of `project`, each with the reference of its linked row, read on `client`.
+async fn with_links(
+    client: &Object,
+    project: &ProjectId,
+    pulls: Vec<StoredPull>,
+) -> Result<Vec<ListedPull>, TrackedItemsError> {
+    let (repositories, issues): (Vec<&str>, Vec<i64>) = pulls
+        .iter()
+        .filter_map(|pull| pull.row.item.as_ref())
+        .map(|key| Ok((key.repository(), issue_bigint(key)?)))
+        .collect::<Result<Vec<_>, TrackedItemsError>>()?
+        .into_iter()
+        .unzip();
+    let mut nodes: BTreeMap<ItemKey, NodeRef> = BTreeMap::new();
+    if !issues.is_empty() {
+        for row in query(client, sql::NODES_OF, &[&project.0, &repositories, &issues]).await? {
+            let key = key_of(project, get(&row, 0)?, get(&row, 1)?)?;
+            let node = NodeRef {
+                key: key.clone(),
+                state: named(ItemState::ALL, ItemState::as_str, get(&row, 2)?, "state")?,
+                depth: named(Depth::ALL, Depth::as_str, get(&row, 3)?, "depth")?,
+            };
+            nodes.insert(key, node);
+        }
+    }
+    Ok(pulls
+        .into_iter()
+        .map(|stored| ListedPull {
+            item: stored
+                .row
+                .item
+                .as_ref()
+                .and_then(|key| nodes.get(key).cloned()),
+            stored,
+        })
+        .collect())
+}
+
 async fn read_pulls(
     client: &Object,
     read: &PullQuery,
-) -> Result<Listed<StoredPull>, TrackedItemsError> {
+) -> Result<Listed<ListedPull>, TrackedItemsError> {
     let Some(project) = read_project(client, &read.project).await? else {
         return Ok(Listed::unknown());
     };
@@ -569,13 +608,14 @@ async fn read_pulls(
     .iter()
     .map(|row| listed_pull(row, &read.project))
     .collect::<Result<Vec<_>, _>>()?;
+    let rows = with_links(client, &read.project, rows).await?;
     Ok(Listed::page(Some(project), rows, read.limit))
 }
 
 async fn read_pull_listed(
     client: &Object,
     key: &PullKey,
-) -> Result<Listed<StoredPull>, TrackedItemsError> {
+) -> Result<Listed<ListedPull>, TrackedItemsError> {
     let Some(project) = read_project(client, key.project()).await? else {
         return Ok(Listed::unknown());
     };
@@ -585,6 +625,7 @@ async fn read_pull_listed(
         .iter()
         .map(|row| stored_pull(row, key))
         .collect::<Result<Vec<_>, _>>()?;
+    let rows = with_links(client, key.project(), rows).await?;
     Ok(Listed::page(Some(project), rows, 1))
 }
 
@@ -1276,13 +1317,13 @@ impl ItemDag for PgItemDag {
         snapshot.end(result).await
     }
 
-    async fn pulls(&self, query: &PullQuery) -> Result<Listed<StoredPull>, TrackedItemsError> {
+    async fn pulls(&self, query: &PullQuery) -> Result<Listed<ListedPull>, TrackedItemsError> {
         let snapshot = Snapshot::begin(&self.pool).await?;
         let result = read_pulls(snapshot.client(), query).await;
         snapshot.end(result).await
     }
 
-    async fn pull(&self, key: &PullKey) -> Result<Listed<StoredPull>, TrackedItemsError> {
+    async fn pull(&self, key: &PullKey) -> Result<Listed<ListedPull>, TrackedItemsError> {
         let snapshot = Snapshot::begin(&self.pool).await?;
         let result = read_pull_listed(snapshot.client(), key).await;
         snapshot.end(result).await

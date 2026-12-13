@@ -72,8 +72,9 @@ use mintswarm_domain::tracker::{Assignee, Login};
 
 use crate::item_dag::{
     Bookkeeping, ItemCursor, ItemDag, ItemFilter, ItemQuery, ItemSelect, ItemWrite, Listed,
-    ListedItem, LockedItems, Mark, NodeRef, ProjectQuery, ProjectView, PullCursor, PullFilter,
-    PullQuery, PullWrite, StoredItem, StoredPull, TrackedItems, TrackedItemsError, Written,
+    ListedItem, ListedPull, LockedItems, Mark, NodeRef, ProjectQuery, ProjectView, PullCursor,
+    PullFilter, PullQuery, PullWrite, StoredItem, StoredPull, TrackedItems, TrackedItemsError,
+    Written,
 };
 use crate::store::RowVersion;
 
@@ -2260,7 +2261,7 @@ async fn pulls_read<D: ItemDag>(
     filter: PullFilter,
     after: Option<PullCursor>,
     limit: usize,
-) -> Listed<StoredPull> {
+) -> Listed<ListedPull> {
     dag.pulls(&PullQuery {
         project: project(),
         filter,
@@ -2272,14 +2273,14 @@ async fn pulls_read<D: ItemDag>(
 }
 
 /// The keys of a pulls read's rows, in order.
-fn pull_keys(listed: &Listed<StoredPull>) -> Vec<(String, u64)> {
+fn pull_keys(listed: &Listed<ListedPull>) -> Vec<(String, u64)> {
     listed
         .rows
         .iter()
         .map(|pull| {
             (
-                pull.row.key.repository().to_owned(),
-                pull.row.key.number().0,
+                pull.stored.row.key.repository().to_owned(),
+                pull.stored.row.key.number().0,
             )
         })
         .collect()
@@ -2336,8 +2337,14 @@ where
             ("o/code", 2)
         ])
     );
-    assert_eq!(all.rows[2].row.phase, PullPhase::Draft);
-    assert_eq!(all.rows[1].row.phase, PullPhase::Closed);
+    assert_eq!(all.rows[2].stored.row.phase, PullPhase::Draft);
+    assert_eq!(all.rows[1].stored.row.phase, PullPhase::Closed);
+    // Each linked row comes with its reference, read in the same snapshot.
+    assert_eq!(
+        all.rows[0].item,
+        Some(node_ref(key(12), ItemState::Open, Depth::Full))
+    );
+    assert_eq!(all.rows[2].item, None);
     let after = |seconds| at(seconds);
     let cases: Vec<(PullFilter, Vec<(&str, u64)>)> = vec![
         (
@@ -2424,7 +2431,7 @@ where
     for _ in 0..10 {
         let page = pulls_read(&dag, PullFilter::default(), cursor.clone(), 2).await;
         seen.extend(pull_keys(&page));
-        cursor = page.rows.last().map(PullCursor::of);
+        cursor = page.rows.last().map(|pull| PullCursor::of(&pull.stored));
         if !page.more {
             break;
         }
@@ -2457,7 +2464,13 @@ where
     let locked = stored_pull(&dag, &row.key).await;
     let free = dag.pull(&row.key).await.expect("a lock-free pull read");
     assert_eq!(free.project, Some(project_view()));
-    assert_eq!(free.rows, [locked]);
+    assert_eq!(
+        free.rows,
+        [ListedPull {
+            stored: locked,
+            item: Some(node_ref(key(12), ItemState::Open, Depth::Full)),
+        }]
+    );
     assert!(!free.more);
 }
 
