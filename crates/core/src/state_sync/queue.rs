@@ -55,8 +55,8 @@ use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId};
 use mintswarm_domain::item_dag::ItemKey;
 use mintswarm_domain::item_graph::ItemRef;
 use mintswarm_domain::tracker::{
-    ArtifactReads, Assignments, Collaborators, CommentEdits, Comments, Direction, Fields, Issues,
-    Links, Login, Reactions, Statuses,
+    ArtifactReads, Assignments, Collaborators, CommentEdits, Comments, Direction, FieldHistory,
+    Fields, Issues, Links, Login, Reactions, Statuses,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_proto::job::kind::Kind;
@@ -887,7 +887,8 @@ where
         + Assignments
         + Reactions
         + CommentEdits
-        + ArtifactReads,
+        + ArtifactReads
+        + FieldHistory,
     T::Error: ReadFailure,
     B: BlobStore,
 {
@@ -1140,6 +1141,7 @@ where
         + Reactions
         + CommentEdits
         + ArtifactReads
+        + FieldHistory
         + Send
         + Sync
         + 'static,

@@ -41,14 +41,15 @@ use mintswarm_core::state_sync::sweep::{
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError};
 use mintswarm_core::watch::{Normalised, WEBHOOK_KIND, untrusted};
-use mintswarm_domain::field::{FieldError, FieldRead, FieldRef, FieldSource};
+use mintswarm_domain::field::{FieldChange, FieldError, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::item_dag::{ItemKey, reconcile_key};
 use mintswarm_domain::queue::Retries;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, Collaborators, Comment, CommentEdits,
-    Comments, Cursor, Dependency, Direction, Fields, Issue, IssueRead, IssueType, Issues, Link,
-    Links, Login, ParentIssue, PullDetail, Reactions, RepoRole, Statuses, SubItem, TrackerBase,
+    Comments, Cursor, Dependency, Direction, FieldHistory, Fields, Issue, IssueRead, IssueType,
+    Issues, Link, Links, Login, ParentIssue, PullDetail, Reactions, RepoRole, Statuses, SubItem,
+    TrackerBase,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{IssueList, IssueQuery, PullSummary};
@@ -363,6 +364,16 @@ impl CommentEdits for Hooked {
         body: String,
     ) -> Result<Artifact, Self::Error> {
         self.inner.update_artifact(issue, number, body).await
+    }
+}
+
+impl FieldHistory for Hooked {
+    async fn read_field_history(
+        &self,
+        issue: IssueNumber,
+        field: &FieldRef,
+    ) -> Result<Vec<FieldChange>, Self::Error> {
+        self.inner.read_field_history(issue, field).await
     }
 }
 

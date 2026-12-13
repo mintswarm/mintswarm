@@ -24,32 +24,40 @@
 //!    delivery's time is when the plane received it, an upper bound on when the label was set.
 //! 5. Only when [`judge::needs_approver`] says a person's `approve` or `reject` is still to
 //!    answer, or a label is judged, read the issue's owner up its parent chain, then the owner's
-//!    role; each is read once.
-//! 6. [`judge::judge`] every command comment, with the value steps 3 and 4 left. After a label's
-//!    record, the commands are judged with that record among the comments and as the label found
-//!    the issue, `awaiting approval`, so a later `approve` or `reject` is refused as already
-//!    decided (check 9).
+//!    role; each is read once. Only when such a command is still to answer and the value the
+//!    commands are judged with is not `awaiting approval`, read the `msw-state` history from the
+//!    tracker's timeline ([`FieldHistory`]), so check 5 judges the value at each command's time.
+//!    A failed history read fails the evaluation with nothing more written, and its job tries
+//!    again.
+//! 6. [`judge::judge`] every command comment, with the value steps 3 and 4 left and the history
+//!    step 5 read. After a label's record, the commands are judged with that record among the
+//!    comments and as the label found the issue, `awaiting approval`, so a later `approve` or
+//!    `reject` is refused as already decided (check 9).
 //! 7. Carry out the verdicts in judging order, through [`write`](super::write): a fresh
 //!    `approve` has its package's listed artefacts checked and stored first (check 12); then a
 //!    fresh `approve` or `reject` reacts `+1`, posts its record, the commit point, and runs the
 //!    shared steps (`msw-state` and the status, the release of the plane's assignments, and for a
 //!    plan the shadow line and the decision artefact); a refusal, a help or a near miss gets its
-//!    one answer. An `approve` refused by check 12 gets the refusal answer, and the pass stops
+//!    one answer. A fresh decision whose value is outside the shared steps' window
+//!    ([`write::in_window`]), a command posted while awaiting approval and judged later, runs
+//!    the plan steps alone ([`write::plan_steps`]): no value, status or release. An `approve` refused by check 12 gets the refusal answer, and the pass stops
 //!    there: the later commands are judged afresh by the next evaluation. A check that failed in
 //!    a way that may clear fails the evaluation with nothing written, and its job tries again.
 //! 8. With no fresh decision, the completion pass: when a record of the plane's own answers a
 //!    command after the latest, current package, run the shared steps for it, so a crash
 //!    between the record and its effects is finished. The shared steps run only while
-//!    `msw-state` is `awaiting approval` or the decision's target.
+//!    `msw-state` is `awaiting approval` or the decision's target, and the completion pass runs
+//!    no plan steps outside that window.
 //!
 //! Each evaluation gives one JSON line. The number's `evaluate` job runs it after state-sync, so
 //! the value it reads is the one state-sync left.
 
 use mintswarm_config::{AWAITING_APPROVAL, BLOCKED, PLAN_APPROVED};
+use mintswarm_domain::field::FieldChange;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{
     ArtifactReads, AssignmentReason, Assignments, Collaborators, Comment, CommentEdits, Comments,
-    Fields, Issue, Issues, Login, Reactions, RepoRole, Statuses,
+    FieldHistory, Fields, Issue, Issues, Login, Reactions, RepoRole, Statuses,
 };
 use mintswarm_rules::command::PackageKind;
 use mintswarm_rules::render::decision::Ruling;
@@ -57,7 +65,7 @@ use serde_json::{Value, json};
 
 use super::approver::{self, ApproverError, issue_owner};
 use super::judge::{
-    self, Approver, Facts, Judged, Refusal, Verdict, latest_package, needs_approver,
+    self, Approver, Facts, Judged, Refusal, Verdict, latest_package, needs_approver, placed,
 };
 use super::trigger::{ApprovalCause, Sender};
 use super::write::{self, Checked, Decided, Effects, target_of};
@@ -97,9 +105,13 @@ const COMMAND_FIRST: &str =
 ///   and not tried again; or `failed`, when a read or write failed or a step could not be done,
 ///   such as an opening with no owner to assign; with a `detail` on a deferral or failure, and
 ///   on a pass that stopped at a check-12 refusal;
+/// - `history`: the `msw-state` history check 5 judged with: `not_read` when it was not needed,
+///   `placed` when it was read and its replay reads as the value judged, and `incomplete` when it
+///   was read and does not, so check 5 judged the current value;
 /// - `retry`: `true` only when the check and store of the listed artefacts failed in a way that
-///   may clear (an artefact read failing other than as not found, or the blob store failing), so
-///   the `evaluate` job is tried again; `false` on every other line.
+///   may clear (an artefact read failing other than as not found, or the blob store failing), or
+///   the `msw-state` history read failed, so the `evaluate` job is tried again; `false` on every
+///   other line.
 ///
 /// `blobs` is where the canonical bytes of an approval's listed artefacts are put.
 pub async fn evaluate<T, B>(
@@ -119,7 +131,8 @@ where
         + Assignments
         + Reactions
         + CommentEdits
-        + ArtifactReads,
+        + ArtifactReads
+        + FieldHistory,
     T::Error: ReadFailure,
     B: BlobStore,
 {
@@ -138,6 +151,7 @@ where
         "approval_matches": Value::Null,
         "outcome": "judged",
         "detail": Value::Null,
+        "history": "not_read",
         "retry": false,
     });
     let mut effects = Effects::default();
@@ -305,7 +319,8 @@ where
         + Assignments
         + Reactions
         + CommentEdits
-        + ArtifactReads,
+        + ArtifactReads
+        + FieldHistory,
     T::Error: ReadFailure,
     B: BlobStore,
 {
@@ -397,6 +412,7 @@ where
                         trust: &settings.trust,
                         approver: approver_of(approver.as_ref()),
                         state: &state,
+                        history: None,
                         actions: &settings.actions,
                         self_logins: &self_logins,
                     };
@@ -488,8 +504,27 @@ where
         }
         None => (comments.as_slice(), state.as_str()),
     };
-    let approver = if needs_approver(seen, &self_logins) {
+    let needed = needs_approver(seen, &self_logins);
+    let approver = if needed {
         Some(reads.approver(tracker, &read.issue).await?)
+    } else {
+        None
+    };
+    let history: Option<Vec<FieldChange>> = if needed && judged_state != AWAITING_APPROVAL {
+        let changes = tracker
+            .read_field_history(issue.clone(), &settings.state.field_ref())
+            .await
+            .map_err(|error| {
+                effects.retry = true;
+                format!("state history read: {error}")
+            })?;
+        line["history"] = if placed(&changes, judged_state) {
+            "placed"
+        } else {
+            "incomplete"
+        }
+        .into();
+        Some(changes)
     } else {
         None
     };
@@ -501,6 +536,7 @@ where
             .as_ref()
             .map_or(Approver::NotRead, |approver| approver_of(approver.as_ref())),
         state: judged_state,
+        history: history.as_deref(),
         actions: &settings.actions,
         self_logins: &self_logins,
     })
@@ -575,12 +611,17 @@ where
             decision: write::decision_of(&record.body),
             record_url: record.url,
         };
-        write::complete(
-            tracker, settings, &issue, comments, &state, &decided, effects,
-        )
-        .await?;
-        if effects.deferred.is_some() {
-            return Ok(());
+        if write::in_window(&state, decided.kind, ruling) {
+            write::complete(
+                tracker, settings, &issue, comments, &state, &decided, effects,
+            )
+            .await?;
+            if effects.deferred.is_some() {
+                return Ok(());
+            }
+        } else {
+            // A late decision: its record stands, and no value a later stage set is undone.
+            write::plan_steps(tracker, settings, &issue, comments, &decided, effects).await?;
         }
     }
     if !fresh && let Some(decided) = write::recorded(comments, &self_logins) {
