@@ -4,12 +4,12 @@ The plane keeps a drift state for each field role of each tracker of a project. 
 
 ## Where it lives
 
-- [`crates/core/src/field_maps.rs`](../../crates/core/src/field_maps.rs): the model, the pure evaluator `evaluate`, `pass_check`, `covering` and `scope_of`, the canonical entry and its sha256, `PinnedLocations`, `resolve`, the wrappers `read_role` and `observe_write`, and the `OperatorWarnings` sink with `TracingWarnings`.
+- [`crates/core/src/field_maps.rs`](../../crates/core/src/field_maps.rs): the model, the pure evaluator `evaluate`, `pass_check`, `covering` and `scope_of`, the canonical entry and its sha256, `PinnedLocations`, `resolve`, the wrappers `read_role`, `read_role_observed` and `observe_write`, `read_resolved_observed`, which reads under a mapping the caller resolved once and gives the `FieldRead` the tracker answered, and the `OperatorWarnings` sink with `TracingWarnings`.
 - [`crates/core/src/field_maps/postgres.rs`](../../crates/core/src/field_maps/postgres.rs): `PgFieldMaps`, the store in Postgres, with every SQL text it sends in `field_maps/sql.rs`.
 - The table comes from the migration `crates/core/migrations/mintswarm/migrations/20261204153634_field_maps.up.sql`.
 - [`crates/core/tests/field_maps.rs`](../../crates/core/tests/field_maps.rs): the evaluator's tests; [`crates/core/tests/field_maps_pg.rs`](../../crates/core/tests/field_maps_pg.rs): the Postgres tests.
 
-No plane code reads a role yet: the size writes and read-back ([#314](https://github.com/mintswarm/mintswarm/issues/314)), the admission reads and priority's reads ([#323](https://github.com/mintswarm/mintswarm/issues/323)) are planned consumers. The operator's admin commands, `project fields setup`, `check` and `status` ([#313](https://github.com/mintswarm/mintswarm/issues/313)), are planned; `PgFieldMaps::check_passed` is the state they set.
+Priority's reads ([#323](https://github.com/mintswarm/mintswarm/issues/323)) are a live consumer: each pass of the `priority_read` job resolves the `priority` role once and reads every due issue through `read_resolved_observed`, so all of them are checked and recorded under one sha256, and stores the `FieldRead` each read gave so a changed mapping re-resolves it with no tracker request ([Priority reads](job-queue.md#priority-reads)). The size writes and read-back ([#314](https://github.com/mintswarm/mintswarm/issues/314)) and the admission reads are planned consumers. The operator's admin commands, `project fields setup`, `check` and `status` ([#313](https://github.com/mintswarm/mintswarm/issues/313)), are planned; `PgFieldMaps::check_passed` is the state they set.
 
 ## The table
 
