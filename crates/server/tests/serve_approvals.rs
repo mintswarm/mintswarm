@@ -267,7 +267,8 @@ fn seed_ready_pull(fake: &FakeTracker, pr: u64, issue: u64) -> RevId {
         merged: false,
         merge_commit: None,
         changed_files: 1,
-        author: None,
+        // The bee's `mintswarm/` head: a pipeline pull request, which the keeper merges.
+        author: Some(login(BEE)),
         body: String::new(),
         created_at: "2026-12-12T08:00:00Z".to_owned(),
         merged_at: None,
@@ -353,6 +354,8 @@ impl ProjectBuilder for FakeBuilder {
             store: Arc::new(MemoryCheckpoints::new()),
             keeper: login(KEEPER),
             peers: vec![login(BEE)],
+            // As `serve` gives them from the bee's config.
+            bees: vec![login(BEE)],
         })
     }
 }
@@ -736,6 +739,10 @@ async fn an_approving_review_on_a_ready_pr_is_squash_merged() {
         .position(|write| matches!(write, FakeWrite::Merge { .. }))
         .expect("the merge");
     assert!(record < merge, "{writes:?}");
+    assert!(
+        world.fake.posted_check_runs().is_empty(),
+        "a pipeline pull request gets no skipped post"
+    );
     // The review planned the pull request's evaluate alone: no reconcile for it.
     let reconciles: i64 = world
         .admin

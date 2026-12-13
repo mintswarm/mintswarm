@@ -101,7 +101,7 @@ use mintswarm_core::state_sync::Served;
 use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::watch::{
     GitHubTrustSource, Ingest, IngestError, KeeperConfigError, ProjectAdmission, ProjectSenders,
-    Retention, Senders, TrustReport, TrustSource, WatchLog, WatchService, follow_head,
+    Retention, Senders, TrustReport, TrustSource, WatchLog, WatchService, bee_configs, follow_head,
     keeper_config, prune_periodically, trust_loop,
 };
 use mintswarm_domain::hosting::{GitHost, Host};
@@ -111,7 +111,7 @@ use mintswarm_domain::tracker::Login;
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::status_page::StatusPageClient;
 use mintswarm_github::{
-    ClientError, Clock, ConfigError, JwtError, KeyStoreEnv, KeyStoreError, RetryPolicy,
+    AppConfig, ClientError, Clock, ConfigError, JwtError, KeyStoreEnv, KeyStoreError, RetryPolicy,
     TokenClient, TokenError, Tools, app_jwt, read_key,
 };
 use mintswarm_proto::control::v1::observe_service_server::ObserveServiceServer;
@@ -325,8 +325,9 @@ pub enum Report {
     StateSync {
         /// The project's id.
         project: String,
-        /// What happened: `loaded`, `off` (no evaluator), `hand_off_failed` (a delivery could
-        /// not be planned, so the project is marked for a sweep) or `sweep_failed` (a sweep
+        /// What happened: `loaded`, `off` (no evaluator), `skipped_poster_off` (no bee config
+        /// loaded, so the keeper's skipped poster posts nothing), `hand_off_failed` (a delivery
+        /// could not be planned, so the project is marked for a sweep) or `sweep_failed` (a sweep
         /// could not be planned, and is tried again).
         event: &'static str,
         /// Why, for every event but `loaded`.
@@ -1145,13 +1146,19 @@ pub async fn trust_task(
 }
 
 /// The keeper App as `serve` holds it: its installation-token client, which mints from the
-/// private key held in the process's memory only, and its bot login.
+/// private key held in the process's memory only, its App id and bot login, and the bee's bot
+/// logins, which the pipeline pull request rule reads.
 #[derive(Debug, Clone)]
 pub struct Keeper {
     /// The keeper's installation-token client.
     pub tokens: Arc<TokenClient>,
+    /// The keeper's App id, which its check run writes are made as.
+    pub app_id: u64,
     /// The keeper's bot login, `<slug>[bot]`.
     pub bot: Login,
+    /// The bot login of each bee config that loads ([`bee_configs`]), in its order; empty when
+    /// none does, and the keeper's skipped poster is then off.
+    pub bees: Vec<Login>,
 }
 
 /// Why the keeper App could not be loaded, one variant per step of [`load_keeper`]. No variant
@@ -1182,7 +1189,8 @@ pub enum KeeperError {
 /// through `lookup` and the home of `key_env`, takes the key store the config names, reads the
 /// private key from it once with `tools`, checks that the key signs an App JWT at the current
 /// time, and builds the token client that mints from that key held in memory, as the App id.
-/// It sends no request. A key rotated in the store is used from the next start.
+/// It also reads the bee configs once with [`bee_configs`], for the bee's bot logins. It sends
+/// no request. A key rotated in the store, or a bee config changed, is used from the next start.
 pub async fn load_keeper(
     api_base: &str,
     lookup: impl Fn(&str) -> Option<OsString>,
@@ -1190,7 +1198,11 @@ pub async fn load_keeper(
     tools: &Tools,
 ) -> Result<Keeper, KeeperError> {
     let env = key_env.map_err(KeeperError::Env)?;
-    let (_, config) = keeper_config(lookup, &env.home).map_err(KeeperError::Config)?;
+    let (_, config) = keeper_config(&lookup, &env.home).map_err(KeeperError::Config)?;
+    let bees = bee_configs(&lookup, &env.home)
+        .iter()
+        .map(AppConfig::bot_login)
+        .collect();
     let store = config.key_store().map_err(KeeperError::KeyStore)?;
     let key = read_key(
         store,
@@ -1207,7 +1219,9 @@ pub async fn load_keeper(
         .map_err(KeeperError::Client)?;
     Ok(Keeper {
         tokens: Arc::new(tokens),
+        app_id: config.app_id,
         bot: config.bot_login(),
+        bees,
     })
 }
 
@@ -1540,7 +1554,9 @@ fn start_state_sync(
         let builder = GitHubBuilder::new(
             &setup.api_base,
             keeper.tokens,
+            keeper.app_id,
             keeper.bot,
+            keeper.bees,
             &setup.self_logins,
             queue,
         );

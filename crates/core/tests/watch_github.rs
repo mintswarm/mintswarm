@@ -241,6 +241,20 @@ fn pull_request_closed_gives_merged() {
 }
 
 #[test]
+fn pull_request_edited_gives_base_changed_only_on_a_retarget() {
+    let mut payload = json_of(&fixture("pull_request.closed"));
+    payload["action"] = json!("edited");
+    let plain = run_value("pull_request", &payload);
+    assert_eq!(detail(&plain.event, "base_changed"), None);
+    payload["changes"] = json!({"title": {"from": "An old title"}});
+    let titled = run_value("pull_request", &payload);
+    assert_eq!(detail(&titled.event, "base_changed"), None);
+    payload["changes"] = json!({"base": {"ref": {"from": "release"}, "sha": {"from": "abc"}}});
+    let retargeted = run_value("pull_request", &payload);
+    assert_eq!(detail(&retargeted.event, "base_changed"), Some("true"));
+}
+
+#[test]
 fn issues_labeled_gives_label() {
     let (out, payload) = recorded("issues", "issues.labeled");
     assert_eq!(
