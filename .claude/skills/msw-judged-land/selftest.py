@@ -2934,8 +2934,16 @@ def test_readme_checks():
         check(f"README's {skill} row names {', '.join(names)}", all(f"`{n}`" in row for n in names), row[:200])
 
 
-def render(template: str, **bindings: str) -> subprocess.CompletedProcess:
-    argv = [REAL["MSW_STUB_REAL"], "tool", "template", "render", "--definitions", str(ROOT / ".mintswarm")]
+def definitions(tmp: Path) -> Path:
+    """A definitions directory holding only the check templates, so the render reads nothing else."""
+    root = tmp / "definitions"
+    if not root.exists():
+        shutil.copytree(CHECK_TEMPLATES, root / "pipelines" / "templates" / "checks")
+    return root
+
+
+def render(tmp: Path, template: str, **bindings: str) -> subprocess.CompletedProcess:
+    argv = [REAL["MSW_STUB_REAL"], "tool", "template", "render", "--definitions", str(definitions(tmp))]
     argv += ["--template", f"pipelines/templates/checks/{template}", "--strict"]
     for name, path in bindings.items():
         argv += ["--with", f"{name}={path}"]
@@ -2961,7 +2969,7 @@ def test_check_templates(tmp: Path):
         ("landing-floor-title.md", {"session": progress}, "Landing: assessing"),
         ("landing-title.md", {"session": sample["session"], "landing": sample["landing"]}, None),
     ):  # fmt: skip
-        done = render(template, **bindings)
+        done = render(tmp, template, **bindings)
         text = done.stdout
         ok = done.returncode == 0 and text.strip() != ""
         if template != "review-summary.md":
@@ -2972,7 +2980,7 @@ def test_check_templates(tmp: Path):
         check(f"{template} over {', '.join(Path(p).name for p in bindings.values())} renders {want or shape}",
               ok, f"exit {done.returncode}, {text!r}, {done.stderr.strip()[:300]}")  # fmt: skip
     null = write(tmp, "null.json", {"artefact": "review", "findings": None})
-    done = render("review-title.md", session=sample["session"], review=null)
+    done = render(tmp, "review-title.md", session=sample["session"], review=null)
     check("review-title.md renders no findings for findings: null", done.stdout == "Round 2 of 5: no findings",
           f"{done.stdout!r}, {done.stderr.strip()[:300]}")  # fmt: skip
 
