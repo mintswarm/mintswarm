@@ -4,7 +4,7 @@ State-sync keeps each tracked issue's `msw-state` value in step with what the tr
 
 The code:
 
-- [`crates/core/src/state_sync.rs`](../../crates/core/src/state_sync.rs) and its modules: the rule (`rule.rs`), one evaluation (`evaluate.rs`), the hand-off and the `evaluate` handler (`queue.rs`), the sweep (`sweep.rs`), its checkpoint (`store.rs`) and the blocker notes (`report.rs`).
+- [`crates/core/src/state_sync.rs`](../../crates/core/src/state_sync.rs) and its modules: the rule (`rule.rs`), one evaluation (`evaluate.rs`), the hand-off and the `evaluate` handler (`queue.rs`), the sweep's checkpoint (`store.rs`) and the blocker notes (`report.rs`). The sweep itself is the work-item DAG's, in [`crates/core/src/item_dag/sweep.rs`](../../crates/core/src/item_dag/sweep.rs) ([item-dag.md](item-dag.md#the-sweep)).
 - [`crates/core/src/item_dag/trigger.rs`](../../crates/core/src/item_dag/trigger.rs): the triggers, the delivery reduction shared with the work-item DAG's `reconcile` jobs.
 - [`crates/server/src/state_sync.rs`](../../crates/server/src/state_sync.rs): what `serve` builds each project from, the delivery relay, and the `state-sync` subcommand.
 - [`crates/core/src/watch/ingest.rs`](../../crates/core/src/watch/ingest.rs): the ingest's hand-off hook.
@@ -21,7 +21,7 @@ Approvals and the keeper's evaluations run on the same `evaluate` jobs ([approva
 
 The other `issues` actions the DAG reads (`opened`, `edited`, `labeled`, `unlabeled`, `typed`, `untyped`, `deleted`, `transferred`), and every `sub_issues` and `issue_dependencies` delivery, plan a `reconcile` of every number they name. Only numbers in the project's repository get an `evaluate`.
 
-`serve` builds the hand-off for every project with a tracked GitHub repository. A project whose config has no `tracker.state`, or whose tracker cannot be built, reports its state-sync `off` and gets a reconcile-only hand-off: its deliveries plan `reconcile` jobs only, and it has no evaluator and no sweep.
+`serve` builds the hand-off for every project with a tracked GitHub repository. A project whose config has no `tracker.state` reports its state-sync `off` and gets a reconcile-only hand-off: its deliveries plan `reconcile` jobs only, and it has no evaluator, but it is still swept, its sweep planning `reconcile` and `reconcile_pull` jobs and no `evaluate`. A project whose tracker cannot be built reports `off` too and gets a reconcile-only hand-off, with no sweep.
 
 A triggered evaluation repeats once, a minute later, on the same job, to settle a value that moved under it. The `mintswarm-server state-sync <issue>…` subcommand plans the pair of each issue it names, keyed by the repository the project tracks, at priority 0, its evaluation with the sweep's cause, so with no repeat and no blocker note; it evaluates nothing itself, and a running `serve` that has loaded the project applies it.
 
@@ -45,16 +45,16 @@ A closed issue is done, and the plane leaves it alone outside its own close. Onl
 
 ## Sweep
 
-A sweep reconciles what deliveries missed on open issues and their links: blockers added or removed, reopens, and approvals. It never writes to a closed issue, so a close whose delivery is lost is not written, and the issue keeps its `msw-state` value and status. Each project has one `sweep` job, planned when its state-sync loads, every hour after, and whenever a delivery answered `202` may not have reached the relay:
+The sweep is the work-item DAG's ([item-dag.md](item-dag.md#the-sweep)): one `sweep` job per project, keyed `sweep:<project>`, that plans the `reconcile` and `reconcile_pull` jobs keeping the DAG current and, for a project with `tracker.state`, the evaluations of what deliveries missed on open issues and their links: blockers added or removed, reopens, and approvals. It never writes to a closed issue, so a close whose delivery is lost is not written, and the issue keeps its `msw-state` value and status. Each project with a tracked repository whose tracker can be built has one `sweep` job, a project without `tracker.state` included, planned when it loads, every hour after, and whenever a delivery answered `202` may not have reached the relay:
 
 - a delivery lost before it was stored, whose project is unknown, marks every loaded project;
 - a full relay, or a hand-off that failed, marks the delivery's project.
 
-A mark is cleared once its sweep is planned, and the marks left are tried again every 30 seconds; the mark of a project without an evaluator is cleared with no sweep. Marks and relayed deliveries are held in memory only, so a stop drops them; the next start's sweep covers those on open issues and their links, and a dropped close stays unwritten.
+A mark is cleared once its sweep is planned, and the marks left are tried again every 30 seconds; the mark of a project that is not swept, one whose tracker could not be built, is cleared with no sweep. Marks and relayed deliveries are held in memory only, so a stop drops them; the next start's sweep covers those on open issues and their links, and a dropped close stays unwritten.
 
-The sweep lists the trusted issues. With no checkpoint, the first sweep is a full pass over every trusted issue, open or closed, which writes nothing to a closed issue. With one, it lists the open trusted issues and every trusted issue updated since the checkpoint. It plans an evaluation of each, with the approvals cause beside the sweep's, and an evaluation of each open pull request whose head branch names an issue, with the pull request cause, and once every one of them has finished a `sweep_commit` job stores the new checkpoint in `mintswarm.state_sync_checkpoint`.
+The sweep lists the trusted issues. With no checkpoint, the first sweep is a full pass over every trusted issue, open or closed, which writes nothing to a closed issue. With one, it lists the open trusted issues and every trusted issue updated since the checkpoint. It plans the pair of each, its `reconcile` and an evaluation with the approvals cause beside the sweep's, blocked by it, and an evaluation of each open pull request whose head branch names an issue, with the pull request cause. It also reconciles the DAG's active set and the code repositories' pull requests ([item-dag.md](item-dag.md#the-sweep)). Once every `evaluate`, `reconcile` and `reconcile_pull` job it planned has finished, a `sweep_commit` job stores the new checkpoint in `mintswarm.state_sync_checkpoint`.
 
-Sweep evaluations run at priority -1, below every other plane job, so the plane's other work takes each freed executor slot ahead of a sweep's backlog. A triggered hand-off that merges into a sweep-planned evaluation, or a sweep-planned `reconcile`, raises it to priority 0 in the same transaction.
+Every job a sweep plans runs at priority -1, below every other plane job, so the plane's other work takes each freed executor slot ahead of a sweep's backlog. A triggered hand-off that merges into a sweep-planned evaluation, `reconcile` or `reconcile_pull` raises it to priority 0 in the same transaction.
 
 ## Write path
 
@@ -67,7 +67,7 @@ Every write goes as the keeper App, through a tracker client built per project o
 
 ## Planned
 
-- The DAG's own sweep replaces this one ([#858](https://github.com/mintswarm/mintswarm/issues/858)), and the value is derived from the work item's jobs instead of the rule ([#815](https://github.com/mintswarm/mintswarm/issues/815)).
+- The value is derived from the work item's jobs instead of the rule ([#815](https://github.com/mintswarm/mintswarm/issues/815)).
 
 ## Decisions
 
