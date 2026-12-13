@@ -445,12 +445,13 @@ terms:
   - term: "sweep"
     aliases: ["reconcile sweep"]
     definition: >-
-      A reconciliation pass that re-reads the tracker's trusted issues updated since a stored
-      checkpoint, the open factory pull requests, and the issues the work-item DAG holds as
-      active, so that changes whose deliveries were missed still apply.
+      A project's periodic reconciliation pass, the work-item DAG's first fill and its backstop
+      for missed deliveries: it lists the tracker's trusted issues, the DAG's active set and the
+      code repositories' open and recently closed pull requests, plans their reconcile jobs and
+      evaluations, and stores its checkpoint once every one of them has finished.
     kind: "project"
-    see: ["work-item DAG"]
-    refs: ["crates/core/src/state_sync/sweep.rs"]
+    see: ["work-item DAG", "active set"]
+    refs: ["docs/architecture/item-dag.md", "docs/architecture/state-sync.md"]
 
   - term: "blocker"
     aliases: ["blocked-by edge"]
@@ -1664,3 +1665,11 @@ terms:
     see: ["work-item DAG", "pull request phase"]
     refs: ["docs/architecture/item-dag.md#pull-request-reconciliation"]
     symbols: ["PullRow"]
+
+  - term: "active set"
+    definition: >-
+      The work-item DAG rows a sweep reconciles whatever the tracker's listings give: every row
+      that is admitted or admissible, and every stub that blocks an admitted open row.
+    kind: "project"
+    see: ["sweep", "work-item DAG", "admission"]
+    refs: ["docs/architecture/item-dag.md"]
