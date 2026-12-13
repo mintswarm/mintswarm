@@ -26,13 +26,14 @@ use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::{
     Done, ExecutorReport, HandlerFuture, Handlers, PlaneExecutor, PlaneJobHandler, Timings,
 };
+use mintswarm_core::item_dag::PgItemDag;
 use mintswarm_core::migrations;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::store::MemoryCheckpoints;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
-use mintswarm_core::testing::tracker::{FakeTracker, FakeWrite};
+use mintswarm_core::testing::tracker::{FakePulls, FakeTracker, FakeWrite};
 use mintswarm_core::watch::{
     AdmissionSettings, MemoryWatchLog, ProjectAdmission, ProjectSenders, Retention, Senders,
 };
@@ -363,6 +364,7 @@ struct World {
     fake: Arc<FakeTracker>,
     tables: FakeTables,
     relay: DeliveryRelay,
+    pulls: Arc<FakePulls>,
     admission: ProjectAdmission,
     reports: Reports,
     // Held for the world's life: dropping them stops the tasks.
@@ -418,7 +420,7 @@ async fn world() -> World {
     let fake = FakeTracker::new(login(KEEPER)).with_own_logins(vec![login(KEEPER), login(BEE)]);
     fake.set_now("2026-12-12T10:00:00Z");
     let tables = FakeTables::default();
-    let (relay, drain) = DeliveryRelay::new(tables.hand_offs.clone(), 64);
+    let (relay, drain) = DeliveryRelay::new(tables.hand_offs.clone(), tables.swept.clone(), 64);
     let reports = Reports::default();
     let drained = tokio::spawn(drain.run(queue.clone(), collect(&reports)));
     World {
@@ -428,6 +430,7 @@ async fn world() -> World {
         fake: Arc::new(fake),
         tables,
         relay,
+        pulls: Arc::new(FakePulls::new()),
         admission: ProjectAdmission::default(),
         reports,
         tasks: vec![drained],
@@ -476,7 +479,13 @@ impl World {
     /// left on the queue.
     async fn executor(&self, sweep: bool) -> PlaneExecutor {
         let mut all = Handlers::new();
-        self.tables.register(&mut all, &self.queue);
+        self.tables.register(
+            &mut all,
+            &self.queue,
+            PgItemDag::new(self.queue.pool().clone()),
+            Arc::clone(&self.pulls),
+            self.admission.clone(),
+        );
         let mut handlers = Handlers::new();
         let mut kinds = vec![JobKind::Evaluate];
         if sweep {

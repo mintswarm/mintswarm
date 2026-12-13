@@ -226,6 +226,16 @@ async fn a_second_writer_waits_for_the_first() {
 }
 
 #[tokio::test]
+async fn active_set_holds_admitted_admissible_and_blocking_stubs() {
+    spec::active_set_holds_admitted_admissible_and_blocking_stubs(memory).await;
+}
+
+#[tokio::test]
+async fn pull_stamps_give_each_pull_row_with_its_times_and_link() {
+    spec::pull_stamps_give_each_pull_row_with_its_times_and_link(memory).await;
+}
+
+#[tokio::test]
 async fn with_project_folds_sorts_and_dedupes_repositories() {
     use mintswarm_core::item_dag::{ProjectQuery, ProjectView};
     use mintswarm_domain::hosting::Host;

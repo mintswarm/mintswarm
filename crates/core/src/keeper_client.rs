@@ -58,7 +58,7 @@ use mintswarm_github::{
 };
 
 use crate::mint::{MintError, MintSource, keeper_token_client};
-use crate::state_sync::sweep::Listing;
+use crate::tracker::Listing;
 use crate::tracker::github::{
     GitHubTrackerError, assign_missing, comment_key, issue_type_name, release_own, write_issue_type,
 };

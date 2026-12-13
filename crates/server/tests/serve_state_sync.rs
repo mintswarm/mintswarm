@@ -2,7 +2,8 @@
 //! ingests reaches the project's hand-off and its evaluation, a project is swept once its trust
 //! loads and again after a lost delivery, a held evaluation holds back no delivery, a pull
 //! request delivery in a code repository plans its `reconcile_pull`, a project without
-//! `tracker.state` gets `reconcile` and `reconcile_pull` jobs only and no sweep, and the built
+//! `tracker.state` is swept and gets `reconcile` and `reconcile_pull` jobs and no `evaluate`, a
+//! project whose builder fails is not swept and its mark clears with no sweep, and the built
 //! binary's
 //! `state-sync` subcommand plans the pairs a running plane applies.
 //!
@@ -29,6 +30,8 @@ use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::{
     Done, ExecutorReport, HandlerFuture, Handlers, PlaneExecutor, PlaneJobHandler, Timings,
 };
+use mintswarm_core::item_dag::PgItemDag;
+use mintswarm_core::item_dag::sweep::sweep_key;
 use mintswarm_core::migrations;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::queue::PgJobQueue;
@@ -36,7 +39,7 @@ use mintswarm_core::state_sync::EvaluateHandler;
 use mintswarm_core::state_sync::store::MemoryCheckpoints;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
-use mintswarm_core::testing::tracker::{FakeTracker, FakeWrite};
+use mintswarm_core::testing::tracker::{FakePulls, FakeTracker, FakeWrite};
 use mintswarm_core::watch::{
     AdmissionSettings, AppendOutcome, Cursor, Filter, MemoryWatchLog, Page, ProjectAdmission,
     ProjectSenders, Pruned, Retention, Senders, StoreFailure, TrustError, TrustSource,
@@ -159,6 +162,8 @@ fn seed(fake: &FakeTracker, number: u64, open: bool, value: &str, blockers: &[(u
 /// Builds every project over the one fake tracker.
 struct FakeBuilder {
     fake: Arc<FakeTracker>,
+    /// Whether every build fails, as a tracker that cannot be built does.
+    fail: bool,
 }
 
 impl ProjectBuilder for FakeBuilder {
@@ -171,6 +176,9 @@ impl ProjectBuilder for FakeBuilder {
         _: &str,
         _: &AdmissionSettings,
     ) -> Result<Built<FakeTracker, MemoryBlobs, MemoryCheckpoints>, String> {
+        if self.fail {
+            return Err("the tracker cannot be built".to_owned());
+        }
         Ok(Built {
             tracker: Arc::clone(&self.fake),
             blobs: Arc::new(MemoryBlobs::new()),
@@ -197,7 +205,10 @@ struct World {
     fake: Arc<FakeTracker>,
     tables: FakeTables,
     relay: DeliveryRelay,
+    pulls: Arc<FakePulls>,
     admission: ProjectAdmission,
+    /// Whether the loader's builder fails.
+    fail_build: bool,
     lines: Lines,
     reports: Reports,
     // Held for the world's life: dropping them stops the tasks.
@@ -253,7 +264,7 @@ async fn world() -> World {
     let fake = FakeTracker::new(Login(KEEPER.to_owned()));
     fake.set_now("2026-12-12T10:00:00Z");
     let tables = FakeTables::default();
-    let (relay, drain) = DeliveryRelay::new(tables.hand_offs.clone(), 64);
+    let (relay, drain) = DeliveryRelay::new(tables.hand_offs.clone(), tables.swept.clone(), 64);
     let reports = Reports::default();
     let drained = tokio::spawn(drain.run(queue.clone(), collect(&reports)));
     World {
@@ -263,7 +274,9 @@ async fn world() -> World {
         fake: Arc::new(fake),
         tables,
         relay,
+        pulls: Arc::new(FakePulls::new()),
         admission: ProjectAdmission::default(),
+        fail_build: false,
         lines: Lines::default(),
         reports,
         tasks: vec![drained],
@@ -277,6 +290,7 @@ impl World {
         let setup = LoadSetup {
             builder: FakeBuilder {
                 fake: Arc::clone(&self.fake),
+                fail: self.fail_build,
             },
             queue: self.queue.clone(),
             admission: self.admission.clone(),
@@ -331,7 +345,13 @@ impl World {
         wrap: impl FnOnce(Arc<dyn PlaneJobHandler>) -> Arc<dyn PlaneJobHandler>,
     ) -> PlaneExecutor {
         let mut all = Handlers::new();
-        self.tables.register(&mut all, &self.queue);
+        self.tables.register(
+            &mut all,
+            &self.queue,
+            PgItemDag::new(self.queue.pool().clone()),
+            Arc::clone(&self.pulls),
+            self.admission.clone(),
+        );
         let mut handlers = Handlers::new();
         for kind in kinds {
             handlers.insert(Kind::Job(*kind), Arc::clone(&all[&Kind::Job(*kind)]));
@@ -1061,12 +1081,13 @@ async fn a_project_without_tracker_state_gets_reconcile_jobs_only() {
         );
     }
     assert_eq!(world.jobs("JOB_KIND_EVALUATE").await, 0);
-    assert_eq!(world.jobs("JOB_KIND_SWEEP").await, 0);
+    assert_eq!(world.jobs("JOB_KIND_SWEEP").await, 1);
+    assert_eq!(world.jobs_keyed(&sweep_key(&project())).await, 1);
     assert_eq!(world.state_sync_reports(), [(PROJECT.to_owned(), "off")]);
 }
 
 #[tokio::test]
-async fn a_mark_on_a_reconcile_only_project_plans_no_sweep() {
+async fn a_mark_on_a_reconcile_only_project_plans_its_sweep() {
     let mut world = world().await;
     world
         .load_with(AdmissionSettings {
@@ -1077,13 +1098,41 @@ async fn a_mark_on_a_reconcile_only_project_plans_no_sweep() {
     let hand_off = world.tables.hand_offs.get(&project());
     assert!(
         hand_off.is_some_and(|hand_off| !hand_off.evaluates()),
-        "a reconcile-only hand-off is loaded, so a lost delivery marks it"
+        "a reconcile-only hand-off is loaded"
     );
-    world.relay.mark_loaded();
-    until("the lost delivery's mark to clear", async || {
-        world.relay.marked().is_empty()
+    let _executor = world
+        .executor(&[JobKind::Sweep, JobKind::SweepCommit], |handler| handler)
+        .await;
+    until("the start sweep", async || {
+        !world.fake.listings().is_empty()
     })
     .await;
+    let started = world.fake.listings().len();
+    world.relay.mark(&project());
+    until("a second sweep", async || {
+        world.fake.listings().len() > started
+    })
+    .await;
+    assert!(world.relay.marked().is_empty(), "the mark is cleared");
+    assert_eq!(world.jobs("JOB_KIND_EVALUATE").await, 0);
+    assert_eq!(world.state_sync_reports(), [(PROJECT.to_owned(), "off")]);
+}
+
+#[tokio::test]
+async fn a_project_whose_builder_fails_is_not_swept_and_its_mark_clears() {
+    let mut world = world().await;
+    world.fail_build = true;
+    world.load().await;
+    assert_eq!(world.state_sync_reports(), [(PROJECT.to_owned(), "off")]);
+    let hand_off = world.tables.hand_offs.get(&project());
+    assert!(
+        hand_off.is_some_and(|hand_off| !hand_off.evaluates()),
+        "a reconcile-only hand-off is loaded"
+    );
+    assert!(world.tables.sweeps.get(&project()).is_none());
+    assert!(world.tables.commits.get(&project()).is_none());
+    assert!(world.tables.swept.get(&project()).is_none());
+    assert_eq!(world.jobs("JOB_KIND_SWEEP").await, 0);
     world.relay.mark(&project());
     until("the project's mark to clear", async || {
         world.relay.marked().is_empty()

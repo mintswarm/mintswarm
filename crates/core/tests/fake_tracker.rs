@@ -3,8 +3,8 @@
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
-use mintswarm_core::state_sync::sweep::Listing;
 use mintswarm_core::testing::tracker::{FakeMerge, FakeTracker, FakeTrackerError, FakeWrite};
+use mintswarm_core::tracker::Listing;
 use mintswarm_domain::field::{
     FieldChange, FieldChangeKind, FieldError, FieldFinding, FieldRead, FieldRef, FieldSource,
     FieldValue,

@@ -11,11 +11,10 @@ use std::time::Duration;
 
 use mintswarm_core::keeper::land::{MergeTokens, TrackerToken};
 use mintswarm_core::keeper_client::KeeperClient;
-use mintswarm_core::state_sync::sweep::Listing;
 use mintswarm_core::tracker::github::{
     GitHubClients, GitHubTracker, GitHubTrackerError, InstallationTokens,
 };
-use mintswarm_core::tracker::{ReadFailure, ReadFailureKind};
+use mintswarm_core::tracker::{Listing, ReadFailure, ReadFailureKind};
 use mintswarm_domain::field::{
     FieldError, FieldFinding, FieldRead, FieldRef, FieldSource, FieldValue,
 };
