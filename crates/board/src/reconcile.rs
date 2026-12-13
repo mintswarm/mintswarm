@@ -454,22 +454,6 @@ pub fn closed_within(closed_at: Option<&str>, now: u64) -> bool {
         .is_some_and(|closed| now.saturating_sub(closed) <= CLOSED_WINDOW_SECS)
 }
 
-/// The item a head branch names: `n` for `mintswarm/<n>-…` and `<type>/<n>-…`, where `<type>`
-/// is lower-case ASCII letters.
-pub fn item_of_branch(branch: &str) -> Option<u64> {
-    let (prefix, rest) = branch.split_once('/')?;
-    if prefix != "mintswarm"
-        && (prefix.is_empty() || !prefix.bytes().all(|c| c.is_ascii_lowercase()))
-    {
-        return None;
-    }
-    let (number, _) = rest.split_once('-')?;
-    if number.is_empty() || !number.bytes().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    number.parse().ok().filter(|n| *n > 0)
-}
-
 /// `YYYY-MM-DDTHH:MM:SSZ` as seconds after the epoch.
 pub fn parse_utc(text: &str) -> Option<u64> {
     let b = text.as_bytes();
@@ -513,27 +497,6 @@ pub fn parse_utc(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn branches_name_their_items() {
-        assert_eq!(item_of_branch("mintswarm/924-board"), Some(924));
-        assert_eq!(item_of_branch("feat/12-runner-stream-client"), Some(12));
-        assert_eq!(item_of_branch("fix/3-"), Some(3));
-        for branch in [
-            "master",
-            "feat/x-12",
-            "feat/12",
-            "Feat/12-x",
-            "feat1/12-x",
-            "/12-x",
-            "feat/-x",
-            "feat/0-x",
-            "feat/12a-x",
-            "mintswarm-glossary/12-x",
-        ] {
-            assert_eq!(item_of_branch(branch), None, "{branch}");
-        }
-    }
 
     #[test]
     fn times_round_trip() {

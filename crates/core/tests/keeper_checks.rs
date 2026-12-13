@@ -163,6 +163,8 @@ fn passing() -> World {
             created_at: "2026-01-01T00:00:00Z".to_owned(),
             merged_at: None,
             merged_by: None,
+            updated_at: None,
+            closed_at: None,
         },
         issue: Some(Issue {
             number: IssueNumber(568),

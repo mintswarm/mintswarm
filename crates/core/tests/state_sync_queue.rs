@@ -1750,6 +1750,8 @@ fn seed_ready_pull(fake: &FakeTracker, pr: u64, issue: u64) -> RevId {
         created_at: "2026-11-24T09:00:00Z".to_owned(),
         merged_at: None,
         merged_by: None,
+        updated_at: None,
+        closed_at: None,
     });
     fake.set_role(Login(MAINTAINER.to_owned()), RepoRole::Write);
     fake.put_file(&base, ".github/CODEOWNERS", &format!("* @{MAINTAINER}\n"));

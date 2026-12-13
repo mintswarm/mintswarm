@@ -1,4 +1,5 @@
-//! [`GitHubReconcileReads`], the `reconcile` handler's tracker reads on GitHub.
+//! [`GitHubReconcileReads`], the `reconcile` and `reconcile_pull` handlers' tracker reads on
+//! GitHub.
 //!
 //! It keeps one [`GitHubReads`] per repository, built from the project's loaded settings: issue
 //! types resolve through their [`Kinds`](mintswarm_github::Kinds), and their trusted authors are
@@ -6,17 +7,20 @@
 //! fields, whose ETag cache revalidates each read with `If-None-Match`. Both are kept until the
 //! settings' commit changes, so the rate-limit pause and the cache hold across runs. Each read
 //! asks the App for a read-only installation token for the repository, and the issue is read
-//! without its comments.
+//! without its comments. The pull reads use the same clients, one per code repository.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use mintswarm_domain::field::FieldError;
-use mintswarm_domain::ids::{IssueNumber, RevId};
-use mintswarm_domain::tracker::{Dependency, Direction, Issue, Login, ParentIssue};
+use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
+use mintswarm_domain::tracker::{
+    Dependency, Direction, Issue, Login, ParentIssue, PullDetail, RequestedReviewers, Review,
+};
 use mintswarm_github::{FieldClient, GitHubReads, ReadError, Token, TokenError};
 
 use super::ReconcileReads;
+use super::pull::PullReads;
 use crate::tracker::github::{GitHubTrackerError, InstallationTokens};
 use crate::watch::AdmissionSettings;
 
@@ -179,5 +183,39 @@ impl<T: InstallationTokens> ReconcileReads for GitHubReconcileReads<T> {
             values.push(pass.read_named(issue.clone(), name).await?);
         }
         Ok(values)
+    }
+}
+
+impl<T: InstallationTokens> PullReads for GitHubReconcileReads<T> {
+    type Error = GitHubTrackerError;
+
+    async fn read_pull(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        pr: PrNumber,
+    ) -> Result<PullDetail, GitHubTrackerError> {
+        let (client, token) = self.client(repository, settings).await?;
+        Ok(client.read_pull(&token, pr).await?)
+    }
+
+    async fn read_reviews(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        pr: PrNumber,
+    ) -> Result<Vec<Review>, GitHubTrackerError> {
+        let (client, token) = self.client(repository, settings).await?;
+        Ok(client.read_reviews(&token, pr).await?)
+    }
+
+    async fn read_requested_reviewers(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        pr: PrNumber,
+    ) -> Result<RequestedReviewers, GitHubTrackerError> {
+        let (client, token) = self.client(repository, settings).await?;
+        Ok(client.read_requested_reviewers(&token, pr).await?)
     }
 }

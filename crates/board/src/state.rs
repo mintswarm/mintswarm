@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mintswarm_domain::ids::IssueNumber;
+use mintswarm_domain::item_dag::pull::item_of_branch;
 use mintswarm_domain::item_graph::{ItemGraph, ItemRef, ItemState};
 use mintswarm_domain::projection::{
     AWAITING_APPROVAL, AWAITING_MERGE, BLOCKED, ESCALATED, NONE, QUEUED,
@@ -17,7 +18,7 @@ use mintswarm_domain::time::format_utc_seconds;
 use mintswarm_github::{PullState, PullSummary};
 
 use crate::events::{Ids, Ring, derive};
-use crate::reconcile::{Listings, ReadPlan, Scope, Snapshot, item_of_branch};
+use crate::reconcile::{Listings, ReadPlan, Scope, Snapshot};
 use crate::view::{
     BoardView, Checks, Children, ItemView, PrView, VERSION, component_names, pr_state, short_title,
 };

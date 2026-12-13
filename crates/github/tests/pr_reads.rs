@@ -109,6 +109,8 @@ async fn the_pull_carries_its_own_fields() {
     assert_eq!(pull.body, "Closes #180.");
     assert_eq!(pull.created_at, "2026-11-24T08:00:00Z");
     assert_eq!(pull.merged_at, None);
+    assert_eq!(pull.updated_at.as_deref(), Some("2026-11-25T09:30:00Z"));
+    assert_eq!(pull.closed_at, None);
     assert_eq!(pull.merged_by, None);
     let requests = responder.requests();
     assert_eq!(paths(&requests), [PULL_PATH]);
@@ -242,12 +244,38 @@ async fn requested_reviewers_are_users_and_teams() {
         RequestedReviewers {
             users: vec![Login("maintainer".into())],
             teams: vec!["reviewers".into()],
+            bots: Vec::new(),
         }
     );
     assert_eq!(
         paths(&responder.requests()),
         [format!("{PULL_PATH}/requested_reviewers")]
     );
+}
+
+#[tokio::test]
+async fn requested_bots_are_told_by_their_type() {
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        serde_json::json!({
+            "users": [
+                {"login": "maintainer", "id": 1, "type": "User"},
+                {"login": "helper", "id": 2, "type": "Bot"},
+            ],
+            "teams": [],
+        })
+        .to_string(),
+    );
+    let requested = client(&responder)
+        .read_requested_reviewers(&token(), PR)
+        .await
+        .unwrap();
+    assert_eq!(
+        requested.users,
+        vec![Login("maintainer".into()), Login("helper".into())]
+    );
+    assert_eq!(requested.bots, vec![Login("helper".into())]);
 }
 
 #[tokio::test]
@@ -366,6 +394,7 @@ async fn a_merged_pull_carries_when_and_by_whom() {
     let mut pull: Value = serde_json::from_str(&recorded("pull")).unwrap();
     pull["merged"] = Value::Bool(true);
     pull["merged_at"] = "2026-11-26T09:00:00Z".into();
+    pull["closed_at"] = "2026-11-26T09:00:00Z".into();
     pull["merged_by"] = serde_json::json!({ "login": "mintswarm-dev-keeper[bot]", "type": "Bot" });
     pull["user"] = Value::Null;
     pull["body"] = Value::Null;
@@ -373,6 +402,7 @@ async fn a_merged_pull_carries_when_and_by_whom() {
     let pull = client(&responder).read_pull(&token(), PR).await.unwrap();
     assert!(pull.merged);
     assert_eq!(pull.merged_at.as_deref(), Some("2026-11-26T09:00:00Z"));
+    assert_eq!(pull.closed_at.as_deref(), Some("2026-11-26T09:00:00Z"));
     assert_eq!(
         pull.merged_by,
         Some(Login("mintswarm-dev-keeper[bot]".into()))

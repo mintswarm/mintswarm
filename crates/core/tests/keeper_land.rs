@@ -254,6 +254,8 @@ fn passing() -> Spec {
             created_at: OPENED.to_owned(),
             merged_at: None,
             merged_by: None,
+            updated_at: None,
+            closed_at: None,
         },
         mode: SpecMode::Issue {
             issue: PR,

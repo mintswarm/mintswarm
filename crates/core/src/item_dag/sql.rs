@@ -2,12 +2,14 @@
 //! locked transaction's control (`BEGIN`, the lock, the clock reading, `NOTIFY`, `COMMIT` and
 //! `ROLLBACK`) is the job queue's, in `crate::queue`.
 //!
-//! - A write stamps `reconciled_at`, and `inadmissible_since`, `msw_state_since` and
-//!   `waiting_since` when told to, with the clock the locked transaction kept, read back as `clock!()`, never with a bound time. Outside a locked
-//!   transaction the setting is unset or empty, so a write statement sent there fails.
+//! - A write stamps `reconciled_at`, and `inadmissible_since`, `msw_state_since`,
+//!   `waiting_since`, a pull row's `phase_since` and its `ready_at` when told to, with the clock
+//!   the locked transaction kept, read back as `clock!()`, never with a bound time. Outside a
+//!   locked transaction the setting is unset or empty, so a write statement sent there fails.
 //! - The lock-free reads run in one [`SNAPSHOT_BEGIN`] transaction, which [`ROLLBACK`] ends,
 //!   and stamp nothing.
-//! - A key is `$1` the project, `$2` the repository and `$3` the issue number.
+//! - A key is `$1` the project, `$2` the repository and `$3` the issue number, or the pull
+//!   request number for a pull row.
 //!
 //! Every statement names its tables in full, since pool connections do not set `search_path`.
 
@@ -218,6 +220,100 @@ pub(super) const DELETE_ORPHANS: &str = "DELETE FROM mintswarm.item_dag_nodes n 
      AND e.dst_issue = n.issue) \
      RETURNING n.repository, n.issue";
 
+/// The condition selecting one pull row by key: `$1` the project, `$2` the repository and `$3`
+/// the number.
+macro_rules! pull_key {
+    () => {
+        "project_id = $1 AND repository = $2 AND number = $3"
+    };
+}
+
+/// The pull row of a key: its facts from `title` to `closed_at` (`requested_reviewers` as JSON
+/// text), `head_item`, the link, and the plane's `phase`, `phase_since`, `ready_at`,
+/// `reconciled_at` and `row_version`.
+pub(super) const PULL_ROW: &str = concat!(
+    "SELECT title, head_branch, head_sha, state, draft, requested_reviewers::text, \
+     requested_teams, approved_by, changes_requested_by, created_at, updated_at, merged_at, \
+     closed_at, head_item, item_repository, item_issue, phase, phase_since, ready_at, \
+     reconciled_at, row_version FROM mintswarm.item_dag_pulls WHERE ",
+    pull_key!()
+);
+
+/// Inserts a pull row at version 1, unless the key is taken: `$4`–`$19` the columns from `title`
+/// to `item_issue` (`$9`, `requested_reviewers`, as JSON text), `$20` the phase and `$21` the
+/// `ready_at` mark; `phase_since` is the kept clock. Gives the version, or no row when the key
+/// is taken.
+pub(super) const INSERT_PULL: &str = concat!(
+    "INSERT INTO mintswarm.item_dag_pulls (project_id, repository, number, title, head_branch, \
+     head_sha, state, draft, requested_reviewers, requested_teams, approved_by, \
+     changes_requested_by, created_at, updated_at, merged_at, closed_at, head_item, \
+     item_repository, item_issue, phase, phase_since, ready_at, reconciled_at, row_version) \
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb, $10, $11, $12, $13, $14, $15, \
+     $16, $17, $18, $19, $20, ",
+    clock!(),
+    ", ",
+    mark_insert!("$21"),
+    ", ",
+    clock!(),
+    ", 1) ON CONFLICT DO NOTHING RETURNING row_version"
+);
+
+/// Replaces a pull row at version `$23` and raises its version: `$4`–`$20` the parameters of
+/// [`INSERT_PULL`], `$21` the `phase_since` mark and `$22` the `ready_at` mark. Gives the new
+/// version, or no row when the row is not at `$23`.
+pub(super) const UPDATE_PULL: &str = concat!(
+    "UPDATE mintswarm.item_dag_pulls SET title = $4, head_branch = $5, head_sha = $6, \
+     state = $7, draft = $8, requested_reviewers = $9::text::jsonb, requested_teams = $10, \
+     approved_by = $11, changes_requested_by = $12, created_at = $13, updated_at = $14, \
+     merged_at = $15, closed_at = $16, head_item = $17, item_repository = $18, \
+     item_issue = $19, phase = $20, ",
+    mark_update!("phase_since", "$21"),
+    ", ",
+    mark_update!("ready_at", "$22"),
+    ", reconciled_at = ",
+    clock!(),
+    ", row_version = row_version + 1 WHERE ",
+    pull_key!(),
+    " AND row_version = $23 RETURNING row_version"
+);
+
+/// Stamps a pull row at version `$4`, keeping its version, for a write that changes nothing.
+/// Gives the version, or no row when the row is not at `$4`.
+pub(super) const STAMP_PULL: &str = concat!(
+    "UPDATE mintswarm.item_dag_pulls SET reconciled_at = ",
+    clock!(),
+    " WHERE ",
+    pull_key!(),
+    " AND row_version = $4 RETURNING row_version"
+);
+
+/// Deletes a pull row; gives its number, or no row when the key has none.
+pub(super) const DELETE_PULL: &str = concat!(
+    "DELETE FROM mintswarm.item_dag_pulls WHERE ",
+    pull_key!(),
+    " RETURNING number"
+);
+
+/// Links the pull rows of project `$1` whose `head_item` is issue `$3` and that are linked to
+/// nothing to the node row of `$2` and `$3`, raising their versions and stamping them.
+pub(super) const LINK_PULLS: &str = concat!(
+    "UPDATE mintswarm.item_dag_pulls SET item_repository = $2, item_issue = $3, \
+     reconciled_at = ",
+    clock!(),
+    ", row_version = row_version + 1 \
+     WHERE project_id = $1 AND head_item = $3 AND item_issue IS NULL"
+);
+
+/// Clears the links of the pull rows linked to the node row of a key, raising their versions
+/// and stamping them.
+pub(super) const UNLINK_PULLS: &str = concat!(
+    "UPDATE mintswarm.item_dag_pulls SET item_repository = NULL, item_issue = NULL, \
+     reconciled_at = ",
+    clock!(),
+    ", row_version = row_version + 1 \
+     WHERE project_id = $1 AND item_repository = $2 AND item_issue = $3"
+);
+
 /// Every SQL text above, for the checks below.
 #[cfg(test)]
 const ALL: &[&str] = &[
@@ -238,14 +334,36 @@ const ALL: &[&str] = &[
     DEMOTE,
     DELETE_ROW,
     DELETE_ORPHANS,
+    PULL_ROW,
+    INSERT_PULL,
+    UPDATE_PULL,
+    STAMP_PULL,
+    DELETE_PULL,
+    LINK_PULLS,
+    UNLINK_PULLS,
 ];
 
 #[cfg(test)]
 mod tests {
-    use super::{ALL, BUMP, DEMOTE, INSERT_ROW, INSERT_STUB, STAMP, UPDATE_ROW};
+    use super::{
+        ALL, BUMP, DEMOTE, INSERT_PULL, INSERT_ROW, INSERT_STUB, LINK_PULLS, STAMP, STAMP_PULL,
+        UNLINK_PULLS, UPDATE_PULL, UPDATE_ROW,
+    };
 
     /// The statements that stamp a row.
-    const STAMPING: &[&str] = &[INSERT_ROW, UPDATE_ROW, BUMP, STAMP, INSERT_STUB, DEMOTE];
+    const STAMPING: &[&str] = &[
+        INSERT_ROW,
+        UPDATE_ROW,
+        BUMP,
+        STAMP,
+        INSERT_STUB,
+        DEMOTE,
+        INSERT_PULL,
+        UPDATE_PULL,
+        STAMP_PULL,
+        LINK_PULLS,
+        UNLINK_PULLS,
+    ];
 
     #[test]
     fn every_stamp_is_the_kept_clock() {
@@ -268,7 +386,7 @@ mod tests {
     #[test]
     fn every_statement_names_its_tables_in_full() {
         for text in ALL {
-            for table in ["item_dag_nodes", "item_dag_edges"] {
+            for table in ["item_dag_nodes", "item_dag_edges", "item_dag_pulls"] {
                 for (at, _) in text.match_indices(table) {
                     assert!(
                         text[..at].ends_with("mintswarm."),

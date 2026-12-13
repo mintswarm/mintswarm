@@ -133,6 +133,41 @@ async fn malformed_writes_are_invalid() {
 }
 
 #[tokio::test]
+async fn pull_rows_read_back_and_write_by_version() {
+    spec::pull_rows_read_back_and_write_by_version(memory).await;
+}
+
+#[tokio::test]
+async fn pull_marks_stamp_and_keep() {
+    spec::pull_marks_stamp_and_keep(memory).await;
+}
+
+#[tokio::test]
+async fn a_full_row_insert_links_pulls_naming_it() {
+    spec::a_full_row_insert_links_pulls_naming_it(memory).await;
+}
+
+#[tokio::test]
+async fn a_stub_promoted_to_full_links_pulls_naming_it() {
+    spec::a_stub_promoted_to_full_links_pulls_naming_it(memory).await;
+}
+
+#[tokio::test]
+async fn a_demotion_to_a_stub_clears_pull_links() {
+    spec::a_demotion_to_a_stub_clears_pull_links(memory).await;
+}
+
+#[tokio::test]
+async fn a_demotion_that_deletes_the_row_clears_pull_links() {
+    spec::a_demotion_that_deletes_the_row_clears_pull_links(memory).await;
+}
+
+#[tokio::test]
+async fn a_link_to_no_full_row_is_invalid_and_delete_pull_reports_the_row() {
+    spec::a_link_to_no_full_row_is_invalid_and_delete_pull_reports_the_row(memory).await;
+}
+
+#[tokio::test]
 async fn a_second_writer_waits_for_the_first() {
     let dag = MemoryItemDag::new();
     let first = dag.begin().await.unwrap();

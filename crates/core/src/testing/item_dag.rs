@@ -29,12 +29,26 @@
 //! - [`conflict_leaves_the_transaction_usable`]
 //! - [`dropped_transaction_leaves_nothing`]
 //! - [`malformed_writes_are_invalid`]
+//!
+//! The pull row cases read through a locked transaction, and write every full row in the
+//! project's tracker repository, as only that repository holds full rows:
+//!
+//! - [`pull_rows_read_back_and_write_by_version`]
+//! - [`pull_marks_stamp_and_keep`]
+//! - [`a_full_row_insert_links_pulls_naming_it`]
+//! - [`a_stub_promoted_to_full_links_pulls_naming_it`]
+//! - [`a_demotion_to_a_stub_clears_pull_links`]
+//! - [`a_demotion_that_deletes_the_row_clears_pull_links`]
+//! - [`a_link_to_no_full_row_is_invalid_and_delete_pull_reports_the_row`]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::time::{Duration, SystemTime};
 
-use mintswarm_domain::ids::{IssueNumber, ProjectId};
+use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId};
+use mintswarm_domain::item_dag::pull::{
+    PullFacts, PullKey, PullRow, PullRowWrite, PullState, RequestedReviewer,
+};
 use mintswarm_domain::item_dag::{
     Blocker, Depth, Edge, EdgeKind, ItemKey, ItemProvenance, ItemRow, ItemState, NodeKind,
     RowWrite, Surface, TrackerFields,
@@ -42,8 +56,8 @@ use mintswarm_domain::item_dag::{
 use mintswarm_domain::tracker::{Assignee, Login};
 
 use crate::item_dag::{
-    Bookkeeping, ItemDag, ItemWrite, LockedItems, Mark, StoredItem, TrackedItems,
-    TrackedItemsError, Written,
+    Bookkeeping, ItemDag, ItemWrite, LockedItems, Mark, PullWrite, StoredItem, StoredPull,
+    TrackedItems, TrackedItemsError, Written,
 };
 use crate::store::RowVersion;
 
@@ -1244,4 +1258,453 @@ where
         stored(&dag, &key(2)).await.item.row,
         stub(key(2), ItemState::Unknown)
     );
+}
+
+/// The key of pull request `number` in the project's repository.
+fn pull_key(number: u64) -> PullKey {
+    PullKey::new(ProjectId(PROJECT.to_owned()), REPO, PrNumber(number))
+}
+
+/// The facts of an open, ready pull request on `branch`, with a requested bot, a team, an
+/// approval and times in whole seconds, as a `timestamptz` keeps them.
+fn pull_facts(branch: &str) -> PullFacts {
+    let at = |seconds| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
+    PullFacts {
+        title: "A pull".to_owned(),
+        head_branch: branch.to_owned(),
+        head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+        state: PullState::Open,
+        draft: false,
+        requested_reviewers: vec![RequestedReviewer {
+            login: Login("bee[bot]".to_owned()),
+            bot: true,
+        }],
+        requested_teams: vec!["core".to_owned()],
+        approved_by: vec![Login("alice".to_owned())],
+        changes_requested_by: vec![Login("bob".to_owned())],
+        created_at: at(1_800_000_000),
+        updated_at: at(1_800_000_600),
+        merged_at: None,
+        closed_at: None,
+    }
+}
+
+/// The row of pull request `number` on `branch`, linked to `item`.
+fn pull_row(number: u64, branch: &str, item: Option<ItemKey>) -> PullRow {
+    PullRow::new(pull_key(number), pull_facts(branch), item)
+}
+
+/// A write inserting `row`, stamping `ready_at` by `ready_at`.
+fn insert_pull(row: PullRow, ready_at: Mark) -> PullWrite {
+    PullWrite {
+        key: row.key.clone(),
+        row: PullRowWrite::Insert(row),
+        expected: None,
+        phase_since: Mark::Now,
+        ready_at,
+    }
+}
+
+/// A write of `row` over the stored version `expected`, with its marks.
+fn update_pull(row: PullRow, expected: RowVersion, phase_since: Mark, ready_at: Mark) -> PullWrite {
+    PullWrite {
+        key: row.key.clone(),
+        row: PullRowWrite::Update(row),
+        expected: Some(expected),
+        phase_since,
+        ready_at,
+    }
+}
+
+/// The pull row of `key`, read in a locked transaction.
+async fn read_pull<D: ItemDag>(dag: &D, key: &PullKey) -> Option<StoredPull> {
+    let mut tx = begin(dag).await;
+    let pull = tx.pull(key).await.expect("a locked pull read");
+    tx.rollback().await.expect("rollback of a read");
+    pull
+}
+
+/// The committed pull row of `key`, which must exist.
+async fn stored_pull<D: ItemDag>(dag: &D, key: &PullKey) -> StoredPull {
+    read_pull(dag, key)
+        .await
+        .unwrap_or_else(|| panic!("no pull row for {key:?}"))
+}
+
+/// Commits `write` in a transaction of its own, after the clock has moved on, and gives the
+/// result.
+async fn write_pull_alone<D: ItemDag>(
+    dag: &D,
+    write: PullWrite,
+) -> Result<RowVersion, TrackedItemsError> {
+    tick().await;
+    let mut tx = begin(dag).await;
+    let result = tx.write_pull(write).await;
+    tx.commit().await.expect("commit of a pull write");
+    result
+}
+
+/// Commits the node writes `writes` after the clock has moved on.
+async fn seed_later<D: ItemDag>(dag: &D, writes: impl IntoIterator<Item = ItemWrite>) {
+    tick().await;
+    seed(dag, writes).await;
+}
+
+/// Panics unless `after` is `before` with its link set to `item`, its version raised by one
+/// and its `reconciled_at` moved on.
+fn assert_relinked(before: &StoredPull, after: &StoredPull, item: Option<ItemKey>) {
+    assert_eq!(after.row.item, item);
+    assert_eq!(
+        PullRow {
+            item: before.row.item.clone(),
+            ..after.row.clone()
+        },
+        before.row
+    );
+    assert_eq!(after.version, before.version.next());
+    assert!(after.reconciled_at > before.reconciled_at);
+    assert_eq!(after.phase_since, before.phase_since);
+    assert_eq!(after.ready_at, before.ready_at);
+}
+
+/// A pull row reads back field for field, unlinked or linked to a full row; an `Update` by
+/// version raises the version and an `Unchanged` write only stamps it; a stale version and a
+/// taken key conflict, and a write of a missing row is not found.
+pub async fn pull_rows_read_back_and_write_by_version<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    seed(&dag, [insert(full_row(key(12)), [])]).await;
+    let unlinked = pull_row(1, "desing/frontend", None);
+    let linked = pull_row(2, "feat/12-x", Some(key(12)));
+    assert_eq!(unlinked.head_item, None);
+    assert_eq!(linked.head_item, Some(IssueNumber(12)));
+    for row in [&unlinked, &linked] {
+        let version = write_pull_alone(&dag, insert_pull(row.clone(), Mark::Keep)).await;
+        assert_eq!(version.ok(), Some(RowVersion::FIRST));
+        let stored = stored_pull(&dag, &row.key).await;
+        assert_eq!(stored.row, *row);
+        assert_eq!(stored.version, RowVersion::FIRST);
+        assert_eq!(stored.ready_at, None);
+    }
+    assert_error(
+        write_pull_alone(&dag, insert_pull(linked.clone(), Mark::Keep)).await,
+        "a conflict",
+        is_conflict,
+    );
+
+    let before = stored_pull(&dag, &linked.key).await;
+    let mut retitled = linked.clone();
+    retitled.facts.title = "Retitled".to_owned();
+    let version = write_pull_alone(
+        &dag,
+        update_pull(retitled.clone(), RowVersion::FIRST, Mark::Keep, Mark::Keep),
+    )
+    .await;
+    assert_eq!(version.ok(), Some(RowVersion::FIRST.next()));
+    let after = stored_pull(&dag, &linked.key).await;
+    assert_eq!(after.row, retitled);
+    assert!(after.reconciled_at > before.reconciled_at);
+    assert_error(
+        write_pull_alone(
+            &dag,
+            update_pull(linked.clone(), RowVersion::FIRST, Mark::Keep, Mark::Keep),
+        )
+        .await,
+        "a conflict",
+        is_conflict,
+    );
+    assert_eq!(stored_pull(&dag, &linked.key).await, after);
+
+    let unchanged = PullWrite {
+        key: linked.key.clone(),
+        row: PullRowWrite::Unchanged,
+        expected: Some(after.version),
+        phase_since: Mark::Now,
+        ready_at: Mark::Now,
+    };
+    let version = write_pull_alone(&dag, unchanged).await;
+    assert_eq!(version.ok(), Some(after.version));
+    let stamped = stored_pull(&dag, &linked.key).await;
+    assert_eq!(stamped.row, after.row);
+    assert_eq!(stamped.version, after.version);
+    assert_eq!(stamped.phase_since, after.phase_since);
+    assert_eq!(stamped.ready_at, None);
+    assert!(stamped.reconciled_at > after.reconciled_at);
+
+    assert_error(
+        write_pull_alone(
+            &dag,
+            update_pull(
+                pull_row(3, "feat/12-x", None),
+                RowVersion::FIRST,
+                Mark::Keep,
+                Mark::Keep,
+            ),
+        )
+        .await,
+        "not found",
+        is_not_found,
+    );
+    assert_eq!(read_pull(&dag, &pull_key(3)).await, None);
+}
+
+/// An insert stamps `phase_since` and stamps `ready_at` only when told to; an update stamps,
+/// keeps or clears `ready_at` by its mark and stamps `phase_since` only when told to.
+pub async fn pull_marks_stamp_and_keep<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    let row = pull_row(1, "feat/12-x", None);
+    write_pull_alone(&dag, insert_pull(row.clone(), Mark::Keep))
+        .await
+        .expect("the insert");
+    let first = stored_pull(&dag, &row.key).await;
+    assert_eq!(first.phase_since, first.reconciled_at);
+    assert_eq!(first.ready_at, None);
+
+    write_pull_alone(
+        &dag,
+        update_pull(row.clone(), first.version, Mark::Keep, Mark::Now),
+    )
+    .await
+    .expect("the update stamping ready_at");
+    let ready = stored_pull(&dag, &row.key).await;
+    assert_eq!(ready.phase_since, first.phase_since);
+    assert_eq!(ready.ready_at, Some(ready.reconciled_at));
+
+    write_pull_alone(
+        &dag,
+        update_pull(row.clone(), ready.version, Mark::Now, Mark::Keep),
+    )
+    .await
+    .expect("the update stamping phase_since");
+    let moved = stored_pull(&dag, &row.key).await;
+    assert_eq!(moved.phase_since, moved.reconciled_at);
+    assert!(moved.phase_since > ready.phase_since);
+    assert_eq!(moved.ready_at, ready.ready_at);
+
+    write_pull_alone(
+        &dag,
+        update_pull(row.clone(), moved.version, Mark::Keep, Mark::Clear),
+    )
+    .await
+    .expect("the update clearing ready_at");
+    let cleared = stored_pull(&dag, &row.key).await;
+    assert_eq!(cleared.phase_since, moved.phase_since);
+    assert_eq!(cleared.ready_at, None);
+
+    let other = pull_row(2, "feat/13-x", None);
+    write_pull_alone(&dag, insert_pull(other.clone(), Mark::Now))
+        .await
+        .expect("the insert stamping ready_at");
+    let stamped = stored_pull(&dag, &other.key).await;
+    assert_eq!(stamped.ready_at, Some(stamped.reconciled_at));
+}
+
+/// An insert of a full row links the unlinked pull rows of the project whose `head_item` is its
+/// issue, raising their versions and stamping them; other pull rows stay as they were.
+pub async fn a_full_row_insert_links_pulls_naming_it<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    for row in [
+        pull_row(1, "feat/12-x", None),
+        pull_row(2, "mintswarm/12-y", None),
+        pull_row(3, "feat/13-x", None),
+    ] {
+        write_pull_alone(&dag, insert_pull(row, Mark::Now))
+            .await
+            .expect("a pull insert");
+    }
+    let before: Vec<StoredPull> = pulls_of(&dag, [1, 2, 3]).await;
+    seed_later(&dag, [insert(full_row(key(12)), [])]).await;
+    let after: Vec<StoredPull> = pulls_of(&dag, [1, 2, 3]).await;
+    assert_relinked(&before[0], &after[0], Some(key(12)));
+    assert_relinked(&before[1], &after[1], Some(key(12)));
+    assert_eq!(after[2], before[2]);
+}
+
+/// The pull rows of `numbers`, read one after another.
+async fn pulls_of<D: ItemDag>(dag: &D, numbers: impl IntoIterator<Item = u64>) -> Vec<StoredPull> {
+    let mut pulls = Vec::new();
+    for number in numbers {
+        pulls.push(stored_pull(dag, &pull_key(number)).await);
+    }
+    pulls
+}
+
+/// An update that promotes a stub to a full row links the pull rows naming it.
+pub async fn a_stub_promoted_to_full_links_pulls_naming_it<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    seed(&dag, [insert(full_row(key(1)), [blocked_by(key(12))])]).await;
+    write_pull_alone(&dag, insert_pull(pull_row(1, "feat/12-x", None), Mark::Now))
+        .await
+        .expect("a pull insert");
+    let before = stored_pull(&dag, &pull_key(1)).await;
+    let stub = stored(&dag, &key(12)).await;
+    assert_eq!(stub.item.row.depth, Depth::Stub);
+    seed_later(
+        &dag,
+        [ItemWrite::new(
+            key(12),
+            RowWrite::Update(full_row(key(12))),
+            Some(stub.version),
+        )],
+    )
+    .await;
+    let after = stored_pull(&dag, &pull_key(1)).await;
+    assert_relinked(&before, &after, Some(key(12)));
+}
+
+/// A demotion of a full row that an edge still points at keeps it as a stub and clears the
+/// links to it, raising each pull row's version and stamping it.
+pub async fn a_demotion_to_a_stub_clears_pull_links<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    seed(
+        &dag,
+        [
+            insert(full_row(key(12)), []),
+            insert(full_row(key(1)), [blocked_by(key(12))]),
+        ],
+    )
+    .await;
+    write_pull_alone(
+        &dag,
+        insert_pull(pull_row(1, "feat/12-x", Some(key(12))), Mark::Now),
+    )
+    .await
+    .expect("a linked pull insert");
+    let before = stored_pull(&dag, &pull_key(1)).await;
+    let full = stored(&dag, &key(12)).await;
+    seed_later(
+        &dag,
+        [ItemWrite::new(
+            key(12),
+            RowWrite::Demote {
+                state: ItemState::Open,
+            },
+            Some(full.version),
+        )],
+    )
+    .await;
+    assert_eq!(stored(&dag, &key(12)).await.item.row.depth, Depth::Stub);
+    let after = stored_pull(&dag, &pull_key(1)).await;
+    assert_relinked(&before, &after, None);
+    assert_eq!(after.row.head_item, Some(IssueNumber(12)));
+}
+
+/// A demotion of a full row that no edge points at deletes it and clears the links to it,
+/// raising each pull row's version and stamping it; the pull rows stay.
+pub async fn a_demotion_that_deletes_the_row_clears_pull_links<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    seed(&dag, [insert(full_row(key(12)), [])]).await;
+    write_pull_alone(
+        &dag,
+        insert_pull(pull_row(1, "feat/12-x", Some(key(12))), Mark::Now),
+    )
+    .await
+    .expect("a linked pull insert");
+    let before = stored_pull(&dag, &pull_key(1)).await;
+    seed_later(
+        &dag,
+        [ItemWrite::new(
+            key(12),
+            RowWrite::Demote {
+                state: ItemState::Closed,
+            },
+            Some(RowVersion::FIRST),
+        )],
+    )
+    .await;
+    assert_eq!(read(&dag, &key(12)).await, None);
+    let after = stored_pull(&dag, &pull_key(1)).await;
+    assert_relinked(&before, &after, None);
+}
+
+/// A link to no row, to a stub, to another issue than the head item or into another project is
+/// invalid, as an insert without a `phase_since` stamp and a cleared `phase_since` are, and
+/// leaves nothing; `delete_pull` reports whether a row went.
+pub async fn a_link_to_no_full_row_is_invalid_and_delete_pull_reports_the_row<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    seed(
+        &dag,
+        [
+            insert(full_row(key(1)), [blocked_by(key(12))]),
+            insert(full_row(key(13)), []),
+        ],
+    )
+    .await;
+    write_pull_alone(&dag, insert_pull(pull_row(5, "feat/13-x", None), Mark::Now))
+        .await
+        .expect("a pull insert");
+    let other_project = ItemKey::new(ProjectId("q".to_owned()), REPO, IssueNumber(13));
+    let unstamped = PullWrite {
+        phase_since: Mark::Keep,
+        ..insert_pull(pull_row(6, "feat/13-x", None), Mark::Keep)
+    };
+    let malformed = [
+        insert_pull(pull_row(1, "feat/14-x", Some(key(14))), Mark::Now),
+        insert_pull(pull_row(2, "feat/12-x", Some(key(12))), Mark::Now),
+        insert_pull(pull_row(3, "feat/12-x", Some(key(13))), Mark::Now),
+        insert_pull(pull_row(4, "feat/13-x", Some(other_project)), Mark::Now),
+        unstamped,
+        update_pull(
+            pull_row(5, "feat/13-x", None),
+            RowVersion::FIRST,
+            Mark::Clear,
+            Mark::Keep,
+        ),
+    ];
+    let mut tx = begin(&dag).await;
+    for (index, write) in malformed.into_iter().enumerate() {
+        let result = tx.write_pull(write).await;
+        assert!(
+            matches!(&result, Err(error) if is_invalid(error)),
+            "write {index}: expected invalid, got {result:?}"
+        );
+    }
+    tx.commit().await.expect("commit after invalid writes");
+    for number in [1, 2, 3, 4, 6] {
+        assert_eq!(read_pull(&dag, &pull_key(number)).await, None);
+    }
+    assert_eq!(
+        stored_pull(&dag, &pull_key(5)).await.version,
+        RowVersion::FIRST
+    );
+
+    let mut tx = begin(&dag).await;
+    assert!(tx.delete_pull(&pull_key(5)).await.expect("a delete"));
+    assert!(!tx.delete_pull(&pull_key(5)).await.expect("a second delete"));
+    tx.commit().await.expect("commit of the delete");
+    assert_eq!(read_pull(&dag, &pull_key(5)).await, None);
 }

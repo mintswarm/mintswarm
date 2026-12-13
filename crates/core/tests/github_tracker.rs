@@ -1097,6 +1097,7 @@ async fn reads_a_pull_its_reviews_and_requested_reviewers() {
         RequestedReviewers {
             users: vec![Login("maintainer".into())],
             teams: vec!["reviewers".into()],
+            bots: Vec::new(),
         }
     );
     let requests = responder.requests();

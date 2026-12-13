@@ -1,4 +1,5 @@
-//! [`PgItemDag`], the work-item DAG in Postgres. Its SQL texts are all in `sql.rs`.
+//! [`PgItemDag`], the work-item DAG in Postgres, its node rows, edges and pull rows. Its SQL
+//! texts are all in `sql.rs`.
 //!
 //! - A locked transaction is a [`LockedTx`]: [`PgLockedItems`] owns one, and
 //!   [`PgTrackedItems`] works over one its caller holds, so a caller can write the DAG and the
@@ -14,6 +15,9 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Object, Pool};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
+use mintswarm_domain::item_dag::pull::{
+    PullFacts, PullKey, PullPhase, PullRow, PullRowWrite, PullState, RequestedReviewer,
+};
 use mintswarm_domain::item_dag::{
     Depth, EdgeKind, ItemKey, ItemProvenance, ItemRow, ItemState, NodeKind, RowWrite, Surface,
     TrackerFields,
@@ -25,8 +29,9 @@ use tokio_postgres::types::{FromSql, ToSql};
 
 use super::sql;
 use super::{
-    ItemDag, ItemWrite, LockedItems, StoredItem, TrackedItems, TrackedItemsError, Written, check,
-    check_against, issue_bigint, open_blockers_of, unread_integer, with_edges,
+    ItemDag, ItemWrite, LockedItems, PullWrite, StoredItem, StoredPull, TrackedItems,
+    TrackedItemsError, Written, check, check_against, check_pull, issue_bigint, number_bigint,
+    open_blockers_of, unread_integer, with_edges, written_pull,
 };
 use crate::queue::{LockBounds, LockedTx, TxFailure};
 use crate::store::RowVersion;
@@ -191,6 +196,150 @@ async fn read_item(
         reconciled_at: get(&row, 14)?,
         version: RowVersion(get(&row, 15)?),
     }))
+}
+
+/// The `$1`–`$3` key parameters of a pull row.
+fn pull_at(key: &PullKey) -> Result<(&str, &str, i64), TrackedItemsError> {
+    Ok((
+        key.project().0.as_str(),
+        key.repository(),
+        number_bigint("pull", key.number().0)?,
+    ))
+}
+
+/// The stored pull row of `key`, read on `client`, in a transaction the caller holds.
+async fn read_pull(
+    client: &Object,
+    key: &PullKey,
+) -> Result<Option<StoredPull>, TrackedItemsError> {
+    let (project, repository, number) = pull_at(key)?;
+    let params: [&(dyn ToSql + Sync); 3] = [&project, &repository, &number];
+    let Some(row) = query(client, sql::PULL_ROW, &params)
+        .await?
+        .into_iter()
+        .next()
+    else {
+        return Ok(None);
+    };
+    let reviewers: &str = get(&row, 5)?;
+    let requested_reviewers: Vec<RequestedReviewer> = serde_json::from_str(reviewers)
+        .map_err(|_| TrackedItemsError::OutOfRange(format!("requested_reviewers {reviewers}")))?;
+    let logins = |index| -> Result<Vec<Login>, TrackedItemsError> {
+        Ok(get::<Vec<String>>(&row, index)?
+            .into_iter()
+            .map(Login)
+            .collect())
+    };
+    let facts = PullFacts {
+        title: get(&row, 0)?,
+        head_branch: get(&row, 1)?,
+        head_sha: get(&row, 2)?,
+        state: named(
+            PullState::ALL,
+            PullState::as_str,
+            get(&row, 3)?,
+            "pull state",
+        )?,
+        draft: get(&row, 4)?,
+        requested_reviewers,
+        requested_teams: get(&row, 6)?,
+        approved_by: logins(7)?,
+        changes_requested_by: logins(8)?,
+        created_at: get(&row, 9)?,
+        updated_at: get(&row, 10)?,
+        merged_at: get(&row, 11)?,
+        closed_at: get(&row, 12)?,
+    };
+    let head_item = get::<Option<i64>>(&row, 13)?
+        .map(issue_number)
+        .transpose()?;
+    let item = match (
+        get::<Option<String>>(&row, 14)?,
+        get::<Option<i64>>(&row, 15)?,
+    ) {
+        (Some(repository), Some(issue)) => Some(key_of(key.project(), repository, issue)?),
+        (None, None) => None,
+        _ => {
+            return Err(TrackedItemsError::OutOfRange(
+                "half a pull row's link".to_owned(),
+            ));
+        }
+    };
+    Ok(Some(StoredPull {
+        row: PullRow {
+            key: key.clone(),
+            facts,
+            head_item,
+            item,
+            phase: named(PullPhase::ALL, PullPhase::as_str, get(&row, 16)?, "phase")?,
+        },
+        phase_since: get(&row, 17)?,
+        ready_at: get(&row, 18)?,
+        reconciled_at: get(&row, 19)?,
+        version: RowVersion(get(&row, 20)?),
+    }))
+}
+
+/// The column values of a pull row, from `title` to `phase`, as [`sql::INSERT_PULL`] and
+/// [`sql::UPDATE_PULL`] bind them as `$4`–`$20`.
+struct PullParams<'a> {
+    facts: &'a PullFacts,
+    state: &'static str,
+    /// The requested reviewers as JSON text, bound as `$9::text::jsonb`.
+    requested_reviewers: String,
+    approved_by: Vec<&'a str>,
+    changes_requested_by: Vec<&'a str>,
+    head_item: Option<i64>,
+    item_repository: Option<&'a str>,
+    item_issue: Option<i64>,
+    phase: &'static str,
+}
+
+impl<'a> PullParams<'a> {
+    fn of(row: &'a PullRow) -> Result<Self, TrackedItemsError> {
+        let facts = &row.facts;
+        let logins = |logins: &'a [Login]| logins.iter().map(|login| login.0.as_str()).collect();
+        Ok(Self {
+            facts,
+            state: facts.state.as_str(),
+            requested_reviewers: serde_json::to_string(&facts.requested_reviewers).map_err(
+                |error| TrackedItemsError::Invalid(format!("requested_reviewers: {error}")),
+            )?,
+            approved_by: logins(&facts.approved_by),
+            changes_requested_by: logins(&facts.changes_requested_by),
+            head_item: row
+                .head_item
+                .as_ref()
+                .map(|issue| number_bigint("head_item", issue.0))
+                .transpose()?,
+            item_repository: row.item.as_ref().map(ItemKey::repository),
+            item_issue: row.item.as_ref().map(issue_bigint).transpose()?,
+            phase: row.phase.as_str(),
+        })
+    }
+
+    /// The parameters `$4`–`$20`.
+    fn columns(&self) -> [&(dyn ToSql + Sync); 17] {
+        [
+            &self.facts.title,
+            &self.facts.head_branch,
+            &self.facts.head_sha,
+            &self.state,
+            &self.facts.draft,
+            &self.requested_reviewers,
+            &self.facts.requested_teams,
+            &self.approved_by,
+            &self.changes_requested_by,
+            &self.facts.created_at,
+            &self.facts.updated_at,
+            &self.facts.merged_at,
+            &self.facts.closed_at,
+            &self.head_item,
+            &self.item_repository,
+            &self.item_issue,
+            &self.phase,
+        ]
+    }
 }
 
 /// The stored version a statement that returns `row_version` gave, or `None` when it matched
@@ -389,6 +538,10 @@ impl<'a> PgTrackedItems<'a> {
             }
         };
 
+        if super::written_row(&write).is_some_and(|row| row.depth == Depth::Full) {
+            tx.execute(sql::LINK_PULLS, &at).await?;
+        }
+
         let mut written = Written::default();
         let mut candidates = Vec::new();
         if let Some(edges) = &write.edges {
@@ -451,6 +604,7 @@ impl<'a> PgTrackedItems<'a> {
         let repository = key.repository();
         let issue = issue_bigint(key)?;
         let at: [&(dyn ToSql + Sync); 3] = [&project, &repository, &issue];
+        tx.execute(sql::UNLINK_PULLS, &at).await?;
         let candidates = self.take_outgoing(&at).await?;
         let pointed_at: bool = get(&tx.query_one(sql::POINTED_AT, &at).await?, 0)?;
         let mut written = Written::default();
@@ -469,6 +623,77 @@ impl<'a> PgTrackedItems<'a> {
         let orphans = self.delete_orphans(key.project(), candidates).await?;
         written.deleted.extend(orphans);
         Ok(written)
+    }
+
+    async fn write_pull_in(&self, write: PullWrite) -> Result<RowVersion, TrackedItemsError> {
+        check_pull(&write)?;
+        let tx = self.tx;
+        if let Some(item) = written_pull(&write).and_then(|row| row.item.as_ref()) {
+            let (project, repository, issue) = (
+                item.project().0.as_str(),
+                item.repository(),
+                issue_bigint(item)?,
+            );
+            let full = match tx
+                .query_opt(sql::CURRENT, &[&project, &repository, &issue])
+                .await?
+            {
+                Some(current) => {
+                    named(Depth::ALL, Depth::as_str, get(&current, 0)?, "depth")? == Depth::Full
+                }
+                None => false,
+            };
+            if !full {
+                return Err(TrackedItemsError::Invalid(
+                    "a pull row links only to a full row".to_owned(),
+                ));
+            }
+        }
+        let (project, repository, number) = pull_at(&write.key)?;
+        let phase_since = write.phase_since.as_str();
+        let ready_at = write.ready_at.as_str();
+        let rows = match &write.row {
+            PullRowWrite::Insert(row) => {
+                let p = PullParams::of(row)?;
+                let mut params: Vec<&(dyn ToSql + Sync)> = vec![&project, &repository, &number];
+                params.extend(p.columns());
+                params.push(&ready_at);
+                let rows = tx.query(sql::INSERT_PULL, &params).await?;
+                return returned_version(&rows)?.ok_or(TrackedItemsError::Conflict);
+            }
+            PullRowWrite::Update(row) => {
+                let p = PullParams::of(row)?;
+                let expected = write.expected.map(|version| version.0);
+                let mut params: Vec<&(dyn ToSql + Sync)> = vec![&project, &repository, &number];
+                params.extend(p.columns());
+                params.extend([&phase_since as &(dyn ToSql + Sync), &ready_at, &expected]);
+                tx.query(sql::UPDATE_PULL, &params).await?
+            }
+            PullRowWrite::Unchanged => {
+                let expected = write.expected.map(|version| version.0);
+                tx.query(
+                    sql::STAMP_PULL,
+                    &[&project, &repository, &number, &expected],
+                )
+                .await?
+            }
+        };
+        match returned_version(&rows)? {
+            Some(version) => Ok(version),
+            None if read_pull(tx.client(), &write.key).await?.is_some() => {
+                Err(TrackedItemsError::Conflict)
+            }
+            None => Err(TrackedItemsError::NotFound),
+        }
+    }
+
+    async fn delete_pull_in(&self, key: &PullKey) -> Result<bool, TrackedItemsError> {
+        let (project, repository, number) = pull_at(key)?;
+        let rows = self
+            .tx
+            .query(sql::DELETE_PULL, &[&project, &repository, &number])
+            .await?;
+        Ok(!rows.is_empty())
     }
 
     /// Deletes the outgoing edges of the key `at` and gives their targets.
@@ -514,6 +739,18 @@ impl TrackedItems for PgTrackedItems<'_> {
 
     async fn write(&mut self, write: ItemWrite) -> Result<Written, TrackedItemsError> {
         self.write_in(write).await
+    }
+
+    async fn pull(&mut self, key: &PullKey) -> Result<Option<StoredPull>, TrackedItemsError> {
+        read_pull(self.tx.client(), key).await
+    }
+
+    async fn write_pull(&mut self, write: PullWrite) -> Result<RowVersion, TrackedItemsError> {
+        self.write_pull_in(write).await
+    }
+
+    async fn delete_pull(&mut self, key: &PullKey) -> Result<bool, TrackedItemsError> {
+        self.delete_pull_in(key).await
     }
 }
 
@@ -660,6 +897,21 @@ impl TrackedItems for PgLockedItems {
 
     async fn write(&mut self, write: ItemWrite) -> Result<Written, TrackedItemsError> {
         let result = PgTrackedItems::new(&self.tx).write(write).await;
+        self.noted(result)
+    }
+
+    async fn pull(&mut self, key: &PullKey) -> Result<Option<StoredPull>, TrackedItemsError> {
+        let result = PgTrackedItems::new(&self.tx).pull(key).await;
+        self.noted(result)
+    }
+
+    async fn write_pull(&mut self, write: PullWrite) -> Result<RowVersion, TrackedItemsError> {
+        let result = PgTrackedItems::new(&self.tx).write_pull(write).await;
+        self.noted(result)
+    }
+
+    async fn delete_pull(&mut self, key: &PullKey) -> Result<bool, TrackedItemsError> {
+        let result = PgTrackedItems::new(&self.tx).delete_pull(key).await;
         self.noted(result)
     }
 }

@@ -75,6 +75,7 @@ use mintswarm_core::executor::github_status::GithubStatusPoll;
 use mintswarm_core::executor::pin::PinHandler;
 use mintswarm_core::executor::prune::{PruneAttempts, PruneJobLog, PruneRunners};
 use mintswarm_core::executor::reconcile::github::GitHubReconcileReads;
+use mintswarm_core::executor::reconcile::pull::{PullReads, ReconcilePull};
 use mintswarm_core::executor::reconcile::{Reconcile, ReconcileReads};
 use mintswarm_core::executor::replan::Replan;
 use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, RepeatingJob, Timings};
@@ -1137,9 +1138,9 @@ pub(crate) fn work_branch(project: &ProjectRecord, repository: &str) -> Option<B
         .map(|code| code.setup.work_branch.clone())
 }
 
-/// What the plane executor's `reconcile` handler needs beside the job queue: each project's
-/// loaded admission settings and senders, each project's tracked repository, and its tracker
-/// reads.
+/// What the plane executor's `reconcile` and `reconcile_pull` handlers need beside the job
+/// queue: each project's loaded admission settings and senders, each project's tracked
+/// repository, and their tracker reads.
 #[derive(Debug)]
 pub struct ReconcileSetup<R> {
     /// Each project's loaded admission settings.
@@ -1203,7 +1204,7 @@ pub struct StateSyncSetup {
 pub struct HandlerSetup<R, H> {
     /// The client `github_status_poll` reads GitHub's status page with.
     pub status_page: StatusPageClient,
-    /// The setup of the `reconcile` handler.
+    /// The setup of the `reconcile` and `reconcile_pull` handlers.
     pub reconcile: ReconcileSetup<R>,
     /// The setup of the `pin` handler.
     pub pins: PinSetup<H>,
@@ -1217,21 +1218,22 @@ pub struct HandlerSetup<R, H> {
 /// the runners offline for more than 14 days, the `github_status_poll` handler, which reads the
 /// status page with `handlers.status_page` into the queue's database every
 /// `github_status.interval`, the `replan` stub handler, when `handlers.reconcile.reads` is set, the
-/// `reconcile` handler over the queue's database, and, when `handlers.pins.host` is set, the `pin`
+/// `reconcile` handler and, sharing its reads, the `reconcile_pull` handler over the queue's
+/// database, and, when `handlers.pins.host` is set, the `pin`
 /// handler, which reads through that host and keeps its pins, blobs and job-log events in the
 /// queue's database. It runs the relay's drain, and, with the keeper, registers the `evaluate`,
 /// `sweep` and `sweep_commit` handlers over `handlers.state_sync`'s tables and runs the loader
 /// that builds each project's state-sync with a [`GitHubBuilder`] as its trust loads, each
 /// evaluation line going to stderr. It plans the four repeating jobs, and uses the default retry
 /// settings and the default timings, listening on `database`. Its registry reads remotes on the
-/// git host `git`. Without reads `reconcile` is not registered, without a host `pin` is not, and
+/// git host `git`. Without reads neither `reconcile` nor `reconcile_pull` is registered, without a host `pin` is not, and
 /// without the keeper the state-sync handlers are not, so their jobs wait untaken and burn no
 /// attempt. Beside it, it runs
 /// the instance's [`Assigner`] every [`ASSIGN_TICK`] and on each notification, with
 /// `queue.assignment_timeout`, the default timings' lease as the liveness window and the default
 /// retry settings. Dropping the returned set aborts the task and, with it, the executor and the
 /// assigner.
-pub fn spawn_executor<R: ReconcileReads + 'static, H: PinHost + 'static>(
+pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'static>(
     open: impl Future<Output = PgJobQueue> + Send + 'static,
     database: plane::Config,
     github_status: GithubStatusSettings,
@@ -1268,6 +1270,15 @@ pub fn spawn_executor<R: ReconcileReads + 'static, H: PinHost + 'static>(
         handlers.insert(Kind::Job(JobKind::Replan), Arc::new(Replan));
         let _state_sync = start_state_sync(state_sync, &queue, &mut handlers, &report);
         if let Some(reads) = reconcile.reads {
+            handlers.insert(
+                Kind::Job(JobKind::ReconcilePull),
+                Arc::new(ReconcilePull::new(
+                    queue.clone(),
+                    Arc::clone(&reads),
+                    reconcile.admission.clone(),
+                    reconcile.projects.clone(),
+                )),
+            );
             handlers.insert(
                 Kind::Job(JobKind::Reconcile),
                 Arc::new(Reconcile::new(
@@ -1401,8 +1412,8 @@ fn start_state_sync(
 /// `config.github.api` ([`GITHUB_API`](mintswarm_github::GITHUB_API) by default), with the one
 /// keeper token client that `reconcile`, `pin` and state-sync use too, and the plane
 /// executor with [`spawn_executor`] once the job queue opens, which prunes the attempt log, folds
-/// the job log's old attempts, polls GitHub's status page and runs `reconcile`, `replan` and
-/// `pin` jobs, beside the assigner loop under `config.queue`, and holds them until it returns.
+/// the job log's old attempts, polls GitHub's status page and runs `reconcile`,
+/// `reconcile_pull`, `replan` and `pin` jobs, beside the assigner loop under `config.queue`, and holds them until it returns.
 /// The development `RunnerService` mints on `config.github.api` too, and derives the remotes it
 /// tells runners on `config.github.git`, the host the registry reads runners' remotes on.
 ///
