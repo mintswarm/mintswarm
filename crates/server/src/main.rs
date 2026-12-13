@@ -542,9 +542,10 @@ struct ServeArgs {
     /// The plane's settings file
     #[arg(long, default_value = DEFAULT_CONFIG)]
     config: PathBuf,
-    /// The address the watch service listens on, as gRPC
+    /// The API listener's address, which answers the Control API and the watch over gRPC and
+    /// the Control API over HTTP JSON
     #[arg(long, default_value = "127.0.0.1:8788")]
-    watch_listen: SocketAddr,
+    api_listen: SocketAddr,
     /// A login of the plane's own, whose events are classed SELF; may be repeated
     #[arg(long = "self-login", value_name = "LOGIN")]
     self_logins: Vec<String>,
@@ -993,7 +994,7 @@ struct ReceiverArgs {
     /// delivery timeout by default; a slower one gets 408 and gives back its place. On a stop,
     /// `webhooks` waits up to twice this for the requests in progress; `serve` waits up to twice
     /// this for them, and up to twice this again plus 2 seconds to drain the queue and stop the
-    /// watch listener
+    /// API listener
     #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_READ_TIMEOUT.as_secs(), value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
     read_timeout: u64,
 }
@@ -1716,7 +1717,7 @@ fn runtime() -> Result<tokio::runtime::Runtime, MainError> {
 fn run_serve(args: &ServeArgs) -> Result<(), MainError> {
     let retention = Retention::new(args.retention_age, args.retention_events)?;
     let settings = ServeSettings {
-        watch_listen: args.watch_listen,
+        api_listen: args.api_listen,
         retention,
         secret: args.receiver.secret_source(),
         limits: args.receiver.limits(),

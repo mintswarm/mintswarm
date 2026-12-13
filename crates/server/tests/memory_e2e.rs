@@ -865,7 +865,7 @@ projects:
         environment_of(
             Command::new(server)
                 .current_dir(&base)
-                .args(["serve", "--watch-listen", "127.0.0.1:0", "--config"])
+                .args(["serve", "--api-listen", "127.0.0.1:0", "--config"])
                 .arg(&settings),
             &home,
             &[("MSW_WEBHOOK_SECRET", "it's a secret to everybody")],
