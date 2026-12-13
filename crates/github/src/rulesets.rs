@@ -3,12 +3,15 @@
 //!
 //! [`Ruleset`] is both the body a create sends and what a read gives back, so a caller can
 //! compare the two. Its parts cover the target, `conditions.ref_name`, the rules `creation`,
-//! `update`, `deletion`, `non_fast_forward` and `pull_request` with its parameters, and bypass
-//! actors with their type and mode. Reads are lenient where GitHub's documented shapes are: an
+//! `update`, `deletion`, `non_fast_forward`, `pull_request` with its parameters and
+//! `required_status_checks` with its checks (each a context and an optional integration id) and
+//! its `strict_required_status_checks_policy` and `do_not_enforce_on_create` parameters, and
+//! bypass actors with their type and mode. Reads are lenient where GitHub's documented shapes are: an
 //! unknown rule type, target, enforcement, actor type or bypass mode keeps its name in an
 //! `Other` variant; a null `actor_id`, missing conditions and missing bypass actors (GitHub
-//! shows them only to those who may administer the ruleset) all parse; and fields GitHub adds
-//! are ignored.
+//! shows them only to those who may administer the ruleset) all parse; missing parameters of a
+//! `required_status_checks` rule, or a missing list or boolean among them, read as empty or
+//! false, and a check's missing `integration_id` as none; and fields GitHub adds are ignored.
 //!
 //! A create is not safe to repeat, since GitHub refuses a second ruleset of the same name, so it
 //! is sent as [`Retrying::create`](crate::retry) with a probe that lists the rulesets, reads the
@@ -124,6 +127,9 @@ pub enum Rule {
     NonFastForward,
     /// Changes go through a pull request, with these review requirements.
     PullRequest(PullRequestRule),
+    /// Merges need these status checks to pass. A read drops parameters this crate does not
+    /// know, and reads missing or null parameters as [`RequiredStatusChecksRule::default`].
+    RequiredStatusChecks(RequiredStatusChecksRule),
     /// A rule this crate has no typed form for, by its type name; its parameters are not kept,
     /// so a create holding one is refused before any request.
     Other(String),
@@ -143,6 +149,32 @@ pub struct PullRequestRule {
     pub require_last_push_approval: bool,
     /// Whether every review thread must be resolved before merging.
     pub required_review_thread_resolution: bool,
+}
+
+/// The parameters of a `required_status_checks` rule this crate reads and writes. Others GitHub
+/// sends are ignored; missing ones read as empty or false.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequiredStatusChecksRule {
+    /// The checks that must pass, in GitHub's order.
+    #[serde(default)]
+    pub required_status_checks: Vec<StatusCheck>,
+    /// Whether a branch must be up to date with its base before merging.
+    #[serde(default)]
+    pub strict_required_status_checks_policy: bool,
+    /// Whether a ref may be created even when its checks would fail.
+    #[serde(default)]
+    pub do_not_enforce_on_create: bool,
+}
+
+/// A status check a `required_status_checks` rule requires.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusCheck {
+    /// The check's name, such as `gates`.
+    pub context: String,
+    /// The id of the App that must post it; none accepts it from any source, and a create
+    /// leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_id: Option<u64>,
 }
 
 /// A rule's `type` and `parameters`, as GitHub writes them.
@@ -166,6 +198,13 @@ impl TryFrom<RawRule> for Rule {
             "pull_request" => Self::PullRequest(serde_json::from_value(
                 raw.parameters.unwrap_or(Value::Null),
             )?),
+            "required_status_checks" => Self::RequiredStatusChecks(
+                raw.parameters
+                    .filter(|parameters| !parameters.is_null())
+                    .map(serde_json::from_value)
+                    .transpose()?
+                    .unwrap_or_default(),
+            ),
             _ => Self::Other(raw.rule_type),
         })
     }
@@ -184,6 +223,10 @@ impl From<Rule> for RawRule {
             Rule::NonFastForward => bare("non_fast_forward"),
             Rule::PullRequest(parameters) => Self {
                 rule_type: "pull_request".to_owned(),
+                parameters: serde_json::to_value(parameters).ok(),
+            },
+            Rule::RequiredStatusChecks(parameters) => Self {
+                rule_type: "required_status_checks".to_owned(),
                 parameters: serde_json::to_value(parameters).ok(),
             },
             Rule::Other(name) => Self {

@@ -1,7 +1,8 @@
 //! Listing, reading and creating a repository's rulesets, and reading the rules on a branch,
 //! against a scripted local server answering in GitHub's documented shapes: the create's body,
-//! an ambiguous create answered only by an equal ruleset of the name, lenient reads of unknown
-//! names, null actor ids and missing conditions, refusals as error classes, checks before any
+//! typed required status checks read and sent, an ambiguous create answered only by an equal
+//! ruleset of the name, lenient reads of unknown names, null actor ids, missing conditions and
+//! missing check parameters, refusals as error classes, checks before any
 //! request, and the tokens' permissions.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
@@ -14,8 +15,9 @@ use std::time::Duration;
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
     ActorType, BranchRule, BypassActor, BypassMode, Clock, Conditions, ContentLimiter, Enforcement,
-    Permissions, PullRequestRule, PullWriteError, ReadError, RefNameCondition, RetryPolicy, Rule,
-    Ruleset, RulesetClient, RulesetError, RulesetRead, RulesetSummary, RulesetTarget, Token,
+    Permissions, PullRequestRule, PullWriteError, ReadError, RefNameCondition,
+    RequiredStatusChecksRule, RetryPolicy, Rule, Ruleset, RulesetClient, RulesetError, RulesetRead,
+    RulesetSummary, RulesetTarget, StatusCheck, Token,
 };
 use serde_json::Value;
 use support::{Request, Responder};
@@ -57,7 +59,33 @@ fn review_rule() -> PullRequestRule {
     }
 }
 
-/// The store's ruleset: every typed rule, and the keeper bypassing by pull request and the bee
+/// A `required_status_checks` rule: `gates` from the bee's App and `lint` from any source,
+/// strict, enforced on create.
+fn checks_rule() -> Rule {
+    Rule::RequiredStatusChecks(RequiredStatusChecksRule {
+        required_status_checks: vec![
+            StatusCheck {
+                context: "gates".to_owned(),
+                integration_id: Some(BEE_APP),
+            },
+            StatusCheck {
+                context: "lint".to_owned(),
+                integration_id: None,
+            },
+        ],
+        strict_required_status_checks_policy: true,
+        do_not_enforce_on_create: false,
+    })
+}
+
+/// The store's ruleset with [`checks_rule`] last.
+fn memories_with_checks() -> Ruleset {
+    let mut ruleset = memories();
+    ruleset.rules.push(checks_rule());
+    ruleset
+}
+
+/// The store's ruleset: every typed rule but the required status checks, and the keeper bypassing by pull request and the bee
 /// always.
 fn memories() -> Ruleset {
     Ruleset {
@@ -229,7 +257,14 @@ async fn lists_and_reads_rulesets_in_githubs_shapes() {
             require_last_push_approval: true,
             required_review_thread_resolution: true,
         }),
-        Rule::Other("required_status_checks".to_owned()),
+        Rule::RequiredStatusChecks(RequiredStatusChecksRule {
+            required_status_checks: vec![StatusCheck {
+                context: "gates".to_owned(),
+                integration_id: Some(BEE_APP),
+            }],
+            strict_required_status_checks_policy: true,
+            do_not_enforce_on_create: false,
+        }),
     ];
     expected.bypass_actors = vec![
         BypassActor {
@@ -310,6 +345,47 @@ async fn an_ambiguous_create_is_found_as_an_equal_ruleset() {
 }
 
 #[tokio::test]
+async fn a_create_holding_required_status_checks_sends_them() {
+    let responder = Responder::start().await;
+    responder.reply(201, made(&memories_with_checks()));
+    let created = client(&responder)
+        .create(&token(), &memories_with_checks())
+        .await;
+    assert_eq!(created.map(|read| read.ruleset), Ok(memories_with_checks()));
+    let requests = responder.requests();
+    assert_eq!(count(&requests, "POST"), 1);
+    assert_eq!(requests.len(), 1);
+    let sent = body(&requests[0]);
+    assert_eq!(
+        sent["rules"].as_array().unwrap().last(),
+        Some(&serde_json::json!({
+            "type": "required_status_checks",
+            "parameters": {
+                "required_status_checks": [
+                    { "context": "gates", "integration_id": BEE_APP },
+                    { "context": "lint" },
+                ],
+                "strict_required_status_checks_policy": true,
+                "do_not_enforce_on_create": false,
+            },
+        }))
+    );
+}
+
+#[tokio::test]
+async fn an_ambiguous_create_with_required_status_checks_is_found_as_equal() {
+    let responder = Responder::start().await;
+    responder.drop_connection();
+    responder.reply(200, RULESETS);
+    responder.reply(200, made(&memories_with_checks()));
+    let created = client(&responder)
+        .create(&token(), &memories_with_checks())
+        .await;
+    assert_eq!(created.map(|read| read.ruleset), Ok(memories_with_checks()));
+    assert_eq!(count(&responder.requests(), "POST"), 1);
+}
+
+#[tokio::test]
 async fn a_different_ruleset_of_the_name_is_not_taken_for_the_create() {
     let responder = Responder::start().await;
     responder.drop_connection();
@@ -347,12 +423,12 @@ async fn a_create_holding_an_untyped_rule_sends_nothing() {
     let mut ruleset = memories();
     ruleset
         .rules
-        .push(Rule::Other("required_status_checks".to_owned()));
+        .push(Rule::Other("required_signatures".to_owned()));
     let created = client(&responder).create(&token(), &ruleset).await;
     assert_eq!(
         created,
         Err(RulesetError::UntypedRule {
-            rule_type: "required_status_checks".to_owned(),
+            rule_type: "required_signatures".to_owned(),
         })
     );
     assert!(responder.requests().is_empty());
@@ -401,6 +477,65 @@ async fn a_ruleset_of_another_shape_is_unexpected() {
         matches!(read, Err(RulesetError::Read(ReadError::Unexpected { .. }))),
         "{read:?}"
     );
+}
+
+#[test]
+fn required_status_checks_read_each_check_and_both_parameters() {
+    let rule: Rule = serde_json::from_value(serde_json::json!({
+        "type": "required_status_checks",
+        "parameters": {
+            "required_status_checks": [
+                { "context": "gates", "integration_id": KEEPER_APP },
+                { "context": "lint" },
+            ],
+            "strict_required_status_checks_policy": false,
+            "do_not_enforce_on_create": true,
+            "added_by_github": "ignored",
+        },
+    }))
+    .unwrap();
+    assert_eq!(
+        rule,
+        Rule::RequiredStatusChecks(RequiredStatusChecksRule {
+            required_status_checks: vec![
+                StatusCheck {
+                    context: "gates".to_owned(),
+                    integration_id: Some(KEEPER_APP),
+                },
+                StatusCheck {
+                    context: "lint".to_owned(),
+                    integration_id: None,
+                },
+            ],
+            strict_required_status_checks_policy: false,
+            do_not_enforce_on_create: true,
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(&rule).unwrap(),
+        serde_json::json!({
+            "type": "required_status_checks",
+            "parameters": {
+                "required_status_checks": [
+                    { "context": "gates", "integration_id": KEEPER_APP },
+                    { "context": "lint" },
+                ],
+                "strict_required_status_checks_policy": false,
+                "do_not_enforce_on_create": true,
+            },
+        })
+    );
+    for bare in [
+        serde_json::json!({ "type": "required_status_checks" }),
+        serde_json::json!({ "type": "required_status_checks", "parameters": null }),
+        serde_json::json!({ "type": "required_status_checks", "parameters": {} }),
+    ] {
+        let rule: Rule = serde_json::from_value(bare).unwrap();
+        assert_eq!(
+            rule,
+            Rule::RequiredStatusChecks(RequiredStatusChecksRule::default())
+        );
+    }
 }
 
 #[test]

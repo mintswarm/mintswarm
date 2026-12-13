@@ -209,8 +209,8 @@ pub use retry::SECONDARY_LIMIT_WAIT;
 pub use reviews::{DiffSide, LineComment, ReviewEvent, ReviewWrites};
 pub use rulesets::{
     ActorType, BranchRule, BypassActor, BypassMode, Conditions, Enforcement, PullRequestRule,
-    RefNameCondition, Rule, Ruleset, RulesetClient, RulesetError, RulesetRead, RulesetSummary,
-    RulesetTarget,
+    RefNameCondition, RequiredStatusChecksRule, Rule, Ruleset, RulesetClient, RulesetError,
+    RulesetRead, RulesetSummary, RulesetTarget, StatusCheck,
 };
 pub use secret::{SecretBytes, Token};
 pub use signature::{Verdict, WebhookSecret, parse_signature, verify};

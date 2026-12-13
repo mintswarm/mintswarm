@@ -367,6 +367,7 @@ fn rule_type(rule: &Rule) -> String {
         Rule::Deletion => "deletion".to_owned(),
         Rule::NonFastForward => "non_fast_forward".to_owned(),
         Rule::PullRequest(_) => "pull_request".to_owned(),
+        Rule::RequiredStatusChecks(_) => "required_status_checks".to_owned(),
         Rule::Other(name) => name.clone(),
     }
 }
