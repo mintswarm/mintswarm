@@ -1389,11 +1389,13 @@ terms:
 
   - term: "stage run"
     definition: >-
-      One run of a stage's agent for a work item, recorded as a span with its stage, round,
-      trigger, model, tokens by class and outcome; the core fact.
+      One run of a stage's agent for a work item: an attempt of a stage job, served by the
+      Control API from the leased job while it runs and from the attempt log once it ends, and
+      recorded as a span with its stage, round, trigger, model, tokens by class and outcome, the
+      core fact.
     kind: "project"
-    see: ["stage", "stage round", "fact"]
-    refs: ["docs/architecture/metrics.md#run-harvest"]
+    see: ["stage", "stage round", "fact", "attempt log"]
+    refs: ["docs/architecture/metrics.md#run-harvest", "docs/architecture/job-queue.md"]
     symbols: ["StageRun"]
 
   - term: "figure"
@@ -1680,11 +1682,12 @@ terms:
 
   - term: "lock-free read"
     definition: >-
-      A read of the work-item DAG outside a locked transaction: it takes no lock and sees the
-      last committed state, in Postgres in one REPEATABLE READ READ ONLY snapshot per call.
+      A read of the work-item DAG or the job queue outside a locked transaction: it takes no
+      lock and sees the last committed state, in Postgres in one REPEATABLE READ READ ONLY
+      snapshot per call.
     kind: "project"
-    see: ["work-item DAG"]
-    refs: ["docs/architecture/item-dag.md#the-reads"]
+    see: ["work-item DAG", "job queue"]
+    refs: ["docs/architecture/item-dag.md#the-reads", "docs/architecture/job-queue.md"]
 
   - term: "active set"
     definition: >-
@@ -1753,3 +1756,13 @@ terms:
       from those changes.
     kind: "project"
     see: ["glossary PR", "semantic conflict"]
+
+  - term: "job class"
+    definition: >-
+      The group a job belongs to by its kind, by which the Control API filters jobs: a stage
+      job, a step of a work item (landing steps, waits and pins included), an interaction job or
+      a service job.
+    kind: "project"
+    see: ["job", "stage", "interaction job", "service job"]
+    refs: ["api/proto/mintswarm/control/v1/observe.proto"]
+    symbols: ["JobClass"]
