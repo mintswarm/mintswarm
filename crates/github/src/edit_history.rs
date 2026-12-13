@@ -269,7 +269,7 @@ impl Head {
 
 /// A GraphQL error whose types are all `NOT_FOUND` is [`ReadError::NotFound`]; any other error
 /// is kept.
-fn not_found_errors(error: ReadError) -> ReadError {
+pub(crate) fn not_found_errors(error: ReadError) -> ReadError {
     match error {
         ReadError::GraphQl { endpoint, types }
             if !types.is_empty() && types.iter().all(|kind| kind == "NOT_FOUND") =>

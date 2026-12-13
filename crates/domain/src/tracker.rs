@@ -7,7 +7,7 @@ use std::future::Future;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::field::{FieldError, FieldRead, FieldRef};
+use crate::field::{FieldChange, FieldError, FieldRead, FieldRef};
 use crate::hosting::CodeOwnersFile;
 use crate::ids::{IssueNumber, PrNumber, RevId};
 use crate::vcs::BranchName;
@@ -578,6 +578,32 @@ pub trait Fields: Send + Sync {
         field: &FieldRef,
         option: Option<&str>,
     ) -> impl Future<Output = Result<(), FieldError>> + Send;
+}
+
+/// The changes of a role's field on an issue, read from the tracker's timeline.
+///
+/// It is not part of [`Tracker`]: only the plane's approvals evaluator reads a field's history,
+/// to know the `msw-state` value at a command's time, so a [`Tracker`] bound alone does not give
+/// it.
+///
+/// ```compile_fail
+/// use mintswarm_domain::field::FieldRef;
+/// use mintswarm_domain::ids::IssueNumber;
+/// use mintswarm_domain::tracker::{FieldHistory, Tracker};
+///
+/// fn history<T: Tracker>(tracker: &T, field: &FieldRef) {
+///     let _ = tracker.read_field_history(IssueNumber(1), field);
+/// }
+/// ```
+pub trait FieldHistory: TrackerBase {
+    /// Every change of `field` on `issue`, in timeline order: label events in labels mode, the
+    /// issue field's added, changed and removed events in field mode. Changes of other labels
+    /// and other fields are left out.
+    fn read_field_history(
+        &self,
+        issue: IssueNumber,
+        field: &FieldRef,
+    ) -> impl Future<Output = Result<Vec<FieldChange>, Self::Error>> + Send;
 }
 
 /// The issue tracker: every capability at once. Any type implementing them all is one.

@@ -4,7 +4,7 @@
 //! [`FakeTracker`] implements the capability traits the GitHub tracker does ([`Issues`], [`Links`],
 //! [`Fields`], [`Statuses`], [`Comments`], [`Assignments`], [`Reactions`], [`CommentEdits`],
 //! [`ArtifactReads`], [`Collaborators`], [`Reviews`], [`CodeOwners`], [`CommentReads`],
-//! [`ThreadWrites`], [`ReviewApprovals`] and [`Merges`]), and refuses
+//! [`ThreadWrites`], [`ReviewApprovals`], [`FieldHistory`] and [`Merges`]), and refuses
 //! what it does: an option the role's map does not list, a status the repository does not have, a
 //! comment without a key line (whatever its mark; the note marker is not needed), a CODEOWNERS read
 //! at a revision that is not a full commit id, and `fetch_ready` and `set_issue_type`, which it
@@ -16,7 +16,10 @@
 //! labels conflict with [`FakeTracker::put_conflict`]; any [`Fields::set_field`] on that role
 //! clears it, as the labels write leaves one label. A test may script a role's value to change
 //! between reads with [`FakeTracker::script_field_changes`], as a session writing between the
-//! plane's read and write would.
+//! plane's read and write would. A role's field history is what
+//! [`FakeTracker::put_field_history`] seeds, none by default, and not kept in step with the
+//! field's value; a test may make an issue's history reads fail with
+//! [`FakeTracker::fail_field_history`], and [`FakeTracker::field_history_reads`] counts them.
 //!
 //! Pull requests carry their reviews, review threads, requested reviewers and changed files, and
 //! commits their checks, statuses and files, all seeded by the test. Each pull request has a
@@ -62,7 +65,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use mintswarm_domain::field::{
-    FieldError, FieldFinding, FieldRead, FieldRef, FieldSource, FieldValue,
+    FieldChange, FieldError, FieldFinding, FieldRead, FieldRef, FieldSource, FieldValue,
 };
 use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
@@ -74,7 +77,7 @@ use mintswarm_domain::tracker::{
     Reviews, Statuses, SubItem, TrackerBase, is_bot,
 };
 use mintswarm_domain::tracker::{ArtifactReads, Assignee, AssignmentReason, Assignments};
-use mintswarm_domain::tracker::{CommentReads, ReviewApprovals, ThreadWrites};
+use mintswarm_domain::tracker::{CommentReads, FieldHistory, ReviewApprovals, ThreadWrites};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
     AssignedEvent, IssueList, IssueQuery, IssueState, PullState, PullSummary, Token, is_commit_id,
@@ -331,6 +334,12 @@ struct State {
     conflicts: HashMap<(IssueNumber, FieldSource), Vec<String>>,
     /// The scripted value changes, applied one after each read of the field; `None` clears.
     field_changes: HashMap<(IssueNumber, FieldSource), VecDeque<Option<String>>>,
+    /// The seeded field histories, by issue and role source.
+    field_histories: HashMap<(IssueNumber, FieldSource), Vec<FieldChange>>,
+    /// The issues whose field history reads fail, with the error they fail with.
+    failing_histories: HashMap<IssueNumber, FakeTrackerError>,
+    /// How many times [`FieldHistory::read_field_history`] was called, failed reads included.
+    field_history_reads: usize,
     /// The comments carrying the bot's `+1`.
     reacted: HashSet<u64>,
     artifacts: HashMap<(IssueNumber, u64), Artifact>,
@@ -659,6 +668,9 @@ impl FakeTracker {
                 field_errors: HashMap::new(),
                 conflicts: HashMap::new(),
                 field_changes: HashMap::new(),
+                field_histories: HashMap::new(),
+                failing_histories: HashMap::new(),
+                field_history_reads: 0,
                 reacted: HashSet::new(),
                 artifacts: HashMap::new(),
                 assignees: HashMap::new(),
@@ -825,6 +837,29 @@ impl FakeTracker {
             .entry((issue.clone(), field))
             .or_default()
             .extend(changes);
+    }
+
+    /// Seeds the history of a role's field on `issue`, its changes in timeline order, replacing
+    /// any.
+    pub fn put_field_history(
+        &self,
+        issue: &IssueNumber,
+        field: FieldSource,
+        changes: Vec<FieldChange>,
+    ) {
+        self.state()
+            .field_histories
+            .insert((issue.clone(), field), changes);
+    }
+
+    /// Makes every field history read of `issue` fail with `error`.
+    pub fn fail_field_history(&self, issue: &IssueNumber, error: FakeTrackerError) {
+        self.state().failing_histories.insert(issue.clone(), error);
+    }
+
+    /// How many times [`FieldHistory::read_field_history`] was called, failed reads included.
+    pub fn field_history_reads(&self) -> usize {
+        self.state().field_history_reads
     }
 
     /// Seeds the artifact numbered `number` on `issue`, replacing any.
@@ -1951,6 +1986,27 @@ impl CommentReads for FakeTracker {
             .flat_map(|(_, comments)| comments.iter())
             .find(|comment| comment.id == id)
             .cloned())
+    }
+}
+
+impl FieldHistory for FakeTracker {
+    /// The seeded history of the role's field on `issue`, none when unseeded, or the injected
+    /// error.
+    async fn read_field_history(
+        &self,
+        issue: IssueNumber,
+        field: &FieldRef,
+    ) -> Result<Vec<FieldChange>, Self::Error> {
+        let mut state = self.state();
+        state.field_history_reads += 1;
+        if let Some(error) = state.failing_histories.get(&issue) {
+            return Err(error.clone());
+        }
+        Ok(state
+            .field_histories
+            .get(&(issue, field.source.clone()))
+            .cloned()
+            .unwrap_or_default())
     }
 }
 

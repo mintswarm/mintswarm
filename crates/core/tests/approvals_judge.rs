@@ -11,9 +11,10 @@ use mintswarm_config::{
 };
 use mintswarm_core::approvals::judge::{
     Approver, ApproverNotRead, Binding, Facts, Judged, Refusal, Verdict, decision_before, judge,
-    latest_package, needs_approver,
+    latest_package, needs_approver, placed,
 };
 use mintswarm_domain::artefact::ArtefactKind;
+use mintswarm_domain::field::{FieldChange, FieldChangeKind};
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{Comment, Issue, IssueType, Login, RepoRole};
 use mintswarm_rules::command::{BindingEntry, Command, Hint, PackageKind, binding_list};
@@ -151,6 +152,8 @@ struct Case {
     approver: Option<Approver<'static>>,
     role: RepoRole,
     state: String,
+    /// The `msw-state` history, `None` when not read.
+    history: Option<Vec<FieldChange>>,
     actions: ActionTable,
     self_logins: Vec<Login>,
 }
@@ -168,6 +171,7 @@ fn case(comments: Vec<Comment>) -> Case {
         approver: None,
         role: RepoRole::Write,
         state: AWAITING_APPROVAL.to_owned(),
+        history: None,
         actions: owner_rows(),
         self_logins: vec![Login(BOT.to_owned())],
     }
@@ -185,6 +189,7 @@ impl Case {
             trust: &self.trust,
             approver,
             state: &self.state,
+            history: self.history.as_deref(),
             actions: &self.actions,
             self_logins: &self.self_logins,
         })
@@ -891,4 +896,205 @@ fn a_refused_approve_leaves_the_package_open() {
         case.classes(),
         [(11, Class::Check(11)), (12, Class::Reject)]
     );
+}
+
+// Check 5 at the command's time, from the `msw-state` history.
+
+/// The history of an issue whose `msw-state` was set to the first value at its time, then
+/// changed to each next value at its time, as GitHub's issue field events give it.
+fn moves(steps: &[(&str, &str)]) -> Vec<FieldChange> {
+    let mut changes = Vec::new();
+    let mut previous: Option<&str> = None;
+    for (time, value) in steps {
+        if let Some(previous) = previous {
+            changes.push(FieldChange {
+                at: (*time).to_owned(),
+                kind: FieldChangeKind::Removed(Some(previous.to_owned())),
+            });
+        }
+        changes.push(FieldChange {
+            at: (*time).to_owned(),
+            kind: FieldChangeKind::Added((*value).to_owned()),
+        });
+        previous = Some(value);
+    }
+    changes
+}
+
+/// A case whose issue is at `state` now, with `history`.
+fn late(comments: Vec<Comment>, state: &str, history: Vec<FieldChange>) -> Case {
+    let mut case = case(comments);
+    case.state = state.to_owned();
+    case.history = Some(history);
+    case
+}
+
+/// Planning at minute 0, awaiting approval at minute 2, then `now` at minute 30.
+fn awaited_then(now: &str) -> Vec<FieldChange> {
+    moves(&[
+        (&at(0), "planning"),
+        (&at(2), AWAITING_APPROVAL),
+        (&at(30), now),
+    ])
+}
+
+#[test]
+fn the_1612_sequence_places_its_approve_as_awaiting() {
+    let history = moves(&[
+        ("2026-12-12T19:17:54Z", "analysing"),
+        ("2026-12-12T19:21:33Z", "planning"),
+        ("2026-12-12T19:34:00Z", AWAITING_APPROVAL),
+        ("2026-12-12T20:08:49Z", "in review"),
+    ]);
+    let mut package = package(10, 0);
+    package.created_at = "2026-12-12T19:34:00Z".to_owned();
+    package.updated_at = package.created_at.clone();
+    let mut approve = comment(11, OWNER, 0, "approve");
+    approve.created_at = "2026-12-12T19:36:35Z".to_owned();
+    approve.updated_at = approve.created_at.clone();
+    assert!(placed(&history, "in review"));
+    let case = late(vec![package, approve], "in review", history);
+    assert_eq!(case.classes(), [(11, Class::Approve)]);
+}
+
+#[test]
+fn a_late_approve_posted_while_awaiting_passes_check_five() {
+    for now in ["in review", "implementing", "planning"] {
+        let case = late(
+            vec![package(10, 3), comment(11, OWNER, 5, "approve")],
+            now,
+            awaited_then(now),
+        );
+        assert_eq!(case.classes(), [(11, Class::Approve)], "{now}");
+    }
+}
+
+#[test]
+fn an_approve_in_a_gap_out_of_awaiting_is_refused() {
+    let history = moves(&[
+        (&at(0), AWAITING_APPROVAL),
+        (&at(4), "planning"),
+        (&at(8), AWAITING_APPROVAL),
+        (&at(30), "in review"),
+    ]);
+    let case = late(
+        vec![package(10, 1), comment(11, OWNER, 5, "approve")],
+        "in review",
+        history,
+    );
+    assert_eq!(
+        refusal_of(&case, 11),
+        Refusal::NotAwaiting("planning".to_owned())
+    );
+}
+
+#[test]
+fn an_approve_after_the_state_re_entered_awaiting_passes() {
+    let history = moves(&[
+        (&at(0), AWAITING_APPROVAL),
+        (&at(4), "planning"),
+        (&at(8), AWAITING_APPROVAL),
+        (&at(30), "in review"),
+    ]);
+    let case = late(
+        vec![package(10, 1), comment(11, OWNER, 9, "approve")],
+        "in review",
+        history,
+    );
+    assert_eq!(case.classes(), [(11, Class::Approve)]);
+}
+
+#[test]
+fn a_change_in_the_commands_second_is_not_awaiting() {
+    // Into awaiting approval in the command's second.
+    let into = late(
+        vec![package(10, 1), comment(11, OWNER, 5, "approve")],
+        "in review",
+        moves(&[
+            (&at(0), "planning"),
+            (&at(5), AWAITING_APPROVAL),
+            (&at(30), "in review"),
+        ]),
+    );
+    assert_eq!(
+        refusal_of(&into, 11),
+        Refusal::NotAwaiting("planning".to_owned())
+    );
+    // Out of awaiting approval in the command's second.
+    let out = late(
+        vec![package(10, 1), comment(11, OWNER, 5, "approve")],
+        "in review",
+        moves(&[(&at(0), AWAITING_APPROVAL), (&at(5), "in review")]),
+    );
+    assert_eq!(
+        refusal_of(&out, 11),
+        Refusal::NotAwaiting("in review".to_owned())
+    );
+}
+
+#[test]
+fn a_late_reject_is_judged_by_the_value_at_its_time() {
+    let case = late(
+        vec![package(10, 3), comment(11, OWNER, 5, "reject")],
+        "in review",
+        awaited_then("in review"),
+    );
+    assert_eq!(case.classes(), [(11, Class::Reject)]);
+
+    let early = late(
+        vec![package(10, 0), comment(11, OWNER, 1, "reject")],
+        "in review",
+        awaited_then("in review"),
+    );
+    assert_eq!(
+        refusal_of(&early, 11),
+        Refusal::NotAwaiting("planning".to_owned())
+    );
+}
+
+#[test]
+fn an_unplaced_history_judges_the_current_value() {
+    // A history that ends elsewhere than the current value, and one never read.
+    for history in [Some(awaited_then("implementing")), Some(Vec::new()), None] {
+        let mut case = late(
+            vec![package(10, 3), comment(11, OWNER, 5, "approve")],
+            "in review",
+            Vec::new(),
+        );
+        case.history = history.clone();
+        assert_eq!(
+            refusal_of(&case, 11),
+            Refusal::NotAwaiting("in review".to_owned()),
+            "{history:?}"
+        );
+    }
+}
+
+#[test]
+fn a_late_approve_binds_the_package_it_answered() {
+    let comments = vec![package(10, 3), comment(11, OWNER, 5, "approve")];
+    let expected = latest_package(&comments, &[Login(BOT.to_owned())])
+        .unwrap()
+        .binding()
+        .unwrap();
+    let case = late(comments, "in review", awaited_then("in review"));
+    let judged = case.run().unwrap();
+    let Verdict::Approve { binding, .. } = &judged[0].verdict else {
+        panic!("{judged:?}");
+    };
+    assert_eq!(binding, &expected);
+    assert_eq!(binding.package_id, 10);
+    assert_eq!(binding.sha256, SHA);
+    assert_eq!(binding.entries, entries(PackageKind::Plan, SHA));
+}
+
+#[test]
+fn a_late_approve_after_a_newer_package_predates_it() {
+    let newer = bot_comment(12, BOT, 7, &package_body(PackageKind::Plan, SHA_B));
+    let case = late(
+        vec![package(10, 3), comment(11, OWNER, 5, "approve"), newer],
+        "in review",
+        awaited_then("in review"),
+    );
+    assert_eq!(refusal_of(&case, 11), Refusal::Predates);
 }
