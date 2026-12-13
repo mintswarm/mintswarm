@@ -15,7 +15,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::watch::{
-    AppendOutcome, MemoryWatchLog, ProjectSenders, Retention, Senders, WEBHOOK_KIND, WatchLog,
+    AppendOutcome, MemoryWatchLog, ProjectSenders, Retention, SUBSCRIBE_STREAMS_MAX, Senders,
+    WEBHOOK_KIND, WatchLog,
 };
 use mintswarm_proto::watch::v1::watch_service_client::WatchServiceClient;
 use mintswarm_proto::watch::v1::{
@@ -38,9 +39,6 @@ const STATUS_TYPE: &str = "type.googleapis.com/google.rpc.Status";
 
 /// How long one read of a stream may take.
 const READ: Duration = Duration::from_secs(5);
-
-/// The server's open-stream limit, as `watch.proto` states it.
-const STREAMS_MAX: usize = 64;
 
 /// `serve::host` over a shared [`MemoryWatchLog`], its API listener on a loopback socket.
 struct Plane {
@@ -403,7 +401,7 @@ async fn a_resumed_http_subscription_gets_the_events_after_its_cursor_and_none_b
 async fn a_dropped_http_stream_frees_its_slot() {
     let plane = Plane::start().await;
     let mut held = Vec::new();
-    for _ in 0..STREAMS_MAX {
+    for _ in 0..SUBSCRIBE_STREAMS_MAX {
         let mut subscriber = plane.subscribe_http("?heartbeat_seconds=5", false).await;
         subscriber.next().await;
         held.push(subscriber);
