@@ -1861,3 +1861,14 @@ terms:
     kind: "project"
     see: ["runner", "lease", "continuation"]
     refs: ["docs/architecture/job-queue.md#assignment"]
+
+  - term: "pipeline pull request"
+    aliases: ["pipeline PR"]
+    definition: >-
+      A pull request into the work branch that a mintswarm pipeline lands, and whose
+      mintswarm/landing check the session or the keeper posts; until the engine derives it from
+      the compiled program, one whose head branch is under mintswarm/ and whose author is the
+      bee.
+    kind: "project"
+    see: ["bee", "keeper check", "work branch"]
+    refs: ["docs/architecture/approvals.md#the-keeper-module"]
