@@ -12,10 +12,12 @@
 //!   sweep and commit entries in the tables, and, with `tracker.state`, its evaluators and
 //!   hand-off, says so with a `loaded` line, and plans its start sweep. A project whose settings
 //!   hold no `tracker.state` gets one `off` line and a reconcile-only hand-off
-//!   ([`StateSync::reconcile_only`]), with no evaluator: its deliveries plan `reconcile` jobs,
-//!   and it is still swept, its sweep planning `reconcile` and `reconcile_pull` jobs and no
-//!   `evaluate`. A project whose builder fails gets one `off` line and a reconcile-only hand-off,
-//!   and is not swept. Approvals and the keeper are on: the hand-off reduces
+//!   ([`StateSync::reconcile_only`]), with no evaluator: its deliveries plan `reconcile` and
+//!   `reconcile_pull` jobs, and it is still swept, its sweep planning `reconcile` and
+//!   `reconcile_pull` jobs and no `evaluate`. A project whose builder fails gets one `off` line
+//!   and a reconcile-only hand-off, and is not swept. Either hand-off is given the project's
+//!   GitHub code repositories ([`StateSync::with_code_repositories`]), whose pull requests'
+//!   deliveries plan `reconcile_pull`. Approvals and the keeper are on: the hand-off reduces
 //!   deliveries for them ([`StateSync::with_approvals`]), the evaluators judge approval commands
 //!   ([`Evaluator::with_approvals`]) and evaluate each factory pull request against the
 //!   project's work branch ([`Evaluator::with_keeper`]), and neither judges nor answers a
@@ -26,8 +28,9 @@
 //! - [`DeliveryRelay`] is the ingest's hand-off: it only tries to put the delivery on a bounded
 //!   channel, so an append never waits on the queue, still less on an evaluation. Its
 //!   [`RelayDrain`] hands each delivery to the project's [`StateSync::on_delivery`], which plans
-//!   a `reconcile` of every number it names, and an evaluation as the `evaluate` that number's
-//!   `reconcile` blocks. A full channel, a failed hand-off, a failed start sweep and a lost
+//!   a `reconcile` of every number it names, an evaluation as the `evaluate` that number's
+//!   `reconcile` blocks, and a `reconcile_pull` of a pull request in a code repository. A full
+//!   channel, a failed hand-off, a failed start sweep and a lost
 //!   delivery mark the project, or for a lost delivery every loaded project, for a sweep; a mark
 //!   is cleared once [`plan_sweep`] succeeds, or at once for a project that is not swept, one
 //!   whose builder failed, and [`SWEEP_RETRY`] later the marks left are tried again. What the
@@ -381,7 +384,7 @@ impl ProjectBuilder for GitHubBuilder {
 }
 
 /// The repository a project tracks, the branch its factory pull requests merge into, and its
-/// code repositories, whose pull requests the sweep lists.
+/// code repositories, whose pull requests deliveries reconcile and the sweep lists.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tracked {
     /// The repository whose issues the project tracks, `owner/name`.
@@ -421,7 +424,8 @@ pub struct LoadSetup<P: ProjectBuilder> {
 /// tables. With `tracker.state` it also sets its evaluators (approvals and the keeper on) and
 /// hand-off (approvals on), and reports a `loaded` [`Report::StateSync`] line; without it, it
 /// reports one `off` line and sets a reconcile-only hand-off ([`StateSync::reconcile_only`]),
-/// and its sweep plans no `evaluate`. Either way it plans the start sweep with [`plan_sweep`],
+/// and its sweep plans no `evaluate`. Either hand-off plans `reconcile_pull` for the pull
+/// requests of its code repositories. Either way it plans the start sweep with [`plan_sweep`],
 /// marking the project on the relay when that fails, with a `sweep_failed` line. A project
 /// whose builder fails gets one `off` line and a reconcile-only hand-off, with no evaluator,
 /// sweep, commit entry or start sweep. A project with no tracked GitHub repository, or whose
@@ -477,7 +481,8 @@ pub async fn load_projects<P>(
             off(error);
             setup.tables.hand_offs.set(
                 &project,
-                StateSync::reconcile_only(setup.queue.clone(), project.clone(), repository.clone()),
+                StateSync::reconcile_only(setup.queue.clone(), project.clone(), repository.clone())
+                    .with_code_repositories(code_repositories.clone()),
             );
         };
         let built = match setup.builder.build(repository, &settings) {
@@ -534,7 +539,8 @@ pub async fn load_projects<P>(
                 &state.source,
                 built.keeper,
             )
-            .with_approvals(),
+            .with_approvals()
+            .with_code_repositories(code_repositories.clone()),
         );
         report(&Report::StateSync {
             project: project.0.clone(),

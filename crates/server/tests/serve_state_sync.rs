@@ -1,7 +1,9 @@
 //! State-sync in `serve`, over the in-memory tracker and a real database: each delivery the host
 //! ingests reaches the project's hand-off and its evaluation, a project is swept once its trust
-//! loads and again after a lost delivery, a held evaluation holds back no delivery, a project
-//! without `tracker.state` is swept and gets `reconcile` jobs and no `evaluate`, and the built binary's
+//! loads and again after a lost delivery, a held evaluation holds back no delivery, a pull
+//! request delivery in a code repository plans its `reconcile_pull`, a project without
+//! `tracker.state` is swept and gets `reconcile` and `reconcile_pull` jobs and no `evaluate`,
+//! and the built binary's
 //! `state-sync` subcommand plans the pairs a running plane applies.
 //!
 //! Every wait polls with a bounded deadline. Runs only with `--features pg-tests` and a local
@@ -572,6 +574,39 @@ fn reconcile_key(number: u64) -> String {
     format!("reconcile:{PROJECT}:{REPO}#{number}")
 }
 
+fn reconcile_pull_key(number: u64) -> String {
+    format!("reconcile_pull:{PROJECT}:{REPO}#{number}")
+}
+
+/// A `pull_request` delivery of `action` on pull request `number` of [`REPO`].
+fn pull_request(action: &str, number: u64) -> Value {
+    json!({
+        "action": action,
+        "number": number,
+        "pull_request": {
+            "number": number,
+            "draft": false,
+            "head": { "ref": "feat/1-thing", "sha": "0123456789abcdef0123456789abcdef01234567" },
+        },
+        "repository": repository(REPO),
+        "sender": sender(MAINTAINER),
+    })
+}
+
+/// A `pull_request_review` delivery of `action` on pull request `number` of [`REPO`].
+fn pull_request_review(action: &str, number: u64) -> Value {
+    json!({
+        "action": action,
+        "review": { "id": 1, "state": "approved" },
+        "pull_request": {
+            "number": number,
+            "head": { "ref": "feat/1-thing", "sha": "0123456789abcdef0123456789abcdef01234567" },
+        },
+        "repository": repository(REPO),
+        "sender": sender(MAINTAINER),
+    })
+}
+
 /// Every webhook event `store` holds.
 async fn stored(store: &MemoryWatchLog) -> usize {
     let filter = Filter::new(WatchFilter {
@@ -974,6 +1009,29 @@ projects:
 }
 
 #[tokio::test]
+async fn an_ingested_pull_request_delivery_plans_its_reconcile_pull() {
+    let mut world = world().await;
+    world.load().await;
+    let store = Arc::new(MemoryWatchLog::new());
+    let host = hosted(&world, Arc::clone(&store)).await;
+    assert_eq!(
+        post(
+            &host.receiver,
+            "pull_request",
+            "d-opened",
+            &pull_request("opened", 11)
+        )
+        .await,
+        StatusCode::ACCEPTED
+    );
+    until("the pull request's reconcile_pull", async || {
+        world.jobs_keyed(&reconcile_pull_key(11)).await == 1
+    })
+    .await;
+    assert_eq!(world.jobs("JOB_KIND_RECONCILE_PULL").await, 1);
+}
+
+#[tokio::test]
 async fn a_project_without_tracker_state_gets_reconcile_jobs_only() {
     let mut world = world().await;
     world
@@ -987,6 +1045,11 @@ async fn a_project_without_tracker_state_gets_reconcile_jobs_only() {
     for (event, delivery, body) in [
         ("issues", "d-closed", closed(3)),
         ("issue_dependencies", "d-linked", blocked_by_added(7, 4)),
+        (
+            "pull_request_review",
+            "d-reviewed",
+            pull_request_review("submitted", 12),
+        ),
     ] {
         assert_eq!(
             post(&host.receiver, event, delivery, &body).await,
@@ -995,8 +1058,10 @@ async fn a_project_without_tracker_state_gets_reconcile_jobs_only() {
     }
     until("the reconcile jobs", async || {
         world.jobs("JOB_KIND_RECONCILE").await == 3
+            && world.jobs("JOB_KIND_RECONCILE_PULL").await == 1
     })
     .await;
+    assert_eq!(world.jobs_keyed(&reconcile_pull_key(12)).await, 1);
     for number in [3, 7, 4] {
         assert_eq!(
             world.jobs_keyed(&reconcile_key(number)).await,

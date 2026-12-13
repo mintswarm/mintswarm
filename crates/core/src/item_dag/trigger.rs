@@ -6,23 +6,28 @@
 //! `evaluate` job.
 //!
 //! - **Reconcile targets.** An `issues` delivery of an issue in the plane's own repository names
-//!   that issue; an `issue_dependencies` or `sub_issues` delivery that touches the repository
-//!   names both its sides, each in its own repository.
+//!   that issue, an assignment or field write included, whoever sent it; an `issue_dependencies`
+//!   or `sub_issues` delivery that touches the repository names both its sides, each in its own
+//!   repository.
 //! - **State-sync's entries.** A close or reopen of an issue gives that issue, marked for
 //!   fan-out, so its evaluation reads the issues it blocks. A dependency change gives the blocked
 //!   issue, with the blocker, its repository and the change as its cause, so a blocker in
 //!   another repository is named as one too. Only blocked issues in the plane's own repository
 //!   get one.
 //! - **The pick-up.** The write that sets an issue to `queued`, by anyone but the keeper, gives
-//!   that issue an entry, which the rule then evaluates with no step of the session's own; it
-//!   reads the raw payload for a field's name and option, which the normalised event does not
-//!   carry.
+//!   that issue an entry, merged into the target its delivery already names, which the rule then
+//!   evaluates with no step of the session's own; it reads the raw payload for a field's name and
+//!   option, which the normalised event does not carry.
+//!
+//! [`reduce_pull`] gives the pull request a `pull_request` or `pull_request_review` delivery
+//! names in one of the project's code repositories, whose `reconcile_pull` job re-reads it into
+//! the DAG's pull rows; it never carries an entry.
 
 use std::time::Duration;
 
 use mintswarm_config::QUEUED;
 use mintswarm_domain::field::{FieldSource, LabelPattern};
-use mintswarm_domain::ids::IssueNumber;
+use mintswarm_domain::ids::{IssueNumber, PrNumber};
 use mintswarm_domain::item_dag::{ItemKey, reconcile_key, reconcile_payload};
 use mintswarm_domain::item_graph::ItemRef;
 use mintswarm_domain::tracker::Login;
@@ -37,13 +42,17 @@ use crate::state_sync::rule::{BlockerChange, BlockerChangeKind};
 use crate::watch::{Normalised, WEBHOOK_KIND};
 
 /// The `issues` actions whose issue is reconciled.
-const ISSUE_ACTIONS: [&str; 10] = [
+const ISSUE_ACTIONS: [&str; 14] = [
     "opened",
     "edited",
     "labeled",
     "unlabeled",
     "typed",
     "untyped",
+    "assigned",
+    "unassigned",
+    "field_added",
+    "field_removed",
     "closed",
     "reopened",
     "deleted",
@@ -65,6 +74,22 @@ const SUB_ISSUE_ACTIONS: [&str; 4] = [
     "parent_issue_added",
     "parent_issue_removed",
 ];
+
+/// The `pull_request` actions whose pull request is reconciled.
+const PULL_REQUEST_ACTIONS: [&str; 9] = [
+    "opened",
+    "edited",
+    "synchronize",
+    "ready_for_review",
+    "converted_to_draft",
+    "review_requested",
+    "review_request_removed",
+    "closed",
+    "reopened",
+];
+
+/// The `pull_request_review` actions whose pull request is reconciled.
+const PULL_REQUEST_REVIEW_ACTIONS: [&str; 2] = ["submitted", "dismissed"];
 
 /// One number a delivery names: its `reconcile`, and the `evaluate` entry state-sync gives it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,8 +115,8 @@ pub struct PickUp<'a> {
 /// [`Entry::merge`]; empty for any delivery that is not a GitHub webhook or names no number.
 ///
 /// - An `issues` delivery with `opened`, `edited`, `labeled`, `unlabeled`, `typed`, `untyped`,
-///   `closed`, `reopened`, `deleted` or `transferred` on an issue in `repository` gives the
-///   issue.
+///   `assigned`, `unassigned`, `field_added`, `field_removed`, `closed`, `reopened`, `deleted`
+///   or `transferred` on an issue in `repository` gives the issue, whoever sent it.
 /// - An `issue_dependencies` delivery with `blocked_by_added`, `blocked_by_removed`,
 ///   `blocking_added` or `blocking_removed` gives both sides, each in its own repository, or in
 ///   `repository` when the side names none.
@@ -107,8 +132,8 @@ pub struct PickUp<'a> {
 /// reopen of the issue, marked for fan-out, with a triggered cause that carries no blocker
 /// change; a dependency change on a blocked issue in `repository`, with the blocking issue added
 /// or removed as its cause, named with its own repository; and, with `pick_up` given, the
-/// write that sets an issue to `queued`, which creates its target when the delivery names none
-/// (a `field_added`).
+/// write that sets an issue to `queued`, whose `field_added` or `labeled` already names the
+/// issue's target.
 pub fn reduce(delivery: &Normalised, repository: &str, pick_up: Option<PickUp<'_>>) -> Vec<Target> {
     let event = &delivery.event;
     if event.kind != WEBHOOK_KIND {
@@ -161,6 +186,43 @@ pub fn reduce(delivery: &Normalised, repository: &str, pick_up: Option<PickUp<'_
         }
     }
     targets.0
+}
+
+/// The pull request `delivery` names, `(repository, number)` with the repository as the delivery
+/// spells it, when it is in one of `code_repositories` (each `owner/name`, compared ASCII
+/// case-insensitively); `None` for any delivery that is not a GitHub webhook or names no such
+/// pull request.
+///
+/// - A `pull_request` delivery with `opened`, `edited`, `synchronize`, `ready_for_review`,
+///   `converted_to_draft`, `review_requested`, `review_request_removed`, `closed` or `reopened`
+///   gives its pull request.
+/// - A `pull_request_review` delivery with `submitted` or `dismissed` gives the pull request
+///   reviewed.
+///
+/// Number 0 is never given.
+pub fn reduce_pull(
+    delivery: &Normalised,
+    code_repositories: &[String],
+) -> Option<(String, PrNumber)> {
+    let event = &delivery.event;
+    if event.kind != WEBHOOK_KIND {
+        return None;
+    }
+    let Some(v1::watch_event::Body::GithubWebhook(webhook)) = &event.body else {
+        return None;
+    };
+    let action = webhook.action.as_str();
+    let listed = match webhook.event.as_str() {
+        "pull_request" => PULL_REQUEST_ACTIONS.contains(&action),
+        "pull_request_review" => PULL_REQUEST_REVIEW_ACTIONS.contains(&action),
+        _ => false,
+    };
+    let subject = event.subject.as_ref()?;
+    let code = code_repositories
+        .iter()
+        .any(|code| code.eq_ignore_ascii_case(&subject.repository));
+    (listed && code && subject.item_kind() == v1::ItemKind::PullRequest && subject.number != 0)
+        .then(|| (subject.repository.clone(), PrNumber(subject.number)))
 }
 
 /// The `reconcile` job of `key` at `priority`: a plane service job of `key`'s project and

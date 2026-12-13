@@ -1,8 +1,9 @@
 //! Roles: their read points, presets and the registry.
 
 use mintswarm_domain::field::{FieldMap, FieldMapSpec, SourceSpec};
-use mintswarm_domain::role::{ReadPoint, Role, RoleDescriptor, SizeRole, roles};
-use mintswarm_domain::scale::Size;
+use mintswarm_domain::priority::Priority;
+use mintswarm_domain::role::{PriorityRole, ReadPoint, Role, RoleDescriptor, SizeRole, roles};
+use mintswarm_domain::scale::{Scale, Size};
 
 fn preset_map(name: &str) -> FieldMap<Size> {
     let preset = SizeRole::PRESETS
@@ -35,6 +36,40 @@ fn every_registered_role_reports_its_read_point() {
     assert_eq!(size.read_point(), ReadPoint::PinnedBase);
     assert_eq!(SizeRole::READ_POINT, ReadPoint::PinnedBase);
     assert_eq!(SizeRole.name(), SizeRole::NAME);
+    let priority = registered
+        .iter()
+        .find(|role| role.name() == "priority")
+        .expect("priority is registered");
+    assert_eq!(priority.read_point(), ReadPoint::WorkHead);
+    assert_eq!(PriorityRole::READ_POINT, ReadPoint::WorkHead);
+}
+
+#[test]
+fn priority_preset_is_the_design_block_read_only() {
+    let preset = PriorityRole::PRESETS
+        .iter()
+        .find(|preset| preset.name == "github")
+        .expect("github preset");
+    let spec = FieldMapSpec {
+        source: SourceSpec::Field {
+            name: "Priority".into(),
+        },
+        default: preset.default.into(),
+        options: preset.option_specs(),
+    };
+    let map: FieldMap<Priority> = FieldMap::new(spec).unwrap();
+    assert!(map.is_read_only());
+    assert_eq!(map.default(), Priority::Medium);
+    assert_eq!(map.options().len(), 4);
+    for (name, level) in [
+        ("Urgent", Priority::Urgent),
+        ("High", Priority::High),
+        ("Medium", Priority::Medium),
+        ("Low", Priority::Low),
+    ] {
+        assert_eq!(map.option(name).unwrap().reads_as, level, "{name}");
+        assert_eq!(level.name(), name.to_ascii_lowercase());
+    }
 }
 
 #[test]

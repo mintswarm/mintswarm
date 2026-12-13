@@ -3,7 +3,10 @@
 #![cfg(test)]
 
 use mintswarm_config::{Error, load_repo_config, load_repo_config_with_roles};
-use mintswarm_domain::role::{Preset, ReadPoint, Role, RoleDescriptor, SizeRole, roles};
+use mintswarm_domain::priority::Priority;
+use mintswarm_domain::role::{
+    Preset, PriorityRole, ReadPoint, Role, RoleDescriptor, SizeRole, roles,
+};
 use mintswarm_domain::scale::{Scale, Size};
 
 /// The sections every config needs, after `tracker`.
@@ -39,6 +42,20 @@ const SIZE: &str = "
         Low:    { range: XS-S,   write: false }
         Medium: { range: M-L,    write: false }
         High:   { range: XL-4XL, write: false, reads_as: 2XL }
+";
+
+/// The design §4.2 `priority` entry: four options, none written, default `medium`.
+const PRIORITY: &str = "
+    priority:
+      source: field
+      field: Priority
+      label: \"priority:{option}\"
+      default: medium
+      options:
+        Urgent: { range: urgent, write: false }
+        High:   { range: high,   write: false }
+        Medium: { range: medium, write: false }
+        Low:    { range: low,    write: false }
 ";
 
 /// A config whose `tracker.fields` holds `entries`.
@@ -212,11 +229,103 @@ fn a_second_scale_loads_beside_size_without_loader_change() {
     let unregistered = schema_error(load_repo_config(&text));
     assert_eq!(unregistered.path(), "tracker.fields.level");
 
-    let priority = schema_error(load_repo_config(&config(
-        "\n    priority: { source: off }\n",
+    let urgency = schema_error(load_repo_config(&config(
+        "\n    urgency: { source: off }\n",
     )));
-    assert_eq!(priority.path(), "tracker.fields.priority");
-    assert!(priority.message().contains("size"), "{priority}");
+    assert_eq!(urgency.path(), "tracker.fields.urgency");
+}
+
+/// The design §4.2 `priority` entry with `from` replaced by `to`.
+fn priority_with(from: &str, to: &str) -> String {
+    assert!(PRIORITY.contains(from), "{from}");
+    config(&PRIORITY.replacen(from, to, 1))
+}
+
+#[test]
+fn design_priority_block_loads_read_only_with_medium_default() {
+    let loaded = load_repo_config(&config(&format!("{SIZE}{PRIORITY}"))).unwrap();
+    let map = loaded
+        .field_map::<PriorityRole>()
+        .expect("priority is mapped");
+    assert!(map.is_read_only());
+    assert_eq!(map.default(), Priority::Medium);
+    assert_eq!(map.options().len(), 4);
+    for (name, level) in [
+        ("Urgent", Priority::Urgent),
+        ("High", Priority::High),
+        ("Medium", Priority::Medium),
+        ("Low", Priority::Low),
+    ] {
+        assert_eq!(map.option(name).unwrap().reads_as, level, "{name}");
+    }
+}
+
+#[test]
+fn priority_entry_covering_some_levels_loads() {
+    let text = config(
+        "
+    priority:
+      source: labels
+      label: \"priority:{option}\"
+      default: medium
+      options:
+        High: { range: high, write: false }
+        Low:  { range: low,  write: false }
+",
+    );
+    let loaded = load_repo_config(&text).unwrap();
+    let map = loaded
+        .field_map::<PriorityRole>()
+        .expect("priority is mapped");
+    assert!(map.is_read_only());
+    assert_eq!(map.options().len(), 2);
+}
+
+#[test]
+fn priority_entry_breaks_are_refused_at_their_key() {
+    let option = "tracker.fields.priority.options.Urgent";
+    let cases = [
+        (
+            priority_with(
+                "{ range: urgent, write: false }",
+                "{ range: \"\", write: false }",
+            ),
+            option,
+        ),
+        (
+            priority_with(
+                "{ range: urgent, write: false }",
+                "{ range: high-low, write: false }",
+            ),
+            option,
+        ),
+        (
+            priority_with(
+                "{ range: urgent, write: false }",
+                "{ range: critical, write: false }",
+            ),
+            option,
+        ),
+        (
+            priority_with("default: medium", "default: critical"),
+            "tracker.fields.priority.default",
+        ),
+    ];
+    for (text, path) in cases {
+        let error = schema_error(load_repo_config(&text));
+        assert_eq!(error.path(), path, "{error}");
+    }
+}
+
+#[test]
+fn priority_off_or_absent_loads() {
+    let off = load_repo_config(&config(&format!(
+        "{SIZE}\n    priority: {{ source: off }}\n"
+    )))
+    .unwrap();
+    assert!(off.field_map::<PriorityRole>().is_none());
+    let absent = load_repo_config(&config(SIZE)).unwrap();
+    assert!(absent.field_map::<PriorityRole>().is_none());
 }
 
 #[test]

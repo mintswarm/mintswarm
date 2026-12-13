@@ -445,12 +445,13 @@ terms:
   - term: "sweep"
     aliases: ["reconcile sweep"]
     definition: >-
-      A reconciliation pass that re-reads the tracker's trusted issues updated since a stored
-      checkpoint, the open factory pull requests, and the issues the work-item DAG holds as
-      active, so that changes whose deliveries were missed still apply.
+      A project's periodic reconciliation pass, the work-item DAG's first fill and its backstop
+      for missed deliveries: it lists the tracker's trusted issues, the DAG's active set and the
+      code repositories' open and recently closed pull requests, plans their reconcile jobs and
+      evaluations, and stores its checkpoint once every one of them has finished.
     kind: "project"
-    see: ["work-item DAG"]
-    refs: ["crates/core/src/state_sync/sweep.rs"]
+    see: ["work-item DAG", "active set"]
+    refs: ["docs/architecture/item-dag.md", "docs/architecture/state-sync.md"]
 
   - term: "blocker"
     aliases: ["blocked-by edge"]
@@ -1645,3 +1646,47 @@ terms:
     kind: "project"
     see: ["phase 1", "size", "priority share"]
     refs: ["https://github.com/mintswarm/mintswarm/issues/298#issuecomment-7126940158"]
+
+  - term: "pick-up"
+    definition: >-
+      The write that sets an issue's msw-state to queued, by anyone but the keeper, which
+      state-sync evaluates at once as the start of the issue's work.
+    kind: "project"
+    see: ["msw-state", "keeper"]
+    refs: ["crates/core/src/item_dag/trigger.rs", "docs/architecture/state-sync.md"]
+    symbols: ["PickUp"]
+
+  - term: "pull row"
+    definition: >-
+      The work-item DAG's record of one pull request of a project's code repositories, with its
+      draft, review and merge facts, its phase and its link to the item its head branch names,
+      written by the reconcile_pull job.
+    kind: "project"
+    see: ["work-item DAG", "pull request phase"]
+    refs: ["docs/architecture/item-dag.md#pull-request-reconciliation"]
+    symbols: ["PullRow"]
+
+  - term: "Control API"
+    definition: >-
+      The plane's API for clients (the console MCP, the CLI and the UI), defined once as the
+      mintswarm.control.v1 gRPC services with HTTP bindings and served as gRPC and HTTP JSON.
+    kind: "project"
+    see: ["control plane", "work-item DAG"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/578"]
+    symbols: ["ObserveService"]
+
+  - term: "lock-free read"
+    definition: >-
+      A read of the work-item DAG outside a locked transaction: it takes no lock and sees the
+      last committed state, in Postgres in one REPEATABLE READ READ ONLY snapshot per call.
+    kind: "project"
+    see: ["work-item DAG"]
+    refs: ["docs/architecture/item-dag.md#the-reads"]
+
+  - term: "active set"
+    definition: >-
+      The work-item DAG rows a sweep reconciles whatever the tracker's listings give: every row
+      that is admitted or admissible, and every stub that blocks an admitted open row.
+    kind: "project"
+    see: ["sweep", "work-item DAG", "admission"]
+    refs: ["docs/architecture/item-dag.md"]

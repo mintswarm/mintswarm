@@ -1,10 +1,14 @@
 //! Roles: the uses a tracker field is put to, design §4.1 and §4.2.
 //!
+//! Two roles are registered: [`SizeRole`], read at the job's pinned base, and [`PriorityRole`],
+//! read-only and read at the work branch's head.
+//!
 //! A role fixes, in code, its scale, the commit its config entry is read at (R2) and the presets
 //! setup offers. The config loader finds roles through a registry of [`RoleDescriptor`]s, so
 //! adding a role needs only a descriptor and no change to the loader.
 
 use crate::field::{FieldMap, FieldMapError, FieldMapSpec, OptionSpec};
+use crate::priority::Priority;
 use crate::scale::{Scale, Size};
 
 /// The commit a role's config entry is read at, design §4.2 (R2).
@@ -147,7 +151,40 @@ impl Role for SizeRole {
     const PRESETS: &'static [Preset] = SIZE_PRESETS;
 }
 
+/// The `priority` role: how urgent a piece of work is, never written by the plane and read at
+/// the work branch's head.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PriorityRole;
+
+const fn read_only(name: &'static str, range: &'static str) -> PresetOption {
+    PresetOption {
+        name,
+        range,
+        write: false,
+        reads_as: None,
+    }
+}
+
+/// The `priority` preset: GitHub's Priority field, each option its own level, none written.
+const PRIORITY_PRESETS: &[Preset] = &[Preset {
+    name: "github",
+    default: "medium",
+    options: &[
+        read_only("Urgent", "urgent"),
+        read_only("High", "high"),
+        read_only("Medium", "medium"),
+        read_only("Low", "low"),
+    ],
+}];
+
+impl Role for PriorityRole {
+    type Scale = Priority;
+    const NAME: &'static str = "priority";
+    const READ_POINT: ReadPoint = ReadPoint::WorkHead;
+    const PRESETS: &'static [Preset] = PRIORITY_PRESETS;
+}
+
 /// The registered roles.
 pub fn roles() -> &'static [&'static dyn RoleDescriptor] {
-    &[&SizeRole]
+    &[&SizeRole, &PriorityRole]
 }

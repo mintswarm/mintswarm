@@ -1,20 +1,22 @@
-//! The delivery reduction `item_dag::trigger::reduce`, over deliveries through the webhook
-//! normaliser: the `reconcile` target of every number the listed `issues`, `issue_dependencies`
-//! and `sub_issues` actions name, the sides outside the plane's repository, state-sync's entries
-//! and the pick-up's merged into their numbers' targets, two spellings of one repository, and
-//! the `reconcile` job a target plans.
+//! The delivery reductions `item_dag::trigger::reduce` and `reduce_pull`, over deliveries
+//! through the webhook normaliser: the `reconcile` target of every number the listed `issues`,
+//! `issue_dependencies` and `sub_issues` actions name, the assignment and field writes whoever
+//! sent them, the sides outside the plane's repository, state-sync's entries and the pick-up's
+//! merged into their numbers' targets, two spellings of one repository, the `reconcile` job a
+//! target plans, and the pull request the listed `pull_request` and `pull_request_review`
+//! actions name in a code repository.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
 use std::time::Duration;
 
 use mintswarm_config::{QUEUED, Trust};
-use mintswarm_core::item_dag::trigger::{PickUp, Target, reconcile_job, reduce};
+use mintswarm_core::item_dag::trigger::{PickUp, Target, reconcile_job, reduce, reduce_pull};
 use mintswarm_core::state_sync::queue::Entry;
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::watch::{Normalised, Senders, normalise};
 use mintswarm_domain::field::FieldSource;
-use mintswarm_domain::ids::{IssueNumber, ProjectId};
+use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId};
 use mintswarm_domain::item_dag::{ItemKey, reconcile_key, reconcile_target};
 use mintswarm_domain::item_graph::ItemRef;
 use mintswarm_domain::tracker::Login;
@@ -29,13 +31,17 @@ const MAINTAINER: &str = "maintainer";
 const KEEPER: &str = "keeper[bot]";
 
 /// The listed `issues` actions, each reconciling its issue.
-const ISSUE_ACTIONS: [&str; 10] = [
+const ISSUE_ACTIONS: [&str; 14] = [
     "opened",
     "edited",
     "labeled",
     "unlabeled",
     "typed",
     "untyped",
+    "assigned",
+    "unassigned",
+    "field_added",
+    "field_removed",
     "closed",
     "reopened",
     "deleted",
@@ -157,6 +163,75 @@ fn field_added(number: u64, option: &str, by: &str) -> Value {
     })
 }
 
+/// The raw payload of a `field_added` delivery on issue `number` that sets the field `field` to
+/// `option`, by `by`.
+fn field_set(number: u64, field: &str, option: &str, by: &str) -> Value {
+    let mut payload = field_added(number, option, by);
+    payload["issue_field"]["name"] = json!(field);
+    payload
+}
+
+/// The raw payload of a `field_removed` delivery on issue `number` that clears `msw-state`, by
+/// `by`.
+fn field_removed(number: u64, by: &str) -> Value {
+    json!({
+        "action": "field_removed",
+        "issue": { "number": number },
+        "issue_field": { "field_type": "single_select", "id": 1, "name": "msw-state" },
+        "issue_field_value": null,
+        "repository": repository(REPO),
+        "sender": sender(by),
+    })
+}
+
+/// An `assigned` or `unassigned` delivery of `action` on issue `number`, by `by`.
+fn assignment(action: &str, number: u64, by: &str) -> Value {
+    let mut payload = issues(action, REPO, number, by);
+    payload["assignee"] = sender("someone");
+    payload
+}
+
+/// A `pull_request` delivery of `action` on pull request `number` of `repo`.
+fn pull_request(action: &str, repo: &str, number: u64) -> Value {
+    json!({
+        "action": action,
+        "number": number,
+        "pull_request": {
+            "number": number,
+            "title": format!("Pull request {number}"),
+            "draft": false,
+            "merged": false,
+            "head": { "ref": "feat/1-thing", "sha": "0123456789abcdef0123456789abcdef01234567" },
+        },
+        "repository": repository(repo),
+        "sender": sender(MAINTAINER),
+    })
+}
+
+/// A `pull_request_review` delivery of `action` on pull request `number` of `repo`.
+fn pull_request_review(action: &str, repo: &str, number: u64) -> Value {
+    json!({
+        "action": action,
+        "review": { "id": 1, "state": "approved", "body": "" },
+        "pull_request": {
+            "number": number,
+            "title": format!("Pull request {number}"),
+            "head": { "ref": "feat/1-thing", "sha": "0123456789abcdef0123456789abcdef01234567" },
+        },
+        "repository": repository(repo),
+        "sender": sender(MAINTAINER),
+    })
+}
+
+/// The recorded delivery `tests/fixtures/webhooks/<name>.json`.
+fn fixture(name: &str) -> Value {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/webhooks")
+        .join(format!("{name}.json"));
+    let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    serde_json::from_slice(&bytes).expect("the fixture is JSON")
+}
+
 /// A `labeled` delivery of `label` on issue `number`, by `by`.
 fn labeled(number: u64, label: &str, by: &str) -> Value {
     let mut payload = issues("labeled", REPO, number, by);
@@ -192,10 +267,8 @@ fn each_listed_issues_action_names_its_issue() {
 fn issues_of_another_repository_and_unlisted_actions_name_nothing() {
     let elsewhere = delivered("issues", &issues("closed", OTHER, 7, MAINTAINER));
     assert!(reduce(&elsewhere, REPO, None).is_empty());
-    for action in ["assigned", "unassigned", "field_removed", "milestoned"] {
-        let delivery = delivered("issues", &issues(action, REPO, 7, MAINTAINER));
-        assert!(reduce(&delivery, REPO, None).is_empty(), "{action}");
-    }
+    let unlisted = delivered("issues", &issues("milestoned", REPO, 7, MAINTAINER));
+    assert!(reduce(&unlisted, REPO, None).is_empty());
     // Number 0, a pull request and another event name nothing either.
     let zero = delivered("issues", &issues("closed", REPO, 0, MAINTAINER));
     assert!(reduce(&zero, REPO, None).is_empty());
@@ -335,7 +408,7 @@ fn a_pick_up_by_anyone_but_the_keeper_gives_an_entry() {
         source: &field,
         keeper: &keeper,
     });
-    // A field write is not a listed action: the pick-up adds its number's target.
+    // The field write is a listed action, and the pick-up merges its entry into the target.
     let targets = reduce(
         &delivered("issues", &field_added(5, QUEUED, MAINTAINER)),
         REPO,
@@ -348,9 +421,15 @@ fn a_pick_up_by_anyone_but_the_keeper_gives_an_entry() {
             entry: Some(Entry::triggered(Vec::new())),
         }]
     );
-    // The keeper's own write gives no entry, and so no target.
+    // The keeper's own write is reconciled with no entry.
     let own = delivered("issues", &field_added(5, QUEUED, KEEPER));
-    assert!(reduce(&own, REPO, field_mode).is_empty());
+    assert_eq!(
+        reduce(&own, REPO, field_mode),
+        [Target {
+            item: ItemRef::new(REPO, IssueNumber(5)),
+            entry: None,
+        }]
+    );
 
     // In labels mode the listed `labeled` action and the pick-up merge into one target.
     let labels = labels_source();
@@ -390,6 +469,194 @@ fn a_pick_up_by_anyone_but_the_keeper_gives_an_entry() {
         None,
     );
     assert_eq!(targets[0].entry, None);
+}
+
+#[test]
+fn assignment_and_field_actions_reconcile_their_issue_whoever_sent_them() {
+    let keeper = Login(KEEPER.to_owned());
+    let field = field_source();
+    let field_mode = PickUp {
+        source: &field,
+        keeper: &keeper,
+    };
+    for by in [MAINTAINER, KEEPER] {
+        let payloads = [
+            ("assigned", assignment("assigned", 7, by)),
+            ("unassigned", assignment("unassigned", 7, by)),
+            ("field_added", field_added(7, QUEUED, by)),
+            ("field_removed", field_removed(7, by)),
+        ];
+        for (action, payload) in payloads {
+            let delivery = delivered("issues", &payload);
+            for pick_up in [None, Some(field_mode)] {
+                let picked = pick_up.is_some() && action == "field_added" && by == MAINTAINER;
+                let entry = picked.then(|| Entry::triggered(Vec::new()));
+                assert_eq!(
+                    reduce(&delivery, REPO, pick_up),
+                    [Target {
+                        item: ItemRef::new(REPO, IssueNumber(7)),
+                        entry,
+                    }],
+                    "{action} by {by}, pick-up {}",
+                    pick_up.is_some()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn only_a_field_pick_up_gives_the_pair() {
+    let keeper = Login(KEEPER.to_owned());
+    let field = field_source();
+    let field_mode = Some(PickUp {
+        source: &field,
+        keeper: &keeper,
+    });
+    let labels = labels_source();
+    let labels_mode = Some(PickUp {
+        source: &labels,
+        keeper: &keeper,
+    });
+    let target = |entry: Option<Entry>| Target {
+        item: ItemRef::new(REPO, IssueNumber(5)),
+        entry,
+    };
+    let picked = delivered("issues", &field_added(5, QUEUED, MAINTAINER));
+    assert_eq!(
+        reduce(&picked, REPO, field_mode),
+        [target(Some(Entry::triggered(Vec::new())))]
+    );
+    let reconciled_alone = [
+        ("the keeper's write", field_added(5, QUEUED, KEEPER)),
+        ("a cleared state", field_removed(5, MAINTAINER)),
+        (
+            "another field",
+            field_set(5, "msw-short-title", QUEUED, MAINTAINER),
+        ),
+        ("another state", field_added(5, "blocked", MAINTAINER)),
+    ];
+    for (what, payload) in &reconciled_alone {
+        let delivery = delivered("issues", payload);
+        assert_eq!(
+            reduce(&delivery, REPO, field_mode),
+            [target(None)],
+            "{what}"
+        );
+    }
+    // In labels mode no field write is a pick-up.
+    for (what, payload) in reconciled_alone
+        .into_iter()
+        .chain([("the maintainer's write", field_added(5, QUEUED, MAINTAINER))])
+    {
+        let delivery = delivered("issues", &payload);
+        assert_eq!(
+            reduce(&delivery, REPO, labels_mode),
+            [target(None)],
+            "{what} in labels mode"
+        );
+    }
+}
+
+#[test]
+fn a_recorded_field_write_reconciles_its_issue() {
+    let keeper = Login(KEEPER.to_owned());
+    let field = field_source();
+    let field_mode = Some(PickUp {
+        source: &field,
+        keeper: &keeper,
+    });
+    let mut recorded = fixture("issues.field_added");
+    assert_eq!(recorded["action"], "field_added");
+    let target = |entry: Option<Entry>| Target {
+        item: ItemRef::new(REPO, IssueNumber(512)),
+        entry,
+    };
+    assert_eq!(
+        reduce(&delivered("issues", &recorded), REPO, field_mode),
+        [target(Some(Entry::triggered(Vec::new())))]
+    );
+    recorded["sender"] = sender(KEEPER);
+    assert_eq!(
+        reduce(&delivered("issues", &recorded), REPO, field_mode),
+        [target(None)]
+    );
+}
+
+#[test]
+fn each_listed_pull_action_names_its_pull_request_in_a_code_repository() {
+    let code = [REPO.to_owned()];
+    let upper = [REPO.to_ascii_uppercase()];
+    let other = [OTHER.to_owned()];
+    let named = Some((REPO.to_owned(), PrNumber(7)));
+    let listed = [
+        "opened",
+        "edited",
+        "synchronize",
+        "ready_for_review",
+        "converted_to_draft",
+        "review_requested",
+        "review_request_removed",
+        "closed",
+        "reopened",
+    ]
+    .map(|action| ("pull_request", action, pull_request(action, REPO, 7)))
+    .into_iter()
+    .chain(["submitted", "dismissed"].map(|action| {
+        (
+            "pull_request_review",
+            action,
+            pull_request_review(action, REPO, 7),
+        )
+    }));
+    for (event, action, payload) in listed {
+        let delivery = delivered(event, &payload);
+        assert_eq!(reduce_pull(&delivery, &code), named, "{event} {action}");
+        assert_eq!(reduce_pull(&delivery, &upper), named, "{event} {action}");
+        assert_eq!(reduce_pull(&delivery, &other), None, "{event} {action}");
+        assert_eq!(reduce_pull(&delivery, &[]), None, "{event} {action}");
+    }
+    let unlisted = [
+        ("pull_request", pull_request("assigned", REPO, 7)),
+        ("pull_request", pull_request("labeled", REPO, 7)),
+        (
+            "pull_request_review",
+            pull_request_review("edited", REPO, 7),
+        ),
+        ("issues", issues("closed", REPO, 7, MAINTAINER)),
+        ("pull_request", pull_request("opened", REPO, 0)),
+    ];
+    for (event, payload) in unlisted {
+        let delivery = delivered(event, &payload);
+        assert_eq!(
+            reduce_pull(&delivery, &code),
+            None,
+            "{event} {}",
+            payload["action"]
+        );
+    }
+}
+
+#[test]
+fn recorded_pull_deliveries_name_their_pull_request() {
+    let code = [REPO.to_owned()];
+    for (event, name) in [
+        ("pull_request", "pull_request.closed"),
+        (
+            "pull_request_review",
+            "pull_request_review.submitted.approved",
+        ),
+    ] {
+        let recorded = fixture(name);
+        let number = recorded["pull_request"]["number"]
+            .as_u64()
+            .expect("the recorded pull request has a number");
+        assert_eq!(
+            reduce_pull(&delivered(event, &recorded), &code),
+            Some((REPO.to_owned(), PrNumber(number))),
+            "{name}"
+        );
+    }
 }
 
 #[test]

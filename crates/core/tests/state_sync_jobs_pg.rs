@@ -3,8 +3,9 @@
 //! across instances, a delivery during a lease, a close and a dependency change within one
 //! delivery, fan-out under retries and the settle repeat, the sweep and its commit, a dropped
 //! instance's evaluation retried, a project an instance does not serve, and the sweep's lower
-//! priority, which a triggered hand-off raises; and the pair each delivery plans, a `reconcile`
-//! and the `evaluate` it blocks, read from the queue before any executor runs.
+//! priority, which a triggered hand-off raises; the pair each delivery plans, a `reconcile`
+//! and the `evaluate` it blocks, and the `reconcile_pull` of a pull request in a code
+//! repository, read from the queue before any executor runs.
 //!
 //! Every wait polls with a bounded deadline; the timings are short, with margins for a loaded
 //! machine. Runs only with `--features pg-tests` and a local Postgres or container image.
@@ -22,6 +23,7 @@ use mintswarm_config::{
     Trust, TrustMatch,
 };
 use mintswarm_core::blob::MemoryBlobs;
+use mintswarm_core::executor::reconcile::pull::reconcile_pull_job;
 use mintswarm_core::executor::{
     Done, ExecutorReport, HandlerFuture, Handlers, PlaneExecutor, PlaneJobHandler, Timings,
 };
@@ -43,6 +45,7 @@ use mintswarm_core::tracker::Listing;
 use mintswarm_core::watch::{Normalised, ProjectAdmission, WEBHOOK_KIND, untrusted};
 use mintswarm_domain::field::{FieldError, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
+use mintswarm_domain::item_dag::pull::{PullKey, reconcile_pull_key};
 use mintswarm_domain::item_dag::{ItemKey, reconcile_key};
 use mintswarm_domain::queue::Retries;
 use mintswarm_domain::tracker::{
@@ -1655,7 +1658,7 @@ async fn a_pick_up_by_anyone_but_the_keeper_plans_the_pair() {
         .expect("the hand-off plans");
     world.pair_of(5).await;
 
-    // The keeper's same write plans nothing: a field write alone is no reconcile subject.
+    // The keeper's same write is reconciled, with no evaluate.
     hand_off
         .on_delivery(&by(
             webhook("issues", "field_added", REPO, 6, None),
@@ -1665,7 +1668,11 @@ async fn a_pick_up_by_anyone_but_the_keeper_plans_the_pair() {
         .await
         .expect("the hand-off plans");
     assert!(world.evaluate_of(6).await.is_none());
-    assert!(world.reconcile_of(6).await.is_none());
+    let reconcile = world
+        .reconcile_of(6)
+        .await
+        .expect("the keeper's write is reconciled");
+    assert_eq!(reconcile.priority, TRIGGERED_PRIORITY);
 
     // In labels mode the keeper's `labeled` of `queued` is reconciled, with no evaluate.
     let labels = StateSync::new(
@@ -1721,6 +1728,112 @@ async fn a_pull_request_plans_its_evaluate_alone_and_a_comment_the_pair() {
         .await
         .expect("the hand-off plans");
     world.pair_of(7).await;
+}
+
+/// The `pull_request` or `pull_request_review` delivery `action` of pull request `number` in
+/// [`REPO`].
+fn pulled(event: &str, action: &str, number: u64) -> Normalised {
+    let mut event = webhook(event, action, REPO, number, None);
+    if let Some(subject) = event.subject.as_mut() {
+        subject.item_kind = ItemKind::PullRequest.into();
+    }
+    delivery(event)
+}
+
+/// The pull key of `number` in the world's first project's repository.
+fn pull_key(number: u64) -> PullKey {
+    PullKey::new(ProjectId(PROJECT.to_owned()), REPO, PrNumber(number))
+}
+
+impl World {
+    /// The `reconcile_pull` row of pull request `number` in the world's first project's
+    /// repository.
+    async fn reconcile_pull_of(&self, number: u64) -> Option<Row> {
+        self.row(&reconcile_pull_key(&pull_key(number))).await
+    }
+}
+
+#[tokio::test]
+async fn a_pull_request_delivery_plans_its_reconcile_pull() {
+    let world = world().await;
+    let hand_off = world
+        .hand_off(&world.p)
+        .with_code_repositories(vec![REPO.to_owned()]);
+    hand_off
+        .on_delivery(&pulled("pull_request", "synchronize", 9))
+        .await
+        .expect("the hand-off plans");
+    assert_eq!(
+        reconcile_pull_key(&pull_key(9)),
+        format!("reconcile_pull:{PROJECT}:{REPO}#9")
+    );
+    let reconcile_pull = world
+        .reconcile_pull_of(9)
+        .await
+        .expect("the pull request's reconcile_pull");
+    assert_eq!(reconcile_pull.priority, TRIGGERED_PRIORITY);
+    // Beside approvals' evaluate of the pull request, with no edge between them.
+    let evaluate = world
+        .evaluate_of(9)
+        .await
+        .expect("the pull request's evaluate");
+    assert!(world.edges(&evaluate, &reconcile_pull).await.is_empty());
+    assert!(world.edges(&reconcile_pull, &evaluate).await.is_empty());
+    assert_eq!(world.all_edges().await, 0);
+
+    // A hand-off whose code repositories do not hold it plans none.
+    world
+        .hand_off(&world.p)
+        .with_code_repositories(vec![OTHER_REPO.to_owned()])
+        .on_delivery(&pulled("pull_request", "synchronize", 10))
+        .await
+        .expect("the hand-off plans");
+    assert!(world.reconcile_pull_of(10).await.is_none());
+    assert_eq!(world.jobs("JOB_KIND_RECONCILE_PULL").await, 1);
+}
+
+#[tokio::test]
+async fn a_triggered_reconcile_pull_raises_a_held_sweep_planned_one() {
+    let world = world().await;
+    let held = world
+        .queue
+        .coalesce(reconcile_pull_job(&pull_key(9), SWEEP_PRIORITY))
+        .await
+        .expect("the reconcile_pull is planned");
+    assert_eq!(world.priority(held.job()).await, SWEEP_PRIORITY);
+    world
+        .hand_off(&world.p)
+        .with_code_repositories(vec![REPO.to_owned()])
+        .on_delivery(&pulled("pull_request_review", "submitted", 9))
+        .await
+        .expect("the hand-off plans");
+    assert_eq!(world.jobs("JOB_KIND_RECONCILE_PULL").await, 1);
+    let row = world
+        .reconcile_pull_of(9)
+        .await
+        .expect("the reconcile_pull");
+    assert_eq!(row.id.to_string(), held.job().0, "merged into the held job");
+    assert_eq!(row.priority, TRIGGERED_PRIORITY);
+}
+
+#[tokio::test]
+async fn a_reconcile_only_hand_off_plans_reconcile_pull() {
+    let world = world().await;
+    StateSync::reconcile_only(
+        PgJobQueue::new(pool_on(&world.db)),
+        world.p.project.clone(),
+        REPO.to_owned(),
+    )
+    .with_code_repositories(vec![REPO.to_owned()])
+    .on_delivery(&pulled("pull_request_review", "dismissed", 9))
+    .await
+    .expect("the hand-off plans");
+    let row = world
+        .reconcile_pull_of(9)
+        .await
+        .expect("the reconcile_pull");
+    assert_eq!(row.priority, TRIGGERED_PRIORITY);
+    assert_eq!(world.jobs("JOB_KIND_EVALUATE").await, 0);
 }
 
 #[tokio::test]

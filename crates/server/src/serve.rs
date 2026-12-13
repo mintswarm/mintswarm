@@ -1979,8 +1979,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        Log, Lost, Report, STOP_MARGIN, ServeError, ServeSettings, Task, finish, host,
-        host_when_open, mint_source, run_with_log,
+        Log, Lost, Report, STOP_MARGIN, ServeError, ServeSettings, Task, code_repositories, finish,
+        host, host_when_open, mint_source, run_with_log,
     };
     use crate::webhooks::{self, DeliveryLog, Limits, Receiver, Secret, SecretSource};
 
@@ -1991,6 +1991,40 @@ mod tests {
             |_| None,
         )
         .expect("the config loads")
+    }
+
+    #[test]
+    fn code_repositories_are_the_github_ones_in_order() {
+        let config = plane_config(
+            "projects:
+  - project_id: widgets
+    repositories:
+      - repo_key: acme--widgets
+        repo: acme/widgets
+        work_branch: main
+      - repo_key: acme--gadgets
+        repo: Acme/Gadgets
+        work_branch: trunk
+    trackers:
+      - tracker_key: acme--widgets
+        repo: acme/widgets
+        mapping: default
+    locations:
+      definitions:
+        repo: acme/widgets
+        ref: main
+        path: .mintswarm
+      settings:
+        repo: acme/settings
+        ref: mintswarm-settings
+        path: ''
+    decision_tracker: acme--widgets
+",
+        );
+        assert_eq!(
+            code_repositories(&config.projects[0]),
+            ["acme/widgets", "Acme/Gadgets"]
+        );
     }
 
     #[test]
