@@ -94,7 +94,7 @@ Every write runs inside a locked transaction under the job queue's `JOB_QUEUE_LO
 Both reads come in two forms:
 
 - **Locked**, on a `LockedItems` handle, for a caller inside a locked transaction, such as the planner. They see the transaction's own writes.
-- **Lock-free**, on the `ItemDag` itself, for a caller outside one. They take no lock and see the last committed state: in Postgres, one `REPEATABLE READ READ ONLY` snapshot on a pooled connection, so a row is never read with another moment's edges; in memory, the committed state. A lock-free read can be stale once it returns, so a caller that writes on its strength reads again under the lock.
+- **Lock-free**, on the `ItemDag` itself, for a caller outside one. They take no lock and see the last committed state: in Postgres, one `REPEATABLE READ READ ONLY` snapshot on a pooled connection, the `Snapshot` in `crates/core/src/queue/locked.rs` that the job queue's lock-free reads share, so a row is never read with another moment's edges; in memory, the committed state. A lock-free read can be stale once it returns, so a caller that writes on its strength reads again under the lock.
 
 Two project-wide reads serve the [sweep](#the-sweep), lock-free only, each one query in its own snapshot:
 
@@ -108,6 +108,8 @@ The Control API's reads (`crates/core/src/observe.rs`) are lock-free only, and e
 - `pulls(query)` gives the project and a page of its pull rows under a `PullFilter`, and `pull(key)` the project and at most one row, as the locked `pull` reads it; each row comes with the reference of the node row it is linked to.
 
 The project query runs first and names only the project tables, so the snapshot is fixed before any DAG table is read; an unknown project gives no project and no rows. Items are ordered newest `tracker_updated_at` first, rows without one last, then by issue number, highest first; pulls newest `updated_at` first, rows without one last, then by repository and number. A page starts after a keyset cursor over that order, so rows inserted while a client pages are never served twice, and its text keys compare under `COLLATE "C"`, the byte order the memory store sorts in.
+
+The Control API's job and stage-run reads come from the [job queue](job-queue.md#the-reads), not the DAG, through `JobReads`, each in a `Snapshot` of its own.
 
 ## Reconciliation
 

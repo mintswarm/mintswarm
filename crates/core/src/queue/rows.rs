@@ -1,13 +1,14 @@
 //! Checked conversions between the job queue's rows and the domain's values: decimal ids to and
 //! from `bigint`, `u64` epochs and numbers, kind, status and executor names, and holder text.
 //! Executors, statuses, block reasons, work item kinds and job and interaction kinds are stored by
-//! their generated `job/v1` value names; `*_UNSPECIFIED` is never stored. A value out of range is
-//! an error, never a panic.
+//! their generated `job/v1` value names; `*_UNSPECIFIED` is never stored. A pull row's phase is
+//! read by its stored name. A value out of range is an error, never a panic.
 
 use std::time::SystemTime;
 
 use mintswarm_domain::ids::WorkItemId;
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
+use mintswarm_domain::item_dag::pull::PullPhase;
 use mintswarm_domain::plane::{HarnessInfo, ProbeSummary, RunnerInfo, RunnerMode, RunnerState};
 use mintswarm_domain::work::StepKind;
 use mintswarm_proto::job::assignment::{RunnerPresence, RunnerStats};
@@ -16,11 +17,13 @@ use mintswarm_proto::job::queue::{Holder, Job, JobScope, Lease, ServiceScope};
 use mintswarm_proto::job::v1::{
     BlockReason, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
 };
+use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::Value;
 use tokio_postgres::Row;
 use tokio_postgres::types::FromSql;
 
 use super::postgres::{PgJobQueueError, pg};
+use super::{ListedJob, RunRow};
 
 /// The prefix of a plane instance's holder text.
 const PLANE_PREFIX: &str = "plane:";
@@ -230,6 +233,84 @@ pub(super) fn granted_at(row: &Row) -> Result<Option<SystemTime>, PgJobQueueErro
     get(row, 24)
 }
 
+/// A pull row's phase from its stored name.
+pub(super) fn pull_phase(name: &str) -> Result<PullPhase, PgJobQueueError> {
+    PullPhase::ALL
+        .iter()
+        .copied()
+        .find(|phase| phase.as_str() == name)
+        .ok_or_else(|| out_of_range(format!("pull phase {name:?}")))
+}
+
+/// How many columns `sql::listed_job_columns!` gives: the job columns and five more.
+pub(super) const LISTED_JOB_COLUMNS: usize = JOB_COLUMNS + 5;
+
+/// The listed job of a row whose first columns are those of `sql::listed_job_columns!`, in
+/// the project whose tracker repository is `tracker_repository`.
+pub(super) fn listed_job(
+    row: &Row,
+    tracker_repository: String,
+) -> Result<ListedJob, PgJobQueueError> {
+    let job = job(row)?;
+    let project: Option<String> = get(row, JOB_COLUMNS)?;
+    let issue: Option<i64> = get(row, JOB_COLUMNS + 1)?;
+    let blockers: Vec<i64> = get(row, JOB_COLUMNS + 3)?;
+    let phase: Option<String> = get(row, JOB_COLUMNS + 4)?;
+    Ok(ListedJob {
+        job,
+        project: project.map(ProjectId),
+        issue: issue
+            .map(|issue| from_bigint(issue, "issue").map(IssueNumber))
+            .transpose()?,
+        paused: get(row, JOB_COLUMNS + 2)?,
+        blocked_by: blockers.into_iter().map(job_id).collect(),
+        tracker_repository,
+        pull_phase: phase.as_deref().map(pull_phase).transpose()?,
+    })
+}
+
+/// A stage run from a row of `sql::STAGE_RUNS`. A row of a kind that is not a stage kind, an
+/// outcome that is not an attempt outcome, or a leased job without its attempt or grant time is
+/// out of range.
+pub(super) fn run_row(row: &Row) -> Result<RunRow, PgJobQueueError> {
+    let attempt: Option<String> = get(row, 0)?;
+    let job: i64 = get(row, 1)?;
+    let project: Option<String> = get(row, 2)?;
+    let issue: Option<i64> = get(row, 3)?;
+    let kind_text: String = get(row, 4)?;
+    let holder_text: Option<String> = get(row, 5)?;
+    let started_at: Option<SystemTime> = get(row, 6)?;
+    let ended_at: Option<SystemTime> = get(row, 7)?;
+    let outcome: Option<String> = get(row, 8)?;
+    let partial = || out_of_range(format!("the stage run of job {job} is partial"));
+    let kind = match kind(&kind_text)? {
+        Kind::Job(stage) if stage.is_stage() => stage,
+        other => return Err(out_of_range(format!("stage run of kind {other}"))),
+    };
+    let ended = match (ended_at, outcome) {
+        (Some(ended_at), Some(outcome)) => Some((
+            ended_at,
+            AttemptOutcomeKind::from_str_name(&outcome)
+                .filter(|outcome| *outcome != AttemptOutcomeKind::Unspecified)
+                .ok_or_else(|| out_of_range(format!("attempt outcome {outcome:?}")))?,
+        )),
+        (None, None) => None,
+        _ => return Err(partial()),
+    };
+    Ok(RunRow {
+        attempt: AttemptId(attempt.ok_or_else(partial)?),
+        job: job_id(job),
+        project: ProjectId(project.ok_or_else(partial)?),
+        item: issue
+            .map(|issue| from_bigint(issue, "issue").map(IssueNumber))
+            .transpose()?,
+        kind,
+        holder: holder(holder_text.ok_or_else(partial)?),
+        started_at: started_at.ok_or_else(partial)?,
+        ended,
+    })
+}
+
 /// A runner's capabilities as the presence row's `capabilities` holds them: its harnesses with
 /// their models, its probes' results and its step kinds.
 pub(crate) fn capabilities_json(info: &RunnerInfo) -> Value {
@@ -314,10 +395,21 @@ mod tests {
         BlockReason, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
     };
 
+    use mintswarm_domain::item_dag::pull::PullPhase;
+
     use super::{
         PgJobQueueError, block_reason_name, executor, executor_name, from_bigint, holder,
-        holder_text, job_key, kind, kind_name, scope, status, to_bigint, work_item_kind_name,
+        holder_text, job_key, kind, kind_name, pull_phase, scope, status, to_bigint,
+        work_item_kind_name,
     };
+
+    #[test]
+    fn pull_phases_read_by_their_stored_names() {
+        for phase in PullPhase::ALL {
+            assert_eq!(pull_phase(phase.as_str()).unwrap(), *phase);
+        }
+        assert!(pull_phase("PULL_PHASE_READY").is_err());
+    }
 
     #[test]
     fn holders_round_trip_and_a_plane_like_runner_is_refused() {

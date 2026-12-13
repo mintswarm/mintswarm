@@ -6,9 +6,10 @@
 //!   job queue in one transaction under one lock. A write is possible only through a
 //!   `LockedTx`, whose `begin` takes `JOB_QUEUE_LOCK_KEY` first.
 //! - The read functions run on a connection and serve both the locked reads, on the
-//!   transaction's connection, and the lock-free reads, in a pooled read-only snapshot that
-//!   takes no lock. A snapshot dropped while open takes its connection out of the pool and
-//!   closes it, so no transaction is left open on a pooled connection.
+//!   transaction's connection, and the lock-free reads, in a [`Snapshot`], the pooled
+//!   read-only snapshot the job queue's lock-free reads share, which takes no lock. A snapshot
+//!   dropped while open takes its connection out of the pool and closes it, so no transaction
+//!   is left open on a pooled connection.
 //! - A Control API read runs all its queries in one snapshot, the project query first: the
 //!   page, the page's outgoing edges, its incoming edges when asked for, and its linked pull
 //!   rows, or for a pull page the state and depth of the rows its pulls are linked to, each
@@ -39,7 +40,7 @@ use super::{
     StoredPull, TrackedItems, TrackedItemsError, Written, check, check_against, check_pull,
     issue_bigint, number_bigint, open_blockers_of, unread_integer, with_edges, written_pull,
 };
-use crate::queue::{LockBounds, LockedTx, TxFailure};
+use crate::queue::{LockBounds, LockedTx, Snapshot};
 use crate::store::RowVersion;
 
 /// A Postgres error as a [`TrackedItemsError`]: [`TrackedItemsError::Lock`] for a lock wait
@@ -1192,61 +1193,6 @@ impl PgItemDag {
         let snapshot = Snapshot::begin(&self.pool).await?;
         let result = read_item(snapshot.client(), key).await;
         snapshot.end(result).await
-    }
-}
-
-/// A read-only snapshot on a pooled connection, taking no lock.
-struct Snapshot {
-    /// Always `Some` until `Drop` takes it.
-    object: Option<Object>,
-    /// Set from before `BEGIN` is sent until `ROLLBACK` succeeds.
-    open: bool,
-}
-
-impl Drop for Snapshot {
-    fn drop(&mut self) {
-        if self.open
-            && let Some(object) = self.object.take()
-        {
-            // Out of the pool for good: dropping the client closes its connection and the
-            // server ends the snapshot.
-            drop(Object::take(object));
-        }
-    }
-}
-
-impl Snapshot {
-    async fn begin(pool: &Pool) -> Result<Self, TrackedItemsError> {
-        let object = pool.get().await.map_err(TrackedItemsError::Pool)?;
-        let snapshot = Self {
-            object: Some(object),
-            open: true,
-        };
-        match snapshot.client().batch_execute(sql::SNAPSHOT_BEGIN).await {
-            Ok(()) => Ok(snapshot),
-            Err(error) => snapshot.end(Err(pg(error))).await,
-        }
-    }
-
-    fn client(&self) -> &Object {
-        self.object
-            .as_ref()
-            .expect("the connection is taken only by Drop")
-    }
-
-    /// Ends the snapshot after `result`. A failed rollback, or an error that leaves the
-    /// session unhealthy, leaves it open, so the drop takes the connection out of the pool.
-    async fn end<T>(
-        mut self,
-        result: Result<T, TrackedItemsError>,
-    ) -> Result<T, TrackedItemsError> {
-        if result.as_ref().err().is_none_or(TxFailure::keeps_session) {
-            match self.client().batch_execute(sql::ROLLBACK).await {
-                Ok(()) => self.open = false,
-                Err(error) => return Err(result.err().unwrap_or_else(|| pg(error))),
-            }
-        }
-        result
     }
 }
 
