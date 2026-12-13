@@ -184,6 +184,7 @@ fn admission() -> AdmissionSettings {
         grace: Duration::from_secs(60),
         state: Some(state()),
         actions: ActionTable::default(),
+        components: None,
         commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
         short_title: None,
     }

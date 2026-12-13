@@ -83,6 +83,7 @@ fn settings(r#match: TrustMatch, kinds: Kinds) -> AdmissionSettings {
         grace: Duration::from_secs(600),
         state: None,
         actions: ActionTable::default(),
+        components: None,
         commit: RevId(COMMIT.to_owned()),
         short_title: None,
     }

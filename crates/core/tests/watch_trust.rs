@@ -16,10 +16,10 @@ use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::testing::project::record;
 use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::watch::{
-    AdmissionLookup, AdmissionSettings, Filter, GitHubTrustSource, Ingest, LoadTrustError,
-    MemoryWatchLog, PERMANENT_RETRY, ProjectAdmission, ProjectSenders, SenderClasses, Senders,
-    TRANSIENT_RETRY_MIN, TrustError, TrustReport, TrustSource, WEBHOOK_KIND, WatchLog, load_error,
-    trust_loop,
+    AdmissionLookup, AdmissionSettings, ComponentLabels, Filter, GitHubTrustSource, Ingest,
+    LoadTrustError, MemoryWatchLog, PERMANENT_RETRY, ProjectAdmission, ProjectSenders,
+    SenderClasses, Senders, TRANSIENT_RETRY_MIN, TrustError, TrustReport, TrustSource,
+    WEBHOOK_KIND, WatchLog, load_error, trust_loop,
 };
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::hosting::{Host, RepoReadError};
@@ -427,6 +427,60 @@ async fn the_settings_hold_trust_kinds_grace_state_short_title_actions_and_the_c
     );
 }
 
+/// The `tracker.components` pattern loaded from [`CONFIG`] with `block` as its
+/// `tracker.components`, or with none when `block` is empty.
+async fn components_loaded(block: &str) -> Option<ComponentLabels> {
+    let config = CONFIG.replacen("tracker:\n", &format!("tracker:\n{block}"), 1);
+    let github = ScriptedGitHub::start(config_at_head(&config)).await;
+    let tokens = Arc::new(FixedTokens::default());
+    let source = trunk_source(&github, &tokens);
+    source.load().await.expect("the settings load").components
+}
+
+#[tokio::test]
+async fn components_load_in_labels_mode_only() {
+    let labels =
+        components_loaded("  components:\n    source: labels\n    label: \"component:{name}\"\n")
+            .await;
+    assert_eq!(
+        labels,
+        Some(ComponentLabels {
+            prefix: "component:".to_owned(),
+            suffix: String::new(),
+        })
+    );
+    let field = components_loaded("  components:\n    source: field\n    field: Component\n").await;
+    assert_eq!(field, None, "field mode serves no pattern");
+    assert_eq!(components_loaded("").await, None, "no block, no pattern");
+    for label in ["component", "{name}:{name}"] {
+        let block = format!("  components:\n    source: labels\n    label: \"{label}\"\n");
+        assert_eq!(
+            components_loaded(&block).await,
+            None,
+            "{label:?} holds `{{name}}` other than once"
+        );
+    }
+}
+
+#[test]
+fn component_labels_name_the_components_in_label_order_once() {
+    let pattern = ComponentLabels::parse("component:{name}").expect("one {name}");
+    let labels = [
+        "mintswarm",
+        "component:docs",
+        "component:core",
+        "component:",
+        "component:docs",
+        "msw-state:queued",
+    ]
+    .map(str::to_owned);
+    assert_eq!(pattern.of(&labels), ["docs", "core"]);
+    let wrapped = ComponentLabels::parse("[{name}]").expect("one {name}");
+    assert_eq!(wrapped.of(&["[api]".to_owned(), "[x".to_owned()]), ["api"]);
+    assert_eq!(ComponentLabels::parse("component"), None);
+    assert_eq!(ComponentLabels::parse("{name}-{name}"), None);
+}
+
 /// An issue numbered `number` of GitHub type `type_name`, untyped when `None`.
 fn issue_json(number: u64, type_name: Option<&str>) -> String {
     json!({
@@ -546,6 +600,7 @@ fn trusting(name: &str) -> AdmissionSettings {
         grace: Duration::from_secs(600),
         state: None,
         actions: ActionTable::default(),
+        components: None,
         commit: RevId(HEAD.to_owned()),
         short_title: None,
     }
