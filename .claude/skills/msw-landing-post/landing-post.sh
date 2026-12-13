@@ -4,7 +4,13 @@
 #   landing decision record as a `decision` artefact, both published with their kind given through
 #   the publish helper, the PR comment as the bee and the PR's verdict band (Session procedure,
 #   step 16). The decision record's binding line is kept in outputs/landing-record.binding, which
-#   judged-land reads. Run after msw-landing-pre and the landing stage.
+#   judged-land reads, and the landing artefact's in outputs/landing-artefact.binding, which
+#   pr-ready reads. When the floor layer of landing.json is not usable or has a hit outside the
+#   work branch's pipeline.landing.waived_floor_rules (msw_floor_hits), it sets the keeper check
+#   mintswarm/landing to failure on the landing head, with landing.json as the text and the
+#   landing artefact as the details URL; otherwise the check stays in_progress for pr-ready. A
+#   failed post is reported and the script goes on. Run after msw-landing-pre and the landing
+#   stage.
 # Refuses no-job-dir; pr-not-found.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
@@ -36,6 +42,7 @@ echo "landing decision exit $decision"
 assessed="$(msw_publish_kind "$issue" landing "$job/outputs/landing.md")" ||
     msw_fail "the landing artefact was not published"
 assessment="$(msw_binding_url "$assessed")" || msw_fail "the publish helper printed no binding: $assessed"
+printf '%s\n' "$assessed" >"$job/outputs/landing-artefact.binding"
 recorded="$(msw_publish_kind "$issue" decision "$job/outputs/landing.json")" ||
     msw_fail "the landing decision record was not published"
 record="$(msw_binding_url "$recorded")" || msw_fail "the publish helper printed no binding: $recorded"
@@ -45,6 +52,20 @@ echo "Landing record: $recorded"
 if [ -s "$tmp/comment.md" ]; then
     printf '\nLanding assessment: %s · landing record: %s\n' "$assessment" "$record" >>"$tmp/comment.md"
     msw_gh pr comment "$pr" --body-file "$tmp/comment.md" | tail -1
+fi
+hits="$(msw_floor_hits "$job")" || hits=unusable
+if [ -n "$hits" ]; then
+    if [ "$hits" = unusable ]; then
+        floor='{"usable": false, "hits": []}'
+    else
+        floor="$(jq -Rn '{usable: true, hits: [inputs]}' <<<"$hits")"
+    fi
+    msw_check_session "$tmp/session.json" "job=mintswarm-$issue-$slug" state=failure "floor:=$floor"
+    msw_check_run "$pr" mintswarm/landing failure "$head" "mintswarm-$issue-$slug/landing" "$assessment" "" \
+        "$job/outputs/landing.json" landing-floor-title.md "" "session=$tmp/session.json" \
+        "landing=$job/outputs/landing.json"
+else
+    echo "no landing floor check: the floor has no unwaived hit; msw-pr-ready posts the verdict"
 fi
 band="$(python3 -I -c 'import json, sys; print((json.load(open(sys.argv[1]))["layers"]["judgement"] or {}).get("band") or "")' \
     .mintswarm/job/outputs/landing.json)"

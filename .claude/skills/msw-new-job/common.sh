@@ -411,23 +411,17 @@ msw_release() {
 # scripts; with RECORD, the landing decision record's artefact number, it passes `--judged
 # RECORD`, so the keeper approves and lands in the maintainer's place under the judged landing
 # policy at that base. It passes the number of each address and review binding line of the job's
-# .mintswarm/job/address-bindings and review-bindings, so the land operation resolves the bot
-# threads those rounds answered. Its output passes through. Once merged it records pr_merged at the merge's merged_at and, when the
-# subcommand prints `closes: #ISSUE`, the item root; each failure sets MSW_FACT_FAILED. Returns
-# the subcommand's exit code.
+# .mintswarm/job/address-bindings and review-bindings (msw_land_artefacts), so the land operation
+# resolves the bot threads those rounds answered. Its output passes through. Once merged it records
+# pr_merged at the merge's merged_at and, when the subcommand prints `closes: #ISSUE`, the item
+# root; each failure sets MSW_FACT_FAILED. Returns the subcommand's exit code.
 msw_land() {
-    local pr="$1" sha="$2" issue="$3" slug="$4" record="${5:-}" job kind line number out status=0 closes
+    local pr="$1" sha="$2" issue="$3" slug="$4" record="${5:-}" job out status=0 closes
     local -a artefacts=()
     [ -z "$record" ] || artefacts+=(--judged "$record")
     job="$(msw_job_dir "$issue" "$slug")"
-    for kind in address review; do
-        [ -f "$job/$kind-bindings" ] || continue
-        while IFS= read -r line; do
-            [ "${line%% *}" = "$kind" ] || continue
-            number="$(msw_binding_number "$line")" || continue
-            artefacts+=("--$kind-artefact" "$number")
-        done <"$job/$kind-bindings"
-    done
+    msw_land_artefacts "$job"
+    artefacts+=(${msw_artefacts[@]+"${msw_artefacts[@]}"})
     out="$(mktemp)"
     msw_server tool land "$pr" --repo "$MSW_REPO" --setup "$MSW_DOGFOOD/project-setup.yaml" \
         --base "origin/$MSW_WORK_BRANCH" --sha "$sha" --issue "$issue" ${artefacts[@]+"${artefacts[@]}"} \
@@ -444,6 +438,37 @@ msw_land() {
     msw_merged_facts "$pr" "$issue" "$(sed -n 's/^merged_at: //p' "$out")" "$closes"
     rm -f "$out"
     return 0
+}
+
+# msw_land_artefacts JOB: sets the array msw_artefacts to `--address-artefact N` and
+# `--review-artefact N` for the number of each address and review binding line of JOB's
+# address-bindings and review-bindings, in that order, for tool land.
+msw_land_artefacts() {
+    local job="$1" kind line number
+    msw_artefacts=()
+    for kind in address review; do
+        [ -f "$job/$kind-bindings" ] || continue
+        while IFS= read -r line; do
+            [ "${line%% *}" = "$kind" ] || continue
+            number="$(msw_binding_number "$line")" || continue
+            msw_artefacts+=("--$kind-artefact" "$number")
+        done <"$job/$kind-bindings"
+    done
+}
+
+# msw_judged_dry_run PR SHA ISSUE SLUG RECORD: `mintswarm-server tool land --judged RECORD
+# --dry-run` on the job's PR at SHA, as msw_land runs it, with the job's address and review
+# artefact numbers: the keeper's judged landing checks the record and the PR and writes nothing.
+# Its output passes through; it records no fact. Returns the subcommand's exit code, 0 when the
+# judged landing would pass.
+msw_judged_dry_run() {
+    local job
+    job="$(msw_job_dir "$3" "$4")"
+    msw_land_artefacts "$job"
+    msw_setup
+    msw_server tool land "$1" --repo "$MSW_REPO" --setup "$MSW_DOGFOOD/project-setup.yaml" \
+        --base "origin/$MSW_WORK_BRANCH" --sha "$2" --issue "$3" --judged "$5" \
+        ${msw_artefacts[@]+"${msw_artefacts[@]}"} --dry-run
 }
 
 # msw_merged_facts PR ISSUE MERGED_AT CLOSES: the facts of a merged job PR: pr_merged at MERGED_AT
@@ -592,6 +617,216 @@ msw_save_document() {
     1) msw_refuse document-invalid "$1 is neither a saved stage document nor a transcript save-output accepts" ;;
     *) msw_fail "tool save-output failed with exit $saved on $1" ;;
     esac
+}
+
+# The keeper stage checks (.mintswarm/dogfood/github/README.md, Session procedure, "Keeper
+# checks"): mintswarm/gates, mintswarm/review, mintswarm/address and mintswarm/landing, each set
+# with `mintswarm-server check-run` as the keeper. Their titles and the review summary are the
+# project's templates under .mintswarm/pipelines/templates/checks/, rendered with `tool template
+# render --strict` over the stage's record and a session-data JSON bound as `session` (job, round,
+# cap and state; for address commit and reviewed; for landing floor). A post that cannot be
+# rendered or set is reported and never stops the job.
+
+# MSW_CHECK_TEXT_MAX: the most characters GitHub takes in a check run's text.
+MSW_CHECK_TEXT_MAX=65535
+
+# msw_check_render TEMPLATE ARGS...: the check template TEMPLATE (a file name under
+# pipelines/templates/checks/) rendered with `tool template render --strict` and ARGS, its
+# `--with` bindings, from this checkout's definitions; the text goes to stdout.
+msw_check_render() {
+    local template="$1"
+    shift
+    msw_setup
+    (cd "$MSW_ROOT" && msw_tool --head "origin/$MSW_WORK_BRANCH" template render --definitions "$MSW_ROOT/.mintswarm" \
+        --template "pipelines/templates/checks/$template" "$@" --strict)
+}
+
+# msw_check_run PR NAME STATE SHA ID URL ANNOTATIONS TEXT TITLE SUMMARY [NAME=FILE]...: sets the
+# keeper check NAME of PR to STATE on commit SHA with `mintswarm-server check-run`, external id ID.
+# TITLE and SUMMARY are template names under pipelines/templates/checks/, each NAME=FILE a
+# `--with` binding of both (every FILE a `.json`, `.yaml` or `.md`). An empty SUMMARY gives the
+# title line, and URL when there is one, as the summary. URL (the details URL), ANNOTATIONS (a
+# JSON list for --annotations-file) and TEXT (a JSON file holding the stage record) may be empty.
+# A TEXT over MSW_CHECK_TEXT_MAX characters is replaced by one line naming URL, or without one the
+# job's kept round, the part of ID after its last `/`. Prints `check posted: NAME STATE on SHA`;
+# a render or a post that fails prints `check not posted: NAME STATE on SHA (exit N)` on stderr.
+# Returns 0 either way.
+msw_check_run() {
+    local pr="$1" name="$2" state="$3" sha="$4" id="$5" url="$6" annotations="$7" text="$8"
+    local title_template="$9" summary_template="${10}" tmp title binding length status=0
+    local -a with=() extra=()
+    shift 10
+    for binding in "$@"; do
+        with+=(--with "$binding")
+    done
+    tmp="$(mktemp -d)"
+    title="$(msw_check_render "$title_template" ${with[@]+"${with[@]}"})" || status=$?
+    if [ "$status" -eq 0 ] && [ -n "$summary_template" ]; then
+        msw_check_render "$summary_template" ${with[@]+"${with[@]}"} >"$tmp/summary.md" || status=$?
+    elif [ "$status" -eq 0 ]; then
+        {
+            printf '%s\n' "$title"
+            [ -z "$url" ] || printf '\n%s\n' "$url"
+        } >"$tmp/summary.md"
+    fi
+    if [ "$status" -eq 0 ] && [ -n "$text" ]; then
+        length="$(python3 -I -c 'import sys; print(len(open(sys.argv[1], encoding="utf-8").read()))' "$text")" ||
+            status=$?
+        if [ "$status" -ne 0 ]; then
+            :
+        elif [ "$length" -le "$MSW_CHECK_TEXT_MAX" ]; then
+            extra+=(--text-file "$text")
+        else
+            if [ -n "$url" ]; then
+                printf 'The record is too long for a check run; see %s.\n' "$url" >"$tmp/text.txt"
+            else
+                printf "The record is too long for a check run; it is kept in the job's %s round.\n" "${id##*/}" >"$tmp/text.txt"
+            fi
+            extra+=(--text-file "$tmp/text.txt")
+        fi
+    fi
+    [ -z "$url" ] || extra+=(--details-url "$url")
+    [ -z "$annotations" ] || extra+=(--annotations-file "$annotations")
+    if [ "$status" -eq 0 ]; then
+        msw_setup
+        msw_server check-run --repo "$MSW_REPO" "$pr" --name "$name" --state "$state" --sha "$sha" --title "$title" \
+            --summary-file "$tmp/summary.md" --external-id "$id" ${extra[@]+"${extra[@]}"} || status=$?
+    fi
+    rm -rf "$tmp"
+    if [ "$status" -ne 0 ]; then
+        printf 'check not posted: %s %s on %s (exit %s)\n' "$name" "$state" "$sha" "$status" >&2
+        return 0
+    fi
+    printf 'check posted: %s %s on %s\n' "$name" "$state" "${sha:0:7}"
+}
+
+# msw_check_session FILE KEY=VALUE... [KEY:=JSON]...: writes the session data of a check post to
+# FILE, a JSON object of the string KEY=VALUE and the JSON KEY:=JSON pairs.
+msw_check_session() {
+    local file="$1"
+    shift
+    python3 -I -c 'import json, sys
+data = {}
+for pair in sys.argv[2:]:
+    key, _, value = pair.partition("=")
+    if key.endswith(":"):
+        data[key[:-1]] = json.loads(value)
+    else:
+        data[key] = value
+json.dump(data, open(sys.argv[1], "w"), indent=2)' "$file" "$@"
+}
+
+# msw_review_cap: pipeline.review.max_rounds of the work branch's .mintswarm/config.yaml, through
+# yq, or `?` when it cannot be read.
+msw_review_cap() {
+    local cap=""
+    msw_setup
+    cap="$(git -C "$MSW_ROOT" show "origin/$MSW_WORK_BRANCH:.mintswarm/config.yaml" 2>/dev/null |
+        yq '.pipeline.review.max_rounds // ""' 2>/dev/null)" || cap=""
+    printf '%s\n' "${cap:-?}"
+}
+
+# msw_newest_round ISSUE SLUG: the job's highest-numbered kept review round, chosen by its number
+# (review-10 after review-9): `N HEAD yes|no`, yes when its round.json lists review.md (a merge
+# triage round does not). Fails when none is kept.
+msw_newest_round() {
+    local rounds n
+    rounds="$(msw_rounds_dir "$1" "$2")"
+    n="$(find "$rounds" -mindepth 1 -maxdepth 1 -name 'review-*' 2>/dev/null | sed 's|.*/review-||' |
+        grep -E '^[1-9][0-9]*$' | sort -n | tail -1)" || n=""
+    [ -n "$n" ] || return 1
+    python3 -I -c 'import json, sys
+record = json.load(open(sys.argv[1]))
+names = [f.get("name") for f in record.get("files", [])]
+print(sys.argv[2], record["head"], "yes" if "review.md" in names else "no")' "$rounds/review-$n/round.json" "$n"
+}
+
+# msw_address_due ISSUE SLUG ROUND: prints the head of kept round review-ROUND when address round
+# ROUND answers it: the job's .mintswarm/job/address-due (written by post-review.sh) holds ROUND,
+# and the newest kept round is review-ROUND and holds review.md. Otherwise prints why not and
+# fails: a gate-fix, human-review or rebase round posts no address check.
+msw_address_due() {
+    local job due newest n head has
+    job="$(msw_job_dir "$1" "$2")"
+    due="$(cat "$job/address-due" 2>/dev/null || true)"
+    if [ "$due" != "$3" ]; then
+        printf 'address-due holds %s, not round %s\n' "${due:-nothing}" "$3"
+        return 1
+    fi
+    if ! newest="$(msw_newest_round "$1" "$2")"; then
+        echo "no review round is kept"
+        return 1
+    fi
+    read -r n head has <<<"$newest"
+    if [ "$n" != "$3" ]; then
+        printf 'the newest kept round is review-%s, not review-%s\n' "$n" "$3"
+        return 1
+    fi
+    if [ "$has" != yes ]; then
+        printf 'review-%s holds no review.md (a merge triage round)\n' "$n"
+        return 1
+    fi
+    printf '%s\n' "$head"
+}
+
+# msw_post_gates ISSUE SLUG: sets mintswarm/gates on the job worktree's HEAD, just pushed, from the
+# highest-numbered kept gates-K round whose round.json head is HEAD and which holds
+# gates.ctrf.json: success when its results.summary.failed is 0, failure otherwise, the report as
+# the text. Without such a round it prints `no gates check: ...` and posts nothing.
+msw_post_gates() {
+    local issue="$1" slug="$2" rounds head k ctrf state pr tmp
+    rounds="$(msw_rounds_dir "$issue" "$slug")"
+    head="$(git -C "$(msw_worktree "$issue" "$slug")" rev-parse HEAD)" || msw_fail "cannot read the job worktree's HEAD"
+    k="$(python3 -I -c 'import json, os, re, sys
+best = None
+for name in os.listdir(sys.argv[1]) if os.path.isdir(sys.argv[1]) else []:
+    match = re.fullmatch(r"gates-([1-9][0-9]*)", name)
+    path = os.path.join(sys.argv[1], name)
+    if not match or not os.path.isfile(os.path.join(path, "gates.ctrf.json")):
+        continue
+    try:
+        head = json.load(open(os.path.join(path, "round.json"))).get("head")
+    except (OSError, ValueError):
+        continue
+    if head == sys.argv[2] and (best is None or int(match.group(1)) > best):
+        best = int(match.group(1))
+print(best or "")' "$rounds" "$head")" || k=""
+    if [ -z "$k" ]; then
+        echo "no gates check: no kept gates round at ${head:0:7}"
+        return 0
+    fi
+    ctrf="$rounds/gates-$k/gates.ctrf.json"
+    state=failure
+    [ "$(jq '.results.summary.failed' "$ctrf" 2>/dev/null)" != 0 ] || state=success
+    pr="$(msw_pr "$issue" "$slug")" || pr=""
+    if [ -z "$pr" ]; then
+        printf 'check not posted: mintswarm/gates %s on %s (no PR)\n' "$state" "$head" >&2
+        return 0
+    fi
+    tmp="$(mktemp -d)"
+    msw_check_session "$tmp/session.json" "job=mintswarm-$issue-$slug" "round:=$k" "state=$state"
+    msw_check_run "$pr" mintswarm/gates "$state" "$head" "mintswarm-$issue-$slug/gates-$k" "" "" "$ctrf" \
+        gates-title.md "" "session=$tmp/session.json" "gates=$ctrf"
+    rm -rf "$tmp"
+}
+
+# msw_floor_hits JOB: the landing floor of JOB's outputs/landing.json against the work branch's
+# pipeline.landing.waived_floor_rules: `unusable` when the floor layer is not usable, else the
+# name of each hit rule that is not waived, one a line; nothing for a clean or waived floor.
+msw_floor_hits() {
+    local waived=""
+    msw_setup
+    waived="$(git -C "$MSW_ROOT" show "origin/$MSW_WORK_BRANCH:.mintswarm/config.yaml" 2>/dev/null |
+        yq '.pipeline.landing.waived_floor_rules // [] | .[]' 2>/dev/null)" || waived=""
+    python3 -I -c 'import json, sys
+layer = json.load(open(sys.argv[1]))["layers"]["floor"]
+waived = set(sys.argv[2].split())
+if layer.get("status") != "usable":
+    print("unusable")
+else:
+    for rule in layer.get("rules") or []:
+        if rule.get("result") == "hit" and rule.get("rule") not in waived:
+            print(rule.get("rule"))' "$1/outputs/landing.json" "$waived"
 }
 
 # msw_abs PATH: PATH made absolute against the shell's directory.

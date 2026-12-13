@@ -3,7 +3,10 @@
 #   landing facts (tool landing-facts fetch, with a bee read token, and assemble), the ancestor
 #   decisions and the landing floor (tool landing-floor), all through runner-at-base.sh, then the
 #   landing stage's inputs (rounds, plan, diff, vcs.json). Keep the last review round first
-#   (msw-post-review with --no-address). Records the head in .mintswarm/job/landing-head.
+#   (msw-post-review with --no-address). Records the head in .mintswarm/job/landing-head. Once the
+#   plan approval is found, it sets the keeper check mintswarm/landing to in_progress on the
+#   candidate head, also on a run that then waits with exit 3; a failed post is reported and the
+#   script goes on.
 # Exits 3 once the facts are assembled, while a check they list is still running (a check run with
 #   no conclusion or a pending commit status). Keeper check runs outside
 #   tracker.actions.merge.required_checks are not in the facts. A wait, not a refusal; run it again
@@ -37,9 +40,14 @@ approved_at="$(cut -f1 <<<"$approval")"
 approver="$(cut -f2 <<<"$approval")"
 [ -n "$approved_at" ] && [ -n "$approver" ] || msw_refuse no-plan-approval "#$issue has no keeper plan approved record naming its approver"
 
-rounds="$(msw_rounds_dir "$issue" "$slug")"
 responses="$(mktemp -d)"
-trap 'rm -rf "$responses"' EXIT
+checks="$(mktemp -d)"
+trap 'rm -rf "$responses" "$checks"' EXIT
+msw_check_session "$checks/session.json" "job=mintswarm-$issue-$slug" state=in_progress
+msw_check_run "$pr" mintswarm/landing in_progress "$head" "mintswarm-$issue-$slug/landing" "" "" "" \
+    landing-floor-title.md "" "session=$checks/session.json"
+
+rounds="$(msw_rounds_dir "$issue" "$slug")"
 msw_mint '{"pull_requests":"read","issues":"read","checks":"read","statuses":"read","metadata":"read"}' ||
     msw_fail "cannot mint a bee token to read the PR"
 MSW_TOKEN="$msw_token" msw_tool --head "origin/$MSW_WORK_BRANCH" landing-facts --worktree . fetch --repo "$MSW_REPO" \
