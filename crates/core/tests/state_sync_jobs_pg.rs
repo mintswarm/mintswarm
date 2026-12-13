@@ -25,6 +25,8 @@ use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::{
     Done, ExecutorReport, HandlerFuture, Handlers, PlaneExecutor, PlaneJobHandler, Timings,
 };
+use mintswarm_core::item_dag::PgItemDag;
+use mintswarm_core::item_dag::sweep::{SweepCommitHandler, SweepHandler, SweepProject, plan_sweep};
 use mintswarm_core::item_dag::trigger::reconcile_job;
 use mintswarm_core::migrations;
 use mintswarm_core::queue::PgJobQueue;
@@ -35,13 +37,10 @@ use mintswarm_core::state_sync::queue::{
 };
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::state_sync::store::{CheckpointStore, PgCheckpoints};
-use mintswarm_core::state_sync::sweep::{
-    SweepCommitHandler, SweepHandler, SweepProject, plan_sweep,
-};
 use mintswarm_core::testing::pg::{self, TestDatabase};
-use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError};
+use mintswarm_core::testing::tracker::{FakePulls, FakeTracker, FakeTrackerError};
 use mintswarm_core::tracker::Listing;
-use mintswarm_core::watch::{Normalised, WEBHOOK_KIND, untrusted};
+use mintswarm_core::watch::{Normalised, ProjectAdmission, WEBHOOK_KIND, untrusted};
 use mintswarm_domain::field::{FieldError, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::item_dag::{ItemKey, reconcile_key};
@@ -668,6 +667,9 @@ impl World {
         .with_settle(settle);
         let sweep = SweepHandler::new(
             queue.clone(),
+            PgItemDag::new(queue.pool().clone()),
+            Arc::new(FakePulls::new()),
+            ProjectAdmission::default(),
             served.iter().map(|served| {
                 (
                     served.project.clone(),
@@ -676,6 +678,8 @@ impl World {
                         listing: Arc::clone(&served.tracker),
                         store: Arc::clone(&served.store),
                         trust: trust(),
+                        code_repositories: Vec::new(),
+                        evaluates: true,
                     },
                 )
             }),
@@ -1167,6 +1171,9 @@ impl World {
         let queue = PgJobQueue::new(pool_on(&self.db));
         let sweep = SweepHandler::new(
             queue.clone(),
+            PgItemDag::new(queue.pool().clone()),
+            Arc::new(FakePulls::new()),
+            ProjectAdmission::default(),
             [(
                 served.project.clone(),
                 SweepProject {
@@ -1174,6 +1181,8 @@ impl World {
                     listing: Arc::clone(&served.tracker),
                     store: Arc::clone(&served.store),
                     trust: trust(),
+                    code_repositories: Vec::new(),
+                    evaluates: true,
                 },
             )],
         );

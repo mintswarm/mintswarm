@@ -10,11 +10,12 @@
 //!   [`evaluate`] evaluates one issue from fresh reads under the [`rule`], and [`report`] posts
 //!   the blocker notes of active issues. A fresh triggered evaluation repeats once, a settle
 //!   delay later, on the same job.
-//! - [`sweep`] reconciles what deliveries missed: a `sweep` job per project lists the trusted
-//!   issues updated since its checkpoint and plans an `evaluate` job for each with a sweep
-//!   cause, at the lower [`queue::SWEEP_PRIORITY`], which a later triggered hand-off raises, and
-//!   a `sweep_commit` job, blocked until every one of them has finished, stores the checkpoint
-//!   per repository in [`store`].
+//! - [`item_dag::sweep`](crate::item_dag::sweep) reconciles what deliveries missed: a `sweep`
+//!   job per project lists the trusted issues since its checkpoint, the DAG's active set and the
+//!   code repositories' pull requests, and plans their `reconcile`, `evaluate` and
+//!   `reconcile_pull` jobs at the lower [`queue::SWEEP_PRIORITY`], which a later triggered
+//!   hand-off raises; a `sweep_commit` job, blocked until every one of them has finished, stores
+//!   the checkpoint per repository in [`store`].
 //!
 //! An `evaluate` job serves every evaluator of its number: [`crate::approvals`] plans its issues
 //! and pull requests on the same jobs, and the handler runs approvals after state-sync, but only
@@ -34,11 +35,9 @@ pub mod queue;
 pub mod report;
 pub mod rule;
 pub mod store;
-pub mod sweep;
 
 pub use evaluate::{Evaluation, Outcome, Settings};
 pub use queue::{EvaluateHandler, Evaluator, StateSync};
-pub use sweep::{SweepCommitHandler, SweepHandler};
 
 /// What a handler serves, by project: set and read by [`ProjectId`]. A clone is a handle on the
 /// same table, so the code that builds each project's entry once its settings load and the

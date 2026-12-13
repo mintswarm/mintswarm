@@ -32,11 +32,14 @@
 //! anything is written, and leave the transaction usable. A database error poisons it: its
 //! commit rolls back and gives [`TrackedItemsError::Aborted`].
 //!
-//! [`trigger`] reduces a delivery to the numbers whose `reconcile` jobs it plans.
+//! [`trigger`] reduces a delivery to the numbers whose `reconcile` jobs it plans, and [`sweep`]
+//! plans them for what the tracker lists and the DAG holds, as its first fill and its backstop
+//! for missed deliveries.
 
 mod memory;
 pub(crate) mod postgres;
 mod sql;
+pub mod sweep;
 pub mod trigger;
 
 use std::collections::{BTreeMap, BTreeSet};

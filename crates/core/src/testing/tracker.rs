@@ -46,6 +46,10 @@
 //! listings fail with [`FakeTracker::fail_listings`], and the pull request listing alone with
 //! [`FakeTracker::fail_pull_listings`].
 //!
+//! [`FakePulls`] is the sweep's [`PullListing`] of the code repositories: it answers each
+//! repository's seeded open or closed pull requests, records every call's repository, state and
+//! page bound, and fails a repository's listings on request.
+//!
 //! It files and links issues as the keeper does a decomposition's children:
 //! [`Issues::create_sub_item`] files an issue under the next free number, authored by the filer
 //! [`FakeTracker::with_filer`] names (the bot by default), and links it under its parent;
@@ -82,9 +86,11 @@ use mintswarm_github::{
 };
 
 use crate::executor::reconcile::NamedFieldReads;
+use crate::item_dag::sweep::PullListing;
 use crate::keeper::land::MergeTokens;
 use crate::tracker::github::comment_key;
 use crate::tracker::{Listing, ReadFailure, ReadFailureKind};
+use crate::watch::AdmissionSettings;
 
 /// The repository the fake's dependencies name, in `owner/name` form.
 pub const FAKE_REPOSITORY: &str = "o/r";
@@ -2058,4 +2064,86 @@ fn mark_merged(pull: &mut PullDetail, commit: &RevId) {
     pull.merged = true;
     pull.state = "closed".into();
     pull.merge_commit = Some(commit.clone());
+}
+
+/// One call [`FakePulls`] answered or failed: the repository as asked, the state and the page
+/// bound.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullListingCall {
+    pub repository: String,
+    pub state: PullState,
+    pub max_pages: u32,
+}
+
+/// `mutex` locked; a poisoned one is still consistent, as each writer changes one entry.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The sweep's pull listing over seeded pull requests, per code repository compared in ASCII
+/// lower case.
+#[derive(Debug, Default)]
+pub struct FakePulls {
+    open: Mutex<HashMap<String, Vec<PullSummary>>>,
+    closed: Mutex<HashMap<String, Vec<PullSummary>>>,
+    failing: Mutex<HashSet<String>>,
+    calls: Mutex<Vec<PullListingCall>>,
+}
+
+impl FakePulls {
+    /// A listing with no pull request in any repository.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Seeds `pull` in `repository`, among the open or the closed ones by its state.
+    pub fn put(&self, repository: &str, pull: PullSummary) {
+        let table = match pull.state {
+            PullState::Open => &self.open,
+            PullState::Closed => &self.closed,
+        };
+        lock(table)
+            .entry(repository.to_ascii_lowercase())
+            .or_default()
+            .push(pull);
+    }
+
+    /// Makes every following listing of `repository` fail.
+    pub fn fail(&self, repository: &str) {
+        lock(&self.failing).insert(repository.to_ascii_lowercase());
+    }
+
+    /// Every call so far, in order.
+    pub fn calls(&self) -> Vec<PullListingCall> {
+        lock(&self.calls).clone()
+    }
+}
+
+impl PullListing for FakePulls {
+    type Error = FakeTrackerError;
+
+    async fn list_pulls(
+        &self,
+        repository: &str,
+        _settings: &AdmissionSettings,
+        state: PullState,
+        max_pages: u32,
+    ) -> Result<Vec<PullSummary>, FakeTrackerError> {
+        lock(&self.calls).push(PullListingCall {
+            repository: repository.to_owned(),
+            state,
+            max_pages,
+        });
+        let folded = repository.to_ascii_lowercase();
+        if lock(&self.failing).contains(&folded) {
+            return Err(FakeTrackerError::ListingFailed);
+        }
+        let table = match state {
+            PullState::Open => &self.open,
+            PullState::Closed => &self.closed,
+        };
+        Ok(lock(table).get(&folded).cloned().unwrap_or_default())
+    }
 }

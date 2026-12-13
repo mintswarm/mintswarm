@@ -85,16 +85,17 @@ use crate::watch::Normalised;
 /// How long after a fresh triggered evaluation the issue is evaluated once more.
 pub const SETTLE: Duration = Duration::from_secs(60);
 
-/// How long after an `evaluate`, `sweep` or `sweep_commit` job runs out of retries it is
-/// re-opened.
+/// How long after an `evaluate`, `reconcile`, `reconcile_pull`, `sweep` or `sweep_commit` job
+/// runs out of retries it is re-opened.
 pub const PENDING_RETRY: Duration = Duration::from_secs(300);
 
 /// The priority of an `evaluate` job a delivery, a fan-out or a person plans: that of every
 /// other plane job.
 pub const TRIGGERED_PRIORITY: i32 = 0;
 
-/// The priority of an `evaluate` job a sweep plans, below every other plane job's, so a sweep's
-/// backlog holds none of them back beyond the evaluations already running.
+/// The priority of every `evaluate`, `reconcile` and `reconcile_pull` job a sweep plans, below
+/// every other plane job's, so a sweep's backlog holds none of them back beyond the jobs already
+/// running.
 pub const SWEEP_PRIORITY: i32 = -1;
 
 /// Where each evaluation's JSON line goes, state-sync's and approvals' alike, told apart by the

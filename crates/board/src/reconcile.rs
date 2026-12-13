@@ -35,11 +35,7 @@ pub const STATE_FIELD: &str = "msw-state";
 /// The field holding an item's short title.
 pub const SHORT_TITLE_FIELD: &str = "msw-short-title";
 
-/// How long a closed item or pull request stays on the board, in seconds.
-pub const CLOSED_WINDOW_SECS: u64 = 86_400;
-
-/// How many pages of closed pull requests are read.
-pub const CLOSED_PULL_PAGES: u32 = 3;
+pub use mintswarm_core::item_dag::sweep::{CLOSED_PULL_PAGES, CLOSED_WINDOW_SECS};
 
 /// How many per-item reads run at once.
 pub const CONCURRENCY: usize = 8;
