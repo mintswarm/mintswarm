@@ -1776,3 +1776,13 @@ terms:
     kind: "project"
     see: ["gate round", "review round", "keeper check"]
     refs: ["crates/runner/src/tool/keep_round.rs"]
+
+  - term: "API listener"
+    definition: >-
+      The one address of mintswarm-server serve, set by --api-listen and 127.0.0.1:8788 by
+      default, that answers the Control API and mintswarm.watch.v1 over gRPC and the Control API
+      over HTTP JSON.
+    kind: "project"
+    see: ["Control API", "transcoding"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/578"]
+    replaces: ["watch listener"]
