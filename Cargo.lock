@@ -1932,6 +1932,8 @@ dependencies = [
  "mintswarm-proto",
  "mintswarm-rules",
  "mintswarm-transcode",
+ "prost-reflect",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sha2 0.11.0",
