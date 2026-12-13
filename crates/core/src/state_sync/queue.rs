@@ -16,6 +16,9 @@
 //!   ([`StateSync::reconcile_only`]), for a project without `tracker.state`.
 //! - **The `evaluate` alone.** A pull request, whose entry has the PR cause only, gets its
 //!   `evaluate` only.
+//! - **The `reconcile_pull`.** A pull request [`trigger::reduce_pull`] names in one of the
+//!   project's code repositories, which [`StateSync::with_code_repositories`] gives, gets its
+//!   `reconcile_pull`, raised as a held evaluation is, with no edge to any `evaluate`.
 //!
 //! The sweep plans its evaluations at the lower [`SWEEP_PRIORITY`], and [`plan_evaluate`] and
 //! [`plan_pair`] raise a held job to the priority of the planner that merges into it, in the
@@ -53,6 +56,7 @@ use mintswarm_config::PLAN_APPROVED;
 use mintswarm_domain::field::{FieldSource, LabelPattern};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId};
 use mintswarm_domain::item_dag::ItemKey;
+use mintswarm_domain::item_dag::pull::PullKey;
 use mintswarm_domain::item_graph::ItemRef;
 use mintswarm_domain::tracker::{
     ArtifactReads, Assignments, Collaborators, CommentEdits, Comments, Direction, Fields, Issues,
@@ -73,6 +77,7 @@ use super::rule::{BlockerChange, BlockerChangeKind, Cause};
 use crate::approvals::evaluate as approvals_evaluate;
 use crate::approvals::trigger::{self as approvals_trigger, ApprovalCause, Sender};
 use crate::blob::BlobStore;
+use crate::executor::reconcile::pull::reconcile_pull_job;
 use crate::executor::{Done, HandlerFuture, PlaneJobHandler};
 use crate::item_dag::trigger::{self, PickUp, Target, reconcile_job};
 use crate::keeper::evaluate as keeper_evaluate;
@@ -650,6 +655,9 @@ pub struct StateSync {
     evaluating: Option<Evaluating>,
     /// Whether deliveries are also reduced for approvals and the keeper.
     approvals: bool,
+    /// The project's code repositories, `owner/name`, whose pull requests plan
+    /// `reconcile_pull`; empty by default.
+    code_repositories: Vec<String>,
 }
 
 /// What a hand-off with an evaluator reads.
@@ -690,6 +698,7 @@ impl StateSync {
                 plan_approved,
             }),
             approvals: false,
+            code_repositories: Vec::new(),
         }
     }
 
@@ -703,6 +712,7 @@ impl StateSync {
             repository,
             evaluating: None,
             approvals: false,
+            code_repositories: Vec::new(),
         }
     }
 
@@ -711,6 +721,15 @@ impl StateSync {
     #[must_use]
     pub fn with_approvals(mut self) -> Self {
         self.approvals = true;
+        self
+    }
+
+    /// The hand-off whose deliveries also plan the `reconcile_pull` of each pull request
+    /// [`trigger::reduce_pull`] names in one of `repositories` (`owner/name`), with or without
+    /// an evaluator. Without them no delivery plans `reconcile_pull`.
+    #[must_use]
+    pub fn with_code_repositories(mut self, repositories: Vec<String>) -> Self {
+        self.code_repositories = repositories;
         self
     }
 
@@ -761,12 +780,26 @@ impl StateSync {
     /// Reduces `delivery` with [`StateSync::reduce`] and plans each target at
     /// [`TRIGGERED_PRIORITY`]: the pair ([`plan_pair`]) for one with an entry, the `reconcile`
     /// alone for one without, and the `evaluate` alone ([`plan_evaluate`]) for a pull request,
-    /// whose entry has the PR cause only. Every target is tried; the first queue error is
-    /// returned.
+    /// whose entry has the PR cause only. The pull request [`trigger::reduce_pull`] names in a
+    /// code repository gets its `reconcile_pull` ([`reconcile_pull_job`]) at
+    /// [`TRIGGERED_PRIORITY`] too, raising a held one. Every plan is tried; the first queue
+    /// error is returned.
     pub async fn on_delivery(&self, delivery: &Normalised) -> Result<(), PgJobQueueError> {
         let mut first = Ok(());
         for target in self.reduce(delivery) {
             if let Err(error) = self.plan(target).await
+                && first.is_ok()
+            {
+                first = Err(error);
+            }
+        }
+        if let Some((repository, number)) = trigger::reduce_pull(delivery, &self.code_repositories)
+        {
+            let key = PullKey::new(self.project.clone(), repository, number);
+            if let Err(error) = self
+                .queue
+                .coalesce_raising(reconcile_pull_job(&key, TRIGGERED_PRIORITY))
+                .await
                 && first.is_ok()
             {
                 first = Err(error);

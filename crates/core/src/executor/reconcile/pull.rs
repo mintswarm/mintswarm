@@ -305,8 +305,10 @@ async fn write(
     Ok(outcome)
 }
 
-/// The `reconcile_pull` job of `key`.
-pub fn reconcile_pull_job(key: &PullKey) -> NewJob {
+/// The `reconcile_pull` job of `key` at `priority`: a plane service job of `key`'s project and
+/// number, keyed by [`pull::reconcile_pull_key`], whose payload names the repository
+/// ([`pull::reconcile_pull_payload`]), ready at once.
+pub fn reconcile_pull_job(key: &PullKey, priority: i32) -> NewJob {
     NewJob {
         scope: NewJobScope::Service(ServiceScope {
             project: key.project().clone(),
@@ -316,7 +318,7 @@ pub fn reconcile_pull_job(key: &PullKey) -> NewJob {
         executor: Executor::Plane,
         requirements: Value::Object(serde_json::Map::new()),
         payload: Value::Object(pull::reconcile_pull_payload(key)),
-        priority: 0,
+        priority,
         delay: Duration::ZERO,
         coalesce_key: Some(pull::reconcile_pull_key(key)),
     }
