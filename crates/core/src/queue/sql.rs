@@ -1,5 +1,7 @@
-//! Every SQL text [`PgJobQueue`](super::PgJobQueue) and [`LockedTx`](super::LockedTx) send, the
-//! transaction control included, and nowhere else.
+//! Every SQL text [`PgJobQueue`](super::PgJobQueue), [`LockedTx`](super::LockedTx) and
+//! [`Snapshot`](super::locked::Snapshot) send, the transaction control included, and nowhere
+//! else. The work-item DAG's lock-free reads run in the same `Snapshot`, so its
+//! [`SNAPSHOT_BEGIN`] and [`ROLLBACK`] are here too.
 //!
 //! Each time a statement stamps or compares `lease_expires_at`, `not_before`, `open_since`,
 //! `assigned_at`, `lease_granted_at`, `refused_at` or `last_seen`, it reads the Postgres clock:
@@ -188,6 +190,10 @@ macro_rules! assignment_stale {
 /// Opens a locking transaction.
 pub(super) const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 
+/// Opens a lock-free read, a [`Snapshot`](super::locked::Snapshot): one read-only snapshot, so
+/// the read's statements see one committed state. [`ROLLBACK`] ends it.
+pub(super) const SNAPSHOT_BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
+
 /// The transaction's local lock wait and idle limit, in milliseconds, as `$1` and `$2`: the
 /// same as `SET LOCAL`, with the values bound.
 pub(super) const SETTINGS: &str = "SELECT set_config('lock_timeout', $1, true), \
@@ -211,7 +217,7 @@ pub(super) const NOTIFY: &str = "NOTIFY msw_jobs";
 /// Ends a transaction.
 pub(super) const COMMIT: &str = "COMMIT";
 
-/// Abandons a transaction.
+/// Abandons a transaction, or ends a snapshot.
 pub(super) const ROLLBACK: &str = "ROLLBACK";
 
 /// The plane's clock. It runs as a statement on its own, so `now()` here is that statement's
@@ -776,6 +782,7 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
 #[cfg(test)]
 pub(super) const ALL: &[&str] = &[
     BEGIN,
+    SNAPSHOT_BEGIN,
     SETTINGS,
     LOCK,
     CLOCK,

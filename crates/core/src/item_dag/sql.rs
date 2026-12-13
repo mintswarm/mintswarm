@@ -1,13 +1,16 @@
 //! Every SQL text [`PgItemDag`](super::PgItemDag) sends of its own, and nowhere else. The
 //! locked transaction's control (`BEGIN`, the lock, the clock reading, `NOTIFY`, `COMMIT` and
-//! `ROLLBACK`) is the job queue's, in `crate::queue`.
+//! `ROLLBACK`) and the snapshot's (`BEGIN` read-only and `ROLLBACK`) are the job queue's, in
+//! `crate::queue`.
 //!
 //! - A write stamps `reconciled_at`, and `inadmissible_since`, `msw_state_since`,
 //!   `waiting_since`, a pull row's `phase_since` and its `ready_at` when told to, with the clock
 //!   the locked transaction kept, read back as `clock!()`, never with a bound time. Outside a
 //!   locked transaction the setting is unset or empty, so a write statement sent there fails.
-//! - The lock-free reads run in one [`SNAPSHOT_BEGIN`] transaction, which [`ROLLBACK`] ends,
-//!   and stamp nothing. A Control API read sends its project query ([`PROJECT`] or
+//! - The lock-free reads run in one [`Snapshot`](crate::queue::Snapshot), the read-only
+//!   snapshot the job queue's lock-free reads share, begun and ended by its own statements in
+//!   `crate::queue`, closed and taken out of the pool when it cannot roll back. They stamp
+//!   nothing. A Control API read sends its project query ([`PROJECT`] or
 //!   [`PROJECTS_PAGE`]) first, so the snapshot is fixed before any DAG table is named.
 //! - The text sort keys of the Control API's pages compare under `COLLATE "C"`, byte order, as
 //!   the memory store sorts, whatever the database's default collation.
@@ -43,12 +46,6 @@ macro_rules! node_columns {
          waiting_since, tracker_updated_at, tracker_closed_at"
     };
 }
-
-/// Opens a lock-free read: one read-only snapshot, so the read's statements see one state.
-pub(super) const SNAPSHOT_BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
-
-/// Ends a lock-free read.
-pub(super) const ROLLBACK: &str = "ROLLBACK";
 
 /// The node row of a key.
 pub(super) const ROW: &str = concat!(
@@ -498,8 +495,6 @@ pub(super) const NODES_OF: &str = "SELECT n.repository, n.issue, n.state, n.dept
 /// Every SQL text above, for the checks below.
 #[cfg(test)]
 const ALL: &[&str] = &[
-    SNAPSHOT_BEGIN,
-    ROLLBACK,
     ROW,
     OUTGOING,
     INCOMING,

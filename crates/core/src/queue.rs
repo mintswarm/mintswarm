@@ -38,7 +38,7 @@ mod sql;
 
 use std::time::Duration;
 
-pub(crate) use locked::{LockBounds, LockedTx, TxError, TxFailure};
+pub(crate) use locked::{LockBounds, LockedTx, Snapshot, TxError, TxFailure};
 pub use postgres::{PgJobQueue, PgJobQueueError};
 pub use presence::{PresenceWritten, StoredPresence};
 pub(crate) use rows::{capabilities_json, holder_text};

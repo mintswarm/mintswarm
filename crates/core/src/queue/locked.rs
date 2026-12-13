@@ -1,5 +1,6 @@
-//! [`LockedTx`], the one locked transaction every store under [`JOB_QUEUE_LOCK_KEY`] writes in:
-//! the job queue's and the work-item DAG's. Its SQL texts are in `sql.rs`.
+//! [`LockedTx`], the one locked transaction every store under [`JOB_QUEUE_LOCK_KEY`] writes in,
+//! and [`Snapshot`], the one read-only snapshot each of their lock-free reads runs in: the job
+//! queue's and the work-item DAG's. Their SQL texts are in `sql.rs`.
 //!
 //! A transaction owns its pooled connection and sends `BEGIN`, `COMMIT` and `ROLLBACK` itself.
 //! [`LockedTx::begin`] sends `BEGIN`, the local lock wait and idle limit, the lock as the first
@@ -9,6 +10,12 @@
 //! An error that leaves the session healthy rolls back and returns the connection to the pool;
 //! a transport error, a failed `ROLLBACK` or a transaction dropped while open takes the
 //! connection out of the pool and closes it, so the server rolls back and releases the lock.
+//!
+//! A [`Snapshot`] is one `REPEATABLE READ READ ONLY` transaction on a pooled connection, taking
+//! no lock, so every statement of a lock-free read sees one committed state. It ends with
+//! `ROLLBACK`; when that fails, or the read's error leaves the session unhealthy, or the
+//! snapshot is dropped while open, the connection is taken out of the pool and closed, so no
+//! transaction is left open on a pooled connection.
 
 use std::time::Duration;
 
@@ -250,6 +257,62 @@ impl LockedTx {
             self.open = false;
         }
         Err(error)
+    }
+}
+
+/// A read-only snapshot on a pooled connection, taking no lock: the transaction of every
+/// lock-free read of the job queue and the work-item DAG.
+pub(crate) struct Snapshot {
+    /// Always `Some` until `Drop` takes it.
+    object: Option<Object>,
+    /// Set from before `BEGIN` is sent until `ROLLBACK` succeeds.
+    open: bool,
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        if self.open
+            && let Some(object) = self.object.take()
+        {
+            // Out of the pool for good: dropping the client closes its connection and the
+            // server ends the snapshot.
+            drop(Object::take(object));
+        }
+    }
+}
+
+impl Snapshot {
+    /// Begins a snapshot on a connection from `pool`. A failed `BEGIN` ends it as
+    /// [`Snapshot::end`] does.
+    pub(crate) async fn begin(pool: &Pool) -> Result<Self, TxError> {
+        let object = pool.get().await.map_err(TxError::Pool)?;
+        let snapshot = Self {
+            object: Some(object),
+            open: true,
+        };
+        match snapshot.client().batch_execute(sql::SNAPSHOT_BEGIN).await {
+            Ok(()) => Ok(snapshot),
+            Err(error) => snapshot.end(Err(pg(error))).await,
+        }
+    }
+
+    /// The snapshot's connection; a statement sent on it reads the snapshot.
+    pub(crate) fn client(&self) -> &Object {
+        self.object
+            .as_ref()
+            .expect("the connection is taken only by Drop")
+    }
+
+    /// Ends the snapshot after `result`. A failed rollback, or an error that leaves the
+    /// session unhealthy, leaves it open, so the drop takes the connection out of the pool.
+    pub(crate) async fn end<T, E: TxFailure>(mut self, result: Result<T, E>) -> Result<T, E> {
+        if result.as_ref().err().is_none_or(E::keeps_session) {
+            match self.client().batch_execute(sql::ROLLBACK).await {
+                Ok(()) => self.open = false,
+                Err(error) => return Err(result.err().unwrap_or_else(|| E::from(pg(error)))),
+            }
+        }
+        result
     }
 }
 
