@@ -1858,7 +1858,7 @@ async fn a_pull_entry_runs_the_keeper_to_a_merge() {
         keeper_settings(),
     )
     .with_approvals()
-    .with_keeper(BranchName("master".to_owned()))
+    .with_keeper(BranchName("master".to_owned()), vec!["gates".to_owned()])
     .with_sink(Arc::new(move |line: &str| {
         sink_lines
             .lock()

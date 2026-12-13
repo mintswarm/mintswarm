@@ -42,13 +42,15 @@ pub struct Evaluation {
 }
 
 /// Evaluates pull request `pr` of `settings.repository` against `work_branch`, the branch
-/// factory pull requests merge into, as the module doc describes, waiting `retry_delay` between
-/// reads of a pull request whose mergeability is not known yet.
+/// factory pull requests merge into, and `required_ci`, the repository's required CI check
+/// names, as the module doc describes, waiting `retry_delay` between reads of a pull request
+/// whose mergeability is not known yet.
 pub async fn evaluate<T>(
     tracker: &T,
     settings: &Settings,
     pr: PrNumber,
     work_branch: &BranchName,
+    required_ci: &[String],
     retry_delay: Duration,
 ) -> Evaluation
 where
@@ -87,6 +89,7 @@ where
     let config = Config {
         repo: &settings.repository,
         base: work_branch,
+        required_ci,
         ingest: &settings.trust,
         approve_pr: settings.actions.get(Action::ApprovePr),
         merge: settings.actions.get(Action::Merge),

@@ -455,6 +455,7 @@ impl World {
                 Tracked {
                     repository: REPO.to_owned(),
                     work_branch: BranchName(WORK_BRANCH.to_owned()),
+                    required_ci: vec!["gates".to_owned()],
                     code_repositories: vec![],
                 },
             )]),

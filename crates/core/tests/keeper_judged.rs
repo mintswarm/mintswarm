@@ -25,6 +25,7 @@ use mintswarm_core::keeper::judged::{
 use mintswarm_core::keeper::land::{HeldToken, LandError, Outcome};
 use mintswarm_core::testing::tracker::{FakeChange, FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
+use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::tracker::{
     Artifact, ChangedFile, CheckRun, CheckState, CheckSuite, CombinedStatus, Comment, Issue, Login,
     PullDetail, ReviewThread,
@@ -466,6 +467,8 @@ struct Spec {
     comments: Vec<Comment>,
     dry_run: bool,
     policy: Policy,
+    /// The repository's required CI check names.
+    required_ci: Vec<String>,
 }
 
 /// A pull request that passes every check, with one bee thread an address round answered fixed.
@@ -485,6 +488,9 @@ fn passing() -> Spec {
         comments: Vec::new(),
         dry_run: false,
         policy: policy(),
+        required_ci: ProjectSetup::new(BranchName("master".to_owned()))
+            .expect("a setup")
+            .required_ci(),
     }
 }
 
@@ -601,6 +607,7 @@ async fn run_spec(spec: &Spec) -> (Result<Report, LandError<FakeTrackerError>>, 
     let request = Request {
         repo: REPO,
         base: &base,
+        required_ci: &spec.required_ci,
         pr: PrNumber(PR),
         sha: &head,
         issue: IssueNumber(PR),
@@ -875,7 +882,7 @@ async fn each_refusal_writes_nothing() {
             suites: Vec::new(),
             ..passing()
         },
-        &[Reason::NoGatesCheck],
+        &[Reason::NoRequiredCiCheck],
     );
     let mut pending = passing();
     pending.runs[1].status = "in_progress".to_owned();
@@ -955,7 +962,7 @@ async fn every_refusal_is_listed_at_once() {
             Reason::LowConfidence,
             Reason::FloorHit,
             Reason::ProtectedPath,
-            Reason::NoGatesCheck,
+            Reason::NoRequiredCiCheck,
         ],
     )
     .await;
@@ -1109,6 +1116,7 @@ async fn a_head_that_moves_after_the_writes_leaves_the_approval_reported() {
     let request = Request {
         repo: REPO,
         base: &base,
+        required_ci: &spec.required_ci,
         pr: PrNumber(PR),
         sha: &head,
         issue: IssueNumber(PR),
@@ -1153,4 +1161,18 @@ fn every_retired_case_has_its_test() {
             "{case}: no test {test} in keeper_judged.rs"
         );
     }
+}
+
+#[tokio::test]
+async fn a_gates_only_head_is_refused_when_the_repository_requires_ci() {
+    let spec = Spec {
+        required_ci: vec!["ci".to_owned()],
+        ..passing()
+    };
+    refuses(
+        "a gates-only head when ci is required",
+        &spec,
+        &[Reason::NoRequiredCiCheck],
+    )
+    .await;
 }

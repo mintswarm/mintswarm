@@ -386,14 +386,19 @@ impl ProjectBuilder for GitHubBuilder {
     }
 }
 
-/// The repository a project tracks, the branch its factory pull requests merge into, and its
-/// code repositories, whose pull requests deliveries reconcile and the sweep lists.
+/// The repository a project tracks, the branch its factory pull requests merge into and the CI
+/// checks they must pass, and its code repositories, whose pull requests deliveries reconcile
+/// and the sweep lists.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tracked {
     /// The repository whose issues the project tracks, `owner/name`.
     pub repository: String,
     /// The work branch of the project's code repository.
     pub work_branch: BranchName,
+    /// The required CI check names of the project's code repository, as
+    /// [`ProjectSetup::required_ci`](mintswarm_domain::setup::ProjectSetup::required_ci) gives
+    /// them, which the keeper's merge guard requires from `github-actions`.
+    pub required_ci: Vec<String>,
     /// The project's code repositories hosted on GitHub, `owner/name`, as
     /// [`crate::serve::code_repositories`] gives them.
     pub code_repositories: Vec<String>,
@@ -407,7 +412,8 @@ pub struct LoadSetup<P: ProjectBuilder> {
     pub queue: PgJobQueue,
     /// Each project's loaded admission settings, which hold `tracker.state` and the rest.
     pub admission: ProjectAdmission,
-    /// The repository each project tracks, its work branch and its code repositories.
+    /// The repository each project tracks, its work branch and required CI checks, and its code
+    /// repositories.
     pub repositories: HashMap<ProjectId, Tracked>,
     /// `approvals.since` of the plane's settings: no comment created before it counts, unless
     /// one of the plane's own logins wrote it; `None` counts every comment.
@@ -532,6 +538,7 @@ pub async fn load_projects<P>(
         let Some(Tracked {
             repository,
             work_branch,
+            required_ci,
             code_repositories,
         }) = setup.repositories.get(&project)
         else {
@@ -600,7 +607,7 @@ pub async fn load_projects<P>(
             },
         )
         .with_approvals()
-        .with_keeper(work_branch.clone())
+        .with_keeper(work_branch.clone(), required_ci.clone())
         .with_sink(Arc::clone(&setup.sink));
         tables.evaluators.set(&project, evaluator);
         tables.hand_offs.set(

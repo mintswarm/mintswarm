@@ -24,8 +24,8 @@
 //!    base branch's current tip over the changed files), each approver's role, and the check runs,
 //!    the check suites and the statuses at the head, through the reader [`read`] shares. Only the
 //!    base config is kept from the
-//!    caller (the repository, the base branch, `tracker.ingest` and the `approve_pr` and
-//!    `merge` rows) with the empty `same_shape`. [`evaluate`] runs again on those fresh facts; its
+//!    caller (the repository, the base branch, its required CI checks, `tracker.ingest` and the
+//!    `approve_pr` and `merge` rows) with the empty `same_shape`. [`evaluate`] runs again on those fresh facts; its
 //!    reasons, and [`Reason::ChangedDuringChecks`] when a field of the pull request the land
 //!    operation compares changed or the base branch's tip is no longer [`Request::base_rev`], are
 //!    refused as [`Outcome::Refused`]. The keeper bypasses the
@@ -336,14 +336,17 @@ impl<T: MergeTracker> Writer<'_, T> {
     }
 }
 
-/// The base config a [`Read`] is judged against: the repository, the base branch,
-/// `tracker.ingest` and the `approve_pr` and `merge` rows of `tracker.actions`.
+/// The base config a [`Read`] is judged against: the repository, the base branch, the
+/// repository's required CI checks, `tracker.ingest` and the `approve_pr` and `merge` rows of
+/// `tracker.actions`.
 #[derive(Clone, Copy, Debug)]
 pub struct Config<'a> {
     /// The repository the plane serves, in `owner/name` form.
     pub repo: &'a str,
     /// The branch factory pull requests merge into.
     pub base: &'a BranchName,
+    /// The repository's required CI check names, which guard 5 requires from `github-actions`.
+    pub required_ci: &'a [String],
     /// `tracker.ingest`, which the linked issue must pass.
     pub ingest: &'a Trust,
     /// The `approve_pr` row of `tracker.actions`.
@@ -358,6 +361,7 @@ impl<'a> Config<'a> {
         Self {
             repo: facts.repo,
             base: facts.base,
+            required_ci: facts.required_ci,
             ingest: facts.ingest,
             approve_pr: facts.approve_pr,
             merge: facts.merge,
@@ -402,6 +406,7 @@ impl Read {
         Facts {
             repo: config.repo,
             base: config.base,
+            required_ci: config.required_ci,
             pull: &self.pull,
             linked: self.linked.as_ref().map(|(issue, state)| LinkedIssue {
                 issue,

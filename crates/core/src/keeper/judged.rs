@@ -49,6 +49,9 @@ pub struct Request<'a> {
     pub repo: &'a str,
     /// The work branch the pull request must target.
     pub base: &'a BranchName,
+    /// The repository's required CI check names, which the land operation's check guard
+    /// requires ([`land::Request::required_ci`]).
+    pub required_ci: &'a [String],
     /// The pull request.
     pub pr: PrNumber,
     /// The head to approve and land.
@@ -82,6 +85,7 @@ impl<'a> Request<'a> {
         land::Request {
             repo: self.repo,
             base: self.base,
+            required_ci: self.required_ci,
             pr: self.pr.clone(),
             sha: self.sha,
             mode: Mode::Issue {

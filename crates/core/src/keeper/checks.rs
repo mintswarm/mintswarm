@@ -33,10 +33,7 @@ mod approvals;
 pub mod glossary;
 pub mod steers;
 
-/// The CI aggregate check: the gates workflow's run that succeeds only when every gate CI
-/// selected for the change passed.
-pub const GATES_CHECK: &str = "gates";
-/// The App that must have made the gates run and every run of its suite.
+/// The App that must have made every required CI check's run and every run of its suite.
 pub const ACTIONS_APP: &str = "github-actions";
 /// The prefix of every factory branch.
 pub const BRANCH_PREFIX: &str = "mintswarm/";
@@ -61,6 +58,9 @@ pub struct Facts<'a> {
     pub repo: &'a str,
     /// The branch factory pull requests merge into.
     pub base: &'a BranchName,
+    /// The repository's required CI check names, which guard 5 requires from `github-actions`
+    /// ([`ProjectSetup::required_ci`](mintswarm_domain::setup::ProjectSetup::required_ci)).
+    pub required_ci: &'a [String],
     /// The pull request's own fields.
     pub pull: &'a PullDetail,
     /// The issue its branch names (see [`linked_issue`]); `None` when it has none or it could
@@ -138,16 +138,17 @@ pub enum Reason {
     Conflict,
     /// The checks were read at a commit other than the head.
     ChecksNotAtHead,
-    /// No `gates` check run by `github-actions`: the CI aggregate check is missing.
-    NoGatesCheck,
-    /// The gates run's check suite is not among the commit's suites.
-    SuiteMissing,
-    /// A run in the gates run's suite was made by another App.
-    ForeignGateRun,
+    /// No github-actions run of a required CI check.
+    NoRequiredCiCheck,
+    /// A required CI check run's suite is not among the commit's.
+    RequiredCiSuiteMissing,
+    /// A run in a required CI check run's suite was made by another App.
+    ForeignRequiredCiRun,
     /// A check suite with runs has not completed with `success` (or `skipped`, outside the
-    /// gates suite).
+    /// required CI checks' suites).
     SuiteNotSucceeded,
-    /// A check run has not completed with `success` (or `skipped`, outside the gates suite).
+    /// A check run has not completed with `success` (or `skipped`, outside the required CI
+    /// checks' suites).
     RunNotSucceeded,
     /// A glossary PR's head has no completed, successful `glossary` run by `github-actions`.
     NoGlossaryCheck,
@@ -241,9 +242,11 @@ impl Reason {
             Reason::NotMergeable => "GitHub reports the pull request not mergeable",
             Reason::Conflict => "the pull request conflicts with its base",
             Reason::ChecksNotAtHead => "the checks were read at another commit than the head",
-            Reason::NoGatesCheck => "the gates check is missing",
-            Reason::SuiteMissing => "the gates check's suite is missing",
-            Reason::ForeignGateRun => "a run in the gates suite is by another App",
+            Reason::NoRequiredCiCheck => "a required CI check is missing",
+            Reason::RequiredCiSuiteMissing => "a required CI check's suite is missing",
+            Reason::ForeignRequiredCiRun => {
+                "a run in a required CI check's suite is by another App"
+            }
             Reason::SuiteNotSucceeded => "a check suite has not succeeded",
             Reason::RunNotSucceeded => "a check run has not succeeded",
             Reason::NoGlossaryCheck => "the glossary check has not succeeded",
@@ -390,9 +393,10 @@ impl Reasons {
 ///    repository (compared ignoring ASCII case), and has no `hold` label in any case.
 /// 3. It is mergeable and does not conflict.
 /// 4. The checks were read at the head.
-/// 5. A `gates` run by `github-actions`, the CI aggregate check, has its suite among the
-///    commit's, every run of that suite is by `github-actions`, and every suite with runs and
-///    every run completed with `success`; a `skipped` one passes only outside the gates suite.
+/// 5. Each required CI check (`required_ci`) has a run by `github-actions`, each such run has
+///    its suite among the commit's, every run of that suite is by `github-actions`, and every
+///    suite with runs and every run completed with `success`; a `skipped` one passes only
+///    outside the required CI checks' suites.
 ///    The keeper checks, the suites and runs by an App of the `merge` row, are skipped, but
 ///    for the runs its `required_checks` names.
 /// 6. One page shows every status, and every status is `success`.
@@ -409,7 +413,14 @@ pub fn evaluate(facts: &Facts<'_>) -> Outcome {
         &mut reasons,
     );
     reasons.push_if(facts.checks_at != &facts.pull.head, Reason::ChecksNotAtHead);
-    check_runs(facts.runs, facts.suites, facts.merge, false, &mut reasons);
+    check_runs(
+        facts.runs,
+        facts.suites,
+        facts.merge,
+        facts.required_ci,
+        false,
+        &mut reasons,
+    );
     check_statuses(facts.statuses, &mut reasons);
     check_reviews(facts, &mut reasons);
     let collected = approvals::collect(facts);
@@ -521,11 +532,15 @@ fn succeeded(status: Option<&str>, conclusion: Option<&str>) -> bool {
     status == Some("completed") && conclusion == Some("success")
 }
 
-/// Guard 5: the check runs and suites. The `gates` aggregate by `github-actions` must be there,
-/// its suite among the commit's with every run of it by `github-actions`; every suite with runs
-/// and every run must have completed with `success`, a `skipped` one passing only outside the
-/// gates suite. With `glossary`, a completed, successful `glossary` run by `github-actions` is
-/// needed too.
+/// Guard 5: the check runs and suites. Each name of `required_ci` must have a run by
+/// `github-actions`, and each such run its suite among the commit's with every run of it by
+/// `github-actions`; every suite with runs and every run must have completed with `success`, a
+/// `skipped` one passing only outside the suites of those runs. With an empty `required_ci` no
+/// particular run is required, and `skipped` passes everywhere. With `glossary`, a completed,
+/// successful `glossary` run by `github-actions` is needed too.
+///
+/// The reasons keep guard order whatever the list's order: the presence of every name is
+/// checked first, then, run by run, the suites of the named runs and the runs in them.
 ///
 /// The keeper checks are skipped: a suite by an App of `merge.apps` is not judged, nor is a
 /// run by one of those Apps whose name `merge.required_checks` does not hold. A listed run is
@@ -534,6 +549,7 @@ pub(crate) fn check_runs(
     runs: &[CheckRun],
     suites: &[CheckSuite],
     merge: &ActionTrust,
+    required_ci: &[String],
     glossary: bool,
     reasons: &mut Reasons,
 ) {
@@ -552,29 +568,33 @@ pub(crate) fn check_runs(
             ),
         );
     }
-    let gates: Vec<&CheckRun> = runs
+    let named: Vec<&CheckRun> = runs
         .iter()
         .filter(by_actions)
-        .filter(|run| run.name == GATES_CHECK)
+        .filter(|run| required_ci.contains(&run.name))
         .collect();
-    if gates.is_empty() {
-        reasons.refuse(
-            Reason::NoGatesCheck,
-            format!("no {GATES_CHECK} check run by {ACTIONS_APP}"),
-        );
+    for name in required_ci {
+        if !named.iter().any(|run| &run.name == name) {
+            reasons.refuse(
+                Reason::NoRequiredCiCheck,
+                format!("no {name} check run by {ACTIONS_APP}"),
+            );
+        }
     }
-    let gate_suites: Vec<Option<u64>> = gates.iter().map(|run| run.suite).collect();
-    for gate in &gates {
-        let Some(suite) = gate
+    let protected_suites: Vec<Option<u64>> = named.iter().map(|run| run.suite).collect();
+    for named_run in &named {
+        let Some(suite) = named_run
             .suite
             .filter(|id| suites.iter().any(|suite| suite.id == *id))
         else {
             reasons.refuse(
-                Reason::SuiteMissing,
+                Reason::RequiredCiSuiteMissing,
                 format!(
-                    "the check suite {} of {GATES_CHECK} is not among the commit's check suites",
-                    gate.suite
-                        .map_or_else(|| "none".to_owned(), |id| id.to_string())
+                    "the check suite {} of {} is not among the commit's check suites",
+                    named_run
+                        .suite
+                        .map_or_else(|| "none".to_owned(), |id| id.to_string()),
+                    named_run.name
                 ),
             );
             continue;
@@ -584,7 +604,7 @@ pub(crate) fn check_runs(
             .filter(|run| run.suite == Some(suite) && run.app.as_deref() != Some(ACTIONS_APP))
         {
             reasons.refuse(
-                Reason::ForeignGateRun,
+                Reason::ForeignRequiredCiRun,
                 format!(
                     "the check run {} in check suite {suite} is by {}, not {ACTIONS_APP}",
                     run.name,
@@ -594,7 +614,7 @@ pub(crate) fn check_runs(
         }
     }
     let skipped_outside = |conclusion: Option<&str>, suite: Option<u64>| {
-        conclusion == Some("skipped") && !gate_suites.contains(&suite)
+        conclusion == Some("skipped") && !protected_suites.contains(&suite)
     };
     for suite in suites.iter().filter(|suite| {
         suite.latest_check_runs_count > 0 && !is_keeper_app(suite.app.as_deref(), &merge.apps)

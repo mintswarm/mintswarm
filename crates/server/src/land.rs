@@ -10,9 +10,10 @@
 //! call that mints a token with the reviews permission set, `pull_requests` write and `metadata`
 //! read, and only after every check passed on a run that is not a dry run.
 //!
-//! Before anything is minted it checks the arguments, reads the work branch of `--repo` from the
-//! project setup file `--setup`, checks the keeper's App config (`MSW_KEEPER_CONFIG`, refused as
-//! the other keeper subcommands refuse it) and that a bee config loads, and loads
+//! Before anything is minted it checks the arguments, reads the work branch and required CI
+//! checks of `--repo` from the project setup file `--setup`, checks the keeper's App config
+//! (`MSW_KEEPER_CONFIG`, refused as the other keeper subcommands refuse it) and that a bee
+//! config loads, and loads
 //! `.mintswarm/config.yaml` at `--base` in the git repository of the working directory, once:
 //! the keeper's slug must be among its `tracker.actions.merge.apps`, and with `--judged` it gives
 //! the policy: `approval.landing` in `judged` mode with its threshold, and the waived floor
@@ -58,7 +59,7 @@ use mintswarm_core::keeper::threads::Answered;
 use mintswarm_core::mint::MintSource;
 use mintswarm_core::tracker::github::GitHubTrackerError;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
-use mintswarm_domain::vcs::BranchName;
+use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_github::{KeyStoreEnv, KeyStoreError, TokenError};
 
 use crate::token::{error_line, split_repo};
@@ -366,7 +367,9 @@ async fn act(
     if !request.retry_delay.is_finite() || request.retry_delay < 0.0 {
         return Err(CommandError::Delay);
     }
-    let work_branch = work_branch(request)?;
+    let setup = repository_setup(request)?;
+    let required_ci = setup.required_ci();
+    let work_branch = setup.work_branch;
     let keeper = keeper_tracker(owner, name, source, lookup, key_env)?;
     let config = base_config(request)?;
     let merge_row = config.actions().get(Action::Merge);
@@ -391,6 +394,7 @@ async fn act(
         let judged_request = JudgedRequest {
             repo: &request.repo,
             base: &work_branch,
+            required_ci: &required_ci,
             pr: PrNumber(request.pr),
             sha: &sha,
             issue: IssueNumber(issue),
@@ -429,6 +433,7 @@ async fn act(
     let land_request = LandRequest {
         repo: &request.repo,
         base: &work_branch,
+        required_ci: &required_ci,
         pr: PrNumber(request.pr),
         sha: &sha,
         mode,
@@ -453,8 +458,9 @@ async fn act(
     })
 }
 
-/// The work branch of `--repo` in the setup file, the repository compared ignoring ASCII case.
-fn work_branch(request: &Request) -> Result<BranchName, CommandError> {
+/// The setup of `--repo` in the setup file, with its work branch and required CI checks, the
+/// repository compared ignoring ASCII case.
+fn repository_setup(request: &Request) -> Result<ProjectSetup, CommandError> {
     let path = &request.setup;
     let text = std::fs::read_to_string(path).map_err(|source| CommandError::ReadSetup {
         path: path.clone(),
@@ -474,7 +480,7 @@ fn work_branch(request: &Request) -> Result<BranchName, CommandError> {
         .repositories()
         .iter()
         .find(|repository| repository.repository.eq_ignore_ascii_case(&request.repo))
-        .map(|repository| repository.setup.work_branch.clone())
+        .map(|repository| repository.setup.clone())
         .ok_or_else(|| CommandError::NoRepository {
             path: path.clone(),
             repo: request.repo.clone(),

@@ -25,6 +25,7 @@ use mintswarm_domain::codeowners::Owner;
 use mintswarm_domain::field::{FieldRef, FieldSource};
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
+use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::tracker::{
     ChangedFile, CheckRun, CheckState, CheckSuite, CombinedStatus, Comment, Issue, Login, Merged,
     PullDetail, RepoRole, RequestedReviewers, Review, ReviewThread,
@@ -79,6 +80,7 @@ fn login(name: &str) -> Login {
 struct World {
     repo: String,
     base: BranchName,
+    required_ci: Vec<String>,
     pull: PullDetail,
     issue: Issue,
     state: String,
@@ -147,6 +149,7 @@ fn passing() -> World {
     World {
         repo: REPO.to_owned(),
         base: BranchName("master".to_owned()),
+        required_ci: default_required_ci(),
         pull: PullDetail {
             number: PrNumber(PR),
             url: pr_url(),
@@ -245,6 +248,7 @@ impl World {
         Facts {
             repo: &self.repo,
             base: &self.base,
+            required_ci: &self.required_ci,
             pull: &self.pull,
             linked: Some(LinkedIssue {
                 issue: &self.issue,
@@ -982,14 +986,58 @@ fn settings(world: &World, commands_since: Option<&str>) -> Settings {
 }
 
 async fn run_evaluate(fake: &FakeTracker, settings: &Settings) -> keeper_evaluate::Evaluation {
+    run_evaluate_requiring(fake, settings, &default_required_ci()).await
+}
+
+/// [`run_evaluate`] with the repository's required CI checks `required_ci`.
+async fn run_evaluate_requiring(
+    fake: &FakeTracker,
+    settings: &Settings,
+    required_ci: &[String],
+) -> keeper_evaluate::Evaluation {
     keeper_evaluate::evaluate(
         fake,
         settings,
         PrNumber(PR),
         &BranchName("master".to_owned()),
+        required_ci,
         Duration::ZERO,
     )
     .await
+}
+
+/// The required CI checks of a setup that lists none.
+fn default_required_ci() -> Vec<String> {
+    ProjectSetup::new(BranchName("master".to_owned()))
+        .expect("a setup")
+        .required_ci()
+}
+
+#[tokio::test]
+async fn the_evaluation_does_not_merge_a_gates_only_pr_when_ci_is_required() {
+    let world = passing();
+    let fake = fake_of(&world);
+    let evaluation =
+        run_evaluate_requiring(&fake, &settings(&world, None), &["ci".to_owned()]).await;
+    assert!(!evaluation.retry, "{evaluation:?}");
+    assert_eq!(evaluation.line["outcome"], "not_ready", "{evaluation:?}");
+    assert!(merges(&fake).is_empty());
+}
+
+#[tokio::test]
+async fn the_evaluation_merges_a_pr_without_ci_runs_when_none_is_required() {
+    let mut world = passing();
+    world.runs.clear();
+    world.suites.clear();
+    let fake = fake_of(&world);
+    let evaluation = run_evaluate_requiring(&fake, &settings(&world, None), &[]).await;
+    assert_eq!(evaluation.line["outcome"], "merged", "{evaluation:?}");
+    assert_eq!(merges(&fake), vec![(head(), format!("{TITLE} (#{PR})"))]);
+
+    let fake = fake_of(&world);
+    let evaluation = run_evaluate(&fake, &settings(&world, None)).await;
+    assert_eq!(evaluation.line["outcome"], "not_ready", "{evaluation:?}");
+    assert!(merges(&fake).is_empty());
 }
 
 #[tokio::test]
