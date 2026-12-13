@@ -510,9 +510,11 @@ impl MemoryItemDag {
     }
 
     /// The store with `project` among the projects its Control API reads serve, replacing an
-    /// earlier one of the same id. Its repositories are folded to ASCII lower case, kept in
-    /// byte order of name and host, and each once: Postgres holds a repository once per host
-    /// (`project_repositories_repository`), so the two stores give the same list.
+    /// earlier one of the same id. Its repositories are folded to ASCII lower case and each kept
+    /// once, as Postgres holds a repository once per host (`project_repositories_repository`),
+    /// so both stores hold the same entries, ordered by name in byte order. Between hosts of one
+    /// name Postgres breaks the tie by `repo_key`, which the view does not hold; this store
+    /// breaks it by host name.
     #[must_use]
     pub fn with_project(self, mut project: ProjectView) -> Self {
         for (_, repository) in &mut project.repositories {
