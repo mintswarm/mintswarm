@@ -303,7 +303,9 @@ message Job {
   mintswarm.job.v1.Executor executor = 6;
   // The job's stored status.
   mintswarm.job.v1.JobStatus status = 7;
-  // Whether nothing blocks the job and its `not_before` has passed.
+  // Whether the job can be taken now: open or failed, not refused, with
+  // retries left, blocked by no job, its work item not paused, and its
+  // `not_before` passed.
   bool ready = 8;
   // The ids of the jobs that block this one.
   repeated string blocked_by = 9;
