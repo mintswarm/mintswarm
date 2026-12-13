@@ -1702,3 +1702,54 @@ terms:
     see: ["approval package", "approval record", "command"]
     refs: ["crates/core/src/approvals/judge.rs"]
     symbols: ["latest_package"]
+
+  - term: "pipeline"
+    definition: >-
+      A top-level sequence of call sites in a project's pipeline definitions that has a trigger,
+      which the plane's engine runs from a matching event to its root exit.
+    kind: "project"
+    see: ["trigger", "call site", "built-in"]
+    refs: ["docs/architecture/pipelines.md#action-kinds"]
+
+  - term: "trigger"
+    definition: >-
+      The condition on a pipeline that starts a run: an issue, comment or pr event matching its
+      keys, with an optional limit on runs per subject and the concurrency that decides who owns
+      the subject.
+    kind: "project"
+    see: ["pipeline"]
+    refs: ["docs/architecture/pipelines.md#68-triggers"]
+
+  - term: "glossary PR"
+    definition: >-
+      A pull request the bee opens from a mintswarm-glossary/* branch with a set of glossary
+      changes and a Source line citing the approval they come from, which lands with no approval
+      steer of its own: through the plane's glossary pipeline when its source is an approval
+      record, and through the session when it is a person's comment.
+    kind: "project"
+    see: ["glossary", "glossary source", "keeper"]
+    refs: ["crates/core/src/keeper/checks/glossary.rs"]
+
+  - term: "glossary source"
+    definition: >-
+      The comment a glossary PR cites as its approval: a keeper plan or design approval record
+      with its digest line, or a comment by a person with admin or maintain permission, created
+      before the PR.
+    kind: "project"
+    see: ["glossary PR", "approval record"]
+    refs: ["crates/core/src/keeper/checks/glossary.rs"]
+
+  - term: "semantic conflict"
+    definition: >-
+      A glossary PR's approved changes that no longer pass the glossary checks when applied to
+      the current work branch, so that only a person can reconcile them.
+    kind: "project"
+    see: ["glossary PR", "work branch", "textual conflict"]
+
+  - term: "textual conflict"
+    definition: >-
+      A glossary PR that no longer merges cleanly into the current work branch while its
+      approved changes still pass the glossary checks there, so that the plane proposes it again
+      from those changes.
+    kind: "project"
+    see: ["glossary PR", "semantic conflict"]
