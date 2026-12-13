@@ -9,6 +9,7 @@ The Control API, `mintswarm.control.v1`, is the one surface the console MCP, the
 - [`crates/transcode/`](../../crates/transcode/): `mintswarm-transcode`, which serves a tonic `Routes` as gRPC and as HTTP JSON on one port, and builds the OpenAPI document.
 - [`crates/server/src/serve.rs`](../../crates/server/src/serve.rs): `ApiListener` and `serve_api`, which build the routes and serve them through the transcoder.
 - [`crates/server/src/control_api.rs`](../../crates/server/src/control_api.rs): the API's title and version, and the OpenAPI document that `mintswarm-server check --openapi` writes and checks.
+- [`crates/cli/`](../../crates/cli/): the `mintswarm` CLI, a client of `ObserveService` that links only `mintswarm-proto`; see [The CLI](#the-cli).
 
 ## The services
 
@@ -55,6 +56,38 @@ A request's other fields are query parameters over HTTP JSON, such as `GET /v1/p
 - **Errors.** An error is a `google.rpc.Status`, answered over HTTP JSON with its standard HTTP status, carrying an `ErrorInfo` detail in the domain `mintswarm.dev` whose `reason` is a stable upper-case name, such as `ITEM_NOT_FOUND`. The codes are `INVALID_ARGUMENT`, `NOT_FOUND`, `ABORTED`, `FAILED_PRECONDITION`, `PERMISSION_DENIED`, `UNAUTHENTICATED`, `RESOURCE_EXHAUSTED` and `UNAVAILABLE`, the last when the database cannot be reached or the server is stopping, which a client retries.
 - **JSON.** HTTP JSON is ProtoJSON as the transcoder writes it: camelCase names, enum names, 64-bit integers as strings, and default values written. Untrusted text keeps the `UntrustedText` wrapper of `watch/v1/github.proto`.
 - **Versioning.** Additive changes stay in `v1`; a breaking change gets `control/v2/` beside it.
+
+## The CLI
+
+`mintswarm`, built from `crates/cli`, is the client people run to read the factory. It is neither `mintswarm-server` nor `mintswarm-runner`, and links no workspace crate but `mintswarm-proto`. Each command makes one `ObserveService` call over gRPC.
+
+- **Config.** A TOML file at `--config PATH`, else `$XDG_CONFIG_HOME/mintswarm/cli.toml`, else `$HOME/.config/mintswarm/cli.toml`. A default path that does not exist reads as empty; a `--config` file that does not exist is an error. Unknown keys are refused. Its keys:
+  - `address`: the API listener, an `http` URI, `http://127.0.0.1:8788` by default. Any other scheme, `https` included, and a bare `host:port` are refused.
+  - `project`: the project the commands use.
+- **Global flags.** `--config PATH`, and `--project NAME`, which overrides the config's `project`. A command that needs a project and has neither is a usage error.
+
+| Command | RPC | Request fields |
+| --- | --- | --- |
+| `projects list` | `ListProjects` | paging only |
+| `items list [--state S]... [--waiting[=BOOL]]` | `ListItems` | `project`, `states`, `waiting` |
+| `items get N` | `GetItem` | `project`, `number` |
+| `pulls list [--linked[=BOOL]]` | `ListPulls` | `project`, `linked` |
+| `pulls get OWNER/REPO N` | `GetPull` | `project`, `owner`, `repo`, `number` |
+| `jobs list` | `ListJobs` | `project` |
+| `jobs get ID` | `GetJob` | `job` |
+| `runs list [--item N]` | `ListStageRuns` | `project`, `item` |
+
+Every list also takes `--page-size N` and `--page-token T`. `--waiting` and `--linked` alone mean `true`, `=false` means `false`, and leaving them out leaves the filter unset.
+
+- **Output.** The answer goes to stdout as ProtoJSON, as the HTTP route writes it, with default values written, pretty-printed. One call gives one page: the next page is asked for with the answer's `nextPageToken`.
+- **Errors.** A failure writes nothing on stdout and one line on stderr, `mintswarm: CLASS: message`, and exits with its class's code:
+
+| Class | Exit | When |
+| --- | --- | --- |
+| the gRPC code, such as `NOT_FOUND`, then the `ErrorInfo` reason when there is one, such as `NOT_FOUND ITEM_NOT_FOUND` | 1 | the plane answered the call with an error, `UNAVAILABLE` included |
+| `INTERNAL` | 1 | the CLI could not write the answer |
+| `USAGE`, `CONFIG` | 2 | a bad command line or config; clap's own parse errors keep clap's output |
+| `UNREACHABLE` | 3 | nothing answered at `address` within the 5-second connect timeout |
 
 ## Authentication
 

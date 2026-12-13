@@ -181,16 +181,15 @@ Not in this repository: the commercial crates, the Node BFF and the deployment c
   - `proto` ← `core`
   - `proto` ← `runner`
   - `proto` ← `transcode`
+  - `proto` ← `cli`
   - `github` ← `core`
   - `github` ← `runner`
   - `github` ← `server`
   - `rules` ← `runner`
   - `rules` ← `core`
   - `core` ← `server`
-  - `core` ← `cli`
   - `core` ← `board`
   - `runner` ← `server`
-  - `runner` ← `cli`
   - `transcode` ← `server`
 
   `core` and `runner` never depend on each other; anything they share goes down a level. `proto` never depends on `github`.
