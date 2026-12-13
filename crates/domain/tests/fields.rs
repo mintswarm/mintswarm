@@ -7,8 +7,9 @@ use std::task::{Context, Poll, Waker};
 
 use mintswarm_domain::cost::{CostModel, NoCostModel};
 use mintswarm_domain::field::{
-    FieldError, FieldFinding, FieldMap, FieldMapError, FieldMapSpec, FieldRead, FieldRef,
-    FieldValue, LabelPattern, OptionSpec, SourceSpec, read_labels,
+    FieldChange, FieldChangeKind, FieldError, FieldFinding, FieldMap, FieldMapError, FieldMapSpec,
+    FieldRead, FieldRef, FieldValue, LabelPattern, OptionSpec, SourceSpec, options_after,
+    read_labels,
 };
 use mintswarm_domain::ids::{AccountNickname, IssueNumber};
 use mintswarm_domain::scale::{Scale, Size};
@@ -306,4 +307,69 @@ fn exercise_fields(fields: &impl Fields, field: &FieldRef) {
 fn tracker_declares_field_operations() {
     let map = FieldMap::<Size>::new(field_spec("M", partition())).unwrap();
     exercise_fields(&Stub, &map.field_ref());
+}
+
+fn added(at: &str, option: &str) -> FieldChange {
+    FieldChange {
+        at: at.to_owned(),
+        kind: FieldChangeKind::Added(option.to_owned()),
+    }
+}
+
+fn removed(at: &str, option: Option<&str>) -> FieldChange {
+    FieldChange {
+        at: at.to_owned(),
+        kind: FieldChangeKind::Removed(option.map(str::to_owned)),
+    }
+}
+
+fn names(changes: &[FieldChange]) -> Vec<String> {
+    options_after(changes).into_iter().collect()
+}
+
+#[test]
+fn an_add_gives_its_option() {
+    assert!(names(&[]).is_empty());
+    assert_eq!(names(&[added("t1", "planning")]), ["planning"]);
+}
+
+#[test]
+fn a_change_is_a_removal_then_an_add() {
+    let changes = [
+        added("t1", "planning"),
+        removed("t2", Some("planning")),
+        added("t2", "awaiting approval"),
+    ];
+    assert_eq!(names(&changes), ["awaiting approval"]);
+    assert_eq!(names(&changes[..2]), Vec::<String>::new());
+}
+
+#[test]
+fn a_clear_empties_every_option() {
+    let changes = [added("t1", "a"), added("t2", "b"), removed("t3", None)];
+    assert!(names(&changes).is_empty());
+    assert_eq!(names(&[removed("t1", None), added("t2", "c")]), ["c"]);
+}
+
+#[test]
+fn removing_an_absent_option_changes_nothing() {
+    let changes = [added("t1", "a"), removed("t2", Some("b"))];
+    assert_eq!(names(&changes), ["a"]);
+}
+
+#[test]
+fn two_labels_at_once_are_both_held() {
+    let changes = [
+        added("t1", "awaiting approval"),
+        added("t2", "plan approved"),
+    ];
+    assert_eq!(names(&changes), ["awaiting approval", "plan approved"]);
+    assert_eq!(
+        names(&[
+            changes[0].clone(),
+            changes[1].clone(),
+            removed("t3", Some("plan approved"))
+        ]),
+        ["awaiting approval"]
+    );
 }
