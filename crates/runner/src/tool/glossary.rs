@@ -21,7 +21,8 @@
 //!
 //! The changes file holds `terms`, entries to add or replace (matched by term, ignoring case),
 //! and `remove`, the terms to delete. The file is edited entry by entry, so its comments and
-//! the other entries' text stay as they are, and a PR's diff shows only what changed.
+//! the other entries' text stay as they are, and a PR's diff shows only what changed. The
+//! edit itself and the PR's title and body are `mintswarm_glossary::apply`'s.
 //!
 //! `--changes-from` takes the changes from an approved stage artefact instead (an analysis, a
 //! design document or a plan): its frontmatter's `glossary` key, as
@@ -38,13 +39,13 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-use mintswarm_domain::glossary::{self, Changes, Entry, FILE, Glossary, key};
+use mintswarm_domain::glossary::{self, Changes, FILE};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::plane::Credential;
-use mintswarm_domain::tenets::Line;
 use mintswarm_domain::vcs::{BranchName, Identity, PushOutcome, Remote, RemoteHead, RepoPath, Vcs};
 use mintswarm_github::{Clock, ContentLimiter, GITHUB_API, PullWrites};
 use mintswarm_glossary::changes::parse_changes;
+use mintswarm_glossary::{apply, body, decode, title};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::frontmatter;
 
@@ -59,8 +60,6 @@ pub const USAGE: &str = "usage: mintswarm-runner tool glossary --worktree DIR pr
 pub const LABEL: &str = "mintswarm:glossary";
 /// The prefix of every branch a proposal pushes: a namespace only the runner App can write.
 pub const BRANCH_PREFIX: &str = "mintswarm-glossary/";
-/// The marker line every proposal's PR body carries.
-pub const MARKER: &str = "<!-- mintswarm: glossary -->";
 
 /// Runs `tool glossary` with the arguments after it.
 pub fn run(
@@ -154,186 +153,6 @@ fn propose_args(args: &[&str]) -> Option<ProposeRequest> {
         source: take("source")?,
         title: take("title"),
     })
-}
-
-/// What a set of changes did: the terms added, changed and removed, in order.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Summary {
-    /// Terms that are new.
-    pub added: Vec<String>,
-    /// Terms whose entry was replaced.
-    pub changed: Vec<String>,
-    /// Terms deleted.
-    pub removed: Vec<String>,
-}
-
-/// `text`, a glossary file, with `changes` applied entry by entry, and what they did. The text
-/// outside the edited entries (the header comment, the other entries) is kept byte for byte.
-pub fn apply(text: &str, changes: &Changes) -> Result<(String, Summary), String> {
-    let current = decode(text)?;
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let starts: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| line.starts_with("  - term:"))
-        .map(|(i, _)| i)
-        .collect();
-    if starts.len() != current.terms.len() {
-        return Err(format!(
-            "{FILE} is not laid out one `  - term:` block per entry, so it can't be edited entry by entry"
-        ));
-    }
-    let header: String = lines[..starts.first().copied().unwrap_or(lines.len())].concat();
-    let mut blocks: Vec<(String, String)> = starts
-        .iter()
-        .enumerate()
-        .map(|(i, &start)| {
-            let end = starts.get(i + 1).copied().unwrap_or(lines.len());
-            let block = lines[start..end].concat();
-            let block = block.trim_end().to_owned() + "\n";
-            (key(current.terms[i].term.as_str()), block)
-        })
-        .collect();
-    let mut summary = Summary::default();
-    for term in &changes.remove {
-        let at = blocks
-            .iter()
-            .position(|(k, _)| *k == key(term.as_str()))
-            .ok_or_else(|| {
-                format!(
-                    "remove names {}, which the glossary doesn't have",
-                    term.as_str()
-                )
-            })?;
-        blocks.remove(at);
-        summary.removed.push(term.as_str().to_owned());
-    }
-    for entry in &changes.terms {
-        let block = entry_block(entry);
-        match blocks
-            .iter()
-            .position(|(k, _)| *k == key(entry.term.as_str()))
-        {
-            Some(at) => {
-                blocks[at].1 = block;
-                summary.changed.push(entry.term.as_str().to_owned());
-            }
-            None => {
-                blocks.push((key(entry.term.as_str()), block));
-                summary.added.push(entry.term.as_str().to_owned());
-            }
-        }
-    }
-    let body: Vec<String> = blocks.into_iter().map(|(_, block)| block).collect();
-    let mut out = header;
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
-    }
-    if !out.contains("terms:") {
-        out.push_str("terms:\n");
-    }
-    out.push_str(&body.join("\n"));
-    Ok((out, summary))
-}
-
-fn decode(text: &str) -> Result<Glossary, String> {
-    mintswarm_glossary::parse(text).map_err(|e| format!("{FILE}: {e}"))
-}
-
-/// An entry as a block in the glossary's own style: double-quoted strings, flow lists, and a
-/// folded definition wrapped at 96 columns.
-pub fn entry_block(entry: &Entry) -> String {
-    let quote = |text: &str| serde_json::to_string(text).expect("a string always serialises");
-    let list = |items: &mut dyn Iterator<Item = &str>| {
-        let quoted: Vec<String> = items.map(quote).collect();
-        format!("[{}]", quoted.join(", "))
-    };
-    let mut out = format!("  - term: {}\n", quote(entry.term.as_str()));
-    if !entry.aliases.is_empty() {
-        out.push_str(&format!(
-            "    aliases: {}\n",
-            list(&mut entry.aliases.iter().map(Line::as_str))
-        ));
-    }
-    out.push_str("    definition: >-\n");
-    let mut line = String::new();
-    for word in entry.definition.split_whitespace() {
-        if !line.is_empty() && 6 + line.len() + 1 + word.len() > 96 {
-            out.push_str(&format!("      {line}\n"));
-            line.clear();
-        }
-        if !line.is_empty() {
-            line.push(' ');
-        }
-        line.push_str(word);
-    }
-    out.push_str(&format!("      {line}\n"));
-    let kind = match entry.kind {
-        glossary::TermKind::Domain => "domain",
-        glossary::TermKind::Project => "project",
-    };
-    out.push_str(&format!("    kind: {}\n", quote(kind)));
-    for (name, items) in [
-        ("see", &entry.see),
-        ("not", &entry.not),
-        ("replaces", &entry.replaces),
-    ] {
-        if !items.is_empty() && name != "replaces" {
-            out.push_str(&format!(
-                "    {name}: {}\n",
-                list(&mut items.iter().map(Line::as_str))
-            ));
-        }
-    }
-    for (name, items) in [("refs", &entry.refs), ("symbols", &entry.symbols)] {
-        if !items.is_empty() {
-            out.push_str(&format!(
-                "    {name}: {}\n",
-                list(&mut items.iter().map(String::as_str))
-            ));
-        }
-    }
-    if !entry.replaces.is_empty() {
-        out.push_str(&format!(
-            "    replaces: {}\n",
-            list(&mut entry.replaces.iter().map(Line::as_str))
-        ));
-    }
-    out
-}
-
-/// The PR title built from what the changes did.
-pub fn title(summary: &Summary) -> String {
-    let mut parts = Vec::new();
-    for (verb, terms) in [
-        ("add", &summary.added),
-        ("change", &summary.changed),
-        ("remove", &summary.removed),
-    ] {
-        if !terms.is_empty() {
-            parts.push(format!("{verb} {}", terms.join(", ")));
-        }
-    }
-    format!("docs(agents): glossary: {}", parts.join("; "))
-}
-
-/// The PR body: the marker, what changed, and the source.
-pub fn body(summary: &Summary, source: &str) -> String {
-    let mut out = format!(
-        "{MARKER}\nGlossary changes, proposed by `mintswarm-runner tool glossary propose`.\n\n"
-    );
-    for (label, terms) in [
-        ("Adds", &summary.added),
-        ("Changes", &summary.changed),
-        ("Removes", &summary.removed),
-    ] {
-        if !terms.is_empty() {
-            let quoted: Vec<String> = terms.iter().map(|t| format!("`{t}`")).collect();
-            out.push_str(&format!("- **{label}:** {}\n", quoted.join(", ")));
-        }
-    }
-    out.push_str(&format!("\nSource: {source}\n"));
-    out
 }
 
 /// Runs `propose`: everything up to the commit is checked before anything is sent.
@@ -522,7 +341,6 @@ fn identity(top: &Path) -> Result<Identity, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mintswarm_config::parse_yaml;
 
     fn outcome(root: &Path, args: &[&str]) -> (Outcome, String) {
         let argv: Vec<OsString> = args.iter().map(OsString::from).collect();
@@ -539,75 +357,6 @@ mod tests {
             assert!(verdict.is_err(), "{args:?}");
             assert!(err.starts_with("glossary: usage:"), "{err}");
         }
-    }
-
-    const SEED: &str = "# The vocabulary.\nterms:\n  - term: \"bee\"\n    definition: >-\n      Pushes.\n    kind: \"project\"\n\n  - term: \"keeper\"\n    definition: >-\n      Merges.\n    kind: \"project\"\n    replaces: [\"steward\"]\n";
-
-    fn changes(text: &str) -> Changes {
-        serde_json::from_value(parse_yaml(text).expect("YAML")).expect("changes")
-    }
-
-    #[test]
-    fn changes_edit_only_their_own_entries() {
-        let (out, summary) = apply(
-            SEED,
-            &changes("terms:\n  - { term: \"Keeper\", definition: \"Merges at the approved head.\", kind: \"project\", replaces: [\"steward\"] }\n  - { term: \"decision\", definition: \"A standing choice.\", kind: \"project\", see: [\"keeper\"] }\n"),
-        )
-        .expect("applied");
-        assert_eq!(summary.changed, ["Keeper"]);
-        assert_eq!(summary.added, ["decision"]);
-        assert!(
-            out.starts_with(
-                "# The vocabulary.\nterms:\n  - term: \"bee\"\n    definition: >-\n      Pushes.\n"
-            ),
-            "{out}"
-        );
-        assert!(out.contains("  - term: \"Keeper\"\n    definition: >-\n      Merges at the approved head.\n    kind: \"project\"\n    replaces: [\"steward\"]\n"), "{out}");
-        assert!(out.ends_with("  - term: \"decision\"\n    definition: >-\n      A standing choice.\n    kind: \"project\"\n    see: [\"keeper\"]\n"), "{out}");
-        let parsed = decode(&out).expect("still a glossary");
-        assert_eq!(parsed.terms.len(), 3);
-        assert!(glossary::check(&[(FILE.to_owned(), parsed)], |_| true).is_empty());
-    }
-
-    #[test]
-    fn removals_delete_their_block() {
-        let (out, summary) = apply(SEED, &changes("remove: [\"BEE\"]\n")).expect("applied");
-        assert_eq!(summary.removed, ["BEE"]);
-        assert!(!out.contains("\"bee\""), "{out}");
-        assert_eq!(decode(&out).expect("a glossary").terms.len(), 1);
-        assert!(apply(SEED, &changes("remove: [\"nobody\"]\n")).is_err());
-    }
-
-    #[test]
-    fn long_definitions_are_folded_at_96_columns() {
-        let words = "word ".repeat(40);
-        let entry: Entry = serde_json::from_value(serde_json::json!({
-            "term": "long", "definition": words.trim(), "kind": "domain"
-        }))
-        .expect("an entry");
-        let block = entry_block(&entry);
-        assert!(block.lines().all(|line| line.len() <= 96), "{block}");
-        let reparsed = decode(&format!("terms:\n{block}")).expect("a glossary");
-        assert_eq!(reparsed.terms[0].definition, words.trim());
-    }
-
-    #[test]
-    fn titles_and_bodies_say_what_changed_and_cite_the_source() {
-        let summary = Summary {
-            added: vec!["decision".to_owned()],
-            changed: vec!["keeper".to_owned()],
-            removed: Vec::new(),
-        };
-        assert_eq!(
-            title(&summary),
-            "docs(agents): glossary: add decision; change keeper"
-        );
-        let text = body(
-            &summary,
-            "https://github.com/acme/w/issues/7#issuecomment-1",
-        );
-        assert!(text.starts_with(MARKER), "{text}");
-        assert!(text.contains("Source: https://github.com/acme/w/issues/7#issuecomment-1"));
     }
 
     /// A plan whose frontmatter holds `glossary`, or no `glossary` key when it is `None`.
