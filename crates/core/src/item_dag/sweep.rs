@@ -275,8 +275,8 @@ impl<L, C, D, P> SweepHandler<L, C, D, P> {
 /// What one sweep's issue and open pull request listings gave.
 struct Listed {
     issues: Vec<IssueNumber>,
-    /// The open pull requests whose head branch names an issue; none for a project that does
-    /// not evaluate.
+    /// Every open pull request of the tracker repository; none for a project that does not
+    /// evaluate.
     pulls: Vec<IssueNumber>,
     /// The checkpoint the listings ran with.
     since: Option<String>,
