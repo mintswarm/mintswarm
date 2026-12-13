@@ -1690,3 +1690,12 @@ terms:
     kind: "project"
     see: ["sweep", "work-item DAG", "admission"]
     refs: ["docs/architecture/item-dag.md"]
+
+  - term: "current package"
+    definition: >-
+      The latest approval package on an issue, when its digest line reads; it is the only
+      package a command can decide, and a command posted before it predates it.
+    kind: "project"
+    see: ["approval package", "approval record", "command"]
+    refs: ["crates/core/src/approvals/judge.rs"]
+    symbols: ["latest_package"]
