@@ -1786,3 +1786,13 @@ terms:
     see: ["Control API", "transcoding"]
     refs: ["https://github.com/mintswarm/mintswarm/issues/578"]
     replaces: ["watch listener"]
+
+  - term: "mintswarm CLI"
+    aliases: ["CLI"]
+    definition: >-
+      The client application, the mintswarm binary, that people run to talk to the control plane
+      through the Control API, as the console MCP and the UI do; it carries no server or runner
+      code.
+    kind: "project"
+    see: ["Control API", "API listener"]
+    refs: ["docs/architecture/control-api.md", "https://github.com/mintswarm/mintswarm/issues/578"]
