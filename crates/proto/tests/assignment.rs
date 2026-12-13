@@ -445,7 +445,8 @@ fn free_capacity_goes_down_within_a_pass() {
 }
 
 #[test]
-fn candidates_go_by_priority_then_age() {
+fn candidates_go_in_the_order_given() {
+    // The store passes the claim order; decide neither re-sorts by priority nor by age.
     let mut low = job("1");
     low.priority = 0;
     let mut high = job("2");
@@ -473,13 +474,13 @@ fn candidates_go_by_priority_then_age() {
         .iter()
         .map(|a| (a.job.0.as_str(), a.runner.0.as_str()))
         .collect();
-    assert_eq!(order, [("2", "a"), ("3", "a"), ("1", "a")]);
+    assert_eq!(order, [("1", "a"), ("3", "a"), ("2", "a")]);
 }
 
 #[test]
-fn equal_candidates_go_by_numeric_id() {
-    // Same priority and open_since: 9 before 10, as the store's bigint key orders them, not as
-    // their text does. The first goes to b, which has more free workers, the second to a.
+fn the_first_candidate_given_gets_the_freest_runner() {
+    // Same priority and open_since, given 10 before 9: 10 goes to b, which has more free
+    // workers, and 9 to a.
     let a = RunnerPresence {
         workers_free: 1,
         ..presence("a")
@@ -495,7 +496,7 @@ fn equal_candidates_go_by_numeric_id() {
         .iter()
         .map(|a| (a.job.0.as_str(), a.runner.0.as_str()))
         .collect();
-    assert_eq!(order, [("9", "b"), ("10", "a")]);
+    assert_eq!(order, [("10", "b"), ("9", "a")]);
 }
 
 #[test]
