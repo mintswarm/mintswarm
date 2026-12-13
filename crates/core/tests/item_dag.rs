@@ -8,8 +8,9 @@ use std::time::Duration;
 use mintswarm_core::item_dag::{ItemDag, LockedItems, MemoryItemDag};
 use mintswarm_core::testing::item_dag::{self as spec};
 
+/// An empty store holding the specification's project.
 async fn memory() -> MemoryItemDag {
-    MemoryItemDag::new()
+    MemoryItemDag::new().with_project(spec::project_view())
 }
 
 #[tokio::test]
@@ -168,6 +169,46 @@ async fn a_link_to_no_full_row_is_invalid_and_delete_pull_reports_the_row() {
 }
 
 #[tokio::test]
+async fn projects_list_and_page() {
+    spec::projects_list_and_page(memory).await;
+}
+
+#[tokio::test]
+async fn list_returns_full_rows_newest_first_with_edges_and_pulls() {
+    spec::list_returns_full_rows_newest_first_with_edges_and_pulls(memory).await;
+}
+
+#[tokio::test]
+async fn list_refs_carry_state_and_depth() {
+    spec::list_refs_carry_state_and_depth(memory).await;
+}
+
+#[tokio::test]
+async fn list_filters_narrow_and_combine() {
+    spec::list_filters_narrow_and_combine(memory).await;
+}
+
+#[tokio::test]
+async fn list_pages_repeat_no_row_under_inserts() {
+    spec::list_pages_repeat_no_row_under_inserts(memory).await;
+}
+
+#[tokio::test]
+async fn pulls_filter_order_and_page() {
+    spec::pulls_filter_order_and_page(memory).await;
+}
+
+#[tokio::test]
+async fn lock_free_pull_matches_the_locked_read() {
+    spec::lock_free_pull_matches_the_locked_read(memory).await;
+}
+
+#[tokio::test]
+async fn reads_of_an_unknown_project_or_key_find_nothing() {
+    spec::reads_of_an_unknown_project_or_key_find_nothing(memory).await;
+}
+
+#[tokio::test]
 async fn a_second_writer_waits_for_the_first() {
     let dag = MemoryItemDag::new();
     let first = dag.begin().await.unwrap();
@@ -182,4 +223,32 @@ async fn a_second_writer_waits_for_the_first() {
         .expect("the second transaction begins once the first ends")
         .unwrap();
     second.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn with_project_folds_sorts_and_dedupes_repositories() {
+    use mintswarm_core::item_dag::{ProjectQuery, ProjectView};
+    use mintswarm_domain::hosting::Host;
+    use mintswarm_domain::ids::ProjectId;
+    let dag = MemoryItemDag::new().with_project(ProjectView {
+        project: ProjectId("p".to_owned()),
+        tracker_locator: "o/r".to_owned(),
+        repositories: ["O/R", "a/b", "o/r"]
+            .map(|repository| (Host::Github, repository.to_owned()))
+            .into(),
+    });
+    let listed = dag
+        .projects(&ProjectQuery {
+            after: None,
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        listed.rows[0].repositories,
+        [
+            (Host::Github, "a/b".to_owned()),
+            (Host::Github, "o/r".to_owned())
+        ]
+    );
 }
