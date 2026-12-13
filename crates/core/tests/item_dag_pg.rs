@@ -19,7 +19,7 @@ use mintswarm_core::item_dag::{
 use mintswarm_core::migrations;
 use mintswarm_core::queue::JOB_QUEUE_LOCK_KEY;
 use mintswarm_core::store::RowVersion;
-use mintswarm_core::testing::item_dag::{self as spec, PROJECT, full_row, key};
+use mintswarm_core::testing::item_dag::{self as spec, OTHER_PROJECT, PROJECT, full_row, key};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::item_dag::{Edge, EdgeKind, ItemRow, ItemState, NodeKind, RowWrite};
 use tokio_postgres::{Client, NoTls};
@@ -39,20 +39,23 @@ async fn admin(db: &TestDatabase) -> Client {
     client
 }
 
-/// A fresh migrated database holding the project, the DAG on it, and an admin connection.
+/// A fresh migrated database holding the two projects, the DAG on it, and an admin
+/// connection.
 async fn setup() -> (TestDatabase, PgItemDag, Client) {
     let (db, _) = pg::migrated_database(migrations::embedded())
         .await
         .expect("the test database is migrated");
     let admin = admin(&db).await;
-    admin
-        .execute(
-            "INSERT INTO mintswarm.projects \
-             (project_id, name, weight, row_version) VALUES ($1, $1, 1, 1)",
-            &[&PROJECT],
-        )
-        .await
-        .expect("the test database answers");
+    for project in [PROJECT, OTHER_PROJECT] {
+        admin
+            .execute(
+                "INSERT INTO mintswarm.projects \
+                 (project_id, name, weight, row_version) VALUES ($1, $1, 1, 1)",
+                &[&project],
+            )
+            .await
+            .expect("the test database answers");
+    }
     let pool = Pool::builder(Manager::new(db.config().clone(), NoTls))
         .max_size(4)
         .wait_timeout(Some(Duration::from_secs(5)))
@@ -618,4 +621,14 @@ async fn lock_wait_running_out_is_retryable() {
         .expect("the key is free")
         .unwrap();
     tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn active_set_holds_admitted_admissible_and_blocking_stubs() {
+    spec::active_set_holds_admitted_admissible_and_blocking_stubs(postgres).await;
+}
+
+#[tokio::test]
+async fn pull_stamps_give_each_pull_row_with_its_times_and_link() {
+    spec::pull_stamps_give_each_pull_row_with_its_times_and_link(postgres).await;
 }

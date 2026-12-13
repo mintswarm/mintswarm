@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Object, Pool};
-use mintswarm_domain::ids::{IssueNumber, ProjectId};
+use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId};
 use mintswarm_domain::item_dag::pull::{
     PullFacts, PullKey, PullPhase, PullRow, PullRowWrite, PullState, RequestedReviewer,
 };
@@ -29,9 +29,9 @@ use tokio_postgres::types::{FromSql, ToSql};
 
 use super::sql;
 use super::{
-    ItemDag, ItemWrite, LockedItems, PullWrite, StoredItem, StoredPull, TrackedItems,
-    TrackedItemsError, Written, check, check_against, check_pull, issue_bigint, number_bigint,
-    open_blockers_of, unread_integer, with_edges, written_pull,
+    ActiveItem, ItemDag, ItemWrite, LockedItems, PullStamp, PullWrite, StoredItem, StoredPull,
+    TrackedItems, TrackedItemsError, Written, check, check_against, check_pull, issue_bigint,
+    number_bigint, open_blockers_of, unread_integer, with_edges, written_pull,
 };
 use crate::queue::{LockBounds, LockedTx, TxFailure};
 use crate::store::RowVersion;
@@ -196,6 +196,49 @@ async fn read_item(
         reconciled_at: get(&row, 14)?,
         version: RowVersion(get(&row, 15)?),
     }))
+}
+
+/// The active set of `project`, read on `client`, sorted by key.
+async fn read_active_set(
+    client: &Object,
+    project: &ProjectId,
+) -> Result<Vec<ActiveItem>, TrackedItemsError> {
+    let mut items = query(client, sql::ACTIVE_SET, &[&project.0])
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(ActiveItem {
+                key: key_of(project, get(row, 0)?, get(row, 1)?)?,
+                full: named(Depth::ALL, Depth::as_str, get(row, 2)?, "depth")? == Depth::Full,
+            })
+        })
+        .collect::<Result<Vec<_>, TrackedItemsError>>()?;
+    items.sort_by(|a, b| a.key.cmp(&b.key));
+    Ok(items)
+}
+
+/// Every pull row's times and link in `project`, read on `client`, sorted by key.
+async fn read_pull_stamps(
+    client: &Object,
+    project: &ProjectId,
+) -> Result<Vec<PullStamp>, TrackedItemsError> {
+    let mut stamps = query(client, sql::PULL_STAMPS, &[&project.0])
+        .await?
+        .iter()
+        .map(|row| {
+            let number: i64 = get(row, 1)?;
+            let number = u64::try_from(number)
+                .map_err(|_| TrackedItemsError::OutOfRange(format!("pull {number}")))?;
+            Ok(PullStamp {
+                key: PullKey::new(project.clone(), get::<String>(row, 0)?, PrNumber(number)),
+                updated_at: get(row, 2)?,
+                closed_at: get(row, 3)?,
+                linked: get(row, 4)?,
+            })
+        })
+        .collect::<Result<Vec<_>, TrackedItemsError>>()?;
+    stamps.sort_by(|a, b| a.key.cmp(&b.key));
+    Ok(stamps)
 }
 
 /// The `$1`–`$3` key parameters of a pull row.
@@ -951,6 +994,18 @@ impl ItemDag for PgItemDag {
             .snapshot_item(key)
             .await?
             .map(|stored| open_blockers_of(&stored.item)))
+    }
+
+    async fn active_set(&self, project: &ProjectId) -> Result<Vec<ActiveItem>, TrackedItemsError> {
+        let snapshot = Snapshot::begin(&self.pool).await?;
+        let result = read_active_set(snapshot.client(), project).await;
+        snapshot.end(result).await
+    }
+
+    async fn pull_stamps(&self, project: &ProjectId) -> Result<Vec<PullStamp>, TrackedItemsError> {
+        let snapshot = Snapshot::begin(&self.pool).await?;
+        let result = read_pull_stamps(snapshot.client(), project).await;
+        snapshot.end(result).await
     }
 }
 
