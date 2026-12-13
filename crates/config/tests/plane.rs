@@ -803,6 +803,33 @@ fn the_work_branch_is_checked_per_repository() {
 }
 
 #[test]
+fn the_required_ci_is_read_per_repository() {
+    let with = |value: &str| {
+        entry("").replace(
+            "        work_branch: main\n",
+            &format!("        work_branch: main\n        required_ci: {value}\n"),
+        )
+    };
+    let required_ci = |text: &str| {
+        load(text).expect("loads").projects[0].repositories()[0]
+            .setup
+            .required_ci
+            .clone()
+    };
+    assert_eq!(
+        required_ci(&with("[gates]")),
+        Some(vec!["gates".to_owned()])
+    );
+    assert_eq!(required_ci(&with("[]")), Some(Vec::new()));
+    assert_eq!(required_ci(&entry("")), None);
+    let path = "projects[0].repositories[0].required_ci";
+    schema_error_at(load(&with("gates")), path);
+    schema_error_at(load(&with("[1]")), &format!("{path}[0]"));
+    schema_error_at(load(&with("['']")), &format!("{path}[0]"));
+    schema_error_at(load(&with("[ci, '']")), &format!("{path}[1]"));
+}
+
+#[test]
 fn required_keys_given_only_by_overrides_are_enough() {
     let config = load_plane_config(
         "",

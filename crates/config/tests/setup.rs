@@ -195,12 +195,26 @@ fn valid_documents_load() {
         let name = case["name"].as_str().expect("a name");
         let yaml = case["yaml"].as_str().expect("a YAML text");
         let work_branch = case["work_branch"].as_str().expect("a work branch");
+        let required_ci: Option<Vec<String>> = match &case["required_ci"] {
+            Value::Null => None,
+            Value::Array(names) => Some(
+                names
+                    .iter()
+                    .map(|name| name.as_str().expect("a check name").to_owned())
+                    .collect(),
+            ),
+            other => panic!("{name}: required_ci must be null or a list, not {other}"),
+        };
         let record = load_project_setup(yaml).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let setup = &record.repositories()[0].setup;
         assert_eq!(
-            record.repositories()[0].setup.work_branch,
+            setup.work_branch,
             BranchName(work_branch.to_owned()),
             "{name}"
         );
+        assert_eq!(setup.required_ci, required_ci, "{name}");
+        let in_force = required_ci.unwrap_or_else(|| vec!["gates".to_owned()]);
+        assert_eq!(setup.required_ci(), in_force, "{name}");
     }
 }
 

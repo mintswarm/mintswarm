@@ -36,7 +36,7 @@ use crate::github::{GITHUB, GithubSettings, plane_github};
 use crate::record::{
     DEFAULT_MEMORY_BRANCH, field, host, location, mapping, mapping_name, memories, only_keys,
     optional_app_role, optional_installation, optional_target, owner_and_name, positive, repo_key,
-    sequence, string, tracker_key, tracker_role,
+    required_ci, sequence, string, tracker_key, tracker_role,
 };
 use crate::{Error, Path, parse_yaml};
 
@@ -684,7 +684,10 @@ fn priority_settings(map: &Map<String, Value>, path: &Path) -> Result<PrioritySe
 /// `keeper` or `sign-in`, optional, so that an installation without one resolves no App role;
 /// none when absent),
 /// `repositories` (a sequence of mappings of `repo_key`, `repo` as `owner/name`, `host`,
-/// `installation_id`, optional, and `work_branch`, a valid branch name, required),
+/// `installation_id`, optional, `work_branch`, a valid branch name, required, and `required_ci`,
+/// optional: a list of non-empty check names that github-actions posts on every pull request
+/// into the work branch, `[gates]` when absent, and `[]` meaning that no particular CI check is
+/// required),
 /// `trackers` (a non-empty sequence of mappings of `tracker_key`, `kind`, `github` when absent,
 /// `repo` as `owner/name`, the tracker's locator, `field_account` and `installation_id`, both
 /// optional, `role`, `tracking` or `source`, `tracking` when absent, `mapping`, a
@@ -850,15 +853,23 @@ fn repository(value: &Value, path: &Path) -> Result<CodeRepository, Error> {
     only_keys(
         map,
         path,
-        &["repo_key", "repo", "host", "installation_id", "work_branch"],
+        &[
+            "repo_key",
+            "repo",
+            "host",
+            "installation_id",
+            "work_branch",
+            "required_ci",
+        ],
     )?;
     let repo_key = repo_key(map, path)?;
     let repository = owner_and_name(field(map, path, "repo")?, &path.key("repo"))?;
     let branch_path = path.key("work_branch");
-    let setup = ProjectSetup::new(BranchName(
+    let mut setup = ProjectSetup::new(BranchName(
         string(field(map, path, "work_branch")?, &branch_path)?.to_owned(),
     ))
     .map_err(|error| Error::schema(&branch_path, error.to_string()))?;
+    setup.required_ci = required_ci(map, path)?;
     Ok(CodeRepository {
         repo_key,
         host: host(map, path, "host")?,
