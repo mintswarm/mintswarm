@@ -2,8 +2,9 @@
 //! including the invalidation bodies and the action reference, the tonic
 //! client and server are exported, a `WatchEvent` round-trips through prost
 //! with a known or an unknown body, the protos' comments state the cursor and
-//! id rules, the issue dependency's shape and the auth codes' meaning, and no
-//! proto of the package imports an `auth.v1` file.
+//! id rules, the issue dependency's shape and the auth codes' meaning, no
+//! proto of the package imports an `auth.v1` file, and `Subscribe` alone
+//! binds an HTTP route, its GET.
 //!
 //! The protos are read from the embedded descriptor set, through
 //! `mintswarm_proto::descriptor_pool` and `mintswarm_proto::leading_comment`.
@@ -863,16 +864,60 @@ fn one_way_import() {
     assert_eq!(
         imports(WATCH_PROTO),
         [
+            "google/api/annotations.proto",
             "google/protobuf/duration.proto",
             "google/protobuf/timestamp.proto",
             COMMON_PROTO,
             GITHUB_PROTO,
         ],
-        "watch.proto imports exactly its four files"
+        "watch.proto imports exactly its five files"
     );
     let defined_in = |name: &str| message(name).parent_file().name().to_owned();
     assert_eq!(defined_in("mintswarm.watch.v1.ItemRef"), COMMON_PROTO);
     assert_eq!(defined_in("mintswarm.watch.v1.UntrustedText"), GITHUB_PROTO);
+}
+
+/// `Subscribe`'s `google.api.http` has exactly the `get` pattern of its
+/// route, with no `body` and no additional bindings, and the service's other
+/// RPCs carry no HTTP rule.
+#[test]
+fn subscribe_alone_binds_get_at_its_route() {
+    let service = pool()
+        .get_service_by_name(&format!("{PACKAGE}.WatchService"))
+        .expect("watch.proto defines WatchService");
+    let http = pool()
+        .get_extension_by_name("google.api.http")
+        .expect("the pool holds google.api.http");
+    for method in service.methods() {
+        let name = method.name().to_owned();
+        let options = method.options();
+        if name != "Subscribe" {
+            assert!(!options.has_extension(&http), "{name} has no HTTP rule");
+            continue;
+        }
+        assert!(options.has_extension(&http), "{name} has an HTTP rule");
+        let rule = options.get_extension(&http);
+        let Value::Message(rule) = rule.as_ref() else {
+            panic!("{name}'s HTTP rule is a message");
+        };
+        let set: Vec<(String, Value)> = rule
+            .fields()
+            .map(|(field, value)| (field.name().to_owned(), value.clone()))
+            .collect();
+        assert_eq!(
+            set,
+            [(
+                "get".to_owned(),
+                Value::String("/v1/watch/events:subscribe".to_owned())
+            )],
+            "{name}"
+        );
+    }
+    let names: Vec<String> = service
+        .methods()
+        .map(|method| method.name().to_owned())
+        .collect();
+    assert_eq!(names, ["GetServerInfo", "Subscribe", "ListWatchEvents"]);
 }
 
 #[test]

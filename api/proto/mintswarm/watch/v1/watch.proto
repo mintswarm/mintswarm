@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package mintswarm.watch.v1;
 
+import "google/api/annotations.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 import "mintswarm/watch/v1/common.proto";
@@ -47,7 +48,15 @@ service WatchService {
   // minutes, in which case the client resumes from its cursor. A cursor that
   // parses but points before pruned events is not an error: it gets a `GAP`
   // mark.
-  rpc Subscribe(SubscribeRequest) returns (stream SubscribeResponse);
+  //
+  // Over HTTP JSON, on the API listener, the RPC is
+  // `GET /v1/watch/events:subscribe`, with the request in the query: the
+  // stream is newline-delimited JSON by default, one `SubscribeResponse` per
+  // line, and server-sent events on `Accept: text/event-stream`. A client
+  // resumes it through `after`, as over gRPC.
+  rpc Subscribe(SubscribeRequest) returns (stream SubscribeResponse) {
+    option (google.api.http) = {get: "/v1/watch/events:subscribe"};
+  }
 
   // Returns one page of stored events after a cursor; the pull path.
   //
