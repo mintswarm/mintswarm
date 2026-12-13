@@ -1311,19 +1311,6 @@ impl JobQueue for PgJobQueue {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::{DELAY_MAX, seconds};
-
-    #[test]
-    fn delays_are_clamped() {
-        assert_eq!(seconds(Duration::from_millis(50)), 0.05);
-        assert_eq!(seconds(Duration::MAX), DELAY_MAX.as_secs_f64());
-    }
-}
-
 /// The reads of `select` on the snapshot's connection `client`.
 async fn read_jobs(
     client: &deadpool_postgres::Object,
@@ -1455,5 +1442,18 @@ impl JobReads for PgJobQueue {
         let snapshot = Snapshot::begin(&self.pool).await?;
         let result = read_stage_runs(snapshot.client(), query).await;
         snapshot.end(result).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{DELAY_MAX, seconds};
+
+    #[test]
+    fn delays_are_clamped() {
+        assert_eq!(seconds(Duration::from_millis(50)), 0.05);
+        assert_eq!(seconds(Duration::MAX), DELAY_MAX.as_secs_f64());
     }
 }

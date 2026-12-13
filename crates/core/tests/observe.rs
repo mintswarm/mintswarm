@@ -1621,12 +1621,7 @@ async fn ready_follows_the_queues_rule() {
     let ready: BTreeMap<u64, (bool, Option<Timestamp>)> = listed
         .jobs
         .iter()
-        .map(|job| {
-            (
-                job.job.parse().unwrap(),
-                (job.ready, job.not_before.clone()),
-            )
-        })
+        .map(|job| (job.job.parse().unwrap(), (job.ready, job.not_before)))
         .collect();
     let expected = BTreeMap::from([
         (1, (true, None)),
@@ -1708,6 +1703,16 @@ async fn a_job_filter_of_an_unknown_value_is_invalid() {
     }
 }
 
+/// A job id with the class, project, repository, number and pull it is served with.
+type Placed = (
+    u64,
+    pb::JobClass,
+    &'static str,
+    &'static str,
+    u64,
+    Option<pb::PullRef>,
+);
+
 #[tokio::test]
 async fn each_job_class_carries_its_repository_number_and_pull() {
     let mut pull = service_job(
@@ -1761,7 +1766,7 @@ async fn each_job_class_carries_its_repository_number_and_pull() {
             phase: phase as i32,
         })
     };
-    let expected: Vec<(u64, pb::JobClass, &str, &str, u64, Option<pb::PullRef>)> = vec![
+    let expected: Vec<Placed> = vec![
         (1, pb::JobClass::Stage, PROJECT, "o/r", 10, None),
         (2, pb::JobClass::Step, PROJECT, "o/r", 11, None),
         (3, pb::JobClass::Interaction, PROJECT, "o/r", 12, None),

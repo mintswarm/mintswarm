@@ -562,7 +562,7 @@ async fn stage_runs_filters_narrow_the_runs() {
     let (_db, queue, service, _admin) = setup().await;
     let [completed, failed, lost, running] = seed_runs(&queue).await;
     let all = list_runs(&service, runs_request()).await;
-    let failed_end = all.stage_runs[2].ended_at.clone();
+    let failed_end = all.stage_runs[2].ended_at;
     let cases: Vec<(&str, pb::ListStageRunsRequest, Vec<String>)> = vec![
         (
             "item",
