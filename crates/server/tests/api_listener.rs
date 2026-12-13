@@ -1,0 +1,501 @@
+//! The API listener of `serve`: the built binary refuses the flag the API listener replaced,
+//! and, with `--features pg-tests`, an end-to-end read over gRPC and HTTP JSON. That test sets
+//! up its own world: a test database holding one project, core's fake tracker as its GitHub, and
+//! the real `reconcile` and `reconcile_pull` handlers on a plane executor, which fill the
+//! work-item DAG from jobs the test enqueues itself. It then serves the API with `serve::host`
+//! and lists the items, gets one, and lists the open pull requests, over the generated tonic
+//! client and over HTTP JSON, through clients that hold nothing but the listener's address.
+
+use std::process::{Command, Stdio};
+
+const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-server");
+
+#[test]
+fn serve_refuses_watch_listen() {
+    let status = Command::new(BIN)
+        .args(["serve", "--watch-listen", "127.0.0.1:0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("mintswarm-server runs");
+    assert_eq!(status.code(), Some(2), "a usage error");
+}
+
+#[cfg(feature = "pg-tests")]
+mod pg_tests {
+    use std::collections::{BTreeSet, HashMap};
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use mintswarm_config::{
+        ActionTable, PLANNING, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust,
+        TrustMatch,
+    };
+    use mintswarm_core::executor::reconcile::pull::{ReconcilePull, reconcile_pull_job};
+    use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
+    use mintswarm_core::executor::replan::Replan;
+    use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, Timings};
+    use mintswarm_core::item_dag::PgItemDag;
+    use mintswarm_core::item_dag::trigger::reconcile_job;
+    use mintswarm_core::migrations;
+    use mintswarm_core::plane;
+    use mintswarm_core::projects::ProjectRoutes;
+    use mintswarm_core::queue::PgJobQueue;
+    use mintswarm_core::testing::pg::{self, TestDatabase};
+    use mintswarm_core::testing::project::record;
+    use mintswarm_core::testing::tracker::FakeTracker;
+    use mintswarm_core::watch::{
+        AdmissionSettings, MemoryWatchLog, ProjectAdmission, ProjectSenders, Retention, Senders,
+    };
+    use mintswarm_domain::field::FieldSource;
+    use mintswarm_domain::hosting::GitHost;
+    use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
+    use mintswarm_domain::item_dag::ItemKey;
+    use mintswarm_domain::item_dag::pull::PullKey;
+    use mintswarm_domain::tracker::{
+        Dependency, Direction, Issue, IssueType, Kinds, Login, PullDetail,
+    };
+    use mintswarm_domain::vcs::BranchName;
+    use mintswarm_proto::control::v1::observe_service_client::ObserveServiceClient;
+    use mintswarm_proto::control::v1::{
+        GetItemRequest, Item, ListItemsRequest, ListItemsResponse, ListPullsRequest,
+        ListPullsResponse, PullPhase,
+    };
+    use mintswarm_proto::job::kind::Kind;
+    use mintswarm_proto::job::queue::{JobQueue, RetrySettings};
+    use mintswarm_proto::job::v1::JobKind;
+    use mintswarm_server::serve::{ApiListener, host, observe_service};
+    use mintswarm_server::webhooks::{Limits, Receiver, Secret, bind};
+    use prost_reflect::DynamicMessage;
+    use tokio::time::Instant;
+    use tokio_postgres::NoTls;
+    use tonic::transport::Channel;
+
+    const PROJECT: &str = "widgets";
+    /// The project's tracker and code repository, in lower case as the DAG keys it.
+    const REPO: &str = "acme/widgets";
+    const MAINTAINER: &str = "maintainer";
+    /// The person assignee of issue [`BLOCKED`].
+    const PERSON: &str = "alice";
+    /// The bot assignee of issue [`BLOCKED`], which `waiting_on` leaves out.
+    const BOT: &str = "helper[bot]";
+    const BEE: &str = "mintswarm-dev-bee[bot]";
+    /// The issue with an `msw-state`, two assignees and a blocker.
+    const BLOCKED: u64 = 1;
+    /// The issue that blocks [`BLOCKED`].
+    const BLOCKER: u64 = 2;
+    /// The open pull request, whose head branch names [`BLOCKED`].
+    const PULL: u64 = 40;
+    const UPDATED: &str = "2026-12-01T10:00:00Z";
+
+    /// Short timings: a 1 s lease renewed every 200 ms, a 200 ms expiry tick and a 100 ms poll.
+    const TIMINGS: Timings = Timings {
+        lease: Duration::from_secs(1),
+        renew: Duration::from_millis(200),
+        expiry_tick: Duration::from_millis(200),
+        poll: Duration::from_millis(100),
+        max_running: 4,
+    };
+
+    /// The bound on every wait.
+    const DEADLINE: Duration = Duration::from_secs(20);
+
+    fn project() -> ProjectId {
+        ProjectId(PROJECT.to_owned())
+    }
+
+    fn login(name: &str) -> Login {
+        Login(name.to_owned())
+    }
+
+    fn state_field() -> FieldSource {
+        FieldSource::Field {
+            name: "msw-state".to_owned(),
+        }
+    }
+
+    fn trust() -> Trust {
+        Trust {
+            labels: Vec::new(),
+            authors: vec![login(MAINTAINER)],
+            r#match: TrustMatch::Any,
+        }
+    }
+
+    /// The project's loaded settings: trusting the maintainer, `msw-state` in field mode.
+    fn settings() -> AdmissionSettings {
+        AdmissionSettings {
+            trust: trust(),
+            kinds: Kinds::issue_types([]),
+            grace: Duration::from_secs(600),
+            state: Some(StateSettings {
+                source: state_field(),
+                status: StatusMode::Off,
+                options: REQUIRED_OPTIONS
+                    .iter()
+                    .map(|name| StateOption {
+                        name: (*name).to_owned(),
+                        status: None,
+                    })
+                    .collect(),
+            }),
+            actions: ActionTable::default(),
+            components: None,
+            commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+            short_title: None,
+        }
+    }
+
+    /// Open issue `number` by the maintainer, updated at [`UPDATED`], with `blockers` listed.
+    fn issue(number: u64, blockers: u64) -> Issue {
+        Issue {
+            number: IssueNumber(number),
+            title: format!("Issue {number}"),
+            body: String::new(),
+            state: "open".to_owned(),
+            labels: Vec::new(),
+            issue_type: Some(IssueType::Implementation),
+            type_name: None,
+            author: login(MAINTAINER),
+            author_is_bot: false,
+            url: format!("https://github.com/{REPO}/issues/{number}"),
+            state_reason: None,
+            sub_issues: 0,
+            blocked_by: blockers,
+            assignees: Vec::new(),
+            updated_at: Some(UPDATED.to_owned()),
+            closed_at: None,
+        }
+    }
+
+    /// Open pull request [`PULL`] on a branch naming [`BLOCKED`], not a draft.
+    fn pull() -> PullDetail {
+        PullDetail {
+            number: PrNumber(PULL),
+            url: format!("https://github.com/{REPO}/pull/{PULL}"),
+            title: format!("Pull {PULL}"),
+            state: "open".to_owned(),
+            draft: false,
+            base: BranchName("main".to_owned()),
+            branch: BranchName(format!("feat/{BLOCKED}-widgets")),
+            head: RevId("89abcdef0123456789abcdef0123456789abcdef".to_owned()),
+            head_repo: Some(REPO.to_owned()),
+            labels: Vec::new(),
+            mergeable: None,
+            mergeable_state: None,
+            merged: false,
+            merge_commit: None,
+            changed_files: 1,
+            author: Some(login(PERSON)),
+            body: String::new(),
+            created_at: "2026-12-01T08:00:00Z".to_owned(),
+            merged_at: None,
+            merged_by: None,
+            updated_at: Some("2026-12-01T09:00:00Z".to_owned()),
+            closed_at: None,
+        }
+    }
+
+    /// The fake GitHub: issue [`BLOCKED`] with its `msw-state`, its person and bot assignees and
+    /// its blocker [`BLOCKER`], issue [`BLOCKER`], and pull request [`PULL`].
+    fn tracker() -> FakeTracker {
+        let fake = FakeTracker::new(login(BEE));
+        fake.add_issue(issue(BLOCKED, 1));
+        fake.set_dependencies(
+            &IssueNumber(BLOCKED),
+            Direction::BlockedBy,
+            vec![Dependency {
+                repository: REPO.to_owned(),
+                number: IssueNumber(BLOCKER),
+                open: true,
+            }],
+        );
+        fake.put_field(&IssueNumber(BLOCKED), state_field(), PLANNING);
+        fake.seed_assignee(&IssueNumber(BLOCKED), login(PERSON));
+        fake.seed_assignee(&IssueNumber(BLOCKED), login(BOT));
+        fake.add_issue(issue(BLOCKER, 0));
+        fake.add_pull(pull());
+        fake
+    }
+
+    /// A migrated test database holding [`PROJECT`], whose decision tracker and code
+    /// repository are [`REPO`].
+    async fn database() -> TestDatabase {
+        let (db, _) = pg::migrated_database(migrations::embedded())
+            .await
+            .expect("the test database is migrated");
+        let (admin, connection) = db
+            .config()
+            .connect(NoTls)
+            .await
+            .expect("the test database accepts connections");
+        tokio::spawn(connection);
+        admin
+            .batch_execute(&format!(
+                "INSERT INTO mintswarm.projects \
+                 (project_id, name, weight, row_version, decision_tracker) \
+                 VALUES ('{PROJECT}', '{PROJECT}', 1, 1, 'issues'); \
+                 INSERT INTO mintswarm.project_trackers \
+                 (project_id, tracker_key, kind, locator, role, mapping) \
+                 VALUES ('{PROJECT}', 'issues', 'github', '{REPO}', 'tracking', 'default'); \
+                 INSERT INTO mintswarm.project_repositories \
+                 (project_id, repo_key, host, repository) \
+                 VALUES ('{PROJECT}', 'code', 'github', '{REPO}');"
+            ))
+            .await
+            .expect("the test database answers");
+        db
+    }
+
+    /// A job queue on `db`, whose schema is ready.
+    async fn queue_on(db: &TestDatabase) -> PgJobQueue {
+        plane::open_job_queue(db.config(), Duration::from_millis(50), |_| {})
+            .expect("the pool settings are valid")
+            .await
+    }
+
+    /// Enqueues `reconcile` for both issues and `reconcile_pull` for the pull request, and runs
+    /// a plane executor with the real handlers over `tracker` until no job of either kind is
+    /// left. The executor ends when this returns.
+    async fn fill(
+        db: &TestDatabase,
+        tracker: FakeTracker,
+        admission: &ProjectAdmission,
+        senders: &ProjectSenders,
+    ) {
+        let queue = queue_on(db).await;
+        for number in [BLOCKED, BLOCKER] {
+            let key = ItemKey::new(project(), REPO, IssueNumber(number));
+            queue
+                .coalesce(reconcile_job(&key, 0))
+                .await
+                .expect("the reconcile job is enqueued");
+        }
+        let pull = PullKey::new(project(), REPO, PrNumber(PULL));
+        queue
+            .coalesce(reconcile_pull_job(&pull, 0))
+            .await
+            .expect("the reconcile_pull job is enqueued");
+
+        let reads = Arc::new(TrackerReads::new(Arc::new(tracker)));
+        let repositories = HashMap::from([(project(), REPO.to_owned())]);
+        let mut handlers = Handlers::new();
+        handlers.insert(
+            Kind::Job(JobKind::Reconcile),
+            Arc::new(Reconcile::new(
+                queue.clone(),
+                PgItemDag::new(queue.pool().clone()),
+                Arc::clone(&reads),
+                admission.clone(),
+                senders.clone(),
+                repositories.clone(),
+            )),
+        );
+        handlers.insert(
+            Kind::Job(JobKind::ReconcilePull),
+            Arc::new(ReconcilePull::new(
+                queue.clone(),
+                reads,
+                admission.clone(),
+                repositories,
+            )),
+        );
+        handlers.insert(Kind::Job(JobKind::Replan), Arc::new(Replan));
+        let executor = PlaneExecutor::start(
+            queue_on(db).await,
+            db.config().clone(),
+            handlers,
+            Vec::new(),
+            RetrySettings::default(),
+            TIMINGS,
+            |_: &ExecutorReport<'_>| {},
+        );
+
+        let (admin, connection) = db
+            .config()
+            .connect(NoTls)
+            .await
+            .expect("the test database accepts connections");
+        tokio::spawn(connection);
+        let started = Instant::now();
+        loop {
+            let left: i64 = admin
+                .query_one(
+                    "SELECT count(*) FROM mintswarm.jobs \
+                     WHERE kind IN ('JOB_KIND_RECONCILE', 'JOB_KIND_RECONCILE_PULL')",
+                    &[],
+                )
+                .await
+                .expect("the test database answers")
+                .get(0);
+            if left == 0 {
+                break;
+            }
+            assert!(
+                started.elapsed() < DEADLINE,
+                "{left} reconcile jobs are left after {DEADLINE:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        drop(executor);
+    }
+
+    /// A gRPC client on the API listener at `addr`.
+    async fn grpc(addr: SocketAddr) -> ObserveServiceClient<Channel> {
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .expect("a URL")
+            .connect()
+            .await
+            .expect("the API listener accepts connections");
+        ObserveServiceClient::new(channel)
+    }
+
+    /// `GET path` on the API listener at `addr`, decoded from ProtoJSON as the Control API
+    /// message `name`.
+    async fn http(addr: SocketAddr, path: &str, name: &str) -> DynamicMessage {
+        let response = reqwest::get(format!("http://{addr}{path}"))
+            .await
+            .expect("the API listener answers HTTP");
+        let status = response.status().as_u16();
+        let body = response.text().await.expect("a body");
+        assert_eq!(status, 200, "GET {path}: {body}");
+        let descriptor = mintswarm_proto::descriptor_pool()
+            .expect("the descriptors decode")
+            .get_message_by_name(&format!("mintswarm.control.v1.{name}"))
+            .expect("a Control API message");
+        let mut json = serde_json::Deserializer::from_str(&body);
+        DynamicMessage::deserialize(descriptor, &mut json).expect("ProtoJSON")
+    }
+
+    /// The items, item [`BLOCKED`] and the open pull requests, over gRPC.
+    async fn over_grpc(addr: SocketAddr) -> (ListItemsResponse, Item, ListPullsResponse) {
+        let mut client = grpc(addr).await;
+        let items = client
+            .list_items(ListItemsRequest {
+                project: PROJECT.to_owned(),
+                ..ListItemsRequest::default()
+            })
+            .await
+            .expect("ListItems is answered")
+            .into_inner();
+        let item = client
+            .get_item(GetItemRequest {
+                project: PROJECT.to_owned(),
+                number: BLOCKED,
+                view: 0,
+            })
+            .await
+            .expect("GetItem is answered")
+            .into_inner();
+        let pulls = client
+            .list_pulls(ListPullsRequest {
+                project: PROJECT.to_owned(),
+                open: Some(true),
+                ..ListPullsRequest::default()
+            })
+            .await
+            .expect("ListPulls is answered")
+            .into_inner();
+        (items, item, pulls)
+    }
+
+    /// The same three reads over HTTP JSON at their annotated routes.
+    async fn over_http(addr: SocketAddr) -> (ListItemsResponse, Item, ListPullsResponse) {
+        let items = http(
+            addr,
+            &format!("/v1/projects/{PROJECT}/items"),
+            "ListItemsResponse",
+        )
+        .await;
+        let item = http(
+            addr,
+            &format!("/v1/projects/{PROJECT}/items/{BLOCKED}"),
+            "Item",
+        )
+        .await;
+        let pulls = http(
+            addr,
+            &format!("/v1/projects/{PROJECT}/pulls?open=true"),
+            "ListPullsResponse",
+        )
+        .await;
+        (
+            items.transcode_to().expect("a ListItemsResponse"),
+            item.transcode_to().expect("an Item"),
+            pulls.transcode_to().expect("a ListPullsResponse"),
+        )
+    }
+
+    /// Asserts what both protocols must answer for the world [`tracker`] seeds.
+    fn assert_world(items: &ListItemsResponse, item: &Item, pulls: &ListPullsResponse) {
+        let numbers: BTreeSet<u64> = items.items.iter().map(|item| item.number).collect();
+        assert_eq!(numbers, BTreeSet::from([BLOCKED, BLOCKER]), "{items:?}");
+        let listed = items
+            .items
+            .iter()
+            .find(|listed| listed.number == BLOCKED)
+            .expect("the blocked item is listed");
+        for item in [listed, item] {
+            assert_eq!(
+                item.state.as_ref().map(|state| state.value.as_str()),
+                Some(PLANNING),
+                "{item:?}"
+            );
+            assert_eq!(item.waiting_on, [PERSON], "{item:?}");
+            assert!(item.updated_at.is_some(), "{item:?}");
+        }
+        let [pull] = pulls.pulls.as_slice() else {
+            panic!("one open pull request: {pulls:?}");
+        };
+        assert_eq!(pull.number, PULL);
+        assert_ne!(pull.phase, PullPhase::Unspecified as i32, "{pull:?}");
+        assert!(pull.updated_at.is_some(), "{pull:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lists_items_and_open_pulls_the_same_over_grpc_and_http_json() {
+        let db = database().await;
+        let admission = ProjectAdmission::default();
+        admission.set(&project(), settings());
+        let routes = ProjectRoutes::new(&[record(PROJECT, &[(REPO, "main")], REPO)])
+            .expect("no repository is shared");
+        let senders =
+            ProjectSenders::new(Senders::new(&Trust::default(), vec![login(BEE)]), routes);
+        senders.set(&project(), &trust());
+        fill(&db, tracker(), &admission, &senders).await;
+
+        let secret = Secret::new(b"an API listener test secret".to_vec()).expect("a secret");
+        let (receiver, deliveries) = Receiver::channel(secret, Limits::default());
+        let listener = bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("a port");
+        let addr = listener.local_addr().expect("bound");
+        let reads = queue_on(&db).await;
+        let observe = async move { observe_service(reads, admission, GitHost::default()) };
+        let hosted = tokio::spawn(host(
+            Arc::new(MemoryWatchLog::new()),
+            senders,
+            deliveries,
+            ApiListener::with_observe(listener, observe),
+            Retention::new(Duration::from_secs(86_400), 100).expect("valid retention"),
+            None,
+            |_| {},
+        ));
+
+        let (grpc_items, grpc_item, grpc_pulls) = over_grpc(addr).await;
+        let (http_items, http_item, http_pulls) = over_http(addr).await;
+        receiver.close_queue();
+        tokio::time::timeout(DEADLINE, hosted)
+            .await
+            .expect("the host stops in time")
+            .expect("the host task ends")
+            .expect("the host stops cleanly");
+
+        assert_eq!(http_items, grpc_items);
+        assert_eq!(http_item, grpc_item);
+        assert_eq!(http_pulls, grpc_pulls);
+        assert_world(&grpc_items, &grpc_item, &grpc_pulls);
+    }
+}
