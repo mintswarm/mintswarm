@@ -1,0 +1,43 @@
+[package]
+name = "mintswarm-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "mintswarm"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true, features = ["derive"] }
+# The Control API's generated client and messages, and the descriptor pool the output is
+# written through. The CLI's only workspace dependency: it links no server or runner code.
+mintswarm-proto = { path = "../proto" }
+# `Message` and `Name`, for the output's descriptor lookup and binary round trip.
+prost = { workspace = true }
+# The answer as a `DynamicMessage`, written as ProtoJSON with default values.
+prost-reflect = { workspace = true, features = ["serde"] }
+# `derive` for the config file.
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# The current-thread runtime `main` runs each command on.
+tokio = { workspace = true, features = ["rt", "macros"] }
+# Reads the config file.
+toml = { workspace = true }
+tonic = { workspace = true }
+# The `ErrorInfo` reason of an RPC error.
+tonic-types = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+# The tests' stub `ObserveService` on loopback, and the built binary run as a child process.
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "process"] }
+# The stub's `TcpListenerStream`.
+tokio-stream = { workspace = true, features = ["net"] }
