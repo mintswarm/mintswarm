@@ -51,9 +51,10 @@ tonic = { workspace = true }
 hmac = { workspace = true }
 mintswarm-config = { path = "../config", features = ["test-fixtures"] }
 mintswarm-github = { path = "../github", features = ["test-fixtures"] }
-# Decodes the end-to-end read test's HTTP JSON answers as their Control API messages.
+# Decodes the end-to-end read test's HTTP JSON answers as their Control API messages, and the
+# watch HTTP test's streamed lines and events as `SubscribeResponse`s.
 prost-reflect = { workspace = true, features = ["serde"] }
-# The end-to-end read test's and the API listener test's HTTP JSON calls.
+# The end-to-end read test's, the API listener test's and the watch HTTP test's HTTP JSON calls.
 reqwest = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
