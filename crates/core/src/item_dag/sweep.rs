@@ -17,9 +17,10 @@
 //!   state-sync cause [`Cause::Sweep`](crate::state_sync::rule::Cause::Sweep) and the approvals
 //!   cause, so a command posted while the plane was down is judged. A project that does not
 //!   evaluate, one without `tracker.state`, gets the `reconcile` alone. When the project
-//!   evaluates, the sweep then lists the open pull requests and plans the `evaluate` of each one
-//!   whose head branch names an issue ([`linked_issue`]) with the PR cause ([`Entry::pull`]), so
-//!   the keeper evaluates it.
+//!   evaluates, the sweep then lists the open pull requests and plans the `evaluate` of every
+//!   one with the PR cause ([`Entry::pull`]), so the keeper evaluates it: it merges a pipeline
+//!   pull request that is ready, and its skipped poster marks one into the work branch that no
+//!   pipeline lands, a delivery lost while the plane was down included.
 //! - **The active set.** It reads [`ItemDag::active_set`], the rows admitted or admissible and
 //!   the stubs blocking an admitted open row, whatever the listings gave. A full row of the
 //!   tracker repository the listing did not pair gets the pair, and every other one a
@@ -74,7 +75,6 @@ use super::trigger::reconcile_job;
 use super::{ItemDag, LockedItems, PullStamp, TrackedItems};
 use crate::executor::reconcile::pull::reconcile_pull_job;
 use crate::executor::{Done, HandlerFuture, PlaneJobHandler};
-use crate::keeper::checks::linked_issue;
 use crate::queue::{PgJobQueue, PgJobQueueError};
 use crate::state_sync::Served;
 use crate::state_sync::queue::{Entry, PENDING_RETRY, SWEEP_PRIORITY, plan_evaluate, plan_pair};
@@ -324,7 +324,7 @@ async fn list<L: Listing, C: CheckpointStore>(sweep: &SweepProject<L, C>) -> Lis
         match sweep.listing.list_open_pulls().await {
             Ok(listed) => {
                 for pull in listed {
-                    if linked_issue(&pull.head).is_some() && seen.insert(pull.number.0) {
+                    if seen.insert(pull.number.0) {
                         pulls.push(IssueNumber(pull.number.0));
                     }
                 }
