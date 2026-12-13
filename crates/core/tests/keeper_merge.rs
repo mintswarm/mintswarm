@@ -987,6 +987,7 @@ async fn run_evaluate(fake: &FakeTracker, settings: &Settings) -> keeper_evaluat
         settings,
         PrNumber(PR),
         &BranchName("master".to_owned()),
+        &[],
         Duration::ZERO,
     )
     .await

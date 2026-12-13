@@ -63,7 +63,7 @@ pub struct ReviewRound {
 }
 
 /// Whether `author` is the bee, `bee` with or without its `[bot]` suffix, ignoring ASCII case.
-fn is_bee(author: &Login, bee: &Login) -> bool {
+pub(crate) fn is_bee(author: &Login, bee: &Login) -> bool {
     let bare = |login: &str| {
         let len = login.len();
         if len >= 5
