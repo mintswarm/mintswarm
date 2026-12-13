@@ -22,7 +22,8 @@
 //! point, checks every field read and write passively and falls back to the role's default.
 //! [`cla`] stores the CLA signatures found on a project's pull requests and the time each of
 //! their commits was first seen. [`priority`] holds the `priority_changed` event and the effective
-//! level's encoding in `jobs.priority`.
+//! level's encoding in `jobs.priority`. [`observe`] holds the Control API's project, item and
+//! pull reads, served from the work-item DAG's lock-free reads.
 
 pub mod approvals;
 pub mod assigner;
@@ -38,6 +39,7 @@ pub mod keeper;
 pub mod keeper_client;
 pub mod migrations;
 pub mod mint;
+pub mod observe;
 pub mod pins;
 pub mod plane;
 pub mod priority;
