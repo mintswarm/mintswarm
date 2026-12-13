@@ -36,10 +36,11 @@ use mintswarm_core::state_sync::queue::{
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::state_sync::store::{CheckpointStore, PgCheckpoints};
 use mintswarm_core::state_sync::sweep::{
-    Listing, SweepCommitHandler, SweepHandler, SweepProject, plan_sweep,
+    SweepCommitHandler, SweepHandler, SweepProject, plan_sweep,
 };
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError};
+use mintswarm_core::tracker::Listing;
 use mintswarm_core::watch::{Normalised, WEBHOOK_KIND, untrusted};
 use mintswarm_domain::field::{FieldError, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};

@@ -83,9 +83,8 @@ use mintswarm_github::{
 
 use crate::executor::reconcile::NamedFieldReads;
 use crate::keeper::land::MergeTokens;
-use crate::state_sync::sweep::Listing;
 use crate::tracker::github::comment_key;
-use crate::tracker::{ReadFailure, ReadFailureKind};
+use crate::tracker::{Listing, ReadFailure, ReadFailureKind};
 
 /// The repository the fake's dependencies name, in `owner/name` form.
 pub const FAKE_REPOSITORY: &str = "o/r";

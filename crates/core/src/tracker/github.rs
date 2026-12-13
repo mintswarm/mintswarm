@@ -67,8 +67,7 @@ use mintswarm_github::{
 use mintswarm_rules::render::decision::{Marker, answer_of};
 
 use crate::keeper::land::{MergeTokens, TrackerToken};
-use crate::state_sync::sweep::Listing;
-use crate::tracker::{ReadFailure, ReadFailureKind};
+use crate::tracker::{Listing, ReadFailure, ReadFailureKind};
 use crate::watch::token_read_error;
 
 /// The operator's step for a field whose id cannot be resolved, as the deferral log names it.

@@ -29,14 +29,13 @@
 //! as projects load.
 
 use std::collections::HashSet;
-use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use mintswarm_config::{Trust, TrustMatch};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId};
 use mintswarm_domain::tracker::Login;
-use mintswarm_github::{IssueList, IssueQuery, IssueState, PullSummary};
+use mintswarm_github::{IssueQuery, IssueState};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     AttemptFailure, Carry, Coalesced, EdgeEnd, Job, JobQueue, JobScope, NewEdge, NewJob,
@@ -51,6 +50,7 @@ use super::store::CheckpointStore;
 use crate::executor::{Done, HandlerFuture, PlaneJobHandler};
 use crate::keeper::checks::linked_issue;
 use crate::queue::{PgJobQueue, PgJobQueueError};
+use crate::tracker::Listing;
 
 /// How long after a sweep its project is swept again.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
@@ -103,23 +103,6 @@ pub fn last_commit(payload: &Value) -> Option<JobId> {
         .get(COMMIT)
         .and_then(Value::as_str)
         .map(|id| JobId(id.to_owned()))
-}
-
-/// Lists a repository's issues and open pull requests.
-pub trait Listing: Send + Sync {
-    /// Why a listing failed.
-    type Error: std::error::Error + Send + Sync + 'static;
-
-    /// The issues `query` asks for, with the tracker's clock at the first reply.
-    fn list_issues(
-        &self,
-        query: &IssueQuery,
-    ) -> impl Future<Output = Result<IssueList, Self::Error>> + Send;
-
-    /// The open pull requests, most recently updated first, from at most
-    /// [`MAX_PAGES`](mintswarm_github::MAX_PAGES) pages.
-    fn list_open_pulls(&self)
-    -> impl Future<Output = Result<Vec<PullSummary>, Self::Error>> + Send;
 }
 
 /// The listings of one sweep under `trust`, in order, with the checkpoint `since`.

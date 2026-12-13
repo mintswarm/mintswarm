@@ -52,11 +52,11 @@ use mintswarm_core::state_sync::queue::{
 use mintswarm_core::state_sync::rule::Cause;
 use mintswarm_core::state_sync::store::{CheckpointStore, PgCheckpoints};
 use mintswarm_core::state_sync::sweep::{
-    Listing, SweepCommitHandler, SweepHandler, SweepProject, plan_sweep,
+    SweepCommitHandler, SweepHandler, SweepProject, plan_sweep,
 };
 use mintswarm_core::state_sync::{Served, Settings};
-use mintswarm_core::tracker::ReadFailure;
 use mintswarm_core::tracker::github::{GitHubClients, GitHubTracker, InstallationTokens};
+use mintswarm_core::tracker::{Listing, ReadFailure};
 use mintswarm_core::watch::{
     AdmissionLookup, AdmissionSettings, HandOff, Normalised, ProjectAdmission,
 };
