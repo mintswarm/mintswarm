@@ -370,10 +370,7 @@ impl<H: PinHost, B: BlobStore, W: OperatorWarnings> PriorityReads<H, B, W> {
                     readings: &readings,
                     parents: &parents,
                 };
-                let applied = self
-                    .store
-                    .apply(id, &project.repository, &pass)
-                    .await?;
+                let applied = self.store.apply(id, &project.repository, &pass).await?;
                 return Ok(PassOutcome {
                     sha256: Some(resolved.sha256.clone()),
                     read,
