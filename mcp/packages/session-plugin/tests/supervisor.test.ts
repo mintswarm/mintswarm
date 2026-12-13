@@ -405,7 +405,7 @@ describe("the project facts and the runner's state from the listener", () => {
     host.opening = [];
     const { stored, supervisor } = await begun({ host, stored: { toasts: true, prompts: true } });
     expect(supervisor.report().status).toBe("waiting for project facts");
-    const statuses = host.statuses.length;
+    const redraws = host.redraws;
     for (let n = 0; n < 3; n += 1) {
       host.child().line(waiting);
       await host.advance(RUNNER_GRACE_MS / 4);
@@ -418,7 +418,8 @@ describe("the project facts and the runner's state from the listener", () => {
     expect(host.toasts).toEqual([]);
     expect(host.submissions).toEqual([]);
     expect(stored().pending).toEqual([]);
-    expect(host.statuses.length).toBe(statuses);
+    expect(host.redraws).toBe(redraws);
+    expect(supervisor.statusView()).toEqual({ items: [], waitingForRunner: false });
     expect(supervisor.report().status).toBe("connected");
   });
 
@@ -440,7 +441,7 @@ describe("the project facts and the runner's state from the listener", () => {
     }
 
     it("tells the session once, with a prompt, a toast and the status line", async () => {
-      const { host, stored } = await waited({ toasts: true, prompts: true });
+      const { host, stored, supervisor } = await waited({ toasts: true, prompts: true });
       await host.advance(BATCH_MS);
       expect(host.submissions).toHaveLength(1);
       expect(host.submissions[0]).toContain("runner_start");
@@ -448,7 +449,8 @@ describe("the project facts and the runner's state from the listener", () => {
       expect(host.toasts).toHaveLength(1);
       expect(host.toasts[0]).toContain(waiting.message);
       expect(stored().lastError).toContain(waiting.message);
-      expect(host.statuses.at(-1)).toBe("waiting for the runner");
+      expect(supervisor.statusView()).toEqual({ items: [], waitingForRunner: true });
+      const redraws = host.redraws;
 
       // More waiting lines and a restart of the listener report nothing more about the runner.
       host.child().line(waiting);
@@ -459,7 +461,8 @@ describe("the project facts and the runner's state from the listener", () => {
       expect(host.children.length).toBeGreaterThan(1);
       expect(host.submissions).toHaveLength(1);
       expect(host.toasts.filter((toast) => toast.includes(waiting.message))).toHaveLength(1);
-      expect(host.statuses.at(-1)).toBe("waiting for the runner");
+      expect(host.redraws).toBe(redraws);
+      expect(supervisor.statusView()).toEqual({ items: [], waitingForRunner: true });
     });
 
     it("adds no prompt line with prompts off, and no toast with toasts off or headless", async () => {
@@ -476,37 +479,42 @@ describe("the project facts and the runner's state from the listener", () => {
 
       const headless = await waited({ toasts: true, prompts: true }, { interactive: false });
       expect(headless.host.toasts).toEqual([]);
-      expect(headless.host.statuses.at(-1)).toBe("waiting for the runner");
+      expect(headless.host.redraws).toBeGreaterThan(0);
+      expect(headless.supervisor.statusView()).toEqual({ items: [], waitingForRunner: true });
     });
 
-    it("keeps the attention links on the status line, and gives them back at the facts line", async () => {
+    it("keeps the attention items on the status line during the wait, and after the facts line", async () => {
       const attention = [
         { url: "https://github.com/o/n/issues/1", why: "a", at: 1 },
         { url: "https://github.com/o/n/issues/2", why: "b", at: 2 },
       ];
-      const { host } = await waited({ toasts: true, attention });
-      const links = "[#1](https://github.com/o/n/issues/1) [#2](https://github.com/o/n/issues/2)";
-      expect(host.statuses.at(-1)).toBe(`waiting for the runner; ${links}`);
+      const { host, supervisor } = await waited({ toasts: true, attention });
+      expect(supervisor.statusView()).toEqual({ items: attention, waitingForRunner: true });
+      const redraws = host.redraws;
       host.child().line(FACTS_LINE);
       await flush();
-      expect(host.statuses.at(-1)).toBe(links);
+      expect(host.redraws).toBe(redraws + 1);
+      expect(supervisor.statusView()).toEqual({ items: attention, waitingForRunner: false });
     });
 
-    it("clears the status line at the facts line, toasts the recovery once, and reports a new wait again", async () => {
-      const { host } = await waited({ toasts: true });
+    it("clears the notice at the facts line, toasts the recovery once, and reports a new wait again", async () => {
+      const { host, supervisor } = await waited({ toasts: true });
       expect(host.toasts).toHaveLength(1);
+      const redraws = host.redraws;
       host.child().line(RUNNER_LINE);
       host.child().line(FACTS_LINE);
       host.child().line({ status: "connected" });
       await flush();
-      expect(host.statuses.at(-1)).toBeUndefined();
+      expect(host.redraws).toBe(redraws + 1);
+      expect(supervisor.statusView()).toEqual({ items: [], waitingForRunner: false });
       expect(host.toasts).toHaveLength(2);
       expect(host.toasts[1]).toBe(runnerBackToast());
 
       host.child().line(waiting);
       await host.advance(RUNNER_GRACE_MS);
       expect(host.toasts).toHaveLength(3);
-      expect(host.statuses.at(-1)).toBe("waiting for the runner");
+      expect(host.redraws).toBe(redraws + 2);
+      expect(supervisor.statusView()).toEqual({ items: [], waitingForRunner: true });
     });
   });
 

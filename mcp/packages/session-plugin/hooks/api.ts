@@ -146,10 +146,8 @@ export interface Host {
   submit(text: string): Promise<SubmitAnswer>;
   /** Keeps a headless session from exiting before `work` settles. */
   hold(work: Promise<void>): void;
-  /** Draws the module's pane again; rejects when the host refused. */
+  /** Draws the module's pane and status line again; rejects when the host refused. */
   redraw(): Promise<void>;
-  /** Pins `text` as the plugin's status line under the prompt; `undefined` removes it. */
-  status(text: string | undefined): void;
 }
 
 /** The handle `$.process.open` answers. */
@@ -243,8 +241,7 @@ export interface Engine {
     log(text: string): unknown;
     open(pane: { id: string; title: string }): Promise<unknown>;
     invalidate(event: "ui.render"): unknown;
-    status(text: string | undefined): unknown;
-    resolve(e: RenderEvent): Elements;
+    resolve(e: RenderEvent | StatusLineEvent): Elements;
   };
   readonly clock: { after(ms: number, callback: () => void): Timer };
 }
@@ -281,6 +278,27 @@ export interface RenderEvent {
   readonly requestId: string;
 }
 
+/**
+ * A `ui.render` event on the `StatusLine` site, the status line under the prompt, raised on the
+ * terminal only; its props as Claude Code 2.1.336 declares them.
+ */
+export interface StatusLineEvent {
+  readonly component: "StatusLine";
+  readonly requestId: string;
+  readonly props: {
+    /** The `statusLine` command's output; null with no command or no output yet. */
+    readonly text: string | null;
+    /** Whether managed settings name the command, whose output is drawn above the site. */
+    readonly isManaged: boolean;
+    /** Whether a model turn is running. */
+    readonly isWorking: boolean;
+    /** The rows an answer is cut at: five at most, none where no row is to spare. */
+    readonly maxRows: number;
+    /** The columns of the footer's row. */
+    readonly columns: number;
+  };
+}
+
 /** A hook that passes the event on. */
 export type Hook<E> = ($: Engine, e: E, next: (e: E) => Promise<unknown>) => Promise<unknown>;
 
@@ -303,5 +321,14 @@ export interface On {
     event: "ui.render",
     matcher: { component: "Pane"; requestId: string },
     hook: ($: Engine, e: RenderEvent) => Promise<RenderNode>,
+  ): void;
+  (
+    event: "ui.render",
+    matcher: { component: "StatusLine" },
+    hook: (
+      $: Engine,
+      e: StatusLineEvent,
+      next: (e: StatusLineEvent) => Promise<RenderNode>,
+    ) => Promise<RenderNode>,
   ): void;
 }

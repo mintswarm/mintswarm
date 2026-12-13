@@ -1,9 +1,9 @@
 // The mintswarm-session plugin's module. Claude Code calls register when it loads the plugin.
 // This file only adapts Claude Code's `$` to the supervisor's host and registers the hooks; every
 // `$` call is made plainly at its call site, as the mod loader requires. The module runs the
-// session listener and reads only its lines, serves its own two attention tools to the model and
-// draws the attention pane; its `/msw-reload` runs one built-in command, `reload-plugins`, through
-// `$.command.run`. It calls no MCP server.
+// session listener and reads only its lines, serves its own two attention tools to the model,
+// draws the attention pane and the status line's attention row; its `/msw-reload` runs one
+// built-in command, `reload-plugins`, through `$.command.run`. It calls no MCP server.
 import {
   ADD_SPEC,
   ADD_TOOL,
@@ -19,6 +19,7 @@ import {
   openedText,
   paneTree,
   removedText,
+  statusTree,
   type Opened,
 } from "./attention";
 import type {
@@ -32,6 +33,7 @@ import type {
   RenderEvent,
   RenderNode,
   StartEvent,
+  StatusLineEvent,
   SubmitAnswer,
   ToolRunAnswer,
   ToolRunEvent,
@@ -191,9 +193,6 @@ function hostOf($: Engine): Host {
     },
     redraw: async () => {
       await $.ui.invalidate("ui.render");
-    },
-    status: (text) => {
-      $.ui.status(text);
     },
   };
 }
@@ -403,6 +402,24 @@ function drawPane($: Engine, e: RenderEvent): RenderNode {
   return paneTree(elements, view, (url) => current.unmark(url));
 }
 
+/**
+ * The status line's drawing: the engine's own line, a `statusLine` command's output in it, as
+ * `next(e)` draws it from the event unchanged, with the attention row under it when anything
+ * waits and `maxRows` leaves room.
+ */
+async function drawStatusLine(
+  $: Engine,
+  e: StatusLineEvent,
+  next: (e: StatusLineEvent) => Promise<RenderNode>,
+): Promise<RenderNode> {
+  const engine = await next(e);
+  const current = supervisor;
+  if (current === undefined) {
+    return engine;
+  }
+  return statusTree($.ui.resolve(e), engine, current.statusView(), e.props);
+}
+
 /** Registers the module's hooks. */
 export function register(on: On): void {
   on("session.start", async ($, e, next) => {
@@ -435,4 +452,5 @@ export function register(on: On): void {
   on("ui.render", { component: "Pane", requestId: PANE }, ($, e) =>
     Promise.resolve(drawPane($, e)),
   );
+  on("ui.render", { component: "StatusLine" }, drawStatusLine);
 }
