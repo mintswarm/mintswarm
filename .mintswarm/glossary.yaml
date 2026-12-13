@@ -1557,11 +1557,14 @@ terms:
 
   - term: "effective level"
     definition: >-
-      The priority level a job is ordered by in its project's queue, held in jobs.priority as
-      low 0 up to urgent 3.
+      The priority level a job is ordered by in its project's queue: the highest of its own
+      level and the effective levels of the open jobs of the same project that it blocks, held
+      in jobs.priority as low 0 up to urgent 3. Only work-item jobs carry one: a service job,
+      such as a sweep's reconcile, keeps its own priority outside that scale.
     kind: "project"
-    see: ["own level", "job"]
-    refs: ["https://github.com/mintswarm/mintswarm/issues/298/artifacts/4"]
+    see: ["own level", "job", "blocker"]
+    refs: ["crates/core/src/priority.rs", "https://github.com/mintswarm/mintswarm/issues/298/artifacts/4"]
+    symbols: ["effective_rank"]
 
   - term: "stride schedule"
     definition: >-
