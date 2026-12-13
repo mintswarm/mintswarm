@@ -2186,6 +2186,13 @@ const JOB_ATTEMPTS_ITEM_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261213110026_job_attempts_item.up.sql");
 const JOB_ATTEMPTS_ITEM_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261213110026_job_attempts_item.down.sql");
+/// The migration that adds a repository's required CI checks.
+const REQUIRED_CI_UP: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261213214145_project_repositories_required_ci.up.sql"
+);
+const REQUIRED_CI_DOWN: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261213214145_project_repositories_required_ci.down.sql"
+);
 
 /// The migration that admits the priority read among the service kinds of `jobs_service_kind`
 /// and lets `priority_from` name the issue a raised level came from.
@@ -2289,6 +2296,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        REQUIRED_CI_DOWN,
+        "the required CI checks' down migration",
+    )
+    .await;
     run_migration(
         &admin,
         JOB_ATTEMPTS_ITEM_DOWN,
@@ -2425,6 +2438,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
         &admin,
         JOB_ATTEMPTS_ITEM_UP,
         "the attempt log item index's up migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        REQUIRED_CI_UP,
+        "the required CI checks' up migration",
     )
     .await;
     assert_eq!(catalog(&admin).await, before);
