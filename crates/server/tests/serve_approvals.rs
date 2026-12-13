@@ -50,7 +50,7 @@ use mintswarm_proto::job::queue::{Job, RetrySettings, Successors};
 use mintswarm_proto::job::v1::JobKind;
 use mintswarm_rules::command::{BindingEntry, PackageKind, binding_list};
 use mintswarm_rules::render::decision::{Marker, Ruling, answer_of, read};
-use mintswarm_server::serve::{Report, host};
+use mintswarm_server::serve::{ApiListener, Report, host};
 use mintswarm_server::state_sync::{
     Built, DeliveryRelay, LoadSetup, ProjectBuilder, Tables, Tracked, load_projects,
 };
@@ -589,7 +589,7 @@ async fn hosted(world: &World) -> Hosted {
                 routes,
             ),
             deliveries,
-            listener,
+            ApiListener::watch_only(listener),
             Retention::new(Duration::from_secs(86_400), 1000).expect("valid retention"),
             Some(relay),
             reports,

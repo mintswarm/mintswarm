@@ -102,7 +102,7 @@ fn serve_waiting_for_the_database_stops_on_sigterm() {
     write_config(dir.path(), "127.0.0.1:0");
     let mut child = in_dir(dir.path())
         .arg("serve")
-        .args(["--watch-listen", "127.0.0.1:0"])
+        .args(["--api-listen", "127.0.0.1:0"])
         .env("MSW_WEBHOOK_SECRET", "it's a secret to everybody")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -230,7 +230,7 @@ fn serve_listens_on_any_address() {
     let dir = tempfile::TempDir::new().expect("a temporary directory");
     let home = home_in(&dir);
     home.put_keeper();
-    let (listen, watch, runner) = (free_port(), free_port(), free_port());
+    let (listen, api, runner) = (free_port(), free_port(), free_port());
     let config = dir.path().join("mintswarm.yaml");
     std::fs::write(
         &config,
@@ -244,7 +244,7 @@ fn serve_listens_on_any_address() {
     .expect("the settings are written");
     let mut child = isolated_serve(dir.path())
         .env("HOME", home.path())
-        .args(["--watch-listen", &format!("0.0.0.0:{watch}")])
+        .args(["--api-listen", &format!("0.0.0.0:{api}")])
         .spawn()
         .expect("mintswarm-server starts");
     let lines = stderr_lines(&mut child);
@@ -252,11 +252,11 @@ fn serve_listens_on_any_address() {
         &lines,
         &[
             &format!("listening on http://0.0.0.0:{listen}"),
-            &format!("serving the watch on http://0.0.0.0:{watch}"),
+            &format!("serving the API on http://0.0.0.0:{api}"),
             &format!("serving the development RunnerService on http://0.0.0.0:{runner}"),
         ],
     );
-    for port in [listen, watch, runner] {
+    for port in [listen, api, runner] {
         assert!(
             TcpStream::connect(("127.0.0.1", port)).is_ok(),
             "something listens on {port}: {seen:?}"
@@ -298,7 +298,7 @@ fn serve_with_a_project_starts_with_the_keeper_config_msw_keeper_config_names() 
         .env("HOME", home.path())
         .env("MSW_KEEPER_CONFIG", &keeper)
         .args([
-            "--watch-listen",
+            "--api-listen",
             "127.0.0.1:0",
             "--self-login",
             "mintswarm-dev-keeper[bot]",
@@ -356,7 +356,7 @@ fn serve_with_a_project_refuses_to_start_without_a_usable_keeper() {
         write_project_config(dir.path(), &format!("127.0.0.1:{port}"));
         let mut child = isolated_serve(dir.path())
             .env("HOME", home.path())
-            .args(["--watch-listen", "127.0.0.1:0"])
+            .args(["--api-listen", "127.0.0.1:0"])
             .spawn()
             .expect("mintswarm-server starts");
         let mut stderr = child.stderr.take().expect("stderr is piped");
@@ -415,12 +415,12 @@ fn serve_one_ping(dir: &std::path::Path, args: &[&std::ffi::OsStr], delivery: &s
     let port = free_port();
     write_config(dir, &format!("127.0.0.1:{port}"));
     let mut child = isolated_serve(dir)
-        .args(["--watch-listen", "127.0.0.1:0"])
+        .args(["--api-listen", "127.0.0.1:0"])
         .args(args)
         .spawn()
         .expect("mintswarm-server starts");
     let lines = stderr_lines(&mut child);
-    wait_for_lines(&lines, &["listening on", "serving the watch on"]);
+    wait_for_lines(&lines, &["listening on", "serving the API on"]);
     let status = post_ping(port, delivery);
     assert!(status.contains(" 202 "), "{status}");
     stop_cleanly(&mut child);
@@ -481,7 +481,7 @@ fn serve_with_a_log_in_a_missing_directory_fails_before_listening() {
     write_config(dir.path(), &format!("127.0.0.1:{port}"));
     let log = dir.path().join("missing").join("deliveries.jsonl");
     let mut child = isolated_serve(dir.path())
-        .args(["--watch-listen", "127.0.0.1:0", "--log"])
+        .args(["--api-listen", "127.0.0.1:0", "--log"])
         .arg(&log)
         .spawn()
         .expect("mintswarm-server starts");
@@ -545,7 +545,7 @@ fn serve_refuses_an_age_without_a_known_unit_as_usage() {
 fn serve_help_lists_the_watch_options_and_one_config() {
     let help = stdout_of(&["serve", "--help"]);
     for wanted in [
-        "--watch-listen",
+        "--api-listen",
         "--self-login",
         "--retention-age",
         "--retention-events",

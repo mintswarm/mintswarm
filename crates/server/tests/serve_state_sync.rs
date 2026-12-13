@@ -53,7 +53,7 @@ use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{AttemptFailure, Job, RetrySettings, Successors};
 use mintswarm_proto::job::v1::JobKind;
 use mintswarm_proto::watch::v1::{WatchEvent, WatchFilter};
-use mintswarm_server::serve::{Report, host, trust_task};
+use mintswarm_server::serve::{ApiListener, Report, host, trust_task};
 use mintswarm_server::state_sync::{
     Built, DeliveryRelay, LoadSetup, PrioritySetup, ProjectBuilder, Tables, Tracked, load_projects,
 };
@@ -502,7 +502,7 @@ async fn hosted<S: WatchLog + 'static>(world: &World, store: Arc<S>) -> Hosted {
             store,
             ProjectSenders::new(Senders::new(&Trust::default(), Vec::new()), routes),
             deliveries,
-            listener,
+            ApiListener::watch_only(listener),
             Retention::new(Duration::from_secs(86_400), 1000).expect("valid retention"),
             Some(relay),
             reports,

@@ -1,5 +1,5 @@
 //! The mintswarm control-plane server. [`serve`] runs the control plane under its leader lock
-//! with its health routes, the webhook receiver and the watch listener, and [`webhooks`] is the
+//! with its health routes, the webhook receiver and the API listener, and [`webhooks`] is the
 //! receiver for the GitHub Apps' webhooks, which the `webhooks` subcommand drains to a log
 //! file, one JSON line per delivery. [`check`] holds the live checks of the plane's own files,
 //! which the `check` subcommand runs on the files given as arguments, and [`control_api`] is the
