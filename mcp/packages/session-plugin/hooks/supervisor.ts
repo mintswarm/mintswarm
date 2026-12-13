@@ -32,7 +32,7 @@ import {
   type LineState,
   type Setting,
 } from "./entry";
-import { statusLine } from "./attention";
+import type { StatusView } from "./attention";
 import {
   TOAST_PREFIX,
   batchText,
@@ -205,6 +205,8 @@ export class Supervisor {
    * scheduled and the pending lines wait for the next session start.
    */
   private gone = false;
+  /** Set when the session ended other than by `/clear`, until the next `classic.SessionStart`. */
+  private ended = false;
   /**
    * The message of the submission that threw and set `gone`, for the status only: it is kept in
    * memory, never stored, so the next session does not report it.
@@ -368,8 +370,8 @@ export class Supervisor {
   }
 
   /**
-   * Draws the attention pane again and sets the status line to a link to each item waiting, or
-   * clears it when none waits; a refused redraw or status is recorded in `lastError`.
+   * Draws the attention pane and the status line again, both of which read `items()` and
+   * `statusView()`; a refused redraw is recorded in `lastError`.
    */
   redraw(): void {
     let drawn: Promise<void>;
@@ -381,16 +383,17 @@ export class Supervisor {
     drawn.catch((error: unknown) => {
       this.record(`the attention pane could not be drawn again: ${messageOf(error)}`);
     });
-    this.showStatus(statusLine(this.items(), this.runnerWait?.reported === true));
   }
 
-  /** Sets the plugin's status line, its only one; a refusal is recorded in `lastError`. */
-  private showStatus(text: string | undefined): void {
-    try {
-      this.host.status(text);
-    } catch (error) {
-      this.record(`the status line could not be set: ${messageOf(error)}`);
+  /**
+   * What the status line's attention row shows: the waiting items and whether a wait for the
+   * runner is reported; nothing once the session ended other than by `/clear`.
+   */
+  statusView(): StatusView {
+    if (this.ended) {
+      return { items: [], waitingForRunner: false };
     }
+    return { items: this.items(), waitingForRunner: this.runnerWait?.reported === true };
   }
 
   /** The session's attention list, newest last. */
@@ -472,9 +475,10 @@ export class Supervisor {
       return;
     }
     this.gone = true;
+    this.ended = true;
     this.stopListener();
     this.status = "off";
-    this.showStatus(undefined);
+    this.redraw();
   }
 
   /**
@@ -483,6 +487,7 @@ export class Supervisor {
    */
   async rekey(session: string): Promise<void> {
     this.gone = false;
+    this.ended = false;
     this.suspended = undefined;
     const next = `${SESSION_PREFIX}${session}`;
     if (next !== this.key && !this.loaded) {
@@ -684,12 +689,12 @@ export class Supervisor {
       this.persist();
       this.scheduleBatch();
     }
-    this.showStatus(statusLine(this.items(), true));
+    this.redraw();
   }
 
   /**
-   * Ends a wait for the runner: its timer is cancelled, and a reported wait gets its status line
-   * back; with `recovered`, as at a `facts` line, the recovery is also logged and toasted once.
+   * Ends a wait for the runner: its timer is cancelled, and a reported wait has its notice taken
+   * off the status line; with `recovered`, as at a `facts` line, the recovery is also logged and toasted once.
    */
   private endRunnerWait(recovered: boolean): void {
     const wait = this.runnerWait;
@@ -705,7 +710,7 @@ export class Supervisor {
       this.host.log("the listener reaches the runner again");
       this.toast(runnerBackToast());
     }
-    this.showStatus(statusLine(this.items()));
+    this.redraw();
   }
 
   /** Records the first failure since the last recovery: `lastError`, the log and a toast. */

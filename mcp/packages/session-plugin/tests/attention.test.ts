@@ -11,15 +11,23 @@ import {
   REMOVE,
   REMOVE_TOOL,
   UNREAD,
-  markdownLink,
+  WAITING_FOR_RUNNER,
+  engineRows,
   oneLine,
   shortLabel,
-  statusLine,
+  statusTree,
 } from "../hooks/attention";
 import type { On } from "../hooks/api";
 import { emptyEntry, markItem, readEntry, unmarkItem } from "../hooks/entry";
 import { register } from "../hooks/session";
-import { FakeEngine, FakeHost, flush, type FakeElement } from "./fake-mod";
+import {
+  FakeEngine,
+  FakeHost,
+  STATUS_MARKER,
+  flush,
+  type FakeElement,
+  type StatusLineCall,
+} from "./fake-mod";
 
 const KEY = "session/session-a";
 const PLAN = "https://github.com/example/project/issues/7";
@@ -72,6 +80,14 @@ function elements(node: unknown, type: string): FakeElement[] {
   return [];
 }
 
+/** The labels of the attention row's links, or nothing when the hook answered the engine's line. */
+function rowLabels(call: StatusLineCall): string[] {
+  if (call.tree === STATUS_MARKER) {
+    return [];
+  }
+  return elements(call.tree, "Link").flatMap((link) => texts(link.props["children"]));
+}
+
 describe("the module before it starts", () => {
   it("denies both tools, and the pane and /msw-attention say it has not started", async () => {
     vi.resetModules();
@@ -86,6 +102,7 @@ describe("the module before it starts", () => {
     });
     expect(texts(await hooks.render(PANE_EVENT))).toEqual([`mintswarm: ${NOT_STARTED}`]);
     expect((await hooks.command({ args: "" }, COMMAND)).text).toBe(`/${COMMAND}: ${NOT_STARTED}`);
+    expect((await hooks.statusLine({ text: "branch main" })).tree).toBe(STATUS_MARKER);
     expect(engine.host.store.size).toBe(0);
   });
 });
@@ -401,45 +418,45 @@ describe("the pane", () => {
     );
   });
 
-  it("sets the status line after an add, updates it after a replace and a remove, and clears it when nothing waits", async () => {
-    const { hooks, host } = await started();
-    expect(host.statuses).toEqual([undefined]);
+  it("draws the status line's row after an add, follows a replace and removes, and draws the engine's line alone when nothing waits", async () => {
+    const { hooks } = await started();
+    expect((await hooks.statusLine()).tree).toBe(STATUS_MARKER);
     await hooks.tool(ADD_TOOL, { url: PLAN, why: "plan approval" });
-    expect(host.statuses.at(-1)).toBe(`[#7](${PLAN})`);
+    expect(rowLabels(await hooks.statusLine())).toEqual(["#7"]);
     await hooks.tool(ADD_TOOL, { url: PR, why: "ready PR" });
-    expect(host.statuses.at(-1)).toBe(`[#7](${PLAN}) [PR#8](${PR})`);
-    const set = host.statuses.length;
+    expect(rowLabels(await hooks.statusLine())).toEqual(["#7", "PR#8"]);
     await hooks.tool(ADD_TOOL, { url: PR, why: "escalated" });
-    expect(host.statuses.length).toBe(set + 1);
-    expect(host.statuses.at(-1)).toBe(`[#7](${PLAN}) [PR#8](${PR})`);
+    expect(rowLabels(await hooks.statusLine())).toEqual(["#7", "PR#8"]);
     await hooks.tool(REMOVE_TOOL, { url: PLAN });
-    expect(host.statuses.at(-1)).toBe(`[PR#8](${PR})`);
+    expect(rowLabels(await hooks.statusLine())).toEqual(["PR#8"]);
     await hooks.tool(REMOVE_TOOL, { url: PR });
-    expect(host.statuses.at(-1)).toBeUndefined();
+    expect((await hooks.statusLine()).tree).toBe(STATUS_MARKER);
   });
 
-  it("sets the status line at the start from a stored list, and clears it when the session ends", async () => {
-    const { hooks, host } = await started((engine) => {
+  it("keeps a statusLine command's output as the engine draws it, above the row", async () => {
+    const { hooks } = await started();
+    await hooks.tool(ADD_TOOL, { url: PLAN, why: "plan approval" });
+    const call = await hooks.statusLine({ text: "branch main" });
+    expect(call.seen?.props.text).toBe("branch main");
+    const [column] = elements(call.tree, "Box");
+    expect((column?.props["children"] as unknown[])[0]).toBe(STATUS_MARKER);
+    const unchanged = await hooks.statusLine({ text: "branch main", maxRows: 1 });
+    expect(unchanged.seen?.props.text).toBe("branch main");
+    expect(unchanged.tree).toBe(STATUS_MARKER);
+  });
+
+  it("draws the row at the start from a stored list, keeps it after /clear, and drops it when the session ends", async () => {
+    const { hooks } = await started((engine) => {
       engine.host.store.set(KEY, {
         ...emptyEntry(engine.host.time),
         attention: [{ url: PLAN, why: "plan approval", at: 1 }],
       });
     });
-    expect(host.statuses).toEqual([`[#7](${PLAN})`]);
+    expect(rowLabels(await hooks.statusLine())).toEqual(["#7"]);
     await hooks.end({ reason: "clear" });
-    expect(host.statuses.at(-1)).toBe(`[#7](${PLAN})`);
+    expect(rowLabels(await hooks.statusLine())).toEqual(["#7"]);
     await hooks.end({ reason: "exit" });
-    expect(host.statuses.at(-1)).toBeUndefined();
-  });
-
-  it("records a status line the host refuses", async () => {
-    const { hooks, entry } = await started((engine) => {
-      engine.host.missing = "status";
-    });
-    expect(entry()?.lastError).toBe("the status line could not be set: $.status is not a function");
-    await hooks.tool(ADD_TOOL, { url: PLAN, why: "plan approval" });
-    expect(entry()?.attention?.map((item) => item.url)).toEqual([PLAN]);
-    expect(entry()?.lastError).toBe("the status line could not be set: $.status is not a function");
+    expect((await hooks.statusLine()).tree).toBe(STATUS_MARKER);
   });
 
   it("draws the unread line when the stored entry cannot be read", async () => {
@@ -517,40 +534,63 @@ describe("the short label", () => {
 
 describe("the status line", () => {
   const OTHER = "https://example.com/runs/9";
+  const ENGINE = Object.freeze({ type: "engine" });
   const item = (url: string, at: number) => ({ url, why: "asked", at });
+  const elementsOf = () =>
+    new FakeEngine().engine().ui.resolve({ component: "Pane", requestId: "x" });
+  const tree = (
+    items: readonly ReturnType<typeof item>[],
+    waitingForRunner = false,
+    props: { text: string | null; maxRows: number } = { text: null, maxRows: 5 },
+  ) => statusTree(elementsOf(), ENGINE, { items, waitingForRunner }, props);
+  const row = (node: unknown): FakeElement => {
+    const [column, inner] = elements(node, "Box");
+    expect(column?.props["flexDirection"]).toBe("column");
+    expect((column?.props["children"] as unknown[])[0]).toBe(ENGINE);
+    if (inner === undefined) {
+      throw new Error("no attention row");
+    }
+    expect(inner.props["flexDirection"]).toBe("row");
+    return inner;
+  };
 
-  it("clears when nothing waits", () => {
-    expect(statusLine([])).toBeUndefined();
+  it("is the engine's line alone when nothing waits and no wait is reported", () => {
+    expect(tree([])).toBe(ENGINE);
   });
 
-  it("links one item by its short label", () => {
-    expect(statusLine([item(PLAN, 1)])).toBe(`[#7](${PLAN})`);
-    expect(statusLine([item(PR, 1)])).toBe(`[PR#8](${PR})`);
-    expect(statusLine([item(OTHER, 1)])).toBe(`[${OTHER}](${OTHER})`);
+  it("links each item by its short label, in list order, with no markdown syntax", () => {
+    const links = elements(row(tree([item(PLAN, 1), item(PR, 2), item(OTHER, 3)])), "Link");
+    expect(links.map((link) => link.props["href"])).toEqual([PLAN, PR, OTHER]);
+    expect(links.map((link) => link.props["children"])).toEqual(["#7", "PR#8", OTHER]);
+    for (const text of texts(tree([item(PLAN, 1), item(PR, 2), item(OTHER, 3)]))) {
+      expect(text).not.toMatch(/\[|\]\(|\)/);
+    }
   });
 
-  it("links every item in list order, separated by one space", () => {
-    expect(statusLine([item(PLAN, 1), item(PR, 2), item(OTHER, 3)])).toBe(
-      `[#7](${PLAN}) [PR#8](${PR}) [${OTHER}](${OTHER})`,
-    );
+  it("puts the dim runner notice first, alone when nothing waits", () => {
+    const alone = row(tree([], true));
+    expect(alone.props["children"]).toEqual([
+      { type: "Text", props: { dimColor: true, children: WAITING_FOR_RUNNER } },
+    ]);
+    const both = row(tree([item(PLAN, 1)], true)).props["children"] as FakeElement[];
+    expect(both.map((child) => child.type)).toEqual(["Text", "Link"]);
+    expect(both[0]?.props["dimColor"]).toBe(true);
   });
 
-  it("keeps a link whole when the URL holds brackets or parentheses", () => {
-    expect(markdownLink("https://example.com/a[1](b)")).toBe(
-      "[https://example.com/a\\[1\\](b)](https://example.com/a[1]%28b%29)",
-    );
+  it("adds the row only when maxRows leaves room under the engine's lines", () => {
+    const items = [item(PLAN, 1)];
+    expect(tree(items, false, { text: null, maxRows: 0 })).toBe(ENGINE);
+    expect(tree(items, false, { text: null, maxRows: 1 })).not.toBe(ENGINE);
+    expect(tree(items, false, { text: "a\nb", maxRows: 2 })).toBe(ENGINE);
+    expect(tree(items, false, { text: "a\nb", maxRows: 3 })).not.toBe(ENGINE);
+    expect(tree(items, false, { text: "a\n", maxRows: 2 })).not.toBe(ENGINE);
   });
 
-  it("percent-encodes a space in the link's target", () => {
-    expect(markdownLink("https://example.com/a b")).toBe(
-      "[https://example.com/a b](https://example.com/a%20b)",
-    );
-  });
-
-  it("says first when the listener waits for the runner, then links the items", () => {
-    expect(statusLine([], true)).toBe("waiting for the runner");
-    expect(statusLine([item(PLAN, 1), item(PR, 2)], true)).toBe(
-      `waiting for the runner; [#7](${PLAN}) [PR#8](${PR})`,
-    );
+  it("counts the engine's rows from the command's output", () => {
+    expect(engineRows(null)).toBe(0);
+    expect(engineRows("")).toBe(0);
+    expect(engineRows("a")).toBe(1);
+    expect(engineRows("a\n")).toBe(1);
+    expect(engineRows("a\nb")).toBe(2);
   });
 });
