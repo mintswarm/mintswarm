@@ -4,21 +4,27 @@
 //! The committed state sits behind a short [`RwLock`]. A locked transaction holds the writer
 //! mutex for its whole life, as the Postgres store holds `JOB_QUEUE_LOCK_KEY`, works on a copy
 //! of the committed state and publishes it at [`commit`](LockedItems::commit); dropping it
-//! discards the copy. The lock-free reads take only the `RwLock`, never the writer mutex. The
-//! store's clock is [`SystemTime::now`], read once when a transaction begins.
+//! discards the copy. The lock-free reads take only the `RwLock`, never the writer mutex, and
+//! each answers from one read of the committed state, so it sees one moment. The store's clock
+//! is [`SystemTime::now`], read once when a transaction begins.
+//!
+//! The projects the Control API reads are seeded with [`MemoryItemDag::with_project`]; the
+//! store holds no other project table.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::SystemTime;
 
+use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::item_dag::pull::{PullKey, PullRowWrite};
 use mintswarm_domain::item_dag::{Depth, Edge, ItemKey, ItemRow, ItemState, RowWrite};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::{
-    ItemDag, ItemWrite, LockedItems, Mark, PullWrite, StoredItem, StoredPull, TrackedItems,
-    TrackedItemsError, Written, check, check_against, check_pull, open_blockers_of, stub_row,
-    with_edges, written_pull, written_row,
+    ItemDag, ItemQuery, ItemSelect, ItemWrite, Listed, ListedItem, LockedItems, Mark, NodeRef,
+    ProjectQuery, ProjectView, PullQuery, PullWrite, StoredItem, StoredPull, TrackedItems,
+    TrackedItemsError, Written, check, check_against, check_pull, item_after, item_order,
+    open_blockers_of, pull_after, pull_order, stub_row, with_edges, written_pull, written_row,
 };
 use crate::store::RowVersion;
 
@@ -34,15 +40,151 @@ struct Node {
     reconciled_at: SystemTime,
 }
 
-/// The rows, each row's outgoing edges, and the pull rows.
+/// The rows, each row's outgoing edges, the pull rows, and the projects.
 #[derive(Clone, Debug, Default)]
 struct State {
     rows: BTreeMap<ItemKey, Node>,
     edges: BTreeMap<ItemKey, BTreeSet<Edge>>,
     pulls: BTreeMap<PullKey, StoredPull>,
+    projects: BTreeMap<ProjectId, ProjectView>,
 }
 
 impl State {
+    /// The reference of `key`'s row, with its state and depth.
+    fn node_ref(&self, key: &ItemKey) -> Option<NodeRef> {
+        let row = &self.rows.get(key)?.row;
+        Some(NodeRef {
+            key: key.clone(),
+            state: row.state,
+            depth: row.depth,
+        })
+    }
+
+    /// `stored` with its references and linked pull rows, its children and the rows it blocks
+    /// only when `incoming` is set.
+    fn listed(&self, mut stored: StoredItem, incoming: bool) -> ListedItem {
+        let refs = |keys: &BTreeSet<ItemKey>| {
+            if incoming {
+                keys.iter().filter_map(|key| self.node_ref(key)).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        let children = refs(&stored.item.children);
+        let blocking = refs(&stored.item.blocking);
+        if !incoming {
+            stored.item.children.clear();
+            stored.item.blocking.clear();
+        }
+        let key = &stored.item.row.key;
+        ListedItem {
+            parent: stored
+                .item
+                .parent
+                .as_ref()
+                .and_then(|key| self.node_ref(key)),
+            children,
+            blocking,
+            pulls: self
+                .pulls
+                .values()
+                .filter(|pull| pull.row.item.as_ref() == Some(key))
+                .cloned()
+                .collect(),
+            stored,
+        }
+    }
+
+    fn projects(&self, query: &ProjectQuery) -> Listed<ProjectView> {
+        let rows = self
+            .projects
+            .values()
+            .filter(|view| {
+                query
+                    .after
+                    .as_ref()
+                    .is_none_or(|after| view.project > *after)
+            })
+            .take(query.limit.saturating_add(1))
+            .cloned()
+            .collect();
+        Listed::page(None, rows, query.limit)
+    }
+
+    fn list(&self, query: &ItemQuery) -> Listed<ListedItem> {
+        let Some(project) = self.projects.get(&query.project) else {
+            return Listed::unknown();
+        };
+        let repository = project.tracker_repository();
+        let in_tracker =
+            |key: &&ItemKey| key.project() == &query.project && key.repository() == repository;
+        match &query.select {
+            ItemSelect::One(issue) => {
+                let key = ItemKey::new(query.project.clone(), repository.as_str(), issue.clone());
+                let rows = if repository.is_empty() {
+                    Vec::new()
+                } else {
+                    self.item(&key)
+                        .map(|stored| self.listed(stored, query.incoming))
+                        .into_iter()
+                        .collect()
+                };
+                Listed::page(Some(project.clone()), rows, 1)
+            }
+            ItemSelect::Page {
+                filter,
+                after,
+                limit,
+            } => {
+                let mut rows: Vec<StoredItem> = self
+                    .rows
+                    .iter()
+                    .filter(|(key, node)| in_tracker(key) && node.row.depth == Depth::Full)
+                    .filter_map(|(key, _)| self.item(key))
+                    .filter(|stored| filter.matches(stored))
+                    .filter(|stored| after.as_ref().is_none_or(|after| item_after(after, stored)))
+                    .collect();
+                rows.sort_by(item_order);
+                rows.truncate(limit.saturating_add(1));
+                let rows = rows
+                    .into_iter()
+                    .map(|stored| self.listed(stored, query.incoming))
+                    .collect();
+                Listed::page(Some(project.clone()), rows, *limit)
+            }
+        }
+    }
+
+    fn pulls(&self, query: &PullQuery) -> Listed<StoredPull> {
+        let Some(project) = self.projects.get(&query.project) else {
+            return Listed::unknown();
+        };
+        let mut rows: Vec<StoredPull> = self
+            .pulls
+            .values()
+            .filter(|pull| pull.row.key.project() == &query.project)
+            .filter(|pull| query.filter.matches(pull))
+            .filter(|pull| {
+                query
+                    .after
+                    .as_ref()
+                    .is_none_or(|after| pull_after(after, pull))
+            })
+            .cloned()
+            .collect();
+        rows.sort_by(pull_order);
+        rows.truncate(query.limit.saturating_add(1));
+        Listed::page(Some(project.clone()), rows, query.limit)
+    }
+
+    fn pull(&self, key: &PullKey) -> Listed<StoredPull> {
+        let Some(project) = self.projects.get(key.project()) else {
+            return Listed::unknown();
+        };
+        let rows = self.pulls.get(key).cloned().into_iter().collect();
+        Listed::page(Some(project.clone()), rows, 1)
+    }
+
     /// Links the pull rows of `key`'s project whose `head_item` is its issue and that are
     /// linked to nothing to `key`, raising their versions and stamping them.
     fn link_pulls(&mut self, key: &ItemKey, now: SystemTime) {
@@ -348,6 +490,23 @@ impl MemoryItemDag {
         Self::default()
     }
 
+    /// The store with `project` among the projects its Control API reads serve, replacing an
+    /// earlier one of the same id. Its repositories are folded to ASCII lower case and kept in
+    /// byte order, as Postgres reads them.
+    #[must_use]
+    pub fn with_project(self, mut project: ProjectView) -> Self {
+        for (_, repository) in &mut project.repositories {
+            repository.make_ascii_lowercase();
+        }
+        project.repositories.sort_by(|(_, a), (_, b)| a.cmp(b));
+        self.committed
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .projects
+            .insert(project.project.clone(), project);
+        self
+    }
+
     fn read<T>(&self, read: impl FnOnce(&State) -> T) -> T {
         read(
             &self
@@ -390,6 +549,25 @@ impl ItemDag for MemoryItemDag {
         Ok(self
             .read(|state| state.item(key))
             .map(|stored| open_blockers_of(&stored.item)))
+    }
+
+    async fn projects(
+        &self,
+        query: &ProjectQuery,
+    ) -> Result<Listed<ProjectView>, TrackedItemsError> {
+        Ok(self.read(|state| state.projects(query)))
+    }
+
+    async fn list(&self, query: &ItemQuery) -> Result<Listed<ListedItem>, TrackedItemsError> {
+        Ok(self.read(|state| state.list(query)))
+    }
+
+    async fn pulls(&self, query: &PullQuery) -> Result<Listed<StoredPull>, TrackedItemsError> {
+        Ok(self.read(|state| state.pulls(query)))
+    }
+
+    async fn pull(&self, key: &PullKey) -> Result<Listed<StoredPull>, TrackedItemsError> {
+        Ok(self.read(|state| state.pull(key)))
     }
 }
 
