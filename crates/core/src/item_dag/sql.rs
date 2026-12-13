@@ -441,15 +441,16 @@ pub(super) const PULLS_OF_ITEMS: &str = concat!(
 
 /// A page of the pull rows of project `$1`, newest `updated_at` first, rows without one last,
 /// then by repository in byte order and number; at most `$11`. The filters are `$2`
-/// repositories, `$3` phases, `$4` the linked issue, `$5` whether linked, `$6` whether open and
-/// `$7` a lower bound on `updated_at`, each ignored when NULL. `$8` (microseconds, NULL for no
+/// repositories, `$3` phases, `$4` the linked issue in the tracker repository `$12`, `$5`
+/// whether linked, `$6` whether open and `$7` a lower bound on `updated_at`, each ignored when
+/// NULL. `$8` (microseconds, NULL for no
 /// time), `$9` (the repository) and `$10` (the number, NULL for the first page) are the cursor.
 pub(super) const PULLS_PAGE: &str = concat!(
     pull_columns!(),
     " WHERE project_id = $1 \
      AND ($2::text[] IS NULL OR repository = ANY($2::text[])) \
      AND ($3::text[] IS NULL OR phase = ANY($3::text[])) \
-     AND ($4::bigint IS NULL OR item_issue = $4::bigint) \
+     AND ($4::bigint IS NULL OR (item_repository = $12::text AND item_issue = $4::bigint)) \
      AND ($5::boolean IS NULL OR (item_issue IS NOT NULL) = $5::boolean) \
      AND ($6::boolean IS NULL OR (state = 'open') = $6::boolean) \
      AND ($7::timestamptz IS NULL OR updated_at > $7::timestamptz) \

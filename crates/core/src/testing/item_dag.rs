@@ -2294,8 +2294,9 @@ fn keys(pairs: &[(&str, u64)]) -> Vec<(String, u64)> {
 }
 
 /// Pull pages are ordered newest `updated_at` first, rows without one last, then by
-/// repository in byte order and number; each filter narrows them and the filters combine; the
-/// cursor pages through them with no row twice.
+/// repository in byte order and number; each filter narrows them and the filters combine, the
+/// item filter naming an issue of the tracker repository only; the cursor pages through them
+/// with no row twice.
 pub async fn pulls_filter_order_and_page<D, F, Fut>(make: F)
 where
     D: ItemDag,
@@ -2303,7 +2304,16 @@ where
     Fut: Future<Output = D>,
 {
     let dag = make().await;
-    seed(&dag, [insert(full_row(key(12)), [])]).await;
+    // A full row of the same number outside the tracker repository, with a pull linked to it,
+    // which the item filter must not match.
+    seed(
+        &dag,
+        [
+            insert(full_row(key(12)), []),
+            insert(full_row(key_in(OTHER, 12)), []),
+        ],
+    )
+    .await;
     let at = |seconds| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
     let rows = [
         pull_in(REPO, 1, "feat/12-x", Some(key(12)), |facts| {
@@ -2319,6 +2329,9 @@ where
         }),
         pull_in("o/code", 2, "main", None, |facts| facts.updated_at = None),
         pull_in("o/b", 3, "main", None, |facts| facts.updated_at = at(100)),
+        pull_in("o/x", 4, "feat/12-z", Some(key_in(OTHER, 12)), |facts| {
+            facts.updated_at = None
+        }),
     ];
     for row in rows {
         write_pull_alone(&dag, insert_pull(row, Mark::Now))
@@ -2334,7 +2347,8 @@ where
             ("o/code", 1),
             (REPO, 2),
             ("o/b", 3),
-            ("o/code", 2)
+            ("o/code", 2),
+            ("o/x", 4)
         ])
     );
     assert_eq!(all.rows[2].stored.row.phase, PullPhase::Draft);
@@ -2416,7 +2430,7 @@ where
                 open: Some(true),
                 ..Default::default()
             },
-            vec![(REPO, 1)],
+            vec![(REPO, 1), ("o/x", 4)],
         ),
     ];
     for (index, (filter, expected)) in cases.into_iter().enumerate() {

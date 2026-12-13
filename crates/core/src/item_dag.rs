@@ -346,7 +346,8 @@ pub struct PullFilter {
     /// Code repositories, `owner/name` in ASCII lower case.
     pub repositories: Vec<String>,
     pub phases: Vec<PullPhase>,
-    /// The issue number of the node row the pull row is linked to.
+    /// The issue number of the node row the pull row is linked to, in the project's tracker
+    /// repository.
     pub item: Option<IssueNumber>,
     /// Whether the pull row is linked to a node row.
     pub linked: Option<bool>,
@@ -357,8 +358,9 @@ pub struct PullFilter {
 }
 
 impl PullFilter {
-    /// Whether `stored` passes every filter.
-    pub fn matches(&self, stored: &StoredPull) -> bool {
+    /// Whether `stored` passes every filter, `tracker_repository` being the project's tracker
+    /// repository in ASCII lower case (empty when it has none).
+    pub fn matches(&self, stored: &StoredPull, tracker_repository: &str) -> bool {
         let row = &stored.row;
         (self.repositories.is_empty()
             || self
@@ -366,10 +368,13 @@ impl PullFilter {
                 .iter()
                 .any(|repository| repository == row.key.repository()))
             && (self.phases.is_empty() || self.phases.contains(&row.phase))
-            && self
-                .item
-                .as_ref()
-                .is_none_or(|item| row.item.as_ref().is_some_and(|key| key.issue() == item))
+            && self.item.as_ref().is_none_or(|item| {
+                row.item.as_ref().is_some_and(|key| {
+                    !tracker_repository.is_empty()
+                        && key.repository() == tracker_repository
+                        && key.issue() == item
+                })
+            })
             && self
                 .linked
                 .is_none_or(|linked| row.item.is_some() == linked)
@@ -1298,7 +1303,7 @@ mod tests {
         let unlinked = pull("o/r", 1, Some(at(10)));
         let mut linked = pull("o/code", 2, Some(at(10)));
         linked.row.item = Some(key("p", 1));
-        let pass = |filter: PullFilter, stored: &StoredPull| filter.matches(stored);
+        let pass = |filter: PullFilter, stored: &StoredPull| filter.matches(stored, "o/r");
         let repositories = |names: &[&str]| PullFilter {
             repositories: names.iter().map(|name| (*name).to_owned()).collect(),
             ..Default::default()
@@ -1324,6 +1329,16 @@ mod tests {
         assert!(pass(item(1), &linked));
         assert!(!pass(item(2), &linked));
         assert!(!pass(item(1), &unlinked));
+        // The item is in the tracker repository: a link elsewhere with the number is no match.
+        assert!(!item(1).matches(&linked, "o/other"));
+        assert!(!item(1).matches(&linked, ""));
+        let mut elsewhere = linked.clone();
+        elsewhere.row.item = Some(ItemKey::new(
+            ProjectId("p".to_owned()),
+            "o/other",
+            IssueNumber(1),
+        ));
+        assert!(!pass(item(1), &elsewhere));
         let linked_filter = |linked| PullFilter {
             linked: Some(linked),
             ..Default::default()

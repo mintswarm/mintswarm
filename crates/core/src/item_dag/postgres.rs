@@ -573,6 +573,7 @@ async fn read_pulls(
         return Ok(Listed::unknown());
     };
     let filter = &read.filter;
+    let tracker_repository = project.tracker_repository();
     let repositories: Option<Vec<&str>> = (!filter.repositories.is_empty())
         .then(|| filter.repositories.iter().map(String::as_str).collect());
     let phases = names_or_null(&filter.phases, PullPhase::as_str);
@@ -602,6 +603,7 @@ async fn read_pulls(
             &repository,
             &number,
             &limit_bigint(read.limit),
+            &tracker_repository,
         ],
     )
     .await?

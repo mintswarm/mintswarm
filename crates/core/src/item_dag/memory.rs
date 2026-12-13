@@ -167,11 +167,12 @@ impl State {
         let Some(project) = self.projects.get(&query.project) else {
             return Listed::unknown();
         };
+        let repository = project.tracker_repository();
         let mut rows: Vec<StoredPull> = self
             .pulls
             .values()
             .filter(|pull| pull.row.key.project() == &query.project)
-            .filter(|pull| query.filter.matches(pull))
+            .filter(|pull| query.filter.matches(pull, &repository))
             .filter(|pull| {
                 query
                     .after
