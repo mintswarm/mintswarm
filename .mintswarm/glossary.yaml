@@ -1264,10 +1264,10 @@ terms:
     definition: >-
       The file .mintswarm/dogfood/project-setup.yaml, which stands in for the project record
       while a session runs without a control plane: it names the project's repositories with
-      their work branches, its trackers, its definitions and settings locations, its memory
-      store and its decision tracker.
+      their work branches and required CI checks, its trackers, its definitions and settings
+      locations, its memory store and its decision tracker.
     kind: "project"
-    see: ["project", "work branch", "dogfooding", "early adopter"]
+    see: ["project", "work branch", "dogfooding", "early adopter", "required CI check"]
     refs: [".mintswarm/dogfood/project-setup.yaml"]
 
   - term: "gate setup action"
@@ -1872,3 +1872,13 @@ terms:
     kind: "project"
     see: ["bee", "keeper check", "work branch"]
     refs: ["docs/architecture/approvals.md#the-keeper-module"]
+
+  - term: "required CI check"
+    aliases: ["always-run CI check"]
+    definition: >-
+      A check name listed in a repository's required_ci in its project setup, which
+      github-actions posts on every pull request into the work branch and which the keeper's
+      merge guard requires to succeed; [gates] when the key is absent, and none for [].
+    kind: "project"
+    see: ["required check", "keeper check", "work branch", "project setup file"]
+    refs: ["docs/architecture/projects.md#the-setup-file"]
