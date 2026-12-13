@@ -72,7 +72,11 @@
 //! [`PullCommitReads`] reads a pull request's commits, up to GitHub's [`MAX_PR_COMMITS`], with
 //! each author's and committer's account, name and e-mail, the whole message and the
 //! verification flag, and says when GitHub's list was cut. [`LabelEventReads`] reads its
-//! timeline's `labeled` and `unlabeled` events in order, with their actor and App.
+//! timeline's `labeled` and `unlabeled` events in order, with their actor and App. Beside it,
+//! [`GitHubReads::read_label_history`] reads an issue's changes of the labels of one pattern, and
+//! [`GitHubReads::read_field_history`] its changes of one single-select issue field (a read-only
+//! GraphQL query), each as [`FieldChange`](mintswarm_domain::field::FieldChange)s in timeline
+//! order.
 //! [`EditHistoryReads`] reads the edit history of its body or of a comment on it through
 //! read-only GraphQL queries, as
 //! [`EditHistory`](mintswarm_domain::cla::EditHistory): each edit's editor and time, whether the
@@ -129,6 +133,7 @@ mod corpus_reads;
 mod edit_history;
 mod envoy;
 mod etag;
+mod field_history;
 mod fields;
 mod git_data;
 mod identity;
