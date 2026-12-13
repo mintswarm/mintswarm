@@ -79,8 +79,9 @@ It checks, with no network and no credential:
   kept review round (not without `address-due`, for another round, after `review-10` beside
   `review-9`, or after a merge triage); `mintswarm/landing` `in_progress` from `landing-pre.sh`
   (none on its `no-plan-approval` refusal), `failure` from `landing-post.sh` on an unwaived or
-  unusable floor with `landing.json` unchanged, and `success` or `action_required` from
-  `pr-ready.sh` by the judged dry run; a failed post reported with exit 0; the text cap's fallback
+  unusable floor with `landing.json` unchanged, `success` or `action_required` from
+  `pr-ready.sh` by the judged dry run, and from `landing-post.sh` by the same dry run on a
+  repeat pass over a ready PR (none on a draft); a failed post reported with exit 0; the text cap's fallback
   lines; every logged title on one line; and the README skill table naming each post;
 - `.claude/settings.json`: its top-level keys are only `permissions`, holding only the allow list,
   `extraKnownMarketplaces`, and `enabledPlugins`, which enables only the session plugin; and its
@@ -1280,6 +1281,7 @@ msw_gh() {
     *headRefOid*) if [ -f "$MSW_STUB/head" ]; then cat "$MSW_STUB/head"; else printf '%040d\n' 5; fi ;;
     *headRefName*) if [ -f "$MSW_STUB/head-branch" ]; then cat "$MSW_STUB/head-branch"; else echo mintswarm/1-x; fi ;;
     *reviewDecision*) echo "APPROVED CLEAN draft=false" ;;
+    *"--json isDraft "*) if [ -f "$MSW_STUB/draft" ]; then cat "$MSW_STUB/draft"; else echo true; fi ;;
     *"--json reviews"*) echo 2026-12-03T12:00:00Z ;;
     "pr list"*) echo 5 ;;
     "pr ready"*) msw_stub_log "ready $3" ;;
@@ -2794,8 +2796,10 @@ def test_address_check(tmp: Path):
 
 def test_landing_check(tmp: Path):
     """landing-pre.sh posts mintswarm/landing in_progress on the candidate head; landing-post.sh
-    posts failure on an unwaived or unusable floor and nothing otherwise, leaving landing.json as it
-    is; pr-ready.sh posts success or action_required from the judged dry run."""
+    posts failure on an unwaived or unusable floor, leaving landing.json as it is, and on a clean
+    or waived floor nothing on a draft PR and success or action_required from the judged dry run on
+    a ready one (a repeat landing pass); pr-ready.sh posts success or action_required from the
+    judged dry run."""
     repo, job, stub = stubbed(tmp)
     config = repo / ".mintswarm" / "config.yaml"
     config.write_text("pipeline:\n  landing:\n    waived_floor_rules: [require-human-paths]\n")
@@ -2831,7 +2835,7 @@ def test_landing_check(tmp: Path):
         ("a clean floor", landing("usable", ("footprint", "clean")), None),
         ("a waived hit", landing("usable", ("require-human-paths", "hit")), None),
     ):  # fmt: skip
-        done, _ = stub_run(post, stub, tmp, MSW_STUB_LANDING=record)
+        done, log = stub_run(post, stub, tmp, MSW_STUB_LANDING=record)
         found = posts(stub, "mintswarm/landing")
         kept = (job / "outputs" / "landing.json").read_text()
         ok = done.returncode == 0 and kept == record + "\n"
@@ -2843,9 +2847,27 @@ def test_landing_check(tmp: Path):
             ok = ok and floor == ({"usable": False, "hits": []} if "unusable" in name
                                   else {"usable": True, "hits": ["footprint"]})  # fmt: skip
         else:
-            ok = ok and not found and "no landing floor check:" in done.stdout
-        check(f"landing-post.sh on {name} posts {want or 'no landing check'}", ok,
+            ok = ok and not found and "no landing verdict check: the PR is a draft" in done.stdout
+            ok = ok and "server tool land " not in log
+        check(f"landing-post.sh on {name} of a draft PR posts {want or 'no landing check'}", ok,
               f"exit {done.returncode}, posts {found}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    (stub / "draft").write_text("false\n")
+    for code, want in (("0", "success"), ("1", "action_required")):
+        done, log = stub_run(post, stub, tmp, MSW_STUB_LAND=code)
+        found = posts(stub, "mintswarm/landing")
+        dry = [line for line in log.splitlines() if line.startswith("server tool land ")]
+        ok = done.returncode == 0 and len(found) == 1 and found[0]["state"] == want and found[0]["sha"] == "c" * 40
+        ok = ok and found and found[0]["details-url"] == "https://example.invalid/artefact/1"
+        ok = ok and found and found[0]["text"] == STUB_LANDING + "\n"
+        ok = ok and len(dry) == 1 and " --judged 9 " in dry[0] and dry[0].endswith(" --dry-run")
+        check(f"landing-post.sh on a repeat pass over a ready PR posts mintswarm/landing {want} when the dry run exits {code}",
+              ok, f"exit {done.returncode}, posts {found}, dry {dry}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    done, log = stub_run(post, stub, tmp, MSW_STUB_LANDING=landing("usable", ("footprint", "hit")))
+    found = posts(stub, "mintswarm/landing")
+    ok = done.returncode == 0 and [f["state"] for f in found] == ["failure"] and "server tool land " not in log
+    check("landing-post.sh on a ready PR with a floor hit posts only failure, with no dry run", ok,
+          f"exit {done.returncode}, posts {found}")  # fmt: skip
+    (stub / "draft").unlink()
     binding = (job / "outputs" / "landing-artefact.binding").read_text()
     check("landing-post.sh keeps the landing artefact's binding line",
           binding == f"landing {STUB_SHA} 9 https://example.invalid/artefact/1\n", binding)  # fmt: skip

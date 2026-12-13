@@ -8,9 +8,11 @@
 #   pr-ready reads. When the floor layer of landing.json is not usable or has a hit outside the
 #   work branch's pipeline.landing.waived_floor_rules (msw_floor_hits), it sets the keeper check
 #   mintswarm/landing to failure on the landing head, with landing.json as the text and the
-#   landing artefact as the details URL; otherwise the check stays in_progress for pr-ready. A
-#   failed post is reported and the script goes on. Run after msw-landing-pre and the landing
-#   stage.
+#   landing artefact as the details URL. Otherwise, on a PR that is no longer a draft (a repeat
+#   landing pass, after the PR went ready), it posts the verdict with msw_landing_verdict: success
+#   or action_required from the judged landing's dry run, as pr-ready.sh does; on a draft the
+#   check stays in_progress for pr-ready, as the dry run refuses drafts. A failed post is reported
+#   and the script goes on. Run after msw-landing-pre and the landing stage.
 # Refuses no-job-dir; pr-not-found.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
@@ -64,8 +66,10 @@ if [ -n "$hits" ]; then
     msw_check_run "$pr" mintswarm/landing failure "$head" "mintswarm-$issue-$slug/landing" "$assessment" "" \
         "$job/outputs/landing.json" landing-floor-title.md "" "session=$tmp/session.json" \
         "landing=$job/outputs/landing.json"
+elif [ "$(msw_pr_draft "$pr" || echo unknown)" = false ]; then
+    msw_landing_verdict "$pr" "$issue" "$slug"
 else
-    echo "no landing floor check: the floor has no unwaived hit; msw-pr-ready posts the verdict"
+    echo "no landing verdict check: the PR is a draft or its draft state is unknown; msw-pr-ready posts the verdict"
 fi
 band="$(python3 -I -c 'import json, sys; print((json.load(open(sys.argv[1]))["layers"]["judgement"] or {}).get("band") or "")' \
     .mintswarm/job/outputs/landing.json)"

@@ -829,6 +829,42 @@ else:
             print(rule.get("rule"))' "$1/outputs/landing.json" "$waived"
 }
 
+# msw_pr_draft PR: `true` when PR is a draft and `false` when it is not, from `gh pr view`.
+msw_pr_draft() {
+    msw_gh pr view "$1" --json isDraft --jq .isDraft
+}
+
+# msw_landing_verdict PR ISSUE SLUG: sets the keeper check mintswarm/landing of the job's PR on its
+# landing head to success when the judged landing's dry run (msw_judged_dry_run on the record of
+# outputs/landing-record.binding) passes, the auto-approval band, and to action_required otherwise,
+# when the PR goes to the maintainer; with the landing artefact of outputs/landing-artefact.binding
+# as the details URL and landing.json as the text. It posts nothing, printing why, without the
+# record binding or landing-head, or after an unwaived or unusable floor (msw_floor_hits), which
+# landing-post.sh posts as failure. The dry run refuses a draft, so callers run it on a ready PR.
+# Returns 0 whether or not the post went through.
+msw_landing_verdict() {
+    local pr="$1" issue="$2" slug="$3" job record head url state=success checks
+    job="$(msw_job_dir "$issue" "$slug")"
+    record="$(msw_binding_number "$(cat "$job/outputs/landing-record.binding" 2>/dev/null || true)")" || record=""
+    if [ -z "$record" ] || [ ! -f "$job/landing-head" ]; then
+        echo "no landing verdict check: no landing record or landing head; run msw-landing-pre and msw-landing-post first"
+        return 0
+    fi
+    if [ -n "$(msw_floor_hits "$job" || echo unusable)" ]; then
+        echo "no landing verdict check: the landing floor has an unwaived hit, which landing-post posted"
+        return 0
+    fi
+    head="$(cat "$job/landing-head")"
+    url="$(msw_binding_url "$(cat "$job/outputs/landing-artefact.binding" 2>/dev/null || true)")" || url=""
+    msw_judged_dry_run "$pr" "$head" "$issue" "$slug" "$record" || state=action_required
+    checks="$(mktemp -d)"
+    msw_check_session "$checks/session.json" "job=mintswarm-$issue-$slug" "state=$state"
+    msw_check_run "$pr" mintswarm/landing "$state" "$head" "mintswarm-$issue-$slug/landing" "$url" "" \
+        "$job/outputs/landing.json" landing-title.md "" "session=$checks/session.json" \
+        "landing=$job/outputs/landing.json"
+    rm -rf "$checks"
+}
+
 # msw_abs PATH: PATH made absolute against the shell's directory.
 msw_abs() {
     case "$1" in
