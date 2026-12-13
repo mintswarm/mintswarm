@@ -5,6 +5,9 @@
 //! session healthy rolls back and returns the connection to the pool; a transport error, a
 //! failed `ROLLBACK` or a future dropped while the transaction is open takes the connection out
 //! of the pool and closes it, so the server rolls back and releases the lock.
+//!
+//! The [`JobReads`] calls run in one [`Snapshot`] each, the project query first, and take no
+//! lock.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
@@ -28,9 +31,9 @@ use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::Value;
 use tokio_postgres::error::SqlState;
 
-use super::locked::{LockBounds, LockedTx, TxError, TxFailure};
+use super::locked::{LockBounds, LockedTx, Snapshot, TxError, TxFailure};
 use super::rows::{self, from_bigint, get, job_id, job_key, json_text, to_bigint};
-use super::{DELAY_MAX, sql};
+use super::{DELAY_MAX, JobReads, JobSelect, ListedJobs, ListedRuns, RunQuery, sql};
 
 /// Why a [`PgJobQueue`] call failed.
 #[derive(Debug, thiserror::Error)]
@@ -1318,5 +1321,139 @@ mod tests {
     fn delays_are_clamped() {
         assert_eq!(seconds(Duration::from_millis(50)), 0.05);
         assert_eq!(seconds(Duration::MAX), DELAY_MAX.as_secs_f64());
+    }
+}
+
+/// The reads of `select` on the snapshot's connection `client`.
+async fn read_jobs(
+    client: &deadpool_postgres::Object,
+    select: &JobSelect,
+) -> Result<ListedJobs, PgJobQueueError> {
+    match select {
+        JobSelect::Project(project) => {
+            let head = client
+                .query_one(
+                    &client.prepare_cached(sql::JOBS_PROJECT).await.map_err(pg)?,
+                    &[&project.0],
+                )
+                .await
+                .map_err(pg)?;
+            let now: SystemTime = get(&head, 0)?;
+            let known: bool = get(&head, 1)?;
+            let tracker_repository: String = get(&head, 2)?;
+            if !known {
+                return Ok(ListedJobs {
+                    known,
+                    now,
+                    rows: Vec::new(),
+                });
+            }
+            let statement = client
+                .prepare_cached(sql::JOBS_OF_PROJECT)
+                .await
+                .map_err(pg)?;
+            let rows = client
+                .query(&statement, &[&project.0])
+                .await
+                .map_err(pg)?
+                .iter()
+                .map(|row| rows::listed_job(row, tracker_repository.clone()))
+                .collect::<Result<_, _>>()?;
+            Ok(ListedJobs { known, now, rows })
+        }
+        JobSelect::One(id) => {
+            let statement = client.prepare_cached(sql::JOB_ONE).await.map_err(pg)?;
+            let row = client.query_opt(&statement, &[id]).await.map_err(pg)?;
+            let Some(row) = row else {
+                return Ok(ListedJobs {
+                    known: true,
+                    now: SystemTime::UNIX_EPOCH,
+                    rows: Vec::new(),
+                });
+            };
+            let tracker_repository: String = get(&row, rows::LISTED_JOB_COLUMNS)?;
+            let now: SystemTime = get(&row, rows::LISTED_JOB_COLUMNS + 1)?;
+            Ok(ListedJobs {
+                known: true,
+                now,
+                rows: vec![rows::listed_job(&row, tracker_repository)?],
+            })
+        }
+    }
+}
+
+/// The stage runs `query` names on the snapshot's connection `client`.
+async fn read_stage_runs(
+    client: &deadpool_postgres::Object,
+    query: &RunQuery,
+) -> Result<ListedRuns, PgJobQueueError> {
+    let head = client
+        .query_one(
+            &client.prepare_cached(sql::JOBS_PROJECT).await.map_err(pg)?,
+            &[&query.project.0],
+        )
+        .await
+        .map_err(pg)?;
+    let known: bool = get(&head, 1)?;
+    if !known {
+        return Ok(ListedRuns {
+            known,
+            rows: Vec::new(),
+            more: false,
+        });
+    }
+    let kinds = query
+        .kinds
+        .iter()
+        .map(|kind| rows::kind_name(Kind::Job(*kind)).map(str::to_owned))
+        .collect::<Result<Vec<_>, _>>()?;
+    let item = query
+        .item
+        .as_ref()
+        .map(|item| to_bigint(item.0, "item"))
+        .transpose()?;
+    let ended_after = query.ended_after.map(crate::item_dag::micros);
+    let (after_started, after_attempt) = match &query.after {
+        Some(cursor) => (Some(cursor.started_at), Some(cursor.attempt.clone())),
+        None => (None, None),
+    };
+    let limit = i64::try_from(query.limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let statement = client.prepare_cached(sql::STAGE_RUNS).await.map_err(pg)?;
+    let found = client
+        .query(
+            &statement,
+            &[
+                &query.project.0,
+                &kinds,
+                &item,
+                &query.running,
+                &ended_after,
+                &after_started,
+                &after_attempt,
+                &limit,
+            ],
+        )
+        .await
+        .map_err(pg)?;
+    let mut rows = found
+        .iter()
+        .map(rows::run_row)
+        .collect::<Result<Vec<_>, _>>()?;
+    let more = rows.len() > query.limit;
+    rows.truncate(query.limit);
+    Ok(ListedRuns { known, rows, more })
+}
+
+impl JobReads for PgJobQueue {
+    async fn jobs(&self, select: &JobSelect) -> Result<ListedJobs, PgJobQueueError> {
+        let snapshot = Snapshot::begin(&self.pool).await?;
+        let result = read_jobs(snapshot.client(), select).await;
+        snapshot.end(result).await
+    }
+
+    async fn stage_runs(&self, query: &RunQuery) -> Result<ListedRuns, PgJobQueueError> {
+        let snapshot = Snapshot::begin(&self.pool).await?;
+        let result = read_stage_runs(snapshot.client(), query).await;
+        snapshot.end(result).await
     }
 }

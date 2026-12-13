@@ -86,7 +86,9 @@ pub struct ListedJobs {
     /// Whether the project of a [`JobSelect::Project`] read exists; always true for a
     /// [`JobSelect::One`] read.
     pub known: bool,
-    /// The snapshot's Postgres clock, `statement_timestamp()`, which readiness is judged on.
+    /// The snapshot's Postgres clock, `statement_timestamp()`, which readiness is judged on;
+    /// the Unix epoch for a [`JobSelect::One`] read that found no job, which nothing is judged
+    /// on.
     pub now: SystemTime,
     /// The jobs, in no particular order.
     pub rows: Vec<ListedJob>,
