@@ -373,7 +373,7 @@ macro_rules! listed_columns {
 /// `$9` the issue of the `parent` edge's target in the row's repository and `$10` a lower
 /// bound on `tracker_updated_at`, each ignored when NULL. `$11` (microseconds, NULL for no time)
 /// and `$12` (the issue, NULL for the first page) are the cursor.
-pub(super) const ITEMS_PAGE: &str = concat!(
+pub(crate) const ITEMS_PAGE: &str = concat!(
     listed_columns!(),
     " WHERE n.project_id = $1 AND n.repository = $2 AND n.depth = 'full' \
      AND ($3::text[] IS NULL OR n.msw_state = ANY($3::text[])) \

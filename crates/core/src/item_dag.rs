@@ -42,7 +42,7 @@
 
 mod memory;
 pub(crate) mod postgres;
-mod sql;
+pub(crate) mod sql;
 pub mod trigger;
 
 use std::cmp::Ordering;
