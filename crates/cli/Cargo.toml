@@ -27,8 +27,8 @@ prost-reflect = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-# The current-thread runtime `main` runs each command on.
-tokio = { workspace = true, features = ["rt", "macros"] }
+# The current-thread runtime `main` runs each command on, and `time` for the call deadline.
+tokio = { workspace = true, features = ["rt", "time"] }
 # Reads the config file.
 toml = { workspace = true }
 tonic = { workspace = true }

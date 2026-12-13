@@ -12,6 +12,7 @@ use mintswarm_proto::control::v1::{
 use prost::{Message, Name};
 use prost_reflect::{DynamicMessage, SerializeOptions};
 use tonic::transport::{Channel, Endpoint};
+use tonic::{Response, Status};
 
 use crate::config::Config;
 use crate::error::Error;
@@ -25,8 +26,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// # Errors
 ///
 /// [`Error::Usage`] or [`Error::Config`] before any connect, [`Error::Unreachable`] when the
-/// connect fails, [`Error::Rpc`] when the plane refuses the call, and [`Error::Internal`] when
-/// the answer cannot be written.
+/// connect fails or no answer comes within the config's `timeout`, [`Error::Rpc`] when the
+/// plane refuses the call, and [`Error::Internal`] when the answer cannot be written.
 pub async fn run(cli: Cli) -> Result<(), Error> {
     let config = Config::load(cli.config.as_deref())?;
     let project = cli.project.or(config.project.clone());
@@ -35,7 +36,6 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
             Error::Usage("no project: pass --project or set `project` in the config".to_owned())
         })
     };
-    let address = config.address.as_str();
     match cli.command {
         Command::Projects(Projects::List(page)) => {
             let (page_size, page_token) = paging(page);
@@ -44,12 +44,10 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
                 page_token,
             };
             print(
-                &connect(address)
-                    .await?
-                    .list_projects(request)
-                    .await
-                    .map_err(Error::Rpc)?
-                    .into_inner(),
+                &call(&config, |mut client| async move {
+                    client.list_projects(request).await
+                })
+                .await?,
             )
         }
         Command::Items(Items::List {
@@ -67,12 +65,10 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
                 ..ListItemsRequest::default()
             };
             print(
-                &connect(address)
-                    .await?
-                    .list_items(request)
-                    .await
-                    .map_err(Error::Rpc)?
-                    .into_inner(),
+                &call(&config, |mut client| async move {
+                    client.list_items(request).await
+                })
+                .await?,
             )
         }
         Command::Items(Items::Get { number }) => {
@@ -82,12 +78,10 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
                 ..GetItemRequest::default()
             };
             print(
-                &connect(address)
-                    .await?
-                    .get_item(request)
-                    .await
-                    .map_err(Error::Rpc)?
-                    .into_inner(),
+                &call(&config, |mut client| async move {
+                    client.get_item(request).await
+                })
+                .await?,
             )
         }
         Command::Pulls(Pulls::List { linked, page }) => {
@@ -100,12 +94,10 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
                 ..ListPullsRequest::default()
             };
             print(
-                &connect(address)
-                    .await?
-                    .list_pulls(request)
-                    .await
-                    .map_err(Error::Rpc)?
-                    .into_inner(),
+                &call(&config, |mut client| async move {
+                    client.list_pulls(request).await
+                })
+                .await?,
             )
         }
         Command::Pulls(Pulls::Get { repository, number }) => {
@@ -117,12 +109,10 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
                 number,
             };
             print(
-                &connect(address)
-                    .await?
-                    .get_pull(request)
-                    .await
-                    .map_err(Error::Rpc)?
-                    .into_inner(),
+                &call(&config, |mut client| async move {
+                    client.get_pull(request).await
+                })
+                .await?,
             )
         }
         Command::Jobs(Jobs::List(page)) => {
@@ -134,23 +124,19 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
                 ..ListJobsRequest::default()
             };
             print(
-                &connect(address)
-                    .await?
-                    .list_jobs(request)
-                    .await
-                    .map_err(Error::Rpc)?
-                    .into_inner(),
+                &call(&config, |mut client| async move {
+                    client.list_jobs(request).await
+                })
+                .await?,
             )
         }
         Command::Jobs(Jobs::Get { id }) => {
             let request = GetJobRequest { job: id };
             print(
-                &connect(address)
-                    .await?
-                    .get_job(request)
-                    .await
-                    .map_err(Error::Rpc)?
-                    .into_inner(),
+                &call(&config, |mut client| async move {
+                    client.get_job(request).await
+                })
+                .await?,
             )
         }
         Command::Runs(Runs::List { item, page }) => {
@@ -163,12 +149,10 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
                 ..ListStageRunsRequest::default()
             };
             print(
-                &connect(address)
-                    .await?
-                    .list_stage_runs(request)
-                    .await
-                    .map_err(Error::Rpc)?
-                    .into_inner(),
+                &call(&config, |mut client| async move {
+                    client.list_stage_runs(request).await
+                })
+                .await?,
             )
         }
     }
@@ -191,6 +175,26 @@ fn split_repository(repository: &str) -> Result<(String, String), Error> {
         _ => Err(Error::Usage(format!(
             "repository {repository:?} is not OWNER/REPO"
         ))),
+    }
+}
+
+/// Connects to the plane at `config.address` and makes the one call `rpc` makes on the client,
+/// all within `config.timeout`; expiry is [`Error::Unreachable`], since nothing answered.
+async fn call<F, Fut, M>(config: &Config, rpc: F) -> Result<M, Error>
+where
+    F: FnOnce(ObserveServiceClient<Channel>) -> Fut,
+    Fut: Future<Output = Result<Response<M>, Status>>,
+{
+    let answer = async {
+        let client = connect(&config.address).await?;
+        rpc(client).await.map_err(Error::Rpc)
+    };
+    match tokio::time::timeout(config.timeout, answer).await {
+        Ok(answer) => answer.map(Response::into_inner),
+        Err(_) => Err(Error::Unreachable {
+            address: config.address.clone(),
+            reason: format!("no answer within {} s", config.timeout.as_secs()),
+        }),
     }
 }
 

@@ -4,10 +4,13 @@
 //! `$XDG_CONFIG_HOME/mintswarm/cli.toml`, else `$HOME/.config/mintswarm/cli.toml`. A default
 //! path that does not exist reads as an empty config; a `--config` file that does not exist is
 //! an error. Its keys are `address`, the plane's API listener as an `http` URI, and `project`,
-//! the project commands use when `--project` is not given. Unknown keys are refused.
+//! the project commands use when `--project` is not given, and `timeout`, the whole seconds a
+//! command may wait for the plane's answer, connect included: 30 by default, at least 1.
+//! Unknown keys are refused.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 use tonic::transport::Endpoint;
@@ -16,6 +19,9 @@ use crate::error::Error;
 
 /// The API listener's default address, `serve --api-listen`'s default.
 pub const DEFAULT_ADDRESS: &str = "http://127.0.0.1:8788";
+
+/// The default call deadline, in seconds.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 
 /// The config file's path under the config directory.
 const FILE: &str = "mintswarm/cli.toml";
@@ -26,6 +32,7 @@ const FILE: &str = "mintswarm/cli.toml";
 struct File {
     address: Option<String>,
     project: Option<String>,
+    timeout: Option<i64>,
 }
 
 /// The CLI's settings.
@@ -35,6 +42,8 @@ pub struct Config {
     pub address: String,
     /// The project commands use when `--project` is not given.
     pub project: Option<String>,
+    /// How long a command may wait for the plane's answer, connect included.
+    pub timeout: Duration,
 }
 
 impl Config {
@@ -43,7 +52,8 @@ impl Config {
     /// # Errors
     ///
     /// [`Error::Config`] when `explicit` does not exist, the file cannot be read or parsed,
-    /// it holds an unknown key, or its `address` is not an `http` URI.
+    /// it holds an unknown key, its `address` is not an `http` URI, or its `timeout` is not a
+    /// whole number of seconds of at least 1.
     pub fn load(explicit: Option<&Path>) -> Result<Self, Error> {
         let file = match explicit {
             Some(path) => read(path)?.ok_or_else(|| {
@@ -56,9 +66,21 @@ impl Config {
         };
         let address = file.address.unwrap_or_else(|| DEFAULT_ADDRESS.to_owned());
         check_address(&address)?;
+        let timeout = match file.timeout {
+            None => DEFAULT_TIMEOUT_SECS,
+            Some(secs) => u64::try_from(secs)
+                .ok()
+                .filter(|secs| *secs >= 1)
+                .ok_or_else(|| {
+                    Error::Config(format!(
+                        "timeout {secs} is not a number of seconds of at least 1"
+                    ))
+                })?,
+        };
         Ok(Self {
             address,
             project: file.project,
+            timeout: Duration::from_secs(timeout),
         })
     }
 }
@@ -130,6 +152,28 @@ mod tests {
     }
 
     #[test]
+    fn timeout_is_read() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("cli.toml");
+        std::fs::write(&path, "timeout = 1\n").expect("the file is written");
+        let config = Config::load(Some(&path)).expect("the config loads");
+        assert_eq!(config.timeout, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn invalid_timeout_is_refused() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("cli.toml");
+        for timeout in ["0", "-1", "1.5", "\"30\""] {
+            std::fs::write(&path, format!("timeout = {timeout}\n")).expect("the file is written");
+            assert!(
+                matches!(Config::load(Some(&path)), Err(Error::Config(_))),
+                "{timeout}"
+            );
+        }
+    }
+
+    #[test]
     fn explicit_file_is_read() {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let path = dir.path().join("cli.toml");
@@ -144,6 +188,7 @@ mod tests {
             Config {
                 address: "http://127.0.0.1:1".to_owned(),
                 project: Some("widgets".to_owned()),
+                timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
             }
         );
     }

@@ -314,6 +314,18 @@ async fn address_without_http_scheme_is_config_error() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_timeout_is_config_error() {
+    for timeout in ["0", "-5", "2.5", "\"30\""] {
+        let home = Home::new();
+        home.write_default(&format!("timeout = {timeout}\n"));
+        let output = home.run(&["projects", "list"]).await;
+        assert_eq!(output.status.code(), Some(2), "{timeout}");
+        assert_eq!(stub::class(&output), "CONFIG", "{timeout}");
+        assert!(output.stdout.is_empty());
+    }
+}
+
 #[test]
 fn crate_links_only_proto() {
     let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
