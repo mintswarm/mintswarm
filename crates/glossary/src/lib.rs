@@ -7,9 +7,13 @@
 //! not an error, so every file's problems are reported in one run. It is a library linked by
 //! `mintswarm-glossary`, by `mintswarm-runner` and by `mintswarm-rules`.
 //!
+//! - [`apply`](mod@apply): applying glossary changes and writing a glossary PR's title and body.
 //! - [`changes`]: the changes file `tool glossary propose --changes` reads.
 
+pub mod apply;
 pub mod changes;
+
+pub use apply::{MARKER, Summary, apply, body, decode, entry_block, title};
 
 use std::path::{Path, PathBuf};
 
