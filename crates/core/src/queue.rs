@@ -28,6 +28,11 @@
 //!   `last_seen` with `statement_timestamp()`, and notify `msw_jobs` only when an input of `fits`
 //!   changed or the runner was not live before.
 //!
+//! - **Lock-free reads.** [`JobReads`] serves the Control API's job and stage-run reads. Each
+//!   call runs in one [`Snapshot`], a read-only snapshot that takes no lock, so it sees one
+//!   committed state of the queue and the attempt log. It stamps nothing and decides nothing:
+//!   the reader applies the queue's own rules, [`Job::ready`] among them, to what it read.
+//!
 //! [`JobQueue`]: mintswarm_proto::job::queue::JobQueue
 
 mod locked;
@@ -36,7 +41,14 @@ mod presence;
 mod rows;
 mod sql;
 
-use std::time::Duration;
+use std::future::Future;
+use std::time::{Duration, SystemTime};
+
+use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, ProjectId};
+use mintswarm_domain::item_dag::pull::PullPhase;
+use mintswarm_proto::job::queue::{Holder, Job};
+use mintswarm_proto::job::v1::JobKind;
+use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 
 pub(crate) use locked::{LockBounds, LockedTx, Snapshot, TxError, TxFailure};
 pub use postgres::{PgJobQueue, PgJobQueueError};
@@ -57,3 +69,128 @@ pub const LOCK_IDLE_DEFAULT: Duration = Duration::from_secs(5);
 /// The longest delay the store writes: a longer retry backoff or start delay is written as this,
 /// about 31,700 years, within the range of a Postgres timestamp.
 pub const DELAY_MAX: Duration = Duration::from_secs(1_000_000_000_000);
+
+/// Which live jobs a [`JobReads::jobs`] call reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JobSelect {
+    /// Every live job of the project, whether through its work item or its own scope; a
+    /// plane-wide job has no project and is never among them.
+    Project(ProjectId),
+    /// The job of this `jobs.id`, of any project or plane-wide.
+    One(i64),
+}
+
+/// The live jobs a [`JobReads::jobs`] call read, in one snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListedJobs {
+    /// Whether the project of a [`JobSelect::Project`] read exists; always true for a
+    /// [`JobSelect::One`] read.
+    pub known: bool,
+    /// The snapshot's Postgres clock, `statement_timestamp()`, which readiness is judged on.
+    pub now: SystemTime,
+    /// The jobs, in no particular order.
+    pub rows: Vec<ListedJob>,
+}
+
+/// A live job with what the Control API serves beside its row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListedJob {
+    /// The job, as its row holds it.
+    pub job: Job,
+    /// Its project: its work item's, or its own; `None` for a plane-wide job.
+    pub project: Option<ProjectId>,
+    /// Its number: its work item's issue, or its own `jobs.issue` (a pull request's number for
+    /// a `reconcile_pull` job); `None` when it has none.
+    pub issue: Option<IssueNumber>,
+    /// Whether its work item is paused; false for a job with none.
+    pub paused: bool,
+    /// The jobs that block it, in ascending order of id.
+    pub blocked_by: Vec<JobId>,
+    /// Its project's tracker repository, the decision tracker's locator in ASCII lower case;
+    /// empty when there is none.
+    pub tracker_repository: String,
+    /// For a `reconcile_pull` job, the phase of the pull row its payload's repository and its
+    /// number name, `None` while there is no such row; `None` for every other kind.
+    pub pull_phase: Option<PullPhase>,
+}
+
+/// Where a page of stage runs starts: after the run with this start, in microseconds since the
+/// Unix epoch, and attempt id, in the order newest start first, then attempt id in byte order
+/// descending.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunCursor {
+    /// The run's start, `lease_granted_at`, in microseconds since the Unix epoch.
+    pub started_at: i64,
+    /// The run's attempt id.
+    pub attempt: String,
+}
+
+/// A page of a project's stage runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunQuery {
+    /// The project.
+    pub project: ProjectId,
+    /// Only runs of this issue number.
+    pub item: Option<IssueNumber>,
+    /// Only runs of these stage kinds; never empty.
+    pub kinds: Vec<JobKind>,
+    /// `Some(true)` for running attempts only, `Some(false)` for ended ones only.
+    pub running: Option<bool>,
+    /// Only attempts that ended after this time; a running attempt has not ended, so it is
+    /// left out.
+    pub ended_after: Option<SystemTime>,
+    /// The last run of the previous page; `None` for the first page.
+    pub after: Option<RunCursor>,
+    /// The most runs the page holds.
+    pub limit: usize,
+}
+
+/// A page of stage runs a [`JobReads::stage_runs`] call read, in one snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedRuns {
+    /// Whether the project exists.
+    pub known: bool,
+    /// The runs, newest start first.
+    pub rows: Vec<RunRow>,
+    /// Whether more runs follow the page.
+    pub more: bool,
+}
+
+/// One attempt of a stage job: a leased stage job's current attempt, or an attempt-log row
+/// with an attempt outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunRow {
+    /// The attempt.
+    pub attempt: AttemptId,
+    /// The attempt's job; it may be gone.
+    pub job: JobId,
+    /// The project.
+    pub project: ProjectId,
+    /// The work item's issue number, when the row records one.
+    pub item: Option<IssueNumber>,
+    /// The stage kind.
+    pub kind: JobKind,
+    /// Who held the lease.
+    pub holder: Holder,
+    /// When the lease was granted.
+    pub started_at: SystemTime,
+    /// When and how the attempt ended; `None` while it runs.
+    pub ended: Option<(SystemTime, AttemptOutcomeKind)>,
+}
+
+/// The job queue's lock-free reads for the Control API: each call runs in one snapshot and
+/// takes no lock.
+pub trait JobReads: Send + Sync {
+    /// The live jobs `select` names, with their blockers, pause flag, tracker repository and
+    /// pull phase, and the snapshot's clock.
+    fn jobs(
+        &self,
+        select: &JobSelect,
+    ) -> impl Future<Output = Result<ListedJobs, PgJobQueueError>> + Send;
+
+    /// A page of the project's stage runs under `query`, newest start first.
+    fn stage_runs(
+        &self,
+        query: &RunQuery,
+    ) -> impl Future<Output = Result<ListedRuns, PgJobQueueError>> + Send;
+}
