@@ -550,6 +550,14 @@ impl State {
     }
 }
 
+/// Whether `job` already holds what an off reading gives, `medium` with source `off` and no
+/// value, so the reading keeps its stored row, read time included, and writes nothing.
+fn is_off(job: &StoredJob) -> bool {
+    job.own == Some(Priority::Medium)
+        && job.source == Some(PrioritySource::Off)
+        && job.value.is_none()
+}
+
 /// The recompute of one project's rows: each job's own level, memoised, and the parent rule.
 struct Recompute<'a> {
     jobs: &'a [StoredJob],
@@ -579,7 +587,7 @@ impl<'a> Recompute<'a> {
     }
 
     /// The own level of job `index` after the pass: its reading when that is newer than its
-    /// stored read, else its stored value re-resolved when the mapping changed, else as stored.
+    /// stored read and, for an off reading, the job is not off already, else its stored value re-resolved when the mapping changed, else as stored.
     fn state(&mut self, index: usize) -> State {
         if let Some(state) = &self.states[index] {
             return state.clone();
@@ -589,7 +597,8 @@ impl<'a> Recompute<'a> {
         let reading = pass
             .readings
             .get(&job.issue)
-            .filter(|reading| job.read_at.is_none_or(|at| reading.at > at));
+            .filter(|reading| job.read_at.is_none_or(|at| reading.at > at))
+            .filter(|reading| !(reading.reading == ItemReading::Off && is_off(job)));
         let default = pass.map.map_or(Priority::Medium, FieldMap::default);
         let state = if let Some(reading) = reading {
             let parent = if needs_parent(&reading.reading) {
@@ -1425,5 +1434,19 @@ mod resolver_tests {
                 (2, Priority::Medium, PrioritySource::Off, 1, None),
             ]
         );
+    }
+
+    #[test]
+    fn an_off_reading_of_a_job_already_off_writes_nothing() {
+        let readings = readings(vec![(1, ItemReading::Off)]);
+        let parents = BTreeMap::new();
+        let pass = Pass {
+            map: None,
+            reresolve: false,
+            readings: &readings,
+            parents: &parents,
+        };
+        let jobs = [read(1, Priority::Medium, PrioritySource::Off, None)];
+        assert!(recompute(&jobs, &Links::default(), &pass).is_empty());
     }
 }

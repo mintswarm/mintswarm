@@ -352,6 +352,20 @@ impl Env {
     }
 
     /// The job's own level, source, rank and `priority_from`.
+    /// The `xmin` of each job of `jobs`, which changes with every write of its row.
+    async fn xmins(&self, jobs: &[i64]) -> Vec<String> {
+        let mut xmins = Vec::new();
+        for job in jobs {
+            let row = self
+                .admin
+                .query_one("SELECT xmin::text FROM mintswarm.jobs WHERE id = $1", &[job])
+                .await
+                .expect("the job is there");
+            xmins.push(row.get(0));
+        }
+        xmins
+    }
+
     async fn level(&self, job: i64) -> (String, String, i32, Option<i64>) {
         let columns = self.columns(job).await;
         (
@@ -793,11 +807,21 @@ async fn a_level_change_writes_one_event_and_leaves_running_work_alone() {
             row.get(5),
         )
     };
-    let before = state(env.admin.query_one(running, &[&job]).await.expect("the test setup holds"));
+    let before = state(
+        env.admin
+            .query_one(running, &[&job])
+            .await
+            .expect("the test setup holds"),
+    );
 
     env.put(1, "P0");
     env.read_item(1).await;
-    let after = state(env.admin.query_one(running, &[&job]).await.expect("the test setup holds"));
+    let after = state(
+        env.admin
+            .query_one(running, &[&job])
+            .await
+            .expect("the test setup holds"),
+    );
     assert_eq!(after, before);
     assert_eq!(env.level(job).await.2, 3);
     let events = env.events(job).await;
@@ -894,6 +918,13 @@ async fn no_role_or_off_is_medium_off_and_silent() {
         assert_eq!(env.warnings.count(), 0, "{mapping}");
         let columns = env.columns(service).await;
         assert_eq!((columns.own, columns.priority), (None, -1), "{mapping}");
+        let before = env.xmins(&[one, two]).await;
+        env.pass(&Previous::Carried(None)).await;
+        assert_eq!(
+            env.xmins(&[one, two]).await,
+            before,
+            "a second off pass writes no row: {mapping}"
+        );
     }
 }
 
