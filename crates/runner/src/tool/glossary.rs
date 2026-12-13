@@ -610,6 +610,92 @@ mod tests {
         assert!(text.contains("Source: https://github.com/acme/w/issues/7#issuecomment-1"));
     }
 
+    /// The complete bytes `apply`, `entry_block`, `title` and `body` give, for the inputs of the
+    /// tests above and for inputs that use every field of an entry. The literals are the output
+    /// of the code as it was before it moved into `mintswarm-glossary`.
+    #[test]
+    fn apply_title_and_body_give_these_exact_bytes() {
+        let summary = |added: &[&str], changed: &[&str], removed: &[&str]| Summary {
+            added: added.iter().map(|t| (*t).to_owned()).collect(),
+            changed: changed.iter().map(|t| (*t).to_owned()).collect(),
+            removed: removed.iter().map(|t| (*t).to_owned()).collect(),
+        };
+
+        let (out, done) = apply(
+            SEED,
+            &changes("terms:\n  - { term: \"Keeper\", definition: \"Merges at the approved head.\", kind: \"project\", replaces: [\"steward\"] }\n  - { term: \"decision\", definition: \"A standing choice.\", kind: \"project\", see: [\"keeper\"] }\n"),
+        )
+        .expect("applied");
+        assert_eq!(
+            out,
+            "# The vocabulary.\nterms:\n  - term: \"bee\"\n    definition: >-\n      Pushes.\n    kind: \"project\"\n\n  - term: \"Keeper\"\n    definition: >-\n      Merges at the approved head.\n    kind: \"project\"\n    replaces: [\"steward\"]\n\n  - term: \"decision\"\n    definition: >-\n      A standing choice.\n    kind: \"project\"\n    see: [\"keeper\"]\n"
+        );
+        assert_eq!(done, summary(&["decision"], &["Keeper"], &[]));
+
+        let (out, done) = apply(SEED, &changes("remove: [\"BEE\"]\n")).expect("applied");
+        assert_eq!(
+            out,
+            "# The vocabulary.\nterms:\n  - term: \"keeper\"\n    definition: >-\n      Merges.\n    kind: \"project\"\n    replaces: [\"steward\"]\n"
+        );
+        assert_eq!(done, summary(&[], &[], &["BEE"]));
+
+        let words = "word ".repeat(40);
+        let entry: Entry = serde_json::from_value(serde_json::json!({
+            "term": "long", "definition": words.trim(), "kind": "domain"
+        }))
+        .expect("an entry");
+        assert_eq!(
+            entry_block(&entry),
+            "  - term: \"long\"\n    definition: >-\n      word word word word word word word word word word word word word word word word word word\n      word word word word word word word word word word word word word word word word word word\n      word word word word\n    kind: \"domain\"\n"
+        );
+
+        let done = summary(&["decision"], &["keeper"], &[]);
+        assert_eq!(
+            title(&done),
+            "docs(agents): glossary: add decision; change keeper"
+        );
+        assert_eq!(
+            body(&done, "https://github.com/acme/w/issues/7#issuecomment-1"),
+            "<!-- mintswarm: glossary -->\nGlossary changes, proposed by `mintswarm-runner tool glossary propose`.\n\n- **Adds:** `decision`\n- **Changes:** `keeper`\n\nSource: https://github.com/acme/w/issues/7#issuecomment-1\n"
+        );
+
+        let (out, done) = apply(
+            SEED,
+            &changes("remove: [\"bee\"]\nterms:\n  - { term: \"Keeper\", definition: \"Merges at the approved head.\", kind: \"project\", replaces: [\"steward\"] }\n  - { term: \"worker\", aliases: [\"hand\", \"Workers\"], definition: \"A process that takes one job at a time from the queue, runs its stage in a fresh worktree, and reports the outcome back to the plane.\", kind: \"domain\", see: [\"keeper\"], not: [\"bee\"], refs: [\"docs/architecture/runner.md\"], symbols: [\"Worker\", \"run_job\"], replaces: [\"drone\"] }\n"),
+        )
+        .expect("applied");
+        assert_eq!(
+            out,
+            "# The vocabulary.\nterms:\n  - term: \"Keeper\"\n    definition: >-\n      Merges at the approved head.\n    kind: \"project\"\n    replaces: [\"steward\"]\n\n  - term: \"worker\"\n    aliases: [\"hand\", \"Workers\"]\n    definition: >-\n      A process that takes one job at a time from the queue, runs its stage in a fresh worktree,\n      and reports the outcome back to the plane.\n    kind: \"domain\"\n    see: [\"keeper\"]\n    not: [\"bee\"]\n    refs: [\"docs/architecture/runner.md\"]\n    symbols: [\"Worker\", \"run_job\"]\n    replaces: [\"drone\"]\n"
+        );
+        assert_eq!(done, summary(&["worker"], &["Keeper"], &["bee"]));
+        assert_eq!(
+            title(&done),
+            "docs(agents): glossary: add worker; change Keeper; remove bee"
+        );
+        assert_eq!(
+            body(&done, "https://github.com/acme/w/issues/9#issuecomment-2"),
+            "<!-- mintswarm: glossary -->\nGlossary changes, proposed by `mintswarm-runner tool glossary propose`.\n\n- **Adds:** `worker`\n- **Changes:** `Keeper`\n- **Removes:** `bee`\n\nSource: https://github.com/acme/w/issues/9#issuecomment-2\n"
+        );
+
+        let add =
+            changes("terms:\n  - { term: \"bee\", definition: \"Pushes.\", kind: \"project\" }\n");
+        assert!(apply("", &add).is_err());
+        let (out, done) = apply("# Nothing yet.\nterms : []\n", &add).expect("applied");
+        assert_eq!(
+            out,
+            "# Nothing yet.\nterms : []\nterms:\n  - term: \"bee\"\n    definition: >-\n      Pushes.\n    kind: \"project\"\n"
+        );
+        assert_eq!(done, summary(&["bee"], &[], &[]));
+
+        let (out, done) = apply("# Nothing yet.\nterms: []", &add).expect("applied");
+        assert_eq!(
+            out,
+            "# Nothing yet.\nterms: []\n  - term: \"bee\"\n    definition: >-\n      Pushes.\n    kind: \"project\"\n"
+        );
+        assert_eq!(done, summary(&["bee"], &[], &[]));
+    }
+
     /// A plan whose frontmatter holds `glossary`, or no `glossary` key when it is `None`.
     fn plan(status: &str, glossary: Option<&str>) -> String {
         let key = glossary.map_or(String::new(), |g| format!("glossary: {g}\n"));
