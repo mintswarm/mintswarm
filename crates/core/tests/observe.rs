@@ -959,3 +959,107 @@ async fn list_projects_pages_by_id() {
     assert_eq!(second.projects[0].repositories, ["o/r"]);
     assert!(second.next_page_token.is_empty());
 }
+
+/// `token` with its cursor's `field` set to `value`.
+fn with_cursor(token: &str, field: &str, value: serde_json::Value) -> String {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let bytes = URL_SAFE_NO_PAD.decode(token).expect("a token is base64");
+    let mut record: serde_json::Value = serde_json::from_slice(&bytes).expect("a token is JSON");
+    record["after"][field] = value;
+    URL_SAFE_NO_PAD.encode(record.to_string())
+}
+
+#[tokio::test]
+async fn numbers_and_times_beyond_the_store_are_refused() {
+    let (dag, service) = service();
+    seed(
+        &dag,
+        (1..=3).map(|issue| insert(row(issue, Some(issue)), [])),
+    )
+    .await;
+    seed_pulls(
+        &dag,
+        (1..=3)
+            .map(|number| PullRow::new(pull_key("o/r", number), facts("main", Some(number)), None)),
+    )
+    .await;
+    let huge = u64::MAX;
+    assert_status(
+        get_item(&service, huge, pb::ItemView::Full).await,
+        Code::NotFound,
+        "ITEM_NOT_FOUND",
+    );
+    let pull = service
+        .get_pull(Request::new(pb::GetPullRequest {
+            project: PROJECT.to_owned(),
+            owner: "o".to_owned(),
+            repo: "r".to_owned(),
+            number: huge,
+        }))
+        .await;
+    assert_status(pull, Code::NotFound, "PULL_NOT_FOUND");
+
+    let mut parent = items_request();
+    parent.parent = huge;
+    let metadata = assert_status(
+        service.list_items(Request::new(parent)).await,
+        Code::InvalidArgument,
+        "FILTER_INVALID",
+    );
+    assert_eq!(metadata.get("field"), Some(&"parent".to_owned()));
+    let mut item = pulls_request();
+    item.item = huge;
+    let metadata = assert_status(
+        list_pulls(&service, item).await,
+        Code::InvalidArgument,
+        "FILTER_INVALID",
+    );
+    assert_eq!(metadata.get("field"), Some(&"item".to_owned()));
+    let mut early = items_request();
+    early.updated_after = Some(Timestamp {
+        seconds: -300_000_000_000_000,
+        nanos: 0,
+    });
+    assert_status(
+        service.list_items(Request::new(early)).await,
+        Code::InvalidArgument,
+        "FILTER_INVALID",
+    );
+
+    let mut first = items_request();
+    first.page_size = 1;
+    let token = list_items(&service, first.clone()).await.next_page_token;
+    let mut pulls = pulls_request();
+    pulls.page_size = 1;
+    let pull_token = list_pulls(&service, pulls.clone())
+        .await
+        .unwrap()
+        .next_page_token;
+    let refused = [
+        (
+            "an issue above a bigint",
+            with_cursor(&token, "i", huge.into()),
+        ),
+        (
+            "a time before any timestamptz",
+            with_cursor(&token, "u", i64::MIN.into()),
+        ),
+    ];
+    for (what, token) in refused {
+        let mut request = first.clone();
+        request.page_token = token;
+        let result = service.list_items(Request::new(request)).await;
+        assert!(result.is_err(), "{what}");
+        assert_status(result, Code::InvalidArgument, "PAGE_TOKEN_INVALID");
+    }
+    pulls.page_token = with_cursor(&pull_token, "n", huge.into());
+    assert_status(
+        list_pulls(&service, pulls).await,
+        Code::InvalidArgument,
+        "PAGE_TOKEN_INVALID",
+    );
+    // The untouched token still reads its next page.
+    first.page_token = token;
+    assert_eq!(numbers(&list_items(&service, first).await), [2]);
+}

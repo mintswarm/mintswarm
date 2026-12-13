@@ -21,8 +21,11 @@
 //! Errors are `google.rpc.Status` with an `ErrorInfo` in [`ERROR_DOMAIN`]: `NOT_FOUND` with
 //! `PROJECT_NOT_FOUND`, `ITEM_NOT_FOUND` (a stub too) or `PULL_NOT_FOUND`, `INVALID_ARGUMENT`
 //! with `PAGE_TOKEN_INVALID`, `PAGE_SIZE_INVALID` or `FILTER_INVALID`, `UNAVAILABLE` with
-//! `DATABASE_UNAVAILABLE` when the database is unreachable, and `INTERNAL` with
-//! `DATABASE_FAILED` for any other store error.
+//! `DATABASE_UNAVAILABLE` when no connection could be had or it closed, and `INTERNAL` with
+//! `DATABASE_FAILED` for any other store error. Numbers and times are checked against what the
+//! store holds (a `bigint`, a `timestamptz`) before it is read, so both stores answer alike: a
+//! number above a `bigint` is no item or pull, and a filter or cursor beyond either is
+//! invalid.
 //!
 //! An item's lifecycle state is its `msw-state` as read, source `TRACKER`, and its components
 //! come from its labels under the project's `tracker.components` pattern, none while the
@@ -45,7 +48,7 @@ use tonic_types::{ErrorDetails, StatusExt};
 
 use crate::item_dag::{
     ItemCursor, ItemDag, ItemFilter, ItemQuery, ItemSelect, ListedItem, ListedPull, NodeRef,
-    ProjectQuery, ProjectView, PullCursor, PullFilter, PullQuery, TrackedItemsError,
+    ProjectQuery, ProjectView, PullCursor, PullFilter, PullQuery, TrackedItemsError, micros,
 };
 use crate::watch::{AdmissionLookup, ComponentLabels, ProjectAdmission, untrusted};
 use page_token::{After, Rpc};
@@ -107,12 +110,12 @@ fn invalid_filter(field: &str) -> Status {
     )
 }
 
-/// A store error: `UNAVAILABLE` when no connection could be had or the connection failed,
-/// `INTERNAL` otherwise.
+/// A store error: `UNAVAILABLE` when no connection could be had or the connection closed,
+/// `INTERNAL` for any other, a refused statement or a column that does not convert included.
 fn store_error(failure: TrackedItemsError) -> Status {
     let unreachable = match &failure {
         TrackedItemsError::Pool(_) => true,
-        TrackedItemsError::Postgres(error) => error.code().is_none(),
+        TrackedItemsError::Postgres(error) => error.is_closed(),
         _ => false,
     };
     tracing::warn!(error = %failure, "an observe read failed");
@@ -161,10 +164,28 @@ fn timestamp(at: SystemTime) -> Timestamp {
     Timestamp::from(at)
 }
 
-/// A request's time bound, `None` when unset.
+/// The largest number the store holds: a `bigint`.
+const NUMBER_MAX: u64 = i64::MAX as u64;
+
+/// A request's time bound, `None` when unset; one a `timestamptz` cannot hold is
+/// `FILTER_INVALID`.
 fn time_bound(at: Option<&Timestamp>, field: &str) -> Result<Option<SystemTime>, Status> {
-    at.map(|at| SystemTime::try_from(*at).map_err(|_| invalid_filter(field)))
-        .transpose()
+    at.map(|at| {
+        SystemTime::try_from(*at)
+            .ok()
+            .filter(|at| page_token::timestamptz_holds(micros(*at)))
+            .ok_or_else(|| invalid_filter(field))
+    })
+    .transpose()
+}
+
+/// A request's issue number filter, `None` when 0; one above a `bigint` is `FILTER_INVALID`.
+fn number_filter(number: u64, field: &str) -> Result<Option<IssueNumber>, Status> {
+    match number {
+        0 => Ok(None),
+        number if number > NUMBER_MAX => Err(invalid_filter(field)),
+        number => Ok(Some(IssueNumber(number))),
+    }
 }
 
 fn item_state(state: ItemState) -> pb::ItemState {
@@ -478,7 +499,7 @@ impl<D: ItemDag> ObserveService<D> {
                 .then(|| request.waiting_on.to_ascii_lowercase()),
             waiting: request.waiting,
             admitted: request.admitted,
-            parent: (request.parent != 0).then_some(IssueNumber(request.parent)),
+            parent: number_filter(request.parent, "parent")?,
             updated_after: time_bound(request.updated_after.as_ref(), "updated_after")?,
         };
         let form = page_token::item_filter_form(&filter);
@@ -532,6 +553,21 @@ impl<D: ItemDag> ObserveService<D> {
     ) -> Result<Response<pb::Item>, Status> {
         let request = request.into_inner();
         let project = ProjectId(request.project.clone());
+        let not_found = || {
+            error(
+                Code::NotFound,
+                "ITEM_NOT_FOUND",
+                "no such item",
+                &[
+                    ("project", project.0.clone()),
+                    ("number", request.number.to_string()),
+                ],
+            )
+        };
+        // No row holds a number above a `bigint`.
+        if request.number > NUMBER_MAX {
+            return Err(not_found());
+        }
         let full = full_view(request.view, true);
         let listed = self
             .dag
@@ -549,17 +585,7 @@ impl<D: ItemDag> ObserveService<D> {
             .rows
             .first()
             .filter(|item| item.stored.item.row.depth == Depth::Full)
-            .ok_or_else(|| {
-                error(
-                    Code::NotFound,
-                    "ITEM_NOT_FOUND",
-                    "no such item",
-                    &[
-                        ("project", project.0.clone()),
-                        ("number", request.number.to_string()),
-                    ],
-                )
-            })?;
+            .ok_or_else(not_found)?;
         let components = self.components(&project);
         Ok(Response::new(self.item_proto(
             item,
@@ -587,7 +613,7 @@ impl<D: ItemDag> ObserveService<D> {
                 .map(|repository| repository.to_ascii_lowercase())
                 .collect(),
             phases,
-            item: (request.item != 0).then_some(IssueNumber(request.item)),
+            item: number_filter(request.item, "item")?,
             linked: request.linked,
             open: request.open,
             updated_after: time_bound(request.updated_after.as_ref(), "updated_after")?,
@@ -643,11 +669,7 @@ impl<D: ItemDag> ObserveService<D> {
             format!("{}/{}", request.owner, request.repo),
             PrNumber(request.number),
         );
-        let listed = self.dag.pull(&key).await.map_err(store_error)?;
-        if listed.project.is_none() {
-            return Err(project_not_found(&project));
-        }
-        let pull = listed.rows.first().ok_or_else(|| {
+        let not_found = || {
             error(
                 Code::NotFound,
                 "PULL_NOT_FOUND",
@@ -658,7 +680,16 @@ impl<D: ItemDag> ObserveService<D> {
                     ("number", request.number.to_string()),
                 ],
             )
-        })?;
+        };
+        // No row holds a number above a `bigint`.
+        if request.number > NUMBER_MAX {
+            return Err(not_found());
+        }
+        let listed = self.dag.pull(&key).await.map_err(store_error)?;
+        if listed.project.is_none() {
+            return Err(project_not_found(&project));
+        }
+        let pull = listed.rows.first().ok_or_else(not_found)?;
         Ok(Response::new(self.pull_proto(pull)))
     }
 }

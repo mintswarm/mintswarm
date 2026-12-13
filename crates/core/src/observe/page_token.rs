@@ -8,7 +8,8 @@
 //! - `filter` is the hex SHA-256 of the read's canonical filter form ([`item_filter_form`],
 //!   [`pull_filter_form`]), so a token is refused under any other filter;
 //! - `after` is the cursor: `{ "u", "i" }` for items, `{ "u", "r", "n" }` for pulls and
-//!   `{ "p" }` for projects, `u` being integer microseconds or `null`.
+//!   `{ "p" }` for projects, `u` being integer microseconds or `null`. A number above a
+//!   `bigint`, or a time a `timestamptz` cannot hold, is refused, since no stored row has one.
 //!
 //! The page size and the view are not bound: a client may change them between pages. The token
 //! is not signed: it names only where a page starts, and a forged one reads nothing the caller
@@ -24,6 +25,17 @@ use crate::item_dag::{ItemCursor, ItemFilter, PullCursor, PullFilter, micros};
 
 /// The record version this module writes and reads.
 const VERSION: u64 = 1;
+
+/// The earliest time a `timestamptz` holds, 4714-11-24 BC 00:00 UTC, in microseconds since the
+/// Unix epoch. The latest lies beyond `i64::MAX` microseconds.
+const TIMESTAMPTZ_MIN_MICROS: i64 = -210_866_803_200_000_000;
+
+/// Whether a `timestamptz` holds the time `micros` microseconds after the Unix epoch.
+/// `i64::MAX` is refused too: it is what [`micros`](crate::item_dag::micros) saturates to for
+/// a time beyond any it can count.
+pub(crate) fn timestamptz_holds(micros: i64) -> bool {
+    (TIMESTAMPTZ_MIN_MICROS..i64::MAX).contains(&micros)
+}
 
 /// The list read a token belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,8 +179,13 @@ pub(crate) fn decode(
             .map(str::to_owned)
             .ok_or(InvalidToken)
     };
+    // A number is one a `bigint` holds, as every stored number is.
     let number = |object: &Map<String, Value>, key: &str| {
-        object.get(key).and_then(Value::as_u64).ok_or(InvalidToken)
+        object
+            .get(key)
+            .and_then(Value::as_i64)
+            .and_then(|number| u64::try_from(number).ok())
+            .ok_or(InvalidToken)
     };
     if record.get("v").and_then(Value::as_u64) != Some(VERSION)
         || text(record, "rpc")? != rpc.as_str()
@@ -183,7 +200,11 @@ pub(crate) fn decode(
         .ok_or(InvalidToken)?;
     let updated = || match after.get("u") {
         Some(Value::Null) => Ok(None),
-        Some(value) => value.as_i64().map(Some).ok_or(InvalidToken),
+        Some(value) => value
+            .as_i64()
+            .filter(|micros| timestamptz_holds(*micros))
+            .map(Some)
+            .ok_or(InvalidToken),
         None => Err(InvalidToken),
     };
     Ok(match rpc {
@@ -325,6 +346,15 @@ mod tests {
             "v": 1, "rpc": "ListItems", "project": "p", "filter": digest(&items()),
             "after": { "u": "soon", "i": 2 },
         }));
+        let out_of_range = |after: Value| {
+            record(json!({
+                "v": 1, "rpc": "ListItems", "project": "p", "filter": digest(&items()),
+                "after": after,
+            }))
+        };
+        let huge_issue = out_of_range(json!({ "u": 1, "i": u64::MAX }));
+        let negative_issue = out_of_range(json!({ "u": 1, "i": -1 }));
+        let early = out_of_range(json!({ "u": i64::MIN, "i": 2 }));
         let narrowed = item_filter_form(&ItemFilter {
             open: Some(true),
             ..ItemFilter::default()
@@ -347,6 +377,12 @@ mod tests {
                 decode(&unknown_version, Rpc::Items, "p", &items()),
             ),
             ("bad cursor", decode(&bad_cursor, Rpc::Items, "p", &items())),
+            ("huge issue", decode(&huge_issue, Rpc::Items, "p", &items())),
+            (
+                "negative issue",
+                decode(&negative_issue, Rpc::Items, "p", &items()),
+            ),
+            ("too early", decode(&early, Rpc::Items, "p", &items())),
             ("another RPC", decode(&token, Rpc::Pulls, "p", &items())),
             ("another project", decode(&token, Rpc::Items, "q", &items())),
             ("another filter", decode(&token, Rpc::Items, "p", &narrowed)),
