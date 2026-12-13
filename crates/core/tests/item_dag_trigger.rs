@@ -602,17 +602,13 @@ fn each_listed_pull_action_names_its_pull_request_in_a_code_repository() {
     ]
     .map(|action| ("pull_request", action, pull_request(action, REPO, 7)))
     .into_iter()
-    .chain(
-        ["submitted", "dismissed"]
-            .map(|action| {
-                (
-                    "pull_request_review",
-                    action,
-                    pull_request_review(action, REPO, 7),
-                )
-            })
-            .into_iter(),
-    );
+    .chain(["submitted", "dismissed"].map(|action| {
+        (
+            "pull_request_review",
+            action,
+            pull_request_review(action, REPO, 7),
+        )
+    }));
     for (event, action, payload) in listed {
         let delivery = delivered(event, &payload);
         assert_eq!(reduce_pull(&delivery, &code), named, "{event} {action}");
