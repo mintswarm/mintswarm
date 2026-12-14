@@ -50,6 +50,7 @@
 //!   entry ([`Entry::swept`]) for an issue.
 
 use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
 use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -75,6 +76,7 @@ use mintswarm_core::tracker::github::{GitHubClients, GitHubTracker, Installation
 use mintswarm_core::tracker::{CheckRunPosts, Listing, ReadFailure};
 use mintswarm_core::watch::{
     AdmissionLookup, AdmissionSettings, HandOff, Normalised, PlaneEvents, ProjectAdmission,
+    WatchLog, appender,
 };
 use mintswarm_domain::hosting::RepoReads;
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
@@ -514,6 +516,47 @@ async fn start_priority_reads<P: ProjectBuilder>(
             error: Some(crate::serve::chain(&error)),
         });
     }
+}
+
+/// [`load_projects`] once `watch_log`, when given, has opened: the tables' plane-event appender
+/// ([`Tables::plane_events`]) is set over the store first, so every evaluator it builds appends
+/// the keeper's posted merge refusals. With `None` it loads at once and appends nothing.
+pub async fn load_projects_after<P, S>(
+    watch_log: Option<impl Future<Output = Arc<S>>>,
+    loaded: mpsc::UnboundedReceiver<ProjectId>,
+    setup: LoadSetup<P>,
+    report: impl Fn(&Report),
+) where
+    S: WatchLog + 'static,
+    P: ProjectBuilder,
+    P::Tracker: Issues
+        + Links
+        + Fields
+        + Statuses
+        + Comments
+        + Collaborators
+        + Assignments
+        + Reactions
+        + CommentEdits
+        + ArtifactReads
+        + FieldHistory
+        + Listing
+        + MergeTracker
+        + MergeTokens<P::Tracker>
+        + CheckRunPosts
+        + Send
+        + Sync
+        + 'static,
+    <P::Tracker as TrackerBase>::Error: ReadFailure,
+    P::Blobs: BlobStore + 'static,
+    P::Store: CheckpointStore + 'static,
+{
+    if let Some(open) = watch_log {
+        let store = open.await;
+        // The loader is the one setter, so the cell is still empty.
+        let _ = setup.tables.plane_events.set(appender(store));
+    }
+    load_projects(loaded, setup, report).await;
 }
 
 /// Builds the state-sync of each project whose id `loaded` gives, until the channel closes.

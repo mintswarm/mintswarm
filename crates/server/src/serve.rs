@@ -102,7 +102,7 @@ use mintswarm_core::state_sync::Served;
 use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::watch::{
     GitHubTrustSource, Ingest, IngestError, KeeperConfigError, PgWatchLog, ProjectAdmission,
-    ProjectSenders, Retention, Senders, TrustReport, TrustSource, WatchLog, WatchService, appender,
+    ProjectSenders, Retention, Senders, TrustReport, TrustSource, WatchLog, WatchService,
     bee_configs, follow_head, keeper_config, prune_periodically, trust_loop,
 };
 use mintswarm_domain::hosting::{GitHost, Host};
@@ -131,7 +131,7 @@ use tonic::service::Routes;
 use crate::control_api;
 use crate::state_sync::{
     DeliveryRelay, GitHubBuilder, LoadSetup, PrioritySetup, RELAY_CAPACITY, RelayDrain, Tables,
-    Tracked, load_projects,
+    Tracked, load_projects_after,
 };
 use crate::webhooks::{
     self, App, Deliveries, Delivery, DeliveryLog, Limits, Receiver, SecretSource, Writer,
@@ -1601,14 +1601,14 @@ fn start_state_sync(
             priority,
         };
         let report = Arc::clone(report);
-        let watch_log = setup.watch_log;
+        let watch_log = setup
+            .watch_log
+            .map(|OpenWatchLog(open)| async move { Arc::new(open.await) });
         tasks.spawn(async move {
-            if let Some(OpenWatchLog(open)) = watch_log {
-                let store = open.await;
-                // The loader is the one setter, so the cell is still empty.
-                let _ = load.tables.plane_events.set(appender(Arc::new(store)));
-            }
-            load_projects(setup.loaded, load, move |line: &Report| report(line)).await;
+            load_projects_after(watch_log, setup.loaded, load, move |line: &Report| {
+                report(line);
+            })
+            .await;
         });
     }
     tasks
