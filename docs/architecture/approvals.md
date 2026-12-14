@@ -114,6 +114,8 @@ The merge token is an installation token of the keeper App with `Permissions::me
 
 A merge refusal, `<!-- mintswarm: merge refused <head sha> -->`, lists each reason as its `Reason::summary`, a missing required CI check's followed by the missing names (`a required CI check is missing: gates, ci`). It is posted once per head and reason set: it is skipped only when the keeper's latest refusal at that head already has the same body, so a reason set that comes back after another one is posted again. The one exception is the repeat after a lifted loop bound (step 4), posted again with the same body.
 
+Each merge refusal the keeper posts is appended to the watch log as one `plane.merge_refused` plane event, keyed by the posted comment's id, so the session holding the pull request's job hears of it ([session-plugin.md](session-plugin.md#rules), the `merge-refused` rule). The event's subject is the pull request, its actor the plane with the keeper's login, and it carries the refused head, every reason's name, the linked issue and the form-checked head branch. A refusal skipped as a repeat posts nothing and appends nothing, so the same head and reason set is streamed once; the repeat after a lifted loop bound is a new comment and streams again. The keeper's evaluation line says what became of the event in `plane_event`: `appended`, `duplicate`, `failed` with `plane_event_error`, `off` when `serve` has no watch log to append to, or `null` when no refusal was posted. A failed append, once its retries on transient store errors run out, is lost: the evaluation is not tried again for it, since a retry would skip the repeat post and append nothing.
+
 The outcome maps onto the job table's `ReviewPr` wait:
 
 | Outcome | Events |

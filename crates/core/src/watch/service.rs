@@ -26,7 +26,9 @@ use super::subscribe::{
     self, Outbound, SUBSCRIBE_CHANNEL_CAPACITY, SUBSCRIBE_STREAMS_MAX, Start, Subscription,
     heartbeat_period,
 };
-use super::{Cursor, Filter, Gap, Retention, StoreFailure, WEBHOOK_KIND, WatchLog};
+use super::{
+    Cursor, Filter, Gap, MERGE_REFUSED_KIND, Retention, StoreFailure, WEBHOOK_KIND, WatchLog,
+};
 
 /// The most events one `ListWatchEvents` page returns; a larger `limit` is capped to it
 /// (watch.proto, `ListWatchEventsRequest.limit`).
@@ -46,10 +48,10 @@ pub const GRPC_KEEPALIVE: Duration = Duration::from_secs(20);
 /// The protocol's minor version within `v1`, raised by each minor change: a kind, field, enum
 /// value, attribute, party role or mark kind added, or a new meaning given to an absent message
 /// or value (watch.proto, the minor-version rule).
-pub const PROTOCOL_MINOR: u32 = 3;
+pub const PROTOCOL_MINOR: u32 = 4;
 
 /// The kinds the plane produces: `GetServerInfo` reports them, and the watch feed carries them.
-const PRODUCED_KINDS: &[&str] = &[WEBHOOK_KIND];
+const PRODUCED_KINDS: &[&str] = &[WEBHOOK_KIND, MERGE_REFUSED_KIND];
 
 /// The watch service's RPCs, `Subscribe`, `ListWatchEvents` and `GetServerInfo`, over the store
 /// `S` with the retention bounds it reports. At most [`SUBSCRIBE_STREAMS_MAX`] `Subscribe`

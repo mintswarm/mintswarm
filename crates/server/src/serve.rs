@@ -101,9 +101,9 @@ use mintswarm_core::runner_service::{self, BeeTokens, DevelopmentRunnerService};
 use mintswarm_core::state_sync::Served;
 use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::watch::{
-    GitHubTrustSource, Ingest, IngestError, KeeperConfigError, ProjectAdmission, ProjectSenders,
-    Retention, Senders, TrustReport, TrustSource, WatchLog, WatchService, bee_configs, follow_head,
-    keeper_config, prune_periodically, trust_loop,
+    GitHubTrustSource, Ingest, IngestError, KeeperConfigError, PgWatchLog, ProjectAdmission,
+    ProjectSenders, Retention, Senders, TrustReport, TrustSource, WatchLog, WatchService,
+    bee_configs, follow_head, keeper_config, prune_periodically, trust_loop,
 };
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::ProjectId;
@@ -131,7 +131,7 @@ use tonic::service::Routes;
 use crate::control_api;
 use crate::state_sync::{
     DeliveryRelay, GitHubBuilder, LoadSetup, PrioritySetup, RELAY_CAPACITY, RelayDrain, Tables,
-    Tracked, load_projects,
+    Tracked, load_projects_after,
 };
 use crate::webhooks::{
     self, App, Deliveries, Delivery, DeliveryLog, Limits, Receiver, SecretSource, Writer,
@@ -1310,10 +1310,19 @@ pub struct PinSetup<H> {
     pub projects: Vec<ProjectRecord>,
 }
 
+/// The open of the watch log the keeper's plane events are appended to.
+pub struct OpenWatchLog(pub Pin<Box<dyn Future<Output = PgWatchLog> + Send>>);
+
+impl std::fmt::Debug for OpenWatchLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OpenWatchLog")
+    }
+}
+
 /// What the plane executor's state-sync handlers and loader need beside the job queue: the
 /// tables they share with the relay, the relay and its drain, the loaded-project channel, each
-/// project's settings and tracked repository, the keeper, and the tracker reads the sweep lists
-/// pull requests with.
+/// project's settings and tracked repository, the keeper, the tracker reads the sweep lists
+/// pull requests with, and the watch log the keeper's plane events go to.
 #[derive(Debug)]
 pub struct StateSyncSetup {
     /// The tables the handlers read and the loader fills.
@@ -1340,6 +1349,9 @@ pub struct StateSyncSetup {
     /// The reads the sweep lists the code repositories' pull requests with, the same as
     /// [`ReconcileSetup::reads`]; `None` without the keeper App.
     pub reads: Option<Arc<GitHubReconcileReads<TokenClient>>>,
+    /// The watch log the keeper's posted merge refusals are appended to as plane events, which
+    /// the loader waits for before it loads a project; `None` appends none.
+    pub watch_log: Option<OpenWatchLog>,
 }
 
 /// What the plane executor's handlers need beside the job queue and its settings: the status
@@ -1540,7 +1552,8 @@ fn start_priority<H: PinHost + 'static>(
 /// Registers state-sync's handlers in `handlers`, the sweep's over the work-item DAG in the
 /// queue's database and the tracker reads, and starts the relay's drain and, with the keeper and
 /// the reads, the loader, on `queue`, which fills `priority` when given; dropping the returned
-/// set stops them.
+/// set stops them. The loader first waits for the setup's watch log, when it has one, and sets
+/// the tables' plane-event appender over it.
 fn start_state_sync(
     setup: StateSyncSetup,
     priority: Option<PrioritySetup<KeeperTracker>>,
@@ -1588,8 +1601,14 @@ fn start_state_sync(
             priority,
         };
         let report = Arc::clone(report);
+        let watch_log = setup
+            .watch_log
+            .map(|OpenWatchLog(open)| async move { Arc::new(open.await) });
         tasks.spawn(async move {
-            load_projects(setup.loaded, load, move |line: &Report| report(line)).await;
+            load_projects_after(watch_log, setup.loaded, load, move |line: &Report| {
+                report(line);
+            })
+            .await;
         });
     }
     tasks
@@ -1693,6 +1712,8 @@ async fn serve_plane(
     let open = plane::open_watch_log(&database, OPEN_INTERVAL, |error| {
         write_report(&Report::StoreWaiting(chain(error)));
     })?;
+    // The keeper's plane events' own watch log: the host's open reports the wait already.
+    let open_plane_events = plane::open_watch_log(&database, OPEN_INTERVAL, |_| {})?;
     let open_queue = plane::open_job_queue(&database, OPEN_INTERVAL, |error| {
         write_report(&Report::QueueWaiting(chain(error)));
     })?;
@@ -1819,6 +1840,7 @@ async fn serve_plane(
         self_logins,
         api_base: config.github.api.clone(),
         reads: reads.clone(),
+        watch_log: Some(OpenWatchLog(Box::pin(open_plane_events))),
     };
     let pins = PinSetup {
         host: keeper.map(|keeper| {
@@ -2818,6 +2840,7 @@ mod tests {
             self_logins: Vec::new(),
             api_base: "https://api.invalid".to_owned(),
             reads: None,
+            watch_log: None,
         };
         let mut handlers = super::Handlers::new();
         let report = Arc::new(|_: &Report| {});

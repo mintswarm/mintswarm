@@ -3,7 +3,8 @@
 //! one-shot `state-sync` subcommand.
 //!
 //! - [`Tables`] holds what the `evaluate`, `sweep` and `sweep_commit` handlers and the relay
-//!   serve, by project, and which projects are swept. [`Tables::register`] puts the three
+//!   serve, by project, which projects are swept, and the appender of the keeper's plane events
+//!   once the watch log opens. [`Tables::register`] puts the three
 //!   handlers on an executor's table before any project has loaded, the sweep's over the
 //!   work-item DAG, the code repositories' pull listing and the projects' admission settings; a
 //!   job of a project not loaded yet fails its attempt and is retried.
@@ -22,7 +23,8 @@
 //!   ([`Evaluator::with_approvals`]), reading an unowned issue's root code owners at the work
 //!   branch's head ([`Evaluator::with_work_branch`]), and evaluate each pull request against
 //!   the project's work branch ([`Evaluator::with_keeper`]): a pipeline pull request for a
-//!   merge, and any other
+//!   merge, each merge refusal posted appended as a `plane.merge_refused` plane event when
+//!   [`Tables::plane_events`] is set ([`Evaluator::with_plane_events`]), and any other
 //!   into the work branch for the skipped poster, which is off, with a `skipped_poster_off`
 //!   line, when no bee config loads. They neither judge nor answer a comment created before
 //!   `approvals.since`. [`keeper_tracker`] builds the
@@ -48,8 +50,9 @@
 //!   entry ([`Entry::swept`]) for an issue.
 
 use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
 use std::io::Write;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use mintswarm_core::blob::{BlobStore, PgBlobs};
@@ -72,7 +75,8 @@ use mintswarm_core::state_sync::{Served, Settings};
 use mintswarm_core::tracker::github::{GitHubClients, GitHubTracker, InstallationTokens};
 use mintswarm_core::tracker::{CheckRunPosts, Listing, ReadFailure};
 use mintswarm_core::watch::{
-    AdmissionLookup, AdmissionSettings, HandOff, Normalised, ProjectAdmission,
+    AdmissionLookup, AdmissionSettings, HandOff, Normalised, PlaneEvents, ProjectAdmission,
+    WatchLog, appender,
 };
 use mintswarm_domain::hosting::RepoReads;
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
@@ -114,6 +118,9 @@ pub struct Tables<T, B, C> {
     /// The projects that are swept, set beside their sweeps: the relay plans a sweep for their
     /// marks.
     pub swept: Served<()>,
+    /// What the keeper's posted merge refusals are appended through, set once the watch log
+    /// opens; a project loaded while it is unset appends none.
+    pub plane_events: Arc<OnceLock<PlaneEvents>>,
 }
 
 impl<T, B, C> Clone for Tables<T, B, C> {
@@ -124,6 +131,7 @@ impl<T, B, C> Clone for Tables<T, B, C> {
             commits: self.commits.clone(),
             hand_offs: self.hand_offs.clone(),
             swept: self.swept.clone(),
+            plane_events: Arc::clone(&self.plane_events),
         }
     }
 }
@@ -136,6 +144,7 @@ impl<T, B, C> Default for Tables<T, B, C> {
             commits: Served::default(),
             hand_offs: Served::default(),
             swept: Served::default(),
+            plane_events: Arc::default(),
         }
     }
 }
@@ -509,13 +518,55 @@ async fn start_priority_reads<P: ProjectBuilder>(
     }
 }
 
+/// [`load_projects`] once `watch_log`, when given, has opened: the tables' plane-event appender
+/// ([`Tables::plane_events`]) is set over the store first, so every evaluator it builds appends
+/// the keeper's posted merge refusals. With `None` it loads at once and appends nothing.
+pub async fn load_projects_after<P, S>(
+    watch_log: Option<impl Future<Output = Arc<S>>>,
+    loaded: mpsc::UnboundedReceiver<ProjectId>,
+    setup: LoadSetup<P>,
+    report: impl Fn(&Report),
+) where
+    S: WatchLog + 'static,
+    P: ProjectBuilder,
+    P::Tracker: Issues
+        + Links
+        + Fields
+        + Statuses
+        + Comments
+        + Collaborators
+        + Assignments
+        + Reactions
+        + CommentEdits
+        + ArtifactReads
+        + FieldHistory
+        + Listing
+        + MergeTracker
+        + MergeTokens<P::Tracker>
+        + CheckRunPosts
+        + Send
+        + Sync
+        + 'static,
+    <P::Tracker as TrackerBase>::Error: ReadFailure,
+    P::Blobs: BlobStore + 'static,
+    P::Store: CheckpointStore + 'static,
+{
+    if let Some(open) = watch_log {
+        let store = open.await;
+        // The loader is the one setter, so the cell is still empty.
+        let _ = setup.tables.plane_events.set(appender(store));
+    }
+    load_projects(loaded, setup, report).await;
+}
+
 /// Builds the state-sync of each project whose id `loaded` gives, until the channel closes.
 ///
 /// For each it reads the project's loaded settings, builds its tracker and stores with the
 /// builder, and sets its sweep (over its code repositories), commit entry and swept entry in the
 /// tables. With `tracker.state` it also sets its evaluators (approvals and the keeper on, the
 /// keeper's skipped poster with the built bee logins, and a `skipped_poster_off` line when there
-/// are none) and hand-off (approvals on), and reports a `loaded` [`Report::StateSync`] line; without it, it
+/// are none, and the keeper's plane events appended through [`Tables::plane_events`] when it is
+/// set) and hand-off (approvals on), and reports a `loaded` [`Report::StateSync`] line; without it, it
 /// reports one `off` line and sets a reconcile-only hand-off ([`StateSync::reconcile_only`]),
 /// and its sweep plans no `evaluate`. Either hand-off plans `reconcile_pull` for the pull
 /// requests of its code repositories. Either way it plans the start sweep with [`plan_sweep`],
@@ -636,6 +687,10 @@ pub async fn load_projects<P>(
         .with_work_branch(work_branch.clone())
         .with_keeper(work_branch.clone(), required_ci.clone(), built.bees.clone())
         .with_sink(Arc::clone(&setup.sink));
+        let evaluator = match tables.plane_events.get() {
+            Some(plane_events) => evaluator.with_plane_events(Arc::clone(plane_events)),
+            None => evaluator,
+        };
         if built.bees.is_empty() {
             report(&Report::StateSync {
                 project: project.0.clone(),

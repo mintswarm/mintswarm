@@ -1,8 +1,8 @@
 //! The keeper's merge against the fake tracker: one passing world, seeded both into the caller's
 //! facts and into the fake, changed one thing per case. The fake's writes and a counting token
 //! source show what was posted, minted and merged. Facts that change after the caller's reads
-//! show the re-read before any record or mint. Cases check write sequences and reason classes,
-//! never wording.
+//! show the re-read before any record or mint. Each posted refusal is reported with its comment's
+//! id. Cases check write sequences and reason classes, never wording.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -17,7 +17,7 @@ use mintswarm_config::{
 use mintswarm_core::keeper::checks::{Facts, LinkedIssue, Reason};
 use mintswarm_core::keeper::evaluate as keeper_evaluate;
 use mintswarm_core::keeper::land::{HeadBranch, MergeTokens};
-use mintswarm_core::keeper::merge::{MergeError, Outcome, Posted, Report, Request, merge};
+use mintswarm_core::keeper::merge::{MergeError, Outcome, Posted, Refusal, Report, Request, merge};
 use mintswarm_core::keeper::skipped::LANDING_CHECK;
 use mintswarm_core::state_sync::Settings;
 use mintswarm_core::testing::tracker::{FakeMerge, FakeTracker, FakeTrackerError, FakeWrite};
@@ -1605,4 +1605,177 @@ async fn the_bound_leaves_a_pr_that_gets_no_post_to_retry() {
     assert_eq!(merges(&fake).len(), 2);
     assert!(fake.posted_check_runs().is_empty());
     assert!(report.line["landing_check"].is_null());
+}
+
+/// The id of the latest merge refusal at `at` the fake holds on the PR.
+fn latest_refusal_id(fake: &FakeTracker, at: &RevId) -> u64 {
+    fake.comments(&IssueNumber(PR))
+        .iter()
+        .rev()
+        .find(|comment| read(&comment.body) == Some(Marker::MergeRefused(at.clone())))
+        .expect("a refusal was posted")
+        .id
+}
+
+/// The reasons `outcome` refuses with: [`Reason::HeadNotApproved`] for a moved head.
+fn refused_with(outcome: &Outcome) -> Vec<Reason> {
+    match outcome {
+        Outcome::HeadMoved { .. } => vec![Reason::HeadNotApproved],
+        Outcome::Refused { reasons, .. } | Outcome::NotReady { reasons, .. } => reasons.clone(),
+        other => panic!("a refusal, not {other:?}"),
+    }
+}
+
+/// The refusal `report` should carry for the comment `comment` at the head with `reasons`.
+fn expected_refusal(world: &World, reasons: Vec<Reason>, comment: u64) -> Refusal {
+    Refusal {
+        pr: PrNumber(PR),
+        url: pr_url(),
+        head: head(),
+        reasons,
+        issue: Some(IssueNumber(ISSUE)),
+        branch: world.pull.branch.clone(),
+        comment,
+    }
+}
+
+#[tokio::test]
+async fn each_posted_refusal_is_reported_with_its_comment() {
+    let cases: Vec<(&str, Reason, WorldChange, FakeChangeFn)> = vec![
+        (
+            "not ready with an approval in play",
+            Reason::UnresolvedThreads,
+            Box::new(|world| world.threads = vec![thread("T1", false)]),
+            Box::new(|_| {}),
+        ),
+        (
+            "the head moved before the record",
+            Reason::HeadNotApproved,
+            Box::new(|_| {}),
+            Box::new(|fake| fake.move_head(&PrNumber(PR), sha('c'))),
+        ),
+        (
+            "the re-read refuses",
+            Reason::NotCovered,
+            Box::new(|_| {}),
+            Box::new(|fake| {
+                fake.set_reviews(
+                    &PrNumber(PR),
+                    vec![
+                        review(1, OWNER, "APPROVED", APPROVED_AT, head()),
+                        review(2, OWNER, "CHANGES_REQUESTED", LATER, head()),
+                    ],
+                );
+            }),
+        ),
+        (
+            "the success post refused for good after the record",
+            Reason::LandingCheckNotPosted,
+            Box::new(|_| {}),
+            Box::new(|fake| fake.script_check_posts(vec![Some(true)])),
+        ),
+        (
+            "the head moved during the merge",
+            Reason::HeadNotApproved,
+            Box::new(|_| {}),
+            Box::new(|fake| {
+                fake.script_merge(&PrNumber(PR), FakeMerge::HeadMoved { head: sha('c') });
+            }),
+        ),
+        (
+            "the merge refused after the record",
+            Reason::NotMergeable,
+            Box::new(|_| {}),
+            Box::new(|fake| fake.script_merge(&PrNumber(PR), FakeMerge::NotMergeable)),
+        ),
+    ];
+    for (name, reason, change_world, change_fake) in cases {
+        let mut world = passing();
+        change_world(&mut world);
+        let fake = fake_of(&world);
+        change_fake(&fake);
+        let tokens = CountingTokens::default();
+        let report = run_merge(&fake, &tokens, &world).await.unwrap();
+        assert_eq!(refusals(&fake, &head()), 1, "{name}: {:?}", fake.writes());
+        let reasons = refused_with(&report.outcome);
+        assert!(reasons.contains(&reason), "{name}: {reasons:?}");
+        assert_eq!(
+            report.refusal,
+            Some(expected_refusal(
+                &world,
+                reasons,
+                latest_refusal_id(&fake, &head())
+            )),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_skipped_as_a_repeat_is_not_reported() {
+    let mut world = passing();
+    world.threads = vec![thread("T1", false)];
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    let first = run_merge(&fake, &tokens, &world).await.unwrap();
+    assert!(first.refusal.is_some(), "{first:?}");
+
+    let again = reread(&world, &fake);
+    let report = run_merge(&fake, &tokens, &again).await.unwrap();
+    assert_eq!(refusals(&fake, &head()), 1);
+    assert_eq!(report.refusal, None, "{report:?}");
+}
+
+#[tokio::test]
+async fn the_repeat_after_a_lifted_bound_is_reported_again() {
+    let world = passing();
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    fake.set_now(AFTER);
+    fake.script_merge(&PrNumber(PR), FakeMerge::NotMergeable);
+    let first = run_merge(&fake, &tokens, &world).await.unwrap();
+    let first = first.refusal.expect("the first refusal is reported");
+
+    let bounded = reread(&world, &fake);
+    let report = run_merge(&fake, &tokens, &bounded).await.unwrap();
+    assert_eq!(report.refusal, None, "{report:?}");
+
+    let lifted = approved_again(&bounded, &fake, 2, "2026-12-01T13:00:00Z");
+    fake.set_now("2026-12-01T14:00:00Z");
+    fake.script_merge(&PrNumber(PR), FakeMerge::NotMergeable);
+    let report = run_merge(&fake, &tokens, &lifted).await.unwrap();
+    assert_eq!(refusals(&fake, &head()), 2);
+    let repeat = report.refusal.expect("the repeat is reported");
+    assert_ne!(repeat.comment, first.comment);
+    assert_eq!(repeat.comment, latest_refusal_id(&fake, &head()));
+    assert_eq!(repeat.reasons, vec![Reason::NotMergeable]);
+}
+
+#[tokio::test]
+async fn a_merge_reports_no_refusal() {
+    let world = passing();
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    let report = run_merge(&fake, &tokens, &world).await.unwrap();
+    assert!(
+        matches!(report.outcome, Outcome::Merged { .. }),
+        "{report:?}"
+    );
+    assert_eq!(report.refusal, None);
+}
+
+#[tokio::test]
+async fn the_evaluation_passes_the_refusal_out() {
+    let mut world = passing();
+    world.threads = vec![thread("T1", false)];
+    let fake = fake_of(&world);
+    let evaluation = run_evaluate(&fake, &settings(&world, None)).await;
+    let refusal = evaluation.refusal.expect("the refusal is passed out");
+    assert_eq!(refusal.comment, latest_refusal_id(&fake, &head()));
+    assert_eq!(refusal.reasons, vec![Reason::UnresolvedThreads]);
+
+    let fake = fake_of(&passing());
+    let evaluation = run_evaluate(&fake, &settings(&passing(), None)).await;
+    assert_eq!(evaluation.line["outcome"], "merged", "{evaluation:?}");
+    assert_eq!(evaluation.refusal, None);
 }

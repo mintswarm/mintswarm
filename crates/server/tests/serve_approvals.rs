@@ -1,7 +1,8 @@
 //! Approvals and the keeper in `serve`, over the in-memory tracker and a real database, with no
 //! session involved: an `Approve` issue comment the host ingests is recorded by the plane, an
 //! approving review on a ready factory pull request gets `mintswarm/landing` set to `success`
-//! and is squash-merged, a command posted
+//! and is squash-merged, a refusal on one that is not ready is appended to the watch log the
+//! loader opened as a `plane.merge_refused` plane event, a command posted
 //! while `serve` was down is judged by the start sweep, and the built binary's `approvals`
 //! subcommand plans an issue's pair and a pull request's evaluation.
 //!
@@ -36,24 +37,26 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
 use mintswarm_core::testing::tracker::{FakePulls, FakeTracker, FakeWrite};
 use mintswarm_core::watch::{
-    AdmissionSettings, MemoryWatchLog, ProjectAdmission, ProjectSenders, Retention, Senders,
+    AdmissionSettings, Filter, MERGE_REFUSED_KIND, MemoryWatchLog, ProjectAdmission,
+    ProjectSenders, Retention, Senders, WatchLog,
 };
 use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::tracker::{
     Artifact, ChangedFile, CheckRun, CheckSuite, CombinedStatus, Comment, Issue, IssueType, Kinds,
-    Login, PullDetail, RepoRole, RequestedReviewers, Review,
+    Login, PullDetail, RepoRole, RequestedReviewers, Review, ReviewThread,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{Job, RetrySettings, Successors};
 use mintswarm_proto::job::v1::JobKind;
+use mintswarm_proto::watch::v1::{WatchFilter, watch_event};
 use mintswarm_rules::command::{BindingEntry, PackageKind, binding_list};
 use mintswarm_rules::render::decision::{Marker, Ruling, answer_of, read};
 use mintswarm_server::serve::{ApiListener, Report, host};
 use mintswarm_server::state_sync::{
-    Built, DeliveryRelay, LoadSetup, ProjectBuilder, Tables, Tracked, load_projects,
+    Built, DeliveryRelay, LoadSetup, ProjectBuilder, Tables, Tracked, load_projects_after,
 };
 use mintswarm_server::webhooks::{Limits, Receiver, Secret, bind, router};
 use serde_json::{Value, json};
@@ -445,6 +448,16 @@ impl World {
     /// Loads `widgets` as its trust loop would, its work branch `main`, and waits until its
     /// hand-off is in the tables. Its start sweep is planned.
     async fn load(&mut self) {
+        self.load_with(None, Arc::new(|_: &str| {})).await;
+    }
+
+    /// [`World::load`] as `serve`'s loader runs it: after `watch_log`, when given, has opened,
+    /// with each evaluation's line going to `sink`.
+    async fn load_with(
+        &mut self,
+        watch_log: Option<Arc<MemoryWatchLog>>,
+        sink: mintswarm_core::state_sync::queue::Sink,
+    ) {
         self.admission.set(&project(), admission_settings());
         let (loaded, ids) = mpsc::unbounded_channel();
         loaded.send(project()).expect("the loader listens");
@@ -466,12 +479,17 @@ impl World {
             commands_since: None,
             tables: self.tables.clone(),
             relay: self.relay.clone(),
-            sink: Arc::new(|_: &str| {}),
+            sink,
             priority: None,
         };
         let reports = collect(&self.reports);
+        let open = watch_log.map(|store| async move {
+            // The open finishes only after the loader has started waiting on it.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            store
+        });
         self.tasks.push(tokio::spawn(async move {
-            load_projects(ids, setup, reports).await;
+            load_projects_after(open, ids, setup, reports).await;
         }));
         until("the project to load", async || {
             self.tables.hand_offs.get(&project()).is_some()
@@ -760,6 +778,91 @@ async fn an_approving_review_on_a_ready_pr_is_squash_merged() {
         .expect("the test database answers")
         .get(0);
     assert_eq!(reconciles, 0);
+}
+
+#[tokio::test]
+async fn a_refusal_is_appended_through_the_watch_log_the_loader_opened() {
+    let mut world = world().await;
+    let head = seed_ready_pull(&world.fake, 40, 7);
+    world.fake.set_review_threads(
+        &PrNumber(40),
+        vec![ReviewThread {
+            id: "T1".to_owned(),
+            resolved: false,
+            first_author: None,
+            first_body: None,
+        }],
+    );
+    let store = Arc::new(MemoryWatchLog::new());
+    let lines = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink_lines = Arc::clone(&lines);
+    world
+        .load_with(
+            Some(Arc::clone(&store)),
+            Arc::new(move |line: &str| {
+                sink_lines
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(serde_json::from_str(line).expect("a JSON line"));
+            }),
+        )
+        .await;
+    assert!(
+        world.tables.plane_events.get().is_some(),
+        "the loader set the appender before loading"
+    );
+    let _executor = world.executor(false).await;
+    let host = hosted(&world).await;
+    let body = json!({
+        "action": "submitted",
+        "review": { "id": 1, "state": "approved", "body": "", "user": user(MAINTAINER) },
+        "pull_request": {
+            "number": 40,
+            "user": user(BEE),
+            "head": { "ref": "mintswarm/7-a-change", "sha": head.0 },
+        },
+        "repository": { "full_name": REPO },
+        "sender": user(MAINTAINER),
+    });
+    assert_eq!(
+        post(&host.receiver, "pull_request_review", "d-refused", &body).await,
+        StatusCode::ACCEPTED
+    );
+    let filter = Filter::new(WatchFilter {
+        kinds: vec![MERGE_REFUSED_KIND.to_owned()],
+        ..WatchFilter::default()
+    })
+    .expect("a valid filter");
+    let refusals = async || {
+        store
+            .read_after(None, &filter, 10, false)
+            .await
+            .expect("the memory store reads")
+            .events
+    };
+    until("the plane event", async || !refusals().await.is_empty()).await;
+    let events = refusals().await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    let Some(watch_event::Body::MergeRefused(refused)) = &events[0].body else {
+        panic!("a merge refusal body: {events:?}");
+    };
+    assert_eq!(refused.head_sha, head.0);
+    assert_eq!(refused.reasons, ["UnresolvedThreads"]);
+    assert_eq!(refused.issue, 7);
+    let appended = lines
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|line| line["evaluator"] == "keeper-merge" && line["plane_event"] == "appended");
+    assert!(
+        appended,
+        "{:?}",
+        lines.lock().unwrap_or_else(PoisonError::into_inner)
+    );
+    assert!(world.posted_on(40).iter().any(|body| matches!(
+        read(body),
+        Some(Marker::MergeRefused(at)) if at == head
+    )));
 }
 
 #[tokio::test]

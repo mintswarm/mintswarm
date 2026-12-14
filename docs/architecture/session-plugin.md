@@ -137,13 +137,13 @@ The session attention list holds the items the session has marked for the mainta
 
 ## Watch set
 
-The session watch set holds the items one session watches for GitHub events. The module keeps from a session the events on items that only other live sessions watch, so each session gets what concerns its own jobs.
+The session watch set holds the items one session watches for watch events, GitHub's and the plane's. The module keeps from a session the events on items that only other live sessions watch, so each session gets what concerns its own jobs.
 
 - **The holder record.** `msw-new-job` writes `.mintswarm/job/holder.json` into each job's worktree, with the holding session's id, the repository, the issue and the branch; it goes with the worktree. The id is `CLAUDE_CODE_HOST_SESSION_ID` when Bash sees it, else `CLAUDE_CODE_SESSION_ID`.
 - **The id match.** The session key is the host id when set, else `$.session.id()` (`sessionIds` in `hooks/session.ts`). The entry keeps the other ids in `aliases`: `$.session.id()` beside a host id, and each earlier key after `/clear`. A record names the session when its id is the key or any alias. When the session's own root is a job worktree `.mintswarm/worktrees/mintswarm-<issue>-<slug>` whose record names none of these ids, the mismatch is recorded once in `lastError` and the log.
 - **Derivation.** The set holds, as lower-cased keys, `owner/repo#N` for the issue of each job whose record names the session and `owner/repo:<branch>` for its branch; `owner/repo#N` for each learnt pull request; and `owner/repo#N` for each GitHub issue or pull request URL on the attention list and among the hand-added items. Issues and pull requests share one counter, so one key serves both.
-- **An event's keys.** A comment, review, `issues` or `issue_dependencies` event has its subject's repository and number. A `check_suite` has its `head_branch` and each number in its `pull_requests` attribute. A `push` has its `ref`.
-- **Routing.** After the rules decide, an event is delivered when the rule is `work-branch-push`, when it has no key, when any key is in this session's set, when no live peer's set holds any of its keys, or when it may be about this session's own job's pull request not learnt yet: its subject is a pull request no live peer holds as a job's issue or learnt pull request, and one of this session's held branches has no pull request learnt on it. Otherwise it is passed over: no toast and no prompt line, while its cursor, `recent`, `touched_at` and `live_at` still move on. Marks are not routed, so a `GAP` reaches every session.
+- **An event's keys.** A comment, review, `issues` or `issue_dependencies` event has its subject's repository and number. A `check_suite` has its `head_branch` and each number in its `pull_requests` attribute. A `push` has its `ref`. A `plane.merge_refused` event has its pull request, its linked issue when it has one, and its form-checked head branch, so it reaches the session holding the job before the pull request is learnt.
+- **Routing.** After the rules decide, an event is delivered when the rule is `work-branch-push`, when it has no key, when any key is in this session's set, when no live peer's set holds any of its keys, or when it may be about this session's own job's pull request not learnt yet: its subject is a pull request no live peer holds as a job's issue or learnt pull request, and one of this session's held branches has no pull request learnt on it; a `plane.merge_refused` event that names its head branch never counts as such. Otherwise it is passed over: no toast and no prompt line, while its cursor, `recent`, `touched_at` and `live_at` still move on. Marks are not routed, so a `GAP` reaches every session.
 - **Liveness.** Every event and mark sets `live_at`, and heartbeats come every 15 s. A peer counts when a setting is on and its `live_at` is at most 60 s old; an ended or switched-off session counts for none, so its items reach every session.
 - **The shared store.** The supervisor reads every other `session/<key>` entry from `$.store` before an event, at most every 15 s, and reads them again before it passes an event over when its snapshot was not read just then, so holding an event back always rests on a fresh read. It derives each live peer's set from its key, its aliases and the holder records of its own last `holders` line. Each supervisor writes only its own entry, so no write overwrites another session's. A stale snapshot therefore errs only toward delivery, and a failed read leaves no peers, so every event is delivered, and is logged.
 - **Learning pull requests.** A completed `check_suite` on one of the session's held branches adds its `pull_requests` numbers to `learnt`. A `holders` line drops the learnt pull requests whose branch is no longer held.
@@ -151,10 +151,11 @@ The session watch set holds the items one session watches for GitHub events. The
 
 ## Rules
 
-The rules read only the event's fields and the project facts from the listener's `facts` line. They are ordered, and the first that matches decides. A rule that needs an attribute never matches an event without it. Only `github.webhook` events match.
+The rules read only the event's fields and the project facts from the listener's `facts` line. They are ordered, and the first that matches decides. A rule that needs an attribute never matches an event without it. Only `github.webhook` events and the plane's `plane.merge_refused` events match.
 
 | Rule | Matches | Outcome |
 | --- | --- | --- |
+| `merge-refused` | A `plane.merge_refused` event, the keeper's posted merge refusal, by the `PLANE` actor class with a `head_sha` | prompt |
 | `maintainer-comment` | A new issue comment, review or review comment (`issue_comment` `created`, `pull_request_review` `submitted`, `pull_request_review_comment` `created`) by `MAINTAINER` | prompt |
 | `ci-finished` | `check_suite` `completed` with a `conclusion`, on a job branch `mintswarm/<job id>` | prompt |
 | `work-branch-push` | `push` with a `head_sha` to the work branch the facts give the event's repository | prompt |
@@ -174,7 +175,7 @@ The work branch comes from the facts, never from a constant; `dependency-change`
 ## Rendering and trust
 
 - **A toast** is `mintswarm: ` and the plane's summary on one line.
-- **A prompt line** names its rule and the plane's summary, then only fields of a checked form: the actor's login and class, the attributes `event`, `action`, `conclusion`, `head_sha`, `pull_requests` and `review_state`, the subject's URL, the work branch from the facts, and the event's id.
+- **A prompt line** names its rule and the plane's summary, then only fields of a checked form: the actor's login and class, the attributes `event`, `action`, `conclusion`, `head_sha`, `pull_requests`, `review_state` and `reasons`, the subject's URL, the work branch from the facts, and the event's id.
 - **No `UntrustedText` is rendered**, such as a branch name or a title, with one exception: the body of a comment or review by `MAINTAINER`, quoted in a fence longer than any backtick run in it, under a line naming its author. A body by anyone else is never quoted.
 - **A submission** opens with a header naming the plugin, then the lines.
 

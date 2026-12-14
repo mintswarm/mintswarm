@@ -27,7 +27,10 @@ use mintswarm_core::state_sync::queue::{
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_core::tracker::ReadFailure;
-use mintswarm_core::watch::{Normalised, Senders, WEBHOOK_KIND, normalise, untrusted};
+use mintswarm_core::watch::{
+    AppendOutcome, Filter, MERGE_REFUSED_KIND, MemoryWatchLog, Normalised, PlaneEvents, Senders,
+    WEBHOOK_KIND, WatchLog, appender, normalise, untrusted,
+};
 use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::field::{FieldChange, FieldError, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError, RepoReads};
@@ -36,14 +39,15 @@ use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CheckRun, CheckSuite,
     CodeOwners, Collaborators, CombinedStatus, Comment, CommentEdits, Comments, Cursor, Dependency,
     Direction, FieldHistory, Fields, Issue, IssueRead, IssueType, Issues, Link, LinkKind, Links,
-    Login, ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers, Review, Statuses,
-    SubItem, TrackerBase,
+    Login, ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers, Review, ReviewThread,
+    Statuses, SubItem, TrackerBase,
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::CheckRunState;
 use mintswarm_proto::job::queue::Carry;
 use mintswarm_proto::watch::v1::{
-    Actor, GitHubWebhook, IssueDependency, ItemKind, ItemRef, Subject, WatchEvent, watch_event,
+    Actor, GitHubWebhook, IssueDependency, ItemKind, ItemRef, Subject, WatchEvent, WatchFilter,
+    watch_event,
 };
 use mintswarm_rules::command::{BindingEntry, PackageKind, binding_list};
 use serde_json::{Map, Value, json};
@@ -2021,4 +2025,147 @@ async fn a_command_created_before_commands_since_is_left_unanswered() {
             assert!(fake.writes().is_empty(), "{since}: {:?}", fake.writes());
         }
     }
+}
+
+/// The bee's login, which a pipeline pull request's author is.
+const PIPELINE_BEE: &str = "mintswarm-dev-bee[bot]";
+
+/// A keeper evaluator over `fake` with the bee's login set, appending through `plane_events`
+/// when given; its lines are kept in `lines`.
+fn keeper_rig(
+    fake: &Arc<FakeTracker>,
+    plane_events: Option<PlaneEvents>,
+    lines: &Arc<Mutex<Vec<Value>>>,
+) -> Evaluator<FakeTracker, MemoryBlobs> {
+    let sink_lines = Arc::clone(lines);
+    let evaluator = Evaluator::new(
+        Arc::clone(fake),
+        Arc::new(MemoryBlobs::new()),
+        keeper_settings(),
+    )
+    .with_keeper(
+        BranchName("master".to_owned()),
+        vec!["gates".to_owned()],
+        vec![Login(PIPELINE_BEE.to_owned())],
+    )
+    .with_sink(Arc::new(move |line: &str| {
+        sink_lines
+            .lock()
+            .unwrap()
+            .push(serde_json::from_str(line).unwrap());
+    }));
+    match plane_events {
+        Some(plane_events) => evaluator.with_plane_events(plane_events),
+        None => evaluator,
+    }
+}
+
+/// Seeds a pipeline pull request `pr` by the bee that a person approved but that has an
+/// unresolved thread, so the keeper refuses it; its head.
+fn seed_refused_pull(fake: &FakeTracker, pr: u64, issue: u64) -> RevId {
+    let head = seed_ready_pull(fake, pr, issue);
+    let mut pull = fake.pull(&PrNumber(pr)).unwrap();
+    pull.author = Some(Login(PIPELINE_BEE.to_owned()));
+    fake.add_pull(pull);
+    fake.set_review_threads(
+        &PrNumber(pr),
+        vec![ReviewThread {
+            id: "T1".to_owned(),
+            resolved: false,
+            first_author: None,
+            first_body: None,
+        }],
+    );
+    head
+}
+
+/// The `plane.merge_refused` events `store` holds, in order.
+async fn merge_refusals(store: &MemoryWatchLog) -> Vec<WatchEvent> {
+    store
+        .read_after(
+            None,
+            &Filter::new(WatchFilter {
+                kinds: vec![MERGE_REFUSED_KIND.to_owned()],
+                ..WatchFilter::default()
+            })
+            .unwrap(),
+            100,
+            false,
+        )
+        .await
+        .unwrap()
+        .events
+}
+
+#[tokio::test]
+async fn a_refused_pipeline_pull_request_is_appended_once_as_a_plane_event() {
+    let fake = Arc::new(tracker());
+    let head = seed_refused_pull(&fake, 42, 4);
+    let store = Arc::new(MemoryWatchLog::new());
+    let lines = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let evaluator = keeper_rig(&fake, Some(appender(Arc::clone(&store))), &lines);
+
+    let evaluated = evaluator.run(IssueNumber(42), &Entry::pull()).await;
+    assert!(!evaluated.retry, "{:?}", lines.lock().unwrap());
+    let events = merge_refusals(&store).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    let subject = event.subject.as_ref().unwrap();
+    assert_eq!(subject.repository, REPO);
+    assert_eq!(subject.item_kind(), ItemKind::PullRequest);
+    assert_eq!(subject.number, 42);
+    assert_eq!(event.attributes["head_sha"], head.0);
+    assert_eq!(event.attributes["reasons"], "UnresolvedThreads");
+    assert_eq!(event.attributes["issue"], "4");
+    let Some(watch_event::Body::MergeRefused(body)) = &event.body else {
+        panic!("a merge refusal body: {event:?}");
+    };
+    assert_eq!(body.reasons, ["UnresolvedThreads"]);
+    assert_eq!(body.head_sha, head.0);
+    let refusal = fake
+        .comments(&IssueNumber(42))
+        .last()
+        .map(|comment| comment.id)
+        .unwrap();
+    assert_eq!(body.comment_id, refusal);
+    assert_eq!(lines.lock().unwrap()[0]["plane_event"], "appended");
+
+    // The same facts again: the keeper posts nothing, so nothing is appended.
+    let evaluated = evaluator.run(IssueNumber(42), &Entry::pull()).await;
+    assert!(!evaluated.retry);
+    assert_eq!(merge_refusals(&store).await.len(), 1);
+    let lines = lines.lock().unwrap().clone();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[1]["plane_event"], Value::Null, "{lines:?}");
+}
+
+#[tokio::test]
+async fn a_failed_append_is_reported_and_not_retried() {
+    let fake = Arc::new(tracker());
+    seed_refused_pull(&fake, 42, 4);
+    let tries = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&tries);
+    let failing: PlaneEvents = Arc::new(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err::<AppendOutcome, _>("the watch log is gone".to_owned()) })
+    });
+    let lines = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let evaluator = keeper_rig(&fake, Some(failing), &lines);
+
+    let evaluated = evaluator.run(IssueNumber(42), &Entry::pull()).await;
+    assert!(!evaluated.retry, "a failed append fails nothing");
+    assert_eq!(tries.load(Ordering::SeqCst), 1);
+    let lines = lines.lock().unwrap().clone();
+    assert_eq!(lines[0]["plane_event"], "failed", "{lines:?}");
+    assert!(lines[0]["plane_event_error"].is_string(), "{lines:?}");
+}
+
+#[tokio::test]
+async fn a_refusal_without_an_appender_is_reported_off() {
+    let fake = Arc::new(tracker());
+    seed_refused_pull(&fake, 42, 4);
+    let lines = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let evaluator = keeper_rig(&fake, None, &lines);
+    evaluator.run(IssueNumber(42), &Entry::pull()).await;
+    assert_eq!(lines.lock().unwrap()[0]["plane_event"], "off");
 }

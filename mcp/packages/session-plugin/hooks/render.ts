@@ -8,8 +8,14 @@ import type { Decision } from "./rules";
 /** What every toast starts with, so the person can tell mintswarm's from other mods'. */
 export const TOAST_PREFIX = "mintswarm: ";
 
-/** The four validated attributes a prompt line may show, beside `event` and `action`. */
-const SHOWN_ATTRIBUTES = ["conclusion", "head_sha", "pull_requests", "review_state"] as const;
+/** The five validated attributes a prompt line may show, beside `event` and `action`. */
+const SHOWN_ATTRIBUTES = [
+  "conclusion",
+  "head_sha",
+  "pull_requests",
+  "review_state",
+  "reasons",
+] as const;
 
 /** A value made of these characters only is shown; anything else is left out. */
 const PLAIN = /^[A-Za-z0-9_.,:-]{1,200}$/;
