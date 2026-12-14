@@ -1,7 +1,8 @@
 // The mintswarm-session plugin's module. Claude Code calls register when it loads the plugin.
 // This file only adapts Claude Code's `$` to the supervisor's host and registers the hooks; every
 // `$` call is made plainly at its call site, as the mod loader requires. The module runs the
-// session listener and reads only its lines, serves its own two attention tools to the model,
+// session listener and reads only its lines, serves its own two attention tools and two watch
+// tools to the model,
 // draws the attention pane and the status line's attention row; its `/msw-reload` runs one
 // built-in command, `reload-plugins`, through `$.command.run`. It calls no MCP server.
 import {
@@ -55,6 +56,15 @@ import {
   statusText,
 } from "./command";
 import { Supervisor } from "./supervisor";
+import {
+  WATCH_ADD_SPEC,
+  WATCH_ADD_TOOL,
+  WATCH_REMOVE_SPEC,
+  WATCH_REMOVE_TOOL,
+  unwatchedText,
+  watchInput,
+  watchedText,
+} from "./watch";
 
 /** The plane's watch URL when no option and no manifest default can be read. */
 export const DEFAULT_PLANE = "http://127.0.0.1:8788";
@@ -151,10 +161,14 @@ async function orNothing<T>(ask: () => T | Promise<T>): Promise<T | undefined> {
   }
 }
 
-/** The session's id: the desktop app's host session, else Claude Code's session id. */
-async function sessionId($: Engine): Promise<string> {
+/**
+ * The session's ids: first its key, the desktop app's host session, else Claude Code's session
+ * id; then Claude Code's session id too, which a holder record may name when Bash sees no host id.
+ */
+async function sessionIds($: Engine): Promise<[string, ...string[]]> {
   const host = await orNothing(() => $.env.get("CLAUDE_CODE_HOST_SESSION_ID"));
-  return host !== undefined && host !== "" ? host : $.session.id();
+  const own = await $.session.id();
+  return host !== undefined && host !== "" ? [host, own] : [own];
 }
 
 /** The child `$.process.open` started, read and closed through `$.process`. */
@@ -226,7 +240,7 @@ async function registerTool($: Engine, spec: ToolSpec, full: string): Promise<st
 /** `session.start`: a new supervisor for the session, which loads its entry and starts. */
 async function start($: Engine, e: StartEvent): Promise<void> {
   supervisor?.end("reload");
-  const session = await sessionId($);
+  const [session, ...aliases] = await sessionIds($);
   const repo = await orNothing(() => $.session.repo());
   const root = repo?.root ?? (await $.session.root());
   const manifest = await orNothing(() => $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`));
@@ -240,6 +254,7 @@ async function start($: Engine, e: StartEvent): Promise<void> {
   const current = new Supervisor({
     host,
     session,
+    aliases,
     interactive: e.isInteractive === true,
     root,
     listener: await listenerPath($.plugin.root, root, (path) => host.exists(path)),
@@ -270,6 +285,8 @@ async function start($: Engine, e: StartEvent): Promise<void> {
   for (const [spec, full] of [
     [ADD_SPEC, ADD_TOOL],
     [REMOVE_SPEC, REMOVE_TOOL],
+    [WATCH_ADD_SPEC, WATCH_ADD_TOOL],
+    [WATCH_REMOVE_SPEC, WATCH_REMOVE_TOOL],
   ] as const) {
     const failure = await registerTool($, spec, full);
     if (failure !== undefined) {
@@ -298,7 +315,8 @@ async function restart($: Engine): Promise<void> {
   const current = supervisor;
   if (current !== undefined) {
     current.rebind(hostOf($));
-    await current.rekey(await sessionId($));
+    const [session, ...aliases] = await sessionIds($);
+    await current.rekey(session, aliases);
   }
 }
 
@@ -348,6 +366,25 @@ async function attend($: Engine, e: ToolRunEvent, add: boolean): Promise<ToolRun
     return { result: added };
   }
   return { result: removedText(input.url, change.listed, change.count) };
+}
+
+/** `watch_add` and `watch_remove`: a change to the hand-watched items, answered to the model. */
+async function watch($: Engine, e: ToolRunEvent, add: boolean): Promise<ToolRunAnswer> {
+  const current = supervisor;
+  if (current === undefined) {
+    return { deny: `mintswarm: ${NOT_STARTED}` };
+  }
+  current.rebind(hostOf($));
+  const input = watchInput(e);
+  if ("refused" in input) {
+    return { deny: input.refused };
+  }
+  const change = add ? await current.watch(input.url) : await current.unwatch(input.url);
+  if ("refused" in change) {
+    return { deny: change.refused };
+  }
+  const answer = add ? watchedText : unwatchedText;
+  return { result: answer(input.url, change.listed, change.count) };
 }
 
 /** `/msw-attention`: opens the pane, which the person's command places at any width. */
@@ -449,6 +486,8 @@ export function register(on: On): void {
   on("command.run", { command: RELOAD }, ($, e) => Promise.resolve({ text: reloadPlugins($, e) }));
   on("tool.run", { tool: ADD_TOOL }, ($, e) => attend($, e, true));
   on("tool.run", { tool: REMOVE_TOOL }, ($, e) => attend($, e, false));
+  on("tool.run", { tool: WATCH_ADD_TOOL }, ($, e) => watch($, e, true));
+  on("tool.run", { tool: WATCH_REMOVE_TOOL }, ($, e) => watch($, e, false));
   on("ui.render", { component: "Pane", requestId: PANE }, ($, e) =>
     Promise.resolve(drawPane($, e)),
   );

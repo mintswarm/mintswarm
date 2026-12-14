@@ -206,8 +206,11 @@ describe("the status", () => {
       entry: { ...emptyEntry(0), toasts: true },
       status: "connected",
       cursorAgeMs: 3 * 3600_000,
+      held: [7, 12],
+      watching: 1,
     });
-    expect(text.split("\n")).toHaveLength(7);
+    expect(text.split("\n")).toHaveLength(8);
+    expect(text).toContain("- watching: held jobs #7, #12; 1 by hand");
     expect(text).toContain("stored 3 h ago");
   });
 });

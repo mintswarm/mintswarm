@@ -2,11 +2,14 @@
 // a setting is on, turns each of its lines into one store write, toasts and pending prompt lines,
 // submits the pending lines in batches, and reports failures once. It reaches Claude Code only
 // through the injected host, and the plane and the runner only through the listener's lines: the
-// project facts come from its `facts` line, and the runner's state from its `runner` line.
+// project facts come from its `facts` line, the runner's state from its `runner` line, and the
+// holder records from its `holders` line. Each event is routed against the live peers' watch sets,
+// read from the shared store at most every 15 s.
 import type {
   AttentionItem,
   Child,
   Entry,
+  HolderRecord,
   Host,
   ListenerLine,
   PendingLine,
@@ -29,9 +32,13 @@ import {
   setSetting,
   staleEntries,
   unmarkItem,
+  unwatchItem,
+  watchItem,
+  withoutLive,
   type LineState,
   type Setting,
 } from "./entry";
+import { PEERS_MS, heldBy, peerSets, pruneLearnt, urlKey, type Peer } from "./watch";
 import type { StatusView } from "./attention";
 import {
   TOAST_PREFIX,
@@ -79,6 +86,8 @@ export interface SupervisorOptions {
   readonly host: Host;
   /** The session's id; its entry is `session/<id>`. */
   readonly session: string;
+  /** The other ids the session goes by, such as `$.session.id()` beside the host id. */
+  readonly aliases?: readonly string[];
   /** Whether a person sees the session: headless sessions get no toasts. */
   readonly interactive: boolean;
   /** The session's checkout root, whose runner daemon the listener reads. */
@@ -113,6 +122,10 @@ export interface Report {
   readonly runnerAgeMs?: number;
   /** Why prompt delivery waits for the next session start, when a submission threw. */
   readonly suspended?: string;
+  /** The issues of the jobs the holder records say this session holds. */
+  readonly held: readonly number[];
+  /** How many items the session watches by hand. */
+  readonly watching: number;
 }
 
 /**
@@ -161,6 +174,35 @@ export function parseFacts(value: unknown): ProjectFacts {
   return { repositories: read };
 }
 
+/** The holder records in a `holders` line's value; a malformed record is left out. */
+export function parseHolders(value: unknown): HolderRecord[] {
+  const records: HolderRecord[] = [];
+  for (const item of Array.isArray(value) ? (value as unknown[]) : []) {
+    const { session, repository, issue, branch } = (item ?? {}) as Record<string, unknown>;
+    if (
+      typeof session === "string" &&
+      typeof repository === "string" &&
+      typeof issue === "number" &&
+      typeof branch === "string"
+    ) {
+      records.push({ session, repository, issue, branch });
+    }
+  }
+  return records;
+}
+
+/** The job branch of a job worktree root, `<main>/.mintswarm/worktrees/mintswarm-<issue>-<slug>`. */
+export function jobBranchOf(root: string): string | undefined {
+  const match = /\/\.mintswarm\/worktrees\/mintswarm-([^/]+)\/?$/.exec(root);
+  return match === null ? undefined : `mintswarm/${match[1] ?? ""}`;
+}
+
+/** `entry` with `ids` among its aliases. */
+function withAliases(entry: Entry, ids: readonly string[]): Entry {
+  const aliases = [...new Set([...(entry.aliases ?? []), ...ids.filter((id) => id !== "")])];
+  return aliases.length === (entry.aliases ?? []).length ? entry : { ...entry, aliases };
+}
+
 /** A failure's message, for `lastError` and the log. */
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -190,6 +232,12 @@ export class Supervisor {
   /** The facts from the current child's `facts` line; its events wait for them. */
   private facts: ProjectFacts | undefined;
   private runner: { readonly state: RunnerState; readonly at: number } | undefined;
+  /** The holder records from the listener's last `holders` line. */
+  private holders: readonly HolderRecord[] = [];
+  /** The peers' entries, as last read from the store, and when. */
+  private peers: { readonly at: number; readonly list: readonly Peer[] } | undefined;
+  /** Whether a holder record naming another session for this session's own worktree was reported. */
+  private holderMissReported = false;
   private line: LineState;
   /** Bumped whenever the listener stops, so the loops of an older child end. */
   private generation = 0;
@@ -267,7 +315,10 @@ export class Supervisor {
     try {
       const stored = readEntry(await this.host.storeGet(this.key), this.host.now());
       this.loaded = true;
-      this.entry = applyEnv(stored ?? emptyEntry(this.host.now()), this.options.env);
+      this.entry = withAliases(applyEnv(stored ?? emptyEntry(this.host.now()), this.options.env), [
+        this.options.session,
+        ...(this.options.aliases ?? []),
+      ]);
       const version = await this.host.version();
       if (!atLeast(version, MIN_VERSION)) {
         this.shortfall = `Claude Code ${version} is older than ${MIN_VERSION}, which the session module needs`;
@@ -322,7 +373,14 @@ export class Supervisor {
         ? {}
         : { runner: runner.state, runnerAgeMs: this.host.now() - runner.at }),
       ...(this.suspended === undefined ? {} : { suspended: this.suspended }),
+      held: heldBy(this.ids(), this.holders).map((record) => record.issue),
+      watching: (this.entry.watch ?? []).length,
     };
+  }
+
+  /** Every id the session goes by: its store key's id and its aliases. */
+  private ids(): string[] {
+    return [...new Set([this.key.slice(SESSION_PREFIX.length), ...(this.entry.aliases ?? [])])];
   }
 
   /**
@@ -403,32 +461,55 @@ export class Supervisor {
 
   /** Adds `url` to the attention list, or replaces its item when it is listed. */
   async mark(url: string, why: string): Promise<AttentionChange> {
-    return this.changeAttention(
+    return this.changeList(
+      "attention",
       `${url} was not added`,
       (entry, now) => markItem(entry, { url, why, at: now }, now),
-      url,
+      (item) => item.url === url,
     );
   }
 
   /** Removes `url` from the attention list; a URL not listed changes nothing and stores nothing. */
   async unmark(url: string): Promise<AttentionChange> {
-    return this.changeAttention(
+    return this.changeList(
+      "attention",
       `${url} was not removed`,
       (entry, now) => unmarkItem(entry, url, now),
-      url,
+      (item) => item.url === url,
+    );
+  }
+
+  /** Adds `url`'s issue or pull request to the hand-watched items, or replaces its item. */
+  async watch(url: string): Promise<AttentionChange> {
+    return this.changeList(
+      "watch",
+      `${url} was not watched`,
+      (entry, now) => watchItem(entry, { url, at: now }, now),
+      (item) => urlKey(item.url) === urlKey(url),
+    );
+  }
+
+  /** Removes `url`'s issue or pull request from the hand-watched items; derived items stay. */
+  async unwatch(url: string): Promise<AttentionChange> {
+    return this.changeList(
+      "watch",
+      `${url} was not unwatched`,
+      (entry, now) => unwatchItem(entry, url, now),
+      (item) => urlKey(item.url) === urlKey(url),
     );
   }
 
   /**
-   * One change to the attention list. It waits for the `session.start` work, and when the stored
-   * entry was never read it runs the start again; if the entry still cannot be read, the change
-   * is refused and recorded, as a setting change is. Otherwise the entry is stored, in order
-   * behind earlier writes, and the pane is drawn again.
+   * One change to the attention list or the hand-watched items. It waits for the `session.start`
+   * work, and when the stored entry was never read it runs the start again; if the entry still
+   * cannot be read, the change is refused and recorded, as a setting change is. Otherwise the
+   * entry is stored, in order behind earlier writes, and an attention change draws the pane again.
    */
-  private async changeAttention(
+  private async changeList(
+    field: "attention" | "watch",
     refusal: string,
     change: (entry: Entry, now: number) => Entry,
-    url: string,
+    matches: (item: { readonly url: string }) => boolean,
   ): Promise<AttentionChange> {
     await this.starting;
     if (!this.loaded && !(await this.retryStart())) {
@@ -436,17 +517,20 @@ export class Supervisor {
       this.record(message);
       return { refused: `mintswarm: ${message}` };
     }
-    const listed = this.items().some((item) => item.url === url);
+    const count = (): number => (this.entry[field] ?? []).length;
+    const listed = (this.entry[field] ?? []).some(matches);
     const next = change(this.entry, this.host.now());
-    if (next.attention === this.entry.attention) {
-      return { listed, count: this.items().length };
+    if (next[field] === this.entry[field]) {
+      return { listed, count: count() };
     }
     this.entry = next;
     this.line = { ...this.line, entry: this.entry };
     this.persist();
     await this.writes;
-    this.redraw();
-    return { listed, count: this.items().length };
+    if (field === "attention") {
+      this.redraw();
+    }
+    return { listed, count: count() };
   }
 
   /**
@@ -477,6 +561,7 @@ export class Supervisor {
     this.gone = true;
     this.ended = true;
     this.stopListener();
+    this.persist();
     this.status = "off";
     this.redraw();
   }
@@ -485,7 +570,7 @@ export class Supervisor {
    * A `classic.SessionStart`: when the session's key changed, its entry moves to the new key
    * with everything in it; then the listener runs again if a setting is on and it is not running.
    */
-  async rekey(session: string): Promise<void> {
+  async rekey(session: string, aliases: readonly string[] = []): Promise<void> {
     this.gone = false;
     this.ended = false;
     this.suspended = undefined;
@@ -495,7 +580,9 @@ export class Supervisor {
     } else if (next !== this.key) {
       const from = this.key;
       this.key = next;
-      this.entry = { ...this.entry, touched_at: this.host.now() };
+      // The aliases move with the entry: a job held under an earlier key stays held.
+      const ids = [from.slice(SESSION_PREFIX.length), session, ...aliases];
+      this.entry = { ...withAliases(this.entry, ids), touched_at: this.host.now() };
       this.line = { ...this.line, entry: this.entry };
       this.writes = this.writes
         .then(async () => {
@@ -639,8 +726,13 @@ export class Supervisor {
     }
   }
 
-  /** Stops the listener outright: the child, the restart and the batch timer; reports start over. */
+  /**
+   * Stops the listener outright: the child, the restart and the batch timer; reports start over.
+   * The liveness stamp is dropped, so peers stop counting this session's watch set.
+   */
   private stopListener(): void {
+    this.entry = withoutLive(this.entry);
+    this.line = { ...this.line, entry: this.entry };
     this.closeChild();
     this.endRunnerWait(false);
     this.batch?.cancel();
@@ -817,6 +909,10 @@ export class Supervisor {
       this.onStatus(line);
       return;
     }
+    if ("holders" in line) {
+      this.onHolders(parseHolders(line.holders));
+      return;
+    }
     let result;
     if ("event" in line) {
       const facts = this.facts;
@@ -826,7 +922,13 @@ export class Supervisor {
         );
         return;
       }
-      result = handleEvent(this.line, line.event, facts, this.host.now());
+      const peers = await this.readPeers();
+      const now = this.host.now();
+      result = handleEvent(this.line, line.event, facts, now, {
+        ids: this.ids(),
+        holders: this.holders,
+        peers: peerSets(peers, this.holders, now),
+      });
     } else {
       result = handleMark(this.line, line.mark, this.host.now());
     }
@@ -842,6 +944,58 @@ export class Supervisor {
     if (result.prompted) {
       this.scheduleBatch();
     }
+  }
+
+  /**
+   * A `holders` line: the records are kept, the pull requests learnt on branches no longer held
+   * are dropped, and a record for this session's own job worktree that names none of its ids is
+   * reported once.
+   */
+  private onHolders(holders: readonly HolderRecord[]): void {
+    this.holders = holders;
+    const pruned = pruneLearnt(this.entry, this.ids(), holders);
+    if (pruned !== this.entry) {
+      this.entry = pruned;
+      this.line = { ...this.line, entry: this.entry };
+      this.persist();
+    }
+    const branch = jobBranchOf(this.options.root);
+    const own = holders.find((record) => record.branch === branch);
+    if (own !== undefined && !this.ids().includes(own.session) && !this.holderMissReported) {
+      this.holderMissReported = true;
+      this.record(
+        `the holder record of this session's job worktree names session ${own.session}, none of this session's ids (${this.ids().join(", ")}), so its events are routed as another session's`,
+      );
+    }
+  }
+
+  /**
+   * The peers' entries, read from the store again once `PEERS_MS` have passed since the last
+   * read. A failed read leaves no peers, so every event is delivered, and is logged.
+   */
+  private async readPeers(): Promise<readonly Peer[]> {
+    const now = this.host.now();
+    if (this.peers !== undefined && now - this.peers.at < PEERS_MS) {
+      return this.peers.list;
+    }
+    const list: Peer[] = [];
+    try {
+      for (const key of await this.host.storeKeys()) {
+        if (key.startsWith(SESSION_PREFIX) && key !== this.key) {
+          const entry = readEntry(await this.host.storeGet(key), now);
+          if (entry !== undefined) {
+            list.push({ ids: [key.slice(SESSION_PREFIX.length), ...(entry.aliases ?? [])], entry });
+          }
+        }
+      }
+    } catch (error) {
+      list.length = 0;
+      this.host.log(
+        `could not read the other sessions' watch sets, so every event is delivered: ${messageOf(error)}`,
+      );
+    }
+    this.peers = { at: now, list };
+    return list;
   }
 
   /**

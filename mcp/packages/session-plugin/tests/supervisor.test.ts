@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Entry } from "../hooks/api";
+import type { Entry, HolderRecord, ListenerLine } from "../hooks/api";
 import { statusText } from "../hooks/command";
 import { emptyEntry, readEntry } from "../hooks/entry";
 import { RESUBMIT_NOTE, runnerBackToast } from "../hooks/render";
@@ -15,7 +15,17 @@ import {
   splitLines,
   type SupervisorOptions,
 } from "../hooks/supervisor";
-import { FACTS_LINE, FakeHost, RUNNER_LINE, flush, maintainerComment, webhook } from "./fake-mod";
+import { register } from "../hooks/session";
+import { WATCH_ADD_TOOL } from "../hooks/watch";
+import {
+  FACTS_LINE,
+  FakeEngine,
+  FakeHost,
+  RUNNER_LINE,
+  flush,
+  maintainerComment,
+  webhook,
+} from "./fake-mod";
 
 const LISTENER = "/repo/build/mcp/session-plugin/listener.mjs";
 const KEY = "session/s1";
@@ -890,5 +900,213 @@ describe("reading the child", () => {
       1000, 2000, 4000, 30_000, 30_000,
     ]);
     expect(backoffMs(0, 0.999)).toBeCloseTo(1250, -1);
+  });
+});
+
+describe("the watch set", () => {
+  const PLANE = "http://plane";
+  const held = (session: string, issue: number): HolderRecord => ({
+    session,
+    repository: "example/project",
+    issue,
+    branch: `mintswarm/${String(issue)}-x`,
+  });
+  const heartbeat: ListenerLine = { mark: { kind: "MARK_KIND_HEARTBEAT", cursor: "" } };
+  let next = 0;
+  /** A maintainer comment on issue `number`, with a fresh id. */
+  const comment = (number = 7) => {
+    next += 1;
+    return { event: maintainerComment({ id: `w-${String(next)}`, number }) };
+  };
+
+  /** A supervisor for session `key` on `host`, toasts on, begun and, with `catchUp`, caught up. */
+  async function session(
+    host: FakeHost,
+    key: string,
+    options: Partial<SupervisorOptions> = {},
+    stored: Partial<Entry> = { toasts: true },
+    catchUp = true,
+  ) {
+    host.store.set(`session/${key}`, { ...emptyEntry(host.time), ...stored });
+    const supervisor = new Supervisor({
+      host,
+      session: key,
+      interactive: true,
+      root: "/repo",
+      listener: LISTENER,
+      plane: PLANE,
+      env: undefined,
+      random: () => 0,
+      ...options,
+    });
+    await supervisor.begin();
+    await flush();
+    if (catchUp) {
+      host.child().line(caughtUp);
+      await flush();
+    }
+    const write = async (line: ListenerLine): Promise<void> => {
+      host.child().line(line);
+      await flush();
+    };
+    return { host, supervisor, write };
+  }
+
+  /** Two sessions on one store with one clock's time. */
+  function hosts(): [FakeHost, FakeHost] {
+    const store = new Map<string, unknown>();
+    return [new FakeHost(store), new FakeHost(store)];
+  }
+
+  async function advance(ms: number, ...all: FakeHost[]): Promise<void> {
+    for (const host of all) {
+      await host.advance(ms);
+    }
+  }
+
+  it("keeps from this session a comment on a live peer's held issue, the peer named by an alias", async () => {
+    const [ha, hb] = hosts();
+    const b = await session(hb, "h-b", { aliases: ["s-b"] });
+    await b.write({ holders: [held("s-b", 7)] });
+    await b.write(heartbeat);
+    const a = await session(ha, "s-a");
+    await a.write({ holders: [held("s-b", 7)] });
+    await a.write(comment());
+    expect(ha.toasts).toEqual([]);
+    const entry = readEntry(ha.store.get("session/s-a"), ha.time);
+    expect(entry?.recent).toContain(`w-${String(next)}`);
+    await b.write(comment());
+    expect(hb.toasts).toHaveLength(1);
+  });
+
+  it("delivers a maintainer comment on the session's own held issue as a prompt", async () => {
+    const host = new FakeHost();
+    const own = await session(host, "s-1", {}, { prompts: true });
+    await own.write({ holders: [held("s-1", 7), held("x-9", 8)] });
+    await own.write(comment());
+    await host.advance(BATCH_MS);
+    expect(host.submissions).toHaveLength(1);
+    expect(own.supervisor.report().held).toEqual([7]);
+    expect(statusText(own.supervisor.report())).toContain("held jobs #7");
+    expect(host.logs).toEqual([]);
+  });
+
+  it("holds a job whose record names $.session.id() when the key is the host id", async () => {
+    const host = new FakeHost();
+    const own = await session(host, "h-1", { aliases: ["s-1"] });
+    await own.write({ holders: [held("s-1", 7)] });
+    expect(own.supervisor.report().held).toEqual([7]);
+  });
+
+  it("reports once when the record of its own job worktree names another session", async () => {
+    const host = new FakeHost();
+    const root = "/main/.mintswarm/worktrees/mintswarm-1-x";
+    const own = await session(host, "s-1", { root });
+    await own.write({ holders: [held("x-9", 1)] });
+    await own.write({ holders: [held("x-9", 1), held("x-9", 2)] });
+    expect(host.logs.filter((log) => log.includes("x-9"))).toHaveLength(1);
+    expect(readEntry(host.store.get("session/s-1"), 0)?.lastError).toContain("x-9");
+    expect(own.supervisor.report().held).toEqual([]);
+  });
+
+  it("delivers a work-branch push and a gap even when a live peer holds every item", async () => {
+    const [ha, hb] = hosts();
+    const b = await session(hb, "b");
+    await b.write({ holders: [held("b", 7)] });
+    await b.write(heartbeat);
+    const a = await session(ha, "a", {}, { toasts: true, prompts: true });
+    await a.write({ holders: [held("b", 7)] });
+    await a.write({
+      event: webhook({
+        id: "push-1",
+        event: "push",
+        number: 0,
+        attributes: { head_sha: "0".repeat(40) },
+        detail: { ref: "trunk" },
+      }),
+    });
+    await a.write({ mark: { kind: "MARK_KIND_GAP", prunedBefore: "2026-12-01T00:00:00Z" } });
+    expect(ha.toasts).toHaveLength(2);
+    await ha.advance(BATCH_MS);
+    expect(ha.submissions).toHaveLength(1);
+    expect(ha.submissions[0]).toContain("id push-1");
+  });
+
+  it("watches a hand-added URL until it is removed, and denies a URL that is no GitHub item", async () => {
+    const [ha, hb] = hosts();
+    const b = await session(hb, "b");
+    await b.write({ holders: [held("b", 7)] });
+    await b.write(heartbeat);
+    const a = await session(ha, "a");
+    await a.write({ holders: [held("b", 7)] });
+    const url = "https://github.com/example/project/issues/7";
+    expect(await a.supervisor.watch(url)).toEqual({ listed: false, count: 1 });
+    await a.write(comment());
+    expect(ha.toasts).toHaveLength(1);
+    expect(await a.supervisor.unwatch(url)).toEqual({ listed: true, count: 0 });
+    await a.write(comment());
+    expect(ha.toasts).toHaveLength(1);
+
+    const engine = new FakeEngine(new FakeHost());
+    const hooks = engine.hooks(register);
+    await hooks.start({ isInteractive: true });
+    expect(await hooks.tool(WATCH_ADD_TOOL, { url: "https://example.com/x" })).toHaveProperty(
+      "deny",
+    );
+    expect(await hooks.tool(WATCH_ADD_TOOL, { url })).toHaveProperty("result");
+    expect(readEntry(engine.host.store.get("session/session-a"), 0)?.watch).toHaveLength(1);
+  });
+
+  it("drops the liveness stamp when the listener stops and when the session ends", async () => {
+    const host = new FakeHost();
+    const own = await session(host, "s-1");
+    await own.write(heartbeat);
+    expect(readEntry(host.store.get("session/s-1"), 0)?.live_at).toBe(host.time);
+    own.supervisor.end("prompt_input_exit");
+    await own.supervisor.settled();
+    expect(readEntry(host.store.get("session/s-1"), 0)).not.toHaveProperty("live_at");
+  });
+
+  it("routes by snapshots up to 15 s old that err toward delivery", async () => {
+    const [ha, hb] = hosts();
+    // A has not caught up yet, so it has written no stamp.
+    const a = await session(ha, "a", {}, { toasts: true }, false);
+    const b = await session(hb, "b");
+    const holders: ListenerLine = { holders: [held("a", 7)] };
+    await a.write(holders);
+    await b.write(holders);
+    // t0: B's first snapshot comes before A has written its stamp.
+    await b.write(comment());
+    expect(hb.toasts).toHaveLength(1);
+    // t0 + 1 s: A's first mark writes its stamp; B's write in between leaves it alone.
+    await advance(1_000, ha, hb);
+    await a.write(caughtUp);
+    await b.write(heartbeat);
+    await a.write(comment());
+    expect(ha.toasts).toHaveLength(1);
+    expect(readEntry(ha.store.get("session/a"), 0)?.live_at).toBe(ha.time);
+    await b.write(comment());
+    expect(hb.toasts).toHaveLength(2);
+    // t0 + 16 s: B reads the peers again and sees A live.
+    await advance(15_000, ha, hb);
+    await b.write(comment());
+    expect(hb.toasts).toHaveLength(2);
+    await b.write(comment(99));
+    expect(hb.toasts).toHaveLength(3);
+    await a.write(comment());
+    expect(ha.toasts).toHaveLength(2);
+    // t0 + 20 s: A turns its toasts off and drops its stamp; B's snapshot is still the old one.
+    await a.write(comment());
+    expect(ha.toasts).toHaveLength(3);
+    await advance(4_000, ha, hb);
+    await a.supervisor.set("toasts", false);
+    await b.write(comment());
+    expect(hb.toasts).toHaveLength(3);
+    // t0 + 31 s: B reads the peers again; A no longer counts.
+    await advance(11_000, ha, hb);
+    await b.write(comment());
+    expect(hb.toasts).toHaveLength(4);
+    await b.write(comment(99));
+    expect(hb.toasts).toHaveLength(5);
   });
 });
