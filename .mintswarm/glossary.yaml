@@ -1926,3 +1926,23 @@ terms:
     see: ["claim", "continuation", "phase 1", "phase-2 entry", "stride schedule", "phase-2 guard"]
     refs: ["docs/architecture/job-queue.md#claim-order"]
     symbols: ["ranked", "ClaimClass"]
+
+  - term: "setup step"
+    definition: >-
+      A mintswarm-server project setup subcommand that a project's admin runs to prepare the
+      project's repositories or locations on the host, such as its settings location, its memory
+      store or its work branch's landing ruleset, and that refuses before any write when one of
+      its checks fails.
+    kind: "project"
+    see: ["project setup file", "envoy", "ruleset"]
+    refs: ["docs/architecture/projects.md", "crates/server/README.md"]
+
+  - term: "bootstrap check"
+    definition: >-
+      The landing setup step's check, before it creates the ruleset, that the keeper App
+      completed a mintswarm/landing run and github-actions a run of each required CI check on a
+      pull request into the work branch within the last seven days, since GitHub ties a required
+      check to an App only once that App has posted it recently.
+    kind: "project"
+    see: ["setup step", "required check", "required CI check", "keeper"]
+    refs: ["docs/architecture/projects.md"]
