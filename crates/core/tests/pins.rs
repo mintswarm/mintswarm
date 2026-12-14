@@ -557,6 +557,53 @@ async fn definitions_with_imports_are_refused() {
 }
 
 #[tokio::test]
+async fn only_the_documents_and_the_referenced_files_are_read() {
+    let project = one_repo();
+    let text = verdict_pipeline("").replace(
+        "writer: { model: m1 }",
+        "writer: { model: m1, fragments: [agents/w.md] }",
+    );
+    let host = serve_program(&project, "judged", &text);
+    let fragment = "You write plans.\n";
+    host.put_file("o/a", BASE_A, ".mintswarm/agents/w.md", fragment);
+    // A listed file no pipeline references, which the host cannot return inline.
+    host.put_file("o/a", BASE_A, ".mintswarm/notes/big.bin", "");
+    host.fail_file(
+        "o/a",
+        BASE_A,
+        ".mintswarm/notes/big.bin",
+        RepoReadError::TooLarge,
+    );
+    let (pins, blobs) = pinned(&project, &host).await;
+    let (_, program) = stored_program(&pins, &blobs).await;
+    // The referenced fragment is in the manifest with the sha256 of its bytes.
+    assert_eq!(
+        program.pointer("/manifest/agents~1w.md/sha256"),
+        Some(&Value::String(sha256_hex(fragment.as_bytes())))
+    );
+    assert_eq!(
+        program
+            .get("manifest")
+            .and_then(Value::as_object)
+            .map(|manifest| manifest.len()),
+        Some(1)
+    );
+
+    // A referenced file that cannot be read fails the pin.
+    host.fail_file(
+        "o/a",
+        BASE_A,
+        ".mintswarm/agents/w.md",
+        RepoReadError::TooLarge,
+    );
+    let error = pin_item(&host, &project, &MemoryBlobs::new())
+        .await
+        .expect_err("the referenced file cannot be read");
+    assert_eq!(error.class(), "read_too_large");
+    assert!(!error.is_refused());
+}
+
+#[tokio::test]
 async fn no_pipeline_definitions_pin_with_no_program() {
     let project = one_repo();
     let host = serve(&project, BASE_A);

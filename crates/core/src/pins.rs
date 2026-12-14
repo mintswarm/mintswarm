@@ -8,12 +8,12 @@
 //!   [`load_project_config`], stage files included, over a [`PinHost`], and puts every distinct
 //!   blob it read into a [`BlobStore`]. Each document read gives a [`ConfigRow`]; an optional
 //!   file absent at its commit gives one with no sha256. It then lists the definitions location
-//!   at its commit, reads every listed file for the sha256 the program's manifest records,
-//!   parses its pipeline documents ([`document_set`]) and compiles them against
+//!   at its commit, reads its pipeline documents ([`document_set`]) and compiles them against
 //!   the pinned settings ([`LoadContextFromConfig::from_config`]), so a `$setting` reference
 //!   resolves at the settings commit, and puts the program's canonical bytes into the store under
 //!   their sha256, which [`ItemPins::program`] records; with no pipeline document there is no
-//!   program.
+//!   program. Of the location's other files it reads only those the program's manifest
+//!   references, for their sha256, so an unreferenced file is never read.
 //! - **Storing.** [`PgPins::insert`] writes the pins, the bases and the rows in one locked
 //!   transaction of the job queue, only when the work item has no pins yet, so the first writer
 //!   wins and config pushed later changes nothing. [`PgPins::repin`] replaces all of them
@@ -48,7 +48,8 @@ use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::{Host, RepoReadError};
 use mintswarm_domain::ids::{IssueNumber, ProjectId, RepoKey, RevId, WorkItemId};
 use mintswarm_domain::pipeline::load::{
-    CompiledProgram, DocumentSet, LoadContext, LoadError, LoadInput, compile, document_set,
+    CompiledProgram, DocumentSet, FileOrigin, LoadContext, LoadError, LoadInput, compile,
+    document_set,
 };
 use mintswarm_domain::project::{CodeRepository, Location, ProjectRecord};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
@@ -537,11 +538,17 @@ fn has_imports(value: &serde_json::Value) -> bool {
         .is_some_and(|imports| !imports.is_empty())
 }
 
+/// The sha256 every listed file has in the first compile, before any file it references is
+/// read. The loader reads a listing's sha256 only for a referenced file, the manifest's.
+const UNREAD: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
 /// The compiled program of the definitions of `record` at `pins.definitions`, against the
 /// settings of `config`, or `None` when the location holds no pipeline document. It lists the
-/// location through `host`, reads every listed file once for the sha256 of its bytes, which the
-/// program's manifest records, parses the document set ([`document_set`]) from those bytes,
-/// refuses a set with imports before compiling, and compiles with no packs.
+/// location through `host`, reads and parses the document set ([`document_set`]), and refuses a
+/// set with imports before compiling. It compiles twice, with no packs: first against the
+/// listing with [`UNREAD`] for every file it has not read, then, after reading the files the
+/// first program's manifest serves from the project, against the listing with their sha256s.
+/// So the pin reads only the pipeline documents and the files the program references.
 async fn compile_definitions<H: PinHost>(
     host: &H,
     record: &ProjectRecord,
@@ -550,50 +557,24 @@ async fn compile_definitions<H: PinHost>(
 ) -> Result<Option<CompiledProgram>, PinError> {
     let location = record.definitions();
     let repo = HostedRepo::of_location(location);
-    let files = host
+    let mut listing: BTreeMap<String, String> = host
         .list_files(&repo, &pins.definitions, &location.path)
         .await
         .map_err(|error| PinError::Definitions {
             path: location.path.clone(),
             error,
-        })?;
-    // The document set depends on the paths only, so it is selected before any read.
-    let paths: BTreeMap<String, String> = files
-        .iter()
-        .map(|file| (file.clone(), String::new()))
+        })?
+        .into_iter()
+        .map(|file| (file, UNREAD.to_owned()))
         .collect();
-    if document_set(&paths).is_empty() {
+    let paths = document_set(&listing);
+    if paths.is_empty() {
         return Ok(None);
     }
-    let mut listing = BTreeMap::new();
-    let mut bytes_of = BTreeMap::new();
-    for file in files {
-        let path = under(location, &file);
-        let read = host
-            .read_file(
-                &repo,
-                &pins.definitions,
-                &RepoPath(path.as_bytes().to_vec()),
-            )
-            .await
-            .map_err(|error| PinError::Definitions {
-                path: path.clone(),
-                error,
-            })?;
-        let Some(bytes) = read else {
-            // Listed, but absent when read.
-            return Err(PinError::Definitions {
-                path,
-                error: RepoReadError::Unexpected,
-            });
-        };
-        listing.insert(file.clone(), sha256_hex(&bytes));
-        bytes_of.insert(file, bytes);
-    }
-    let paths = document_set(&listing);
     let mut documents = Vec::with_capacity(paths.len());
     for document in paths {
-        let bytes = bytes_of.remove(&document).unwrap_or_default();
+        let bytes = read_listed(host, &repo, pins, location, &document).await?;
+        listing.insert(document.clone(), sha256_hex(&bytes));
         let Ok(text) = String::from_utf8(bytes) else {
             return Err(PinError::PipelineYaml {
                 document,
@@ -614,13 +595,60 @@ async fn compile_definitions<H: PinHost>(
     if !imports.is_empty() {
         return Err(PinError::Imports { documents: imports });
     }
-    let input = LoadInput {
-        project: DocumentSet { documents, listing },
-        packs: Vec::new(),
+    let context = LoadContext::from_config(config);
+    let compile_with = |listing: &BTreeMap<String, String>| {
+        let input = LoadInput {
+            project: DocumentSet {
+                documents: documents.clone(),
+                listing: listing.clone(),
+            },
+            packs: Vec::new(),
+        };
+        compile(input, &context).map_err(PinError::Pipeline)
     };
-    compile(input, &LoadContext::from_config(config))
-        .map(Some)
-        .map_err(PinError::Pipeline)
+    let first = compile_with(&listing)?;
+    let referenced: BTreeSet<String> = first
+        .manifest
+        .values()
+        .filter(|file| {
+            file.origin == FileOrigin::Project
+                && listing
+                    .get(&file.path)
+                    .is_some_and(|sha256| sha256 == UNREAD)
+        })
+        .map(|file| file.path.clone())
+        .collect();
+    if referenced.is_empty() {
+        return Ok(Some(first));
+    }
+    for file in referenced {
+        let bytes = read_listed(host, &repo, pins, location, &file).await?;
+        listing.insert(file, sha256_hex(&bytes));
+    }
+    compile_with(&listing).map(Some)
+}
+
+/// The bytes of `file`, listed under `location` at `pins.definitions`; a listed file absent
+/// when read is an unexpected read error.
+async fn read_listed<H: PinHost>(
+    host: &H,
+    repo: &HostedRepo,
+    pins: &Pins,
+    location: &Location,
+    file: &str,
+) -> Result<Vec<u8>, PinError> {
+    let path = under(location, file);
+    let read = host
+        .read_file(repo, &pins.definitions, &RepoPath(path.as_bytes().to_vec()))
+        .await
+        .map_err(|error| PinError::Definitions {
+            path: path.clone(),
+            error,
+        })?;
+    read.ok_or(PinError::Definitions {
+        path,
+        error: RepoReadError::Unexpected,
+    })
 }
 
 /// Puts `bytes` into `blobs` under `sha256`.
