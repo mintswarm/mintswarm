@@ -1,6 +1,17 @@
-import { createClient, type Client } from "@connectrpc/connect";
+import { createClient, type Client, type Interceptor, type Transport } from "@connectrpc/connect";
 import { createGrpcTransport } from "@connectrpc/connect-node";
+import { ControlService } from "@gen/mintswarm/control/v1/control_pb";
 import { ObserveService } from "@gen/mintswarm/control/v1/observe_pb";
+
+/** The header naming the client to the plane, and its value. */
+const CLIENT_HEADER = "x-mintswarm-client";
+const CLIENT_NAME = "console-mcp";
+
+/** The Control API's two clients over one transport. */
+export interface Clients {
+  readonly observe: Client<typeof ObserveService>;
+  readonly control: Client<typeof ControlService>;
+}
 
 /**
  * The plane's address read from `value`, the value of `MSW_PLANE_URL`, or null when it counts as
@@ -23,7 +34,27 @@ export function planeUrl(value: string | undefined): URL | null {
   return url;
 }
 
+/** Sets the header naming the console MCP on every call. */
+const nameClient: Interceptor = (next) => (request) => {
+  request.header.set(CLIENT_HEADER, CLIENT_NAME);
+  return next(request);
+};
+
+/** The gRPC transport to `url`, naming the console MCP; neither it nor any call sets a deadline. */
+function transport(url: URL): Transport {
+  return createGrpcTransport({ baseUrl: url.href, interceptors: [nameClient] });
+}
+
+/** The `ObserveService` and `ControlService` clients, over one gRPC transport to `url`. */
+export function createClients(url: URL): Clients {
+  const shared = transport(url);
+  return {
+    observe: createClient(ObserveService, shared),
+    control: createClient(ControlService, shared),
+  };
+}
+
 /** A Connect client for the Control API's `ObserveService`, over gRPC at `url`. */
 export function createObserveClient(url: URL): Client<typeof ObserveService> {
-  return createClient(ObserveService, createGrpcTransport({ baseUrl: url.href }));
+  return createClient(ObserveService, transport(url));
 }
