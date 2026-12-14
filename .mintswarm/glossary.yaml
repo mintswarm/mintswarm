@@ -1926,3 +1926,22 @@ terms:
     see: ["claim", "continuation", "phase 1", "phase-2 entry", "stride schedule", "phase-2 guard"]
     refs: ["docs/architecture/job-queue.md#claim-order"]
     symbols: ["ranked", "ClaimClass"]
+
+  - term: "issue owner"
+    definition: >-
+      The person who approves a tracker issue's plan, design or decomposition and to whom its
+      waits are assigned: the issue's author when a person filed it, or else the author of its
+      nearest person-filed ancestor. An issue with neither is unowned, and any person with write
+      access, never a bot, approves it.
+    kind: "project"
+    see: ["item provenance", "root code owners"]
+    refs: ["crates/rules/src/approver.rs", "docs/architecture/approvals.md"]
+
+  - term: "root code owners"
+    definition: >-
+      The individual logins of the last CODEOWNERS rule whose pattern covers every path, read at
+      the base. Teams, e-mail owners and bots are left out. The plane assigns them to the waits
+      of an unowned issue.
+    kind: "project"
+    see: ["issue owner"]
+    refs: ["crates/rules/src/approver.rs", "docs/architecture/approvals.md"]
