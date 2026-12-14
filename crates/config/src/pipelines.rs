@@ -7,10 +7,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use mintswarm_domain::digest::sha256_hex;
-use mintswarm_domain::pipeline::load::{DocumentSet, LoadContext, PackInput, document_set};
+use mintswarm_domain::pipeline::load::{
+    DocumentSet, LoadContext, PackInput, RepositorySettings, ResolvedSettings, document_set,
+};
 use mintswarm_domain::pipeline::{FormError, PackWord};
 use serde_json::Value;
 
+use crate::homes::{DocumentKind, Lookup, home_of};
 use crate::{ProjectConfig, parse_yaml};
 
 /// The one builder of the pipeline loader's [`LoadContext`] from a parsed project config, which
@@ -21,6 +24,13 @@ pub trait LoadContextFromConfig {
     /// the config writes them, the union of the `actions` of `settings.yaml` and of each present
     /// repository settings document, which the split divides `tracker.actions` between; its
     /// settings tree, which `$setting.<path>` references name, is `settings.yaml` as read.
+    ///
+    /// Its resolved settings, which the compiled program holds, are read from `settings.yaml` and
+    /// from each repository document, `repositories/<repo-key>.yaml`: `pipeline.agent`,
+    /// `pipeline.non_production` and every key of the `pipeline.gates` mapping, each kept only
+    /// from the document the home table homes it in, so `pipeline.gates.agent` comes from
+    /// `settings.yaml` through `pipeline.<stage>.agent`. A null value counts as absent, and a
+    /// repository whose document holds none of its keys is left out.
     fn from_config(config: &ProjectConfig) -> LoadContext;
 }
 
@@ -38,9 +48,62 @@ impl LoadContextFromConfig for LoadContext {
                 add(document.value().get("actions"));
             }
         }
+        let mut resolved = ResolvedSettings::default();
+        let settings = Homed::of(config.settings().value(), DocumentKind::Settings);
+        resolved.agent = settings.agent;
+        resolved.gates = settings.gates;
+        for (key, document) in config.repositories() {
+            let homed = Homed::of(document.value(), DocumentKind::Repository);
+            let mut repository = RepositorySettings::default();
+            repository.non_production = homed.non_production;
+            repository.gates = homed.gates;
+            if !repository.is_empty() {
+                resolved.repositories.insert(key.clone(), repository);
+            }
+        }
         LoadContext::default()
             .with_tracker_actions(names)
             .with_settings(config.settings().value().clone())
+            .with_resolved_settings(resolved)
+    }
+}
+
+/// The resolved keys one document holds, each kept only when the home table homes it in that
+/// document and its value is not null.
+struct Homed {
+    /// `pipeline.agent`.
+    agent: Option<Value>,
+    /// `pipeline.non_production`.
+    non_production: Option<Value>,
+    /// The keys of `pipeline.gates`.
+    gates: BTreeMap<String, Value>,
+}
+
+impl Homed {
+    /// The resolved keys of `value`, a document of `kind`.
+    fn of(value: &Value, kind: DocumentKind) -> Homed {
+        let pipeline = value.get("pipeline");
+        let kept =
+            |path: &[&str], value: &Value| !value.is_null() && home_of(path) == Lookup::Home(kind);
+        let leaf = |key: &str| {
+            pipeline
+                .and_then(|pipeline| pipeline.get(key))
+                .filter(|value| kept(&["pipeline", key], value))
+                .cloned()
+        };
+        let gates = pipeline
+            .and_then(|pipeline| pipeline.get("gates"))
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(key, value)| kept(&["pipeline", "gates", key], value))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        Homed {
+            agent: leaf("agent"),
+            non_production: leaf("non_production"),
+            gates,
+        }
     }
 }
 

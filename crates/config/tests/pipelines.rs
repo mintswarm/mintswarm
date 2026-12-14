@@ -23,6 +23,10 @@
 //! also where a row and a hook call of different sequences meet at one call path, and where those
 //! sequences share a guarded site, which keeps each call list's guard and state, or hold
 //! different sites under one name, which stay two occurrences, each from its own definition.
+//! The worked example's manifest lists each referenced pack file with its origin, path and
+//! sha256; the program holds the context's resolved settings; a file nothing references stays
+//! out of the manifest; and rewriting a referenced file changes its manifest sha256 and the
+//! program's, while rewriting an unreferenced one changes neither.
 
 #![cfg(test)]
 
@@ -33,15 +37,17 @@ use std::path::{Path, PathBuf};
 use mintswarm_config::{parse_yaml, read_definitions, read_packs};
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::pipeline::load::{
-    CompiledProgram, Direction, DocumentSet, Driver, EntryCategory, EntryRef, Ir, LimitLevel,
-    LoadContext, LoadError, LoadErrorCode, LoadFailure, LoadInput, PackInput, Phase, ProgramCall,
-    Reach, RouteSource, Safeguard, SourceFile, Target, compile, load,
+    CompiledProgram, Direction, DocumentSet, Driver, EntryCategory, EntryRef, FileOrigin, Ir,
+    LimitLevel, LoadContext, LoadError, LoadErrorCode, LoadFailure, LoadInput, PackInput, Phase,
+    ProgramCall, ProgramFile, Reach, RepositorySettings, ResolvedSettings, RouteSource, Safeguard,
+    SourceFile, Target, compile, load,
 };
 use mintswarm_domain::pipeline::testing::{Ending, EventKind, FrameView, Run, Script, simulate};
 use mintswarm_domain::pipeline::{
     Action, ActionImpl, Actions, Agent, ArtefactRef, CallPath, CallSite, Chain, ChainEntry,
     CheckConclusion, CustomKind, Document, EvidenceDecl, EvidenceSubject, FrontmatterDecl, Import,
-    Name, Outcome, PackManifest, PackWord, ParamDecl, ParamValue, Pipeline, SettingRef,
+    Name, Outcome, PackManifest, PackName, PackWord, ParamDecl, ParamValue, Pipeline, SemVer,
+    SettingRef,
 };
 use mintswarm_domain::records::Mode;
 use serde::de::DeserializeOwned;
@@ -1153,6 +1159,10 @@ fn compiling_in_other_orders_gives_the_same_bytes_and_sha256() {
     assert_eq!(forwards.canonical_bytes(), whole.canonical_bytes());
     assert_eq!(forwards.sha256(), whole.sha256());
     assert_eq!(backwards.sha256(), whole.sha256());
+    for program in [&forwards, &backwards] {
+        assert_eq!(program.settings, whole.settings);
+        assert_eq!(program.manifest, whole.manifest);
+    }
 
     let settings = "approval: { plan: { mode: judged, threshold: 80 } }";
     let reordered = "approval: { plan: { threshold: 80, mode: judged } }";
@@ -1872,4 +1882,151 @@ fn different_sites_under_one_name_at_one_path_stay_two_occurrences() {
         "{}",
         at_y[0]
     );
+}
+
+#[test]
+fn the_manifest_lists_every_referenced_file() {
+    let program = compile_worked_example(DEFINITIONS);
+    let manifest = parse_yaml(PACK_YAML).unwrap();
+    let origin = FileOrigin::Pack {
+        name: PackName::parse("@mintswarm/pipeline").unwrap(),
+        version: SemVer::parse(manifest["version"].as_str().unwrap()).unwrap(),
+    };
+    // A call site's `check` title and summary are no file position phase 2 resolves yet, so
+    // they stay out of the manifest, as `format_template`'s template does until #1441.
+    let checks: BTreeSet<String> = DEFINITIONS
+        .lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            line.starts_with("title:") || line.starts_with("summary:")
+        })
+        .flat_map(pack_paths)
+        .collect();
+    assert!(!checks.is_empty());
+    let expected: BTreeMap<String, ProgramFile> = pack_paths(DEFINITIONS)
+        .into_iter()
+        .filter(|path| !checks.contains(path))
+        .map(|path| {
+            let file = ProgramFile::new(origin.clone(), path.as_str(), listed(&path).1);
+            (format!("@mintswarm/pipeline/{path}"), file)
+        })
+        .collect();
+    assert!(!expected.is_empty());
+    assert_eq!(program.manifest, expected);
+}
+
+#[test]
+fn the_same_definitions_and_settings_compile_to_the_same_bytes() {
+    let mut resolved = ResolvedSettings::default();
+    resolved.agent = Some(serde_json::json!({ "model": "opus" }));
+    resolved
+        .gates
+        .insert("summary".to_owned(), serde_json::json!("agent"));
+    let mut repository = RepositorySettings::default();
+    repository.non_production = Some(serde_json::json!(["**/tests/**"]));
+    resolved.repositories.insert(
+        mintswarm_domain::ids::RepoKey::new("a").unwrap(),
+        repository,
+    );
+    let context = worked_example_context().with_resolved_settings(resolved.clone());
+    let first = compile(worked_example_input(DEFINITIONS), &context)
+        .unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let second = compile(worked_example_input(DEFINITIONS), &context)
+        .unwrap_or_else(|errors| panic!("{errors:#?}"));
+    assert_eq!(first.settings, resolved);
+    assert_eq!(first.canonical_bytes(), second.canonical_bytes());
+    let without = compile_worked_example(DEFINITIONS);
+    assert_ne!(first.sha256(), without.sha256());
+}
+
+/// Writes the two-directory fixture of the manifest tests under `test`: a definitions directory
+/// whose agent references `pipelines/fragments/a.md` and which imports `@acme/lib`, beside an
+/// unreferenced `pipelines/templates/notes.md`, and a packs directory with `acme/lib`, whose agent
+/// references its local `fragments/b.md`. Returns both directories.
+fn manifest_fixture(test: &str) -> (PathBuf, PathBuf) {
+    let dir = scratch(test);
+    let (definitions, packs) = (dir.join("definitions"), dir.join("packs"));
+    write(
+        &definitions,
+        "pipelines/definitions.yaml",
+        "version: 1\nimports:\n  - { pack: \"@acme/lib\", from: \"https://example.com/lib\", tag: \"lib/v1.0.0\" }\nagents:\n  a: { fragments: [pipelines/fragments/a.md] }\n",
+    );
+    write(&definitions, "pipelines/fragments/a.md", "Fragment a.\n");
+    write(&definitions, "pipelines/templates/notes.md", "Notes.\n");
+    write(
+        &packs,
+        "acme/lib/pack.yaml",
+        "name: lib\nversion: 1.0.0\nformat: 1\ndocuments: [definitions.yaml]\n",
+    );
+    write(
+        &packs,
+        "acme/lib/definitions.yaml",
+        "version: 1\nagents:\n  b: { fragments: [fragments/b.md] }\n",
+    );
+    write(&packs, "acme/lib/fragments/b.md", "Fragment b.\n");
+    (definitions, packs)
+}
+
+/// Reads and compiles the fixture of [`manifest_fixture`].
+fn compile_dirs(definitions: &Path, packs: &Path) -> CompiledProgram {
+    let input = LoadInput {
+        project: read_definitions(definitions).unwrap(),
+        packs: read_packs(packs).unwrap(),
+    };
+    compile(input, &LoadContext::default()).unwrap_or_else(|errors| panic!("{errors:#?}"))
+}
+
+#[test]
+fn an_unreferenced_file_is_not_in_the_manifest() {
+    let (definitions, packs) = manifest_fixture("unreferenced_file");
+    let program = compile_dirs(&definitions, &packs);
+    assert_eq!(
+        program.manifest.keys().collect::<Vec<_>>(),
+        ["@acme/lib/fragments/b.md", "pipelines/fragments/a.md"]
+    );
+    assert!(!program.manifest.keys().any(|key| key.contains("notes.md")));
+    assert_eq!(
+        program.manifest["pipelines/fragments/a.md"].sha256,
+        sha256_hex(b"Fragment a.\n")
+    );
+}
+
+#[test]
+fn changing_a_referenced_file_changes_the_sha256() {
+    let (definitions, packs) = manifest_fixture("changed_file");
+    let before = compile_dirs(&definitions, &packs);
+    let rewrites = [
+        (
+            &definitions,
+            "pipelines/fragments/a.md",
+            "pipelines/fragments/a.md",
+        ),
+        (
+            &packs,
+            "acme/lib/fragments/b.md",
+            "@acme/lib/fragments/b.md",
+        ),
+    ];
+    let mut last = before;
+    for (root, path, key) in rewrites {
+        write(root, path, "Changed.\n");
+        let after = compile_dirs(&definitions, &packs);
+        assert_ne!(
+            after.manifest[key].sha256, last.manifest[key].sha256,
+            "{key}"
+        );
+        assert_eq!(
+            after.manifest[key].sha256,
+            sha256_hex(b"Changed.\n"),
+            "{key}"
+        );
+        assert_ne!(after.sha256(), last.sha256(), "{key}");
+        last = after;
+    }
+    write(
+        &definitions,
+        "pipelines/templates/notes.md",
+        "Other notes.\n",
+    );
+    assert_eq!(compile_dirs(&definitions, &packs).sha256(), last.sha256());
 }
