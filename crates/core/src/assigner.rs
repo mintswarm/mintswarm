@@ -4,6 +4,10 @@
 //! decides nothing rolls back, so it wakes no one. Presence writes notify only when an input of
 //! `fits` changed, so a runner that appears, or whose throttle or budget clears, wakes it.
 //!
+//! **Failure handling**: every pass failure and successful assignment is reported via the
+//! `report` callback with context about the error type and timing, allowing supervisors
+//! to distinguish transient failures from persistent ones and trigger appropriate recovery.
+//!
 //! Dropping the [`Assigner`] aborts its tasks.
 
 use std::sync::Arc;
