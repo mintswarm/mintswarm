@@ -739,7 +739,7 @@ async fn session_take_charges_as_a_runner_take() {
     ];
     expected.sort();
     assert_eq!(assigned, expected);
-    assert_eq!(raised, [low.clone()]);
+    assert_eq!(raised, std::slice::from_ref(&low));
     let taken = runner_queue
         .take(
             TakeFilter {
@@ -759,7 +759,7 @@ async fn session_take_charges_as_a_runner_take() {
             .iter()
             .map(|taken| taken.job.id.clone())
             .collect::<Vec<_>>(),
-        [target.clone()]
+        std::slice::from_ref(&target)
     );
 
     let (_session_db, session_queue, _, session_admin) = setup().await;
@@ -1223,6 +1223,18 @@ async fn offered_job_waits_for_a_session() {
     );
 }
 
+/// An action row: identity, client, request id, RPC, target, answer and whether it was recorded
+/// by the database clock.
+type ActionRow = (
+    String,
+    Option<String>,
+    String,
+    String,
+    String,
+    Vec<u8>,
+    bool,
+);
+
 #[tokio::test]
 async fn committed_writes_record_one_action_row() {
     let (_db, queue, _service, admin) = setup().await;
@@ -1244,15 +1256,7 @@ async fn committed_writes_record_one_action_row() {
         .await
         .expect("the test database answers");
     let identity = format!("session:{SESSION}");
-    let read: Vec<(
-        String,
-        Option<String>,
-        String,
-        String,
-        String,
-        Vec<u8>,
-        bool,
-    )> = rows
+    let read: Vec<ActionRow> = rows
         .iter()
         .map(|row| {
             (

@@ -652,7 +652,7 @@ mod pg_tests {
             .expect("the assigner pass runs");
         assert_eq!(
             assigned.capacity_raised,
-            [job.clone()],
+            std::slice::from_ref(&job),
             "the job is offered"
         );
         job.0
