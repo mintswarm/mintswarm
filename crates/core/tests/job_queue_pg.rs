@@ -2208,6 +2208,12 @@ const PIN_PROGRAM_UP: &str =
 const PIN_PROGRAM_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261214110018_pin_program.down.sql");
 
+/// The migration that adds the Control API's action records.
+const ACTIONS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261214195034_actions.up.sql");
+const ACTIONS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261214195034_actions.down.sql");
+
 /// The migration that admits the priority read among the service kinds of `jobs_service_kind`
 /// and lets `priority_from` name the issue a raised level came from.
 const PRIORITY_READS_UP: &str =
@@ -2310,6 +2316,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(&admin, ACTIONS_DOWN, "the action records' down migration").await;
     run_migration(&admin, PIN_PROGRAM_DOWN, "the pin program's down migration").await;
     run_migration(
         &admin,
@@ -2462,6 +2469,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
     )
     .await;
     run_migration(&admin, PIN_PROGRAM_UP, "the pin program's up migration").await;
+    run_migration(&admin, ACTIONS_UP, "the action records' up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
