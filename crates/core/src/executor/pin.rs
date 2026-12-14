@@ -8,17 +8,24 @@
 //!    nothing.
 //! 2. **Project.** The item's project, and its record among those the handler was built with.
 //!    With none, the run fails as `unknown_project`.
-//! 3. **Pin, outside any lock.** [`pin_item`] reads every head and document through the host
-//!    and puts the blobs.
+//! 3. **Pin, outside any lock.** [`pin_item`] reads every head and document through the host,
+//!    compiles the pipeline definitions and puts the blobs, the program's among them.
 //! 4. **Write, under the lock.** [`PgPins::insert`] writes the pins, bases and rows only when
 //!    the item has none, in one locked transaction of the job queue. The job then completes
 //!    with no successors, and its `pipeline` edge releases `prepare`.
 //!
 //! A failure appends a plane job-log event `pin_failed`, whose body is JSON with the class, the
-//! location, the document and the path, and fails the attempt as retryable, never refused: a
-//! transient failure waits the host's `retry_after`, a permanent one [`PENDING_RETRY`]. An
-//! exhausted `pin` job is re-opened [`PENDING_RETRY`] later, so the item never escalates and
-//! stays `queued` until it can be pinned.
+//! location, the document, the path and the pipeline errors ([`failure_body`]).
+//!
+//! - **Refused.** Pipeline definitions that do not compile or do not parse
+//!   (`pipeline_invalid`) and definitions with imports (`pipeline_imports`) refuse the job
+//!   ([`PinError::is_refused`]). A refused `pin` raises no escalation and is never retried or
+//!   re-opened: it stays, blocking `prepare`, and the item stays `queued`, until a person cancels
+//!   or deletes it. Nothing re-pins the item after a definitions fix.
+//! - **Retried.** Every other failure fails the attempt as retryable: a transient one waits the
+//!   host's `retry_after`, a permanent one [`PENDING_RETRY`]. An exhausted `pin` job is
+//!   re-opened [`PENDING_RETRY`] later, so the item never escalates and stays `queued` until it
+//!   can be pinned.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -176,7 +183,10 @@ impl<H: PinHost + 'static, B: BlobStore + 'static> PinHandler<H, B> {
 }
 
 /// The body of a `pin_failed` event: the class, the location, the document and the path, each
-/// null when the failure names none.
+/// null when the failure names none, and `errors`, the pipeline errors of a refused failure,
+/// null for every other cause. Each error is `{code, file, entry, call_path, message}`, with
+/// `entry` and `call_path` null when it names none: one per loader error, one `not_yaml` per
+/// document that does not parse, and one `imports` per document with imports.
 pub fn failure_body(error: &PinError) -> Value {
     json!({
         "class": error.class(),
@@ -186,12 +196,73 @@ pub fn failure_body(error: &PinError) -> Value {
         }),
         "document": error.document(),
         "path": error.path(),
+        "errors": pipeline_errors(error),
     })
 }
 
-/// How a run that failed with `error` fails its attempt: retryable, waiting the host's wait
-/// when transient and [`PENDING_RETRY`] when permanent.
+/// One entry of a body's `errors`.
+fn error_entry(
+    code: &str,
+    file: String,
+    entry: Option<String>,
+    call_path: Option<String>,
+    message: String,
+) -> Value {
+    json!({
+        "code": code,
+        "file": file,
+        "entry": entry,
+        "call_path": call_path,
+        "message": message,
+    })
+}
+
+/// The `errors` of a body, null for a failure that is not refused.
+fn pipeline_errors(error: &PinError) -> Value {
+    let entries: Vec<Value> = match error {
+        PinError::Pipeline(errors) => errors
+            .iter()
+            .map(|error| {
+                error_entry(
+                    error.code.as_str(),
+                    error.file.to_string(),
+                    error.entry.as_ref().map(ToString::to_string),
+                    (!error.call_path.0.is_empty()).then(|| error.call_path.to_string()),
+                    error.message.clone(),
+                )
+            })
+            .collect(),
+        PinError::PipelineYaml { document, detail } => vec![error_entry(
+            "not_yaml",
+            document.clone(),
+            None,
+            None,
+            detail.clone(),
+        )],
+        PinError::Imports { documents } => documents
+            .iter()
+            .map(|document| {
+                error_entry(
+                    "imports",
+                    document.clone(),
+                    None,
+                    None,
+                    "imports are not fetched at pin yet".to_owned(),
+                )
+            })
+            .collect(),
+        _ => return Value::Null,
+    };
+    Value::Array(entries)
+}
+
+/// How a run that failed with `error` fails its attempt: refused for a refused cause
+/// ([`PinError::is_refused`]), and otherwise retryable, waiting the host's wait when transient
+/// and [`PENDING_RETRY`] when permanent.
 pub fn failure(error: &PinError) -> AttemptFailure {
+    if error.is_refused() {
+        return AttemptFailure::refused(AttemptOutcomeKind::Failed);
+    }
     let retry_after: Option<Duration> = if error.is_transient() {
         error.retry_after()
     } else {

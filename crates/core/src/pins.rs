@@ -7,7 +7,12 @@
 //!   reads the definitions and settings at both commits through
 //!   [`load_project_config`], stage files included, over a [`PinHost`], and puts every distinct
 //!   blob it read into a [`BlobStore`]. Each document read gives a [`ConfigRow`]; an optional
-//!   file absent at its commit gives one with no sha256.
+//!   file absent at its commit gives one with no sha256. It then lists the definitions location
+//!   at its commit, reads its pipeline documents ([`document_set`]) and compiles them against
+//!   the pinned settings ([`LoadContextFromConfig::from_config`]), so a `$setting` reference
+//!   resolves at the settings commit, and puts the program's canonical bytes into the store under
+//!   their sha256, which [`ItemPins::program`] records; with no pipeline document there is no
+//!   program.
 //! - **Storing.** [`PgPins::insert`] writes the pins, the bases and the rows in one locked
 //!   transaction of the job queue, only when the work item has no pins yet, so the first writer
 //!   wins and config pushed later changes nothing. [`PgPins::repin`] replaces all of them
@@ -15,7 +20,12 @@
 //!   statement is in `pins/sql.rs`.
 //! - **Failures.** A [`PinError`] is classed with labels of our own ([`PinError::class`]). A
 //!   rate limit, a transport error and a failing blob store are transient; every other error is
-//!   permanent, and the `pin` handler retries it later all the same, so the item stays `queued`.
+//!   permanent. Three permanent causes are refused ([`PinError::is_refused`]): pipeline
+//!   definitions that do not compile, a pipeline document that is not YAML (both
+//!   `pipeline_invalid`) and a definitions set with imports (`pipeline_imports`). The `pin`
+//!   handler refuses its job on them, so it is never retried and stays, blocking `prepare`,
+//!   until a person cancels or deletes it, with no automatic re-pin; it retries every other
+//!   cause later, so the item stays `queued`.
 //!
 //! [`github::GitHubPinHost`] is the GitHub host; `crate::testing::host` has a fake one.
 
@@ -30,11 +40,15 @@ use std::time::Duration;
 
 use deadpool_postgres::PoolError;
 use mintswarm_config::{
-    LocationKind, LocationReader, Pins, ProjectConfig, ProjectConfigError, load_project_config,
+    LoadContextFromConfig, LocationKind, LocationReader, Pins, ProjectConfig, ProjectConfigError,
+    load_project_config, parse_yaml,
 };
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::{Host, RepoReadError};
 use mintswarm_domain::ids::{IssueNumber, ProjectId, RepoKey, RevId, WorkItemId};
+use mintswarm_domain::pipeline::load::{
+    CompiledProgram, DocumentSet, LoadContext, LoadError, LoadInput, compile, document_set,
+};
 use mintswarm_domain::project::{CodeRepository, Location, ProjectRecord};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use tokio_postgres::types::ToSql;
@@ -163,7 +177,8 @@ pub struct ConfigRow {
 }
 
 /// A work item's pins: the base of each code repository, the definitions and settings commits,
-/// and the documents read at them, ordered by location and then document name.
+/// the documents read at them, ordered by location and then document name, and the sha256 of
+/// the compiled program.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ItemPins {
     /// The base commit of each code repository, by its key.
@@ -172,6 +187,9 @@ pub struct ItemPins {
     pub pins: Pins,
     /// The documents read.
     pub rows: Vec<ConfigRow>,
+    /// The sha256 of the compiled program's canonical bytes, which the blob store holds under
+    /// it; `None` when the definitions hold no pipeline document.
+    pub program: Option<String>,
 }
 
 /// Why pinning failed.
@@ -202,6 +220,28 @@ pub enum PinError {
     },
     /// The work item's project is not one the plane serves.
     UnknownProject,
+    /// The definitions location could not be listed, or a pipeline document of it read.
+    Definitions {
+        /// The path listed or read, from the repository's root.
+        path: String,
+        /// Why it failed.
+        error: RepoReadError,
+    },
+    /// A pipeline document is not UTF-8 or not YAML.
+    PipelineYaml {
+        /// The document, relative to the definitions location.
+        document: String,
+        /// What is wrong, our own words or the parser's.
+        detail: String,
+    },
+    /// The pipeline definitions do not compile: every error of the phase that stopped.
+    Pipeline(Vec<LoadError>),
+    /// Pipeline documents hold imports, which the pin does not fetch yet.
+    Imports {
+        /// The documents with a non-empty `imports` sequence, relative to the definitions
+        /// location.
+        documents: Vec<String>,
+    },
 }
 
 /// A read error's class.
@@ -224,16 +264,16 @@ impl PinError {
     /// The read error behind it, when it is one.
     fn read_error(&self) -> Option<&RepoReadError> {
         match self {
-            Self::Head { error, .. } | Self::Config(ProjectConfigError::Read { error, .. }) => {
-                Some(error)
-            }
+            Self::Head { error, .. }
+            | Self::Config(ProjectConfigError::Read { error, .. })
+            | Self::Definitions { error, .. } => Some(error),
             _ => None,
         }
     }
 
     /// The error's class, a label of our own: `read_<class>` for a failed read, such as
-    /// `read_rate_limited`, `missing_document`, `invalid_config`, `blob_refused`, `blob_store`
-    /// or `unknown_project`.
+    /// `read_rate_limited`, `missing_document`, `invalid_config`, `blob_refused`, `blob_store`,
+    /// `unknown_project`, `pipeline_invalid` or `pipeline_imports`.
     pub fn class(&self) -> &'static str {
         if let Some(error) = self.read_error() {
             return read_class(error);
@@ -246,7 +286,9 @@ impl PinError {
             Self::Blob { refused: true, .. } => "blob_refused",
             Self::Blob { refused: false, .. } => "blob_store",
             Self::UnknownProject => "unknown_project",
-            Self::Head { .. } => "read_unexpected",
+            Self::Pipeline(_) | Self::PipelineYaml { .. } => "pipeline_invalid",
+            Self::Imports { .. } => "pipeline_imports",
+            Self::Head { .. } | Self::Definitions { .. } => "read_unexpected",
         }
     }
 
@@ -258,6 +300,16 @@ impl PinError {
             Some(_) => false,
             None => matches!(self, Self::Blob { refused: false, .. }),
         }
+    }
+
+    /// Whether the pin job is refused rather than retried: pipeline definitions that do not
+    /// compile or do not parse, and definitions with imports. A fix to the definitions does not
+    /// re-pin the item; the refused job stays until a person cancels or deletes it.
+    pub fn is_refused(&self) -> bool {
+        matches!(
+            self,
+            Self::Pipeline(_) | Self::PipelineYaml { .. } | Self::Imports { .. }
+        )
     }
 
     /// The wait the host asked for, for a rate limit that named one.
@@ -273,6 +325,10 @@ impl PinError {
                 ProjectConfigError::Read { kind, .. } | ProjectConfigError::Missing { kind, .. },
             ) => Some(*kind),
             Self::Config(ProjectConfigError::MissingMapping { .. }) => Some(LocationKind::Settings),
+            Self::Definitions { .. }
+            | Self::PipelineYaml { .. }
+            | Self::Pipeline(_)
+            | Self::Imports { .. } => Some(LocationKind::Definitions),
             _ => None,
         }
     }
@@ -287,7 +343,8 @@ impl PinError {
                 | ProjectConfigError::Misplaced { document, .. }
                 | ProjectConfigError::InRecord { document, .. }
                 | ProjectConfigError::UnknownComponent { document, .. },
-            ) => Some(document),
+            )
+            | Self::PipelineYaml { document, .. } => Some(document),
             _ => None,
         }
     }
@@ -299,7 +356,8 @@ impl PinError {
                 ProjectConfigError::Read { path, .. }
                 | ProjectConfigError::Missing { path, .. }
                 | ProjectConfigError::MissingMapping { path, .. },
-            ) => Some(path),
+            )
+            | Self::Definitions { path, .. } => Some(path),
             _ => None,
         }
     }
@@ -330,6 +388,26 @@ impl fmt::Display for PinError {
                 detail,
             } => write!(f, "storing the blob {sha256} failed: {detail}"),
             Self::UnknownProject => f.write_str("the work item's project is not served here"),
+            Self::Definitions { path, error } => write!(f, "reading {path} failed: {error}"),
+            Self::PipelineYaml { document, detail } => {
+                write!(f, "the pipeline document {document} is not YAML: {detail}")
+            }
+            Self::Pipeline(errors) => {
+                write!(
+                    f,
+                    "the pipeline definitions do not compile, with {} error(s)",
+                    errors.len()
+                )?;
+                for error in errors {
+                    write!(f, "; {error}")?;
+                }
+                Ok(())
+            }
+            Self::Imports { documents } => write!(
+                f,
+                "the pipeline documents {} hold imports, which are not fetched",
+                documents.join(", ")
+            ),
         }
     }
 }
@@ -440,6 +518,113 @@ fn config_rows(config: &ProjectConfig, pins: &Pins) -> Vec<ConfigRow> {
     rows
 }
 
+/// `name` under the directory of `location`, from the repository's root.
+fn under(location: &Location, name: &str) -> String {
+    if location.path.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{}/{name}", location.path)
+    }
+}
+
+/// Whether the pipeline document `value` holds a non-empty `imports` sequence. Any other
+/// `imports` value is left to the loader, which reports its form.
+fn has_imports(value: &serde_json::Value) -> bool {
+    value
+        .get("imports")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|imports| !imports.is_empty())
+}
+
+/// The compiled program of the definitions of `record` at `pins.definitions`, against the
+/// settings of `config`, or `None` when the location holds no pipeline document. It lists the
+/// location through `host`, selects the document set ([`document_set`]), reads and parses each
+/// document, refuses a set with imports before compiling, and compiles with no packs.
+async fn compile_definitions<H: PinHost>(
+    host: &H,
+    record: &ProjectRecord,
+    pins: &Pins,
+    config: &ProjectConfig,
+) -> Result<Option<CompiledProgram>, PinError> {
+    let location = record.definitions();
+    let repo = HostedRepo::of_location(location);
+    let listing = host
+        .list_files(&repo, &pins.definitions, &location.path)
+        .await
+        .map_err(|error| PinError::Definitions {
+            path: location.path.clone(),
+            error,
+        })?;
+    let paths = document_set(&listing);
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let mut documents = Vec::with_capacity(paths.len());
+    for document in paths {
+        let path = under(location, &document);
+        let read = host
+            .read_file(
+                &repo,
+                &pins.definitions,
+                &RepoPath(path.as_bytes().to_vec()),
+            )
+            .await
+            .map_err(|error| PinError::Definitions {
+                path: path.clone(),
+                error,
+            })?;
+        let Some(bytes) = read else {
+            // Listed, but absent when read.
+            return Err(PinError::Definitions {
+                path,
+                error: RepoReadError::Unexpected,
+            });
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            return Err(PinError::PipelineYaml {
+                document,
+                detail: "its bytes are not UTF-8".to_owned(),
+            });
+        };
+        let value = parse_yaml(&text).map_err(|error| PinError::PipelineYaml {
+            document: document.clone(),
+            detail: error.to_string(),
+        })?;
+        documents.push((document, value));
+    }
+    let imports: Vec<String> = documents
+        .iter()
+        .filter(|(_, value)| has_imports(value))
+        .map(|(document, _)| document.clone())
+        .collect();
+    if !imports.is_empty() {
+        return Err(PinError::Imports { documents: imports });
+    }
+    let input = LoadInput {
+        project: DocumentSet { documents, listing },
+        packs: Vec::new(),
+    };
+    compile(input, &LoadContext::from_config(config))
+        .map(Some)
+        .map_err(PinError::Pipeline)
+}
+
+/// Puts `bytes` into `blobs` under `sha256`.
+async fn put_blob<B: BlobStore>(blobs: &B, sha256: &str, bytes: &[u8]) -> Result<(), PinError> {
+    blobs.put(sha256, bytes).await.map_err(|error| match error {
+        PutError::Refused(refusal) => PinError::Blob {
+            sha256: sha256.to_owned(),
+            refused: true,
+            detail: refusal.to_string(),
+        },
+        PutError::Store(error) => PinError::Blob {
+            sha256: sha256.to_owned(),
+            refused: false,
+            detail: error.to_string(),
+        },
+    })
+}
+
 /// Pins the work item of project `record` through `host`, outside any lock, and puts every blob
 /// it read into `blobs`. In order:
 ///
@@ -449,9 +634,13 @@ fn config_rows(config: &ProjectConfig, pins: &Pins) -> Vec<ConfigRow> {
 /// 3. [`load_project_config`] at both commits, with no App slug pairs: the pin records the
 ///    documents as read, and actions a `config.yaml` split names by slug stay unmapped, for
 ///    [`ProjectConfig::actions`] to name when they are read;
-/// 4. one row per document, per optional settings document and per single or stage file, with
+/// 4. the compiled program of the pipeline documents at the definitions commit, against the
+///    settings read in step 3, or none when there are none; a set that does not parse or
+///    compile, or that holds imports, fails here with nothing stored;
+/// 5. one row per document, per optional settings document and per single or stage file, with
 ///    no sha256 for an absent one;
-/// 5. a [`BlobStore::put`] for every distinct sha256 read.
+/// 6. a [`BlobStore::put`] for every distinct sha256 read, and one for the program's canonical
+///    bytes under its sha256.
 pub async fn pin_item<H: PinHost, B: BlobStore>(
     host: &H,
     record: &ProjectRecord,
@@ -493,6 +682,7 @@ pub async fn pin_item<H: PinHost, B: BlobStore>(
     let config = load_project_config(&reads, record, &pins, None)
         .await
         .map_err(PinError::Config)?;
+    let program = compile_definitions(host, record, &pins, &config).await?;
     let rows = config_rows(&config, &pins);
     let read = reads.into_read();
     let mut stored = BTreeSet::new();
@@ -507,23 +697,22 @@ pub async fn pin_item<H: PinHost, B: BlobStore>(
                 detail: "no bytes were read for it".to_owned(),
             });
         };
-        blobs
-            .put(sha256, bytes)
-            .await
-            .map_err(|error| match error {
-                PutError::Refused(refusal) => PinError::Blob {
-                    sha256: sha256.to_owned(),
-                    refused: true,
-                    detail: refusal.to_string(),
-                },
-                PutError::Store(error) => PinError::Blob {
-                    sha256: sha256.to_owned(),
-                    refused: false,
-                    detail: error.to_string(),
-                },
-            })?;
+        put_blob(blobs, sha256, bytes).await?;
     }
-    Ok(ItemPins { bases, pins, rows })
+    let program = match program {
+        Some(program) => {
+            let sha256 = program.sha256();
+            put_blob(blobs, &sha256, &program.canonical_bytes()).await?;
+            Some(sha256)
+        }
+        None => None,
+    };
+    Ok(ItemPins {
+        bases,
+        pins,
+        rows,
+        program,
+    })
 }
 
 /// Why a [`PgPins`] call failed.
@@ -706,7 +895,12 @@ impl PgPins {
             let written = tx
                 .query_opt(
                     sql::INSERT_PINS,
-                    &[&key, &pins.pins.definitions.0, &pins.pins.settings.0],
+                    &[
+                        &key,
+                        &pins.pins.definitions.0,
+                        &pins.pins.settings.0,
+                        &pins.program,
+                    ],
                 )
                 .await?;
             if written.is_none() {
@@ -733,7 +927,12 @@ impl PgPins {
             let written = tx
                 .query_opt(
                     sql::UPSERT_PINS,
-                    &[&key, &pins.pins.definitions.0, &pins.pins.settings.0],
+                    &[
+                        &key,
+                        &pins.pins.definitions.0,
+                        &pins.pins.settings.0,
+                        &pins.program,
+                    ],
                 )
                 .await?;
             if written.is_none() {
@@ -771,6 +970,7 @@ impl PgPins {
             definitions: RevId(get(&row, 0)?),
             settings: RevId(get(&row, 1)?),
         };
+        let program: Option<String> = get(&row, 2)?;
         let mut bases = BTreeMap::new();
         for row in tx
             .query(sql::BASES, &[&key])
@@ -797,6 +997,11 @@ impl PgPins {
             });
         }
         tx.commit().await.map_err(PgPinsError::Postgres)?;
-        Ok(Some(ItemPins { bases, pins, rows }))
+        Ok(Some(ItemPins {
+            bases,
+            pins,
+            rows,
+            program,
+        }))
     }
 }
