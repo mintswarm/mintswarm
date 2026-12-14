@@ -80,6 +80,41 @@ id!(
     SessionId(String)
 );
 id!(
+    /// A console MCP's identity as a lease holder: a UUIDv7 the console MCP keeps per parent
+    /// process (design #577, §8), written `session:<uuid>` as a job's holder. It is asserted by
+    /// the console MCP itself and is not a [`SessionId`], a signed-in session of an identity; no
+    /// conversion exists between the two.
+    ///
+    /// A `ConsoleSessionId` is not a `SessionId`:
+    ///
+    /// ```
+    /// use mintswarm_domain::ids::{ConsoleSessionId, SessionId};
+    /// let id = ConsoleSessionId("0193b6f0-7c3e-7a52-9c1d-2f4e8a6b5c3d".to_owned());
+    /// let _same: ConsoleSessionId = id;
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use mintswarm_domain::ids::{ConsoleSessionId, SessionId};
+    /// let id = ConsoleSessionId("0193b6f0-7c3e-7a52-9c1d-2f4e8a6b5c3d".to_owned());
+    /// let _same: SessionId = id.into();
+    /// ```
+    ///
+    /// and a `SessionId` is not a `ConsoleSessionId`:
+    ///
+    /// ```
+    /// use mintswarm_domain::ids::{ConsoleSessionId, SessionId};
+    /// let id = SessionId("s-1".to_owned());
+    /// let _same: SessionId = id;
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use mintswarm_domain::ids::{ConsoleSessionId, SessionId};
+    /// let id = SessionId("s-1".to_owned());
+    /// let _same: ConsoleSessionId = id.into();
+    /// ```
+    ConsoleSessionId(String)
+);
+id!(
     /// One write action an identity asked the plane to perform on the code host.
     ActionId(String)
 );

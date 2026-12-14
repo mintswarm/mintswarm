@@ -23,7 +23,7 @@ use crate::job::kind::Kind;
 use crate::job::v1::{BlockReason, Executor, JobKind, JobStatus, WorkItemKind};
 use crate::runner::v1::AttemptOutcomeKind;
 use mintswarm_domain::ids::{
-    AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
+    AttemptId, ConsoleSessionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryClass, RetryDecision};
@@ -36,14 +36,19 @@ pub enum Holder {
     Plane(String),
     /// A runner.
     Runner(RunnerId),
+    /// A console session, the session executor a console MCP holds leases for (design #577,
+    /// §6).
+    Session(ConsoleSessionId),
 }
 
 impl fmt::Display for Holder {
-    /// `plane:<instance>` for a plane instance, the runner id for a runner.
+    /// `plane:<instance>` for a plane instance, the runner id for a runner, and
+    /// `session:<uuid>` for a console session.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Plane(instance) => write!(f, "plane:{instance}"),
             Self::Runner(runner) => f.write_str(&runner.0),
+            Self::Session(session) => write!(f, "session:{}", session.0),
         }
     }
 }

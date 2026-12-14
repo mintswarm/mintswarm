@@ -88,8 +88,8 @@ pub enum PgJobQueueError {
     /// Another job already holds the coalesce key.
     #[error("another job holds the coalesce key {0:?}")]
     DuplicateCoalesceKey(String),
-    /// A runner id that would read back as a plane instance.
-    #[error("the runner id {0:?} would read back as a plane instance")]
+    /// A runner id that would read back as a plane instance or a console session.
+    #[error("the runner id {0:?} would read back as a plane instance or a console session")]
     Holder(mintswarm_domain::ids::RunnerId),
     /// The database does not hold the queue's schema yet: the leader has not migrated it.
     #[error("the job queue's schema is not migrated yet")]

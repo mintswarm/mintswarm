@@ -502,7 +502,7 @@ fn stage_run_proto(run: &RunRow) -> pb::StageRun {
         executor: executor_of(Kind::Job(run.kind)) as i32,
         runner: match &run.holder {
             Holder::Runner(runner) => runner.0.clone(),
-            Holder::Plane(_) => String::new(),
+            Holder::Plane(_) | Holder::Session(_) => String::new(),
         },
         started_at: Some(timestamp(run.started_at)),
         ended_at: run.ended.map(|(at, _)| timestamp(at)),

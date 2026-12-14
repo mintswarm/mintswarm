@@ -1,13 +1,17 @@
 //! Checked conversions between the job queue's rows and the domain's values: decimal ids to and
 //! from `bigint`, `u64` epochs and numbers, kind, status and executor names, and holder text.
 //! Executors, statuses, block reasons, work item kinds and job and interaction kinds are stored by
-//! their generated `job/v1` value names; `*_UNSPECIFIED` is never stored. A pull row's phase is
+//! their generated `job/v1` value names; `*_UNSPECIFIED` is never stored. A holder is stored as
+//! a runner id, `plane:<instance>` or `session:<uuid>`, the console session's id in its one
+//! canonical text, the lower-case hyphenated UUID. A pull row's phase is
 //! read by its stored name. A value out of range is an error, never a panic.
 
 use std::time::SystemTime;
 
 use mintswarm_domain::ids::WorkItemId;
-use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
+use mintswarm_domain::ids::{
+    AttemptId, ConsoleSessionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId,
+};
 use mintswarm_domain::item_dag::pull::PullPhase;
 use mintswarm_domain::plane::{HarnessInfo, ProbeSummary, RunnerInfo, RunnerMode, RunnerState};
 use mintswarm_domain::priority::{ClassState, Priority, ShareState};
@@ -62,22 +66,45 @@ pub(super) fn from_bigint(value: i64, what: &str) -> Result<u64, PgJobQueueError
     u64::try_from(value).map_err(|_| out_of_range(format!("{what} {value}")))
 }
 
-/// A holder as its text: the runner id, or `plane:<instance>`. A runner id that would read back
-/// as a plane instance is refused.
-pub(crate) fn holder_text(holder: &Holder) -> Result<String, PgJobQueueError> {
-    if let Holder::Runner(runner) = holder
-        && runner.0.starts_with(PLANE_PREFIX)
-    {
-        return Err(PgJobQueueError::Holder(runner.clone()));
-    }
-    Ok(holder.to_string())
+/// The prefix of a console session's holder text.
+const SESSION_PREFIX: &str = "session:";
+
+/// Whether `text` is a console session id in its canonical text: a UUID, written as its
+/// lower-case hyphenated form.
+pub(crate) fn canonical_session(text: &str) -> bool {
+    uuid::Uuid::parse_str(text).is_ok_and(|id| id.hyphenated().to_string() == text)
 }
 
-/// A holder from its text.
-pub(super) fn holder(text: String) -> Holder {
-    match text.strip_prefix(PLANE_PREFIX) {
-        Some(instance) => Holder::Plane(instance.to_owned()),
-        None => Holder::Runner(RunnerId(text)),
+/// A holder as its text: the runner id, `plane:<instance>` or `session:<uuid>`. A runner id that
+/// would read back as a plane instance or a console session is refused, and so is a console
+/// session id that is not in its canonical text.
+pub(crate) fn holder_text(holder: &Holder) -> Result<String, PgJobQueueError> {
+    match holder {
+        Holder::Runner(runner)
+            if runner.0.starts_with(PLANE_PREFIX) || runner.0.starts_with(SESSION_PREFIX) =>
+        {
+            Err(PgJobQueueError::Holder(runner.clone()))
+        }
+        Holder::Session(session) if !canonical_session(&session.0) => Err(out_of_range(format!(
+            "console session id {:?} is not a canonical UUID",
+            session.0
+        ))),
+        Holder::Plane(_) | Holder::Runner(_) | Holder::Session(_) => Ok(holder.to_string()),
+    }
+}
+
+/// A holder from its text. A `session:` text whose id is not in its canonical text is out of
+/// range, since the store writes none.
+pub(super) fn holder(text: String) -> Result<Holder, PgJobQueueError> {
+    if let Some(instance) = text.strip_prefix(PLANE_PREFIX) {
+        return Ok(Holder::Plane(instance.to_owned()));
+    }
+    match text.strip_prefix(SESSION_PREFIX) {
+        Some(session) if canonical_session(session) => {
+            Ok(Holder::Session(ConsoleSessionId(session.to_owned())))
+        }
+        Some(_) => Err(out_of_range(format!("holder {text:?}"))),
+        None => Ok(Holder::Runner(RunnerId(text))),
     }
 }
 
@@ -199,7 +226,7 @@ pub(super) fn job(row: &Row) -> Result<Job, PgJobQueueError> {
     let lease_expires_at: Option<SystemTime> = get(row, 22)?;
     let lease = match (lease_holder, lease_attempt, lease_expires_at) {
         (Some(holder_text), Some(attempt), Some(expires_at)) => Some(Lease {
-            holder: holder(holder_text),
+            holder: holder(holder_text)?,
             attempt: AttemptId(attempt),
             expires_at,
         }),
@@ -224,7 +251,7 @@ pub(super) fn job(row: &Row) -> Result<Job, PgJobQueueError> {
         rerun: get(row, 16)?,
         assigned_runner: get::<Option<String>>(row, 17)?.map(RunnerId),
         assigned_at: get(row, 18)?,
-        last_executor: get::<Option<String>>(row, 19)?.map(holder),
+        last_executor: get::<Option<String>>(row, 19)?.map(holder).transpose()?,
         lease,
         lease_epoch: LeaseEpoch(from_bigint(get(row, 23)?, "lease_epoch")?),
         refused_at: get(row, 25)?,
@@ -368,7 +395,7 @@ pub(super) fn run_row(row: &Row) -> Result<RunRow, PgJobQueueError> {
             .map(|issue| from_bigint(issue, "issue").map(IssueNumber))
             .transpose()?,
         kind,
-        holder: holder(holder_text.ok_or_else(partial)?),
+        holder: holder(holder_text.ok_or_else(partial)?)?,
         started_at: started_at.ok_or_else(partial)?,
         ended,
     })
@@ -450,7 +477,9 @@ pub(super) fn stats(row: &Row) -> Result<((RunnerId, Kind), RunnerStats), PgJobQ
 
 #[cfg(test)]
 mod tests {
-    use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId, WorkItemId};
+    use mintswarm_domain::ids::{
+        ConsoleSessionId, IssueNumber, JobId, ProjectId, RunnerId, WorkItemId,
+    };
     use mintswarm_proto::job::kind::Kind;
     use mintswarm_proto::job::queue::{Holder, JobScope, ServiceScope};
     use mintswarm_proto::job::specified;
@@ -474,18 +503,58 @@ mod tests {
         assert!(pull_phase("PULL_PHASE_READY").is_err());
     }
 
+    /// A console session id in its canonical text.
+    const SESSION: &str = "0193b6f0-7c3e-7a52-9c1d-2f4e8a6b5c3d";
+
     #[test]
-    fn holders_round_trip_and_a_plane_like_runner_is_refused() {
+    fn holders_round_trip_and_a_plane_or_session_like_runner_is_refused() {
         for written in [
             Holder::Plane("i-1".into()),
             Holder::Runner(RunnerId("r1".into())),
+            Holder::Session(ConsoleSessionId(SESSION.into())),
         ] {
-            assert_eq!(holder(holder_text(&written).unwrap()), written);
+            assert_eq!(holder(holder_text(&written).unwrap()).unwrap(), written);
         }
-        assert!(matches!(
-            holder_text(&Holder::Runner(RunnerId("plane:x".into()))),
-            Err(PgJobQueueError::Holder(_))
-        ));
+        assert_eq!(
+            holder_text(&Holder::Session(ConsoleSessionId(SESSION.into()))).unwrap(),
+            format!("session:{SESSION}")
+        );
+        for runner in ["plane:x", "session:x", &format!("session:{SESSION}")] {
+            assert!(
+                matches!(
+                    holder_text(&Holder::Runner(RunnerId(runner.to_owned()))),
+                    Err(PgJobQueueError::Holder(_))
+                ),
+                "{runner}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_id_that_is_not_canonical_is_refused_on_write_and_on_read() {
+        for id in [
+            SESSION.to_uppercase(),
+            format!("{{{SESSION}}}"),
+            SESSION.replace('-', ""),
+            format!("urn:uuid:{SESSION}"),
+            "not-a-uuid".to_owned(),
+            String::new(),
+        ] {
+            assert!(
+                matches!(
+                    holder_text(&Holder::Session(ConsoleSessionId(id.clone()))),
+                    Err(PgJobQueueError::OutOfRange(_))
+                ),
+                "write {id:?}"
+            );
+            assert!(
+                matches!(
+                    holder(format!("session:{id}")),
+                    Err(PgJobQueueError::OutOfRange(_))
+                ),
+                "read {id:?}"
+            );
+        }
     }
 
     #[test]
