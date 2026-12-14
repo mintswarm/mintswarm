@@ -5,7 +5,10 @@
 //!   [`WATCH_LOG_LOCK_KEY`] in a statement of its own, then reads the latest id, stored or
 //!   pruned, calls [`next_id`] and inserts. Postgres makes a commit visible before it releases
 //!   the transaction's locks, so the next appender, in this instance or another, reads a
-//!   committed latest id, and ids rise in commit order.
+//!   committed latest id, and ids rise in commit order. A caller that already holds a READ
+//!   COMMITTED transaction may append in it through `append_locked`, which sends the lock, the
+//!   read and the insert alone; it takes the watch log's lock last, after any lock it holds,
+//!   and keeps it to its own commit.
 //! - **Lock bounds:** each locking transaction sets a local `lock_timeout`, so a waiter fails
 //!   with [`PgWatchLogError::Lock`] rather than queueing without limit, and a local
 //!   `idle_in_transaction_session_timeout`, so the server ends the session of a holder that
@@ -341,56 +344,17 @@ impl PgWatchLog {
         }
     }
 
+    /// Appends in a locking transaction of its own: the lock prologue, then [`append_locked`].
     async fn append_in(
         &self,
         tx: &Tx,
-        mut event: WatchEvent,
+        event: WatchEvent,
         payload: Vec<u8>,
         delivery: Option<String>,
         at: SystemTime,
     ) -> Result<AppendOutcome, PgWatchLogError> {
-        self.lock(tx).await?;
-        let row = tx.query_one(LATEST_SQL, &[]).await?;
-        let id = next_id(get(&row, 0)?)?;
-        // The envelope keeps `at` but not `id` or `cursor`: the key and the epoch give them.
-        event.id.clear();
-        event.at = Some(Timestamp::from(at));
-        event.cursor.clear();
-        if let Some(Body::GithubWebhook(webhook)) = &mut event.body {
-            webhook.payload.clear();
-        }
-        let envelope = event.encode_to_vec();
-        let repository = event
-            .subject
-            .as_ref()
-            .map(|subject| subject.repository.to_ascii_lowercase());
-        let item_number = event
-            .subject
-            .as_ref()
-            .filter(|subject| subject.number != 0)
-            .and_then(|subject| i64::try_from(subject.number).ok());
-        let actor_login = event.actor.as_ref().map(|actor| actor.login.clone());
-        let rows = tx
-            .query(
-                INSERT_SQL,
-                &[
-                    &id,
-                    &at,
-                    &event.kind,
-                    &repository,
-                    &item_number,
-                    &actor_login,
-                    &delivery,
-                    &envelope,
-                    &payload,
-                ],
-            )
-            .await?;
-        Ok(if rows.is_empty() {
-            AppendOutcome::Duplicate
-        } else {
-            AppendOutcome::Appended(id)
-        })
+        tx.batch(&self.lock_prologue()).await?;
+        append_locked(tx.object(), event, payload, delivery, at).await
     }
 
     async fn read_in(
@@ -517,6 +481,68 @@ impl PgWatchLog {
         let top: Option<Uuid> = get(&row, 2)?;
         Ok((pruned_through, u64::try_from(count).unwrap_or(0), top))
     }
+}
+
+/// Appends `event` in the READ COMMITTED transaction open on `object`: takes
+/// [`WATCH_LOG_LOCK_KEY`] in a statement of its own, reads the latest id, stored or pruned, and
+/// inserts. It sends no `BEGIN` and no `SET LOCAL`, so the lock wait is the transaction's own,
+/// and the lock is held to the caller's commit or rollback.
+pub(crate) async fn append_locked(
+    object: &Object,
+    mut event: WatchEvent,
+    payload: Vec<u8>,
+    delivery: Option<String>,
+    at: SystemTime,
+) -> Result<AppendOutcome, PgWatchLogError> {
+    let lock = object.prepare_cached(LOCK_SQL).await.map_err(pg)?;
+    object
+        .execute(&lock, &[&WATCH_LOG_LOCK_KEY])
+        .await
+        .map_err(pg)?;
+    let latest = object.prepare_cached(LATEST_SQL).await.map_err(pg)?;
+    let row = object.query_one(&latest, &[]).await.map_err(pg)?;
+    let id = next_id(get(&row, 0)?)?;
+    // The envelope keeps `at` but not `id` or `cursor`: the key and the epoch give them.
+    event.id.clear();
+    event.at = Some(Timestamp::from(at));
+    event.cursor.clear();
+    if let Some(Body::GithubWebhook(webhook)) = &mut event.body {
+        webhook.payload.clear();
+    }
+    let envelope = event.encode_to_vec();
+    let repository = event
+        .subject
+        .as_ref()
+        .map(|subject| subject.repository.to_ascii_lowercase());
+    let item_number = event
+        .subject
+        .as_ref()
+        .filter(|subject| subject.number != 0)
+        .and_then(|subject| i64::try_from(subject.number).ok());
+    let actor_login = event.actor.as_ref().map(|actor| actor.login.clone());
+    let insert = object.prepare_cached(INSERT_SQL).await.map_err(pg)?;
+    let rows = object
+        .query(
+            &insert,
+            &[
+                &id,
+                &at,
+                &event.kind,
+                &repository,
+                &item_number,
+                &actor_login,
+                &delivery,
+                &envelope,
+                &payload,
+            ],
+        )
+        .await
+        .map_err(pg)?;
+    Ok(if rows.is_empty() {
+        AppendOutcome::Duplicate
+    } else {
+        AppendOutcome::Appended(id)
+    })
 }
 
 /// The exact kinds and the escaped `LIKE` patterns of `filter`'s `<domain>.*` prefixes.

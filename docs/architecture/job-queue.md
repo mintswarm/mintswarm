@@ -119,6 +119,12 @@ The pipeline table (`crates/proto/src/job/table.rs`) decides what comes next for
 
 Every insert, update or delete of work items, jobs or edges runs in one transaction under the queue's one transaction-scoped advisory lock, taken as its first statement and released on commit or rollback. Lease renewal is the one exception: it takes no lock, and a grant that raises the epoch under the lock makes a racing renewal match nothing. No tracker, git or runner call runs under the lock: a transaction reads what it needs, decides with a pure rule of `crates/domain`, and writes.
 
+The order with the watch log's lock is fixed: the queue's lock first, then the watch log's.
+
+- A locked transaction that also appends to the watch log, as `reconcile` and `reconcile_pull` do ([Work-item DAG](item-dag.md#the-lock)), takes `WATCH_LOG_LOCK_KEY` after the queue's lock, in a statement of its own, under the queue's lock wait, and holds it to its commit.
+- Nothing takes the queue's lock while holding the watch log's.
+- Ingest, the `plane.merge_refused` appender and prune commit their watch-log transactions on their own and never nest the two locks.
+
 ## The live-only rule
 
 The queue holds live work only, never history.
