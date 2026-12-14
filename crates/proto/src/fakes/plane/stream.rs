@@ -19,8 +19,8 @@ use super::{NEED_BLOBS, Plane};
 use crate::check::{Receive, Rule};
 use crate::runner::v1::{
     Assignment, ClaimRefusalReason, ClaimRefused, ClaimResult, ConnectRequest, ConnectResponse,
-    CredentialResponse, Directive, GoAway, GoAwayReason, NoWork, Reauthenticated, Resend,
-    RunnerMode, claim_result, connect_request, connect_response, hello_ack,
+    CredentialResponse, Directive, GoAway, GoAwayReason, HeadRecorded, NoWork, Reauthenticated,
+    Resend, RunnerMode, claim_result, connect_request, connect_response, hello_ack,
 };
 
 /// What the plane tells a session from outside its stream.
@@ -524,6 +524,13 @@ impl Session {
                     Err(reason) => self.end(reason),
                 }
             }
+            Body::HeadPushed(pushed) => self.checked(|stream| {
+                stream.send(connect_response::Body::HeadRecorded(HeadRecorded {
+                    request_id: pushed.request_id,
+                    recorded: true,
+                    detail: String::new(),
+                }));
+            }),
             Body::Capabilities(_) | Body::Telemetry(_) => self.checked(|_| {}),
         }
     }

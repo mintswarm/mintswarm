@@ -1,9 +1,9 @@
 //! The git VCS adapter, design §8: the trusted bare store, the neutral git environment, fetch,
 //! push and the checkout reads behind `tool push`'s refusals, the read operations and commit
 //! records, read-only snapshots, the plan floor's, the decomposition floor's and the landing
-//! floor's input bundles and the landing decision's binding, the floors' fresh object store, and
-//! the location reader the project config loader reads a code repository's in-tree locations
-//! through, on the git command-line tool.
+//! floor's input bundles and the landing decision's binding, the floors' fresh object store, the
+//! approved shape's range-diff comparison, and the location reader the project config loader
+//! reads a code repository's in-tree locations through, on the git command-line tool.
 //!
 //! Every git command runs through [`GitStore`]'s command builder, which applies the neutral
 //! environment; nothing else in this module starts git.
@@ -19,6 +19,7 @@ mod location;
 mod push;
 mod read;
 mod retry;
+mod shape;
 mod snapshot;
 mod store;
 #[cfg(test)]

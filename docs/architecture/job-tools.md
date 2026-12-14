@@ -1,11 +1,11 @@
 # Job tools service
 
-The job tools service is the runner's local gRPC service, `JobToolsService` in [`api/proto/mintswarm/runner/local/v1/job_tools.proto`](../../api/proto/mintswarm/runner/local/v1/job_tools.proto). The runner daemon, `mintswarm-runner run`, serves it on a Unix socket in its runner directory. The job MCP calls it to save and recall memories for one job's stage, the session MCP calls it for the dogfood session, the session plugin's session listener reads the project's facts and the runner's state from it, and `tool job-agent` binds and ends each job's stages through it. The design is §6 of [#1106](https://github.com/mintswarm/mintswarm/issues/1106).
+The job tools service is the runner's local gRPC service, `JobToolsService` in [`api/proto/mintswarm/runner/local/v1/job_tools.proto`](../../api/proto/mintswarm/runner/local/v1/job_tools.proto). The runner daemon, `mintswarm-runner run`, serves it on a Unix socket in its runner directory. The job MCP calls it to save and recall memories for one job's stage, the session MCP calls it for the dogfood session, the session plugin's session listener reads the project's facts and the runner's state from it, `tool job-agent` binds and ends each job's stages through it, and `tool push` reports each pushed head of a job branch through it. The design is §6 of [#1106](https://github.com/mintswarm/mintswarm/issues/1106).
 
 ## Where it lives
 
 - [`crates/runner/src/daemon.rs`](../../crates/runner/src/daemon.rs): `start`, which opens the runner directory, the memory store's clone and the job records, binds the socket and serves the service, `Daemon::shutdown`, `SHUTDOWN_GRACE` and `DaemonError`.
-- [`crates/runner/src/daemon/job_tools.rs`](../../crates/runner/src/daemon/job_tools.rs): `JobTools`, the six methods, the binding metadata, and `ToolsServer`, which binds, serves and removes the socket.
+- [`crates/runner/src/daemon/job_tools.rs`](../../crates/runner/src/daemon/job_tools.rs): `JobTools`, the seven methods, the binding metadata, and `ToolsServer`, which binds, serves and removes the socket.
 - [`crates/runner/src/daemon/job_records.rs`](../../crates/runner/src/daemon/job_records.rs): `JobRecords`, the job records and their lock.
 - [`crates/runner/src/memory/save.rs`](../../crates/runner/src/memory/save.rs): `save`, the save path, and `PullRequestHost`, where its pull requests are opened.
 - [`crates/runner/src/main.rs`](../../crates/runner/src/main.rs): `run`, which stops the daemon on SIGINT and SIGTERM.
@@ -26,7 +26,7 @@ On SIGINT or SIGTERM, `run` stops the server. It signals a graceful shutdown and
 
 ## The binding metadata
 
-A bound call carries the gRPC metadata `x-mintswarm-job: <job id>` and `x-mintswarm-step: <step>`. The binding applies to `SaveMemory` and `Recall` only; `BindStage`, `EndJob`, `ProjectFacts` and `Status` ignore it, and `BindStage` and `EndJob` take the job in their requests.
+A bound call carries the gRPC metadata `x-mintswarm-job: <job id>` and `x-mintswarm-step: <step>`. The binding applies to `SaveMemory` and `Recall` only; `BindStage`, `EndJob`, `ProjectFacts`, `Status` and `ReportPush` ignore it, and `BindStage` and `EndJob` take the job in their requests.
 
 - Each value must be visible ASCII and one path component under the `RepoKey` rules: not empty, not starting with `.`, and with no `/` or NUL.
 - A call carries both keys or neither. A call with neither is unbound.
@@ -99,6 +99,8 @@ Every failure after a successful push, a denied or malformed `open_pull_request`
 **`ProjectFacts`** returns the project's repositories from the latest `HelloAccepted`, used by the session MCP and the session listener: each repository's key, its `owner/name` read from its remote, and its work branch. The `owner/name` is empty for a remote that does not name a repository on the configured git host. Errors: `UNAVAILABLE` until the daemon has a `HelloAccepted`; facts from `Register` alone are not served.
 
 **`Status`** returns the runner's version and whether its `Connect` stream with the plane is open, used by the session MCP and the session listener. Errors: none of its own.
+
+**`ReportPush`** reports a pushed head of a job branch, used by `tool push` on its runner directory's socket: the repository's `owner/name`, the branch, the previous and the new head, and whether the new head kept the shape ([The approved shape](approvals.md#the-approved-shape)). The daemon maps the `owner/name` to the repo key of the repository whose remote names it in the latest `HelloAccepted`, as `ProjectFacts` reads it and compared in any letter case, sends the report on its `Connect` stream as `HeadPushed`, and answers once the plane's `HeadRecorded` comes back. Errors: `NOT_FOUND` when no repository of the project is that `owner/name`; `UNAVAILABLE`, with the plane's detail, until the daemon has a `HelloAccepted`, when its stream is not open or closes before the answer, and when the plane did not record the report.
 
 ## The job MCP
 

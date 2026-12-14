@@ -809,6 +809,7 @@ impl Shared {
             Body::HelloAck(_)
             | Body::ClaimResult(_)
             | Body::CredentialResponse(_)
+            | Body::HeadRecorded(_)
             | Body::GoAway(_) => {}
         }
         false

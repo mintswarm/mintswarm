@@ -22,8 +22,9 @@
 //!   deliveries for them ([`StateSync::with_approvals`]), the evaluators judge approval commands
 //!   ([`Evaluator::with_approvals`]), reading an unowned issue's root code owners at the work
 //!   branch's head ([`Evaluator::with_work_branch`]), and evaluate each pull request against
-//!   the project's work branch ([`Evaluator::with_keeper`]): a pipeline pull request for a
-//!   merge, each merge refusal posted appended as a `plane.merge_refused` plane event when
+//!   the project's work branch ([`Evaluator::with_keeper`]), counting an approval at a head the
+//!   project's recorded pushes kept the shape of ([`Evaluator::with_head_shapes`]): a pipeline
+//!   pull request for a merge, each merge refusal posted appended as a `plane.merge_refused` plane event when
 //!   [`Tables::plane_events`] is set ([`Evaluator::with_plane_events`]), and any other
 //!   into the work branch for the skipped poster, which is off, with a `skipped_poster_off`
 //!   line, when no bee config loads. They neither judge nor answer a comment created before
@@ -64,6 +65,7 @@ use mintswarm_core::item_dag::sweep::{
 };
 use mintswarm_core::keeper::land::MergeTokens;
 use mintswarm_core::keeper::merge::MergeTracker;
+use mintswarm_core::keeper::shape::PgHeadShapes;
 use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::state_sync::queue::{
     Entry, EvaluateHandler, Evaluator, Pair, Sink, StateSync, TRIGGERED_PRIORITY, evaluate_key,
@@ -686,6 +688,10 @@ pub async fn load_projects<P>(
         .with_approvals()
         .with_work_branch(work_branch.clone())
         .with_keeper(work_branch.clone(), required_ci.clone(), built.bees.clone())
+        .with_head_shapes(Arc::new(PgHeadShapes::new(
+            setup.queue.clone(),
+            project.clone(),
+        )))
         .with_sink(Arc::clone(&setup.sink));
         let evaluator = match tables.plane_events.get() {
             Some(plane_events) => evaluator.with_plane_events(Arc::clone(plane_events)),

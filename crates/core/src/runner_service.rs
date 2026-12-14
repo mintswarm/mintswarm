@@ -4,7 +4,8 @@
 //!
 //! # The development service
 //!
-//! [`DevelopmentRunnerService`] serves one project and writes nothing anywhere. It relaxes
+//! [`DevelopmentRunnerService`] serves one project and writes only the pushed heads runners
+//! report, to its [`HeadShapes`](crate::keeper::shape::HeadShapes) store. It relaxes
 //! runner authentication as the plane's development flag does, so a runner sends its
 //! authentication messages and the plane ignores them:
 //!
@@ -17,7 +18,10 @@
 //!   `FAILED_PRECONDITION`. `HelloAccepted` carries the repositories and the memory store, a
 //!   heartbeat is acknowledged with no lease states, a `Claim` gets `NoWork`, a `Reauthenticate`
 //!   gets a far expiry, `Goodbye` ends the stream, and events, capabilities, telemetry and claim
-//!   cancels are ignored;
+//!   cancels are ignored. A `HeadPushed` has its repo key resolved to the repository's
+//!   `owner/name` in the project record and is written as a row of the head shapes store, then
+//!   answered `HeadRecorded` with `recorded: true`, or with `recorded: false` and a detail for a
+//!   repo key the record does not name or a write that fails;
 //! - `StatBlobs`, `PutBlob` and `GetBlob` answer `UNIMPLEMENTED`.
 //!
 //! When its stop signal fires, every open `Connect` stream ends with `UNAVAILABLE`, and the

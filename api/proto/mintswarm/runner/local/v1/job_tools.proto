@@ -5,8 +5,8 @@ package mintswarm.runner.local.v1;
 // The runner's local service, served on `run/tools.sock` in the runner
 // directory, for the job MCP, the session MCP and `tool job-agent` (design
 // #1106, §6). It saves and recalls memories, binds a job's stages to the
-// memory store's revision, and reports the project's facts and the runner's
-// status.
+// memory store's revision, reports the project's facts and the runner's
+// status, and passes a job branch's pushed heads to the plane.
 //
 // It is versioned like the runner protocol: methods, fields and enum values
 // are added, never renumbered, and a breaking change gets a `v2/` package
@@ -15,8 +15,8 @@ package mintswarm.runner.local.v1;
 // Binding. A bound call carries the metadata `x-mintswarm-job: <job id>` and
 // `x-mintswarm-step: <step>`. Each value is one path component under the
 // `RepoKey` rules. The metadata applies to `SaveMemory` and `Recall` only;
-// `BindStage`, `EndJob`, `ProjectFacts` and `Status` ignore it, and
-// `BindStage` and `EndJob` take the job in their requests.
+// `BindStage`, `EndJob`, `ProjectFacts`, `Status` and `ReportPush` ignore it,
+// and `BindStage` and `EndJob` take the job in their requests.
 //
 // A malformed value, a job without a step, or a step without a job is
 // refused with `INVALID_ARGUMENT`. A job with no record, an unreadable record,
@@ -78,6 +78,15 @@ service JobToolsService {
   //
   // Errors: none of its own.
   rpc Status(StatusRequest) returns (StatusResponse);
+
+  // Reports a pushed head of a job branch to the plane, used by `tool push`:
+  // the daemon sends it as `HeadPushed` on its `Connect` stream and answers
+  // once the plane's `HeadRecorded` comes back.
+  //
+  // Errors: `NOT_FOUND` when no repository of the project from the latest
+  // `HelloAccepted` is `owner_name`; `UNAVAILABLE`, with the plane's detail,
+  // when the daemon is not connected or the plane did not record the report.
+  rpc ReportPush(ReportPushRequest) returns (ReportPushResponse);
 }
 
 // The scope of a memory: the whole project, one stage, or one component.
@@ -246,6 +255,23 @@ message StatusResponse {
   // The state of the runner's connection to the plane.
   PlaneConnectionState plane_connection = 2;
 }
+
+// A pushed head of a job branch, as `tool push` reports it.
+message ReportPushRequest {
+  // The repository on its host, written `owner/name`.
+  string owner_name = 1;
+  // The job branch pushed.
+  string branch = 2;
+  // The full commit id the branch was at before the push.
+  string previous_head = 3;
+  // The full commit id the branch was pushed to.
+  string head = 4;
+  // Whether `head` kept the shape of `previous_head`.
+  bool shape_kept = 5;
+}
+
+// The answer to a push report; it has no fields.
+message ReportPushResponse {}
 
 // The state of the runner's connection to the plane.
 enum PlaneConnectionState {

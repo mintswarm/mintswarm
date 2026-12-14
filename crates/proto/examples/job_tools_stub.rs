@@ -11,7 +11,7 @@
 //! `Recall` answers one match that echoes the call's binding: with the metadata
 //! `x-mintswarm-job` and `x-mintswarm-step`, its path is `bound/<job>/<step>.md` and its title
 //! `job <job> step <step>`; with neither, its path is `unbound.md` and its title `unbound`.
-//! `SaveMemory`, `BindStage`, `EndJob` and `ProjectFacts` answer `UNIMPLEMENTED`.
+//! `SaveMemory`, `BindStage`, `EndJob`, `ProjectFacts` and `ReportPush` answer `UNIMPLEMENTED`.
 //!
 //! Run it with `cargo run -p mintswarm-proto --example job_tools_stub -- <socket path>`.
 
@@ -21,8 +21,8 @@ mod stub {
     use mintswarm_proto::runner::local::v1::{
         BindStageRequest, BindStageResponse, EndJobRequest, EndJobResponse, MemoryScope,
         PlaneConnectionState, ProjectFactsRequest, ProjectFactsResponse, ProjectScope, RecallMatch,
-        RecallRequest, RecallResponse, SaveMemoryRequest, SaveMemoryResponse, StatusRequest,
-        StatusResponse, memory_scope,
+        RecallRequest, RecallResponse, ReportPushRequest, ReportPushResponse, SaveMemoryRequest,
+        SaveMemoryResponse, StatusRequest, StatusResponse, memory_scope,
     };
     use tonic::{Request, Response, Status};
 
@@ -126,6 +126,13 @@ mod stub {
                 runner_version: RUNNER_VERSION.to_owned(),
                 plane_connection: PlaneConnectionState::Connected.into(),
             }))
+        }
+
+        async fn report_push(
+            &self,
+            _request: Request<ReportPushRequest>,
+        ) -> Result<Response<ReportPushResponse>, Status> {
+            Err(Status::unimplemented(UNSERVED))
         }
     }
 }

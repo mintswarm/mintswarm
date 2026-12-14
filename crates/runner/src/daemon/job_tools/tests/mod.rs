@@ -1,7 +1,7 @@
 //! The job tools service against a fixture memory store, a seeded `FakePlane` and a scripted
 //! GitHub responder: the binding metadata, the job records with their pin, their lock and their
-//! unreadable forms, recall at the pin and at the head, the save path ([`save`]), and the facts
-//! and errors the service answers. Each test calls the service's methods directly, with the
+//! unreadable forms, recall at the pin and at the head, the save path ([`save`]), the facts
+//! and errors the service answers, and the push reports it passes to the plane. Each test calls the service's methods directly, with the
 //! metadata set by hand.
 //!
 //! Every wait is bounded by [`BOUND`], which only stops a hung test, and the fixture commits
@@ -22,14 +22,14 @@ use mintswarm_proto::fakes::plane::RunningFakePlane;
 use mintswarm_proto::runner::local::v1::job_tools_service_server::JobToolsService;
 use mintswarm_proto::runner::local::v1::{
     BindStageRequest, ComponentScope, EndJobRequest, MemoryScope, ProjectScope, RecallRequest,
-    SaveMemoryRequest, memory_scope,
+    ReportPushRequest, SaveMemoryRequest, memory_scope,
 };
 use mintswarm_proto::runner::v1 as wire;
 use tempfile::TempDir;
 use tonic::metadata::MetadataValue;
 use tonic::{Code, Request};
 
-use super::{JOB_KEY, JobTools, STEP_KEY, project_facts};
+use super::{JOB_KEY, JobTools, STEP_KEY, project_facts, report_repo_key};
 use crate::daemon::job_records::{JobRecord, JobRecords, WriteHook};
 use crate::daemon::session::Facts;
 use crate::exec::git::GitHostSettings;
@@ -769,4 +769,90 @@ async fn store_errors_are_unavailable() {
         Err(Code::Unavailable)
     );
     assert!(!fixture.record_path("j-1").exists());
+}
+
+/// A push report for `owner_name`.
+fn report(owner_name: &str) -> ReportPushRequest {
+    ReportPushRequest {
+        owner_name: owner_name.to_owned(),
+        branch: "mintswarm/1-change".to_owned(),
+        previous_head: "9a".repeat(20),
+        head: "9b".repeat(20),
+        shape_kept: true,
+    }
+}
+
+#[tokio::test]
+async fn a_push_report_the_plane_records_is_ok() {
+    let fixture = Fixture::new(None).await;
+    let answer = tokio::time::timeout(
+        BOUND,
+        fixture.tools.report_push(Request::new(report("O/App"))),
+    )
+    .await
+    .expect("the report is answered within the bound");
+    assert!(answer.is_ok(), "{answer:?}");
+}
+
+#[tokio::test]
+async fn a_push_report_for_no_repository_of_the_project_is_not_found() {
+    let fixture = Fixture::new(None).await;
+    let error = fixture
+        .tools
+        .report_push(Request::new(report("o/other")))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::NotFound);
+}
+
+#[test]
+fn a_push_report_maps_owner_name_to_the_repo_key_and_needs_a_hello_accepted() {
+    let accepted = facts(Some("s-1"), "git@github.com:o/app.git");
+    assert_eq!(
+        report_repo_key(Some(&accepted), &GitHost::default(), "o/app").unwrap(),
+        "app"
+    );
+    assert_eq!(
+        report_repo_key(Some(&accepted), &GitHost::default(), "o/other")
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+    let other_host = facts(Some("s-1"), "file:///srv/app.git");
+    assert_eq!(
+        report_repo_key(Some(&other_host), &GitHost::default(), "")
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+    let registered = facts(None, "git@github.com:o/app.git");
+    assert_eq!(
+        report_repo_key(Some(&registered), &GitHost::default(), "o/app")
+            .unwrap_err()
+            .code(),
+        Code::Unavailable
+    );
+}
+
+#[tokio::test]
+async fn a_push_report_without_a_connected_session_is_unavailable() {
+    let log = Log::default();
+    let session = crate::memory::tests::session("http://127.0.0.1:9", &log);
+    let (_tmp, runner, clone) = clone_in(&log);
+    std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Store::open(&runner, SystemClock, OutboxMode::Suppressed).unwrap();
+    let held = Arc::new(Mutex::new(store));
+    let records = JobRecords::open(&runner, Arc::clone(&held)).unwrap();
+    let tools = JobTools::new(
+        Arc::new(session),
+        Arc::new(clone),
+        records,
+        held,
+        PullRequestHost::new(GITHUB_API, GitHost::default()),
+    );
+    let error = tools
+        .report_push(Request::new(report("o/app")))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable);
 }

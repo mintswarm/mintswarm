@@ -10,6 +10,7 @@ mod location;
 mod push;
 mod read;
 mod retry;
+mod shape;
 mod snapshot;
 mod store;
 pub(crate) mod tls;

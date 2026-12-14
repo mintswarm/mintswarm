@@ -1,6 +1,7 @@
 //! `tool push`, called in-process through `run_with` on temporary repositories: a job checkout,
-//! a bare `file://` remote standing for GitHub, and a bee config and `HOME` of their own, with
-//! an environment map in place of the process environment. Failures are checked by exit class,
+//! a bare `file://` remote standing for GitHub, a bee config and `HOME` of their own, and a
+//! runner directory whose tools socket a recording `JobToolsService` serves when a test asks for
+//! one, with an environment map in place of the process environment. Failures are checked by exit class,
 //! the tool's own wording and the remote's refs, never by git's text.
 
 use std::collections::HashMap;
@@ -9,7 +10,21 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use std::sync::{Arc, Mutex};
+
+use mintswarm_proto::runner::local::v1::job_tools_service_server::{
+    JobToolsService, JobToolsServiceServer,
+};
+use mintswarm_proto::runner::local::v1::{
+    BindStageRequest, BindStageResponse, EndJobRequest, EndJobResponse, ProjectFactsRequest,
+    ProjectFactsResponse, RecallRequest, RecallResponse, ReportPushRequest, ReportPushResponse,
+    SaveMemoryRequest, SaveMemoryResponse, StatusRequest, StatusResponse,
+};
 use tempfile::TempDir;
+use tokio::net::UnixListener;
+use tokio_stream::wrappers::UnixListenerStream;
+use tonic::transport::Server;
+use tonic::{Request, Response, Status};
 
 use super::{escape, run_with};
 use crate::exec::git::tests::fixture_command;
@@ -52,6 +67,8 @@ struct Ran {
 /// bee config.
 struct Job {
     dir: TempDir,
+    /// The runner directory; under `/tmp`, as a socket path holds at most 103 bytes on macOS.
+    runner: TempDir,
     env: HashMap<String, OsString>,
 }
 
@@ -63,9 +80,14 @@ impl Job {
     /// A job whose work branch is `work`.
     fn with_work(work: &str) -> Job {
         let dir = TempDir::new().expect("a temporary directory");
+        let runner = tempfile::Builder::new()
+            .prefix("push")
+            .tempdir_in("/tmp")
+            .expect("a runner directory");
         let mut job = Job {
             env: HashMap::new(),
             dir,
+            runner,
         };
         for bare in ["remote.git", "redirect.git"] {
             run(
@@ -151,6 +173,7 @@ impl Job {
         let outcome = run_with(
             &argv,
             dir,
+            self.runner.path(),
             &lookup,
             Some(&self.remote_url()),
             &mut stdout,
@@ -792,4 +815,213 @@ fn escapes_control_characters_in_a_refusal_reason() {
         escape("a\nb\rc\td\x1b[31me\u{9b}"),
         "a\\nb\\rc\\td\\u{1b}[31me\\u{9b}"
     );
+}
+
+/// The `ReportPush` calls a [`Tools`] service received.
+type Reports = Arc<Mutex<Vec<ReportPushRequest>>>;
+
+/// A job tools service that records each `ReportPush` and answers it OK; it serves nothing else.
+#[derive(Clone, Default)]
+struct Recording {
+    reports: Reports,
+}
+
+#[tonic::async_trait]
+impl JobToolsService for Recording {
+    async fn save_memory(
+        &self,
+        _request: Request<SaveMemoryRequest>,
+    ) -> Result<Response<SaveMemoryResponse>, Status> {
+        Err(Status::unimplemented("not served"))
+    }
+
+    async fn recall(
+        &self,
+        _request: Request<RecallRequest>,
+    ) -> Result<Response<RecallResponse>, Status> {
+        Err(Status::unimplemented("not served"))
+    }
+
+    async fn bind_stage(
+        &self,
+        _request: Request<BindStageRequest>,
+    ) -> Result<Response<BindStageResponse>, Status> {
+        Err(Status::unimplemented("not served"))
+    }
+
+    async fn end_job(
+        &self,
+        _request: Request<EndJobRequest>,
+    ) -> Result<Response<EndJobResponse>, Status> {
+        Err(Status::unimplemented("not served"))
+    }
+
+    async fn project_facts(
+        &self,
+        _request: Request<ProjectFactsRequest>,
+    ) -> Result<Response<ProjectFactsResponse>, Status> {
+        Err(Status::unimplemented("not served"))
+    }
+
+    async fn status(
+        &self,
+        _request: Request<StatusRequest>,
+    ) -> Result<Response<StatusResponse>, Status> {
+        Err(Status::unimplemented("not served"))
+    }
+
+    async fn report_push(
+        &self,
+        request: Request<ReportPushRequest>,
+    ) -> Result<Response<ReportPushResponse>, Status> {
+        self.reports
+            .lock()
+            .expect("the report log is not poisoned")
+            .push(request.into_inner());
+        Ok(Response::new(ReportPushResponse {}))
+    }
+}
+
+/// A [`Recording`] service on a runner directory's tools socket, served on its own runtime.
+struct Tools {
+    reports: Reports,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl Tools {
+    /// Serves a recording service on `runner`'s `run/tools.sock`.
+    fn serve(runner: &Path) -> Tools {
+        std::fs::create_dir_all(runner.join("run")).expect("the run directory");
+        let socket = runner.join(crate::runner_dir::TOOLS_SOCKET);
+        let service = Recording::default();
+        let reports = Arc::clone(&service.reports);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let listener = runtime
+            .block_on(async { UnixListener::bind(&socket) })
+            .expect("the socket binds");
+        runtime.spawn(
+            Server::builder()
+                .add_service(JobToolsServiceServer::new(service))
+                .serve_with_incoming(UnixListenerStream::new(listener)),
+        );
+        Tools {
+            reports,
+            _runtime: runtime,
+        }
+    }
+
+    fn reports(&self) -> Vec<ReportPushRequest> {
+        self.reports
+            .lock()
+            .expect("the report log is not poisoned")
+            .clone()
+    }
+}
+
+#[test]
+fn a_lease_push_of_a_clean_rebase_reports_the_shape_kept() {
+    let job = Job::new();
+    let tools = Tools::serve(job.runner.path());
+    let ran = job.push(BRANCH, &[]);
+    assert_exit(&ran, 0);
+    assert!(tools.reports().is_empty(), "a first push reports nothing");
+    let old = job.local_at(BRANCH);
+
+    job.git(&["checkout", "--quiet", "master"]);
+    job.commit(&[("README", Some("hello again\n"))], ADA, ADA);
+    job.git(&["update-ref", "refs/remotes/origin/master", "HEAD"]);
+    job.git(&["checkout", "--quiet", BRANCH]);
+    run(&job.work(), &["rebase", "--quiet", "master"], BOT, BOT);
+    let new = job.local_at(BRANCH);
+    assert_ne!(old, new);
+
+    let ran = job.push(BRANCH, &[&format!("--force-with-lease={old}")]);
+    assert_exit(&ran, 0);
+    assert_eq!(ran.stderr, "");
+    assert_eq!(
+        tools.reports(),
+        [ReportPushRequest {
+            owner_name: "acme/widgets".to_owned(),
+            branch: BRANCH.to_owned(),
+            previous_head: old,
+            head: new,
+            shape_kept: true,
+        }]
+    );
+}
+
+#[test]
+fn a_fast_forward_push_of_a_new_commit_reports_the_shape_changed() {
+    let job = Job::new();
+    let tools = Tools::serve(job.runner.path());
+    assert_exit(&job.push(BRANCH, &[]), 0);
+    let old = job.local_at(BRANCH);
+    let new = job.commit(&[("more.txt", Some("more\n"))], BOT, BOT);
+    let ran = job.push(BRANCH, &[]);
+    assert_exit(&ran, 0);
+    assert_eq!(
+        tools.reports(),
+        [ReportPushRequest {
+            owner_name: "acme/widgets".to_owned(),
+            branch: BRANCH.to_owned(),
+            previous_head: old,
+            head: new,
+            shape_kept: false,
+        }]
+    );
+}
+
+#[test]
+fn pushing_the_same_head_again_reports_nothing_more() {
+    let job = Job::new();
+    let tools = Tools::serve(job.runner.path());
+    assert_exit(&job.push(BRANCH, &[]), 0);
+    let old = job.local_at(BRANCH);
+    let new = job.commit(&[("more.txt", Some("more\n"))], BOT, BOT);
+    assert_exit(&job.push(BRANCH, &[]), 0);
+    let again = job.push(BRANCH, &[]);
+    assert_exit(&again, 0);
+    assert_eq!(again.stdout, format!("pushed {BRANCH} at {new}\n"));
+    assert_eq!(again.stderr, "");
+    assert_eq!(
+        tools.reports(),
+        [ReportPushRequest {
+            owner_name: "acme/widgets".to_owned(),
+            branch: BRANCH.to_owned(),
+            previous_head: old,
+            head: new,
+            shape_kept: false,
+        }]
+    );
+}
+
+#[test]
+fn a_first_push_reports_nothing() {
+    let job = Job::new();
+    let tools = Tools::serve(job.runner.path());
+    let ran = job.push(BRANCH, &[]);
+    assert_exit(&ran, 0);
+    assert_eq!(ran.stderr, "");
+    assert!(tools.reports().is_empty());
+}
+
+#[test]
+fn without_the_daemon_the_push_still_succeeds_and_says_the_shape_was_not_reported() {
+    let job = Job::new();
+    assert_exit(&job.push(BRANCH, &[]), 0);
+    let new = job.commit(&[("more.txt", Some("more\n"))], BOT, BOT);
+    let ran = job.push(BRANCH, &[]);
+    assert_exit(&ran, 0);
+    assert_eq!(ran.stdout, format!("pushed {BRANCH} at {new}\n"));
+    assert_eq!(job.remote_at(BRANCH).as_deref(), Some(new.as_str()));
+    assert!(
+        ran.stderr.starts_with("push: shape not reported: "),
+        "{}",
+        ran.stderr
+    );
+    assert_eq!(ran.stderr.lines().count(), 1, "{}", ran.stderr);
 }

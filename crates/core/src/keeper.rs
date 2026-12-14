@@ -30,6 +30,10 @@
 //! sets a pipeline pull request's `mintswarm/landing` to `success` right before the merge call,
 //! unless the keeper's own run is already `success`, and sets it back when the merge lands
 //! nothing.
+//!
+//! [`shape`] is the approved shape's push-time record: each pushed head of a job branch, its
+//! previous head and whether it kept that head's shape, and the chain of kept heads back from a
+//! pull request's head that [`evaluate`] passes to the checks as `same_shape`.
 
 pub mod checks;
 pub mod evaluate;
@@ -40,5 +44,6 @@ pub mod merge;
 pub mod pipeline_pull;
 pub mod pr;
 pub mod review;
+pub mod shape;
 pub mod skipped;
 pub mod threads;

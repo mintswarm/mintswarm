@@ -35,7 +35,7 @@
 //!    the check suites and the statuses at the head, through the reader [`read`] shares. Only the
 //!    base config is kept from the
 //!    caller (the repository, the base branch, its required CI checks, `tracker.ingest` and the
-//!    `approve_pr` and `merge` rows) with the empty `same_shape`. [`evaluate`] runs again on those fresh facts; its
+//!    `approve_pr` and `merge` rows) with the caller's `same_shape`. [`evaluate`] runs again on those fresh facts; its
 //!    reasons, and [`Reason::ChangedDuringChecks`] when a field of the pull request the land
 //!    operation compares changed or the base branch's tip is no longer [`Request::base_rev`], are
 //!    refused as [`Outcome::Refused`]. The keeper bypasses the
@@ -121,7 +121,7 @@ use crate::tracker::CheckRunPosts;
 #[derive(Clone, Copy, Debug)]
 pub struct Request<'a> {
     /// The facts the caller read, the keeper's own earlier comments among
-    /// [`Facts::comments`]. `same_shape` is empty until the approval-shape fact is computed.
+    /// [`Facts::comments`], and the heads the approved shape joins to the head as `same_shape`.
     pub facts: Facts<'a>,
     /// The keeper's bot login: the comments it wrote are its own.
     pub keeper: &'a Login,
@@ -488,8 +488,8 @@ pub struct Read {
 
 impl Read {
     /// The facts this read lends, judged against `config`, with the checks read at the head and
-    /// the empty `same_shape`.
-    pub fn facts<'a>(&'a self, config: Config<'a>) -> Facts<'a> {
+    /// `same_shape`, the heads whose approvals count as the head's.
+    pub fn facts<'a>(&'a self, config: Config<'a>, same_shape: &'a [RevId]) -> Facts<'a> {
         Facts {
             repo: config.repo,
             base: config.base,
@@ -512,7 +512,7 @@ impl Read {
             statuses: &self.statuses,
             groups: &self.groups,
             roles: &self.roles,
-            same_shape: &[],
+            same_shape,
         }
     }
 }
@@ -840,7 +840,7 @@ where
         comments: facts.comments,
         same_shape: facts.same_shape,
         checks_at: head,
-        ..fresh.facts(Config::of(facts))
+        ..fresh.facts(Config::of(facts), facts.same_shape)
     });
     let mut reasons = again.reasons.clone();
     let changed = snapshot(pull) != snapshot(&fresh.pull) || &fresh.base_rev != request.base_rev;

@@ -314,7 +314,7 @@ The session mints its bee tokens with `mintswarm-server token` (`crates/server/R
 ```
 msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> \
   --permissions '{"contents":"write","pull_requests":"write","issues":"write"}')" && MSW_TOKEN="$msw_token" \
-  bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh ship --worktree . --repo <repo> --issue <issue> \
+  bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --work-dir <work-branch checkout>/build/runner ship --worktree . --repo <repo> --issue <issue> \
   --branch mintswarm/<id>-<slug> --work-branch <work branch> --title 'feat(<components>): …' \
   --body-file <file> --handoff <saved document or transcript> [--round N] [--refs]
 ```
@@ -325,7 +325,7 @@ The body file is written as step 2 says: the session saves the implement reply f
 
 ```
 MSW_TOKEN="$(<work-branch checkout>/.mintswarm/dogfood/github/mint-token.sh token '{"contents":"write","pull_requests":"write","issues":"write"}')" \
-  bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh address --worktree . N --repo <repo> --issue <issue> \
+  bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --work-dir <work-branch checkout>/build/runner address --worktree . N --repo <repo> --issue <issue> \
   --branch mintswarm/<id>-<slug> --work-branch <work branch> --title 'feat(<components>): …' \
   --address <saved document or transcript>
 ```
@@ -364,11 +364,11 @@ For each record it copies the one document the record lists, checked against the
    ```
    msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> \
      --permissions '{"contents":"write"}')" && MSW_TOKEN="$msw_token" \
-     bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh push --worktree . mintswarm/<id>-<slug> \
+     bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --work-dir <work-branch checkout>/build/runner push --worktree . mintswarm/<id>-<slug> \
      --repo <repo> --work-branch <work branch>
    ```
 
-   `<repo>` and `<work branch>` come from `.mintswarm/dogfood/project-setup.yaml`, and the token is never printed. After a rebase, add `--force-with-lease=<sha the branch has on GitHub>`. On exit 2 with a `workflows: write` line, mint with `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> --permissions '{"contents":"write","workflows":"write"}'` and add `--workflows-write`. No script runs from the job worktree's copy: the job branch is what is being pushed, and its scripts are not trusted. The token is minted before runner-at-base.sh may build the tool at the base, and a cold build can outlast it, so a push that fails for authentication is retried with a freshly minted token.
+   `<repo>` and `<work branch>` come from `.mintswarm/dogfood/project-setup.yaml`, and the token is never printed. `--work-dir` names the runner directory whose `run/tools.sock` the session's daemon serves, so the push reports its shape to the plane (`.mintswarm/dogfood/README.md`, "Ship"); ship and address pass it for the same reason. After a rebase, add `--force-with-lease=<sha the branch has on GitHub>`. On exit 2 with a `workflows: write` line, mint with `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> --permissions '{"contents":"write","workflows":"write"}'` and add `--workflows-write`. No script runs from the job worktree's copy: the job branch is what is being pushed, and its scripts are not trusted. The token is minted before runner-at-base.sh may build the tool at the base, and a cold build can outlast it, so a push that fails for authentication is retried with a freshly minted token.
 2. **Open the PR** as a draft with `tool pr open`, never with `gh pr create`, run through `runner-at-base.sh` (`.mintswarm/dogfood/README.md`, "Running a ported tool") with a bee token minted into `MSW_TOKEN` in the same shell:
 
    ```

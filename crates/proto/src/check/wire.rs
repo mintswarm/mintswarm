@@ -160,6 +160,14 @@ fn connect_request(at: &At<'_>, m: &ConnectRequest) -> Checked {
                 .required::<GoodbyeReason>("reason", goodbye.reason)?;
             Ok(())
         }
+        Body::HeadPushed(pushed) => {
+            let at = at.child("body.head_pushed");
+            at.id("request_id", &pushed.request_id)?;
+            at.repo_key("repo_key", &pushed.repo_key)?;
+            at.branch("branch", &pushed.branch)?;
+            at.commit("previous_head", &pushed.previous_head)?;
+            at.commit("head", &pushed.head)
+        }
     }
 }
 
@@ -476,6 +484,9 @@ fn connect_response(at: &At<'_>, m: &ConnectResponse) -> Checked {
                 .required::<GoAwayReason>("reason", go_away.reason)?;
             Ok(())
         }
+        Body::HeadRecorded(recorded) => at
+            .child("body.head_recorded")
+            .id("request_id", &recorded.request_id),
         Body::Ack(_) | Body::Resend(_) => Ok(()),
     }
 }

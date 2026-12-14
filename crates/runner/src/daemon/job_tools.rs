@@ -1,7 +1,7 @@
 //! The job tools service: `JobToolsService` of `job_tools.proto`, served on the runner
 //! directory's `run/tools.sock` for the job MCP, the session MCP and `tool job-agent`.
 //!
-//! [`JobTools`] answers the six methods. `SaveMemory` and `Recall` read the binding from the
+//! [`JobTools`] answers the seven methods. `SaveMemory` and `Recall` read the binding from the
 //! metadata `x-mintswarm-job` and `x-mintswarm-step` ([`binding`]): each value must be visible
 //! ASCII and one path component under the [`RepoKey`] rules, and a call carries both keys or
 //! neither; anything else is `INVALID_ARGUMENT`. A bound call whose job has no record, an
@@ -17,7 +17,11 @@
 //! `ProjectFacts` reads each repository's `owner/name` from its remote on the git host of the
 //! service's [`PullRequestHost`]. `BindStage` pins a
 //! job's first binding to the store's head through [`JobRecords::bind`], and `EndJob` removes the
-//! job's record. Every memory store error is `UNAVAILABLE` with the error's own message, which
+//! job's record. `ReportPush` maps its `owner_name` to the repo key of the repository whose
+//! remote names it, as `ProjectFacts` reads them ([`report_repo_key`]), sends the report on the
+//! session's `Connect` stream as `HeadPushed` and answers OK once the plane records it:
+//! `NOT_FOUND` when no repository matches, and `UNAVAILABLE`, with the plane's detail, when the
+//! session is not connected or the plane did not record it. Every memory store error is `UNAVAILABLE` with the error's own message, which
 //! never holds a token.
 //!
 //! [`ToolsServer`] binds the socket, removing a stale socket left by a killed daemon, sets its
@@ -36,8 +40,9 @@ use local::memory_scope::Scope as WireScope;
 use local::{
     BindStageRequest, BindStageResponse, EndJobRequest, EndJobResponse, MemoryAccepted,
     MemoryRefusalReason, MemoryRefused, MemoryScope, PlaneConnectionState, ProjectFactsRequest,
-    ProjectFactsResponse, RecallMatch, RecallRequest, RecallResponse, SaveMemoryRequest,
-    SaveMemoryResponse, StatusRequest, StatusResponse, save_memory_response,
+    ProjectFactsResponse, RecallMatch, RecallRequest, RecallResponse, ReportPushRequest,
+    ReportPushResponse, SaveMemoryRequest, SaveMemoryResponse, StatusRequest, StatusResponse,
+    save_memory_response,
 };
 use mintswarm_domain::hosting::{GitHost, RemoteRepository};
 use mintswarm_domain::ids::{RepoKey, RevId};
@@ -53,7 +58,7 @@ use tonic::transport::Server;
 use tonic::{Request, Response, Status};
 
 use super::job_records::{BindError, JobRecord, JobRecords, RecordError};
-use super::session::{Facts, Session, SessionState};
+use super::session::{Facts, PushedHead, Session, SessionState};
 use crate::exec::store::Store;
 use crate::memory::check::Reason;
 use crate::memory::save::{self, NewMemory, PullRequestHost, Saved};
@@ -146,6 +151,33 @@ pub fn project_facts(facts: Option<&Facts>, git: &GitHost) -> Result<ProjectFact
             })
             .collect(),
     })
+}
+
+/// The repo key of the repository in `facts` whose remote names `owner_name` on the git host
+/// `git`, as [`project_facts`] reads it, compared without regard to ASCII case.
+///
+/// # Errors
+///
+/// `UNAVAILABLE` until the facts come from a `HelloAccepted`, and `NOT_FOUND` when no
+/// repository matches.
+pub fn report_repo_key(
+    facts: Option<&Facts>,
+    git: &GitHost,
+    owner_name: &str,
+) -> Result<String, Status> {
+    project_facts(facts, git)?
+        .repositories
+        .into_iter()
+        .find(|repository| {
+            !repository.owner_name.is_empty()
+                && repository.owner_name.eq_ignore_ascii_case(owner_name)
+        })
+        .map(|repository| repository.repo_key)
+        .ok_or_else(|| {
+            Status::not_found(format!(
+                "no repository of the project is {owner_name} on the git host"
+            ))
+        })
 }
 
 /// The memory scope `scope` names.
@@ -438,6 +470,29 @@ impl JobToolsService for JobTools {
             runner_version: env!("CARGO_PKG_VERSION").to_owned(),
             plane_connection: connection.into(),
         }))
+    }
+
+    async fn report_push(
+        &self,
+        request: Request<ReportPushRequest>,
+    ) -> Result<Response<ReportPushResponse>, Status> {
+        let request = request.into_inner();
+        let repo_key = report_repo_key(
+            self.session.facts().as_ref(),
+            self.host.git_host(),
+            &request.owner_name,
+        )?;
+        self.session
+            .report_head(PushedHead {
+                repo_key,
+                branch: request.branch,
+                previous_head: request.previous_head,
+                head: request.head,
+                shape_kept: request.shape_kept,
+            })
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        Ok(Response::new(ReportPushResponse {}))
     }
 }
 

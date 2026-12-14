@@ -13,6 +13,9 @@
 //! forces, and tells a stale lease or a non-fast-forward apart from an update the remote itself
 //! refused.
 //!
+//! [`GitStore::remote_branch_head`] reads where a branch is on the remote, with the same
+//! `ls-remote` a rejected push reads it with.
+//!
 //! [`GitStore::changes_bundle_sha256`] gives the sha256 a push credential request carries: it
 //! points `refs/heads/<branch>` at the commit, writes `git bundle create` of that ref less the
 //! base into a temporary directory outside the store, hashes the file, and deletes the ref
@@ -216,6 +219,22 @@ impl GitStore {
                 }
             }
         }
+    }
+
+    /// The commit `refs/heads/<branch>` is at on `to`, or [`RemoteHead::Absent`], read with
+    /// `git ls-remote` through the inline credential helper, as a rejected push reads it.
+    pub fn remote_branch_head(
+        &self,
+        branch: &BranchName,
+        to: &Remote,
+        cred: &Credential,
+    ) -> Result<RemoteHead, GitError> {
+        check_url(&to.url, self.allow_file)?;
+        check_remote_name(&to.name)?;
+        if !BranchName::is_valid(&branch.0) {
+            return Err(GitError::RefName(branch.0.clone()));
+        }
+        remote_head(self, to, &target(branch), cred)
     }
 
     /// The commit `refname` is at, or `None` when it names none. Only a `refs/heads/` or

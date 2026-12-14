@@ -15,15 +15,17 @@
 //! 5. sends each [`Session::credential`] request numbered by a fresh `request_id`, and hands each
 //!    `CredentialResponse` to the request with that id, an answer that fails its receive check
 //!    as [`CredentialError::Malformed`];
-//! 6. when the stream ends, fails every request still waiting with
-//!    [`CredentialError::Disconnected`], and reconnects after the backoff, or after the
+//! 6. sends each [`Session::report_head`] as a `HeadPushed` numbered by a fresh `request_id`,
+//!    and hands each `HeadRecorded` to the report with that id;
+//! 7. when the stream ends, fails every request still waiting with
+//!    [`CredentialError::Disconnected`] or [`ReportError::Disconnected`], and reconnects after the backoff, or after the
 //!    `GoAway`'s `reconnect_after` when it names one; a `HelloRejected{upgrade_required}` ends
 //!    the task in [`SessionState::UpgradeRequired`].
 //!
 //! `Register`, `Authenticate` and opening `Connect` are each bounded by
 //! [`SessionConfig::call_timeout`]; a call that runs out is retried after the backoff. While no
-//! stream is open, during those calls and the backoff alike, every credential request fails at
-//! once with [`CredentialError::Disconnected`].
+//! stream is open, during those calls and the backoff alike, every credential request and every
+//! head report fails at once as disconnected.
 //!
 //! While authentication is relaxed the plane ignores `Register` and `Authenticate` and returns
 //! defaults, and nothing here changes when they become real. The log names only states, the
@@ -196,12 +198,70 @@ pub enum CredentialError {
     Malformed(FromWireError),
 }
 
+/// Why a head report was not recorded.
+#[derive(Debug, thiserror::Error)]
+pub enum ReportError {
+    /// No stream was open, or it ended before the answer came.
+    #[error("the session with the plane is not connected")]
+    Disconnected,
+    /// The plane answered that it did not record the report.
+    #[error("the plane did not record the pushed head: {0}")]
+    NotRecorded(String),
+}
+
+/// A pushed head of a job branch to report: [`Session::report_head`]'s input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushedHead {
+    /// The repository's repo key.
+    pub repo_key: String,
+    /// The job branch pushed.
+    pub branch: String,
+    /// The full commit id the branch was at before the push.
+    pub previous_head: String,
+    /// The full commit id the branch was pushed to.
+    pub head: String,
+    /// Whether `head` kept the shape of `previous_head`.
+    pub shape_kept: bool,
+}
+
+/// The reply of a waiting credential request.
+type CredentialReply = oneshot::Sender<Result<Credential, CredentialError>>;
+
+/// The reply of a waiting head report.
+type ReportReply = oneshot::Sender<Result<(), ReportError>>;
+
 /// What the handle asks the supervisor task.
 enum Command {
     Credential {
         request: wire::CredentialRequest,
-        reply: oneshot::Sender<Result<Credential, CredentialError>>,
+        reply: CredentialReply,
     },
+    HeadPushed {
+        report: wire::HeadPushed,
+        reply: ReportReply,
+    },
+}
+
+impl Command {
+    /// Answers the command as disconnected.
+    fn disconnected(self) {
+        // The waiting caller may be gone, which leaves nothing to tell.
+        match self {
+            Command::Credential { reply, .. } => {
+                let _ = reply.send(Err(CredentialError::Disconnected));
+            }
+            Command::HeadPushed { reply, .. } => {
+                let _ = reply.send(Err(ReportError::Disconnected));
+            }
+        }
+    }
+}
+
+/// The requests waiting for the plane's answer on one stream, by `request_id`.
+#[derive(Default)]
+struct Pending {
+    credentials: HashMap<String, CredentialReply>,
+    reports: HashMap<String, ReportReply>,
 }
 
 /// A handle on the running session; dropping it ends the task.
@@ -218,6 +278,10 @@ impl std::fmt::Debug for Command {
             Command::Credential { request, .. } => f
                 .debug_struct("Credential")
                 .field("request_id", &request.request_id)
+                .finish_non_exhaustive(),
+            Command::HeadPushed { report, .. } => f
+                .debug_struct("HeadPushed")
+                .field("request_id", &report.request_id)
                 .finish_non_exhaustive(),
         }
     }
@@ -318,6 +382,39 @@ impl Session {
                 return Err(CredentialError::Disconnected);
             }
             answer.await.unwrap_or(Err(CredentialError::Disconnected))
+        }
+    }
+
+    /// Reports `pushed` to the plane as a `HeadPushed` numbered by a fresh `request_id`, at
+    /// once; the returned future waits for the `HeadRecorded` with that id.
+    ///
+    /// # Errors
+    ///
+    /// [`ReportError::Disconnected`] at once when no stream is open, or when the stream ends
+    /// before the answer. [`ReportError::NotRecorded`] with the plane's detail when it answers
+    /// `recorded: false`.
+    pub fn report_head(
+        &self,
+        pushed: PushedHead,
+    ) -> impl Future<Output = Result<(), ReportError>> + Send + 'static {
+        let (reply, answer) = oneshot::channel();
+        let command = Command::HeadPushed {
+            report: wire::HeadPushed {
+                request_id: Uuid::now_v7().to_string(),
+                repo_key: pushed.repo_key,
+                branch: pushed.branch,
+                previous_head: pushed.previous_head,
+                head: pushed.head,
+                shape_kept: pushed.shape_kept,
+            },
+            reply,
+        };
+        let sent = self.commands.send(command).is_ok();
+        async move {
+            if !sent {
+                return Err(ReportError::Disconnected);
+            }
+            answer.await.unwrap_or(Err(ReportError::Disconnected))
         }
     }
 }
@@ -510,8 +607,8 @@ impl Supervisor {
         Ok(self.stream(inbound, outbound).await)
     }
 
-    /// Awaits `call` for at most the call timeout, failing every credential request meanwhile
-    /// with [`CredentialError::Disconnected`], as no stream is open.
+    /// Awaits `call` for at most the call timeout, failing every credential request and head
+    /// report meanwhile as disconnected, as no stream is open.
     async fn guarded<T>(
         &mut self,
         call: impl Future<Output = Result<T, tonic::Status>>,
@@ -526,10 +623,7 @@ impl Supervisor {
                         Err(_) => Guarded::TimedOut,
                     },
                     command = self.commands.recv() => match command {
-                        Some(Command::Credential { reply, .. }) => {
-                            // The waiting caller may be gone, which leaves nothing to tell.
-                            let _ = reply.send(Err(CredentialError::Disconnected));
-                        }
+                        Some(command) => command.disconnected(),
                         None => break Guarded::Closed,
                     },
                 }
@@ -581,8 +675,7 @@ impl Supervisor {
         mut inbound: Streaming<wire::ConnectResponse>,
         outbound: mpsc::UnboundedSender<wire::ConnectRequest>,
     ) -> Ended {
-        type Reply = oneshot::Sender<Result<Credential, CredentialError>>;
-        let mut pending: HashMap<String, Reply> = HashMap::new();
+        let mut pending = Pending::default();
         let mut heartbeat: Option<tokio::time::Interval> = None;
         let ended = loop {
             let tick = async {
@@ -615,10 +708,23 @@ impl Supervisor {
                         });
                         if sent.is_ok() {
                             self.log(format_args!("credential request {request_id} sent"));
-                            pending.insert(request_id, reply);
+                            pending.credentials.insert(request_id, reply);
                         } else {
                             // The waiting caller may be gone, which leaves nothing to tell.
                             let _ = reply.send(Err(CredentialError::Disconnected));
+                        }
+                    }
+                    Some(Command::HeadPushed { report, reply }) => {
+                        let request_id = report.request_id.clone();
+                        let sent = outbound.send(wire::ConnectRequest {
+                            body: Some(connect_request::Body::HeadPushed(report)),
+                        });
+                        if sent.is_ok() {
+                            self.log(format_args!("head report {request_id} sent"));
+                            pending.reports.insert(request_id, reply);
+                        } else {
+                            // The waiting caller may be gone, which leaves nothing to tell.
+                            let _ = reply.send(Err(ReportError::Disconnected));
                         }
                     }
                     None => break Ended::Closed,
@@ -629,15 +735,25 @@ impl Supervisor {
                 }
             }
         };
-        if !pending.is_empty() {
+        if !pending.credentials.is_empty() {
             self.log(format_args!(
                 "{} credential requests failed: disconnected",
-                pending.len()
+                pending.credentials.len()
             ));
         }
-        for (_, reply) in pending.drain() {
+        for (_, reply) in pending.credentials.drain() {
             // The waiting caller may be gone, which leaves nothing to tell.
             let _ = reply.send(Err(CredentialError::Disconnected));
+        }
+        if !pending.reports.is_empty() {
+            self.log(format_args!(
+                "{} head reports failed: disconnected",
+                pending.reports.len()
+            ));
+        }
+        for (_, reply) in pending.reports.drain() {
+            // The waiting caller may be gone, which leaves nothing to tell.
+            let _ = reply.send(Err(ReportError::Disconnected));
         }
         ended
     }
@@ -646,20 +762,20 @@ impl Supervisor {
     fn on_response(
         &mut self,
         response: wire::ConnectResponse,
-        pending: &mut HashMap<String, oneshot::Sender<Result<Credential, CredentialError>>>,
+        pending: &mut Pending,
         heartbeat: &mut Option<tokio::time::Interval>,
     ) -> Option<Ended> {
         use connect_response::Body;
         // An answer to a waiting request that fails its receive check still answers it.
         if let Some(Body::CredentialResponse(answer)) = &response.body
-            && pending.contains_key(&answer.request_id)
+            && pending.credentials.contains_key(&answer.request_id)
             && let Err(error) = response.clone().receive()
         {
             let request_id = answer.request_id.clone();
             self.log(format_args!(
                 "credential request {request_id} answered: malformed ({error})"
             ));
-            if let Some(reply) = pending.remove(&request_id) {
+            if let Some(reply) = pending.credentials.remove(&request_id) {
                 // The waiting caller may be gone, which leaves nothing to tell.
                 let _ = reply.send(Err(CredentialError::Malformed(FromWireError {
                     field: error.field,
@@ -715,7 +831,7 @@ impl Supervisor {
                 }
             },
             Body::CredentialResponse(answer) => {
-                let Some(reply) = pending.remove(&answer.request_id) else {
+                let Some(reply) = pending.credentials.remove(&answer.request_id) else {
                     self.log(format_args!(
                         "a credential answer for an unknown request {}",
                         answer.request_id
@@ -743,6 +859,32 @@ impl Supervisor {
                 let _ = reply.send(result);
                 None
             }
+            Body::HeadRecorded(answer) => {
+                let Some(reply) = pending.reports.remove(&answer.request_id) else {
+                    self.log(format_args!(
+                        "a head report answer for an unknown request {}",
+                        answer.request_id
+                    ));
+                    return None;
+                };
+                self.log(format_args!(
+                    "head report {} answered: {}",
+                    answer.request_id,
+                    if answer.recorded {
+                        "recorded"
+                    } else {
+                        "not recorded"
+                    }
+                ));
+                let result = if answer.recorded {
+                    Ok(())
+                } else {
+                    Err(ReportError::NotRecorded(answer.detail))
+                };
+                // The waiting caller may be gone, which leaves nothing to tell.
+                let _ = reply.send(result);
+                None
+            }
             Body::GoAway(go_away) => {
                 let reason = wire::GoAwayReason::try_from(go_away.reason)
                     .unwrap_or(wire::GoAwayReason::Unspecified);
@@ -760,8 +902,8 @@ impl Supervisor {
         }
     }
 
-    /// Waits `delay`, or the next backoff delay when `None`, answering credential requests with
-    /// [`CredentialError::Disconnected`] meanwhile. `Err` when the handle is gone.
+    /// Waits `delay`, or the next backoff delay when `None`, answering credential requests and
+    /// head reports as disconnected meanwhile. `Err` when the handle is gone.
     async fn pause(&mut self, delay: Option<Duration>) -> Result<(), ()> {
         let delay = delay.unwrap_or_else(|| self.backoff.next_delay());
         self.log(format_args!("reconnecting in {} ms", delay.as_millis()));
@@ -771,21 +913,17 @@ impl Supervisor {
             tokio::select! {
                 () = &mut sleep => return Ok(()),
                 command = self.commands.recv() => match command {
-                    Some(Command::Credential { reply, .. }) => {
-                        // The waiting caller may be gone, which leaves nothing to tell.
-                        let _ = reply.send(Err(CredentialError::Disconnected));
-                    }
+                    Some(command) => command.disconnected(),
                     None => return Err(()),
                 },
             }
         }
     }
 
-    /// Answers every request with [`CredentialError::Disconnected`] until the handle is gone.
+    /// Answers every request as disconnected until the handle is gone.
     async fn drain_disconnected(&mut self) {
-        while let Some(Command::Credential { reply, .. }) = self.commands.recv().await {
-            // The waiting caller may be gone, which leaves nothing to tell.
-            let _ = reply.send(Err(CredentialError::Disconnected));
+        while let Some(command) = self.commands.recv().await {
+            command.disconnected();
         }
     }
 }
@@ -877,7 +1015,7 @@ mod tests {
                 }),
             })),
         };
-        let ended = supervisor.on_response(go_away, &mut HashMap::new(), &mut None);
+        let ended = supervisor.on_response(go_away, &mut Pending::default(), &mut None);
         let Some(Ended::GoAway(Some(delay))) = ended else {
             panic!("a GoAway with reconnect_after ends the stream with its delay");
         };
@@ -888,6 +1026,56 @@ mod tests {
             .expect("the pause ends after the GoAway's delay")
             .expect("the handle is alive");
         assert_eq!(supervisor.backoff.last, None);
+    }
+
+    #[test]
+    fn a_head_recorded_answers_its_report() {
+        let (_commands, received) = mpsc::unbounded_channel();
+        let (status, _watched) = watch::channel(Status {
+            state: SessionState::Connecting,
+            facts: None,
+            connections: 0,
+        });
+        let mut supervisor = Supervisor {
+            config: SessionConfig::new("http://127.0.0.1:9"),
+            backoff: Backoff::new(Duration::from_secs(1), Duration::from_secs(1)),
+            log: Box::new(std::io::sink()),
+            commands: received,
+            status,
+            outbox_epoch: "epoch".to_owned(),
+        };
+        let mut pending = Pending::default();
+        let (kept, mut kept_answer) = oneshot::channel();
+        let (refused, mut refused_answer) = oneshot::channel();
+        pending.reports.insert("h-1".to_owned(), kept);
+        pending.reports.insert("h-2".to_owned(), refused);
+        let recorded = |request_id: &str, recorded: bool, detail: &str| wire::ConnectResponse {
+            body: Some(connect_response::Body::HeadRecorded(wire::HeadRecorded {
+                request_id: request_id.to_owned(),
+                recorded,
+                detail: detail.to_owned(),
+            })),
+        };
+        assert!(
+            supervisor
+                .on_response(recorded("h-1", true, ""), &mut pending, &mut None)
+                .is_none()
+        );
+        assert!(
+            supervisor
+                .on_response(
+                    recorded("h-2", false, "no such key"),
+                    &mut pending,
+                    &mut None
+                )
+                .is_none()
+        );
+        assert!(matches!(kept_answer.try_recv(), Ok(Ok(()))));
+        assert!(matches!(
+            refused_answer.try_recv(),
+            Ok(Err(ReportError::NotRecorded(detail))) if detail == "no such key"
+        ));
+        assert!(pending.reports.is_empty());
     }
 
     #[test]
