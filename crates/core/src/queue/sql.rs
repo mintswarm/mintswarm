@@ -1045,6 +1045,26 @@ pub(super) const STAGE_RUNS: &str = concat!(
      ORDER BY r.started_at DESC, r.attempt COLLATE \"C\" DESC LIMIT $8"
 );
 
+/// Project `$1`'s work-item runner jobs that are open or failed, and those whose lease the
+/// holder text `$2` holds, or none when NULL, with the listed columns and, after them, the
+/// lowest `capacity` blocker, the count of edges of any other reason, `phase2_ready_at` and
+/// whether the work item has started its phase 2, `$3` the phase-2 kinds and `$4` the
+/// implement kind. It compares no time: the reader judges readiness on the snapshot's clock.
+pub(super) const DIRECTIVES_OF_PROJECT: &str = concat!(
+    listed_job_columns!(),
+    ", (SELECT min(b.blocker_id) FROM mintswarm.job_blocks b \
+     WHERE b.blocked_id = j.id AND b.reason = 'BLOCK_REASON_CAPACITY'), \
+     (SELECT count(*) FROM mintswarm.job_blocks b \
+     WHERE b.blocked_id = j.id AND b.reason <> 'BLOCK_REASON_CAPACITY'), \
+     j.phase2_ready_at, ",
+    item_started!("j.work_item_id", "$3", "$4"),
+    " FROM mintswarm.jobs j \
+     JOIN mintswarm.work_items w ON w.id = j.work_item_id \
+     WHERE w.project_id = $1::text AND j.executor = 'EXECUTOR_RUNNER' \
+     AND (j.status IN ('JOB_STATUS_OPEN', 'JOB_STATUS_FAILED') \
+     OR (j.status = 'JOB_STATUS_LEASED' AND j.lease_holder = $2::text))"
+);
+
 /// Every SQL text above, for the checks below.
 #[cfg(test)]
 pub(super) const ALL: &[&str] = &[
@@ -1109,6 +1129,7 @@ pub(super) const ALL: &[&str] = &[
     JOBS_OF_PROJECT,
     JOB_ONE,
     STAGE_RUNS,
+    DIRECTIVES_OF_PROJECT,
 ];
 
 #[cfg(test)]

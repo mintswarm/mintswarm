@@ -19,7 +19,15 @@
 //!   snapshot's Postgres clock;
 //! - `GetJob` reads one live job, of any project or plane-wide;
 //! - `ListStageRuns` pages the leased stage jobs and the attempt log's attempts of stage kinds,
-//!   newest start first.
+//!   newest start first;
+//! - `ListDirectives` reads the project's directives (design #577, §5) from one snapshot of the
+//!   queue: the runner jobs the offer rule (`job::offer::offered`) accepts, ranked in the
+//!   project's claim order with `claim_order::ranked` under its stride schedule, observed with
+//!   the offered entries as a take observes them, and numbered 1 to n; then the runner jobs the
+//!   request's console session leases, by ascending id. A held directive carries its lease's
+//!   attempt id, epoch and grant time, and `continued` is false for every directive until
+//!   releases grant jobs (#1798). The session is matched in its canonical text, the lower-case
+//!   hyphenated UUID; a session that is not a UUID is `FILTER_INVALID`.
 //!
 //! A job's place follows §6: a work item's job names the tracker repository and its issue; a
 //! `reconcile` or `replan` job its payload's repository and its number; an `evaluate` job the
@@ -57,11 +65,16 @@ use std::fmt::Display;
 use std::time::SystemTime;
 
 use mintswarm_domain::hosting::GitHost;
-use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId};
+use mintswarm_domain::ids::{ConsoleSessionId, IssueNumber, PrNumber, ProjectId};
 use mintswarm_domain::item_dag::pull::{PullKey, PullPhase, PullState, reconcile_pull_target};
 use mintswarm_domain::item_dag::{Depth, ItemState, NodeKind, reconcile_target};
+use mintswarm_domain::priority::EntryCandidate;
+use mintswarm_domain::scale::Size;
 use mintswarm_proto::control::v1 as pb;
+use mintswarm_proto::job::assignment::Requirements;
+use mintswarm_proto::job::claim_order::{self, ClaimCandidate, ClaimClass, classify, level_of};
 use mintswarm_proto::job::kind::Kind;
+use mintswarm_proto::job::offer::offered;
 use mintswarm_proto::job::planner::executor_of;
 use mintswarm_proto::job::queue::{Holder, JobScope, RetrySettings};
 use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus};
@@ -73,9 +86,12 @@ use crate::item_dag::{
     ItemCursor, ItemDag, ItemFilter, ItemQuery, ItemSelect, ListedItem, ListedPull, NodeRef,
     ProjectQuery, ProjectView, PullCursor, PullFilter, PullQuery, TrackedItemsError, micros,
 };
-use crate::queue::{JobReads, JobSelect, ListedJob, PgJobQueueError, RunCursor, RunQuery, RunRow};
+use crate::queue::{
+    DirectiveQuery, DirectiveRow, JobReads, JobSelect, ListedDirectives, ListedJob,
+    PgJobQueueError, RunCursor, RunQuery, RunRow,
+};
 use crate::watch::{AdmissionLookup, ComponentLabels, ProjectAdmission, untrusted};
-use page_token::{After, Rpc};
+use page_token::{After, DirectiveCursor, Rpc};
 
 /// The page size of a request that gives none.
 pub const PAGE_SIZE_DEFAULT: usize = 50;
@@ -156,6 +172,23 @@ pub(crate) struct RunFilter {
     pub(crate) running: Option<bool>,
     /// Only runs that ended after this time.
     pub(crate) ended_after: Option<SystemTime>,
+}
+
+/// A `ListDirectives` request's filters, checked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DirectiveFilter {
+    /// The console session whose held directives are listed, in its canonical text, the
+    /// lower-case hyphenated UUID; `None` for none.
+    pub(crate) session: Option<String>,
+    /// Only directives in one of these states, sorted and each once; every state when empty.
+    pub(crate) states: Vec<pb::DirectiveState>,
+}
+
+impl DirectiveFilter {
+    /// Whether the filter passes directives in `state`.
+    fn wants(&self, state: pb::DirectiveState) -> bool {
+        self.states.is_empty() || self.states.contains(&state)
+    }
 }
 
 /// A `google.rpc.Status` of `code` with an `ErrorInfo` of `reason` and `metadata`.
@@ -510,6 +543,67 @@ fn stage_run_proto(run: &RunRow) -> pb::StageRun {
     }
 }
 
+/// The pending directives among `listed`, in the project's claim order, each with its offered
+/// requirements: the rows the offer rule accepts under `retries`, ranked with
+/// [`claim_order::ranked`] under the read's stride schedule, observed with the offered entries,
+/// its phase-2 guard and its clock.
+fn pending_directives<'a>(
+    listed: &'a ListedDirectives,
+    retries: &RetrySettings,
+) -> Vec<(&'a DirectiveRow, Requirements)> {
+    let mut offers: HashMap<&str, (&DirectiveRow, Requirements)> = HashMap::new();
+    let mut claims = Vec::new();
+    for row in &listed.rows {
+        let job = &row.listed.job;
+        let capacity_only = row.capacity.is_some() && row.other_edges == 0;
+        let Some(requirements) = offered(
+            job,
+            row.listed.paused,
+            capacity_only,
+            retries.for_kind(job.kind),
+            listed.now,
+        ) else {
+            continue;
+        };
+        claims.push(ClaimCandidate {
+            job: job.id.clone(),
+            project: row.listed.project.clone(),
+            class: classify(job.kind, row.item_started),
+            level: level_of(job.priority),
+            open_since: job.open_since,
+            phase2_ready_at: row.phase2_ready_at,
+        });
+        offers.insert(job.id.0.as_str(), (row, requirements));
+    }
+    let mut share = listed.share.clone();
+    let entries: Vec<EntryCandidate> = claims
+        .iter()
+        .filter(|claim| claim.class == ClaimClass::Entry)
+        .map(|claim| EntryCandidate {
+            job: claim.job.clone(),
+            level: claim.level,
+            ready_at: 0,
+            size: Size::M,
+        })
+        .collect();
+    share.observe(&entries);
+    claim_order::ranked(&claims, &share, listed.guard, listed.now)
+        .into_iter()
+        .filter_map(|claim| offers.remove(claim.job.0.as_str()))
+        .collect()
+}
+
+/// The canonical text of a request's console session, the lower-case hyphenated UUID; `None`
+/// for an empty one, and `FILTER_INVALID` for one that is not a UUID.
+fn session_filter(session: &str) -> Result<Option<String>, Status> {
+    if session.is_empty() {
+        return Ok(None);
+    }
+    uuid::Uuid::parse_str(session)
+        .map(|id| Some(id.hyphenated().to_string()))
+        .map_err(|_| invalid_filter("session"))
+}
+
 /// The `bigint` a job id names: its canonical decimal, digits only and no leading zero;
 /// `None` for any other text.
 fn job_key(id: &str) -> Option<i64> {
@@ -705,6 +799,46 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
             merged_at: facts.merged_at.map(timestamp),
             closed_at: facts.closed_at.map(timestamp),
             reconciled_at: Some(timestamp(stored.reconciled_at)),
+        }
+    }
+
+    /// The directive of `row` in `state`, of `rank` (0 for a held one), with the `model` its
+    /// requirements name, judged at `now`.
+    fn directive_proto(
+        &self,
+        row: &DirectiveRow,
+        state: pb::DirectiveState,
+        rank: u32,
+        model: Option<String>,
+        now: SystemTime,
+    ) -> pb::Directive {
+        let job = job_proto(&row.listed, &self.retries, now);
+        let url = if job.repository.is_empty() || job.number == 0 {
+            String::new()
+        } else {
+            format!(
+                "https://{}/{}/issues/{}",
+                self.git, job.repository, job.number
+            )
+        };
+        let held = state == pb::DirectiveState::Held;
+        let lease = row.listed.job.lease.as_ref().filter(|_| held);
+        pb::Directive {
+            job: Some(job),
+            state: state as i32,
+            rank,
+            url,
+            model: model.unwrap_or_default(),
+            attempt: lease
+                .map(|lease| lease.attempt.0.clone())
+                .unwrap_or_default(),
+            lease_epoch: if held {
+                row.listed.job.lease_epoch.0
+            } else {
+                0
+            },
+            granted_at: row.granted_at.filter(|_| held).map(timestamp),
+            continued: false,
         }
     }
 
@@ -1118,6 +1252,118 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
             next_page_token,
         }))
     }
+
+    /// `ListDirectives`: a page of the project's directives, the pending ones in rank order and
+    /// then those the request's session holds, by ascending job id.
+    pub async fn list_directives(
+        &self,
+        request: Request<pb::ListDirectivesRequest>,
+    ) -> Result<Response<pb::ListDirectivesResponse>, Status> {
+        let request = request.into_inner();
+        let limit = page_size(request.page_size)?;
+        let mut states = enum_filter(&request.states, pb::DirectiveState::Unspecified, "states")?;
+        states.sort_unstable();
+        states.dedup();
+        let filter = DirectiveFilter {
+            session: session_filter(&request.session)?,
+            states,
+        };
+        let form = page_token::directive_filter_form(&filter);
+        let after = match after(
+            &request.page_token,
+            Rpc::Directives,
+            &request.project,
+            &form,
+        )? {
+            Some(After::Directive(cursor)) => Some(cursor),
+            Some(_) => return Err(invalid_token()),
+            None => None,
+        };
+        let project = ProjectId(request.project.clone());
+        let session = filter
+            .session
+            .clone()
+            .map(|session| Holder::Session(ConsoleSessionId(session)));
+        let listed = self
+            .jobs
+            .directives(&DirectiveQuery {
+                project: project.clone(),
+                holder: session.clone(),
+            })
+            .await
+            .map_err(jobs_error)?;
+        if !listed.known {
+            return Err(project_not_found(&project));
+        }
+        let mut page: Vec<(DirectiveCursor, pb::Directive)> = Vec::new();
+        let held_only = after.is_some_and(|cursor| cursor.rank == 0);
+        if filter.wants(pb::DirectiveState::Pending) && !held_only {
+            for ((row, requirements), rank) in pending_directives(&listed, &self.retries)
+                .into_iter()
+                .zip(1u32..)
+            {
+                if after.is_some_and(|cursor| rank <= cursor.rank) {
+                    continue;
+                }
+                let Some(job) = job_key(&row.listed.job.id.0) else {
+                    continue;
+                };
+                page.push((
+                    DirectiveCursor { rank, job },
+                    self.directive_proto(
+                        row,
+                        pb::DirectiveState::Pending,
+                        rank,
+                        requirements.model,
+                        listed.now,
+                    ),
+                ));
+            }
+        }
+        if filter.wants(pb::DirectiveState::Held)
+            && let Some(session) = &session
+        {
+            let mut held: Vec<(i64, &DirectiveRow)> = listed
+                .rows
+                .iter()
+                .filter(|row| {
+                    row.listed.job.status == JobStatus::Leased
+                        && row
+                            .listed
+                            .job
+                            .lease
+                            .as_ref()
+                            .is_some_and(|lease| lease.holder == *session)
+                })
+                .filter_map(|row| Some((job_key(&row.listed.job.id.0)?, row)))
+                .filter(|(job, _)| !held_only || after.is_none_or(|cursor| *job > cursor.job))
+                .collect();
+            held.sort_unstable_by_key(|(job, _)| *job);
+            for (job, row) in held {
+                let model = Requirements::read(&row.listed.job.requirements)
+                    .and_then(|requirements| requirements.model);
+                page.push((
+                    DirectiveCursor { rank: 0, job },
+                    self.directive_proto(row, pb::DirectiveState::Held, 0, model, listed.now),
+                ));
+            }
+        }
+        let more = page.len() > limit;
+        page.truncate(limit);
+        let next_page_token = match page.last() {
+            Some((cursor, _)) if more => page_token::encode(
+                Rpc::Directives,
+                &request.project,
+                &form,
+                &After::Directive(*cursor),
+            ),
+            _ => String::new(),
+        };
+        Ok(Response::new(pb::ListDirectivesResponse {
+            directives: page.into_iter().map(|(_, directive)| directive).collect(),
+            next_page_token,
+        }))
+    }
 }
 
 #[tonic::async_trait]
@@ -1180,5 +1426,12 @@ where
         request: Request<pb::ListStageRunsRequest>,
     ) -> Result<Response<pb::ListStageRunsResponse>, Status> {
         Self::list_stage_runs(self, request).await
+    }
+
+    async fn list_directives(
+        &self,
+        request: Request<pb::ListDirectivesRequest>,
+    ) -> Result<Response<pb::ListDirectivesResponse>, Status> {
+        Self::list_directives(self, request).await
     }
 }

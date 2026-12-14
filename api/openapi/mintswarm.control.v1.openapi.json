@@ -1,6 +1,78 @@
 {
   "components": {
     "schemas": {
+      "Abandoned": {
+        "properties": {},
+        "type": "object"
+      },
+      "AcknowledgeDirectiveRequest": {
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "Directive": {
+        "properties": {
+          "attempt": {
+            "type": "string"
+          },
+          "continued": {
+            "type": "boolean"
+          },
+          "grantedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "job": {
+            "$ref": "#/components/schemas/Job"
+          },
+          "leaseEpoch": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "rank": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "state": {
+            "enum": [
+              "DIRECTIVE_STATE_UNSPECIFIED",
+              "DIRECTIVE_STATE_PENDING",
+              "DIRECTIVE_STATE_HELD"
+            ],
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "DirectiveFence": {
+        "properties": {
+          "attempt": {
+            "type": "string"
+          },
+          "job": {
+            "type": "string"
+          },
+          "leaseEpoch": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "Item": {
         "properties": {
           "admissible": {
@@ -306,6 +378,20 @@
         },
         "type": "object"
       },
+      "LeaseState": {
+        "properties": {
+          "fence": {
+            "$ref": "#/components/schemas/DirectiveFence"
+          },
+          "renewed": {
+            "$ref": "#/components/schemas/Renewed"
+          },
+          "revoked": {
+            "$ref": "#/components/schemas/Revoked"
+          }
+        },
+        "type": "object"
+      },
       "LifecycleState": {
         "properties": {
           "since": {
@@ -321,6 +407,20 @@
             "type": "string"
           },
           "value": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ListDirectivesResponse": {
+        "properties": {
+          "directives": {
+            "items": {
+              "$ref": "#/components/schemas/Directive"
+            },
+            "type": "array"
+          },
+          "nextPageToken": {
             "type": "string"
           }
         },
@@ -420,6 +520,44 @@
           },
           "trackerRepository": {
             "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "Published": {
+        "properties": {
+          "artefacts": {
+            "$ref": "#/components/schemas/PublishedArtefacts"
+          },
+          "head": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "PublishedArtefact": {
+        "properties": {
+          "number": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "PublishedArtefacts": {
+        "properties": {
+          "artefacts": {
+            "items": {
+              "$ref": "#/components/schemas/PublishedArtefact"
+            },
+            "type": "array"
           }
         },
         "type": "object"
@@ -563,6 +701,100 @@
         },
         "type": "object"
       },
+      "ReleaseDirectiveRequest": {
+        "properties": {
+          "abandoned": {
+            "$ref": "#/components/schemas/Abandoned"
+          },
+          "attempt": {
+            "type": "string"
+          },
+          "leaseEpoch": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          },
+          "published": {
+            "$ref": "#/components/schemas/Published"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          },
+          "timedOut": {
+            "$ref": "#/components/schemas/TimedOut"
+          }
+        },
+        "type": "object"
+      },
+      "ReleaseDirectiveResponse": {
+        "properties": {
+          "directive": {
+            "$ref": "#/components/schemas/Directive"
+          },
+          "granted": {
+            "items": {
+              "$ref": "#/components/schemas/Directive"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "RenewDirectivesRequest": {
+        "properties": {
+          "fences": {
+            "items": {
+              "$ref": "#/components/schemas/DirectiveFence"
+            },
+            "type": "array"
+          },
+          "session": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "RenewDirectivesResponse": {
+        "properties": {
+          "held": {
+            "items": {
+              "$ref": "#/components/schemas/DirectiveFence"
+            },
+            "type": "array"
+          },
+          "leases": {
+            "items": {
+              "$ref": "#/components/schemas/LeaseState"
+            },
+            "type": "array"
+          },
+          "planeTime": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "renewAfterSeconds": {
+            "format": "uint32",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "Renewed": {
+        "properties": {
+          "expiresAt": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "Revoked": {
+        "properties": {},
+        "type": "object"
+      },
       "StageRun": {
         "properties": {
           "attempt": {
@@ -664,6 +896,10 @@
         },
         "type": "object"
       },
+      "TimedOut": {
+        "properties": {},
+        "type": "object"
+      },
       "UntrustedText": {
         "properties": {
           "originalLength": {
@@ -694,6 +930,164 @@
   },
   "openapi": "3.0.3",
   "paths": {
+    "/v1/directives/{job}:acknowledge": {
+      "post": {
+        "operationId": "ControlService.AcknowledgeDirective",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AcknowledgeDirectiveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Directive"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "AcknowledgeDirective",
+        "tags": [
+          "ControlService"
+        ]
+      }
+    },
+    "/v1/directives/{job}:release": {
+      "post": {
+        "operationId": "ControlService.ReleaseDirective",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReleaseDirectiveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReleaseDirectiveResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "ReleaseDirective",
+        "tags": [
+          "ControlService"
+        ]
+      }
+    },
+    "/v1/directives:renew": {
+      "post": {
+        "operationId": "ControlService.RenewDirectives",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenewDirectivesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RenewDirectivesResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "RenewDirectives",
+        "tags": [
+          "ControlService"
+        ]
+      }
+    },
     "/v1/jobs/{job}": {
       "get": {
         "operationId": "ObserveService.GetJob",
@@ -790,6 +1184,93 @@
           }
         },
         "summary": "ListProjects",
+        "tags": [
+          "ObserveService"
+        ]
+      }
+    },
+    "/v1/projects/{project}/directives": {
+      "get": {
+        "operationId": "ObserveService.ListDirectives",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "session",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "states",
+            "required": false,
+            "schema": {
+              "items": {
+                "enum": [
+                  "DIRECTIVE_STATE_UNSPECIFIED",
+                  "DIRECTIVE_STATE_PENDING",
+                  "DIRECTIVE_STATE_HELD"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListDirectivesResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "ListDirectives",
         "tags": [
           "ObserveService"
         ]
@@ -1527,6 +2008,9 @@
     }
   },
   "tags": [
+    {
+      "name": "ControlService"
+    },
     {
       "name": "ObserveService"
     }

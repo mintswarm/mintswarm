@@ -125,6 +125,8 @@ message WatchEvent {
     PlaneItemChanged plane_item_changed = 25;
     // Kind `plane.pull_changed`.
     PlanePullChanged plane_pull_changed = 26;
+    // Kind `plane.directive_pending`.
+    DirectivePending directive_pending = 27;
   }
 }
 
@@ -191,6 +193,14 @@ message PlanePullChanged {
   // The pull request's linked item; unset when it has none.
   ItemRef item = 1;
 }
+
+// The body of `plane.directive_pending`: a runner job was offered to the
+// session executors as a directive (design #577, §7). The event is a
+// wake-up, never a command: the item is `subject.repository`,
+// `subject.item_kind` and `subject.number`, with the job in
+// `subject.job_id`, and a session reads the directive through
+// `ObserveService.ListDirectives`. The body carries nothing else.
+message DirectivePending {}
 
 // What an event is about.
 message Subject {

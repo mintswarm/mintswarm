@@ -30,7 +30,7 @@ use tokio_postgres::Row;
 use tokio_postgres::types::FromSql;
 
 use super::postgres::{PgJobQueueError, pg};
-use super::{ListedJob, RunRow};
+use super::{DirectiveRow, ListedJob, RunRow};
 
 /// The prefix of a plane instance's holder text.
 const PLANE_PREFIX: &str = "plane:";
@@ -356,6 +356,25 @@ pub(super) fn listed_job(
         blocked_by: blockers.into_iter().map(job_id).collect(),
         tracker_repository,
         pull_phase: phase.as_deref().map(pull_phase).transpose()?,
+    })
+}
+
+/// The directive row of a row of `sql::DIRECTIVES_OF_PROJECT`, in the project whose tracker
+/// repository is `tracker_repository`.
+pub(super) fn directive_row(
+    row: &Row,
+    tracker_repository: String,
+) -> Result<DirectiveRow, PgJobQueueError> {
+    let listed = listed_job(row, tracker_repository)?;
+    let capacity: Option<i64> = get(row, LISTED_JOB_COLUMNS)?;
+    let other_edges: i64 = get(row, LISTED_JOB_COLUMNS + 1)?;
+    Ok(DirectiveRow {
+        capacity: capacity.map(job_id),
+        other_edges: from_bigint(other_edges, "edge count")?,
+        phase2_ready_at: get(row, LISTED_JOB_COLUMNS + 2)?,
+        item_started: get(row, LISTED_JOB_COLUMNS + 3)?,
+        granted_at: granted_at(row)?,
+        listed,
     })
 }
 

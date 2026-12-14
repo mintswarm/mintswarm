@@ -1,0 +1,218 @@
+syntax = "proto3";
+
+package mintswarm.control.v1;
+
+import "google/api/annotations.proto";
+import "google/protobuf/timestamp.proto";
+import "mintswarm/control/v1/resources.proto";
+
+// The directive calls of the Control API (design #577, §6): a console
+// session acknowledges a pending directive to take its job under a
+// job-queue lease, renews the leases it holds, and releases a held
+// directive saying where its result is. Every call binds `POST` with
+// `body: "*"`. The service is declared and not yet served.
+//
+// A session names itself by `session`, its console session's UUID, the
+// holder `session:<uuid>`. A fence is the job with the lease's `attempt` and
+// `lease_epoch`, as the directive serves them.
+//
+// Errors: a `google.rpc.Status` with an `ErrorInfo` detail whose `reason` is
+// one of these stable upper-case names, each with its code and its case.
+//
+// `DIRECTIVE_NOT_FOUND`, `NOT_FOUND`: the job is gone or not offered; the
+// session treats it as a no-op.
+//
+// `DIRECTIVE_TAKEN`, `FAILED_PRECONDITION`: another holder leases the job.
+//
+// `DIRECTIVE_NOT_READY`, `FAILED_PRECONDITION`: the job is in backoff,
+// paused, exhausted or refused.
+//
+// `DIRECTIVE_FENCE_STALE`, `ABORTED`: a release whose fence or holder does
+// not match.
+//
+// `ARTEFACT_MISMATCH`, `FAILED_PRECONDITION`: a named artefact is missing from
+// the item's issue, is not the rendered name of the action's artefact kind on
+// that issue, or has a different canonical sha256; the lease is kept.
+//
+// `HEAD_MISMATCH`, `FAILED_PRECONDITION`: a push release's `head` is not the
+// head of the item's pull request; the lease is kept.
+//
+// `UNAVAILABLE` when GitHub could not be read; the console MCP retries with
+// the same request id while it keeps renewing.
+service ControlService {
+  // Takes a pending directive's job for `session` under a lease and answers
+  // the held directive. An acknowledgement by the session that already holds
+  // the job answers the held directive and writes nothing. A replayed
+  // `request_id` gets the stored answer.
+  //
+  // Errors: `DIRECTIVE_NOT_FOUND` (`NOT_FOUND`), `DIRECTIVE_TAKEN`
+  // (`FAILED_PRECONDITION`) and `DIRECTIVE_NOT_READY`
+  // (`FAILED_PRECONDITION`).
+  // buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+  rpc AcknowledgeDirective(AcknowledgeDirectiveRequest) returns (Directive) {
+    option (google.api.http) = {
+      post: "/v1/directives/{job}:acknowledge"
+      body: "*"
+    };
+  }
+
+  // Renews the leases `session` holds that match the given fences, and
+  // answers every other fence revoked. It is lease upkeep, as a runner
+  // heartbeat is: it takes no request id.
+  //
+  // Errors: none of its own.
+  rpc RenewDirectives(RenewDirectivesRequest) returns (RenewDirectivesResponse) {
+    option (google.api.http) = {
+      post: "/v1/directives:renew"
+      body: "*"
+    };
+  }
+
+  // Releases a directive `session` holds under the fence, with its
+  // `result`, and answers the directive after the release with the
+  // directives the release granted to the session. A replayed `request_id`
+  // gets the stored answer.
+  //
+  // Errors: `DIRECTIVE_NOT_FOUND` (`NOT_FOUND`), `DIRECTIVE_FENCE_STALE`
+  // (`ABORTED`), `ARTEFACT_MISMATCH` (`FAILED_PRECONDITION`) and
+  // `HEAD_MISMATCH` (`FAILED_PRECONDITION`).
+  rpc ReleaseDirective(ReleaseDirectiveRequest) returns (ReleaseDirectiveResponse) {
+    option (google.api.http) = {
+      post: "/v1/directives/{job}:release"
+      body: "*"
+    };
+  }
+}
+
+// The request of `AcknowledgeDirective`.
+message AcknowledgeDirectiveRequest {
+  // The directive's job id.
+  string job = 1;
+  // The acknowledging console session's UUID.
+  string session = 2;
+  // The client's id of the call, reused on a transport retry.
+  string request_id = 3;
+}
+
+// The fence of a held directive.
+message DirectiveFence {
+  // The directive's job id.
+  string job = 1;
+  // The held lease's attempt id.
+  string attempt = 2;
+  // The held lease's epoch.
+  uint64 lease_epoch = 3;
+}
+
+// The request of `RenewDirectives`.
+message RenewDirectivesRequest {
+  // The renewing console session's UUID.
+  string session = 1;
+  // The fences of the leases the session renews.
+  repeated DirectiveFence fences = 2;
+}
+
+// What a renewal did to one fence's lease.
+message LeaseState {
+  // The fence.
+  DirectiveFence fence = 1;
+  // Whether the lease was renewed; exactly one is set.
+  oneof state {
+    // The lease was renewed.
+    Renewed renewed = 2;
+    // The lease is no longer the session's: it expired, was taken back or
+    // is held under another fence or holder.
+    Revoked revoked = 3;
+  }
+}
+
+// A renewed lease.
+message Renewed {
+  // When the renewed lease expires unless renewed again.
+  google.protobuf.Timestamp expires_at = 1;
+}
+
+// A revoked lease.
+message Revoked {}
+
+// The answer of `RenewDirectives`.
+message RenewDirectivesResponse {
+  // One state per fence of the request, in its order.
+  repeated LeaseState leases = 1;
+  // The fences of every lease the session holds, so a restarted console MCP
+  // re-adopts them.
+  repeated DirectiveFence held = 2;
+  // The plane's clock when it renewed.
+  google.protobuf.Timestamp plane_time = 3;
+  // How long the session waits before it renews again: a third of the
+  // lease.
+  uint32 renew_after_seconds = 4;
+}
+
+// The request of `ReleaseDirective`.
+message ReleaseDirectiveRequest {
+  // The directive's job id.
+  string job = 1;
+  // The releasing console session's UUID.
+  string session = 2;
+  // The held lease's attempt id, of the fence.
+  string attempt = 3;
+  // The held lease's epoch, of the fence.
+  uint64 lease_epoch = 4;
+  // The client's id of the call, reused on a transport retry.
+  string request_id = 5;
+  // How the attempt ended; exactly one is set.
+  oneof result {
+    // The session published its result, and says where it is.
+    Published published = 6;
+    // The session gave up.
+    Abandoned abandoned = 7;
+    // The session stopped past its hold limit.
+    TimedOut timed_out = 8;
+  }
+}
+
+// Where a published result is; exactly one is set.
+message Published {
+  // The place of the result.
+  oneof place {
+    // The artefacts the session published on the item's issue, for an
+    // action with artefact outputs.
+    PublishedArtefacts artefacts = 1;
+    // The full commit id the session pushed, for the engine's built-in
+    // push.
+    string head = 2;
+    // The action's outcome, only for a runner action that leaves nothing on
+    // the tracker: `prepare` and `commit`.
+    string outcome = 3;
+  }
+}
+
+// The artefacts a release names.
+message PublishedArtefacts {
+  // The artefacts, each by number and sha256.
+  repeated PublishedArtefact artefacts = 1;
+}
+
+// One artefact a release names, from the publish helper's binding line.
+message PublishedArtefact {
+  // The artefact's per-issue number.
+  uint64 number = 1;
+  // The artefact's canonical sha256, in lower-case hex.
+  string sha256 = 2;
+}
+
+// A release by a session that gave up.
+message Abandoned {}
+
+// A release by a session that stopped past its hold limit.
+message TimedOut {}
+
+// The answer of `ReleaseDirective`.
+message ReleaseDirectiveResponse {
+  // The directive after the release.
+  Directive directive = 1;
+  // The directives the release granted to the session. It stays empty until
+  // releases grant jobs (#1798).
+  repeated Directive granted = 2;
+}

@@ -72,6 +72,20 @@ service ObserveService {
   rpc ListStageRuns(ListStageRunsRequest) returns (ListStageRunsResponse) {
     option (google.api.http) = {get: "/v1/projects/{project}/runs"};
   }
+
+  // Lists a project's directives (design #577, §5 and §6), from one
+  // snapshot of the queue: the pending directives in rank order, the order
+  // of a runner's take, then the directives `session` holds, by ascending
+  // job id. A page token after a pending directive serves the pending ones
+  // ranked after it and then the held ones; one after a held directive
+  // serves the held ones after its job. Ranks are those of the page's own
+  // snapshot.
+  //
+  // Errors: `INVALID_ARGUMENT` with `FILTER_INVALID` for a `session` that is
+  // not a UUID or an unknown state.
+  rpc ListDirectives(ListDirectivesRequest) returns (ListDirectivesResponse) {
+    option (google.api.http) = {get: "/v1/projects/{project}/directives"};
+  }
 }
 
 // How much of an item a read returns.
@@ -273,6 +287,30 @@ message ListStageRunsRequest {
 message ListStageRunsResponse {
   // The stage runs.
   repeated StageRun stage_runs = 1;
+  // The token of the next page; empty on the last page.
+  string next_page_token = 2;
+}
+
+// The request of `ListDirectives`.
+message ListDirectivesRequest {
+  // The project id.
+  string project = 1;
+  // The console session whose held directives follow the pending ones: its
+  // UUID, matched in its lower-case hyphenated form. Empty for none, which
+  // lists no held directive.
+  string session = 2;
+  // Only directives in one of these states.
+  repeated DirectiveState states = 3;
+  // The page size; 0 for the default.
+  int32 page_size = 4;
+  // The previous page's `next_page_token`; empty for the first page.
+  string page_token = 5;
+}
+
+// One page of directives.
+message ListDirectivesResponse {
+  // The directives.
+  repeated Directive directives = 1;
   // The token of the next page; empty on the last page.
   string next_page_token = 2;
 }

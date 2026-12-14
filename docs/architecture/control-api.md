@@ -4,7 +4,7 @@ The Control API, `mintswarm.control.v1`, is the one surface the console MCP, the
 
 ## Where it lives
 
-- [`api/proto/mintswarm/control/v1/`](../../api/proto/mintswarm/control/v1/): the contract. `observe.proto` declares `ObserveService` and its requests, and `resources.proto` the resources they return. Each read's `google.api.http` annotation names its HTTP route.
+- [`api/proto/mintswarm/control/v1/`](../../api/proto/mintswarm/control/v1/): the contract. `observe.proto` declares `ObserveService` and its requests, `control.proto` declares `ControlService` and its requests, and `resources.proto` the resources they return. Each call's `google.api.http` annotation names its HTTP route.
 - [`api/proto/mintswarm/watch/v1/watch.proto`](../../api/proto/mintswarm/watch/v1/watch.proto): the watch, whose `Subscribe` carries the one `google.api.http` annotation of `watch.v1`, the browser's route to the stream.
 - [`crates/core/src/observe.rs`](../../crates/core/src/observe.rs): `ObserveService`, over the work-item DAG's and the job queue's lock-free reads.
 - [`crates/transcode/`](../../crates/transcode/): `mintswarm-transcode`, which serves a tonic `Routes` as gRPC and as HTTP JSON on one port, and builds the OpenAPI document.
@@ -16,8 +16,8 @@ The Control API, `mintswarm.control.v1`, is the one surface the console MCP, the
 
 | Service | Group | Served |
 | --- | --- | --- |
-| `ObserveService` | observe: projects, items, pull requests, jobs and stage runs | Yes, on the API listener, over gRPC and HTTP JSON. Its directive read is added by [#1651](https://github.com/mintswarm/mintswarm/issues/1651), and `ListReady` and `GetPlan` by [#1631](https://github.com/mintswarm/mintswarm/issues/1631) (see [Reserved for the scheduler](#reserved-for-the-scheduler)). |
-| `ControlService` | control: steering, interrupting, resuming, cancelling, retrying, claiming and handing over items, and acknowledging directives | Not declared yet. [#1651](https://github.com/mintswarm/mintswarm/issues/1651) adds `AcknowledgeDirective`, and [#1625](https://github.com/mintswarm/mintswarm/issues/1625) the rest. |
+| `ObserveService` | observe: projects, items, pull requests, jobs, stage runs and directives | Yes, on the API listener, over gRPC and HTTP JSON. `ListReady` and `GetPlan` are added by [#1631](https://github.com/mintswarm/mintswarm/issues/1631) (see [Reserved for the scheduler](#reserved-for-the-scheduler)). |
+| `ControlService` | control: steering, interrupting, resuming, cancelling, retrying, claiming and handing over items, and acknowledging, renewing and releasing directives | Declared, with `AcknowledgeDirective`, `RenewDirectives` and `ReleaseDirective` (see [Directives](#directives)), and not served yet: [#1820](https://github.com/mintswarm/mintswarm/issues/1820) serves the directive calls, and [#1625](https://github.com/mintswarm/mintswarm/issues/1625) adds the rest. |
 | `AttentionService` | answer and approve: the attention list, responses, drafts, approvals, comments and rejections | Not declared yet; [#1625](https://github.com/mintswarm/mintswarm/issues/1625) adds it. |
 | `IntakeService` | intake: drafting, validating, searching and submitting tickets | Not declared yet; [#1653](https://github.com/mintswarm/mintswarm/issues/1653) adds it. |
 | `OperateService` | operating the plane: runner registration and revocation, project adoption and release, secrets and reports, under `/v1/admin/` | Not declared yet; [#1654](https://github.com/mintswarm/mintswarm/issues/1654) adds it. |
@@ -34,7 +34,7 @@ Reads bind `GET`. Writes bind `POST` with `body: "*"`, on a custom verb where th
 
 ## The routes
 
-The POC serves `ObserveService`'s eight reads. Each is unary and answers from lock-free reads of the plane's own state, never from the tracker: the [work-item DAG](item-dag.md#the-reads) for projects, items and pull requests, and the [job queue](job-queue.md#the-reads) for jobs and stage runs. Each call reads one snapshot.
+The POC serves `ObserveService`'s nine reads. Each is unary and answers from lock-free reads of the plane's own state, never from the tracker: the [work-item DAG](item-dag.md#the-reads) for projects, items and pull requests, and the [job queue](job-queue.md#the-reads) for jobs and stage runs. Each call reads one snapshot.
 
 | RPC | HTTP route | Answers |
 | --- | --- | --- |
@@ -46,8 +46,55 @@ The POC serves `ObserveService`'s eight reads. Each is unary and answers from lo
 | `ListJobs` | `GET /v1/projects/{project}/jobs` | the project's live jobs, newest first |
 | `GetJob` | `GET /v1/jobs/{job}` | one live job, of any project or plane-wide |
 | `ListStageRuns` | `GET /v1/projects/{project}/runs` | a page of the stage runs, running and ended, newest start first |
+| `ListDirectives` | `GET /v1/projects/{project}/directives` | a page of the project's directives: the pending ones in rank order, then those the request's `session` holds (see [Directives](#directives)) |
 
 A request's other fields are query parameters over HTTP JSON, such as `GET /v1/projects/widgets/pulls?open=true`.
+
+## Directives
+
+A directive (design [#577](https://github.com/mintswarm/mintswarm/issues/577), §5 and §6) is a read model over the [job queue](job-queue.md#the-reads), with no store of its own: an offer of one runner job to the session executors, or a runner job a console session holds. A console session names itself by its UUID, the lease holder `session:<uuid>` ([job-queue.md](job-queue.md#leases-and-fences)).
+
+- **Pending.** A runner job of a work item that the offer rule, `job::offer::offered` in `crates/proto`, accepts: `open` or `failed`, not refused, with retries left, its work item not paused, its `not_before` passed, blocked by its own `capacity` job and by no other edge, and with requirements a Claude Code session meets, no `probes` and no `harness` other than `claude`.
+- **Held.** A runner job leased by a `session:` holder.
+
+The `Directive` resource, in `resources.proto`:
+
+| Field | Meaning |
+| --- | --- |
+| `job` | the `Job` resource, as `GetJob` answers it |
+| `state` | `DIRECTIVE_STATE_PENDING` or `DIRECTIVE_STATE_HELD` |
+| `rank` | a pending directive's 1-based place among the project's pending directives, in the claim order; 0 for a held one |
+| `url` | the item's issue URL on the tracker |
+| `model` | the job's `model` requirement; empty when none |
+| `attempt` | the held lease's attempt id, which with the job and `lease_epoch` forms the fence; empty while pending. The attempt count is `job.attempts` |
+| `lease_epoch` | the held lease's epoch; 0 while pending |
+| `granted_at` | when the held lease was granted; unset while pending |
+| `continued` | true when a release granted the job rather than an acknowledgement; false for every directive until [#1798](https://github.com/mintswarm/mintswarm/issues/1798) grants jobs on release |
+
+**`ListDirectives`** reads one snapshot of the queue. It ranks the pending directives with `claim_order::ranked` under the project's stride schedule and phase-2 guard, observed with the offered entries as a take observes them but not charged, and numbers them from 1; the held directives of `session` follow, by ascending job id. `session` is matched in its canonical text, the lower-case hyphenated UUID: one that is not a UUID is `INVALID_ARGUMENT` with `FILTER_INVALID`. With no `session`, no held directive is listed. `states` narrows to pending or held. A page token after a pending directive serves the pending ones ranked after it, then the held ones; one after a held directive serves the held ones after its job. Each page ranks from its own snapshot.
+
+The `ControlService` calls, each `POST` with `body: "*"`:
+
+| RPC | Route | Request | Answer |
+| --- | --- | --- | --- |
+| `AcknowledgeDirective` | `POST /v1/directives/{job}:acknowledge` | `job`, `session`, `request_id` | the held `Directive` |
+| `RenewDirectives` | `POST /v1/directives:renew` | `session`, `fences` (`DirectiveFence`: `job`, `attempt`, `lease_epoch`) | `leases`, one `LeaseState` per fence (`renewed` with `expires_at`, or `revoked`); `held`, the fences of every lease the session holds; `plane_time`; `renew_after_seconds` |
+| `ReleaseDirective` | `POST /v1/directives/{job}:release` | `job`, `session`, the fence (`attempt`, `lease_epoch`), `request_id`, and one `result` | `directive`, the directive after the release, and `granted`, the directives the release granted to the session, empty until [#1798](https://github.com/mintswarm/mintswarm/issues/1798) |
+
+A release's `result` is one of `published`, a `Published` with exactly one of `artefacts` (a `PublishedArtefacts` holding each published artefact's per-issue `number` and canonical `sha256`), `head` (the full commit id the session pushed) or `outcome` (only for `prepare` and `commit`, which leave nothing on the tracker); `abandoned`; or `timed_out`.
+
+The calls' error reasons:
+
+| Reason | Code | When |
+| --- | --- | --- |
+| `DIRECTIVE_NOT_FOUND` | `NOT_FOUND` | the job is gone or not offered; the session treats it as a no-op |
+| `DIRECTIVE_TAKEN` | `FAILED_PRECONDITION` | another holder leases the job |
+| `DIRECTIVE_NOT_READY` | `FAILED_PRECONDITION` | the job is in backoff, paused, exhausted or refused |
+| `DIRECTIVE_FENCE_STALE` | `ABORTED` | a release whose fence or holder does not match |
+| `ARTEFACT_MISMATCH` | `FAILED_PRECONDITION` | a named artefact is missing from the item's issue, is not the rendered name of the action's artefact kind on that issue, or has a different canonical sha256; the lease is kept |
+| `HEAD_MISMATCH` | `FAILED_PRECONDITION` | a push release's `head` is not the head of the item's pull request; the lease is kept |
+
+`UNAVAILABLE` answers a call when GitHub could not be read; the console MCP retries with the same `request_id` while it keeps renewing. Until [#1820](https://github.com/mintswarm/mintswarm/issues/1820) serves `ControlService`, its routes are in the OpenAPI document but nothing answers them.
 
 ## The watch stream
 
@@ -57,7 +104,9 @@ The browser subscribes to the watch at `GET /v1/watch/events:subscribe`, on the 
   - `plane.item_changed`, with `PlaneItemChanged`: its subject is the item, by repository, item kind and number in `Subject`, and its body is empty.
   - `plane.pull_changed`, with `PlanePullChanged`: its subject is the pull request, by repository and number in `Subject` with item kind `ITEM_KIND_PULL_REQUEST`, and its body holds the linked item, unset when there is none.
 
-  A plane event carries only its subject; the client re-reads the item or pull request through `ObserveService`. Planned: the plane producing the two plane kinds ([#1818](https://github.com/mintswarm/mintswarm/issues/1818)).
+  - `plane.directive_pending`, with `DirectivePending`: a runner job was offered as a directive. Its subject is the item, with the job in `job_id`, and its body is empty; it is a wake-up, and the session reads the directive through `ListDirectives`.
+
+  A plane event carries only its subject; the client re-reads the item or pull request through `ObserveService`. Planned: the plane producing `plane.item_changed` and `plane.pull_changed` ([#1818](https://github.com/mintswarm/mintswarm/issues/1818)) and `plane.directive_pending` ([#1821](https://github.com/mintswarm/mintswarm/issues/1821)).
 - **Formats.** Newline-delimited JSON (`application/x-ndjson`) by default, one `SubscribeResponse` in ProtoJSON per line, such as `{"mark":{"kind":"MARK_KIND_CAUGHT_UP","cursor":"…","gapReason":"GAP_REASON_UNSPECIFIED"}}`, default values written as [JSON](#rules) says. With `Accept: text/event-stream`, server-sent events: one `data:` frame per message, and a keep-alive comment every 15 seconds.
 - **The query.** The request travels in the query, by proto or JSON name: `filter.kinds`, `filter.repositories`, `filter.actors`, `filter.actor_classes`, `filter.include_opt_in`, `filter.include_dropped`, `after`, `start_at`, `heartbeat_seconds` and `include_payload`, a repeated key filling a repeated field, such as `?filter.kinds=github.webhook&heartbeat_seconds=5`. `filter.items`, `filter.parties` and `filter.attributes` cannot be set over `GET`. An unknown key is dropped, not refused, and so is a `filter.*` key that names no field or reaches through a repeated or map field. Any other `filter.*` key, one that names a settable field, makes the filter present, so it needs at least one `filter.kinds`; without one it is `400`. `after` and `start_at` together are `400`.
 - **Errors.** An error before the stream starts gets its mapped HTTP status and the error body of [Rules](#rules), such as `400` for a malformed filter or cursor and `429` when the 64 streams are taken. Once the stream has started it answers `200`, and a failure ends it with one terminal frame carrying the error body: over NDJSON a last line whose `@type` is `type.googleapis.com/google.rpc.Status`, and over SSE an event of type `stream-error`, which `EventSource` delivers to `addEventListener("stream-error", …)`, not to `onerror`. A stop is such a frame, with `UNAVAILABLE`.
@@ -69,7 +118,7 @@ The browser subscribes to the watch at `GET /v1/watch/events:subscribe`, on the 
 
 - **Paging.** `page_size` is 50 when unset or 0, and a larger size is capped at 200; a negative one is `INVALID_ARGUMENT`. `page_token` is the previous page's `next_page_token`, an opaque keyset cursor over the sort key and the resource key, bound to its call, project and filters, so a page never repeats a row inserted while a client pages. The last page has an empty `next_page_token`. A malformed or foreign token is `INVALID_ARGUMENT`.
 - **Filtering.** Filters are typed request fields: the filters of one request are combined with AND, and the values within one repeated field with OR. An unset filter, a zero number, an empty string or an empty list matches everything. There is no expression language.
-- **Idempotency.** Every write carries a client `request_id`, a UUID; the plane keeps the identity and `request_id` with the result for 24 hours and answers a replay with the first result. A write that changes a versioned resource also takes its `etag`, and a stale one is `ABORTED`. The POC serves no write.
+- **Idempotency.** Every write carries a client `request_id`, a UUID; the plane keeps the identity and `request_id` with the result for 24 hours and answers a replay with the first result. A write that changes a versioned resource also takes its `etag`, and a stale one is `ABORTED`. `RenewDirectives` is lease upkeep, not a write, and takes no `request_id`. The POC serves no write.
 - **Errors.** An error is a `google.rpc.Status`, answered over HTTP JSON with its standard HTTP status, carrying an `ErrorInfo` detail in the domain `mintswarm.dev` whose `reason` is a stable upper-case name, such as `ITEM_NOT_FOUND`. The codes are `INVALID_ARGUMENT`, `NOT_FOUND`, `ABORTED`, `FAILED_PRECONDITION`, `PERMISSION_DENIED`, `UNAUTHENTICATED`, `RESOURCE_EXHAUSTED` and `UNAVAILABLE`, the last when the database cannot be reached or the server is stopping, which a client retries.
 - **JSON.** HTTP JSON is ProtoJSON as the transcoder writes it: camelCase names, enum names, 64-bit integers as strings, and default values written. Untrusted text keeps the `UntrustedText` wrapper of `watch/v1/github.proto`.
 - **Versioning.** Additive changes stay in `v1`; a breaking change gets `control/v2/` beside it.

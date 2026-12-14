@@ -1,18 +1,23 @@
-//! The `mintswarm.control.v1` contract (design #578, §6): `ObserveService`'s
-//! RPCs and their HTTP routes, the value sets of its enums, its request and
-//! response shapes, checked against the embedded descriptor set through
-//! `mintswarm_proto::descriptor_pool`; the exported tonic client and server;
-//! and the vendored `google.rpc` files, kept out of code generation.
+//! The `mintswarm.control.v1` contract (design #578, §6, and design #577,
+//! §5 and §6): `ObserveService`'s RPCs and their HTTP routes, the value sets
+//! of its enums, its request and response shapes, the `Directive` resource,
+//! `ControlService`'s directive calls, their routes, results and error
+//! reasons, checked against the embedded descriptor set through
+//! `mintswarm_proto::descriptor_pool`; the exported tonic clients and
+//! servers; and the vendored `google.rpc` files, kept out of code
+//! generation.
 
 #![cfg(test)]
 
 use std::path::Path;
 
 use mintswarm_proto::control::v1::{
-    GetItemRequest, GetJobRequest, GetPullRequest, Item, Job, ListItemsRequest, ListItemsResponse,
+    AcknowledgeDirectiveRequest, Directive, GetItemRequest, GetJobRequest, GetPullRequest, Item,
+    Job, ListDirectivesRequest, ListDirectivesResponse, ListItemsRequest, ListItemsResponse,
     ListJobsRequest, ListJobsResponse, ListProjectsRequest, ListProjectsResponse, ListPullsRequest,
-    ListPullsResponse, ListStageRunsRequest, ListStageRunsResponse, Pull, observe_service_client,
-    observe_service_server,
+    ListPullsResponse, ListStageRunsRequest, ListStageRunsResponse, Pull, ReleaseDirectiveRequest,
+    ReleaseDirectiveResponse, RenewDirectivesRequest, RenewDirectivesResponse,
+    control_service_client, control_service_server, observe_service_client, observe_service_server,
 };
 use prost_reflect::{DescriptorPool, Kind, MessageDescriptor, Value};
 
@@ -21,7 +26,7 @@ const PACKAGE: &str = "mintswarm.control.v1";
 
 /// Each of `ObserveService`'s RPCs with the `get` path of its route, as §6
 /// gives them.
-const ROUTES: [(&str, &str); 8] = [
+const ROUTES: [(&str, &str); 9] = [
     ("ListProjects", "/v1/projects"),
     ("ListItems", "/v1/projects/{project}/items"),
     ("GetItem", "/v1/projects/{project}/items/{number}"),
@@ -33,10 +38,11 @@ const ROUTES: [(&str, &str); 8] = [
     ("ListJobs", "/v1/projects/{project}/jobs"),
     ("GetJob", "/v1/jobs/{job}"),
     ("ListStageRuns", "/v1/projects/{project}/runs"),
+    ("ListDirectives", "/v1/projects/{project}/directives"),
 ];
 
 /// Each request's fields, in number order, from 1.
-const REQUESTS: [(&str, &[&str]); 8] = [
+const REQUESTS: [(&str, &[&str]); 9] = [
     ("ListProjectsRequest", &["page_size", "page_token"]),
     (
         "ListItemsRequest",
@@ -100,11 +106,15 @@ const REQUESTS: [(&str, &[&str]); 8] = [
             "page_token",
         ],
     ),
+    (
+        "ListDirectivesRequest",
+        &["project", "session", "states", "page_size", "page_token"],
+    ),
 ];
 
 /// Each List RPC's request and response, with the response's resource and
 /// the plural it is listed under.
-const LISTS: [(&str, &str, &str, &str); 5] = [
+const LISTS: [(&str, &str, &str, &str); 6] = [
     (
         "ListProjectsRequest",
         "ListProjectsResponse",
@@ -119,6 +129,12 @@ const LISTS: [(&str, &str, &str, &str); 5] = [
         "ListStageRunsResponse",
         "StageRun",
         "stage_runs",
+    ),
+    (
+        "ListDirectivesRequest",
+        "ListDirectivesResponse",
+        "Directive",
+        "directives",
     ),
 ];
 
@@ -168,7 +184,7 @@ fn expected_values(prefix: &str, names: &[&str]) -> Vec<(String, i32)> {
 }
 
 #[test]
-fn observe_service_declares_exactly_the_eight_reads() {
+fn observe_service_declares_exactly_the_nine_reads() {
     let service = pool()
         .get_service_by_name(&format!("{PACKAGE}.ObserveService"))
         .expect("observe.proto defines ObserveService");
@@ -266,6 +282,11 @@ fn the_enums_have_their_values() {
         ("PullState", "PULL_STATE", &["open", "closed", "merged"][..]),
         ("StateSource", "STATE_SOURCE", &["tracker", "plane"][..]),
         ("ItemView", "ITEM_VIEW", &["basic", "full"][..]),
+        (
+            "DirectiveState",
+            "DIRECTIVE_STATE",
+            &["pending", "held"][..],
+        ),
         (
             "JobClass",
             "JOB_CLASS",
@@ -445,4 +466,329 @@ impl observe_service_server::ObserveService for Never {
     ) -> Result<tonic::Response<ListStageRunsResponse>, tonic::Status> {
         match *self {}
     }
+    async fn list_directives(
+        &self,
+        _: tonic::Request<ListDirectivesRequest>,
+    ) -> Result<tonic::Response<ListDirectivesResponse>, tonic::Status> {
+        match *self {}
+    }
+}
+
+#[tonic::async_trait]
+impl control_service_server::ControlService for Never {
+    async fn acknowledge_directive(
+        &self,
+        _: tonic::Request<AcknowledgeDirectiveRequest>,
+    ) -> Result<tonic::Response<Directive>, tonic::Status> {
+        match *self {}
+    }
+    async fn renew_directives(
+        &self,
+        _: tonic::Request<RenewDirectivesRequest>,
+    ) -> Result<tonic::Response<RenewDirectivesResponse>, tonic::Status> {
+        match *self {}
+    }
+    async fn release_directive(
+        &self,
+        _: tonic::Request<ReleaseDirectiveRequest>,
+    ) -> Result<tonic::Response<ReleaseDirectiveResponse>, tonic::Status> {
+        match *self {}
+    }
+}
+
+/// The size of the generated control server over `T`.
+fn control_server_size<T: control_service_server::ControlService>() -> usize {
+    std::mem::size_of::<control_service_server::ControlServiceServer<T>>()
+}
+
+/// `ControlService`'s calls with the `post` path of each route, as #577's
+/// §6 gives them.
+const CONTROL_ROUTES: [(&str, &str); 3] = [
+    ("AcknowledgeDirective", "/v1/directives/{job}:acknowledge"),
+    ("RenewDirectives", "/v1/directives:renew"),
+    ("ReleaseDirective", "/v1/directives/{job}:release"),
+];
+
+/// Each error reason of #577's §6 with its code, and the calls whose
+/// `Errors` line names it.
+const REASONS: [(&str, &str, &[&str]); 6] = [
+    (
+        "DIRECTIVE_NOT_FOUND",
+        "NOT_FOUND",
+        &["AcknowledgeDirective", "ReleaseDirective"],
+    ),
+    (
+        "DIRECTIVE_TAKEN",
+        "FAILED_PRECONDITION",
+        &["AcknowledgeDirective"],
+    ),
+    (
+        "DIRECTIVE_NOT_READY",
+        "FAILED_PRECONDITION",
+        &["AcknowledgeDirective"],
+    ),
+    ("DIRECTIVE_FENCE_STALE", "ABORTED", &["ReleaseDirective"]),
+    (
+        "ARTEFACT_MISMATCH",
+        "FAILED_PRECONDITION",
+        &["ReleaseDirective"],
+    ),
+    (
+        "HEAD_MISMATCH",
+        "FAILED_PRECONDITION",
+        &["ReleaseDirective"],
+    ),
+];
+
+/// The leading comment of `name` in the package, or a panic.
+fn comment(name: &str) -> String {
+    mintswarm_proto::leading_comment(&format!("{PACKAGE}.{name}"))
+        .unwrap_or_else(|| panic!("{name} has a leading comment"))
+}
+
+/// The `(name, number, type)` of each field of `message`, in number order,
+/// the type a message's or enum's full name, or the scalar's proto name.
+fn typed_fields(message_name: &str) -> Vec<(String, u32, String)> {
+    let mut fields: Vec<(String, u32, String)> = message(message_name)
+        .fields()
+        .map(|field| {
+            let kind = match field.kind() {
+                Kind::Message(message) => message.full_name().to_owned(),
+                Kind::Enum(enumeration) => enumeration.full_name().to_owned(),
+                other => format!("{other:?}"),
+            };
+            (field.name().to_owned(), field.number(), kind)
+        })
+        .collect();
+    fields.sort_by_key(|(_, number, _)| *number);
+    fields
+}
+
+#[test]
+fn directive_has_the_nine_fields() {
+    let expected = [
+        ("job", "mintswarm.control.v1.Job"),
+        ("state", "mintswarm.control.v1.DirectiveState"),
+        ("rank", "uint32"),
+        ("url", "string"),
+        ("model", "string"),
+        ("attempt", "string"),
+        ("lease_epoch", "uint64"),
+        ("granted_at", "google.protobuf.Timestamp"),
+        ("continued", "bool"),
+    ];
+    let expected: Vec<(String, u32, String)> = expected
+        .iter()
+        .zip(1..)
+        .map(|((name, kind), number)| ((*name).to_owned(), number, (*kind).to_owned()))
+        .collect();
+    assert_eq!(typed_fields("Directive"), expected);
+    assert!(message("Directive").fields().all(|field| !field.is_list()));
+    let continued = mintswarm_proto::leading_comment(&format!("{PACKAGE}.Directive.continued"))
+        .expect("continued has a comment");
+    assert!(continued.contains("#1798"), "{continued}");
+}
+
+#[test]
+fn control_service_binds_post_with_body_star_at_its_routes() {
+    let service = pool()
+        .get_service_by_name(&format!("{PACKAGE}.ControlService"))
+        .expect("control.proto defines ControlService");
+    let methods: Vec<String> = service
+        .methods()
+        .map(|method| method.name().to_owned())
+        .collect();
+    let expected: Vec<String> = CONTROL_ROUTES
+        .iter()
+        .map(|(name, _)| (*name).to_owned())
+        .collect();
+    assert_eq!(methods, expected);
+    let http = pool()
+        .get_extension_by_name("google.api.http")
+        .expect("the pool holds google.api.http");
+    for (name, path) in CONTROL_ROUTES {
+        let method = service
+            .methods()
+            .find(|method| method.name() == name)
+            .unwrap_or_else(|| panic!("ControlService has {name}"));
+        assert!(!method.is_client_streaming() && !method.is_server_streaming());
+        let options = method.options();
+        assert!(options.has_extension(&http), "{name} has an HTTP rule");
+        let rule = options.get_extension(&http);
+        let Value::Message(rule) = rule.as_ref() else {
+            panic!("{name}'s HTTP rule is a message");
+        };
+        let mut set: Vec<(String, Value)> = rule
+            .fields()
+            .map(|(field, value)| (field.name().to_owned(), value.clone()))
+            .collect();
+        set.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            set,
+            [
+                ("body".to_owned(), Value::String("*".to_owned())),
+                ("post".to_owned(), Value::String(path.to_owned())),
+            ],
+            "{name}"
+        );
+    }
+    let acknowledge = service
+        .methods()
+        .find(|method| method.name() == "AcknowledgeDirective")
+        .expect("AcknowledgeDirective");
+    assert_eq!(
+        acknowledge.output().full_name(),
+        format!("{PACKAGE}.Directive")
+    );
+}
+
+#[test]
+fn the_control_requests_and_responses_have_their_fields() {
+    for (name, names) in [
+        (
+            "AcknowledgeDirectiveRequest",
+            &["job", "session", "request_id"][..],
+        ),
+        ("DirectiveFence", &["job", "attempt", "lease_epoch"][..]),
+        ("RenewDirectivesRequest", &["session", "fences"][..]),
+        ("LeaseState", &["fence", "renewed", "revoked"][..]),
+        ("Renewed", &["expires_at"][..]),
+        (
+            "RenewDirectivesResponse",
+            &["leases", "held", "plane_time", "renew_after_seconds"][..],
+        ),
+        (
+            "ReleaseDirectiveRequest",
+            &[
+                "job",
+                "session",
+                "attempt",
+                "lease_epoch",
+                "request_id",
+                "published",
+                "abandoned",
+                "timed_out",
+            ][..],
+        ),
+        ("ReleaseDirectiveResponse", &["directive", "granted"][..]),
+    ] {
+        let expected: Vec<(String, u32)> = names
+            .iter()
+            .zip(1..)
+            .map(|(name, number)| ((*name).to_owned(), number))
+            .collect();
+        assert_eq!(fields(name), expected, "{name}");
+    }
+    let granted = message("ReleaseDirectiveResponse")
+        .get_field_by_name("granted")
+        .expect("granted");
+    assert!(granted.is_list());
+    assert!(comment("ReleaseDirectiveResponse.granted").contains("#1798"));
+}
+
+/// The real oneof `name` of `message`, by its fields' names and types.
+fn oneof_arms(message_name: &str, name: &str) -> Vec<(String, String)> {
+    let message = message(message_name);
+    let oneof = message
+        .oneofs()
+        .find(|oneof| oneof.name() == name)
+        .unwrap_or_else(|| panic!("{message_name} has the oneof {name}"));
+    assert!(
+        !oneof.is_synthetic(),
+        "{message_name}.{name} is a real oneof"
+    );
+    oneof
+        .fields()
+        .map(|field| {
+            let kind = match field.kind() {
+                Kind::Message(message) => message.full_name().to_owned(),
+                other => format!("{other:?}"),
+            };
+            (field.name().to_owned(), kind)
+        })
+        .collect()
+}
+
+#[test]
+fn a_release_result_is_published_abandoned_or_timed_out() {
+    let arms = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(name, kind)| ((*name).to_owned(), (*kind).to_owned()))
+            .collect()
+    };
+    assert_eq!(
+        oneof_arms("ReleaseDirectiveRequest", "result"),
+        arms(&[
+            ("published", "mintswarm.control.v1.Published"),
+            ("abandoned", "mintswarm.control.v1.Abandoned"),
+            ("timed_out", "mintswarm.control.v1.TimedOut"),
+        ])
+    );
+    assert_eq!(
+        oneof_arms("Published", "place"),
+        arms(&[
+            ("artefacts", "mintswarm.control.v1.PublishedArtefacts"),
+            ("head", "string"),
+            ("outcome", "string"),
+        ])
+    );
+    let listed = message("PublishedArtefacts")
+        .get_field_by_name("artefacts")
+        .expect("PublishedArtefacts has artefacts");
+    assert!(listed.is_list());
+    let Kind::Message(artefact) = listed.kind() else {
+        panic!("artefacts is a message");
+    };
+    assert_eq!(artefact.full_name(), format!("{PACKAGE}.PublishedArtefact"));
+    assert_eq!(
+        fields("PublishedArtefact"),
+        [("number".to_owned(), 1), ("sha256".to_owned(), 2)]
+    );
+    for empty in ["Abandoned", "TimedOut", "Revoked"] {
+        assert_eq!(message(empty).fields().len(), 0, "{empty}");
+    }
+    assert_eq!(
+        oneof_arms("LeaseState", "state"),
+        arms(&[
+            ("renewed", "mintswarm.control.v1.Renewed"),
+            ("revoked", "mintswarm.control.v1.Revoked"),
+        ])
+    );
+}
+
+/// The service's header lists every reason with its code, and each call's
+/// `Errors` line names its own reasons with their codes.
+#[test]
+fn each_error_reason_is_declared_with_its_code() {
+    let header = comment("ControlService");
+    assert!(header.contains("not yet served"), "{header}");
+    for (reason, code, calls) in REASONS {
+        assert!(
+            header.contains(&format!("`{reason}`, `{code}`")),
+            "the header lists {reason} with {code}: {header}"
+        );
+        for call in CONTROL_ROUTES.iter().map(|(name, _)| *name) {
+            let text = comment(&format!("ControlService.{call}"));
+            let errors = text
+                .split_once("Errors:")
+                .map(|(_, errors)| errors)
+                .unwrap_or_else(|| panic!("{call} has an Errors line"));
+            let named = errors.contains(&format!("`{reason}` (`{code}`)"));
+            assert_eq!(
+                named,
+                calls.contains(&call),
+                "{call} and {reason}: {errors}"
+            );
+        }
+    }
+    assert!(header.contains("`UNAVAILABLE`"), "{header}");
+}
+
+#[test]
+fn the_control_server_and_client_are_exported() {
+    let _ = std::mem::size_of::<
+        control_service_client::ControlServiceClient<tonic::transport::Channel>,
+    >();
+    let _ = control_server_size::<Never>;
 }

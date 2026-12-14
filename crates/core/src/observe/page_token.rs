@@ -6,12 +6,13 @@
 //!
 //! - `rpc` names the list read, and `project` the project it read (empty for `ListProjects`);
 //! - `filter` is the hex SHA-256 of the read's canonical filter form ([`item_filter_form`],
-//!   [`pull_filter_form`], [`job_filter_form`], [`run_filter_form`]), so a token is refused
-//!   under any other filter;
+//!   [`pull_filter_form`], [`job_filter_form`], [`run_filter_form`],
+//!   [`directive_filter_form`]), so a token is refused under any other filter;
 //! - `after` is the cursor: `{ "u", "i" }` for items, `{ "u", "r", "n" }` for pulls,
-//!   `{ "p" }` for projects, `{ "j" }` for jobs, the job id, and `{ "s", "a" }` for stage runs,
-//!   the start in integer microseconds and the attempt id, `u` being integer microseconds or
-//!   `null`. A number above a `bigint`, a time a `timestamptz` cannot hold, or an empty attempt
+//!   `{ "p" }` for projects, `{ "j" }` for jobs, the job id, `{ "s", "a" }` for stage runs,
+//!   the start in integer microseconds and the attempt id, and `{ "r", "j" }` for directives,
+//!   a pending directive's rank or 0 for a held one, and the job id, `u` being integer
+//!   microseconds or `null`. A number above a `bigint`, a time a `timestamptz` cannot hold, or an empty attempt
 //!   id is refused, since no stored row has one.
 //!
 //! The page size and the view are not bound: a client may change them between pages. The token
@@ -24,7 +25,7 @@ use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{JobFilter, RunFilter};
+use super::{DirectiveFilter, JobFilter, RunFilter};
 use crate::item_dag::{ItemCursor, ItemFilter, PullCursor, PullFilter, micros};
 use crate::queue::RunCursor;
 use mintswarm_proto::control::v1 as pb;
@@ -57,6 +58,7 @@ pub(crate) enum Rpc {
     Pulls,
     Jobs,
     StageRuns,
+    Directives,
 }
 
 impl Rpc {
@@ -67,6 +69,7 @@ impl Rpc {
             Self::Pulls => "ListPulls",
             Self::Jobs => "ListJobs",
             Self::StageRuns => "ListStageRuns",
+            Self::Directives => "ListDirectives",
         }
     }
 }
@@ -80,6 +83,17 @@ pub(crate) enum After {
     /// The id of the previous page's last job.
     Job(i64),
     Run(RunCursor),
+    Directive(DirectiveCursor),
+}
+
+/// Where a page of directives starts: after the directive of this rank and job. A pending
+/// directive's cursor has its 1-based rank, and a held one's rank 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirectiveCursor {
+    /// The previous page's last rank; 0 when it was a held directive.
+    pub(crate) rank: u32,
+    /// The previous page's last job id.
+    pub(crate) job: i64,
 }
 
 /// A token that is malformed, of an unknown version, or of another read, project or filter.
@@ -211,6 +225,18 @@ pub(crate) fn run_filter_form(filter: &RunFilter) -> Value {
     ])
 }
 
+/// The canonical form of a directive filter: the session in its canonical text or `null`, and
+/// the states sorted and once.
+pub(crate) fn directive_filter_form(filter: &DirectiveFilter) -> Value {
+    sorted(vec![
+        ("session", json!(filter.session)),
+        (
+            "states",
+            set(filter.states.iter().map(|state| state.as_str_name())),
+        ),
+    ])
+}
+
 /// The hex SHA-256 of `form`'s JSON text.
 fn digest(form: &Value) -> String {
     Sha256::digest(form.to_string().as_bytes())
@@ -231,6 +257,7 @@ pub(crate) fn encode(rpc: Rpc, project: &str, form: &Value, after: &After) -> St
         }),
         After::Job(id) => json!({ "j": id }),
         After::Run(cursor) => json!({ "s": cursor.started_at, "a": cursor.attempt }),
+        After::Directive(cursor) => json!({ "r": cursor.rank, "j": cursor.job }),
     };
     let record = sorted(vec![
         ("after", after),
@@ -316,6 +343,18 @@ pub(crate) fn decode(
                 .filter(|attempt| !attempt.is_empty())
                 .ok_or(InvalidToken)?,
         }),
+        Rpc::Directives => After::Directive(DirectiveCursor {
+            rank: after
+                .get("r")
+                .and_then(Value::as_u64)
+                .and_then(|rank| u32::try_from(rank).ok())
+                .ok_or(InvalidToken)?,
+            job: after
+                .get("j")
+                .and_then(Value::as_i64)
+                .filter(|id| *id >= 0)
+                .ok_or(InvalidToken)?,
+        }),
     })
 }
 
@@ -325,7 +364,7 @@ mod tests {
 
     use mintswarm_domain::item_dag::NodeKind;
     use mintswarm_domain::item_dag::pull::PullPhase;
-    use mintswarm_proto::control::v1::JobClass;
+    use mintswarm_proto::control::v1::{DirectiveState, JobClass};
     use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus};
 
     use super::*;
@@ -376,6 +415,16 @@ mod tests {
         let cursors = cursors.into_iter().chain([
             (Rpc::Jobs, "p", After::Job(42)),
             (Rpc::Jobs, "p", After::Job(i64::MAX)),
+            (
+                Rpc::Directives,
+                "p",
+                After::Directive(DirectiveCursor { rank: 3, job: 12 }),
+            ),
+            (
+                Rpc::Directives,
+                "p",
+                After::Directive(DirectiveCursor { rank: 0, job: 12 }),
+            ),
             (
                 Rpc::StageRuns,
                 "p",
@@ -497,6 +546,27 @@ mod tests {
             runs(vec![JobKind::Review, JobKind::Plan, JobKind::Plan])
         );
         assert_ne!(runs(vec![JobKind::Plan]), runs(vec![JobKind::Review]));
+        let directives = |session: Option<&str>, states: Vec<DirectiveState>| {
+            digest(&directive_filter_form(&DirectiveFilter {
+                session: session.map(str::to_owned),
+                states,
+            }))
+        };
+        assert_eq!(
+            directives(
+                None,
+                vec![
+                    DirectiveState::Held,
+                    DirectiveState::Pending,
+                    DirectiveState::Held
+                ]
+            ),
+            directives(None, vec![DirectiveState::Pending, DirectiveState::Held])
+        );
+        assert_ne!(
+            directives(Some("s"), Vec::new()),
+            directives(None, Vec::new())
+        );
     }
 
     #[test]
@@ -544,6 +614,27 @@ mod tests {
             ("early start", run(json!({ "s": i64::MIN, "a": "x" }))),
         ];
         for (what, result) in refused {
+            assert_eq!(result, Err(InvalidToken), "{what}");
+        }
+        let directives = directive_filter_form(&DirectiveFilter::default());
+        let directive = |after: Value| {
+            decode(
+                &record("ListDirectives", &directives, after),
+                Rpc::Directives,
+                "p",
+                &directives,
+            )
+        };
+        assert_eq!(
+            directive(json!({ "r": 2, "j": 9 })),
+            Ok(After::Directive(DirectiveCursor { rank: 2, job: 9 }))
+        );
+        for (what, result) in [
+            ("negative rank", directive(json!({ "r": -1, "j": 9 }))),
+            ("huge rank", directive(json!({ "r": u64::MAX, "j": 9 }))),
+            ("negative job", directive(json!({ "r": 0, "j": -1 }))),
+            ("no job", directive(json!({ "r": 0 }))),
+        ] {
             assert_eq!(result, Err(InvalidToken), "{what}");
         }
         let token = encode(Rpc::Jobs, "p", &jobs, &After::Job(3));
