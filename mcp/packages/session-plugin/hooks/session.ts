@@ -225,6 +225,8 @@ async function registerTool($: Engine, spec: ToolSpec, full: string): Promise<st
 
 /** `session.start`: a new supervisor for the session, which loads its entry and starts. */
 async function start($: Engine, e: StartEvent): Promise<void> {
+  // Clears a status pin an older version left; the attention row is drawn by the StatusLine hook.
+  void orNothing(() => $.ui.status(undefined));
   supervisor?.end("reload");
   const session = await sessionId($);
   const repo = await orNothing(() => $.session.repo());
