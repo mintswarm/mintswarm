@@ -1879,7 +1879,8 @@ terms:
     definition: >-
       A check name listed in a repository's required_ci in its project setup, which
       github-actions posts on every pull request into the work branch and which the keeper's
-      merge guard requires to succeed; [gates] when the key is absent, and none for [].
+      merge guard and the mintswarm-landing ruleset require to succeed; [gates] when the key is
+      absent, and none for [].
     kind: "project"
     see: ["required check", "keeper check", "work branch", "project setup file"]
     refs: ["docs/architecture/projects.md#the-setup-file"]
@@ -1946,3 +1947,21 @@ terms:
     kind: "project"
     see: ["setup step", "required check", "required CI check", "keeper"]
     refs: ["docs/architecture/projects.md"]
+
+  - term: "skipped poster"
+    definition: >-
+      The keeper's part that posts mintswarm/landing at skipped on the head of every open pull
+      request into the work branch that is not a pipeline pull request, so that a ruleset
+      requiring the check does not hold it pending.
+    kind: "project"
+    see: ["pipeline pull request", "keeper", "required check"]
+    refs: ["docs/architecture/approvals.md#the-keeper-module"]
+
+  - term: "kill switch"
+    definition: >-
+      Removing the keeper from the bypass list of every ruleset on the work branch, which stops
+      it landing the pull requests that need its bypass; uninstalling the keeper App is the hard
+      stop.
+    kind: "project"
+    see: ["keeper", "bypass actor", "ruleset"]
+    refs: [".mintswarm/dogfood/github/README.md#keeper"]
