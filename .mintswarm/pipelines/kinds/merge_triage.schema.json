@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["verdict", "points"],
+  "properties": {
+    "verdict": { "enum": ["clean", "investigate"] },
+    "points": { "type": "array", "items": { "$ref": "#/$defs/point" } }
+  },
+  "$defs": {
+    "point": {
+      "type": "object",
+      "required": ["id", "location", "concern"],
+      "properties": {
+        "id": { "type": "string" },
+        "location": { "type": "string" },
+        "concern": { "type": "string" }
+      }
+    }
+  }
+}
