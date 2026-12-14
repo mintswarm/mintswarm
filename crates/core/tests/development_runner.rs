@@ -2,7 +2,8 @@
 //! the runner daemon drives it: the empty `Register`, the default `Authenticate` and the
 //! headerless `Connect`, each answer passing the runner's receive check; and the credential
 //! handler's grants and refusals, minted through a real `TokenClient` against a scripted
-//! GitHub on loopback, with no token in any captured span or event.
+//! GitHub on loopback, with no token in any captured span or event; and a `HeadPushed` recorded
+//! in the head shapes store, or answered not recorded for an unknown repo key or a failed write.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -13,13 +14,16 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use mintswarm_core::keeper::shape::{
+    HeadShape, HeadShapes, HeadShapesError, MemoryHeadShapes, ShapesFuture,
+};
 use mintswarm_core::mint::MintError;
 use mintswarm_core::runner_service::{
     BeeTokens, DEVELOPMENT_AUDIENCE, DevelopmentRunnerService, serve_grpc, stopped,
 };
 use mintswarm_core::testing::project::{parts, repo_key};
 use mintswarm_domain::hosting::{GitHost, Host};
-use mintswarm_domain::ids::{InstallationId, RepoKey};
+use mintswarm_domain::ids::{InstallationId, RepoKey, RevId};
 use mintswarm_domain::project::{AppRole, Installation, ProjectParts, ProjectRecord};
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::test_fixtures::responder::Responder;
@@ -29,10 +33,10 @@ use mintswarm_proto::runner::v1::runner_service_client::RunnerServiceClient;
 use mintswarm_proto::runner::v1::{
     AuthenticateRequest, AuthenticateResponse, Claim, ConnectRequest, ConnectResponse,
     CredentialDenialReason, CredentialRequest, CredentialTarget, FetchBinding, Goodbye,
-    GoodbyeReason, Heartbeat, Hello, LoadSummary, MemoryStoreTarget, OpenPullRequestBinding,
-    PushBinding, RegisterRequest, RunnerMode, RunnerState, StatBlobsRequest, claim_result,
-    connect_request, connect_response, credential_request, credential_response, credential_target,
-    hello_ack,
+    GoodbyeReason, HeadPushed, Heartbeat, Hello, LoadSummary, MemoryStoreTarget,
+    OpenPullRequestBinding, PushBinding, RegisterRequest, RunnerMode, RunnerState,
+    StatBlobsRequest, claim_result, connect_request, connect_response, credential_request,
+    credential_response, credential_target, hello_ack,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
@@ -276,6 +280,8 @@ struct Running {
     stop: watch::Sender<bool>,
     /// The server's task.
     served: JoinHandle<Result<(), tonic::transport::Error>>,
+    /// The head shapes the service records.
+    shapes: MemoryHeadShapes,
 }
 
 async fn start(record: ProjectRecord, tokens: BeeTokens) -> Running {
@@ -284,11 +290,23 @@ async fn start(record: ProjectRecord, tokens: BeeTokens) -> Running {
 
 /// [`start`], with the remotes on the git host `git`.
 async fn start_on(record: ProjectRecord, git: &GitHost, tokens: BeeTokens) -> Running {
+    let shapes = MemoryHeadShapes::new();
+    start_with(record, git, tokens, Arc::new(shapes.clone()), shapes).await
+}
+
+/// [`start_on`] recording head shapes in `store`; `shapes` is what [`Running::shapes`] holds.
+async fn start_with(
+    record: ProjectRecord,
+    git: &GitHost,
+    tokens: BeeTokens,
+    store: Arc<dyn HeadShapes>,
+    shapes: MemoryHeadShapes,
+) -> Running {
     capture();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
     let (stop, stop_rx) = watch::channel(false);
-    let service = DevelopmentRunnerService::new(record, git, tokens, stop_rx.clone());
+    let service = DevelopmentRunnerService::new(record, git, tokens, store, stop_rx.clone());
     let served = tokio::spawn(serve_grpc(listener, service, stopped(stop_rx)));
     let channel = Endpoint::from_shared(format!("http://{addr}"))
         .unwrap()
@@ -299,6 +317,7 @@ async fn start_on(record: ProjectRecord, git: &GitHost, tokens: BeeTokens) -> Ru
         client: RunnerServiceClient::new(channel),
         stop,
         served,
+        shapes,
     }
 }
 
@@ -853,4 +872,91 @@ async fn a_granted_request_logs_no_token() {
             .any(|line| line.contains("outcome=\"granted\"") || line.contains("outcome=granted")),
         "{lines:#?}"
     );
+}
+
+/// A head shapes store whose every call fails.
+#[derive(Debug)]
+struct Failing;
+
+impl HeadShapes for Failing {
+    fn record(&self, _shape: HeadShape) -> ShapesFuture<'_, ()> {
+        Box::pin(async { Err(HeadShapesError::Pool(deadpool_postgres::PoolError::Closed)) })
+    }
+
+    fn kept_chain<'a>(
+        &'a self,
+        _repository: &'a str,
+        _branch: &'a str,
+        _head: &'a RevId,
+    ) -> ShapesFuture<'a, Vec<RevId>> {
+        Box::pin(async { Err(HeadShapesError::Pool(deadpool_postgres::PoolError::Closed)) })
+    }
+}
+
+/// A `HeadPushed` of the job branch from `previous` to `head` of the repository keyed `key`.
+fn head_pushed(request_id: &str, key: &str, previous: char, head: char) -> connect_request::Body {
+    connect_request::Body::HeadPushed(HeadPushed {
+        request_id: request_id.to_owned(),
+        repo_key: key.to_owned(),
+        branch: "mintswarm/1-change".to_owned(),
+        previous_head: previous.to_string().repeat(40),
+        head: head.to_string().repeat(40),
+        shape_kept: true,
+    })
+}
+
+#[tokio::test]
+async fn a_head_pushed_is_recorded_under_the_repository_or_answered_not_recorded() {
+    let mut running = start(
+        project(Some(BEE)),
+        BeeTokens::Unavailable(MintError::KeyEnv(KeyStoreError::NoHome)),
+    )
+    .await;
+    let mut stream = Stream::accepted(&mut running).await;
+    stream.send(head_pushed("h-1", &repo_key(CODE), 'a', 'b'));
+    match stream.next().await {
+        connect_response::Body::HeadRecorded(recorded) => {
+            assert_eq!(recorded.request_id, "h-1");
+            assert!(recorded.recorded, "{recorded:?}");
+        }
+        other => panic!("not a HeadRecorded: {other:?}"),
+    }
+    let chain = running
+        .shapes
+        .kept_chain("ACME/Widgets", "mintswarm/1-change", &RevId("b".repeat(40)))
+        .await
+        .unwrap();
+    assert_eq!(chain, [RevId("a".repeat(40))]);
+
+    stream.send(head_pushed("h-2", "elsewhere", 'b', 'c'));
+    match stream.next().await {
+        connect_response::Body::HeadRecorded(recorded) => {
+            assert_eq!(recorded.request_id, "h-2");
+            assert!(!recorded.recorded);
+            assert!(!recorded.detail.is_empty());
+        }
+        other => panic!("not a HeadRecorded: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_head_pushed_whose_write_fails_is_answered_not_recorded() {
+    let mut running = start_with(
+        project(Some(BEE)),
+        &GitHost::default(),
+        BeeTokens::Unavailable(MintError::KeyEnv(KeyStoreError::NoHome)),
+        Arc::new(Failing),
+        MemoryHeadShapes::new(),
+    )
+    .await;
+    let mut stream = Stream::accepted(&mut running).await;
+    stream.send(head_pushed("h-1", &repo_key(CODE), 'a', 'b'));
+    match stream.next().await {
+        connect_response::Body::HeadRecorded(recorded) => {
+            assert_eq!(recorded.request_id, "h-1");
+            assert!(!recorded.recorded);
+            assert!(!recorded.detail.is_empty());
+        }
+        other => panic!("not a HeadRecorded: {other:?}"),
+    }
 }

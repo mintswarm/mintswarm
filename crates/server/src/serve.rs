@@ -88,6 +88,7 @@ use mintswarm_core::field_maps::{PgFieldMaps, TracingWarnings};
 use mintswarm_core::github_status::PgGithubStatus;
 use mintswarm_core::item_dag::PgItemDag;
 use mintswarm_core::job_log::PgJobLog;
+use mintswarm_core::keeper::shape::PgHeadShapes;
 use mintswarm_core::mint::{MintSource, bee_token_client};
 use mintswarm_core::observe::ObserveService;
 use mintswarm_core::pins::github::GitHubPinHost;
@@ -1749,6 +1750,8 @@ async fn serve_plane(
             mint_source(&config),
             &config.github.git,
             listener,
+            // The head shapes' own queue: the executor's queue reports the wait already.
+            plane::open_job_queue(&database, OPEN_INTERVAL, |_| {})?,
         )),
         _ => None,
     };
@@ -2020,12 +2023,15 @@ fn mint_source(config: &PlaneConfig) -> MintSource {
 
 /// Serves the development `RunnerService` of `project`, whose remotes are on the git host `git`,
 /// on `listener`, after printing its address, with the bee's token client built once from
-/// `source`, or reported unavailable. A server that stops with an error says so on stderr.
+/// `source`, or reported unavailable, recording the pushed heads runners report in the
+/// project's [`PgHeadShapes`] on the queue `open_queue` opens; it serves once that queue is open.
+/// A server that stops with an error says so on stderr.
 fn spawn_development_runner(
     project: ProjectRecord,
     source: MintSource,
     git: &GitHost,
     listener: TcpListener,
+    open_queue: impl Future<Output = PgJobQueue> + Send + 'static,
 ) -> DevelopmentTask {
     if let Ok(addr) = listener.local_addr() {
         eprintln!("mintswarm-server serve: serving the development RunnerService on http://{addr}");
@@ -2039,9 +2045,16 @@ fn spawn_development_runner(
         write_report(&Report::RunnerTokensUnavailable(chain(error)));
     }
     let (stop, stop_rx) = watch::channel(false);
-    let service =
-        DevelopmentRunnerService::new(project, git, BeeTokens::from(built), stop_rx.clone());
+    let tokens = BeeTokens::from(built);
+    let git = git.clone();
     let task = tokio::spawn(async move {
+        let queue = tokio::select! {
+            queue = open_queue => queue,
+            () = runner_service::stopped(stop_rx.clone()) => return,
+        };
+        let head_shapes = Arc::new(PgHeadShapes::new(queue, project.id().clone()));
+        let service =
+            DevelopmentRunnerService::new(project, &git, tokens, head_shapes, stop_rx.clone());
         let served =
             runner_service::serve_grpc(listener, service, runner_service::stopped(stop_rx)).await;
         if let Err(error) = served {

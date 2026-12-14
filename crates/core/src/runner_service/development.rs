@@ -1,5 +1,5 @@
-//! The relaxed development `RunnerService`: one project, no registry, no database, no writes;
-//! see the parent module's "The development service".
+//! The relaxed development `RunnerService`: one project, no registry, and no writes but the
+//! pushed heads runners report; see the parent module's "The development service".
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -11,11 +11,11 @@ use mintswarm_proto::check::Receive as _;
 use mintswarm_proto::runner::v1::runner_service_server::RunnerService;
 use mintswarm_proto::runner::v1::{
     AuthenticateRequest, AuthenticateResponse, ClaimResult, ConnectRequest, ConnectResponse,
-    CredentialRequest, GetBlobRequest, GetBlobResponse, HeartbeatAck, HelloAccepted, HelloAck,
-    MemoryStoreLocation, NoWork, ProjectRepository, PutBlobRequest, PutBlobResponse,
-    Reauthenticated, RegisterRequest, RegisterResponse, SessionLimits, SessionTimings,
-    StatBlobsRequest, StatBlobsResponse, claim_result, connect_request, connect_response,
-    hello_ack,
+    CredentialRequest, GetBlobRequest, GetBlobResponse, HeadPushed, HeadRecorded, HeartbeatAck,
+    HelloAccepted, HelloAck, MemoryStoreLocation, NoWork, ProjectRepository, PutBlobRequest,
+    PutBlobResponse, Reauthenticated, RegisterRequest, RegisterResponse, SessionLimits,
+    SessionTimings, StatBlobsRequest, StatBlobsResponse, claim_result, connect_request,
+    connect_response, hello_ack,
 };
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::sync::watch;
@@ -27,6 +27,7 @@ use uuid::Uuid;
 use super::credential::{BeeTokens, answer};
 use super::{memory_store_location, project_repositories};
 use crate::blob::DEFAULT_MAX_BLOB_BYTES;
+use crate::keeper::shape::{HeadShape, HeadShapes};
 use crate::runner_link::{
     DEFAULT_MAX_IN_FLIGHT_BYTES, DEFAULT_MAX_IN_FLIGHT_EVENTS, DEFAULT_MAX_MESSAGE_BYTES,
 };
@@ -53,7 +54,8 @@ pub const CLAIM_WAIT_SECONDS: u32 = 30;
 pub const REAUTHENTICATED_LIFETIME: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 
 /// The relaxed development `RunnerService` of one project; see the parent module's "The
-/// development service". It holds no database handle, so it writes no runner row.
+/// development service". It writes no runner row; the only writes are the reported pushed
+/// heads, to its [`HeadShapes`] store.
 ///
 /// Its stop signal is a `watch` of `bool`: once it holds `true`, or its sender is dropped, every
 /// open `Connect` stream ends with `UNAVAILABLE` and every credential mint still running is
@@ -68,17 +70,19 @@ struct Inner {
     tokens: BeeTokens,
     repositories: Vec<ProjectRepository>,
     memory_store: MemoryStoreLocation,
+    head_shapes: Arc<dyn HeadShapes>,
     stop: watch::Receiver<bool>,
 }
 
 impl DevelopmentRunnerService {
     /// The service of the project `record`, whose remotes are on the git host `git`, minting
-    /// credentials with `tokens`, which stops its streams when `stop` holds `true` or its sender
-    /// is dropped.
+    /// credentials with `tokens` and recording reported pushed heads in `head_shapes`, which
+    /// stops its streams when `stop` holds `true` or its sender is dropped.
     pub fn new(
         record: ProjectRecord,
         git: &GitHost,
         tokens: BeeTokens,
+        head_shapes: Arc<dyn HeadShapes>,
         stop: watch::Receiver<bool>,
     ) -> Self {
         let repositories = project_repositories(&record, git);
@@ -88,6 +92,7 @@ impl DevelopmentRunnerService {
             tokens,
             repositories,
             memory_store,
+            head_shapes,
             stop,
         }))
     }
@@ -263,6 +268,7 @@ impl Session {
             }
             Body::Goodbye(_) => false,
             Body::CredentialRequest(request) => self.on_credential(&request),
+            Body::HeadPushed(pushed) => self.on_head_pushed(pushed),
             Body::Events(_) | Body::Capabilities(_) | Body::Telemetry(_) | Body::CancelClaim(_) => {
                 true
             }
@@ -286,6 +292,34 @@ impl Session {
                 () = stop => return,
             };
             let body = connect_response::Body::CredentialResponse(response);
+            // A stream that ended has nothing left to answer.
+            let _ = out.send(Ok(ConnectResponse { body: Some(body) }));
+        });
+        true
+    }
+
+    /// Records `pushed` from its own task and answers it with `HeadRecorded`: `recorded` once
+    /// the row is written, and not, with a detail, for a repo key the project record does not
+    /// name or a write that fails. A stop drops the write unanswered.
+    fn on_head_pushed(&self, pushed: HeadPushed) -> bool {
+        let inner = Arc::clone(&self.inner);
+        let out = self.out.clone();
+        let stop = stopped(inner.stop.clone());
+        tokio::spawn(async move {
+            let request_id = pushed.request_id.clone();
+            let written = tokio::select! {
+                written = record_head(&inner, pushed) => written,
+                () = stop => return,
+            };
+            let (recorded, detail) = match written {
+                Ok(()) => (true, String::new()),
+                Err(detail) => (false, detail),
+            };
+            let body = connect_response::Body::HeadRecorded(HeadRecorded {
+                request_id,
+                recorded,
+                detail,
+            });
             // A stream that ended has nothing left to answer.
             let _ = out.send(Ok(ConnectResponse { body: Some(body) }));
         });
@@ -319,4 +353,27 @@ impl Session {
             })),
         }
     }
+}
+
+/// Writes `pushed` as a row of the service's head shapes store, under the repository the
+/// project record names for its repo key; why not, when it cannot.
+async fn record_head(inner: &Inner, pushed: HeadPushed) -> Result<(), String> {
+    let repository = inner
+        .record
+        .repositories()
+        .iter()
+        .find(|repository| repository.repo_key.as_str() == pushed.repo_key)
+        .map(|repository| repository.repository.clone())
+        .ok_or_else(|| format!("the project has no repository keyed {}", pushed.repo_key))?;
+    inner
+        .head_shapes
+        .record(HeadShape {
+            repository,
+            branch: pushed.branch,
+            head: pushed.head,
+            previous_head: pushed.previous_head,
+            shape_kept: pushed.shape_kept,
+        })
+        .await
+        .map_err(|error| error.to_string())
 }
