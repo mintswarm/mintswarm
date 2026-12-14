@@ -1,5 +1,5 @@
 //! `mintswarm-runner tool landing-facts assemble` through the built binary, on temporary git
-//! repositories whose `.mintswarm/dogfood/` holds only the untracked project setup file, with a
+//! repositories whose `.mintswarm/dogfood/` holds only the project setup file, committed, with a
 //! config at the base whose `tracker.actions.merge` row names the keeper App `acme-keeper` and
 //! requires `mintswarm/cla`, the saved landing pages of
 //! `mintswarm_rules::test_fixtures` with their placeholder head replaced by the repository's, and
@@ -192,17 +192,18 @@ impl Fixture {
         fs::write(repo.path().join(".gitignore"), ".mintswarm/job/\n").expect("the ignore file");
         fs::write(repo.path().join("a.txt"), "hi\n").expect("a file");
         let setup_file = mintswarm_config::SETUP_FILE;
-        fs::write(
-            repo.path().join(".git/info/exclude"),
-            format!("/{setup_file}\n"),
-        )
-        .expect("the excludes");
         let setup_path = repo.path().join(setup_file);
         fs::create_dir_all(setup_path.parent().expect("a parent")).expect("the setup directory");
         fs::write(&setup_path, setup()).expect("the setup file");
         let config = repo.path().join(".mintswarm/config.yaml");
         fs::write(&config, CONFIG).expect("the config");
-        git(&["add", ".gitignore", "a.txt", ".mintswarm/config.yaml"]);
+        git(&[
+            "add",
+            ".gitignore",
+            "a.txt",
+            ".mintswarm/config.yaml",
+            setup_file,
+        ]);
         git(&["commit", "-q", "-m", "base"]);
         let base = git(&["rev-parse", "HEAD"]);
         git(&["commit", "-q", "--allow-empty", "-m", "head"]);
@@ -736,10 +737,7 @@ fn rounds_inside_the_main_checkout_from_a_nested_worktree_exit_2() {
         &[],
     );
     fixture.refused_in(&nested, &args, &fixture.keeper_path(), "the main checkout");
-    // rounds in runner state are read from the nested worktree, which holds its own setup file
-    let setup_path = nested.join(mintswarm_config::SETUP_FILE);
-    fs::create_dir_all(setup_path.parent().expect("a parent")).expect("the setup directory");
-    fs::write(&setup_path, setup()).expect("the setup file");
+    // rounds in runner state are read from the nested worktree
     let args = fixture.args(&[("--responses", responses)], &[]);
     Fixture::stale(&nested);
     let ran = fixture.run_with(&nested, &args, &fixture.keeper_path(), None);
@@ -827,6 +825,18 @@ fn keeper_runs_are_filtered_end_to_end() {
     assert_eq!(facts.checks.len(), 6);
 }
 
+/// The setup file is read at the base: a working copy the runner refuses does not matter.
+#[test]
+fn the_setup_file_is_read_at_the_base_not_from_the_worktree() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.path().join(mintswarm_config::SETUP_FILE),
+        format!("{}unknown_key: 1\n", setup()),
+    )
+    .expect("the worktree's setup file");
+    fixture.facts(&fixture.args(&[], &[]));
+}
+
 #[test]
 fn a_config_that_does_not_load_at_the_base_exits_2_with_no_facts_file() {
     #[track_caller]
@@ -842,20 +852,32 @@ fn a_config_that_does_not_load_at_the_base_exits_2_with_no_facts_file() {
         assert!(!fixture.path().join(FACTS).exists(), "a facts file is left");
     }
 
-    // no setup file in the checkout
+    // no setup file at the base, though the worktree holds one
     let fixture = Fixture::new();
-    fs::remove_file(fixture.path().join(mintswarm_config::SETUP_FILE)).expect("removed");
+    let git = |args: &[&str]| git_in(fixture.path(), fixture.home.path(), args);
+    git(&["rm", "-q", "--cached", mintswarm_config::SETUP_FILE]);
+    git(&["commit", "-q", "-m", "no setup file"]);
+    let bare = git(&["rev-parse", "HEAD"]);
+    assert!(fixture.path().join(mintswarm_config::SETUP_FILE).is_file());
     refused(
         &fixture,
-        &fixture.args(&[], &[]),
+        &fixture.args(&[("--base", some(bare.as_str()))], &[]),
         mintswarm_config::SETUP_FILE,
     );
 
-    // no config at the base: a base commit of the empty tree
+    // no config at the base: a base commit that holds the setup file alone
     let fixture = Fixture::new();
     let git = |args: &[&str]| git_in(fixture.path(), fixture.home.path(), args);
-    let empty = git(&["mktree"]);
-    let bare = git(&["commit-tree", &empty, "-m", "no config"]);
+    git(&[
+        "rm",
+        "-q",
+        "--cached",
+        ".mintswarm/config.yaml",
+        ".gitignore",
+        "a.txt",
+    ]);
+    git(&["commit", "-q", "-m", "no config"]);
+    let bare = git(&["rev-parse", "HEAD"]);
     refused(
         &fixture,
         &fixture.args(&[("--base", some(bare.as_str()))], &[]),

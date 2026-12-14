@@ -27,13 +27,13 @@
 //! nor the main checkout by identity. DIR must be a directory, and each round's entries are read.
 //!
 //! The keeper's checks come from the `tracker.actions.merge` row of the definitions location's
-//! config file. The file's path is the one the checkout's setup file
-//! ([`SETUP_FILE`](mintswarm_config::SETUP_FILE)) names, as `config_at` takes
-//! it for the other tools; the file's bytes are read at `--base`, not from the worktree,
-//! and loaded by [`load_repo_config`], as the merge guard loads them. Its `apps` and
-//! `required_checks` go to [`assemble`], which leaves out the check runs of those Apps whose
-//! names the list does not hold. A setup file that is missing or unusable, no config file at the
-//! base, or one that does not load, is refused.
+//! config file. The file's path is the one the setup file
+//! ([`SETUP_FILE`](mintswarm_config::SETUP_FILE)) at `--base` names, as `config_at` takes it for
+//! the other tools; the setup file and the config file are both read at `--base`, never from the
+//! worktree, and the config file is loaded by [`load_repo_config`], as the merge guard loads it.
+//! Its `apps` and `required_checks` go to [`assemble`], which leaves out the check runs of those
+//! Apps whose names the list does not hold. A setup file that is missing or unusable at the base,
+//! no config file at the base, or one that does not load, is refused.
 //!
 //! The keeper's config is read only when [`assemble`] meets a counted bot item with the steer
 //! marker: from `MSW_KEEPER_CONFIG` when it is set and not empty, else from the keeper's path under
@@ -67,7 +67,7 @@ use super::atomic_write;
 use super::changed::failure;
 use super::keep_round::{check_rounds_location, git_failure};
 use super::plan_floor::remove_stale;
-use super::project_setup::{config_file_under, record};
+use super::project_setup::{config_file_under, record_at};
 use super::push::Lookup;
 use crate::exec::git::{Checkout, GitStore};
 
@@ -215,14 +215,17 @@ fn resolve(checkout: &Checkout, reference: &str, name: &str) -> Result<String, U
 }
 
 /// The `tracker.actions.merge` row of the definitions location's config file, at the path the
-/// checkout's setup file names and with its bytes at the commit `base`, loaded by
+/// setup file at the commit `base` names and with its bytes at `base`, loaded by
 /// [`load_repo_config`].
 fn merge_row(checkout: &Checkout, base: &str) -> Result<ActionTrust, Unusable> {
-    let record = record(&checkout.top).map_err(|error| Unusable::new(error.to_string()))?;
+    let base = RevId(base.to_owned());
+    let at = "the base";
+    let record =
+        record_at(&checkout.store, &base, at).map_err(|error| Unusable::new(error.at(at)))?;
     let path = config_file_under(&record.definitions().path);
     let bytes = checkout
         .store
-        .read_blob(&RevId(base.to_owned()), &RepoPath(path.as_bytes().to_vec()))
+        .read_blob(&base, &RepoPath(path.as_bytes().to_vec()))
         .map_err(|error| failure(&error))?
         .ok_or_else(|| Unusable::new(format!("no {path} at the base")))?;
     let text = String::from_utf8(bytes)

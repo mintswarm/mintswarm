@@ -13,9 +13,9 @@
 //! ref; the tool never fetches.
 //!
 //! The project config is loaded at the base commit, from the record of the project setup file
-//! in the checkout; the worktree's documents are never opened. `pipeline.review.dependencies` is
+//! at that commit; the worktree's documents, the setup file among them, are never opened. `pipeline.review.dependencies` is
 //! read from the checkout repository's view: `off`, or absent, prints `dependency review: off`
-//! and writes nothing. A checkout without a usable project setup file exits 2. When the project
+//! and writes nothing. A base without a usable project setup file exits 2. When the project
 //! config does not load, the definitions location's config file at the base is checked as it
 //! stands: a base without one, a config that is not UTF-8, not valid YAML or not a mapping, and
 //! a config without `pipeline.plan.approval` (the shape before the stage blocks included) exit 2,
@@ -230,7 +230,7 @@ fn execute(argv: &[OsString], cwd: &Path, summary_path: &mut String) -> Result<D
     let base = resolve("--base")?;
     let head = resolve("--head")?;
 
-    if review_mode(&checkout.top, store, &base)? == DependencyReview::Off {
+    if review_mode(store, &base)? == DependencyReview::Off {
         return Ok(Done::Off);
     }
     let changed = changed_paths(store, &base, &head)?;
@@ -275,10 +275,10 @@ fn python_path(text: &str) -> String {
 }
 
 /// `pipeline.review.dependencies` from the checkout repository's view of the project config at
-/// `base`, in the checkout whose work tree's top is `top`; when the project config does not load,
-/// why, from the definitions location's config file at `base`.
-fn review_mode(top: &Path, store: &GitStore, base: &RevId) -> Result<DependencyReview, Unusable> {
-    let (path, bytes, error) = match config_at(top, store, base).map_err(Unusable::new)? {
+/// `base`, with the setup file at `base`; when the project config does not load, why, from the
+/// definitions location's config file at `base`.
+fn review_mode(store: &GitStore, base: &RevId) -> Result<DependencyReview, Unusable> {
+    let (path, bytes, error) = match config_at(store, base).map_err(Unusable::new)? {
         ConfigAt::Loaded { config, repository } => {
             let view = checkout_view(&config, &repository).map_err(Unusable::new)?;
             return Ok(view.config().dependency_review());

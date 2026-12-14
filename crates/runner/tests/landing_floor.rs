@@ -1,8 +1,8 @@
 //! `tool landing-floor` run as the built binary in a sandbox repository whose `.mintswarm/dogfood/`
-//! holds only an untracked project setup file. The tag `base` holds a config with
-//! `require_human.paths`, no `.github/workflows` and landing mode `shadow`; `clean` edits the
-//! library with a comment line and adds a file; `loose` adds a secret and loosens the config at the
-//! head; `sub` adds a gitlink with a `.gitmodules` `ignore = all`; `humanbase` is a base under
+//! holds only the project setup file, which every base commit holds too. The tag `base` holds a
+//! config with `require_human.paths`, no `.github/workflows` and landing mode `shadow`; `clean`
+//! edits the library with a comment line and adds a file; `loose` adds a secret and loosens the
+//! config at the head; `sub` adds a gitlink with a `.gitmodules` `ignore = all`; `humanbase` is a base under
 //! landing mode `human` with `humanhead` on it; `noconfig` is a root commit without a config with
 //! `noconfighead` on it.
 //!
@@ -128,7 +128,8 @@ fn facts(base: &str, head: &str, plan_sha: &str) -> String {
 }
 
 /// The project setup file for the sandbox's repository on `master`, with both locations at the
-/// in-tree definitions directory. It is written untracked, so no committed tree changes.
+/// in-tree definitions directory. It is committed in the base and in `noconfig`, since the floor
+/// reads it at the base commit.
 fn setup() -> String {
     let location = mintswarm_config::DEFINITIONS_DIR;
     format!(
@@ -164,7 +165,11 @@ impl Sandbox {
         sandbox.put(CONFIG, &config("shadow", true));
         sandbox.put(LIB, "fn a() {}\n");
         sandbox.put("scripts/lint.sh", "true\n");
-        sandbox.commit("base", &[CONFIG, LIB, "scripts/lint.sh"]);
+        sandbox.put(mintswarm_config::SETUP_FILE, &setup());
+        sandbox.commit(
+            "base",
+            &[CONFIG, LIB, "scripts/lint.sh", mintswarm_config::SETUP_FILE],
+        );
         sandbox.git(&["tag", "base"]);
 
         sandbox.git(&["checkout", "-q", "-b", "clean"]);
@@ -198,13 +203,12 @@ impl Sandbox {
 
         sandbox.git(&["checkout", "-q", "--orphan", "noconfig"]);
         sandbox.git(&["rm", "-q", "-r", "--cached", "."]);
-        sandbox.git(&["commit", "-q", "--allow-empty", "-m", "noconfig"]);
+        sandbox.commit("noconfig", &[mintswarm_config::SETUP_FILE]);
         sandbox.git(&["checkout", "-q", "-b", "noconfighead"]);
         sandbox.git(&["commit", "-q", "--allow-empty", "-m", "noconfig head"]);
 
         sandbox.git(&["checkout", "-q", "-f", "master"]);
         sandbox.git(&["clean", "-q", "-f", "-d", "-e", "cases"]);
-        sandbox.write(mintswarm_config::SETUP_FILE, &setup());
         sandbox.write("cases/plan.md", &plan(&[LIB, NEW], &[NEW]));
         sandbox.write("cases/small.md", &plan(&[LIB], &[]));
         // the secret is left undeclared, so the base's require_human covers it

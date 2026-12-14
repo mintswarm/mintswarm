@@ -795,7 +795,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 /// The project setup file for the fixture's repository on `master`, with both locations at
-/// the definitions directory. It is written untracked, so no committed tree changes.
+/// the definitions directory. It is committed with the config, since the tool reads it at the base.
 fn setup() -> String {
     let location = mintswarm_config::DEFINITIONS_DIR;
     format!(
@@ -861,7 +861,14 @@ async fn assemble_reads_what_fetch_saves() {
     let config = cwd.join(".mintswarm/config.yaml");
     fs::create_dir_all(config.parent().unwrap()).unwrap();
     fs::write(&config, CONFIG).unwrap();
-    git(&cwd, &["add", ".mintswarm/config.yaml"]);
+    git(
+        &cwd,
+        &[
+            "add",
+            ".mintswarm/config.yaml",
+            mintswarm_config::SETUP_FILE,
+        ],
+    );
     git(&cwd, &["commit", "-q", "-m", "config"]);
     let base = git(&cwd, &["rev-parse", "HEAD"]);
     let apps = fixture.dir.path().join("apps");

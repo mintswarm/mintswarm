@@ -100,7 +100,7 @@ fn floor(argv: &[OsString], cwd: &Path) -> Result<(String, Vec<String>, Outcome)
         facts: args.required("--facts"),
         components: &components,
     };
-    let config = config_source(cwd, &fresh)?;
+    let config = config_source(&fresh)?;
     let bundle = landing_floor_bundle(
         fresh.store(),
         &config,

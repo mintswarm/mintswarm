@@ -2,9 +2,9 @@
 //! `tests/fixtures/landing_decision.jsonl`, written by `tests/fixtures/landing_decision_capture.py`.
 //!
 //! The fixture repository is rebuilt from the recipe with git plumbing under the capture's fixed
-//! identities and dates, and its commit ids are checked against the recorded ones. Each case's
-//! files are written into the worktree beside an untracked project setup file, and the built binary
-//! runs on the case's arguments. Every case exits as `decision.py` did; on exit 0 and 1 the
+//! identities and dates, and its commit ids are checked against the recorded ones; every commit
+//! holds the project setup file, which the tool reads at the base. Each case's files are written
+//! into the worktree, and the built binary runs on the case's arguments. Every case exits as `decision.py` did; on exit 0 and 1 the
 //! record, stdout and stderr are byte for byte `decision.py`'s, and on exit 2 no record is left
 //! and stderr is one `landing-decision: ` line.
 
@@ -158,7 +158,7 @@ impl Repo {
         fs::write(file, data).expect("a file");
     }
 
-    /// The case's files and the project setup file, in a worktree cleared of the last case's.
+    /// The case's files, in a worktree cleared of the last case's.
     fn lay_out(&self, case: &Value) {
         for directory in ["cases", ".mintswarm"] {
             let path = self.work.join(directory);
@@ -166,7 +166,6 @@ impl Repo {
                 fs::remove_dir_all(path).expect("the last case's files");
             }
         }
-        self.write(mintswarm_config::SETUP_FILE, setup().as_bytes());
         for file in case["files"].as_array().expect("files") {
             self.write(
                 file["path"].as_str().expect("a path"),
@@ -197,9 +196,9 @@ impl Repo {
     }
 }
 
-/// The project setup file for the fixture repository on `master`, with both locations at the
-/// in-tree definitions directory, so the config is `.mintswarm/config.yaml` as `decision.py`
-/// reads it.
+/// The project setup file every commit of the recipe holds: the fixture repository on `master`,
+/// with both locations at the in-tree definitions directory, so the config is
+/// `.mintswarm/config.yaml` as `decision.py` reads it.
 fn setup() -> String {
     let location = mintswarm_config::DEFINITIONS_DIR;
     format!(
@@ -224,6 +223,16 @@ fn every_captured_case_matches_decision_py() {
         .map(|line| serde_json::from_str::<Value>(line).expect("a fixture line is JSON"));
     let recipe = lines.next().expect("the recipe");
     assert_eq!(recipe["kind"], "recipe");
+    // every commit holds the setup file the tool reads at the base
+    for commit in recipe["commits"].as_array().expect("commits") {
+        let held = commit["files"]
+            .as_array()
+            .expect("files")
+            .iter()
+            .find(|file| file["path"] == mintswarm_config::SETUP_FILE)
+            .map(|file| bytes(&file["bytes"]));
+        assert_eq!(held, Some(setup().into_bytes()), "{}", commit["id"]);
+    }
     let repo = Repo::build(&recipe);
     let mut exits = Vec::new();
     for case in lines {

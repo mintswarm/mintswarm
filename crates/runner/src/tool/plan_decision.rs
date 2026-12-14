@@ -153,7 +153,7 @@ fn decision(argv: &[OsString], cwd: &Path) -> Result<Report, Unusable> {
     };
     let fresh = FreshStore::from_checkout(cwd, args.required("--base"), &git_probe())
         .map_err(|error| error.unusable())?;
-    let config = config_source(cwd, &fresh)?;
+    let config = config_source(&fresh)?;
     let bundle = plan_floor_bundle(
         fresh.store(),
         &config,
