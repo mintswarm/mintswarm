@@ -13,7 +13,6 @@
 //!
 //! Dropping the [`Assigner`] aborts its tasks.
 
-use std::error::Error;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -28,7 +27,7 @@ use tokio_postgres::Config;
 
 use crate::executor::listen;
 use crate::queue::{PgJobQueue, PgJobQueueError};
-use crate::watch::{PlaneEvents, pending_events};
+use crate::watch::{PlaneEvents, chain, pending_events};
 
 /// How often the assigner runs a pass without a notification: the fallback when one is lost,
 /// and what moves an assignment once its timeout or its runner's liveness runs out.
@@ -191,16 +190,4 @@ async fn append_events(
             });
         }
     }
-}
-
-/// `error` and its sources, joined by `: `.
-fn chain(error: &dyn Error) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        text.push_str(": ");
-        text.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    text
 }

@@ -43,7 +43,7 @@ use mintswarm_github::{
     valid_slug,
 };
 
-use super::ProjectSenders;
+use super::{ProjectSenders, chain};
 use crate::tracker::github::InstallationTokens;
 
 /// The least wait after a transient error: 30 s, or the host's `retry_after` when longer.
@@ -237,18 +237,6 @@ impl fmt::Display for TrustError {
 }
 
 impl Error for TrustError {}
-
-/// `error` and its sources, joined by `: `.
-fn chain(error: &dyn Error) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(next) = source {
-        text.push_str(": ");
-        text.push_str(&next.to_string());
-        source = next.source();
-    }
-    text
-}
 
 fn transient(class: &'static str, retry_after: Option<Duration>, error: &dyn Error) -> TrustError {
     TrustError::Transient {
