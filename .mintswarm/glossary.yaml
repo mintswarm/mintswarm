@@ -497,9 +497,10 @@ terms:
   - term: "executor"
     definition: >-
       Who takes a job: the control plane, a runner, an interactive session, or an observed
-      external fact. Each job has exactly one.
+      external fact. Each job has exactly one, and a runner job may be taken by a session
+      executor while no runner fits it.
     kind: "project"
-    see: ["job", "runner"]
+    see: ["job", "runner", "session executor"]
     symbols: ["Executor"]
 
   - term: "lease"
@@ -939,9 +940,9 @@ terms:
   - term: "session plugin"
     definition: >-
       The Claude Code plugin a dogfooding or early adopter session installs at local scope: it
-      bundles the session MCP, subscribes to the control plane's watch feed over gRPC, and by
-      its own rules turns each event into a toast, a prompt or nothing, according to that
-      session's opt-ins.
+      bundles the session MCP and the console MCP, subscribes to the control plane's watch feed
+      over gRPC, and by its own rules turns each event into a toast, a prompt or nothing,
+      according to that session's opt-ins.
     kind: "project"
     see: ["session MCP", "watch feed", "toast", "dogfooding", "early adopter"]
     not: ["channel"]
@@ -1882,3 +1883,34 @@ terms:
     kind: "project"
     see: ["required check", "keeper check", "work branch", "project setup file"]
     refs: ["docs/architecture/projects.md#the-setup-file"]
+
+  - term: "directive"
+    definition: >-
+      What the control plane addresses to executors, in two forms: to one runner, a command over
+      its stream, such as cancelling or interrupting an attempt, delivered at least once and
+      deduplicated by its directive id; to session executors, an offer of one ready runner job
+      through the Control API, which the first session to acknowledge it takes under a lease.
+    kind: "project"
+    see: ["executor", "lease", "session executor"]
+    refs: ["docs/architecture/runner-protocol.md", "docs/architecture/control-api.md"]
+    symbols: ["Directive", "DirectiveReceipt"]
+
+  - term: "session executor"
+    definition: >-
+      A dogfooding or early adopter session that takes runner jobs through the Control API while
+      no runner fits them: it acknowledges a directive to hold the job under a lease its console
+      MCP renews, runs the work as the session procedure says, publishes to the tracker, and
+      releases the directive saying where the result is, which the control plane reads from the
+      tracker.
+    kind: "project"
+    see: ["directive", "executor", "lease", "session plugin"]
+    refs: ["docs/architecture/control-api.md", "docs/architecture/job-queue.md"]
+
+  - term: "plane event"
+    definition: >-
+      A watch event the control plane appends about its own state, of a kind in the plane domain
+      such as plane.directive_pending, as opposed to a delivery it ingests from a tracker.
+    kind: "project"
+    see: ["watch log"]
+    not: ["fact"]
+    refs: ["api/proto/mintswarm/watch/v1/watch.proto"]
