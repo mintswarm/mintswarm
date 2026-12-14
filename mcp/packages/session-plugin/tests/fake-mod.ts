@@ -102,7 +102,7 @@ interface FakeTimer {
 /** The fake host's recorded state and its knobs. */
 export class FakeHost implements Host {
   time = 1_800_000_000_000;
-  readonly store = new Map<string, unknown>();
+  readonly store: Map<string, unknown>;
   /** Every call by name, in order. */
   readonly calls: string[] = [];
   readonly toasts: string[] = [];
@@ -137,6 +137,11 @@ export class FakeHost implements Host {
     return child;
   };
   private timers: FakeTimer[] = [];
+
+  /** A host over `store`, which another host may share as two sessions share `$.store`. */
+  constructor(store: Map<string, unknown> = new Map()) {
+    this.store = store;
+  }
 
   private use(name: keyof Host): void {
     this.calls.push(name);
@@ -541,6 +546,12 @@ export interface EventSpec {
   readonly body?: string;
   readonly title?: string;
   readonly kind?: string;
+  /** The subject's number; 7 by default, 0 for none. */
+  readonly number?: number;
+  /** A check suite's head branch, put in `detail.head_branch`. */
+  readonly headBranch?: string;
+  /** A check suite's pull requests, put in the `pull_requests` attribute. */
+  readonly pullRequests?: readonly number[];
 }
 
 /** A `github.webhook` event in the listener's JSON form. */
@@ -549,10 +560,17 @@ export function webhook(spec: EventSpec): WatchEventJson {
   if (spec.action !== undefined) {
     attributes["action"] = spec.action;
   }
+  if (spec.pullRequests !== undefined) {
+    attributes["pull_requests"] = spec.pullRequests.join(",");
+  }
   const detail: Record<string, { text: string }> = {};
   for (const [key, text] of Object.entries(spec.detail ?? {})) {
     detail[key] = { text };
   }
+  if (spec.headBranch !== undefined) {
+    detail["head_branch"] = { text: spec.headBranch };
+  }
+  const number = String(spec.number ?? 7);
   return {
     id: spec.id ?? "0190a5e8-0000-7000-8000-000000000001",
     cursor: spec.cursor ?? "epoch.1",
@@ -560,8 +578,8 @@ export function webhook(spec: EventSpec): WatchEventJson {
     subject: {
       repository: spec.repository ?? "example/project",
       itemKind: "ITEM_KIND_ISSUE",
-      number: "7",
-      url: `https://github.com/${spec.repository ?? "example/project"}/issues/7`,
+      number,
+      url: `https://github.com/${spec.repository ?? "example/project"}/issues/${number}`,
       title: { text: spec.title ?? "A title" },
     },
     actor: {
@@ -572,7 +590,7 @@ export function webhook(spec: EventSpec): WatchEventJson {
     },
     attributes,
     summary:
-      `${spec.login ?? "maintainer"} ${spec.event} ${spec.action ?? ""} on ${spec.repository ?? "example/project"}#7`.trim(),
+      `${spec.login ?? "maintainer"} ${spec.event} ${spec.action ?? ""} on ${spec.repository ?? "example/project"}#${number}`.trim(),
     githubWebhook: {
       event: spec.event,
       ...(spec.action === undefined ? {} : { action: spec.action }),
