@@ -4,10 +4,11 @@
 //! listen address. It then spawns the host task, which opens the watch log, ingests the
 //! receiver's deliveries into it, prunes it, follows its head and serves the API listener
 //! ([`ApiListener`]): the watch service and, once a read pool of its own opens on the job
-//! queue, the Control API's `ObserveService`, both over gRPC and the Control API over HTTP JSON
-//! too, through `mintswarm_transcode`. Only after that does it start the plane under its leader
-//! lock. So every instance, standby or leader, receives from its start, and ingests and serves
-//! the API once the stores open; Postgres coordinates them.
+//! queue, the Control API's `ObserveService`, both over gRPC, and the Control API and the
+//! watch's `Subscribe` over HTTP JSON too, through `mintswarm_transcode`. Only after that does
+//! it start the plane under its leader lock. So every instance, standby or leader, receives
+//! from its start, and ingests and serves the API once the stores open; Postgres coordinates
+//! them.
 //!
 //! The projects of the settings give the [`ProjectRoutes`], built on every instance before
 //! anything binds: a repository two projects name stops `serve`. Ingest classes a delivery's
@@ -892,9 +893,10 @@ pub fn observe_service(queue: PgJobQueue, admission: ProjectAdmission, git: GitH
     )
 }
 
-/// The API listener: the bound socket that answers `mintswarm.watch.v1` over gRPC and, with an
-/// observe service, the Control API's `ObserveService` over gRPC and over HTTP JSON at its
-/// annotated routes, through `mintswarm_transcode`.
+/// The API listener: the bound socket that answers `mintswarm.watch.v1` over gRPC and its
+/// `Subscribe` over HTTP JSON at its annotated route and, with an observe service, the Control
+/// API's `ObserveService` over gRPC and over HTTP JSON at its annotated routes, through
+/// `mintswarm_transcode`.
 pub struct ApiListener {
     listener: TcpListener,
     observe: Option<Pin<Box<dyn Future<Output = PgObserve> + Send>>>,

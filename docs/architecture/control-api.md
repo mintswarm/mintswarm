@@ -5,6 +5,7 @@ The Control API, `mintswarm.control.v1`, is the one surface the console MCP, the
 ## Where it lives
 
 - [`api/proto/mintswarm/control/v1/`](../../api/proto/mintswarm/control/v1/): the contract. `observe.proto` declares `ObserveService` and its requests, and `resources.proto` the resources they return. Each read's `google.api.http` annotation names its HTTP route.
+- [`api/proto/mintswarm/watch/v1/watch.proto`](../../api/proto/mintswarm/watch/v1/watch.proto): the watch, whose `Subscribe` carries the one `google.api.http` annotation of `watch.v1`, the browser's route to the stream.
 - [`crates/core/src/observe.rs`](../../crates/core/src/observe.rs): `ObserveService`, over the work-item DAG's and the job queue's lock-free reads.
 - [`crates/transcode/`](../../crates/transcode/): `mintswarm-transcode`, which serves a tonic `Routes` as gRPC and as HTTP JSON on one port, and builds the OpenAPI document.
 - [`crates/server/src/serve.rs`](../../crates/server/src/serve.rs): `ApiListener` and `serve_api`, which build the routes and serve them through the transcoder.
@@ -25,7 +26,7 @@ Reads bind `GET`. Writes bind `POST` with `body: "*"`, on a custom verb where th
 
 ## Transport
 
-- **One listener.** `serve --api-listen <addr>`, `127.0.0.1:8788` by default, binds the API listener at start. Its routes hold `mintswarm.watch.v1.WatchService` and `mintswarm.control.v1.ObserveService`, served through `crates/transcode`: both over gRPC on cleartext HTTP/2, and `ObserveService` also over HTTP/1.1 and HTTP/2 as HTTP JSON at its annotated routes. `watch.v1` has no annotations, so it is gRPC only. The webhook receiver and the plane's own `/healthz` and `/readyz` stay on `listen`, 8787.
+- **One listener.** `serve --api-listen <addr>`, `127.0.0.1:8788` by default, binds the API listener at start. Its routes hold `mintswarm.watch.v1.WatchService` and `mintswarm.control.v1.ObserveService`, served through `crates/transcode`: both over gRPC on cleartext HTTP/2, and `ObserveService` and `WatchService.Subscribe` also over HTTP/1.1 and HTTP/2 as HTTP JSON at their annotated routes; see [The watch stream](#the-watch-stream). The webhook receiver and the plane's own `/healthz` and `/readyz` stay on `listen`, 8787.
 - **The transcoder's own routes.** Beside the annotated routes it answers `/openapi.json`, the OpenAPI document of the annotated RPCs, and `/health`, `/health/live`, `/health/ready` and `/health/startup`. `/health/ready` answers `503`, since the routes hold no `grpc.health.v1` service; the probes to use are `listen`'s. Every other HTTP path gets `404`.
 - **When it serves.** The listener serves once the watch log has opened and the read pool has found the job queue's schema, which the leader's migrations make; until then calls wait in the listener's backlog. The read pool is a second pool of up to 8 connections per instance, opened with `plane::open_job_queue`, so API reads never take the executor's connections.
 - **Connections.** A connection idle for 60 seconds is closed, a stream in progress keeping it open. No HTTP/2 keepalive pings are sent, so a `Subscribe` stream whose client vanished stays open until TCP notices.
@@ -47,6 +48,17 @@ The POC serves `ObserveService`'s eight reads. Each is unary and answers from lo
 | `ListStageRuns` | `GET /v1/projects/{project}/runs` | a page of the stage runs, running and ended, newest start first |
 
 A request's other fields are query parameters over HTTP JSON, such as `GET /v1/projects/widgets/pulls?open=true`.
+
+## The watch stream
+
+The browser subscribes to the watch at `GET /v1/watch/events:subscribe`, on the API listener. It is the same `WatchService.Subscribe` the gRPC clients call, transcoded by `crates/transcode`: the same events in the same log order, the same marks and cursors, the same 64-stream limit, shared with the gRPC streams, and the same 10-minute unread rule. The Control API has no stream of its own: on an invalidation event the browser re-reads through `ObserveService`.
+
+- **Formats.** Newline-delimited JSON (`application/x-ndjson`) by default, one `SubscribeResponse` in ProtoJSON per line, such as `{"mark":{"kind":"MARK_KIND_CAUGHT_UP","cursor":"…","gapReason":"GAP_REASON_UNSPECIFIED"}}`, default values written as [JSON](#rules) says. With `Accept: text/event-stream`, server-sent events: one `data:` frame per message, and a keep-alive comment every 15 seconds.
+- **The query.** The request travels in the query, by proto or JSON name: `filter.kinds`, `filter.repositories`, `filter.actors`, `filter.actor_classes`, `filter.include_opt_in`, `filter.include_dropped`, `after`, `start_at`, `heartbeat_seconds` and `include_payload`, a repeated key filling a repeated field, such as `?filter.kinds=github.webhook&heartbeat_seconds=5`. `filter.items`, `filter.parties` and `filter.attributes` cannot be set over `GET`. An unknown key is dropped, not refused, and so is a `filter.*` key that names no field or reaches through a repeated or map field. Any other `filter.*` key, one that names a settable field, makes the filter present, so it needs at least one `filter.kinds`; without one it is `400`. `after` and `start_at` together are `400`.
+- **Errors.** An error before the stream starts gets its mapped HTTP status and the error body of [Rules](#rules), such as `400` for a malformed filter or cursor and `429` when the 64 streams are taken. Once the stream has started it answers `200`, and a failure ends it with one terminal frame carrying the error body: over NDJSON a last line whose `@type` is `type.googleapis.com/google.rpc.Status`, and over SSE an event of type `stream-error`, which `EventSource` delivers to `addEventListener("stream-error", …)`, not to `onerror`. A stop is such a frame, with `UNAVAILABLE`.
+- **Resume.** A client resumes with `after` set to the last cursor it handled, and de-duplicates on `WatchEvent.id`. SSE frames carry no `id:` line, so `EventSource`'s own reconnect sends the original URL again, not a resume; a client reconnects itself with `after`.
+- **Disconnects.** An HTTP client that closes its connection frees its slot once the server notices the close, at the latest on the next heartbeat write after it. A client that vanishes without closing holds its slot until TCP notices, as [Transport](#transport) says.
+- **OpenAPI.** The served `/openapi.json` lists the route. The committed [`api/openapi/mintswarm.control.v1.openapi.json`](../../api/openapi/mintswarm.control.v1.openapi.json) covers `mintswarm.control.v1` only, so it does not.
 
 ## Rules
 
