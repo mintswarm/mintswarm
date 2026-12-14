@@ -14,6 +14,7 @@ use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::migrations;
 use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_core::testing::registry::register_runner;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_domain::records::Mode;
@@ -1065,6 +1066,13 @@ async fn a_runner_takes_only_its_assigned_jobs() {
     let mut job = plane_job(1, JobKind::Implement);
     job.executor = Executor::Runner;
     let jobs = queue.insert(vec![job.clone(), job], vec![]).await.unwrap();
+    register_runner(
+        queue.pool(),
+        &ProjectId(PROJECT.into()),
+        &RunnerId("r1".into()),
+    )
+    .await
+    .unwrap();
     admin
         .execute(
             "UPDATE mintswarm.jobs SET assigned_runner = 'r1', assigned_at = now() WHERE id = $1",
