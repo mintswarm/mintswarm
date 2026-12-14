@@ -25,7 +25,9 @@
 //! holds the live checks, each run as a gate on the files given as its arguments:
 //! [`check::config`] checks a repository config and a project setup file and prints what it
 //! resolved from them, [`check::otlp_boundary`] checks that no manifest adds an OTLP crate and no
-//! source outside the given exceptions names the generated OTLP types, and [`check::sync`] checks
+//! source outside the given exceptions names the generated OTLP types, [`check::pipelines`]
+//! checks pipeline definitions and packs against a config's tracker actions and settings, and
+//! [`check::sync`] checks
 //! the quoted stage rules, the rendered agents, the runner's sources and the Cargo and Docker
 //! manifests, and prints the agents' generator and the Docker inclusions.
 //!

@@ -597,6 +597,8 @@ enum Tool {
         override_usage = "mintswarm-runner tool check config --config FILE --setup FILE; \
                           mintswarm-runner tool check otlp-boundary --manifests PATH... \
                           --sources PATH... [--except PATH...]; \
+                          mintswarm-runner tool check pipelines --definitions DIR --packs DIR... \
+                          --config FILE [--settings DIR]; \
                           mintswarm-runner tool check sync --stages FILE --stage-dir DIR \
                           --agents DIR --runner-sources DIR --cargo-toml FILE --toolchain FILE \
                           --dockerignore FILE"
