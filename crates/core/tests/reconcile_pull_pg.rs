@@ -1,6 +1,7 @@
 //! The `reconcile_pull` handler against Postgres: the pull row it writes from a [`FakeTracker`],
 //! its link to the full row its head branch names, its stamps, its deletion of a pull request
-//! the tracker does not find, a rate-limited read and the re-opening of an exhausted job.
+//! the tracker does not find, a rate-limited read, the re-opening of an exhausted job, and the
+//! `plane.pull_changed` event a write that raised the row's version appends.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -25,7 +26,7 @@ use mintswarm_core::testing::item_dag::{self as spec, PROJECT, full_row};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::tracker::FakeTracker;
 use mintswarm_core::tracker::{ReadFailure, ReadFailureKind};
-use mintswarm_core::watch::{AdmissionSettings, ProjectAdmission};
+use mintswarm_core::watch::{AdmissionSettings, PULL_CHANGED_KIND, ProjectAdmission};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::item_dag::RowWrite;
 use mintswarm_domain::item_dag::pull::{PullKey, PullPhase, PullState};
@@ -37,6 +38,8 @@ use mintswarm_proto::job::queue::{
 };
 use mintswarm_proto::job::v1::{Executor, JobKind};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
+use mintswarm_proto::watch::v1::{WatchEvent, watch_event};
+use prost::Message;
 use serde_json::Value;
 use tokio_postgres::{Client, NoTls};
 
@@ -279,6 +282,29 @@ impl Fixture {
 
     async fn stored(&self, key: &PullKey) -> StoredPull {
         self.pull_row(key).await.expect("the pull row is written")
+    }
+
+    /// Every event in the watch log, in log order, as its kind, its subject's repository and
+    /// number, and the linked item its `plane.pull_changed` body names.
+    async fn events(&self) -> Vec<(String, String, u64, Option<(String, u64)>)> {
+        self.admin
+            .query("SELECT envelope FROM mintswarm.watch_log ORDER BY id", &[])
+            .await
+            .expect("the test store answers")
+            .iter()
+            .map(|row| {
+                let event =
+                    WatchEvent::decode(row.get::<_, &[u8]>(0)).expect("a stored envelope decodes");
+                let subject = event.subject.clone().unwrap_or_default();
+                let item = match event.body {
+                    Some(watch_event::Body::PlanePullChanged(body)) => {
+                        body.item.map(|item| (item.repository, item.number))
+                    }
+                    _ => None,
+                };
+                (event.kind, subject.repository, subject.number, item)
+            })
+            .collect()
     }
 }
 
@@ -548,4 +574,59 @@ async fn an_exhausted_reconcile_pull_reopens_after_pending_retry() {
     let wait: f64 = row.get(1);
     let pending = PENDING_RETRY.as_secs_f64();
     assert!(wait >= pending - 5.0 && wait <= pending + 5.0, "{wait}");
+}
+
+#[tokio::test]
+async fn a_raised_pull_version_appends_one_pull_changed_naming_its_item() {
+    let fx = Fixture::new().await;
+    fx.full(12).await;
+    fx.tracker.add_pull(pull(40, "feat/12-x"));
+    fx.tracker.add_pull(pull(41, "desing/frontend"));
+    let linked = pull_key(CODE, 40);
+    let unlinked = pull_key(CODE, 41);
+    fx.run(&linked).await.expect("the run succeeds");
+    assert_eq!(
+        fx.events().await,
+        [(
+            PULL_CHANGED_KIND.to_owned(),
+            CODE.to_owned(),
+            40,
+            Some((REPO.to_owned(), 12))
+        )]
+    );
+    fx.run(&unlinked).await.expect("the run succeeds");
+    let events = fx.events().await;
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[1],
+        (PULL_CHANGED_KIND.to_owned(), CODE.to_owned(), 41, None),
+        "a pull naming no full row has an unset item"
+    );
+
+    fx.tracker.add_pull(PullDetail {
+        title: "Retitled".to_owned(),
+        ..pull(40, "feat/12-x")
+    });
+    fx.run(&linked).await.expect("the retitled run");
+    let events = fx.events().await;
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[2], events[0], "the update appends one more");
+}
+
+#[tokio::test]
+async fn an_unchanged_or_deleted_pull_appends_no_event() {
+    let fx = Fixture::new().await;
+    let key = pull_key(REPO, 44);
+    fx.tracker.add_pull(pull(44, "feat/12-x"));
+    fx.run(&key).await.expect("the first run");
+    assert_eq!(fx.events().await.len(), 1);
+    fx.run(&key).await.expect("the unchanged run");
+    assert_eq!(fx.events().await.len(), 1, "a stamp appends nothing");
+
+    let empty = Arc::new(FakeTracker::new(login(BEE)));
+    let handler = fx.handler_on(&empty);
+    fx.run_with(&handler, &key).await.expect("the deletion");
+    assert_eq!(fx.pull_row(&key).await, None);
+    fx.run_with(&handler, &key).await.expect("the absent run");
+    assert_eq!(fx.events().await.len(), 1, "a deletion appends nothing");
 }

@@ -23,8 +23,12 @@
 //!    refreshes the stubs in other repositories the blockers read shows changed, and coalesces
 //!    one `replan` per number the change concerns. A full row whose field-mode roles were not
 //!    read before the lock, because the prediction said otherwise, fails the attempt, which is
-//!    retried. The DAG write, the `replan` upserts and `NOTIFY msw_jobs` commit together, and an
-//!    error rolls all of them back (D7).
+//!    retried. After the DAG writes and before the `replan` upserts it appends one
+//!    `plane.item_changed` per item row whose version rose or that was inserted, stubs
+//!    included, and one `plane.pull_changed` per pull row the write linked or unlinked, to the
+//!    watch log in the same transaction, taking the watch log's lock after the queue's. The DAG
+//!    write, the events, the `replan` upserts and `NOTIFY msw_jobs` commit together, and an
+//!    error rolls all of them back (D7). A deleted row and a row only stamped get no event.
 //!
 //! The tracker fields plan no `replan`: a change in them alone raises the row's version only.
 //! `msw_state_since` and `waiting_since` are stamped by the rules of `tracker_marks`.
@@ -78,6 +82,7 @@ use crate::item_dag::{
 use crate::queue::{LockedTx, PgJobQueue, PgJobQueueError, TxError, TxFailure};
 use crate::state_sync::queue::PENDING_RETRY;
 use crate::tracker::{ReadFailure, ReadFailureKind};
+use crate::watch::item_events::Changes;
 use crate::watch::{
     AdmissionLookup, AdmissionSettings, ProjectAdmission, ProjectSenders, SenderClasses,
     TRANSIENT_RETRY_MIN,
@@ -525,6 +530,7 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
         };
 
         let mut targets = Targets::default();
+        let mut changes = Changes::default();
         if let Some(observed) = observed {
             let has_queue_item = PgJobQueue::has_work_item_in(tx, key, own).await?;
             let change = diff(
@@ -552,7 +558,8 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                         waiting_since,
                     },
                 };
-                items.write(write).await?;
+                let written = items.write(write).await?;
+                changes.item_written(key, Some(stored.version), &written);
                 targets.add(key, change.causes);
                 let before = stored.item.row.state;
                 let after = state_after(stored, &change.row);
@@ -594,7 +601,8 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                     msw_state_since,
                     waiting_since,
                 };
-                items.write(write).await?;
+                let written = items.write(write).await?;
+                changes.item_written(key, None, &written);
                 targets.add(key, change.causes);
                 if let Some(parent) = change.edges.as_ref().and_then(parent_of)
                     && admitted(&mut items, &parent).await?
@@ -605,7 +613,8 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
         } else if let Some(stored) = &current {
             // A number in another repository that no row's read lists: stamp it only.
             let write = ItemWrite::new(key.clone(), RowWrite::Unchanged, Some(stored.version));
-            items.write(write).await?;
+            let written = items.write(write).await?;
+            changes.item_written(key, Some(stored.version), &written);
         }
 
         for (stub, state) in foreign {
@@ -623,13 +632,14 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
             if change.row == RowWrite::Unchanged {
                 continue;
             }
-            items
+            let written = items
                 .write(ItemWrite::new(
                     stub.clone(),
                     change.row,
                     Some(stored.version),
                 ))
                 .await?;
+            changes.item_written(&stub, Some(stored.version), &written);
             if stored.item.row.state.counts_open() != state.counts_open() {
                 for row in &stored.item.blocking {
                     if admitted(&mut items, row).await? {
@@ -638,6 +648,12 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                 }
             }
         }
+
+        // In the same transaction, so the events commit or roll back with the writes they
+        // report, and before the `replan` upserts, so a refused upsert rolls them back too.
+        items
+            .append_events(changes.events(), SystemTime::now())
+            .await?;
 
         let count = targets.0.len();
         for (target, causes) in targets.0 {
