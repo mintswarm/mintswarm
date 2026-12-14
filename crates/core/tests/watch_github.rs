@@ -1,6 +1,8 @@
 //! The `github.webhook` normaliser on recorded deliveries, with personal data replaced, and on
 //! values built in the test for inputs no recording has, such as the `_removed` dependency
-//! actions; and the sender classifier on a loaded config.
+//! actions; and the sender classifier on a loaded config. The `check_run` click fixture,
+//! `check_run.requested_action`, is not a capture: it follows the field list of GitHub's
+//! documented `check_run` `requested_action` payload, with the values of a keeper check run.
 
 #![cfg(test)]
 
@@ -11,6 +13,7 @@ use mintswarm_core::watch::{
     BODY_LIMIT, Normalised, Senders, WEBHOOK_KIND, WatchError, normalise, untrusted,
 };
 use mintswarm_domain::tracker::Login;
+use mintswarm_github::CHECK_RUN_ACTIONS;
 use mintswarm_proto::watch::v1::{
     ActorClass, ActorType, GitHubWebhook, IssueDependency, ItemKind, ItemRef, Party, WatchEvent,
     watch_event,
@@ -401,6 +404,11 @@ fn summary_never_carries_untrusted_text() {
             "check_suite",
             "check_suite.completed",
             vec!["/check_suite/conclusion"],
+        ),
+        (
+            "check_run",
+            "check_run.requested_action",
+            vec!["/check_run/external_id"],
         ),
         (
             "issue_dependencies",
@@ -858,6 +866,10 @@ fn app_and_check_name_outside_their_form_are_absent() {
             let out = check(event, "completed", json!({"app": {"slug": slug}}));
             assert_eq!(attribute(&out, "app"), None, "{event} {slug}");
         }
+        for action in CLICKS {
+            let out = check("check_run", action, json!({"app": {"slug": slug}}));
+            assert_eq!(attribute(&out, "app"), None, "check_run {action} {slug}");
+        }
     }
     for name in [
         json!(""),
@@ -867,17 +879,22 @@ fn app_and_check_name_outside_their_form_are_absent() {
         json!("révision"),
         json!(null),
     ] {
-        let out = check("check_run", "completed", json!({"name": name}));
-        assert_eq!(attribute(&out, "check_name"), None, "{name}");
+        for action in ["completed", "requested_action", "rerequested"] {
+            let out = check("check_run", action, json!({"name": name}));
+            assert_eq!(attribute(&out, "check_name"), None, "{action} {name}");
+        }
     }
     let named = json!({"name": "mintswarm/review", "app": {"slug": "mintswarm-dev-keeper"}});
     for event in ["check_suite", "check_run"] {
-        for action in ["requested", "in_progress", "rerequested"] {
+        for action in ["requested", "in_progress"] {
             let out = check(event, action, named.clone());
             assert_eq!(attribute(&out, "app"), None, "{event} {action}");
             assert_eq!(attribute(&out, "check_name"), None, "{event} {action}");
         }
     }
+    let out = check("check_suite", "rerequested", named.clone());
+    assert_eq!(attribute(&out, "app"), None);
+    assert_eq!(attribute(&out, "check_name"), None);
     let suite = check("check_suite", "completed", named);
     assert_eq!(attribute(&suite, "check_name"), None);
 }
@@ -1060,6 +1077,276 @@ fn pull_requests_over_the_limit_give_no_attribute() {
     );
     assert_eq!(attribute(&out, "pull_requests"), None);
     assert!(detail(&out, "pull_requests").is_some());
+}
+
+/// The two `check_run` actions that are clicks: a button's and a re-run's.
+const CLICKS: [&str; 2] = ["requested_action", "rerequested"];
+
+/// The keys of the attributes and of `detail` of `event`, each sorted.
+fn keys(event: &WatchEvent) -> (Vec<&str>, Vec<&str>) {
+    let mut attributes: Vec<&str> = event.attributes.keys().map(String::as_str).collect();
+    let mut details: Vec<&str> = webhook(event).detail.keys().map(String::as_str).collect();
+    attributes.sort_unstable();
+    details.sort_unstable();
+    (attributes, details)
+}
+
+/// The `check_run.requested_action` fixture with its `action` set to `action`.
+fn click_fixture(action: &str) -> Value {
+    let mut payload = json_of(&fixture("check_run.requested_action"));
+    payload["action"] = json!(action);
+    payload
+}
+
+/// A `check_run` click with `action`, a valid run and the button `identifier`, when given.
+fn click(action: &str, identifier: Option<Value>) -> WatchEvent {
+    let mut payload = json!({
+        "action": action,
+        "check_run": {
+            "name": "mintswarm/review",
+            "app": {"slug": "mintswarm-dev-keeper"},
+            "head_sha": SHA,
+            "external_id": "run-1",
+            "pull_requests": [{"number": 7}],
+        },
+        "repository": {"full_name": "owner/name"},
+        "sender": {"login": "contributor-1", "type": "User"},
+    });
+    if let Some(identifier) = identifier {
+        payload["requested_action"] = json!({"identifier": identifier});
+    }
+    run_value("check_run", &payload).event
+}
+
+/// The pull request numbers of `payload`'s `check_run.pull_requests`, joined by `,`.
+fn run_pull_requests(payload: &Value) -> String {
+    payload["check_run"]["pull_requests"]
+        .as_array()
+        .expect("pull requests")
+        .iter()
+        .map(|pr| pr["number"].as_u64().expect("a number").to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Asserts the click facts `event` carries from `payload`, all but `action_identifier`.
+fn assert_click_facts(event: &WatchEvent, payload: &Value, label: &str) {
+    assert_eq!(
+        attribute(event, "app"),
+        Some(str_at(payload, "/check_run/app/slug")),
+        "{label}"
+    );
+    assert_eq!(
+        attribute(event, "check_name"),
+        Some(str_at(payload, "/check_run/name")),
+        "{label}"
+    );
+    assert_eq!(
+        attribute(event, "head_sha"),
+        Some(str_at(payload, "/check_run/head_sha")),
+        "{label}"
+    );
+    assert_eq!(
+        attribute(event, "pull_requests"),
+        Some(run_pull_requests(payload).as_str()),
+        "{label}"
+    );
+    assert_eq!(
+        detail(event, "external_id"),
+        Some(str_at(payload, "/check_run/external_id")),
+        "{label}"
+    );
+    let actor = event.actor.as_ref().expect("an actor");
+    assert_eq!(actor.login, str_at(payload, "/sender/login"), "{label}");
+    assert_eq!(actor.class(), ActorClass::Maintainer, "{label}");
+    assert_eq!(attribute(event, "conclusion"), None, "{label}");
+    assert_eq!(detail(event, "check_conclusion"), None, "{label}");
+    assert_eq!(detail(event, "pull_requests"), None, "{label}");
+}
+
+#[test]
+fn check_run_requested_action_gives_click_facts() {
+    let (out, payload) = recorded("check_run", "check_run.requested_action");
+    let event = &out.event;
+    assert_eq!(attribute(event, "event"), Some("check_run"));
+    assert_eq!(attribute(event, "action"), Some("requested_action"));
+    assert_eq!(attribute(event, "action_identifier"), Some("rerun"));
+    assert_eq!(
+        attribute(event, "action_identifier"),
+        Some(str_at(&payload, "/requested_action/identifier"))
+    );
+    assert_eq!(run_pull_requests(&payload), "1850,1851");
+    assert_click_facts(event, &payload, "requested_action");
+}
+
+#[test]
+fn check_run_rerequested_gives_click_facts_without_identifier() {
+    for keep in [true, false] {
+        let mut payload = click_fixture("rerequested");
+        if !keep {
+            payload
+                .as_object_mut()
+                .expect("an object")
+                .remove("requested_action");
+        }
+        let out = run_value("check_run", &payload).event;
+        let label = format!("rerequested, requested_action kept: {keep}");
+        assert_eq!(attribute(&out, "action_identifier"), None, "{label}");
+        assert_click_facts(&out, &payload, &label);
+    }
+}
+
+#[test]
+fn action_identifier_outside_the_table_is_absent() {
+    for action in CHECK_RUN_ACTIONS {
+        let out = click("requested_action", Some(json!(action.identifier)));
+        assert_eq!(
+            attribute(&out, "action_identifier"),
+            Some(action.identifier)
+        );
+    }
+    let hostile = [
+        Some(json!("RERUN")),
+        Some(json!(" rerun")),
+        Some(json!("rerun ")),
+        Some(json!("re\u{1b}run")),
+        Some(json!("other")),
+        Some(json!("")),
+        Some(json!(3)),
+        Some(json!(null)),
+        None,
+    ];
+    for identifier in hostile {
+        let out = click("requested_action", identifier.clone());
+        assert_eq!(attribute(&out, "action_identifier"), None, "{identifier:?}");
+        assert_eq!(attribute(&out, "app"), Some("mintswarm-dev-keeper"));
+        assert_eq!(attribute(&out, "check_name"), Some("mintswarm/review"));
+        assert_eq!(attribute(&out, "head_sha"), Some(SHA));
+        assert_eq!(attribute(&out, "pull_requests"), Some("7"));
+        assert_eq!(detail(&out, "external_id"), Some("run-1"));
+    }
+}
+
+#[test]
+fn check_run_click_head_sha_absent_for_bad_shas() {
+    let bad = [
+        json!(&SHA[..39]),
+        json!(format!("{SHA}0")),
+        json!(SHA.to_uppercase()),
+        json!(format!("g{}", &SHA[1..])),
+        json!(format!("{}\n", &SHA[..39])),
+        json!(format!("{SHA}\n")),
+        json!(42),
+        json!(null),
+    ];
+    for action in CLICKS {
+        for value in &bad {
+            let out = check("check_run", action, json!({"head_sha": value}));
+            assert_eq!(attribute(&out, "head_sha"), None, "{action} {value}");
+        }
+        let out = check("check_run", action, json!({"head_sha": SHA}));
+        assert_eq!(attribute(&out, "head_sha"), Some(SHA), "{action}");
+    }
+}
+
+#[test]
+fn check_run_click_pull_requests_skip_non_integers() {
+    for action in CLICKS {
+        let out = check(
+            "check_run",
+            action,
+            json!({"pull_requests": [
+                {"number": 4},
+                {"number": "5"},
+                {"number": -3},
+                {"number": 1.5},
+                {"number": null},
+                {"url": "x"},
+                {"number": 12},
+            ]}),
+        );
+        assert_eq!(attribute(&out, "pull_requests"), Some("4,12"), "{action}");
+        assert_eq!(detail(&out, "pull_requests"), None, "{action}");
+        let out = check(
+            "check_run",
+            action,
+            json!({"pull_requests": [{"number": "5"}, {"number": -3}, {"number": 1.5}]}),
+        );
+        assert_eq!(attribute(&out, "pull_requests"), None, "{action}");
+        let out = check("check_run", action, json!({"pull_requests": []}));
+        assert_eq!(attribute(&out, "pull_requests"), None, "{action}");
+    }
+}
+
+#[test]
+fn check_run_click_pull_requests_over_the_limit_give_no_attribute() {
+    let numbers =
+        |count: u64| -> Vec<Value> { (1..=count).map(|n| json!({"number": n})).collect() };
+    let joined: Vec<String> = (1..=64).map(|n: u64| n.to_string()).collect();
+    for action in CLICKS {
+        let out = check("check_run", action, json!({"pull_requests": numbers(64)}));
+        assert_eq!(
+            attribute(&out, "pull_requests"),
+            Some(joined.join(",").as_str()),
+            "{action}"
+        );
+        let out = check("check_run", action, json!({"pull_requests": numbers(65)}));
+        assert_eq!(attribute(&out, "pull_requests"), None, "{action}");
+        assert_eq!(detail(&out, "pull_requests"), None, "{action}");
+    }
+}
+
+#[test]
+fn completed_checks_keep_their_keys() {
+    let run = json!({
+        "action": "completed",
+        "check_run": {
+            "conclusion": "failure",
+            "name": "mintswarm/review",
+            "app": {"slug": "mintswarm-dev-keeper"},
+            "head_sha": SHA,
+            "pull_requests": [{"number": 7}],
+            "external_id": "run-1",
+        },
+        "requested_action": {"identifier": "rerun"},
+        "repository": {"full_name": "owner/name"},
+        "sender": {"login": "contributor-1", "type": "User"},
+    });
+    let out = run_value("check_run", &run).event;
+    assert_eq!(
+        keys(&out),
+        (
+            vec!["action", "app", "check_name", "conclusion", "event"],
+            vec!["check_conclusion"],
+        )
+    );
+    let suite_keys = (
+        vec![
+            "action",
+            "app",
+            "conclusion",
+            "event",
+            "head_sha",
+            "pull_requests",
+        ],
+        vec!["check_conclusion", "head_branch", "pull_requests"],
+    );
+    let (out, mut suite) = recorded("check_suite", "check_suite.completed");
+    assert_eq!(keys(&out.event), suite_keys);
+    suite["requested_action"] = json!({"identifier": "rerun"});
+    suite["check_suite"]["external_id"] = json!("suite-1");
+    let out = run_value("check_suite", &suite).event;
+    assert_eq!(keys(&out), suite_keys);
+    for action in ["created", "requested"] {
+        let mut payload = click_fixture(action);
+        payload["check_run"]["conclusion"] = json!(null);
+        let out = run_value("check_run", &payload).event;
+        assert_eq!(
+            keys(&out),
+            (vec!["action", "event"], Vec::<&str>::new()),
+            "{action}"
+        );
+    }
 }
 
 #[test]
