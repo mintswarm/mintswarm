@@ -5,7 +5,7 @@
 -- the row. The keeper reads the chain of kept heads back from a pull request's head.
 CREATE TABLE pull_head_shapes (
     project_id    text        NOT NULL REFERENCES projects (project_id) ON DELETE CASCADE,
-    repository    text        NOT NULL CHECK (repository = lower(repository)),
+    repository    text        NOT NULL,
     branch        text        NOT NULL,
     head          text        NOT NULL,
     previous_head text        NOT NULL,
