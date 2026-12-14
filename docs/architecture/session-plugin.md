@@ -1,6 +1,6 @@
 # Session plugin
 
-The session plugin, `mintswarm-session`, is the dogfood session's Claude Code plugin. It carries the session MCP, which owns the runner daemon and talks to it for the model, and the session module, which turns the plane's events into toasts for the person and prompts for the agent, under two opt-ins each session sets for itself, and keeps the session's attention list in a pane. The design is [#1293](https://github.com/mintswarm/mintswarm/issues/1293).
+The session plugin, `mintswarm-session`, is the dogfood session's Claude Code plugin. It carries the session MCP, which owns the runner daemon and talks to it for the model, and the session module, which turns the plane's events into toasts for the person and prompts for the agent, under two opt-ins each session sets for itself, keeps from each session the events on items only other live sessions watch, and keeps the session's attention list in a pane. The design is [#1293](https://github.com/mintswarm/mintswarm/issues/1293).
 
 ## Where it lives
 
@@ -15,6 +15,7 @@ The plugin is `mcp/packages/session-plugin/`, installed from the root marketplac
 - [`hooks/render.ts`](../../mcp/packages/session-plugin/hooks/render.ts): toasts, prompt lines and batches.
 - [`hooks/command.ts`](../../mcp/packages/session-plugin/hooks/command.ts): `/msw-events` and `/msw-reload`.
 - [`hooks/attention.ts`](../../mcp/packages/session-plugin/hooks/attention.ts): the attention list's two tools, their answers, `/msw-attention` and the pane's drawing.
+- [`hooks/watch.ts`](../../mcp/packages/session-plugin/hooks/watch.ts): the session watch set, an event's item keys, routing, and the two watch tools.
 - [`hooks/api.ts`](../../mcp/packages/session-plugin/hooks/api.ts): the types the module shares, and the part of Claude Code's mod API it uses, declared by hand.
 - [`listener/`](../../mcp/packages/session-plugin/listener/): the session listener. [`build.mjs`](../../mcp/packages/session-plugin/build.mjs) bundles it to `build/mcp/session-plugin/listener.mjs`.
 - [`tests/`](../../mcp/packages/session-plugin/tests/): the module's tests on a fake mod host, the listener's tests over in-memory transports and a Unix socket, and an end-to-end test that runs the real listener loop into the real supervisor.
@@ -25,7 +26,7 @@ The plugin is `mcp/packages/session-plugin/`, installed from the root marketplac
 - **The plugin runs what it needs.** The session module starts the session listener as a child with `$.process.open` and reads only its lines.
 - **The listener talks to the outside.** It reads the runner daemon's [job tools service](job-tools.md) for the project's facts and the runner's state, and the plane's watch stream for events.
 - **The session MCP serves the model only.** Its `project_facts` and `runner_status` tools are for the agent.
-- **The module serves its own tools.** It registers `attention_add` and `attention_remove` for the model with `$.tool.register` and answers their calls itself, and it draws one pane, `msw-attention`.
+- **The module serves its own tools.** It registers `attention_add`, `attention_remove`, `watch_add` and `watch_remove` for the model with `$.tool.register` and answers their calls itself, and it draws one pane, `msw-attention`.
 - **No plugin or MCP code calls an MCP.** The module makes no MCP call and no network call of its own. `/msw-reload` runs one built-in command, `reload-plugins`, through `$.command.run`, and calls no MCP.
 - **`/msw-events` is deterministic command code.** It reads and changes the session's settings and shows its state.
 
@@ -45,6 +46,7 @@ It writes one JSON line on its stdout per thing it learns:
 | --- | --- |
 | `{"runner": StatusResponse}` | The runner daemon answered `Status`. |
 | `{"facts": ProjectFactsResponse}` | The runner daemon answered `ProjectFacts`. |
+| `{"holders": [HolderRecord]}` | After every `facts` line, and on a heartbeat interval when the holder records changed (see [Watch set](#watch-set)). |
 | `{"status": "waiting", "message": …}` | Either call failed; the message is the job MCP's error line. |
 | `{"server": GetServerInfoResponse}` | The plane answered `GetServerInfo`. |
 | `{"status": "connected"}` | The subscription's first message arrived. |
@@ -56,6 +58,8 @@ Every message is in protobuf's JSON form.
 
 **The runner phase.** With `--root`, the listener changes its working directory to the root at start. Before every subscription attempt it makes two unbound calls through the job MCP's `callDaemon`, `Status` and then `ProjectFacts`, each with a 2 s deadline, and writes a `runner` line and a `facts` line. When either fails, it writes a `waiting` line, waits with the backoff and reads again; it subscribes only once it has the facts. Events wait on the plane meanwhile, and the listener resumes from its cursor. Without `--root`, it reads no runner and subscribes at once.
 
+**The holder records.** With `--root`, the listener finds the main checkout at start, as the parent of `git rev-parse --path-format=absolute --git-common-dir` in the root, so a root in a linked worktree finds it too. After each `facts` line it reads every `.mintswarm/worktrees/*/.mintswarm/job/holder.json` under the main checkout and writes a `holders` line, skipping a missing, unreadable or malformed file. At every heartbeat interval it reads them again, and writes a new line only when they changed. Without `--root`, or when git cannot name the main checkout, it reads none and writes no `holders` line.
+
 **The socket's address.** The listener connects to `build/runner/run/tools.sock`, relative to its working directory: the runner's `run/tools.sock` under the runner directory `build/runner`, the file the session MCP reaches by its absolute path. A Unix socket's address holds at most 104 bytes with its NUL on macOS, and a relative name fits at any depth of the checkout. Where nothing listens there, the reading fails with `the runner is not running: …`.
 
 **Reconnecting.** It reconnects after `min(30, 2^n × (1 + r/4))` seconds, for the `n`th retry since the last `CAUGHT_UP` and a random `r` in [0, 1). It resumes after the last cursor it wrote, else after `--after`, else at the head; after a `CAUGHT_UP` with an empty cursor it resumes at the oldest event.
@@ -66,11 +70,11 @@ Every message is in protobuf's JSON form.
 
 The module registers these hooks:
 
-- **`session.start`** checks the Claude Code version, loads the session's entry, applies `MSW_SESSION_EVENTS`, runs housekeeping, submits the pending lines, registers `/msw-events`, `/msw-attention`, `/msw-reload` and the two attention tools, opens the listener when a setting is on, and opens the attention pane when the stored list is not empty. The work runs after the hook returns, under `$.session.waitUntil`.
+- **`session.start`** checks the Claude Code version, loads the session's entry, applies `MSW_SESSION_EVENTS`, runs housekeeping, submits the pending lines, registers `/msw-events`, `/msw-attention`, `/msw-reload`, the two attention tools and the two watch tools, opens the listener when a setting is on, and opens the attention pane when the stored list is not empty. The work runs after the hook returns, under `$.session.waitUntil`.
 - **`classic.SessionStart`** follows a new session key after `/clear` or `/branch`.
 - **`session.end`** and **`classic.SessionEnd`** close the listener's stdin, except on the reason `clear`, after which the session goes on.
 - **`command.run`** for `/msw-events`, for `/msw-attention`, and for `/msw-reload`.
-- **`tool.run`** for `mcp__mintswarm-session__attention_add` and for `mcp__mintswarm-session__attention_remove`.
+- **`tool.run`** for `mcp__mintswarm-session__attention_add`, `mcp__mintswarm-session__attention_remove`, `mcp__mintswarm-session__watch_add` and `mcp__mintswarm-session__watch_remove`.
 - **`ui.render`** for the `msw-attention` pane.
 
 **The session key** is `CLAUDE_CODE_HOST_SESSION_ID` when the desktop app sets it, else Claude Code's session id. The supervisor lives in module scope, which outlives `/clear` and `/branch`.
@@ -93,6 +97,10 @@ The module keeps its state in `$.store`, which is the plugin's own. Each session
 | `recent` | The ids of the last 50 events handled, to pass over an event delivered twice. |
 | `lastError` | The last failure, for `/msw-events`. |
 | `attention` | The session attention list, newest last: each item's full URL, its one-line reason and when it was added. Absent until an item is first marked. |
+| `watch` | The items added to the session watch set by hand, newest last: each GitHub issue or pull request URL and when it was added. |
+| `aliases` | Every other id the session has used: the host id, `$.session.id()` and each earlier key after `/clear`. |
+| `learnt` | The pull requests learnt from completed check suites on the session's held branches, each with its repository, branch and number. |
+| `live_at` | The liveness stamp: when the listener last gave an event or mark. Dropped when the listener stops and when the session ends other than by `/clear`. |
 | `touched_at` | When the entry was last written. |
 
 The shared key `plane` holds the plane's `retention.max_age` from the last `server` line, and when it was stored.
@@ -107,6 +115,7 @@ Each listener line gives one new entry, written in one store write, in order beh
 - the listener's status: `off`, `waiting for project facts`, `starting`, `connected`, `reconnecting`, `restarting`, `stopped`, `ended` or `not running`;
 - the cursor's age;
 - the pending lines, and how many are being submitted;
+- the watch set: the issues of the jobs this session holds by its holder records, and how many items it watches by hand;
 - `lastError`;
 - while a thrown submission holds prompt delivery, a line saying it is suspended until the next session start, with the submission's message, kept in memory only;
 - the runner's state from the listener's last `runner` line, as its version and its plane connection, and after a later `waiting` line that state with `no project facts:` and the line's message, each with the latest line's age, or `no runner line yet`.
@@ -126,6 +135,20 @@ The session attention list holds the items the session has marked for the mainta
 - **The status line.** A `ui.render` hook on the `StatusLine` site, raised on the terminal only, draws the attention row; other surfaces show the list in the pane alone. The hook passes the event to `next(e)` unchanged, so the engine's own line, with a person's `statusLine` command output in it, is drawn as before, and adds one row under it: the dim `waiting for the runner` notice while a wait for the runner is reported (see [Failure handling](#failure-handling)), then one link per waiting item, newest last as in the pane, whose text is the pane's short label, `#N` for a GitHub issue, `PR#N` for a pull request and the URL itself for any other. The row is left out, and the engine's line drawn alone, when nothing waits and no wait is reported, after the session ends other than by `/clear`, and when `maxRows` leaves no row for it under the engine's own rows, counted as the lines of `text`. The status line is drawn again through `$.ui.invalidate("ui.render")`, as the pane is, whenever the list changes, once the start has read the entry, and when a wait is reported or ends.
 - **Trust.** `why` is the model's own text, shown to the person only, made one line (white space and the C0 and C1 control characters become one space) and never sent back to the model.
 
+## Watch set
+
+The session watch set holds the items one session watches for GitHub events. The module keeps from a session the events on items that only other live sessions watch, so each session gets what concerns its own jobs.
+
+- **The holder record.** `msw-new-job` writes `.mintswarm/job/holder.json` into each job's worktree, with the holding session's id, the repository, the issue and the branch; it goes with the worktree. The id is `CLAUDE_CODE_HOST_SESSION_ID` when Bash sees it, else `CLAUDE_CODE_SESSION_ID`.
+- **The id match.** The session key is the host id when set, else `$.session.id()` (`sessionIds` in `hooks/session.ts`). The entry keeps the other ids in `aliases`: `$.session.id()` beside a host id, and each earlier key after `/clear`. A record names the session when its id is the key or any alias. When the session's own root is a job worktree `.mintswarm/worktrees/mintswarm-<issue>-<slug>` whose record names none of these ids, the mismatch is recorded once in `lastError` and the log.
+- **Derivation.** The set holds, as lower-cased keys, `owner/repo#N` for the issue of each job whose record names the session and `owner/repo:<branch>` for its branch; `owner/repo#N` for each learnt pull request; and `owner/repo#N` for each GitHub issue or pull request URL on the attention list and among the hand-added items. Issues and pull requests share one counter, so one key serves both.
+- **An event's keys.** A comment, review, `issues` or `issue_dependencies` event has its subject's repository and number. A `check_suite` has its `head_branch` and each number in its `pull_requests` attribute. A `push` has its `ref`.
+- **Routing.** After the rules decide, an event is delivered when the rule is `work-branch-push`, when it has no key, when any key is in this session's set, or when no live peer's set holds any of its keys. Otherwise it is passed over: no toast and no prompt line, while its cursor, `recent`, `touched_at` and `live_at` still move on. Marks are not routed, so a `GAP` reaches every session.
+- **Liveness.** Every event and mark sets `live_at`, and heartbeats come every 15 s. A peer counts when a setting is on and its `live_at` is at most 60 s old; an ended or switched-off session counts for none, so its items reach every session.
+- **The shared store.** The supervisor reads every other `session/<key>` entry from `$.store` before an event, at most every 15 s, and derives each live peer's set from its key, its aliases and the holder records of its own last `holders` line. Each supervisor writes only its own entry, so no write overwrites another session's. A stale snapshot errs toward delivery, and a failed read leaves no peers, so every event is delivered, and is logged.
+- **Learning pull requests.** A completed `check_suite` on one of the session's held branches adds its `pull_requests` numbers to `learnt`. A `holders` line drops the learnt pull requests whose branch is no longer held.
+- **Hand items.** `watch_add` takes `url`, a GitHub issue or pull request URL, and adds it to `watch`; an item of the same issue or pull request is replaced in place. `watch_remove` takes `url` and removes only a hand-added item: held jobs and attention items stay watched until the job or the item goes. A URL that is no GitHub issue or pull request is denied. Each answers with one line saying what it did and how many items are watched by hand. The tools refuse while the entry is unread, and deny before the module has started, as the attention tools do. A hand item lasts until it is removed, or until housekeeping deletes the whole expired entry.
+
 ## Rules
 
 The rules read only the event's fields and the project facts from the listener's `facts` line. They are ordered, and the first that matches decides. A rule that needs an attribute never matches an event without it. Only `github.webhook` events match.
@@ -143,6 +166,8 @@ The rules read only the event's fields and the project facts from the listener's
 The work branch comes from the facts, never from a constant; `dependency-change` skips every `SELF` actor, whatever its login, while `issue-state`, like `work-branch-push`, reads no actor; and comments by anyone but the maintainer are toasts.
 
 **The opt-ins.** A prompt outcome is a prompt when prompts are on, and also a toast when toasts are on; with toasts on alone it is a toast and nothing is submitted. A toast outcome is a toast when toasts are on. With both off nothing is delivered and no listener runs. A session no person sees gets no toasts.
+
+**Routing follows the decision.** The watch set routes an event only after its rule has decided, so a `work-branch-push` reaches every session; see [Watch set](#watch-set).
 
 **An event before the facts.** The module drops an event that comes before the current listener's `facts` line, logs it, and leaves the cursor where it was.
 
@@ -177,4 +202,4 @@ The work branch comes from the facts, never from a constant; `dependency-change`
 
 At `session.start`, every other session's entry untouched for longer than the stored `retention.max_age` is deleted, and a deleted entry's pending lines are logged and toasted first. Until a `server` line has stored the `plane` key, housekeeping waits; it runs when the first one arrives.
 
-**A new session key.** When `classic.SessionStart` brings a key other than the one in use, after `/clear` or `/branch`, the whole entry moves to the new key with its settings, cursor, pending lines and attention list, and the old key is deleted. An unchanged key leaves the entry as it is.
+**A new session key.** When `classic.SessionStart` brings a key other than the one in use, after `/clear` or `/branch`, the whole entry moves to the new key with its settings, cursor, pending lines, attention list and watch fields, the old key joins its `aliases`, and the old key is deleted. An unchanged key leaves the entry as it is.
