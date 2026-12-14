@@ -41,8 +41,8 @@
 //! without `--workflows-write`, and any other failure.
 //!
 //! **The shape report.** The old head is the `--force-with-lease` commit, or else the branch's
-//! head on GitHub read just before the push; a first push has none and reports nothing. After a
-//! push, the tool compares the old head with the pushed one by
+//! head on GitHub read just before the push; a first push has none and reports nothing, and a
+//! push that leaves the branch at its old head reports nothing either. After any other push, the tool compares the old head with the pushed one by
 //! [`GitStore::shape_kept`], each from its merge base with `origin/<work branch>`, and reports
 //! the pair and the result with `ReportPush` on the daemon's job tools socket,
 //! `RUNNER_DIR/run/tools.sock`. The daemon passes it to the plane, which records it per pull
@@ -354,7 +354,11 @@ fn push(
         BranchPush::Pushed(id) => {
             let _ = writeln!(stdout, "pushed {branch} at {}", id.0);
             let reported = old_head.and_then(|old| match old {
+                // A first push has no old head, and a push that left the branch where it was
+                // pushed nothing new: neither is reported, so a head's row is never replaced
+                // by one that names itself as its previous head.
                 None => Ok(()),
+                Some(old) if old == id => Ok(()),
                 Some(old) => report_shape(
                     work_dir,
                     ReportPushRequest {

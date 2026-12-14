@@ -976,6 +976,30 @@ fn a_fast_forward_push_of_a_new_commit_reports_the_shape_changed() {
 }
 
 #[test]
+fn pushing_the_same_head_again_reports_nothing_more() {
+    let job = Job::new();
+    let tools = Tools::serve(job.runner.path());
+    assert_exit(&job.push(BRANCH, &[]), 0);
+    let old = job.local_at(BRANCH);
+    let new = job.commit(&[("more.txt", Some("more\n"))], BOT, BOT);
+    assert_exit(&job.push(BRANCH, &[]), 0);
+    let again = job.push(BRANCH, &[]);
+    assert_exit(&again, 0);
+    assert_eq!(again.stdout, format!("pushed {BRANCH} at {new}\n"));
+    assert_eq!(again.stderr, "");
+    assert_eq!(
+        tools.reports(),
+        [ReportPushRequest {
+            owner_name: "acme/widgets".to_owned(),
+            branch: BRANCH.to_owned(),
+            previous_head: old,
+            head: new,
+            shape_kept: false,
+        }]
+    );
+}
+
+#[test]
 fn a_first_push_reports_nothing() {
     let job = Job::new();
     let tools = Tools::serve(job.runner.path());
