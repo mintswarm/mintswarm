@@ -85,14 +85,13 @@ fn names_every_stage_and_the_default() {
         panic!("not an object: {stdout}");
     };
     assert_eq!(map.keys().cloned().collect::<BTreeSet<_>>(), keys());
-    assert_eq!(map.len(), 12);
     assert!(map.values().all(Value::is_u64), "{stdout}");
 }
 
 #[test]
 fn no_wall_clock_key() {
     let limits = limits("plane_address: http://127.0.0.1:7443\n");
-    assert_eq!(limits.len(), 12);
+    assert_eq!(limits.len(), keys().len());
     for key in keys() {
         assert_eq!(limits[&key], Value::from(3600), "{key}");
     }
