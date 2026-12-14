@@ -12,7 +12,10 @@
 //!
 //! [`merge_refused::event`] turns a merge refusal the keeper posted into a `plane.merge_refused`
 //! plane event, which the keeper's evaluation appends through an [`appender`]'s
-//! [`PlaneEvents`].
+//! [`PlaneEvents`]. [`directive_pending::event`] turns a runner job an assigner pass raised a
+//! `capacity` job for, and that the offer rule accepts, into a `plane.directive_pending` plane
+//! event, which the [`Assigner`](crate::assigner::Assigner) appends through the same kind of
+//! [`PlaneEvents`] after the pass commits.
 //!
 //! An id is a UUIDv7 that increases in commit order: a store calls [`next_id`] while it holds
 //! its append lock. Byte order is id order, both in Rust (`Uuid`'s `Ord`) and in Postgres (a
@@ -42,6 +45,7 @@ use mintswarm_proto::prost_types;
 use mintswarm_proto::watch::v1;
 use uuid::{Uuid, Variant};
 
+pub mod directive_pending;
 mod filter;
 mod github;
 mod ingest;
@@ -53,6 +57,7 @@ mod store;
 mod subscribe;
 mod trust;
 
+pub use directive_pending::{DIRECTIVE_PENDING_KIND, pending_events};
 pub use filter::Filter;
 pub use github::{
     BODY_LIMIT, Normalised, ProjectSenders, SenderClasses, Senders, WEBHOOK_KIND, normalise,

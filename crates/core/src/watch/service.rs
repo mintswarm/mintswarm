@@ -27,7 +27,8 @@ use super::subscribe::{
     heartbeat_period,
 };
 use super::{
-    Cursor, Filter, Gap, MERGE_REFUSED_KIND, Retention, StoreFailure, WEBHOOK_KIND, WatchLog,
+    Cursor, DIRECTIVE_PENDING_KIND, Filter, Gap, MERGE_REFUSED_KIND, Retention, StoreFailure,
+    WEBHOOK_KIND, WatchLog,
 };
 
 /// The most events one `ListWatchEvents` page returns; a larger `limit` is capped to it
@@ -51,7 +52,7 @@ pub const GRPC_KEEPALIVE: Duration = Duration::from_secs(20);
 pub const PROTOCOL_MINOR: u32 = 6;
 
 /// The kinds the plane produces: `GetServerInfo` reports them, and the watch feed carries them.
-const PRODUCED_KINDS: &[&str] = &[WEBHOOK_KIND, MERGE_REFUSED_KIND];
+const PRODUCED_KINDS: &[&str] = &[WEBHOOK_KIND, MERGE_REFUSED_KIND, DIRECTIVE_PENDING_KIND];
 
 /// The watch service's RPCs, `Subscribe`, `ListWatchEvents` and `GetServerInfo`, over the store
 /// `S` with the retention bounds it reports. At most [`SUBSCRIBE_STREAMS_MAX`] `Subscribe`
