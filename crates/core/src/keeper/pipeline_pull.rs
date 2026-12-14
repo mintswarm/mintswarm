@@ -6,12 +6,11 @@
 //! The keeper's skipped poster ([`super::skipped`]) uses it to leave pipeline pull requests to
 //! their pipeline, and the success post ([`super::landing_success`]) reuses it. The bee's logins
 //! come from its App configs; the author is compared with each with or without its `[bot]`
-//! suffix, ignoring ASCII case, as [`super::threads`] compares a thread's author. The prefix
+//! suffix, ignoring ASCII case, as [`is_bee`] compares a thread's author. The prefix
 //! includes the slash, so a `mintswarm-glossary/` head is not a pipeline pull request.
 
+use mintswarm_domain::review_threads::is_bee;
 use mintswarm_domain::tracker::{Login, PullDetail};
-
-use super::threads::is_bee;
 
 /// The head branch prefix of a pipeline pull request, its slash included.
 pub const PIPELINE_BRANCH_PREFIX: &str = "mintswarm/";

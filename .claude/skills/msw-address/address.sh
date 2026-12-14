@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # address.sh ISSUE SLUG ROUND TITLE ADDRESS [--force-with-lease=SHA] [--workflows-write] : one
 #   address round with tool address --worktree . N (Session procedure, "Address round (address)"):
-#   commit of the round's staged work, push, the round's `address` artefact (rendered name,
-#   verified), review inputs and `in review`,
+#   commit of the round's staged work, push, the review threads of the findings it fixed resolved,
+#   the round's `address` artefact (rendered name, verified), review inputs and `in review`,
 #   with one bee token; then the dependency inputs. After a rebase round, pass
 #   --force-with-lease=<sha the branch has on GitHub>. A rerun resumes at the failed step.
 #   tool address's output is printed as it runs, and the binding line its `address-artefact` step

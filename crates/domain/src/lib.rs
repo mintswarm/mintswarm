@@ -47,6 +47,7 @@ pub mod records;
 pub mod related;
 pub mod retry;
 pub mod review;
+pub mod review_threads;
 pub mod role;
 pub mod scale;
 pub mod setup;

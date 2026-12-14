@@ -1,11 +1,9 @@
 //! The bot review threads the keeper resolves before it lands a pull request: those an address
 //! round answered `fixed`, and those a later passing review round accepted.
 //!
-//! Only open threads whose first comment is by the bee count. GitHub's GraphQL names an App
-//! without its `[bot]` suffix, so the author is compared with the bee's login with or without
-//! it, ignoring ASCII case. A thread's finding is the first `**F1 ·` in its first comment (an
-//! upper-case ASCII letter and digits after `**`, then ` ·`), and its round the first
-//! `(round N)`.
+//! Only open threads whose first comment is by the bee count, and a thread's finding and round
+//! are read by the rule in [`mintswarm_domain::review_threads`], which the runner's address
+//! round shares.
 //!
 //! - **Fixed.** An address artefact titled `# Address round N:` whose frontmatter's `responses`
 //!   answer the thread's finding `fixed` resolves each open bee thread of round N with that
@@ -26,6 +24,7 @@ use std::collections::BTreeSet;
 
 use mintswarm_domain::hosting::artefact_url;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
+use mintswarm_domain::review_threads::{finding_of, is_bee, round_of, titled_round};
 use mintswarm_domain::tracker::{ArtifactReads, Login, ReviewThread, Reviews, ThreadWrites};
 use mintswarm_rules::frontmatter;
 use serde_json::Value;
@@ -60,54 +59,6 @@ pub struct ReviewRound {
     pub clean: bool,
     /// Its artefact's URL.
     pub url: String,
-}
-
-/// Whether `author` is the bee, `bee` with or without its `[bot]` suffix, ignoring ASCII case.
-pub(crate) fn is_bee(author: &Login, bee: &Login) -> bool {
-    let bare = |login: &str| {
-        let len = login.len();
-        if len >= 5
-            && login.is_char_boundary(len - 5)
-            && login[len - 5..].eq_ignore_ascii_case("[bot]")
-        {
-            login[..len - 5].to_owned()
-        } else {
-            login.to_owned()
-        }
-    };
-    bare(&author.0).eq_ignore_ascii_case(&bare(&bee.0))
-}
-
-/// The first finding id in `body`: `**`, an upper-case ASCII letter, digits, then ` ·`.
-pub fn finding_of(body: &str) -> Option<String> {
-    body.match_indices("**").find_map(|(at, _)| {
-        let rest = &body[at + 2..];
-        let mut chars = rest.char_indices();
-        let (_, letter) = chars.next()?;
-        if !letter.is_ascii_uppercase() {
-            return None;
-        }
-        let digits = rest[1..].bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 {
-            return None;
-        }
-        let end = 1 + digits;
-        rest[end..]
-            .starts_with(" ·")
-            .then(|| rest[..end].to_owned())
-    })
-}
-
-/// The first round in `body`: `(round N)`.
-pub fn round_of(body: &str) -> Option<u64> {
-    body.match_indices("(round ").find_map(|(at, marker)| {
-        let rest = &body[at + marker.len()..];
-        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 || !rest[digits..].starts_with(')') {
-            return None;
-        }
-        rest[..digits].parse().ok()
-    })
 }
 
 /// The open threads to resolve, each with its reply, in thread order: a bee thread whose
@@ -162,18 +113,6 @@ pub fn answered(
             })
         })
         .collect()
-}
-
-/// The round in `text`'s title, the first line after its frontmatter block, when it is
-/// `PREFIX N:`.
-fn titled_round(body: &str, prefix: &str) -> Option<u64> {
-    let title = body.lines().next()?;
-    let rest = title.strip_prefix(prefix)?;
-    let (number, _) = rest.split_once(':')?;
-    if number.is_empty() || number.starts_with('0') || !number.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    number.parse().ok()
 }
 
 /// What a resolution step is given: where the artefacts are, and what to cite.
@@ -308,58 +247,5 @@ async fn read_round<T: ArtifactReads>(
             ));
             None
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use mintswarm_domain::tracker::Login;
-
-    use super::{finding_of, is_bee, round_of, titled_round};
-
-    #[test]
-    fn the_finding_and_round_are_the_first_of_their_form() {
-        assert_eq!(
-            finding_of("**F12 · major** (round 3) text").as_deref(),
-            Some("F12")
-        );
-        assert_eq!(finding_of("**f1 · major**"), None);
-        assert_eq!(finding_of("**F · major**"), None);
-        assert_eq!(finding_of("**F1· major**"), None);
-        assert_eq!(
-            finding_of("x **Q** then **B7 · nit**").as_deref(),
-            Some("B7")
-        );
-        assert_eq!(round_of("**F1 · major** (round 3)"), Some(3));
-        assert_eq!(round_of("(round x) (round 12)"), Some(12));
-        assert_eq!(round_of("(round )"), None);
-    }
-
-    #[test]
-    fn the_bee_is_matched_with_or_without_its_bot_suffix() {
-        let bee = Login("mintswarm-dev-bee[bot]".into());
-        assert!(is_bee(&Login("mintswarm-dev-bee".into()), &bee));
-        assert!(is_bee(&Login("Mintswarm-Dev-Bee[BOT]".into()), &bee));
-        assert!(!is_bee(&Login("mintswarm-dev-keeper".into()), &bee));
-    }
-
-    #[test]
-    fn a_title_names_its_round() {
-        assert_eq!(
-            titled_round("# Address round 2: x\n", "# Address round "),
-            Some(2)
-        );
-        assert_eq!(
-            titled_round("\n# Address round 2: x", "# Address round "),
-            None
-        );
-        assert_eq!(
-            titled_round("# Address round 02: x", "# Address round "),
-            None
-        );
-        assert_eq!(
-            titled_round("# Review round 4: y", "# Address round "),
-            None
-        );
     }
 }
