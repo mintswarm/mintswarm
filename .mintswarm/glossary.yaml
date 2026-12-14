@@ -1914,3 +1914,15 @@ terms:
     see: ["watch log"]
     not: ["fact"]
     refs: ["api/proto/mintswarm/watch/v1/watch.proto"]
+
+  - term: "claim order"
+    aliases: ["served order"]
+    definition: >-
+      The order in which one project's ready runner jobs are served to its runners' claims and
+      to the assigner pass: continuations, then phase-1 stages by priority score, then phase-2
+      entries in the stride schedule's order, except that the phase-2 guard may move the next
+      entry ahead of the phase-1 stages.
+    kind: "project"
+    see: ["claim", "continuation", "phase 1", "phase-2 entry", "stride schedule", "phase-2 guard"]
+    refs: ["docs/architecture/job-queue.md#claim-order"]
+    symbols: ["ranked", "ClaimClass"]
