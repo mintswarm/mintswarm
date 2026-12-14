@@ -553,14 +553,14 @@ fn closed_set<'a>(value: &'a str, set: &[&str]) -> &'a str {
 }
 
 /// `value` when it is exactly 40 characters, each `0`-`9` or `a`-`f`.
-fn sha40(value: &str) -> Option<&str> {
+pub(super) fn sha40(value: &str) -> Option<&str> {
     let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
     (value.len() == 40 && value.bytes().all(hex)).then_some(value)
 }
 
 /// `name` when it is 1 to 255 bytes, each ASCII `[A-Za-z0-9._/-]`, starts with neither `-` nor
 /// `/`, and holds no `..`.
-fn branch_form(name: &str) -> Option<&str> {
+pub(super) fn branch_form(name: &str) -> Option<&str> {
     let allowed = |b: u8| b.is_ascii_alphanumeric() || b"._/-".contains(&b);
     let valid = (1..=255).contains(&name.len())
         && name.bytes().all(allowed)
@@ -692,7 +692,7 @@ fn summary(event: &str, action: &str, subject: &v1::Subject, login: &str) -> Str
 
 /// `value` when every character is ASCII alphanumeric or one of `-_./[]`, and `?` otherwise, so
 /// no free text reaches the summary.
-fn identifier(value: &str) -> &str {
+pub(super) fn identifier(value: &str) -> &str {
     let allowed = |c: char| c.is_ascii_alphanumeric() || "-_./[]".contains(c);
     if value.chars().all(allowed) {
         value
