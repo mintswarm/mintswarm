@@ -35,6 +35,7 @@ fn definitions(kinds: Value, actions: Value, pipelines: Value) -> DocumentSet {
     DocumentSet {
         documents: vec![(FILE.to_owned(), document)],
         listing: [(FILE.to_owned(), "0".repeat(64))].into(),
+        contents: Default::default(),
     }
 }
 
@@ -235,6 +236,7 @@ fn pack(document: Value) -> PackInput {
         listing: ["pack.yaml", "definitions.yaml"]
             .map(|path| (path.to_owned(), "0".repeat(64)))
             .into(),
+        contents: Default::default(),
     }
 }
 
@@ -277,6 +279,7 @@ fn an_override_changing_an_input_kind_lists_every_calling_path() {
     let project = DocumentSet {
         documents: vec![(FILE.to_owned(), own)],
         listing: [(FILE.to_owned(), "0".repeat(64))].into(),
+        contents: Default::default(),
     };
     let errors = phase_4(run(project, vec![pack(base)], &context()));
     assert_eq!(errors.len(), 1, "{errors:#?}");

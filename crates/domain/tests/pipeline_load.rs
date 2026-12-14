@@ -54,6 +54,7 @@ fn project(documents: Vec<(&str, Value)>, listing: &[&str]) -> DocumentSet {
             .map(|(path, value)| (path.to_owned(), value))
             .collect(),
         listing: all,
+        contents: Default::default(),
     }
 }
 
@@ -66,6 +67,7 @@ fn pack(owner: &str, pack: &str, version: &str, document: Value) -> PackInput {
         }),
         documents: vec![("definitions.yaml".to_owned(), document)],
         listing: ["pack.yaml", "definitions.yaml"].map(listed).into(),
+        contents: Default::default(),
     }
 }
 

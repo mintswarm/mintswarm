@@ -67,6 +67,7 @@ fn input(actions: Value, pipelines: Value) -> LoadInput {
         project: DocumentSet {
             documents: vec![(FILE.to_owned(), document)],
             listing: [(FILE.to_owned(), "0".repeat(64))].into(),
+            contents: Default::default(),
         },
         packs: Vec::new(),
     }

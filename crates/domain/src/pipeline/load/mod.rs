@@ -4,7 +4,7 @@
 //!
 //! The input is the project's documents and the given pipeline packs, each document already read
 //! into a `serde_json::Value` with the file listing beside it, each listed file with the sha256 of
-//! its bytes ([`LoadInput`]). The [`Driver`] runs
+//! its bytes and the bytes themselves ([`LoadInput`]). The [`Driver`] runs
 //! the phases in number order, the report phase last, and stops after the first phase that found
 //! errors. Phase 1 deserialises each document entry by entry; phase 2 refuses reserved names,
 //! merges the project and its imported packs into one namespace per category, writes each pack
@@ -142,17 +142,21 @@ impl fmt::Display for SourceFile {
     }
 }
 
-/// A set of documents, each a path and its value, with the listing of every file beside them.
+/// A set of documents, each a path and its value, with the listing of every file and the files'
+/// bytes beside them.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DocumentSet {
     /// The documents, each its path and its value.
     pub documents: Vec<(String, Value)>,
     /// Every file, its `/`-separated path to the lowercase hex sha256 of its bytes.
     pub listing: BTreeMap<String, String>,
+    /// The bytes of the listed files, by path; phase 2 reads a kind's `frontmatter.schema` from
+    /// here.
+    pub contents: BTreeMap<String, Vec<u8>>,
 }
 
-/// A given pipeline pack: its owner, its `pack.yaml`, its documents and its listing, paths
-/// relative to the pack's root.
+/// A given pipeline pack: its owner, its `pack.yaml`, its documents, its listing and its files'
+/// bytes, paths relative to the pack's root.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PackInput {
     /// The pack's owner, the first word of `@<owner>/<pack>`.
@@ -163,6 +167,8 @@ pub struct PackInput {
     pub documents: Vec<(String, Value)>,
     /// Every file, its `/`-separated path to the lowercase hex sha256 of its bytes.
     pub listing: BTreeMap<String, String>,
+    /// The bytes of the listed files, by path.
+    pub contents: BTreeMap<String, Vec<u8>>,
 }
 
 /// The loader's input: the project's documents and the given pipeline packs.

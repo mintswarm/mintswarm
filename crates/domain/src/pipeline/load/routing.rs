@@ -831,6 +831,7 @@ mod tests {
             project: DocumentSet {
                 documents: vec![("pipelines/a.yaml".to_owned(), document)],
                 listing: [("pipelines/a.yaml".to_owned(), "0".repeat(64))].into(),
+                contents: Default::default(),
             },
             packs: Vec::new(),
         };

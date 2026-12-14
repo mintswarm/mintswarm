@@ -2206,6 +2206,7 @@ fn the_program_holds_the_resolved_settings() {
         project: DocumentSet {
             documents: vec![(path.clone(), json!({ "version": 1 }))],
             listing: [(path, sha256_hex(b"version: 1\n"))].into(),
+            contents: Default::default(),
         },
         packs: Vec::new(),
     };
@@ -2232,6 +2233,7 @@ fn a_null_settings_key_compiles_to_the_same_bytes() {
             project: DocumentSet {
                 documents: vec![(path.clone(), json!({ "version": 1 }))],
                 listing: [(path, sha256_hex(b"version: 1\n"))].into(),
+                contents: Default::default(),
             },
             packs: Vec::new(),
         };

@@ -298,24 +298,31 @@ fn entries(dir: &Path) -> Result<Vec<(String, PathBuf, bool)>, PipelinesReadErro
     Ok(kept)
 }
 
+/// The files of a walk: each relative `/` path to the lowercase hex sha256 of its bytes, and to
+/// the bytes.
+type Walked = (BTreeMap<String, String>, BTreeMap<String, Vec<u8>>);
+
 /// Every regular file under `root`, its relative `/` path to the lowercase hex sha256 of its
-/// bytes. The walk follows no symbolic link, skips every entry named `.git`, and skips every
-/// directory below the root that holds a `.git` entry: a nested repository or a worktree.
-fn walk(root: &Path) -> Result<BTreeMap<String, String>, PipelinesReadError> {
+/// bytes, and to its bytes. The walk follows no symbolic link, skips every entry named `.git`,
+/// and skips every directory below the root that holds a `.git` entry: a nested repository or a
+/// worktree.
+fn walk(root: &Path) -> Result<Walked, PipelinesReadError> {
     let mut listing = BTreeMap::new();
+    let mut contents = BTreeMap::new();
     let mut pending = vec![(root.to_owned(), String::new())];
     while let Some((dir, prefix)) = pending.pop() {
         for (name, path, is_dir) in entries(&dir)? {
             let relative = format!("{prefix}{name}");
             if !is_dir {
                 let bytes = fs::read(&path).map_err(io(&path))?;
-                listing.insert(relative, sha256_hex(&bytes));
+                listing.insert(relative.clone(), sha256_hex(&bytes));
+                contents.insert(relative, bytes);
             } else if fs::symlink_metadata(path.join(GIT)).is_err() {
                 pending.push((path, format!("{relative}/")));
             }
         }
     }
-    Ok(listing)
+    Ok((listing, contents))
 }
 
 fn read_yaml(path: &Path) -> Result<Value, PipelinesReadError> {
@@ -326,20 +333,25 @@ fn read_yaml(path: &Path) -> Result<Value, PipelinesReadError> {
     })
 }
 
-/// Reads a definitions directory: its listing, each file with the sha256 of its bytes, and each
-/// file of its document set ([`document_set`]).
+/// Reads a definitions directory: its listing, each file with the sha256 of its bytes, each
+/// file's bytes, and each file of its document set ([`document_set`]).
 pub fn read_definitions(dir: &Path) -> Result<DocumentSet, PipelinesReadError> {
-    let listing = walk(dir)?;
+    let (listing, contents) = walk(dir)?;
     let documents = document_set(&listing)
         .into_iter()
         .map(|path| Ok((path.clone(), read_yaml(&dir.join(&path))?)))
         .collect::<Result<_, PipelinesReadError>>()?;
-    Ok(DocumentSet { documents, listing })
+    Ok(DocumentSet {
+        documents,
+        listing,
+        contents,
+    })
 }
 
 /// Reads every pipeline pack under `dir`, laid out as `<dir>/<owner>/<pack>/`: its `pack.yaml`,
-/// its listing, each file with the sha256 of its bytes, and each document its `documents` lists that is in the listing and ends in
-/// `.yaml`. The loader reports the other listed documents.
+/// its listing, each file with the sha256 of its bytes, each file's bytes, and each document its
+/// `documents` lists that is in the listing and ends in `.yaml`. The loader reports the other
+/// listed documents.
 pub fn read_packs(dir: &Path) -> Result<Vec<PackInput>, PipelinesReadError> {
     let mut packs = Vec::new();
     for (owner, owner_dir, is_dir) in entries(dir)? {
@@ -355,7 +367,7 @@ pub fn read_packs(dir: &Path) -> Result<Vec<PackInput>, PipelinesReadError> {
                 continue;
             }
             let manifest = read_yaml(&pack_dir.join(MANIFEST))?;
-            let listing = walk(&pack_dir)?;
+            let (listing, contents) = walk(&pack_dir)?;
             let listed = manifest
                 .get("documents")
                 .and_then(Value::as_array)
@@ -371,6 +383,7 @@ pub fn read_packs(dir: &Path) -> Result<Vec<PackInput>, PipelinesReadError> {
                 manifest,
                 documents,
                 listing,
+                contents,
             });
         }
     }

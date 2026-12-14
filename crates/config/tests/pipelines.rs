@@ -434,6 +434,14 @@ fn read_definitions_selects_the_document_set() {
             "pipelines/sub/b.yaml",
         ]
     );
+    assert_eq!(
+        set.contents.keys().collect::<Vec<_>>(),
+        set.listing.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(set.contents["pipelines/readme.md"], b"# Pipelines\n");
+    for (path, bytes) in &set.contents {
+        assert_eq!(set.listing[path], sha256_hex(bytes), "{path}");
+    }
 }
 
 #[test]
@@ -471,6 +479,14 @@ fn read_packs_reads_the_listed_documents() {
             "pack.yaml"
         ]
     );
+    assert_eq!(
+        read.contents.keys().collect::<Vec<_>>(),
+        read.listing.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(read.contents["agents/a.md"], b"agent\n");
+    for (path, bytes) in &read.contents {
+        assert_eq!(read.listing[path], sha256_hex(bytes), "{path}");
+    }
 
     let project = DocumentSet {
         documents: vec![(
@@ -481,6 +497,7 @@ fn read_packs_reads_the_listed_documents() {
             .unwrap(),
         )],
         listing: [listed("pipelines/a.yaml")].into(),
+        contents: Default::default(),
     };
     let failure = load(
         LoadInput {
@@ -677,6 +694,7 @@ fn worked_example_input(definitions: &str) -> LoadInput {
             parse_yaml(definitions).expect("the worked example is YAML"),
         )],
         listing: [listed("pipelines/definitions.yaml")].into(),
+        contents: Default::default(),
     };
     let mut listing: BTreeMap<String, String> =
         ["pack.yaml", "definitions.yaml"].map(listed).into();
@@ -689,6 +707,7 @@ fn worked_example_input(definitions: &str) -> LoadInput {
             serde_json::json!({ "version": 1 }),
         )],
         listing,
+        contents: Default::default(),
     };
     LoadInput {
         project,
@@ -875,6 +894,7 @@ fn load_fixture(file: &str, text: &str) -> Result<Ir, LoadFailure> {
     let project = DocumentSet {
         documents: vec![(path.clone(), parse_yaml(text).expect("the fixture is YAML"))],
         listing: [listed(&path)].into(),
+        contents: Default::default(),
     };
     Driver::through(Phase::ASSIGNMENT).run(
         LoadInput {
@@ -1025,6 +1045,7 @@ fn the_four_call_construction_passes_phases_8_and_9() {
             parse_yaml(FOUR_CALL).expect("the fixture is YAML"),
         )],
         listing: [listed(&path)].into(),
+        contents: Default::default(),
     };
     Driver::through(Phase::SECURITY)
         .run(
@@ -1170,6 +1191,7 @@ fn fixture_input(file: &str, text: &str) -> LoadInput {
         project: DocumentSet {
             documents: vec![(path.clone(), parse_yaml(text).expect("the fixture is YAML"))],
             listing: [listed(&path)].into(),
+            contents: Default::default(),
         },
         packs: Vec::new(),
     }
@@ -1245,7 +1267,11 @@ fn split_worked_example(definitions: &str, split: usize) -> (Value, Value) {
 fn compile_documents(documents: Vec<(String, Value)>, listing: Vec<String>) -> CompiledProgram {
     let mut input = worked_example_input(DEFINITIONS);
     let listing = listing.iter().map(|path| listed(path)).collect();
-    input.project = DocumentSet { documents, listing };
+    input.project = DocumentSet {
+        documents,
+        listing,
+        contents: Default::default(),
+    };
     compile(input, &worked_example_context())
         .unwrap_or_else(|errors| panic!("the split worked example compiles: {errors:#?}"))
 }
@@ -1971,6 +1997,7 @@ fn different_sites_under_one_name_at_one_path_stay_two_occurrences() {
         project: DocumentSet {
             documents: vec![(a.clone(), first), (b.clone(), second)],
             listing: [listed(&a), listed(&b)].into(),
+            contents: Default::default(),
         },
         packs: Vec::new(),
     };
