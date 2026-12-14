@@ -1,59 +1,72 @@
 //! Reads a definitions directory and a directory of pipeline packs into the pipeline loader's
-//! input, each YAML file through [`parse_yaml`], and builds the loader's context from a project's
-//! config ([`LoadContextFromConfig`]).
+//! input, each YAML file through [`parse_yaml`], and builds the loader's context from project
+//! values: [`LoadContextFromConfig::from_documents`] is the one builder, which
+//! [`LoadContextFromConfig::from_config`] calls with a parsed project config's settings documents
+//! and [`read_load_context`] with those it reads from a settings directory.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use mintswarm_domain::digest::sha256_hex;
+use mintswarm_domain::ids::RepoKey;
 use mintswarm_domain::pipeline::load::{
     DocumentSet, LoadContext, PackInput, RepositorySettings, ResolvedSettings, document_set,
 };
 use mintswarm_domain::pipeline::{FormError, PackWord};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::homes::{DocumentKind, Lookup, home_of};
-use crate::{ProjectConfig, parse_yaml};
+use crate::homes::{Lookup, home_of};
+use crate::{CONFIG_FILE, DocumentKind, HomeError, ProjectConfig, parse_yaml, split};
 
-/// The one builder of the pipeline loader's [`LoadContext`] from a parsed project config, which
-/// the pin and the `check` tool use; the agent capabilities extend it with what they read from
-/// the config.
+/// The one builder of the pipeline loader's [`LoadContext`] from project values, which the pin
+/// and the `check` tool use; the agent capabilities extend it with what they read from the
+/// config.
 pub trait LoadContextFromConfig {
+    /// The context of the settings documents and the repository documents: its tracker action
+    /// names are the union of the keys of the `actions` mapping of `settings` and of each of
+    /// `repository_settings`, and its settings tree, which `$setting.<path>` references name, is
+    /// `settings` as given. It is the only place a context is built from project values.
+    ///
+    /// Its resolved settings, which the compiled program holds, are read from `settings` and from
+    /// each of `repositories`, a repository document, `repositories/<repo-key>.yaml`, with its
+    /// repo key: `pipeline.agent`, `pipeline.non_production` and every key of the
+    /// `pipeline.gates` mapping, each kept only from the document the home table homes it in, so
+    /// `pipeline.gates.agent` comes from `settings` through `pipeline.<stage>.agent`. A null value
+    /// counts as absent, and a repository whose document holds none of its keys is left out.
+    fn from_documents(
+        settings: &Value,
+        repository_settings: &[&Value],
+        repositories: &[(RepoKey, &Value)],
+    ) -> LoadContext;
+
     /// The context of `config`: its tracker action names are the keys of `tracker.actions` as
     /// the config writes them, the union of the `actions` of `settings.yaml` and of each present
     /// repository settings document, which the split divides `tracker.actions` between; its
-    /// settings tree, which `$setting.<path>` references name, is `settings.yaml` as read.
-    ///
-    /// Its resolved settings, which the compiled program holds, are read from `settings.yaml` and
-    /// from each repository document, `repositories/<repo-key>.yaml`: `pipeline.agent`,
-    /// `pipeline.non_production` and every key of the `pipeline.gates` mapping, each kept only
-    /// from the document the home table homes it in, so `pipeline.gates.agent` comes from
-    /// `settings.yaml` through `pipeline.<stage>.agent`. A null value counts as absent, and a
-    /// repository whose document holds none of its keys is left out.
+    /// settings tree is `settings.yaml` as read, and its resolved settings come from
+    /// `settings.yaml` and the repository documents. It is [`Self::from_documents`] over those
+    /// documents.
     fn from_config(config: &ProjectConfig) -> LoadContext;
 }
 
 impl LoadContextFromConfig for LoadContext {
-    fn from_config(config: &ProjectConfig) -> LoadContext {
+    fn from_documents(
+        settings: &Value,
+        repository_settings: &[&Value],
+        repositories: &[(RepoKey, &Value)],
+    ) -> LoadContext {
         let mut names = BTreeSet::new();
-        let mut add = |block: Option<&Value>| {
-            if let Some(Value::Object(actions)) = block {
+        for document in std::iter::once(settings).chain(repository_settings.iter().copied()) {
+            if let Some(Value::Object(actions)) = document.get("actions") {
                 names.extend(actions.keys().cloned());
-            }
-        };
-        add(config.settings().value().get("actions"));
-        for (_, settings) in config.repository_settings_documents() {
-            if let Some(document) = &settings.document {
-                add(document.value().get("actions"));
             }
         }
         let mut resolved = ResolvedSettings::default();
-        let settings = Homed::of(config.settings().value(), DocumentKind::Settings);
-        resolved.agent = settings.agent;
-        resolved.gates = settings.gates;
-        for (key, document) in config.repositories() {
-            let homed = Homed::of(document.value(), DocumentKind::Repository);
+        let homed = Homed::of(settings, DocumentKind::Settings);
+        resolved.agent = homed.agent;
+        resolved.gates = homed.gates;
+        for (key, document) in repositories {
+            let homed = Homed::of(document, DocumentKind::Repository);
             let mut repository = RepositorySettings::default();
             repository.non_production = homed.non_production;
             repository.gates = homed.gates;
@@ -63,8 +76,26 @@ impl LoadContextFromConfig for LoadContext {
         }
         LoadContext::default()
             .with_tracker_actions(names)
-            .with_settings(config.settings().value().clone())
+            .with_settings(settings.clone())
             .with_resolved_settings(resolved)
+    }
+
+    fn from_config(config: &ProjectConfig) -> LoadContext {
+        let repository_settings: Vec<&Value> = config
+            .repository_settings_documents()
+            .iter()
+            .filter_map(|(_, settings)| settings.document.as_ref().map(|document| document.value()))
+            .collect();
+        let repositories: Vec<(RepoKey, &Value)> = config
+            .repositories()
+            .iter()
+            .map(|(key, document)| (key.clone(), document.value()))
+            .collect();
+        LoadContext::from_documents(
+            config.settings().value(),
+            &repository_settings,
+            &repositories,
+        )
     }
 }
 
@@ -107,6 +138,81 @@ impl Homed {
     }
 }
 
+/// The loader's context of the settings directory `dir`, by `load_project_config`'s
+/// settings-shape rule, through [`LoadContextFromConfig::from_documents`]. The documents are
+/// parsed as YAML, and their schema is not checked.
+///
+/// - When `dir` holds `settings.yaml`, the documents are that file and every `.yaml` file
+///   directly under `dir/repository-settings/`, sorted by name.
+/// - Otherwise `config` if given, or else `dir/config.yaml` parsed, is split through the homes
+///   with no slug-to-role pairs: the settings tree is the split's `settings.yaml`, and the
+///   tracker action names are the keys of the config's `tracker.actions`, App slugs mapped or
+///   not. A split failure names `dir/config.yaml`.
+/// - When neither file is there, it is [`PipelinesReadError::NoSettings`].
+///
+/// Its resolved settings hold the keys homed in `settings.yaml` only: the repository documents
+/// live at the definitions location and carry the repo key in their name, neither of which a
+/// settings directory gives.
+pub fn read_load_context(
+    dir: &Path,
+    config: Option<&Value>,
+) -> Result<LoadContext, PipelinesReadError> {
+    let settings_path = dir.join(DocumentKind::Settings.template());
+    if settings_path.is_file() {
+        let settings = read_yaml(&settings_path)?;
+        let repository_dir = Path::new(DocumentKind::RepositorySettings.template())
+            .parent()
+            .map(|parent| dir.join(parent))
+            .unwrap_or_else(|| dir.to_owned());
+        let mut repository_settings = Vec::new();
+        if repository_dir.is_dir() {
+            for (name, path, is_dir) in entries(&repository_dir)? {
+                if !is_dir && name.ends_with(".yaml") {
+                    repository_settings.push(read_yaml(&path)?);
+                }
+            }
+        }
+        let repository_settings: Vec<&Value> = repository_settings.iter().collect();
+        return Ok(LoadContext::from_documents(
+            &settings,
+            &repository_settings,
+            &[],
+        ));
+    }
+    let config_path = dir.join(CONFIG_FILE);
+    let read;
+    let config = match config {
+        Some(config) => config,
+        None if config_path.is_file() => {
+            read = read_yaml(&config_path)?;
+            &read
+        }
+        None => {
+            return Err(PipelinesReadError::NoSettings {
+                dir: dir.to_owned(),
+            });
+        }
+    };
+    let documents = split(config, None).map_err(|source| PipelinesReadError::Split {
+        path: config_path,
+        source,
+    })?;
+    let settings = documents
+        .document(DocumentKind::Settings)
+        .unwrap_or(Value::Null);
+    let actions = config
+        .get("tracker")
+        .and_then(|tracker| tracker.get("actions"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let repository_settings = json!({ "actions": actions });
+    Ok(LoadContext::from_documents(
+        &settings,
+        &[&repository_settings],
+        &[],
+    ))
+}
+
 /// The name of a git directory or file, which the walk never enters or lists.
 const GIT: &str = ".git";
 
@@ -142,6 +248,21 @@ pub enum PipelinesReadError {
         /// Why.
         #[source]
         source: FormError,
+    },
+    /// A config that does not split into its documents through the homes.
+    #[error("{} does not split into its documents: {source}", path.display())]
+    Split {
+        /// The config.
+        path: PathBuf,
+        /// Why.
+        #[source]
+        source: HomeError,
+    },
+    /// A settings directory that holds neither `settings.yaml` nor `config.yaml`.
+    #[error("{} holds neither settings.yaml nor config.yaml", dir.display())]
+    NoSettings {
+        /// The directory.
+        dir: PathBuf,
     },
 }
 

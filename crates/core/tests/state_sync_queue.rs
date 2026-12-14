@@ -30,15 +30,16 @@ use mintswarm_core::tracker::ReadFailure;
 use mintswarm_core::watch::{Normalised, Senders, WEBHOOK_KIND, normalise, untrusted};
 use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::field::{FieldChange, FieldError, FieldRead, FieldRef, FieldSource};
+use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CheckRun, CheckSuite,
-    Collaborators, CombinedStatus, Comment, CommentEdits, Comments, Cursor, Dependency, Direction,
-    FieldHistory, Fields, Issue, IssueRead, IssueType, Issues, Link, LinkKind, Links, Login,
-    ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers, Review, Statuses, SubItem,
-    TrackerBase,
+    CodeOwners, Collaborators, CombinedStatus, Comment, CommentEdits, Comments, Cursor, Dependency,
+    Direction, FieldHistory, Fields, Issue, IssueRead, IssueType, Issues, Link, LinkKind, Links,
+    Login, ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers, Review, Statuses,
+    SubItem, TrackerBase,
 };
-use mintswarm_domain::vcs::BranchName;
+use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::CheckRunState;
 use mintswarm_proto::job::queue::Carry;
 use mintswarm_proto::watch::v1::{
@@ -719,7 +720,9 @@ where
         + Reactions
         + CommentEdits
         + ArtifactReads
-        + FieldHistory,
+        + FieldHistory
+        + CodeOwners
+        + RepoReads,
     T::Error: ReadFailure,
 {
     let fake = Arc::new(fake);
@@ -1073,6 +1076,34 @@ impl FieldHistory for FailFirstBlocking {
         field: &FieldRef,
     ) -> Result<Vec<FieldChange>, Self::Error> {
         self.inner.read_field_history(issue, field).await
+    }
+}
+
+impl CodeOwners for FailFirstBlocking {
+    async fn read_codeowners(&self, rev: RevId) -> Result<Option<CodeOwnersFile>, Self::Error> {
+        self.inner.read_codeowners(rev).await
+    }
+
+    async fn read_changed_files(&self, pr: PrNumber) -> Result<Vec<ChangedFile>, Self::Error> {
+        self.inner.read_changed_files(pr).await
+    }
+}
+
+impl RepoReads for FailFirstBlocking {
+    async fn branch_head(&self, branch: &BranchName) -> Result<RevId, RepoReadError> {
+        self.inner.branch_head(branch).await
+    }
+
+    async fn default_branch(&self) -> Result<BranchName, RepoReadError> {
+        self.inner.default_branch().await
+    }
+
+    async fn read_file(
+        &self,
+        rev: &RevId,
+        path: &RepoPath,
+    ) -> Result<Option<Vec<u8>>, RepoReadError> {
+        self.inner.read_file(rev, path).await
     }
 }
 

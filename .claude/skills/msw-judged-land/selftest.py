@@ -1890,8 +1890,11 @@ def test_keeper_helpers(tmp: Path):
     check("msw_state mints queued as the bee and every other value as the keeper; msw_short_title as the keeper", ok,
           f"exit {done.returncode}, {lines}, {done.stderr.strip()[-300:]}")  # fmt: skip
     servers = [line for line in lines if line.startswith("server ")]
-    check("msw_assign and msw_release pass the repository, the number and the reason to mintswarm-server",
-          servers == ["server assign --repo example/repo 1 plan", "server release --repo example/repo 5 pr"],
+    base = git(repo, "rev-parse", "HEAD").strip()
+    check("msw_assign passes the repository, the work branch's full commit id, the number and the reason, "
+          "and msw_release the repository, the number and the reason, to mintswarm-server",
+          servers == [f"server assign --repo example/repo --base {base} 1 plan",
+                      "server release --repo example/repo 5 pr"],
           str(servers))  # fmt: skip
 
 
@@ -2346,7 +2349,8 @@ def test_plan_package_facts(tmp: Path):
     want = ["request", "--repo", "example/repo", "--issue", "1", "--kind", "plan_approval", "--stage", "plan"]
     want += ["--url", "https://example.invalid/comment", "--time", "2026-12-03T10:00:00Z"]
     ok = done.returncode == 0 and facts(stub) == [want] and log.endswith("state 1 awaiting approval\n")
-    ok = ok and "server assign --repo example/repo 1 plan\n" in log
+    tip = git(repo, "rev-parse", "refs/remotes/origin/feat/1-x").strip()
+    ok = ok and f"server assign --repo example/repo --base {tip} 1 plan\n" in log
     check("plan-package assigns the owner as the keeper, then records the plan request at the package's created_at", ok,
           f"exit {done.returncode}, calls {facts(stub)}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
     package = (stub / "comments.md").read_text()

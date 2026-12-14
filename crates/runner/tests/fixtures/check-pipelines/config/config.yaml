@@ -1,0 +1,13 @@
+# A minimal transitional config for `tool check pipelines`: the five tracker actions and the
+# approval.plan knob, with no project's own values.
+tracker:
+  actions:
+    approve_plan:          { people: issue_owner, apps: [] }
+    approve_design:        { people: issue_owner, apps: [] }
+    approve_decomposition: { people: issue_owner, apps: [] }
+    approve_pr:            { people: codeowners,  apps: [] }
+    merge:                 { people: none,        apps: [] }
+approval:
+  plan:
+    mode: judged
+    threshold: 80

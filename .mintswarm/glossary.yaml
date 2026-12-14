@@ -1879,7 +1879,8 @@ terms:
     definition: >-
       A check name listed in a repository's required_ci in its project setup, which
       github-actions posts on every pull request into the work branch and which the keeper's
-      merge guard requires to succeed; [gates] when the key is absent, and none for [].
+      merge guard and the mintswarm-landing ruleset require to succeed; [gates] when the key is
+      absent, and none for [].
     kind: "project"
     see: ["required check", "keeper check", "work branch", "project setup file"]
     refs: ["docs/architecture/projects.md#the-setup-file"]
@@ -1926,3 +1927,62 @@ terms:
     see: ["claim", "continuation", "phase 1", "phase-2 entry", "stride schedule", "phase-2 guard"]
     refs: ["docs/architecture/job-queue.md#claim-order"]
     symbols: ["ranked", "ClaimClass"]
+
+  - term: "setup step"
+    definition: >-
+      A mintswarm-server project setup subcommand that a project's admin runs to prepare the
+      project's repositories or locations on the host, such as its settings location, its memory
+      store or its work branch's landing ruleset, and that refuses before any write when one of
+      its checks fails.
+    kind: "project"
+    see: ["project setup file", "envoy", "ruleset"]
+    refs: ["docs/architecture/projects.md", "crates/server/README.md"]
+
+  - term: "bootstrap check"
+    definition: >-
+      The landing setup step's check, before it creates the ruleset, that the keeper App
+      completed a mintswarm/landing run and github-actions a run of each required CI check on a
+      pull request into the work branch within the last seven days, since GitHub ties a required
+      check to an App only once that App has posted it recently.
+    kind: "project"
+    see: ["setup step", "required check", "required CI check", "keeper"]
+    refs: ["docs/architecture/projects.md"]
+
+  - term: "skipped poster"
+    definition: >-
+      The keeper's part that posts mintswarm/landing at skipped on the head of every open pull
+      request into the work branch that is not a pipeline pull request, so that a ruleset
+      requiring the check does not hold it pending.
+    kind: "project"
+    see: ["pipeline pull request", "keeper", "required check"]
+    refs: ["docs/architecture/approvals.md#the-keeper-module"]
+
+  - term: "kill switch"
+    definition: >-
+      Removing the keeper from the bypass list of every ruleset on the work branch, which stops
+      it landing the pull requests that need its bypass; uninstalling the keeper App is the hard
+      stop.
+    kind: "project"
+    see: ["keeper", "bypass actor", "ruleset"]
+    refs: [".mintswarm/dogfood/github/README.md#keeper"]
+
+  - term: "session watch set"
+    aliases: ["watch set"]
+    definition: >-
+      The items one session watches for GitHub events: the issues, pull requests and
+      mintswarm/<issue>-* branches of the jobs its holder records name, with the pull requests
+      learnt from those branches' check suites, the items on its session attention list, and the
+      items it added by hand. The session plugin keeps from a session the events on items that
+      only other live sessions watch.
+    kind: "project"
+    see: ["session plugin", "session attention list", "holder record"]
+    refs: ["docs/architecture/session-plugin.md"]
+
+  - term: "holder record"
+    definition: >-
+      The file .mintswarm/job/holder.json in a dogfood job's worktree that names the session
+      holding the job, with the job's repository, issue and branch; msw-new-job writes it, and
+      it goes with the worktree.
+    kind: "project"
+    see: ["session watch set"]
+    refs: ["docs/architecture/session-plugin.md", ".claude/skills/msw-new-job/SKILL.md"]

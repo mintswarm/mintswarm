@@ -283,7 +283,8 @@ impl Action {
 /// action.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum People {
-    /// The issue's owner, with write access and not a bot; issue approvals only.
+    /// The issue's owner, with write access and not a bot, or, on an unowned issue, any person
+    /// with write access, not a bot; issue approvals only.
     IssueOwner,
     /// The owners `CODEOWNERS` gives for the change; [`Action::ApprovePr`] only.
     Codeowners,

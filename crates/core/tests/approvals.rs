@@ -1,11 +1,12 @@
 //! The approver reads through the in-memory tracker: the owner walk over the ported
-//! `assign-approvers.py` cases, the approver check, the owner assignment for every owner wait,
-//! and the CODEOWNERS approval-group cover at a pinned base.
+//! `assign-approvers.py` cases, the approver check, the owner assignment for every owner wait
+//! (to the root code owners at a base for an unowned issue), and the CODEOWNERS approval-group
+//! cover at a pinned base.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
 use mintswarm_core::approvals::approver::{
-    ApproverError, assign_owner, issue_approver, issue_owner, owner_reason, pr_cover,
+    ApproverError, assign_owner, issue_approver, issue_owner, owner_reason, pr_cover, root_owners,
 };
 use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
@@ -14,7 +15,7 @@ use mintswarm_domain::tracker::{
     is_bot,
 };
 use mintswarm_domain::vcs::BranchName;
-use mintswarm_rules::approver::{Approver, NotApprover, OwnerError};
+use mintswarm_rules::approver::{Approver, IssueOwner, NotApprover, OwnerError};
 use serde_json::Value;
 
 /// The owner cases the rules crate's walk is tested on, shared so both crates check the same,
@@ -81,7 +82,7 @@ fn seeded(fixture: &Value) -> FakeTracker {
 async fn owner_of(
     fake: &FakeTracker,
     number: u64,
-) -> Result<Login, ApproverError<FakeTrackerError>> {
+) -> Result<IssueOwner, ApproverError<FakeTrackerError>> {
     let read = fake.read_issue(IssueNumber(number), None).await.unwrap();
     issue_owner(fake, &read.issue).await
 }
@@ -97,17 +98,18 @@ async fn the_owner_is_found_for_every_case_the_fake_can_hold() {
         let start = case["start"].as_u64().unwrap();
         let got = owner_of(&fake, start).await;
         let number = |key: &str| IssueNumber(case[key].as_u64().unwrap());
+        if case["unowned"] == true {
+            assert_eq!(got.unwrap(), IssueOwner::Unowned, "#{start}");
+            continue;
+        }
         match case["error"].as_str() {
             None => assert_eq!(
                 got.unwrap(),
-                login(case["owner"].as_str().unwrap()),
+                IssueOwner::Person(login(case["owner"].as_str().unwrap())),
                 "#{start}"
             ),
             Some(kind) => {
                 let expected = match kind {
-                    "no_person_ancestor" => OwnerError::NoPersonAncestor {
-                        issue: IssueNumber(start),
-                    },
                     "loop" => OwnerError::Loop {
                         issue: IssueNumber(start),
                         at: number("at"),
@@ -222,9 +224,13 @@ async fn every_owner_reason_assigns_exactly_the_issue_owner() {
                 .await
                 .unwrap()
                 .issue;
-            let owner = issue_owner(&fake, &filed).await.unwrap();
-            let assigned = assign_owner(&fake, &filed, None, reason).await.unwrap();
-            assert_eq!(assigned, owner, "#{number} {reason:?}");
+            let IssueOwner::Person(owner) = issue_owner(&fake, &filed).await.unwrap() else {
+                panic!("#{number} has an owner");
+            };
+            let assigned = assign_owner(&fake, &filed, None, None, reason)
+                .await
+                .unwrap();
+            assert_eq!(assigned, vec![owner.clone()], "#{number} {reason:?}");
             assert_eq!(
                 fake.assignees(&IssueNumber(number)),
                 vec![owner],
@@ -238,28 +244,125 @@ async fn every_owner_reason_assigns_exactly_the_issue_owner() {
 async fn a_given_owner_is_assigned_without_reading_the_parent_chain() {
     let fake = owned_chain();
     let filed = fake.read_issue(IssueNumber(82), None).await.unwrap().issue;
-    let assigned = assign_owner(&fake, &filed, Some(login("carol")), AssignmentReason::Plan)
-        .await
-        .unwrap();
-    assert_eq!(assigned, login("carol"));
+    let assigned = assign_owner(
+        &fake,
+        &filed,
+        Some(IssueOwner::Person(login("carol"))),
+        None,
+        AssignmentReason::Plan,
+    )
+    .await
+    .unwrap();
+    assert_eq!(assigned, vec![login("carol")]);
     assert_eq!(fake.parent_reads(), 0);
     assert_eq!(fake.assignees(&IssueNumber(82)), vec![login("carol")]);
 }
 
-#[tokio::test]
-async fn no_person_filed_ancestor_assigns_no_one() {
+const ROOT_BASE: &str = "fedcba9876543210fedcba9876543210fedcba98";
+
+/// A fake holding a bot-filed root issue (90), with `codeowners` at [`ROOT_BASE`] when given.
+fn unowned(codeowners: Option<&str>) -> FakeTracker {
     let fake = FakeTracker::new(login(BOT));
     fake.add_issue(issue(90, BOT, true));
-    let filed = fake.read_issue(IssueNumber(90), None).await.unwrap().issue;
+    if let Some(text) = codeowners {
+        fake.put_file(&RevId(ROOT_BASE.into()), ".github/CODEOWNERS", text);
+    }
+    fake
+}
+
+#[tokio::test]
+async fn a_bot_filed_root_issue_is_unowned() {
+    let fake = unowned(None);
+    assert_eq!(owner_of(&fake, 90).await.unwrap(), IssueOwner::Unowned);
+}
+
+#[tokio::test]
+async fn an_unowned_issue_is_assigned_its_root_code_owners_at_the_base() {
     for reason in OWNER_REASONS {
-        let got = assign_owner(&fake, &filed, None, reason).await;
-        assert!(
-            matches!(got, Err(ApproverError::Owner(_))),
-            "{reason:?}: {got:?}"
+        let fake = unowned(Some("* @alice @org/team @bob\n/docs/ @dave\n"));
+        let filed = fake.read_issue(IssueNumber(90), None).await.unwrap().issue;
+        let assigned = assign_owner(&fake, &filed, None, Some(RevId(ROOT_BASE.into())), reason)
+            .await
+            .unwrap();
+        assert_eq!(assigned, vec![login("alice"), login("bob")], "{reason:?}");
+        assert_eq!(
+            fake.assignees(&IssueNumber(90)),
+            vec![login("alice"), login("bob")],
+            "{reason:?}"
         );
     }
-    assert!(fake.assignees(&IssueNumber(90)).is_empty());
-    assert!(fake.writes().is_empty(), "{:?}", fake.writes());
+}
+
+#[tokio::test]
+async fn the_root_code_owners_are_read_at_the_base() {
+    let fake = unowned(Some("/docs/ @dave\n** @carol\n"));
+    assert_eq!(
+        root_owners(&fake, RevId(ROOT_BASE.into())).await.unwrap(),
+        vec![login("carol")]
+    );
+    assert_eq!(
+        root_owners(&fake, RevId(BASE.into())).await.unwrap(),
+        Vec::<Login>::new(),
+        "no file at another commit"
+    );
+}
+
+#[tokio::test]
+async fn an_unowned_issue_with_no_base_or_no_root_code_owners_assigns_no_one() {
+    for (codeowners, base) in [
+        (Some("* @alice\n"), None),
+        (None, Some(RevId(ROOT_BASE.into()))),
+        (
+            Some("* @org/team\n/docs/ @dave\n"),
+            Some(RevId(ROOT_BASE.into())),
+        ),
+    ] {
+        let fake = unowned(codeowners);
+        let filed = fake.read_issue(IssueNumber(90), None).await.unwrap().issue;
+        for reason in OWNER_REASONS {
+            let got = assign_owner(&fake, &filed, None, base.clone(), reason).await;
+            assert!(
+                matches!(got, Err(ApproverError::NoAssignee { ref issue }) if *issue == IssueNumber(90)),
+                "{codeowners:?} {reason:?}: {got:?}"
+            );
+        }
+        assert!(fake.assignees(&IssueNumber(90)).is_empty());
+        assert!(fake.writes().is_empty(), "{:?}", fake.writes());
+    }
+}
+
+#[tokio::test]
+async fn any_person_with_write_access_approves_an_unowned_issue() {
+    let fake = unowned(None);
+    let filed = fake.read_issue(IssueNumber(90), None).await.unwrap().issue;
+    fake.set_role(login("alice"), RepoRole::Write);
+    fake.set_role(login("bob"), RepoRole::Admin);
+    fake.set_role(login("reader"), RepoRole::Read);
+    fake.set_role(login(BOT), RepoRole::Admin);
+    for (sender, is_bot, answer) in [
+        ("alice", false, Ok(())),
+        ("bob", false, Ok(())),
+        (
+            "reader",
+            false,
+            Err(NotApprover::NoWriteAccess(RepoRole::Read)),
+        ),
+        (
+            "stranger",
+            false,
+            Err(NotApprover::NoWriteAccess(RepoRole::NoAccess)),
+        ),
+        ("alice", true, Err(NotApprover::Bot)),
+        (BOT, false, Err(NotApprover::Bot)),
+    ] {
+        assert_eq!(
+            issue_approver(&fake, &filed, &login(sender), is_bot)
+                .await
+                .unwrap(),
+            answer,
+            "{sender} {is_bot}"
+        );
+    }
 }
 
 #[test]

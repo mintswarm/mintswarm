@@ -1,6 +1,6 @@
 # mintswarm-server
 
-The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log, serves that log to watch clients and keeps each issue's `msw-state` in step from them, judges the approvals given on the tracker and merges the factory pull requests a person approved; `state-sync` applies the `msw-state` rule once to the issues it is given, through a running `serve`; `approvals` judges the approvals of the issues and the pull requests it is given once, through a running `serve`, and `approvals commands` prints a package's Commands section; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; `tool` runs the plane's jobs and built-ins for one subject, `tool file-tickets` filing an approved decomposition's children as the keeper and `tool land` landing a pull request as the keeper through the keeper's land operation; `cla rows`, `cla record` and `cla mark-evidence` move the plane's CLA records between its database and the files `tool cla check` reads and prints; `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents; and `project setup memories` creates the memory store branch as the bee and protects it with two rulesets made as the envoy's signed-in user.
+The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log, serves that log to watch clients and keeps each issue's `msw-state` in step from them, judges the approvals given on the tracker and merges the factory pull requests a person approved; `state-sync` applies the `msw-state` rule once to the issues it is given, through a running `serve`; `approvals` judges the approvals of the issues and the pull requests it is given once, through a running `serve`, and `approvals commands` prints a package's Commands section; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; `tool` runs the plane's jobs and built-ins for one subject, `tool file-tickets` filing an approved decomposition's children as the keeper and `tool land` landing a pull request as the keeper through the keeper's land operation; `cla rows`, `cla record` and `cla mark-evidence` move the plane's CLA records between its database and the files `tool cla check` reads and prints; `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents; `project setup memories` creates the memory store branch as the bee and protects it with two rulesets made as the envoy's signed-in user; and `project setup landing` requires `mintswarm/landing` and the always-run CI checks on a repository's work branch through a ruleset made as the envoy's signed-in user.
 
 ## Running the control plane
 
@@ -511,22 +511,23 @@ The keeper's App config is checked as `comment` checks it. The project config is
 ## Assigning and releasing an issue's owner as the keeper
 
 ```sh
-mintswarm-server assign|release --repo OWNER/NAME N REASON
+mintswarm-server assign --repo OWNER/NAME [--base COMMIT] N REASON
+mintswarm-server release --repo OWNER/NAME N REASON
 ```
 
-`assign` assigns issue `N` to the person it waits on, as the keeper, and prints that login. `release` removes the assignments the plane made on it. `N` is the issue's number, 1 or more, and `REASON` is one of the eight assignment reasons:
+`assign` assigns issue `N` to the people it waits on, as the keeper, and prints their logins. `release` removes the assignments the plane made on it. `N` is the issue's number, 1 or more, and `REASON` is one of the eight assignment reasons:
 
-- `plan`, `design`, `decomposition`, `needs_input`, `external_steps` and `escalation` wait on the issue's owner. `assign` assigns the issue's author, or for a bot-filed issue the author of the nearest ancestor up its parent chain that a person filed, the same owner the approvals evaluator assigns. An owner already assigned is not assigned again.
+- `plan`, `design`, `decomposition`, `needs_input`, `external_steps` and `escalation` wait on the issue's owner. `assign` assigns the issue's author, or for a bot-filed issue the author of the nearest ancestor up its parent chain that a person filed, the same owner the approvals evaluator assigns. An issue with neither is unowned, and `assign` assigns its root code owners: the individual logins of the last CODEOWNERS rule whose pattern covers every path (`*`, `**` or `/**`), read at `--base`, a full commit id, with teams, e-mail owners and bots left out. A login already assigned is not assigned again.
 - `pr` and `merge` wait on the code owners `#358` chooses, which does not exist yet. `assign` refuses them before any key is read or request sent.
 - `release` takes every reason, and whatever the reason removes the assignments that the keeper's or the bee's bot login made, or that were made through either App, and keeps the ones a person made. The bee counts when its config loads from `MSW_APP_CONFIG` or `~/.config/mintswarm/bee-app.json`.
 
 The keeper's App config is found and checked as for [`comment`](#posting-a-comment-as-the-keeper), and refused in the same order. The token is minted in process from that config, with `issues` and `pull_requests` write and `metadata` read for this repository only; an inherited `MSW_TOKEN` is never read.
 
-On success `assign` prints the assigned owner's login and a newline on stdout, and `release` prints nothing. Neither the token, the App JWT nor any part of the private key appears on stdout or stderr. Exit codes:
+On success `assign` prints each login assigned and a newline on stdout, and `release` prints nothing. Neither the token, the App JWT nor any part of the private key appears on stdout or stderr. Exit codes:
 
-- `0`: done; for `assign`, the owner's login is on stdout.
-- `2`: refused before GitHub is reached: a bad argument, `assign` with `pr` or `merge` (the line names `#358` and says nothing was sent), an unusable environment, a keeper config refused as above, a key that cannot be read, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server assign: ` or `mintswarm-server release: ` line on stderr says why.
-- `1`: anything else: a failure while reaching GitHub or answered by it; an issue with no person-filed ancestor, whose line names the issue and says no one was assigned; GitHub leaving an assignee unchanged, as it does for a login it cannot assign; or an owner's login that could not be written to stdout after the assignment. Nothing is on stdout, and one line on stderr says why.
+- `0`: done; for `assign`, the logins assigned are on stdout.
+- `2`: refused before GitHub is reached: a bad argument, a `--base` that is not a full commit id among them, `assign` with `pr` or `merge` (the line names `#358` and says nothing was sent), an unusable environment, a keeper config refused as above, a key that cannot be read, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server assign: ` or `mintswarm-server release: ` line on stderr says why.
+- `1`: anything else: a failure while reaching GitHub or answered by it; an unowned issue without `--base`, whose line names the issue, says no one was assigned and that `--base` is needed; an unowned issue whose CODEOWNERS at `--base` names no root code owners, whose line names the issue and says no one was assigned; an owner walk that loops or ends at a login that is not valid; GitHub leaving an assignee unchanged, as it does for a login it cannot assign; or a login that could not be written to stdout after the assignment. Nothing is on stdout, and one line on stderr says why.
 
 ## Recording CLA signatures and commits
 
@@ -747,6 +748,43 @@ Neither the tokens, the device code, the App JWT nor any part of the private key
 - `0`: done.
 - `2`: refused before anything is written: a setup or config error; a mint refused before GitHub was reached; the device flow refused, declined, expired or disabled; a missing envoy installation, `administration: write` or repository; or a differing ruleset. One `mintswarm-server project setup memories: ` line on stderr says why.
 - `1`: any other GitHub failure, before or after the writes, a failed read-back among them. One `mintswarm-server project setup memories: ` line on stderr says why, and the stdout lines already printed say what was done.
+
+## Requiring the landing check on the work branch
+
+```sh
+mintswarm-server project setup landing --setup FILE --repo OWNER/NAME [--github-api URL] [--github-web URL]
+```
+
+`project setup landing` is the setup step that makes `mintswarm/landing`, and the CI checks that run on every pull request, required checks on a repository's work branch (see [The setup file](../../docs/architecture/projects.md#the-setup-file)). It runs while the project's admin signs in through the envoy App, and needs the keeper and the envoy role configs.
+
+- `--setup FILE`: the project setup file, loaded as `load_project_setup` loads it.
+- `--repo OWNER/NAME`: the code repository whose entry gives the work branch and `required_ci`, matched ignoring ASCII case.
+- `--github-api URL`: GitHub's REST API, `https://api.github.com` by default.
+- `--github-web URL`: GitHub's web host, which serves the device flow, `https://github.com` by default.
+
+The CI checks it requires are exactly the names the repository's `required_ci` lists, `[gates]` when the key is absent and none for `required_ci: []`. List only checks that run on every pull request into the work branch: a matrix job's own check, such as a `gate` job's `${{ matrix.name }}`, and a check of a path-filtered or conditional workflow never report on a pull request that does not select them, and would hold it pending for ever.
+
+Every check runs before the first write, in this order:
+
+1. The keeper's App config, found and checked as for [`comment`](#posting-a-comment-as-the-keeper), and the envoy's key-less role config (the file `MSW_ENVOY_CONFIG` names, or `~/.config/mintswarm/envoy-app.json`) load.
+2. **The bootstrap check.** GitHub offers a check tied to an App only once that App has posted it recently, so with a keeper token of `checks`, `pull_requests` and `metadata` read the step lists the pull requests into the work branch, of any state, most recently updated first, at most three pages of 100. It keeps those whose `updated_at` is within the last seven days, and reads all the check runs on each one's head, newest first and each head once, until every check has passed. `mintswarm/landing` passes with a run by the keeper App, and each `required_ci` name with a run by github-actions, each completed within the seven days. The `app.id` of the most recent github-actions run of a name is that name's integration id in the ruleset, so no App id is a constant. Each passed check prints `bootstrap <check> <integration id> <completed_at>` on stdout. A failed check refuses with exit 2 before anyone is asked to sign in, naming each check with no recent run, its App and the date of the latest older run, or that none was found, and saying that the step can run once the keeper has completed a `mintswarm/landing` on a pull request into the work branch.
+3. The envoy's device flow and the envoy's installation, `administration: write` and repository, checked as `project setup memories` checks them, with the same sign-in line.
+4. With the user token, the repository's own rulesets are listed. A ruleset already named `mintswarm-landing` is read by id and compared with the expected one as `project setup memories` compares, its required checks as a set of context and integration id whatever their order, and its `strict_required_status_checks_policy` and `do_not_enforce_on_create`. A difference is named and nothing is written.
+
+Then, when it is missing, the write: **`mintswarm-landing`,** as the envoy user, on `refs/heads/<work_branch>`, with one `required_status_checks` rule. Its checks are `mintswarm/landing` with the keeper App's id and each `required_ci` name with the github-actions id the bootstrap check found, and `strict_required_status_checks_policy` and `do_not_enforce_on_create` are both `false`. Its one bypass actor is the keeper App, in pull-request mode. A read-back then checks that the rules GitHub applies to the work branch include its `required_status_checks` rule, and that the ruleset, read by id, still matches.
+
+stdout carries the bootstrap lines, the sign-in line, then `ruleset mintswarm-landing <id> created` or `ruleset mintswarm-landing <id> already present`.
+
+- **A re-run** against a matching ruleset writes nothing and exits 0, but it needs the same recent runs: the bootstrap check runs first whatever exists, since the ruleset's CI integration ids come from it, and otherwise exits 2.
+- **A recent run on an older pull request.** Posting a check run does not move a pull request's `updated_at`, so a recent run on a pull request last updated before the seven days is not seen. A fresh keeper run, for example after a push to a pull request into the work branch, clears the refusal.
+- **The window's edge.** A run just inside the seven days at the check may be outside it by the create, and GitHub then refuses the integration id, exit 1. Run the step again once the keeper has posted again.
+- **The skipped poster.** Once the ruleset exists, every pull request into the work branch needs a `mintswarm/landing` from the keeper. The step requires the plane's skipped poster to be running, a `serve` with a bee config loaded and so no `skipped_poster_off` line, or every person's, glossary and fork pull request into the work branch stays pending. The step cannot check this.
+
+Neither the tokens, the device code, the App JWT nor any part of the private key appears on stdout or stderr. Exit codes:
+
+- `0`: done.
+- `2`: refused before anything is written: a setup or config error; a `--repo` the setup file does not list; a mint refused before GitHub was reached; a failed bootstrap check; the device flow refused, declined, expired or disabled; a missing envoy installation, `administration: write` or repository; or a differing ruleset. One `mintswarm-server project setup landing: ` line on stderr says why.
+- `1`: any other GitHub failure, before or after the write, a failed read-back among them. One `mintswarm-server project setup landing: ` line on stderr says why, and the stdout lines already printed say what was done.
 
 ## Testing the memory store end to end
 

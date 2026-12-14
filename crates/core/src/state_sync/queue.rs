@@ -54,13 +54,14 @@ use std::time::{Duration, SystemTime};
 
 use mintswarm_config::PLAN_APPROVED;
 use mintswarm_domain::field::{FieldSource, LabelPattern};
+use mintswarm_domain::hosting::RepoReads;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId};
 use mintswarm_domain::item_dag::ItemKey;
 use mintswarm_domain::item_dag::pull::PullKey;
 use mintswarm_domain::item_graph::ItemRef;
 use mintswarm_domain::tracker::{
-    ArtifactReads, Assignments, Collaborators, CommentEdits, Comments, Direction, FieldHistory,
-    Fields, Issues, Links, Login, Reactions, Statuses,
+    ArtifactReads, Assignments, CodeOwners, Collaborators, CommentEdits, Comments, Direction,
+    FieldHistory, Fields, Issues, Links, Login, Reactions, Statuses,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_proto::job::kind::Kind;
@@ -899,6 +900,8 @@ pub struct Evaluator<T, B> {
     settings: Settings,
     sink: Sink,
     approvals: bool,
+    /// The branch whose head the root code owners of an unowned issue are read at.
+    work_branch: Option<BranchName>,
     keeper: Option<KeeperHook>,
 }
 
@@ -922,7 +925,9 @@ where
         + Reactions
         + CommentEdits
         + ArtifactReads
-        + FieldHistory,
+        + FieldHistory
+        + CodeOwners
+        + RepoReads,
     T::Error: ReadFailure,
     B: BlobStore,
 {
@@ -944,6 +949,7 @@ where
             settings,
             sink: Arc::new(|line: &str| tracing::info!(target: "state_sync", "{line}")),
             approvals: false,
+            work_branch: None,
             keeper: None,
         }
     }
@@ -953,6 +959,15 @@ where
     #[must_use]
     pub fn with_approvals(mut self) -> Self {
         self.approvals = true;
+        self
+    }
+
+    /// The evaluators with `work_branch` as the base of the approvals evaluation: opening the
+    /// wait of an unowned issue assigns its root code owners, read from CODEOWNERS at the
+    /// branch's head. Without it, such an opening assigns no one.
+    #[must_use]
+    pub fn with_work_branch(mut self, work_branch: BranchName) -> Self {
+        self.work_branch = Some(work_branch);
         self
     }
 
@@ -987,6 +1002,7 @@ where
                 &*self.tracker,
                 &*self.blobs,
                 &self.settings,
+                self.work_branch.as_ref(),
                 issue.clone(),
                 cause,
                 entry.label.as_ref(),
@@ -1189,6 +1205,8 @@ where
         + CommentEdits
         + ArtifactReads
         + FieldHistory
+        + CodeOwners
+        + RepoReads
         + Send
         + Sync
         + 'static,

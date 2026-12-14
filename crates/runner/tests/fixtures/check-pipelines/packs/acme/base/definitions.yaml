@@ -1,0 +1,5 @@
+# The one document of @acme/base: an agent the importing sets may call.
+version: 1
+
+agents:
+  reviewer: { model: m1 }

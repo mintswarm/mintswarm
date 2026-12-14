@@ -38,7 +38,7 @@ use mintswarm_runner::tool::{
     decomposition_floor, fact, frontmatter, gate_launch, gate_paths, gate_select, glossary,
     guideline_pack, job_agent, job_inputs, metrics, msw_tracker, msw_vcs, plan_decision,
     plan_floor, pr, pr_labels, push, readiness, related, render_agents, run_gates, save_output,
-    ship, size, template,
+    ship, size, template, wall_clock,
 };
 
 /// The mintswarm runner
@@ -597,6 +597,8 @@ enum Tool {
         override_usage = "mintswarm-runner tool check config --config FILE --setup FILE; \
                           mintswarm-runner tool check otlp-boundary --manifests PATH... \
                           --sources PATH... [--except PATH...]; \
+                          mintswarm-runner tool check pipelines --definitions DIR --packs DIR... \
+                          --config FILE [--settings DIR]; \
                           mintswarm-runner tool check sync --stages FILE --stage-dir DIR \
                           --agents DIR --runner-sources DIR --cargo-toml FILE --toolchain FILE \
                           --dockerignore FILE"
@@ -617,6 +619,17 @@ enum Tool {
     )]
     Template {
         /// `render ...`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Print every stage's wall-clock limit and the default, in whole seconds, as one JSON object
+    #[command(
+        name = "wall-clock",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool wall-clock"
+    )]
+    WallClock {
+        /// No operands; any is refused by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -1272,6 +1285,15 @@ fn main() -> ExitCode {
             template::run(
                 &argv,
                 &cwd,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::WallClock { .. }) => {
+            let (argv, _) = or_exit!(path_only("wall-clock"));
+            wall_clock::run(
+                &argv,
+                &work_dir,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )

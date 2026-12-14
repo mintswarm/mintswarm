@@ -14,7 +14,7 @@ use mintswarm_domain::tracker::{
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
     CompareStatus, Comparison, FilePatch, GitHubReads, Kinds, PullState, PullSummary, ReadError,
-    RetryPolicy, Token,
+    RetryPolicy, TimedCheckRun, Token,
 };
 use serde_json::Value;
 use support::{Request, Responder};
@@ -799,6 +799,136 @@ async fn open_pulls_from_a_head_are_listed_and_none_for_a_branch_without_one() {
         ]
     );
     assert_gets_with_the_token(&requests);
+}
+
+#[tokio::test]
+async fn pulls_into_a_base_are_listed_in_any_state_newest_first_with_the_base_encoded() {
+    let responder = Responder::start().await;
+    let mut closed = listed_pull(421);
+    closed["state"] = "closed".into();
+    closed["closed_at"] = "2026-11-28T12:00:00Z".into();
+    responder.reply(200, Value::from(vec![listed_pull(420), closed]).to_string());
+    let summaries = client(&responder)
+        .list_pulls_into(&token(), &BranchName("release/2.0".into()), 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        summaries
+            .iter()
+            .map(|pull| (pull.number.clone(), pull.state))
+            .collect::<Vec<_>>(),
+        [
+            (PrNumber(420), PullState::Open),
+            (PrNumber(421), PullState::Closed)
+        ]
+    );
+    let requests = responder.requests();
+    assert_eq!(
+        paths(&requests),
+        vec![format!(
+            "{PULLS_PATH}?state=all&base=release%2F2.0&sort=updated&direction=desc&per_page=100&page=1"
+        )]
+    );
+    assert_gets_with_the_token(&requests);
+}
+
+#[tokio::test]
+async fn a_listing_of_pulls_into_a_base_stops_after_max_pages() {
+    let responder = Responder::start().await;
+    responder.reply(200, pulls_page(1));
+    let summaries = client(&responder)
+        .list_pulls_into(&token(), &BranchName("master".into()), 1)
+        .await
+        .unwrap();
+    assert_eq!(summaries.len(), 100);
+    assert_eq!(responder.requests().len(), 1);
+}
+
+/// A check-run listing holding `runs`.
+fn check_run_page(runs: Vec<Value>) -> String {
+    serde_json::json!({ "total_count": runs.len(), "check_runs": runs }).to_string()
+}
+
+#[tokio::test]
+async fn timed_check_runs_carry_their_app_and_completion_time() {
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        check_run_page(vec![
+            serde_json::json!({
+                "id": 1, "name": "gates", "status": "completed", "conclusion": "success",
+                "completed_at": "2026-12-01T10:00:00Z",
+                "app": { "id": 15368, "slug": "github-actions", "name": "GitHub Actions" },
+            }),
+            serde_json::json!({
+                "id": 2, "name": "mintswarm/landing", "status": "in_progress",
+                "conclusion": null, "completed_at": null,
+                "app": { "id": 42, "slug": "acme-keeper" },
+            }),
+            serde_json::json!({
+                "id": 3, "name": "orphan", "status": "completed", "conclusion": "neutral",
+                "completed_at": "2026-12-02T00:00:00Z", "app": null,
+            }),
+        ]),
+    );
+    let sha = RevId(HEAD.into());
+    let runs = client(&responder)
+        .read_timed_check_runs(&token(), &sha)
+        .await
+        .unwrap();
+    assert_eq!(
+        runs,
+        [
+            TimedCheckRun {
+                name: "gates".into(),
+                app_id: Some(15368),
+                app_slug: Some("github-actions".into()),
+                completed_at: Some("2026-12-01T10:00:00Z".into()),
+            },
+            TimedCheckRun {
+                name: "mintswarm/landing".into(),
+                app_id: Some(42),
+                app_slug: Some("acme-keeper".into()),
+                completed_at: None,
+            },
+            TimedCheckRun {
+                name: "orphan".into(),
+                app_id: None,
+                app_slug: None,
+                completed_at: Some("2026-12-02T00:00:00Z".into()),
+            },
+        ]
+    );
+    let requests = responder.requests();
+    assert_eq!(
+        paths(&requests),
+        [format!(
+            "/repos/acme/widgets/commits/{HEAD}/check-runs?filter=all&per_page=100&page=1"
+        )]
+    );
+    assert_gets_with_the_token(&requests);
+}
+
+#[tokio::test]
+async fn a_timed_check_run_with_a_malformed_completion_time_is_unexpected() {
+    for completed_at in [Value::from("2026-12-01 10:00:00"), Value::from(7)] {
+        let responder = Responder::start().await;
+        responder.reply(
+            200,
+            check_run_page(vec![serde_json::json!({
+                "id": 1, "name": "gates", "completed_at": completed_at,
+                "app": { "id": 15368, "slug": "github-actions" },
+            })]),
+        );
+        let error = client(&responder)
+            .read_timed_check_runs(&token(), &RevId(HEAD.into()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ReadError::Unexpected { .. }),
+            "{completed_at}: {error:?}"
+        );
+    }
 }
 
 /// A full page of pull requests numbered from `first`.

@@ -1,0 +1,6 @@
+# The pack.yaml of the pipeline pack the fixture sets import as @acme/base.
+name: base
+version: 0.1.0
+format: 1
+documents:
+  - definitions.yaml

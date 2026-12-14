@@ -9,8 +9,8 @@
 //! that homes `pipeline.gates.format`, at the definitions location, and
 //! `LoadContext::from_config`, whose tracker action names are the config's `tracker.actions`,
 //! whose settings tree is `settings.yaml`, its `approval` knobs included, which the config checks,
-//! and whose resolved settings take each program key from its home document, which a compiled
-//! program holds.
+//! whose resolved settings take each program key from its home document, which a compiled
+//! program holds, and which equals `LoadContext::from_documents` over the loaded documents.
 
 #![cfg(test)]
 
@@ -2260,6 +2260,46 @@ fn settings_approval_knob_loads_into_the_load_context() {
     assert_eq!(
         context.settings["pipeline"]["landing"]["mode"],
         json!("human")
+    );
+}
+
+#[test]
+fn from_documents_over_the_loaded_documents_equals_from_config() {
+    let project = one_repo();
+    let settings = format!(
+        "{SETTINGS}{APPROVAL}actions:\n  approve_plan: {{ people: issue_owner, apps: [] }}\n"
+    );
+    let mut reader = documents(&project, &[("a", REPOSITORY)], &settings);
+    reader.put(
+        project.settings(),
+        SETTINGS_PIN,
+        "repository-settings/a.yaml",
+        "actions:\n  merge: { people: none, apps: [keeper] }\n",
+    );
+    let config = load(&reader, &project).expect("the documents load");
+    let repository_settings: Vec<&Value> = config
+        .repository_settings_documents()
+        .iter()
+        .filter_map(|(_, settings)| settings.document.as_ref().map(|document| document.value()))
+        .collect();
+    assert_eq!(repository_settings.len(), 1);
+    let context = LoadContext::from_config(&config);
+    let repositories: Vec<(RepoKey, &Value)> = config
+        .repositories()
+        .iter()
+        .map(|(key, document)| (key.clone(), document.value()))
+        .collect();
+    assert_eq!(
+        LoadContext::from_documents(
+            config.settings().value(),
+            &repository_settings,
+            &repositories
+        ),
+        context
+    );
+    assert_eq!(
+        context.tracker_actions,
+        BTreeSet::from(["approve_plan".to_owned(), "merge".to_owned()])
     );
 }
 

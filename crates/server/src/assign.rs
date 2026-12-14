@@ -5,8 +5,9 @@
 //! `assign` takes the owner reasons, for which
 //! [`owner_reason`](mintswarm_core::approvals::approver::owner_reason) holds, and assigns the
 //! issue's author, or for a bot-filed issue the author of the nearest person-filed ancestor,
-//! through [`assign_owner`], the evaluator's own assignment; it prints the owner's login on
-//! stdout. `pr` and `merge` assign the code owners #358 chooses, which does not exist yet, so
+//! through [`assign_owner`], the evaluator's own assignment; an unowned issue, with neither, is
+//! assigned its root code owners, read from CODEOWNERS at `--base`, a full commit id. It prints
+//! each login assigned on its own line on stdout. `pr` and `merge` assign the code owners #358 chooses, which does not exist yet, so
 //! `assign` refuses them before anything is read or sent. `release` takes every reason, and
 //! removes the assignments the keeper's or a bee's bot login or App made, keeping those a person
 //! made. The keeper's App config is refused when it is missing, has no usable slug, or is the
@@ -19,16 +20,17 @@ use clap::ValueEnum;
 use mintswarm_core::approvals::approver::{ApproverError, assign_owner, owner_reason};
 use mintswarm_core::keeper_client::{KeeperClient, KeeperError};
 use mintswarm_core::mint::MintSource;
-use mintswarm_domain::ids::IssueNumber;
+use mintswarm_domain::ids::{IssueNumber, RevId};
 use mintswarm_domain::tracker::{AssignmentReason, Assignments, Login};
-use mintswarm_github::{KeyStoreEnv, KeyStoreError};
+use mintswarm_github::{KeyStoreEnv, KeyStoreError, is_commit_id};
 
 use crate::token::{error_line, split_repo};
 
 /// The exit code of a refusal before GitHub is reached.
 pub const REFUSED: u8 = 2;
 /// The exit code of a failure while reaching GitHub, one GitHub answered, an issue with no
-/// owner, an assignee GitHub left unchanged, or an owner's login that could not be written.
+/// owner or no one to assign, an assignee GitHub left unchanged, or a login assigned that could
+/// not be written.
 pub const FAILED: u8 = 1;
 
 /// Which of the two subcommands runs.
@@ -59,6 +61,9 @@ pub struct Request {
     pub issue: u64,
     /// Why the issue is assigned or released.
     pub reason: AssignmentReason,
+    /// The commit `assign` reads an unowned issue's root code owners at, as given; `None` when
+    /// not given.
+    pub base: Option<String>,
 }
 
 /// The reasons on the command line, one per [`AssignmentReason`], in snake case.
@@ -114,6 +119,8 @@ enum AssignCommandError {
         reason_name(*.0)
     )]
     CodeOwners(AssignmentReason),
+    #[error("--base must be a full commit id, not '{0}'")]
+    Base(String),
     #[error(transparent)]
     Keeper(#[from] KeeperError),
     #[error("#{issue} has no owner, and no one was assigned")]
@@ -122,16 +129,42 @@ enum AssignCommandError {
         #[source]
         source: ApproverError<KeeperError>,
     },
-    #[error("{} was assigned, but its login could not be written to stdout", login.0)]
-    Write { login: Login },
+    #[error(
+        "#{issue} is unowned, and no one was assigned: --base is needed to read its root code \
+         owners"
+    )]
+    NoBase { issue: u64 },
+    #[error(
+        "#{issue} is unowned and CODEOWNERS at --base names no root code owners, so no one was \
+         assigned"
+    )]
+    NoRootOwners { issue: u64 },
+    #[error(
+        "{} assigned, but the logins could not be written to stdout",
+        joined(logins)
+    )]
+    Write { logins: Vec<Login> },
+}
+
+/// `logins`, comma-separated.
+fn joined(logins: &[Login]) -> String {
+    logins
+        .iter()
+        .map(|login| login.0.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 impl AssignCommandError {
     fn exit_code(&self) -> u8 {
         match self {
-            Self::Repo(_) | Self::CodeOwners(_) => REFUSED,
+            Self::Repo(_) | Self::CodeOwners(_) | Self::Base(_) => REFUSED,
             Self::Keeper(error) if error.before_request() => REFUSED,
-            Self::Keeper(_) | Self::Owner { .. } | Self::Write { .. } => FAILED,
+            Self::Keeper(_)
+            | Self::Owner { .. }
+            | Self::NoBase { .. }
+            | Self::NoRootOwners { .. }
+            | Self::Write { .. } => FAILED,
         }
     }
 }
@@ -139,11 +172,12 @@ impl AssignCommandError {
 /// Runs `action` on the issue `request` names, on GitHub at `source` as the keeper, with
 /// `lookup` reading the environment and `key_env` the key store's environment.
 ///
-/// `assign` writes the owner's login and LF to `stdout`; `release` writes nothing. Gives 0 when
-/// done; otherwise writes nothing more to `stdout` and one `mintswarm-server assign: ` or
-/// `mintswarm-server release: ` line to `stderr`, and gives [`REFUSED`] for a bad argument, an
-/// `assign` with a `pr` or `merge` reason, or a refusal before GitHub is reached, and [`FAILED`]
-/// for anything else.
+/// `assign` writes each login assigned and LF to `stdout`; `release` writes nothing. Gives 0
+/// when done; otherwise writes nothing more to `stdout` and one `mintswarm-server assign: ` or
+/// `mintswarm-server release: ` line to `stderr`, and gives [`REFUSED`] for a bad argument (a
+/// `--base` that is not a full commit id among them), an `assign` with a `pr` or `merge`
+/// reason, or a refusal before GitHub is reached, and [`FAILED`] for anything else, an unowned
+/// issue with no `--base` or no root code owners at it among them.
 pub async fn run(
     action: Action,
     request: &Request,
@@ -176,12 +210,17 @@ async fn act(
     if action == Action::Assign && !owner_reason(request.reason) {
         return Err(AssignCommandError::CodeOwners(request.reason));
     }
+    let base = match &request.base {
+        Some(base) if !is_commit_id(base) => return Err(AssignCommandError::Base(base.clone())),
+        base => base.clone().map(RevId),
+    };
     let keeper = KeeperClient::new(owner, repo, source, lookup, key_env)?;
     let number = IssueNumber(request.issue);
     match action {
         Action::Assign => {
             let issue = keeper.read_issue(number).await?;
-            let login = assign_owner(&keeper, &issue, None, request.reason)
+            let had_base = base.is_some();
+            let logins = assign_owner(&keeper, &issue, None, base, request.reason)
                 .await
                 .map_err(|error| match error {
                     ApproverError::Tracker(error) => AssignCommandError::Keeper(error),
@@ -189,12 +228,23 @@ async fn act(
                         issue: request.issue,
                         source: owner,
                     },
+                    ApproverError::NoAssignee { .. } if had_base => {
+                        AssignCommandError::NoRootOwners {
+                            issue: request.issue,
+                        }
+                    }
+                    ApproverError::NoAssignee { .. } => AssignCommandError::NoBase {
+                        issue: request.issue,
+                    },
                 })?;
-            let line = format!("{}\n", login.0);
+            let text: String = logins
+                .iter()
+                .map(|login| format!("{}\n", login.0))
+                .collect();
             stdout
-                .write_all(line.as_bytes())
+                .write_all(text.as_bytes())
                 .and_then(|()| stdout.flush())
-                .map_err(|_| AssignCommandError::Write { login })
+                .map_err(|_| AssignCommandError::Write { logins })
         }
         Action::Release => Ok(keeper.release(number).await?),
     }
@@ -281,9 +331,12 @@ mod tests {
                 },
                 FAILED,
             ),
+            (AssignCommandError::Base("master".to_owned()), REFUSED),
+            (AssignCommandError::NoBase { issue: 7 }, FAILED),
+            (AssignCommandError::NoRootOwners { issue: 7 }, FAILED),
             (
                 AssignCommandError::Write {
-                    login: Login("alice".to_owned()),
+                    logins: vec![Login("alice".to_owned())],
                 },
                 FAILED,
             ),

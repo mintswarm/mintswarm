@@ -25,7 +25,9 @@
 //! holds the live checks, each run as a gate on the files given as its arguments:
 //! [`check::config`] checks a repository config and a project setup file and prints what it
 //! resolved from them, [`check::otlp_boundary`] checks that no manifest adds an OTLP crate and no
-//! source outside the given exceptions names the generated OTLP types, and [`check::sync`] checks
+//! source outside the given exceptions names the generated OTLP types, [`check::pipelines`]
+//! checks pipeline definitions and packs against a config's tracker actions and settings, and
+//! [`check::sync`] checks
 //! the quoted stage rules, the rendered agents, the runner's sources and the Cargo and Docker
 //! manifests, and prints the agents' generator and the Docker inclusions.
 //!
@@ -133,6 +135,10 @@
 //! CSV, over [`mintswarm_rules::metrics`], where every figure is defined. It is checked by
 //! `rust-test` rather than a self-test.
 //!
+//! [`wall_clock`] has no Python counterpart: it prints every stage's wall-clock limit and the
+//! default as one JSON object, in whole seconds, from the work directory's `runner.yaml`. It is
+//! checked by `rust-test` rather than a self-test.
+//!
 //! [`frontmatter`] has no Python counterpart: `show` prints a stage artefact's frontmatter as JSON
 //! once it reads as its kind's, and `render --key` prints a data key as markdown for people,
 //! both over [`mintswarm_rules::frontmatter`], whose renderer table it passes the key to. It is
@@ -171,7 +177,7 @@
 //! landing-floor, landing-decision, pr, push, field, ship, address, ancestor-decisions, render-agents, job-agent,
 //! readiness and guideline-pack. The path-only tools, which open no checkout and resolve their path operands
 //! against the current directory, refuse it: save-output, artefact, artefact-name, approval-record, size,
-//! frontmatter, check, template, prefetch, screen and metrics. corpus, fact and related decide per subcommand:
+//! frontmatter, check, template, prefetch, screen, metrics and wall-clock. corpus, fact and related decide per subcommand:
 //! corpus seed, fact end, fact root, fact append with `--repo` and related write require it, and
 //! corpus sync, fact request, fact decision, plain fact append and related check refuse it.
 //! tracker takes it optionally, to name the job whose served-results log records the call. The
@@ -227,4 +233,5 @@ pub mod size;
 pub mod step_record;
 pub mod template;
 pub mod tracker;
+pub mod wall_clock;
 pub mod worktree;

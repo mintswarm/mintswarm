@@ -275,12 +275,37 @@ The shell scripts read `MSW_REPO`, `MSW_APP_CONFIG` and `MSW_KEEPER_CONFIG`. `mi
 
 These need the organisation's admin rights, so no script runs them. The "Keeper" and "Setup" sections of the [GitHub README](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/.mintswarm/dogfood/github/README.md#keeper) give the API form of each ruleset.
 
-1. **The work branch's ruleset.** In the repository's settings, Rules, Rulesets, have a ruleset that targets `main` and requires a pull request. Add the keeper to its bypass list, set to "For pull requests only": that is what lets the keeper's `mintswarm-server tool land` merge. Removing it again is the kill switch.
+1. **The work branch's pull-request ruleset.** In the repository's settings, Rules, Rulesets, have a ruleset that targets `main` and requires a pull request. Add the keeper to its bypass list, set to "For pull requests only": that is what lets the keeper's `mintswarm-server tool land` merge. Removing the keeper from the bypass lists of both work-branch rulesets, this one and `mintswarm-landing` (step 7), is the kill switch: it stops at once the landings that need the keeper's bypass. A PR a person approved can still merge without it, so uninstalling the keeper App is the hard stop.
 2. **Pull requests.** Allow squash merging, which `mintswarm-server tool land` uses, and turn on automatic deletion of head branches.
 3. **`mintswarm-glossary-branches`.** A ruleset that targets `refs/heads/mintswarm-glossary/**`, with the rules creation, update and non_fast_forward, and the bee as its only bypass actor, set to "Always". `mintswarm-server tool land --glossary` trusts a glossary PR because only the bee can write its branch. Never add the keeper.
 4. **The `mintswarm/**` ruleset.** A ruleset that targets `refs/heads/mintswarm/**` in the same way, with the bee as its only bypass actor, so that only the bee writes factory branches. Never add the keeper: it lands PRs and never writes branches.
 5. **`mintswarm-branch-deletion`.** A ruleset that targets both `refs/heads/mintswarm/**` and `refs/heads/mintswarm-glossary/**` with the deletion rule only, and the bee and the keeper as its bypass actors, set to "Always". GitHub deletes a merged PR's head branch as the actor that merged it, and a ruleset's bypass list covers every rule in it, so deletion sits apart: the keeper may delete the branches of the PRs it merges, and still cannot create or push one. `mintswarm-server tool land` prints `head_branch: deleted` once GitHub has deleted it.
 6. **Code owners.** `request-review.py` and `assign-approvers.py` choose reviewers from CODEOWNERS and exit 2 when a changed path has no user code owner. Commit a `.github/CODEOWNERS` that covers every path, such as `* @alice`.
+7. **`mintswarm-landing`, later.** From the first pre-release after `v0.1.0-rc.1`; with `v0.1.0-rc.1` itself, skip this step, since its tooling posts no `mintswarm/landing` and its `serve` has no skipped poster, and the ruleset would hold every PR pending. This ruleset makes `mintswarm/landing` from the keeper App, and the CI checks your `required_ci` lists from github-actions, required checks on `main`.
+   - **The wait.** Wait until the keeper has completed a `mintswarm/landing` on a PR into `main`, and until github-actions has completed a run of each `required_ci` name. Then create the ruleset within seven days of those runs: GitHub offers a check tied to an App only after a recent run of it.
+   - **The form.** In the repository's settings, Rules, Rulesets, New branch ruleset:
+     - the name is `mintswarm-landing`, and Enforcement is "Active";
+     - Target branches is "Include by pattern" `main`, with no exclusions. Never "Include default branch", which GitHub stores as `~DEFAULT_BRANCH`, and never "All branches";
+     - "Require status checks to pass" is the only rule. Untick "Restrict deletions" and "Block force pushes", which the form ticks by default: the setup step compares the ruleset's rules and refuses on any extra one;
+     - its checks are `mintswarm/landing`, with the keeper App chosen as its source, and each name your `required_ci` lists (`gates` when the key is absent, none for `required_ci: []`), with GitHub Actions chosen as its source. Never "any source", which stores no App id;
+     - "Require branches to be up to date before merging" and "Do not require status checks on creation" are both off;
+     - its one bypass actor is the keeper, set to "For pull requests only".
+   - **The CI names.** Each must be a check that runs on every PR into `main`. For a matrix workflow that is its aggregate job, `gates` in `mintswarm-gates.yml`. Never a matrix job's own check, such as a gate's name, and never a check of a path-filtered or conditional workflow: a PR that does not select them never gets them, and they would hold it pending for ever.
+   - **The API form.** `POST repos/acme/widgets/rulesets`, with one `required_status_checks` entry for `mintswarm/landing` and one for each `required_ci` name:
+
+     ```
+     {"name": "mintswarm-landing", "target": "branch", "enforcement": "active",
+      "conditions": {"ref_name": {"include": ["refs/heads/main"], "exclude": []}},
+      "rules": [{"type": "required_status_checks", "parameters": {
+        "required_status_checks": [{"context": "mintswarm/landing", "integration_id": <keeper app id>},
+                                   {"context": "gates", "integration_id": <github-actions app id>}],
+        "strict_required_status_checks_policy": false, "do_not_enforce_on_create": false}}],
+      "bypass_actors": [{"actor_type": "Integration", "actor_id": <keeper app id>, "bypass_mode": "pull_request"}]}
+     ```
+
+     `<keeper app id>` is the `app_id` of `keeper-app.json`. `<github-actions app id>` is the `app.id` of a recent github-actions run of that check.
+   - **The keeper's posts.** `serve` must be running with the bee's config loaded (section 7), so that it prints no `skipped_poster_off` line. The keeper's skipped poster then sets `mintswarm/landing` to `skipped` on every PR into `main` that is not a pipeline PR: people's, glossary and fork PRs. On a pipeline PR a person approved, the keeper sets it to `success` on the head right before its squash merge, and sets it back when the merge lands nothing. Without the skipped poster every such PR stays pending.
+   - **With an envoy.** A project that has an envoy App runs the setup step `mintswarm-server project setup landing --setup .mintswarm/dogfood/project-setup.yaml --repo acme/widgets` instead, while an admin signs in through the envoy. It reads `required_ci` from the project setup file, checks the recent runs itself and makes the same ruleset, and reports `already present` for one made by hand as above. Its check reads only PRs updated within the seven days, and posting a check does not update a PR, so it does not see a recent run on a PR last updated before them; a fresh push to a PR into `main` brings fresh runs and clears this.
 
 ### Bot identity
 
@@ -296,7 +321,7 @@ Make every commit on a `mintswarm/*` branch the bee's, then check that a bee tok
 **Not now:**
 
 - The keeper's webhook URL and secret are set in section 7, once the tunnel exists.
-- No envoy App is created: the development runner of section 7 mints the runner's tokens as the bee, for the code repository and the memory store.
+- No envoy App is created: the development runner of section 7 mints the runner's tokens as the bee, for the code repository and the memory store. Without an envoy, step 7's `mintswarm-landing` is created by hand.
 
 ## 5. Project setup, config and gates
 
