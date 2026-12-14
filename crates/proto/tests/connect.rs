@@ -17,15 +17,16 @@ use mintswarm_proto::runner::v1::{
     ConnectRequest, ConnectResponse, Credential, CredentialDenialReason, CredentialFence,
     CredentialRequest, CredentialResponse, CredentialTarget, Denied, Directive, EventBatch,
     FetchBinding, GateCommand, GatesParameters, GoAway, GoAwayReason, Goodbye, GoodbyeReason,
-    Harness, Heartbeat, HeartbeatAck, HeldAttempt, Hello, HelloAccepted, HelloAck, HelloRejected,
-    HelloRejectionStatus, HelloRepository, InputRef, KeepRoundKind, KeepRoundParameters,
-    LandingFactsParameters, Lease, LeaseState, LoadSummary, MemoryStoreLocation, MemoryStoreTarget,
-    NeedBlobs, NoWork, OpenPullRequestBinding, PlaneAttemptState, PlaneHeldAttempt, ProbeResult,
-    ProjectRepository, PushBinding, PushParameters, Reauthenticate, Reauthenticated, Resend,
-    RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob, StepJob, StepKind,
-    SuspendReason, Telemetry, assignment, claim_result, connect_request, connect_response,
-    credential_request, credential_response, credential_target, directive, hello_ack, lease_state,
-    probe_result, step_job, usage,
+    Harness, HeadPushed, HeadRecorded, Heartbeat, HeartbeatAck, HeldAttempt, Hello, HelloAccepted,
+    HelloAck, HelloRejected, HelloRejectionStatus, HelloRepository, InputRef, KeepRoundKind,
+    KeepRoundParameters, LandingFactsParameters, Lease, LeaseState, LoadSummary,
+    MemoryStoreLocation, MemoryStoreTarget, NeedBlobs, NoWork, OpenPullRequestBinding,
+    PlaneAttemptState, PlaneHeldAttempt, ProbeResult, ProjectRepository, PushBinding,
+    PushParameters, Reauthenticate, Reauthenticated, Resend, RunnerMode, RunnerState,
+    SessionLimits, SessionTimings, StageJob, StepJob, StepKind, SuspendReason, Telemetry,
+    assignment, claim_result, connect_request, connect_response, credential_request,
+    credential_response, credential_target, directive, hello_ack, lease_state, probe_result,
+    step_job, usage,
 };
 use prost::Message;
 use std::collections::BTreeMap;
@@ -438,6 +439,14 @@ fn request_bodies() -> Vec<connect_request::Body> {
         connect_request::Body::Telemetry(Telemetry {
             metrics: Some(ExportMetricsServiceRequest::default()),
         }),
+        connect_request::Body::HeadPushed(HeadPushed {
+            request_id: "head-1".to_owned(),
+            repo_key: "mintswarm".to_owned(),
+            branch: "mintswarm/641-approval-shape".to_owned(),
+            previous_head: "a".repeat(40),
+            head: "b".repeat(40),
+            shape_kept: true,
+        }),
     ]
 }
 
@@ -487,6 +496,11 @@ fn response_bodies() -> Vec<connect_response::Body> {
             reason: GoAwayReason::Superseded.into(),
             reconnect_after: None,
         }),
+        connect_response::Body::HeadRecorded(HeadRecorded {
+            request_id: "head-1".to_owned(),
+            recorded: true,
+            detail: String::new(),
+        }),
     ]
 }
 
@@ -503,6 +517,7 @@ fn request_number(body: &connect_request::Body) -> u8 {
         connect_request::Body::Capabilities(_) => 8,
         connect_request::Body::Goodbye(_) => 10,
         connect_request::Body::Telemetry(_) => 11,
+        connect_request::Body::HeadPushed(_) => 12,
     }
 }
 
@@ -519,6 +534,7 @@ fn response_number(body: &connect_response::Body) -> u8 {
         connect_response::Body::NeedBlobs(_) => 8,
         connect_response::Body::Resend(_) => 9,
         connect_response::Body::GoAway(_) => 10,
+        connect_response::Body::HeadRecorded(_) => 11,
     }
 }
 
@@ -532,7 +548,7 @@ fn first_tag(encoded: &[u8]) -> u8 {
 fn connect_request_cases_have_the_design_numbers() {
     let bodies = request_bodies();
     let numbers: Vec<u8> = bodies.iter().map(request_number).collect();
-    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 10, 11]);
+    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12]);
     for body in bodies {
         let n = request_number(&body);
         let request = ConnectRequest { body: Some(body) };
@@ -547,7 +563,7 @@ fn connect_request_cases_have_the_design_numbers() {
 fn connect_response_cases_have_the_design_numbers() {
     let bodies = response_bodies();
     let numbers: Vec<u8> = bodies.iter().map(response_number).collect();
-    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     for body in bodies {
         let n = response_number(&body);
         let response = ConnectResponse { body: Some(body) };

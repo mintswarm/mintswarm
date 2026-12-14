@@ -20,18 +20,19 @@ use mintswarm_proto::runner::v1::{
     CredentialFence, CredentialRequest, CredentialResponse, CredentialTarget, Denied, Directive,
     DirectiveDisposition, DirectiveReceipt, EventBatch, Facts, FetchBinding, GateCommand,
     GateResult, GatesParameters, GetBlobHeader, GetBlobRequest, GetBlobResponse, GoAway,
-    GoAwayReason, Goodbye, GoodbyeReason, Harness, Heartbeat, HeartbeatAck, HeldAttempt, Hello,
-    HelloAccepted, HelloAck, HelloRejected, HelloRejectionStatus, HelloRepository, InputRef,
-    KeepRoundKind, KeepRoundParameters, LandingFactsParameters, Lease, LeaseState, LoadSummary,
-    MemoryStoreLocation, MemoryStoreTarget, NeedBlobs, NoWork, OpenPullRequestBinding,
-    PlaneAttemptState, PlaneHeldAttempt, ProbeResult, Progress, ProjectRepository, PushBinding,
-    PushParameters, PutBlobHeader, PutBlobRequest, PutBlobResponse, Reauthenticate,
-    Reauthenticated, RecordPut, RegisterRequest, RegisterResponse, Repository, Resend, RunnerEvent,
-    RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob, StageResult, StageStatus,
-    StatBlobsRequest, StatBlobsResponse, StepJob, StepKind, SuspendReason, Telemetry, Usage,
-    Warning, assignment, connect_request, connect_response, credential_request,
-    credential_response, credential_target, directive, get_blob_response, hello_ack, lease_state,
-    probe_result, progress, put_blob_request, runner_event, step_job, usage,
+    GoAwayReason, Goodbye, GoodbyeReason, Harness, HeadPushed, HeadRecorded, Heartbeat,
+    HeartbeatAck, HeldAttempt, Hello, HelloAccepted, HelloAck, HelloRejected, HelloRejectionStatus,
+    HelloRepository, InputRef, KeepRoundKind, KeepRoundParameters, LandingFactsParameters, Lease,
+    LeaseState, LoadSummary, MemoryStoreLocation, MemoryStoreTarget, NeedBlobs, NoWork,
+    OpenPullRequestBinding, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, Progress,
+    ProjectRepository, PushBinding, PushParameters, PutBlobHeader, PutBlobRequest, PutBlobResponse,
+    Reauthenticate, Reauthenticated, RecordPut, RegisterRequest, RegisterResponse, Repository,
+    Resend, RunnerEvent, RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob,
+    StageResult, StageStatus, StatBlobsRequest, StatBlobsResponse, StepJob, StepKind,
+    SuspendReason, Telemetry, Usage, Warning, assignment, connect_request, connect_response,
+    credential_request, credential_response, credential_target, directive, get_blob_response,
+    hello_ack, lease_state, probe_result, progress, put_blob_request, runner_event, step_job,
+    usage,
 };
 
 const REQUEST: &str = "mintswarm.runner.v1.ConnectRequest";
@@ -700,7 +701,19 @@ fn every_request() -> Vec<ConnectRequest> {
         request(connect_request::Body::Telemetry(Telemetry {
             metrics: Some(ExportMetricsServiceRequest::default()),
         })),
+        request(connect_request::Body::HeadPushed(head_pushed())),
     ]
+}
+
+fn head_pushed() -> HeadPushed {
+    HeadPushed {
+        request_id: "h1".to_owned(),
+        repo_key: "mintswarm".to_owned(),
+        branch: "mintswarm/641-approval-shape".to_owned(),
+        previous_head: "9a".repeat(20),
+        head: "9b".repeat(20),
+        shape_kept: true,
+    }
 }
 
 fn cancel() -> Directive {
@@ -817,6 +830,11 @@ fn every_response() -> Vec<ConnectResponse> {
         response(connect_response::Body::GoAway(GoAway {
             reason: GoAwayReason::Shutdown.into(),
             reconnect_after: Some(Duration::default()),
+        })),
+        response(connect_response::Body::HeadRecorded(HeadRecorded {
+            request_id: "h1".to_owned(),
+            recorded: false,
+            detail: "no such repository".to_owned(),
         })),
     ];
     out.extend(
@@ -2716,4 +2734,68 @@ fn an_exclusive_rule_displays_its_wording() {
         Rule::Exclusive.to_string(),
         "is set together with a field it excludes"
     );
+}
+
+#[test]
+fn a_head_pushed_needs_its_id_repository_branch_and_commits() {
+    let refused_pushed = |change: fn(&mut HeadPushed), field: &str, rule: Rule| {
+        let mut m = head_pushed();
+        change(&mut m);
+        refused(
+            request(connect_request::Body::HeadPushed(m)).receive(),
+            REQUEST,
+            &format!("body.head_pushed.{field}"),
+            rule,
+        );
+    };
+    refused_pushed(|m| m.request_id.clear(), "request_id", Rule::EmptyId);
+    refused_pushed(|m| m.repo_key.clear(), "repo_key", Rule::Missing);
+    refused_pushed(
+        |m| m.repo_key = "a/b".to_owned(),
+        "repo_key",
+        Rule::InvalidRepoKey,
+    );
+    refused_pushed(|m| m.branch.clear(), "branch", Rule::Missing);
+    refused_pushed(
+        |m| m.branch = "a..b".to_owned(),
+        "branch",
+        Rule::InvalidBranch,
+    );
+    refused_pushed(
+        |m| m.previous_head = "0".repeat(40),
+        "previous_head",
+        Rule::MalformedCommit,
+    );
+    refused_pushed(
+        |m| m.head = "9a9a9a9".to_owned(),
+        "head",
+        Rule::MalformedCommit,
+    );
+    accepted(request(connect_request::Body::HeadPushed(HeadPushed {
+        shape_kept: false,
+        head: "9c".repeat(32),
+        ..head_pushed()
+    })));
+}
+
+#[test]
+fn a_head_recorded_needs_its_id() {
+    refused(
+        response(connect_response::Body::HeadRecorded(HeadRecorded {
+            request_id: String::new(),
+            recorded: true,
+            detail: String::new(),
+        }))
+        .receive(),
+        RESPONSE,
+        "body.head_recorded.request_id",
+        Rule::EmptyId,
+    );
+    accepted(response(connect_response::Body::HeadRecorded(
+        HeadRecorded {
+            request_id: "h1".to_owned(),
+            recorded: true,
+            detail: String::new(),
+        },
+    )));
 }

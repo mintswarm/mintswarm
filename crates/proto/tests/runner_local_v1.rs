@@ -1,5 +1,5 @@
 //! The `mintswarm.runner.local.v1` code: `JobToolsService` has exactly the
-//! design's six unary methods, its messages carry the design's fields, the
+//! design's seven unary methods, its messages carry the design's fields, the
 //! package imports nothing, the binding metadata is documented, and the tonic
 //! client and server are exported.
 //!
@@ -14,9 +14,9 @@ use mintswarm_proto::runner::local::v1::{
     BindStageRequest, BindStageResponse, ComponentScope, EndJobRequest, EndJobResponse,
     MemoryRefusalReason, MemoryRefused, MemoryScope, PlaneConnectionState, ProjectFactsRequest,
     ProjectFactsResponse, ProjectRepository, ProjectScope, RecallMatch, RecallRequest,
-    RecallResponse, SaveMemoryRequest, SaveMemoryResponse, StageScope, StatusRequest,
-    StatusResponse, job_tools_service_client, job_tools_service_server, memory_scope,
-    save_memory_response,
+    RecallResponse, ReportPushRequest, ReportPushResponse, SaveMemoryRequest, SaveMemoryResponse,
+    StageScope, StatusRequest, StatusResponse, job_tools_service_client, job_tools_service_server,
+    memory_scope, save_memory_response,
 };
 use prost::Message;
 use prost_reflect::{DescriptorPool, FileDescriptor, Kind, MessageDescriptor};
@@ -27,18 +27,19 @@ const PACKAGE: &str = "mintswarm.runner.local.v1";
 /// The package's file, by its name in the descriptor set.
 const JOB_TOOLS_PROTO: &str = "mintswarm/runner/local/v1/job_tools.proto";
 
-/// The service's six methods.
-const METHODS: [&str; 6] = [
+/// The service's seven methods.
+const METHODS: [&str; 7] = [
     "SaveMemory",
     "Recall",
     "BindStage",
     "EndJob",
     "ProjectFacts",
     "Status",
+    "ReportPush",
 ];
 
 #[test]
-fn service_has_exactly_six_unary_methods() {
+fn service_has_exactly_seven_unary_methods() {
     let file = file(JOB_TOOLS_PROTO);
     assert_eq!(file.package_name(), PACKAGE);
     let services: Vec<_> = file.services().collect();
@@ -292,6 +293,46 @@ fn other_methods_carry_the_design_fields() {
 }
 
 #[test]
+fn report_push_carries_the_pushed_head() {
+    assert_eq!(
+        field_names(&message(&format!("{PACKAGE}.ReportPushRequest"))),
+        names(&[
+            "owner_name",
+            "branch",
+            "previous_head",
+            "head",
+            "shape_kept"
+        ])
+    );
+    assert_eq!(
+        field(
+            &message(&format!("{PACKAGE}.ReportPushRequest")),
+            "shape_kept"
+        )
+        .kind(),
+        Kind::Bool
+    );
+    assert_eq!(
+        field_names(&message(&format!("{PACKAGE}.ReportPushResponse"))),
+        names(&[])
+    );
+    let service = comment(&format!("{PACKAGE}.JobToolsService.ReportPush"));
+    assert_says(&service, "`NOT_FOUND`");
+    assert_says(&service, "`UNAVAILABLE`");
+
+    let request = ReportPushRequest {
+        owner_name: "mintswarm/mintswarm".to_owned(),
+        branch: "mintswarm/641-approval-shape".to_owned(),
+        previous_head: "a".repeat(40),
+        head: "b".repeat(40),
+        shape_kept: true,
+    };
+    let back = ReportPushRequest::decode(request.encode_to_vec().as_slice()).expect("decodes");
+    assert_eq!(back, request);
+    let ReportPushResponse {} = ReportPushResponse::default();
+}
+
+#[test]
 fn binding_metadata_is_documented() {
     let service = comment(&format!("{PACKAGE}.JobToolsService"));
     for phrase in [
@@ -299,7 +340,7 @@ fn binding_metadata_is_documented() {
         "`x-mintswarm-step",
         "`RepoKey`",
         "applies to `SaveMemory` and `Recall` only",
-        "`BindStage`, `EndJob`, `ProjectFacts` and `Status` ignore it",
+        "`BindStage`, `EndJob`, `ProjectFacts`, `Status` and `ReportPush` ignore it",
         "step without a job",
         "`INVALID_ARGUMENT`",
         "`FAILED_PRECONDITION`",
@@ -345,7 +386,7 @@ fn client_and_server_are_exported() {
     let _ = server.max_decoding_message_size(1024 * 1024);
 }
 
-/// A server that answers nothing. It implements exactly the six unary RPCs, so
+/// A server that answers nothing. It implements exactly the seven unary RPCs, so
 /// a missing or extra RPC, or a streaming one, fails to compile.
 struct Unimplemented;
 
@@ -391,6 +432,13 @@ impl job_tools_service_server::JobToolsService for Unimplemented {
         _: tonic::Request<StatusRequest>,
     ) -> Result<tonic::Response<StatusResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("status"))
+    }
+
+    async fn report_push(
+        &self,
+        _: tonic::Request<ReportPushRequest>,
+    ) -> Result<tonic::Response<ReportPushResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("report_push"))
     }
 }
 

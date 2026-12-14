@@ -40,6 +40,8 @@ message ConnectRequest {
     Goodbye goodbye = 10;
     // The runner's routine metrics, sent every `SessionTimings.metrics_seconds`.
     Telemetry telemetry = 11;
+    // Reports a pushed head of a job branch and whether it kept the shape.
+    HeadPushed head_pushed = 12;
   }
 }
 
@@ -73,6 +75,8 @@ message ConnectResponse {
     Resend resend = 9;
     // The plane's last message before it closes the stream.
     GoAway go_away = 10;
+    // Answers a `HeadPushed`.
+    HeadRecorded head_recorded = 11;
   }
 }
 
@@ -899,6 +903,38 @@ enum CredentialDenialReason {
   CREDENTIAL_DENIAL_REASON_NO_INSTALLATION = 7;
   // The hosting service refuses to mint the credential.
   CREDENTIAL_DENIAL_REASON_HOST_REFUSED = 8;
+}
+
+// A pushed head of a job branch: the runner pushed `branch` from
+// `previous_head` to `head`, and compared the two with a literal
+// `git range-diff` of each commit's range from its merge base with the work
+// branch. The plane records it per pull head, and the keeper reads the chain
+// of kept heads as the approved shape.
+message HeadPushed {
+  // The runner's id for this report, unique within the stream; the answer
+  // echoes it.
+  string request_id = 1;
+  // The repository's repo key.
+  string repo_key = 2;
+  // The job branch pushed.
+  string branch = 3;
+  // The full commit id the branch was at before the push.
+  string previous_head = 4;
+  // The full commit id the branch was pushed to.
+  string head = 5;
+  // Whether `head` kept the shape of `previous_head`: true exactly when the
+  // range-diff matched every commit unchanged.
+  bool shape_kept = 6;
+}
+
+// Answers a `HeadPushed`.
+message HeadRecorded {
+  // The report's `request_id`.
+  string request_id = 1;
+  // Whether the plane recorded the report.
+  bool recorded = 2;
+  // A human-readable explanation when the plane did not record it.
+  string detail = 3;
 }
 
 // The runner's full set of probe results, sent whenever they change (design
