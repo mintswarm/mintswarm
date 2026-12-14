@@ -1,7 +1,8 @@
 //! `mintswarm-runner tool address`: one address round of a job whose branch is already pushed, the
 //! composite that commits the round's staged work as the bot, prepares the next review's inputs,
-//! pushes the job branch, publishes the address document and moves the issue back to
-//! `in review`, over the single-step tools, under the `address-N` step record.
+//! pushes the job branch, resolves the review threads of the findings it fixed, publishes the
+//! address document and moves the issue back to `in review`, over the single-step tools, under
+//! the `address-N` step record.
 //!
 //! ```text
 //! address N --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH
@@ -33,7 +34,8 @@
 //!    `responses`, or captures the reply of a transcript at round N, checks it as `save-output`
 //!    does and as an address document with its `responses`, and only then writes it there with its
 //!    result record; a document that does not read as an address document stops the run with
-//!    nothing written there.
+//!    nothing written there, and so does one that answers a finding `fixed` under a title,
+//!    `# Address round T:`, whose round T is not N or that names no round.
 //! 4. `base-config`: writes the project config's source document at `origin/<work branch>` to
 //!    `.mintswarm/job/inputs/base-config.yaml`, and the config's `pipeline.gates.run` to
 //!    `.mintswarm/job/inputs/gates.json`.
@@ -47,13 +49,22 @@
 //!    `origin/<work branch>`.
 //! 8. `push`: `tool push` of the branch, with `--force-with-lease=SHA` when it is given and no
 //!    force otherwise.
-//! 9. `address-artefact`: publishes the address document as the issue's `address` artefact
-//!    through `tool artefact`'s verifying publisher, from its result record when the address step
-//!    saved one and with its kind given otherwise, under its rendered name with the round counted
-//!    per issue and kind, and prints its binding line as the step's summary.
-//! 10. `review-inputs`: writes `.mintswarm/job/inputs/diff.patch` from `msw-vcs diff --job` and
+//! 9. `threads`: when the saved document answers a finding `fixed`, reads the bee's login from
+//!    its App config (`MSW_APP_CONFIG`, else `$HOME/.config/mintswarm/bee-app.json`), finds the
+//!    open pull request from the branch, reads its review threads, and replies
+//!    `Fixed in SHA (address round N).` to each open bee thread of round N whose finding is
+//!    answered `fixed`, then resolves it; SHA is the response's `commit` when it gives one, else
+//!    HEAD. The rule is [`mintswarm_domain::review_threads`], the keeper's. Threads of findings
+//!    disputed or left stay open with no reply. With nothing fixed, or no open pull request, it
+//!    sends nothing more. A rerun never replies twice: a thread already resolved is skipped, and
+//!    one with the reply posted but still open is only resolved.
+//! 10. `address-artefact`: publishes the address document as the issue's `address` artefact
+//!     through `tool artefact`'s verifying publisher, from its result record when the address step
+//!     saved one and with its kind given otherwise, under its rendered name with the round counted
+//!     per issue and kind, and prints its binding line as the step's summary.
+//! 11. `review-inputs`: writes `.mintswarm/job/inputs/diff.patch` from `msw-vcs diff --job` and
 //!     copies the address document to `.mintswarm/job/inputs/address.md`.
-//! 11. `state`: `tool field state set "in review"`, with the config at `origin/<work branch>`.
+//! 12. `state`: `tool field state set "in review"`, with the config at `origin/<work branch>`.
 //!
 //! Address never fetches: steps 4 and 7 read the local `origin/<work branch>`, which the caller
 //! fetches first. It never rebases either: a rebase is a separate round, after which the caller
@@ -83,8 +94,9 @@
 //! configured gate commands, which run-gates starts; `sh -c` for the configured
 //! `pipeline.gates.format` commands, which `tool commit` starts; and the configured report
 //! converters, which report-gates starts. Everything else, `msw-vcs diff --job`, `save-output`,
-//! `keep-round`, report-gates' own work, `tool push`, `tool field`, the artefact publish and every
-//! GitHub request, runs in the process. The module starts no process of its own.
+//! `keep-round`, report-gates' own work, `tool push`, `tool field`, the artefact publish, the
+//! threads step's pull request lookup, thread read and replies, and every other GitHub request,
+//! runs in the process. The module starts no process of its own.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -94,12 +106,23 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::SystemTime;
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use mintswarm_domain::ArtefactKind;
+use mintswarm_domain::frontmatter::KindFrontmatter;
+use mintswarm_domain::review::Response;
+use mintswarm_domain::review_threads::{finding_of, fixed_threads, titled_round};
+use mintswarm_domain::tracker::Login;
+use mintswarm_domain::vcs::BranchName;
+use mintswarm_github::{AppConfig, Clock, ContentLimiter, PullWrites};
 use mintswarm_rules::exit::Outcome;
+use mintswarm_rules::frontmatter;
 
 use super::composite::{self, Composite, FlagSpec, Settings, StepResult, StepWork, Stop, positive};
 use super::run_gates::Env;
 use super::step_record::StepKey;
+use super::tracker::{self, app_login, split_repo};
 use crate::exec::gate_slots::SLOT_ROOT;
 
 /// The usage line.
@@ -136,6 +159,8 @@ const LEASE: &str = "--force-with-lease";
 const ADDRESS: &str = ".mintswarm/job/outputs/address.md";
 /// Its copy among the next review's inputs.
 const INPUT_ADDRESS: &str = ".mintswarm/job/inputs/address.md";
+/// The start of an address document's title, before its round.
+const TITLE_PREFIX: &str = "# Address round ";
 
 /// Runs `tool address` with the arguments after it and its `--worktree`, in the job's worktree
 /// `worktree`, reading the environment through `env` and sending to the API at `api_base`: gate
@@ -202,7 +227,7 @@ pub(crate) fn run_with(
 }
 
 /// The steps, in order, with the record's names.
-fn steps<'a>() -> [(&'static str, StepWork<Address<'a>>); 11] {
+fn steps<'a>() -> [(&'static str, StepWork<Address<'a>>); 12] {
     [
         ("worktree", |address| composite::worktree(&mut address.core)),
         ("commit", Address::commit),
@@ -218,6 +243,7 @@ fn steps<'a>() -> [(&'static str, StepWork<Address<'a>>); 11] {
         ("push", |address| {
             composite::push(&mut address.core, address.lease.as_deref())
         }),
+        ("threads", Address::resolve_threads),
         ("address-artefact", Address::publish),
         ("review-inputs", Address::review_inputs),
         ("state", |address| composite::state(&mut address.core)),
@@ -301,24 +327,100 @@ impl Address<'_> {
         composite::commit(&mut self.core, &[&title, &refs])
     }
 
-    /// Step 3: saves the address document.
+    /// Step 3: saves the address document, once its title names round N when it answers a
+    /// finding `fixed`.
     fn save(&mut self) -> StepResult {
         let source = self.document.clone();
-        composite::save_document(
+        let round = u64::from(self.round.get());
+        let check = move |text: &str| title_check(text, round);
+        composite::save_checked(
             &mut self.core,
             &source,
             ADDRESS,
             ArtefactKind::Address,
             self.round.get(),
+            Some(&check),
         )
     }
 
-    /// Step 9: publishes the address document as the issue's `address` artefact.
+    /// Step 9: replies to and resolves the open bee threads of the round whose findings the
+    /// saved document answers `fixed`.
+    fn resolve_threads(&mut self) -> StepResult {
+        let text = fs::read_to_string(self.core.path(ADDRESS))
+            .map_err(|error| Stop::Failed(format!("cannot read {ADDRESS}: {error}")))?;
+        let (fixed, body) = fixed_answers(&text).map_err(Stop::Failed)?;
+        if fixed.is_empty() {
+            return Ok("no finding answered fixed".to_owned());
+        }
+        let round = titled_round(&body, TITLE_PREFIX)
+            .ok_or_else(|| Stop::Failed(format!("{ADDRESS}: its title names no round")))?;
+        let bee = app_login(
+            self.core.env,
+            "bee",
+            "MSW_APP_CONFIG",
+            AppConfig::default_path,
+        )
+        .map_err(Stop::Failed)?;
+        let head = Composite::head(&self.core.checkout()?)?;
+        let token = self.core.token()?;
+        let api_base = self.core.settings.api_base;
+        let (owner, name) = split_repo(&self.core.common.repo).map_err(Stop::Failed)?;
+        let reads = tracker::reads(api_base, owner, name).map_err(Stop::Failed)?;
+        let limiter = Arc::new(ContentLimiter::new(Clock::system()));
+        let writes = PullWrites::new(api_base, owner, name, limiter)
+            .map_err(|e| Stop::Failed(e.to_string()))?;
+        let branch = BranchName(self.core.common.branch.clone());
+        let resolved = self.core.runtime.block_on(async {
+            let pulls = reads
+                .list_open_pulls_from(&token, &branch)
+                .await
+                .map_err(|error| format!("the open pull requests from {}: {error}", branch.0))?;
+            let Some(pull) = pulls.first() else {
+                return Ok(None);
+            };
+            let threads = reads
+                .read_review_threads(&token, pull.number.clone())
+                .await
+                .map_err(|error| format!("the review threads of #{}: {error}", pull.number.0))?;
+            let keys: BTreeSet<String> = fixed.keys().cloned().collect();
+            let mut resolved = Vec::new();
+            for thread in fixed_threads(&threads, round, &keys, &Login(bee)) {
+                let finding = thread
+                    .first_body
+                    .as_deref()
+                    .and_then(finding_of)
+                    .unwrap_or_default();
+                let sha = fixed
+                    .get(&finding)
+                    .cloned()
+                    .flatten()
+                    .unwrap_or_else(|| head.0.clone());
+                let reply = format!("Fixed in {sha} (address round {round}).");
+                writes
+                    .reply_and_resolve(&token, &thread.id, &reply)
+                    .await
+                    .map_err(|error| format!("resolving the thread of {finding}: {error}"))?;
+                resolved.push(finding);
+            }
+            Ok::<_, String>(Some(resolved))
+        });
+        Ok(match resolved.map_err(Stop::Failed)? {
+            None => format!("no open pull request from {}; no thread resolved", branch.0),
+            Some(resolved) if resolved.is_empty() => format!("resolved no thread of round {round}"),
+            Some(resolved) => format!(
+                "resolved {} thread(s) of round {round}: {}",
+                resolved.len(),
+                resolved.join(", ")
+            ),
+        })
+    }
+
+    /// Step 10: publishes the address document as the issue's `address` artefact.
     fn publish(&mut self) -> StepResult {
         composite::publish(&mut self.core, ArtefactKind::Address, ADDRESS)
     }
 
-    /// Step 10: writes the job's patch and copies the address document to the inputs.
+    /// Step 11: writes the job's patch and copies the address document to the inputs.
     fn review_inputs(&mut self) -> StepResult {
         composite::diff_patch(&mut self.core)?;
         let bytes = fs::read(self.core.path(ADDRESS))
@@ -328,6 +430,42 @@ impl Address<'_> {
             "wrote {}; copied {ADDRESS} to {INPUT_ADDRESS}",
             composite::DIFF_PATCH
         ))
+    }
+}
+
+/// The findings `text`, an address document, answers `fixed`, each with its `commit` when it
+/// gives one, and the text after its frontmatter.
+fn fixed_answers(text: &str) -> Result<(BTreeMap<String, Option<String>>, String), String> {
+    let document = frontmatter::read(text).map_err(|error| format!("{ADDRESS}: {error}"))?;
+    let KindFrontmatter::Address(address) = &document.frontmatter else {
+        return Err(format!("{ADDRESS} is not an address document"));
+    };
+    let fixed = address
+        .data
+        .responses
+        .iter()
+        .flatten()
+        .filter(|answer| answer.response == Response::Fixed)
+        .map(|answer| (answer.finding.clone(), answer.commit.clone()))
+        .collect();
+    Ok((fixed, document.body))
+}
+
+/// Step 3's check: a document `text` that answers a finding `fixed` must be titled
+/// `# Address round N:` with N `round`.
+fn title_check(text: &str, round: u64) -> Result<(), String> {
+    let (fixed, body) = fixed_answers(text)?;
+    if fixed.is_empty() {
+        return Ok(());
+    }
+    match titled_round(&body, TITLE_PREFIX) {
+        Some(titled) if titled == round => Ok(()),
+        Some(titled) => Err(format!(
+            "the address document's title names round {titled}; this is round {round}"
+        )),
+        None => Err(format!(
+            "the address document's title names no round; this is round {round}"
+        )),
     }
 }
 

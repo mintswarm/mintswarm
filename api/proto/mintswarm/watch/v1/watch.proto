@@ -119,6 +119,12 @@ message WatchEvent {
     RoleChanged role_changed = 22;
     // Kind `availability.item_changed`.
     ItemChanged item_changed = 23;
+    // Kind `plane.merge_refused`.
+    MergeRefused merge_refused = 24;
+    // Kind `plane.item_changed`.
+    PlaneItemChanged plane_item_changed = 25;
+    // Kind `plane.pull_changed`.
+    PlanePullChanged plane_pull_changed = 26;
   }
 }
 
@@ -147,6 +153,45 @@ message RoleChanged {}
 // the body carries nothing else.
 message ItemChanged {}
 
+// The body of `plane.merge_refused`: the keeper refused to merge a pull
+// request and posted its refusal comment. The pull request is the subject,
+// and the actor is the plane, `ACTOR_TYPE_PLANE` and `ACTOR_CLASS_PLANE`,
+// with the keeper's login. One event is appended per posted refusal comment,
+// so a refusal the keeper does not post again is not sent again.
+message MergeRefused {
+  // The refused head commit, 40 lower-case hex digits; empty when the head is
+  // not of that form.
+  string head_sha = 1;
+  // The keeper's reason names, for example `NotMergeable` or
+  // `HeadNotApproved`: a closed set, never free text.
+  repeated string reasons = 2;
+  // The issue the pull request is linked to; zero when it has none.
+  uint64 issue = 3;
+  // The pull request's head branch. It is only form-checked (1 to 255
+  // characters of `[A-Za-z0-9._/-]`, no leading `-` or `/`, no `..`), as the
+  // webhook's `head_branch` detail is, and stays untrusted; unset when it
+  // fails the check.
+  UntrustedText head_branch = 4;
+  // The id of the refusal comment the keeper posted.
+  uint64 comment_id = 5;
+}
+
+// The body of `plane.item_changed`: the plane's own state of an item changed.
+// The item is `subject.repository`, `subject.item_kind` and `subject.number`;
+// the body carries nothing else, and a client re-reads the item through
+// `ObserveService`.
+message PlaneItemChanged {}
+
+// The body of `plane.pull_changed`: the plane's own state of a pull request
+// changed. The pull request is `subject.repository` and `subject.number`, with
+// `subject.item_kind` `ITEM_KIND_PULL_REQUEST`. Nothing else of the pull
+// request's state is carried, and a client re-reads it through
+// `ObserveService`.
+message PlanePullChanged {
+  // The pull request's linked item; unset when it has none.
+  ItemRef item = 1;
+}
+
 // What an event is about.
 message Subject {
   // The repository, `owner/name`; empty when there is none.
@@ -157,7 +202,8 @@ message Subject {
   uint64 number = 3;
   // The item's web address; empty when there is none.
   string url = 4;
-  // The job, for plane kinds; empty for GitHub events.
+  // The plane job, for plane kinds that have one; empty for GitHub events and
+  // for plane kinds about an item, such as `plane.merge_refused`.
   string job_id = 5;
   // The item's title.
   UntrustedText title = 6;

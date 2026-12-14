@@ -67,7 +67,9 @@
 //! that body, compared with CRLF read as LF and trailing whitespace trimmed. The one exception is
 //! the repeat after a lifted loop bound (step 4), posted again with the same body. Each reason is
 //! listed as its [`Reason::summary`]; a missing required CI check's summary is followed by the
-//! missing names, `a required CI check is missing: <name>, <name>`.
+//! missing names, `a required CI check is missing: <name>, <name>`. Each posted refusal is
+//! reported as the [`Report::refusal`] ([`Refusal`]), with the posted comment's id, and a skipped
+//! one is not, so a caller that streams refusals streams each post once.
 //!
 //! The job table (`mintswarm_proto::job::table`, from the `ReviewPr` wait) takes the outcome so:
 //!
@@ -95,7 +97,7 @@ use mintswarm_domain::approval::{self, ApprovalGroup};
 use mintswarm_domain::codeowners;
 use mintswarm_domain::field::{FieldError, FieldRead, FieldRef};
 use mintswarm_domain::hosting::{RepoReadError, RepoReads};
-use mintswarm_domain::ids::{IssueNumber, RevId};
+use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     Assignments, CheckRun, CheckState, CheckSuite, CodeOwners, Collaborators, CombinedStatus,
     Comment, Comments, Fields, Issue, Issues, Login, Merges, PullDetail, RepoRole,
@@ -265,6 +267,25 @@ impl Posted {
     }
 }
 
+/// A merge refusal [`merge`] posted: what the keeper refused, and the comment it posted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// The pull request.
+    pub pr: PrNumber,
+    /// The pull request's web address.
+    pub url: String,
+    /// The refused head.
+    pub head: RevId,
+    /// Every reason, in guard order.
+    pub reasons: Vec<Reason>,
+    /// The issue the pull request is linked to; `None` when it has none.
+    pub issue: Option<IssueNumber>,
+    /// The pull request's head branch.
+    pub branch: BranchName,
+    /// The id of the refusal comment.
+    pub comment: u64,
+}
+
 /// What [`merge`] did.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
@@ -272,6 +293,9 @@ pub struct Report {
     pub outcome: Outcome,
     /// The comments it posted, in order.
     pub posted: Vec<Posted>,
+    /// The merge refusal it posted; `None` when it posted none, a refusal skipped as a repeat
+    /// included.
+    pub refusal: Option<Refusal>,
     /// `evaluator` (`keeper-merge`), `pr`, `head`, `merge_ready` (on the caller's facts),
     /// `reasons` (the outcome's), `outcome`, `recorded`, `posted` (each comment's kind), `hints`
     /// (the Approve comments answered), `head_branch` (the head branch's fact for a merged
@@ -330,27 +354,33 @@ fn normalised(body: &str) -> String {
     body.replace("\r\n", "\n").trim_end().to_owned()
 }
 
-/// The writes of one run: the tracker, the pull request's issue number and what was posted.
+/// The writes of one run: the tracker, the pull request, its issue number and linked issue,
+/// what was posted and the refusal posted, if any.
 struct Writer<'t, T> {
     tracker: &'t T,
+    pull: &'t PullDetail,
     issue: IssueNumber,
+    linked: Option<IssueNumber>,
     posted: Vec<Posted>,
+    refusal: Option<Refusal>,
 }
 
 impl<T: MergeTracker> Writer<'_, T> {
-    /// Posts `body` as `kind`.
-    async fn post(&mut self, body: String, kind: Posted) -> Result<(), MergeError<T::Error>> {
-        self.tracker
+    /// Posts `body` as `kind`; the posted comment's id.
+    async fn post(&mut self, body: String, kind: Posted) -> Result<u64, MergeError<T::Error>> {
+        let comment = self
+            .tracker
             .post_comment(self.issue.clone(), body)
             .await
             .map_err(MergeError::Tracker)?;
         self.posted.push(kind);
-        Ok(())
+        Ok(comment.id)
     }
 
     /// Posts the merge refusal at `head` for `reasons`, the missing required CI check names
     /// `missing_ci` after the summary of [`Reason::NoRequiredCiCheck`], unless `own`'s latest
     /// refusal at that head already has its body and `force` does not hold; whether it was posted.
+    /// A posted refusal is kept as the run's [`Refusal`].
     async fn refuse(
         &mut self,
         own: &[&Comment],
@@ -379,7 +409,16 @@ impl<T: MergeTracker> Writer<'_, T> {
         if !force && latest.is_some_and(|comment| normalised(&comment.body) == normalised(&body)) {
             return Ok(false);
         }
-        self.post(body, Posted::Refusal).await?;
+        let comment = self.post(body, Posted::Refusal).await?;
+        self.refusal = Some(Refusal {
+            pr: self.pull.number.clone(),
+            url: self.pull.url.clone(),
+            head: head.clone(),
+            reasons: reasons.to_vec(),
+            issue: self.linked.clone(),
+            branch: self.pull.branch.clone(),
+            comment,
+        });
         Ok(true)
     }
 }
@@ -627,8 +666,11 @@ where
     let first = evaluate(facts);
     let mut writer = Writer {
         tracker,
+        pull,
         issue: IssueNumber(pull.number.0),
+        linked: facts.linked.map(|linked| linked.issue.number.clone()),
         posted: Vec::new(),
+        refusal: None,
     };
     let mut hints = Vec::new();
     for hint in &first.hints {
@@ -673,6 +715,7 @@ where
     Ok(Report {
         outcome,
         posted: writer.posted,
+        refusal: writer.refusal,
         line,
     })
 }

@@ -5,6 +5,7 @@ import type { Delivery, Outcome, ProjectFacts, WatchEventJson } from "./api";
 
 /** The rules' names, in their order. */
 export const RULE_NAMES = [
+  "merge-refused",
   "maintainer-comment",
   "ci-finished",
   "work-branch-push",
@@ -76,8 +77,19 @@ function workBranchOf(event: WatchEventJson, facts: ProjectFacts): string | unde
   return found === undefined || found.workBranch === "" ? undefined : found.workBranch;
 }
 
-/** Decides what `event` becomes, by the first rule that matches. */
+/** The kind of the plane event the keeper's posted merge refusal gives. */
+export const MERGE_REFUSED_KIND = "plane.merge_refused";
+
+/**
+ * Decides what `event` becomes, by the first rule that matches. Only `github.webhook` events and
+ * the plane's `plane.merge_refused` events match a rule; every other kind is `unmatched`.
+ */
 export function decide(event: WatchEventJson, facts: ProjectFacts): Decision {
+  if (event.kind === MERGE_REFUSED_KIND) {
+    return actorClass(event) === "ACTOR_CLASS_PLANE" && attribute(event, "head_sha") !== undefined
+      ? { rule: "merge-refused", outcome: "prompt" }
+      : { rule: "unmatched", outcome: "nothing" };
+  }
   if (event.kind !== "github.webhook") {
     return { rule: "unmatched", outcome: "nothing" };
   }

@@ -83,4 +83,14 @@ impl<T: InstallationTokens> PinHost for GitHubPinHost<T> {
         let (reads, token) = self.reads(repo).await?;
         reads.repo_reads(&token).read_file(rev, path).await
     }
+
+    async fn list_files(
+        &self,
+        repo: &HostedRepo,
+        rev: &RevId,
+        dir: &str,
+    ) -> Result<Vec<String>, RepoReadError> {
+        let (reads, token) = self.reads(repo).await?;
+        reads.repo_reads(&token).list_files(rev, dir).await
+    }
 }

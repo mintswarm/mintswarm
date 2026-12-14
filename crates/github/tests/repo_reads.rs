@@ -15,6 +15,7 @@ use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::tracker::{IssueType, Login};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{GitHubReads, GitHubRepoReads, Kinds, Permissions, RetryPolicy, Token};
+use serde_json::{Value, json};
 use support::Responder;
 
 const TOKEN: &str = "ghs_r3p0T0kenV4lue";
@@ -799,4 +800,290 @@ async fn a_commit_check_at_a_moving_ref_is_refused_before_any_request() {
         assert!(matches!(error, RepoReadError::InvalidRev), "{error:?}");
     }
     assert!(responder.requests().is_empty());
+}
+
+/// The sha of the tree of `a` in the listing tests.
+const TREE_A: &str = "1111111111111111111111111111111111111111";
+/// The sha of the tree of `a/b` in the listing tests.
+const TREE_B: &str = "2222222222222222222222222222222222222222";
+
+/// A trees answer holding `entries`, truncated or not.
+fn tree_answer(entries: &[Value], truncated: bool) -> String {
+    json!({ "sha": COMMIT, "tree": entries, "truncated": truncated }).to_string()
+}
+
+/// A tree entry of `kind` at `path`, with `mode` and `sha`.
+fn entry(path: &str, mode: &str, kind: &str, sha: &str) -> Value {
+    json!({ "path": path, "mode": mode, "type": kind, "sha": sha })
+}
+
+fn trees_path(sha: &str) -> String {
+    format!("{REPO_PATH}/git/trees/{sha}")
+}
+
+fn recursive_path(sha: &str) -> String {
+    format!("{REPO_PATH}/git/trees/{sha}?recursive=1")
+}
+
+#[tokio::test]
+async fn a_nested_location_lists_only_its_own_subtree() {
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        tree_answer(
+            &[
+                entry("README.md", "100644", "blob", HEAD),
+                entry("a", "040000", "tree", TREE_A),
+            ],
+            false,
+        ),
+    );
+    responder.reply(
+        200,
+        tree_answer(&[entry("b", "040000", "tree", TREE_B)], false),
+    );
+    responder.reply(
+        200,
+        tree_answer(
+            &[
+                entry("pipelines", "040000", "tree", HEAD),
+                entry("pipelines/z.yaml", "100644", "blob", HEAD),
+                entry("pipelines/a.yaml", "100755", "blob", HEAD),
+                entry("definitions.yaml", "100644", "blob", HEAD),
+            ],
+            false,
+        ),
+    );
+    let reads = client(&responder);
+    let token = token();
+    let listing = reads
+        .repo_reads(&token)
+        .list_files(&commit(), "a/b")
+        .await
+        .unwrap();
+    assert_eq!(
+        listing,
+        ["definitions.yaml", "pipelines/a.yaml", "pipelines/z.yaml"]
+    );
+    let requests = responder.requests();
+    let paths: Vec<_> = requests.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            trees_path(COMMIT),
+            trees_path(TREE_A),
+            recursive_path(TREE_B)
+        ]
+    );
+    assert!(requests.iter().all(|r| r.method == "GET"));
+}
+
+#[tokio::test]
+async fn the_root_lists_every_file_of_the_commit() {
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        tree_answer(
+            &[
+                entry("a", "040000", "tree", TREE_A),
+                entry("a/x.yaml", "100644", "blob", HEAD),
+                entry("README.md", "100644", "blob", HEAD),
+            ],
+            false,
+        ),
+    );
+    let reads = client(&responder);
+    let token = token();
+    let listing = reads
+        .repo_reads(&token)
+        .list_files(&commit(), "")
+        .await
+        .unwrap();
+    assert_eq!(listing, ["README.md", "a/x.yaml"]);
+    let paths: Vec<_> = responder.requests().into_iter().map(|r| r.path).collect();
+    assert_eq!(paths, [recursive_path(COMMIT)]);
+}
+
+#[tokio::test]
+async fn symlinks_submodules_and_trees_are_not_listed() {
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        tree_answer(
+            &[
+                entry("dir", "040000", "tree", TREE_A),
+                entry("dir/file.yaml", "100644", "blob", HEAD),
+                entry("link.yaml", "120000", "blob", HEAD),
+                entry("vendored", "160000", "commit", HEAD),
+            ],
+            false,
+        ),
+    );
+    let reads = client(&responder);
+    let token = token();
+    let listing = reads
+        .repo_reads(&token)
+        .list_files(&commit(), "")
+        .await
+        .unwrap();
+    assert_eq!(listing, ["dir/file.yaml"]);
+}
+
+#[tokio::test]
+async fn a_missing_or_non_directory_location_lists_nothing() {
+    // No entry of that name.
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        tree_answer(&[entry("other", "040000", "tree", TREE_A)], false),
+    );
+    let reads = client(&responder);
+    let token = token();
+    let listing = reads
+        .repo_reads(&token)
+        .list_files(&commit(), ".mintswarm")
+        .await
+        .unwrap();
+    assert!(listing.is_empty());
+    assert_eq!(responder.requests().len(), 1);
+
+    // An entry of that name that is a file.
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        tree_answer(&[entry(".mintswarm", "100644", "blob", HEAD)], false),
+    );
+    let reads = client(&responder);
+    let listing = reads
+        .repo_reads(&token)
+        .list_files(&commit(), ".mintswarm")
+        .await
+        .unwrap();
+    assert!(listing.is_empty());
+    assert_eq!(responder.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_truncated_subtree_is_too_large() {
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        tree_answer(&[entry(".mintswarm", "040000", "tree", TREE_A)], false),
+    );
+    responder.reply(
+        200,
+        tree_answer(&[entry("pipelines/a.yaml", "100644", "blob", HEAD)], true),
+    );
+    let reads = client(&responder);
+    let token = token();
+    let error = reads
+        .repo_reads(&token)
+        .list_files(&commit(), ".mintswarm")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, RepoReadError::TooLarge), "{error:?}");
+
+    // A truncated walk answer that lacks the segment cannot tell a missing location.
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        tree_answer(&[entry("other", "040000", "tree", TREE_B)], true),
+    );
+    let reads = client(&responder);
+    let error = reads
+        .repo_reads(&token)
+        .list_files(&commit(), ".mintswarm")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, RepoReadError::TooLarge), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_truncated_root_does_not_stop_the_subtree_listing() {
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        tree_answer(
+            &[
+                entry("src", "040000", "tree", TREE_B),
+                entry(".mintswarm", "040000", "tree", TREE_A),
+            ],
+            true,
+        ),
+    );
+    responder.reply(
+        200,
+        tree_answer(
+            &[
+                entry("definitions.yaml", "100644", "blob", HEAD),
+                entry("pipelines/main.yaml", "100644", "blob", HEAD),
+            ],
+            false,
+        ),
+    );
+    let reads = client(&responder);
+    let token = token();
+    let listing = reads
+        .repo_reads(&token)
+        .list_files(&commit(), ".mintswarm")
+        .await
+        .unwrap();
+    assert_eq!(listing, ["definitions.yaml", "pipelines/main.yaml"]);
+    let paths: Vec<_> = responder.requests().into_iter().map(|r| r.path).collect();
+    assert_eq!(paths, [trees_path(COMMIT), recursive_path(TREE_A)]);
+    assert!(!paths.contains(&recursive_path(COMMIT)));
+}
+
+#[tokio::test]
+async fn an_invalid_listing_is_refused_before_any_request() {
+    let responder = Responder::start().await;
+    let reads = client(&responder);
+    let token = token();
+    let repo = reads.repo_reads(&token);
+    let error = repo
+        .list_files(&RevId("main".to_owned()), ".mintswarm")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, RepoReadError::InvalidRev), "{error:?}");
+    for bad in ["/a", "a/", "a//b", "a/../b", "."] {
+        let error = repo.list_files(&commit(), bad).await.unwrap_err();
+        assert!(
+            matches!(error, RepoReadError::InvalidPath),
+            "{bad:?}: {error:?}"
+        );
+    }
+    assert!(responder.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_missing_tree_is_inaccessible_and_a_malformed_one_unexpected() {
+    let responder = Responder::start().await;
+    responder.reply(404, NOT_FOUND);
+    let reads = client(&responder);
+    let token = token();
+    let error = reads
+        .repo_reads(&token)
+        .list_files(&commit(), ".mintswarm")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, RepoReadError::Inaccessible), "{error:?}");
+
+    for body in [
+        r#"{"sha":"x","truncated":false}"#.to_owned(),
+        r#"{"sha":"x","tree":[]}"#.to_owned(),
+        tree_answer(&[json!({ "mode": "100644", "type": "blob" })], false),
+    ] {
+        let responder = Responder::start().await;
+        responder.reply(200, body.clone());
+        let reads = client(&responder);
+        let error = reads
+            .repo_reads(&token)
+            .list_files(&commit(), "")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, RepoReadError::Unexpected),
+            "{body}: {error:?}"
+        );
+    }
 }

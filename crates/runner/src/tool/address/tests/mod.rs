@@ -33,7 +33,7 @@ const LABELS_PATH: &str = "/repos/acme/widgets/issues/1/labels";
 const SAVED: &str = ".mintswarm/job/saved/address.md";
 
 /// The steps the issue documents, in order.
-const DOCUMENTED: [&str; 11] = [
+const DOCUMENTED: [&str; 12] = [
     "worktree",
     "commit",
     "address",
@@ -42,6 +42,7 @@ const DOCUMENTED: [&str; 11] = [
     "keep-gates",
     "vcs-json",
     "push",
+    "threads",
     "address-artefact",
     "review-inputs",
     "state",
@@ -191,14 +192,14 @@ fn recorded(job: &Job, round: u32) -> Vec<String> {
 }
 
 #[test]
-fn the_steps_are_the_documented_eleven() {
+fn the_steps_are_the_documented_twelve() {
     let names: Vec<&str> = steps().iter().map(|(name, _)| *name).collect();
     assert_eq!(names, DOCUMENTED);
     assert!(names.iter().all(|name| !name.contains("rebase")));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_full_run_with_local_gates_takes_the_eleven_steps_in_order() {
+async fn a_full_run_with_local_gates_takes_the_twelve_steps_in_order() {
     let job = pushed("true");
     job.stage("fix.txt", "fixed\n");
     let before = job.head();
@@ -311,14 +312,14 @@ async fn a_rerun_resumes_at_the_failed_step() {
     responder.reply(403, REFUSED);
     let ran = job.address(&responder.base, 1, &[]).await;
     assert_stopped(&ran, 1, "address-artefact", 2);
-    assert_eq!(recorded(&job, 1), DOCUMENTED[..8]);
+    assert_eq!(recorded(&job, 1), DOCUMENTED[..9]);
     let (head, count) = (job.head(), job.count());
 
     script_from_artefact(&responder, 1);
     let ran = job.address(&responder.base, 1, &[]).await;
     assert_exit(&ran, 0);
     assert_eq!((job.head(), job.count()), (head, count));
-    assert_eq!(ran.steps(), DOCUMENTED[8..]);
+    assert_eq!(ran.steps(), DOCUMENTED[9..]);
     assert!(!job.path(".mintswarm/job/steps/address-1.json").exists());
 }
 
@@ -695,6 +696,8 @@ async fn an_address_transcript_is_saved_with_its_record_naming_the_relative_path
     );
     job.write(SAVED, &transcript(&fixed));
     let responder = Responder::start().await;
+    // threads: no open pull request from the branch
+    responder.reply(200, "[]");
     script_reading_back(&responder, 1, &fixed);
     let ran = job.address(&responder.base, 1, &[]).await;
     assert_exit(&ran, 0);
@@ -702,7 +705,7 @@ async fn an_address_transcript_is_saved_with_its_record_naming_the_relative_path
     let record: Value = serde_json::from_str(&job.read(OUT_RECORD)).expect("the record is JSON");
     assert_eq!(record["outputs"][0]["path"], OUT_ADDRESS);
     // the saved output is published from its record, its bytes unchanged
-    let sent = body(&responder.requests()[1]);
+    let sent = body(&responder.requests()[2]);
     assert_eq!(sent["name"], address_name(1));
     assert_eq!(sent["body"], fixed.as_str());
     let binding = format!(
@@ -716,4 +719,394 @@ async fn an_address_transcript_is_saved_with_its_record_naming_the_relative_path
         "{}",
         ran.stdout
     );
+}
+
+/// The open pull requests from the job branch, as the threads step lists them.
+const OPEN_PULLS_PATH: &str =
+    "/repos/acme/widgets/pulls?state=open&head=acme%3Amintswarm%2F1-job&per_page=100&page=1";
+/// The GraphQL endpoint.
+const GRAPHQL_PATH: &str = "/graphql";
+/// The commit a fixed response names in the thread tests.
+const FIX: &str = "1111111111111111111111111111111111111111";
+
+/// The address document of round `title` with `responses` in place of the empty list.
+fn answering(title: u32, responses: &str) -> String {
+    document(title).replace("responses: []", &format!("responses: {responses}"))
+}
+
+/// A listing of the branch's one open pull request, number 42.
+fn open_pull() -> String {
+    json!([{
+        "number": 42,
+        "state": "open",
+        "draft": false,
+        "head": { "ref": BRANCH, "sha": "0123456789abcdef0123456789abcdef01234567" },
+        "base": { "ref": "master" },
+        "updated_at": "2026-12-01T09:00:00Z",
+        "closed_at": null,
+        "merged_at": null,
+    }])
+    .to_string()
+}
+
+/// The first comment of a bee thread raising `finding` in review round `round`.
+fn raised(finding: &str, round: u32) -> String {
+    format!("**{finding} · major** (round {round}) The finding.")
+}
+
+/// One page of review threads, each `(id, author, first body)` and open, followed by the page
+/// at cursor `next` when there is one.
+fn threads_page(threads: &[(&str, &str, &str)], next: Option<&str>) -> String {
+    let nodes: Vec<Value> = threads
+        .iter()
+        .map(|(id, author, first)| {
+            json!({
+                "id": id,
+                "isResolved": false,
+                "comments": { "nodes": [{ "body": first, "author": { "login": author } }] },
+            })
+        })
+        .collect();
+    json!({ "data": { "repository": { "pullRequest": { "reviewThreads": {
+        "nodes": nodes,
+        "pageInfo": { "hasNextPage": next.is_some(), "endCursor": next },
+    } } } } })
+    .to_string()
+}
+
+/// A thread as the reply's read finds it: whether it is resolved, and its last comment.
+fn thread_state(resolved: bool, last: &str) -> String {
+    json!({ "data": { "node": {
+        "isResolved": resolved,
+        "comments": { "nodes": [{ "body": last }] },
+    } } })
+    .to_string()
+}
+
+/// GitHub's answer to the reply-and-resolve mutation.
+fn replied_and_resolved() -> String {
+    json!({ "data": {
+        "addPullRequestReviewThreadReply": { "comment": { "id": "C_1" } },
+        "resolveReviewThread": { "thread": { "isResolved": true } },
+    } })
+    .to_string()
+}
+
+/// The GraphQL requests among `requests`, as their bodies.
+fn graphql(requests: &[Request]) -> Vec<Value> {
+    requests
+        .iter()
+        .filter(|request| request.path == GRAPHQL_PATH)
+        .map(body)
+        .collect()
+}
+
+/// The thread ids the mutations among `requests` name, in order.
+fn mutated(requests: &[Request]) -> Vec<String> {
+    graphql(requests)
+        .iter()
+        .filter(|sent| {
+            sent["query"]
+                .as_str()
+                .is_some_and(|q| q.starts_with("mutation"))
+        })
+        .filter_map(|sent| sent["variables"]["thread"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The `step threads: ` line of `ran`.
+fn threads_line(ran: &Ran) -> &str {
+    ran.stdout
+        .lines()
+        .find(|line| line.starts_with("step threads: "))
+        .unwrap_or_else(|| panic!("no threads step: {}", ran.stdout))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fixed_findings_thread_is_resolved_and_a_disputed_one_left_open() {
+    let job = pushed("true");
+    let doc = answering(
+        1,
+        &format!(
+            "[{{ finding: F1, response: fixed, commit: \"{FIX}\", detail: Fixed. }}, \
+             {{ finding: F2, response: disputed, detail: Not a defect. }}]"
+        ),
+    );
+    job.write(SAVED, &doc);
+    let responder = Responder::start().await;
+    responder.reply(200, open_pull());
+    responder.reply(
+        200,
+        threads_page(
+            &[
+                ("PRRT_fixed", "msw-bee", &raised("F1", 1)),
+                ("PRRT_disputed", "msw-bee", &raised("F2", 1)),
+                ("PRRT_later", "msw-bee", &raised("F1", 2)),
+                ("PRRT_other", "ada", &raised("F1", 1)),
+            ],
+            None,
+        ),
+    );
+    responder.reply(200, thread_state(false, &raised("F1", 1)));
+    responder.reply(200, replied_and_resolved());
+    script_reading_back(&responder, 1, &doc);
+    let ran = job.address(&responder.base, 1, &[]).await;
+    assert_exit(&ran, 0);
+    assert_eq!(ran.steps(), DOCUMENTED);
+    assert_eq!(
+        threads_line(&ran),
+        "step threads: resolved 1 thread(s) of round 1: F1"
+    );
+
+    let requests = responder.requests();
+    let graphql_call = ("POST".to_owned(), GRAPHQL_PATH.to_owned());
+    let mut expected = vec![("GET".to_owned(), OPEN_PULLS_PATH.to_owned())];
+    expected.extend([graphql_call.clone(), graphql_call.clone(), graphql_call]);
+    expected.extend(requests_from_artefact(1));
+    assert_eq!(methods_and_paths(&requests), expected);
+    assert_eq!(graphql(&requests)[0]["variables"]["number"], 42);
+    assert_eq!(mutated(&requests), ["PRRT_fixed"]);
+    let mutation = &graphql(&requests)[2];
+    assert_eq!(
+        mutation["variables"]["body"],
+        format!("Fixed in {FIX} (address round 1).")
+    );
+    for left_open in ["PRRT_disputed", "PRRT_later", "PRRT_other"] {
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.body.contains(left_open)),
+            "a request names {left_open}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fixed_finding_without_a_commit_cites_the_pushed_head() {
+    let job = pushed("true");
+    let doc = answering(1, "[{ finding: F1, response: fixed, detail: Fixed. }]");
+    job.write(SAVED, &doc);
+    let responder = Responder::start().await;
+    responder.reply(200, open_pull());
+    responder.reply(
+        200,
+        threads_page(&[("PRRT_1", "msw-bee", &raised("F1", 1))], None),
+    );
+    responder.reply(200, thread_state(false, &raised("F1", 1)));
+    responder.reply(200, replied_and_resolved());
+    script_reading_back(&responder, 1, &doc);
+    let ran = job.address(&responder.base, 1, &[]).await;
+    assert_exit(&ran, 0);
+    let head = job.head();
+    assert_eq!(job.remote_at(BRANCH).as_deref(), Some(head.as_str()));
+    let requests = responder.requests();
+    assert_eq!(mutated(&requests), ["PRRT_1"]);
+    assert_eq!(
+        graphql(&requests)[2]["variables"]["body"],
+        format!("Fixed in {head} (address round 1).")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fixed_thread_on_the_second_page_is_resolved() {
+    let job = pushed("true");
+    let doc = answering(
+        1,
+        &format!("[{{ finding: F3, response: fixed, commit: \"{FIX}\", detail: Fixed. }}]"),
+    );
+    job.write(SAVED, &doc);
+    let responder = Responder::start().await;
+    responder.reply(200, open_pull());
+    responder.reply(
+        200,
+        threads_page(
+            &[("PRRT_first", "msw-bee", &raised("F1", 1))],
+            Some("CURSOR_1"),
+        ),
+    );
+    responder.reply(
+        200,
+        threads_page(&[("PRRT_second", "msw-bee", &raised("F3", 1))], None),
+    );
+    responder.reply(200, thread_state(false, &raised("F3", 1)));
+    responder.reply(200, replied_and_resolved());
+    script_reading_back(&responder, 1, &doc);
+    let ran = job.address(&responder.base, 1, &[]).await;
+    assert_exit(&ran, 0);
+    let requests = responder.requests();
+    let sent = graphql(&requests);
+    assert_eq!(sent[0]["variables"]["after"], Value::Null);
+    assert_eq!(sent[1]["variables"]["after"], "CURSOR_1");
+    assert_eq!(mutated(&requests), ["PRRT_second"]);
+    assert_eq!(
+        threads_line(&ran),
+        "step threads: resolved 1 thread(s) of round 1: F3"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_with_no_open_pull_request_resolves_nothing_and_completes() {
+    let job = pushed("true");
+    let doc = answering(1, "[{ finding: F1, response: fixed, detail: Fixed. }]");
+    job.write(SAVED, &doc);
+    let responder = Responder::start().await;
+    responder.reply(200, "[]");
+    script_reading_back(&responder, 1, &doc);
+    let ran = job.address(&responder.base, 1, &[]).await;
+    assert_exit(&ran, 0);
+    assert_eq!(ran.steps(), DOCUMENTED);
+    assert_eq!(
+        threads_line(&ran),
+        format!("step threads: no open pull request from {BRANCH}; no thread resolved")
+    );
+    let requests = responder.requests();
+    assert!(graphql(&requests).is_empty());
+    let mut expected = vec![("GET".to_owned(), OPEN_PULLS_PATH.to_owned())];
+    expected.extend(requests_from_artefact(1));
+    assert_eq!(methods_and_paths(&requests), expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_with_nothing_fixed_sends_no_request_at_threads() {
+    // Titled with another round: a document that answers nothing fixed is not title-checked.
+    let job = pushed("true");
+    let doc = answering(
+        2,
+        "[{ finding: F1, response: disputed, detail: Not a defect. }]",
+    );
+    job.write(SAVED, &doc);
+    let responder = Responder::start().await;
+    script_reading_back(&responder, 1, &doc);
+    let ran = job.address(&responder.base, 1, &[]).await;
+    assert_exit(&ran, 0);
+    assert_eq!(ran.steps(), DOCUMENTED);
+    assert_eq!(
+        threads_line(&ran),
+        "step threads: no finding answered fixed"
+    );
+    assert_eq!(
+        methods_and_paths(&responder.requests()),
+        requests_from_artefact(1)
+    );
+}
+
+/// Asserts that `ran`, round 1, stopped at `address` with a line naming rounds 2 and 1.
+fn assert_title_refused(ran: &Ran) {
+    assert_stopped(ran, 1, "address", 2);
+    assert!(
+        ran.stderr.lines().any(|line| line.starts_with("address: ")
+            && line.contains("round 2")
+            && line.contains("round 1")),
+        "{}",
+        ran.stderr
+    );
+    assert!(!ran.steps().contains(&"push"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_title_round_other_than_n_stops_at_address() {
+    let job = pushed("true");
+    let fixed = "[{ finding: F1, response: fixed, detail: Fixed. }]";
+    job.write(SAVED, &answering(2, fixed));
+    job.write(OUT_ADDRESS, "earlier\n");
+    job.write(OUT_RECORD, "{}\n");
+    let remote = job.remote_at(BRANCH);
+    let responder = Responder::start().await;
+    let ran = job.address(&responder.base, 1, &[]).await;
+    assert_title_refused(&ran);
+    assert_eq!(job.read(OUT_ADDRESS), "earlier\n");
+    assert_eq!(job.read(OUT_RECORD), "{}\n");
+    assert_eq!(job.remote_at(BRANCH), remote);
+    assert!(responder.requests().is_empty());
+
+    let corrected = answering(1, fixed);
+    job.write(SAVED, &corrected);
+    responder.reply(200, "[]");
+    script_reading_back(&responder, 1, &corrected);
+    let ran = job.address(&responder.base, 1, &[]).await;
+    assert_exit(&ran, 0);
+    assert_eq!(ran.steps(), DOCUMENTED[2..]);
+    assert_eq!(job.read(OUT_ADDRESS), corrected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transcript_titled_with_another_round_stops_at_address() {
+    let job = pushed("true");
+    job.write(
+        SAVED,
+        &transcript(&answering(
+            2,
+            "[{ finding: F1, response: fixed, detail: Fixed. }]",
+        )),
+    );
+    job.write(OUT_ADDRESS, "earlier\n");
+    job.write(OUT_RECORD, "{}\n");
+    let remote = job.remote_at(BRANCH);
+    let ran = job.address("http://127.0.0.1:9", 1, &[]).await;
+    assert_title_refused(&ran);
+    assert_eq!(job.read(OUT_ADDRESS), "earlier\n");
+    assert_eq!(job.read(OUT_RECORD), "{}\n");
+    assert_eq!(job.remote_at(BRANCH), remote);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_resolution_stops_at_threads_and_a_rerun_does_not_reply_twice() {
+    let job = pushed("true");
+    let doc = answering(
+        1,
+        &format!("[{{ finding: F1, response: fixed, commit: \"{FIX}\", detail: Fixed. }}]"),
+    );
+    job.write(SAVED, &doc);
+    let reply = format!("Fixed in {FIX} (address round 1).");
+    let thread = [("PRRT_1", "msw-bee", raised("F1", 1))];
+    let thread: Vec<(&str, &str, &str)> = thread
+        .iter()
+        .map(|(id, who, first)| (*id, *who, first.as_str()))
+        .collect();
+    let responder = Responder::start().await;
+    responder.reply(200, open_pull());
+    responder.reply(200, threads_page(&thread, None));
+    responder.reply(200, thread_state(false, &raised("F1", 1)));
+    // the reply landed, the resolve was refused
+    responder.reply(
+        200,
+        json!({ "errors": [{ "type": "FORBIDDEN" }] }).to_string(),
+    );
+    let ran = job.address(&responder.base, 1, &[]).await;
+    assert_stopped(&ran, 1, "threads", 2);
+    assert_eq!(recorded(&job, 1), DOCUMENTED[..8]);
+    assert!(!writes_state(&responder.requests()));
+    let first = responder.requests().len();
+
+    responder.reply(200, open_pull());
+    responder.reply(200, threads_page(&thread, None));
+    responder.reply(200, thread_state(false, &reply));
+    responder.reply(
+        200,
+        json!({ "data": { "resolveReviewThread": { "thread": { "isResolved": true } } } })
+            .to_string(),
+    );
+    script_reading_back(&responder, 1, &doc);
+    let ran = job.address(&responder.base, 1, &[]).await;
+    assert_exit(&ran, 0);
+    assert_eq!(ran.steps(), DOCUMENTED[8..]);
+    let requests = responder.requests();
+    let replies = graphql(&requests)
+        .iter()
+        .filter(|sent| {
+            sent["query"]
+                .as_str()
+                .is_some_and(|q| q.contains("addPullRequestReviewThreadReply"))
+        })
+        .count();
+    assert_eq!(replies, 1);
+    let rerun = graphql(&requests[first..]);
+    let resolve = rerun.last().expect("the resolve");
+    assert!(
+        resolve["query"]
+            .as_str()
+            .is_some_and(|q| q.starts_with("mutation") && !q.contains("Reply")),
+        "{resolve}"
+    );
+    assert_eq!(resolve["variables"]["thread"], "PRRT_1");
 }
