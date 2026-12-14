@@ -536,7 +536,11 @@ const REASONS: [(&str, &str, &[&str]); 8] = [
     (
         "REQUEST_INVALID",
         "INVALID_ARGUMENT",
-        &["AcknowledgeDirective", "RenewDirectives", "ReleaseDirective"],
+        &[
+            "AcknowledgeDirective",
+            "RenewDirectives",
+            "ReleaseDirective",
+        ],
     ),
     (
         "PUBLISHED_UNIMPLEMENTED",
