@@ -3,7 +3,8 @@
 //! one-shot `state-sync` subcommand.
 //!
 //! - [`Tables`] holds what the `evaluate`, `sweep` and `sweep_commit` handlers and the relay
-//!   serve, by project, and which projects are swept. [`Tables::register`] puts the three
+//!   serve, by project, which projects are swept, and the appender of the keeper's plane events
+//!   once the watch log opens. [`Tables::register`] puts the three
 //!   handlers on an executor's table before any project has loaded, the sweep's over the
 //!   work-item DAG, the code repositories' pull listing and the projects' admission settings; a
 //!   job of a project not loaded yet fails its attempt and is retried.
@@ -22,7 +23,8 @@
 //!   ([`Evaluator::with_approvals`]), reading an unowned issue's root code owners at the work
 //!   branch's head ([`Evaluator::with_work_branch`]), and evaluate each pull request against
 //!   the project's work branch ([`Evaluator::with_keeper`]): a pipeline pull request for a
-//!   merge, and any other
+//!   merge, each merge refusal posted appended as a `plane.merge_refused` plane event when
+//!   [`Tables::plane_events`] is set ([`Evaluator::with_plane_events`]), and any other
 //!   into the work branch for the skipped poster, which is off, with a `skipped_poster_off`
 //!   line, when no bee config loads. They neither judge nor answer a comment created before
 //!   `approvals.since`. [`keeper_tracker`] builds the
@@ -49,7 +51,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use mintswarm_core::blob::{BlobStore, PgBlobs};
@@ -72,7 +74,7 @@ use mintswarm_core::state_sync::{Served, Settings};
 use mintswarm_core::tracker::github::{GitHubClients, GitHubTracker, InstallationTokens};
 use mintswarm_core::tracker::{CheckRunPosts, Listing, ReadFailure};
 use mintswarm_core::watch::{
-    AdmissionLookup, AdmissionSettings, HandOff, Normalised, ProjectAdmission,
+    AdmissionLookup, AdmissionSettings, HandOff, Normalised, PlaneEvents, ProjectAdmission,
 };
 use mintswarm_domain::hosting::RepoReads;
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
@@ -114,6 +116,9 @@ pub struct Tables<T, B, C> {
     /// The projects that are swept, set beside their sweeps: the relay plans a sweep for their
     /// marks.
     pub swept: Served<()>,
+    /// What the keeper's posted merge refusals are appended through, set once the watch log
+    /// opens; a project loaded while it is unset appends none.
+    pub plane_events: Arc<OnceLock<PlaneEvents>>,
 }
 
 impl<T, B, C> Clone for Tables<T, B, C> {
@@ -124,6 +129,7 @@ impl<T, B, C> Clone for Tables<T, B, C> {
             commits: self.commits.clone(),
             hand_offs: self.hand_offs.clone(),
             swept: self.swept.clone(),
+            plane_events: Arc::clone(&self.plane_events),
         }
     }
 }
@@ -136,6 +142,7 @@ impl<T, B, C> Default for Tables<T, B, C> {
             commits: Served::default(),
             hand_offs: Served::default(),
             swept: Served::default(),
+            plane_events: Arc::default(),
         }
     }
 }
@@ -515,7 +522,8 @@ async fn start_priority_reads<P: ProjectBuilder>(
 /// builder, and sets its sweep (over its code repositories), commit entry and swept entry in the
 /// tables. With `tracker.state` it also sets its evaluators (approvals and the keeper on, the
 /// keeper's skipped poster with the built bee logins, and a `skipped_poster_off` line when there
-/// are none) and hand-off (approvals on), and reports a `loaded` [`Report::StateSync`] line; without it, it
+/// are none, and the keeper's plane events appended through [`Tables::plane_events`] when it is
+/// set) and hand-off (approvals on), and reports a `loaded` [`Report::StateSync`] line; without it, it
 /// reports one `off` line and sets a reconcile-only hand-off ([`StateSync::reconcile_only`]),
 /// and its sweep plans no `evaluate`. Either hand-off plans `reconcile_pull` for the pull
 /// requests of its code repositories. Either way it plans the start sweep with [`plan_sweep`],
@@ -636,6 +644,10 @@ pub async fn load_projects<P>(
         .with_work_branch(work_branch.clone())
         .with_keeper(work_branch.clone(), required_ci.clone(), built.bees.clone())
         .with_sink(Arc::clone(&setup.sink));
+        let evaluator = match tables.plane_events.get() {
+            Some(plane_events) => evaluator.with_plane_events(Arc::clone(plane_events)),
+            None => evaluator,
+        };
         if built.bees.is_empty() {
             report(&Report::StateSync {
                 project: project.0.clone(),
