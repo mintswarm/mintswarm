@@ -35,7 +35,8 @@ impl Phase {
     pub const RESOLVE: Phase = Phase(2);
     /// Phase 3: check load-time values, refuse sequence-nesting cycles and expand call paths.
     pub const EXPAND: Phase = Phase(3);
-    /// Phase 4: type-check bindings, providers, cross-run refs, calls, outcomes and `who`.
+    /// Phase 4: type-check bindings, providers, cross-run refs, calls, outcomes and `who`, and
+    /// check outcome fields and evidence declarations.
     pub const TYPECHECK: Phase = Phase(4);
     /// Phase 5: check routing and resolve each call occurrence's routing.
     pub const ROUTING: Phase = Phase(5);
