@@ -588,6 +588,28 @@ pub(crate) fn save_document(
     kind: ArtefactKind,
     round: u32,
 ) -> StepResult {
+    save_checked(core, source, destination, kind, round, None)
+}
+
+/// A composite's own check on a document's text before it is saved: why it is refused, or
+/// nothing.
+pub(crate) type DocumentCheck<'c> = &'c dyn Fn(&str) -> Result<(), String>;
+
+/// [`save_document`] with `check` run on the copied text or the captured document once it reads
+/// as a `kind` document, before any write or record removal; a refusal writes nothing.
+pub(crate) fn save_checked(
+    core: &mut Composite<'_>,
+    source: &Path,
+    destination: &str,
+    kind: ArtefactKind,
+    round: u32,
+    check: Option<DocumentCheck<'_>>,
+) -> StepResult {
+    let check = |text: &str| {
+        check
+            .map_or(Ok(()), |check| check(text))
+            .map_err(Stop::Failed)
+    };
     let shown = source.display().to_string();
     let bytes =
         fs::read(source).map_err(|error| Stop::Failed(format!("cannot read {shown}: {error}")))?;
@@ -604,6 +626,7 @@ pub(crate) fn save_document(
                 kind.as_str()
             ));
         }
+        check(&text)?;
         core.write(destination, text.as_bytes())?;
         remove_stale_record(core, destination)?;
         return Ok(format!("copied {shown}"));
@@ -622,6 +645,7 @@ pub(crate) fn save_document(
         Err(fault) => return Err(refused(fault)),
     };
     check_expected(&captured.outcome, kind).map_err(refused)?;
+    check(&captured.document)?;
     let path = core.path(destination);
     let Some(record) = save_output::record_path(&path) else {
         return failed(format!("cannot write {destination}: it names no file"));

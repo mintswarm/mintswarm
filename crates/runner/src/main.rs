@@ -459,9 +459,9 @@ enum Tool {
         operands: Vec<OsString>,
     },
     /// One address round: commit the staged work as the bot, write the next review's inputs, run
-    /// the local gates with --local-gates, push (with a lease only after a rebase round), publish
-    /// the address document and set the state to in review, resuming after the last completed
-    /// step
+    /// the local gates with --local-gates, push (with a lease only after a rebase round), resolve
+    /// the review threads of the findings it fixed, publish the address document and set the
+    /// state to in review, resuming after the last completed step
     #[command(
         name = "address",
         disable_help_flag = true,
