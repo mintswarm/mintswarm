@@ -5,6 +5,9 @@
 //! work-item DAG from jobs the test enqueues itself. It then serves the API with `serve::host`
 //! and lists the items, gets one, and lists the open pull requests, over the generated tonic
 //! client and over HTTP JSON, through clients that hold nothing but the listener's address.
+//! A second test hosts a Postgres watch log on the same database, subscribes over gRPC until
+//! caught up, fills the DAG, and receives the `plane.item_changed` and `plane.pull_changed`
+//! events the handlers appended, through the head follower alone.
 
 use std::process::{Command, Stdio};
 
@@ -47,7 +50,8 @@ mod pg_tests {
     use mintswarm_core::testing::project::record;
     use mintswarm_core::testing::tracker::FakeTracker;
     use mintswarm_core::watch::{
-        AdmissionSettings, MemoryWatchLog, ProjectAdmission, ProjectSenders, Retention, Senders,
+        AdmissionSettings, ITEM_CHANGED_KIND, MemoryWatchLog, PULL_CHANGED_KIND, ProjectAdmission,
+        ProjectSenders, Retention, Senders,
     };
     use mintswarm_domain::field::FieldSource;
     use mintswarm_domain::hosting::GitHost;
@@ -66,6 +70,8 @@ mod pg_tests {
     use mintswarm_proto::job::kind::Kind;
     use mintswarm_proto::job::queue::{JobQueue, RetrySettings};
     use mintswarm_proto::job::v1::JobKind;
+    use mintswarm_proto::watch::v1::watch_service_client::WatchServiceClient;
+    use mintswarm_proto::watch::v1::{MarkKind, SubscribeRequest, WatchFilter, subscribe_response};
     use mintswarm_server::serve::{ApiListener, host, observe_service};
     use mintswarm_server::webhooks::{Limits, Receiver, Secret, bind};
     use prost_reflect::DynamicMessage;
@@ -457,13 +463,7 @@ mod pg_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn lists_items_and_open_pulls_the_same_over_grpc_and_http_json() {
         let db = database().await;
-        let admission = ProjectAdmission::default();
-        admission.set(&project(), settings());
-        let routes = ProjectRoutes::new(&[record(PROJECT, &[(REPO, "main")], REPO)])
-            .expect("no repository is shared");
-        let senders =
-            ProjectSenders::new(Senders::new(&Trust::default(), vec![login(BEE)]), routes);
-        senders.set(&project(), &trust());
+        let (admission, senders) = admission_and_senders();
         fill(&db, tracker(), &admission, &senders).await;
 
         let secret = Secret::new(b"an API listener test secret".to_vec()).expect("a secret");
@@ -497,5 +497,106 @@ mod pg_tests {
         assert_eq!(http_item, grpc_item);
         assert_eq!(http_pulls, grpc_pulls);
         assert_world(&grpc_items, &grpc_item, &grpc_pulls);
+    }
+
+    /// How long after `fill` returns a caught-up stream may take to receive the reconcile
+    /// events: serve's private `HEAD_POLL` of 1 s (`crates/server/src/serve.rs`) plus a 1 s
+    /// margin. `fill` returns up to one 100 ms poll after the last reconcile job's commit.
+    const EVENT_BOUND: Duration = Duration::from_secs(2);
+
+    /// The project's loaded settings and senders.
+    fn admission_and_senders() -> (ProjectAdmission, ProjectSenders) {
+        let admission = ProjectAdmission::default();
+        admission.set(&project(), settings());
+        let routes = ProjectRoutes::new(&[record(PROJECT, &[(REPO, "main")], REPO)])
+            .expect("no repository is shared");
+        let senders =
+            ProjectSenders::new(Senders::new(&Trust::default(), vec![login(BEE)]), routes);
+        senders.set(&project(), &trust());
+        (admission, senders)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_caught_up_subscribe_stream_gets_the_reconcile_events_within_head_poll() {
+        let db = database().await;
+        let (admission, senders) = admission_and_senders();
+        let store = plane::open_watch_log(db.config(), Duration::from_millis(50), |_| {})
+            .expect("the pool settings are valid")
+            .await;
+
+        let secret = Secret::new(b"an API listener test secret".to_vec()).expect("a secret");
+        let (receiver, deliveries) = Receiver::channel(secret, Limits::default());
+        let listener = bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("a port");
+        let addr = listener.local_addr().expect("bound");
+        let hosted = tokio::spawn(host(
+            Arc::new(store),
+            senders.clone(),
+            deliveries,
+            ApiListener::watch_only(listener),
+            Retention::new(Duration::from_secs(86_400), 100).expect("valid retention"),
+            None,
+            |_| {},
+        ));
+
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .expect("a URL")
+            .connect()
+            .await
+            .expect("the API listener accepts connections");
+        let mut stream = WatchServiceClient::new(channel)
+            .subscribe(SubscribeRequest {
+                filter: Some(WatchFilter {
+                    kinds: vec![ITEM_CHANGED_KIND.to_owned(), PULL_CHANGED_KIND.to_owned()],
+                    ..WatchFilter::default()
+                }),
+                ..SubscribeRequest::default()
+            })
+            .await
+            .expect("Subscribe is answered")
+            .into_inner();
+        loop {
+            let message = tokio::time::timeout(DEADLINE, stream.message())
+                .await
+                .expect("a message in time")
+                .expect("the stream is healthy")
+                .expect("the stream is open");
+            if let Some(subscribe_response::Message::Mark(mark)) = message.message
+                && mark.kind == i32::from(MarkKind::CaughtUp)
+            {
+                break;
+            }
+        }
+
+        // No webhook is delivered: the events reach the stream through the head follower.
+        fill(&db, tracker(), &admission, &senders).await;
+        let filled = Instant::now();
+        let expected = BTreeSet::from([
+            (ITEM_CHANGED_KIND.to_owned(), BLOCKED),
+            (ITEM_CHANGED_KIND.to_owned(), BLOCKER),
+            (PULL_CHANGED_KIND.to_owned(), PULL),
+        ]);
+        let mut seen = BTreeSet::new();
+        while !expected.is_subset(&seen) {
+            let left = EVENT_BOUND.saturating_sub(filled.elapsed());
+            let message = tokio::time::timeout(left, stream.message())
+                .await
+                .unwrap_or_else(|_| panic!("only {seen:?} within {EVENT_BOUND:?} of the fill"))
+                .expect("the stream is healthy")
+                .expect("the stream is open");
+            if let Some(subscribe_response::Message::Event(event)) = message.message {
+                let number = event.subject.as_ref().map_or(0, |subject| subject.number);
+                seen.insert((event.kind, number));
+            }
+        }
+
+        receiver.close_queue();
+        drop(stream);
+        tokio::time::timeout(DEADLINE, hosted)
+            .await
+            .expect("the host stops in time")
+            .expect("the host task ends")
+            .expect("the host stops cleanly");
     }
 }
