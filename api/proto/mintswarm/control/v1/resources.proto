@@ -355,7 +355,8 @@ message StageRun {
 
 // Whether a directive is offered or held.
 enum DirectiveState {
-  // Not set; never sent.
+  // Neither offered nor held: sent only for the directive a release answers,
+  // whose job the release has failed.
   DIRECTIVE_STATE_UNSPECIFIED = 0;
   // Offered: a ready runner job of a work item held back only by its
   // `capacity` interaction, whose requirements a Claude Code session meets.

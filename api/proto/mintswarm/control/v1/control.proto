@@ -10,11 +10,19 @@ import "mintswarm/control/v1/resources.proto";
 // session acknowledges a pending directive to take its job under a
 // job-queue lease, renews the leases it holds, and releases a held
 // directive saying where its result is. Every call binds `POST` with
-// `body: "*"`. The service is declared and not yet served.
+// `body: "*"`. The service is served on the API listener, over gRPC and
+// HTTP JSON.
 //
 // A session names itself by `session`, its console session's UUID, the
 // holder `session:<uuid>`. A fence is the job with the lease's `attempt` and
 // `lease_epoch`, as the directive serves them.
+//
+// An acknowledgement that grants a lease and a release that fails the job
+// each record an action in the same transaction as their effect. A
+// `request_id`, a UUID, that the same session sends again for the same call
+// and job within 24 hours of that record gets the stored answer and changes
+// nothing. A refusal records nothing, so a retry with the same `request_id`
+// is evaluated again.
 //
 // Errors: a `google.rpc.Status` with an `ErrorInfo` detail whose `reason` is
 // one of these stable upper-case names, each with its code and its case.
@@ -37,6 +45,14 @@ import "mintswarm/control/v1/resources.proto";
 // `HEAD_MISMATCH`, `FAILED_PRECONDITION`: a push release's `head` is not the
 // head of the item's pull request; the lease is kept.
 //
+// `REQUEST_INVALID`, `INVALID_ARGUMENT`: a `session` or `request_id` that is
+// not a UUID, a `job` that is not a job id, or a release with no `result`;
+// the metadata's `field` names it.
+//
+// `PUBLISHED_UNIMPLEMENTED`, `UNIMPLEMENTED`: a `published` release, until
+// its results are read (#1799); nothing is read or written, and the lease is
+// kept.
+//
 // `UNAVAILABLE` when GitHub could not be read; the console MCP retries with
 // the same request id while it keeps renewing.
 service ControlService {
@@ -46,8 +62,8 @@ service ControlService {
   // `request_id` gets the stored answer.
   //
   // Errors: `DIRECTIVE_NOT_FOUND` (`NOT_FOUND`), `DIRECTIVE_TAKEN`
-  // (`FAILED_PRECONDITION`) and `DIRECTIVE_NOT_READY`
-  // (`FAILED_PRECONDITION`).
+  // (`FAILED_PRECONDITION`), `DIRECTIVE_NOT_READY`
+  // (`FAILED_PRECONDITION`) and `REQUEST_INVALID` (`INVALID_ARGUMENT`).
   // buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
   rpc AcknowledgeDirective(AcknowledgeDirectiveRequest) returns (Directive) {
     option (google.api.http) = {
@@ -58,9 +74,10 @@ service ControlService {
 
   // Renews the leases `session` holds that match the given fences, and
   // answers every other fence revoked. It is lease upkeep, as a runner
-  // heartbeat is: it takes no request id.
+  // heartbeat is: it takes no request id and records nothing. A fence whose
+  // `job` is not a job id is answered revoked.
   //
-  // Errors: none of its own.
+  // Errors: `REQUEST_INVALID` (`INVALID_ARGUMENT`).
   rpc RenewDirectives(RenewDirectivesRequest) returns (RenewDirectivesResponse) {
     option (google.api.http) = {
       post: "/v1/directives:renew"
@@ -74,8 +91,9 @@ service ControlService {
   // gets the stored answer.
   //
   // Errors: `DIRECTIVE_NOT_FOUND` (`NOT_FOUND`), `DIRECTIVE_FENCE_STALE`
-  // (`ABORTED`), `ARTEFACT_MISMATCH` (`FAILED_PRECONDITION`) and
-  // `HEAD_MISMATCH` (`FAILED_PRECONDITION`).
+  // (`ABORTED`), `ARTEFACT_MISMATCH` (`FAILED_PRECONDITION`),
+  // `HEAD_MISMATCH` (`FAILED_PRECONDITION`), `REQUEST_INVALID`
+  // (`INVALID_ARGUMENT`) and `PUBLISHED_UNIMPLEMENTED` (`UNIMPLEMENTED`).
   rpc ReleaseDirective(ReleaseDirectiveRequest) returns (ReleaseDirectiveResponse) {
     option (google.api.http) = {
       post: "/v1/directives/{job}:release"
@@ -210,7 +228,8 @@ message TimedOut {}
 
 // The answer of `ReleaseDirective`.
 message ReleaseDirectiveResponse {
-  // The directive after the release.
+  // The directive after the release: its job as it stands then, in neither
+  // state and with no lease fields.
   Directive directive = 1;
   // The directives the release granted to the session. It stays empty until
   // releases grant jobs (#1798).
