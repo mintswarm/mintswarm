@@ -1,7 +1,7 @@
 //! The compiled program: the one checked form of a project's pipeline definitions, built from
 //! the IR once every phase has passed, with its canonical bytes and their sha256.
 //!
-//! The program holds seven maps and two parts:
+//! The program holds eight maps and two parts:
 //!
 //! - **`calls`:** one [`ProgramEntry`] per call path of the routing table, with each occurrence
 //!   at that path: its substituted call site (bindings, `rounds`, `timeouts`, `timeout`), its
@@ -14,6 +14,9 @@
 //! - **`pipelines`:** each pipeline's trigger and state;
 //! - **`actions`**, **`agents`** and **`kinds`:** every namespace definition of each category, by
 //!   name, as written;
+//! - **`outputs`:** the [`KindCheck`] of every output of every namespace action and of every
+//!   built-in the program calls, by action and output name: a built-in kind, or a custom kind's
+//!   frontmatter check, its template's sha256 and its outcome field;
 //! - **`reports`:** each pipeline's [`LoadReport`];
 //! - **`settings`:** the settings it reads, `pipeline.agent`, `pipeline.non_production` and the
 //!   `pipeline.gates` keys, each from its home document, the repository keys per repository
@@ -41,8 +44,9 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::driver::{Defined, Ir};
+use super::driver::{Defined, Ir, Target};
 use super::expand::ExpandedCall;
+use super::kinds::{KindResolver, ResolvedKind, data_only};
 use super::report;
 use super::report::LoadReport;
 use super::resolve::site_name;
@@ -51,13 +55,15 @@ use super::settings::Resolved;
 use super::termination::{CallListLoops, Counter};
 use super::walk::{self, LimitLevel, Occurrence, Reach, Slot};
 use super::{EntryCategory, EntryRef};
+use crate::artefact::ArtefactKind;
 use crate::digest::{canonical_json, sha256_hex};
 use crate::ids::RepoKey;
 use crate::pipeline::action::{Action, ActionImpl, WorkState};
-use crate::pipeline::agent::{Agent, CustomKind};
+use crate::pipeline::agent::{Agent, CustomKind, FrontmatterDecl};
+use crate::pipeline::builtins;
 use crate::pipeline::call::CallSite;
 use crate::pipeline::document::{PackName, SemVer};
-use crate::pipeline::refs::CallPath;
+use crate::pipeline::refs::{CallPath, FileRef};
 use crate::pipeline::scalar::Name;
 use crate::pipeline::trigger::Trigger;
 use crate::records::Mode;
@@ -81,6 +87,9 @@ pub struct CompiledProgram {
     pub agents: BTreeMap<Name, Agent>,
     /// Every namespace custom kind, by name.
     pub kinds: BTreeMap<Name, CustomKind>,
+    /// The kind check of every output of every namespace action and every called built-in, by
+    /// action name and output name; an action without outputs is absent.
+    pub outputs: BTreeMap<Name, BTreeMap<Name, KindCheck>>,
     /// Each pipeline's load report, by name.
     pub reports: BTreeMap<Name, LoadReport>,
     /// The settings it reads, resolved from the settings and repository documents.
@@ -88,6 +97,48 @@ pub struct CompiledProgram {
     /// Every file the namespace's definitions reference, by the reference as the program writes
     /// it, a pack-local reference in full.
     pub manifest: BTreeMap<String, ProgramFile>,
+}
+
+/// The full name of a data message, such as `mintswarm.runner.v1.PlanData`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct DataMessage(pub String);
+
+/// A lowercase hex sha256.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct Sha256(pub String);
+
+/// What checks a custom kind's frontmatter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum FrontmatterCheck {
+    /// No `frontmatter`: the frontmatter holds no data keys.
+    Empty,
+    /// `{ builtin }`: the data message of the built-in data-only kind it names.
+    Builtin(DataMessage),
+    /// `{ schema }`: the JSON Schema 2020-12 file whose bytes hash to this sha256, the same value
+    /// as its manifest entry.
+    Schema(Sha256),
+}
+
+/// What an output's artefact is checked by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum KindCheck {
+    /// A built-in kind.
+    Builtin(ArtefactKind),
+    /// A custom kind.
+    Custom {
+        /// What checks its frontmatter.
+        frontmatter: FrontmatterCheck,
+        /// The sha256 of its template, as the manifest gives it; `None` when it has none.
+        template: Option<Sha256>,
+        /// The top-level frontmatter field whose value is the action's outcome.
+        outcome: Option<Name>,
+    },
 }
 
 /// The settings a program reads, resolved from the project's settings and repository documents,
@@ -447,6 +498,7 @@ impl CompiledProgram {
             actions: values(&namespace.actions),
             agents: values(&namespace.agents),
             kinds: values(&namespace.kinds),
+            outputs: kind_checks(ir),
             reports,
             settings: ResolvedSettings::default(),
             manifest: ir.files.clone(),
@@ -462,6 +514,79 @@ impl CompiledProgram {
     /// The sha256 of [`CompiledProgram::canonical_bytes`], in lowercase hex.
     pub fn sha256(&self) -> String {
         sha256_hex(&self.canonical_bytes())
+    }
+}
+
+/// The kind check of every output of every namespace action and of every built-in `ir` calls,
+/// by action and output name, leaving out actions without outputs.
+fn kind_checks(ir: &Ir) -> BTreeMap<Name, BTreeMap<Name, KindCheck>> {
+    let kinds = KindResolver::new(&ir.namespace);
+    let mut outputs = BTreeMap::new();
+    for (name, defined) in &ir.namespace.actions {
+        let checks: BTreeMap<Name, KindCheck> = defined
+            .value
+            .outputs
+            .iter()
+            .filter_map(|(output, decl)| {
+                Some((output.clone(), kind_check(ir, &kinds, &decl.kind)?))
+            })
+            .collect();
+        if !checks.is_empty() {
+            outputs.insert(name.clone(), checks);
+        }
+    }
+    for call in ir
+        .calls
+        .iter()
+        .filter(|call| call.target == Target::Builtin)
+    {
+        let Some(signature) = builtins::signature(call.call.as_str()) else {
+            continue;
+        };
+        let checks: BTreeMap<Name, KindCheck> = signature
+            .outputs
+            .iter()
+            .filter_map(|output| {
+                Some((
+                    Name::parse(output.name).ok()?,
+                    KindCheck::Builtin(output.kind),
+                ))
+            })
+            .collect();
+        if !checks.is_empty() {
+            outputs.insert(call.call.clone(), checks);
+        }
+    }
+    outputs
+}
+
+/// The kind check of the kind `name`; `None` for a provided kind and a name that names no kind,
+/// which phase 4 refuses.
+fn kind_check(ir: &Ir, kinds: &KindResolver, name: &Name) -> Option<KindCheck> {
+    match kinds.resolve(name.as_str())? {
+        ResolvedKind::Builtin(kind) => Some(KindCheck::Builtin(kind)),
+        ResolvedKind::Custom(_) => {
+            let kind = &ir.namespace.kinds.get(name)?.value;
+            let sha256 = |reference: &FileRef| {
+                ir.files
+                    .get(&reference.to_string())
+                    .map(|file| Sha256(file.sha256.clone()))
+            };
+            let frontmatter = match &kind.frontmatter {
+                None => FrontmatterCheck::Empty,
+                Some(FrontmatterDecl::Builtin(builtin)) => {
+                    let message = data_only(builtin.as_str())?.data_message()?;
+                    FrontmatterCheck::Builtin(DataMessage(message.to_owned()))
+                }
+                Some(FrontmatterDecl::Schema(schema)) => FrontmatterCheck::Schema(sha256(schema)?),
+            };
+            Some(KindCheck::Custom {
+                frontmatter,
+                template: kind.template.as_ref().and_then(sha256),
+                outcome: kind.outcome.clone(),
+            })
+        }
+        ResolvedKind::Provided => None,
     }
 }
 

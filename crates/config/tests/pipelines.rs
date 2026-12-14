@@ -39,12 +39,13 @@ use std::path::{Path, PathBuf};
 use mintswarm_config::{
     PipelinesReadError, parse_yaml, read_definitions, read_load_context, read_packs,
 };
+use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::pipeline::load::{
-    CompiledProgram, Direction, DocumentSet, Driver, EntryCategory, EntryRef, FileOrigin, Ir,
-    LimitLevel, LoadContext, LoadError, LoadErrorCode, LoadFailure, LoadInput, PackInput, Phase,
-    ProgramCall, ProgramFile, Reach, RepositorySettings, ResolvedSettings, RouteSource, Safeguard,
-    SourceFile, Target, compile, load,
+    CompiledProgram, Direction, DocumentSet, Driver, EntryCategory, EntryRef, FileOrigin,
+    FrontmatterCheck, Ir, KindCheck, LimitLevel, LoadContext, LoadError, LoadErrorCode,
+    LoadFailure, LoadInput, PackInput, Phase, ProgramCall, ProgramFile, Reach, RepositorySettings,
+    ResolvedSettings, RouteSource, Safeguard, Sha256, SourceFile, Target, compile, load,
 };
 use mintswarm_domain::pipeline::testing::{Ending, EventKind, FrameView, Run, Script, simulate};
 use mintswarm_domain::pipeline::{
@@ -1235,6 +1236,37 @@ fn the_worked_example_compiles() {
         "{sha256}"
     );
     assert_eq!(program.pipelines.len(), 7);
+}
+
+#[test]
+fn the_worked_example_gives_each_output_its_kind_check() {
+    let program = compile_worked_example(DEFINITIONS);
+    let template = &program.manifest["@mintswarm/pipeline/templates/merge_triage.md"];
+    assert_eq!(
+        program.outputs[&name("merge_triage")][&name("triage")],
+        KindCheck::Custom {
+            frontmatter: FrontmatterCheck::Schema(Sha256(sha256_hex(
+                MERGE_TRIAGE_SCHEMA.as_bytes()
+            ))),
+            template: Some(Sha256(template.sha256.clone())),
+            outcome: Some(name("verdict")),
+        }
+    );
+    assert_eq!(
+        program.outputs[&name("review")][&name("findings")],
+        KindCheck::Builtin(ArtefactKind::ReviewResult)
+    );
+    for (action, defined) in &program.actions {
+        for output in defined.outputs.keys() {
+            assert!(
+                program
+                    .outputs
+                    .get(action)
+                    .is_some_and(|checks| checks.contains_key(output)),
+                "{action}:{output}"
+            );
+        }
+    }
 }
 
 #[test]

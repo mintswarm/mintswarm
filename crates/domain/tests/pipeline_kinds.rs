@@ -6,13 +6,15 @@
 
 use std::collections::BTreeMap;
 
+use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::pipeline::load::{
-    DocumentSet, EntryCategory, EntryRef, LoadContext, LoadError, LoadErrorCode, LoadInput, Origin,
-    PackInput, Phase, SourceFile, load,
+    DataMessage, DocumentSet, EntryCategory, EntryRef, FrontmatterCheck, KindCheck, LoadContext,
+    LoadError, LoadErrorCode, LoadInput, Origin, PackInput, Phase, Sha256, SourceFile, compile,
+    load,
 };
 use mintswarm_domain::pipeline::{
-    CallPath, PackName, PackWord, PinnedSchema, SchemaReference, SemVer,
+    CallPath, Name, PackName, PackWord, PinnedSchema, SchemaReference, SemVer,
 };
 use serde_json::{Value, json};
 
@@ -563,4 +565,100 @@ fn an_evidence_declaration_names_a_bound_subject_and_declared_outcomes() {
     ];
     expected.sort_by_key(|class| format!("{class:?}"));
     assert_eq!(phase_4(kinds, actions), expected);
+}
+
+fn name(text: &str) -> Name {
+    Name::parse(text).unwrap()
+}
+
+#[test]
+fn every_output_has_a_kind_check() {
+    let schema = br##"{ "type": "object" }"##;
+    let template = b"# {title}\n";
+    let kinds = json!({
+        "note": {
+            "frontmatter": { "schema": "schemas/note.json" },
+            "template": "templates/note.md",
+        },
+        "planned": { "frontmatter": { "builtin": "plan_data" } },
+        "bare": {},
+    });
+    let actions = json!({
+        "write": agent(
+            json!({ "n": "note", "p": "planned", "b": "bare", "v": "verdict" }),
+            json!([]),
+        ),
+        "idle": agent(json!({}), json!([])),
+    });
+    let mut document = document(kinds, actions, false);
+    document["pipelines"] = json!({
+        "p": {
+            "trigger": { "issue": { "type": "Task" } },
+            "state": "implementing",
+            "calls": [{ "call": "write" }, { "call": "merge_work_branch" }],
+        },
+    });
+    let input = LoadInput {
+        project: project(
+            document,
+            &[
+                ("schemas/note.json", schema),
+                ("templates/note.md", template),
+            ],
+        ),
+        packs: Vec::new(),
+    };
+    let program = compile(input, &LoadContext::default()).unwrap_or_else(|e| panic!("{e:#?}"));
+
+    let pairs: Vec<(String, String)> = program
+        .outputs
+        .iter()
+        .flat_map(|(action, outputs)| {
+            outputs
+                .keys()
+                .map(move |output| (action.to_string(), output.to_string()))
+        })
+        .collect();
+    let expected: Vec<(String, String)> = [
+        ("merge_work_branch", "conflicts"),
+        ("write", "b"),
+        ("write", "n"),
+        ("write", "p"),
+        ("write", "v"),
+    ]
+    .map(|(a, o)| (a.to_owned(), o.to_owned()))
+    .into();
+    assert_eq!(pairs, expected);
+
+    let write = &program.outputs[&name("write")];
+    assert_eq!(
+        write[&name("n")],
+        KindCheck::Custom {
+            frontmatter: FrontmatterCheck::Schema(Sha256(sha256_hex(schema))),
+            template: Some(Sha256(sha256_hex(template))),
+            outcome: None,
+        }
+    );
+    let message = ArtefactKind::PlanData.data_message().unwrap().to_owned();
+    assert_eq!(
+        write[&name("p")],
+        KindCheck::Custom {
+            frontmatter: FrontmatterCheck::Builtin(DataMessage(message)),
+            template: None,
+            outcome: None,
+        }
+    );
+    assert_eq!(
+        write[&name("b")],
+        KindCheck::Custom {
+            frontmatter: FrontmatterCheck::Empty,
+            template: None,
+            outcome: None,
+        }
+    );
+    assert_eq!(write[&name("v")], KindCheck::Builtin(ArtefactKind::Verdict));
+    assert_eq!(
+        program.outputs[&name("merge_work_branch")][&name("conflicts")],
+        KindCheck::Builtin(ArtefactKind::Refusal)
+    );
 }

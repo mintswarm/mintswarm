@@ -36,7 +36,8 @@
 //! `check_verdict` arguments, and its guards and state once per call list it runs in
 //! ([`ProgramPlace`]); each call list's sites and counters, keyed by its path and the sequence
 //! call site that expands it ([`ProgramFrameKey`]); the namespace's actions, agents and custom
-//! kinds; each pipeline's trigger and state; each pipeline's load report; the context's resolved
+//! kinds; the [`KindCheck`] of every output of every namespace action and called built-in; each
+//! pipeline's trigger and state; each pipeline's load report; the context's resolved
 //! settings; and the manifest of every file the merged namespace references, each with the
 //! sha256 its listing gives. Its canonical bytes and their sha256 are what the pin and the engine
 //! share; the check tool's context leaves out the repository documents' keys, so its program
@@ -76,9 +77,9 @@ pub use expand::{CallTable, ExpandedCall};
 pub use graph::cycles;
 pub use kind_schemas::KindSchema;
 pub use program::{
-    CompiledProgram, FileOrigin, ProgramCall, ProgramEntry, ProgramFile, ProgramFrame,
-    ProgramFrameKey, ProgramGuard, ProgramPipeline, ProgramPlace, ProgramVerdict,
-    RepositorySettings, ResolvedSettings,
+    CompiledProgram, DataMessage, FileOrigin, FrontmatterCheck, KindCheck, ProgramCall,
+    ProgramEntry, ProgramFile, ProgramFrame, ProgramFrameKey, ProgramGuard, ProgramPipeline,
+    ProgramPlace, ProgramVerdict, RepositorySettings, ResolvedSettings, Sha256,
 };
 pub use report::{AutoCall, LeftOut, LoadReport, Safeguard, StatedCall};
 pub use routing::{Route, RouteSource, RoutedCall, Routing, RoutingTable};
