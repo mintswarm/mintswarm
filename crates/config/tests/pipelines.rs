@@ -31,6 +31,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use mintswarm_config::{parse_yaml, read_definitions, read_packs};
+use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::pipeline::load::{
     CompiledProgram, Direction, DocumentSet, Driver, EntryCategory, EntryRef, Ir, LimitLevel,
     LoadContext, LoadError, LoadErrorCode, LoadFailure, LoadInput, PackInput, Phase, ProgramCall,
@@ -413,7 +414,7 @@ fn read_definitions_selects_the_document_set() {
         serde_json::json!({})
     );
     assert_eq!(
-        set.listing,
+        set.listing.keys().collect::<Vec<_>>(),
         [
             "other/d.yaml",
             "pipelines.yaml",
@@ -451,7 +452,7 @@ fn read_packs_reads_the_listed_documents() {
         .collect();
     assert_eq!(documents, ["definitions.yaml"]);
     assert_eq!(
-        read.listing,
+        read.listing.keys().collect::<Vec<_>>(),
         [
             "agents/a.md",
             "definitions.yaml",
@@ -469,7 +470,7 @@ fn read_packs_reads_the_listed_documents() {
             )
             .unwrap(),
         )],
-        listing: vec!["pipelines/a.yaml".to_owned()],
+        listing: [listed("pipelines/a.yaml")].into(),
     };
     let failure = load(
         LoadInput {
@@ -515,13 +516,18 @@ fn the_walk_skips_symbolic_links_and_nested_repositories() {
     symlink(dir.join("outside.yaml"), root.join("pipelines/e.yaml")).unwrap();
 
     let set = read_definitions(&root).unwrap();
-    assert_eq!(set.listing, ["pipelines/a.yaml"]);
+    assert_eq!(set.listing.keys().collect::<Vec<_>>(), ["pipelines/a.yaml"]);
     let paths: Vec<&str> = set
         .documents
         .iter()
         .map(|(path, _)| path.as_str())
         .collect();
     assert_eq!(paths, ["pipelines/a.yaml"]);
+}
+
+/// A listing entry for `path`, with a sha256 that names the path.
+fn listed(path: &str) -> (String, String) {
+    (path.to_owned(), sha256_hex(path.as_bytes()))
 }
 
 /// Every `@mintswarm/pipeline/<path>` reference in the worked example, as a pack path.
@@ -556,10 +562,11 @@ fn worked_example_input(definitions: &str) -> LoadInput {
             "pipelines/definitions.yaml".to_owned(),
             parse_yaml(definitions).expect("the worked example is YAML"),
         )],
-        listing: vec!["pipelines/definitions.yaml".to_owned()],
+        listing: [listed("pipelines/definitions.yaml")].into(),
     };
-    let mut listing = vec!["pack.yaml".to_owned(), "definitions.yaml".to_owned()];
-    listing.extend(pack_paths(definitions));
+    let mut listing: BTreeMap<String, String> =
+        ["pack.yaml", "definitions.yaml"].map(listed).into();
+    listing.extend(pack_paths(definitions).iter().map(|path| listed(path)));
     let pack = PackInput {
         owner: PackWord::parse("mintswarm").unwrap(),
         manifest: parse_yaml(PACK_YAML).unwrap(),
@@ -753,7 +760,7 @@ fn load_fixture(file: &str, text: &str) -> Result<Ir, LoadFailure> {
     let path = format!("pipelines/{file}");
     let project = DocumentSet {
         documents: vec![(path.clone(), parse_yaml(text).expect("the fixture is YAML"))],
-        listing: vec![path],
+        listing: [listed(&path)].into(),
     };
     Driver::through(Phase::ASSIGNMENT).run(
         LoadInput {
@@ -903,7 +910,7 @@ fn the_four_call_construction_passes_phases_8_and_9() {
             path.clone(),
             parse_yaml(FOUR_CALL).expect("the fixture is YAML"),
         )],
-        listing: vec![path],
+        listing: [listed(&path)].into(),
     };
     Driver::through(Phase::SECURITY)
         .run(
@@ -1048,7 +1055,7 @@ fn fixture_input(file: &str, text: &str) -> LoadInput {
     LoadInput {
         project: DocumentSet {
             documents: vec![(path.clone(), parse_yaml(text).expect("the fixture is YAML"))],
-            listing: vec![path],
+            listing: [listed(&path)].into(),
         },
         packs: Vec::new(),
     }
@@ -1123,6 +1130,7 @@ fn split_worked_example(definitions: &str, split: usize) -> (Value, Value) {
 /// Compiles the worked example from `documents`, listed in `listing`'s order.
 fn compile_documents(documents: Vec<(String, Value)>, listing: Vec<String>) -> CompiledProgram {
     let mut input = worked_example_input(DEFINITIONS);
+    let listing = listing.iter().map(|path| listed(path)).collect();
     input.project = DocumentSet { documents, listing };
     compile(input, &worked_example_context())
         .unwrap_or_else(|errors| panic!("the split worked example compiles: {errors:#?}"))
@@ -1844,7 +1852,7 @@ fn different_sites_under_one_name_at_one_path_stay_two_occurrences() {
     let input = LoadInput {
         project: DocumentSet {
             documents: vec![(a.clone(), first), (b.clone(), second)],
-            listing: vec![a, b.clone()],
+            listing: [listed(&a), listed(&b)].into(),
         },
         packs: Vec::new(),
     };

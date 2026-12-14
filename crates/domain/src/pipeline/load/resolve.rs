@@ -227,7 +227,7 @@ fn check_manifests(ir: &Ir, imported: &BTreeSet<usize>, errors: &mut Vec<LoadErr
         for path in &given.manifest.documents {
             let path = path.as_str();
             let supplied = input.documents.iter().any(|(document, _)| document == path);
-            let listed = input.listing.iter().any(|file| file == path);
+            let listed = input.listing.contains_key(path);
             let message = if !path.ends_with(".yaml") {
                 "a pack's document is a `.yaml` file"
             } else if !supplied || !listed {
@@ -386,7 +386,7 @@ fn resolve_files(
                 (&ir.input.packs[given.input].listing, pack.path.as_str())
             }
         };
-        if !listing.iter().any(|file| file == path) {
+        if !listing.contains_key(path) {
             errors.push(
                 LoadError::new(
                     LoadErrorCode::MissingFile,

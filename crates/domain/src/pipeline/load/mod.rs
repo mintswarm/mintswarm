@@ -56,7 +56,7 @@ mod typecheck;
 mod walk;
 mod wellformed;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde_json::Value;
@@ -141,8 +141,8 @@ impl fmt::Display for SourceFile {
 pub struct DocumentSet {
     /// The documents, each its path and its value.
     pub documents: Vec<(String, Value)>,
-    /// Every file's `/`-separated path.
-    pub listing: Vec<String>,
+    /// Every file, its `/`-separated path to the lowercase hex sha256 of its bytes.
+    pub listing: BTreeMap<String, String>,
 }
 
 /// A given pipeline pack: its owner, its `pack.yaml`, its documents and its listing, paths
@@ -155,8 +155,8 @@ pub struct PackInput {
     pub manifest: Value,
     /// Its documents, each its path and its value.
     pub documents: Vec<(String, Value)>,
-    /// Every file's `/`-separated path.
-    pub listing: Vec<String>,
+    /// Every file, its `/`-separated path to the lowercase hex sha256 of its bytes.
+    pub listing: BTreeMap<String, String>,
 }
 
 /// The loader's input: the project's documents and the given pipeline packs.
@@ -565,13 +565,10 @@ pub fn compile(input: LoadInput, context: &LoadContext) -> Result<CompiledProgra
 
 /// The document set of a definitions location: the paths of `listing` under `pipelines/` that
 /// end in `.yaml`, sorted.
-pub fn document_set(listing: &[String]) -> Vec<String> {
-    let mut paths: Vec<String> = listing
-        .iter()
+pub fn document_set(listing: &BTreeMap<String, String>) -> Vec<String> {
+    listing
+        .keys()
         .filter(|path| path.starts_with("pipelines/") && path.ends_with(".yaml"))
         .cloned()
-        .collect();
-    paths.sort();
-    paths.dedup();
-    paths
+        .collect()
 }

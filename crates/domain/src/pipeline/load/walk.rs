@@ -561,7 +561,7 @@ mod tests {
         });
         let project = DocumentSet {
             documents: vec![("pipelines/a.yaml".to_owned(), document)],
-            listing: vec!["pipelines/a.yaml".to_owned()],
+            listing: [("pipelines/a.yaml".to_owned(), "0".repeat(64))].into(),
         };
         let input = LoadInput {
             project,

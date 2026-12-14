@@ -5,9 +5,10 @@
 
 #![cfg(test)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::pipeline::load::{
     Check, DocumentSet, Driver, ExpandedCall, Ir, LoadContext, LoadError, LoadErrorCode,
     LoadFailure, LoadInput, Origin, PackInput, Phase, SourceFile, Target, cycles, document_set,
@@ -37,9 +38,14 @@ fn sequence(calls: Value) -> Value {
     json!({ "impl": { "kind": "sequence", "calls": calls } })
 }
 
+/// A listing entry for `path`, with a sha256 that names the path.
+fn listed(path: &str) -> (String, String) {
+    (path.to_owned(), sha256_hex(path.as_bytes()))
+}
+
 fn project(documents: Vec<(&str, Value)>, listing: &[&str]) -> DocumentSet {
-    let mut all: Vec<String> = listing.iter().map(|file| (*file).to_owned()).collect();
-    all.extend(documents.iter().map(|(path, _)| (*path).to_owned()));
+    let mut all: BTreeMap<String, String> = listing.iter().map(|file| listed(file)).collect();
+    all.extend(documents.iter().map(|(path, _)| listed(path)));
     DocumentSet {
         documents: documents
             .into_iter()
@@ -57,7 +63,7 @@ fn pack(owner: &str, pack: &str, version: &str, document: Value) -> PackInput {
             "name": pack, "version": version, "format": 1, "documents": ["definitions.yaml"],
         }),
         documents: vec![("definitions.yaml".to_owned(), document)],
-        listing: vec!["pack.yaml".to_owned(), "definitions.yaml".to_owned()],
+        listing: ["pack.yaml", "definitions.yaml"].map(listed).into(),
     }
 }
 
@@ -487,7 +493,7 @@ fn an_undefined_action_valued_parameter_fails_phase_2() {
 
 #[test]
 fn document_set_selects_every_yaml_file_under_pipelines() {
-    let listing: Vec<String> = [
+    let listing: BTreeMap<String, String> = [
         "pipelines/sub/b.yaml",
         "pipelines/a.yaml",
         "pipelines/c.yml",
@@ -496,9 +502,8 @@ fn document_set_selects_every_yaml_file_under_pipelines() {
         "pipelines.yaml",
         "x/pipelines/e.yaml",
     ]
-    .iter()
-    .map(|file| (*file).to_owned())
-    .collect();
+    .map(listed)
+    .into();
     assert_eq!(
         document_set(&listing),
         ["pipelines/a.yaml", "pipelines/sub/b.yaml"]
@@ -650,7 +655,7 @@ fn pack_and_import_cross_field_rules_fail_phase_2() {
         json!({ "version": 1, "imports": [import("@acme/more", "more/v1.0.0")] }),
     );
     lib.manifest["documents"] = json!(["definitions.yaml", "notes.md", "missing.yaml"]);
-    lib.listing.push("notes.md".to_owned());
+    lib.listing.extend([listed("notes.md")]);
     let failure = fail(project(vec![("pipelines/a.yaml", own)], &[]), vec![lib]);
     assert_eq!(failure.phase, Phase::RESOLVE);
     let manifest = pack_file("acme", "lib", "1.0.0", "pack.yaml").to_string();

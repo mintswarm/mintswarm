@@ -39,7 +39,7 @@ fn run_with(settings: Value, actions: Value, pipelines: Value) -> Result<Ir, Loa
     });
     let project = DocumentSet {
         documents: vec![(FILE.to_owned(), document)],
-        listing: vec![FILE.to_owned()],
+        listing: [(FILE.to_owned(), "0".repeat(64))].into(),
     };
     let context = LoadContext::default()
         .with_tracker_actions(["approve_pr"])
