@@ -1,6 +1,8 @@
 //! The approval wait on `FakeTracker`: a package delivery opens it from the lifecycle window,
 //! and a hand-set `plan approved` with no record is judged by its label's sender or set back,
-//! in field and labels mode.
+//! in field and labels mode. An unowned issue's wait assigns its root code owners at the work
+//! branch's head, any person with write access approves it, and an approve the no-owner refusal
+//! answered is judged again.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -9,17 +11,19 @@ use mintswarm_config::{
     StateOption, StateSettings, StatusMode, Trust, TrustMatch,
 };
 use mintswarm_core::approvals::evaluate::evaluate;
+use mintswarm_core::approvals::judge::Refusal;
 use mintswarm_core::approvals::trigger::{ApprovalCause, Sender};
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::state_sync::Settings;
 use mintswarm_core::testing::tracker::{FakeTracker, FakeWrite};
 use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::field::FieldSource;
-use mintswarm_domain::ids::IssueNumber;
+use mintswarm_domain::ids::{IssueNumber, RevId};
 use mintswarm_domain::records::Json;
 use mintswarm_domain::tracker::{
     Artifact, AssignmentReason, Comment, Issue, IssueType, Login, RepoRole,
 };
+use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::AssignedEvent;
 use mintswarm_proto::job::v1;
 use mintswarm_rules::binding::digest;
@@ -361,11 +365,23 @@ async fn run(
     cause: ApprovalCause,
     label: Option<&Sender>,
 ) -> Value {
+    run_at(fake, number, source, cause, label, None).await
+}
+
+/// [`run`] with `work_branch` as the base an unowned issue's root code owners are read at.
+async fn run_at(
+    fake: &FakeTracker,
+    number: u64,
+    source: &FieldSource,
+    cause: ApprovalCause,
+    label: Option<&Sender>,
+    work_branch: Option<&BranchName>,
+) -> Value {
     evaluate(
         fake,
         &MemoryBlobs::new(),
         &settings(source),
-        None,
+        work_branch,
         IssueNumber(number),
         cause,
         label,
@@ -1129,6 +1145,194 @@ async fn labels_mode_without_a_sender_is_set_back() {
             set_field(48, &source, AWAITING_APPROVAL),
             set_status(48, IN_REVIEW),
         ],
+        "{line}"
+    );
+}
+
+// An unowned issue: the bee filed it, with no person-filed ancestor.
+
+const WORK_BRANCH: &str = "master";
+/// The work branch's head, where CODEOWNERS is read.
+const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// A trusted issue `number` the bee filed at `value`, with a current `kind` package, and the
+/// work branch at [`HEAD`] holding `codeowners` when given.
+fn unowned(
+    number: u64,
+    value: &str,
+    kind: PackageKind,
+    source: &FieldSource,
+    codeowners: Option<&str>,
+) -> FakeTracker {
+    let mut record = issue_record(number);
+    record.author = Login("mintswarm-dev-bee[bot]".to_owned());
+    record.author_is_bot = true;
+    let fake = seeded(record, value, source, Some(package(number, kind)));
+    fake.set_branch_head(&BranchName(WORK_BRANCH.to_owned()), RevId(HEAD.to_owned()));
+    if let Some(text) = codeowners {
+        fake.put_file(&RevId(HEAD.to_owned()), ".github/CODEOWNERS", text);
+    }
+    fake
+}
+
+fn work_branch() -> BranchName {
+    BranchName(WORK_BRANCH.to_owned())
+}
+
+#[tokio::test]
+async fn an_unowned_opening_assigns_the_catch_alls_user_logins() {
+    let source = field_source();
+    for kind in PackageKind::ALL {
+        let fake = unowned(
+            40,
+            PLANNING,
+            kind,
+            &source,
+            Some("* @maintainer @org/core @colleague\n/docs/ @writer\n"),
+        );
+        let branch = work_branch();
+        let line = run_at(
+            &fake,
+            40,
+            &source,
+            ApprovalCause::Opened,
+            None,
+            Some(&branch),
+        )
+        .await;
+        assert_eq!(
+            fake.writes(),
+            [
+                set_field(40, &source, AWAITING_APPROVAL),
+                set_status(40, IN_REVIEW),
+                FakeWrite::Assign {
+                    issue: IssueNumber(40),
+                    logins: vec![Login(MAINTAINER.to_owned()), Login(COLLEAGUE.to_owned())],
+                    reason: reason_of(kind),
+                },
+            ],
+            "{kind:?}: {line}"
+        );
+        assert_eq!(line["outcome"], "judged", "{line}");
+    }
+}
+
+#[tokio::test]
+async fn an_unowned_opening_with_no_root_code_owners_assigns_no_one() {
+    let source = field_source();
+    let branch = work_branch();
+    for (codeowners, branch) in [
+        (Some("/docs/ @writer\n* @org/core\n"), Some(&branch)),
+        (None, Some(&branch)),
+        (Some("* @maintainer\n"), None),
+    ] {
+        let fake = unowned(41, PLANNING, PackageKind::Plan, &source, codeowners);
+        let line = run_at(&fake, 41, &source, ApprovalCause::Opened, None, branch).await;
+        assert_eq!(
+            fake.writes(),
+            [
+                set_field(41, &source, AWAITING_APPROVAL),
+                set_status(41, IN_REVIEW),
+            ],
+            "{codeowners:?}: {line}"
+        );
+        assert!(
+            line["detail"]
+                .as_str()
+                .unwrap()
+                .contains("no owner to assign"),
+            "{line}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_colleague_with_write_access_approves_an_unowned_issue() {
+    let source = field_source();
+    let fake = unowned(42, AWAITING_APPROVAL, PackageKind::Plan, &source, None);
+    add(&fake, 42, COMMAND, COLLEAGUE, 5, "approve");
+    let line = run(&fake, 42, &source, ApprovalCause::Triggered, None).await;
+    let writes = fake.writes();
+    assert_eq!(records(&writes).len(), 1, "{line}");
+    assert_eq!(
+        fake.field(&IssueNumber(42), &source).as_deref(),
+        Some(PLAN_APPROVED),
+        "{line}"
+    );
+    assert_eq!(line["event"], v1::Event::Approved.as_str_name(), "{line}");
+
+    // One without write access is refused by check 4.
+    let fake = unowned(43, AWAITING_APPROVAL, PackageKind::Plan, &source, None);
+    add(&fake, 43, COMMAND, "reader", 5, "approve");
+    fake.set_role(Login("reader".to_owned()), RepoRole::Read);
+    let line = run(&fake, 43, &source, ApprovalCause::Triggered, None).await;
+    assert!(records(&fake.writes()).is_empty(), "{line}");
+    assert_eq!(line["judged"][0]["check"], 4, "{line}");
+}
+
+/// The keeper's no-owner refusal of [`COMMAND`] at minute 6, as the plane posted it before
+/// unowned issues were approvable.
+fn add_no_owner_refusal(fake: &FakeTracker, number: u64) {
+    add(
+        fake,
+        number,
+        RECORD + 1,
+        KEEPER,
+        6,
+        &decision::refusal(COMMAND, &Refusal::NoOwner.reason()),
+    );
+}
+
+#[tokio::test]
+async fn an_approve_the_no_owner_refusal_answered_is_recorded_on_the_next_sweep() {
+    let source = field_source();
+    let fake = unowned(44, AWAITING_APPROVAL, PackageKind::Plan, &source, None);
+    add(&fake, 44, COMMAND, MAINTAINER, 5, "Approve");
+    add_no_owner_refusal(&fake, 44);
+    let line = run(&fake, 44, &source, ApprovalCause::Triggered, None).await;
+    let writes = fake.writes();
+    assert_eq!(
+        records(&writes),
+        [record_body(
+            44,
+            PackageKind::Plan,
+            Ruling::Approved,
+            Some(COMMAND),
+            5
+        )],
+        "{line}"
+    );
+    assert!(
+        !posts(&writes).iter().any(|body| body.contains("Not done")),
+        "{line}"
+    );
+    assert_eq!(
+        fake.field(&IssueNumber(44), &source).as_deref(),
+        Some(PLAN_APPROVED),
+        "{line}"
+    );
+    assert_eq!(line["outcome"], "judged", "{line}");
+}
+
+#[tokio::test]
+async fn an_approve_the_no_owner_refusal_answered_before_a_newer_package_posts_nothing() {
+    let source = field_source();
+    let fake = unowned(45, AWAITING_APPROVAL, PackageKind::Plan, &source, None);
+    add(&fake, 45, COMMAND, MAINTAINER, 5, "Approve");
+    add_no_owner_refusal(&fake, 45);
+    let newer = Comment {
+        id: 20,
+        created_at: time(7),
+        updated_at: time(7),
+        url: comment_url(45, 20),
+        ..package(45, PackageKind::Plan)
+    };
+    fake.add_comment(&IssueNumber(45), newer);
+    let line = run(&fake, 45, &source, ApprovalCause::Triggered, None).await;
+    assert!(posts(&fake.writes()).is_empty(), "{line}");
+    assert_eq!(
+        fake.field(&IssueNumber(45), &source).as_deref(),
+        Some(AWAITING_APPROVAL),
         "{line}"
     );
 }
