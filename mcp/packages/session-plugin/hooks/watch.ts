@@ -1,11 +1,12 @@
-// The session watch set: the items one session watches for GitHub events, derived from the
+// The session watch set: the items one session watches for watch events, GitHub's and the
+// plane's, derived from the
 // holder records naming it, the pull requests learnt on its held branches, its attention list and
 // the items it added by hand. An event is routed by its item keys against this session's set and
 // every live peer's: it is passed over only when live peers alone watch it. The two tools that
 // keep the hand-added items are declared here too, with their inputs and answers.
 import type { Entry, HolderRecord, ToolRunEvent, ToolSpec, WatchEventJson } from "./api";
 import { oneLine } from "./attention";
-import type { Decision } from "./rules";
+import { MERGE_REFUSED_KIND, type Decision } from "./rules";
 
 /** A peer's watch set counts while its liveness stamp is at most this old, in milliseconds. */
 export const LIVE_MS = 60_000;
@@ -49,10 +50,37 @@ function pullNumbers(event: WatchEventJson): number[] {
     .filter((number) => number > 0);
 }
 
-/** The event's item keys: its subject's number, a check suite's branch and pull requests, a push's ref. */
+/** A merge refusal's keys: its pull request, its linked issue and its head branch. */
+function mergeRefusedKeys(event: WatchEventJson, repository: string): string[] {
+  const keys: string[] = [];
+  const pull = Number.parseInt(event.subject?.number ?? "0", 10);
+  if (pull > 0) {
+    keys.push(itemKey(repository, pull));
+  }
+  const issue = Number.parseInt(event.mergeRefused?.issue ?? "0", 10);
+  if (issue > 0) {
+    keys.push(itemKey(repository, issue));
+  }
+  const branch = event.mergeRefused?.headBranch?.text ?? "";
+  if (branch !== "") {
+    keys.push(branchKey(repository, branch));
+  }
+  return keys;
+}
+
+/**
+ * The event's item keys: its subject's number, a check suite's branch and pull requests, a
+ * push's ref, and a merge refusal's pull request, linked issue and head branch.
+ */
 export function eventKeys(event: WatchEventJson): string[] {
   const repository = event.subject?.repository ?? "";
-  if (event.kind !== "github.webhook" || repository === "") {
+  if (repository === "") {
+    return [];
+  }
+  if (event.kind === MERGE_REFUSED_KIND) {
+    return mergeRefusedKeys(event, repository);
+  }
+  if (event.kind !== "github.webhook") {
     return [];
   }
   const name = event.attributes?.["event"];
@@ -164,7 +192,8 @@ export interface Routing {
  * Whether an event's pull request may be this session's own job's, not learnt yet: the event is
  * about a pull request no live peer holds, and one of this session's held branches has no pull
  * request learnt on it. Such an event reaches this session whatever a peer's attention list or
- * hand-added items say, until its job's pull request is learnt.
+ * hand-added items say, until its job's pull request is learnt. A merge refusal that names its
+ * head branch never may be: its branch key routes it to the session that holds the branch.
  */
 export function mayBeOwnPull(
   event: WatchEventJson,
@@ -176,6 +205,7 @@ export function mayBeOwnPull(
   const repository = event.subject?.repository ?? "";
   const number = Number.parseInt(event.subject?.number ?? "0", 10);
   if (
+    (event.kind === MERGE_REFUSED_KIND && (event.mergeRefused?.headBranch?.text ?? "") !== "") ||
     event.subject?.itemKind !== "ITEM_KIND_PULL_REQUEST" ||
     repository === "" ||
     !(number > 0) ||
