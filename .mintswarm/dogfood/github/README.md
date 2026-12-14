@@ -226,7 +226,7 @@ MSW_APP_CONFIG=~/.config/mintswarm/keeper-app.json store-credentials.sh rotate ~
 
 **Never add it to `mintswarm-factory-branches`**, the ruleset on `mintswarm/**`: the keeper lands pull requests and never writes factory branches. **Never add the keeper to `mintswarm-glossary-branches`** either: it lands glossary PRs and never writes their branches. Its one bypass on those branches is delete-only, through `mintswarm-branch-deletion` (step 5), so that GitHub can delete the branch of a PR it merged.
 
-**Kill switch:** remove the keeper from the bypass lists of both work-branch rulesets, the pull-request ruleset and `mintswarm-landing`, to stop its landings at once: GitHub then refuses the merge calls that need the keeper's bypass, so `mintswarm-server tool land` exits 1 and merges nothing. Uninstall the App from `mintswarm/mintswarm` as the hard stop. Neither needs its key.
+**Kill switch:** remove the keeper from the bypass lists of both work-branch rulesets, the pull-request ruleset and `mintswarm-landing`, to stop at once the landings that need its bypass: GitHub then refuses those merge calls, so the judged and glossary landings of `mintswarm-server tool land` exit 1 and merge nothing. A PR a person approved can still merge without the bypass, since it meets both rulesets once the keeper sets `mintswarm/landing` to `success`, so uninstall the App from `mintswarm/mintswarm` as the hard stop. Neither needs its key.
 
 ## Session procedure
 
@@ -628,7 +628,7 @@ The summary file holds one line, such as `Checking the CLA signatures.`
 - **Order.** The steps follow design §10's `cla`, `cla_round`, `post_cla_state` and `post_cla_evidence`, with one departure: the check runs once, before `cla record`, because `record` reads the check's output, and that output's `cla_status` already counts the signatures it found.
 - **Samples.** The templates' sample data sit beside them, as `pipelines/templates/cla-*.example.json`, in the data shapes themselves, so a render over a sample needs no `--path`; a real snapshot or check output does.
 - **Exits.** A step that exits non-zero ends the round, and the session reports its line. The next event runs a full round again. A `comment` that exits 1 with a line saying the comment was posted is not posted again (`crates/server/README.md`).
-- **The check run.** The keeper installation accepted `checks` write on 2026-12-07, so the round always sets `mintswarm/cla`. It is not required by the ruleset.
+- **The check run.** The keeper installation accepted `checks` write on 2026-12-07, so the round always sets `mintswarm/cla`. It is required by neither work-branch ruleset.
 - **Rerun.** Removing `cla-signed`, or adding it by hand, makes the next CLA round (a push, a description edit or a comment) set the label again as the keeper, and the keeper's `labeled` event starts the external_pr path (#1440), which reruns its triage and review.
 
 ## msw-state
@@ -766,4 +766,4 @@ It prints one `ok`, `FAIL` or `skip` line per check and the totals, and exits wi
 ## Not covered
 
 - Verified (signed) commits: bot commits are unsigned; squash merges are signed by GitHub.
-- The rulesets on the work branch (`master` here), on `mintswarm/*` (#18), on `mintswarm-glossary/*` (`mintswarm-glossary-branches`) and the deletion of both (`mintswarm-branch-deletion`): all four exist on GitHub and are not managed by these scripts. `mintswarm-landing`, the second ruleset on the work branch, is created by `mintswarm-server project setup landing` (Keeper, admin step 7). The memory store's two rulesets, `mintswarm-memory-store` on `mintswarm-memories` and `mintswarm-memory-change-branches` on `mintswarm-memory-change/*`, are created by `mintswarm-server project setup memories`, not by these scripts. Creating the keeper, installing it and adding it to the bypass lists of both work-branch rulesets are the maintainer's steps ([Keeper](#keeper)).
+- The pull-request ruleset on the work branch (`master` here), the rulesets on `mintswarm/*` (#18), on `mintswarm-glossary/*` (`mintswarm-glossary-branches`) and the deletion of both (`mintswarm-branch-deletion`): all four exist on GitHub and are not managed by these scripts. `mintswarm-landing`, the second ruleset on the work branch, is created by `mintswarm-server project setup landing` (Keeper, admin step 7). The memory store's two rulesets, `mintswarm-memory-store` on `mintswarm-memories` and `mintswarm-memory-change-branches` on `mintswarm-memory-change/*`, are created by `mintswarm-server project setup memories`, not by these scripts. Creating the keeper, installing it and adding it to the bypass lists of both work-branch rulesets are the maintainer's steps ([Keeper](#keeper)).
