@@ -97,7 +97,11 @@ function readLearnt(value: unknown): LearntPull[] {
       typeof item["branch"] === "string" &&
       typeof item["number"] === "number"
     ) {
-      pulls.push({ repository: item["repository"], branch: item["branch"], number: item["number"] });
+      pulls.push({
+        repository: item["repository"],
+        branch: item["branch"],
+        number: item["number"],
+      });
     }
   }
   return pulls;

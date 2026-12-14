@@ -139,7 +139,7 @@ export class FakeHost implements Host {
   private timers: FakeTimer[] = [];
 
   /** A host over `store`, which another host may share as two sessions share `$.store`. */
-  constructor(store: Map<string, unknown> = new Map()) {
+  constructor(store = new Map<string, unknown>()) {
     this.store = store;
   }
 

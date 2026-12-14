@@ -61,12 +61,15 @@ export function eventKeys(event: WatchEventJson): string[] {
     return text === "" ? [] : [branchKey(repository, text)];
   };
   if (name === "check_suite") {
-    return [...branch("head_branch"), ...pullNumbers(event).map((number) => itemKey(repository, number))];
+    return [
+      ...branch("head_branch"),
+      ...pullNumbers(event).map((number) => itemKey(repository, number)),
+    ];
   }
   if (name === "push") {
     return branch("ref");
   }
-  const number = Number.parseInt(String(event.subject?.number ?? "0"), 10);
+  const number = Number.parseInt(event.subject?.number ?? "0", 10);
   return number > 0 ? [itemKey(repository, number)] : [];
 }
 
@@ -229,7 +232,9 @@ export const WATCH_REMOVE_SPEC: ToolSpec = {
 };
 
 /** A watch tool's `url`, or why the call is refused. */
-export function watchInput(e: ToolRunEvent): { readonly url: string } | { readonly refused: string } {
+export function watchInput(
+  e: ToolRunEvent,
+): { readonly url: string } | { readonly refused: string } {
   const url = typeof e["url"] === "string" ? oneLine(e["url"]) : "";
   return urlKey(url) === undefined
     ? { refused: "`url` must be a GitHub issue's or pull request's URL." }

@@ -77,7 +77,9 @@ export async function readHolders(main: string): Promise<HolderRecord[]> {
   for (const name of names) {
     let record: HolderRecord | undefined;
     try {
-      record = holderOf(JSON.parse(await readFile(join(main, WORKTREES, name, HOLDER_FILE), "utf8")));
+      record = holderOf(
+        JSON.parse(await readFile(join(main, WORKTREES, name, HOLDER_FILE), "utf8")),
+      );
     } catch {
       record = undefined;
     }

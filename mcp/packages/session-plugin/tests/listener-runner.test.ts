@@ -144,7 +144,18 @@ describe("holder records", () => {
       const main = join(top, "main");
       await mkdir(main);
       git(main, "init", "-q", "-b", "trunk");
-      git(main, "-c", "user.name=t", "-c", "user.email=t", "commit", "-q", "--allow-empty", "-m", "x");
+      git(
+        main,
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "x",
+      );
       const job = join(main, WORKTREES, "mintswarm-1-x");
       git(main, "worktree", "add", "-q", "-b", "mintswarm/1-x", job);
       const outside = join(top, "outside");

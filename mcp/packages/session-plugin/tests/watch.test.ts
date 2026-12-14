@@ -2,8 +2,13 @@ import { describe, expect, it } from "vitest";
 import type { Entry, HolderRecord, WatchEventJson } from "../hooks/api";
 import { emptyEntry } from "../hooks/entry";
 import { decide } from "../hooks/rules";
+import { PLUGIN } from "../hooks/attention";
 import {
   LIVE_MS,
+  WATCH_ADD,
+  WATCH_ADD_TOOL,
+  WATCH_REMOVE,
+  WATCH_REMOVE_TOOL,
   branchKey,
   eventKeys,
   isLive,
@@ -135,10 +140,13 @@ describe("routing", () => {
     expect(reaches(event, new Set(), [peerSet()])).toBe(false);
   });
 
-  it.each(events())("delivers %s on this session's item, even when a peer watches it", (_n, event) => {
-    expect(reaches(event, peerSet(), [])).toBe(true);
-    expect(reaches(event, peerSet(), [peerSet()])).toBe(true);
-  });
+  it.each(events())(
+    "delivers %s on this session's item, even when a peer watches it",
+    (_n, event) => {
+      expect(reaches(event, peerSet(), [])).toBe(true);
+      expect(reaches(event, peerSet(), [peerSet()])).toBe(true);
+    },
+  );
 
   it("delivers a comment on an attention URL and on a hand-added URL", () => {
     const attention = entry({
@@ -174,7 +182,11 @@ describe("routing", () => {
       expect(sets).toEqual([]);
       expect(reaches(maintainerComment(), new Set(), sets)).toBe(true);
     }
-    const live = peerSets([{ ids: ["peer"], entry: entry({ prompts: true, live_at: NOW }) }], held, NOW);
+    const live = peerSets(
+      [{ ids: ["peer"], entry: entry({ prompts: true, live_at: NOW }) }],
+      held,
+      NOW,
+    );
     expect(reaches(maintainerComment(), new Set(), live)).toBe(false);
   });
 });
@@ -197,6 +209,11 @@ describe("learning pull requests", () => {
 });
 
 describe("the watch tools' input", () => {
+  it("are listed under the plugin's name", () => {
+    expect(WATCH_ADD_TOOL).toBe(`mcp__${PLUGIN}__${WATCH_ADD}`);
+    expect(WATCH_REMOVE_TOOL).toBe(`mcp__${PLUGIN}__${WATCH_REMOVE}`);
+  });
+
   it("takes a GitHub issue or pull request URL and refuses any other", () => {
     expect(watchInput({ tool: "t", url: " https://github.com/o/n/pull/3 " })).toEqual({
       url: "https://github.com/o/n/pull/3",
