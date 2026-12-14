@@ -601,7 +601,8 @@ fn github_webhook_facts_are_documented() {
         "`review_state`",
         "`app`",
         "`check_name`",
-        "These six",
+        "`action_identifier`",
+        "These seven",
         "validated",
         "safe to show",
         "at most 64",
@@ -609,7 +610,7 @@ fn github_webhook_facts_are_documented() {
         assert_says(&message, phrase);
     }
     let detail = field_comment("mintswarm.watch.v1.GitHubWebhook.detail", 5);
-    for phrase in ["`head_branch`", "`ref`", "untrusted"] {
+    for phrase in ["`head_branch`", "`ref`", "`external_id`", "untrusted"] {
         assert_says(&detail, phrase);
     }
 }
