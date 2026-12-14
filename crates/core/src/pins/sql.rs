@@ -25,28 +25,30 @@ macro_rules! clock {
 pub(super) const ITEM_PROJECT: &str =
     "SELECT project_id, issue FROM mintswarm.work_items WHERE id = $1::bigint";
 
-/// Pins a work item at `$2`, the definitions commit, and `$3`, the settings commit, when it
-/// exists and has no pins yet; returns its id when it wrote.
+/// Pins a work item at `$2`, the definitions commit, and `$3`, the settings commit, with `$4`,
+/// the program's sha256 or null, when it exists and has no pins yet; returns its id when it
+/// wrote.
 pub(super) const INSERT_PINS: &str = concat!(
     "INSERT INTO mintswarm.work_item_pins \
-     (work_item_id, definitions_commit, settings_commit, pinned_at) \
-     SELECT w.id, $2::text, $3::text, ",
+     (work_item_id, definitions_commit, settings_commit, program_sha256, pinned_at) \
+     SELECT w.id, $2::text, $3::text, $4::text, ",
     clock!(),
     " FROM mintswarm.work_items w WHERE w.id = $1::bigint \
      ON CONFLICT (work_item_id) DO NOTHING RETURNING work_item_id"
 );
 
-/// Pins a work item at `$2` and `$3` as [`INSERT_PINS`] does, replacing any pins it has;
-/// returns its id when it exists.
+/// Pins a work item at `$2` and `$3` with `$4` as [`INSERT_PINS`] does, replacing any pins it
+/// has; returns its id when it exists.
 pub(super) const UPSERT_PINS: &str = concat!(
     "INSERT INTO mintswarm.work_item_pins \
-     (work_item_id, definitions_commit, settings_commit, pinned_at) \
-     SELECT w.id, $2::text, $3::text, ",
+     (work_item_id, definitions_commit, settings_commit, program_sha256, pinned_at) \
+     SELECT w.id, $2::text, $3::text, $4::text, ",
     clock!(),
     " FROM mintswarm.work_items w WHERE w.id = $1::bigint \
      ON CONFLICT (work_item_id) DO UPDATE SET \
      definitions_commit = EXCLUDED.definitions_commit, \
      settings_commit = EXCLUDED.settings_commit, \
+     program_sha256 = EXCLUDED.program_sha256, \
      pinned_at = EXCLUDED.pinned_at \
      RETURNING work_item_id"
 );
@@ -73,8 +75,8 @@ pub(super) const INSERT_ROWS: &str = "INSERT INTO mintswarm.job_config \
      FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[]) \
      AS r (location, document, path, commit_id, sha256)";
 
-/// A work item's definitions and settings commits.
-pub(super) const PINS: &str = "SELECT definitions_commit, settings_commit \
+/// A work item's definitions and settings commits and its program's sha256.
+pub(super) const PINS: &str = "SELECT definitions_commit, settings_commit, program_sha256 \
      FROM mintswarm.work_item_pins WHERE work_item_id = $1::bigint";
 
 /// A work item's bases, by repository key.
@@ -119,9 +121,9 @@ mod tests {
                 continue;
             }
             assert!(STAMPING.contains(text), "{text} writes pinned_at unstamped");
-            // The stamp is the fourth value of the insert, after the three bound ones; no
+            // The stamp is the fifth value of the insert, after the four bound ones; no
             // timestamp is bound.
-            assert!(!text.contains("$4"), "{text} binds a fourth value");
+            assert!(!text.contains("$5"), "{text} binds a fifth value");
             assert!(!text.contains("::timestamptz"), "{text} binds a time");
         }
     }

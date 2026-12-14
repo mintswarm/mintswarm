@@ -1,12 +1,13 @@
 //! `pin_item` against the fake host: the bases and location commits it pins, the rows of the
-//! documents it reads, absent optional documents and files, the blobs it stores, and how its
-//! failures are classed and retried. Only error classes are checked.
+//! documents it reads, absent optional documents and files, the blobs it stores, the compiled
+//! program of the pipeline definitions, and how its failures are classed, retried or refused.
+//! Only error classes and codes are checked.
 
 #![cfg(test)]
 
 use std::time::Duration;
 
-use mintswarm_config::{LocationKind, STAGE_FILES};
+use mintswarm_config::{LoadContextFromConfig, LocationKind, STAGE_FILES, parse_yaml};
 use mintswarm_core::blob::{BlobStore, MemoryBlobs};
 use mintswarm_core::executor::pin::{failure, failure_body};
 use mintswarm_core::pins::{ItemPins, pin_item};
@@ -14,10 +15,13 @@ use mintswarm_core::state_sync::queue::PENDING_RETRY;
 use mintswarm_core::testing::host::FakeHost;
 use mintswarm_core::testing::project::{parts, record};
 use mintswarm_domain::digest::sha256_hex;
+use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{RepoKey, RevId};
+use mintswarm_domain::pipeline::load::{DocumentSet, LoadContext, LoadInput, compile};
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::queue::RetryClass;
 use mintswarm_domain::vcs::{BranchName, RepoPath};
+use serde_json::Value;
 
 const BASE_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const BASE_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -31,6 +35,78 @@ const MAPPING: &str = "kinds:\n  source: labels\n";
 const PLAN_STAGE: &str = "# Plan\n";
 const TRUST: &str = "ingest:\n  trusted:\n    labels: [mintswarm]\n";
 const REPOSITORY_SETTINGS: &str = "actions:\n  merge: { people: none, apps: [] }\n";
+
+/// Another settings head, for the program pinned against other settings.
+const OTHER_SETTINGS_HEAD: &str = "6666666666666666666666666666666666666666";
+
+/// [`SETTINGS`] with the `approval.plan` knob at `mode`.
+fn settings_with_mode(mode: &str) -> String {
+    format!("{SETTINGS}approval:\n  plan:\n    mode: {mode}\n    threshold: 80\n")
+}
+
+/// The path of the pipeline document the program tests put.
+const PIPELINE: &str = ".mintswarm/pipelines/p.yaml";
+
+/// A pipeline document with a `check_verdict` call site whose mode and threshold are read
+/// through `$setting.approval.plan`, and `imports` as given (an empty line for none).
+fn verdict_pipeline(imports: &str) -> String {
+    format!(
+        "version: 1\n{imports}\
+         agents:\n  writer: {{ model: m1 }}\n  assessor: {{ model: m2 }}\n\
+         artefacts:\n  plan: {{}}\n\
+         actions:\n\
+         \x20 write:\n    impl: {{ kind: agent, agent: writer }}\n    outputs: {{ plan: plan }}\n\
+         \x20 assess:\n    impl: {{ kind: agent, agent: assessor }}\n    outputs: {{ verdict: verdict }}\n\
+         pipelines:\n  p:\n    trigger: {{ issue: {{ type: Task }} }}\n    state: implementing\n\
+         \x20   calls:\n      - call: write\n      - call: check_verdict\n        params:\n\
+         \x20         assessment: assess\n          mode: $setting.approval.plan.mode\n\
+         \x20         threshold: $setting.approval.plan.threshold\n"
+    )
+}
+
+/// A host serving `one_repo` with the approval knob at `mode` and the pipeline document `text`.
+fn serve_program(project: &ProjectRecord, mode: &str, text: &str) -> FakeHost {
+    let host = serve(project, BASE_A);
+    host.put_file(
+        "o/a",
+        SETTINGS_HEAD,
+        "settings.yaml",
+        &settings_with_mode(mode),
+    );
+    host.put_file("o/a", BASE_A, PIPELINE, text);
+    host
+}
+
+/// The `check_verdict` modes the program JSON `value` holds.
+fn verdict_modes(value: &Value, modes: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, inner) in map {
+                if key == "verdict"
+                    && let Some(mode) = inner.pointer("/mode/value").and_then(Value::as_str)
+                {
+                    modes.push(mode.to_owned());
+                }
+                verdict_modes(inner, modes);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| verdict_modes(item, modes)),
+        _ => {}
+    }
+}
+
+/// The program `pins` records, read back from `blobs` and parsed, checked against its sha256.
+async fn stored_program(pins: &ItemPins, blobs: &MemoryBlobs) -> (Vec<u8>, Value) {
+    let sha256 = pins.program.as_deref().expect("a program is recorded");
+    let bytes = blobs
+        .get(sha256)
+        .await
+        .expect("the store answers")
+        .expect("the program is stored");
+    assert_eq!(sha256_hex(&bytes), sha256);
+    let value = serde_json::from_slice(&bytes).expect("the program is JSON");
+    (bytes, value)
+}
 
 /// One repository `o/a` on `main`, tracked on `o/a`: definitions in tree at `.mintswarm`,
 /// settings out of tree on `mintswarm-settings`.
@@ -363,4 +439,255 @@ async fn every_read_blob_is_stored() {
             .expect("the store answers");
         assert_eq!(bytes.as_deref(), Some(text.as_bytes()));
     }
+}
+
+#[tokio::test]
+async fn valid_definitions_store_the_program_under_its_sha256() {
+    let project = one_repo();
+    let text = verdict_pipeline("");
+    let host = serve_program(&project, "judged", &text);
+    let (pins, blobs) = pinned(&project, &host).await;
+    let (bytes, _) = stored_program(&pins, &blobs).await;
+
+    // The same definitions compiled against the pinned settings give the same bytes.
+    let settings = parse_yaml(&settings_with_mode("judged")).expect("the settings parse");
+    let input = LoadInput {
+        project: DocumentSet {
+            documents: vec![(
+                "pipelines/p.yaml".to_owned(),
+                parse_yaml(&text).expect("the document parses"),
+            )],
+            // Every listed file, with the sha256 of the bytes the host serves for it.
+            listing: [
+                ("definitions.yaml", "{}\n"),
+                ("pipelines/p.yaml", text.as_str()),
+                ("repositories/o--a.yaml", REPOSITORY),
+                ("stages/plan.md", PLAN_STAGE),
+            ]
+            .into_iter()
+            .map(|(path, bytes)| (path.to_owned(), sha256_hex(bytes.as_bytes())))
+            .collect(),
+        },
+        packs: Vec::new(),
+    };
+    let repository = parse_yaml(REPOSITORY).expect("the repository document parses");
+    let context = LoadContext::from_documents(&settings, &[], &[(key("o--a"), &repository)]);
+    let expected = compile(input, &context).expect("the definitions compile");
+    assert_eq!(bytes, expected.canonical_bytes());
+    assert_eq!(pins.program, Some(expected.sha256()));
+    // The pipeline document is read, not stored as a row.
+    assert!(
+        pins.rows
+            .iter()
+            .all(|row| row.document != "pipelines/p.yaml")
+    );
+}
+
+#[tokio::test]
+async fn definitions_that_fail_to_compile_are_refused_with_their_errors() {
+    let project = one_repo();
+    let cases = [
+        ("version: 1\nunknown_key: 1\n", "a schema error"),
+        (
+            "version: 1\nimports: { pack: base }\n",
+            "an imports mapping",
+        ),
+    ];
+    for (text, case) in cases {
+        let host = serve_program(&project, "judged", text);
+        let blobs = MemoryBlobs::new();
+        let error = pin_item(&host, &project, &blobs)
+            .await
+            .expect_err("definitions that do not compile fail the pin");
+        assert_eq!(error.class(), "pipeline_invalid", "{case}");
+        assert!(error.is_refused(), "{case}");
+        assert!(!error.is_transient(), "{case}");
+        assert_eq!(error.location(), Some(LocationKind::Definitions), "{case}");
+        assert_eq!(failure(&error).class, RetryClass::Never, "{case}");
+        let body = failure_body(&error);
+        assert_eq!(body["class"], "pipeline_invalid", "{case}");
+        let errors = body["errors"].as_array().expect("an errors list");
+        assert!(!errors.is_empty(), "{case}");
+        for entry in errors {
+            assert!(entry["code"].is_string(), "{case}: {entry}");
+            assert_eq!(entry["file"], "pipelines/p.yaml", "{case}: {entry}");
+            assert!(entry["message"].is_string(), "{case}: {entry}");
+        }
+        // Nothing is stored.
+        let settings = sha256_hex(settings_with_mode("judged").as_bytes());
+        assert!(!blobs.contains(&settings).await.expect("the store answers"));
+    }
+
+    // A document that is not YAML.
+    let host = serve_program(&project, "judged", "a: [\n");
+    let blobs = MemoryBlobs::new();
+    let error = pin_item(&host, &project, &blobs)
+        .await
+        .expect_err("a document that is not YAML fails the pin");
+    assert_eq!(error.class(), "pipeline_invalid");
+    assert!(error.is_refused());
+    assert_eq!(error.document(), Some("pipelines/p.yaml"));
+    assert_eq!(failure(&error).class, RetryClass::Never);
+    let body = failure_body(&error);
+    assert_eq!(body["errors"][0]["code"], "not_yaml");
+    assert_eq!(body["errors"][0]["file"], "pipelines/p.yaml");
+}
+
+#[tokio::test]
+async fn definitions_with_imports_are_refused() {
+    let project = one_repo();
+    let text = verdict_pipeline("imports:\n  - { pack: \"@acme/base\", version: v1 }\n");
+    let host = serve_program(&project, "judged", &text);
+    let blobs = MemoryBlobs::new();
+    let error = pin_item(&host, &project, &blobs)
+        .await
+        .expect_err("definitions with imports fail the pin");
+    assert_eq!(error.class(), "pipeline_imports");
+    assert!(error.is_refused());
+    assert_eq!(failure(&error).class, RetryClass::Never);
+    let body = failure_body(&error);
+    assert_eq!(body["class"], "pipeline_imports");
+    assert_eq!(body["errors"][0]["code"], "imports");
+    assert_eq!(body["errors"][0]["file"], "pipelines/p.yaml");
+
+    // An empty imports sequence compiles.
+    let host = serve_program(&project, "judged", &verdict_pipeline("imports: []\n"));
+    let (pins, _) = pinned(&project, &host).await;
+    assert!(pins.program.is_some());
+}
+
+#[tokio::test]
+async fn only_the_documents_and_the_referenced_files_are_read() {
+    let project = one_repo();
+    let text = verdict_pipeline("").replace(
+        "writer: { model: m1 }",
+        "writer: { model: m1, fragments: [agents/w.md] }",
+    );
+    let host = serve_program(&project, "judged", &text);
+    let fragment = "You write plans.\n";
+    host.put_file("o/a", BASE_A, ".mintswarm/agents/w.md", fragment);
+    // A listed file no pipeline references, which the host cannot return inline.
+    host.put_file("o/a", BASE_A, ".mintswarm/notes/big.bin", "");
+    host.fail_file(
+        "o/a",
+        BASE_A,
+        ".mintswarm/notes/big.bin",
+        RepoReadError::TooLarge,
+    );
+    let (pins, blobs) = pinned(&project, &host).await;
+    let (_, program) = stored_program(&pins, &blobs).await;
+    // The referenced fragment is in the manifest with the sha256 of its bytes.
+    assert_eq!(
+        program.pointer("/manifest/agents~1w.md/sha256"),
+        Some(&Value::String(sha256_hex(fragment.as_bytes())))
+    );
+    assert_eq!(
+        program
+            .get("manifest")
+            .and_then(Value::as_object)
+            .map(|manifest| manifest.len()),
+        Some(1)
+    );
+
+    // A referenced file that cannot be read fails the pin.
+    host.fail_file(
+        "o/a",
+        BASE_A,
+        ".mintswarm/agents/w.md",
+        RepoReadError::TooLarge,
+    );
+    let error = pin_item(&host, &project, &MemoryBlobs::new())
+        .await
+        .expect_err("the referenced file cannot be read");
+    assert_eq!(error.class(), "read_too_large");
+    assert!(!error.is_refused());
+}
+
+#[tokio::test]
+async fn no_pipeline_definitions_pin_with_no_program() {
+    let project = one_repo();
+    let host = serve(&project, BASE_A);
+    // A file under the location that is not a pipeline document changes nothing.
+    host.put_file(
+        "o/a",
+        BASE_A,
+        ".mintswarm/pipelines/README.md",
+        "# Pipelines\n",
+    );
+    let (pins, blobs) = pinned(&project, &host).await;
+    assert_eq!(pins.program, None);
+    let (plain, plain_blobs) = pinned(&project, &serve(&project, BASE_A)).await;
+    assert_eq!(pins, plain);
+    for row in pins.rows.iter().filter_map(|row| row.sha256.as_deref()) {
+        assert!(plain_blobs.contains(row).await.expect("the store answers"));
+        assert!(blobs.contains(row).await.expect("the store answers"));
+    }
+
+    // An unrelated failure has no pipeline errors.
+    let host = serve(&project, BASE_A);
+    host.remove_file("o/a", SETTINGS_HEAD, "settings.yaml");
+    let error = pin_item(&host, &project, &MemoryBlobs::new())
+        .await
+        .expect_err("a missing settings.yaml fails the pin");
+    assert!(!error.is_refused());
+    assert_eq!(failure_body(&error)["errors"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_setting_reference_resolves_at_the_pinned_settings_commit() {
+    let project = one_repo();
+    let text = verdict_pipeline("");
+    let host = serve_program(&project, "judged", &text);
+    let (judged, blobs) = pinned(&project, &host).await;
+    let (_, program) = stored_program(&judged, &blobs).await;
+    let mut modes = Vec::new();
+    verdict_modes(&program, &mut modes);
+    assert!(!modes.is_empty());
+    assert!(modes.iter().all(|mode| mode == "judged"), "{modes:?}");
+
+    // The same definitions with another settings head holding `human`.
+    host.set_head("o/a", "mintswarm-settings", OTHER_SETTINGS_HEAD);
+    host.put_file(
+        "o/a",
+        OTHER_SETTINGS_HEAD,
+        "settings.yaml",
+        &settings_with_mode("human"),
+    );
+    host.put_file("o/a", OTHER_SETTINGS_HEAD, "mappings/default.yaml", MAPPING);
+    let (human, blobs) = pinned(&project, &host).await;
+    assert_eq!(human.pins.definitions, judged.pins.definitions);
+    assert_ne!(human.program, judged.program);
+    let (_, program) = stored_program(&human, &blobs).await;
+    let mut modes = Vec::new();
+    verdict_modes(&program, &mut modes);
+    assert!(!modes.is_empty());
+    assert!(modes.iter().all(|mode| mode == "human"), "{modes:?}");
+}
+
+#[tokio::test]
+async fn a_rate_limited_listing_is_transient_with_the_hosts_wait() {
+    let project = one_repo();
+    let host = serve_program(&project, "judged", &verdict_pipeline(""));
+    let wait = Duration::from_secs(7);
+    let error = mintswarm_core::pins::PinError::Definitions {
+        path: ".mintswarm".to_owned(),
+        error: RepoReadError::RateLimited {
+            retry_after: Some(wait),
+        },
+    };
+    assert_eq!(error.class(), "read_rate_limited");
+    assert!(error.is_transient());
+    assert!(!error.is_refused());
+    assert_eq!(error.retry_after(), Some(wait));
+    let attempt = failure(&error);
+    assert_eq!(attempt.retry_after, Some(wait));
+    assert_eq!(attempt.class, RetryClass::Retryable);
+    assert_eq!(failure_body(&error)["location"], "definitions");
+    assert_eq!(failure_body(&error)["path"], ".mintswarm");
+    // A host rate limit fails the pin as transient too.
+    host.rate_limit(Some(wait));
+    let error = pin_item(&host, &project, &MemoryBlobs::new())
+        .await
+        .expect_err("a rate limit fails the pin");
+    assert!(error.is_transient());
 }

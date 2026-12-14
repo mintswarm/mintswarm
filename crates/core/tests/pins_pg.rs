@@ -1,7 +1,8 @@
 //! The `pin` handler and `PgPins` against a real database, with the fake host: the pins and
 //! rows a run writes and the `prepare` it releases, absent stage files, rate limits and missing
-//! documents that leave the item `queued` with nothing written, config pushed after pinning,
-//! re-pinning, the plane's clock, deletion with the work item, and the pins migration.
+//! documents that leave the item `queued` with nothing written, the program's sha256 and the
+//! refused definitions, config pushed after pinning, re-pinning, the plane's clock, deletion
+//! with the work item, and the pins and pin program migrations.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -60,6 +61,45 @@ const PLAN_STAGE: &str = "# Plan\n";
 
 const UP: &str = include_str!("../migrations/mintswarm/migrations/20261203231555_pins.up.sql");
 const DOWN: &str = include_str!("../migrations/mintswarm/migrations/20261203231555_pins.down.sql");
+const PROGRAM_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261214110018_pin_program.up.sql");
+const PROGRAM_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261214110018_pin_program.down.sql");
+
+/// The path of the pipeline document the program tests put.
+const PIPELINE: &str = ".mintswarm/pipelines/p.yaml";
+
+/// `settings` with the `approval.plan` knob at `mode`.
+fn with_mode(settings: &str, mode: &str) -> String {
+    format!("{settings}approval:\n  plan:\n    mode: {mode}\n    threshold: 80\n")
+}
+
+/// A pipeline document with a `check_verdict` call site whose mode and threshold are read
+/// through `$setting.approval.plan`.
+const VERDICT_PIPELINE: &str = "version: 1\n\
+agents:\n  writer: { model: m1 }\n  assessor: { model: m2 }\n\
+artefacts:\n  plan: {}\n\
+actions:\n\
+\x20 write:\n    impl: { kind: agent, agent: writer }\n    outputs: { plan: plan }\n\
+\x20 assess:\n    impl: { kind: agent, agent: assessor }\n    outputs: { verdict: verdict }\n\
+pipelines:\n  p:\n    trigger: { issue: { type: Task } }\n    state: implementing\n\
+\x20   calls:\n      - call: write\n      - call: check_verdict\n        params:\n\
+\x20         assessment: assess\n          mode: $setting.approval.plan.mode\n\
+\x20         threshold: $setting.approval.plan.threshold\n";
+
+/// Serves the project as [`serve_on`] does, with the approval knob at `mode` in `settings` and
+/// the pipeline document `pipeline` at `base`.
+fn serve_program_on(
+    host: &FakeHost,
+    base: &str,
+    settings_head: &str,
+    settings: &str,
+    mode: &str,
+    pipeline: &str,
+) {
+    serve_on(host, base, settings_head, &with_mode(settings, mode));
+    host.put_file("o/a", base, PIPELINE, pipeline);
+}
 
 fn pool_on(db: &TestDatabase) -> Pool {
     Pool::builder(Manager::new(db.config().clone(), NoTls))
@@ -354,6 +394,39 @@ impl Setup {
             )
             .await
             .expect("the job updates");
+    }
+}
+
+impl Setup {
+    /// The stored `program_sha256` of `item`.
+    async fn program_column(&self, item: &WorkItemId) -> Option<String> {
+        self.admin
+            .query_one(
+                "SELECT program_sha256 FROM mintswarm.work_item_pins WHERE work_item_id = $1",
+                &[&item_key(item)],
+            )
+            .await
+            .expect("the pins are there")
+            .get(0)
+    }
+
+    /// The ready `pin` jobs a take finds, taken.
+    async fn take_pins(&self) -> usize {
+        self.queue
+            .take(
+                TakeFilter {
+                    executor: Executor::Plane,
+                    runner: None,
+                    kinds: Some(vec![Kind::Job(JobKind::Pin)]),
+                    limit: 10,
+                    retries: RetrySettings::default(),
+                },
+                Holder::Plane("test".into()),
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("the take answers")
+            .len()
     }
 }
 
@@ -671,12 +744,63 @@ async fn a_repin_moves_every_pin_and_row_together() {
     let first = pin_item(&*serve(), &project_record(), &blobs)
         .await
         .expect("the item pins");
+    assert_eq!(first.program, None);
     assert!(
         setup
             .pins
             .insert(&item, &first)
             .await
             .expect("the insert answers")
+    );
+    assert_eq!(setup.program_column(&item).await, None);
+
+    // A re-pin with definitions replaces the null program sha256, and one against other
+    // settings replaces it again.
+    let host = FakeHost::new();
+    serve_program_on(
+        &host,
+        BASE,
+        SETTINGS_HEAD,
+        SETTINGS,
+        "judged",
+        VERDICT_PIPELINE,
+    );
+    let judged = pin_item(&host, &project_record(), &blobs)
+        .await
+        .expect("the item pins with a program");
+    assert!(judged.program.is_some());
+    assert!(
+        setup
+            .pins
+            .repin(&item, &judged)
+            .await
+            .expect("the re-pin answers")
+    );
+    assert_eq!(setup.program_column(&item).await, judged.program);
+    let host = FakeHost::new();
+    serve_program_on(
+        &host,
+        BASE,
+        NEW_SETTINGS_HEAD,
+        SETTINGS,
+        "human",
+        VERDICT_PIPELINE,
+    );
+    let human = pin_item(&host, &project_record(), &blobs)
+        .await
+        .expect("the item pins with a program");
+    assert!(human.program.is_some());
+    assert_ne!(human.program, judged.program);
+    assert!(
+        setup
+            .pins
+            .repin(&item, &human)
+            .await
+            .expect("the re-pin answers")
+    );
+    assert_eq!(
+        setup.pins.get(&item).await.expect("the pins read"),
+        Some(human)
     );
 
     let host = FakeHost::new();
@@ -699,6 +823,9 @@ async fn a_repin_moves_every_pin_and_row_together() {
         .expect("the pins read")
         .expect("the item is pinned");
     assert_eq!(stored, moved);
+    // A re-pin with no pipeline definitions sets the program sha256 back to null.
+    assert_eq!(stored.program, None);
+    assert_eq!(setup.program_column(&item).await, None);
     assert_eq!(stored.pins.definitions, RevId(NEW_BASE.to_owned()));
     assert_eq!(stored.pins.settings, RevId(NEW_SETTINGS_HEAD.to_owned()));
     assert!(stored.bases.values().all(|base| base.0 == NEW_BASE));
@@ -876,5 +1003,217 @@ async fn the_pins_migration_reverts_and_applies_again() {
             .schema_ready()
             .await
             .expect("the schema is ready");
+    }
+}
+
+#[tokio::test]
+async fn the_pin_handler_records_the_program_sha256() {
+    let setup = Setup::new().await;
+    let jobs = setup.enter(1).await;
+    let item = setup.item_of(&jobs[0]).await;
+    let host = FakeHost::new();
+    serve_program_on(
+        &host,
+        BASE,
+        SETTINGS_HEAD,
+        SETTINGS,
+        "judged",
+        VERDICT_PIPELINE,
+    );
+    let handler = setup.handler(Arc::new(host));
+    setup.run_pin(&handler).await.1.expect("the pin succeeds");
+    let pins = setup
+        .pins
+        .get(&item)
+        .await
+        .expect("the pins read")
+        .expect("the item is pinned");
+    let sha256 = pins.program.clone().expect("a program is recorded");
+    assert_eq!(setup.program_column(&item).await, Some(sha256.clone()));
+    let bytes = PgBlobs::new(setup.pool.clone())
+        .get(&sha256)
+        .await
+        .expect("the blob store answers")
+        .expect("the program is stored");
+    assert_eq!(sha256_hex(&bytes), sha256);
+    assert_eq!(setup.stored(&item).await, (1, 1, PINNED_ROWS));
+
+    // A pin without pipeline definitions stores NULL.
+    let jobs = setup.enter(2).await;
+    let item = setup.item_of(&jobs[0]).await;
+    let handler = setup.handler(serve());
+    setup.run_pin(&handler).await.1.expect("the pin succeeds");
+    assert_eq!(setup.program_column(&item).await, None);
+    let pins = setup
+        .pins
+        .get(&item)
+        .await
+        .expect("the pins read")
+        .expect("the item is pinned");
+    assert_eq!(pins.program, None);
+}
+
+/// Runs the pin on definitions `pipeline`, which the pin refuses with `class`, and checks the
+/// refused job: no retry, no re-opening, nothing stored, and not taken again even once the
+/// definitions are fixed.
+async fn check_refused(pipeline: &str, class: &str) {
+    let setup = Setup::new().await;
+    let jobs = setup.enter(1).await;
+    let item = setup.item_of(&jobs[0]).await;
+    let host = Arc::new(FakeHost::new());
+    serve_program_on(&host, BASE, SETTINGS_HEAD, SETTINGS, "judged", pipeline);
+    let handler = setup.handler(Arc::clone(&host));
+    let (_, result) = setup.run_pin(&handler).await;
+    let (_, decision) = result.expect_err("the definitions fail the pin");
+    assert_eq!(decision, RetryDecision::Refuse, "{class}");
+    let refused: Option<SystemTime> = setup
+        .admin
+        .query_one(
+            "SELECT refused_at FROM mintswarm.jobs WHERE id = $1",
+            &[&key(&jobs[0])],
+        )
+        .await
+        .expect("the pin is there")
+        .get(0);
+    assert!(refused.is_some(), "{class}");
+
+    let events = setup
+        .admin
+        .query(
+            "SELECT body FROM mintswarm.job_log WHERE job_id = $1 AND kind = $2",
+            &[&key(&jobs[0]), &PIN_FAILED],
+        )
+        .await
+        .expect("the job log reads");
+    assert_eq!(events.len(), 1, "{class}");
+    let body: Value =
+        serde_json::from_slice(events[0].get::<_, &[u8]>(0)).expect("the body is JSON");
+    assert_eq!(body["class"], class);
+    assert!(
+        body["errors"]
+            .as_array()
+            .is_some_and(|errors| !errors.is_empty()),
+        "{body}"
+    );
+    assert_eq!(setup.stored(&item).await, (0, 0, 0), "{class}");
+    assert_eq!(setup.state(&item).await, QUEUED, "{class}");
+
+    // Due again, it is not taken, and nothing re-opens it.
+    setup.due(&jobs[0]).await;
+    assert_eq!(setup.take_pins().await, 0, "{class}");
+    let reopened = setup
+        .queue
+        .repeat_exhausted_kind(Kind::Job(JobKind::Pin), Retries::default(), PENDING_RETRY)
+        .await
+        .expect("the re-opening answers");
+    assert!(reopened.is_empty(), "{class}");
+
+    // Fixing the definitions re-pins nothing: the job stays refused.
+    host.put_file("o/a", BASE, PIPELINE, VERDICT_PIPELINE);
+    setup.due(&jobs[0]).await;
+    assert_eq!(setup.take_pins().await, 0, "{class}");
+    assert_eq!(setup.stored(&item).await, (0, 0, 0), "{class}");
+    assert_eq!(setup.state(&item).await, QUEUED, "{class}");
+}
+
+#[tokio::test]
+async fn definitions_that_fail_to_compile_refuse_the_pin_job() {
+    check_refused("version: 1\nunknown_key: 1\n", "pipeline_invalid").await;
+}
+
+#[tokio::test]
+async fn definitions_with_imports_refuse_the_pin_job() {
+    let pipeline = format!("imports:\n  - {{ pack: \"@acme/base\" }}\n{VERDICT_PIPELINE}");
+    check_refused(&pipeline, "pipeline_imports").await;
+}
+
+#[tokio::test]
+async fn a_later_settings_commit_moves_the_program_only_through_repin() {
+    let setup = Setup::new().await;
+    let jobs = setup.enter(1).await;
+    let item = setup.item_of(&jobs[0]).await;
+    let host = Arc::new(FakeHost::new());
+    serve_program_on(
+        &host,
+        BASE,
+        SETTINGS_HEAD,
+        SETTINGS,
+        "judged",
+        VERDICT_PIPELINE,
+    );
+    let handler = setup.handler(Arc::clone(&host));
+    let (job, result) = setup.run_pin(&handler).await;
+    result.expect("the pin succeeds");
+    let before = setup
+        .pins
+        .get(&item)
+        .await
+        .expect("the pins read")
+        .expect("the item is pinned");
+    assert!(before.program.is_some());
+
+    // A new settings head with another mode: a handler re-run leaves the program.
+    serve_program_on(
+        &host,
+        BASE,
+        NEW_SETTINGS_HEAD,
+        SETTINGS,
+        "human",
+        VERDICT_PIPELINE,
+    );
+    let done = handler.run(job).await.expect("a pinned item completes");
+    assert_eq!(done.usage, json!({ "written": false }));
+    assert_eq!(setup.program_column(&item).await, before.program);
+
+    // pin_item and repin move it.
+    let blobs = PgBlobs::new(setup.pool.clone());
+    let moved = pin_item(&*host, &project_record(), &blobs)
+        .await
+        .expect("the new settings pin");
+    assert_ne!(moved.program, before.program);
+    assert!(
+        setup
+            .pins
+            .repin(&item, &moved)
+            .await
+            .expect("the re-pin answers")
+    );
+    assert_eq!(setup.program_column(&item).await, moved.program);
+}
+
+#[tokio::test]
+async fn the_pin_program_migration_reverts_and_applies_again() {
+    let setup = Setup::new().await;
+    let column = async || -> i64 {
+        setup
+            .admin
+            .query_one(
+                "SELECT count(*) FROM information_schema.columns \
+                 WHERE table_schema = 'mintswarm' AND table_name = 'work_item_pins' \
+                 AND column_name = 'program_sha256'",
+                &[],
+            )
+            .await
+            .expect("the catalogue reads")
+            .get(0)
+    };
+    assert_eq!(column().await, 1);
+    for round in 0..2 {
+        setup
+            .admin
+            .batch_execute(&format!(
+                "SET search_path TO mintswarm; BEGIN; {PROGRAM_DOWN} COMMIT;"
+            ))
+            .await
+            .expect("the down migration applies");
+        assert_eq!(column().await, 0, "round {round}");
+        setup
+            .admin
+            .batch_execute(&format!(
+                "SET search_path TO mintswarm; BEGIN; {PROGRAM_UP} COMMIT;"
+            ))
+            .await
+            .expect("the up migration applies");
+        assert_eq!(column().await, 1, "round {round}");
     }
 }

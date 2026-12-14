@@ -2202,6 +2202,12 @@ const REQUIRED_CI_DOWN: &str = include_str!(
     "../migrations/mintswarm/migrations/20261213214145_project_repositories_required_ci.down.sql"
 );
 
+/// The migration that adds a pinned work item's compiled program sha256.
+const PIN_PROGRAM_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261214110018_pin_program.up.sql");
+const PIN_PROGRAM_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261214110018_pin_program.down.sql");
+
 /// The migration that admits the priority read among the service kinds of `jobs_service_kind`
 /// and lets `priority_from` name the issue a raised level came from.
 const PRIORITY_READS_UP: &str =
@@ -2304,6 +2310,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(&admin, PIN_PROGRAM_DOWN, "the pin program's down migration").await;
     run_migration(
         &admin,
         REQUIRED_CI_DOWN,
@@ -2454,6 +2461,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
         "the required CI checks' up migration",
     )
     .await;
+    run_migration(&admin, PIN_PROGRAM_UP, "the pin program's up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }

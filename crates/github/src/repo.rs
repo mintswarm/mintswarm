@@ -1,7 +1,7 @@
 //! Repository reads without a clone, design §9.4: a branch's head, the repository's default
-//! branch, whether a commit exists, and a file's bytes at a commit, through the contents,
-//! repository, branch and commit endpoints, and on top of them a file's text and the CODEOWNERS
-//! file in force at a commit.
+//! branch, whether a commit exists, a file's bytes at a commit and the files under a directory
+//! at a commit, through the contents, repository, branch, commit and git trees endpoints, and on
+//! top of them a file's text and the CODEOWNERS file in force at a commit.
 //!
 //! Every request goes through [`GitHubReads`]' GET path, so it shares its ETag cache, its retry
 //! layer and policy, and its rate-limit pause. A file is read inline from the contents API; a
@@ -10,6 +10,11 @@
 //! A file is read only at a full commit id; any other revision is refused as
 //! [`RepoReadError::InvalidRev`] before a request, since the contents API would read a branch or
 //! tag name, or the default branch for an empty one, as a moving ref.
+//!
+//! A directory is listed through `git/trees`, reading only its own subtree recursively, so the
+//! size of the repository around it plays no part: the walk reads `git/trees/{sha}` without
+//! recursion once per segment of the directory's path, from the commit down, to find the
+//! directory's tree, and then that tree with `recursive=1`.
 
 use std::future::Future;
 
@@ -103,6 +108,93 @@ impl GitHubRepoReads<'_> {
         Ok(None)
     }
 
+    /// The paths of every regular file under directory `dir` in commit `rev`, relative to
+    /// `dir` and sorted: every file of the commit for an empty `dir`. Symbolic links and
+    /// submodules are left out, and a `dir` that is missing or is not a directory lists nothing.
+    ///
+    /// `rev` must be a full commit id, or the read fails with [`RepoReadError::InvalidRev`], and
+    /// a `dir` that is neither empty nor a readable path ([`is_readable_path`]) fails with
+    /// [`RepoReadError::InvalidPath`], both before a request. The walk to `dir`'s tree reads one
+    /// tree per segment without recursion; a truncated answer that lacks the next segment, or a
+    /// truncated answer for `dir`'s own recursive tree, is [`RepoReadError::TooLarge`]. A 404 is
+    /// [`RepoReadError::Inaccessible`] and an answer of another shape
+    /// [`RepoReadError::Unexpected`].
+    pub async fn list_files(&self, rev: &RevId, dir: &str) -> Result<Vec<String>, RepoReadError> {
+        if !is_commit_id(&rev.0) {
+            return Err(RepoReadError::InvalidRev);
+        }
+        if !dir.is_empty() {
+            checked_path(&RepoPath(dir.as_bytes().to_vec()))?;
+        }
+        let mut tree_sha = rev.0.clone();
+        for segment in dir.split('/').filter(|_| !dir.is_empty()) {
+            let (entries, truncated) = self.tree(&tree_sha, false).await?;
+            let entry = entries
+                .iter()
+                .find(|entry| entry.get("path").and_then(Value::as_str) == Some(segment));
+            let Some(entry) = entry else {
+                return if truncated {
+                    Err(RepoReadError::TooLarge)
+                } else {
+                    Ok(Vec::new())
+                };
+            };
+            if entry.get("type").and_then(Value::as_str) != Some("tree") {
+                return Ok(Vec::new());
+            }
+            tree_sha = entry
+                .get("sha")
+                .and_then(Value::as_str)
+                .filter(|sha| is_commit_id(sha))
+                .ok_or(RepoReadError::Unexpected)?
+                .to_owned();
+        }
+        let (entries, truncated) = self.tree(&tree_sha, true).await?;
+        if truncated {
+            return Err(RepoReadError::TooLarge);
+        }
+        let mut paths = Vec::new();
+        for entry in &entries {
+            let kind = entry
+                .get("type")
+                .and_then(Value::as_str)
+                .ok_or(RepoReadError::Unexpected)?;
+            let mode = entry.get("mode").and_then(Value::as_str);
+            if kind != "blob" || mode == Some(SYMLINK_MODE) {
+                continue;
+            }
+            let path = entry
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or(RepoReadError::Unexpected)?;
+            paths.push(path.to_owned());
+        }
+        paths.sort();
+        Ok(paths)
+    }
+
+    /// The entries of tree `sha`, recursive or not, and whether GitHub truncated them.
+    async fn tree(&self, sha: &str, recursive: bool) -> Result<(Vec<Value>, bool), RepoReadError> {
+        let mut tree_path = format!("{}/git/trees/{}", self.reads.repo_path(), sha);
+        if recursive {
+            tree_path.push_str("?recursive=1");
+        }
+        let body = self
+            .reads
+            .get(self.token, &tree_path)
+            .await
+            .map_err(head_error)?;
+        let truncated = body
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .ok_or(RepoReadError::Unexpected)?;
+        let entries = body
+            .get("tree")
+            .and_then(Value::as_array)
+            .ok_or(RepoReadError::Unexpected)?;
+        Ok((entries.clone(), truncated))
+    }
+
     async fn head(&self, branch: &BranchName) -> Result<RevId, RepoReadError> {
         if !BranchName::is_valid(&branch.0) {
             return Err(RepoReadError::InvalidBranch);
@@ -179,6 +271,9 @@ impl RepoReads for GitHubRepoReads<'_> {
         self.file(rev, path)
     }
 }
+
+/// The git mode of a symbolic link, which a tree lists as a blob.
+const SYMLINK_MODE: &str = "120000";
 
 /// `path` as percent-encoded segments joined by `/`, or [`RepoReadError::InvalidPath`] when it
 /// is not UTF-8, is empty, or has an empty, `.` or `..` segment (a leading or trailing `/` makes
