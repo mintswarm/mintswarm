@@ -15,7 +15,10 @@
 //! [`PlaneEvents`]. `plane.item_changed` and `plane.pull_changed` ([`ITEM_CHANGED_KIND`],
 //! [`PULL_CHANGED_KIND`]) tell that the work-item DAG's own state of an item or a pull request
 //! changed: the reconcile handlers append them in their locked transaction, one per row whose
-//! version rose or that was inserted.
+//! version rose or that was inserted. [`directive_pending::event`] turns a runner job an
+//! assigner pass raised a `capacity` job for, and that the offer rule accepts, into a
+//! `plane.directive_pending` plane event, which the [`Assigner`](crate::assigner::Assigner)
+//! appends through the same kind of [`PlaneEvents`] after the pass commits.
 //!
 //! An id is a UUIDv7 that increases in commit order: a store calls [`next_id`] while it holds
 //! its append lock. Byte order is id order, both in Rust (`Uuid`'s `Ord`) and in Postgres (a
@@ -45,6 +48,7 @@ use mintswarm_proto::prost_types;
 use mintswarm_proto::watch::v1;
 use uuid::{Uuid, Variant};
 
+pub mod directive_pending;
 mod filter;
 mod github;
 mod ingest;
@@ -57,6 +61,7 @@ mod store;
 mod subscribe;
 mod trust;
 
+pub use directive_pending::{DIRECTIVE_PENDING_KIND, pending_events};
 pub use filter::Filter;
 pub use github::{
     BODY_LIMIT, Normalised, ProjectSenders, SenderClasses, Senders, WEBHOOK_KIND, normalise,
@@ -117,6 +122,18 @@ impl From<WatchError> for tonic::Status {
             WatchError::Id(_) => tonic::Status::internal(error.to_string()),
         }
     }
+}
+
+/// `error` and its sources, joined by `: `.
+pub(crate) fn chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(next) = source {
+        text.push_str(": ");
+        text.push_str(&next.to_string());
+        source = next.source();
+    }
+    text
 }
 
 /// Whether `id` is a UUIDv7 with the RFC 4122 variant.

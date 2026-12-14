@@ -11,11 +11,11 @@ use hyper_util::rt::TokioIo;
 use mintswarm_core::keeper::checks::Reason;
 use mintswarm_core::keeper::merge::Refusal;
 use mintswarm_core::watch::{
-    AppendOutcome, Cursor, Filter, HEARTBEAT_DEFAULT_SECONDS, HEARTBEAT_MIN_SECONDS,
-    ITEM_CHANGED_KIND, LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX, MERGE_REFUSED_KIND, MemoryWatchLog,
-    PROTOCOL_MINOR, PRUNE_INTERVAL, PULL_CHANGED_KIND, Page, Pruned, Retention,
-    SUBSCRIBE_STREAMS_MAX, SUBSCRIBE_UNREAD_TIMEOUT, WEBHOOK_KIND, WatchError, WatchLog,
-    WatchService, appender, merge_refused, prune_periodically,
+    AppendOutcome, Cursor, DIRECTIVE_PENDING_KIND, Filter, HEARTBEAT_DEFAULT_SECONDS,
+    HEARTBEAT_MIN_SECONDS, ITEM_CHANGED_KIND, LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX,
+    MERGE_REFUSED_KIND, MemoryWatchLog, PROTOCOL_MINOR, PRUNE_INTERVAL, PULL_CHANGED_KIND, Page,
+    Pruned, Retention, SUBSCRIBE_STREAMS_MAX, SUBSCRIBE_UNREAD_TIMEOUT, WEBHOOK_KIND, WatchError,
+    WatchLog, WatchService, appender, merge_refused, prune_periodically,
 };
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::Login;
@@ -664,7 +664,8 @@ async fn server_info_reports_epoch_retention_and_oldest_cursor() {
             WEBHOOK_KIND,
             MERGE_REFUSED_KIND,
             ITEM_CHANGED_KIND,
-            PULL_CHANGED_KIND
+            PULL_CHANGED_KIND,
+            DIRECTIVE_PENDING_KIND
         ]
     );
     assert_eq!(empty.protocol_minor, PROTOCOL_MINOR);
