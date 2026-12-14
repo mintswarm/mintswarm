@@ -290,8 +290,7 @@ fn a_ref_held_as_data_is_not_a_reference() {
         "properties": { "$ref": { "type": "string" } },
         "enum": [{ "$ref": "https://example.com/a.json" }]
     }"##;
-    let ir = load(project_schema(bytes), &LoadContext::default())
-        .unwrap_or_else(|failure| panic!("{failure}"));
+    let ir = load(project_schema(bytes), &context()).unwrap_or_else(|failure| panic!("{failure}"));
     assert!(
         ir.schemas
             .contains_key(&mintswarm_domain::pipeline::Name::parse("note").unwrap())
@@ -406,8 +405,7 @@ fn phase_4(kinds: Value, actions: Value) -> Vec<Class> {
 
 /// `outcome_input` of `kinds` and `actions`, which must load.
 fn loads(kinds: Value, actions: Value) {
-    load(outcome_input(kinds, actions), &LoadContext::default())
-        .unwrap_or_else(|failure| panic!("{failure}"));
+    load(outcome_input(kinds, actions), &context()).unwrap_or_else(|failure| panic!("{failure}"));
 }
 
 /// An error of `code` on the action `name` of [`FILE`], with `related` places.
@@ -624,7 +622,7 @@ fn every_output_has_a_kind_check() {
         ),
         packs: Vec::new(),
     };
-    let program = compile(input, &LoadContext::default()).unwrap_or_else(|e| panic!("{e:#?}"));
+    let program = compile(input, &context()).unwrap_or_else(|e| panic!("{e:#?}"));
 
     let pairs: Vec<(String, String)> = program
         .outputs
