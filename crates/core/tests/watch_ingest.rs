@@ -584,3 +584,50 @@ async fn an_unrouted_unaddressed_or_failed_delivery_is_not_handed_off() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn a_click_delivery_stores_the_delivery_and_its_facts_only() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let (ingest, _head) = ingest(&store);
+    let click = serde_json::to_vec(&json!({
+        "action": "requested_action",
+        "check_run": {
+            "name": "mintswarm/review",
+            "app": { "slug": "mintswarm-dev-keeper" },
+            "head_sha": "0123456789abcdef0123456789abcdef01234567",
+            "external_id": "run-1",
+            "pull_requests": [{ "number": 7 }],
+        },
+        "requested_action": { "identifier": "rerun" },
+        "sender": { "login": "someone", "type": "User" },
+        "repository": { "full_name": "owner/name" },
+    }))
+    .expect("the body serialises");
+    let outcome = ingest
+        .ingest("d-1", "check_run", click.clone(), SystemTime::now(), None)
+        .await;
+    assert!(
+        matches!(outcome, Ok(AppendOutcome::Appended(_))),
+        "{outcome:?}"
+    );
+    let page = store
+        .read_after(None, &webhooks(), 10, true)
+        .await
+        .expect("the store reads");
+    assert_eq!(page.events.len(), 1);
+    let event = &page.events[0];
+    let Some(watch_event::Body::GithubWebhook(webhook)) = &event.body else {
+        panic!("a github.webhook body");
+    };
+    assert_eq!(webhook.payload, click);
+    assert_eq!(
+        event
+            .attributes
+            .get("action_identifier")
+            .map(String::as_str),
+        Some("rerun")
+    );
+    let head = store.head().await.expect("the store reads");
+    assert!(head.is_some());
+    assert_eq!(store.oldest().await.expect("the store reads"), head);
+}
