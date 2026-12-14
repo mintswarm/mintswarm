@@ -68,9 +68,9 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
-    AppConfig, BEE_CONFIG_VAR, ClientError, Clock, CommentClient, ConfigError, ContentLimiter,
-    FieldClient, GitHubReads, IssueWrites, KeyStoreEnv, KeyStoreError, Kinds, MergeClient,
-    PullWrites, ReviewWrites, StatusClient, Token, TokenClient, valid_slug,
+    AppConfig, BEE_CONFIG_VAR, CheckRunWrites, ClientError, Clock, CommentClient, ConfigError,
+    ContentLimiter, FieldClient, GitHubReads, IssueWrites, KeyStoreEnv, KeyStoreError, Kinds,
+    MergeClient, PullWrites, ReviewWrites, StatusClient, Token, TokenClient, valid_slug,
 };
 
 use super::checks::glossary::{self, GLOSSARY_BRANCH_PREFIX, SourceKind};
@@ -296,7 +296,20 @@ pub(super) async fn settled<T: Reviews>(
     pr: &PrNumber,
     delay: Duration,
 ) -> Result<PullDetail, T::Error> {
-    let mut pull = tracker.read_pull(pr.clone()).await?;
+    let first = tracker.read_pull(pr.clone()).await?;
+    settled_from(tracker, first, pr, delay).await
+}
+
+/// The pull request from its read `first`, read again only while GitHub has not worked out
+/// whether an open one is mergeable, up to [`MERGEABLE_RETRIES`] times, `delay` apart; `first`
+/// itself when its mergeability is known or it is not open.
+pub(super) async fn settled_from<T: Reviews>(
+    tracker: &T,
+    first: PullDetail,
+    pr: &PrNumber,
+    delay: Duration,
+) -> Result<PullDetail, T::Error> {
+    let mut pull = first;
     for _ in 0..MERGEABLE_RETRIES {
         if pull.mergeable.is_some() || pull.state != "open" {
             break;
@@ -824,7 +837,10 @@ pub fn keeper_tracker(
         writes: IssueWrites::new(api, owner, repo, Arc::clone(&limiter))?.with_retry(source.retry),
         merges: MergeClient::new(api, owner, repo)?.with_retry(source.retry),
         pulls: PullWrites::new(api, owner, repo, Arc::clone(&limiter))?.with_retry(source.retry),
-        reviews: ReviewWrites::new(api, owner, repo, limiter)?.with_retry(source.retry),
+        reviews: ReviewWrites::new(api, owner, repo, Arc::clone(&limiter))?
+            .with_retry(source.retry),
+        checks: CheckRunWrites::new(api, owner, repo, config.app_id, limiter)?
+            .with_retry(source.retry),
     };
     Ok(KeeperTracker {
         tracker: GitHubTracker::new(api, owner, repo, tokens, clients),

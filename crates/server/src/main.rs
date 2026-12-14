@@ -542,8 +542,8 @@ struct ServeArgs {
     /// The plane's settings file
     #[arg(long, default_value = DEFAULT_CONFIG)]
     config: PathBuf,
-    /// The API listener's address, which answers the Control API and the watch over gRPC and
-    /// the Control API over HTTP JSON
+    /// The API listener's address, which answers the Control API and the watch over gRPC, and
+    /// the Control API and the watch's Subscribe over HTTP JSON at their annotated routes
     #[arg(long, default_value = "127.0.0.1:8788")]
     api_listen: SocketAddr,
     /// A login of the plane's own, whose events are classed SELF; may be repeated

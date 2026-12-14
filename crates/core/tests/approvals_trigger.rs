@@ -246,6 +246,27 @@ fn every_row_of_the_table_queues_its_issue_or_pull_request() {
         ),
         (
             delivery("pull_request", "opened", ItemKind::PullRequest, 8),
+            pull(8),
+        ),
+        (
+            delivery("pull_request", "opened", ItemKind::PullRequest, 8).by(ActorClass::Self_),
+            pull(8),
+        ),
+        (
+            delivery("pull_request", "reopened", ItemKind::PullRequest, 8),
+            pull(8),
+        ),
+        (
+            delivery("pull_request", "edited", ItemKind::PullRequest, 8)
+                .detail("base_changed", "true"),
+            pull(8),
+        ),
+        (
+            delivery("pull_request", "edited", ItemKind::PullRequest, 8),
+            vec![],
+        ),
+        (
+            delivery("pull_request", "closed", ItemKind::PullRequest, 8),
             vec![],
         ),
         (

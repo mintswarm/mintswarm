@@ -39,6 +39,7 @@ use mintswarm_domain::tracker::{
     TrackerBase,
 };
 use mintswarm_domain::vcs::BranchName;
+use mintswarm_github::CheckRunState;
 use mintswarm_proto::job::queue::Carry;
 use mintswarm_proto::watch::v1::{
     Actor, GitHubWebhook, IssueDependency, ItemKind, ItemRef, Subject, WatchEvent, watch_event,
@@ -1858,7 +1859,11 @@ async fn a_pull_entry_runs_the_keeper_to_a_merge() {
         keeper_settings(),
     )
     .with_approvals()
-    .with_keeper(BranchName("master".to_owned()), vec!["gates".to_owned()])
+    .with_keeper(
+        BranchName("master".to_owned()),
+        vec!["gates".to_owned()],
+        Vec::new(),
+    )
     .with_sink(Arc::new(move |line: &str| {
         sink_lines
             .lock()
@@ -1881,6 +1886,54 @@ async fn a_pull_entry_runs_the_keeper_to_a_merge() {
         })
         .collect();
     assert_eq!(merged, vec![head]);
+}
+
+#[tokio::test]
+async fn a_pull_entry_posts_skipped_on_a_persons_pull_request_into_the_work_branch() {
+    let fake = Arc::new(tracker());
+    let head = seed_ready_pull(&fake, 41, 4);
+    let mut pull = fake.pull(&PrNumber(41)).unwrap();
+    pull.branch = BranchName("feature/a-person".to_owned());
+    pull.author = Some(Login(MAINTAINER.to_owned()));
+    fake.add_pull(pull);
+    let lines = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink_lines = Arc::clone(&lines);
+    let evaluator = Evaluator::new(
+        Arc::clone(&fake),
+        Arc::new(MemoryBlobs::new()),
+        keeper_settings(),
+    )
+    .with_approvals()
+    .with_keeper(
+        BranchName("master".to_owned()),
+        vec!["gates".to_owned()],
+        vec![Login("mintswarm-dev-bee[bot]".to_owned())],
+    )
+    .with_sink(Arc::new(move |line: &str| {
+        sink_lines
+            .lock()
+            .unwrap()
+            .push(serde_json::from_str(line).unwrap());
+    }));
+    let evaluated = evaluator.run(IssueNumber(41), &Entry::pull()).await;
+    assert!(!evaluated.retry, "{:?}", lines.lock().unwrap());
+    let lines = lines.lock().unwrap().clone();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["evaluator"], "keeper-skipped");
+    assert_eq!(lines[0]["outcome"], "posted", "{lines:?}");
+    let posted = fake.posted_check_runs();
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    assert_eq!(posted[0].sha, head);
+    assert_eq!(posted[0].name, "mintswarm/landing");
+    assert_eq!(posted[0].state, CheckRunState::Skipped);
+    assert!(
+        !fake
+            .writes()
+            .iter()
+            .any(|write| matches!(write, FakeWrite::Merge { .. })),
+        "{:?}",
+        fake.writes()
+    );
 }
 
 #[tokio::test]

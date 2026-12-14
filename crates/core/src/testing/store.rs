@@ -395,26 +395,28 @@ where
     );
 }
 
-/// The base every share case loads over: shares 8:4:2:1, every pass 0, every level inactive.
+/// The base every share case loads over: scores 8, 4, 2 and 1, every pass 0, every level inactive.
 fn base() -> ShareState {
     ShareState::default()
 }
 
-/// A schedule with the default shares and a distinct pass and active flag for each level.
+/// A schedule with the default scores and a distinct pass and active flag for each level.
 fn schedule(seed: u64) -> ShareState {
     let classes = [0, 1, 2, 3].map(|i: u64| ClassState {
         pass: seed * 1_000 + i * 7 + 1,
         active: (seed + i).is_multiple_of(2),
     });
-    ShareState::from_parts([1, 2, 4, 8], classes).expect("the default shares are valid")
+    ShareState::from_parts([1, 2, 4, 8], classes).expect("the default scores are valid")
 }
 
-/// Panics unless `loaded` holds `expected`'s pass and active flag at every level.
+/// Panics unless `loaded` holds `expected`'s pass, active flag and score at every level, and
+/// its knee.
 fn assert_same_classes(loaded: &ShareState, expected: &ShareState) {
     for &level in Priority::ALL {
         assert_eq!(loaded.class(level), expected.class(level), "{level}");
-        assert_eq!(loaded.share(level), expected.share(level), "{level}");
+        assert_eq!(loaded.score(level), expected.score(level), "{level}");
     }
+    assert_eq!(loaded.knee(), expected.knee());
 }
 
 /// The schedule of `project`, loaded in a transaction of its own.
@@ -472,7 +474,7 @@ where
 {
     let (store, project) = make().await;
     let mut tx = begin(&store).await;
-    let given = schedule(2);
+    let given = schedule(2).with_knee(4).expect("a knee of 4 is valid");
     let loaded = tx.load_share(&project, &given).await.expect("load_share");
     assert_same_classes(&loaded.state, &given);
     assert_eq!(loaded.versions, [None; 4]);
@@ -525,7 +527,7 @@ where
     let (store, project) = make().await;
     let mut classes = [ClassState::default(); 4];
     classes[3].pass = u64::MAX;
-    let too_far = ShareState::from_parts([1, 2, 4, 8], classes).expect("valid shares");
+    let too_far = ShareState::from_parts([1, 2, 4, 8], classes).expect("valid scores");
     let mut tx = begin(&store).await;
     let error = tx
         .save_share(&project, &too_far, &[None; 4])

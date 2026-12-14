@@ -41,8 +41,8 @@ use mintswarm_domain::priority::{Priority, PrioritySource};
 use mintswarm_domain::tracker::{Issue, IssueType, Login};
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::{
-    Clock, CommentClient, ContentLimiter, FieldClient, GitHubReads, IssueWrites, Kinds,
-    MergeClient, Permissions, PullWrites, RetryPolicy, ReviewWrites, StatusClient, Token,
+    CheckRunWrites, Clock, CommentClient, ContentLimiter, FieldClient, GitHubReads, IssueWrites,
+    Kinds, MergeClient, Permissions, PullWrites, RetryPolicy, ReviewWrites, StatusClient, Token,
     TokenError,
 };
 use mintswarm_proto::job::kind::Kind;
@@ -1073,7 +1073,10 @@ fn github(responder: &Responder) -> GitHubTracker<FixedTokens> {
         pulls: PullWrites::new(base, "acme", "widgets", Arc::clone(&limiter))
             .expect("the test setup holds")
             .with_retry(once),
-        reviews: ReviewWrites::new(base, "acme", "widgets", limiter)
+        reviews: ReviewWrites::new(base, "acme", "widgets", Arc::clone(&limiter))
+            .expect("the test setup holds")
+            .with_retry(once),
+        checks: CheckRunWrites::new(base, "acme", "widgets", 7, limiter)
             .expect("the test setup holds")
             .with_retry(once),
     };

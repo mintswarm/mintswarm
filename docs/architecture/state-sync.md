@@ -27,7 +27,7 @@ A pull request delivery (`pull_request` `opened`, `edited`, `synchronize`, `read
 
 A triggered evaluation repeats once, a minute later, on the same job, to settle a value that moved under it. The `mintswarm-server state-sync <issue>…` subcommand plans the pair of each issue it names, keyed by the repository the project tracks, at priority 0, its evaluation with the sweep's cause, so with no repeat and no blocker note; it evaluates nothing itself, and a running `serve` that has loaded the project applies it.
 
-Pull requests, comments and the `plan approved` label are reduced for approvals and the keeper: a pull request gets its `evaluate` alone, and an issue its pair. The `mintswarm-server approvals` subcommand plans them the same way ([approvals.md](approvals.md)).
+Pull requests, comments and the `plan approved` label are reduced for approvals and the keeper: a pull request gets its `evaluate` alone, and an issue its pair. A pull request's `opened`, `reopened` and retarget (`edited` with a base change) are among them, so the keeper's skipped poster sees every new or retargeted head ([approvals.md](approvals.md#the-keeper-module)). The `mintswarm-server approvals` subcommand plans them the same way ([approvals.md](approvals.md)).
 
 ## Rule
 
@@ -54,7 +54,7 @@ The sweep is the work-item DAG's ([item-dag.md](item-dag.md#the-sweep)): one `sw
 
 A mark is cleared once its sweep is planned, and the marks left are tried again every 30 seconds; the mark of a project that is not swept, one whose tracker could not be built, is cleared with no sweep. Marks and relayed deliveries are held in memory only, so a stop drops them; the next start's sweep covers those on open issues and their links, and a dropped close stays unwritten.
 
-The sweep lists the trusted issues. With no checkpoint, the first sweep is a full pass over every trusted issue, open or closed, which writes nothing to a closed issue. With one, it lists the open trusted issues and every trusted issue updated since the checkpoint. It plans the pair of each, its `reconcile` and an evaluation with the approvals cause beside the sweep's, blocked by it, and an evaluation of each open pull request whose head branch names an issue, with the pull request cause. It also reconciles the DAG's active set and the code repositories' pull requests ([item-dag.md](item-dag.md#the-sweep)). Once every `evaluate`, `reconcile` and `reconcile_pull` job it planned has finished, a `sweep_commit` job stores the new checkpoint in `mintswarm.state_sync_checkpoint`.
+The sweep lists the trusted issues. With no checkpoint, the first sweep is a full pass over every trusted issue, open or closed, which writes nothing to a closed issue. With one, it lists the open trusted issues and every trusted issue updated since the checkpoint. It plans the pair of each, its `reconcile` and an evaluation with the approvals cause beside the sweep's, blocked by it, and an evaluation of every open pull request, with the pull request cause, so the keeper merges a ready pipeline pull request and its skipped poster marks one into the work branch that no pipeline lands, a delivery lost while the plane was down included. It also reconciles the DAG's active set and the code repositories' pull requests ([item-dag.md](item-dag.md#the-sweep)). Once every `evaluate`, `reconcile` and `reconcile_pull` job it planned has finished, a `sweep_commit` job stores the new checkpoint in `mintswarm.state_sync_checkpoint`.
 
 Every job a sweep plans runs at priority -1, below every other plane job, so the plane's other work takes each freed executor slot ahead of a sweep's backlog. A triggered hand-off that merges into a sweep-planned evaluation, `reconcile` or `reconcile_pull` raises it to priority 0 in the same transaction.
 
@@ -65,7 +65,7 @@ Every write goes as the keeper App, through a tracker client built per project o
 ## Reports
 
 - **Evaluation lines.** Each evaluation is one JSON line on `serve`'s stderr: `evaluator` (`state_sync`), `issue`, `cause`, `causes`, `fan_out`, `value_before`, `value_after`, `wrote`, `status_before`, `status_after`, `reported`, `repeat` and `outcome` (`written`, `unchanged`, `skipped`, `deferred` or `failed`), with a `detail` on a skip, deferral or failure.
-- **`state_sync` lines.** `serve` reports each project's state-sync as one JSON line: `{"at":"…","project":"…","state_sync":"loaded"}` once it loads, and `off`, `hand_off_failed` or `sweep_failed` with an `error`.
+- **`state_sync` lines.** `serve` reports each project's state-sync as one JSON line: `{"at":"…","project":"…","state_sync":"loaded"}` once it loads, and `off`, `skipped_poster_off` (no bee config loaded, so the keeper's skipped poster posts nothing), `hand_off_failed` or `sweep_failed` with an `error`.
 
 ## Planned
 

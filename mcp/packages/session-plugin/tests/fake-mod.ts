@@ -13,6 +13,7 @@ import type {
   RenderEvent,
   RenderNode,
   StartEvent,
+  StatusLineEvent,
   SubmitAnswer,
   Timer,
   ToolRunAnswer,
@@ -109,10 +110,8 @@ export class FakeHost implements Host {
   readonly submissions: string[] = [];
   readonly children: FakeChild[] = [];
   readonly held: Promise<void>[] = [];
-  /** How many times the pane was asked to draw again. */
+  /** How many times the pane and the status line were asked to draw again. */
   redraws = 0;
-  /** Every status line set, in order; `undefined` clears it. */
-  readonly statuses: (string | undefined)[] = [];
   /** The paths `exists` was asked about. */
   readonly checked: string[] = [];
   /**
@@ -255,11 +254,6 @@ export class FakeHost implements Host {
     return Promise.resolve();
   }
 
-  status(text: string | undefined): void {
-    this.use("status");
-    this.statuses.push(text);
-  }
-
   /** The last child opened. */
   child(): FakeChild {
     const child = this.children.at(-1);
@@ -281,6 +275,20 @@ export interface Hooks {
   tool(name: string, input: Record<string, unknown>): Promise<ToolRunAnswer>;
   /** Runs the `ui.render` hook on the pane `requestId`. */
   render(e: RenderEvent): Promise<RenderNode>;
+  /**
+   * Runs the `ui.render` hook on the StatusLine site, with `props` over defaults: no command
+   * output, five rows, 120 columns and the flags false. Its `next` answers `STATUS_MARKER`.
+   */
+  statusLine(props?: Partial<StatusLineEvent["props"]>): Promise<StatusLineCall>;
+}
+
+/** The node the fake engine's StatusLine `next` answers, its own drawing of the line. */
+export const STATUS_MARKER: RenderNode = Object.freeze({ type: "engine status line" });
+
+/** What a StatusLine hook call gives: its answer, and the event its `next` received. */
+export interface StatusLineCall {
+  readonly tree: RenderNode;
+  readonly seen: StatusLineEvent | undefined;
 }
 
 /** A plain element, as the fake `$.ui.resolve` builds them. */
@@ -434,9 +442,6 @@ export class FakeEngine {
           return host.redraw();
         },
         resolve: () => fakeElements(),
-        status: (text) => {
-          host.status(text);
-        },
       },
       clock: { after: (ms, callback) => host.after(ms, callback) },
     };
@@ -492,6 +497,31 @@ export class FakeEngine {
           keyOf("ui.render", { component: e.component, requestId: e.requestId }),
         ) as (engine: Engine, event: RenderEvent) => Promise<RenderNode>;
         return hook(this.engine(), e);
+      },
+      statusLine: async (props = {}) => {
+        const hook = found.get(keyOf("ui.render", { component: "StatusLine" })) as (
+          engine: Engine,
+          event: StatusLineEvent,
+          next: (e: StatusLineEvent) => Promise<RenderNode>,
+        ) => Promise<RenderNode>;
+        let seen: StatusLineEvent | undefined;
+        const e: StatusLineEvent = {
+          component: "StatusLine",
+          requestId: "site:status-line",
+          props: {
+            text: null,
+            isManaged: false,
+            isWorking: false,
+            maxRows: 5,
+            columns: 120,
+            ...props,
+          },
+        };
+        const tree = await hook(this.engine(), e, (received) => {
+          seen = received;
+          return Promise.resolve(STATUS_MARKER);
+        });
+        return { tree, seen };
       },
     };
   }

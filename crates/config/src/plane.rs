@@ -2,7 +2,7 @@
 //! on, the database it keeps its state in, the projects it serves, how it polls GitHub's
 //! status page, the job queue's assignment timeout, the development runner setting, which
 //! names the address and the project of the relaxed development `RunnerService`, each
-//! project's priority shares and phase-2 guard, and the GitHub host settings: the REST base, the sign-in pages and the git host, and the time
+//! project's priority scores, priority knee and phase-2 guard, and the GitHub host settings: the REST base, the sign-in pages and the git host, and the time
 //! from which the plane judges approval commands.
 //!
 //! A fixed set of environment variables overrides keys of the file, each also in a `_FILE` form
@@ -19,7 +19,9 @@ use std::time::Duration;
 
 pub use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::{GitHubUserId, InstallationId, ProjectId};
-use mintswarm_domain::priority::{MAX_SHARE, MIN_SHARE, Priority, ShareError, ShareState};
+use mintswarm_domain::priority::{
+    DEFAULT_KNEE, MAX_SCORE, MIN_SCORE, Priority, ShareError, ShareState,
+};
 use mintswarm_domain::project::{
     CodeRepository, Installation, MemoryBackend, MemoryStore, Owner, OwnerKind, ProjectMode,
     ProjectParts, ProjectRecord, Tracker,
@@ -58,6 +60,10 @@ pub const MAX_ASSIGNMENT_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 pub const DEFAULT_PHASE2_GUARD: Duration = Duration::from_secs(30 * 60);
 /// The longest `phase2_guard`: one day.
 pub const MAX_PHASE2_GUARD: Duration = Duration::from_secs(24 * 60 * 60);
+/// A project entry's `priority_knee` when absent: 16, so every default score weighs as itself.
+pub const DEFAULT_PRIORITY_KNEE: u32 = DEFAULT_KNEE;
+/// The largest `priority_knee`.
+pub const MAX_PRIORITY_KNEE: u32 = 1024;
 /// `github_status.endpoint` when absent: GitHub's status page components.
 pub const DEFAULT_GITHUB_STATUS_ENDPOINT: &str =
     "https://www.githubstatus.com/api/v2/components.json";
@@ -93,8 +99,9 @@ pub struct PlaneConfig {
     pub database: DatabaseSettings,
     /// `projects`: the projects the plane serves, each a checked record, in the file's order.
     pub projects: Vec<ProjectRecord>,
-    /// Each project's `priority_shares` and `phase2_guard`, keyed by its `project_id`: one entry
-    /// for every one of `projects`, with the defaults filled in. They are not part of the record.
+    /// Each project's `priority_scores`, `priority_knee` and `phase2_guard`, keyed by its
+    /// `project_id`: one entry for every one of `projects`, with the defaults filled in. They are
+    /// not part of the record.
     pub priority: BTreeMap<ProjectId, PrioritySettings>,
     /// `github_status`: how the plane polls GitHub's status page, the defaults when absent.
     pub github_status: GithubStatusSettings,
@@ -110,29 +117,44 @@ pub struct PlaneConfig {
     pub approvals: ApprovalsSettings,
 }
 
-/// A project entry's priority settings: the shares of its phase-2 stride schedule and its guard.
+/// A project entry's priority settings: the scores and knee of its phase-2 stride schedule
+/// and its guard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrioritySettings {
-    /// `priority_shares`: each level's share, in [`Priority::ALL`] order (low, medium, high,
-    /// urgent), each from [`MIN_SHARE`] to [`MAX_SHARE`]; [`ShareState::default`]'s 8:4:2:1 from
-    /// urgent down to low when absent.
-    pub shares: [u32; 4],
+    /// `priority_scores`: each level's priority score, in [`Priority::ALL`] order (low, medium,
+    /// high, urgent), each from [`MIN_SCORE`] to [`MAX_SCORE`]; [`ShareState::default`]'s 8, 4,
+    /// 2 and 1 from urgent down to low when absent.
+    pub scores: [u32; 4],
+    /// `priority_knee`: the score past which a level's stride weight grows logarithmically, a
+    /// whole number from 1 to [`MAX_PRIORITY_KNEE`], [`DEFAULT_PRIORITY_KNEE`] when absent.
+    pub knee: u32,
     /// `phase2_guard`: whole seconds from 1 to [`MAX_PHASE2_GUARD`], [`DEFAULT_PHASE2_GUARD`]
     /// when absent.
     pub phase2_guard: Duration,
 }
 
+impl PrioritySettings {
+    /// The project's base stride schedule: its scores under its knee, every pass 0 and every
+    /// level inactive.
+    pub fn share_state(&self) -> ShareState {
+        ShareState::new(self.scores)
+            .and_then(|state| state.with_knee(self.knee))
+            .expect("the scores and knee were validated when the settings were read")
+    }
+}
+
 impl Default for PrioritySettings {
     fn default() -> Self {
-        let shares = ShareState::default();
+        let base = ShareState::default();
         Self {
-            shares: [
+            scores: [
                 Priority::Low,
                 Priority::Medium,
                 Priority::High,
                 Priority::Urgent,
             ]
-            .map(|level| shares.share(level)),
+            .map(|level| base.score(level)),
+            knee: DEFAULT_PRIORITY_KNEE,
             phase2_guard: DEFAULT_PHASE2_GUARD,
         }
     }
@@ -234,12 +256,13 @@ struct Override {
 ///
 /// A project entry is a mapping of `project_id` (required), `name`, `owner`, `weight`,
 /// `installations`, `repositories` (each with its `work_branch`), `trackers`, `locations`
-/// (`definitions` and `settings`), `memories`, `decision_tracker`, `priority_shares` (a mapping
-/// of `urgent`, `high`, `medium` and `low`, each from [`MIN_SHARE`] to [`MAX_SHARE`], 8:4:2:1 by
-/// default) and `phase2_guard` (whole seconds from 1 to [`MAX_PHASE2_GUARD`], default
-/// [`DEFAULT_PHASE2_GUARD`]); it has no top-level `repo` or `work_branch`, and its `mode` is not
-/// a key. A record that breaks one of [`ProjectRecord::new`]'s invariants is refused at the
-/// entry's path. The two priority keys go into [`PlaneConfig::priority`], not the record.
+/// (`definitions` and `settings`), `memories`, `decision_tracker`, `priority_scores` (a mapping
+/// of `urgent`, `high`, `medium` and `low`, each from [`MIN_SCORE`] to [`MAX_SCORE`], 8, 4, 2
+/// and 1 by default), `priority_knee` (a whole number from 1 to [`MAX_PRIORITY_KNEE`], default
+/// [`DEFAULT_PRIORITY_KNEE`]) and `phase2_guard` (whole seconds from 1 to [`MAX_PHASE2_GUARD`],
+/// default [`DEFAULT_PHASE2_GUARD`]); it has no top-level `repo` or `work_branch`, and its `mode`
+/// is not a key. A record that breaks one of [`ProjectRecord::new`]'s invariants is refused at
+/// the entry's path. The three priority keys go into [`PlaneConfig::priority`], not the record.
 ///
 /// [`LISTEN_ENV`], [`DATABASE_URL_ENV`] and [`DATABASE_PASSWORD_ENV`] override `listen`,
 /// `database.url` and `database.password`. Each may instead be given with [`FILE_SUFFIX`], as
@@ -595,7 +618,8 @@ const PROJECT_KEYS: &[&str] = &[
     "locations",
     "memories",
     "decision_tracker",
-    "priority_shares",
+    "priority_scores",
+    "priority_knee",
     "phase2_guard",
 ];
 
@@ -629,32 +653,45 @@ fn projects(
     Ok((records, priority))
 }
 
-/// The `priority_shares` and `phase2_guard` of the project entry `map` at `path`, the defaults
-/// for each one absent.
+/// The `priority_scores`, `priority_knee` and `phase2_guard` of the project entry `map` at
+/// `path`, the defaults for each one absent.
 fn priority_settings(map: &Map<String, Value>, path: &Path) -> Result<PrioritySettings, Error> {
     let mut settings = PrioritySettings::default();
-    if let Some(value) = map.get("priority_shares") {
-        let shares_path = path.key("priority_shares");
-        let shares = mapping(value, &shares_path)?;
+    if let Some(value) = map.get("priority_scores") {
+        let scores_path = path.key("priority_scores");
+        let scores = mapping(value, &scores_path)?;
         let names: Vec<&str> = Priority::ALL.iter().map(|level| level.name()).collect();
-        only_keys(shares, &shares_path, &names)?;
+        only_keys(scores, &scores_path, &names)?;
         let out_of_range = |level: Priority| {
             Error::schema(
-                &shares_path.key(level.name()),
-                format!("must be an integer from {MIN_SHARE} to {MAX_SHARE}"),
+                &scores_path.key(level.name()),
+                format!("must be an integer from {MIN_SCORE} to {MAX_SCORE}"),
             )
         };
         let mut parsed = [0; 4];
         for (slot, &level) in parsed.iter_mut().zip(Priority::ALL) {
-            *slot = field(shares, &shares_path, level.name())?
+            *slot = field(scores, &scores_path, level.name())?
                 .as_u64()
-                .and_then(|share| u32::try_from(share).ok())
+                .and_then(|score| u32::try_from(score).ok())
                 .ok_or_else(|| out_of_range(level))?;
         }
         ShareState::new(parsed).map_err(|error| match error {
             ShareError::OutOfRange { level, .. } => out_of_range(level),
+            ShareError::ZeroKnee => Error::schema(&scores_path, error.to_string()),
         })?;
-        settings.shares = parsed;
+        settings.scores = parsed;
+    }
+    if let Some(value) = map.get("priority_knee") {
+        settings.knee = value
+            .as_u64()
+            .filter(|&knee| (1..=u64::from(MAX_PRIORITY_KNEE)).contains(&knee))
+            .and_then(|knee| u32::try_from(knee).ok())
+            .ok_or_else(|| {
+                Error::schema(
+                    &path.key("priority_knee"),
+                    format!("must be a whole number from 1 to {MAX_PRIORITY_KNEE}"),
+                )
+            })?;
     }
     if let Some(value) = map.get("phase2_guard") {
         settings.phase2_guard = value
@@ -699,9 +736,9 @@ fn priority_settings(map: &Map<String, Value>, path: &Path) -> Result<PrioritySe
 /// `repo`, `host`, `branch` and `installation_id`; when absent, or for each key it omits but
 /// `installation_id`, the settings location's repository and host and the branch
 /// [`DEFAULT_MEMORY_BRANCH`]; an absent mapping also takes the settings location's installation)
-/// `decision_tracker`, the tracker key of one of `trackers`, and `priority_shares` and
-/// `phase2_guard`, which [`load_plane_config`] reads into [`PlaneConfig::priority`] and the record
-/// does not hold.
+/// `decision_tracker`, the tracker key of one of `trackers`, and `priority_scores`,
+/// `priority_knee` and `phase2_guard`, which [`load_plane_config`] reads into
+/// [`PlaneConfig::priority`] and the record does not hold.
 ///
 /// Any other key is refused with `unknown key` at its path, at every level, so a top-level `repo`
 /// or `work_branch` is refused. A value of the wrong type is refused at its own path, and a

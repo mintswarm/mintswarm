@@ -1,12 +1,15 @@
 //! The plane's tracker adapters: implementations of the capability traits of
-//! [`mintswarm_domain::tracker`] over a tracker's API, design §9.
+//! [`mintswarm_domain::tracker`] over a tracker's API, design §9, and the plane's own
+//! capabilities beside them: the sweep's [`Listing`] and the keeper's [`CheckRunPosts`].
 
 pub mod github;
 
 use std::future::Future;
 use std::time::Duration;
 
-use mintswarm_github::{IssueList, IssueQuery, PullSummary};
+use mintswarm_domain::ids::RevId;
+use mintswarm_domain::tracker::TrackerBase;
+use mintswarm_github::{CheckRunContent, CheckRunState, IssueList, IssueQuery, PullSummary};
 
 /// What kind of failure a tracker read ended in, as a caller that reads the tracker on the
 /// plane's behalf must tell apart.
@@ -44,4 +47,27 @@ pub trait Listing: Send + Sync {
     /// [`MAX_PAGES`](mintswarm_github::MAX_PAGES) pages.
     fn list_open_pulls(&self)
     -> impl Future<Output = Result<Vec<PullSummary>, Self::Error>> + Send;
+}
+
+/// Posts a check run on a commit as the tracker's App: the keeper's skipped poster writes
+/// `mintswarm/landing` through it.
+///
+/// It is a core-side capability, beside the domain traits: only the plane's keeper tracker
+/// writes check runs, and no [`mintswarm_domain::tracker::Tracker`] bound gives it.
+pub trait CheckRunPosts: TrackerBase {
+    /// Sets the App's check run `name` on commit `sha` to `state` with `content`: created when
+    /// the App has none of the name there, updated when it has one, and left as it is when it
+    /// already holds them.
+    fn post_check_run(
+        &self,
+        sha: RevId,
+        name: &str,
+        state: CheckRunState,
+        content: &CheckRunContent,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Whether a post that failed with `error` was refused for good, so no later attempt of the
+    /// same post can land, as [`Merges::may_have_landed`](mintswarm_domain::tracker::Merges::may_have_landed)
+    /// tells a merge's fate from its error.
+    fn refused_for_good(error: &Self::Error) -> bool;
 }

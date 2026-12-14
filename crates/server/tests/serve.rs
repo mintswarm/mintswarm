@@ -743,6 +743,21 @@ async fn a_keeper_config_without_a_key_store_is_key_store_off_macos() {
 }
 
 #[tokio::test]
+async fn the_keeper_carries_the_bee_login_of_a_bee_config_and_none_without_one() {
+    // A new home holds the bee's config at its default path.
+    let home = support::Home::new();
+    home.put_keeper();
+    let api = closed_api_base();
+    let keeper = load_with(&api, &home, &[]).await.expect("the keeper loads");
+    assert_eq!(keeper.app_id, support::KEEPER_APP_ID);
+    assert_eq!(keeper.bees, [Login(format!("{}[bot]", support::BEE_SLUG))]);
+
+    std::fs::remove_file(home.config("bee-app.json")).expect("the bee config is removed");
+    let keeper = load_with(&api, &home, &[]).await.expect("the keeper loads");
+    assert!(keeper.bees.is_empty(), "{:?}", keeper.bees);
+}
+
+#[tokio::test]
 async fn a_keeper_of_its_own_loads_without_a_request_and_starts_one_loop_per_project() {
     let home = support::Home::new();
     home.put_keeper();

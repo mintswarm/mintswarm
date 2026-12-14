@@ -84,7 +84,7 @@ use crate::keeper::evaluate as keeper_evaluate;
 use crate::keeper::land::MergeTokens;
 use crate::keeper::merge::MergeTracker;
 use crate::queue::{PgJobQueue, PgJobQueueError};
-use crate::tracker::ReadFailure;
+use crate::tracker::{CheckRunPosts, ReadFailure};
 use crate::watch::Normalised;
 
 /// How long after a fresh triggered evaluation the issue is evaluated once more.
@@ -1082,24 +1082,33 @@ where
 
 impl<T, B> Evaluator<T, B>
 where
-    T: MergeTracker + MergeTokens<T> + Send + Sync + 'static,
+    T: MergeTracker + MergeTokens<T> + CheckRunPosts + Send + Sync + 'static,
     T::Error: ReadFailure,
 {
     /// The evaluators with the keeper switched on: an entry's PR cause runs the keeper's
     /// evaluation of the pull request ([`keeper_evaluate::evaluate`]) against `work_branch`,
     /// the branch factory pull requests merge into, and `required_ci`, the CI checks they must
-    /// pass, after approvals, with a merge token the tracker mints for each merge call.
+    /// pass, after approvals, with a merge token the tracker mints for each merge call. `bees`
+    /// are the bee's logins the pipeline pull request rule reads; with none, the skipped poster
+    /// is off.
     #[must_use]
-    pub fn with_keeper(mut self, work_branch: BranchName, required_ci: Vec<String>) -> Self {
+    pub fn with_keeper(
+        mut self,
+        work_branch: BranchName,
+        required_ci: Vec<String>,
+        bees: Vec<Login>,
+    ) -> Self {
         let tracker = Arc::clone(&self.tracker);
         let settings = Arc::new(self.settings.clone());
         let work_branch = Arc::new(work_branch);
         let required_ci: Arc<[String]> = required_ci.into();
+        let bees: Arc<[Login]> = bees.into();
         self.keeper = Some(Arc::new(move |pr| {
             let tracker = Arc::clone(&tracker);
             let settings = Arc::clone(&settings);
             let work_branch = Arc::clone(&work_branch);
             let required_ci = Arc::clone(&required_ci);
+            let bees = Arc::clone(&bees);
             Box::pin(async move {
                 keeper_evaluate::evaluate(
                     &*tracker,
@@ -1107,6 +1116,7 @@ where
                     pr,
                     &work_branch,
                     &required_ci,
+                    &bees,
                     keeper_evaluate::RETRY_DELAY,
                 )
                 .await

@@ -19,14 +19,21 @@
 //! and again on a fresh read of each, posts the merge-ready record and squash-merges at the head
 //! with a merge token minted for the one call; a refusal is answered once per head and reason
 //! set. [`evaluate`] is the keeper's evaluation of one pull request on its `evaluate` job: it
-//! reads the facts through [`merge::read`] and runs [`merge`] with a merge token the tracker
-//! mints itself.
+//! reads the pull request once and, for a pipeline pull request, the facts through
+//! [`merge::read`], and runs [`merge`] with a merge token the tracker mints itself.
+//!
+//! [`pipeline_pull`] is the one rule for a pipeline pull request, a `mintswarm/` head by the
+//! bee, until the engine derives them (#1616). [`skipped`] is the keeper's skipped poster: on
+//! the evaluation's read, a pull request into the work branch that is not a pipeline pull request
+//! gets `mintswarm/landing` at `skipped` on its head, unless a keeper App's run of it is there.
 
 pub mod checks;
 pub mod evaluate;
 pub mod judged;
 pub mod land;
 pub mod merge;
+pub mod pipeline_pull;
 pub mod pr;
 pub mod review;
+pub mod skipped;
 pub mod threads;

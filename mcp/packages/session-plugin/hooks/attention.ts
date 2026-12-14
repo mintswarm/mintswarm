@@ -136,40 +136,50 @@ function waiting(count: number): string {
 /** The status line's notice while the listener has waited for the runner past its grace period. */
 export const WAITING_FOR_RUNNER = "waiting for the runner";
 
-/** `url` as the URL parser writes it, spaces and other unsafe characters percent-encoded. */
-function hrefOf(url: string): string {
-  try {
-    return new URL(url).href;
-  } catch {
-    return url;
+/** How many rows the engine's own status line takes: one per line of `text`, none when empty. */
+export function engineRows(text: string | null): number {
+  if (text === null || text === "") {
+    return 0;
   }
+  const body = text.endsWith("\n") ? text.slice(0, -1) : text;
+  return body.split("\n").length;
+}
+
+/** What the status line's attention row shows: the waiting items and the runner notice. */
+export interface StatusView {
+  readonly items: readonly AttentionItem[];
+  readonly waitingForRunner: boolean;
 }
 
 /**
- * `url` as a markdown link whose text is its `shortLabel`: the brackets and backslashes of the
- * text are escaped, and the target is the parsed URL's `href`, with spaces and other unsafe
- * characters and its parentheses percent-encoded, so the link stays whole.
+ * The status line's tree: `engine`, the node the engine drew, by itself when no item waits and
+ * no wait for the runner is reported, or when `maxRows` leaves no row under the engine's own
+ * lines; otherwise a column of `engine` and one row under it, with the dim runner notice first
+ * when a wait is reported, then a link per item, labelled with its `shortLabel`, in list order.
  */
-export function markdownLink(url: string): string {
-  const text = shortLabel(url).replace(/[\\[\]]/g, "\\$&");
-  const target = hrefOf(url).replace(/\(/g, "%28").replace(/\)/g, "%29");
-  return `[${text}](${target})`;
-}
-
-/**
- * The plugin's status line: every waiting item as a markdown link, in list order and separated
- * by one space, or nothing to clear it when none waits; while the listener waits for the runner,
- * its notice comes first and the links follow it. Claude Code puts the plugin's name before it.
- */
-export function statusLine(
-  items: readonly AttentionItem[],
-  waitingForRunner = false,
-): string | undefined {
-  const links = items.map((item) => markdownLink(item.url)).join(" ");
-  if (waitingForRunner) {
-    return links === "" ? WAITING_FOR_RUNNER : `${WAITING_FOR_RUNNER}; ${links}`;
+export function statusTree(
+  elements: Elements,
+  engine: RenderNode,
+  view: StatusView,
+  props: { readonly text: string | null; readonly maxRows: number },
+): RenderNode {
+  if (view.items.length === 0 && !view.waitingForRunner) {
+    return engine;
   }
-  return links === "" ? undefined : links;
+  if (engineRows(props.text) + 1 > props.maxRows) {
+    return engine;
+  }
+  const { Box, Text, Link } = elements;
+  const notice = view.waitingForRunner
+    ? [Text({ dimColor: true, children: WAITING_FOR_RUNNER })]
+    : [];
+  const links = view.items.map((item) =>
+    Link({ href: item.url, children: shortLabel(oneLine(item.url)) }),
+  );
+  return Box({
+    flexDirection: "column",
+    children: [engine, Box({ flexDirection: "row", gap: 1, children: [...notice, ...links] })],
+  });
 }
 
 /** What `attention_add` answers. */

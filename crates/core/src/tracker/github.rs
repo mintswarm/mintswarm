@@ -2,7 +2,8 @@
 //! [`Statuses`], [`Comments`], [`Assignments`], [`Reactions`], [`CommentEdits`],
 //! [`ArtifactReads`], [`Collaborators`], [`Reviews`], [`CodeOwners`], [`CommentReads`],
 //! [`ThreadWrites`], [`ReviewApprovals`], [`FieldHistory`] and [`Merges`]) over the
-//! `mintswarm-github` clients, design §9, and the sweep's [`Listing`] of issues.
+//! `mintswarm-github` clients, design §9, the sweep's [`Listing`] of issues, and the keeper's
+//! [`CheckRunPosts`].
 //!
 //! A comment is posted as a keyed comment, keyed by its [`comment_key`]: a record's or answer's
 //! `<!-- mintswarm: answer <id> -->` line, else its first key marker, so a retry after a lost
@@ -19,9 +20,10 @@
 //! permission set, [`GitHubTracker::thread_permissions`], since resolving a conversation needs
 //! write access to the repository. An approving review asks for the reviews permission set,
 //! [`ReviewWrites::permissions`], minted inside that call only, and is submitted as the comments
-//! client's login. A merge asks for no token: it uses the one its caller passes
-//! in, and the tracker mints none; [`GitHubTracker::merge_token`] mints one for a caller that
-//! has none.
+//! client's login. A check run post asks for [`CheckRunWrites::permissions`], minted inside that
+//! call only, and is written as the App the `checks` client is built with. A merge asks for no
+//! token: it uses the one its caller passes in, and the tracker mints none;
+//! [`GitHubTracker::merge_token`] mints one for a caller that has none.
 //!
 //! A field-mode role is configured by its name only (design §7, "Field ids"). The tracker keeps
 //! the ids it learned for the process, keyed by the field's name, and resolves an id it does not
@@ -59,16 +61,17 @@ use mintswarm_domain::tracker::{
 use mintswarm_domain::tracker::{CommentReads, FieldHistory, ReviewApprovals, ThreadWrites};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
-    CommentClient, CommentError, FieldClient, FieldPass, GitHubFieldCatalogue, GitHubReads,
-    GitHubRepoReads, IssueList, IssueQuery, IssueWrites, MAX_PAGES, MergeClient, MergeError,
-    NOTE_MARKER, Permissions, PullState, PullSummary, PullWriteError, PullWrites, ReadError,
-    ReviewEvent, ReviewWrites, STEER_MARKER, StatusClient, StatusError, Token, TokenClient,
-    TokenError, WriteError, is_commit_id, is_readable_path, releasable,
+    CheckRunContent, CheckRunError, CheckRunState, CheckRunWrites, CommentClient, CommentError,
+    FieldClient, FieldPass, GitHubFieldCatalogue, GitHubReads, GitHubRepoReads, IssueList,
+    IssueQuery, IssueWrites, MAX_PAGES, MergeClient, MergeError, NOTE_MARKER, Permissions,
+    PullState, PullSummary, PullWriteError, PullWrites, ReadError, ReviewEvent, ReviewWrites,
+    STEER_MARKER, StatusClient, StatusError, Token, TokenClient, TokenError, WriteError,
+    is_commit_id, is_readable_path, releasable,
 };
 use mintswarm_rules::render::decision::{Marker, answer_of};
 
 use crate::keeper::land::{MergeTokens, TrackerToken};
-use crate::tracker::{Listing, ReadFailure, ReadFailureKind};
+use crate::tracker::{CheckRunPosts, Listing, ReadFailure, ReadFailureKind};
 use crate::watch::token_read_error;
 
 /// The operator's step for a field whose id cannot be resolved, as the deferral log names it.
@@ -132,6 +135,9 @@ pub struct GitHubClients {
     /// Approving reviews. It must share the
     /// [`ContentLimiter`](mintswarm_github::ContentLimiter) of `comments`.
     pub reviews: ReviewWrites,
+    /// Check runs, as the App the tracker's tokens are minted for. It must share the
+    /// [`ContentLimiter`](mintswarm_github::ContentLimiter) of `comments`.
+    pub checks: CheckRunWrites,
 }
 
 /// Why a tracker call failed. Each client's error is kept as it is, so its rate-limit and
@@ -164,6 +170,9 @@ pub enum GitHubTrackerError {
     /// A merge failed in a way that is no refusal; see [`Merges::may_have_landed`].
     #[error(transparent)]
     Merge(#[from] MergeError),
+    /// A check run post failed; see [`CheckRunPosts::refused_for_good`].
+    #[error(transparent)]
+    CheckRun(#[from] CheckRunError),
     /// GitHub's answer to an assignee change still shows these logins unchanged: not added, as
     /// GitHub leaves out a login it cannot assign, or not removed.
     #[error("GitHub left the assignees {logins:?} unchanged")]
@@ -925,6 +934,43 @@ impl<T: InstallationTokens> Merges for GitHubTracker<T> {
 
     fn may_have_landed(error: &GitHubTrackerError) -> bool {
         matches!(error, GitHubTrackerError::Merge(error) if error.may_have_landed())
+    }
+}
+
+impl<T: InstallationTokens> CheckRunPosts for GitHubTracker<T> {
+    /// Sets the run with [`CheckRunWrites::set`] on `sha` itself, with a token of
+    /// [`CheckRunWrites::permissions`] for the tracker's repository minted for this call only.
+    /// The commit is not checked against any pull request, so a fork's head takes it as any
+    /// other.
+    async fn post_check_run(
+        &self,
+        sha: RevId,
+        name: &str,
+        state: CheckRunState,
+        content: &CheckRunContent,
+    ) -> Result<(), Self::Error> {
+        let token = self
+            .tokens
+            .token(&self.owner, &self.repo, &CheckRunWrites::permissions())
+            .await?;
+        self.clients
+            .checks
+            .set(&token, name, &sha, state, content)
+            .await?;
+        Ok(())
+    }
+
+    /// A write GitHub refused (403), did not find (404) or could not process (422); every other
+    /// failure, a token that could not be minted among them, may clear.
+    fn refused_for_good(error: &GitHubTrackerError) -> bool {
+        matches!(
+            error,
+            GitHubTrackerError::CheckRun(CheckRunError::Write(
+                PullWriteError::Refused { .. }
+                    | PullWriteError::NotFound { .. }
+                    | PullWriteError::Unprocessable { .. }
+            ))
+        )
     }
 }
 

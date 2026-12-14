@@ -90,8 +90,10 @@ fn sender(event: &v1::WatchEvent) -> Option<Sender> {
 ///   [`Sender`] ([`Entry::labeled`]) when the event has an actor with a login and a time.
 /// - `pull_request_review` `submitted` or `dismissed`, and every `pull_request_review_comment`,
 ///   give the pull request.
-/// - `pull_request` `synchronize` and `ready_for_review`, and `labeled` or `unlabeled` with
-///   [`HOLD_LABEL`], give the pull request.
+/// - `pull_request` `opened`, `reopened`, `synchronize` and `ready_for_review`, `edited` only
+///   with the `base_changed` detail (a retarget), and `labeled` or `unlabeled` with
+///   [`HOLD_LABEL`], give the pull request, so the keeper evaluates it and its skipped poster
+///   sees it.
 /// - `check_suite` `completed` gives each pull request its `pull_requests` detail names.
 ///
 /// A `SELF` comment, review or review comment gives nothing, except an `issue_comment`
@@ -170,7 +172,14 @@ pub fn reduce(
         {
             pull()
         }
-        ("pull_request", "synchronize" | "ready_for_review") => pull(),
+        ("pull_request", "opened" | "reopened" | "synchronize" | "ready_for_review") => pull(),
+        ("pull_request", "edited") => {
+            if detail("base_changed").is_some_and(|changed| changed == "true") {
+                pull()
+            } else {
+                None
+            }
+        }
         ("pull_request", "labeled" | "unlabeled") => {
             if detail("label").is_some_and(|label| label.eq_ignore_ascii_case(HOLD_LABEL)) {
                 pull()

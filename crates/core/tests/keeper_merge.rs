@@ -1001,6 +1001,7 @@ async fn run_evaluate_requiring(
         PrNumber(PR),
         &BranchName("master".to_owned()),
         required_ci,
+        &[],
         Duration::ZERO,
     )
     .await
