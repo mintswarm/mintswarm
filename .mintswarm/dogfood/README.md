@@ -132,7 +132,7 @@ The fact subcommands write the fact journal (`docs/architecture/metrics.md`, "Wh
 
 ## Ship
 
-`tool ship` is a job's first push in one process: it runs the single-step tools in order under the step record `.mintswarm/job/steps/ship.json`, and replaces the session's ship wrapper. Run it from the job worktree through `runner-at-base.sh` (`github/README.md`, "Session procedure", **First push (ship)**):
+`tool ship` is a job's first push in one process: it runs the single-step tools in order under the step record `.mintswarm/job/steps/ship.json`, and replaces the session's ship wrapper. Run it from the job worktree through `runner-at-base.sh` (`github/README.md`, "Session procedure", **First push (ship)**), with `--work-dir <work-branch checkout>/build/runner`, the runner directory whose `run/tools.sock` the session's daemon serves, so its push reports the shape of the pushed head to the plane:
 
 ```sh
 mintswarm-runner tool ship --worktree DIR --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH --title TITLE --body-file PATH --handoff PATH [--round N] [--refs] [--local-gates --rounds DIR] [--workflows-write]
@@ -173,7 +173,7 @@ Dependency inputs are a session step after `tool ship` finishes: ship neither pr
 
 ## Address
 
-`tool address --worktree DIR N` is one address round of a job whose branch ship has already pushed, in one process: it runs the single-step tools in order under the step record `.mintswarm/job/steps/address-N.json`, and replaces the session's address wrapper. Run it from the job worktree through `runner-at-base.sh` (`github/README.md`, "Session procedure", **Address round (address)**):
+`tool address --worktree DIR N` is one address round of a job whose branch ship has already pushed, in one process: it runs the single-step tools in order under the step record `.mintswarm/job/steps/address-N.json`, and replaces the session's address wrapper. Run it from the job worktree through `runner-at-base.sh` (`github/README.md`, "Session procedure", **Address round (address)**), with `--work-dir <work-branch checkout>/build/runner`, the runner directory whose `run/tools.sock` the session's daemon serves, so its push reports the shape of the pushed head to the plane:
 
 ```sh
 mintswarm-runner tool address --worktree DIR N --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH --title TITLE --address PATH [--local-gates --rounds DIR] [--force-with-lease=SHA] [--workflows-write]
