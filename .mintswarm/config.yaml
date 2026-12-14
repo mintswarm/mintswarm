@@ -437,6 +437,11 @@ pipeline:
         command: "make -f Makefile cargo-build -- -p mintswarm-runner && build/target/debug/mintswarm-runner tool check otlp-boundary --manifests Cargo.toml --manifests crates --manifests xtask --sources crates --sources xtask --sources tests --except crates/proto --except crates/runner/src/tool/check/otlp_boundary.rs --except crates/runner/tests/fixtures/otlp-boundary"
         crates: [mintswarm-runner]
         paths: ["crates/**", "xtask/**", "tests/**"]
+      # build/pipeline-packs stays empty until the pipeline pack repository exists.
+      - name: pipelines-check
+        command: "make -f Makefile cargo-build -- -p mintswarm-runner && mkdir -p build/pipeline-packs && build/target/debug/mintswarm-runner tool check pipelines --definitions .mintswarm --packs build/pipeline-packs --config .mintswarm/config.yaml"
+        crates: [mintswarm-runner]
+        paths: [".mintswarm/**"]
       - name: sync-check
         command: >-
           make -f Makefile cargo-build -- -p mintswarm-runner &&
