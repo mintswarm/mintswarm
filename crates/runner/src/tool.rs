@@ -73,8 +73,11 @@
 //! [`field`] replaces `msw-state.py set` and `short-title set` with a command line of its own, as
 //! [`run_gates`] does, and is checked by `rust-test` rather than a self-test. It and [`commit`]
 //! read project config at a commit of their own checkout through `project_setup`: the record
-//! from the setup file in the checkout, and the checkout's repository, read through the git
-//! location reader.
+//! from the setup file at a commit, read from the git store (`field` at `--base`, `commit` at
+//! `origin/<BRANCH>` with `--work-branch BRANCH` and at `HEAD` otherwise), and the checkout's
+//! repository, read through the git location reader. The floor tools, [`pr_labels`], [`cla`],
+//! [`ancestor_decisions`], `new-packages`, [`landing_facts`] and [`readiness`] read the setup file
+//! from the git store too, at the commit they read the config at, never from the work tree.
 //!
 //! [`ship`] is the first-push composite over the single-step tools, under the `ship` step record:
 //! it commits the staged work as the bot, writes the review inputs, runs the local gates round

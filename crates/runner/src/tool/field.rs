@@ -8,14 +8,15 @@
 //!
 //! The mapping is the one the project's tracker on `--repo` names, read at the base commit's
 //! settings location through the git location reader, from the checkout's own repository: the
-//! project record comes from the setup file in the checkout. Its `state` may take either form,
+//! project record comes from the setup file at the base commit, read from the git store and never
+//! from the work tree. Its `state` may take either form,
 //! flat `options` or `states` and `extra`, read through [`TrackerMapping`]. The tool reads no
 //! `actions` from the mapping or the settings.
 //!
 //! The checks run in this order, and each refusal exits 2 with one `field: ` line on stderr
 //! before any request: the arguments; the `--repo` shape; `--issue`; `--base`, a full commit id;
 //! the name, which must have a role this tool writes; the repository's owner and name as GitHub
-//! names them; the setup file in the checkout; the checkout's repository, which must hold the
+//! names them; the setup file at the base; the checkout's repository, which must hold the
 //! definitions location in tree; the project's tracker on `--repo`; its mapping at the base; the
 //! role's section in it and the value, one of the state's options for `state`, or
 //! [`short_title::is_name`]'s shape for `short-title`; for `state` only, the repository config
@@ -86,7 +87,7 @@ use super::changed::{failure, setup_error};
 use super::fact;
 use super::msw_vcs::checked_base;
 use super::plan_args::{self, Spec};
-use super::project_setup::{checkout_repository, record};
+use super::project_setup::{checkout_repository, record_at};
 use super::run_gates::Env;
 use super::tracker::{read_token, reads, runtime, split_repo};
 use crate::exec::git::{GitError, GitLocationReader, GitStore};
@@ -217,7 +218,7 @@ async fn command(
         .required("--issue")
         .parse::<u64>()
         .map_err(|_| Stop::Unusable(format!("--issue is out of range; {USAGE}")))?;
-    let (store, top, base) = base_commit(cwd, flags.required("--base"))?;
+    let (store, base) = base_commit(cwd, flags.required("--base"))?;
 
     let field = TrackerField::from_name(name).ok_or_else(|| {
         Stop::Unusable(format!(
@@ -230,7 +231,7 @@ async fn command(
         .map_err(|e| Stop::Unusable(format!("--repo: {e}")))?;
     let statuses = StatusClient::new(api_base, owner, repo)
         .map_err(|e| Stop::Unusable(format!("--repo: {e}")))?;
-    let mapping = base_mapping(&store, &top, &base, flags.required("--repo")).await?;
+    let mapping = base_mapping(&store, &base, flags.required("--repo")).await?;
     let role = Role::of(field, &mapping, value)?;
     // Only a state write records a fact, so only `state` reads the config its item needs.
     let config = match field {
@@ -313,9 +314,8 @@ async fn record_state(
         .map_err(|e| e.message().to_owned())
 }
 
-/// The repository at `cwd`, the top of its work tree, and `base`, which must be a full commit id
-/// of it.
-fn base_commit(cwd: &Path, base: &str) -> Result<(GitStore, PathBuf, RevId), Stop> {
+/// The repository at `cwd` and `base`, which must be a full commit id of it.
+fn base_commit(cwd: &Path, base: &str) -> Result<(GitStore, RevId), Stop> {
     let checkout = match GitStore::open_checkout(cwd) {
         Ok(checkout) => checkout,
         Err(GitError::NotInRepository(_)) => {
@@ -325,19 +325,15 @@ fn base_commit(cwd: &Path, base: &str) -> Result<(GitStore, PathBuf, RevId), Sto
     };
     let base =
         checked_base(&checkout.store, base).map_err(|setup| setup_error(&setup, "--base"))?;
-    Ok((checkout.store, checkout.top, base))
+    Ok((checkout.store, base))
 }
 
 /// The typed mapping of the project's tracker on `repo` at `base`: the record from the setup
-/// file in the work tree `top`, and the mapping read through the git location reader over the
+/// file at `base` in `store`, and the mapping read through the git location reader over the
 /// checkout's repository in `store`.
-async fn base_mapping(
-    store: &GitStore,
-    top: &Path,
-    base: &RevId,
-    repo: &str,
-) -> Result<TrackerMapping, Stop> {
-    let record = record(top).map_err(|error| Stop::Unusable(error.to_string()))?;
+async fn base_mapping(store: &GitStore, base: &RevId, repo: &str) -> Result<TrackerMapping, Stop> {
+    let record =
+        record_at(store, base, &base.0).map_err(|error| Stop::Unusable(error.at(&base.0)))?;
     let repository = checkout_repository(&record).map_err(Stop::Unusable)?;
     let tracker = record
         .trackers()

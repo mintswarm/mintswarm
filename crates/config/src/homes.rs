@@ -195,7 +195,8 @@ pub const CONFIG_FILE: &str = "config.yaml";
 /// its factory definitions in its tree holds them on its work branch.
 pub const DEFINITIONS_DIR: &str = ".mintswarm";
 /// The project setup file, from the repository's root: the dogfood stand-in for the project
-/// record, read from the checkout, never at a ref.
+/// record. The session scripts read it from the checkout; the runner tools read it at the commit
+/// they read the config at, or from a file they are given.
 pub const SETUP_FILE: &str = ".mintswarm/dogfood/project-setup.yaml";
 
 /// One row of the home table: a key path pattern and the document it is homed in.

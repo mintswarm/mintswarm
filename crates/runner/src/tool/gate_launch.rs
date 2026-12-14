@@ -46,7 +46,7 @@ use mintswarm_rules::gate_select::{
 
 use super::atomic_write;
 use super::changed::{self, failure, setup_error};
-use super::gate_select::{switch, view_at};
+use super::gate_select::{record_at, switch, view_at};
 use super::msw_vcs::{JobScope, checked_base};
 use super::plan_args::{self, Spec};
 use crate::exec::git::{GitError, GitStore, remove_dropped_env};
@@ -210,7 +210,7 @@ fn launch(argv: &[OsString], cwd: &Path) -> Result<Launch, Unusable> {
         Some(protocol) => Ok(Launch::Helper(helper_command(
             &helper, cwd, protocol, &request,
         ))),
-        None => fallback(&checkout.top, store, &request).map(Launch::Fallback),
+        None => fallback(store, &request).map(Launch::Fallback),
     }
 }
 
@@ -290,8 +290,9 @@ fn helper_command(helper: &Path, cwd: &Path, protocol: u64, request: &Request) -
 
 /// The fallback document's JSON and a newline: every gate of the tree's config, in
 /// [`Mode::Fallback`], or [`Mode::All`] with `--all`.
-fn fallback(top: &Path, store: &GitStore, request: &Request) -> Result<String, Unusable> {
-    let (config, sources) = view_at(top, store, &request.tree, "the tree")?;
+fn fallback(store: &GitStore, request: &Request) -> Result<String, Unusable> {
+    let record = record_at(store, &request.scope.merge_base)?;
+    let (config, sources) = view_at(store, &record, &request.tree, "the tree")?;
     let paths = changed::paths(store, &request.scope)?;
     let mode = if request.all {
         Mode::All

@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const TOKEN: &str = "ghs_r3lat1onWr1teT0ken";
-/// The setup file the config at `--config-commit` is read through.
+/// The setup file the config at `--config-commit` is read through, at that commit.
 const SETUP_PATH: &str = ".mintswarm/dogfood/project-setup.yaml";
 /// The setup file `--project-setup` names, whose trackers give the source trackers.
 const TOOL_SETUP_PATH: &str = "tool-setup.yaml";
@@ -113,7 +113,7 @@ impl Setup {
             String::from_utf8(output.stdout).unwrap().trim().to_owned()
         };
         git(&["-c", "init.defaultBranch=master", "init", "-q"]);
-        git(&["add", ".mintswarm/config.yaml"]);
+        git(&["add", ".mintswarm/config.yaml", SETUP_PATH]);
         git(&["commit", "-q", "-m", "config"]);
         let base = git(&["rev-parse", "HEAD"]);
         Setup {

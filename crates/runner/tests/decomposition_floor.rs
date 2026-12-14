@@ -1,5 +1,6 @@
 //! `tool decomposition-floor` run as the built binary in a sandbox repository, as
-//! `decomposition-approval/selftest.py` runs `floor.py`: `noconfig` is an empty commit; the tag
+//! `decomposition-approval/selftest.py` runs `floor.py`: `noconfig` holds the project setup file
+//! alone, which every later commit keeps; the tag
 //! `base` holds a config whose components are agents, docs and web; HEAD's config adds `extra` and
 //! drops `web`, and so does an uncommitted worktree config; the branch `badcomponents` has
 //! `components` as a list.
@@ -68,7 +69,7 @@ fn decomposition(components: &str) -> String {
 const ISSUE: &str = "# An issue\n\n## Acceptance criteria\n\n1. It works.\n2. It ships.\n";
 
 /// The project setup file for the sandbox's repository on `master`, with both locations at the
-/// in-tree definitions directory. It is written untracked, so no committed tree changes.
+/// in-tree definitions directory. It is committed first, since the floor reads it at the base.
 fn setup() -> String {
     let location = mintswarm_config::DEFINITIONS_DIR;
     format!(
@@ -104,7 +105,8 @@ impl Sandbox {
         let setup_file = sandbox.repo.join(mintswarm_config::SETUP_FILE);
         fs::create_dir_all(setup_file.parent().expect("a parent")).expect("the setup directory");
         fs::write(&setup_file, setup()).expect("the setup file");
-        sandbox.git(&["commit", "-q", "--allow-empty", "-m", "noconfig"]);
+        sandbox.git(&["add", mintswarm_config::SETUP_FILE]);
+        sandbox.git(&["commit", "-q", "-m", "noconfig"]);
         sandbox.git(&["tag", "noconfig"]);
         sandbox.commit_config(&config_yaml(&["agents", "docs", "web"], ""), "base");
         sandbox.git(&["tag", "base"]);

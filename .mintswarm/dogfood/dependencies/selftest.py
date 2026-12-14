@@ -228,6 +228,7 @@ PNPM_EXPECTED = [
 
 # The project setup file for the sandbox's repository on `master`, with both locations at
 # `.mintswarm`.
+SETUP_PATH = ".mintswarm/dogfood/project-setup.yaml"
 PROJECT_SETUP = """\
 project: widgets
 repositories:
@@ -267,11 +268,6 @@ class Sandbox:
         self.env = env
         self.counter = 0
         self.git("init", "-q", "-b", "master")
-        # An untracked project setup file, so the Rust tool loads the project config; the
-        # Python script ignores it.
-        setup = self.repo / ".mintswarm" / "dogfood" / "project-setup.yaml"
-        setup.parent.mkdir(parents=True)
-        setup.write_text(PROJECT_SETUP)
 
     def raw(self, *args: str, data: bytes = None, env: dict = None) -> bytes:
         proc = subprocess.run(["git", *args], cwd=self.repo, env=env or self.env, input=data, capture_output=True)
@@ -283,9 +279,14 @@ class Sandbox:
         return self.raw(*args, data=data).decode("utf-8").strip()
 
     def commit(self, files: dict) -> str:
-        """Commit files ({path: bytes}) as the whole tree."""
+        """Commit files ({path: bytes}) and the project setup file as the whole tree.
+
+        The Rust tool reads the setup file at the base commit to load the project config; the
+        Python script ignores it.
+        """
         self.counter += 1
         records = b""
+        files = {SETUP_PATH: PROJECT_SETUP.encode("utf-8"), **files}
         for path, data in sorted(files.items()):
             sha = self.git("hash-object", "-w", "--stdin", data=data)
             records += f"100644 {sha}\t".encode("utf-8") + path.encode("utf-8") + b"\0"

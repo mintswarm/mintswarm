@@ -11,8 +11,8 @@
 //! Once the pull request is open and labelled, found or new, it records it: it reads issue N
 //! (`GET issues/N`) for the fact's item, through [`fact::item`] and the repository config at
 //! `--config-commit` (a full commit id of the repository at the job's worktree; `--base`
-//! stays the target branch), read through the setup file's definitions location as `tool field`
-//! reads its mapping, and appends `pr_opened` with the number and
+//! stays the target branch), read through the definitions location of the setup file at that
+//! commit as `tool field` reads its mapping, and appends `pr_opened` with the number and
 //! `mintswarm.pr.authored_by: factory` to the fact journal (`MINTSWARM_JOURNAL`, else under
 //! `HOME`), `live` from `tool`. A found pull request derives the same fact id, so a rerun adds no
 //! new fact. A failed read or append exits 2 with one `pr: PR #N is open but pr_opened was not

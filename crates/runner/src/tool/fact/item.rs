@@ -15,7 +15,9 @@
 //!
 //! [`base_config`] reads the repository config at a full commit id of the repository at the
 //! working directory, never the worktree's, as `tool field` reads its tracker mapping: the
-//! project record from the setup file in the checkout, the checkout's repository the one whose
+//! project record from the setup file at that commit, read from the git store and never from the
+//! work tree, so a job that changes the setup file is read as the commit sets the project up; the
+//! checkout's repository the one whose
 //! work branch holds the definitions location in tree, and both locations read through the git
 //! location reader at that commit. The config is that repository's view of the project config.
 
@@ -32,7 +34,7 @@ use serde_json::Value;
 
 use crate::exec::git::{GitLocationReader, GitStore};
 use crate::tool::msw_vcs::checked_base;
-use crate::tool::project_setup::{checkout_repository, pins, record};
+use crate::tool::project_setup::{checkout_repository, pins, record_at};
 use crate::tool::tracker::runtime;
 
 /// The tracker host of every item these tools key.
@@ -168,7 +170,7 @@ pub async fn base_config_async(cwd: &Path, base: &str) -> Result<RepoConfig, Str
     let checkout = GitStore::open_checkout(cwd).map_err(|_| "not in a repository".to_owned())?;
     let id = checked_base(&checkout.store, base)
         .map_err(|_| format!("{base:?} is not a full commit id"))?;
-    let record = record(&checkout.top).map_err(|error| error.to_string())?;
+    let record = record_at(&checkout.store, &id, base).map_err(|error| error.at(base))?;
     let repository = checkout_repository(&record)?;
     let reader = GitLocationReader::new(&checkout.store, repository);
     let config = load_project_config(&reader, &record, &pins(&id), None)

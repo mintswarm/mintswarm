@@ -8,9 +8,9 @@ MSW_RUST_BIN must name a built mintswarm-runner: the floors and the judgement re
 
 Builds the repository RECIPE declares in a temporary directory outside the repository, with git plumbing
 only (`hash-object`, `update-index --cacheinfo` into a temporary index, `write-tree` and `commit-tree`) under
-fixed identities and dates, so its commit ids do not depend on the machine. A root commit holds the library;
-for each landing mode a base commit on it adds the config in that mode, and a head commit on that base edits
-the library and adds a file. Then, for each case of CASES, it writes the plan, the facts and the landing
+fixed identities and dates, so its commit ids do not depend on the machine. A root commit holds the library
+and the project setup file, which every commit keeps; for each landing mode a base commit on it adds the
+config in that mode, and a head commit on that base edits the library and adds a file. Then, for each case of CASES, it writes the plan, the facts and the landing
 document into that repository's worktree, runs `.mintswarm/dogfood/landing/floor.py` there to write the
 floor's verdict (unless the case has none), and runs `.mintswarm/dogfood/landing/decision.py`. OUT gets one
 JSON object per line:
@@ -58,6 +58,21 @@ FACTS = "cases/facts.json"
 DOCUMENT = ".mintswarm/job/outputs/landing.md"
 VERDICT = ".mintswarm/job/outputs/landing-floor.json"
 MODES = ["judged", "shadow", "dangerously-auto", "human"]
+# The project setup file every commit holds, which `tool landing-decision` reads at the base: the
+# fixture repository on `master`, with both locations at the in-tree definitions directory.
+SETUP_FILE = ".mintswarm/dogfood/project-setup.yaml"
+SETUP = b"""\
+project: widgets
+repositories:
+  - { repo_key: acme--widgets, repo: acme/widgets, work_branch: master }
+trackers:
+  - { tracker_key: acme--widgets, repo: acme/widgets }
+locations:
+  definitions: { repo: acme/widgets, ref: master, path: .mintswarm }
+  settings: { repo: acme/widgets, ref: master, path: .mintswarm }
+memories: { backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }
+decision_tracker: acme--widgets
+"""
 
 
 def config(mode: str) -> str:
@@ -90,7 +105,11 @@ pipeline:
 
 
 def recipe() -> dict:
-    start = [(LIB, "100644", b"fn a() {}\n"), ("scripts/lint.sh", "100755", b"true\n")]
+    start = [
+        (LIB, "100644", b"fn a() {}\n"),
+        ("scripts/lint.sh", "100755", b"true\n"),
+        (SETUP_FILE, "100644", SETUP),
+    ]
     commits = [{"parents": [], "time": 1700000000, "message": b"chore(core): start\n", "files": start}]
     for n, mode in enumerate(MODES):
         base = [*start, (".mintswarm/config.yaml", "100644", config(mode).encode("utf-8"))]
@@ -102,6 +121,7 @@ def recipe() -> dict:
             (LIB, "100644", b"// a comment\nfn a() {}\nfn b() {}\n"),
             (NEW, "100644", b"fn c() {}\n"),
             ("scripts/lint.sh", "100755", b"true\n"),
+            (SETUP_FILE, "100644", SETUP),
         ]
         commits.append(
             {

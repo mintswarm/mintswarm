@@ -31,7 +31,7 @@ fn real_git() -> PathBuf {
 }
 
 /// The project setup file for the sandbox's repository on `master`, with both locations at
-/// `location`. It is written untracked, so no committed tree changes.
+/// `location`. It is committed with the config, since the floors read it at the base.
 fn setup(location: &str) -> String {
     format!(
         "project: widgets
@@ -48,8 +48,8 @@ decision_tracker: acme--widgets
     )
 }
 
-/// A job repository with the repository's config committed, an untracked setup file, a plan and
-/// the documents, and a TMPDIR of its own.
+/// A job repository with the repository's config and the setup file committed, a plan and the
+/// documents, and a TMPDIR of its own.
 struct Sandbox {
     dir: TempDir,
     repo: PathBuf,
@@ -82,13 +82,13 @@ impl Sandbox {
             mintswarm_config::test_fixtures::REPO_CONFIG,
         )
         .expect("the config");
-        sandbox.git(&["init", "-q", "-b", "master"]);
-        sandbox.git(&["add", &config]);
-        sandbox.git(&["commit", "-q", "-m", "chore(agents): config"]);
-        let base = sandbox.git(&["rev-parse", "HEAD"]);
         let setup_file = sandbox.repo.join(mintswarm_config::SETUP_FILE);
         fs::create_dir_all(setup_file.parent().expect("a parent")).expect("the setup directory");
         fs::write(&setup_file, setup(location)).expect("the setup file");
+        sandbox.git(&["init", "-q", "-b", "master"]);
+        sandbox.git(&["add", &config, mintswarm_config::SETUP_FILE]);
+        sandbox.git(&["commit", "-q", "-m", "chore(agents): config"]);
+        let base = sandbox.git(&["rev-parse", "HEAD"]);
         for (name, text) in [
             ("plan.md", "# Plan: a case\n\nNo footprint.\n"),
             ("issue.md", "# An issue\n"),
@@ -387,12 +387,39 @@ fn the_floor_records_the_config_source_path() {
     assert_eq!(verdict["config"], "factory/config.yaml");
 }
 
-/// With no setup file in the checkout there is no project record: plan-floor exits 2 with one
-/// stderr line and writes no verdict.
+/// The floor reads the setup file at the base, never the worktree's: a working copy the runner
+/// refuses, naming another location, leaves the verdict's `config` the base's.
+#[test]
+fn the_floor_reads_the_setup_file_at_the_base() {
+    let sandbox = Sandbox::new();
+    fs::write(
+        sandbox.repo.join(mintswarm_config::SETUP_FILE),
+        format!("{}unknown_key: 1\n", setup("factory")),
+    )
+    .expect("the worktree's setup file");
+    let path = env::var_os("PATH").unwrap_or_default();
+    let floor = sandbox.run("plan-floor", &sandbox.floor_args(), &path);
+    assert!(
+        matches!(floor.status.code(), Some(0 | 1)),
+        "{}",
+        String::from_utf8_lossy(&floor.stderr)
+    );
+    let verdict: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(sandbox.outputs().join("floor.json")).expect("the verdict"),
+    )
+    .expect("the verdict is JSON");
+    assert_eq!(verdict["config"], ".mintswarm/config.yaml");
+}
+
+/// With no setup file at the base there is no project record, whatever the worktree holds:
+/// plan-floor exits 2 with one stderr line and writes no verdict.
 #[test]
 fn no_setup_file_is_unusable() {
-    let sandbox = Sandbox::new();
-    fs::remove_file(sandbox.repo.join(mintswarm_config::SETUP_FILE)).expect("the setup file");
+    let mut sandbox = Sandbox::new();
+    sandbox.git(&["rm", "-q", "--cached", mintswarm_config::SETUP_FILE]);
+    sandbox.git(&["commit", "-q", "-m", "chore: drop the setup file"]);
+    sandbox.base = sandbox.git(&["rev-parse", "HEAD"]);
+    assert!(sandbox.repo.join(mintswarm_config::SETUP_FILE).is_file());
     let path = env::var_os("PATH").unwrap_or_default();
     let floor = sandbox.run("plan-floor", &sandbox.floor_args(), &path);
     assert_eq!(floor.status.code(), Some(2));
