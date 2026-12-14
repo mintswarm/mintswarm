@@ -9,10 +9,10 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::pipeline::{
-    Actions, Author, Authors, CancelOn, Chain, ChainEntry, CommentEvent, CommentKind, CommentPr,
-    CommentSubject, CommentTrigger, ConcurrencyPer, Document, Import, IssueTrigger, Limit, Name,
-    OutcomeMap, PackManifest, PackName, PackPath, PackUrl, PrEvent, PrSource, PrState, PrTrigger,
-    SemVer, Sender, Tag, Trigger, TriggerOn, Trust,
+    Actions, Author, Authors, CancelOn, Chain, ChainEntry, CheckAction, CommentEvent, CommentKind,
+    CommentPr, CommentSubject, CommentTrigger, ConcurrencyPer, Document, Import, IssueTrigger,
+    Limit, Name, OutcomeMap, PackManifest, PackName, PackPath, PackUrl, PrEvent, PrEventClass,
+    PrSource, PrState, PrTrigger, SemVer, Sender, Tag, Trigger, TriggerOn, Trust,
 };
 
 fn read<T: DeserializeOwned>(value: Value) -> T {
@@ -264,6 +264,51 @@ fn the_planned_trigger_samples_deserialise() {
         external.concurrency.unwrap().cancel_on,
         vec![CancelOn::HeadMoved, CancelOn::Closed]
     );
+}
+
+#[test]
+fn check_event_triggers_read_and_round_trip() {
+    let value = json!({
+        "events": ["requested_action", "rerequested"],
+        "check": "mintswarm/gates",
+        "action": "rerun",
+        "sender": [{ "action": "approve_pr" }],
+    });
+    let pr: PrTrigger = read(value.clone());
+    assert_eq!(
+        pr.events,
+        vec![PrEvent::RequestedAction, PrEvent::Rerequested]
+    );
+    assert!(pr.events.iter().all(|e| e.class() == PrEventClass::Check));
+    assert_eq!(
+        pr.check.as_ref().map(|c| c.as_str()),
+        Some("mintswarm/gates")
+    );
+    assert_eq!(pr.action, Some(CheckAction::Rerun));
+    assert_eq!(pr.sender, Some(vec![Sender::Action(name("approve_pr"))]));
+    let written = serde_json::to_value(&pr).unwrap();
+    assert_eq!(read::<PrTrigger>(written), pr);
+
+    for action in ["continue", "accept"] {
+        let mut other = value.clone();
+        other["action"] = json!(action);
+        read::<PrTrigger>(other);
+    }
+    let mut retry = value.clone();
+    retry["action"] = json!("retry");
+    refused::<PrTrigger>(retry);
+    let mut unprefixed = value;
+    unprefixed["check"] = json!("gates");
+    refused::<PrTrigger>(unprefixed);
+}
+
+#[test]
+fn a_pr_trigger_without_check_events_writes_no_check_keys() {
+    let pr: PrTrigger = read(json!({ "events": ["checks_failed"], "head": "mintswarm/*" }));
+    let written = serde_json::to_value(&pr).unwrap();
+    let object = written.as_object().unwrap();
+    assert!(!object.contains_key("check"), "{written}");
+    assert!(!object.contains_key("action"), "{written}");
 }
 
 #[test]
