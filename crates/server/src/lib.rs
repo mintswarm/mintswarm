@@ -20,7 +20,9 @@
 //! and writes the default repository settings documents, sending no request, which the `project
 //! setup settings` subcommand does. [`setup_memories`] creates the memory store branch as the bee
 //! and its two rulesets as the envoy's signed-in user, which the `project setup memories`
-//! subcommand does. [`cla`] moves the plane's CLA records between its database and the files
+//! subcommand does, and [`setup_landing`] requires `mintswarm/landing` and the always-run CI
+//! checks on a repository's work branch through a ruleset made as that user, which the `project
+//! setup landing` subcommand does. [`cla`] moves the plane's CLA records between its database and the files
 //! `tool cla check` reads and prints, which the `cla rows`, `cla record` and `cla mark-evidence`
 //! subcommands do. [`tool`] runs the plane's jobs and built-ins for one subject, as the keeper
 //! where they write: `tool file-tickets` files an approved decomposition's children, and `tool
@@ -40,6 +42,7 @@ pub mod review;
 pub mod serve;
 pub mod setup;
 mod setup_envoy;
+pub mod setup_landing;
 pub mod setup_memories;
 pub mod state_sync;
 pub mod token;
