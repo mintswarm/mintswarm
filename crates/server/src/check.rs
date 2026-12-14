@@ -15,9 +15,10 @@ use std::path::{Path, PathBuf};
 
 use mintswarm_config::{ESCALATED, load_repo_config};
 use mintswarm_core::state_sync::rule::{
-    BlockerChange, BlockerChangeKind, Cause, Facts, decide, open_blockers,
+    BlockerChange, BlockerChangeKind, Cause, Children, Facts, decide, open_blockers,
 };
 use mintswarm_domain::ids::IssueNumber;
+use mintswarm_domain::tracker::IssueState;
 use mintswarm_proto::{otlp, schema};
 
 use crate::control_api;
@@ -346,7 +347,9 @@ fn check_config(text: &str) -> Vec<Finding> {
     findings
 }
 
-/// Why the state rule does not reach a fixed point in one step from `name`, if it does not.
+/// Why the state rule does not reach a fixed point in one step from `name`, if it does not: with
+/// no children facts and with each mix of no or one open child and no or one completed child,
+/// the state a decision puts the issue in applied before the rule decides again.
 fn fixpoint_break(name: &str) -> Option<String> {
     let changed = Cause::Triggered {
         blocker_changes: vec![BlockerChange {
@@ -360,23 +363,37 @@ fn fixpoint_break(name: &str) -> Option<String> {
     };
     let causes = [Cause::Sweep, empty, changed];
     let blocker_counts = [0, 1, 2, 3, open_blockers(&[], 1)];
-    let facts = |current, closed, open_blockers| Facts {
+    let some = |open, completed| Some(Children { open, completed });
+    let children_facts = [None, some(0, 0), some(0, 1), some(1, 0), some(1, 1)];
+    let facts = |current, closed, open_blockers, children| Facts {
         closed,
         open_blockers,
         current,
+        children,
     };
     for closed in [false, true] {
         for blockers in blocker_counts {
-            for cause in &causes {
-                let Some(next) = decide(facts(name, closed, blockers), cause).next else {
-                    continue;
-                };
-                let again = decide(facts(next, closed, blockers), cause);
-                if let Some(after) = again.next {
-                    return Some(format!(
-                        "the state rule moves `{name}` to `{next}` and then to `{after}` \
-                         (closed {closed}, blockers {blockers}, {cause:?})"
-                    ));
+            for children in children_facts {
+                for cause in &causes {
+                    let first = decide(facts(name, closed, blockers, children), cause);
+                    if first.next.is_none() && first.issue.is_none() {
+                        continue;
+                    }
+                    let next = first.next.unwrap_or(name);
+                    let closed_now = match first.issue {
+                        None => closed,
+                        Some(IssueState::Open) => false,
+                        Some(IssueState::Closed(_)) => true,
+                    };
+                    let again = decide(facts(next, closed_now, blockers, children), cause);
+                    if again.next.is_some() || again.issue.is_some() {
+                        return Some(format!(
+                            "the state rule moves `{name}` to `{next}` and then to {:?}, \
+                             issue state {:?} (closed {closed}, blockers {blockers}, children \
+                             {children:?}, {cause:?})",
+                            again.next, again.issue
+                        ));
+                    }
                 }
             }
         }

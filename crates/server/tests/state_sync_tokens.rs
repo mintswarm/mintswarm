@@ -1,8 +1,9 @@
 //! State-sync's writes in `serve` mint a decision-write token: two `evaluate`s over the keeper
 //! tracker [`keeper_tracker`] builds, on a scripted local API, with a token source that records
 //! every set of permissions asked for. A queued issue with an open blocker gets the `blocked`
-//! value and its status, and an active issue that gains a blocker gets the blocker note. It needs
-//! no database, no key and no network beyond loopback.
+//! value and its status, an active issue that gains a blocker gets the blocker note, and a
+//! decomposed parent whose only child is completed is closed and gets `done`. It needs no
+//! database, no key and no network beyond loopback.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -77,6 +78,34 @@ const ISSUE: &str = r#"{
   "created_at": "2026-11-20T09:00:00Z", "updated_at": "2026-11-24T10:00:00Z"
 }"#;
 
+/// Issue 7 as a decomposed parent: a plan by the maintainer, in `In progress`, with one
+/// sub-issue and no blocker.
+const PARENT: &str = r#"{
+  "id": 3000007, "node_id": "I_kwDOAcmeWidgets7", "number": 7,
+  "title": "feat(core): ingest tracker events", "body": "Ingest the events.", "state": "open",
+  "html_url": "https://github.com/acme/widgets/issues/7",
+  "user": {"login": "maintainer", "id": 1, "type": "User"},
+  "labels": [{"id": 11, "name": "mintswarm"}],
+  "type": {"id": 22, "name": "Plan"},
+  "status": {"id": "PS_kwDOAcmeProgress", "name": "In progress"},
+  "sub_issues_summary": {"total": 1, "completed": 1, "percent_completed": 100},
+  "issue_dependencies_summary": {"blocked_by": 0, "total_blocked_by": 0, "blocking": 0, "total_blocking": 0},
+  "created_at": "2026-11-20T09:00:00Z", "updated_at": "2026-11-24T10:00:00Z"
+}"#;
+
+/// Issue 7's only sub-issue, issue 8, closed as completed.
+const SUB_ISSUES: &str = r#"[{
+  "id": 3000008, "number": 8, "state": "closed", "state_reason": "completed", "title": "Child",
+  "repository_url": "https://api.github.com/repos/acme/widgets",
+  "html_url": "https://github.com/acme/widgets/issues/8"
+}]"#;
+
+/// GitHub's answer to writing `done` to `msw-state` under the id 301.
+const DONE_VALUES: &str = r#"[
+  {"issue_field_id":301,"issue_field_name":"msw-state","data_type":"single_select","value":"done",
+   "single_select_option":{"id":3013,"name":"done","color":"purple"}}
+]"#;
+
 /// Issue 7's blocker, issue 12, open.
 const BLOCKERS: &str = r#"[{
   "id": 3000012, "number": 12, "state": "open", "title": "Blocker",
@@ -130,6 +159,25 @@ fn active_script() -> Vec<(u16, &'static str)> {
     ]
 }
 
+/// The replies to the decomposed parent 7's evaluation, which closes it, then writes `done` and
+/// its status, in the order it makes its requests.
+fn parent_script() -> Vec<(u16, &'static str)> {
+    vec![
+        (200, PARENT),
+        (200, "[]"),
+        (200, "[]"),
+        (200, IMPLEMENTING_VALUES),
+        (200, SUB_ISSUES),
+        (200, IMPLEMENTING_VALUES),
+        (200, PARENT),
+        (200, DONE_VALUES),
+        (200, PARENT),
+        (200, PARENT),
+        (200, STATUSES),
+        (200, SET_STATUS),
+    ]
+}
+
 /// The replies to the queued issue 7's evaluation, which writes `blocked` and its status, in the
 /// order it makes its requests.
 fn queued_script() -> Vec<(u16, &'static str)> {
@@ -180,7 +228,10 @@ fn trust() -> Trust {
 fn admission() -> AdmissionSettings {
     AdmissionSettings {
         trust: trust(),
-        kinds: Kinds::issue_types([(IssueType::Implementation, "Task".to_owned())]),
+        kinds: Kinds::issue_types([
+            (IssueType::Implementation, "Task".to_owned()),
+            (IssueType::Plan, "Plan".to_owned()),
+        ]),
         grace: Duration::from_secs(60),
         state: Some(state()),
         actions: ActionTable::default(),
@@ -229,7 +280,7 @@ async fn evaluated(
         &admission(),
     )
     .expect("the tracker is built");
-    let evaluation = evaluate(&tracker, &settings(), IssueNumber(7), cause, false).await;
+    let evaluation = evaluate(&tracker, &settings(), IssueNumber(7), cause, false, false).await;
     let asks = asks.lock().unwrap_or_else(PoisonError::into_inner).clone();
     (evaluation.outcome, server.requests(), asks)
 }
@@ -254,6 +305,11 @@ async fn state_sync_writes_with_the_decision_write_token_only() {
             active_script(),
             blocker_added,
         ),
+        (
+            "a decomposed parent whose only child is completed",
+            parent_script(),
+            Cause::Sweep,
+        ),
     ] {
         let (outcome, requests, asks) = evaluated(script, &cause).await;
         assert_eq!(outcome, Outcome::Written, "{case}");
@@ -277,6 +333,25 @@ async fn state_sync_writes_with_the_decision_write_token_only() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn a_decomposed_parent_is_closed_before_its_done_write() {
+    let (outcome, requests, _) = evaluated(parent_script(), &Cause::Sweep).await;
+    assert_eq!(outcome, Outcome::Written);
+    let writes: Vec<_> = requests.iter().filter(|request| writes(request)).collect();
+    assert_eq!(writes[0].method, "PATCH");
+    assert_eq!(writes[0].path, "/repos/acme/widgets/issues/7");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&writes[0].body).unwrap(),
+        serde_json::json!({ "state": "closed", "state_reason": "completed" })
+    );
+    assert!(
+        writes[1].path.ends_with("/issue-field-values"),
+        "{} {}",
+        writes[1].method,
+        writes[1].path
+    );
 }
 
 /// Whether `request` writes: a REST call other than a `GET`, or a GraphQL mutation.

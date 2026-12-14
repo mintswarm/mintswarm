@@ -799,6 +799,15 @@ impl FakeTracker {
         self
     }
 
+    /// The tracker naming `repository` (`owner/name`) as its own, in place of
+    /// [`FAKE_REPOSITORY`]: the repository of the dependencies it links and of the sub-issues it
+    /// lists, and the one whose dependencies a close or reopen updates.
+    #[must_use]
+    pub fn with_repository(self, repository: &str) -> Self {
+        self.state().repository = repository.to_owned();
+        self
+    }
+
     /// The tracker trusting `logins` as the plane's own, as
     /// [`GitHubTracker::with_own_logins`](crate::tracker::github::GitHubTracker::with_own_logins)
     /// does. None by default, and `bot` is not added, so a fake built without them releases

@@ -1,13 +1,14 @@
 //! The `msw-state` rule, design §4: from an issue's facts and the cause of the evaluation to the
 //! next value and whether to report.
 //!
-//! The rule is pure. It names only the four values it treats specially, `NONE`, `QUEUED`,
-//! `BLOCKED` and `DONE` from `mintswarm_config`; every other configured value is active (B14),
-//! including any value added later.
+//! The rule is pure. It names only the five values it treats specially, `NONE`, `QUEUED`,
+//! `BLOCKED` and `DONE` from `mintswarm_config`, and `IMPLEMENTING`, the value of a decomposed
+//! parent waiting on its children; every other configured value is active (B14), including any
+//! value added later, and `IMPLEMENTING` is active too wherever the parent rows do not apply.
 
-use mintswarm_config::{BLOCKED, DONE, NONE, QUEUED};
+use mintswarm_config::{BLOCKED, DONE, IMPLEMENTING, NONE, QUEUED};
 use mintswarm_domain::ids::IssueNumber;
-use mintswarm_domain::tracker::Dependency;
+use mintswarm_domain::tracker::{CloseReason, Dependency, IssueState, SubIssue};
 
 /// What the rule reads of one issue, design §4.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +19,18 @@ pub struct Facts<'a> {
     pub open_blockers: u64,
     /// The issue's current `msw-state` value, a configured name.
     pub current: &'a str,
+    /// The children of a decomposed parent, `None` for any other issue or when the evaluation
+    /// did not read them; see [`children`].
+    pub children: Option<Children>,
+}
+
+/// What the rule reads of a decomposed parent's children.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Children {
+    /// The children still open, unlisted ones counted as open, as unlisted blockers are (B17).
+    pub open: u64,
+    /// The listed children closed with their work done ([`SubIssue::completed`]).
+    pub completed: u64,
 }
 
 /// Why the rule runs, design §4 (B15).
@@ -65,6 +78,9 @@ pub struct Decision {
     pub next: Option<&'static str>,
     /// Whether to report the blocker change on an active issue (B15).
     pub report: bool,
+    /// The state to put the issue in, `None` to leave it: a decomposed parent closed as
+    /// completed, or reopened.
+    pub issue: Option<IssueState>,
 }
 
 /// The open blockers of an issue: the listed ones still open, plus every blocker of `total` the
@@ -74,6 +90,20 @@ pub fn open_blockers(listed: &[Dependency], total: u64) -> u64 {
     let open = listed.iter().filter(|dependency| dependency.open).count();
     let open = u64::try_from(open).unwrap_or(u64::MAX);
     open.saturating_add(total.saturating_sub(listed_count))
+}
+
+/// The children of a decomposed parent: the listed ones still open plus every child of `total`
+/// the listing did not return, which counts as open, as for [`open_blockers`] (B17); and the
+/// listed ones completed.
+pub fn children(listed: &[SubIssue], total: u64) -> Children {
+    let listed_count = u64::try_from(listed.len()).unwrap_or(u64::MAX);
+    let count = |keep: fn(&SubIssue) -> bool| {
+        u64::try_from(listed.iter().filter(|child| keep(child)).count()).unwrap_or(u64::MAX)
+    };
+    Children {
+        open: count(|child| child.open).saturating_add(total.saturating_sub(listed_count)),
+        completed: count(SubIssue::completed),
+    }
 }
 
 /// How the rule treats a value (B14).
@@ -100,17 +130,45 @@ fn class(name: &str) -> Class {
     }
 }
 
-/// The next `msw-state` value and whether to report, by the seven rows of design §4, first match
-/// wins (B2, B14, B15, B17).
+/// The next `msw-state` value, whether to report, and the state to put the issue in, by nine
+/// rows, first match wins: the two decomposed-parent rows, then the seven rows of design §4
+/// (B2, B14, B15, B17).
 ///
-/// 1. Closed and not `done`: `done`.
-/// 2. Closed: unchanged.
-/// 3. `done`: `blocked` with open blockers, else `queued`.
-/// 4. `queued` with open blockers: `blocked`.
-/// 5. `blocked` with no open blockers: `queued`.
-/// 6. Active, with a cause that carries a blocker change: unchanged, reported.
-/// 7. Anything else: unchanged, not reported.
+/// 1. Closed, with children facts, `implementing` or `done`, and an open child: reopen, and
+///    `implementing` when it is `done`.
+/// 2. Open, with children facts, `implementing`, no open child and a completed one: close as
+///    completed, and `done`.
+/// 3. Closed and not `done`: `done`.
+/// 4. Closed: unchanged.
+/// 5. `done`: `blocked` with open blockers, else `queued`.
+/// 6. `queued` with open blockers: `blocked`.
+/// 7. `blocked` with no open blockers: `queued`.
+/// 8. Active, with a cause that carries a blocker change: unchanged, reported.
+/// 9. Anything else: unchanged, not reported.
 pub fn decide(facts: Facts<'_>, cause: &Cause) -> Decision {
+    if let Some(children) = facts.children {
+        if facts.closed
+            && children.open > 0
+            && (facts.current == IMPLEMENTING || facts.current == DONE)
+        {
+            return Decision {
+                next: (facts.current == DONE).then_some(IMPLEMENTING),
+                report: false,
+                issue: Some(IssueState::Open),
+            };
+        }
+        if !facts.closed
+            && facts.current == IMPLEMENTING
+            && children.open == 0
+            && children.completed > 0
+        {
+            return Decision {
+                next: Some(DONE),
+                report: false,
+                issue: Some(IssueState::Closed(CloseReason::Completed)),
+            };
+        }
+    }
     let blocked = facts.open_blockers > 0;
     let changed = match cause {
         Cause::Sweep => false,
@@ -128,5 +186,9 @@ pub fn decide(facts: Facts<'_>, cause: &Cause) -> Decision {
             (None, false)
         }
     };
-    Decision { next, report }
+    Decision {
+        next,
+        report,
+        issue: None,
+    }
 }

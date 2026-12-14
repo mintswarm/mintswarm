@@ -1,14 +1,21 @@
 //! One evaluation of one issue from fresh reads, design §7 steps 1–6, with its blocker note.
 //!
 //! 1. Read the issue; an untrusted one is skipped. A closed issue is evaluated only on its own
-//!    close or reopen, and then only when it is not closed as not planned or as a duplicate;
-//!    otherwise it is skipped, with no value or status written.
+//!    close or reopen, or, under the children mark, when it is a plan with sub-issues, and then
+//!    only when it is not closed as not planned or as a duplicate; otherwise it is skipped, with
+//!    no value or status written.
 //! 2. For an open issue, read its blockers; unlisted ones count as open (B17).
 //! 3. Read the `msw-state` value; an unset field is `none`, and an unconfigured value is logged
-//!    and not written.
-//! 4. Apply the [`rule`](super::rule).
+//!    and not written. For a decomposed parent, read its sub-issues for the children facts: a
+//!    plan with sub-issues, open in `implementing`, or closed in `implementing` or `done` on its
+//!    own close or under the children mark.
+//! 4. Apply the [`rule`](super::rule). Under the children mark alone, a closed issue without
+//!    children facts, or whose decision neither reopens it nor makes it `done`, is skipped with
+//!    [`CLOSED`].
 //! 5. Before writing a new value, read it again: when it moved, start again once, and when it
-//!    moved again, defer. The value is written only when it differs.
+//!    moved again, defer. The value is written only when it differs. A close goes before the
+//!    `done` write, and a reopen after the `implementing` write, so the reopen's own evaluation
+//!    finds an active value.
 //! 6. Under `status: issue_status`, write the status of the value written, or repair a wrong
 //!    status on `queued`, `blocked` and `done`. Under `status: off` no status is written.
 //!
@@ -16,19 +23,21 @@
 //! [`report::post_if_changed`]. Every evaluation gives one [`Outcome`] and one JSON line.
 
 use mintswarm_config::{
-    ActionTable, BLOCKED, DONE, NONE, QUEUED, StateSettings, StatusMode, Trust,
+    ActionTable, BLOCKED, DONE, IMPLEMENTING, NONE, QUEUED, StateSettings, StatusMode, Trust,
 };
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead, FieldRef};
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{
-    Comment, Comments, Dependency, Direction, Fields, Issues, Links, Login, Statuses,
+    Comment, Comments, Dependency, Direction, Fields, IssueState, IssueType, Issues, Links, Login,
+    Statuses,
 };
 use serde_json::{Value, json};
 
 use super::report::{self, Report};
-use super::rule::{BlockerChangeKind, Cause, Facts, decide, open_blockers};
+use super::rule::{BlockerChangeKind, Cause, Children, Facts, children, decide, open_blockers};
 
-/// The detail of a skip of a closed issue outside its own close or reopen.
+/// The detail of a skip of a closed issue outside its own close or reopen, and of a closed
+/// decomposed parent under the children mark that is neither reopened nor made `done`.
 pub const CLOSED: &str = "the issue is closed";
 
 /// What the evaluators on the queue need of the repository's config.
@@ -109,9 +118,15 @@ pub struct Evaluation {
     pub outcome: Outcome,
     /// `evaluator` (`state_sync`), `issue`, `causes` (each blocker named `#N` in the
     /// repository, `owner/name#N` otherwise), `fan_out`, `value_before`, `value_after`,
-    /// `wrote`, `status_before`, `status_after`, `reported` and `outcome`, with a `detail` on a
-    /// skip, deferral or failure.
+    /// `wrote` (`value`, `status` and `issue_state`), `status_before`, `status_after`,
+    /// `issue_state` (`closed`, `reopened` or null), `children` (`{open, completed}` or null),
+    /// `reported` and `outcome`, with a `detail` on a skip, deferral or failure.
     pub line: Value,
+    /// The state the evaluation put the issue in, `None` when it closed or reopened nothing.
+    pub issue_state: Option<IssueState>,
+    /// Whether the issues that hang on this one are to be evaluated after the write: the
+    /// evaluation closed or reopened it, or made a closed parent `done` under the children mark.
+    pub fan_out_after: bool,
 }
 
 /// What the evaluation has done so far, for its line.
@@ -123,6 +138,9 @@ struct Line {
     status_before: Option<String>,
     status_after: Option<String>,
     reported: bool,
+    issue_state: Option<IssueState>,
+    children: Option<Children>,
+    fan_out_after: bool,
 }
 
 impl Line {
@@ -162,11 +180,24 @@ impl Line {
             "wrote": self.wrote,
             "status_before": self.status_before,
             "status_after": self.status_after,
+            "issue_state": self.issue_state.map(|state| match state {
+                IssueState::Open => "reopened",
+                IssueState::Closed(_) => "closed",
+            }),
+            "children": self.children.map(|children| json!({
+                "open": children.open,
+                "completed": children.completed,
+            })),
             "reported": self.reported,
             "outcome": outcome.as_str(),
             "detail": detail,
         });
-        Evaluation { outcome, line }
+        Evaluation {
+            outcome,
+            line,
+            issue_state: self.issue_state,
+            fan_out_after: self.fan_out_after && outcome != Outcome::Failed,
+        }
     }
 }
 
@@ -223,6 +254,26 @@ pub(crate) fn value_of(
     Ok(name)
 }
 
+/// Puts `issue` in `state` when there is one, and records it on the line.
+async fn write_issue_state<T: Issues>(
+    tracker: &T,
+    issue: &IssueNumber,
+    state: Option<IssueState>,
+    line: &mut Line,
+) -> Result<(), Stop> {
+    let Some(state) = state else {
+        return Ok(());
+    };
+    tracker
+        .set_issue_state(issue.clone(), state)
+        .await
+        .map_err(|error| Stop::Failed(format!("issue state write: {error}")))?;
+    line.wrote.push("issue_state");
+    line.issue_state = Some(state);
+    line.fan_out_after = true;
+    Ok(())
+}
+
 /// What [`repair_status`] read and wrote.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StatusRepair {
@@ -273,21 +324,27 @@ pub(crate) async fn repair_status<T: Statuses>(
 
 /// Evaluates `issue` for `cause` from fresh reads, writing only what differs.
 ///
-/// `own_close` says whether the evaluation carries the issue's own close or reopen, the one
-/// evaluation that may write to a closed issue.
+/// `own_close` says whether the evaluation carries the issue's own close or reopen, and
+/// `children` whether it carries the children mark: a change of the issue's children. Only
+/// these evaluations may write to a closed issue, and under the children mark alone only to
+/// reopen a decomposed parent or make it `done`.
 pub async fn evaluate<T>(
     tracker: &T,
     settings: &Settings,
     issue: IssueNumber,
     cause: &Cause,
     own_close: bool,
+    children: bool,
 ) -> Evaluation
 where
     T: Issues + Links + Fields + Statuses + Comments,
 {
     let mut line = Line::default();
-    let (outcome, detail) = match run(tracker, settings, &issue, cause, own_close, &mut line).await
-    {
+    let marks = Marks {
+        own_close,
+        children,
+    };
+    let (outcome, detail) = match run(tracker, settings, &issue, cause, marks, &mut line).await {
         Ok(Some(detail)) => (Outcome::Deferred, Some(detail)),
         Ok(None) if line.wrote.is_empty() && !line.reported => (Outcome::Unchanged, None),
         Ok(None) => (Outcome::Written, None),
@@ -297,13 +354,42 @@ where
     line.finish(&settings.repository, &issue, cause, outcome, detail)
 }
 
+/// What an evaluation carries besides its cause.
+#[derive(Clone, Copy, Debug)]
+struct Marks {
+    /// The issue's own close or reopen.
+    own_close: bool,
+    /// A change of the issue's children.
+    children: bool,
+}
+
+/// Whether the issue is a decomposed parent whose children the evaluation reads: a plan with
+/// sub-issues, open in `implementing`, or closed in `implementing` or `done` on its own close or
+/// under the children mark.
+fn reads_children(
+    kind: Option<IssueType>,
+    sub_issues: u64,
+    closed: bool,
+    current: &str,
+    marks: Marks,
+) -> bool {
+    if kind != Some(IssueType::Plan) || sub_issues == 0 {
+        return false;
+    }
+    if closed {
+        (current == IMPLEMENTING || current == DONE) && (marks.own_close || marks.children)
+    } else {
+        current == IMPLEMENTING
+    }
+}
+
 /// The evaluation's steps; `Ok(Some(_))` is a deferral, with its reason.
 async fn run<T>(
     tracker: &T,
     settings: &Settings,
     issue: &IssueNumber,
     cause: &Cause,
-    own_close: bool,
+    marks: Marks,
     line: &mut Line,
 ) -> Result<Option<String>, Stop>
 where
@@ -321,7 +407,10 @@ where
             return Err(Stop::Skipped("the issue is not trusted".to_owned()));
         }
         let closed = !read.issue.state.eq_ignore_ascii_case("open");
-        if closed && !own_close {
+        // Under the children mark alone, only a closed plan with sub-issues goes on.
+        let mark_alone = closed && !marks.own_close;
+        let parent = read.issue.issue_type == Some(IssueType::Plan) && read.issue.sub_issues > 0;
+        if mark_alone && !(marks.children && parent) {
             return Err(Stop::Skipped(CLOSED.to_owned()));
         }
         if read.issue.closed_without_completion() {
@@ -354,16 +443,42 @@ where
         )?;
         line.value_before = Some(current.clone());
         line.value_after = Some(current.clone());
+        let kids = if reads_children(
+            read.issue.issue_type,
+            read.issue.sub_issues,
+            closed,
+            &current,
+            marks,
+        ) {
+            let listed = tracker
+                .read_sub_issues(issue.clone())
+                .await
+                .map_err(|error| Stop::Failed(format!("sub-issue read: {error}")))?;
+            Some(children(&listed, read.issue.sub_issues))
+        } else {
+            None
+        };
+        line.children = kids;
 
         // Step 4.
         let facts = Facts {
             closed,
             open_blockers: open,
             current: &current,
+            children: kids,
         };
         let decision = decide(facts, cause);
+        if mark_alone {
+            // Reopening the parent, or finishing a close whose `done` write failed.
+            let reopens = decision.issue == Some(IssueState::Open);
+            let finishes = decision.issue.is_none() && decision.next == Some(DONE);
+            if kids.is_none() || !(reopens || finishes) {
+                return Err(Stop::Skipped(CLOSED.to_owned()));
+            }
+        }
 
         // Step 5.
+        let close = matches!(decision.issue, Some(IssueState::Closed(_)));
         let mut written = None;
         if let Some(next) = decision.next {
             let again = value_of(
@@ -380,6 +495,9 @@ where
                 restarted = true;
                 continue;
             }
+            if close {
+                write_issue_state(tracker, issue, decision.issue, line).await?;
+            }
             tracker
                 .set_field(issue.clone(), &field, Some(next))
                 .await
@@ -387,6 +505,12 @@ where
             line.wrote.push("value");
             line.value_after = Some(next.to_owned());
             written = Some(next);
+            if mark_alone && next == DONE {
+                line.fan_out_after = true;
+            }
+        }
+        if !close {
+            write_issue_state(tracker, issue, decision.issue, line).await?;
         }
 
         // Step 6.
