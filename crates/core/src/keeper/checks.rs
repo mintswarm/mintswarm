@@ -219,6 +219,9 @@ pub enum Reason {
     ProtectedPath,
     /// A field of the pull request changed between the checks and the merge.
     ChangedDuringChecks,
+    /// The keeper could not set the pipeline pull request's `mintswarm/landing` to `success`
+    /// before the merge.
+    LandingCheckNotPosted,
 }
 
 impl Reason {
@@ -289,6 +292,9 @@ impl Reason {
             Reason::NoChanges => "the pull request changes no file",
             Reason::ProtectedPath => "the pull request changes a protected path",
             Reason::ChangedDuringChecks => "the pull request changed during the checks",
+            Reason::LandingCheckNotPosted => {
+                "the keeper could not set mintswarm/landing to success"
+            }
         }
     }
 }
