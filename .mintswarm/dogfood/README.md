@@ -161,7 +161,7 @@ The steps, in order, with the names the record and the `step <name>: ` lines on 
 
 Steps 7 and 8 run only with `--local-gates`; without it they complete at once and the gates are left to CI.
 
-**Exits.** 0 when every step completed; 1 only for a failing verdict, which stops the run before the push; 2 for any other failure, the composed tools' refusals included, among them step 3's refusal of a document titled with another round and a failed `threads` step. The failing step is named on stderr as `ship: stopped at step <name> (exit N)`.
+**Exits.** 0 when every step completed; 1 only for a failing verdict, which stops the run before the push; 2 for any other failure, the composed tools' refusals included. The failing step is named on stderr as `ship: stopped at step <name> (exit N)`.
 
 **Resume.** A rerun with HEAD unchanged and nothing staged resumes at the failed step, so a run that failed on authentication is rerun with a freshly minted token and picks up there. A rerun with staged work, for example a fix after a failing verdict, drops the record and starts from the first step, committing the fix. A completed run leaves no record. Every step is safe to repeat.
 
