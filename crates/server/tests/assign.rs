@@ -138,6 +138,7 @@ async fn run(
         repo: REPO.to_owned(),
         issue: 7,
         reason,
+        base: None,
     };
     let vars: HashMap<&str, OsString> = vars.iter().cloned().collect();
     let lookup = |name: &str| vars.get(name).cloned();

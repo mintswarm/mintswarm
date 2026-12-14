@@ -22,7 +22,7 @@
     { "start": 73, "owner": "erin", "from": 75 },
     { "start": 74, "owner": "erin", "from": 75 },
     { "start": 75, "owner": "erin", "from": 75 },
-    { "start": 76, "error": "no_person_ancestor" },
+    { "start": 76, "unowned": true },
     { "start": 77, "error": "loop", "at": 77 },
     { "start": 78, "error": "loop", "at": 78 },
     { "start": 80, "error": "invalid_login", "from": 81 },

@@ -24,7 +24,11 @@
 //! The plane's own comments, those by one of [`Facts::self_logins`], are where packages,
 //! records and answers come from. One that opens with a package or record marker is never a
 //! command; any other that holds a command line is judged as a bot's. A command one of them
-//! already answers gives no outcome, so a delivery seen twice is answered once.
+//! already answers gives no outcome, so a delivery seen twice is answered once. The one
+//! exception is the no-owner refusal (check 3, [`Refusal::NoOwner`]): a command whose only
+//! answers are that refusal is judged again, since the issue may since read as unowned, which
+//! any person with write access approves. Refused again, it gives no outcome, so it is never
+//! answered twice.
 //!
 //! Check 5 asks whether the issue was `awaiting approval` when the command was posted, not when
 //! it is judged. While the value is `awaiting approval` it passes at once. Otherwise it replays
@@ -39,7 +43,7 @@
 //! Comments are taken in `(created_at, id)` order. "Predates" and "edited" compare the RFC 3339
 //! strings as the tracker gives them.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
 use mintswarm_config::{
@@ -47,7 +51,7 @@ use mintswarm_config::{
 };
 use mintswarm_domain::field::{FieldChange, options_after};
 use mintswarm_domain::tracker::{Comment, Issue, Login, RepoRole, is_bot};
-use mintswarm_rules::approver::{NotApprover, issue_approver};
+use mintswarm_rules::approver::{IssueOwner, NotApprover, issue_approver};
 use mintswarm_rules::command::{
     self, BindingEntry, BindingsError, Command, Hint, PackageKind, PackageRead, Reading, TARGETS,
 };
@@ -64,6 +68,30 @@ pub enum Approver<'a> {
     NoOwner,
     /// The issue's owner and the owner's role on the repository.
     Owner { login: &'a Login, role: RepoRole },
+    /// The issue is unowned, so any person with write access approves it: the role of each
+    /// person whose command is judged, by login as given. A login missing from `roles` has
+    /// [`RepoRole::NoAccess`].
+    Unowned {
+        roles: &'a BTreeMap<Login, RepoRole>,
+    },
+}
+
+impl Approver<'_> {
+    /// Whether a person's command by `author` could decide: the owner's, compared ASCII
+    /// case-insensitively, or, on an unowned issue, one whose author can write; with no owner
+    /// read, or none found, no command can.
+    fn could_decide(&self, author: &Login) -> bool {
+        match self {
+            Self::NotRead | Self::NoOwner => false,
+            Self::Owner { login, .. } => author.0.eq_ignore_ascii_case(&login.0),
+            Self::Unowned { roles } => role_in(roles, author).can_write(),
+        }
+    }
+}
+
+/// `login`'s role in `roles`, [`RepoRole::NoAccess`] when missing.
+fn role_in(roles: &BTreeMap<Login, RepoRole>, login: &Login) -> RepoRole {
+    roles.get(login).copied().unwrap_or(RepoRole::NoAccess)
 }
 
 /// What the judge is given: the caller's fresh reads and the repository's settings.
@@ -154,7 +182,8 @@ pub enum Refusal {
     NoOwner,
     /// Check 3: the sender is not the issue's owner.
     NotOwner,
-    /// Check 4: the sender, the owner, has this role, which cannot write.
+    /// Check 4: the sender, the owner or, on an unowned issue, any person, has this role,
+    /// which cannot write.
     NoWriteAccess(RepoRole),
     /// Check 5: the issue is not awaiting approval; its `msw-state` value.
     NotAwaiting(String),
@@ -387,18 +416,41 @@ pub fn latest_package<'a>(comments: &'a [Comment], self_logins: &[Login]) -> Opt
     latest
 }
 
-/// The commands of `comments` that are still to answer, in judging order, each with its reading
-/// and whether its author is a bot.
-fn open_commands<'a>(
-    comments: &'a [Comment],
-    self_logins: &[Login],
-) -> Vec<(&'a Comment, Reading, bool)> {
+/// Whether `body`, with CRLF line ends made LF, is the plane's no-owner refusal of command
+/// `id`, as [`decision::refusal`] renders it. Trailing white space is not compared.
+fn is_no_owner_refusal(body: &str, id: u64) -> bool {
+    body.replace("\r\n", "\n").trim_end()
+        == decision::refusal(id, &Refusal::NoOwner.reason()).trim_end()
+}
+
+/// A command of `comments` still to answer.
+struct Open<'a> {
+    comment: &'a Comment,
+    reading: Reading,
+    /// Whether its author is a bot.
+    bot: bool,
+    /// Whether its only answers are the no-owner refusal, so it is judged again.
+    again: bool,
+}
+
+/// The commands of `comments` that are still to answer, in judging order: those no own
+/// comment answers, and those whose only answers are the no-owner refusal, judged again.
+fn open_commands<'a>(comments: &'a [Comment], self_logins: &[Login]) -> Vec<Open<'a>> {
     let sorted = sorted(comments);
-    let answered: HashSet<u64> = sorted
+    let mut answered = HashSet::new();
+    let mut refused_no_owner = HashSet::new();
+    for comment in sorted
         .iter()
         .filter(|comment| is_own(&comment.author, self_logins))
-        .filter_map(|comment| decision::answer_of(&comment.body))
-        .collect();
+    {
+        if let Some(id) = decision::answer_of(&comment.body) {
+            if is_no_owner_refusal(&comment.body, id) {
+                refused_no_owner.insert(id);
+            } else {
+                answered.insert(id);
+            }
+        }
+    }
     sorted
         .into_iter()
         .filter(|comment| {
@@ -407,7 +459,12 @@ fn open_commands<'a>(
         })
         .filter_map(|comment| {
             let reading = command::read(&comment.body)?;
-            Some((comment, reading, by_bot(comment, self_logins)))
+            Some(Open {
+                comment,
+                reading,
+                bot: by_bot(comment, self_logins),
+                again: refused_no_owner.contains(&comment.id),
+            })
         })
         .collect()
 }
@@ -417,30 +474,39 @@ fn open_commands<'a>(
 pub fn needs_approver(comments: &[Comment], self_logins: &[Login]) -> bool {
     open_commands(comments, self_logins)
         .iter()
-        .any(|(_, reading, bot)| !bot && is_decision(reading))
+        .any(|open| !open.bot && is_decision(&open.reading))
+}
+
+/// The distinct person authors, logins as given, of the `approve` and `reject` commands still
+/// to answer, in judging order: whose roles [`Approver::Unowned`] needs.
+pub fn deciders(comments: &[Comment], self_logins: &[Login]) -> Vec<Login> {
+    let mut logins: Vec<Login> = Vec::new();
+    for open in open_commands(comments, self_logins) {
+        if !open.bot && is_decision(&open.reading) && !logins.contains(&open.comment.author) {
+            logins.push(open.comment.author.clone());
+        }
+    }
+    logins
 }
 
 /// Whether an `approve` or `reject` that could decide is still to answer and was posted before
 /// `at`, the RFC 3339 strings compared: such a command, not a label set after it, decides the
-/// package. Only a person's command by `approver`, the issue's owner, compared ASCII
-/// case-insensitively, can decide; with no owner, none can.
+/// package. Only a person's command can decide: the owner's, compared ASCII
+/// case-insensitively, or, on an unowned issue, one by a person with write access; with no
+/// owner, none can.
 pub fn decision_before(
     comments: &[Comment],
     self_logins: &[Login],
-    approver: Option<&Login>,
+    approver: &Approver<'_>,
     at: &str,
 ) -> bool {
-    let Some(approver) = approver else {
-        return false;
-    };
-    open_commands(comments, self_logins)
-        .iter()
-        .any(|(comment, reading, bot)| {
-            !bot && is_decision(reading)
-                && !is_targeted(reading)
-                && comment.author.0.eq_ignore_ascii_case(&approver.0)
-                && comment.created_at.as_str() < at
-        })
+    open_commands(comments, self_logins).iter().any(|open| {
+        !open.bot
+            && is_decision(&open.reading)
+            && !is_targeted(&open.reading)
+            && approver.could_decide(&open.comment.author)
+            && open.comment.created_at.as_str() < at
+    })
 }
 
 /// Whether `reading` is an `approve` or a `reject`.
@@ -476,8 +542,9 @@ fn action_of(kind: PackageKind) -> Action {
 
 /// Every command comment of the issue still to answer, judged in `(created_at, id)` order.
 ///
-/// A help or near miss from a bot gives no outcome. Fails only when an `approve` or `reject`
-/// reaches check 3 while the approver is [`Approver::NotRead`].
+/// A help or near miss from a bot gives no outcome, and so does a command judged again after
+/// the no-owner refusal that is refused again. Fails only when an `approve` or `reject` reaches
+/// check 3 while the approver is [`Approver::NotRead`].
 pub fn judge(facts: &Facts<'_>) -> Result<Vec<Judged>, ApproverNotRead> {
     let package = latest_package(facts.comments, facts.self_logins);
     let awaiting = facts.state == AWAITING_APPROVAL;
@@ -491,7 +558,13 @@ pub fn judge(facts: &Facts<'_>) -> Result<Vec<Judged>, ApproverNotRead> {
     });
     let mut taken = decided(facts.comments, facts.self_logins).is_some();
     let mut judged = Vec::new();
-    for (comment, reading, bot) in open_commands(facts.comments, facts.self_logins) {
+    for Open {
+        comment,
+        reading,
+        bot,
+        again,
+    } in open_commands(facts.comments, facts.self_logins)
+    {
         let verdict = match reading {
             Reading::Hint(hint)
             | Reading::Partial {
@@ -540,6 +613,10 @@ pub fn judge(facts: &Facts<'_>) -> Result<Vec<Judged>, ApproverNotRead> {
                 }
             }
         };
+        // A command judged again already has its refusal; a second one stays silent.
+        if again && matches!(verdict, Verdict::Refused(_)) {
+            continue;
+        }
         judged.push(Judged {
             comment: comment.id,
             author: comment.author.clone(),
@@ -599,13 +676,28 @@ fn person_checks(
     match facts.approver {
         Approver::NotRead => Err(ApproverNotRead),
         Approver::NoOwner => Ok(Err(Refusal::NoOwner)),
-        Approver::Owner { login, role } => Ok(match issue_approver(author, bot, login, role) {
-            Ok(()) => Ok(()),
-            Err(NotApprover::Bot) => Err(Refusal::Bot),
-            Err(NotApprover::NotOwner) => Err(Refusal::NotOwner),
-            Err(NotApprover::NoWriteAccess(role)) => Err(Refusal::NoWriteAccess(role)),
-        }),
+        Approver::Owner { login, role } => Ok(refusal_of(issue_approver(
+            author,
+            bot,
+            &IssueOwner::Person(login.clone()),
+            role,
+        ))),
+        Approver::Unowned { roles } => Ok(refusal_of(issue_approver(
+            author,
+            bot,
+            &IssueOwner::Unowned,
+            role_in(roles, author),
+        ))),
     }
+}
+
+/// The refusal for the approver rule's answer.
+fn refusal_of(answer: Result<(), NotApprover>) -> Result<(), Refusal> {
+    answer.map_err(|not| match not {
+        NotApprover::Bot => Refusal::Bot,
+        NotApprover::NotOwner => Refusal::NotOwner,
+        NotApprover::NoWriteAccess(role) => Refusal::NoWriteAccess(role),
+    })
 }
 
 /// The first of checks 1–4, 6, 7 and 11 the sender of a `plan approved` label fails, or, when it

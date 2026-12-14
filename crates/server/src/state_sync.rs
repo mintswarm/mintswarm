@@ -19,8 +19,10 @@
 //!   GitHub code repositories ([`StateSync::with_code_repositories`]), whose pull requests'
 //!   deliveries plan `reconcile_pull`. Approvals and the keeper are on: the hand-off reduces
 //!   deliveries for them ([`StateSync::with_approvals`]), the evaluators judge approval commands
-//!   ([`Evaluator::with_approvals`]) and evaluate each pull request against the project's work
-//!   branch ([`Evaluator::with_keeper`]): a pipeline pull request for a merge, and any other
+//!   ([`Evaluator::with_approvals`]), reading an unowned issue's root code owners at the work
+//!   branch's head ([`Evaluator::with_work_branch`]), and evaluate each pull request against
+//!   the project's work branch ([`Evaluator::with_keeper`]): a pipeline pull request for a
+//!   merge, and any other
 //!   into the work branch for the skipped poster, which is off, with a `skipped_poster_off`
 //!   line, when no bee config loads. They neither judge nor answer a comment created before
 //!   `approvals.since`. [`keeper_tracker`] builds the
@@ -72,12 +74,13 @@ use mintswarm_core::tracker::{CheckRunPosts, Listing, ReadFailure};
 use mintswarm_core::watch::{
     AdmissionLookup, AdmissionSettings, HandOff, Normalised, ProjectAdmission,
 };
+use mintswarm_domain::hosting::RepoReads;
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
 use mintswarm_domain::item_dag::{ItemKey, reconcile_key};
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::tracker::{
-    ArtifactReads, Assignments, Collaborators, CommentEdits, Comments, FieldHistory, Fields,
-    Issues, Links, Login, Reactions, Statuses, TrackerBase,
+    ArtifactReads, Assignments, CodeOwners, Collaborators, CommentEdits, Comments, FieldHistory,
+    Fields, Issues, Links, Login, Reactions, Statuses, TrackerBase,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
@@ -158,6 +161,8 @@ where
         + CommentEdits
         + ArtifactReads
         + FieldHistory
+        + CodeOwners
+        + RepoReads
         + Listing
         + Send
         + Sync
@@ -621,6 +626,7 @@ pub async fn load_projects<P>(
             },
         )
         .with_approvals()
+        .with_work_branch(work_branch.clone())
         .with_keeper(work_branch.clone(), built.bees.clone())
         .with_sink(Arc::clone(&setup.sink));
         if built.bees.is_empty() {

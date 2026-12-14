@@ -95,12 +95,15 @@ enum Command {
     /// Post a review on a pull request as the keeper
     Review(ReviewArgs),
     /// Assign an issue to its owner for a wait of REASON as the keeper, with the config
-    /// MSW_KEEPER_CONFIG names, and print the owner's login: the issue's author, or for a
-    /// bot-filed issue the author of the nearest person-filed ancestor. Exit 0 with the login, 2
-    /// for a bad argument, a pr or merge reason (they assign the code owners #358 chooses, which
-    /// does not exist yet), or a refusal before GitHub is reached, 1 for anything else, an issue
-    /// with no owner and an assignee GitHub leaves unchanged among them
-    Assign(AssignArgs),
+    /// MSW_KEEPER_CONFIG names, and print each login assigned on its own line: the issue's
+    /// author, or for a bot-filed issue the author of the nearest person-filed ancestor; an
+    /// unowned issue, with neither, is assigned its root code owners from CODEOWNERS at --base.
+    /// Exit 0 with the logins, 2 for a bad argument (a --base that is not a full commit id among
+    /// them), a pr or merge reason (they assign the code owners #358 chooses, which does not
+    /// exist yet), or a refusal before GitHub is reached, 1 for anything else, an issue with no
+    /// owner, an unowned issue with no --base or no root code owners at it, and an assignee
+    /// GitHub leaves unchanged among them
+    Assign(AssignBaseArgs),
     /// Release an issue's assignments that the keeper's or a bee's bot login or App made, keeping
     /// those a person made, whatever REASON, as the keeper: exit 0 when done, 2 for a bad
     /// argument or a refusal before GitHub is reached, 1 for anything else
@@ -938,6 +941,16 @@ struct AssignArgs {
     reason: ReasonArg,
 }
 
+/// The `assign` options: those `release` takes, and the base.
+#[derive(Debug, Args)]
+struct AssignBaseArgs {
+    #[command(flatten)]
+    issue: AssignArgs,
+    /// The commit an unowned issue's root code owners are read at, a full commit id
+    #[arg(long, value_name = "COMMIT")]
+    base: Option<String>,
+}
+
 /// The markers `comment` can open a body with.
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum MarkerArg {
@@ -1100,8 +1113,8 @@ fn main() -> ExitCode {
         Command::Review(ReviewArgs {
             action: ReviewAction::Post(args),
         }) => run_review_post(args),
-        Command::Assign(args) => run_assign(assign::Action::Assign, args),
-        Command::Release(args) => run_assign(assign::Action::Release, args),
+        Command::Assign(args) => run_assign(assign::Action::Assign, args.issue, args.base),
+        Command::Release(args) => run_assign(assign::Action::Release, args, None),
         Command::Project(ProjectArgs {
             action:
                 ProjectAction::Setup(SetupArgs {
@@ -1395,10 +1408,10 @@ fn run_project_setup_memories(args: SetupMemoriesArgs) -> ExitCode {
     ExitCode::from(code)
 }
 
-/// Runs `assign` or `release` against GitHub's API with the process's environment: exit 0 when
-/// done, with the owner's login on stdout for `assign`, or one line on stderr and exit 2 for a
-/// refusal before GitHub is reached, 1 for anything else.
-fn run_assign(action: assign::Action, args: AssignArgs) -> ExitCode {
+/// Runs `assign` or `release` against GitHub's API with the process's environment, `assign` with
+/// `base`: exit 0 when done, with the logins assigned on stdout for `assign`, or one line on
+/// stderr and exit 2 for a refusal before GitHub is reached, 1 for anything else.
+fn run_assign(action: assign::Action, args: AssignArgs, base: Option<String>) -> ExitCode {
     let name = action.name();
     let Ok(runtime) = runtime() else {
         eprintln!("mintswarm-server {name}: cannot start the runtime");
@@ -1408,6 +1421,7 @@ fn run_assign(action: assign::Action, args: AssignArgs) -> ExitCode {
         repo: args.repo,
         issue: args.issue,
         reason: args.reason.into(),
+        base,
     };
     let source = MintSource {
         api_base: GITHUB_API.to_owned(),
