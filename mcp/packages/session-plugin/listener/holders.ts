@@ -23,16 +23,23 @@ export const HOLDER_FILE = ".mintswarm/job/holder.json";
 
 /**
  * The main checkout of the repository `root` is in, the main checkout itself or a linked
- * worktree: the parent of git's common directory. Undefined when git cannot say.
+ * worktree: the parent of git's common directory. Rejects when git cannot say.
  */
-export function mainCheckout(root: string): Promise<string | undefined> {
-  return new Promise((resolve) => {
+export function mainCheckout(root: string): Promise<string> {
+  return new Promise((resolve, reject) => {
     execFile(
       "git",
       ["-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-      (error, stdout) => {
+      (error, stdout, stderr) => {
         const common = stdout.trim();
-        resolve(error === null && common !== "" ? dirname(common) : undefined);
+        if (error === null && common !== "") {
+          resolve(dirname(common));
+        } else {
+          const said = stderr.trim();
+          reject(
+            new Error(said !== "" ? said : (error?.message ?? "git named no common directory")),
+          );
+        }
       },
     );
   });
@@ -64,14 +71,18 @@ export function holderOf(value: unknown): HolderRecord | undefined {
 
 /**
  * Every holder record under `main`'s job worktrees, in the worktrees' name order. A worktree
- * without a record, or with a file that is unreadable or no record, is skipped.
+ * without a record, or with a file that is unreadable or no record, is skipped, and no job
+ * worktrees' directory holds no records; any other failure to list that directory rejects.
  */
 export async function readHolders(main: string): Promise<HolderRecord[]> {
   let names: string[];
   try {
     names = (await readdir(join(main, WORKTREES))).sort();
-  } catch {
-    return [];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return [];
+    }
+    throw error;
   }
   const records: HolderRecord[] = [];
   for (const name of names) {

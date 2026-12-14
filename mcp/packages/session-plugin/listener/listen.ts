@@ -74,6 +74,8 @@ export interface Dependencies {
    * heartbeat tick writes one again when the records changed; without it, the listener reads none.
    */
   readonly readHolders?: () => Promise<readonly HolderRecord[]>;
+  /** Reports what the listener cannot say in a line, such as a failed read of the holder records. */
+  readonly log?: (message: string) => void;
 }
 
 /** The codes that stop the listener: retrying cannot help without a new session or request. */
@@ -179,12 +181,30 @@ export async function listen(options: Options, dependencies: Dependencies): Prom
   };
   // The holder records last written, as JSON; undefined before the first `holders` line.
   let holders: string | undefined;
+  // Whether the last read of the holder records failed and was reported.
+  let holdersFailed = false;
   const writeHolders = async (always: boolean): Promise<void> => {
     const read = dependencies.readHolders;
     if (read === undefined) {
       return;
     }
-    const records = await read().catch((): readonly HolderRecord[] => []);
+    // A failed read counts as no records, so every event is delivered; it is reported once
+    // until a read succeeds again.
+    const records = await read().then(
+      (records) => {
+        holdersFailed = false;
+        return records;
+      },
+      (error: unknown): readonly HolderRecord[] => {
+        if (!holdersFailed) {
+          holdersFailed = true;
+          dependencies.log?.(
+            `could not read the holder records, so every event is delivered: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+        return [];
+      },
+    );
     const text = JSON.stringify(records);
     if (!ended() && (always || (holders !== undefined && text !== holders))) {
       holders = text;

@@ -162,7 +162,7 @@ describe("holder records", () => {
       git(main, "worktree", "add", "-q", "-b", "feat/2-y", outside);
       expect(await mainCheckout(outside)).toBe(main);
       expect(await mainCheckout(main)).toBe(main);
-      expect(await mainCheckout(top)).toBeUndefined();
+      await expect(mainCheckout(top)).rejects.toThrow();
 
       const record = { session: "s-1", repository: "o/n", issue: 1, branch: "mintswarm/1-x" };
       await mkdir(join(job, ".mintswarm", "job"), { recursive: true });
@@ -179,6 +179,11 @@ describe("holder records", () => {
       }
       expect(await readHolders(main)).toEqual([record]);
       expect(await readHolders(outside)).toEqual([]);
+      // A job worktrees' path that cannot be listed is a failed read, not an empty one.
+      const blocked = join(top, "blocked");
+      await mkdir(join(blocked, ".mintswarm"), { recursive: true });
+      await writeFile(join(blocked, WORKTREES), "");
+      await expect(readHolders(blocked)).rejects.toThrow();
     } finally {
       await rm(top, { recursive: true, force: true });
     }

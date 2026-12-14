@@ -36,8 +36,22 @@ if (parsed.root !== undefined) {
     process.exit(2);
   }
 }
-// The main checkout, whose job worktrees hold the holder records; none without --root.
-const main = parsed.root === undefined ? undefined : await mainCheckout(parsed.root);
+/** Reports one line on stderr, which the supervisor logs. */
+function log(message: string): void {
+  process.stderr.write(`listener: ${message}\n`);
+}
+
+// The main checkout, whose job worktrees hold the holder records; none without --root, or when
+// git cannot name it, which is reported.
+const main =
+  parsed.root === undefined
+    ? undefined
+    : await mainCheckout(parsed.root).catch((error: unknown) => {
+        log(
+          `could not find the main checkout, so no holder records are read and every event is delivered: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return undefined;
+      });
 let exiting = false;
 
 /**
@@ -97,5 +111,6 @@ const code = await listen(parsed, {
   parentGone: () => process.ppid !== initialPpid,
   ...(parsed.root === undefined ? {} : { readRunner: () => readRunner(RUNNER_SOCKET) }),
   ...(main === undefined ? {} : { readHolders: () => readHolders(main) }),
+  log,
 });
 exit(code);

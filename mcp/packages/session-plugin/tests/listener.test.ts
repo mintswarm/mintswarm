@@ -78,6 +78,7 @@ function run(
   } = {},
 ) {
   const lines: Line[] = [];
+  const logs: string[] = [];
   const requests: SubscribeRequest[] = [];
   const connects: number[] = [];
   let closes = 0;
@@ -137,11 +138,15 @@ function run(
       signal: stopper.signal,
       ...(extra.readRunner === undefined ? {} : { readRunner: extra.readRunner }),
       ...(extra.readHolders === undefined ? {} : { readHolders: extra.readHolders }),
+      log: (message) => {
+        logs.push(message);
+      },
     },
   );
 
   return {
     lines,
+    logs,
     requests,
     connects,
     closes: () => closes,
@@ -567,6 +572,34 @@ describe("listen with holder records", () => {
     expect(harness.lines.slice(before).filter((line) => "holders" in line)).toEqual([
       { holders: [held(1), held(2)] },
     ]);
+    await harness.stop();
+  });
+
+  it("reports a failed read once until a read succeeds, and writes no records for it", async () => {
+    let failing = true;
+    const harness = run(
+      [{ end: "silence" }],
+      {},
+      {
+        readRunner: reading(0).read,
+        readHolders: () =>
+          failing ? Promise.reject(new Error("EACCES")) : Promise.resolve([held(1)]),
+      },
+    );
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(harness.lines.filter((line) => "holders" in line)).toEqual([{ holders: [] }]);
+    expect(harness.logs).toHaveLength(1);
+    expect(harness.logs[0]).toContain("holder records");
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(harness.logs).toHaveLength(1);
+    failing = false;
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(harness.lines.filter((line) => "holders" in line).at(-1)).toEqual({
+      holders: [held(1)],
+    });
+    failing = true;
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(harness.logs).toHaveLength(2);
     await harness.stop();
   });
 
