@@ -1,0 +1,58 @@
+import { Code, ConnectError } from "@connectrpc/connect";
+import { ErrorInfoSchema } from "@gen/google/rpc/error_details_pb";
+
+/** The `ErrorInfo` domain of the Control API's errors. */
+export const ERROR_DOMAIN = "mintswarm.dev";
+
+/** A failed tool call, before it is put on one line. */
+export type Failure =
+  | { readonly kind: "arguments"; readonly message: string }
+  | { readonly kind: "unknown-tool"; readonly name: string }
+  | { readonly kind: "thrown"; readonly error: unknown };
+
+/** Returns `text` on one line: every run of line breaks becomes one space. */
+function oneLine(text: string): string {
+  return text.replace(/[\r\n]+/g, " ");
+}
+
+/** The gRPC name of a Connect code, such as `FAILED_PRECONDITION`. */
+export function codeName(code: Code): string {
+  return Code[code].replace(/(?<=[a-z])(?=[A-Z])/g, "_").toUpperCase();
+}
+
+/** The reason of the first `ErrorInfo` in the Control API's domain that `error` carries. */
+function reason(error: ConnectError): string | undefined {
+  return error.findDetails(ErrorInfoSchema).find((info) => info.domain === ERROR_DOMAIN)?.reason;
+}
+
+/**
+ * The line for a thrown value: `CODE: REASON: message` for a status the Control API sent, with
+ * the reason left out when it carries none, and `CODE: message` for a failure of the call itself.
+ */
+function thrownLine(error: unknown): string {
+  const connectError = ConnectError.from(error);
+  const code = codeName(connectError.code);
+  if (connectError.isWireError) {
+    const found = reason(connectError);
+    return found === undefined
+      ? `${code}: ${connectError.rawMessage}`
+      : `${code}: ${found}: ${connectError.rawMessage}`;
+  }
+  return `${code}: ${connectError.rawMessage}`;
+}
+
+/** The one line a failed tool call answers with, as its `isError` result's text. */
+export function errorLine(failure: Failure): string {
+  switch (failure.kind) {
+    case "arguments":
+      return oneLine(`invalid argument: ${failure.message}`);
+    case "unknown-tool":
+      return oneLine(`unknown tool: ${failure.name}`);
+    case "thrown":
+      return oneLine(thrownLine(failure.error));
+    default: {
+      const unreachable: never = failure;
+      throw new Error(`Unhandled: ${String(unreachable)}`);
+    }
+  }
+}
