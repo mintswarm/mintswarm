@@ -4,9 +4,17 @@
 //
 // Runs, from the repository root, the buf pinned in web/package.json with
 // api/proto/buf.gen.yaml, whose protoc-gen-es plugin, pinned in web/package.json too, writes
-// mintswarm.watch.v1, the runner's local mintswarm.runner.local.v1 and the vendored
-// google.api files that watch.proto's HTTP annotation imports, annotations.proto and the
-// http.proto it imports, into build/gen/es/.
+// into build/gen/es/:
+// - mintswarm.watch.v1 and the runner's local mintswarm.runner.local.v1;
+// - the Control API's mintswarm.control.v1 and its import closure: mintswarm.job.v1, the
+//   runner's events.proto and the artefact.proto it imports, and the vendored opentelemetry
+//   collector logs and trace services with the logs, trace, common and resource protos
+//   beneath them;
+// - the vendored google.api files that the HTTP annotations import, annotations.proto and the
+//   http.proto it imports, and google/rpc/error_details.proto, whose ErrorInfo carries a
+//   Control API error's reason.
+// The google.protobuf well-known types get no path: buf supplies them, and the generated code
+// imports them from @bufbuild/protobuf.
 // web/node_modules/.bin is put first on PATH, so no global buf or protoc-gen-es is used. It
 // then links build/gen/node_modules to mcp/node_modules, so the generated code resolves
 // @bufbuild/protobuf by plain node resolution.
@@ -42,7 +50,29 @@ const result = spawnSync(
     "--path",
     "api/proto/mintswarm/runner/local/v1",
     "--path",
+    "api/proto/mintswarm/control/v1",
+    "--path",
+    "api/proto/mintswarm/job/v1",
+    "--path",
+    "api/proto/mintswarm/runner/v1/events.proto",
+    "--path",
+    "api/proto/mintswarm/runner/v1/artefact.proto",
+    "--path",
+    "api/proto/opentelemetry/proto/collector/logs/v1",
+    "--path",
+    "api/proto/opentelemetry/proto/collector/trace/v1",
+    "--path",
+    "api/proto/opentelemetry/proto/logs/v1",
+    "--path",
+    "api/proto/opentelemetry/proto/trace/v1",
+    "--path",
+    "api/proto/opentelemetry/proto/common/v1",
+    "--path",
+    "api/proto/opentelemetry/proto/resource/v1",
+    "--path",
     "api/proto/google/api",
+    "--path",
+    "api/proto/google/rpc/error_details.proto",
   ],
   {
     cwd: root,
