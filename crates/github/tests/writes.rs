@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mintswarm_domain::ids::IssueNumber;
-use mintswarm_domain::tracker::{Artifact, Comment, Login};
+use mintswarm_domain::tracker::{Artifact, CloseReason, Comment, IssueState, Login};
 use mintswarm_github::{
     Clock, ContentLimiter, CreatedIssue, Exhausted, Failure, IssueWrites, LISTING_WAITS, LinkWrite,
     NewIssue, Permissions, RetryPolicy, Token, WriteError,
@@ -574,6 +574,73 @@ async fn a_refused_or_missing_type_write_is_classed_by_status() {
     assert_eq!(
         client.set_issue_type(&token(), ISSUE, "Plan").await,
         Err(WriteError::NotFound { endpoint })
+    );
+}
+
+#[tokio::test]
+async fn set_issue_state_patches_the_state_and_the_reason() {
+    let responder = Responder::start().await;
+    let cases = [
+        (
+            IssueState::Closed(CloseReason::Completed),
+            serde_json::json!({ "state": "closed", "state_reason": "completed" }),
+        ),
+        (
+            IssueState::Closed(CloseReason::NotPlanned),
+            serde_json::json!({ "state": "closed", "state_reason": "not_planned" }),
+        ),
+        (
+            IssueState::Closed(CloseReason::Duplicate),
+            serde_json::json!({ "state": "closed", "state_reason": "duplicate" }),
+        ),
+        (IssueState::Open, serde_json::json!({ "state": "open" })),
+    ];
+    for _ in &cases {
+        responder.reply(200, r#"{"number": 593}"#);
+    }
+    let (client, _) = client(&responder, single_attempt());
+    for (state, _) in &cases {
+        assert_eq!(
+            client.set_issue_state(&token(), ISSUE, *state).await,
+            Ok(())
+        );
+    }
+    let requests = responder.requests();
+    assert_eq!(requests.len(), cases.len());
+    for (request, (state, sent)) in requests.iter().zip(&cases) {
+        assert_eq!(request.method, "PATCH", "{state:?}");
+        assert_eq!(request.path, ISSUE_PATH, "{state:?}");
+        assert_eq!(body(request), *sent, "{state:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_state_write_is_sent_again() {
+    let responder = Responder::start().await;
+    responder.reply(502, "");
+    responder.reply(200, r#"{"number": 593}"#);
+    let (client, _) = client(&responder, fast_retries());
+    assert_eq!(
+        client
+            .set_issue_state(&token(), ISSUE, IssueState::Open)
+            .await,
+        Ok(())
+    );
+    assert_eq!(responder.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a_refused_state_write_is_classed_by_status() {
+    let responder = Responder::start().await;
+    responder.reply(403, REFUSED);
+    let (client, _) = client(&responder, single_attempt());
+    assert_eq!(
+        client
+            .set_issue_state(&token(), ISSUE, IssueState::Closed(CloseReason::Completed))
+            .await,
+        Err(WriteError::Refused {
+            endpoint: format!("PATCH {ISSUE_PATH}")
+        })
     );
 }
 

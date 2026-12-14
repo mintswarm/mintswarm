@@ -26,6 +26,7 @@ use mintswarm_domain::tracker::{
     Merges, ParentIssue, Reactions, RepoRole, RequestedReviewers, ReviewApprovals, ReviewThread,
     Reviews, Statuses, SubItem, ThreadWrites,
 };
+use mintswarm_domain::tracker::{CloseReason, IssueState as TrackerIssueState, SubIssue};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
     CheckRunContent, CheckRunState, CheckRunWrites, Clock, CommentClient, CommentError,
@@ -728,6 +729,87 @@ async fn set_issue_type_patches_the_mapped_type_name_and_checks_it() {
         *asked.lock().unwrap(),
         [GitHubTracker::<FixedTokens>::permissions()]
     );
+}
+
+#[tokio::test]
+async fn set_issue_state_patches_the_state_under_the_decision_write_token() {
+    let responder = Responder::start().await;
+    responder.reply(200, ISSUE_JSON);
+    responder.reply(200, ISSUE_JSON);
+    let (tracker, asked) = recording_tracker(&responder);
+    tracker
+        .set_issue_state(ISSUE, TrackerIssueState::Closed(CloseReason::Completed))
+        .await
+        .unwrap();
+    tracker
+        .set_issue_state(ISSUE, TrackerIssueState::Open)
+        .await
+        .unwrap();
+    let requests = responder.requests();
+    assert_eq!(
+        summary(&requests),
+        [
+            "PATCH /repos/acme/widgets/issues/7",
+            "PATCH /repos/acme/widgets/issues/7"
+        ]
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&requests[0].body).unwrap(),
+        serde_json::json!({ "state": "closed", "state_reason": "completed" })
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&requests[1].body).unwrap(),
+        serde_json::json!({ "state": "open" })
+    );
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [Permissions::decision_write(), Permissions::decision_write()]
+    );
+}
+
+#[tokio::test]
+async fn read_sub_issues_lists_the_children_with_their_states() {
+    let responder = Responder::start().await;
+    let child = |number: u64, state: &str, reason: Option<&str>| {
+        serde_json::json!({
+            "number": number,
+            "state": state,
+            "state_reason": reason,
+            "repository_url": "https://api.github.com/repos/acme/widgets",
+        })
+    };
+    responder.reply(
+        200,
+        serde_json::json!([
+            child(8, "closed", Some("completed")),
+            child(9, "open", None)
+        ])
+        .to_string(),
+    );
+    let (tracker, asked) = recording_tracker(&responder);
+    let read = tracker.read_sub_issues(ISSUE).await.unwrap();
+    assert_eq!(
+        read,
+        [
+            SubIssue {
+                repository: "acme/widgets".to_owned(),
+                number: IssueNumber(8),
+                open: false,
+                state_reason: Some("completed".to_owned()),
+            },
+            SubIssue {
+                repository: "acme/widgets".to_owned(),
+                number: IssueNumber(9),
+                open: true,
+                state_reason: None,
+            },
+        ]
+    );
+    assert_eq!(
+        summary(&responder.requests()),
+        ["GET /repos/acme/widgets/issues/7/sub_issues?per_page=100&page=1"]
+    );
+    assert_eq!(*asked.lock().unwrap(), [Permissions::decision_write()]);
 }
 
 #[tokio::test]

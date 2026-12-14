@@ -18,6 +18,7 @@ use mintswarm_domain::tracker::{
     LinkKind, Links, Login, MergeOutcome, Merged, Merges, ParentIssue, PullDetail, Reactions,
     RepoRole, RequestedReviewers, Review, ReviewComment, ReviewThread, Reviews, Statuses, SubItem,
 };
+use mintswarm_domain::tracker::{CloseReason, IssueState as TrackerIssueState, SubIssue};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{AssignedEvent, IssueList, IssueQuery, IssueState, NOTE_MARKER, Token};
 use mintswarm_rules::render::decision::refusal;
@@ -477,6 +478,113 @@ async fn the_parent_agrees_with_the_links() {
             author_is_bot: true,
         }))
     );
+}
+
+#[tokio::test]
+async fn a_close_then_a_reopen_reads_back_in_the_sub_issues_and_the_dependencies() {
+    let fake = fake();
+    fake.add_issue(issue(8));
+    fake.add_issue(issue(9));
+    fake.set_links(
+        &ISSUE,
+        vec![
+            Link {
+                kind: LinkKind::SubItem,
+                number: 8,
+            },
+            // A linked child that was not seeded is left out of the listing.
+            Link {
+                kind: LinkKind::SubItem,
+                number: 30,
+            },
+        ],
+    );
+    fake.set_links(
+        &IssueNumber(8),
+        vec![Link {
+            kind: LinkKind::Parent,
+            number: 7,
+        }],
+    );
+    fake.link_dependency(IssueNumber(9), IssueNumber(8))
+        .await
+        .unwrap();
+    let child = |open: bool, reason: Option<&str>| SubIssue {
+        repository: "o/r".to_owned(),
+        number: IssueNumber(8),
+        open,
+        state_reason: reason.map(str::to_owned),
+    };
+    assert_eq!(
+        fake.read_sub_issues(ISSUE).await,
+        Ok(vec![child(true, None)])
+    );
+
+    fake.set_now("2026-02-01T00:00:00Z");
+    let closed = TrackerIssueState::Closed(CloseReason::Completed);
+    fake.set_issue_state(IssueNumber(8), closed).await.unwrap();
+    assert_eq!(
+        fake.read_sub_issues(ISSUE).await,
+        Ok(vec![child(false, Some("completed"))])
+    );
+    let read = fake.read_issue(IssueNumber(8), None).await.unwrap().issue;
+    assert_eq!(read.state, "closed");
+    assert_eq!(read.closed_at.as_deref(), Some("2026-02-01T00:00:00Z"));
+    let blockers = fake
+        .read_dependencies(IssueNumber(9), Direction::BlockedBy)
+        .await
+        .unwrap();
+    assert!(blockers.iter().all(|blocker| !blocker.open), "{blockers:?}");
+
+    fake.set_issue_state(IssueNumber(8), TrackerIssueState::Open)
+        .await
+        .unwrap();
+    assert_eq!(
+        fake.read_sub_issues(ISSUE).await,
+        Ok(vec![child(true, Some("reopened"))])
+    );
+    let read = fake.read_issue(IssueNumber(8), None).await.unwrap().issue;
+    assert_eq!((read.state.as_str(), read.closed_at), ("open", None));
+    let blockers = fake
+        .read_dependencies(IssueNumber(9), Direction::BlockedBy)
+        .await
+        .unwrap();
+    assert!(blockers.iter().all(|blocker| blocker.open), "{blockers:?}");
+
+    let states: Vec<_> = fake
+        .writes()
+        .into_iter()
+        .filter_map(|write| match write {
+            FakeWrite::SetIssueState { issue, state } => Some((issue, state)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        states,
+        [
+            (IssueNumber(8), closed),
+            (IssueNumber(8), TrackerIssueState::Open)
+        ]
+    );
+    assert_eq!(
+        fake.set_issue_state(IssueNumber(31), TrackerIssueState::Open)
+            .await,
+        Err(FakeTrackerError::NoSuchIssue {
+            issue: IssueNumber(31)
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_failed_next_field_write_fails_once_and_no_read() {
+    let fake = fake();
+    fake.put_field(&ISSUE, effort_source(), "S");
+    fake.fail_next_field_write(&ISSUE, FieldError::Transport("down".into()));
+    assert!(fake.read_field(ISSUE, &effort()).await.is_ok());
+    assert!(fake.set_field(ISSUE, &effort(), Some("M")).await.is_err());
+    assert!(fake.read_field(ISSUE, &effort()).await.is_ok());
+    assert_eq!(fake.set_field(ISSUE, &effort(), Some("M")).await, Ok(()));
+    assert_eq!(fake.field(&ISSUE, &effort_source()).as_deref(), Some("M"));
 }
 
 const PR: PrNumber = PrNumber(400);

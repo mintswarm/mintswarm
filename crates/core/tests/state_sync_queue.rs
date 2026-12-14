@@ -38,9 +38,9 @@ use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CheckRun, CheckSuite,
     CodeOwners, Collaborators, CombinedStatus, Comment, CommentEdits, Comments, Cursor, Dependency,
-    Direction, FieldHistory, Fields, Issue, IssueRead, IssueType, Issues, Link, LinkKind, Links,
-    Login, ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers, Review, ReviewThread,
-    Statuses, SubItem, TrackerBase,
+    Direction, FieldHistory, Fields, Issue, IssueRead, IssueState, IssueType, Issues, Link,
+    LinkKind, Links, Login, ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers,
+    Review, ReviewThread, Statuses, SubIssue, SubItem, TrackerBase,
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::CheckRunState;
@@ -957,6 +957,14 @@ impl Issues for FailFirstBlocking {
     async fn set_issue_type(&self, issue: IssueNumber, kind: IssueType) -> Result<(), Self::Error> {
         self.inner.set_issue_type(issue, kind).await
     }
+
+    async fn set_issue_state(
+        &self,
+        issue: IssueNumber,
+        state: IssueState,
+    ) -> Result<(), Self::Error> {
+        self.inner.set_issue_state(issue, state).await
+    }
 }
 
 impl Links for FailFirstBlocking {
@@ -989,6 +997,10 @@ impl Links for FailFirstBlocking {
             return Err(FakeTrackerError::Unreadable { issue });
         }
         self.inner.read_dependencies(issue, direction).await
+    }
+
+    async fn read_sub_issues(&self, issue: IssueNumber) -> Result<Vec<SubIssue>, Self::Error> {
+        self.inner.read_sub_issues(issue).await
     }
 }
 

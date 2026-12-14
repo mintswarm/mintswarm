@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     ArtifactSummary, CheckState, Comment, CommentMark, Cursor, Dependency, Direction, IssueType,
-    Link, LinkKind, Login, ParentIssue, RepoRole,
+    Link, LinkKind, Login, ParentIssue, RepoRole, SubIssue,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
@@ -1310,6 +1310,95 @@ async fn a_dependency_without_a_repository_it_names_is_refused() {
         assert!(
             matches!(error, ReadError::Unexpected { .. }),
             "{url}: {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sub_issues_follow_pages_with_their_repository_state_and_reason() {
+    let responder = Responder::start().await;
+    let url = "https://api.github.com/repositories/1/issues/180/sub_issues?per_page=100";
+    let first = page_link(url, 1, true);
+    let second = page_link(url, 2, false);
+    let with_reason = |mut item: serde_json::Value, reason: serde_json::Value| {
+        item["state_reason"] = reason;
+        item
+    };
+    let page_one = serde_json::json!([
+        with_reason(
+            dependency_json("acme", "widgets", 181, "open"),
+            serde_json::Value::Null
+        ),
+        with_reason(
+            dependency_json("acme", "widgets", 182, "closed"),
+            "completed".into()
+        ),
+        with_reason(
+            dependency_json("acme", "widgets", 183, "closed"),
+            "not_planned".into()
+        ),
+    ]);
+    // GitHub may leave the reason out of a closed issue; the read keeps that as `None`.
+    let page_two = serde_json::json!([
+        dependency_json("acme", "widgets", 184, "closed"),
+        with_reason(
+            dependency_json("acme-tools", "gadgets", 42, "open"),
+            "reopened".into()
+        ),
+    ]);
+    responder.reply_with(200, &[("link", first.as_str())], page_one.to_string());
+    responder.reply_with(200, &[("link", second.as_str())], page_two.to_string());
+    let read = client(&responder)
+        .read_sub_issues(&token(), ISSUE)
+        .await
+        .unwrap();
+    let sub = |repository: &str, number: u64, open: bool, reason: Option<&str>| SubIssue {
+        repository: repository.to_owned(),
+        number: IssueNumber(number),
+        open,
+        state_reason: reason.map(str::to_owned),
+    };
+    assert_eq!(
+        read,
+        vec![
+            sub("acme/widgets", 181, true, None),
+            sub("acme/widgets", 182, false, Some("completed")),
+            sub("acme/widgets", 183, false, Some("not_planned")),
+            sub("acme/widgets", 184, false, None),
+            sub("acme-tools/gadgets", 42, true, Some("reopened")),
+        ]
+    );
+    assert_eq!(
+        read.iter().map(SubIssue::completed).collect::<Vec<_>>(),
+        vec![false, true, false, true, false]
+    );
+    let requests = responder.requests();
+    let page = |n: u64| format!("{ISSUE_PATH}/sub_issues?per_page=100&page={n}");
+    assert_eq!(paths(&requests), vec![page(1), page(2)]);
+    assert_token_only_in_authorization(&requests);
+}
+
+#[tokio::test]
+async fn a_sub_issue_without_a_repository_or_a_reason_of_text_is_refused() {
+    for (key, value) in [
+        ("repository_url", serde_json::Value::Null),
+        (
+            "repository_url",
+            serde_json::Value::from("https://api.github.com/repos/acme"),
+        ),
+        ("state_reason", serde_json::Value::from(3)),
+    ] {
+        let responder = Responder::start().await;
+        let mut item = dependency_json("acme", "widgets", 181, "closed");
+        item[key] = value.clone();
+        responder.reply(200, serde_json::json!([item]).to_string());
+        let error = client(&responder)
+            .read_sub_issues(&token(), ISSUE)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ReadError::Unexpected { .. }),
+            "{key} {value}: {error:?}"
         );
     }
 }

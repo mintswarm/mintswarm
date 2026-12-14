@@ -52,8 +52,8 @@ use mintswarm_domain::queue::Retries;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CodeOwners, Collaborators,
     Comment, CommentEdits, Comments, Cursor, Dependency, Direction, FieldHistory, Fields, Issue,
-    IssueRead, IssueType, Issues, Link, Links, Login, ParentIssue, PullDetail, Reactions, RepoRole,
-    Statuses, SubItem, TrackerBase,
+    IssueRead, IssueState, IssueType, Issues, Link, Links, Login, ParentIssue, PullDetail,
+    Reactions, RepoRole, Statuses, SubIssue, SubItem, TrackerBase,
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{IssueList, IssueQuery, PullSummary};
@@ -238,6 +238,14 @@ impl Issues for Hooked {
     async fn set_issue_type(&self, issue: IssueNumber, kind: IssueType) -> Result<(), Self::Error> {
         self.inner.set_issue_type(issue, kind).await
     }
+
+    async fn set_issue_state(
+        &self,
+        issue: IssueNumber,
+        state: IssueState,
+    ) -> Result<(), Self::Error> {
+        self.inner.set_issue_state(issue, state).await
+    }
 }
 
 impl Links for Hooked {
@@ -279,6 +287,10 @@ impl Links for Hooked {
             }
         }
         self.inner.read_dependencies(issue, direction).await
+    }
+
+    async fn read_sub_issues(&self, issue: IssueNumber) -> Result<Vec<SubIssue>, Self::Error> {
+        self.inner.read_sub_issues(issue).await
     }
 }
 

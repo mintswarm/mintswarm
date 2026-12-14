@@ -28,8 +28,8 @@ use mintswarm_domain::field::{
 };
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{
-    Comment, Comments, Cursor, Dependency, Direction, Fields, Issue, IssueRead, IssueType, Issues,
-    Link, Links, Login, Statuses, SubItem, TrackerBase,
+    Comment, Comments, Cursor, Dependency, Direction, Fields, Issue, IssueRead, IssueState,
+    IssueType, Issues, Link, Links, Login, Statuses, SubIssue, SubItem, TrackerBase,
 };
 use mintswarm_proto::watch::v1::{
     GitHubWebhook, IssueDependency, ItemKind, ItemRef, Subject, WatchEvent, watch_event,
@@ -750,6 +750,14 @@ impl Issues for ConflictingField {
     async fn set_issue_type(&self, issue: IssueNumber, kind: IssueType) -> Result<(), Self::Error> {
         self.0.set_issue_type(issue, kind).await
     }
+
+    async fn set_issue_state(
+        &self,
+        issue: IssueNumber,
+        state: IssueState,
+    ) -> Result<(), Self::Error> {
+        self.0.set_issue_state(issue, state).await
+    }
 }
 
 impl Links for ConflictingField {
@@ -779,6 +787,10 @@ impl Links for ConflictingField {
         direction: Direction,
     ) -> Result<Vec<Dependency>, Self::Error> {
         self.0.read_dependencies(issue, direction).await
+    }
+
+    async fn read_sub_issues(&self, issue: IssueNumber) -> Result<Vec<SubIssue>, Self::Error> {
+        self.0.read_sub_issues(issue).await
     }
 }
 
