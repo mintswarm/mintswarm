@@ -290,7 +290,8 @@ impl PgJobQueue {
     /// kinds, stored by their generated `job/v1` names (`JOB_KIND_EVALUATE` and
     /// `JOB_KIND_SWEEP_COMMIT`), the runners' `mode` column, `jobs.refused_at`, the registration
     /// tokens table, the pins' `job_config` table, `runners.revoked_at`, the records table, the
-    /// `field_maps` table, the jobs' statuses stored by their generated `job/v1` names, and the
+    /// `field_maps` table, the `actions` table of `20261214195034_actions`, the jobs' statuses
+    /// stored by their generated `job/v1` names, and the
     /// migrations ledger's rows of `20261205103737_attempt_outcome_names` and
     /// `20261205134030_assign_reason_names`, which change data only. Fails with
     /// [`PgJobQueueError::NotMigrated`] before that, a missing ledger included.
