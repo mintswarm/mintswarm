@@ -1,0 +1,239 @@
+import {
+  create,
+  equals,
+  fromJson,
+  toJson,
+  type JsonObject,
+  type Message,
+} from "@bufbuild/protobuf";
+import { Code } from "@connectrpc/connect";
+import {
+  ListProjectsRequestSchema,
+  ListProjectsResponseSchema,
+  ListItemsResponseSchema,
+  ListPullsResponseSchema,
+  ListJobsResponseSchema,
+  ListStageRunsResponseSchema,
+  ObserveService,
+} from "@gen/mintswarm/control/v1/observe_pb";
+import { ItemSchema, JobSchema, PullSchema } from "@gen/mintswarm/control/v1/resources_pb";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { createObserveClient } from "../src/plane.js";
+import { createServer } from "../src/server.js";
+import { FakeObserve, planeError, type Method } from "./fake-observe.js";
+
+/** One tool's case: its RPC, the arguments it is called with, and the answer the fake gives. */
+interface ToolCase {
+  readonly method: Method;
+  readonly args: JsonObject;
+  readonly answer: { readonly value: Message };
+}
+
+const CASES: Record<string, ToolCase> = {
+  list_projects: {
+    method: "listProjects",
+    args: { page_size: 10, page_token: "t1" },
+    answer: {
+      value: create(ListProjectsResponseSchema, {
+        projects: [{ project: "mintswarm", trackerRepository: "mintswarm/mintswarm" }],
+        nextPageToken: "t2",
+      }),
+    },
+  },
+  list_items: {
+    method: "listItems",
+    args: {
+      project: "mintswarm",
+      states: ["implementing"],
+      open: true,
+      kinds: ["ITEM_KIND_IMPLEMENTATION"],
+      parent: "1651",
+      updated_after: "2026-12-14T00:00:00Z",
+      view: "ITEM_VIEW_FULL",
+    },
+    answer: {
+      value: create(ListItemsResponseSchema, {
+        items: [{ project: "mintswarm", number: 1822n, shortTitle: "observe tools" }],
+      }),
+    },
+  },
+  get_item: {
+    method: "getItem",
+    args: { project: "mintswarm", number: 1822 },
+    answer: { value: create(ItemSchema, { project: "mintswarm", number: 1822n, admitted: true }) },
+  },
+  list_pulls: {
+    method: "listPulls",
+    args: {
+      project: "mintswarm",
+      repositories: ["mintswarm/mintswarm"],
+      phases: ["PULL_PHASE_READY"],
+    },
+    answer: {
+      value: create(ListPullsResponseSchema, {
+        pulls: [{ project: "mintswarm", repository: "mintswarm/mintswarm", number: 1830n }],
+      }),
+    },
+  },
+  get_pull: {
+    method: "getPull",
+    args: { project: "mintswarm", owner: "mintswarm", repo: "mintswarm", number: 1830 },
+    answer: { value: create(PullSchema, { project: "mintswarm", number: 1830n, draft: true }) },
+  },
+  list_jobs: {
+    method: "listJobs",
+    args: {
+      project: "mintswarm",
+      statuses: ["JOB_STATUS_OPEN"],
+      executors: ["EXECUTOR_RUNNER"],
+      class: "JOB_CLASS_STAGE",
+      ready: true,
+    },
+    answer: {
+      value: create(ListJobsResponseSchema, { jobs: [{ job: "42", project: "mintswarm" }] }),
+    },
+  },
+  get_job: {
+    method: "getJob",
+    args: { job: "42" },
+    answer: { value: create(JobSchema, { job: "42", project: "mintswarm", attempts: 2 }) },
+  },
+  list_runs: {
+    method: "listStageRuns",
+    args: { project: "mintswarm", item: 1822, kinds: ["JOB_KIND_ANALYSE"], running: false },
+    answer: {
+      value: create(ListStageRunsResponseSchema, {
+        stageRuns: [{ attempt: "a1", job: "42", project: "mintswarm", item: 1822n }],
+      }),
+    },
+  },
+};
+
+describe("the console MCP against a scripted ObserveService", () => {
+  const fake = new FakeObserve();
+  const client = new Client({ name: "server-test", version: "0.0.0" });
+
+  /** Calls `name` and returns its one text block and whether it is an error. */
+  async function call(
+    name: string,
+    args?: Record<string, unknown>,
+  ): Promise<{ isError: boolean; text: string }> {
+    const result = await client.callTool(args === undefined ? { name } : { name, arguments: args });
+    const content = result.content as { type: string; text?: string }[];
+    expect(content).toHaveLength(1);
+    expect(content[0]?.type).toBe("text");
+    return { isError: result.isError === true, text: content[0]?.text ?? "" };
+  }
+
+  beforeAll(async () => {
+    await fake.start();
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await createServer(createObserveClient(fake.url)).connect(serverSide);
+    await client.connect(clientSide);
+  });
+
+  afterAll(async () => {
+    await client.close();
+    await fake.close();
+  });
+
+  beforeEach(() => {
+    fake.reset();
+  });
+
+  it("lists exactly the eight observe tools, each with an object input schema", async () => {
+    const { tools } = await client.listTools();
+    expect(tools.map((tool) => tool.name).sort()).toEqual(Object.keys(CASES).sort());
+    for (const tool of tools) {
+      expect(tool.inputSchema.type).toBe("object");
+      expect(tool.inputSchema["additionalProperties"]).toBe(false);
+      expect(tool.description).toContain("ObserveService.");
+    }
+  });
+
+  it.each(Object.entries(CASES))(
+    "%s makes one call of its RPC with its arguments and answers its proto JSON",
+    async (name, { method, args, answer }) => {
+      fake.answers.set(method, answer);
+      const result = await call(name, args);
+      expect(result.isError).toBe(false);
+      expect(fake.calls).toHaveLength(1);
+      const [recorded] = fake.calls;
+      expect(recorded?.method).toBe(method);
+      const desc = ObserveService.method[method];
+      const expected = fromJson(desc.input, args);
+      expect(
+        recorded !== undefined && equals(desc.input, recorded.request as never, expected),
+      ).toBe(true);
+      expect(JSON.parse(result.text)).toEqual(
+        toJson(desc.output, answer.value as never, { useProtoFieldName: true }),
+      );
+    },
+  );
+
+  it("reads a call with no arguments as an empty request", async () => {
+    const result = await call("list_projects");
+    expect(result.isError).toBe(false);
+    expect(fake.calls).toHaveLength(1);
+    const [recorded] = fake.calls;
+    expect(recorded?.method).toBe("listProjects");
+    expect(
+      recorded !== undefined &&
+        equals(
+          ListProjectsRequestSchema,
+          recorded.request as never,
+          create(ListProjectsRequestSchema),
+        ),
+    ).toBe(true);
+  });
+
+  it.each([
+    ["getItem", "get_item", Code.NotFound, "NOT_FOUND", "PROJECT_NOT_FOUND"],
+    ["listItems", "list_items", Code.InvalidArgument, "INVALID_ARGUMENT", "PAGE_TOKEN_INVALID"],
+  ] as const)(
+    "answers a scripted %s error with its code and reason",
+    async (method, name, code, codeName, reason) => {
+      fake.answers.set(method, { error: planeError(code, reason, "no such thing") });
+      const result = await call(name, { project: "nowhere" });
+      expect(result.isError).toBe(true);
+      expect(result.text).toBe(`${codeName}: ${reason}: no such thing`);
+      expect(fake.calls).toHaveLength(1);
+    },
+  );
+
+  it("answers an unknown argument field as invalid argument and makes no call", async () => {
+    const result = await call("list_projects", { no_such_field: 1 });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/^invalid argument: /);
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it("answers an unknown tool with one line", async () => {
+    const result = await call("no_such_tool", {});
+    expect(result).toEqual({ isError: true, text: "unknown tool: no_such_tool" });
+  });
+});
+
+describe("the console MCP with the plane gone", () => {
+  it("answers UNAVAILABLE", async () => {
+    const fake = new FakeObserve();
+    await fake.start();
+    const url = fake.url;
+    await fake.close();
+    const client = new Client({ name: "server-test", version: "0.0.0" });
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await createServer(createObserveClient(url)).connect(serverSide);
+    await client.connect(clientSide);
+    try {
+      const result = await client.callTool({ name: "list_projects", arguments: {} });
+      expect(result.isError).toBe(true);
+      const content = result.content as { type: string; text?: string }[];
+      expect(content[0]?.text).toMatch(/^UNAVAILABLE: /);
+      expect(content).toHaveLength(1);
+    } finally {
+      await client.close();
+    }
+  });
+});

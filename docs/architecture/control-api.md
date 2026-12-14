@@ -1,6 +1,6 @@
 # The Control API
 
-The Control API, `mintswarm.control.v1`, is the one surface the console MCP, the `mintswarm` CLI and the UI read the factory through. `mintswarm-server serve` answers it, with the watch, `mintswarm.watch.v1`, on one address: the API listener. The design is [#578](https://github.com/mintswarm/mintswarm/issues/578).
+The Control API, `mintswarm.control.v1`, is the one surface the [console MCP](console-mcp.md), the `mintswarm` CLI and the UI read the factory through. `mintswarm-server serve` answers it, with the watch, `mintswarm.watch.v1`, on one address: the API listener. The design is [#578](https://github.com/mintswarm/mintswarm/issues/578).
 
 ## Where it lives
 
