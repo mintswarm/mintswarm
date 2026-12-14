@@ -39,6 +39,7 @@ pub mod reclassify;
 pub mod review;
 pub mod serve;
 pub mod setup;
+mod setup_envoy;
 pub mod setup_memories;
 pub mod state_sync;
 pub mod token;

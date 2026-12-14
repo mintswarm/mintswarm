@@ -43,12 +43,12 @@ use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
     ActorType, AppConfig, BotIdentity, BypassActor, BypassMode, ClientError, Clock, Conditions,
     ConfigError, ContentLimiter, Enforcement, EnvoyConfig, EnvoyConfigError, GitDataError,
-    GitDataWrites, KeyStoreEnv, KeyStoreError, PullRequestRule, ReadError, RefNameCondition, Rule,
-    Ruleset, RulesetClient, RulesetError, RulesetTarget, Token, UserInstallationReads,
-    UserTokenClient, UserTokenError,
+    GitDataWrites, KeyStoreEnv, KeyStoreError, PullRequestRule, RefNameCondition, Rule, Ruleset,
+    RulesetClient, RulesetError, RulesetTarget, Token,
 };
 use serde::Serialize;
 
+use crate::setup_envoy::{EnvoyError, present, say, sign_in, state};
 use crate::token::{error_line, split_repo};
 
 /// The exit code of a refusal before anything is written.
@@ -77,12 +77,6 @@ pub const ORPHAN_MESSAGE: &str = "Start the memory store";
 
 /// The command's name in its stderr lines.
 const COMMAND: &str = "project setup memories";
-
-/// The `source_type` of a ruleset the repository holds itself.
-const REPOSITORY_SOURCE: &str = "Repository";
-
-/// The permission the envoy's installation must hold at write level to create rulesets.
-const ADMINISTRATION: &str = "administration";
 
 /// What the step works on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,22 +117,8 @@ enum StepError {
         branch: String,
         source: GitDataError,
     },
-    #[error("the envoy's device flow was refused")]
-    DeviceRefused(#[source] UserTokenError),
-    #[error("the envoy's device flow failed")]
-    Device(#[source] UserTokenError),
-    #[error("cannot read the signed-in user's installations")]
-    Installations(#[source] ReadError),
-    #[error("{slug} is not installed for the signed-in user")]
-    NotInstalled { slug: String },
-    #[error("{slug} lacks administration: write")]
-    NoAdministration { slug: String },
-    #[error("{slug} does not cover {repository}")]
-    NotCovered { slug: String, repository: String },
-    #[error("cannot read the repository's rulesets")]
-    Rulesets(#[source] RulesetError),
-    #[error("ruleset {name} differs: {differences}")]
-    Differs { name: String, differences: String },
+    #[error(transparent)]
+    SignIn(#[from] EnvoyError),
     #[error("cannot create the store branch {branch}")]
     CreateBranch {
         branch: String,
@@ -150,8 +130,6 @@ enum StepError {
     ReadBackRead(#[source] RulesetError),
     #[error("read-back: {0}")]
     ReadBack(String),
-    #[error("cannot write to stdout")]
-    Output(#[source] io::Error),
 }
 
 impl StepError {
@@ -164,12 +142,8 @@ impl StepError {
             | Self::BeeConfig { .. }
             | Self::Keeper(_)
             | Self::Envoy(_)
-            | Self::Client(_)
-            | Self::DeviceRefused(_)
-            | Self::NotInstalled { .. }
-            | Self::NoAdministration { .. }
-            | Self::NotCovered { .. }
-            | Self::Differs { .. } => REFUSED,
+            | Self::Client(_) => REFUSED,
+            Self::SignIn(error) => error.exit_code(),
             Self::Mint(error) => {
                 if error.before_request() {
                     REFUSED
@@ -181,28 +155,11 @@ impl StepError {
                 GitDataError::InvalidBranch => REFUSED,
                 GitDataError::Read(_) | GitDataError::Write(_) => FAILED,
             },
-            Self::Device(_)
-            | Self::Installations(_)
-            | Self::Rulesets(_)
-            | Self::CreateBranch { .. }
+            Self::CreateBranch { .. }
             | Self::CreateRuleset { .. }
             | Self::ReadBackRead(_)
-            | Self::ReadBack(_)
-            | Self::Output(_) => FAILED,
+            | Self::ReadBack(_) => FAILED,
         }
-    }
-}
-
-/// A device-flow error as a refusal when GitHub refused the sign-in, and as a failure otherwise.
-fn device_error(error: UserTokenError) -> StepError {
-    match error {
-        UserTokenError::DeviceExpired
-        | UserTokenError::AccessDenied
-        | UserTokenError::DeviceFlowDisabled
-        | UserTokenError::IncorrectClientCredentials
-        | UserTokenError::IncorrectDeviceCode
-        | UserTokenError::Refused { .. } => StepError::DeviceRefused(error),
-        _ => StepError::Device(error),
     }
 }
 
@@ -360,7 +317,7 @@ fn pull_request(ruleset: &Ruleset) -> Option<&PullRequestRule> {
 }
 
 /// A rule's type, as GitHub names it.
-fn rule_type(rule: &Rule) -> String {
+pub(crate) fn rule_type(rule: &Rule) -> String {
     match rule {
         Rule::Creation => "creation".to_owned(),
         Rule::Update => "update".to_owned(),
@@ -431,22 +388,6 @@ fn store(path: &Path) -> Result<(String, BranchName), StepError> {
     Ok((memories.repository.clone(), memories.branch.clone()))
 }
 
-/// Writes `line` and a line break to `stdout`, flushed so it shows at once.
-fn say(stdout: &mut impl Write, line: &str) -> Result<(), StepError> {
-    writeln!(stdout, "{line}")
-        .and_then(|()| stdout.flush())
-        .map_err(StepError::Output)
-}
-
-/// `created` or `already present`.
-fn state(created: bool) -> &'static str {
-    if created {
-        "created"
-    } else {
-        "already present"
-    }
-}
-
 async fn settle(
     request: &Request,
     source: &MintSource,
@@ -489,48 +430,17 @@ async fn settle(
             source,
         })?;
 
-    // The envoy's device flow; the user token lives only in this function.
-    let users = UserTokenClient::new(&request.web_base, api, &envoy.client_id)
-        .map_err(StepError::Client)?
-        .with_retry(source.retry);
-    let device = users.start_device().await.map_err(device_error)?;
-    say(
+    // The envoy's device flow and installation; the user token lives only in this function.
+    let tokens = sign_in(
+        &request.web_base,
+        api,
+        source.retry,
+        &envoy,
+        &repository,
         stdout,
-        &format!(
-            "sign in: open {} and enter {}",
-            device.verification_uri, device.user_code
-        ),
-    )?;
-    let tokens = users.wait_for_device(&device).await.map_err(device_error)?;
+    )
+    .await?;
     let user = tokens.access();
-
-    // The envoy's installation.
-    let reads = UserInstallationReads::new(api)
-        .map_err(StepError::Client)?
-        .with_retry(source.retry);
-    let installations = reads.list(user).await.map_err(StepError::Installations)?;
-    let envoy_installation = installations
-        .iter()
-        .find(|found| found.app_id == envoy.app_id)
-        .ok_or_else(|| StepError::NotInstalled {
-            slug: envoy.slug.clone(),
-        })?;
-    if envoy_installation.level(ADMINISTRATION) != Some("write") {
-        return Err(StepError::NoAdministration { slug: envoy.slug });
-    }
-    let covered = reads
-        .repositories(user, envoy_installation.id)
-        .await
-        .map_err(StepError::Installations)?;
-    if !covered
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case(&repository))
-    {
-        return Err(StepError::NotCovered {
-            slug: envoy.slug,
-            repository,
-        });
-    }
 
     // The rulesets already there must match.
     let rulesets = RulesetClient::new(api, owner, repo, limiter)
@@ -584,39 +494,6 @@ async fn settle(
     }
 
     read_back(&rulesets, user, &branch, &expected, &ids).await
-}
-
-/// The id of the repository's own ruleset of each expected name, `None` where there is none,
-/// each read by id and refused as [`StepError::Differs`] when it differs.
-async fn present(
-    rulesets: &RulesetClient,
-    user: &Token,
-    expected: &[Ruleset],
-) -> Result<Vec<Option<u64>>, StepError> {
-    let listed = rulesets.list(user).await.map_err(StepError::Rulesets)?;
-    let mut present = Vec::with_capacity(expected.len());
-    for want in expected {
-        let Some(summary) = listed
-            .iter()
-            .find(|summary| summary.source_type == REPOSITORY_SOURCE && summary.name == want.name)
-        else {
-            present.push(None);
-            continue;
-        };
-        let read = rulesets
-            .read(user, summary.id)
-            .await
-            .map_err(StepError::Rulesets)?;
-        let found = differences(want, &read.ruleset);
-        if !found.is_empty() {
-            return Err(StepError::Differs {
-                name: want.name.clone(),
-                differences: found.join("; "),
-            });
-        }
-        present.push(Some(read.id));
-    }
-    Ok(present)
 }
 
 /// Checks that the rules on `branch` come from the store ruleset and those on
@@ -684,9 +561,8 @@ mod tests {
         Rule, RulesetError, TokenError, UserTokenError,
     };
 
-    use super::{
-        FAILED, REFUSED, StepError, device_error, differences, expected_change, expected_store,
-    };
+    use super::{FAILED, REFUSED, StepError, differences, expected_change, expected_store};
+    use crate::setup_envoy::{EnvoyError, device_error};
 
     fn branch() -> BranchName {
         BranchName("mintswarm-memories".to_owned())
@@ -809,25 +685,10 @@ mod tests {
             }),
             StepError::Client(ClientError::Client),
             StepError::Mint(MintError::Token(TokenError::NoPermissions)),
-            device_error(UserTokenError::AccessDenied),
-            device_error(UserTokenError::DeviceExpired),
-            device_error(UserTokenError::Refused {
-                code: "other".to_owned(),
+            StepError::SignIn(device_error(UserTokenError::AccessDenied)),
+            StepError::SignIn(EnvoyError::NoAdministration {
+                slug: "acme-envoy".to_owned(),
             }),
-            StepError::NotInstalled {
-                slug: "acme-envoy".to_owned(),
-            },
-            StepError::NoAdministration {
-                slug: "acme-envoy".to_owned(),
-            },
-            StepError::NotCovered {
-                slug: "acme-envoy".to_owned(),
-                repository: "acme/widgets".to_owned(),
-            },
-            StepError::Differs {
-                name: "x".to_owned(),
-                differences: "y".to_owned(),
-            },
         ];
         for error in &refused {
             assert_eq!(error.exit_code(), REFUSED, "{error:?}");
@@ -845,11 +706,10 @@ mod tests {
                 branch: "b".to_owned(),
                 source: GitDataError::Read(not_found()),
             },
-            device_error(UserTokenError::Transport {
+            StepError::SignIn(device_error(UserTokenError::Transport {
                 endpoint: "POST /login/device/code".to_owned(),
-            }),
-            StepError::Installations(not_found()),
-            StepError::Rulesets(RulesetError::Read(not_found())),
+            })),
+            StepError::SignIn(EnvoyError::Rulesets(RulesetError::Read(not_found()))),
             StepError::CreateBranch {
                 branch: "b".to_owned(),
                 source: GitDataError::Read(not_found()),
