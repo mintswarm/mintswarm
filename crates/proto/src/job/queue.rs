@@ -634,6 +634,49 @@ pub struct Taken {
     pub fence: Fence,
 }
 
+/// A held lease's fence with the job it is on: what a console session renews.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobFence {
+    /// The job.
+    pub job: JobId,
+    /// The fence of its lease.
+    pub fence: Fence,
+}
+
+/// Why a [`JobQueue::take_offered`] took nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfferRefusal {
+    /// Another holder leases the job.
+    Taken,
+    /// The job is in backoff, its work item paused, or it is exhausted or refused.
+    NotReady,
+    /// The job is gone, cancelled, not a runner job of a work item, or not offered.
+    NotFound,
+}
+
+/// What a [`JobQueue::take_offered`] did.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OfferTake {
+    /// The job was granted to the holder.
+    Granted(Taken),
+    /// The holder already leases the job: nothing changed, and this is its lease.
+    Held(Taken),
+    /// Nothing changed.
+    Refused(OfferRefusal),
+}
+
+/// What a [`JobQueue::renew_held`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldRenewal {
+    /// One entry per fence of the call, in its order: the renewed lease's new expiry, or `None`
+    /// when the lease is revoked for the holder.
+    pub leases: Vec<Option<SystemTime>>,
+    /// The fences of every unexpired lease the holder holds, in ascending order of job id.
+    pub held: Vec<JobFence>,
+    /// The store's clock when it renewed.
+    pub plane_time: SystemTime,
+}
+
 /// The result of a fenced write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fenced<T> {
@@ -799,9 +842,9 @@ impl Assigned {
 /// the standalone runner's store implement.
 ///
 /// **The lock rule.** Every primitive that inserts, updates or deletes work items, jobs or edges
-/// runs in one transaction under the queue's one transaction-scoped lock, taken first. `renew` is
-/// the one exception: it takes no lock, and a grant that raises the epoch under the lock makes a
-/// racing renewal match nothing. No tracker, git or runner call runs under the lock: a
+/// runs in one transaction under the queue's one transaction-scoped lock, taken first. `renew` and
+/// `renew_held` are the exceptions: they take no lock, and a grant that raises the epoch under the
+/// lock makes a racing renewal match nothing. No tracker, git or runner call runs under the lock: a
 /// transaction reads, decides with this module's pure rules, and writes.
 ///
 /// **The live-only rule.** The queue holds live work only. A finished job is deleted with its
@@ -902,6 +945,42 @@ pub trait JobQueue: Send + Sync {
         fences: Vec<Fence>,
         lease: Duration,
     ) -> impl Future<Output = Result<Vec<Fence>, Self::Error>> + Send;
+
+    /// A console session's take of the offered runner job `job` for `holder`, under the lock
+    /// rule, with a lease of `lease`. It checks, in this order:
+    ///
+    /// 1. a job that is absent, cancelled, not a runner job or without a work item is
+    ///    [`OfferRefusal::NotFound`];
+    /// 2. a job another holder leases is [`OfferRefusal::Taken`], and one `holder` leases
+    ///    already is [`OfferTake::Held`], with nothing changed;
+    /// 3. a job in backoff, of a paused work item, or exhausted or refused under
+    ///    `retries.for_kind(job.kind)` is [`OfferRefusal::NotReady`];
+    /// 4. a job the offer rule ([`crate::job::offer::offered`]) does not accept is
+    ///    [`OfferRefusal::NotFound`].
+    ///
+    /// An offered job then has its `capacity` job deleted with its edge, and is taken as a
+    /// runner's take takes in the job's project: the project's `phase2_ready_at` stamps, the
+    /// claim order over every ready runner job of the project, the charge of an admitted phase-2
+    /// entry to its level in the stride schedule, and the grant, all in one transaction. A
+    /// refusal changes nothing.
+    fn take_offered(
+        &self,
+        job: JobId,
+        holder: Holder,
+        lease: Duration,
+        retries: RetrySettings,
+    ) -> impl Future<Output = Result<OfferTake, Self::Error>> + Send;
+
+    /// Renews, until now plus `lease`, the unexpired leases among `fences` that `holder` holds
+    /// under the fence's job, attempt and epoch, and reads `holder`'s unexpired leases, in one
+    /// statement without the lock, as [`JobQueue::renew`] is. Every other fence, a lease of
+    /// another holder included, is answered revoked.
+    fn renew_held(
+        &self,
+        holder: Holder,
+        fences: Vec<JobFence>,
+        lease: Duration,
+    ) -> impl Future<Output = Result<HeldRenewal, Self::Error>> + Send;
 
     /// Takes back every expired lease under [`Job::expire`] with
     /// `retries.for_kind(job.kind)`, logs each lost attempt, and returns the jobs re-opened, each

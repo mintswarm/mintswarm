@@ -3,9 +3,9 @@
 //! It loads the webhook secret, binds both sockets and serves [`routes`], the health routes and the webhook receiver, on the
 //! listen address. It then spawns the host task, which opens the watch log, ingests the
 //! receiver's deliveries into it, prunes it, follows its head and serves the API listener
-//! ([`ApiListener`]): the watch service and, once a read pool of its own opens on the job
-//! queue, the Control API's `ObserveService`, both over gRPC, and the Control API and the
-//! watch's `Subscribe` over HTTP JSON too, through `mintswarm_transcode`. Only after that does
+//! ([`ApiListener`]): the watch service and, once a pool of its own opens on the job queue, the
+//! Control API's `ObserveService` and `ControlService`, all over gRPC, and the Control API and
+//! the watch's `Subscribe` over HTTP JSON too, through `mintswarm_transcode`. Only after that does
 //! it start the plane under its leader lock. So every instance, standby or leader, receives
 //! from its start, and ingests and serves the API once the stores open; Postgres coordinates
 //! them.
@@ -73,8 +73,9 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
 use mintswarm_config::{GithubStatusSettings, PlaneConfig, QueueSettings, Trust};
-use mintswarm_core::assigner::{ASSIGN_TICK, Assigner, AssignerReport};
+use mintswarm_core::assigner::{ASSIGN_TICK, Assigner, AssignerReport, DirectiveEvents};
 use mintswarm_core::blob::PgBlobs;
+use mintswarm_core::control::{self, CLIENT_HEADER, ControlService};
 use mintswarm_core::executor::github_status::GithubStatusPoll;
 use mintswarm_core::executor::pin::PinHandler;
 use mintswarm_core::executor::priority_read::{PriorityReadHandler, PriorityReads};
@@ -103,7 +104,7 @@ use mintswarm_core::state_sync::Served;
 use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::watch::{
     GitHubTrustSource, Ingest, IngestError, KeeperConfigError, PgWatchLog, ProjectAdmission,
-    ProjectSenders, Retention, Senders, TrustReport, TrustSource, WatchLog, WatchService,
+    ProjectSenders, Retention, Senders, TrustReport, TrustSource, WatchLog, WatchService, appender,
     bee_configs, follow_head, keeper_config, prune_periodically, trust_loop,
 };
 use mintswarm_domain::hosting::{GitHost, Host};
@@ -116,6 +117,7 @@ use mintswarm_github::{
     AppConfig, ClientError, Clock, ConfigError, JwtError, KeyStoreEnv, KeyStoreError, RetryPolicy,
     TokenClient, TokenError, Tools, app_jwt, read_key,
 };
+use mintswarm_proto::control::v1::control_service_server::ControlServiceServer;
 use mintswarm_proto::control::v1::observe_service_server::ObserveServiceServer;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{AssignSettings, RetrySettings};
@@ -313,9 +315,11 @@ pub enum Report {
     },
     /// The assigner loop reported an event.
     Assigner {
-        /// What happened: `queue_failed`, `listen_failed` or `assigned`.
+        /// What happened: `queue_failed`, `listen_failed`, `assigned` or
+        /// `directive_event_failed`.
         event: &'static str,
-        /// The error, or what a pass changed.
+        /// The error, prefixed with the failed event's delivery key when there is one, or what a
+        /// pass changed.
         detail: String,
     },
     /// The development runner has no bee token client, for this reason, so it refuses every
@@ -409,7 +413,28 @@ impl Report {
                     assigned.capacity_deleted.len(),
                 ),
             },
+            AssignerReport::DirectiveEventFailed { delivery, error } => Self::Assigner {
+                event: "directive_event_failed",
+                detail: match delivery {
+                    Some(delivery) => format!("{delivery}: {error}"),
+                    None => (*error).to_owned(),
+                },
+            },
         }
+    }
+}
+
+/// The watch log `receiver` is given, once it is; it never resolves when the sender is gone
+/// without one, as the open it stands for would not.
+async fn opened(mut receiver: tokio::sync::watch::Receiver<Option<PgWatchLog>>) -> PgWatchLog {
+    let log = receiver
+        .wait_for(Option::is_some)
+        .await
+        .ok()
+        .and_then(|log| log.clone());
+    match log {
+        Some(log) => log,
+        None => std::future::pending().await,
     }
 }
 
@@ -894,20 +919,45 @@ pub fn observe_service(queue: PgJobQueue, admission: ProjectAdmission, git: GitH
     )
 }
 
+/// The Control API's services the API listener serves beside the watch.
+#[derive(Debug, Clone)]
+pub struct ApiServices {
+    /// The reads.
+    pub observe: PgObserve,
+    /// The directive writes.
+    pub control: ControlService,
+}
+
+/// The Control API's services over `queue`'s pool: [`observe_service`] and the `ControlService`
+/// over the same queue, failing released jobs under the executor's default retry settings,
+/// granting and renewing a console session's leases for [`control::session_lease`], and naming
+/// URLs on `git`.
+pub fn api_services(queue: PgJobQueue, admission: ProjectAdmission, git: GitHost) -> ApiServices {
+    ApiServices {
+        observe: observe_service(queue.clone(), admission, git.clone()),
+        control: ControlService::new(
+            queue,
+            RetrySettings::default(),
+            control::session_lease(),
+            git,
+        ),
+    }
+}
+
 /// The API listener: the bound socket that answers `mintswarm.watch.v1` over gRPC and its
-/// `Subscribe` over HTTP JSON at its annotated route and, with an observe service, the Control
-/// API's `ObserveService` over gRPC and over HTTP JSON at its annotated routes, through
-/// `mintswarm_transcode`.
+/// `Subscribe` over HTTP JSON at its annotated route and, with the Control API's services, its
+/// `ObserveService` and `ControlService` over gRPC and over HTTP JSON at their annotated routes,
+/// through `mintswarm_transcode`, which forwards the `x-mintswarm-client` header as metadata.
 pub struct ApiListener {
     listener: TcpListener,
-    observe: Option<Pin<Box<dyn Future<Output = PgObserve> + Send>>>,
+    services: Option<Pin<Box<dyn Future<Output = ApiServices> + Send>>>,
 }
 
 impl std::fmt::Debug for ApiListener {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ApiListener")
             .field("listener", &self.listener)
-            .field("observe", &self.observe.is_some())
+            .field("services", &self.services.is_some())
             .finish()
     }
 }
@@ -917,27 +967,29 @@ impl ApiListener {
     pub fn watch_only(listener: TcpListener) -> Self {
         Self {
             listener,
-            observe: None,
+            services: None,
         }
     }
 
-    /// `listener` serving the watch and the service `observe` resolves to, once the watch log
-    /// has opened and `observe` has resolved; calls wait in the listener's backlog until then.
-    pub fn with_observe(
+    /// `listener` serving the watch and the Control API's services `services` resolves to, once
+    /// the watch log has opened and `services` has resolved; calls wait in the listener's
+    /// backlog until then.
+    pub fn with_api(
         listener: TcpListener,
-        observe: impl Future<Output = PgObserve> + Send + 'static,
+        services: impl Future<Output = ApiServices> + Send + 'static,
     ) -> Self {
         Self {
             listener,
-            observe: Some(Box::pin(observe)),
+            services: Some(Box::pin(services)),
         }
     }
 }
 
-/// Serves `api` with `watch` until `stop` resolves: it waits for the observe service, if any,
-/// while racing `stop`, then builds the routes once and serves them through the transcoder,
-/// with the Control API's descriptors and identity. Fails with [`ServeError::Watch`] when the
-/// transcoder cannot be built or the listener fails.
+/// Serves `api` with `watch` until `stop` resolves: it waits for the Control API's services, if
+/// any, while racing `stop`, then builds the routes once and serves them through the
+/// transcoder, with the Control API's descriptors and identity, forwarding the
+/// `x-mintswarm-client` header. Fails with [`ServeError::Watch`] when the transcoder cannot be
+/// built or the listener fails.
 async fn serve_api<S: WatchLog + 'static>(
     api: ApiListener,
     watch: WatchService<S>,
@@ -949,17 +1001,20 @@ async fn serve_api<S: WatchLog + 'static>(
     };
     tokio::pin!(stop);
     let mut routes = Routes::new(WatchServiceServer::new(watch));
-    if let Some(observe) = api.observe {
-        let observe = tokio::select! {
-            observe = observe => observe,
+    if let Some(services) = api.services {
+        let services = tokio::select! {
+            services = services => services,
             () = &mut stop => return Ok(()),
         };
-        routes = routes.add_service(ObserveServiceServer::new(observe));
+        routes = routes
+            .add_service(ObserveServiceServer::new(services.observe))
+            .add_service(ControlServiceServer::new(services.control));
     }
     let pool = mintswarm_proto::descriptor_pool()
         .map_err(|error| api_failed("the API listener's descriptors are unusable", error.into()))?
         .clone();
     let service = Transcoder::new(pool, control_api::info())
+        .forwarded_headers([CLIENT_HEADER])
         .service(routes)
         .map_err(|error| {
             api_failed("the API listener's transcoder does not build", error.into())
@@ -1311,7 +1366,8 @@ pub struct PinSetup<H> {
     pub projects: Vec<ProjectRecord>,
 }
 
-/// The open of the watch log the keeper's plane events are appended to.
+/// The open of the watch log the plane's own events are appended to: the keeper's merge
+/// refusals and the assigner's directive events.
 pub struct OpenWatchLog(pub Pin<Box<dyn Future<Output = PgWatchLog> + Send>>);
 
 impl std::fmt::Debug for OpenWatchLog {
@@ -1322,8 +1378,8 @@ impl std::fmt::Debug for OpenWatchLog {
 
 /// What the plane executor's state-sync handlers and loader need beside the job queue: the
 /// tables they share with the relay, the relay and its drain, the loaded-project channel, each
-/// project's settings and tracked repository, the keeper, the tracker reads the sweep lists
-/// pull requests with, and the watch log the keeper's plane events go to.
+/// project's settings and tracked repository, the keeper, and the tracker reads the sweep lists
+/// pull requests with.
 #[derive(Debug)]
 pub struct StateSyncSetup {
     /// The tables the handlers read and the loader fills.
@@ -1350,14 +1406,11 @@ pub struct StateSyncSetup {
     /// The reads the sweep lists the code repositories' pull requests with, the same as
     /// [`ReconcileSetup::reads`]; `None` without the keeper App.
     pub reads: Option<Arc<GitHubReconcileReads<TokenClient>>>,
-    /// The watch log the keeper's posted merge refusals are appended to as plane events, which
-    /// the loader waits for before it loads a project; `None` appends none.
-    pub watch_log: Option<OpenWatchLog>,
 }
 
 /// What the plane executor's handlers need beside the job queue and its settings: the status
-/// page client of `github_status_poll`, the setup of `reconcile`, the setup of `pin` and the
-/// setup of state-sync.
+/// page client of `github_status_poll`, the setup of `reconcile`, the setup of `pin`, the
+/// setup of state-sync and the watch log the plane's own events go to.
 #[derive(Debug)]
 pub struct HandlerSetup<R, H> {
     /// The client `github_status_poll` reads GitHub's status page with.
@@ -1368,6 +1421,10 @@ pub struct HandlerSetup<R, H> {
     pub pins: PinSetup<H>,
     /// The setup of state-sync.
     pub state_sync: StateSyncSetup,
+    /// The open of the watch log the keeper's posted merge refusals and the assigner's
+    /// `plane.directive_pending` events are appended to as plane events; state-sync's loader
+    /// waits for it before it loads a project. `None` appends none.
+    pub plane_events: Option<OpenWatchLog>,
 }
 
 /// Spawns the task that waits for `open`, the job queue, and then runs the instance's
@@ -1391,8 +1448,9 @@ pub struct HandlerSetup<R, H> {
 /// attempt. Beside it, it runs
 /// the instance's [`Assigner`] every [`ASSIGN_TICK`] and on each notification, with
 /// `queue.assignment_timeout`, the default timings' lease as the liveness window and the default
-/// retry settings. Dropping the returned set aborts the task and, with it, the executor and the
-/// assigner.
+/// retry settings; the assigner appends `plane.directive_pending` through `handlers.plane_events`
+/// once it opens, with issue addresses on `git`. Dropping the returned set aborts the task and,
+/// with it, the executor and the assigner.
 pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'static>(
     open: impl Future<Output = PgJobQueue> + Send + 'static,
     database: plane::Config,
@@ -1407,9 +1465,28 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
         reconcile,
         pins,
         state_sync,
+        plane_events,
     } = handlers;
     let report = Arc::new(report);
     let mut task = JoinSet::new();
+    let (state_sync_log, directive_events) = match plane_events {
+        Some(OpenWatchLog(open)) => {
+            let (sender, receiver) = tokio::sync::watch::channel(None);
+            task.spawn(async move {
+                let log = open.await;
+                // The receivers outlive this task, so the value stays readable.
+                let _ = sender.send(Some(log));
+            });
+            let state_sync_log: Pin<Box<dyn Future<Output = PgWatchLog> + Send>> =
+                Box::pin(opened(receiver.clone()));
+            let directive_events = DirectiveEvents {
+                open: Box::pin(async move { appender(Arc::new(opened(receiver).await)) }),
+                git: git.clone(),
+            };
+            (Some(state_sync_log), Some(directive_events))
+        }
+        None => (None, None),
+    };
     task.spawn(async move {
         let queue = open.await;
         let _assigner = Assigner::start(
@@ -1421,6 +1498,7 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
                 retries: RetrySettings::default(),
             },
             ASSIGN_TICK,
+            directive_events,
             {
                 let report = Arc::clone(&report);
                 move |event: &AssignerReport<'_>| report(&Report::assigner(event))
@@ -1433,7 +1511,14 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
             .as_ref()
             .map(|host| start_priority(host, &pins.projects, &queue, &mut handlers));
         let priority_reads = priority.is_some();
-        let _state_sync = start_state_sync(state_sync, priority, &queue, &mut handlers, &report);
+        let _state_sync = start_state_sync(
+            state_sync,
+            state_sync_log,
+            priority,
+            &queue,
+            &mut handlers,
+            &report,
+        );
         if let Some(reads) = reconcile.reads {
             handlers.insert(
                 Kind::Job(JobKind::ReconcilePull),
@@ -1553,10 +1638,11 @@ fn start_priority<H: PinHost + 'static>(
 /// Registers state-sync's handlers in `handlers`, the sweep's over the work-item DAG in the
 /// queue's database and the tracker reads, and starts the relay's drain and, with the keeper and
 /// the reads, the loader, on `queue`, which fills `priority` when given; dropping the returned
-/// set stops them. The loader first waits for the setup's watch log, when it has one, and sets
-/// the tables' plane-event appender over it.
+/// set stops them. The loader first waits for `watch_log`, when given, and sets the tables'
+/// plane-event appender over it.
 fn start_state_sync(
     setup: StateSyncSetup,
+    watch_log: Option<Pin<Box<dyn Future<Output = PgWatchLog> + Send>>>,
     priority: Option<PrioritySetup<KeeperTracker>>,
     queue: &PgJobQueue,
     handlers: &mut Handlers,
@@ -1602,9 +1688,7 @@ fn start_state_sync(
             priority,
         };
         let report = Arc::clone(report);
-        let watch_log = setup
-            .watch_log
-            .map(|OpenWatchLog(open)| async move { Arc::new(open.await) });
+        let watch_log = watch_log.map(|open| async move { Arc::new(open.await) });
         tasks.spawn(async move {
             load_projects_after(watch_log, setup.loaded, load, move |line: &Report| {
                 report(line);
@@ -1721,8 +1805,12 @@ async fn serve_plane(
     // Each project's priority scores, knee and guard order its runner takes and assigner passes.
     let priority = config.priority.clone();
     let open_queue = async move { open_queue.await.with_priority(priority) };
-    // The API listener's read pool: the executor's queue reports the wait already.
+    // The API listener's pool, under the same priority settings, so a session's take charges
+    // and its directive read ranks as a runner take does: the executor's queue reports the wait
+    // already.
     let open_reads = plane::open_job_queue(&database, OPEN_INTERVAL, |_| {})?;
+    let api_priority = config.priority.clone();
+    let open_reads = async move { open_reads.await.with_priority(api_priority) };
     let listener = webhooks::bind(config.listen)
         .await
         .map_err(ServeError::Listen)?;
@@ -1843,7 +1931,6 @@ async fn serve_plane(
         self_logins,
         api_base: config.github.api.clone(),
         reads: reads.clone(),
-        watch_log: Some(OpenWatchLog(Box::pin(open_plane_events))),
     };
     let pins = PinSetup {
         host: keeper.map(|keeper| {
@@ -1873,19 +1960,20 @@ async fn serve_plane(
             reconcile,
             pins,
             state_sync,
+            plane_events: Some(OpenWatchLog(Box::pin(open_plane_events))),
         },
         write_report,
     );
-    let observe = {
+    let services = {
         let admission = admission.clone();
         let git = config.github.git.clone();
-        async move { observe_service(open_reads.await, admission, git) }
+        async move { api_services(open_reads.await, admission, git) }
     };
     let mut host = tokio::spawn(host_when_open(
         open,
         senders,
         deliveries,
-        ApiListener::with_observe(api_listener, observe),
+        ApiListener::with_api(api_listener, services),
         settings.retention,
         Some(relay),
         write_report,
@@ -2813,6 +2901,26 @@ mod tests {
                     "detail": "1 assigned, 1 moved, 1 capacity raised, 0 capacity deleted",
                 }),
             ),
+            (
+                Report::assigner(&AssignerReport::DirectiveEventFailed {
+                    delivery: None,
+                    error: "the read failed",
+                }),
+                serde_json::json!({
+                    "assigner": "directive_event_failed",
+                    "detail": "the read failed",
+                }),
+            ),
+            (
+                Report::assigner(&AssignerReport::DirectiveEventFailed {
+                    delivery: Some("plane.directive_pending:9:10"),
+                    error: "the append failed",
+                }),
+                serde_json::json!({
+                    "assigner": "directive_event_failed",
+                    "detail": "plane.directive_pending:9:10: the append failed",
+                }),
+            ),
         ];
         for (report, expected) in cases {
             let line = report.line();
@@ -2853,11 +2961,10 @@ mod tests {
             self_logins: Vec::new(),
             api_base: "https://api.invalid".to_owned(),
             reads: None,
-            watch_log: None,
         };
         let mut handlers = super::Handlers::new();
         let report = Arc::new(|_: &Report| {});
-        let tasks = super::start_state_sync(setup, None, &queue, &mut handlers, &report);
+        let tasks = super::start_state_sync(setup, None, None, &queue, &mut handlers, &report);
         assert!(
             handlers.is_empty(),
             "{:?}",

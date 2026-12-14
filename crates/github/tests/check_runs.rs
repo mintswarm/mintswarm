@@ -3,7 +3,9 @@
 //! equal call writing nothing, an ambiguous create answered by the lookup, refusals as error
 //! classes, checks before any request, and the token's permissions; the content's optional
 //! fields, compared only when set, and annotations in batches of 50 that resume from the run's
-//! count, a landed batch found by the probe never sent again.
+//! count, a landed batch found by the probe never sent again; actions sent as given, an empty
+//! list sent empty, a content with actions always written, too many or too long actions refused
+//! before any request, and the action table within GitHub's limits.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -14,9 +16,10 @@ use std::time::Duration;
 
 use mintswarm_domain::ids::RevId;
 use mintswarm_github::{
-    Annotation, AnnotationLevel, CheckRunContent, CheckRunError, CheckRunOutcome, CheckRunState,
-    CheckRunWrite, CheckRunWrites, Clock, ContentLimiter, MAX_SUMMARY_CHARS, Permissions,
-    PullWriteError, RetryPolicy, Token,
+    Annotation, AnnotationLevel, CHECK_RUN_ACTIONS, CheckRunAction, CheckRunContent, CheckRunError,
+    CheckRunOutcome, CheckRunState, CheckRunWrite, CheckRunWrites, Clock, ContentLimiter,
+    MAX_ACTION_DESCRIPTION_CHARS, MAX_ACTION_IDENTIFIER_CHARS, MAX_ACTION_LABEL_CHARS,
+    MAX_CHECK_RUN_ACTIONS, MAX_SUMMARY_CHARS, Permissions, PullWriteError, RetryPolicy, Token,
 };
 use serde_json::Value;
 use support::{Request, Responder};
@@ -665,4 +668,243 @@ async fn a_new_run_carries_the_first_batch_on_the_create() {
     assert_eq!(requests[2].path, format!("{RUNS_PATH}/5001"));
     assert_eq!(batch_of(&requests[2]), messages(50, 60));
     assert!(body(&requests[2]).get("name").is_none());
+}
+
+/// Twenty characters of forty bytes, so a count of bytes would find it too long.
+const CHARS_20: &str = "éééééééééééééééééééé";
+/// Twenty-one characters.
+const CHARS_21: &str = "ééééééééééééééééééééé";
+/// Forty characters.
+const CHARS_40: &str = "éééééééééééééééééééééééééééééééééééééééé";
+/// Forty-one characters.
+const CHARS_41: &str = "ééééééééééééééééééééééééééééééééééééééééé";
+
+/// The pending content with `actions`.
+fn with_actions(actions: Vec<CheckRunAction>) -> CheckRunContent {
+    CheckRunContent {
+        actions: Some(actions),
+        ..CheckRunContent::new(PENDING_TITLE, PENDING_SUMMARY)
+    }
+}
+
+/// `actions` in GitHub's shape.
+fn actions_json(actions: &[CheckRunAction]) -> Value {
+    actions
+        .iter()
+        .map(|action| {
+            serde_json::json!({
+                "label": action.label,
+                "description": action.description,
+                "identifier": action.identifier,
+            })
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn actions_are_sent_on_create_and_update_and_absent_ones_are_not() {
+    let both = vec![CheckRunAction::RERUN, CheckRunAction::ACCEPT];
+    let responder = Responder::start().await;
+    let writes = client(&responder);
+    responder.reply(200, NONE);
+    responder.reply(201, CREATED);
+    let created = set_content(&writes, &with_actions(both.clone())).await;
+    assert_eq!(
+        created.map(|write| write.outcome),
+        Ok(CheckRunOutcome::Created)
+    );
+    let one = vec![CheckRunAction::CONTINUE];
+    responder.reply(
+        200,
+        listed(&run(0, |run| run["status"] = "completed".into())),
+    );
+    responder.reply(200, UPDATED);
+    let updated = set_content(&writes, &with_actions(one.clone())).await;
+    assert_eq!(
+        updated.map(|write| write.outcome),
+        Ok(CheckRunOutcome::Updated)
+    );
+    let requests = responder.requests();
+    let methods: Vec<&str> = requests.iter().map(|r| r.method.as_str()).collect();
+    assert_eq!(methods, ["GET", "POST", "GET", "PATCH"]);
+    assert_eq!(body(&requests[1])["actions"], actions_json(&both));
+    assert_eq!(body(&requests[3])["actions"], actions_json(&one));
+
+    // A content without actions sends no actions key, on the create or on the PATCH.
+    let responder = Responder::start().await;
+    let writes = client(&responder);
+    responder.reply(200, NONE);
+    responder.reply(201, CREATED);
+    responder.reply(200, OWN);
+    responder.reply(200, UPDATED);
+    assert!(set_pending(&writes).await.is_ok());
+    assert!(set_done(&writes).await.is_ok());
+    let requests = responder.requests();
+    let methods: Vec<&str> = requests.iter().map(|r| r.method.as_str()).collect();
+    assert_eq!(methods, ["GET", "POST", "GET", "PATCH"]);
+    assert!(body(&requests[1]).get("actions").is_none());
+    assert!(body(&requests[3]).get("actions").is_none());
+}
+
+#[tokio::test]
+async fn an_empty_actions_list_is_sent_empty() {
+    let responder = Responder::start().await;
+    responder.reply(200, OWN);
+    responder.reply(200, UPDATED);
+    let set = set_content(&client(&responder), &with_actions(Vec::new())).await;
+    assert_eq!(set.map(|write| write.outcome), Ok(CheckRunOutcome::Updated));
+    let patched = patches(&responder.requests());
+    assert_eq!(patched.len(), 1);
+    assert_eq!(body(&patched[0])["actions"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn a_run_matching_every_read_field_is_patched_when_actions_are_set() {
+    let held = run(0, |run| {
+        run["output"]["text"] = "{\"round\":2}".into();
+        run["external_id"] = "job-7".into();
+        run["details_url"] = "https://example.test/jobs/7".into();
+    });
+    let without = CheckRunContent {
+        text: Some(String::from("{\"round\":2}")),
+        external_id: Some(String::from("job-7")),
+        details_url: Some(String::from("https://example.test/jobs/7")),
+        ..CheckRunContent::new(PENDING_TITLE, PENDING_SUMMARY)
+    };
+    let with = CheckRunContent {
+        actions: Some(vec![CheckRunAction::RERUN]),
+        ..without.clone()
+    };
+
+    let responder = Responder::start().await;
+    responder.reply(200, listed(&held));
+    responder.reply(200, reply_at(0));
+    let set = set_content(&client(&responder), &with).await;
+    assert_eq!(
+        set,
+        Ok(CheckRunWrite {
+            id: 5001,
+            outcome: CheckRunOutcome::Updated,
+        })
+    );
+    let patched = patches(&responder.requests());
+    assert_eq!(patched.len(), 1);
+    assert_eq!(
+        body(&patched[0])["actions"],
+        actions_json(&[CheckRunAction::RERUN])
+    );
+
+    let responder = Responder::start().await;
+    responder.reply(200, listed(&held));
+    let set = set_content(&client(&responder), &without).await;
+    assert_eq!(
+        set,
+        Ok(CheckRunWrite {
+            id: 5001,
+            outcome: CheckRunOutcome::Unchanged,
+        })
+    );
+    assert_eq!(count(&responder.requests(), "PATCH"), 0);
+}
+
+#[tokio::test]
+async fn too_many_or_too_long_actions_send_nothing() {
+    assert_eq!(CHARS_20.chars().count(), 20);
+    assert_eq!(CHARS_21.chars().count(), 21);
+    assert_eq!(CHARS_40.chars().count(), 40);
+    assert_eq!(CHARS_41.chars().count(), 41);
+    let responder = Responder::start().await;
+    let writes = client(&responder);
+
+    let four = with_actions(vec![CheckRunAction::RERUN; 4]);
+    assert_eq!(
+        set_content(&writes, &four).await,
+        Err(CheckRunError::TooManyActions { count: 4 })
+    );
+    let long_identifier = CheckRunAction {
+        identifier: CHARS_21,
+        ..CheckRunAction::RERUN
+    };
+    assert_eq!(
+        set_content(
+            &writes,
+            &with_actions(vec![CheckRunAction::ACCEPT, long_identifier])
+        )
+        .await,
+        Err(CheckRunError::ActionIdentifierTooLong {
+            index: 1,
+            chars: 21
+        })
+    );
+    let long_label = CheckRunAction {
+        label: CHARS_21,
+        ..CheckRunAction::RERUN
+    };
+    assert_eq!(
+        set_content(&writes, &with_actions(vec![long_label])).await,
+        Err(CheckRunError::ActionLabelTooLong {
+            index: 0,
+            chars: 21
+        })
+    );
+    let long_description = CheckRunAction {
+        description: CHARS_41,
+        ..CheckRunAction::RERUN
+    };
+    assert_eq!(
+        set_content(
+            &writes,
+            &with_actions(vec![
+                CheckRunAction::RERUN,
+                CheckRunAction::CONTINUE,
+                long_description
+            ])
+        )
+        .await,
+        Err(CheckRunError::ActionDescriptionTooLong {
+            index: 2,
+            chars: 41
+        })
+    );
+    assert!(responder.requests().is_empty());
+
+    // Three actions with every field at its limit are written.
+    let at_limit = CheckRunAction {
+        identifier: CHARS_20,
+        label: CHARS_20,
+        description: CHARS_40,
+    };
+    let content = with_actions(vec![
+        at_limit,
+        CheckRunAction::RERUN,
+        CheckRunAction::ACCEPT,
+    ]);
+    assert_eq!(content.check(), Ok(()));
+    responder.reply(200, NONE);
+    responder.reply(201, CREATED);
+    let set = set_content(&writes, &content).await;
+    assert_eq!(set.map(|write| write.outcome), Ok(CheckRunOutcome::Created));
+    assert_eq!(count(&responder.requests(), "POST"), 1);
+}
+
+#[test]
+fn the_action_table_is_within_githubs_limits() {
+    let identifiers: Vec<&str> = CHECK_RUN_ACTIONS.iter().map(|a| a.identifier).collect();
+    assert_eq!(identifiers, ["rerun", "continue", "accept"]);
+    assert!(CHECK_RUN_ACTIONS.len() <= MAX_CHECK_RUN_ACTIONS);
+    for action in CHECK_RUN_ACTIONS {
+        assert!(
+            action.identifier.chars().count() <= MAX_ACTION_IDENTIFIER_CHARS,
+            "{action:?}"
+        );
+        assert!(
+            action.label.chars().count() <= MAX_ACTION_LABEL_CHARS,
+            "{action:?}"
+        );
+        assert!(
+            action.description.chars().count() <= MAX_ACTION_DESCRIPTION_CHARS,
+            "{action:?}"
+        );
+    }
+    assert_eq!(with_actions(CHECK_RUN_ACTIONS.to_vec()).check(), Ok(()));
 }

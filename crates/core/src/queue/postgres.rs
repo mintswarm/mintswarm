@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Pool, PoolError};
 use mintswarm_config::PrioritySettings;
-use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
+use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
 use mintswarm_domain::item_dag::ItemKey;
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::priority::ShareState;
@@ -25,10 +25,12 @@ use mintswarm_proto::job::claim_order::{
     self, ClaimCandidate, PHASE_TWO_KINDS, classify, level_of,
 };
 use mintswarm_proto::job::kind::Kind;
+use mintswarm_proto::job::offer::offered;
+use mintswarm_proto::job::planner::executor_of;
 use mintswarm_proto::job::queue::{
     AssignSettings, Assigned, AttemptFailure, AttemptRecord, Coalesced, Edge, EdgeEnd, Expired,
-    Expiry, Fenced, Holder, JobQueue, JobScope, LoggedOutcome, NewEdge, NewJob, NewJobScope,
-    RetrySettings, Successors, TakeFilter, Taken,
+    Expiry, Fenced, HeldRenewal, Holder, Job, JobFence, JobQueue, JobScope, LoggedOutcome, NewEdge,
+    NewJob, NewJobScope, OfferRefusal, OfferTake, RetrySettings, Successors, TakeFilter, Taken,
 };
 use mintswarm_proto::job::specified;
 use mintswarm_proto::job::v1::{BlockReason, Executor, InteractionKind, JobKind, JobStatus};
@@ -39,8 +41,8 @@ use tokio_postgres::error::SqlState;
 use super::locked::{LockBounds, LockedTx, Snapshot, TxError, TxFailure};
 use super::rows::{self, from_bigint, get, job_id, job_key, json_text, to_bigint};
 use super::{
-    DELAY_MAX, DirectiveQuery, JobReads, JobSelect, ListedDirectives, ListedJobs, ListedRuns,
-    RunQuery, sql,
+    ActionKey, DELAY_MAX, DirectiveQuery, DirectiveRow, JobReads, JobSelect, ListedDirectives,
+    ListedJobs, ListedRuns, OfferedTake, RunQuery, sql,
 };
 
 /// Why a [`PgJobQueue`] call failed.
@@ -210,9 +212,9 @@ impl std::fmt::Debug for PgJobQueue {
     }
 }
 
-/// The bound values of one runner's take.
+/// The bound values of one take in a project's claim order: a runner's take, or a console
+/// session's take of one offered job.
 struct Claim<'a> {
-    runner: &'a String,
     project: &'a ProjectId,
     default: i64,
     kinds: &'a Vec<String>,
@@ -288,7 +290,8 @@ impl PgJobQueue {
     /// kinds, stored by their generated `job/v1` names (`JOB_KIND_EVALUATE` and
     /// `JOB_KIND_SWEEP_COMMIT`), the runners' `mode` column, `jobs.refused_at`, the registration
     /// tokens table, the pins' `job_config` table, `runners.revoked_at`, the records table, the
-    /// `field_maps` table, the jobs' statuses stored by their generated `job/v1` names, and the
+    /// `field_maps` table, the `actions` table of `20261214195034_actions`, the jobs' statuses
+    /// stored by their generated `job/v1` names, and the
     /// migrations ledger's rows of `20261205103737_attempt_outcome_names` and
     /// `20261205134030_assign_reason_names`, which change data only. Fails with
     /// [`PgJobQueueError::NotMigrated`] before that, a missing ledger included.
@@ -374,6 +377,208 @@ impl PgJobQueue {
     /// [`LockedTx::finish`].
     pub(crate) async fn begin_locked(&self) -> Result<LockedTx, PgJobQueueError> {
         Ok(LockedTx::begin(&self.pool, &self.bounds).await?)
+    }
+
+    /// The kept clock of the caller's locked transaction `tx`.
+    pub(crate) async fn clock_in(tx: &LockedTx) -> Result<SystemTime, PgJobQueueError> {
+        kept_clock(tx).await
+    }
+
+    /// The job of `key`, whatever its status, executor, holder or scope, as a directive row,
+    /// read in the caller's locked transaction `tx`; `None` when there is no such job.
+    pub(crate) async fn directive_in(
+        tx: &LockedTx,
+        key: i64,
+    ) -> Result<Option<DirectiveRow>, PgJobQueueError> {
+        let (phase_two, implement) = claim_kinds()?;
+        let Some(row) = tx
+            .query_opt(sql::DIRECTIVE_ONE, &[&key, &phase_two, &implement])
+            .await?
+        else {
+            return Ok(None);
+        };
+        let tracker_repository: String = get(&row, rows::LISTED_JOB_COLUMNS + 4)?;
+        rows::directive_row(&row, tracker_repository).map(Some)
+    }
+
+    /// Whether the job of `key` is in the queue, read in the caller's locked transaction `tx`.
+    pub(crate) async fn job_exists_in(tx: &LockedTx, key: i64) -> Result<bool, PgJobQueueError> {
+        get(&tx.query_one(sql::JOB_EXISTS, &[&key]).await?, 0)
+    }
+
+    /// The stored answer of the newest action record of `key` recorded within 24 hours of the
+    /// kept clock, read in the caller's locked transaction `tx`; `None` when there is none.
+    pub(crate) async fn replay_in(
+        tx: &LockedTx,
+        key: &ActionKey<'_>,
+    ) -> Result<Option<Vec<u8>>, PgJobQueueError> {
+        tx.query_opt(
+            sql::ACTION_REPLAY,
+            &[&key.identity, &key.rpc, &key.target, &key.request_id],
+        )
+        .await?
+        .map(|row| get(&row, 0))
+        .transpose()
+    }
+
+    /// Records the action record of `key`, with `client` and the encoded `answer`, at the kept
+    /// clock, in the caller's locked transaction `tx`, whose commit writes it with the effect.
+    pub(crate) async fn record_action_in(
+        tx: &LockedTx,
+        key: &ActionKey<'_>,
+        client: Option<&str>,
+        answer: &[u8],
+    ) -> Result<(), PgJobQueueError> {
+        tx.execute(
+            sql::ACTION_INSERT,
+            &[
+                &key.identity,
+                &client,
+                &key.request_id,
+                &key.rpc,
+                &key.target,
+                &answer,
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// [`JobQueue::take_offered`] in the caller's locked transaction `tx`, which the caller
+    /// commits only on [`OfferTake::Granted`] and rolls back otherwise: a refusal after the
+    /// `capacity` job's deletion leaves that deletion to the rollback. A grant and a held lease
+    /// come with the job's directive row as it stands after the call, and every answer with the
+    /// kept clock.
+    pub(crate) async fn take_offered_in(
+        &self,
+        tx: &LockedTx,
+        job: &JobId,
+        holder: &Holder,
+        lease: Duration,
+        retries: &RetrySettings,
+    ) -> Result<OfferedTake, PgJobQueueError> {
+        let holder_text = rows::holder_text(holder)?;
+        let now = kept_clock(tx).await?;
+        let refused = |refusal| OfferedTake {
+            take: OfferTake::Refused(refusal),
+            row: None,
+            now,
+        };
+        let Ok(key) = job_key(job) else {
+            return Ok(refused(OfferRefusal::NotFound));
+        };
+        let Some(row) = Self::directive_in(tx, key).await? else {
+            return Ok(refused(OfferRefusal::NotFound));
+        };
+        let listed = &row.listed;
+        let found = listed.job.executor == Executor::Runner
+            && executor_of(listed.job.kind) == Executor::Runner
+            && matches!(listed.job.scope, JobScope::Item(_))
+            && listed.job.status != JobStatus::Cancelled;
+        if !found {
+            return Ok(refused(OfferRefusal::NotFound));
+        }
+        if listed.job.status == JobStatus::Leased {
+            let mine = listed
+                .job
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.holder == *holder);
+            if !mine {
+                return Ok(refused(OfferRefusal::Taken));
+            }
+            return Ok(OfferedTake {
+                take: OfferTake::Held(taken(listed.job.clone())?),
+                row: Some(row),
+                now,
+            });
+        }
+        let kind_retries = retries.for_kind(listed.job.kind);
+        if !listed.job.ready(false, listed.paused, kind_retries, now) {
+            return Ok(refused(OfferRefusal::NotReady));
+        }
+        let capacity_only = row.capacity.is_some() && row.other_edges == 0;
+        let (Some(capacity), Some(project)) = (&row.capacity, &listed.project) else {
+            return Ok(refused(OfferRefusal::NotFound));
+        };
+        if offered(&listed.job, listed.paused, capacity_only, kind_retries, now).is_none() {
+            return Ok(refused(OfferRefusal::NotFound));
+        }
+        delete_in(tx, &[job_key(capacity)?]).await?;
+        let (kinds, maxima, default) = overrides(retries)?;
+        let claim = Claim {
+            project,
+            default,
+            kinds: &kinds,
+            maxima: &maxima,
+            selected: &None,
+            limit: 1,
+            holder: &holder_text,
+            lease: seconds(lease),
+        };
+        let granted = self
+            .claim_in(tx, &claim, |candidate, _| candidate.job == *job)
+            .await?;
+        // The offer rule and the take's SQL readiness read the same job on the same clock.
+        debug_assert!(
+            !granted.is_empty(),
+            "the take admitted no offered job {}",
+            job.0
+        );
+        if granted.is_empty() {
+            return Ok(refused(OfferRefusal::NotFound));
+        }
+        let row = Self::directive_in(tx, key)
+            .await?
+            .ok_or_else(|| PgJobQueueError::OutOfRange("a granted job is gone".to_owned()))?;
+        Ok(OfferedTake {
+            take: OfferTake::Granted(taken(row.listed.job.clone())?),
+            row: Some(row),
+            now,
+        })
+    }
+
+    /// [`JobQueue::fail`] in the caller's locked transaction `tx`, under the retries
+    /// `retries` gives for the fenced job's kind. With `expect`, a job key and a holder, a fenced
+    /// job of another key or holder is [`Fenced::Stale`] too, before anything is written.
+    pub(crate) async fn fail_in(
+        tx: &LockedTx,
+        fence: &Fence,
+        failure: AttemptFailure,
+        usage: &Value,
+        retries: impl FnOnce(Kind) -> Retries,
+        expect: Option<(i64, &Holder)>,
+    ) -> Result<Fenced<RetryDecision>, PgJobQueueError> {
+        let Some(job) = fenced_in(tx, fence).await? else {
+            return Ok(Fenced::Stale);
+        };
+        if let Some((key, holder)) = expect
+            && (job.key != key || job.holder != *holder)
+        {
+            return Ok(Fenced::Stale);
+        }
+        let decision = failure.decide(retries(job.kind), job.attempts.saturating_add(1));
+        match decision {
+            RetryDecision::Retry { delay } => {
+                tx.execute(sql::FAIL_RETRY, &[&job.key, &seconds(delay)])
+                    .await?;
+            }
+            RetryDecision::Escalate => {
+                tx.execute(sql::FAIL_ESCALATE, &[&job.key]).await?;
+            }
+            RetryDecision::Refuse => {
+                tx.execute(sql::FAIL_REFUSE, &[&job.key]).await?;
+            }
+        }
+        log_ended_in(
+            tx,
+            &job,
+            fence,
+            LoggedOutcome::Attempt(failure.outcome),
+            usage,
+        )
+        .await?;
+        Ok(Fenced::Accepted(decision))
     }
 
     /// [`JobQueue::coalesce`] in the caller's locked transaction `tx`, whose end writes it: no
@@ -562,7 +767,6 @@ impl PgJobQueue {
                         return Ok(Some(Vec::new()));
                     };
                     let claim = Claim {
-                        runner,
                         project: &project,
                         default,
                         kinds: &kinds,
@@ -572,7 +776,10 @@ impl PgJobQueue {
                         holder: &holder,
                         lease,
                     };
-                    return self.claim_in(tx, &claim).await.map(Some);
+                    let mine = |_: &ClaimCandidate, assigned: Option<&RunnerId>| {
+                        assigned.is_some_and(|assigned| assigned.0 == *runner)
+                    };
+                    return self.claim_in(tx, &claim, mine).await.map(Some);
                 }
                 tx.query(
                     sql::TAKE,
@@ -591,22 +798,7 @@ impl PgJobQueue {
         };
         let mut taken = rows
             .iter()
-            .map(|row| {
-                let key: i64 = get(row, 0)?;
-                let job = rows::job(row)?;
-                let attempt = job
-                    .lease
-                    .as_ref()
-                    .map(|lease| lease.attempt.clone())
-                    .ok_or_else(|| {
-                        PgJobQueueError::OutOfRange("a granted job has no lease".to_owned())
-                    })?;
-                let fence = Fence {
-                    attempt,
-                    lease_epoch: job.lease_epoch.clone(),
-                };
-                Ok((key, Taken { job, fence }))
-            })
+            .map(|row| Ok((get::<i64>(row, 0)?, taken(rows::job(row)?)?)))
             .collect::<Result<Vec<_>, PgJobQueueError>>()?;
         if runner.is_none() {
             taken.sort_by_key(|(key, taken)| {
@@ -625,14 +817,17 @@ impl PgJobQueue {
         self.priority.get(project).cloned().unwrap_or_default()
     }
 
-    /// A runner's take in the locked transaction `tx`, as [`PgJobQueue::take_unless_revoked`]
-    /// describes it: the granted rows, in claim order. It stamps, reads, ranks and charges only
-    /// the ready runner jobs of the runner's own project, `claim.project`, in one list under one
-    /// stride schedule.
+    /// A take in the claim order in the locked transaction `tx`, as
+    /// [`PgJobQueue::take_unless_revoked`] describes a runner's: the granted rows, in claim order.
+    /// It stamps, reads, ranks and charges only the ready runner jobs of `claim.project`, in one
+    /// list under one stride schedule. Every ready runner job of the project is observed, whoever
+    /// it is assigned to, and only those `eligible` accepts, given each with its assigned runner,
+    /// are admitted: a runner's own assignments, or the one job a console session takes.
     async fn claim_in(
         &self,
         tx: &LockedTx,
         claim: &Claim<'_>,
+        eligible: impl Fn(&ClaimCandidate, Option<&RunnerId>) -> bool,
     ) -> Result<Vec<tokio_postgres::Row>, PgJobQueueError> {
         let (phase_two, implement) = claim_kinds()?;
         let now = kept_clock(tx).await?;
@@ -671,9 +866,10 @@ impl PgJobQueue {
             candidates.push(candidate);
         }
         let mine = |candidate: &ClaimCandidate| {
-            assigned
-                .get(&candidate.job)
-                .is_some_and(|runner| runner.as_ref().map(|r| r.0.as_str()) == Some(claim.runner))
+            eligible(
+                candidate,
+                assigned.get(&candidate.job).and_then(Option::as_ref),
+            )
         };
         let settings = self.settings_of(claim.project);
         let mut state = observed_share(tx, claim.project, &settings, &candidates).await?;
@@ -763,6 +959,20 @@ impl PgJobQueue {
         let result = body(&tx).await;
         tx.finish(result).await
     }
+}
+
+/// A granted or held job with the fence of its lease.
+fn taken(job: Job) -> Result<Taken, PgJobQueueError> {
+    let attempt = job
+        .lease
+        .as_ref()
+        .map(|lease| lease.attempt.clone())
+        .ok_or_else(|| PgJobQueueError::OutOfRange("a granted job has no lease".to_owned()))?;
+    let fence = Fence {
+        attempt,
+        lease_epoch: job.lease_epoch.clone(),
+    };
+    Ok(Taken { job, fence })
 }
 
 /// The attempts and epochs of `fences` as `RENEW` binds them, leaving out an epoch above
@@ -1482,28 +1692,8 @@ impl JobQueue for PgJobQueue {
         retries: Retries,
     ) -> Result<Fenced<RetryDecision>, PgJobQueueError> {
         let failure: AttemptFailure = outcome.into();
-        let outcome = failure.outcome;
-        self.locked(async |tx| {
-            let Some(job) = fenced_in(tx, &fence).await? else {
-                return Ok(Fenced::Stale);
-            };
-            let decision = failure.decide(retries, job.attempts.saturating_add(1));
-            match decision {
-                RetryDecision::Retry { delay } => {
-                    tx.execute(sql::FAIL_RETRY, &[&job.key, &seconds(delay)])
-                        .await?;
-                }
-                RetryDecision::Escalate => {
-                    tx.execute(sql::FAIL_ESCALATE, &[&job.key]).await?;
-                }
-                RetryDecision::Refuse => {
-                    tx.execute(sql::FAIL_REFUSE, &[&job.key]).await?;
-                }
-            }
-            log_ended_in(tx, &job, &fence, LoggedOutcome::Attempt(outcome), &usage).await?;
-            Ok(Fenced::Accepted(decision))
-        })
-        .await
+        self.locked(async |tx| Self::fail_in(tx, &fence, failure, &usage, |_| retries, None).await)
+            .await
     }
 
     async fn renew(
@@ -1523,6 +1713,102 @@ impl JobQueue for PgJobQueue {
             renewed = renewed_fences(&rows)?;
         }
         Ok(unrenewed(fences, &renewed))
+    }
+
+    async fn take_offered(
+        &self,
+        job: JobId,
+        holder: Holder,
+        lease: Duration,
+        retries: RetrySettings,
+    ) -> Result<OfferTake, PgJobQueueError> {
+        let tx = LockedTx::begin(&self.pool, &self.bounds).await?;
+        match self
+            .take_offered_in(&tx, &job, &holder, lease, &retries)
+            .await
+        {
+            Ok(taken) if matches!(taken.take, OfferTake::Granted(_)) => {
+                tx.finish(Ok(taken.take)).await
+            }
+            // Nothing granted: rolled back, so a deleted `capacity` job comes back.
+            Ok(taken) => {
+                tx.rollback().await?;
+                Ok(taken.take)
+            }
+            Err(error) => tx.finish(Err(error)).await,
+        }
+    }
+
+    async fn renew_held(
+        &self,
+        holder: Holder,
+        fences: Vec<JobFence>,
+        lease: Duration,
+    ) -> Result<HeldRenewal, PgJobQueueError> {
+        let holder = rows::holder_text(&holder)?;
+        let keyed: Vec<Option<(i64, String, i64)>> = fences
+            .iter()
+            .map(|fenced| {
+                let key = job_key(&fenced.job).ok()?;
+                let epoch = i64::try_from(fenced.fence.lease_epoch.0).ok()?;
+                Some((key, fenced.fence.attempt.0.clone(), epoch))
+            })
+            .collect();
+        let mut jobs = Vec::new();
+        let mut attempts = Vec::new();
+        let mut epochs = Vec::new();
+        for (key, attempt, epoch) in keyed.iter().flatten() {
+            jobs.push(*key);
+            attempts.push(attempt.clone());
+            epochs.push(*epoch);
+        }
+        let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
+        let statement = object.prepare_cached(sql::RENEW_HELD).await.map_err(pg)?;
+        let rows = object
+            .query(
+                &statement,
+                &[&jobs, &attempts, &epochs, &seconds(lease), &holder],
+            )
+            .await
+            .map_err(pg)?;
+        let mut renewed = HashMap::new();
+        let mut held = Vec::new();
+        let mut plane_time = None;
+        for row in &rows {
+            let what: String = get(row, 0)?;
+            let expires: SystemTime = get(row, 4)?;
+            if what == "clock" {
+                plane_time = Some(expires);
+                continue;
+            }
+            let key: i64 = get(row, 1)?;
+            let attempt: String = get(row, 2)?;
+            let epoch: i64 = get(row, 3)?;
+            if what == "renewed" {
+                renewed.insert((key, attempt, epoch), expires);
+            } else {
+                held.push((
+                    key,
+                    JobFence {
+                        job: job_id(key),
+                        fence: Fence {
+                            attempt: AttemptId(attempt),
+                            lease_epoch: LeaseEpoch(from_bigint(epoch, "lease_epoch")?),
+                        },
+                    },
+                ));
+            }
+        }
+        held.sort_by_key(|(key, _)| *key);
+        Ok(HeldRenewal {
+            leases: keyed
+                .iter()
+                .map(|fence| fence.as_ref().and_then(|fence| renewed.get(fence).copied()))
+                .collect(),
+            held: held.into_iter().map(|(_, fence)| fence).collect(),
+            plane_time: plane_time
+                .ok_or_else(|| PgJobQueueError::OutOfRange("a renewal read no clock".to_owned()))?,
+        })
     }
 
     async fn expire(&self, retries: RetrySettings) -> Result<Vec<Expired>, PgJobQueueError> {

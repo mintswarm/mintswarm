@@ -11,9 +11,9 @@
 //!   and keeps for the rest of the transaction, read back as `clock!()`. All of a primitive's
 //!   stamps are one instant, and a wait for the lock neither shortens a lease nor back-dates a
 //!   stamp, as `now()`, the transaction's start, before the lock wait, would;
-//! - in the lock-free [`RENEW`], [`ANY_EXPIRED`], [`PRUNE_ATTEMPTS`], [`ANY_TO_ASSIGN`], the
-//!   presence writes, [`RUNNER_ROW`] and the Control API's [`JOBS_PROJECT`] and [`JOB_ONE`],
-//!   `statement_timestamp()`, the time that statement began.
+//! - in the lock-free [`RENEW`], [`RENEW_HELD`], [`ANY_EXPIRED`], [`PRUNE_ATTEMPTS`],
+//!   [`ANY_TO_ASSIGN`], the presence writes, [`RUNNER_ROW`] and the Control API's
+//!   [`JOBS_PROJECT`] and [`JOB_ONE`], `statement_timestamp()`, the time that statement began.
 //!
 //! A window is written `<clock> + make_interval(secs => -$n::double precision) < column`, with
 //! the bound in seconds. A runner-supplied time is read only after `rfc3339!` holds, inside a
@@ -698,6 +698,33 @@ pub(super) const RENEW: &str = "UPDATE mintswarm.jobs j \
      AND j.status = 'JOB_STATUS_LEASED' AND j.lease_expires_at > statement_timestamp() \
      RETURNING j.lease_attempt, j.lease_epoch";
 
+/// Renews the unexpired leases the holder text `$5` holds that the jobs `$1`, attempts `$2` and
+/// epochs `$3` fence, by `$4` seconds from the plane's clock, and reads that holder's unexpired
+/// leases, all in one statement without the lock, so it reads the clock as
+/// `statement_timestamp()`. Each row gives what it is, its job, attempt, epoch and expiry:
+/// `renewed` for a lease it renewed, with its new expiry; `held` for every unexpired lease of the
+/// holder, as the statement's snapshot holds it; and one `clock` row with the statement's clock
+/// alone. A fence of another holder, or whose job, attempt or epoch does not match, gives no
+/// `renewed` row.
+pub(super) const RENEW_HELD: &str = "WITH renewed AS (\
+     UPDATE mintswarm.jobs j \
+     SET lease_expires_at = statement_timestamp() + make_interval(secs => $4) \
+     FROM unnest($1::bigint[], $2::text[], $3::bigint[]) AS f(job, attempt, epoch) \
+     WHERE j.id = f.job AND j.lease_attempt = f.attempt AND j.lease_epoch = f.epoch \
+     AND j.status = 'JOB_STATUS_LEASED' AND j.lease_holder = $5::text \
+     AND j.lease_expires_at > statement_timestamp() \
+     RETURNING j.id, j.lease_attempt, j.lease_epoch, j.lease_expires_at) \
+     SELECT 'renewed'::text, r.id, r.lease_attempt, r.lease_epoch, r.lease_expires_at \
+     FROM renewed r \
+     UNION ALL \
+     SELECT 'held'::text, j.id, j.lease_attempt, j.lease_epoch, j.lease_expires_at \
+     FROM mintswarm.jobs j \
+     WHERE j.status = 'JOB_STATUS_LEASED' AND j.lease_holder = $5::text \
+     AND j.lease_expires_at > statement_timestamp() \
+     UNION ALL \
+     SELECT 'clock'::text, CAST(NULL AS bigint), CAST(NULL AS text), CAST(NULL AS bigint), \
+     statement_timestamp()";
+
 /// Deletes the attempt log's rows that ended more than `$1` whole seconds before the plane's
 /// clock, and gives how many. It runs on its own, without the lock, since the attempt log is not
 /// queue state, so it reads the clock as `statement_timestamp()`. `ended_at` is not a stamped
@@ -887,8 +914,8 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `20261204153634_field_maps`, `20261205014607_job_v1_names`,
 /// `20261205103737_attempt_outcome_names`, `20261205104047_job_kind_names` and
 /// `20261205134030_assign_reason_names` migrations create it, and as
-/// `20261212105750_reconcile_pull_kind` and `20261213020659_priority_reads` widen it, is in
-/// place: the plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
+/// `20261212105750_reconcile_pull_kind` and `20261213020659_priority_reads` widen it and
+/// `20261214195034_actions` adds the Control API's action records beside it, is in place: the plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
 /// `jobs_service_kind` constraint admitting `JOB_KIND_EVALUATE` and `JOB_KIND_SWEEP_COMMIT` by
 /// their generated `job/v1` names, and `JOB_KIND_RECONCILE_PULL` and `JOB_KIND_PRIORITY_READ`
 /// beside them, the runners' `mode` column, the jobs' `refused_at` column, the registration tokens table,
@@ -926,6 +953,7 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
          AND NOT attisdropped) \
      AND to_regclass('mintswarm.records') IS NOT NULL \
      AND to_regclass('mintswarm.field_maps') IS NOT NULL \
+     AND to_regclass('mintswarm.actions') IS NOT NULL \
      AND EXISTS (SELECT 1 FROM pg_constraint \
          WHERE conname = 'jobs_status_check' AND conrelid = to_regclass('mintswarm.jobs') \
          AND pg_get_constraintdef(oid) LIKE '%JOB_STATUS_OPEN%') \
@@ -1065,6 +1093,47 @@ pub(super) const DIRECTIVES_OF_PROJECT: &str = concat!(
      OR (j.status = 'JOB_STATUS_LEASED' AND j.lease_holder = $2::text))"
 );
 
+/// The job `$1`, whatever its status, executor, holder or scope, with [`DIRECTIVES_OF_PROJECT`]'s
+/// columns in its order, `$2` the phase-2 kinds and `$3` the implement kind, and one more, last:
+/// its project's tracker repository. It compares no time: a session's take judges the row on the
+/// kept clock.
+pub(super) const DIRECTIVE_ONE: &str = concat!(
+    listed_job_columns!(),
+    ", (SELECT min(b.blocker_id) FROM mintswarm.job_blocks b \
+     WHERE b.blocked_id = j.id AND b.reason = 'BLOCK_REASON_CAPACITY'), \
+     (SELECT count(*) FROM mintswarm.job_blocks b \
+     WHERE b.blocked_id = j.id AND b.reason <> 'BLOCK_REASON_CAPACITY'), \
+     j.phase2_ready_at, ",
+    item_started!("j.work_item_id", "$2", "$3"),
+    ", coalesce((SELECT ",
+    tracker_repository!(),
+    " FROM mintswarm.projects p WHERE p.project_id = coalesce(j.project_id, w.project_id)), '') \
+     FROM mintswarm.jobs j \
+     LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
+     WHERE j.id = $1"
+);
+
+/// The stored answer of the newest action record of identity `$1`, RPC `$2`, target `$3` and
+/// request id `$4` recorded within 24 hours of the kept clock; no row when there is none.
+pub(super) const ACTION_REPLAY: &str = concat!(
+    "SELECT a.answer FROM mintswarm.actions a \
+     WHERE a.identity = $1::text AND a.rpc = $2::text AND a.target = $3::text \
+     AND a.request_id = $4::text AND a.recorded_at > ",
+    clock!(),
+    " - interval '24 hours' \
+     ORDER BY a.recorded_at DESC, a.id DESC LIMIT 1"
+);
+
+/// Records a committed Control API write at the kept clock: identity `$1`, client `$2` or NULL,
+/// request id `$3`, RPC `$4`, target `$5` and the encoded answer `$6`.
+pub(super) const ACTION_INSERT: &str = concat!(
+    "INSERT INTO mintswarm.actions \
+     (identity, client, request_id, rpc, target, recorded_at, answer) \
+     VALUES ($1, $2, $3, $4, $5, ",
+    clock!(),
+    ", $6)"
+);
+
 /// Every SQL text above, for the checks below.
 #[cfg(test)]
 pub(super) const ALL: &[&str] = &[
@@ -1130,6 +1199,10 @@ pub(super) const ALL: &[&str] = &[
     JOB_ONE,
     STAGE_RUNS,
     DIRECTIVES_OF_PROJECT,
+    RENEW_HELD,
+    DIRECTIVE_ONE,
+    ACTION_REPLAY,
+    ACTION_INSERT,
 ];
 
 #[cfg(test)]
@@ -1140,8 +1213,8 @@ mod tests {
 
     use super::{
         ALL, ANY_EXPIRED, ANY_TO_ASSIGN, CLOCK, EXPIRE, JOB_ONE, JOBS_PROJECT, LOG_REASSIGNED,
-        PLANE_TIME, PRESENCE_HEARTBEAT, PRESENCE_HELLO, PRUNE_ATTEMPTS, RENEW, RUNNER_ROW,
-        RUNNER_STATS, SCHEMA_READY, STAGE_RUNS,
+        PLANE_TIME, PRESENCE_HEARTBEAT, PRESENCE_HELLO, PRUNE_ATTEMPTS, RENEW, RENEW_HELD,
+        RUNNER_ROW, RUNNER_STATS, SCHEMA_READY, STAGE_RUNS,
     };
 
     /// The columns only the plane's clock may stamp or be compared with.
@@ -1432,6 +1505,7 @@ mod tests {
         for sql in ALL.iter().copied() {
             let lock_free = [
                 RENEW,
+                RENEW_HELD,
                 ANY_EXPIRED,
                 PRUNE_ATTEMPTS,
                 PRESENCE_HELLO,
@@ -1741,6 +1815,7 @@ mod tests {
             "'revoked_at'",
             "'mintswarm.records'",
             "'mintswarm.field_maps'",
+            "'mintswarm.actions'",
             "'jobs_status_check'",
             "'%JOB_STATUS_OPEN%'",
             "'mintswarm_migrations.ledger'",

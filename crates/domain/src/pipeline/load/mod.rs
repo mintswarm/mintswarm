@@ -16,7 +16,8 @@
 //! ([`CallTable`]), every `$param.<name>` substituted; phase 4 type-checks every call occurrence
 //! of the table against the namespace, the built-in signatures, the context's tracker action
 //! names and its factory settings, resolves each built-in's mode and threshold arguments, and
-//! checks every kind's outcome field and every action's evidence declaration; phase 5 checks routing and resolves every call occurrence's routing per outcome and status
+//! checks every kind's outcome field and every action's evidence declaration, refusing
+//! `origin_run` in a pipeline with no opening run; phase 5 checks routing and resolves every call occurrence's routing per outcome and status
 //! into the routing table ([`RoutingTable`]); phase 6 checks termination: a guard on every
 //! backward transfer, counter rank, the shape of `exceeded` chains and an acyclic invocation
 //! graph, and records each call list's counters and ranks in the loop table ([`LoopTable`]);
@@ -26,8 +27,9 @@
 //! instance's per-exit assigned sets in the assignment table ([`AssignmentTable`]), with each
 //! sequence instance's declared outputs left unassigned on `done`; phase 8 checks
 //! well-formedness: every call occurrence reachable in the report's flow graph, a way out of
-//! every human call, every required sequence output assigned on `done` and unambiguous issue
-//! triggers; phase 9 checks that no credential-bearing provider of the provider table reaches a
+//! every human call, every required sequence output assigned on `done`, unambiguous issue
+//! triggers, and `pr` triggers whose keys stand together and whose `check` names a check the
+//! program carries; phase 9 checks that no credential-bearing provider of the provider table reaches a
 //! `command` action, directly, through `$in.<name>`, a template placeholder or `check_verdict`'s
 //! assessment; the report phase, phase 10, resolves the lifecycle state of every non-sequence call occurrence, refusing one
 //! that resolves to none, and records each pipeline's [`LoadReport`]: the safeguards it leaves
@@ -352,6 +354,14 @@ pub enum LoadErrorCode {
     AmbiguousTrigger,
     /// Two issue triggers with the same type, labels and trust.
     DuplicateTrigger,
+    /// A `pr` trigger whose keys do not stand together: events of two classes, or a `check`,
+    /// `action` or `sender` its events refuse or require.
+    TriggerKeys,
+    /// A `pr` trigger's `check` that no `check` key of a call outside the check-event pipelines
+    /// carries.
+    UnknownCheck,
+    /// A `{ provided: origin_run }` in a pipeline whose trigger has no opening run.
+    NoOpeningRun,
     /// A credential-bearing provider bound, directly or through inputs, to a `command` action.
     CredentialUnderCommand,
     /// A kind's `outcome` field without an enum of strings at `properties.<field>.enum` of its
@@ -433,6 +443,9 @@ impl LoadErrorCode {
             LoadErrorCode::UnassignedSequenceOutput => "unassigned_sequence_output",
             LoadErrorCode::AmbiguousTrigger => "ambiguous_trigger",
             LoadErrorCode::DuplicateTrigger => "duplicate_trigger",
+            LoadErrorCode::TriggerKeys => "trigger_keys",
+            LoadErrorCode::UnknownCheck => "unknown_check",
+            LoadErrorCode::NoOpeningRun => "no_opening_run",
             LoadErrorCode::CredentialUnderCommand => "credential_under_command",
             LoadErrorCode::OutcomeEnum => "outcome_enum",
             LoadErrorCode::UndeclaredOutcome => "undeclared_outcome",

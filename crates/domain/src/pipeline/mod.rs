@@ -142,9 +142,10 @@ pub use reserved::CONTROL_WORDS;
 pub use scalar::{Duration, DurationUnit, ExitCode, ExitCodes, Name, Outcome, name_core};
 pub use schema::{PinnedSchema, SchemaError, SchemaReference, Violation};
 pub use trigger::{
-    Author, Authors, CancelOn, CommentEvent, CommentIssue, CommentKind, CommentPr, CommentSubject,
-    CommentTrigger, Concurrency, ConcurrencyPer, IssueTrigger, Limit, LimitPer, NonEmptyString,
-    PrEvent, PrSource, PrState, PrTrigger, Sender, Trigger, TriggerOn, Trust,
+    Author, Authors, CancelOn, CheckAction, CommentEvent, CommentIssue, CommentKind, CommentPr,
+    CommentSubject, CommentTrigger, Concurrency, ConcurrencyPer, IssueTrigger, Limit, LimitPer,
+    NonEmptyString, PrEvent, PrEventClass, PrSource, PrState, PrTrigger, Sender, Trigger,
+    TriggerOn, Trust,
 };
 
 #[cfg(test)]

@@ -27,8 +27,8 @@ use super::subscribe::{
     heartbeat_period,
 };
 use super::{
-    Cursor, Filter, Gap, ITEM_CHANGED_KIND, MERGE_REFUSED_KIND, PULL_CHANGED_KIND, Retention,
-    StoreFailure, WEBHOOK_KIND, WatchLog,
+    Cursor, DIRECTIVE_PENDING_KIND, Filter, Gap, ITEM_CHANGED_KIND, MERGE_REFUSED_KIND,
+    PULL_CHANGED_KIND, Retention, StoreFailure, WEBHOOK_KIND, WatchLog,
 };
 
 /// The most events one `ListWatchEvents` page returns; a larger `limit` is capped to it
@@ -57,6 +57,7 @@ const PRODUCED_KINDS: &[&str] = &[
     MERGE_REFUSED_KIND,
     ITEM_CHANGED_KIND,
     PULL_CHANGED_KIND,
+    DIRECTIVE_PENDING_KIND,
 ];
 
 /// The watch service's RPCs, `Subscribe`, `ListWatchEvents` and `GetServerInfo`, over the store

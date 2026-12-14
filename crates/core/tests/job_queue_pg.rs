@@ -2208,6 +2208,11 @@ const PIN_PROGRAM_UP: &str =
 const PIN_PROGRAM_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261214110018_pin_program.down.sql");
 
+/// The migration that adds the Control API's action records.
+const ACTIONS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261214195034_actions.up.sql");
+const ACTIONS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261214195034_actions.down.sql");
 /// The migration that adds the approved shape's record of pushed heads.
 const PULL_HEAD_SHAPES_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261214210251_pull_head_shapes.up.sql");
@@ -2322,6 +2327,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
         "the pull head shapes' down migration",
     )
     .await;
+    run_migration(&admin, ACTIONS_DOWN, "the action records' down migration").await;
     run_migration(&admin, PIN_PROGRAM_DOWN, "the pin program's down migration").await;
     run_migration(
         &admin,
@@ -2474,6 +2480,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
     )
     .await;
     run_migration(&admin, PIN_PROGRAM_UP, "the pin program's up migration").await;
+    run_migration(&admin, ACTIONS_UP, "the action records' up migration").await;
     run_migration(
         &admin,
         PULL_HEAD_SHAPES_UP,

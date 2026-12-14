@@ -1,8 +1,8 @@
 //! Triggers: the `issue`, `comment` and `pr` forms, with `limit` and `concurrency`.
 //!
-//! Which keys may stand together beyond the forms (lifecycle and refusal events in one `pr`
-//! trigger, `label` with `labeled`, where `per: pr` and `cancel_on` are legal) is the loader's
-//! question, not the parser's.
+//! Which keys may stand together beyond the forms (refusal, lifecycle and check events in one
+//! `pr` trigger, `check` and `action` with check events, `label` with `labeled`, where `per: pr`
+//! and `cancel_on` are legal) is the loader's question, not the parser's.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -15,6 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::FormError;
 use super::call::{Chain, one_key};
+use super::check::CheckName;
 use super::scalar::Name;
 
 /// A string that is never empty: an issue type, a label, a branch name or a glob.
@@ -705,7 +706,7 @@ impl JsonSchema for Authors {
     }
 }
 
-/// A `pr` trigger's event: a refusal event or a lifecycle event.
+/// A `pr` trigger's event: a refusal event, a lifecycle event or a check event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PrEvent {
@@ -725,9 +726,85 @@ pub enum PrEvent {
     Edited,
     /// Lifecycle: a label was added.
     Labeled,
+    /// Check: a button of the named keeper check run was clicked (`check_run.requested_action`).
+    RequestedAction,
+    /// Check: GitHub's re-run link of the named keeper check run was used
+    /// (`check_run.rerequested`).
+    Rerequested,
 }
 
-/// A `pr.sender` entry: who may have added the label.
+/// The class of a [`PrEvent`]; one `pr` trigger takes events of one class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PrEventClass {
+    /// `checks_failed`, `conflict` and `changes_requested`.
+    Refusal,
+    /// `opened`, `reopened`, `synchronize`, `edited` and `labeled`.
+    Lifecycle,
+    /// `requested_action` and `rerequested`.
+    Check,
+}
+
+impl PrEventClass {
+    /// The class as `pipelines.md` names it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PrEventClass::Refusal => "refusal",
+            PrEventClass::Lifecycle => "lifecycle",
+            PrEventClass::Check => "check",
+        }
+    }
+}
+
+impl fmt::Display for PrEventClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PrEvent {
+    /// The event's class.
+    pub fn class(self) -> PrEventClass {
+        match self {
+            PrEvent::ChecksFailed | PrEvent::Conflict | PrEvent::ChangesRequested => {
+                PrEventClass::Refusal
+            }
+            PrEvent::Opened
+            | PrEvent::Reopened
+            | PrEvent::Synchronize
+            | PrEvent::Edited
+            | PrEvent::Labeled => PrEventClass::Lifecycle,
+            PrEvent::RequestedAction | PrEvent::Rerequested => PrEventClass::Check,
+        }
+    }
+}
+
+/// A `pr.action` value: the identifier of the keeper check run's button a `requested_action`
+/// event clicked. Only `rerun` may start a pipeline; `continue` and `accept` answer the review
+/// cap's human call, and the loader refuses them here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckAction {
+    /// `rerun`: run the check's pipeline again.
+    Rerun,
+    /// `continue`: grant the capped review loop more rounds.
+    Continue,
+    /// `accept`: accept the capped review as it stands.
+    Accept,
+}
+
+impl CheckAction {
+    /// The identifier as written.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CheckAction::Rerun => "rerun",
+            CheckAction::Continue => "continue",
+            CheckAction::Accept => "accept",
+        }
+    }
+}
+
+/// A `pr.sender` entry: who may have added the label, or, with check events, clicked the button
+/// or the re-run link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Sender {
     /// `keeper`: the factory's keeper App.
@@ -797,7 +874,8 @@ fn pr_events<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<PrEvent>,
     non_empty(deserializer, "pr event list")
 }
 
-/// `pr: { events, head, source, base, label, sender }`: matches an event on a PR.
+/// `pr: { events, head, source, base, label, check, action, sender }`: matches an event on a PR,
+/// or, with check events, on the PR's keeper check run named `check`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PrTrigger {
@@ -817,7 +895,13 @@ pub struct PrTrigger {
     /// The label a `labeled` event added.
     #[serde(default)]
     pub label: Option<NonEmptyString>,
-    /// Who may have added the label.
+    /// The keeper check run whose check events it matches; with check events only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<CheckName>,
+    /// The button a `requested_action` event clicked; with `requested_action` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<CheckAction>,
+    /// Who may have added the label, or clicked the check run's button or re-run link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender: Option<Vec<Sender>>,
 }
