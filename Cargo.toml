@@ -32,6 +32,8 @@ incremental = false
 # jsonschema, the kind schema validator, and the larger crates it links: built without debug info
 # and at opt-level 1. Every test binary that links the pipeline loader links all of them, and at
 # the defaults they doubled each such binary's code and added half again to its debug info.
+# regex-automata, regex-syntax and num-bigint are shared with the workspace's other dependencies,
+# so every dev and test build loses their debug info.
 [profile.dev.package.jsonschema]
 debug = false
 opt-level = 1
