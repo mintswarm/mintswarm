@@ -1,23 +1,36 @@
 # Console MCP
 
-The console MCP, `@mintswarm/console-mcp`, is the MCP server through which a person's own agent session reads the factory. Every tool it offers is one [Control API](control-api.md) call to the plane at the address in `MSW_PLANE_URL`; it reads no database and no tracker of its own. The design is [#578](https://github.com/mintswarm/mintswarm/issues/578).
+The console MCP, `@mintswarm/console-mcp`, is the MCP server through which a person's own agent session reads and directs the factory. Its tools make [Control API](control-api.md) calls to the plane at the address in `MSW_PLANE_URL`; it reads no database and no tracker of its own. An observe tool makes one call; a directive tool may make more than one, and every answer comes from calls made for that tool call. While the session holds directives, the console MCP renews their leases in the background and gives up any held past its hold limit. The design is [#578](https://github.com/mintswarm/mintswarm/issues/578), and the directive calls are [#577](https://github.com/mintswarm/mintswarm/issues/577)'s.
 
 ## Where it lives
 
-- [`mcp/packages/console-mcp/src/main.ts`](../../mcp/packages/console-mcp/src/main.ts): the launch, which checks `MSW_PLANE_URL` and connects the server on stdio.
-- [`mcp/packages/console-mcp/src/plane.ts`](../../mcp/packages/console-mcp/src/plane.ts): `planeUrl`, the address check, and `createObserveClient`, the `ObserveService` client over gRPC.
-- [`mcp/packages/console-mcp/src/tools.ts`](../../mcp/packages/console-mcp/src/tools.ts): the tool table and `inputSchema`, which derives each tool's input schema from its request message.
-- [`mcp/packages/console-mcp/src/server.ts`](../../mcp/packages/console-mcp/src/server.ts): `createServer`, with its own `tools/list` and `tools/call` handlers.
-- [`mcp/packages/console-mcp/src/errors.ts`](../../mcp/packages/console-mcp/src/errors.ts): `errorLine`, the one line a failed call answers with.
-- [`mcp/packages/console-mcp/tests/`](../../mcp/packages/console-mcp/tests/): the tests, against an in-process fake `ObserveService` on a loopback port, and through the bundle.
+- [`mcp/packages/console-mcp/src/main.ts`](../../mcp/packages/console-mcp/src/main.ts): the launch, which gathers the process's values, composes the server with `startConsole`, connects it on stdio and starts the leases.
+- [`mcp/packages/console-mcp/src/plane.ts`](../../mcp/packages/console-mcp/src/plane.ts): `planeUrl`, the address check, and `createClients`, the `ObserveService` and `ControlService` clients over one gRPC transport; `createObserveClient` gives the observe client alone.
+- [`mcp/packages/console-mcp/src/tools.ts`](../../mcp/packages/console-mcp/src/tools.ts): the observe tool table and `inputSchema`, which derives each tool's input schema from its request message.
+- [`mcp/packages/console-mcp/src/directives.ts`](../../mcp/packages/console-mcp/src/directives.ts): the directive tools, with their own schemas, retries and reports.
+- [`mcp/packages/console-mcp/src/leases.ts`](../../mcp/packages/console-mcp/src/leases.ts): `Leases`, the held fences with renewal, adoption, the given-up set and the hold limit, and the `Scheduler` with its two timers.
+- [`mcp/packages/console-mcp/src/identity.ts`](../../mcp/packages/console-mcp/src/identity.ts): the parent-process read, the UUIDv7 session id and `SessionRecord`, the identity record.
+- [`mcp/packages/console-mcp/src/limits.ts`](../../mcp/packages/console-mcp/src/limits.ts): the runner binary lookup, the `tool wall-clock` read and the stage table.
+- [`mcp/packages/console-mcp/src/server.ts`](../../mcp/packages/console-mcp/src/server.ts): `startConsole`, which composes the record, the leases and the server, with its own `tools/list` and `tools/call` handlers.
+- [`mcp/packages/console-mcp/src/errors.ts`](../../mcp/packages/console-mcp/src/errors.ts): `refusalOf`, a refusal's code, reason and message, and `errorLine`, the one line a failed call answers with.
+- [`mcp/packages/console-mcp/tests/`](../../mcp/packages/console-mcp/tests/): the tests, against an in-process fake plane serving `ObserveService` and `ControlService` on one loopback port, with a hand-driven scheduler and a fake `mintswarm-runner`, and through the bundle.
 
-The client is generated from [`api/proto/mintswarm/control/v1`](../../api/proto/mintswarm/control/v1) and its imports by `mcp/scripts/generate.mjs`, into `build/gen/es/`.
+The clients are generated from [`api/proto/mintswarm/control/v1`](../../api/proto/mintswarm/control/v1) and its imports by `mcp/scripts/generate.mjs`, into `build/gen/es/`. Every call carries the header `x-mintswarm-client: console-mcp`, and none sets a deadline.
 
 ## Launch
 
-`pnpm --dir mcp build` writes the bundle, `build/mcp/console-mcp/console-mcp.mjs`, the package's `bin`. A session starts it as a stdio MCP server, with `MSW_PLANE_URL` set to the plane's API listener: a typical value is `http://127.0.0.1:8788`, the `--api-listen` default of `mintswarm-server serve`. The tools call the Control API at that address, as gRPC over HTTP/2, cleartext for `http` and TLS for `https`.
+`pnpm --dir mcp build` writes the bundle, `build/mcp/console-mcp/console-mcp.mjs`, the package's `bin`. A session starts it as a stdio MCP server in its project directory, with `MSW_PLANE_URL` set to the plane's API listener: a typical value is `http://127.0.0.1:8788`, the `--api-listen` default of `mintswarm-server serve`. The tools call the Control API at that address, as gRPC over HTTP/2, cleartext for `http` and TLS for `https`.
 
 `MSW_PLANE_URL` counts as unset when it is absent or empty, when it holds `${`, as a placeholder a launcher left unexpanded does, or when it is not an absolute `http` or `https` URL with a host. When it is unset, the console MCP writes one line to stderr, `console-mcp: MSW_PLANE_URL is unset or not an absolute http(s) URL`, without the value, and exits with 1 before it reads stdio.
+
+Otherwise it takes its working directory as the root and, in order:
+
+1. reads the hold limits by running `mintswarm-runner --work-dir build/runner tool wall-clock`, the binary found through `MSW_BIN_DIR` (see [Hold limit](#hold-limit));
+2. reads its parent process and loads or creates its identity record (see [Session identity](#session-identity));
+3. connects on stdio;
+4. makes one `RenewDirectives` call with no fences, which re-adopts the leases the plane says it holds (see [Renewal](#renewal)).
+
+A failure of any of these after the address check is one line on stderr, and the server goes on: without hold limits it takes no directive, without a parent identity it keeps no record, and a failed start renewal re-adopts nothing.
 
 ## Observe tools
 
@@ -36,18 +49,95 @@ Each tool makes exactly one `ObserveService` call, `mintswarm.control.v1.Observe
 
 Paging, filtering and each field's meaning are the RPC's own; [`observe.proto`](../../api/proto/mintswarm/control/v1/observe.proto) describes them.
 
-The directive tools, which direct the factory through the Control API's directive calls, are planned.
+## Directive tools
+
+The directive tools take, hold and release directives as this session, through the directive calls of [`control.proto`](../../api/proto/mintswarm/control/v1/control.proto):
+
+| Tool | RPC | Arguments | Answers |
+| --- | --- | --- | --- |
+| `directive_list` | `ObserveService.ListDirectives` | `ListDirectivesRequest` without `session` | one page of the project's pending directives, then those this session holds |
+| `directive_acknowledge` | `ControlService.AcknowledgeDirective` | `job` | the held directive |
+| `directive_release` | `ControlService.ReleaseDirective` | `job`, and exactly one of `abandoned` or `published` | `{ "directive", "granted" }`, the directive after the release and the directives it granted |
+
+- **`directive_list`** makes one `ListDirectives` call with this session's UUID as `session`, and answers the response's proto JSON.
+- **`directive_acknowledge`** makes one `AcknowledgeDirective` call with a fresh `request_id`. On `UNAVAILABLE` it tries again at once with the same `request_id`, at most twice more. A granted directive is held from then on: it is renewed, and its hold limit starts. A job that is gone or not offered, `DIRECTIVE_NOT_FOUND`, is a no-op, answered `{ "no_op": true, "reason", "message" }` and not as an error. Every other refusal, `DIRECTIVE_TAKEN` included, is the usual error line. Without hold limits it is refused before any call.
+- **`directive_release`** releases the directive this session holds for `job`, under its fence. `abandoned` is an empty object. `published` names where the result is, with exactly one of `artefacts` (a list of `{ number, sha256 }`), `head` (the full commit id pushed) or `outcome`. A job this session holds no directive of is refused before any call; `timed_out` is not offered, since only the hold limit releases with it. The call carries a fresh `request_id`. On `UNAVAILABLE` it waits for the next renewal and tries again with the same `request_id`, after every renewal outcome, until:
+  - the plane answers otherwise, which is reported;
+  - a renewal answers the fence `revoked`, after which it tries one last time and reports that answer;
+  - the fence's last `expires_at` passes, when it reports the `UNAVAILABLE` refusal with lease `unknown`;
+  - the hold limit takes the fence, when it reports the hold limit's release.
+
+  A successful release gives the fence up, so it is no longer renewed.
+
+### Refusal report
+
+A refused release answers one `isError` line of JSON, `{ "refusal": { "code", "reason", "message" }, "lease" }`, with no case of its own for any result or code. The refusal is the gRPC code's name, the `ErrorInfo` reason in domain `mintswarm.dev` (left out when the status carries none) and the message. The lease is taken from a fresh `RenewDirectives` call of that fence, never from the refusal:
+
+- `held`: the renewal renewed it, so the session still holds the lease and may release again;
+- `revoked`: the renewal answered it revoked, and the fence is no longer renewed;
+- `unknown`: the renewal failed, and the fence is kept until a renewal answers it.
+
+A release whose fence the hold limit took while the release waited answers `{ "hold_limit": { "released": true, "directive" } | { "released": false }, "lease": "unknown" }` once the hold limit's own release has ended.
+
+## Session identity
+
+The console MCP holds leases as `session:<uuid>`, its session's UUIDv7. It keeps the UUID in its identity record, `build/console-mcp/sessions/<parent_pid>-<parent_started>.json` under the root, for the process it runs under, the Claude Code process:
+
+- `parent_pid` is the parent's pid, and `parent_started` its start time: on Linux field 22 of `/proc/<pid>/stat`, elsewhere `ps -o lstart=` in the C locale, read as the session MCP's [`marker.ts`](../../mcp/packages/session-mcp/src/marker.ts) reads it. In the file name every character of `parent_started` outside `[A-Za-z0-9._-]` becomes `_`.
+- The record holds `session`, `parent_pid`, `parent_started`, `holds` and `given_up`. `holds` is keyed by job, each with the lease's `attempt` and `lease_epoch`, the job's `kind` and the hold limit's `deadline` in RFC 3339. `given_up` lists the fences given up, each a `job`, `attempt` and `lease_epoch`.
+- It is written through a temporary file renamed over it, and a failed write is one stderr line.
+
+A console MCP restarted under the same parent loads the record and keeps its identity. Its start renewal lists in `held` the fences the plane says the session holds, and it adopts each that it has not given up: with the record's kind and deadline when the record has that fence, otherwise with the kind from one `GetJob` call and the deadline counted from then. Record holds the plane no longer lists are dropped. A console MCP under another parent, or one whose record is missing or malformed, gets a new UUID and writes a new record. When the parent cannot be read, every start takes a new UUID and keeps no record; the leases left behind expire on the plane. Old records are not pruned.
+
+## Renewal
+
+While the session holds any directive, the console MCP calls `RenewDirectives` every `renew_after_seconds` of the plane's last answer (20 s until one answers), with every held fence. Each answer:
+
+- drops a fence answered `revoked`, which is then no longer renewed;
+- keeps a renewed fence's `expires_at`;
+- adopts a fence listed in `held` that is not held yet and was not given up.
+
+A failed renewal keeps the fences and is tried again an interval later. A freshly taken fence is renewed once at once, which gives its `expires_at`; when that fails, it expires three intervals after its grant.
+
+A fence is given up when a release of it succeeds or when its hold limit passes. A given-up fence is never renewed or adopted again, also after a restart; it leaves the given-up set once a renewal's `held` no longer lists it.
+
+The console MCP runs exactly two timers, renewal and the hold limit, through its `Scheduler`. It has no polling loop: every tool answers from calls made for that call.
+
+## Hold limit
+
+A held directive's hold limit is the stage's wall-clock limit as `mintswarm-runner tool wall-clock` prints it, read once at start. The binary is found as the session MCP finds it: `$MSW_BIN_DIR/mintswarm-runner` when `MSW_BIN_DIR` is set and non-empty, `build/target/debug/mintswarm-runner` under the root when it is unset. It runs with `--work-dir build/runner` under the root.
+
+The job's kind takes its stage's key:
+
+| Kind | Key |
+| --- | --- |
+| `JOB_KIND_ANALYSE` | `analyse` |
+| `JOB_KIND_DESIGN` | `design` |
+| `JOB_KIND_DECOMPOSE` | `decompose` |
+| `JOB_KIND_PLAN` | `plan` |
+| `JOB_KIND_ASSESS` | `assess` |
+| `JOB_KIND_IMPLEMENT` | `implement` |
+| `JOB_KIND_ADDRESS` | `address` |
+| `JOB_KIND_SUMMARISE_GATES` | `gates` |
+| `JOB_KIND_REVIEW` | `review` |
+| `JOB_KIND_LANDING_JUDGE` | `landing` |
+
+A stage kind takes its key's limit, and every other kind, a step, takes `default`. Past the limit, the console MCP gives the fence up, so it is no longer renewed, and releases it `timed_out` with a fresh `request_id`, tried at once up to three times while the plane answers `UNAVAILABLE`. A release that still fails is one stderr line, and the plane's lease expiry then ends the attempt.
+
+When `MSW_BIN_DIR` is set but empty, or `tool wall-clock` fails or prints anything but one JSON object of whole seconds with a `default`, the console MCP writes one stderr line and holds nothing: `directive_acknowledge` is refused, and every fence its start renewal finds is given up and released `timed_out` at once.
 
 ## Arguments and answers
 
-A tool's arguments are its request message's proto JSON, and its answer is the response's proto JSON, as one text block:
+An observe tool's arguments are its request message's proto JSON, and its answer is the response's proto JSON, as one text block:
 
 - keys are proto field names, such as `page_token`;
 - 64-bit integers are written as strings, and read as strings or numbers;
 - enums are their value names, such as `ITEM_VIEW_FULL`;
 - times are RFC 3339 strings, such as `2026-12-14T00:00:00Z`.
 
-A call with no arguments reads as an empty request. Each tool's input schema in `tools/list` is derived from its request message: one property per field, and no other property. An argument the request does not have is refused before any call is made.
+A call with no arguments reads as an empty request. Each observe tool's input schema in `tools/list` is derived from its request message: one property per field, and no other property. An argument the request does not have is refused before any call is made.
+
+The directive tools have their own schemas, as [Directive tools](#directive-tools) gives them, also with no other property; `directive_list`'s is `ListDirectivesRequest`'s without `session`. Their answers are proto JSON as above.
 
 ## Errors
 
@@ -55,7 +145,7 @@ A failed call answers one `isError` text line:
 
 - a Control API error: `<CODE>: <REASON>: <message>`, such as `NOT_FOUND: PROJECT_NOT_FOUND: …`, where the code is the gRPC code's name and the reason is the `ErrorInfo` reason in domain `mintswarm.dev`; the reason is left out when the status carries none;
 - a call that reached no Control API, such as one to a plane that is down: `<CODE>: <message>` under the code the failure maps to, such as `UNAVAILABLE`;
-- arguments the request refuses: `invalid argument: <what is wrong>`;
+- arguments the tool refuses: `invalid argument: <what is wrong>`;
 - a tool the console MCP does not serve: `unknown tool: <name>`.
 
-Line breaks in a message are folded to spaces.
+Line breaks in a message are folded to spaces. Two answers differ: a refused release answers the JSON [refusal report](#refusal-report), and an acknowledgement of a job that is gone or not offered answers the `no_op` object, which is not an error.
