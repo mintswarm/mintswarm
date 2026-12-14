@@ -19,12 +19,13 @@ A runner talks to the control plane through one gRPC service in the package `min
 
 ### Development mode
 
-The plane serves `RunnerService` in a relaxed development mode when its settings hold `development_runner`, an address and one project; it is absent by default, and the plane then serves no `RunnerService`. `mintswarm-server serve` refuses a project with no code repository before it connects to anything. Runner authentication is relaxed: the runner still sends its authentication messages, and the plane ignores them, so nothing changes in the runner when authentication becomes real. The development service writes nothing: no runner row, no session and no event.
+The plane serves `RunnerService` in a relaxed development mode when its settings hold `development_runner`, an address and one project; it is absent by default, and the plane then serves no `RunnerService`. `mintswarm-server serve` refuses a project with no code repository before it connects to anything. Runner authentication is relaxed: the runner still sends its authentication messages, and the plane ignores them, so nothing changes in the runner when authentication becomes real. The development service writes no runner row, no session and no event; its one write is the pushed heads runners report, to `mintswarm.pull_head_shapes`.
 
 - **`Register`** skips its receive check and answers any request, an empty one included, with a fresh `runner_id` of the form `dev-<id>` that is recorded nowhere, the project's id, the `audience` `mintswarm-development`, no default tags, and the project's `repositories` and `memory_store`. Each remote is `https://<git>/<owner/name>.git`, on the plane's configured git host ([GitHub host settings](#github-host-settings)).
 - **`Authenticate`** skips its receive check and answers a default `AuthenticateResponse`, with no access token.
 - **`Connect`** reads no `authorization` header. Every message still goes through its receive check, and one that fails it, a first message that is not `Hello` or a second `Hello` ends the stream with `FAILED_PRECONDITION`. `Hello` passes without the registry check, and `HelloAccepted` carries a fresh `session_id`, the default limits, fixed timings, `acked_seq` 0, the repositories and the memory store.
 - **The stream's answers are minimal.** A `Heartbeat` gets a `HeartbeatAck` with no lease states and the plane's clock as `plane_time`; a `Claim` gets `no_work` at once; a `Reauthenticate` gets `Reauthenticated` with a far expiry; `Goodbye` ends the stream; events, capabilities, telemetry and claim cancels are accepted and ignored.
+- **Pushed heads.** A `HeadPushed` has its `repo_key` resolved to the code repository's `owner/name` in the project record and is written as that repository's row in `mintswarm.pull_head_shapes` ([The approved shape](approvals.md#the-approved-shape)). Once the row is written it is answered `HeadRecorded` with `recorded: true`; a `repo_key` the project does not name, or a write that fails, gets `recorded: false` with a `detail`. A stop drops a write still running, unanswered.
 - **The blob RPCs.** `StatBlobs`, `PutBlob` and `GetBlob` answer `UNIMPLEMENTED`.
 - **Credentials.** The fence and the bundle of a request are trusted and not checked, and credentials are minted for the project's code repositories and its memory store alike. The plane answers in this order:
   1. a `repo_key` the project does not name gets `unknown_target`; one it names stands for that code repository, with its own installation, as the memory store does;
@@ -77,6 +78,7 @@ The envelope rules, as the proto comments state them (design §5.3):
 | runner | `capabilities` | `CapabilitiesUpdate` | the runner's full set of probe results, sent when they change |
 | runner | `goodbye` | `Goodbye` | the runner's last message before it closes the stream |
 | runner | `telemetry` | `Telemetry` | the runner's routine metrics, an OTLP `ExportMetricsServiceRequest`, every `metrics_seconds` |
+| runner | `head_pushed` | `HeadPushed` | reports a pushed head of a job branch, its previous head and whether it kept the shape |
 | plane | `hello_ack` | `HelloAck` | answers `Hello`; always the first message |
 | plane | `claim_result` | `ClaimResult` | answers a claim |
 | plane | `heartbeat_ack` | `HeartbeatAck` | answers a heartbeat with the state of each lease |
@@ -87,6 +89,7 @@ The envelope rules, as the proto comments state them (design §5.3):
 | plane | `need_blobs` | `NeedBlobs` | asks for the blobs an outbox item names |
 | plane | `resend` | `Resend` | asks the runner to resend its outbox from a `seq` |
 | plane | `go_away` | `GoAway` | the plane's last message before it closes the stream |
+| plane | `head_recorded` | `HeadRecorded` | answers a `HeadPushed`: whether the plane recorded it, with a `detail` when not |
 
 ## Session
 
@@ -264,6 +267,7 @@ The plane drops a fenced event whose fence is stale in serve mode. In observe mo
   - landing facts: a `remote`, a non-zero `pull_request` and `issue`, an `approver` and `approved_at`, and an `approval_url` and `approval_id` that are not empty when set. The `StepJob` needs a `head` that is a full, non-zero commit id, as for keep round.
 - The envelope and `ClaimResult` checks let a `StepKind` this build does not know pass, skipping its parameter checks, so the message comes back whole with every assignment in it. `Assignment::receive`, which the runner calls on each assignment it takes, applies the same rules and then refuses an unknown kind as `Unsupported` on `work.step.step`. That does not close the stream: the runner answers `AttemptStartFailed` with reason `unsupported` for that attempt alone (design §10).
 - A `CredentialRequest` needs its `request_id`, a `target` with a `place` (a `repo_key` place needs a valid repo key) and a `binding`. A `fence` may be absent; a present one needs its `job_id` and `attempt_id` and a non-zero `lease_epoch`. A fetch binding has nothing to check. An open-pull-request binding needs a valid `head_branch` and `base_branch` and a `head_commit` that is a full, non-zero commit id. A push binding needs a valid `branch`, a `commit` and any set `expected_remote_head` that are full, non-zero commit ids, and a well-formed `changes_bundle_sha256`.
+- A `HeadPushed` needs its `request_id`, a valid `repo_key` and `branch`, and a `previous_head` and `head` that are full, non-zero commit ids. A `HeadRecorded` needs its `request_id`.
 - A `CredentialResponse` needs its `request_id` and a `result`: a `Credential` with a `token` that holds a value, an `expires_at` and no empty `permissions` entry, or a `Denied` with a known `reason`.
 - A `Checkpoint`, in an `Assignment` or an `AttemptSuspended`, needs its `attempt_id`, `wip_ref` and `wip_commit`, and each file a path and a well-formed sha256. An `AttemptSuspended` needs its fence, a `SuspendReason` and its checkpoint, whose `attempt_id` must equal the event's `attempt_id` (`Mismatch` otherwise).
 - A `Facts` needs its fence and `spans` or `logs` (`Missing` on `spans` otherwise), and a `Telemetry` needs `metrics`. The OTLP content of either is left to the receiver.
