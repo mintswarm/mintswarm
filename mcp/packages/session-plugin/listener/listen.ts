@@ -22,6 +22,7 @@ import type {
   ProjectFactsResponseJson,
   StatusResponseJson,
 } from "@gen/mintswarm/runner/local/v1/job_tools_pb";
+import type { HolderRecord } from "./holders";
 import { silenceMs, type Options } from "./options";
 import type { RunnerReading } from "./runner";
 
@@ -29,6 +30,7 @@ import type { RunnerReading } from "./runner";
 export type Line =
   | { readonly runner: StatusResponseJson }
   | { readonly facts: ProjectFactsResponseJson }
+  | { readonly holders: readonly HolderRecord[] }
   | { readonly server: GetServerInfoResponseJson }
   | { readonly event: WatchEventJson }
   | { readonly mark: MarkJson }
@@ -67,6 +69,11 @@ export interface Dependencies {
    * subscribes only once the facts are read; without it, the listener reads no runner.
    */
   readonly readRunner?: () => Promise<RunnerReading>;
+  /**
+   * Reads the holder records. When given, a `holders` line follows every `facts` line, and each
+   * heartbeat tick writes one again when the records changed; without it, the listener reads none.
+   */
+  readonly readHolders?: () => Promise<readonly HolderRecord[]>;
 }
 
 /** The codes that stop the listener: retrying cannot help without a new session or request. */
@@ -170,9 +177,24 @@ export async function listen(options: Options, dependencies: Dependencies): Prom
       end(0);
     }
   };
+  // The holder records last written, as JSON; undefined before the first `holders` line.
+  let holders: string | undefined;
+  const writeHolders = async (always: boolean): Promise<void> => {
+    const read = dependencies.readHolders;
+    if (read === undefined) {
+      return;
+    }
+    const records = await read().catch((): readonly HolderRecord[] => []);
+    const text = JSON.stringify(records);
+    if (!ended() && (always || (holders !== undefined && text !== holders))) {
+      holders = text;
+      write({ holders: records });
+    }
+  };
   let parentTimer: unknown;
   const tick = (): void => {
     checkParent();
+    void writeHolders(false);
     if (!stop.signal.aborted) {
       parentTimer = clock.setTimeout(tick, heartbeatMs);
     }
@@ -206,6 +228,10 @@ export async function listen(options: Options, dependencies: Dependencies): Prom
           continue;
         }
         write({ facts: reading.facts });
+        await writeHolders(true);
+        if (ended()) {
+          break;
+        }
       }
       const outcome = await attempt({
         dependencies,

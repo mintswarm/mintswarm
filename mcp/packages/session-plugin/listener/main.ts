@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 // The session listener's entry: parses the command line, changes to the checkout root when it is
-// given one, then runs the listen loop with real timers, a fresh HTTP/2 session per connection,
-// the runner daemon's socket under the root, and the parent process as it was at start.
+// given one and finds that root's main checkout for the holder records, then runs the listen
+// loop with real timers, a fresh HTTP/2 session per connection, the runner daemon's socket under
+// the root, and the parent process as it was at start.
 // It exits when its stdin closes, on a stop code, when its parent is gone, and quietly when its
 // stdout's reader is gone.
 import { Http2SessionManager, createGrpcTransport } from "@connectrpc/connect-node";
+import { mainCheckout, readHolders } from "./holders";
 import { listen, type Connection, type Line } from "./listen";
 import { USAGE, UsageError, parseOptions, type Options } from "./options";
 import { RUNNER_SOCKET, readRunner } from "./runner";
@@ -34,6 +36,8 @@ if (parsed.root !== undefined) {
     process.exit(2);
   }
 }
+// The main checkout, whose job worktrees hold the holder records; none without --root.
+const main = parsed.root === undefined ? undefined : await mainCheckout(parsed.root);
 let exiting = false;
 
 /**
@@ -92,5 +96,6 @@ const code = await listen(parsed, {
   write,
   parentGone: () => process.ppid !== initialPpid,
   ...(parsed.root === undefined ? {} : { readRunner: () => readRunner(RUNNER_SOCKET) }),
+  ...(main === undefined ? {} : { readHolders: () => readHolders(main) }),
 });
 exit(code);
