@@ -510,22 +510,23 @@ The keeper's App config is checked as `comment` checks it. The project config is
 ## Assigning and releasing an issue's owner as the keeper
 
 ```sh
-mintswarm-server assign|release --repo OWNER/NAME N REASON
+mintswarm-server assign --repo OWNER/NAME [--base COMMIT] N REASON
+mintswarm-server release --repo OWNER/NAME N REASON
 ```
 
-`assign` assigns issue `N` to the person it waits on, as the keeper, and prints that login. `release` removes the assignments the plane made on it. `N` is the issue's number, 1 or more, and `REASON` is one of the eight assignment reasons:
+`assign` assigns issue `N` to the people it waits on, as the keeper, and prints their logins. `release` removes the assignments the plane made on it. `N` is the issue's number, 1 or more, and `REASON` is one of the eight assignment reasons:
 
-- `plan`, `design`, `decomposition`, `needs_input`, `external_steps` and `escalation` wait on the issue's owner. `assign` assigns the issue's author, or for a bot-filed issue the author of the nearest ancestor up its parent chain that a person filed, the same owner the approvals evaluator assigns. An owner already assigned is not assigned again.
+- `plan`, `design`, `decomposition`, `needs_input`, `external_steps` and `escalation` wait on the issue's owner. `assign` assigns the issue's author, or for a bot-filed issue the author of the nearest ancestor up its parent chain that a person filed, the same owner the approvals evaluator assigns. An issue with neither is unowned, and `assign` assigns its root code owners: the individual logins of the last CODEOWNERS rule whose pattern covers every path (`*`, `**` or `/**`), read at `--base`, a full commit id, with teams, e-mail owners and bots left out. A login already assigned is not assigned again.
 - `pr` and `merge` wait on the code owners `#358` chooses, which does not exist yet. `assign` refuses them before any key is read or request sent.
 - `release` takes every reason, and whatever the reason removes the assignments that the keeper's or the bee's bot login made, or that were made through either App, and keeps the ones a person made. The bee counts when its config loads from `MSW_APP_CONFIG` or `~/.config/mintswarm/bee-app.json`.
 
 The keeper's App config is found and checked as for [`comment`](#posting-a-comment-as-the-keeper), and refused in the same order. The token is minted in process from that config, with `issues` and `pull_requests` write and `metadata` read for this repository only; an inherited `MSW_TOKEN` is never read.
 
-On success `assign` prints the assigned owner's login and a newline on stdout, and `release` prints nothing. Neither the token, the App JWT nor any part of the private key appears on stdout or stderr. Exit codes:
+On success `assign` prints each login assigned and a newline on stdout, and `release` prints nothing. Neither the token, the App JWT nor any part of the private key appears on stdout or stderr. Exit codes:
 
-- `0`: done; for `assign`, the owner's login is on stdout.
-- `2`: refused before GitHub is reached: a bad argument, `assign` with `pr` or `merge` (the line names `#358` and says nothing was sent), an unusable environment, a keeper config refused as above, a key that cannot be read, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server assign: ` or `mintswarm-server release: ` line on stderr says why.
-- `1`: anything else: a failure while reaching GitHub or answered by it; an issue with no person-filed ancestor, whose line names the issue and says no one was assigned; GitHub leaving an assignee unchanged, as it does for a login it cannot assign; or an owner's login that could not be written to stdout after the assignment. Nothing is on stdout, and one line on stderr says why.
+- `0`: done; for `assign`, the logins assigned are on stdout.
+- `2`: refused before GitHub is reached: a bad argument, a `--base` that is not a full commit id among them, `assign` with `pr` or `merge` (the line names `#358` and says nothing was sent), an unusable environment, a keeper config refused as above, a key that cannot be read, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server assign: ` or `mintswarm-server release: ` line on stderr says why.
+- `1`: anything else: a failure while reaching GitHub or answered by it; an unowned issue without `--base`, whose line names the issue, says no one was assigned and that `--base` is needed; an unowned issue whose CODEOWNERS at `--base` names no root code owners, whose line names the issue and says no one was assigned; an owner walk that loops or ends at a login that is not valid; GitHub leaving an assignee unchanged, as it does for a login it cannot assign; or a login that could not be written to stdout after the assignment. Nothing is on stdout, and one line on stderr says why.
 
 ## Recording CLA signatures and commits
 
