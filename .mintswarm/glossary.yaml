@@ -1965,3 +1965,24 @@ terms:
     kind: "project"
     see: ["keeper", "bypass actor", "ruleset"]
     refs: [".mintswarm/dogfood/github/README.md#keeper"]
+
+  - term: "session watch set"
+    aliases: ["watch set"]
+    definition: >-
+      The items one session watches for GitHub events: the issues, pull requests and
+      mintswarm/<issue>-* branches of the jobs its holder records name, with the pull requests
+      learnt from those branches' check suites, the items on its session attention list, and the
+      items it added by hand. The session plugin keeps from a session the events on items that
+      only other live sessions watch.
+    kind: "project"
+    see: ["session plugin", "session attention list", "holder record"]
+    refs: ["docs/architecture/session-plugin.md"]
+
+  - term: "holder record"
+    definition: >-
+      The file .mintswarm/job/holder.json in a dogfood job's worktree that names the session
+      holding the job, with the job's repository, issue and branch; msw-new-job writes it, and
+      it goes with the worktree.
+    kind: "project"
+    see: ["session watch set"]
+    refs: ["docs/architecture/session-plugin.md", ".claude/skills/msw-new-job/SKILL.md"]
