@@ -25,9 +25,16 @@
 //!    draft flag, title, base, head ref, head sha, head repository, labels (sorted),
 //!    `mergeable` and `mergeable_state` must not have changed ([`Reason::ChangedDuringChecks`]),
 //!    and every guard must still hold, since GitHub does not re-check a bypass actor's merge.
-//! 7. The squash merge, pinned to the sha and titled `TITLE (#PR)`, with the keeper's merge
-//!    token. A head that moved refuses [`Reason::HeadNotApproved`], and a merge GitHub refuses
-//!    [`Reason::NotMergeable`]; neither merged anything. A failure that may have landed is
+//! 7. The merge, in this order: the keeper's merge token is minted; outside glossary mode, on a
+//!    pipeline pull request ([`is_pipeline_pull`] with [`Request::bee`]), `mintswarm/landing` is
+//!    set to `success` on the head as the keeper ([`landing_success`]), unless the keeper's own
+//!    run among the check runs step 6 read is already `success`, with one retry, and a post that
+//!    still fails refuses [`Reason::LandingCheckNotPosted`] with no merge asked for; then the
+//!    squash merge, pinned to the sha and titled `TITLE (#PR)`. A head that moved refuses
+//!    [`Reason::HeadNotApproved`], and a merge GitHub refuses [`Reason::NotMergeable`]; neither
+//!    merged anything. After a post, a merge that lands nothing, those two or an error, sets the
+//!    check back to its earlier state, or `action_required` when the head had no keeper run; a
+//!    refusal whose restore failed says so in its detail. A failure that may have landed is
 //!    answered by reading the pull request back. A merge counts only when the pull request then
 //!    reads merged.
 //! 8. The head branch is read through the repository reads, with the tracker's read-only
@@ -63,7 +70,7 @@ use mintswarm_config::ActionTrust;
 use mintswarm_domain::hosting::{RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
-    ArtifactReads, ChangedFile, CodeOwners, Collaborators, CommentReads, Issues, Login,
+    ArtifactReads, ChangedFile, CheckRun, CodeOwners, Collaborators, CommentReads, Issues, Login,
     MergeOutcome, Merges, PullDetail, Reviews, ThreadWrites, TrackerBase,
 };
 use mintswarm_domain::vcs::BranchName;
@@ -78,8 +85,11 @@ use super::checks::steers::{self, SteerFacts};
 use super::checks::{
     BRANCH_PREFIX, Reason, Reasons, Refusal, check_pull, check_runs, check_statuses, check_threads,
 };
+use super::landing_success::{self, Before, LandingCheck};
+use super::pipeline_pull::is_pipeline_pull;
 use super::threads::{Answered, Resolution, resolve_answered};
 use crate::mint::{MintError, MintSource, keeper_token_client};
+use crate::tracker::CheckRunPosts;
 use crate::tracker::github::{
     GitHubClients, GitHubTracker, GitHubTrackerError, InstallationTokens,
 };
@@ -348,7 +358,7 @@ enum Steer {
 
 /// Guard 5 onwards: the checks, statuses and threads at the approved head, and the approval
 /// steer, unless `steer` skips it, or the glossary conditions. `resolved` names threads a dry run
-/// counts as resolved.
+/// counts as resolved. The check runs it read are returned.
 async fn check_rest<T: LandTracker>(
     tracker: &T,
     request: &Request<'_>,
@@ -356,7 +366,7 @@ async fn check_rest<T: LandTracker>(
     resolved: &[Answered],
     steer: Steer,
     reasons: &mut Reasons,
-) -> Result<(), T::Error> {
+) -> Result<Vec<CheckRun>, T::Error> {
     let glossary = matches!(request.mode, Mode::Glossary);
     let runs = tracker.read_check_runs(request.sha.clone()).await?;
     let suites = tracker.read_check_suites(request.sha.clone()).await?;
@@ -389,7 +399,7 @@ async fn check_rest<T: LandTracker>(
     } else {
         steers::check_judged(&facts, request.sha, request.keeper, reasons);
     }
-    Ok(())
+    Ok(runs)
 }
 
 /// The glossary workflow's conditions: the opener, files and marker, and the cited source.
@@ -434,7 +444,7 @@ pub async fn land<T, M>(
     request: &Request<'_>,
 ) -> Result<Report, LandError<T::Error>>
 where
-    T: LandTracker,
+    T: LandTracker + CheckRunPosts,
     M: MergeTokens<T>,
 {
     let (mut report, pull) = guard(tracker, request, Steer::Check).await?;
@@ -444,14 +454,19 @@ where
     if request.dry_run {
         return Ok(report);
     }
-    let reasons = recheck(tracker, request, &pull)
+    let (reasons, runs) = recheck(tracker, request, &pull)
         .await
         .map_err(LandError::Tracker)?;
     if !reasons.is_empty() {
         report.outcome = Outcome::Refused(reasons.into_refusals());
         return Ok(report);
     }
-    report.outcome = merge(tracker, tokens, request, &pull.title).await?;
+    let landing = match request.mode {
+        Mode::Issue { .. } => is_pipeline_pull(&pull, std::slice::from_ref(request.bee))
+            .then(|| landing_success::before(&runs, request.keeper)),
+        Mode::Glossary => None,
+    };
+    report.outcome = merge(tracker, tokens, request, &pull.title, landing).await?;
     Ok(report)
 }
 
@@ -551,12 +566,13 @@ async fn guard<T: LandTracker>(
     Ok((report, Some(pull)))
 }
 
-/// Every fact read again right before the merge, with the snapshot of `before` compared.
+/// Every fact read again right before the merge, with the snapshot of `before` compared: the
+/// reasons, and the check runs at the approved head as this last read found them.
 async fn recheck<T: LandTracker>(
     tracker: &T,
     request: &Request<'_>,
     before: &PullDetail,
-) -> Result<Reasons, T::Error> {
+) -> Result<(Reasons, Vec<CheckRun>), T::Error> {
     let after = tracker.read_pull(request.pr.clone()).await?;
     let mut reasons = Reasons::default();
     check_head(request, &after, &mut reasons);
@@ -568,52 +584,67 @@ async fn recheck<T: LandTracker>(
             );
         }
     }
-    check_rest(tracker, request, &after, &[], Steer::Check, &mut reasons).await?;
-    Ok(reasons)
+    let runs = check_rest(tracker, request, &after, &[], Steer::Check, &mut reasons).await?;
+    Ok((reasons, runs))
 }
 
-/// The squash merge and its read-back, as [`land`] maps them onto its [`Outcome`].
+/// The squash merge and its read-back, with the success post `landing` asks for, as [`land`]
+/// maps them onto its [`Outcome`].
 async fn merge<T, M>(
     tracker: &T,
     tokens: &M,
     request: &Request<'_>,
     title: &str,
+    landing: Option<Before>,
 ) -> Result<Outcome, LandError<T::Error>>
 where
-    T: LandTracker,
+    T: LandTracker + CheckRunPosts,
     M: MergeTokens<T>,
 {
-    let refused = |reason, detail: String| Outcome::Refused(vec![Refusal { reason, detail }]);
-    Ok(
-        match squash(
-            tracker,
-            tokens,
-            &request.pr,
-            request.sha,
-            title,
-            request.retry_delay,
-        )
-        .await?
-        {
-            Squashed::Merged { pull, head_branch } => Outcome::Merged(Box::new(Landed {
-                pull: *pull,
-                head_branch,
-            })),
-            Squashed::HeadMoved => refused(
-                Reason::HeadNotApproved,
-                format!(
-                    "GitHub refused the merge: the head is no longer {}; nothing was merged",
-                    request.sha.0
-                ),
-            ),
-            Squashed::NotMergeable => refused(
-                Reason::NotMergeable,
-                "GitHub refused the merge (the keeper may be off the bypass list); nothing was \
-                 merged"
-                    .to_owned(),
-            ),
-        },
+    let (squashed, check) = squash(
+        tracker,
+        tokens,
+        &request.pr,
+        request.sha,
+        title,
+        request.retry_delay,
+        landing,
     )
+    .await?;
+    let stays = if check == Some(LandingCheck::RestoreFailed) {
+        "; setting mintswarm/landing back failed, so it stays at success"
+    } else {
+        ""
+    };
+    let refused = |reason, detail: String| {
+        Outcome::Refused(vec![Refusal {
+            reason,
+            detail: detail + stays,
+        }])
+    };
+    Ok(match squashed {
+        Squashed::Merged { pull, head_branch } => Outcome::Merged(Box::new(Landed {
+            pull: *pull,
+            head_branch,
+        })),
+        Squashed::HeadMoved => refused(
+            Reason::HeadNotApproved,
+            format!(
+                "GitHub refused the merge: the head is no longer {}; nothing was merged",
+                request.sha.0
+            ),
+        ),
+        Squashed::NotMergeable => refused(
+            Reason::NotMergeable,
+            "GitHub refused the merge (the keeper may be off the bypass list); nothing was \
+                 merged"
+                .to_owned(),
+        ),
+        Squashed::LandingNotPosted { detail, .. } => refused(
+            Reason::LandingCheckNotPosted,
+            format!("mintswarm/landing could not be set to success: {detail}; nothing was merged"),
+        ),
+    })
 }
 
 /// What the squash merge of [`squash`] came to.
@@ -630,6 +661,13 @@ pub(super) enum Squashed {
     HeadMoved,
     /// GitHub refused the merge as not mergeable; nothing was merged.
     NotMergeable,
+    /// The success post failed after its retry, so no merge was asked for; nothing was merged.
+    LandingNotPosted {
+        /// Whether the host refused the post for good ([`CheckRunPosts::refused_for_good`]).
+        for_good: bool,
+        /// The last post's error.
+        detail: String,
+    },
 }
 
 /// The squash merge of `pr` pinned to `sha` and titled `TITLE (#PR)`, with one token from
@@ -637,6 +675,16 @@ pub(super) enum Squashed {
 /// a way that may have landed, counts only when the pull request then reads merged. A merged
 /// pull request's head branch is then read as [`head_branch`] reads it, with
 /// [`HEAD_BRANCH_RETRIES`] retries `delay` apart.
+///
+/// With `landing`, the keeper's own `mintswarm/landing` on the head before the call, it runs in
+/// this order: the token's mint; the success post ([`landing_success::post_success`]) unless
+/// `landing` is [`Before::Success`], whose failure is [`Squashed::LandingNotPosted`] with no
+/// merge asked for; the merge call; the read-back. After a post, a merge that landed nothing,
+/// [`Squashed::HeadMoved`], [`Squashed::NotMergeable`], [`LandError::Merge`] or
+/// [`LandError::NotMerged`], sets the check back ([`landing_success::restore`]). A read-back
+/// that fails sets nothing back, since the merge may have landed. Beside an `Ok` outcome comes
+/// what became of the check, `None` when `landing` is `None` or the post failed; on the two
+/// error exits a failed restore shows only in the `landing_check_restore_failed` log event.
 ///
 /// # Errors
 ///
@@ -650,19 +698,47 @@ pub(super) async fn squash<T, M>(
     sha: &RevId,
     title: &str,
     delay: Duration,
-) -> Result<Squashed, LandError<T::Error>>
+    landing: Option<Before>,
+) -> Result<(Squashed, Option<LandingCheck>), LandError<T::Error>>
 where
-    T: Merges + Reviews + RepoReads,
+    T: Merges + Reviews + RepoReads + CheckRunPosts,
     M: MergeTokens<T>,
 {
     let token = tokens.merge_token().await.map_err(LandError::Tracker)?;
+    let mut check = None;
+    if let Some(before) = landing {
+        if before == Before::Success {
+            check = Some(LandingCheck::Kept);
+        } else {
+            if let Err(error) = landing_success::post_success(tracker, sha).await {
+                return Ok((
+                    Squashed::LandingNotPosted {
+                        for_good: T::refused_for_good(&error),
+                        detail: error.to_string(),
+                    },
+                    None,
+                ));
+            }
+            check = Some(LandingCheck::Posted);
+        }
+    }
+    let posted = check == Some(LandingCheck::Posted);
+    let set_back = async |check: Option<LandingCheck>| match (posted, landing) {
+        (true, Some(before)) => Some(landing_success::restore(tracker, pr, sha, before).await),
+        _ => check,
+    };
     let title = format!("{title} (#{})", pr.0);
     match tracker.merge(&token, pr.clone(), sha.clone(), title).await {
         Ok(MergeOutcome::Merged(_)) => {}
-        Ok(MergeOutcome::HeadMoved) => return Ok(Squashed::HeadMoved),
-        Ok(MergeOutcome::NotMergeable) => return Ok(Squashed::NotMergeable),
+        Ok(MergeOutcome::HeadMoved) => return Ok((Squashed::HeadMoved, set_back(check).await)),
+        Ok(MergeOutcome::NotMergeable) => {
+            return Ok((Squashed::NotMergeable, set_back(check).await));
+        }
         Err(error) if T::may_have_landed(&error) => {}
-        Err(error) => return Err(LandError::Merge(error)),
+        Err(error) => {
+            set_back(check).await;
+            return Err(LandError::Merge(error));
+        }
     }
     drop(token);
     let merged = tracker
@@ -670,13 +746,17 @@ where
         .await
         .map_err(LandError::Tracker)?;
     if !merged.merged {
+        set_back(check).await;
         return Err(LandError::NotMerged { pr: pr.0 });
     }
     let head_branch = head_branch(tracker, &merged, HEAD_BRANCH_RETRIES, delay).await;
-    Ok(Squashed::Merged {
-        pull: Box::new(merged),
-        head_branch,
-    })
+    Ok((
+        Squashed::Merged {
+            pull: Box::new(merged),
+            head_branch,
+        },
+        check,
+    ))
 }
 
 /// What became of `pull`'s head branch after its merge. A branch that reads is read again up to

@@ -1,6 +1,6 @@
 //! `pipelines`: the worked example of the pipeline definition language, read through
 //! `parse_yaml`, deserialises into `domain::pipeline` section by section and as a whole, holds
-//! the forms the language spells, and carries the pack's four checks on its five check sites. `read_definitions` and `read_packs` read directories into the
+//! the forms the language spells, and carries the pack's four checks on its six check sites. `read_definitions` and `read_packs` read directories into the
 //! loader's input, and the worked example passes every phase the loader builds under the tracker
 //! action names of the conformance config, its `origin_run` refs read in the `implementation`
 //! pipeline, the one candidate origin, and its load report lists the safeguards each pipeline
@@ -309,6 +309,11 @@ fn fixture_carries_the_pack_checks() {
     assert_eq!(
         checks,
         vec![
+            SiteCheck::new(
+                "approve_pr",
+                "mintswarm/landing",
+                &[("approve", Success), ("change_request", Failure)],
+            ),
             SiteCheck::new(
                 "check_verdict",
                 "mintswarm/landing",

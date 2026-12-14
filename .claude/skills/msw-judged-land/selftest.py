@@ -2978,6 +2978,7 @@ def test_check_templates(tmp: Path):
     sample = {name: CHECK_TEMPLATES / f"{name}.example.json" for name in ("session", "gates", "review", "landing")}
     answered = CHECK_TEMPLATES / "address-answered.example.json"
     progress = write(tmp, "progress.json", {"job": "mintswarm-1-x", "round": 2, "cap": 5, "state": "in_progress"})
+    approved = write(tmp, "approved.json", {"job": "mintswarm-1-x", "round": 2, "cap": 5, "state": "success"})
     session = json.loads(sample["session"].read_text())
     for template, bindings, want in (
         ("gates-title.md", {"session": sample["session"], "gates": sample["gates"]}, None),
@@ -2990,6 +2991,9 @@ def test_check_templates(tmp: Path):
         ("landing-floor-title.md", {"session": sample["session"]}, "Landing floor: require-human-paths hit"),
         ("landing-floor-title.md", {"session": progress}, "Landing: assessing"),
         ("landing-title.md", {"session": sample["session"], "landing": sample["landing"]}, None),
+        ("landing-approved-title.md", {"session": approved}, "Landing: approved"),
+        ("landing-approved-title.md", {"session": sample["session"]}, "Landing: changes requested"),
+        ("landing-approved-title.md", {"session": progress}, "Landing: awaiting approval"),
     ):  # fmt: skip
         done = render(tmp, template, **bindings)
         text = done.stdout

@@ -5,7 +5,10 @@
 //! refusal exits 2 with nothing sent. No token or key reaches the output. The merge row read at
 //! `--base` reaches the check guard: a keeper run outside its `required_checks` passes. After a
 //! merge the head branch is read with a read-only repository token and printed as `deleted`,
-//! `kept at SHA` or `unknown (...)`, a refused read never counting as a deletion.
+//! `kept at SHA` or `unknown (...)`, a refused read never counting as a deletion. Right before
+//! the `PUT`, after the merge token's mint, a pipeline pull request's head gets
+//! `mintswarm/landing` at `success` with a check-run token, unless the keeper's run is already
+//! `success`; a refused merge sets it back, and a refused post sends no `PUT`.
 //!
 //! These carry the token and config cases of the retired Python landing script's selftest: the bee's file or
 //! slug as the keeper's config, a slug not in merge.apps at `--base`, a malformed slug, no
@@ -35,8 +38,8 @@ use mintswarm_github::RetryPolicy;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
 use mintswarm_server::land::{self, FAILED, REFUSED};
 use support::{
-    BEE_SLUG, Home, KEEPER_SLUG, assert_no_leak, binary, pem_body, private_key, script_mint,
-    temp_dir, windows,
+    BEE_SLUG, Home, KEEPER_APP_ID, KEEPER_SLUG, assert_no_leak, binary, pem_body, private_key,
+    script_mint, temp_dir, windows,
 };
 
 const REPO: &str = "acme/widgets";
@@ -47,6 +50,7 @@ const ISSUES_TOKEN: &str = "ghs_IssuesT0kenForTheKeeper012345678";
 const MERGE_TOKEN: &str = "ghs_MergeT0kenForTheKeeper0123456789";
 const THREAD_TOKEN: &str = "ghs_ThreadT0kenForTheKeeper012345678";
 const REPO_TOKEN: &str = "ghs_RepoT0kenForTheKeeper01234567890";
+const CHECKS_TOKEN: &str = "ghs_ChecksT0kenForTheKeeper012345678";
 const MERGE_COMMIT: &str = "6dcb09b5b57875f334f61aebed695e2e4193db5e";
 const PREFIX: &str = "mintswarm-server tool land: ";
 
@@ -216,6 +220,7 @@ async fn run(home: &Home, server: &Responder, request: &land::Request) -> Outcom
         MERGE_TOKEN.to_owned(),
         THREAD_TOKEN.to_owned(),
         REPO_TOKEN.to_owned(),
+        CHECKS_TOKEN.to_owned(),
         pem.clone(),
     ];
     needles.extend(windows(&pem_body(private_key())));
@@ -294,7 +299,12 @@ fn comments(approved: &str) -> String {
 /// Scripts the checks after the pull request read: threads, checks, statuses, threads, the
 /// issues-read mint when `mint`, the comments, inline comments and reviews.
 fn script_checks(server: &Responder, mint: bool, approved: &str) {
-    server.reply(200, runs());
+    script_checks_with(server, mint, approved, runs());
+}
+
+/// [`script_checks`] with the check runs `runs`.
+fn script_checks_with(server: &Responder, mint: bool, approved: &str, runs: String) {
+    server.reply(200, runs);
     server.reply(200, suites());
     server.reply(200, STATUSES);
     server.reply(200, NO_THREADS);
@@ -382,12 +392,90 @@ fn merged_lines() -> String {
     )
 }
 
+/// The keeper's own `mintswarm/landing` run `id` on the head, completed with `conclusion`, as
+/// GitHub lists it.
+fn landing_run(id: u64, conclusion: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": id, "name": "mintswarm/landing", "status": "completed", "conclusion": conclusion,
+        "app": {"slug": KEEPER_SLUG}, "check_suite": {"id": 80},
+        "output": {"title": "Action required", "summary": "Waiting.", "annotations_count": 0},
+    })
+}
+
+/// The keeper's lookup of its own `mintswarm/landing` run on the head, before a write.
+fn landing_lookup() -> String {
+    format!(
+        "GET /repos/{REPO}/commits/{SHA}/check-runs?check_name=mintswarm%2Flanding&app_id=\
+         {KEEPER_APP_ID}&filter=latest"
+    )
+}
+
+/// Scripts the success post: the check-run token's mint, the lookup, listing the keeper's run
+/// `existing` at `action_required` or none, and the create or the update.
+fn script_success_post(server: &Responder, existing: Option<u64>) {
+    script_mint(server, CHECKS_TOKEN);
+    let written = serde_json::json!({
+        "id": existing.unwrap_or(31), "status": "completed", "conclusion": "success",
+        "output": {"title": "Passed", "summary": "Approved.", "annotations_count": 0},
+    })
+    .to_string();
+    match existing {
+        Some(id) => {
+            server.reply(
+                200,
+                serde_json::json!({"total_count": 1, "check_runs": [landing_run(id, "action_required")]})
+                    .to_string(),
+            );
+            server.reply(200, written);
+        }
+        None => {
+            server.reply(200, r#"{"total_count": 0, "check_runs": []}"#);
+            server.reply(201, written);
+        }
+    }
+}
+
+/// The requests of [`script_success_post`].
+fn success_post_requests(existing: Option<u64>) -> Vec<String> {
+    let mut requests = mint_requests();
+    requests.push(landing_lookup());
+    requests.push(match existing {
+        Some(id) => format!("PATCH /repos/{REPO}/check-runs/{id}"),
+        None => format!("POST /repos/{REPO}/check-runs"),
+    });
+    requests
+}
+
+/// Scripts the rollback after a refused merge call: the lookup listing the posted run, at
+/// `success`, and its update.
+fn script_restore(server: &Responder) {
+    server.reply(
+        200,
+        serde_json::json!({"total_count": 1, "check_runs": [landing_run(31, "success")]})
+            .to_string(),
+    );
+    server.reply(
+        200,
+        serde_json::json!({
+            "id": 31, "status": "completed", "conclusion": "action_required",
+            "output": {"title": "Action required", "summary": "Set back.", "annotations_count": 0},
+        })
+        .to_string(),
+    );
+}
+
+/// The permissions of the check-run token.
+fn checks_write_set() -> serde_json::Value {
+    serde_json::json!({"checks": "write", "metadata": "read"})
+}
+
 /// Scripts a plain landing up to the merge's read-back, the head branch reads left to the caller.
 fn script_merge(server: &Responder) {
     script_passing(server, SHA);
     server.reply(200, pull(false));
     script_checks(server, false, SHA);
     script_mint(server, MERGE_TOKEN);
+    script_success_post(server, None);
     server.reply(
         200,
         format!(r#"{{"sha": "{MERGE_COMMIT}", "merged": true, "message": "m"}}"#),
@@ -571,6 +659,7 @@ async fn a_landing_on_develop_sends_one_squash_put_with_the_keepers_merge_token(
     server.reply(200, pull(false));
     script_checks(&server, false, SHA);
     script_mint(&server, MERGE_TOKEN);
+    script_success_post(&server, None);
     server.reply(
         200,
         r#"{"sha": "6dcb09b5b57875f334f61aebed695e2e4193db5e", "merged": true, "message": "m"}"#,
@@ -595,6 +684,7 @@ async fn a_landing_on_develop_sends_one_squash_put_with_the_keepers_merge_token(
     expected.extend(check_reads());
     expected.extend(steer_reads());
     expected.extend(mint_requests());
+    expected.extend(success_post_requests(None));
     expected.push(format!("PUT /repos/{REPO}/pulls/{PR}/merge"));
     expected.push(pull_read);
     expected.extend(deleted_reads());
@@ -622,8 +712,10 @@ async fn a_landing_on_develop_sends_one_squash_put_with_the_keepers_merge_token(
         mint_bodies[2]["permissions"],
         serde_json::json!({"contents": "write", "pull_requests": "write", "metadata": "read"})
     );
-    // The head branch is read with a read-only repository token.
-    assert_eq!(mint_bodies[3]["permissions"], repo_read_set());
+    // The success post asks for the check-run write set, then the head branch is read with a
+    // read-only repository token.
+    assert_eq!(mint_bodies[3]["permissions"], checks_write_set());
+    assert_eq!(mint_bodies[4]["permissions"], repo_read_set());
     assert_eq!(
         mint_bodies[1]["permissions"],
         serde_json::json!({"issues": "read", "metadata": "read"})
@@ -691,7 +783,9 @@ async fn a_refused_merge_call_exits_1_saying_nothing_was_merged() {
     server.reply(200, pull(false));
     script_checks(&server, false, SHA);
     script_mint(&server, MERGE_TOKEN);
+    script_success_post(&server, None);
     server.reply(405, r#"{"message": "Pull Request is not mergeable"}"#);
+    script_restore(&server);
     let outcome = run(&home, &server, &request(&home, &repository)).await;
     assert_eq!(outcome.code, FAILED, "stderr {:?}", outcome.stderr);
     assert_eq!(outcome.puts().len(), 1);
@@ -1280,6 +1374,7 @@ async fn judged_mints_the_review_token_within_the_keeper_grant() {
         server.reply(200, "[]");
     }
     script_mint(&server, MERGE_TOKEN);
+    script_success_post(&server, None);
     server.reply(
         200,
         format!(r#"{{"sha": "{MERGE_COMMIT}", "merged": true, "message": "m"}}"#),
@@ -1310,6 +1405,7 @@ async fn judged_mints_the_review_token_within_the_keeper_grant() {
         [
             format!("POST /repos/{REPO}/pulls/{PR}/reviews"),
             format!("POST /repos/{REPO}/issues/{PR}/comments"),
+            format!("POST /repos/{REPO}/check-runs"),
             format!("PUT /repos/{REPO}/pulls/{PR}/merge"),
         ]
     );
@@ -1352,6 +1448,7 @@ async fn judged_mints_the_review_token_within_the_keeper_grant() {
             // The steer comment, a decision write, with the decision-write set.
             &serde_json::json!({"issues": "write", "pull_requests": "write", "metadata": "read"}),
             &serde_json::json!({"contents": "write", "pull_requests": "write", "metadata": "read"}),
+            &checks_write_set(),
             &repo_read_set(),
         ]
     );
@@ -1548,4 +1645,188 @@ fn the_binary_refuses_judged_without_issue_or_with_glossary() {
         assert!(output.stdout.is_empty(), "{args:?}");
     }
     assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn a_landing_posts_mintswarm_landing_success_as_the_keeper_before_the_merge_put() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let server = Responder::start().await;
+    script_merge(&server);
+    script_deleted(&server);
+    let outcome = run(&home, &server, &request(&home, &repository)).await;
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    let summary = outcome.summary();
+    let put = summary
+        .iter()
+        .position(|line| line.starts_with("PUT "))
+        .unwrap();
+    // The merge-token mint, then the check-run token's mint, the lookup and the create, then the
+    // PUT.
+    let mut expected = mint_requests();
+    expected.extend(success_post_requests(None));
+    assert_eq!(summary[put - expected.len()..put], expected[..]);
+    let post = outcome
+        .requests
+        .iter()
+        .find(|request| request.method == "POST" && request.path.ends_with("/check-runs"))
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_str(&post.body).unwrap();
+    assert_eq!(body["name"], "mintswarm/landing");
+    assert_eq!(body["head_sha"], SHA);
+    assert_eq!(body["status"], "completed");
+    assert_eq!(body["conclusion"], "success");
+    assert_eq!(
+        post.header("authorization"),
+        Some(format!("Bearer {CHECKS_TOKEN}").as_str())
+    );
+    let mints: Vec<serde_json::Value> = outcome
+        .requests
+        .iter()
+        .filter(|request| request.path.ends_with("/access_tokens"))
+        .map(|request| serde_json::from_str::<serde_json::Value>(&request.body).unwrap())
+        .collect();
+    assert_eq!(mints[3]["permissions"], checks_write_set());
+}
+
+#[tokio::test]
+async fn a_landing_on_a_head_with_a_keeper_run_updates_it_to_success() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let server = Responder::start().await;
+    script_passing(&server, SHA);
+    server.reply(200, pull(false));
+    script_checks(&server, false, SHA);
+    script_mint(&server, MERGE_TOKEN);
+    script_success_post(&server, Some(44));
+    server.reply(
+        200,
+        format!(r#"{{"sha": "{MERGE_COMMIT}", "merged": true, "message": "m"}}"#),
+    );
+    server.reply(200, pull(true));
+    script_deleted(&server);
+    let outcome = run(&home, &server, &request(&home, &repository)).await;
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    let patch = outcome
+        .requests
+        .iter()
+        .find(|request| request.method == "PATCH")
+        .unwrap();
+    assert_eq!(patch.path, format!("/repos/{REPO}/check-runs/44"));
+    let body: serde_json::Value = serde_json::from_str(&patch.body).unwrap();
+    assert_eq!(body["conclusion"], "success");
+}
+
+#[tokio::test]
+async fn a_landing_whose_head_has_keeper_success_sends_no_check_run_write() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let with_success = || {
+        serde_json::json!({"total_count": 3, "check_runs": [
+            {"id": 1, "name": "gates", "status": "completed", "conclusion": "success",
+             "app": {"slug": "github-actions"}, "check_suite": {"id": 70}},
+            {"id": 2, "name": "rust-lint", "status": "completed", "conclusion": "success",
+             "app": {"slug": "github-actions"}, "check_suite": {"id": 70}},
+            landing_run(44, "success"),
+        ]})
+        .to_string()
+    };
+    let server = Responder::start().await;
+    script_mint(&server, READ_TOKEN);
+    server.reply(200, pull(false));
+    server.reply(200, NO_THREADS);
+    script_checks_with(&server, true, SHA, with_success());
+    server.reply(200, pull(false));
+    script_checks_with(&server, false, SHA, with_success());
+    script_mint(&server, MERGE_TOKEN);
+    server.reply(
+        200,
+        format!(r#"{{"sha": "{MERGE_COMMIT}", "merged": true, "message": "m"}}"#),
+    );
+    server.reply(200, pull(true));
+    script_deleted(&server);
+    let outcome = run(&home, &server, &request(&home, &repository)).await;
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    assert_eq!(outcome.puts().len(), 1);
+    assert!(
+        outcome
+            .requests
+            .iter()
+            .all(|request| !request.path.contains("check-runs")
+                || (request.method == "GET" && !request.path.contains("check_name="))),
+        "{:?}",
+        outcome.summary()
+    );
+    assert!(!outcome.summary().contains(&landing_lookup()));
+}
+
+#[tokio::test]
+async fn a_refused_merge_call_sets_mintswarm_landing_back_to_action_required() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let server = Responder::start().await;
+    script_passing(&server, SHA);
+    server.reply(200, pull(false));
+    script_checks(&server, false, SHA);
+    script_mint(&server, MERGE_TOKEN);
+    script_success_post(&server, None);
+    server.reply(405, r#"{"message": "Pull Request is not mergeable"}"#);
+    script_restore(&server);
+    let outcome = run(&home, &server, &request(&home, &repository)).await;
+    assert_eq!(outcome.code, FAILED, "stderr {:?}", outcome.stderr);
+    let summary = outcome.summary();
+    let put = summary
+        .iter()
+        .position(|line| line.starts_with("PUT "))
+        .unwrap();
+    assert_eq!(
+        summary[put + 1..],
+        [
+            landing_lookup(),
+            format!("PATCH /repos/{REPO}/check-runs/31")
+        ]
+    );
+    let patch = outcome.requests.last().unwrap();
+    let body: serde_json::Value = serde_json::from_str(&patch.body).unwrap();
+    assert_eq!(body["status"], "completed");
+    assert_eq!(body["conclusion"], "action_required");
+    assert_eq!(
+        patch.header("authorization"),
+        Some(format!("Bearer {CHECKS_TOKEN}").as_str())
+    );
+}
+
+#[tokio::test]
+async fn a_refused_check_run_post_exits_1_and_sends_no_put() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let server = Responder::start().await;
+    script_passing(&server, SHA);
+    server.reply(200, pull(false));
+    script_checks(&server, false, SHA);
+    script_mint(&server, MERGE_TOKEN);
+    script_mint(&server, CHECKS_TOKEN);
+    server.reply(200, r#"{"total_count": 0, "check_runs": []}"#);
+    server.reply(
+        403,
+        r#"{"message": "Resource not accessible by integration"}"#,
+    );
+    let outcome = run(&home, &server, &request(&home, &repository)).await;
+    assert_eq!(outcome.code, FAILED, "stderr {:?}", outcome.stderr);
+    assert!(outcome.puts().is_empty(), "{:?}", outcome.summary());
+    assert!(
+        outcome.stderr.starts_with(&format!("{PREFIX}refused: ")),
+        "{}",
+        outcome.stderr
+    );
+    assert!(
+        outcome
+            .stderr
+            .ends_with(&format!("{PREFIX}#{PR} was not merged\n"))
+    );
 }

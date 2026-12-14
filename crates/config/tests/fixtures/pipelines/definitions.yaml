@@ -404,6 +404,10 @@ actions:
           with: { candidate: landing_floor:candidate }
           outcome:
             change_request: [{ exit: changes_requested }]
+          check:
+            name: mintswarm/landing
+            title: "@mintswarm/pipeline/templates/checks/landing-approved-title.md"
+            conclusions: { approve: success, change_request: failure }
         - call: merge                             # the keeper; checks the evidence for the candidate
           with: { candidate: landing_floor:candidate }
           outcome:

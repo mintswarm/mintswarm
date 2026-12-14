@@ -52,6 +52,7 @@ use mintswarm_core::keeper::land::{
     HEAD_BRANCH_RETRIES, HeadBranch, HeldToken, LandError, Mode, Outcome, Report, Request, closes,
     land,
 };
+use mintswarm_core::keeper::skipped::LANDING_CHECK;
 use mintswarm_core::testing::tracker::{
     FakeChange, FakeMerge, FakeTracker, FakeTrackerError, FakeWrite,
 };
@@ -62,7 +63,7 @@ use mintswarm_domain::tracker::{
     Merged, PullDetail, RepoRole, Review, ReviewComment, ReviewThread,
 };
 use mintswarm_domain::vcs::BranchName;
-use mintswarm_github::Token;
+use mintswarm_github::{CheckRunState, Token};
 
 const REPO: &str = "mintswarm/mintswarm";
 const KEEPER: &str = "mintswarm-dev-keeper[bot]";
@@ -2317,4 +2318,223 @@ async fn land_skips_unrequired_keeper_runs_and_flags_required_ones() {
         Expect::Refused(&[Reason::RunNotSucceeded]),
     )
     .await;
+}
+
+/// The keeper's own `mintswarm/landing` run on the head, completed with `conclusion`, or still in
+/// progress for `None`.
+fn keeper_landing(conclusion: Option<&str>) -> CheckRun {
+    CheckRun {
+        id: 40,
+        name: LANDING_CHECK.to_owned(),
+        status: if conclusion.is_some() {
+            "completed"
+        } else {
+            "in_progress"
+        }
+        .to_owned(),
+        conclusion: conclusion.map(str::to_owned),
+        app: Some(KEEPER_APP.to_owned()),
+        suite: Some(41),
+    }
+}
+
+/// `passing` with the keeper's own `mintswarm/landing` on the head.
+fn with_landing(conclusion: Option<&str>) -> Spec {
+    let mut spec = passing();
+    spec.runs.push(keeper_landing(conclusion));
+    spec
+}
+
+/// The states of the accepted check run posts, each on the approved head and named
+/// `mintswarm/landing`.
+fn landing_posts(fake: &FakeTracker) -> Vec<CheckRunState> {
+    fake.posted_check_runs()
+        .into_iter()
+        .map(|post| {
+            assert_eq!(post.sha, sha());
+            assert_eq!(post.name, LANDING_CHECK);
+            post.state
+        })
+        .collect()
+}
+
+/// The index of the one merge call among the fake's writes.
+fn merge_index(fake: &FakeTracker) -> usize {
+    fake.writes()
+        .iter()
+        .position(|write| matches!(write, FakeWrite::Merge { .. }))
+        .expect("a merge call")
+}
+
+#[tokio::test]
+async fn a_person_approved_head_at_action_required_or_failure_gets_success_before_the_merge() {
+    for conclusion in ["action_required", "failure"] {
+        let (result, fake) = run_spec(&with_landing(Some(conclusion))).await;
+        assert!(
+            matches!(result.unwrap().outcome, Outcome::Merged(_)),
+            "{conclusion}"
+        );
+        assert_eq!(landing_posts(&fake), vec![CheckRunState::Success]);
+        assert!(fake.posted_check_runs()[0].writes_before <= merge_index(&fake));
+    }
+}
+
+#[tokio::test]
+async fn a_head_with_keeper_success_gets_no_post() {
+    let (result, fake) = run_spec(&with_landing(Some("success"))).await;
+    assert!(matches!(result.unwrap().outcome, Outcome::Merged(_)));
+    assert!(fake.posted_check_runs().is_empty());
+    assert_eq!(merges(&fake).len(), 1);
+
+    // The control: no keeper run, one post.
+    let (result, fake) = run_spec(&passing()).await;
+    assert!(matches!(result.unwrap().outcome, Outcome::Merged(_)));
+    assert_eq!(landing_posts(&fake), vec![CheckRunState::Success]);
+}
+
+#[tokio::test]
+async fn refusals_before_the_post_post_no_check_run() {
+    let mut held = passing();
+    held.pull.labels.push("hold".to_owned());
+    let mut changed = passing();
+    let mut pull = changed.pull.clone();
+    pull.title = "feat(agents): something else".to_owned();
+    changed.changes = vec![FakeChange::Pull(Box::new(pull))];
+    for (name, spec) in [("a guard", held), ("ChangedDuringChecks", changed)] {
+        let (result, fake) = run_spec(&spec).await;
+        assert!(
+            matches!(result.unwrap().outcome, Outcome::Refused(_)),
+            "{name}"
+        );
+        assert!(fake.posted_check_runs().is_empty(), "{name}");
+        assert!(merges(&fake).is_empty(), "{name}");
+    }
+    let (_, fake) = run_spec(&dry(passing())).await;
+    assert!(fake.posted_check_runs().is_empty());
+}
+
+#[tokio::test]
+async fn a_squash_refused_after_the_post_sets_the_check_back() {
+    let earlier = [
+        (Some("failure"), CheckRunState::Failure),
+        (Some("action_required"), CheckRunState::ActionRequired),
+        (None, CheckRunState::InProgress),
+    ];
+    for refusal in [
+        FakeMerge::NotMergeable,
+        FakeMerge::HeadMoved { head: other_sha() },
+    ] {
+        for (conclusion, state) in earlier {
+            let mut spec = with_landing(conclusion);
+            spec.merges = vec![refusal.clone()];
+            let (result, fake) = run_spec(&spec).await;
+            assert!(matches!(result.unwrap().outcome, Outcome::Refused(_)));
+            assert_eq!(
+                landing_posts(&fake),
+                vec![CheckRunState::Success, state],
+                "{refusal:?} {conclusion:?}"
+            );
+        }
+        // No keeper run before: action_required.
+        let mut spec = passing();
+        spec.merges = vec![refusal.clone()];
+        let (result, fake) = run_spec(&spec).await;
+        assert!(matches!(result.unwrap().outcome, Outcome::Refused(_)));
+        assert_eq!(
+            landing_posts(&fake),
+            vec![CheckRunState::Success, CheckRunState::ActionRequired]
+        );
+    }
+
+    // A restore that fails twice: the refusal's detail says the check stays at success.
+    let mut spec = passing();
+    spec.merges = vec![FakeMerge::NotMergeable];
+    let fake = seed(&spec);
+    fake.script_check_posts(vec![None, Some(false), Some(false)]);
+    let report = land_on(&fake, &spec).await.unwrap();
+    let Outcome::Refused(refusals) = &report.outcome else {
+        panic!("not refused: {report:?}");
+    };
+    assert_eq!(refusals[0].reason, Reason::NotMergeable);
+    assert!(refusals[0].detail.contains("stays at success"));
+    assert_eq!(landing_posts(&fake), vec![CheckRunState::Success]);
+
+    // A merge that failed and cannot have landed, and one that does not read merged.
+    for (lost, expect_merge_error) in [(false, true), (true, false)] {
+        let mut spec = passing();
+        spec.merges = vec![FakeMerge::Lost { landed: lost }];
+        let (result, fake) = run_spec(&spec).await;
+        let error = result.unwrap_err();
+        if expect_merge_error {
+            assert!(matches!(error, LandError::Merge(_)), "{error:?}");
+        } else {
+            assert!(matches!(error, LandError::NotMerged { .. }), "{error:?}");
+        }
+        assert_eq!(
+            landing_posts(&fake),
+            vec![CheckRunState::Success, CheckRunState::ActionRequired]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_passing_pr_is_merged_after_the_post() {
+    let (result, fake) = run_spec(&passing()).await;
+    assert!(matches!(result.unwrap().outcome, Outcome::Merged(_)));
+    assert_eq!(landing_posts(&fake), vec![CheckRunState::Success]);
+    assert_eq!(merges(&fake).len(), 1);
+}
+
+#[tokio::test]
+async fn a_post_that_fails_once_then_lands_still_merges() {
+    let spec = passing();
+    let fake = seed(&spec);
+    fake.script_check_posts(vec![Some(false), None]);
+    let report = land_on(&fake, &spec).await.unwrap();
+    assert!(matches!(report.outcome, Outcome::Merged(_)));
+    assert_eq!(landing_posts(&fake), vec![CheckRunState::Success]);
+    assert_eq!(merges(&fake).len(), 1);
+}
+
+#[tokio::test]
+async fn a_post_that_still_fails_refuses_and_asks_for_no_merge() {
+    for answers in [vec![Some(false), Some(false)], vec![Some(true)]] {
+        let spec = passing();
+        let fake = seed(&spec);
+        fake.script_check_posts(answers.clone());
+        let report = land_on(&fake, &spec).await.unwrap();
+        let Outcome::Refused(refusals) = &report.outcome else {
+            panic!("{answers:?}: not refused: {report:?}");
+        };
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0].reason, Reason::LandingCheckNotPosted);
+        assert!(merges(&fake).is_empty());
+        assert!(fake.posted_check_runs().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_pr_that_is_not_a_pipeline_pr_gets_no_post() {
+    let mut spec = passing();
+    spec.pull.author = Some(login("zmij"));
+    let (result, fake) = run_spec(&spec).await;
+    assert!(matches!(result.unwrap().outcome, Outcome::Merged(_)));
+    assert!(fake.posted_check_runs().is_empty());
+}
+
+#[tokio::test]
+async fn a_glossary_landing_keeps_mintswarm_landing_skipped() {
+    let mut spec = glossary();
+    spec.runs.push(keeper_landing(Some("skipped")));
+    let (result, fake) = run_spec(&spec).await;
+    assert!(
+        matches!(result.unwrap().outcome, Outcome::Merged(_)),
+        "the glossary PR lands"
+    );
+    assert!(fake.posted_check_runs().is_empty());
+
+    // The control: a pipeline PR landing in issue mode on the same seed posts once.
+    let (result, fake) = run_spec(&with_landing(Some("skipped"))).await;
+    assert!(matches!(result.unwrap().outcome, Outcome::Merged(_)));
+    assert_eq!(landing_posts(&fake), vec![CheckRunState::Success]);
 }

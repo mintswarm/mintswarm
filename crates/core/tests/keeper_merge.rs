@@ -18,6 +18,7 @@ use mintswarm_core::keeper::checks::{Facts, LinkedIssue, Reason};
 use mintswarm_core::keeper::evaluate as keeper_evaluate;
 use mintswarm_core::keeper::land::{HeadBranch, MergeTokens};
 use mintswarm_core::keeper::merge::{MergeError, Outcome, Posted, Report, Request, merge};
+use mintswarm_core::keeper::skipped::LANDING_CHECK;
 use mintswarm_core::state_sync::Settings;
 use mintswarm_core::testing::tracker::{FakeMerge, FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_domain::approval::{ApprovalGroup, Eligibility, GroupKey};
@@ -30,13 +31,14 @@ use mintswarm_domain::tracker::{
     PullDetail, RepoRole, RequestedReviewers, Review, ReviewThread,
 };
 use mintswarm_domain::vcs::BranchName;
-use mintswarm_github::{AssignedEvent, Token};
+use mintswarm_github::{AssignedEvent, CheckRunState, Token};
 use mintswarm_rules::render::decision::{Marker, answer_of, merge_ready_head, read};
 
 const REPO: &str = "mintswarm/mintswarm";
 const OWNER: &str = "zmij";
 const KEEPER: &str = "mintswarm-dev-keeper[bot]";
 const KEEPER_APP: &str = "mintswarm-dev-keeper";
+const BEE: &str = "mintswarm-dev-bee[bot]";
 const PR: u64 = 700;
 const ISSUE: u64 = 569;
 const TITLE: &str = "feat(core): keeper merge";
@@ -142,7 +144,8 @@ fn thread(id: &str, resolved: bool) -> ReviewThread {
     }
 }
 
-/// A pull request that passes every guard, approved at the head by its one code owner.
+/// A pipeline pull request, a `mintswarm/` head by the bee, that passes every guard, approved at
+/// the head by its one code owner.
 fn passing() -> World {
     World {
         repo: REPO.to_owned(),
@@ -163,7 +166,7 @@ fn passing() -> World {
             merged: false,
             merge_commit: None,
             changed_files: 5,
-            author: None,
+            author: Some(login(BEE)),
             body: String::new(),
             created_at: "2026-12-01T09:00:00Z".to_owned(),
             merged_at: None,
@@ -351,6 +354,15 @@ async fn run_merge(
     tokens: &CountingTokens,
     world: &World,
 ) -> Result<Report, MergeError<FakeTrackerError>> {
+    run_merge_with_bees(fake, tokens, world, &[login(BEE)]).await
+}
+
+async fn run_merge_with_bees(
+    fake: &FakeTracker,
+    tokens: &CountingTokens,
+    world: &World,
+    bees: &[Login],
+) -> Result<Report, MergeError<FakeTrackerError>> {
     let keeper = login(KEEPER);
     let state = state_field();
     let base = base_rev();
@@ -360,6 +372,7 @@ async fn run_merge(
         state: &state,
         base_rev: &base,
         retry_delay: Duration::ZERO,
+        bees,
     };
     merge(fake, tokens, &request).await
 }
@@ -1066,4 +1079,432 @@ async fn an_approve_comment_before_approvals_since_gets_no_hint() {
         serde_json::json!([90]),
         "{evaluation:?}"
     );
+}
+
+/// The keeper's own `mintswarm/landing` run on the head, completed with `conclusion`, or still in
+/// progress for `None`.
+fn keeper_landing(conclusion: Option<&str>) -> CheckRun {
+    CheckRun {
+        id: 40,
+        name: LANDING_CHECK.to_owned(),
+        status: if conclusion.is_some() {
+            "completed"
+        } else {
+            "in_progress"
+        }
+        .to_owned(),
+        conclusion: conclusion.map(str::to_owned),
+        app: Some(KEEPER_APP.to_owned()),
+        suite: Some(41),
+    }
+}
+
+/// [`passing`] with the keeper's own `mintswarm/landing` on the head.
+fn with_landing(conclusion: Option<&str>) -> World {
+    let mut world = passing();
+    world.runs.push(keeper_landing(conclusion));
+    world
+}
+
+/// The states of the accepted check run posts, each on the head and named `mintswarm/landing`.
+fn landing_posts(fake: &FakeTracker) -> Vec<CheckRunState> {
+    fake.posted_check_runs()
+        .into_iter()
+        .map(|post| {
+            assert_eq!(post.sha, head());
+            assert_eq!(post.name, LANDING_CHECK);
+            post.state
+        })
+        .collect()
+}
+
+/// The index of the first merge call among the fake's writes.
+fn merge_index(fake: &FakeTracker) -> usize {
+    fake.writes()
+        .iter()
+        .position(|write| matches!(write, FakeWrite::Merge { .. }))
+        .expect("a merge call")
+}
+
+/// A time after [`LATER`], for the fake to stamp the keeper's comments with.
+const AFTER: &str = "2026-12-01T12:00:00Z";
+
+#[tokio::test]
+async fn a_person_approved_head_at_action_required_gets_success_before_the_merge() {
+    let world = with_landing(Some("action_required"));
+    let fake = fake_of(&world);
+    let report = run_merge(&fake, &CountingTokens::default(), &world)
+        .await
+        .unwrap();
+    assert!(
+        matches!(report.outcome, Outcome::Merged { .. }),
+        "{report:?}"
+    );
+    assert_eq!(landing_posts(&fake), vec![CheckRunState::Success]);
+    assert!(fake.posted_check_runs()[0].writes_before <= merge_index(&fake));
+    assert_eq!(report.line["landing_check"], "posted");
+}
+
+#[tokio::test]
+async fn a_person_approved_head_at_failure_gets_success_before_the_merge() {
+    let world = with_landing(Some("failure"));
+    let fake = fake_of(&world);
+    let report = run_merge(&fake, &CountingTokens::default(), &world)
+        .await
+        .unwrap();
+    assert!(
+        matches!(report.outcome, Outcome::Merged { .. }),
+        "{report:?}"
+    );
+    assert_eq!(landing_posts(&fake), vec![CheckRunState::Success]);
+    assert!(fake.posted_check_runs()[0].writes_before <= merge_index(&fake));
+}
+
+#[tokio::test]
+async fn a_head_with_keeper_success_gets_no_post() {
+    let world = with_landing(Some("success"));
+    let fake = fake_of(&world);
+    let report = run_merge(&fake, &CountingTokens::default(), &world)
+        .await
+        .unwrap();
+    assert!(
+        matches!(report.outcome, Outcome::Merged { .. }),
+        "{report:?}"
+    );
+    assert!(fake.posted_check_runs().is_empty());
+    assert_eq!(report.line["landing_check"], "kept");
+
+    // The control: no keeper run, one post.
+    let world = passing();
+    let fake = fake_of(&world);
+    run_merge(&fake, &CountingTokens::default(), &world)
+        .await
+        .unwrap();
+    assert_eq!(landing_posts(&fake), vec![CheckRunState::Success]);
+}
+
+#[tokio::test]
+async fn refusals_before_the_post_post_no_check_run() {
+    // A guard on the caller's facts.
+    let mut world = passing();
+    world.threads = vec![thread("T1", false)];
+    let fake = fake_of(&world);
+    let report = run_merge(&fake, &CountingTokens::default(), &world)
+        .await
+        .unwrap();
+    assert!(matches!(report.outcome, Outcome::NotReady { .. }));
+    assert!(fake.posted_check_runs().is_empty());
+    assert!(report.line["landing_check"].is_null());
+
+    // A re-evaluation refusal, and ChangedDuringChecks.
+    let cases: Vec<(&str, FakeChangeFn)> = vec![
+        (
+            "a thread opened after the reads",
+            Box::new(|fake| fake.set_review_threads(&PrNumber(PR), vec![thread("T1", false)])),
+        ),
+        (
+            "the base moved",
+            Box::new(|fake| {
+                fake.put_file(&sha('9'), ".github/CODEOWNERS", &format!("* @{OWNER}\n"));
+                fake.set_branch_head(&BranchName("master".to_owned()), sha('9'));
+            }),
+        ),
+    ];
+    for (name, change) in cases {
+        let world = passing();
+        let fake = fake_of(&world);
+        change(&fake);
+        let report = run_merge(&fake, &CountingTokens::default(), &world)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                report.outcome,
+                Outcome::Refused {
+                    recorded: false,
+                    ..
+                }
+            ),
+            "{name}: {report:?}"
+        );
+        assert!(fake.posted_check_runs().is_empty(), "{name}");
+    }
+
+    // The control: the passing world posts once.
+    let world = passing();
+    let fake = fake_of(&world);
+    run_merge(&fake, &CountingTokens::default(), &world)
+        .await
+        .unwrap();
+    assert_eq!(fake.posted_check_runs().len(), 1);
+}
+
+#[tokio::test]
+async fn a_squash_refused_after_the_post_sets_the_check_back() {
+    let earlier = [
+        (Some("failure"), CheckRunState::Failure),
+        (Some("action_required"), CheckRunState::ActionRequired),
+        (None, CheckRunState::InProgress),
+    ];
+    for refusal in [
+        FakeMerge::NotMergeable,
+        FakeMerge::HeadMoved { head: sha('c') },
+    ] {
+        for (conclusion, state) in earlier {
+            let world = with_landing(conclusion);
+            let fake = fake_of(&world);
+            fake.script_merge(&PrNumber(PR), refusal.clone());
+            let report = run_merge(&fake, &CountingTokens::default(), &world)
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    report.outcome,
+                    Outcome::Refused { .. } | Outcome::HeadMoved { .. }
+                ),
+                "{report:?}"
+            );
+            assert_eq!(
+                landing_posts(&fake),
+                vec![CheckRunState::Success, state],
+                "{refusal:?} {conclusion:?}"
+            );
+            assert_eq!(report.line["landing_check"], "restored");
+        }
+        let world = passing();
+        let fake = fake_of(&world);
+        fake.script_merge(&PrNumber(PR), refusal.clone());
+        run_merge(&fake, &CountingTokens::default(), &world)
+            .await
+            .unwrap();
+        assert_eq!(
+            landing_posts(&fake),
+            vec![CheckRunState::Success, CheckRunState::ActionRequired]
+        );
+    }
+
+    // A restore that fails twice.
+    let world = passing();
+    let fake = fake_of(&world);
+    fake.script_merge(&PrNumber(PR), FakeMerge::NotMergeable);
+    fake.script_check_posts(vec![None, Some(false), Some(false)]);
+    let report = run_merge(&fake, &CountingTokens::default(), &world)
+        .await
+        .unwrap();
+    assert_eq!(report.line["landing_check"], "restore_failed");
+    assert_eq!(landing_posts(&fake), vec![CheckRunState::Success]);
+
+    // A merge that failed and cannot have landed, and one that does not read merged.
+    for landed in [false, true] {
+        let world = passing();
+        let fake = fake_of(&world);
+        fake.script_merge(&PrNumber(PR), FakeMerge::Lost { landed });
+        let error = run_merge(&fake, &CountingTokens::default(), &world)
+            .await
+            .unwrap_err();
+        if landed {
+            assert!(matches!(error, MergeError::NotMerged { .. }), "{error:?}");
+        } else {
+            assert!(matches!(error, MergeError::Merge(_)), "{error:?}");
+        }
+        assert_eq!(
+            landing_posts(&fake),
+            vec![CheckRunState::Success, CheckRunState::ActionRequired]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_passing_pr_is_merged_after_the_post() {
+    let world = passing();
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    let report = run_merge(&fake, &tokens, &world).await.unwrap();
+    assert!(
+        matches!(report.outcome, Outcome::Merged { .. }),
+        "{report:?}"
+    );
+    assert_eq!(landing_posts(&fake), vec![CheckRunState::Success]);
+    assert_eq!(merges(&fake).len(), 1);
+    assert_eq!(tokens.count(), 1);
+}
+
+#[tokio::test]
+async fn a_post_that_fails_once_then_lands_still_merges() {
+    let world = passing();
+    let fake = fake_of(&world);
+    fake.script_check_posts(vec![Some(false), None]);
+    let report = run_merge(&fake, &CountingTokens::default(), &world)
+        .await
+        .unwrap();
+    assert!(
+        matches!(report.outcome, Outcome::Merged { .. }),
+        "{report:?}"
+    );
+    assert_eq!(landing_posts(&fake), vec![CheckRunState::Success]);
+    assert_eq!(merges(&fake).len(), 1);
+}
+
+#[tokio::test]
+async fn a_post_that_may_clear_is_an_error_the_queue_retries() {
+    let world = passing();
+    let fake = fake_of(&world);
+    fake.script_check_posts(vec![Some(false), Some(false)]);
+    let error = run_merge(&fake, &CountingTokens::default(), &world)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, MergeError::LandingCheck(_)), "{error:?}");
+    assert!(merges(&fake).is_empty());
+    assert!(fake.posted_check_runs().is_empty());
+
+    // A refusal for good is a merge refusal.
+    let world = passing();
+    let fake = fake_of(&world);
+    fake.script_check_posts(vec![Some(true)]);
+    let report = run_merge(&fake, &CountingTokens::default(), &world)
+        .await
+        .unwrap();
+    assert_eq!(
+        report.outcome,
+        Outcome::Refused {
+            head: head(),
+            reasons: vec![Reason::LandingCheckNotPosted],
+            recorded: true,
+        }
+    );
+    assert_eq!(report.line["landing_check"], "not_posted");
+    assert_eq!(refusals(&fake, &head()), 1);
+    assert!(merges(&fake).is_empty());
+}
+
+/// `world` re-read, with one more person's approval at the head submitted `at`, seeded into the
+/// fake too.
+fn approved_again(world: &World, fake: &FakeTracker, id: u64, at: &str) -> World {
+    let mut next = reread(world, fake);
+    next.reviews.push(review(id, OWNER, "APPROVED", at, head()));
+    fake.set_reviews(&PrNumber(PR), next.reviews.clone());
+    next
+}
+
+/// Runs the loop bound's sequence with `fail` making each attempt fail the same way, and
+/// `attempt_posts` the posts each failed attempt adds.
+async fn bound_sequence(fail: impl Fn(&FakeTracker), attempt_posts: usize, reason: Reason) {
+    let world = passing();
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    // The keeper's refusals are dated after the world's approval.
+    fake.set_now(AFTER);
+
+    // Run 1: a failed attempt and its refusal.
+    fail(&fake);
+    let report = run_merge(&fake, &tokens, &world).await.unwrap();
+    assert!(
+        matches!(report.outcome, Outcome::Refused { .. }),
+        "run 1: {report:?}"
+    );
+    assert_eq!(refusals(&fake, &head()), 1);
+    assert_eq!(fake.posted_check_runs().len(), attempt_posts);
+    let merges_after_1 = merges(&fake).len();
+    let tokens_after_1 = tokens.count();
+
+    // Run 2: bounded.
+    let world = reread(&world, &fake);
+    let report = run_merge(&fake, &tokens, &world).await.unwrap();
+    assert_eq!(
+        report.outcome,
+        Outcome::NotReady {
+            reasons: vec![reason],
+            refused: false,
+        },
+        "run 2"
+    );
+    assert_eq!(fake.posted_check_runs().len(), attempt_posts);
+    assert_eq!(merges(&fake).len(), merges_after_1);
+    assert_eq!(tokens.count(), tokens_after_1);
+
+    // Run 3: a newer approval lifts the bound for one attempt, which fails the same way and
+    // posts its refusal again, dated after that approval.
+    let world = approved_again(&world, &fake, 2, "2026-12-01T13:00:00Z");
+    fake.set_now("2026-12-01T14:00:00Z");
+    fail(&fake);
+    let report = run_merge(&fake, &tokens, &world).await.unwrap();
+    assert!(
+        matches!(report.outcome, Outcome::Refused { .. }),
+        "run 3: {report:?}"
+    );
+    assert_eq!(refusals(&fake, &head()), 2);
+    let bodies: Vec<String> = posted(&fake)
+        .into_iter()
+        .filter(|body| read(body) == Some(Marker::MergeRefused(head())))
+        .collect();
+    assert_eq!(bodies[0], bodies[1]);
+    assert_eq!(fake.posted_check_runs().len(), 2 * attempt_posts);
+    let merges_after_3 = merges(&fake).len();
+    assert_eq!(merges_after_3, 2 * merges_after_1);
+    let tokens_after_3 = tokens.count();
+
+    // Run 4: bounded again, though run 3's approval is still there.
+    let world = reread(&world, &fake);
+    let report = run_merge(&fake, &tokens, &world).await.unwrap();
+    assert!(
+        matches!(report.outcome, Outcome::NotReady { .. }),
+        "run 4: {report:?}"
+    );
+    assert_eq!(fake.posted_check_runs().len(), 2 * attempt_posts);
+    assert_eq!(merges(&fake).len(), merges_after_3);
+    assert_eq!(tokens.count(), tokens_after_3);
+
+    // Run 5: yet another approval, and the attempt merges.
+    let world = approved_again(&world, &fake, 3, "2026-12-01T15:00:00Z");
+    let report = run_merge(&fake, &tokens, &world).await.unwrap();
+    assert!(
+        matches!(report.outcome, Outcome::Merged { .. }),
+        "run 5: {report:?}"
+    );
+    assert_eq!(fake.posted_check_runs().len(), 2 * attempt_posts + 1);
+    assert_eq!(merges(&fake).len(), merges_after_3 + 1);
+}
+
+#[tokio::test]
+async fn a_not_mergeable_rollback_is_not_repeated_by_the_next_evaluation() {
+    bound_sequence(
+        |fake| fake.script_merge(&PrNumber(PR), FakeMerge::NotMergeable),
+        2,
+        Reason::NotMergeable,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_post_refused_for_good_is_not_repeated_by_the_next_evaluation() {
+    bound_sequence(
+        |fake| fake.script_check_posts(vec![Some(true)]),
+        0,
+        Reason::LandingCheckNotPosted,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_bound_leaves_a_pr_that_gets_no_post_to_retry() {
+    let world = passing();
+    let fake = fake_of(&world);
+    let tokens = CountingTokens::default();
+    fake.set_now(AFTER);
+    fake.script_merge(&PrNumber(PR), FakeMerge::NotMergeable);
+    run_merge_with_bees(&fake, &tokens, &world, &[])
+        .await
+        .unwrap();
+    assert_eq!(merges(&fake).len(), 1);
+    let world = reread(&world, &fake);
+    let report = run_merge_with_bees(&fake, &tokens, &world, &[])
+        .await
+        .unwrap();
+    assert!(
+        matches!(report.outcome, Outcome::Merged { .. }),
+        "{report:?}"
+    );
+    assert_eq!(merges(&fake).len(), 2);
+    assert!(fake.posted_check_runs().is_empty());
+    assert!(report.line["landing_check"].is_null());
 }

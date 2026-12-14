@@ -9,8 +9,8 @@
 //!   nothing is read or written.
 //! - The head's check runs are read first. A run named [`LANDING_CHECK`] by a keeper App, the
 //!   keeper's own (`settings.bot` without its `[bot]` suffix, ignoring ASCII case) or one
-//!   `tracker.actions.merge.apps` lists ([`is_keeper_app`]), is `kept`: a judged landing is never
-//!   painted over.
+//!   `tracker.actions.merge.apps` lists ([`is_keeper_landing`]), is `kept`: a judged landing is
+//!   never painted over.
 //! - Otherwise the check is `posted` at [`CheckRunState::Skipped`] on the head commit itself,
 //!   with the state's fixed title ([`check_title`]) and [`SUMMARY`]; the commit is not checked
 //!   against the pull request, so a fork's head takes it as any other.
@@ -21,12 +21,13 @@
 //! `detail`.
 
 use mintswarm_config::Action;
-use mintswarm_domain::tracker::{CheckRun, PullDetail, Reviews, is_keeper_app};
+use mintswarm_domain::tracker::{PullDetail, Reviews};
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{CheckRunContent, CheckRunState};
 use serde_json::json;
 
 use super::evaluate::Evaluation;
+use super::landing_success::is_keeper_landing;
 use super::pr::check_title;
 use crate::state_sync::Settings;
 use crate::tracker::CheckRunPosts;
@@ -79,7 +80,11 @@ where
         Ok(runs) => runs,
         Err(error) => return line("failed", format!("check run read: {error}"), true),
     };
-    if let Some(run) = runs.iter().find(|run| is_keeper_landing(run, settings)) {
+    let apps = &settings.actions.get(Action::Merge).apps;
+    if let Some(run) = runs
+        .iter()
+        .find(|run| is_keeper_landing(run, &settings.bot, apps))
+    {
         return line(
             "kept",
             format!(
@@ -105,25 +110,4 @@ where
             line("failed", format!("check run post: {error}"), retry)
         }
     }
-}
-
-/// Whether `run` is [`LANDING_CHECK`] by a keeper App: the keeper's own slug, or one of
-/// `tracker.actions.merge.apps`.
-fn is_keeper_landing(run: &CheckRun, settings: &Settings) -> bool {
-    if run.name != LANDING_CHECK {
-        return false;
-    }
-    let bot = settings.bot.0.as_str();
-    let own = bot
-        .len()
-        .checked_sub(5)
-        .filter(|&at| bot.is_char_boundary(at) && bot[at..].eq_ignore_ascii_case("[bot]"))
-        .map_or(bot, |at| &bot[..at]);
-    run.app
-        .as_deref()
-        .is_some_and(|app| app.eq_ignore_ascii_case(own))
-        || is_keeper_app(
-            run.app.as_deref(),
-            &settings.actions.get(Action::Merge).apps,
-        )
 }

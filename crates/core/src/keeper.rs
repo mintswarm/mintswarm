@@ -26,11 +26,16 @@
 //! bee, until the engine derives them (#1616). [`skipped`] is the keeper's skipped poster: on
 //! the evaluation's read, a pull request into the work branch that is not a pipeline pull request
 //! gets `mintswarm/landing` at `skipped` on its head, unless a keeper App's run of it is there.
+//! [`landing_success`] is the keeper's success post: the shared squash of [`merge`] and [`land`]
+//! sets a pipeline pull request's `mintswarm/landing` to `success` right before the merge call,
+//! unless the keeper's own run is already `success`, and sets it back when the merge lands
+//! nothing.
 
 pub mod checks;
 pub mod evaluate;
 pub mod judged;
 pub mod land;
+pub mod landing_success;
 pub mod merge;
 pub mod pipeline_pull;
 pub mod pr;
