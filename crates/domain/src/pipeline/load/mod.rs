@@ -357,8 +357,8 @@ pub enum LoadErrorCode {
     /// A kind's `outcome` field without an enum of strings at `properties.<field>.enum` of its
     /// schema, or a kind with an `outcome` field and no schema frontmatter.
     OutcomeEnum,
-    /// A value of a kind's outcome enum that an agent or command action outputting the kind does
-    /// not declare as an outcome.
+    /// A value of a kind's outcome enum that an agent, command or human action outputting the
+    /// kind does not declare as an outcome.
     UndeclaredOutcome,
     /// An action with more than one required output whose kind has an outcome field.
     OutcomeOutputs,

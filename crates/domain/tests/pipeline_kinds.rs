@@ -101,9 +101,14 @@ fn lib_file(path: &str) -> SourceFile {
     }
 }
 
+/// The context of every load here: the tracker action `approve_pr`, which human actions name.
+fn context() -> LoadContext {
+    LoadContext::default().with_tracker_actions(["approve_pr"])
+}
+
 /// The errors of loading `input`, which must stop in `phase`.
 fn errors(input: LoadInput, phase: Phase) -> Vec<LoadError> {
-    let failure = load(input, &LoadContext::default()).expect_err("the load fails");
+    let failure = load(input, &context()).expect_err("the load fails");
     assert_eq!(failure.phase, phase, "{failure}");
     failure.errors
 }
@@ -478,11 +483,22 @@ fn an_enum_value_an_outputting_action_lacks_fails() {
             "impl": { "kind": "sequence", "calls": [{ "call": "whole" }] },
             "outputs": { "triage": { "kind": "triage", "from": "whole:triage" } },
         },
+        "ask": {
+            "impl": { "kind": "human", "who": { "action": "approve_pr" }, "prompt": "Triage" },
+            "outputs": { "triage": "triage" },
+            "outcomes": ["clean"],
+        },
+        "asked": {
+            "impl": { "kind": "human", "who": { "action": "approve_pr" }, "prompt": "Triage" },
+            "outputs": { "triage": "triage" },
+            "outcomes": ["clean", "investigate"],
+        },
     });
     let schema = vec![(SourceFile::project("schemas/triage.json"), no_path())];
     assert_eq!(
         phase_4(json!({}), actions),
         vec![
+            on_action(LoadErrorCode::UndeclaredOutcome, "ask", schema.clone()),
             on_action(LoadErrorCode::UndeclaredOutcome, "partial", schema.clone()),
             on_action(LoadErrorCode::UndeclaredOutcome, "run", schema),
         ]

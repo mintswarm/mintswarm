@@ -3,9 +3,9 @@
 //!
 //! - **`outcome_enum`:** a kind with an `outcome` field has a schema frontmatter whose root holds
 //!   `properties.<field>.enum`, a non-empty list of strings;
-//! - **`undeclared_outcome`:** every value of that enum is a known outcome of each agent or
-//!   command action that has an output of the kind; a sequence's outcomes are its own, so it is
-//!   not checked;
+//! - **`undeclared_outcome`:** every value of that enum is a known outcome of each agent,
+//!   command or human action that has an output of the kind; a sequence's outcomes are its own,
+//!   so it is not checked;
 //! - **`outcome_outputs`:** an action has at most one required output whose kind has an outcome
 //!   field, an output with `required_when` counting as required;
 //! - **`provided_output`:** no action output is of a provided kind, which the plane supplies and
@@ -169,17 +169,14 @@ impl ActionRules<'_> {
         }
     }
 
-    /// Refuses, for an agent or command action, every enum value of an output kind's outcome
+    /// Refuses, for any action but a sequence, every enum value of an output kind's outcome
     /// field that is not one of its outcomes.
     fn undeclared_outcomes(
         &self,
         enums: &BTreeMap<&Name, OutcomeEnum<'_>>,
         errors: &mut Vec<LoadError>,
     ) {
-        if !matches!(
-            self.action.impl_,
-            ActionImpl::Agent { .. } | ActionImpl::Command { .. }
-        ) {
+        if matches!(self.action.impl_, ActionImpl::Sequence { .. }) {
             return;
         }
         let output_kinds: BTreeSet<&Name> = self
