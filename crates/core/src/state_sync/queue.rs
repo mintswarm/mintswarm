@@ -44,7 +44,9 @@
 //! that runs out of retries is re-opened [`PENDING_RETRY`] later, since no escalation can be
 //! raised for it. A pull request's cause runs the keeper's evaluation once
 //! [`Evaluator::with_keeper`] switches it on, and its `retry` fails the attempt as approvals'
-//! does. An entry's `label` carries the sender of a `plan approved` label to the approvals
+//! does. A merge refusal the keeper posted is appended to the watch log as a `plane.merge_refused`
+//! plane event once [`Evaluator::with_plane_events`] gives the appender; a failed append is
+//! reported in the keeper's line and fails nothing. An entry's `label` carries the sender of a `plan approved` label to the approvals
 //! evaluation.
 
 use std::future::Future;
@@ -86,7 +88,7 @@ use crate::keeper::land::MergeTokens;
 use crate::keeper::merge::MergeTracker;
 use crate::queue::{PgJobQueue, PgJobQueueError};
 use crate::tracker::{CheckRunPosts, ReadFailure};
-use crate::watch::Normalised;
+use crate::watch::{AppendOutcome, Normalised, PlaneEvents, merge_refused};
 
 /// How long after a fresh triggered evaluation the issue is evaluated once more.
 pub const SETTLE: Duration = Duration::from_secs(60);
@@ -903,6 +905,8 @@ pub struct Evaluator<T, B> {
     /// The branch whose head the root code owners of an unowned issue are read at.
     work_branch: Option<BranchName>,
     keeper: Option<KeeperHook>,
+    /// What the keeper's posted merge refusals are appended through.
+    plane_events: Option<PlaneEvents>,
 }
 
 impl<T, B> std::fmt::Debug for Evaluator<T, B> {
@@ -951,6 +955,7 @@ where
             approvals: false,
             work_branch: None,
             keeper: None,
+            plane_events: None,
         }
     }
 
@@ -971,6 +976,15 @@ where
         self
     }
 
+    /// The evaluators appending each merge refusal the keeper posts through `plane_events`, as
+    /// a `plane.merge_refused` plane event ([`merge_refused::event`]) of the settings'
+    /// repository by the settings' bot. Without it, a posted refusal is appended nowhere.
+    #[must_use]
+    pub fn with_plane_events(mut self, plane_events: PlaneEvents) -> Self {
+        self.plane_events = Some(plane_events);
+        self
+    }
+
     /// The evaluators writing each evaluation's line to `sink` instead.
     #[must_use]
     pub fn with_sink(mut self, sink: Sink) -> Self {
@@ -986,8 +1000,11 @@ where
     /// Runs each evaluator `entry` has a cause for on `issue`, in order: the fan-out, state-sync,
     /// then approvals when they are switched on; with approvals off an approvals cause runs
     /// nothing. The PR cause runs the keeper hook, when one is set ([`Evaluator::with_keeper`]),
-    /// after approvals; without one it runs nothing. The evaluation is tried again when
-    /// state-sync, approvals or the keeper asks for it.
+    /// after approvals; without one it runs nothing. A refusal the keeper posted is then appended
+    /// as a plane event, and the keeper's line gets `plane_event`: `appended` or `duplicate`,
+    /// `failed` with `plane_event_error` when the append failed, `off` with no appender, and
+    /// `null` when the keeper posted no refusal. The evaluation is tried again when state-sync,
+    /// approvals or the keeper asks for it; a failed append is not tried again.
     pub async fn run(&self, issue: IssueNumber, entry: &Entry) -> Evaluated {
         let mut evaluated = Evaluated {
             retry: false,
@@ -1016,13 +1033,38 @@ where
         if entry.pull
             && let Some(keeper) = &self.keeper
         {
-            let evaluation = keeper(PrNumber(issue.0)).await;
+            let mut evaluation = keeper(PrNumber(issue.0)).await;
+            let (state, error) = self.append_refusal(&evaluation).await;
+            evaluation.line["plane_event"] = state;
+            if let Some(error) = error {
+                evaluation.line["plane_event_error"] = error.into();
+            }
             (self.sink)(&evaluation.line.to_string());
             if evaluation.retry {
                 evaluated.retry = true;
             }
         }
         evaluated
+    }
+
+    /// Appends the refusal `evaluation` passes out, if any; its `plane_event` value and, for a
+    /// failed append, the error.
+    async fn append_refusal(
+        &self,
+        evaluation: &keeper_evaluate::Evaluation,
+    ) -> (Value, Option<String>) {
+        let Some(refusal) = &evaluation.refusal else {
+            return (Value::Null, None);
+        };
+        let Some(append) = &self.plane_events else {
+            return ("off".into(), None);
+        };
+        let event = merge_refused::event(&self.settings.repository, &self.settings.bot, refusal);
+        match append(event).await {
+            Ok(AppendOutcome::Appended(_)) => ("appended".into(), None),
+            Ok(AppendOutcome::Duplicate) => ("duplicate".into(), None),
+            Err(error) => ("failed".into(), Some(error)),
+        }
     }
 
     /// Fans out, evaluates and logs one state-sync cause, and records whether it is tried again
