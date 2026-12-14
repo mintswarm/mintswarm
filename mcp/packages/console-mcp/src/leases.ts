@@ -165,6 +165,11 @@ export class Leases {
     }
   }
 
+  /** The scheduler's time, in milliseconds since the epoch. */
+  now(): number {
+    return this.scheduler.now();
+  }
+
   /** Whether a directive can be held: the hold limits were read. */
   canHold(): boolean {
     return this.limits !== null;
