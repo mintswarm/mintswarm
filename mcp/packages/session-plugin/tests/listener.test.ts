@@ -8,6 +8,7 @@ import {
   type SubscribeResponseSchema,
 } from "@gen/mintswarm/watch/v1/watch_pb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { HolderRecord } from "../listener/holders";
 import { backoffMs, codeName, listen, type Line } from "../listener/listen";
 import type { Options } from "../listener/options";
 import type { RunnerReading } from "../listener/runner";
@@ -73,9 +74,11 @@ function run(
     random?: number;
     parentGone?: () => boolean;
     readRunner?: () => Promise<RunnerReading>;
+    readHolders?: () => Promise<readonly HolderRecord[]>;
   } = {},
 ) {
   const lines: Line[] = [];
+  const logs: string[] = [];
   const requests: SubscribeRequest[] = [];
   const connects: number[] = [];
   let closes = 0;
@@ -134,11 +137,16 @@ function run(
       parentGone: extra.parentGone ?? (() => false),
       signal: stopper.signal,
       ...(extra.readRunner === undefined ? {} : { readRunner: extra.readRunner }),
+      ...(extra.readHolders === undefined ? {} : { readHolders: extra.readHolders }),
+      log: (message) => {
+        logs.push(message);
+      },
     },
   );
 
   return {
     lines,
+    logs,
     requests,
     connects,
     closes: () => closes,
@@ -533,5 +541,72 @@ describe("listen with a runner reading", () => {
     await vi.advanceTimersByTimeAsync(10);
     await harness.stop();
     expect(harness.lines.map((line) => Object.keys(line)[0])).toEqual(["server", "status", "mark"]);
+  });
+});
+
+describe("listen with holder records", () => {
+  const held = (issue: number): HolderRecord => ({
+    session: "s-1",
+    repository: "o/n",
+    issue,
+    branch: `mintswarm/${String(issue)}-x`,
+  });
+
+  it("writes a holders line after each facts line, and on a tick only when the records changed", async () => {
+    let records: HolderRecord[] = [held(1)];
+    const harness = run(
+      [{ messages: [caughtUp("e.1")], end: unavailable() }, { end: "silence" }],
+      {},
+      { readRunner: reading(0).read, readHolders: () => Promise.resolve(records) },
+    );
+    await vi.advanceTimersByTimeAsync(1_500);
+    const kinds = harness.lines.map((line) => Object.keys(line)[0]);
+    expect(kinds.slice(0, 3)).toEqual(["runner", "facts", "holders"]);
+    expect(harness.lines[2]).toEqual({ holders: [held(1)] });
+    expect(kinds.slice(7, 10)).toEqual(["runner", "facts", "holders"]);
+    const before = harness.lines.length;
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(harness.lines.slice(before).filter((line) => "holders" in line)).toEqual([]);
+    records = [held(1), held(2)];
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(harness.lines.slice(before).filter((line) => "holders" in line)).toEqual([
+      { holders: [held(1), held(2)] },
+    ]);
+    await harness.stop();
+  });
+
+  it("reports a failed read once until a read succeeds, and writes no records for it", async () => {
+    let failing = true;
+    const harness = run(
+      [{ end: "silence" }],
+      {},
+      {
+        readRunner: reading(0).read,
+        readHolders: () =>
+          failing ? Promise.reject(new Error("EACCES")) : Promise.resolve([held(1)]),
+      },
+    );
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(harness.lines.filter((line) => "holders" in line)).toEqual([{ holders: [] }]);
+    expect(harness.logs).toHaveLength(1);
+    expect(harness.logs[0]).toContain("holder records");
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(harness.logs).toHaveLength(1);
+    failing = false;
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(harness.lines.filter((line) => "holders" in line).at(-1)).toEqual({
+      holders: [held(1)],
+    });
+    failing = true;
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(harness.logs).toHaveLength(2);
+    await harness.stop();
+  });
+
+  it("writes no holders line without the dependency", async () => {
+    const harness = run([{ end: "silence" }], {}, { readRunner: reading(0).read });
+    await vi.advanceTimersByTimeAsync(16_000);
+    await harness.stop();
+    expect(harness.lines.filter((line) => "holders" in line)).toEqual([]);
   });
 });

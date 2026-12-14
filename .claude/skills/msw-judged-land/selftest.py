@@ -780,6 +780,34 @@ def test_setup_repository(tmp: Path):
     )
 
 
+def test_hold(tmp: Path):
+    """msw_hold writes the holder record with the host session id when set, else the session id, and nothing
+    with neither."""
+    repo = repository(tmp / "hold")
+    common = repo / ".claude" / "skills" / "msw-new-job" / "common.sh"
+    env = {k: v for k, v in HERMETIC.items() if k not in ("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID")}
+    cases = (
+        ("the host id when set", {"CLAUDE_CODE_HOST_SESSION_ID": "h-1", "CLAUDE_CODE_SESSION_ID": "s-1"}, "h-1"),
+        ("the session id alone", {"CLAUDE_CODE_SESSION_ID": "s-1"}, "s-1"),
+        ("nothing with neither id", {}, None),
+    )
+    for name, ids, want in cases:
+        job = tmp / f"job-{len(ids)}"
+        job.mkdir()
+        script = f'set -euo pipefail; source "{common}"; msw_hold "{job}" acme/widgets 7 mintswarm/7-x'
+        done = subprocess.run(["bash", "-c", script], cwd=tmp, capture_output=True, text=True, env=dict(env, **ids))
+        record = job / "holder.json"
+        if want is None:
+            check(f"msw_hold writes {name}", done.returncode == 0 and not record.exists() and done.stdout.strip() != "",
+                  f"exit {done.returncode}, {done.stdout.strip()}, {done.stderr.strip()[-300:]}")  # fmt: skip
+            continue
+        data = json.loads(record.read_text()) if record.exists() else None
+        check(f"msw_hold writes {name}",
+              done.returncode == 0
+              and data == {"session": want, "repository": "acme/widgets", "issue": 7, "branch": "mintswarm/7-x"},
+              f"exit {done.returncode}, {data}, {done.stderr.strip()[-300:]}")  # fmt: skip
+
+
 def frontmatter(text: str) -> dict:
     match = re.match(r"^---\n(.*?)\n---\n", text, re.S)
     fields = {}
@@ -3140,6 +3168,7 @@ def main() -> int:
             test(sub)
         test_factory_branch(tmp)
         test_setup_repository(tmp)
+        test_hold(tmp)
         test_own_helpers(tmp)
         for test in (
             test_split_read,

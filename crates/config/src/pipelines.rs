@@ -4,45 +4,80 @@
 //! [`LoadContextFromConfig::from_config`] calls with a parsed project config's settings documents
 //! and [`read_load_context`] with those it reads from a settings directory.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use mintswarm_domain::pipeline::load::{DocumentSet, LoadContext, PackInput, document_set};
+use mintswarm_domain::digest::sha256_hex;
+use mintswarm_domain::ids::RepoKey;
+use mintswarm_domain::pipeline::load::{
+    DocumentSet, LoadContext, PackInput, RepositorySettings, ResolvedSettings, document_set,
+};
 use mintswarm_domain::pipeline::{FormError, PackWord};
 use serde_json::{Value, json};
 
+use crate::homes::{Lookup, home_of};
 use crate::{CONFIG_FILE, DocumentKind, HomeError, ProjectConfig, parse_yaml, split};
 
 /// The one builder of the pipeline loader's [`LoadContext`] from project values, which the pin
 /// and the `check` tool use; the agent capabilities extend it with what they read from the
 /// config.
 pub trait LoadContextFromConfig {
-    /// The context of the settings documents: its tracker action names are the union of the
-    /// keys of the `actions` mapping of `settings` and of each of `repository_settings`, and its
-    /// settings tree, which `$setting.<path>` references name, is `settings` as given. It is the
-    /// only place a context is built from project values.
-    fn from_documents(settings: &Value, repository_settings: &[&Value]) -> LoadContext;
+    /// The context of the settings documents and the repository documents: its tracker action
+    /// names are the union of the keys of the `actions` mapping of `settings` and of each of
+    /// `repository_settings`, and its settings tree, which `$setting.<path>` references name, is
+    /// `settings` as given. It is the only place a context is built from project values.
+    ///
+    /// Its resolved settings, which the compiled program holds, are read from `settings` and from
+    /// each of `repositories`, a repository document, `repositories/<repo-key>.yaml`, with its
+    /// repo key: `pipeline.agent`, `pipeline.non_production` and every key of the
+    /// `pipeline.gates` mapping, each kept only from the document the home table homes it in, so
+    /// `pipeline.gates.agent` comes from `settings` through `pipeline.<stage>.agent`. A null value
+    /// counts as absent, and a repository whose document holds none of its keys is left out.
+    fn from_documents(
+        settings: &Value,
+        repository_settings: &[&Value],
+        repositories: &[(RepoKey, &Value)],
+    ) -> LoadContext;
 
     /// The context of `config`: its tracker action names are the keys of `tracker.actions` as
     /// the config writes them, the union of the `actions` of `settings.yaml` and of each present
     /// repository settings document, which the split divides `tracker.actions` between; its
-    /// settings tree is `settings.yaml` as read. It is [`Self::from_documents`] over those
+    /// settings tree is `settings.yaml` as read, and its resolved settings come from
+    /// `settings.yaml` and the repository documents. It is [`Self::from_documents`] over those
     /// documents.
     fn from_config(config: &ProjectConfig) -> LoadContext;
 }
 
 impl LoadContextFromConfig for LoadContext {
-    fn from_documents(settings: &Value, repository_settings: &[&Value]) -> LoadContext {
+    fn from_documents(
+        settings: &Value,
+        repository_settings: &[&Value],
+        repositories: &[(RepoKey, &Value)],
+    ) -> LoadContext {
         let mut names = BTreeSet::new();
         for document in std::iter::once(settings).chain(repository_settings.iter().copied()) {
             if let Some(Value::Object(actions)) = document.get("actions") {
                 names.extend(actions.keys().cloned());
             }
         }
+        let mut resolved = ResolvedSettings::default();
+        let homed = Homed::of(settings, DocumentKind::Settings);
+        resolved.agent = homed.agent;
+        resolved.gates = homed.gates;
+        for (key, document) in repositories {
+            let homed = Homed::of(document, DocumentKind::Repository);
+            let mut repository = RepositorySettings::default();
+            repository.non_production = homed.non_production;
+            repository.gates = homed.gates;
+            if !repository.is_empty() {
+                resolved.repositories.insert(key.clone(), repository);
+            }
+        }
         LoadContext::default()
             .with_tracker_actions(names)
             .with_settings(settings.clone())
+            .with_resolved_settings(resolved)
     }
 
     fn from_config(config: &ProjectConfig) -> LoadContext {
@@ -51,7 +86,55 @@ impl LoadContextFromConfig for LoadContext {
             .iter()
             .filter_map(|(_, settings)| settings.document.as_ref().map(|document| document.value()))
             .collect();
-        LoadContext::from_documents(config.settings().value(), &repository_settings)
+        let repositories: Vec<(RepoKey, &Value)> = config
+            .repositories()
+            .iter()
+            .map(|(key, document)| (key.clone(), document.value()))
+            .collect();
+        LoadContext::from_documents(
+            config.settings().value(),
+            &repository_settings,
+            &repositories,
+        )
+    }
+}
+
+/// The resolved keys one document holds, each kept only when the home table homes it in that
+/// document and its value is not null.
+struct Homed {
+    /// `pipeline.agent`.
+    agent: Option<Value>,
+    /// `pipeline.non_production`.
+    non_production: Option<Value>,
+    /// The keys of `pipeline.gates`.
+    gates: BTreeMap<String, Value>,
+}
+
+impl Homed {
+    /// The resolved keys of `value`, a document of `kind`.
+    fn of(value: &Value, kind: DocumentKind) -> Homed {
+        let pipeline = value.get("pipeline");
+        let kept =
+            |path: &[&str], value: &Value| !value.is_null() && home_of(path) == Lookup::Home(kind);
+        let leaf = |key: &str| {
+            pipeline
+                .and_then(|pipeline| pipeline.get(key))
+                .filter(|value| kept(&["pipeline", key], value))
+                .cloned()
+        };
+        let gates = pipeline
+            .and_then(|pipeline| pipeline.get("gates"))
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(key, value)| kept(&["pipeline", "gates", key], value))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        Homed {
+            agent: leaf("agent"),
+            non_production: leaf("non_production"),
+            gates,
+        }
     }
 }
 
@@ -66,6 +149,10 @@ impl LoadContextFromConfig for LoadContext {
 ///   tracker action names are the keys of the config's `tracker.actions`, App slugs mapped or
 ///   not. A split failure names `dir/config.yaml`.
 /// - When neither file is there, it is [`PipelinesReadError::NoSettings`].
+///
+/// Its resolved settings hold the keys homed in `settings.yaml` only: the repository documents
+/// live at the definitions location and carry the repo key in their name, neither of which a
+/// settings directory gives.
 pub fn read_load_context(
     dir: &Path,
     config: Option<&Value>,
@@ -86,7 +173,11 @@ pub fn read_load_context(
             }
         }
         let repository_settings: Vec<&Value> = repository_settings.iter().collect();
-        return Ok(LoadContext::from_documents(&settings, &repository_settings));
+        return Ok(LoadContext::from_documents(
+            &settings,
+            &repository_settings,
+            &[],
+        ));
     }
     let config_path = dir.join(CONFIG_FILE);
     let read;
@@ -118,6 +209,7 @@ pub fn read_load_context(
     Ok(LoadContext::from_documents(
         &settings,
         &[&repository_settings],
+        &[],
     ))
 }
 
@@ -206,23 +298,23 @@ fn entries(dir: &Path) -> Result<Vec<(String, PathBuf, bool)>, PipelinesReadErro
     Ok(kept)
 }
 
-/// Every regular file under `root`, as a relative `/` path, sorted. The walk follows no symbolic
-/// link, skips every entry named `.git`, and skips every directory below the root that holds a
-/// `.git` entry: a nested repository or a worktree.
-fn walk(root: &Path) -> Result<Vec<String>, PipelinesReadError> {
-    let mut listing = Vec::new();
+/// Every regular file under `root`, its relative `/` path to the lowercase hex sha256 of its
+/// bytes. The walk follows no symbolic link, skips every entry named `.git`, and skips every
+/// directory below the root that holds a `.git` entry: a nested repository or a worktree.
+fn walk(root: &Path) -> Result<BTreeMap<String, String>, PipelinesReadError> {
+    let mut listing = BTreeMap::new();
     let mut pending = vec![(root.to_owned(), String::new())];
     while let Some((dir, prefix)) = pending.pop() {
         for (name, path, is_dir) in entries(&dir)? {
             let relative = format!("{prefix}{name}");
             if !is_dir {
-                listing.push(relative);
+                let bytes = fs::read(&path).map_err(io(&path))?;
+                listing.insert(relative, sha256_hex(&bytes));
             } else if fs::symlink_metadata(path.join(GIT)).is_err() {
                 pending.push((path, format!("{relative}/")));
             }
         }
     }
-    listing.sort();
     Ok(listing)
 }
 
@@ -234,8 +326,8 @@ fn read_yaml(path: &Path) -> Result<Value, PipelinesReadError> {
     })
 }
 
-/// Reads a definitions directory: its listing, and each file of its document set
-/// ([`document_set`]).
+/// Reads a definitions directory: its listing, each file with the sha256 of its bytes, and each
+/// file of its document set ([`document_set`]).
 pub fn read_definitions(dir: &Path) -> Result<DocumentSet, PipelinesReadError> {
     let listing = walk(dir)?;
     let documents = document_set(&listing)
@@ -246,7 +338,7 @@ pub fn read_definitions(dir: &Path) -> Result<DocumentSet, PipelinesReadError> {
 }
 
 /// Reads every pipeline pack under `dir`, laid out as `<dir>/<owner>/<pack>/`: its `pack.yaml`,
-/// its listing, and each document its `documents` lists that is in the listing and ends in
+/// its listing, each file with the sha256 of its bytes, and each document its `documents` lists that is in the listing and ends in
 /// `.yaml`. The loader reports the other listed documents.
 pub fn read_packs(dir: &Path) -> Result<Vec<PackInput>, PipelinesReadError> {
     let mut packs = Vec::new();
@@ -270,7 +362,7 @@ pub fn read_packs(dir: &Path) -> Result<Vec<PackInput>, PipelinesReadError> {
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
-                .filter(|path| path.ends_with(".yaml") && listing.iter().any(|file| file == path));
+                .filter(|path| path.ends_with(".yaml") && listing.contains_key(*path));
             let documents = listed
                 .map(|path| Ok((path.to_owned(), read_yaml(&pack_dir.join(path))?)))
                 .collect::<Result<_, PipelinesReadError>>()?;

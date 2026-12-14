@@ -169,7 +169,10 @@ export function runnerText(runner: RunnerState | undefined, ageMs: number | unde
   return `${state(runner.state)}${when}`;
 }
 
-/** The status `/msw-events` shows: settings, listener, cursor age, pending batch, last error, runner. */
+/**
+ * The status `/msw-events` shows: settings, listener, cursor age, pending batch, watch set, last
+ * error, runner.
+ */
 export function statusText(report: Report): string {
   const { entry } = report;
   const setting = (value: boolean | undefined): string => (value === true ? "on" : "off");
@@ -180,6 +183,7 @@ export function statusText(report: Report): string {
     `- listener: ${report.status}`,
     `- cursor: ${report.cursorAgeMs === undefined ? "none (the listener starts at the head)" : `stored ${age(report.cursorAgeMs)} ago`}`,
     `- pending prompt lines: ${String(entry.pending.length)}${submitting > 0 ? ` (${String(submitting)} being submitted)` : ""}`,
+    `- watching: ${report.held.length === 0 ? "no held jobs" : `held jobs ${report.held.map((issue) => `#${String(issue)}`).join(", ")}`}; ${String(report.watching)} by hand`,
     `- last error: ${entry.lastError ?? "none"}`,
     ...(report.suspended === undefined
       ? []

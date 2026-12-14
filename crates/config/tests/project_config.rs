@@ -7,9 +7,10 @@
 //! the per-repository view, with the tracker's mapping and the record's kind, and the typed
 //! mapping sections in both state forms. Also `load_formatters`, which reads only the document
 //! that homes `pipeline.gates.format`, at the definitions location, and
-//! `LoadContext::from_config`, whose tracker action names are the config's `tracker.actions` and
+//! `LoadContext::from_config`, whose tracker action names are the config's `tracker.actions`,
 //! whose settings tree is `settings.yaml`, its `approval` knobs included, which the config checks,
-//! and which equals `LoadContext::from_documents` over the loaded settings documents.
+//! whose resolved settings take each program key from its home document, which a compiled
+//! program holds, and which equals `LoadContext::from_documents` over the loaded documents.
 
 #![cfg(test)]
 
@@ -30,7 +31,9 @@ use mintswarm_config::{
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{MappingName, RepoKey, RevId, TrackerKey};
-use mintswarm_domain::pipeline::load::LoadContext;
+use mintswarm_domain::pipeline::load::{
+    DocumentSet, LoadContext, LoadInput, RepositorySettings, ResolvedSettings, compile,
+};
 use mintswarm_domain::project::{AppRole, Location, ProjectRecord};
 use mintswarm_domain::vcs::RepoPath;
 use serde_json::{Map, Value, json};
@@ -2136,6 +2139,111 @@ fn from_config_yields_the_tracker_action_names_of_the_conformance_config() {
     assert_eq!(LoadContext::from_config(&config).tracker_actions, written);
 }
 
+#[test]
+fn load_context_from_config_resolves_the_program_settings() {
+    let project = project(&["a", "b", "c"], ("o/a", ".mintswarm"), ("o/s", ""));
+    let settings = format!(
+        "{SETTINGS}  agent: {{ model: opus }}\n  gates:\n    agent: {{ model: sonnet, effort: low }}\n    summary: agent\n    report: ~\n"
+    );
+    let a = "components: {}\npipeline:\n  non_production: [\"**/tests/**\"]\n  gates:\n    tests: selftests\n    run_all: [\"Cargo.lock\"]\n";
+    let b =
+        "components: {}\npipeline:\n  gates:\n    toolchain: [\"cargo --version\"]\n    tests: ~\n";
+    let c = "components: {}\npipeline:\n  gates:\n    run: ~\n";
+    let reader = documents(&project, &[("a", a), ("b", b), ("c", c)], &settings);
+    let config = load(&reader, &project).expect("the documents load");
+    let resolved = LoadContext::from_config(&config).resolved;
+
+    let mut expected = ResolvedSettings::default();
+    expected.agent = Some(json!({ "model": "opus" }));
+    expected.gates = BTreeMap::from([
+        (
+            "agent".to_owned(),
+            json!({ "model": "sonnet", "effort": "low" }),
+        ),
+        ("summary".to_owned(), json!("agent")),
+    ]);
+    let mut first = RepositorySettings::default();
+    first.non_production = Some(json!(["**/tests/**"]));
+    first.gates = BTreeMap::from([
+        ("tests".to_owned(), json!("selftests")),
+        ("run_all".to_owned(), json!(["Cargo.lock"])),
+    ]);
+    let mut second = RepositorySettings::default();
+    second.gates = BTreeMap::from([("toolchain".to_owned(), json!(["cargo --version"]))]);
+    expected.repositories = BTreeMap::from([(repo_key("a"), first), (repo_key("b"), second)]);
+    assert_eq!(resolved, expected);
+}
+
+#[test]
+fn the_program_holds_the_resolved_settings() {
+    let project = one_repo();
+    let mut reader = FakeReader::default();
+    reader.put(
+        project.definitions(),
+        DEFINITIONS_PIN,
+        "config.yaml",
+        CONFIG_YAML,
+    );
+    reader.put(project.settings(), SETTINGS_PIN, "config.yaml", CONFIG_YAML);
+    let config = load_with(&reader, &project, Some(&keeper_pairs())).expect("config.yaml loads");
+    let context = LoadContext::from_config(&config);
+    let file = parse_yaml(CONFIG_YAML).expect("the config is YAML");
+    assert_eq!(
+        context.resolved.gates.get("agent"),
+        Some(&file["pipeline"]["gates"]["agent"])
+    );
+    let repository = &context.resolved.repositories[&repo_key("a")];
+    assert_eq!(
+        repository.non_production.as_ref(),
+        Some(&file["pipeline"]["non_production"])
+    );
+    assert_eq!(
+        repository.gates.get("tests"),
+        Some(&file["pipeline"]["gates"]["tests"])
+    );
+    let path = "pipelines/a.yaml".to_owned();
+    let input = LoadInput {
+        project: DocumentSet {
+            documents: vec![(path.clone(), json!({ "version": 1 }))],
+            listing: [(path, sha256_hex(b"version: 1\n"))].into(),
+        },
+        packs: Vec::new(),
+    };
+    let program = compile(input, &context).unwrap_or_else(|errors| panic!("{errors:#?}"));
+    assert_eq!(program.settings, context.resolved);
+}
+
+#[test]
+fn a_null_settings_key_compiles_to_the_same_bytes() {
+    let project = one_repo();
+    let repository = "components: {}\npipeline:\n  gates:\n    tests: selftests\n";
+    let compiled: Vec<Vec<u8>> = [
+        "",
+        "  gates:\n    report: ~\n",
+        "  gates:\n    summary: ~\n",
+    ]
+    .into_iter()
+    .map(|extra| {
+        let settings = format!("{SETTINGS}{extra}");
+        let reader = documents(&project, &[("a", repository)], &settings);
+        let config = load(&reader, &project).expect("the documents load");
+        let path = "pipelines/a.yaml".to_owned();
+        let input = LoadInput {
+            project: DocumentSet {
+                documents: vec![(path.clone(), json!({ "version": 1 }))],
+                listing: [(path, sha256_hex(b"version: 1\n"))].into(),
+            },
+            packs: Vec::new(),
+        };
+        compile(input, &LoadContext::from_config(&config))
+            .unwrap_or_else(|errors| panic!("{errors:#?}"))
+            .canonical_bytes()
+    })
+    .collect();
+    assert_eq!(compiled[0], compiled[1]);
+    assert_eq!(compiled[0], compiled[2]);
+}
+
 const APPROVAL: &str = "approval:\n  plan:\n    mode: judged\n    threshold: 80\n";
 
 #[test]
@@ -2176,8 +2284,17 @@ fn from_documents_over_the_loaded_documents_equals_from_config() {
         .collect();
     assert_eq!(repository_settings.len(), 1);
     let context = LoadContext::from_config(&config);
+    let repositories: Vec<(RepoKey, &Value)> = config
+        .repositories()
+        .iter()
+        .map(|(key, document)| (key.clone(), document.value()))
+        .collect();
     assert_eq!(
-        LoadContext::from_documents(config.settings().value(), &repository_settings),
+        LoadContext::from_documents(
+            config.settings().value(),
+            &repository_settings,
+            &repositories
+        ),
         context
     );
     assert_eq!(

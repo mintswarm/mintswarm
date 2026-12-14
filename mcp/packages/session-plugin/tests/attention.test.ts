@@ -20,6 +20,7 @@ import {
 import type { On } from "../hooks/api";
 import { emptyEntry, markItem, readEntry, unmarkItem } from "../hooks/entry";
 import { register } from "../hooks/session";
+import { WATCH_ADD, WATCH_REMOVE } from "../hooks/watch";
 import {
   FakeEngine,
   FakeHost,
@@ -121,7 +122,7 @@ describe("the status pin", () => {
     const hooks = engine.hooks(register);
     await hooks.start({});
     expect(engine.statuses).toEqual([]);
-    expect(engine.tools.map((tool) => tool.name)).toEqual([ADD, REMOVE]);
+    expect(engine.tools.map((tool) => tool.name)).toEqual([ADD, REMOVE, WATCH_ADD, WATCH_REMOVE]);
     expect(engine.registered).toContain(COMMAND);
     expect(engine.host.logs.filter((text) => text.includes("could not start"))).toEqual([]);
   });
@@ -130,7 +131,7 @@ describe("the status pin", () => {
 describe("the tools", () => {
   it("are registered at the session's start with their schemas in the prompt", async () => {
     const { engine, entry } = await started();
-    expect(engine.tools.map((tool) => tool.name)).toEqual([ADD, REMOVE]);
+    expect(engine.tools.map((tool) => tool.name)).toEqual([ADD, REMOVE, WATCH_ADD, WATCH_REMOVE]);
     expect(engine.tools.every((tool) => !tool.isDeferred)).toBe(true);
     expect(entry()?.lastError).toBeUndefined();
   });
@@ -149,7 +150,7 @@ describe("the tools", () => {
 
   it("notes a tool the host listed under another name", async () => {
     const { entry } = await started((engine) => {
-      engine.toolName = (name) => name;
+      engine.toolName = (name) => (name === REMOVE ? name : `mcp__${PLUGIN}__${name}`);
     });
     expect(entry()?.lastError).toContain(`registered as ${REMOVE}, not ${REMOVE_TOOL}`);
   });

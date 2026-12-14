@@ -457,17 +457,22 @@ async fn valid_definitions_store_the_program_under_its_sha256() {
                 "pipelines/p.yaml".to_owned(),
                 parse_yaml(&text).expect("the document parses"),
             )],
-            listing: vec![
-                "definitions.yaml".to_owned(),
-                "pipelines/p.yaml".to_owned(),
-                "repositories/o--a.yaml".to_owned(),
-                "stages/plan.md".to_owned(),
-            ],
+            // Every listed file, with the sha256 of the bytes the host serves for it.
+            listing: [
+                ("definitions.yaml", "{}\n"),
+                ("pipelines/p.yaml", text.as_str()),
+                ("repositories/o--a.yaml", REPOSITORY),
+                ("stages/plan.md", PLAN_STAGE),
+            ]
+            .into_iter()
+            .map(|(path, bytes)| (path.to_owned(), sha256_hex(bytes.as_bytes())))
+            .collect(),
         },
         packs: Vec::new(),
     };
-    let expected = compile(input, &LoadContext::from_documents(&settings, &[]))
-        .expect("the definitions compile");
+    let repository = parse_yaml(REPOSITORY).expect("the repository document parses");
+    let context = LoadContext::from_documents(&settings, &[], &[(key("o--a"), &repository)]);
+    let expected = compile(input, &context).expect("the definitions compile");
     assert_eq!(bytes, expected.canonical_bytes());
     assert_eq!(pins.program, Some(expected.sha256()));
     // The pipeline document is read, not stored as a row.

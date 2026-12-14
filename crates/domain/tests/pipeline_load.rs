@@ -1,23 +1,26 @@
 //! The pipeline loader's front end: the phase driver, phase 1's entry-by-entry parse, phase 2's
 //! reserved names, namespace and resolution, phase 3's load-time parameters, sequence-nesting
-//! cycles and call-path table, the document set and the reserved-words list. The loads here run
-//! through phase 3 only ([`Driver::through`]); `pipeline_typecheck.rs` covers phase 4.
+//! cycles and call-path table, the program manifest, the document set and the reserved-words
+//! list. The loads here run through phase 3 only ([`Driver::through`]), but for one compile of a
+//! program without pipelines; `pipeline_typecheck.rs` covers phase 4.
 
 #![cfg(test)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::pipeline::load::{
-    Check, DocumentSet, Driver, ExpandedCall, Ir, LoadContext, LoadError, LoadErrorCode,
-    LoadFailure, LoadInput, Origin, PackInput, Phase, SourceFile, Target, cycles, document_set,
+    Check, CompiledProgram, DocumentSet, Driver, ExpandedCall, FileOrigin, Ir, LoadContext,
+    LoadError, LoadErrorCode, LoadFailure, LoadInput, Origin, PackInput, Phase, ProgramFile,
+    SourceFile, Target, compile, cycles, document_set,
 };
 use mintswarm_domain::pipeline::reserved::{
     self, BUILTIN_ACTIONS, CONTROL_WORDS, PROVIDERS, Reserved,
 };
 use mintswarm_domain::pipeline::{
-    ActionImpl, ArtefactRef, CallPath, InputBinding, Interpolated, Name, PackWord, ParamArg,
-    ParamValue, Segment,
+    ActionImpl, ArtefactRef, CallPath, InputBinding, Interpolated, Name, PackName, PackWord,
+    ParamArg, ParamValue, Segment, SemVer,
 };
 use serde_json::{Value, json};
 
@@ -37,9 +40,14 @@ fn sequence(calls: Value) -> Value {
     json!({ "impl": { "kind": "sequence", "calls": calls } })
 }
 
+/// A listing entry for `path`, with a sha256 that names the path.
+fn listed(path: &str) -> (String, String) {
+    (path.to_owned(), sha256_hex(path.as_bytes()))
+}
+
 fn project(documents: Vec<(&str, Value)>, listing: &[&str]) -> DocumentSet {
-    let mut all: Vec<String> = listing.iter().map(|file| (*file).to_owned()).collect();
-    all.extend(documents.iter().map(|(path, _)| (*path).to_owned()));
+    let mut all: BTreeMap<String, String> = listing.iter().map(|file| listed(file)).collect();
+    all.extend(documents.iter().map(|(path, _)| listed(path)));
     DocumentSet {
         documents: documents
             .into_iter()
@@ -57,7 +65,7 @@ fn pack(owner: &str, pack: &str, version: &str, document: Value) -> PackInput {
             "name": pack, "version": version, "format": 1, "documents": ["definitions.yaml"],
         }),
         documents: vec![("definitions.yaml".to_owned(), document)],
-        listing: vec!["pack.yaml".to_owned(), "definitions.yaml".to_owned()],
+        listing: ["pack.yaml", "definitions.yaml"].map(listed).into(),
     }
 }
 
@@ -289,7 +297,7 @@ fn a_missing_name_file_or_pack_fails_phase_2_with_file_entry_and_call_path() {
     let document = json!({
         "version": 1,
         "imports": [import("@acme/none", "none/v1.0.0")],
-        "agents": { "g": { "fragments": ["agents/g.md"] } },
+        "agents": { "g": { "fragments": ["agents/g.md", "@acme/none/agents/h.md"] } },
         "pipelines": {
             "p": { "trigger": trigger(), "calls": [{ "call": "nope" }] },
             "q": { "trigger": limited, "calls": [] },
@@ -313,6 +321,7 @@ fn a_missing_name_file_or_pack_fails_phase_2_with_file_entry_and_call_path() {
                 "q/nope"
             ),
             ("missing_file", "pipelines/a.yaml", Some(("agent", "g")), ""),
+            ("missing_pack", "pipelines/a.yaml", Some(("agent", "g")), ""),
             (
                 "missing_pack",
                 "pipelines/a.yaml",
@@ -320,6 +329,120 @@ fn a_missing_name_file_or_pack_fails_phase_2_with_file_entry_and_call_path() {
                 ""
             ),
         ])
+    );
+}
+
+/// A file of the project's definitions location, with the sha256 [`listed`] gives it.
+fn project_file(path: &str) -> ProgramFile {
+    ProgramFile::new(FileOrigin::Project, path, listed(path).1)
+}
+
+/// A file of the pack `@acme/lib` at 1.0.0, with the sha256 [`listed`] gives it.
+fn lib_file(path: &str) -> ProgramFile {
+    let origin = FileOrigin::Pack {
+        name: PackName::parse("@acme/lib").unwrap(),
+        version: SemVer::parse("1.0.0").unwrap(),
+    };
+    ProgramFile::new(origin, path, listed(path).1)
+}
+
+/// The pack `@acme/lib` at 1.0.0 with `document`, listing `files` besides its documents.
+fn lib(document: Value, files: &[&str]) -> PackInput {
+    let mut lib = pack("acme", "lib", "1.0.0", document);
+    lib.listing.extend(files.iter().map(|file| listed(file)));
+    lib
+}
+
+#[test]
+fn the_manifest_holds_each_file_position() {
+    let own = json!({
+        "version": 1,
+        "imports": [import("@acme/lib", "lib/v1.0.0")],
+        "agents": { "w": { "fragments": ["agents/w.md", "@acme/lib/agents/shared.md"] } },
+        "actions": {
+            "act": { "impl": { "kind": "agent", "agent": "w", "fragments": ["agents/act.md"] } },
+        },
+        "artefacts": {
+            "note": {
+                "frontmatter": { "schema": "schemas/note.json" },
+                "template": "templates/note.md",
+                "instructions": "@acme/lib/kinds/note.md",
+            },
+        },
+    });
+    let base = json!({
+        "version": 1,
+        "agents": { "libagent": { "fragments": ["agents/lib.md", "agents/over.md"] } },
+    });
+    let overrides = [
+        "pipelines/overrides/acme/lib/kinds/note.md",
+        "pipelines/overrides/acme/lib/agents/over.md",
+    ];
+    let mut listing = vec!["agents/w.md", "agents/act.md", "schemas/note.json"];
+    listing.extend(["templates/note.md", "pipelines/unused.md"]);
+    listing.extend(overrides);
+    let packed = ["agents/shared.md", "agents/lib.md", "agents/over.md"];
+    let ir = run(
+        project(vec![("pipelines/a.yaml", own)], &listing),
+        vec![lib(base, &[&packed[..], &["kinds/note.md"]].concat())],
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+    let expected: BTreeMap<String, ProgramFile> = [
+        ("agents/w.md", project_file("agents/w.md")),
+        ("@acme/lib/agents/shared.md", lib_file("agents/shared.md")),
+        ("agents/act.md", project_file("agents/act.md")),
+        ("schemas/note.json", project_file("schemas/note.json")),
+        ("templates/note.md", project_file("templates/note.md")),
+        ("@acme/lib/kinds/note.md", project_file(overrides[0])),
+        ("@acme/lib/agents/lib.md", lib_file("agents/lib.md")),
+        ("@acme/lib/agents/over.md", project_file(overrides[1])),
+    ]
+    .map(|(reference, file)| (reference.to_owned(), file))
+    .into();
+    assert_eq!(ir.files, expected);
+    let program = CompiledProgram::from_ir(&ir);
+    assert_eq!(program.manifest, expected);
+}
+
+#[test]
+fn a_pack_local_reference_is_found_through_the_program() {
+    let own = json!({ "version": 1, "imports": [import("@acme/lib", "lib/v1.0.0")] });
+    let base =
+        json!({ "version": 1, "agents": { "libagent": { "fragments": ["agents/lib.md"] } } });
+    let program = compile(
+        LoadInput {
+            project: project(vec![("pipelines/a.yaml", own)], &[]),
+            packs: vec![lib(base, &["agents/lib.md"])],
+        },
+        &LoadContext::default(),
+    )
+    .unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let fragments = &program.agents[&name("libagent")].fragments;
+    assert_eq!(fragments.len(), 1);
+    assert_eq!(fragments[0].to_string(), "@acme/lib/agents/lib.md");
+    assert_eq!(
+        program.manifest.get(&fragments[0].to_string()),
+        Some(&lib_file("agents/lib.md"))
+    );
+}
+
+#[test]
+fn a_replaced_pack_entrys_files_are_not_in_the_manifest() {
+    let own = json!({
+        "version": 1,
+        "imports": [import("@acme/lib", "lib/v1.0.0")],
+        "agents": { "shared": { "fragments": ["agents/own.md"] } },
+    });
+    let base = json!({ "version": 1, "agents": { "shared": { "fragments": ["agents/lib.md"] } } });
+    let ir = run(
+        project(vec![("pipelines/a.yaml", own)], &["agents/own.md"]),
+        vec![lib(base, &["agents/lib.md"])],
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(
+        ir.files.keys().collect::<Vec<_>>(),
+        ["agents/own.md"],
+        "the replaced pack agent's fragment is left out"
     );
 }
 
@@ -487,7 +610,7 @@ fn an_undefined_action_valued_parameter_fails_phase_2() {
 
 #[test]
 fn document_set_selects_every_yaml_file_under_pipelines() {
-    let listing: Vec<String> = [
+    let listing: BTreeMap<String, String> = [
         "pipelines/sub/b.yaml",
         "pipelines/a.yaml",
         "pipelines/c.yml",
@@ -496,9 +619,8 @@ fn document_set_selects_every_yaml_file_under_pipelines() {
         "pipelines.yaml",
         "x/pipelines/e.yaml",
     ]
-    .iter()
-    .map(|file| (*file).to_owned())
-    .collect();
+    .map(listed)
+    .into();
     assert_eq!(
         document_set(&listing),
         ["pipelines/a.yaml", "pipelines/sub/b.yaml"]
@@ -650,7 +772,7 @@ fn pack_and_import_cross_field_rules_fail_phase_2() {
         json!({ "version": 1, "imports": [import("@acme/more", "more/v1.0.0")] }),
     );
     lib.manifest["documents"] = json!(["definitions.yaml", "notes.md", "missing.yaml"]);
-    lib.listing.push("notes.md".to_owned());
+    lib.listing.extend([listed("notes.md")]);
     let failure = fail(project(vec![("pipelines/a.yaml", own)], &[]), vec![lib]);
     assert_eq!(failure.phase, Phase::RESOLVE);
     let manifest = pack_file("acme", "lib", "1.0.0", "pack.yaml").to_string();

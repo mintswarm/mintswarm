@@ -4,14 +4,17 @@ import type {
   AttentionItem,
   Entry,
   GetServerInfoResponseJson,
+  LearntPull,
   MarkJson,
   PendingLine,
   PlaneRecord,
   ProjectFacts,
   WatchEventJson,
+  WatchItem,
 } from "./api";
 import { digestToast, gapLine, gapToast, promptLine, toastText } from "./render";
 import { decide, deliver } from "./rules";
+import { eventKeys, learn, mayBeOwnPull, routes, urlKey, watchSet, type Routing } from "./watch";
 
 /** The store key prefix of a session's entry. */
 export const SESSION_PREFIX = "session/";
@@ -75,6 +78,35 @@ function readAttention(value: unknown): AttentionItem[] {
   return items;
 }
 
+function readWatch(value: unknown): WatchItem[] {
+  const items: WatchItem[] = [];
+  for (const item of value as unknown[]) {
+    if (isRecord(item) && typeof item["url"] === "string" && typeof item["at"] === "number") {
+      items.push({ url: item["url"], at: item["at"] });
+    }
+  }
+  return items;
+}
+
+function readLearnt(value: unknown): LearntPull[] {
+  const pulls: LearntPull[] = [];
+  for (const item of value as unknown[]) {
+    if (
+      isRecord(item) &&
+      typeof item["repository"] === "string" &&
+      typeof item["branch"] === "string" &&
+      typeof item["number"] === "number"
+    ) {
+      pulls.push({
+        repository: item["repository"],
+        branch: item["branch"],
+        number: item["number"],
+      });
+    }
+  }
+  return pulls;
+}
+
 /** The entry a store value holds; anything unreadable in it is left out, never thrown. */
 export function readEntry(value: unknown, now: number): Entry | undefined {
   if (!isRecord(value)) {
@@ -94,6 +126,16 @@ export function readEntry(value: unknown, now: number): Entry | undefined {
     recent: recent.slice(-RECENT_MAX),
     ...(typeof value["lastError"] === "string" ? { lastError: value["lastError"] } : {}),
     ...(Array.isArray(value["attention"]) ? { attention: readAttention(value["attention"]) } : {}),
+    ...(Array.isArray(value["watch"]) ? { watch: readWatch(value["watch"]) } : {}),
+    ...(Array.isArray(value["aliases"])
+      ? {
+          aliases: (value["aliases"] as unknown[]).filter(
+            (id): id is string => typeof id === "string" && id !== "",
+          ),
+        }
+      : {}),
+    ...(Array.isArray(value["learnt"]) ? { learnt: readLearnt(value["learnt"]) } : {}),
+    ...(typeof value["live_at"] === "number" ? { live_at: value["live_at"] } : {}),
     touched_at: typeof value["touched_at"] === "number" ? value["touched_at"] : now,
   };
 }
@@ -117,6 +159,43 @@ export function unmarkItem(entry: Entry, url: string, now: number): Entry {
     return { ...entry, touched_at: now };
   }
   return { ...entry, attention: list.filter((listed) => listed.url !== url), touched_at: now };
+}
+
+/**
+ * `entry` with `item` among its hand-watched items: an item of the same issue or pull request is
+ * replaced in place, any other is added last.
+ */
+export function watchItem(entry: Entry, item: WatchItem, now: number): Entry {
+  const list = entry.watch ?? [];
+  const key = urlKey(item.url);
+  const at = list.findIndex((listed) => urlKey(listed.url) === key);
+  const watch =
+    at === -1 ? [...list, item] : list.map((listed, index) => (index === at ? item : listed));
+  return { ...entry, watch, touched_at: now };
+}
+
+/**
+ * `entry` without the hand-watched item of `url`'s issue or pull request; an item not watched by
+ * hand changes nothing but the time, so a held job's or attention item's stays watched.
+ */
+export function unwatchItem(entry: Entry, url: string, now: number): Entry {
+  const list = entry.watch ?? [];
+  const key = urlKey(url);
+  if (!list.some((listed) => urlKey(listed.url) === key)) {
+    return { ...entry, touched_at: now };
+  }
+  return {
+    ...entry,
+    watch: list.filter((listed) => urlKey(listed.url) !== key),
+    touched_at: now,
+  };
+}
+
+/** `entry` without its liveness stamp, once its listener stopped or its session ended. */
+export function withoutLive(entry: Entry): Entry {
+  const copy: { -readonly [K in keyof Entry]: Entry[K] } = { ...entry };
+  delete copy.live_at;
+  return copy;
 }
 
 /** The `plane` record a store value holds. */
@@ -233,32 +312,53 @@ export interface LineResult {
   readonly toasts: readonly string[];
   /** Whether a prompt line was added to `pending`. */
   readonly prompted: boolean;
+  /** Set when the event was passed over because only live peers watch it. */
+  readonly heldBack?: true;
 }
 
-/** `state` with a new cursor, when `cursor` is not empty. */
+/** `entry` with a new cursor, when `cursor` is not empty, and the liveness stamp. */
 function withCursor(entry: Entry, cursor: string | undefined, now: number): Entry {
   return cursor === undefined || cursor === ""
-    ? { ...entry, touched_at: now }
-    : { ...entry, cursor, cursor_at: now, touched_at: now };
+    ? { ...entry, touched_at: now, live_at: now }
+    : { ...entry, cursor, cursor_at: now, touched_at: now, live_at: now };
 }
 
 /**
  * Handles one event: an event already in `recent` is passed over; any other goes through the
- * rules, its toast is shown or held while catching up, and its prompt line goes into `pending`.
+ * rules, then, with `routing`, its check suite's pull requests are learnt and an event that only
+ * live peers watch, and that is not about a pull request that may be this session's own job's
+ * not learnt yet, is passed over and marked `heldBack`; otherwise its toast is shown or held while catching up, and its
+ * prompt line goes into `pending`. The cursor and `recent` move on either way.
  */
 export function handleEvent(
   state: LineState,
   event: WatchEventJson,
   facts: ProjectFacts,
   now: number,
+  routing?: Routing,
 ): LineResult {
-  const entry = withCursor(state.entry, event.cursor, now);
+  let entry = withCursor(state.entry, event.cursor, now);
   const id = event.id ?? "";
   if (id !== "" && state.entry.recent.includes(id)) {
     return { state: { ...state, entry }, toasts: [], prompted: false };
   }
   const recent = id === "" ? entry.recent : [...entry.recent, id].slice(-RECENT_MAX);
   const decision = decide(event, facts);
+  if (routing !== undefined) {
+    entry = learn(entry, event, routing.ids, routing.holders);
+    const own = watchSet(entry, routing.ids, routing.holders);
+    if (
+      !routes(decision, eventKeys(event), own, routing.peers) &&
+      !mayBeOwnPull(event, entry, routing.ids, routing.holders, routing.peersHeld)
+    ) {
+      return {
+        state: { ...state, entry: { ...entry, recent } },
+        toasts: [],
+        prompted: false,
+        heldBack: true,
+      };
+    }
+  }
   const delivery = deliver(decision.outcome, entry.toasts === true, entry.prompts === true);
   const pending = delivery.prompt
     ? [

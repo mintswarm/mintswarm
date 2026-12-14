@@ -23,6 +23,7 @@ export type {
 export type ListenerLine =
   | { readonly runner: StatusResponseJson }
   | { readonly facts: ProjectFactsResponseJson }
+  | { readonly holders: readonly HolderRecord[] }
   | { readonly server: GetServerInfoResponseJson }
   | { readonly event: WatchEventJson }
   | { readonly mark: MarkJson }
@@ -66,6 +67,32 @@ export interface AttentionItem {
   readonly at: number;
 }
 
+/** One holder record, as the listener's `holders` line gives it: the session holding a job. */
+export interface HolderRecord {
+  readonly session: string;
+  /** `owner/name`. */
+  readonly repository: string;
+  readonly issue: number;
+  readonly branch: string;
+}
+
+/** One item the session added to its watch set by hand. */
+export interface WatchItem {
+  /** The GitHub issue's or pull request's URL, as it was added. */
+  readonly url: string;
+  /** When it was added, in milliseconds since the epoch. */
+  readonly at: number;
+}
+
+/** A pull request learnt from a completed check suite on one of the session's held branches. */
+export interface LearntPull {
+  /** `owner/name`. */
+  readonly repository: string;
+  /** The held branch the check suite ran on. */
+  readonly branch: string;
+  readonly number: number;
+}
+
 /** The session's entry in `$.store`, under `session/<key>`. */
 export interface Entry {
   /** Whether toasts are on; absent when never set for this session. */
@@ -84,6 +111,14 @@ export interface Entry {
   readonly lastError?: string;
   /** The session's attention list, newest last; absent when nothing was ever marked. */
   readonly attention?: readonly AttentionItem[];
+  /** The items the session added to its watch set by hand, newest last. */
+  readonly watch?: readonly WatchItem[];
+  /** Every other id the session has used: the host id, `$.session.id()` and earlier keys. */
+  readonly aliases?: readonly string[];
+  /** The pull requests learnt from check suites on the session's held branches. */
+  readonly learnt?: readonly LearntPull[];
+  /** The liveness stamp: when the listener last gave an event or mark; absent once it stopped. */
+  readonly live_at?: number;
   /** When the entry was last written, in milliseconds since the epoch. */
   readonly touched_at: number;
 }
