@@ -119,6 +119,10 @@ message WatchEvent {
     RoleChanged role_changed = 22;
     // Kind `availability.item_changed`.
     ItemChanged item_changed = 23;
+    // Kind `plane.item_changed`.
+    PlaneItemChanged plane_item_changed = 25;
+    // Kind `plane.pull_changed`.
+    PlanePullChanged plane_pull_changed = 26;
   }
 }
 
@@ -146,6 +150,22 @@ message RoleChanged {}
 // The item is `subject.repository`, `subject.item_kind` and `subject.number`;
 // the body carries nothing else.
 message ItemChanged {}
+
+// The body of `plane.item_changed`: the plane's own state of an item changed.
+// The item is `subject.repository`, `subject.item_kind` and `subject.number`;
+// the body carries nothing else, and a client re-reads the item through
+// `ObserveService`.
+message PlaneItemChanged {}
+
+// The body of `plane.pull_changed`: the plane's own state of a pull request
+// changed. The pull request is `subject.repository` and `subject.number`, with
+// `subject.item_kind` `ITEM_KIND_PULL_REQUEST`. Nothing else of the pull
+// request's state is carried, and a client re-reads it through
+// `ObserveService`.
+message PlanePullChanged {
+  // The pull request's linked item; unset when it has none.
+  ItemRef item = 1;
+}
 
 // What an event is about.
 message Subject {

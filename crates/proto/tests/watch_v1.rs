@@ -1,5 +1,6 @@
 //! The `mintswarm.watch.v1` code: its messages carry the design's fields,
-//! including the invalidation bodies and the action reference, the tonic
+//! including the invalidation bodies, the plane item and pull bodies and the
+//! action reference, the tonic
 //! client and server are exported, a `WatchEvent` round-trips through prost
 //! with a known or an unknown body, the protos' comments state the cursor and
 //! id rules, the issue dependency's shape and the auth codes' meaning, no
@@ -18,9 +19,9 @@ use mintswarm_proto::watch::v1::{
     ActionRef, Actor, ActorClass, ActorType, AttributeMatch, Forwarding, GapReason,
     GetServerInfoRequest, GetServerInfoResponse, GitHubWebhook, IssueDependency, ItemChanged,
     ItemKind, ItemRef, LinkChanged, ListWatchEventsRequest, ListWatchEventsResponse, Mark,
-    MarkKind, Party, PartyMatch, Retention, RoleChanged, StartAt, Subject, SubscribeRequest,
-    SubscribeResponse, UntrustedText, Verdict, WatchEvent, WatchFilter, subscribe_request,
-    watch_event, watch_service_client, watch_service_server,
+    MarkKind, Party, PartyMatch, PlaneItemChanged, PlanePullChanged, Retention, RoleChanged,
+    StartAt, Subject, SubscribeRequest, SubscribeResponse, UntrustedText, Verdict, WatchEvent,
+    WatchFilter, subscribe_request, watch_event, watch_service_client, watch_service_server,
 };
 use prost::Message;
 use prost_reflect::{
@@ -192,7 +193,7 @@ fn watch_event_with_a_github_body_round_trips() {
 }
 
 #[test]
-fn body_has_the_four_cases() {
+fn body_has_the_six_cases() {
     let bodies = [
         watch_event::Body::GithubWebhook(github_webhook()),
         watch_event::Body::LinkChanged(LinkChanged {
@@ -200,6 +201,8 @@ fn body_has_the_four_cases() {
         }),
         watch_event::Body::RoleChanged(RoleChanged {}),
         watch_event::Body::ItemChanged(ItemChanged {}),
+        watch_event::Body::PlaneItemChanged(PlaneItemChanged {}),
+        watch_event::Body::PlanePullChanged(plane_pull_changed()),
     ];
     let names: Vec<&str> = bodies
         .iter()
@@ -208,6 +211,8 @@ fn body_has_the_four_cases() {
             watch_event::Body::LinkChanged(_) => "link_changed",
             watch_event::Body::RoleChanged(_) => "role_changed",
             watch_event::Body::ItemChanged(_) => "item_changed",
+            watch_event::Body::PlaneItemChanged(_) => "plane_item_changed",
+            watch_event::Body::PlanePullChanged(_) => "plane_pull_changed",
         })
         .collect();
     assert_eq!(
@@ -216,7 +221,9 @@ fn body_has_the_four_cases() {
             "github_webhook",
             "link_changed",
             "role_changed",
-            "item_changed"
+            "item_changed",
+            "plane_item_changed",
+            "plane_pull_changed"
         ]
     );
 }
@@ -227,10 +234,23 @@ fn invalidation_bodies_have_exactly_the_design_fields() {
     let _: String = identity_id;
     let RoleChanged {} = RoleChanged::default();
     let ItemChanged {} = ItemChanged::default();
+    let PlaneItemChanged {} = PlaneItemChanged::default();
+    let PlanePullChanged { item } = PlanePullChanged::default();
+    let _: Option<ItemRef> = item;
     assert_eq!(
         message("mintswarm.watch.v1.LinkChanged").fields().len(),
         1,
         "LinkChanged has exactly one field"
+    );
+    let pull = message("mintswarm.watch.v1.PlanePullChanged");
+    let fields: Vec<(String, u32)> = pull
+        .fields()
+        .map(|field| (field.name().to_owned(), field.number()))
+        .collect();
+    assert_eq!(
+        fields,
+        [("item".to_owned(), 1)],
+        "PlanePullChanged has exactly the field item = 1"
     );
 }
 
@@ -240,6 +260,8 @@ fn invalidation_kinds_are_documented() {
         ("link_changed", 21, "`availability.link_changed`"),
         ("role_changed", 22, "`availability.role_changed`"),
         ("item_changed", 23, "`availability.item_changed`"),
+        ("plane_item_changed", 25, "`plane.item_changed`"),
+        ("plane_pull_changed", 26, "`plane.pull_changed`"),
     ] {
         assert_says(
             &field_comment(&format!("mintswarm.watch.v1.WatchEvent.{field}"), number),
@@ -261,6 +283,53 @@ fn invalidation_kinds_are_documented() {
     ] {
         assert_says(&item, field);
     }
+    let plane_item = comment("mintswarm.watch.v1.PlaneItemChanged");
+    for phrase in [
+        "`subject.repository`",
+        "`subject.item_kind`",
+        "`subject.number`",
+        "`ObserveService`",
+    ] {
+        assert_says(&plane_item, phrase);
+    }
+    let plane_pull = comment("mintswarm.watch.v1.PlanePullChanged");
+    for phrase in [
+        "`subject.repository`",
+        "`subject.number`",
+        "`subject.item_kind`",
+        "`ITEM_KIND_PULL_REQUEST`",
+        "`ObserveService`",
+    ] {
+        assert_says(&plane_pull, phrase);
+    }
+    assert_says(
+        &field_comment("mintswarm.watch.v1.PlanePullChanged.item", 1),
+        "unset",
+    );
+}
+
+fn plane_pull_changed() -> PlanePullChanged {
+    PlanePullChanged {
+        item: Some(ItemRef {
+            repository: "mintswarm/mintswarm".to_owned(),
+            number: 1817,
+        }),
+    }
+}
+
+#[test]
+fn plane_pull_changed_round_trips() {
+    let event = WatchEvent {
+        kind: "plane.pull_changed".to_owned(),
+        body: Some(watch_event::Body::PlanePullChanged(plane_pull_changed())),
+        ..envelope()
+    };
+    let back = WatchEvent::decode(event.encode_to_vec().as_slice()).expect("decodes");
+    assert_eq!(back, event);
+    let Some(watch_event::Body::PlanePullChanged(PlanePullChanged { item })) = back.body else {
+        panic!("the body is a plane pull change");
+    };
+    assert_eq!(item.expect("the linked item survives").number, 1817);
 }
 
 #[test]
