@@ -29,6 +29,49 @@ repository = "https://github.com/mintswarm/mintswarm"
 [profile.dev]
 incremental = false
 
+# jsonschema, the kind schema validator, and the larger crates it links: built without debug info
+# and at opt-level 1. Every test binary that links the pipeline loader links all of them, and at
+# the defaults they doubled each such binary's code and added half again to its debug info.
+[profile.dev.package.jsonschema]
+debug = false
+opt-level = 1
+[profile.dev.package.jsonschema-graph]
+debug = false
+opt-level = 1
+[profile.dev.package.jsonschema-regex]
+debug = false
+opt-level = 1
+[profile.dev.package.jsonschema-value]
+debug = false
+opt-level = 1
+[profile.dev.package.referencing]
+debug = false
+opt-level = 1
+[profile.dev.package.fancy-regex]
+debug = false
+opt-level = 1
+[profile.dev.package.regex-automata]
+debug = false
+opt-level = 1
+[profile.dev.package.regex-syntax]
+debug = false
+opt-level = 1
+[profile.dev.package.num-bigint]
+debug = false
+opt-level = 1
+[profile.dev.package.email_address]
+debug = false
+opt-level = 1
+[profile.dev.package.fluent-uri]
+debug = false
+opt-level = 1
+[profile.dev.package.uuid-simd]
+debug = false
+opt-level = 1
+[profile.dev.package.unicode-general-category]
+debug = false
+opt-level = 1
+
 # The profile that 'dist' will build with
 [profile.dist]
 inherits = "release"
