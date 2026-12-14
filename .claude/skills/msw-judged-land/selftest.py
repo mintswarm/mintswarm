@@ -2993,6 +2993,7 @@ def test_check_templates(tmp: Path):
         ("landing-title.md", {"session": sample["session"], "landing": sample["landing"]}, None),
         ("landing-approved-title.md", {"session": approved}, "Landing: approved"),
         ("landing-approved-title.md", {"session": sample["session"]}, "Landing: changes requested"),
+        ("landing-approved-title.md", {"session": progress}, "Landing: awaiting approval"),
     ):  # fmt: skip
         done = render(tmp, template, **bindings)
         text = done.stdout
