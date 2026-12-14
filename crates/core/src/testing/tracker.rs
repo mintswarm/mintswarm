@@ -37,9 +37,11 @@
 //! [`FakeTracker::fail_check_reads`].
 //!
 //! It implements the keeper's [`CheckRunPosts`]: each post is recorded
-//! ([`FakeTracker::posted_check_runs`]) and not seen by later check run reads, and a test may
-//! make the following posts fail, transiently or for good, with
-//! [`FakeTracker::fail_check_posts`].
+//! ([`FakeTracker::posted_check_runs`]) with the number of writes accepted before it
+//! ([`PostedCheckRun::writes_before`]), so a test can order it against a merge, and not seen by
+//! later check run reads. A test may queue the answers of the next posts with
+//! [`FakeTracker::script_check_posts`], answered first to last, and make every post after them
+//! fail, transiently or for good, with [`FakeTracker::fail_check_posts`].
 //!
 //! It implements [`RepoReads`] over the seeded files and the branch tips
 //! [`FakeTracker::set_branch_head`] sets, so a test can move the base branch. A test may script a
@@ -190,6 +192,8 @@ pub struct PostedCheckRun {
     pub state: CheckRunState,
     /// Its content.
     pub content: CheckRunContent,
+    /// How many [`FakeTracker::writes`] entries there were when the post was accepted.
+    pub writes_before: usize,
 }
 
 /// A scripted answer to the next merge of a pull request, in place of the one its state gives.
@@ -404,6 +408,9 @@ struct State {
     posted_check_runs: Vec<PostedCheckRun>,
     /// Whether check run posts fail, and if so whether for good.
     failing_check_posts: Option<bool>,
+    /// The scripted answers of the next check run posts, first to last: `None` accepts a post,
+    /// `Some(for_good)` fails it.
+    check_post_script: VecDeque<Option<bool>>,
     /// How many times [`Reviews::read_pull`] was called, failed reads included.
     pull_reads: usize,
     check_suites: HashMap<RevId, Vec<CheckSuite>>,
@@ -733,6 +740,7 @@ impl FakeTracker {
                 failing_check_reads: HashSet::new(),
                 posted_check_runs: Vec::new(),
                 failing_check_posts: None,
+                check_post_script: VecDeque::new(),
                 pull_reads: 0,
                 check_suites: HashMap::new(),
                 commit_statuses: HashMap::new(),
@@ -1147,6 +1155,13 @@ impl FakeTracker {
     /// refused for good when `for_good` holds and transiently otherwise.
     pub fn fail_check_posts(&self, for_good: bool) {
         self.state().failing_check_posts = Some(for_good);
+    }
+
+    /// Queues `answers` to the next check run posts, answered first to last before
+    /// [`FakeTracker::fail_check_posts`] applies: `None` accepts a post, and `Some(for_good)`
+    /// fails it with [`FakeTrackerError::CheckPostFailed`].
+    pub fn script_check_posts(&self, answers: Vec<Option<bool>>) {
+        self.state().check_post_script.extend(answers);
     }
 
     /// Every accepted check run post, in order.
@@ -2189,8 +2204,9 @@ impl Merges for FakeTracker {
 }
 
 impl CheckRunPosts for FakeTracker {
-    /// Records the post, unless the test made posts fail; a commit that is not a full commit id
-    /// is [`FakeTrackerError::InvalidRev`], as GitHub's client refuses it.
+    /// Records the post, unless the next scripted answer fails it, or, with none queued, the
+    /// test made posts fail; a commit that is not a full commit id is
+    /// [`FakeTrackerError::InvalidRev`], as GitHub's client refuses it.
     async fn post_check_run(
         &self,
         sha: RevId,
@@ -2199,17 +2215,23 @@ impl CheckRunPosts for FakeTracker {
         content: &CheckRunContent,
     ) -> Result<(), Self::Error> {
         let mut fake = self.state();
-        if let Some(for_good) = fake.failing_check_posts {
+        let failing = match fake.check_post_script.pop_front() {
+            Some(answer) => answer,
+            None => fake.failing_check_posts,
+        };
+        if let Some(for_good) = failing {
             return Err(FakeTrackerError::CheckPostFailed { for_good });
         }
         if !is_commit_id(&sha.0) {
             return Err(FakeTrackerError::InvalidRev { rev: sha });
         }
+        let writes_before = fake.writes.len();
         fake.posted_check_runs.push(PostedCheckRun {
             sha,
             name: name.to_owned(),
             state,
             content: content.clone(),
+            writes_before,
         });
         Ok(())
     }

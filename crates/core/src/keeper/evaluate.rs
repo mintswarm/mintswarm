@@ -122,6 +122,7 @@ where
         state: &state,
         base_rev: &read.base_rev,
         retry_delay,
+        bees,
     };
     match merge::merge(tracker, tracker, &request).await {
         Ok(report) => Evaluation {

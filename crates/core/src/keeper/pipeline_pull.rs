@@ -4,10 +4,10 @@
 //! request whose head branch is under `mintswarm/` and whose author is the bee.
 //!
 //! The keeper's skipped poster ([`super::skipped`]) uses it to leave pipeline pull requests to
-//! their pipeline, and `success-on-approval` reuses it. The bee's logins come from its App
-//! configs; the author is compared with each with or without its `[bot]` suffix, ignoring ASCII
-//! case, as [`super::threads`] compares a thread's author. The prefix includes the slash, so a
-//! `mintswarm-glossary/` head is not a pipeline pull request.
+//! their pipeline, and the success post ([`super::landing_success`]) reuses it. The bee's logins
+//! come from its App configs; the author is compared with each with or without its `[bot]`
+//! suffix, ignoring ASCII case, as [`super::threads`] compares a thread's author. The prefix
+//! includes the slash, so a `mintswarm-glossary/` head is not a pipeline pull request.
 
 use mintswarm_domain::tracker::{Login, PullDetail};
 
