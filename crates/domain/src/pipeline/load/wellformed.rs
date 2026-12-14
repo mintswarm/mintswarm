@@ -1,4 +1,4 @@
-//! Phase 8: well-formedness. Four rules, each reading what an earlier phase keeps:
+//! Phase 8: well-formedness. Five rules, each reading what an earlier phase keeps:
 //!
 //! - **Reachability.** Every call occurrence of the occurrence walk is searched for in the flow
 //!   graph that the report phase builds, from the same entries: the pipeline's first call-list
@@ -17,6 +17,13 @@
 //! - **Triggers.** Each pair of pipelines with an `issue` trigger, in name order, is judged by
 //!   [`IssueTrigger::precedence`]: an ambiguous pair is `ambiguous_trigger`, an equal pair
 //!   `duplicate_trigger`.
+//! - **`pr` trigger keys.** Each `pr` trigger, in pipeline name order, takes events of one
+//!   class, refusal, lifecycle or check; `check` with check events only and always with them;
+//!   `action` with `requested_action` only and always with it, and only `rerun`; and, with check
+//!   events, a `sender` that does not hold `keeper`. Each broken rule is one `trigger_keys`. A
+//!   `check` must be the `check.name` of a call occurrence whose pipeline's trigger takes no check
+//!   events, a call-list site, a chain call or a hook, in the pipeline's own call list or a called
+//!   sequence's; otherwise it is `unknown_check`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,11 +35,15 @@ use super::walk::{self, Occurrence, Slot};
 use super::{EntryCategory, EntryRef, LoadContext, LoadError, LoadErrorCode, SourceFile};
 use crate::pipeline::action::{Action, ActionImpl};
 use crate::pipeline::call::ChainEntry;
+use crate::pipeline::check::CheckName;
 use crate::pipeline::refs::CallPath;
 use crate::pipeline::scalar::Name;
-use crate::pipeline::trigger::{IssueTrigger, Precedence, TriggerOn};
+use crate::pipeline::trigger::{
+    CheckAction, IssueTrigger, PrEvent, PrEventClass, PrTrigger, Precedence, Sender, Trigger,
+    TriggerOn,
+};
 
-/// Phase 8: returns every error the four well-formedness rules find.
+/// Phase 8: returns every error the five well-formedness rules find.
 pub(super) fn well_formed(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
     let ir = &*ir;
     let found = walk::occurrences(ir);
@@ -40,6 +51,7 @@ pub(super) fn well_formed(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
     errors.extend(no_way_out(ir, &found));
     errors.extend(sequence_outputs(ir, &found));
     errors.extend(triggers(ir));
+    errors.extend(pr_triggers(ir, &found));
     errors
 }
 
@@ -265,6 +277,106 @@ fn triggers(ir: &Ir) -> Vec<LoadError> {
                     CallPath(vec![(*second).clone()]),
                 )]),
             );
+        }
+    }
+    errors
+}
+
+/// Whether `trigger` is a `pr` trigger holding a check event.
+fn takes_check_events(trigger: &Trigger) -> bool {
+    matches!(&trigger.on, TriggerOn::Pr(pr) if pr.events.iter().any(|e| e.class() == PrEventClass::Check))
+}
+
+/// The `check.name` of every occurrence in `found` whose pipeline's trigger takes no check
+/// events.
+fn check_names<'a>(ir: &Ir, found: &[Occurrence<'a>]) -> BTreeSet<&'a CheckName> {
+    found
+        .iter()
+        .filter(|o| {
+            ir.namespace
+                .pipelines
+                .get(o.pipeline)
+                .is_some_and(|defined| !takes_check_events(&defined.value.trigger))
+        })
+        .filter_map(|o| o.site.check.as_ref().map(|check| &check.name))
+        .collect()
+}
+
+/// What is wrong with the keys of `pr`, one reason per broken rule.
+fn key_problems(pr: &PrTrigger) -> Vec<String> {
+    let classes: BTreeSet<PrEventClass> = pr.events.iter().map(|e| e.class()).collect();
+    let checks = classes.contains(&PrEventClass::Check);
+    let clicked = pr.events.contains(&PrEvent::RequestedAction);
+    let mut problems = Vec::new();
+    if classes.len() > 1 {
+        let names: Vec<&str> = classes.iter().map(|class| class.as_str()).collect();
+        problems.push(format!(
+            "`events` mixes {} events, and one trigger takes one class",
+            names.join(" and ")
+        ));
+    }
+    match (checks, &pr.check) {
+        (true, None) => problems.push("check events need `check`".to_owned()),
+        (false, Some(_)) => problems.push("`check` stands only with check events".to_owned()),
+        _ => {}
+    }
+    match (clicked, pr.action) {
+        (true, None) => problems.push("`requested_action` needs `action`".to_owned()),
+        (false, Some(_)) => {
+            problems.push("`action` stands only with `requested_action`".to_owned());
+        }
+        _ => {}
+    }
+    if let Some(action @ (CheckAction::Continue | CheckAction::Accept)) = pr.action {
+        problems.push(format!(
+            "`action: {}` answers the review cap's human call and starts no pipeline; only \
+             `rerun` does",
+            action.as_str()
+        ));
+    }
+    if checks {
+        match &pr.sender {
+            None => problems.push("check events need `sender`".to_owned()),
+            Some(senders) if senders.contains(&Sender::Keeper) => problems.push(
+                "`sender` refuses `keeper` with check events: a human clicks a check run"
+                    .to_owned(),
+            ),
+            Some(_) => {}
+        }
+    }
+    problems
+}
+
+/// A `trigger_keys` per broken key rule of each `pr` trigger, and an `unknown_check` per `check`
+/// that no call outside the check-event pipelines carries, in pipeline name order.
+fn pr_triggers(ir: &Ir, found: &[Occurrence<'_>]) -> Vec<LoadError> {
+    let carried = check_names(ir, found);
+    let mut errors = Vec::new();
+    for (name, defined) in &ir.namespace.pipelines {
+        let TriggerOn::Pr(pr) = &defined.value.trigger.on else {
+            continue;
+        };
+        let at = |code, message: String| {
+            LoadError::new(code, defined.file.clone(), message)
+                .with_entry(EntryRef::new(EntryCategory::Pipeline, name.as_str()))
+                .with_call_path(CallPath(vec![name.clone()]))
+        };
+        for problem in key_problems(pr) {
+            errors.push(at(
+                LoadErrorCode::TriggerKeys,
+                format!("the pr trigger of `{name}`: {problem}"),
+            ));
+        }
+        if let Some(check) = &pr.check
+            && !carried.contains(check)
+        {
+            errors.push(at(
+                LoadErrorCode::UnknownCheck,
+                format!(
+                    "the pr trigger of `{name}` names the check `{check}`, which no `check` key \
+                     of a call outside the check-event pipelines carries"
+                ),
+            ));
         }
     }
     errors

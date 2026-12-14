@@ -1,8 +1,9 @@
 //! The pipeline loader's phase 4: bindings against declared kinds and `any<X>`, providers, calls
 //! against the built-in signatures, `check_verdict`'s assessment, `type: action` outputs, outcome
 //! keys, `who` against the context's tracker action names, cross-run refs against their candidate
-//! origins, cut calls checked against their definition, and findings folded into one error per
-//! declaration and offending value that lists every call path.
+//! origins, `origin_run` refused where there is no opening run, cut calls checked against their
+//! definition, and findings folded into one error per declaration and offending value that lists
+//! every call path.
 
 #![cfg(test)]
 
@@ -513,6 +514,14 @@ fn a_cut_call_is_checked_against_its_definition() {
 /// A Task pipeline `o` that reaches `open_draft_pr` through a hook, and a PR pipeline `q` whose
 /// `use` binds `{ provided: origin_run, ref }`.
 fn cross_run(reference: &str) -> Result<Ir, LoadFailure> {
+    origin_run_under(
+        json!({ "pr": { "head": "mintswarm/*", "events": ["checks_failed"] } }),
+        reference,
+    )
+}
+
+/// [`cross_run`]'s pipelines, `q` on `trigger`.
+fn origin_run_under(trigger: Value, reference: &str) -> Result<Ir, LoadFailure> {
     let actions = json!({
         "make": agent(json!({}), json!({ "plan": "plan", "other": "design" })),
         "use": agent(json!({ "x": "plan" }), json!({})),
@@ -523,7 +532,7 @@ fn cross_run(reference: &str) -> Result<Ir, LoadFailure> {
             { "call": "push", "after": [{ "call": "open_draft_pr", "with": { "body": "s:plan" } }] },
         ])),
         "q": {
-            "trigger": { "pr": { "head": "mintswarm/*", "events": ["checks_failed"] } },
+            "trigger": trigger,
             "calls": [{ "call": "use", "with": { "x": { "provided": "origin_run", "ref": reference } } }],
         },
     });
@@ -550,6 +559,30 @@ fn a_cross_run_ref_missing_or_mistyped_in_a_candidate_origin_fails_phase_4() {
         );
     }
     cross_run("s:plan").unwrap_or_else(|failure| panic!("{failure}"));
+}
+
+#[test]
+fn origin_run_needs_an_opening_run() {
+    let openingless = [
+        json!({ "pr": {
+            "events": ["requested_action", "rerequested"],
+            "check": "mintswarm/gates",
+            "action": "rerun",
+            "sender": [{ "action": "approve_pr" }],
+        } }),
+        json!({ "pr": { "events": ["synchronize"] } }),
+        json!({ "comment": { "pr": { "state": "open" }, "kind": "any", "author": "any" } }),
+    ];
+    for trigger in openingless {
+        let errors = phase_4(origin_run_under(trigger.clone(), "s:plan"));
+        assert_eq!(
+            summary(&errors),
+            expected(&[("no_opening_run", "pipeline q", "q/use")]),
+            "{trigger}"
+        );
+    }
+    origin_run_under(json!({ "pr": { "events": ["checks_failed"] } }), "s:plan")
+        .unwrap_or_else(|failure| panic!("{failure}"));
 }
 
 #[test]
