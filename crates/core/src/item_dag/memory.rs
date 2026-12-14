@@ -10,9 +10,10 @@
 //!
 //! A store made [`with_watch_log`](MemoryItemDag::with_watch_log) has a
 //! [`MemoryWatchLog`] attached. A transaction keeps the events it appends, and its commit,
-//! under the committed state's write guard, appends them all and only then publishes the state:
-//! a failed append returns [`TrackedItemsError::OutOfRange`] with the state unpublished. A
-//! rollback or a drop discards them, and so does a store with no log attached.
+//! under the committed state's write guard, appends them all and only then publishes the state.
+//! The append is all or nothing: a failed commit returns [`TrackedItemsError::OutOfRange`],
+//! leaves no event in the log and the state unpublished. A rollback or a drop discards the
+//! events, and so does a store with no log attached.
 //!
 //! The projects the Control API reads are seeded with [`MemoryItemDag::with_project`]; the
 //! store holds no other project table.
@@ -741,16 +742,15 @@ impl TrackedItems for MemoryLockedItems {
 impl LockedItems for MemoryLockedItems {
     async fn commit(self) -> Result<(), TrackedItemsError> {
         // Under the write guard, so a reader that sees an event and then reads the DAG waits
-        // until the state is in place; a failed append leaves the state unpublished.
+        // until the state is in place; a failed append stores no event and leaves the state
+        // unpublished.
         let mut committed = self
             .committed
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(log) = &self.watch_log {
-            for (event, at) in self.pending {
-                log.append_now(event, Vec::new(), None, at)
-                    .map_err(|error| TrackedItemsError::OutOfRange(error.to_string()))?;
-            }
+            log.append_all_now(self.pending)
+                .map_err(|error| TrackedItemsError::OutOfRange(error.to_string()))?;
         }
         *committed = self.state;
         Ok(())

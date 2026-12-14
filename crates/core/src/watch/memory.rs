@@ -32,6 +32,44 @@ struct State {
     pruned_through: Option<Uuid>,
 }
 
+impl Entry {
+    /// The entry of `event` at an id above `latest`, with `id` and `at` set on the event and
+    /// `cursor` and the payload cleared.
+    fn new(
+        latest: Option<Uuid>,
+        mut event: WatchEvent,
+        payload: Vec<u8>,
+        delivery: Option<String>,
+        at: SystemTime,
+    ) -> Result<Self, WatchError> {
+        let id = next_id(latest)?;
+        event.id = id.to_string();
+        event.at = Some(Timestamp::from(at));
+        event.cursor.clear();
+        if let Some(Body::GithubWebhook(webhook)) = &mut event.body {
+            webhook.payload.clear();
+        }
+        Ok(Self {
+            id,
+            at,
+            delivery,
+            event,
+            payload,
+        })
+    }
+}
+
+impl State {
+    /// Above every id ever assigned, stored or pruned, so a cursor at `pruned_through` never
+    /// skips a later event, whatever the clock does after a prune empties the store.
+    fn latest(&self) -> Option<Uuid> {
+        self.entries
+            .last()
+            .map(|entry| entry.id)
+            .max(self.pruned_through)
+    }
+}
+
 /// A [`WatchLog`] kept in memory, with a fresh UUIDv7 epoch made when it is created.
 #[derive(Debug)]
 pub struct MemoryWatchLog {
@@ -60,7 +98,7 @@ impl MemoryWatchLog {
     /// Appends `event` now, under the state's mutex, as [`WatchLog::append`] does.
     pub(crate) fn append_now(
         &self,
-        mut event: WatchEvent,
+        event: WatchEvent,
         payload: Vec<u8>,
         delivery: Option<String>,
         at: SystemTime,
@@ -69,28 +107,28 @@ impl MemoryWatchLog {
         if delivery.is_some() && state.entries.iter().any(|entry| entry.delivery == delivery) {
             return Ok(AppendOutcome::Duplicate);
         }
-        // Above every id ever assigned, stored or pruned, so a cursor at `pruned_through` never
-        // skips a later event, whatever the clock does after a prune empties the store.
-        let latest = state
-            .entries
-            .last()
-            .map(|entry| entry.id)
-            .max(state.pruned_through);
-        let id = next_id(latest)?;
-        event.id = id.to_string();
-        event.at = Some(Timestamp::from(at));
-        event.cursor.clear();
-        if let Some(Body::GithubWebhook(webhook)) = &mut event.body {
-            webhook.payload.clear();
-        }
-        state.entries.push(Entry {
-            id,
-            at,
-            delivery,
-            event,
-            payload,
-        });
+        let entry = Entry::new(state.latest(), event, payload, delivery, at)?;
+        let id = entry.id;
+        state.entries.push(entry);
         Ok(AppendOutcome::Appended(id))
+    }
+
+    /// Appends every one of `events`, with no payload and no delivery, under one hold of the
+    /// state's mutex, or none of them: the entries are stored only once every id is assigned.
+    pub(crate) fn append_all_now(
+        &self,
+        events: Vec<(WatchEvent, SystemTime)>,
+    ) -> Result<(), WatchError> {
+        let mut state = self.state();
+        let mut latest = state.latest();
+        let mut entries = Vec::with_capacity(events.len());
+        for (event, at) in events {
+            let entry = Entry::new(latest, event, Vec::new(), None, at)?;
+            latest = Some(entry.id);
+            entries.push(entry);
+        }
+        state.entries.extend(entries);
+        Ok(())
     }
 
     fn read_now(
@@ -210,5 +248,29 @@ impl WatchLog for MemoryWatchLog {
 
     async fn prune(&self, retention: &Retention, now: SystemTime) -> Result<Pruned, WatchError> {
         Ok(self.prune_now(retention, now))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::watch::{RAND_A, RAND_B};
+
+    #[test]
+    fn a_batch_whose_later_id_fails_appends_nothing() {
+        // The last v7 id but one: the next id is the last, and none follows it.
+        let counter = (0xffff_ffff_ffff << 80) | RAND_A | RAND_B;
+        let version_and_variant = Uuid::now_v7().as_u128() & !counter;
+        let last_but_one = Uuid::from_u128((counter - 1) | version_and_variant);
+        let log = MemoryWatchLog::new();
+        log.state().pruned_through = Some(last_but_one);
+        let now = SystemTime::now();
+        let events = vec![(WatchEvent::default(), now), (WatchEvent::default(), now)];
+        let refused = log.append_all_now(events);
+        assert!(matches!(refused, Err(WatchError::Id(_))), "{refused:?}");
+        assert!(log.state().entries.is_empty());
+        log.append_all_now(vec![(WatchEvent::default(), now)])
+            .expect("the last id is still free");
+        assert_eq!(log.state().entries.len(), 1);
     }
 }
