@@ -18,11 +18,11 @@ use mintswarm_config::PrioritySettings;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
 use mintswarm_domain::item_dag::ItemKey;
 use mintswarm_domain::plane::Fence;
-use mintswarm_domain::priority::{EntryCandidate, ShareState};
+use mintswarm_domain::priority::ShareState;
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::assignment::{self, Candidate, RunnerPresence, StatsTable, capacity_key};
 use mintswarm_proto::job::claim_order::{
-    self, ClaimCandidate, ClaimClass, PHASE_TWO_KINDS, classify, level_of,
+    self, ClaimCandidate, PHASE_TWO_KINDS, classify, level_of,
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
@@ -196,17 +196,7 @@ async fn observed_share(
 ) -> Result<ShareState, PgJobQueueError> {
     let stored = tx.query(sql::LOAD_PRIORITY_SHARE, &[&project.0]).await?;
     let mut state = rows::share_over(&settings.share_state(), &stored)?;
-    let entries: Vec<EntryCandidate> = candidates
-        .iter()
-        .filter(|candidate| candidate.class == ClaimClass::Entry)
-        .map(|candidate| EntryCandidate {
-            job: candidate.job.clone(),
-            level: candidate.level,
-            ready_at: 0,
-            size: mintswarm_domain::scale::Size::M,
-        })
-        .collect();
-    state.observe(&entries);
+    claim_order::observe_entries(&mut state, candidates);
     Ok(state)
 }
 

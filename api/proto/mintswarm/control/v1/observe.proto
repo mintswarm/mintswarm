@@ -77,9 +77,11 @@ service ObserveService {
   // snapshot of the queue: the pending directives in rank order, the order
   // of a runner's take, then the directives `session` holds, by ascending
   // job id. A page token after a pending directive serves the pending ones
-  // ranked after it and then the held ones; one after a held directive
-  // serves the held ones after its job. Ranks are those of the page's own
-  // snapshot.
+  // ranked after its job in the new page's ranking, or from its rank on once
+  // that job is no longer pending, and then the held ones; one after a held
+  // directive serves the held ones after its job. A directive taken between
+  // pages makes no other one skipped, and the ranks served are those of the
+  // page's own snapshot.
   //
   // Errors: `INVALID_ARGUMENT` with `FILTER_INVALID` for a `session` that is
   // not a UUID or an unknown state.

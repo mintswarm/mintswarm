@@ -170,6 +170,24 @@ pub fn ranked<'a>(
     order
 }
 
+/// Observes the phase-2 entries among `candidates` into `share`, as every reading of the claim
+/// order does before [`ranked`]: a level with entries waiting becomes active, its pass raised to
+/// the schedule's virtual time, and a level with none becomes inactive. Each entry is observed
+/// at [`Size::M`], and nothing is charged.
+pub fn observe_entries(share: &mut ShareState, candidates: &[ClaimCandidate]) {
+    let entries: Vec<EntryCandidate> = candidates
+        .iter()
+        .filter(|candidate| candidate.class == ClaimClass::Entry)
+        .map(|candidate| EntryCandidate {
+            job: candidate.job.clone(),
+            level: candidate.level,
+            ready_at: 0,
+            size: Size::M,
+        })
+        .collect();
+    share.observe(&entries);
+}
+
 /// What one claim admits from a ranked list.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Admitted {

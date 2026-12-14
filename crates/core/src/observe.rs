@@ -27,7 +27,9 @@
 //!   request's console session leases, by ascending id. A held directive carries its lease's
 //!   attempt id, epoch and grant time, and `continued` is false for every directive until
 //!   releases grant jobs (#1798). The session is matched in its canonical text, the lower-case
-//!   hyphenated UUID; a session that is not a UUID is `FILTER_INVALID`.
+//!   hyphenated UUID; a session that is not a UUID is `FILTER_INVALID`. A page after a pending
+//!   directive resumes after that directive's job in the new snapshot's ranking, or from its
+//!   rank once the job is no longer pending, so a directive taken between pages skips none.
 //!
 //! A job's place follows §6: a work item's job names the tracker repository and its issue; a
 //! `reconcile` or `replan` job its payload's repository and its number; an `evaluate` job the
@@ -68,11 +70,9 @@ use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{ConsoleSessionId, IssueNumber, PrNumber, ProjectId};
 use mintswarm_domain::item_dag::pull::{PullKey, PullPhase, PullState, reconcile_pull_target};
 use mintswarm_domain::item_dag::{Depth, ItemState, NodeKind, reconcile_target};
-use mintswarm_domain::priority::EntryCandidate;
-use mintswarm_domain::scale::Size;
 use mintswarm_proto::control::v1 as pb;
 use mintswarm_proto::job::assignment::Requirements;
-use mintswarm_proto::job::claim_order::{self, ClaimCandidate, ClaimClass, classify, level_of};
+use mintswarm_proto::job::claim_order::{self, ClaimCandidate, classify, level_of};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::offer::offered;
 use mintswarm_proto::job::planner::executor_of;
@@ -576,21 +576,37 @@ fn pending_directives<'a>(
         offers.insert(job.id.0.as_str(), (row, requirements));
     }
     let mut share = listed.share.clone();
-    let entries: Vec<EntryCandidate> = claims
-        .iter()
-        .filter(|claim| claim.class == ClaimClass::Entry)
-        .map(|claim| EntryCandidate {
-            job: claim.job.clone(),
-            level: claim.level,
-            ready_at: 0,
-            size: Size::M,
-        })
-        .collect();
-    share.observe(&entries);
+    claim_order::observe_entries(&mut share, &claims);
     claim_order::ranked(&claims, &share, listed.guard, listed.now)
         .into_iter()
         .filter_map(|claim| offers.remove(claim.job.0.as_str()))
         .collect()
+}
+
+/// The pending directives a page serves, from `pending` in rank order, each with its rank, after
+/// the cursor `after`: those ranked after the cursor's job in this ranking, or, when that job
+/// is no longer pending, those from the cursor's rank on, the place its successor moved up to.
+/// A first page serves them all; the caller asks for none after a held directive's cursor.
+fn resume_pending(
+    pending: Vec<((&DirectiveRow, Requirements), u32)>,
+    after: Option<DirectiveCursor>,
+) -> Vec<((&DirectiveRow, Requirements), u32)> {
+    let Some(cursor) = after.filter(|cursor| cursor.rank > 0) else {
+        return pending;
+    };
+    let start = pending
+        .iter()
+        .position(|((row, _), _)| job_key(&row.listed.job.id.0) == Some(cursor.job))
+        .map_or_else(
+            || {
+                pending
+                    .iter()
+                    .position(|(_, rank)| *rank >= cursor.rank)
+                    .unwrap_or(pending.len())
+            },
+            |at| at + 1,
+        );
+    pending.into_iter().skip(start).collect()
 }
 
 /// The canonical text of a request's console session, the lower-case hyphenated UUID; `None`
@@ -1298,13 +1314,12 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
         let mut page: Vec<(DirectiveCursor, pb::Directive)> = Vec::new();
         let held_only = after.is_some_and(|cursor| cursor.rank == 0);
         if filter.wants(pb::DirectiveState::Pending) && !held_only {
-            for ((row, requirements), rank) in pending_directives(&listed, &self.retries)
-                .into_iter()
-                .zip(1u32..)
-            {
-                if after.is_some_and(|cursor| rank <= cursor.rank) {
-                    continue;
-                }
+            let pending: Vec<((&DirectiveRow, Requirements), u32)> =
+                pending_directives(&listed, &self.retries)
+                    .into_iter()
+                    .zip(1u32..)
+                    .collect();
+            for ((row, requirements), rank) in resume_pending(pending, after) {
                 let Some(job) = job_key(&row.listed.job.id.0) else {
                     continue;
                 };

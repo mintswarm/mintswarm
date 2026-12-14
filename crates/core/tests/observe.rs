@@ -2444,3 +2444,97 @@ async fn a_stage_run_held_by_a_session_serves_no_runner() {
     assert_eq!(runs.stage_runs[0].attempt, "a-1");
     assert_eq!(runs.stage_runs[0].runner, "");
 }
+
+/// Pages one directive list `page_size` at a time, calling `between` after each page with the
+/// store, and gives every directive served.
+async fn page_through(
+    service: &ObserveService<MemoryItemDag, FakeJobs>,
+    jobs: &FakeJobs,
+    page_size: i32,
+    mut between: impl FnMut(&FakeJobs, usize),
+) -> Vec<(u64, pb::DirectiveState, u32)> {
+    let mut seen = Vec::new();
+    let mut token = String::new();
+    for page_number in 1.. {
+        let page = list_directives(
+            service,
+            pb::ListDirectivesRequest {
+                page_size,
+                page_token: token.clone(),
+                ..directives_request()
+            },
+        )
+        .await;
+        seen.extend(served(&page));
+        between(jobs, page_number);
+        if page.next_page_token.is_empty() {
+            break;
+        }
+        token = page.next_page_token;
+    }
+    seen
+}
+
+/// Leases job `id` of the store to another runner, as a take between pages would.
+fn take_between(jobs: &FakeJobs, id: u64) {
+    let mut rows = jobs.directives.lock().unwrap();
+    let row = rows
+        .iter_mut()
+        .find(|row| row.listed.job.id.0 == id.to_string())
+        .expect("the row");
+    *row = held_row(
+        row.clone(),
+        Holder::Runner(RunnerId("r1".to_owned())),
+        "a-r",
+    );
+}
+
+#[tokio::test]
+async fn a_directive_taken_between_pages_skips_no_other() {
+    use pb::DirectiveState::Pending;
+    let rows = || -> Vec<DirectiveRow> {
+        (1..=5)
+            .map(|id| offered_row(id, JobKind::Plan, id, 0, 1_000 + id))
+            .collect()
+    };
+    // An earlier-ranked directive is taken after the first page.
+    let jobs = FakeJobs::with_directives(rows());
+    let service = jobs_service(jobs.clone());
+    let seen = page_through(&service, &jobs, 2, |jobs, page| {
+        if page == 1 {
+            take_between(jobs, 1);
+        }
+    })
+    .await;
+    assert_eq!(
+        seen,
+        [
+            (1, Pending, 1),
+            (2, Pending, 2),
+            (3, Pending, 2),
+            (4, Pending, 3),
+            (5, Pending, 4),
+        ],
+        "3 is served at its new rank, not skipped"
+    );
+    // The cursor's own directive is taken after the first page.
+    let jobs = FakeJobs::with_directives(rows());
+    let service = jobs_service(jobs.clone());
+    let seen = page_through(&service, &jobs, 2, |jobs, page| {
+        if page == 1 {
+            take_between(jobs, 2);
+        }
+    })
+    .await;
+    assert_eq!(
+        seen,
+        [
+            (1, Pending, 1),
+            (2, Pending, 2),
+            (3, Pending, 2),
+            (4, Pending, 3),
+            (5, Pending, 4),
+        ],
+        "the page resumes from the cursor's rank"
+    );
+}
