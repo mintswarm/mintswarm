@@ -14,6 +14,7 @@ import {
   isLive,
   itemKey,
   learn,
+  mayBeOwnPull,
   peerSets,
   pruneLearnt,
   routes,
@@ -220,5 +221,64 @@ describe("the watch tools' input", () => {
     });
     expect(watchInput({ tool: "t", url: "https://example.com/x" })).toHaveProperty("refused");
     expect(watchInput({ tool: "t" })).toHaveProperty("refused");
+  });
+});
+
+const SHA = "0123456789abcdef0123456789abcdef01234567";
+
+/** The keeper's `plane.merge_refused` event on pull request 12, for issue 7 on its branch. */
+const mergeRefused = (
+  body: { issue?: string; headBranch?: { text: string } } = {
+    issue: "7",
+    headBranch: { text: "mintswarm/7-x" },
+  },
+): WatchEventJson => ({
+  id: "0190a5e8-0000-7000-8000-000000000009",
+  cursor: "epoch.9",
+  kind: "plane.merge_refused",
+  subject: {
+    repository: REPO,
+    itemKind: "ITEM_KIND_PULL_REQUEST",
+    number: "12",
+    url: `https://github.com/${REPO}/pull/12`,
+  },
+  actor: { login: "keeper[bot]", type: "ACTOR_TYPE_PLANE", class: "ACTOR_CLASS_PLANE" },
+  attributes: { head_sha: SHA, reasons: "NotMergeable" },
+  summary: `plane.merge_refused ${REPO}#12 head ${SHA} by keeper[bot]`,
+  mergeRefused: { headSha: SHA, reasons: ["NotMergeable"], commentId: "42", ...body },
+});
+
+describe("a merge refusal", () => {
+  /** The watch set of a session holding issue `issue`'s job, its pull request not learnt. */
+  const holding = (session: string, issue: number): Set<string> =>
+    watchSet(entry(), [session], [record(session, issue)]);
+
+  it("is keyed by its pull request, its linked issue and its head branch", () => {
+    expect(eventKeys(mergeRefused())).toEqual([
+      "example/project#12",
+      "example/project#7",
+      "example/project:mintswarm/7-x",
+    ]);
+    expect(eventKeys(mergeRefused({}))).toEqual(["example/project#12"]);
+    expect(eventKeys({ ...mergeRefused(), subject: { number: "12" } })).toEqual([]);
+  });
+
+  it("reaches the session holding its job by the issue or by the branch", () => {
+    const own = holding("s-1", 7);
+    const peer = holding("peer", 8);
+    expect(reaches(mergeRefused(), own, [peer])).toBe(true);
+    expect(reaches(mergeRefused({ issue: "7" }), own, [peer])).toBe(true);
+    expect(reaches(mergeRefused({ headBranch: { text: "mintswarm/7-x" } }), own, [peer])).toBe(
+      true,
+    );
+  });
+
+  it("is passed over by a peer holding another job", () => {
+    const holders = [record("s-1", 7), record("peer", 8)];
+    const own = holding("s-1", 7);
+    const peer = holding("peer", 8);
+    expect(reaches(mergeRefused(), peer, [own])).toBe(false);
+    const ownHeld = new Set([itemKey(REPO, 7), branchKey(REPO, "mintswarm/7-x")]);
+    expect(mayBeOwnPull(mergeRefused(), entry(), ["peer"], holders, ownHeld)).toBe(false);
   });
 });

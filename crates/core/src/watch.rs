@@ -10,6 +10,10 @@
 //! from a repository no project names. The same load fills the project's [`AdmissionSettings`] in a [`ProjectAdmission`],
 //! whose lookup is [`AdmissionLookup::NotLoaded`] until then.
 //!
+//! [`merge_refused::event`] turns a merge refusal the keeper posted into a `plane.merge_refused`
+//! plane event, which the keeper's evaluation appends through an [`appender`]'s
+//! [`PlaneEvents`].
+//!
 //! An id is a UUIDv7 that increases in commit order: a store calls [`next_id`] while it holds
 //! its append lock. Byte order is id order, both in Rust (`Uuid`'s `Ord`) and in Postgres (a
 //! `uuid` column compares bytewise), so stores keep ids as native `uuid`, never as text. A
@@ -42,6 +46,7 @@ mod filter;
 mod github;
 mod ingest;
 mod memory;
+pub mod merge_refused;
 mod postgres;
 mod service;
 mod store;
@@ -55,6 +60,7 @@ pub use github::{
 };
 pub use ingest::{APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, HandOff, Ingest, IngestError};
 pub use memory::MemoryWatchLog;
+pub use merge_refused::{MERGE_REFUSED_KIND, PlaneEvent, PlaneEvents, appender};
 pub use postgres::{
     LOCK_IDLE_DEFAULT, LOCK_WAIT_DEFAULT, PRUNE_CHUNK_DEFAULT, PgWatchLog, PgWatchLogError,
     WATCH_LOG_LOCK_KEY,

@@ -53,7 +53,7 @@ A request's other fields are query parameters over HTTP JSON, such as `GET /v1/p
 
 The browser subscribes to the watch at `GET /v1/watch/events:subscribe`, on the API listener. It is the same `WatchService.Subscribe` the gRPC clients call, transcoded by `crates/transcode`: the same events in the same log order, the same marks and cursors, the same 64-stream limit, shared with the gRPC streams, and the same 10-minute unread rule. The Control API has no stream of its own: on an invalidation event the browser re-reads through `ObserveService`.
 
-- **Kinds.** `GetServerInfo`'s `kinds` lists only the kinds the server produces; `github.webhook`, with the body `GitHubWebhook`, is produced today. `availability.link_changed`, `availability.role_changed` and `availability.item_changed`, with `LinkChanged`, `RoleChanged` and `ItemChanged`, are declared but not yet produced. The plane kinds tell a client that the plane's own state changed:
+- **Kinds.** `GetServerInfo`'s `kinds` lists only the kinds the server produces; today they are `github.webhook`, with the body `GitHubWebhook`, and `plane.merge_refused`, with `MergeRefused`. `availability.link_changed`, `availability.role_changed` and `availability.item_changed`, with `LinkChanged`, `RoleChanged` and `ItemChanged`, are declared but not yet produced. The plane kinds tell a client that the plane's own state changed:
   - `plane.item_changed`, with `PlaneItemChanged`: its subject is the item, by repository, item kind and number in `Subject`, and its body is empty.
   - `plane.pull_changed`, with `PlanePullChanged`: its subject is the pull request, by repository and number in `Subject` with item kind `ITEM_KIND_PULL_REQUEST`, and its body holds the linked item, unset when there is none.
 

@@ -227,3 +227,41 @@ describe("the runner's texts", () => {
     expect(runnerBackToast().startsWith("mintswarm: ")).toBe(true);
   });
 });
+
+describe("a merge refusal's prompt line", () => {
+  const refusal: WatchEventJson = {
+    id: "0190a5e8-0000-7000-8000-000000000009",
+    kind: "plane.merge_refused",
+    subject: {
+      repository: "example/project",
+      itemKind: "ITEM_KIND_PULL_REQUEST",
+      number: "12",
+      url: "https://github.com/example/project/pull/12",
+      title: { text: `${SENTINEL} title` },
+    },
+    actor: { login: "keeper[bot]", type: "ACTOR_TYPE_PLANE", class: "ACTOR_CLASS_PLANE" },
+    attributes: { head_sha: SHA, reasons: "UnresolvedThreads,NotMergeable", issue: "7" },
+    summary: `plane.merge_refused example/project#12 head ${SHA} by keeper[bot]`,
+    mergeRefused: {
+      headSha: SHA,
+      reasons: ["UnresolvedThreads", "NotMergeable"],
+      issue: "7",
+      headBranch: { text: `mintswarm/7-${SENTINEL}` },
+      commentId: "42",
+    },
+  };
+
+  it("shows the rule, the head and every reason, and never the branch", () => {
+    const decision = decide(refusal, facts);
+    expect(decision.rule).toBe("merge-refused");
+    const line = promptLine(refusal, decision);
+    expect(line).toContain("- merge-refused: plane.merge_refused example/project#12");
+    expect(line).toContain("by keeper[bot] (PLANE)");
+    expect(line).toContain(`head_sha ${SHA}`);
+    expect(line).toContain("reasons UnresolvedThreads,NotMergeable");
+    expect(line).toContain("url https://github.com/example/project/pull/12");
+    expect(line).not.toContain(SENTINEL);
+    expect(line).not.toContain("mintswarm/7-");
+    expect(line.split("\n")).toHaveLength(1);
+  });
+});

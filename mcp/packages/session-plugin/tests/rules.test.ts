@@ -56,6 +56,61 @@ const dependency = (action: string, actorClass?: string): WatchEventJson =>
 
 const rule = (event: WatchEventJson): RuleName => decide(event, facts).rule;
 
+/** The keeper's `plane.merge_refused` event on pull request 12 of `repository`, for issue 7. */
+const mergeRefused = (
+  fields: Partial<WatchEventJson> = {},
+  repository = "example/project",
+): WatchEventJson => ({
+  id: "0190a5e8-0000-7000-8000-000000000009",
+  cursor: "epoch.9",
+  kind: "plane.merge_refused",
+  subject: {
+    repository,
+    itemKind: "ITEM_KIND_PULL_REQUEST",
+    number: "12",
+    url: `https://github.com/${repository}/pull/12`,
+  },
+  actor: {
+    login: "keeper[bot]",
+    type: "ACTOR_TYPE_PLANE",
+    class: "ACTOR_CLASS_PLANE",
+  },
+  attributes: { head_sha: SHA, reasons: "UnresolvedThreads,NotMergeable", issue: "7" },
+  summary: `plane.merge_refused ${repository}#12 head ${SHA} by keeper[bot]`,
+  mergeRefused: {
+    headSha: SHA,
+    reasons: ["UnresolvedThreads", "NotMergeable"],
+    issue: "7",
+    headBranch: { text: "mintswarm/7-x" },
+    commentId: "42",
+  },
+  ...fields,
+});
+
+describe("merge-refused", () => {
+  it("makes the keeper's merge refusal a prompt", () => {
+    expect(decide(mergeRefused(), facts)).toEqual({ rule: "merge-refused", outcome: "prompt" });
+  });
+
+  it("does not match without the head or by an actor other than the plane", () => {
+    expect(rule(mergeRefused({ attributes: { reasons: "NotMergeable" } }))).toBe("unmatched");
+    for (const actorClass of ["ACTOR_CLASS_SELF", "ACTOR_CLASS_MAINTAINER", "ACTOR_CLASS_APP"]) {
+      expect(
+        rule(
+          mergeRefused({
+            actor: { login: "keeper[bot]", class: actorClass as "ACTOR_CLASS_SELF" },
+          }),
+        ),
+      ).toBe("unmatched");
+    }
+  });
+
+  it("is matched by its kind only: a webhook with the same fields is not a refusal", () => {
+    expect(rule(mergeRefused({ kind: "github.webhook" }))).not.toBe("merge-refused");
+    expect(rule(mergeRefused({ kind: "plane.other" }))).toBe("unmatched");
+  });
+});
+
 describe("maintainer-comment", () => {
   it("matches a maintainer's new comment, review and review comment as a prompt", () => {
     expect(decide(maintainerComment(), facts)).toEqual({
@@ -287,6 +342,7 @@ describe("the three differences from the spike", () => {
 
 describe("a rule never matches without an attribute it needs", () => {
   const cases: { name: RuleName; event: WatchEventJson; needs: string[]; detail?: string[] }[] = [
+    { name: "merge-refused", event: mergeRefused(), needs: ["head_sha"] },
     { name: "maintainer-comment", event: maintainerComment(), needs: ["event", "action"] },
     {
       name: "ci-finished",

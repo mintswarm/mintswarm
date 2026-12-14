@@ -18,7 +18,7 @@
 //!   host refuses for good ([`CheckRunPosts::refused_for_good`]) is `failed` and not.
 //!
 //! Each outcome is one JSON line: `evaluator` (`keeper-skipped`), `pr`, `head`, `outcome` and
-//! `detail`.
+//! `detail`. The poster posts no merge refusal, so its evaluation reports none.
 
 use mintswarm_config::Action;
 use mintswarm_domain::tracker::{PullDetail, Reviews};
@@ -51,6 +51,7 @@ where
 {
     let line = |outcome: &str, detail: String, retry: bool| Evaluation {
         retry,
+        refusal: None,
         line: json!({
             "evaluator": "keeper-skipped",
             "pr": pull.number.0,

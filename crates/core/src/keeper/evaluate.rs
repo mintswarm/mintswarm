@@ -17,6 +17,8 @@
 //! 6. Merge through [`merge::merge`], with a merge token the tracker mints for the one call
 //!    ([`MergeTokens`]).
 //!
+//! A merge that posted a refusal passes it out as the evaluation's [`Evaluation::refusal`].
+//!
 //! Each evaluation gives one JSON line: the poster's `keeper-skipped` line, [`merge::Report::line`]
 //! for a merge that ran, and otherwise `evaluator` (`keeper-merge`), `pr`, `outcome` (`skipped`
 //! or `failed`) and `detail`.
@@ -31,7 +33,7 @@ use serde_json::{Value, json};
 
 use super::checks;
 use super::land::{MergeTokens, settled_from};
-use super::merge::{self, Config, MergeError, MergeTracker, Request};
+use super::merge::{self, Config, MergeError, MergeTracker, Refusal, Request};
 use super::pipeline_pull::is_pipeline_pull;
 use super::skipped;
 use crate::state_sync::Settings;
@@ -49,6 +51,8 @@ pub struct Evaluation {
     pub retry: bool,
     /// The evaluation's JSON line.
     pub line: Value,
+    /// The merge refusal the keeper posted; `None` on every path that posted none.
+    pub refusal: Option<Refusal>,
 }
 
 /// Evaluates pull request `pr` of `settings.repository` against `work_branch`, the branch
@@ -71,6 +75,7 @@ where
 {
     let stop = |outcome: &str, detail: String, retry: bool| Evaluation {
         retry,
+        refusal: None,
         line: json!({
             "evaluator": "keeper-merge",
             "pr": pr.0,
@@ -128,6 +133,7 @@ where
         Ok(report) => Evaluation {
             retry: false,
             line: report.line,
+            refusal: report.refusal,
         },
         Err(error) => failed(&pr, &error),
     }
@@ -138,6 +144,7 @@ where
 fn failed<E: std::error::Error + 'static>(pr: &PrNumber, error: &MergeError<E>) -> Evaluation {
     Evaluation {
         retry: !matches!(error, MergeError::UnrecordableHead { .. }),
+        refusal: None,
         line: json!({
             "evaluator": "keeper-merge",
             "pr": pr.0,
