@@ -15,24 +15,29 @@ import "mintswarm/watch/v1/common.proto";
 // `event` and `action`.
 //
 // Beside them, `attributes` holds the keys below, each set only when its
-// value passes the server's check. These six are validated against a closed
-// set or a fixed form, and safe to show:
+// value passes the server's check. These seven are validated against a
+// closed set or a fixed form, and safe to show. A `check_run` click is a
+// `check_run` `requested_action` or `rerequested`:
 //
 // - `conclusion`, for a completed `check_suite` or `check_run`: one of
 //   GitHub's conclusions (`success`, `failure`, `neutral`, `cancelled`,
 //   `skipped`, `timed_out`, `action_required`, `stale`, `startup_failure`)
 //   or `other`;
-// - `head_sha`, for a `push` that deletes no branch and for a `check_suite`:
-//   40 lower-case hexadecimal characters;
-// - `pull_requests`, for a completed `check_suite`: decimal numbers joined
-//   by `,`, at most 64 of them; with more, the key is absent;
+// - `head_sha`, for a `push` that deletes no branch, for a `check_suite` and
+//   for a `check_run` click: 40 lower-case hexadecimal characters;
+// - `pull_requests`, for a completed `check_suite` and for a `check_run`
+//   click: decimal numbers joined by `,`, at most 64 of them; with more, the
+//   key is absent;
 // - `review_state`, for a submitted `pull_request_review`: `approved`,
 //   `changes_requested`, `commented`, `dismissed` or `other`;
-// - `app`, for a completed `check_suite` or `check_run`: the delivering App's
-//   slug, 1 to 255 lower-case letters, digits and hyphens, not starting with
-//   a hyphen, without `[bot]`;
-// - `check_name`, for a completed `check_run`: the run's name, 1 to 255
-//   printable ASCII bytes.
+// - `app`, for a completed `check_suite` or `check_run` and for a
+//   `check_run` click: the delivering App's slug, 1 to 255 lower-case
+//   letters, digits and hyphens, not starting with a hyphen, without `[bot]`;
+// - `check_name`, for a completed `check_run` and for a `check_run` click:
+//   the run's name, 1 to 255 printable ASCII bytes;
+// - `action_identifier`, for a `check_run` `requested_action`: one of the
+//   identifiers of the keeper's check-run buttons (`rerun`, `continue`,
+//   `accept`), absent otherwise.
 message GitHubWebhook {
   // The X-GitHub-Delivery GUID; unique in the store.
   string delivery = 1;
@@ -48,7 +53,8 @@ message GitHubWebhook {
   // `head_branch`, for a `check_suite`, and `ref`, the `<name>` of a push to
   // `refs/heads/<name>`, are branch names that are only form-checked (1 to
   // 255 characters of `[A-Za-z0-9._/-]`, no leading `-` or `/`, no `..`)
-  // and stay untrusted.
+  // and stay untrusted. `external_id`, for a `check_run` click, is the
+  // run's `external_id` as given, the poster's text.
   map<string, UntrustedText> detail = 5;
   // The verified raw JSON payload; sent only when the request sets
   // `include_payload`, for debugging.
