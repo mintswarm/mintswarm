@@ -193,7 +193,12 @@ impl DirectiveFilter {
 }
 
 /// A `google.rpc.Status` of `code` with an `ErrorInfo` of `reason` and `metadata`.
-fn error(code: Code, reason: &str, message: &str, metadata: &[(&str, String)]) -> Status {
+pub(crate) fn error(
+    code: Code,
+    reason: &str,
+    message: &str,
+    metadata: &[(&str, String)],
+) -> Status {
     let metadata: HashMap<String, String> = metadata
         .iter()
         .map(|(key, value)| ((*key).to_owned(), value.clone()))
@@ -297,7 +302,7 @@ fn after(
         .map_err(|_| invalid_token())
 }
 
-fn timestamp(at: SystemTime) -> Timestamp {
+pub(crate) fn timestamp(at: SystemTime) -> Timestamp {
     Timestamp::from(at)
 }
 
@@ -526,6 +531,45 @@ fn job_proto(listed: &ListedJob, retries: &RetrySettings, now: SystemTime) -> pb
     }
 }
 
+/// The directive of `row` in `state`, of `rank` (0 for a held one), with the `model` its
+/// requirements name: its job as `GetJob` serves it, judged under `retries` at `now`, and its
+/// item's URL on `git`. Only a held directive carries its lease's attempt, epoch and grant time.
+pub(crate) fn directive_resource(
+    row: &DirectiveRow,
+    state: pb::DirectiveState,
+    rank: u32,
+    model: Option<String>,
+    retries: &RetrySettings,
+    git: &GitHost,
+    now: SystemTime,
+) -> pb::Directive {
+    let job = job_proto(&row.listed, retries, now);
+    let url = if job.repository.is_empty() || job.number == 0 {
+        String::new()
+    } else {
+        format!("https://{git}/{}/issues/{}", job.repository, job.number)
+    };
+    let held = state == pb::DirectiveState::Held;
+    let lease = row.listed.job.lease.as_ref().filter(|_| held);
+    pb::Directive {
+        job: Some(job),
+        state: state as i32,
+        rank,
+        url,
+        model: model.unwrap_or_default(),
+        attempt: lease
+            .map(|lease| lease.attempt.0.clone())
+            .unwrap_or_default(),
+        lease_epoch: if held {
+            row.listed.job.lease_epoch.0
+        } else {
+            0
+        },
+        granted_at: row.granted_at.filter(|_| held).map(timestamp),
+        continued: false,
+    }
+}
+
 fn stage_run_proto(run: &RunRow) -> pb::StageRun {
     pb::StageRun {
         attempt: run.attempt.0.clone(),
@@ -623,7 +667,7 @@ fn session_filter(session: &str) -> Result<Option<String>, Status> {
 
 /// The `bigint` a job id names: its canonical decimal, digits only and no leading zero;
 /// `None` for any other text.
-fn job_key(id: &str) -> Option<i64> {
+pub(crate) fn job_key(id: &str) -> Option<i64> {
     let canonical = !id.is_empty()
         && id.bytes().all(|byte| byte.is_ascii_digit())
         && (id == "0" || !id.starts_with('0'));
@@ -829,34 +873,7 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
         model: Option<String>,
         now: SystemTime,
     ) -> pb::Directive {
-        let job = job_proto(&row.listed, &self.retries, now);
-        let url = if job.repository.is_empty() || job.number == 0 {
-            String::new()
-        } else {
-            format!(
-                "https://{}/{}/issues/{}",
-                self.git, job.repository, job.number
-            )
-        };
-        let held = state == pb::DirectiveState::Held;
-        let lease = row.listed.job.lease.as_ref().filter(|_| held);
-        pb::Directive {
-            job: Some(job),
-            state: state as i32,
-            rank,
-            url,
-            model: model.unwrap_or_default(),
-            attempt: lease
-                .map(|lease| lease.attempt.0.clone())
-                .unwrap_or_default(),
-            lease_epoch: if held {
-                row.listed.job.lease_epoch.0
-            } else {
-                0
-            },
-            granted_at: row.granted_at.filter(|_| held).map(timestamp),
-            continued: false,
-        }
+        directive_resource(row, state, rank, model, &self.retries, &self.git, now)
     }
 
     /// `ListProjects`: a page of the projects, by id.

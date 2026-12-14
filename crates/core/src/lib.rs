@@ -23,12 +23,15 @@
 //! [`cla`] stores the CLA signatures found on a project's pull requests and the time each of
 //! their commits was first seen. [`priority`] holds the `priority_changed` event and the effective
 //! level's encoding in `jobs.priority`. [`observe`] holds the Control API's project, item and
-//! pull reads, served from the work-item DAG's lock-free reads.
+//! pull reads, served from the work-item DAG's lock-free reads, and [`control`] its
+//! `ControlService`, a console session's directive writes over the job queue's locked writes and
+//! the `actions` table.
 
 pub mod approvals;
 pub mod assigner;
 pub mod blob;
 pub mod cla;
+pub mod control;
 pub mod executor;
 pub mod field_maps;
 pub mod file_tickets;
