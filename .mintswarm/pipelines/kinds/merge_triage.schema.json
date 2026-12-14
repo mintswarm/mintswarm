@@ -2,6 +2,16 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "required": ["verdict", "points"],
+  "allOf": [
+    {
+      "if": { "properties": { "verdict": { "const": "clean" } } },
+      "then": { "properties": { "points": { "maxItems": 0 } } }
+    },
+    {
+      "if": { "properties": { "verdict": { "const": "investigate" } } },
+      "then": { "properties": { "points": { "minItems": 1 } } }
+    }
+  ],
   "properties": {
     "verdict": { "enum": ["clean", "investigate"] },
     "points": { "type": "array", "items": { "$ref": "#/$defs/point" } }
