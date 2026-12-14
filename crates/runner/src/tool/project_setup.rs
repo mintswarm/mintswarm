@@ -48,7 +48,7 @@ use crate::exec::git::{GitLocationReader, GitStore};
 /// Why the record could not be had.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SetupError {
-    /// The checkout holds no setup file.
+    /// The setup file is not there: not at the given path, or not in the commit's tree.
     Missing,
     /// The setup file cannot be read, or does not describe a project record.
     Unusable(String),
@@ -68,7 +68,7 @@ impl SetupError {
 impl fmt::Display for SetupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Missing => write!(f, "the checkout holds no {SETUP_FILE}"),
+            Self::Missing => write!(f, "there is no {SETUP_FILE}"),
             Self::Unusable(message) => f.write_str(message),
         }
     }
