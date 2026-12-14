@@ -2,7 +2,8 @@
 //! for a PR, from git alone.
 //!
 //! It opens the worktree's repository as [`super::msw_vcs`] does, and reads the project
-//! config at the base commit, never from the worktree, through the project setup helpers: the rule
+//! config at the base commit, never from the worktree, through the project setup helpers with the
+//! setup file at that commit: the rule
 //! takes the checkout repository's view, whose `tracker` holds its tracker's mapping. When the
 //! project config does not load, the definitions location's config file at the base is worded as
 //! the rule words it. It takes the changed paths from the diff between the merge base of base and
@@ -89,7 +90,7 @@ fn decide(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
     };
     let scope = JobScope::new(store, base, head).map_err(|setup| setup_error(&setup, ""))?;
 
-    let view = match config_at(&checkout.top, store, &scope.base).map_err(Unusable::new)? {
+    let view = match config_at(store, &scope.base).map_err(Unusable::new)? {
         ConfigAt::Loaded { config, repository } => pr_labels::view_of(
             checkout_view(&config, &repository)
                 .map_err(Unusable::new)?

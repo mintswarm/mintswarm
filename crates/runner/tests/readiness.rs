@@ -961,18 +961,21 @@ fn the_config_path_follows_the_setup_files_definitions_location() {
     let repo = Fixture::new()
         .no_config()
         .text("factory/config.yaml", &text)
+        .text(mintswarm_config::SETUP_FILE, FACTORY_SETUP)
         .build();
-    repo.put(
-        ".mintswarm/dogfood/project-setup.yaml",
-        Some(&File::Text(FACTORY_SETUP.to_owned())),
-    );
     assert_eq!(repo.verdict()["config"], "factory/config.yaml");
 
+    // the setup file is read at the commit: the worktree's copy does not count
     let repo = Fixture::new().build();
     repo.put(
-        ".mintswarm/dogfood/project-setup.yaml",
-        Some(&File::Text(FACTORY_SETUP.to_owned())),
+        mintswarm_config::SETUP_FILE,
+        Some(&File::Text(format!("{FACTORY_SETUP}unknown_key: 1\n"))),
     );
+    assert_eq!(repo.verdict()["config"], ".mintswarm/config.yaml");
+
+    let repo = Fixture::new()
+        .text(mintswarm_config::SETUP_FILE, FACTORY_SETUP)
+        .build();
     let commit = repo.git(&["rev-parse", "HEAD"]);
     let verdict = repo.verdict();
     assert_eq!(verdict["config"], Value::Null);

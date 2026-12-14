@@ -410,9 +410,13 @@ msw_server() {
 
 # msw_assign ISSUE REASON: assigns ISSUE to its owner for a wait of REASON (plan, design,
 # decomposition, ...) as the keeper with `mintswarm-server assign`, printing the owner's login.
+# The base is the full commit id of origin/<work branch>, where an unowned issue's root code
+# owners are read from CODEOWNERS.
 msw_assign() {
+    local base
     msw_setup
-    msw_server assign --repo "$MSW_REPO" "$1" "$2"
+    base="$(git -C "$MSW_ROOT" rev-parse "origin/$MSW_WORK_BRANCH")" || msw_fail "no origin/$MSW_WORK_BRANCH"
+    msw_server assign --repo "$MSW_REPO" --base "$base" "$1" "$2"
 }
 
 # msw_release NUMBER REASON: releases the assignments either bot made on NUMBER, as the keeper, with

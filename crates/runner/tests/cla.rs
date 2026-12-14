@@ -72,8 +72,8 @@ fn snapshot() -> Value {
         .expect("the fixture is JSON")
 }
 
-/// A repository on `master` with the config and the CLA document, an untracked setup file that
-/// git excludes, and a directory for the saved files outside it.
+/// A repository on `master` with the setup file, the config and the CLA document, and a directory
+/// for the saved files outside it.
 struct Fixture {
     repo: TempDir,
     files: TempDir,
@@ -94,9 +94,7 @@ impl Fixture {
             .status()
             .expect("git init runs");
         assert!(status.success(), "git init");
-        let setup_file = mintswarm_config::SETUP_FILE;
-        fixture.write(".git/info/exclude", &format!("/{setup_file}\n"));
-        fixture.write(setup_file, &setup());
+        fixture.write(mintswarm_config::SETUP_FILE, &setup());
         fixture.write(".mintswarm/config.yaml", &config());
         fixture.write("CLA.md", "# CLA\n");
         fixture.git(&["add", "."]);

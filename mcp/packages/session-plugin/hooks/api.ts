@@ -272,6 +272,8 @@ export interface Engine {
   readonly tool: { register(spec: ToolSpec): Promise<{ readonly tool: string }> };
   readonly prompt: { submit(request: { text: string }): Promise<unknown> };
   readonly ui: {
+    /** Pins a status text; the module only ever clears it, passing `undefined`. */
+    status(text: string | undefined): unknown;
     toast(text: string): unknown;
     log(text: string): unknown;
     open(pane: { id: string; title: string }): Promise<unknown>;

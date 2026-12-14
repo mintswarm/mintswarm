@@ -23,14 +23,16 @@ use mintswarm_core::keeper::judged::{
     Policy, PolicyError, Report, Request, approve_judged, steer_body,
 };
 use mintswarm_core::keeper::land::{HeldToken, LandError, Outcome};
+use mintswarm_core::keeper::skipped::LANDING_CHECK;
 use mintswarm_core::testing::tracker::{FakeChange, FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
+use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::tracker::{
     Artifact, ChangedFile, CheckRun, CheckState, CheckSuite, CombinedStatus, Comment, Issue, Login,
     PullDetail, ReviewThread,
 };
 use mintswarm_domain::vcs::BranchName;
-use mintswarm_github::Token;
+use mintswarm_github::{CheckRunState, Token};
 use serde_json::{Value, json};
 
 const REPO: &str = "mintswarm/mintswarm";
@@ -466,6 +468,8 @@ struct Spec {
     comments: Vec<Comment>,
     dry_run: bool,
     policy: Policy,
+    /// The repository's required CI check names.
+    required_ci: Vec<String>,
 }
 
 /// A pull request that passes every check, with one bee thread an address round answered fixed.
@@ -485,6 +489,9 @@ fn passing() -> Spec {
         comments: Vec::new(),
         dry_run: false,
         policy: policy(),
+        required_ci: ProjectSetup::new(BranchName("master".to_owned()))
+            .expect("a setup")
+            .required_ci(),
     }
 }
 
@@ -601,6 +608,7 @@ async fn run_spec(spec: &Spec) -> (Result<Report, LandError<FakeTrackerError>>, 
     let request = Request {
         repo: REPO,
         base: &base,
+        required_ci: &spec.required_ci,
         pr: PrNumber(PR),
         sha: &head,
         issue: IssueNumber(PR),
@@ -875,7 +883,7 @@ async fn each_refusal_writes_nothing() {
             suites: Vec::new(),
             ..passing()
         },
-        &[Reason::NoGatesCheck],
+        &[Reason::NoRequiredCiCheck],
     );
     let mut pending = passing();
     pending.runs[1].status = "in_progress".to_owned();
@@ -955,7 +963,7 @@ async fn every_refusal_is_listed_at_once() {
             Reason::LowConfidence,
             Reason::FloorHit,
             Reason::ProtectedPath,
-            Reason::NoGatesCheck,
+            Reason::NoRequiredCiCheck,
         ],
     )
     .await;
@@ -1109,6 +1117,7 @@ async fn a_head_that_moves_after_the_writes_leaves_the_approval_reported() {
     let request = Request {
         repo: REPO,
         base: &base,
+        required_ci: &spec.required_ci,
         pr: PrNumber(PR),
         sha: &head,
         issue: IssueNumber(PR),
@@ -1153,4 +1162,55 @@ fn every_retired_case_has_its_test() {
             "{case}: no test {test} in keeper_judged.rs"
         );
     }
+}
+
+#[tokio::test]
+async fn a_gates_only_head_is_refused_when_the_repository_requires_ci() {
+    let spec = Spec {
+        required_ci: vec!["ci".to_owned()],
+        ..passing()
+    };
+    refuses(
+        "a gates-only head when ci is required",
+        &spec,
+        &[Reason::NoRequiredCiCheck],
+    )
+    .await;
+}
+
+/// The keeper's own `mintswarm/landing` run on the head, completed with `conclusion`.
+fn keeper_landing(conclusion: &str) -> CheckRun {
+    CheckRun {
+        id: 40,
+        name: LANDING_CHECK.to_owned(),
+        status: "completed".to_owned(),
+        conclusion: Some(conclusion.to_owned()),
+        app: Some("mintswarm-dev-keeper".to_owned()),
+        suite: Some(41),
+    }
+}
+
+#[tokio::test]
+async fn a_judged_landing_on_a_head_with_keeper_success_posts_nothing() {
+    let mut spec = passing();
+    spec.runs.push(keeper_landing("success"));
+    let (result, fake) = run_spec(&spec).await;
+    assert!(matches!(result.unwrap().outcome, Outcome::Merged(_)));
+    assert!(fake.posted_check_runs().is_empty());
+}
+
+#[tokio::test]
+async fn a_judged_landing_without_a_keeper_run_posts_success_before_the_merge() {
+    let (result, fake) = run_spec(&passing()).await;
+    assert!(matches!(result.unwrap().outcome, Outcome::Merged(_)));
+    let posts = fake.posted_check_runs();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].state, CheckRunState::Success);
+    assert_eq!(posts[0].name, LANDING_CHECK);
+    let merge = fake
+        .writes()
+        .iter()
+        .position(|write| matches!(write, FakeWrite::Merge { .. }))
+        .expect("a merge call");
+    assert!(posts[0].writes_before <= merge);
 }

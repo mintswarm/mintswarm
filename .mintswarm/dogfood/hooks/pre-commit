@@ -8,7 +8,9 @@ the directory git runs it in, the commit's worktree. It passes
 `--head origin/<work branch>`, the work branch read by project-setup.py beside
 the helper, so the tool is the one built at the work branch's tip, never at
 HEAD and never at a job's older fork point: the hook and the tool come from
-the same reviewed commit. The tool refuses partially staged and unmerged
+the same reviewed commit. It passes `--work-branch <work branch>` too, so the
+tool reads the project setup at origin/<work branch>, never the commit's own
+setup changes. The tool refuses partially staged and unmerged
 paths, runs the formatters of `pipeline.gates.format` whose paths match a
 staged path, re-stages the staged paths and puts back any other file a
 formatter changed. It refuses `git commit <paths>`: stage the paths and run
@@ -32,4 +34,18 @@ if __name__ == "__main__":
     if done.returncode != 0 or not branch:
         print(f"pre-commit: cannot read the work branch: {done.stderr.strip()}", file=sys.stderr)
         sys.exit(2)
-    os.execvp("bash", ["bash", str(HELPER), "--head", f"origin/{branch}", "commit", "--worktree", ".", "--hook"])
+    os.execvp(
+        "bash",
+        [
+            "bash",
+            str(HELPER),
+            "--head",
+            f"origin/{branch}",
+            "commit",
+            "--worktree",
+            ".",
+            "--work-branch",
+            branch,
+            "--hook",
+        ],
+    )

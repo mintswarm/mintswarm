@@ -47,22 +47,24 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use mintswarm_config::{ActionTrust, People};
-use mintswarm_core::keeper::checks::Reason;
+use mintswarm_core::keeper::checks::{Reason, Refusal};
 use mintswarm_core::keeper::land::{
     HEAD_BRANCH_RETRIES, HeadBranch, HeldToken, LandError, Mode, Outcome, Report, Request, closes,
     land,
 };
+use mintswarm_core::keeper::skipped::LANDING_CHECK;
 use mintswarm_core::testing::tracker::{
     FakeChange, FakeMerge, FakeTracker, FakeTrackerError, FakeWrite,
 };
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
+use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::tracker::{
     Artifact, ChangedFile, CheckRun, CheckState, CheckSuite, CombinedStatus, Comment, Issue, Login,
     Merged, PullDetail, RepoRole, Review, ReviewComment, ReviewThread,
 };
 use mintswarm_domain::vcs::BranchName;
-use mintswarm_github::Token;
+use mintswarm_github::{CheckRunState, Token};
 
 const REPO: &str = "mintswarm/mintswarm";
 const KEEPER: &str = "mintswarm-dev-keeper[bot]";
@@ -197,6 +199,8 @@ enum SpecMode {
 struct Spec {
     repo: String,
     base: String,
+    /// The repository's required CI check names.
+    required_ci: Vec<String>,
     pull: PullDetail,
     mode: SpecMode,
     runs: Vec<CheckRun>,
@@ -233,6 +237,9 @@ fn passing() -> Spec {
     Spec {
         repo: REPO.to_owned(),
         base: "master".to_owned(),
+        required_ci: ProjectSetup::new(BranchName("master".to_owned()))
+            .expect("a setup")
+            .required_ci(),
         pull: PullDetail {
             number: PrNumber(PR),
             url: format!("https://github.com/{REPO}/pull/{PR}"),
@@ -487,6 +494,7 @@ async fn land_on(fake: &FakeTracker, spec: &Spec) -> Result<Report, LandError<Fa
     let request = Request {
         repo: &spec.repo,
         base: &base,
+        required_ci: &spec.required_ci,
         pr: spec.pull.number.clone(),
         sha: &head,
         mode,
@@ -681,7 +689,7 @@ fn land_py_cases() -> Vec<Case> {
                 spec.runs.retain(|run| run.name != "gates");
                 spec
             },
-            Expect::Refused(&[Reason::NoGatesCheck]),
+            Expect::Refused(&[Reason::NoRequiredCiCheck]),
         ),
         (
             "only gates-matrix has run, the gate runs not created yet",
@@ -693,7 +701,7 @@ fn land_py_cases() -> Vec<Case> {
                 spec.suites[0].latest_check_runs_count = 1;
                 spec
             },
-            Expect::Refused(&[Reason::NoGatesCheck, Reason::SuiteNotSucceeded]),
+            Expect::Refused(&[Reason::NoRequiredCiCheck, Reason::SuiteNotSucceeded]),
         ),
         (
             "gates-matrix alone, even in a completed suite",
@@ -703,7 +711,7 @@ fn land_py_cases() -> Vec<Case> {
                 spec.suites[0].latest_check_runs_count = 1;
                 spec
             },
-            Expect::Refused(&[Reason::NoGatesCheck]),
+            Expect::Refused(&[Reason::NoRequiredCiCheck]),
         ),
         (
             "a check suite that concluded failure",
@@ -721,7 +729,7 @@ fn land_py_cases() -> Vec<Case> {
                 spec.suites.clear();
                 spec
             },
-            Expect::Refused(&[Reason::SuiteMissing]),
+            Expect::Refused(&[Reason::RequiredCiSuiteMissing]),
         ),
         (
             "a gates-matrix run with no check suite",
@@ -733,7 +741,7 @@ fn land_py_cases() -> Vec<Case> {
                 run_mut(&mut spec, 2).app = Some("impostor".to_owned());
                 spec
             },
-            Expect::Refused(&[Reason::SuiteMissing]),
+            Expect::Refused(&[Reason::RequiredCiSuiteMissing]),
         ),
         (
             "another App's check suite still running",
@@ -754,7 +762,7 @@ fn land_py_cases() -> Vec<Case> {
                 run_mut(&mut spec, 1).app = Some("impostor".to_owned());
                 spec
             },
-            Expect::Refused(&[Reason::NoGatesCheck]),
+            Expect::Refused(&[Reason::NoRequiredCiCheck]),
         ),
         (
             "a gate run in the gates suite created by another App",
@@ -763,7 +771,7 @@ fn land_py_cases() -> Vec<Case> {
                 run_mut(&mut spec, 2).app = Some("impostor".to_owned());
                 spec
             },
-            Expect::Refused(&[Reason::ForeignGateRun]),
+            Expect::Refused(&[Reason::ForeignRequiredCiRun]),
         ),
         (
             "a skipped gate run in the gates workflow's suite",
@@ -1413,7 +1421,7 @@ fn glossary_cases() -> Vec<Case> {
                 spec.suites.retain(|suite| suite.id != 7);
                 spec
             },
-            Expect::Refused(&[Reason::NoGatesCheck]),
+            Expect::Refused(&[Reason::NoRequiredCiCheck]),
         ),
         (
             "--glossary refuses a body that does not open with the glossary marker",
@@ -2183,6 +2191,7 @@ async fn a_refused_thread_write_fails_the_landing_and_writes_nothing_after_it() 
     let request = Request {
         repo: &spec.repo,
         base: &base,
+        required_ci: &spec.required_ci,
         pr: spec.pull.number.clone(),
         sha: &head,
         mode: Mode::Issue {
@@ -2317,4 +2326,412 @@ async fn land_skips_unrequired_keeper_runs_and_flags_required_ones() {
         Expect::Refused(&[Reason::RunNotSucceeded]),
     )
     .await;
+}
+
+/// `names` as a required CI list.
+fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+/// [`passing`] requiring `[ci, gates]`, with a passing `ci` run in its own suite 11.
+fn with_ci() -> Spec {
+    let mut spec = passing();
+    spec.required_ci = names(&["ci", "gates"]);
+    spec.runs.push(run(30, "ci", Some(11)));
+    spec.suites.push(suite(11, "github-actions", 1));
+    spec
+}
+
+/// The refusals of `spec`, which must be refused.
+async fn refusals(spec: &Spec) -> Vec<Refusal> {
+    let (result, fake) = run_spec(spec).await;
+    let report = result.expect("the land operation runs");
+    assert!(merges(&fake).is_empty());
+    match report.outcome {
+        Outcome::Refused(refusals) => refusals,
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn land_requires_each_listed_required_ci_check() {
+    check_case("ci and gates both pass", &with_ci(), Expect::Merged).await;
+    let mut missing = with_ci();
+    missing.runs.retain(|run| run.name != "ci");
+    missing.suites.retain(|suite| suite.id != 11);
+    let refused = refusals(&missing).await;
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].reason, Reason::NoRequiredCiCheck);
+    assert!(refused[0].detail.contains("ci"), "{refused:?}");
+    let mut failed = with_ci();
+    run_mut(&mut failed, 30).conclusion = Some("failure".to_owned());
+    check_case(
+        "a failed ci run",
+        &failed,
+        Expect::Refused(&[Reason::RunNotSucceeded]),
+    )
+    .await;
+    let mut skipped = with_ci();
+    let mut release = run(31, "release build", Some(11));
+    release.conclusion = Some("skipped".to_owned());
+    skipped.runs.push(release);
+    check_case(
+        "a skipped run in the ci run's suite",
+        &skipped,
+        Expect::Refused(&[Reason::RunNotSucceeded]),
+    )
+    .await;
+    let mut foreign = with_ci();
+    let mut impostor = run(32, "impostor-check", Some(11));
+    impostor.app = Some("impostor".to_owned());
+    foreign.runs.push(impostor);
+    check_case(
+        "a foreign run in the ci run's suite",
+        &foreign,
+        Expect::Refused(&[Reason::ForeignRequiredCiRun]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn land_refuses_presence_before_suites_whatever_the_list_order() {
+    let mut ci_missing = passing();
+    ci_missing.required_ci = names(&["ci", "gates"]);
+    ci_missing.suites[0].id = 8;
+    let reasons: Vec<Reason> = refusals(&ci_missing)
+        .await
+        .iter()
+        .map(|refusal| refusal.reason)
+        .collect();
+    assert_eq!(
+        reasons,
+        [Reason::NoRequiredCiCheck, Reason::RequiredCiSuiteMissing]
+    );
+    let mut gates_missing = passing();
+    gates_missing.required_ci = names(&["gates", "ci"]);
+    gates_missing.runs.retain(|run| run.name != "gates");
+    gates_missing.runs.push(run(30, "ci", Some(11)));
+    let reasons: Vec<Reason> = refusals(&gates_missing)
+        .await
+        .iter()
+        .map(|refusal| refusal.reason)
+        .collect();
+    assert_eq!(
+        reasons,
+        [Reason::NoRequiredCiCheck, Reason::RequiredCiSuiteMissing]
+    );
+}
+
+#[tokio::test]
+async fn two_gates_runs_in_one_suite_each_report_its_foreign_run() {
+    let mut spec = passing();
+    spec.runs.push(run(4, "gates", Some(7)));
+    run_mut(&mut spec, 2).app = Some("impostor".to_owned());
+    let refused = refusals(&spec).await;
+    let foreign: Vec<&Refusal> = refused
+        .iter()
+        .filter(|refusal| refusal.reason == Reason::ForeignRequiredCiRun)
+        .collect();
+    assert_eq!(foreign.len(), 2, "{refused:?}");
+    assert_eq!(foreign[0].detail, foreign[1].detail);
+}
+
+#[tokio::test]
+async fn land_takes_a_listed_check_alone_without_gates() {
+    let mut ci_only = passing();
+    ci_only.required_ci = names(&["ci"]);
+    ci_only.runs = vec![run(30, "ci", Some(11))];
+    ci_only.suites = vec![suite(11, "github-actions", 1)];
+    check_case(
+        "a passing ci run and no gates run",
+        &ci_only,
+        Expect::Merged,
+    )
+    .await;
+    let mut gates_only = passing();
+    gates_only.required_ci = names(&["ci"]);
+    check_case(
+        "a gates-only head when ci is required",
+        &gates_only,
+        Expect::Refused(&[Reason::NoRequiredCiCheck]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_empty_required_ci_requires_no_check_but_judges_every_present_one() {
+    let none = |change: fn(&mut Spec)| {
+        let mut spec = dry(passing());
+        spec.required_ci = Vec::new();
+        change(&mut spec);
+        spec
+    };
+    check_case(
+        "no CI runs at all",
+        &none(|spec| {
+            spec.runs.clear();
+            spec.suites.clear();
+        }),
+        Expect::Passed,
+    )
+    .await;
+    check_case(
+        "a failed github-actions run",
+        &none(|spec| run_mut(spec, 1).conclusion = Some("failure".to_owned())),
+        Expect::Refused(&[Reason::RunNotSucceeded]),
+    )
+    .await;
+    check_case(
+        "a pending suite",
+        &none(|spec| {
+            spec.suites[0].status = Some("in_progress".to_owned());
+            spec.suites[0].conclusion = None;
+        }),
+        Expect::Refused(&[Reason::SuiteNotSucceeded]),
+    )
+    .await;
+    check_case(
+        "a skipped run and suite",
+        &none(|spec| {
+            run_mut(spec, 3).conclusion = Some("skipped".to_owned());
+            spec.suites[0].conclusion = Some("skipped".to_owned());
+        }),
+        Expect::Passed,
+    )
+    .await;
+    check_case(
+        "a keeper suite still running",
+        &none(|spec| {
+            let mut keeper = suite(20, KEEPER_APP, 1);
+            keeper.status = Some("in_progress".to_owned());
+            keeper.conclusion = None;
+            spec.suites.push(keeper);
+            let mut review = run(20, "mintswarm/review", Some(20));
+            review.app = Some(KEEPER_APP.to_owned());
+            review.status = "in_progress".to_owned();
+            review.conclusion = None;
+            spec.runs.push(review);
+        }),
+        Expect::Passed,
+    )
+    .await;
+}
+
+/// The keeper's own `mintswarm/landing` run on the head, completed with `conclusion`, or still in
+/// progress for `None`.
+fn keeper_landing(conclusion: Option<&str>) -> CheckRun {
+    CheckRun {
+        id: 40,
+        name: LANDING_CHECK.to_owned(),
+        status: if conclusion.is_some() {
+            "completed"
+        } else {
+            "in_progress"
+        }
+        .to_owned(),
+        conclusion: conclusion.map(str::to_owned),
+        app: Some(KEEPER_APP.to_owned()),
+        suite: Some(41),
+    }
+}
+
+/// `passing` with the keeper's own `mintswarm/landing` on the head.
+fn with_landing(conclusion: Option<&str>) -> Spec {
+    let mut spec = passing();
+    spec.runs.push(keeper_landing(conclusion));
+    spec
+}
+
+/// The states of the accepted check run posts, each on the approved head and named
+/// `mintswarm/landing`.
+fn landing_posts(fake: &FakeTracker) -> Vec<CheckRunState> {
+    fake.posted_check_runs()
+        .into_iter()
+        .map(|post| {
+            assert_eq!(post.sha, sha());
+            assert_eq!(post.name, LANDING_CHECK);
+            post.state
+        })
+        .collect()
+}
+
+/// The index of the one merge call among the fake's writes.
+fn merge_index(fake: &FakeTracker) -> usize {
+    fake.writes()
+        .iter()
+        .position(|write| matches!(write, FakeWrite::Merge { .. }))
+        .expect("a merge call")
+}
+
+#[tokio::test]
+async fn a_person_approved_head_at_action_required_or_failure_gets_success_before_the_merge() {
+    for conclusion in ["action_required", "failure"] {
+        let (result, fake) = run_spec(&with_landing(Some(conclusion))).await;
+        assert!(
+            matches!(result.unwrap().outcome, Outcome::Merged(_)),
+            "{conclusion}"
+        );
+        assert_eq!(landing_posts(&fake), vec![CheckRunState::Success]);
+        assert!(fake.posted_check_runs()[0].writes_before <= merge_index(&fake));
+    }
+}
+
+#[tokio::test]
+async fn a_head_with_keeper_success_gets_no_post() {
+    let (result, fake) = run_spec(&with_landing(Some("success"))).await;
+    assert!(matches!(result.unwrap().outcome, Outcome::Merged(_)));
+    assert!(fake.posted_check_runs().is_empty());
+    assert_eq!(merges(&fake).len(), 1);
+
+    // The control: no keeper run, one post.
+    let (result, fake) = run_spec(&passing()).await;
+    assert!(matches!(result.unwrap().outcome, Outcome::Merged(_)));
+    assert_eq!(landing_posts(&fake), vec![CheckRunState::Success]);
+}
+
+#[tokio::test]
+async fn refusals_before_the_post_post_no_check_run() {
+    let mut held = passing();
+    held.pull.labels.push("hold".to_owned());
+    let mut changed = passing();
+    let mut pull = changed.pull.clone();
+    pull.title = "feat(agents): something else".to_owned();
+    changed.changes = vec![FakeChange::Pull(Box::new(pull))];
+    for (name, spec) in [("a guard", held), ("ChangedDuringChecks", changed)] {
+        let (result, fake) = run_spec(&spec).await;
+        assert!(
+            matches!(result.unwrap().outcome, Outcome::Refused(_)),
+            "{name}"
+        );
+        assert!(fake.posted_check_runs().is_empty(), "{name}");
+        assert!(merges(&fake).is_empty(), "{name}");
+    }
+    let (_, fake) = run_spec(&dry(passing())).await;
+    assert!(fake.posted_check_runs().is_empty());
+}
+
+#[tokio::test]
+async fn a_squash_refused_after_the_post_sets_the_check_back() {
+    let earlier = [
+        (Some("failure"), CheckRunState::Failure),
+        (Some("action_required"), CheckRunState::ActionRequired),
+        (None, CheckRunState::InProgress),
+    ];
+    for refusal in [
+        FakeMerge::NotMergeable,
+        FakeMerge::HeadMoved { head: other_sha() },
+    ] {
+        for (conclusion, state) in earlier {
+            let mut spec = with_landing(conclusion);
+            spec.merges = vec![refusal.clone()];
+            let (result, fake) = run_spec(&spec).await;
+            assert!(matches!(result.unwrap().outcome, Outcome::Refused(_)));
+            assert_eq!(
+                landing_posts(&fake),
+                vec![CheckRunState::Success, state],
+                "{refusal:?} {conclusion:?}"
+            );
+        }
+        // No keeper run before: action_required.
+        let mut spec = passing();
+        spec.merges = vec![refusal.clone()];
+        let (result, fake) = run_spec(&spec).await;
+        assert!(matches!(result.unwrap().outcome, Outcome::Refused(_)));
+        assert_eq!(
+            landing_posts(&fake),
+            vec![CheckRunState::Success, CheckRunState::ActionRequired]
+        );
+    }
+
+    // A restore that fails twice: the refusal's detail says the check stays at success.
+    let mut spec = passing();
+    spec.merges = vec![FakeMerge::NotMergeable];
+    let fake = seed(&spec);
+    fake.script_check_posts(vec![None, Some(false), Some(false)]);
+    let report = land_on(&fake, &spec).await.unwrap();
+    let Outcome::Refused(refusals) = &report.outcome else {
+        panic!("not refused: {report:?}");
+    };
+    assert_eq!(refusals[0].reason, Reason::NotMergeable);
+    assert!(refusals[0].detail.contains("stays at success"));
+    assert_eq!(landing_posts(&fake), vec![CheckRunState::Success]);
+
+    // A merge that failed and cannot have landed, and one that does not read merged.
+    for (lost, expect_merge_error) in [(false, true), (true, false)] {
+        let mut spec = passing();
+        spec.merges = vec![FakeMerge::Lost { landed: lost }];
+        let (result, fake) = run_spec(&spec).await;
+        let error = result.unwrap_err();
+        if expect_merge_error {
+            assert!(matches!(error, LandError::Merge(_)), "{error:?}");
+        } else {
+            assert!(matches!(error, LandError::NotMerged { .. }), "{error:?}");
+        }
+        assert_eq!(
+            landing_posts(&fake),
+            vec![CheckRunState::Success, CheckRunState::ActionRequired]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_passing_pr_is_merged_after_the_post() {
+    let (result, fake) = run_spec(&passing()).await;
+    assert!(matches!(result.unwrap().outcome, Outcome::Merged(_)));
+    assert_eq!(landing_posts(&fake), vec![CheckRunState::Success]);
+    assert_eq!(merges(&fake).len(), 1);
+}
+
+#[tokio::test]
+async fn a_post_that_fails_once_then_lands_still_merges() {
+    let spec = passing();
+    let fake = seed(&spec);
+    fake.script_check_posts(vec![Some(false), None]);
+    let report = land_on(&fake, &spec).await.unwrap();
+    assert!(matches!(report.outcome, Outcome::Merged(_)));
+    assert_eq!(landing_posts(&fake), vec![CheckRunState::Success]);
+    assert_eq!(merges(&fake).len(), 1);
+}
+
+#[tokio::test]
+async fn a_post_that_still_fails_refuses_and_asks_for_no_merge() {
+    for answers in [vec![Some(false), Some(false)], vec![Some(true)]] {
+        let spec = passing();
+        let fake = seed(&spec);
+        fake.script_check_posts(answers.clone());
+        let report = land_on(&fake, &spec).await.unwrap();
+        let Outcome::Refused(refusals) = &report.outcome else {
+            panic!("{answers:?}: not refused: {report:?}");
+        };
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0].reason, Reason::LandingCheckNotPosted);
+        assert!(merges(&fake).is_empty());
+        assert!(fake.posted_check_runs().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_pr_that_is_not_a_pipeline_pr_gets_no_post() {
+    let mut spec = passing();
+    spec.pull.author = Some(login("zmij"));
+    let (result, fake) = run_spec(&spec).await;
+    assert!(matches!(result.unwrap().outcome, Outcome::Merged(_)));
+    assert!(fake.posted_check_runs().is_empty());
+}
+
+#[tokio::test]
+async fn a_glossary_landing_keeps_mintswarm_landing_skipped() {
+    let mut spec = glossary();
+    spec.runs.push(keeper_landing(Some("skipped")));
+    let (result, fake) = run_spec(&spec).await;
+    assert!(
+        matches!(result.unwrap().outcome, Outcome::Merged(_)),
+        "the glossary PR lands"
+    );
+    assert!(fake.posted_check_runs().is_empty());
+
+    // The control: a pipeline PR landing in issue mode on the same seed posts once.
+    let (result, fake) = run_spec(&with_landing(Some("skipped"))).await;
+    assert!(matches!(result.unwrap().outcome, Outcome::Merged(_)));
+    assert_eq!(landing_posts(&fake), vec![CheckRunState::Success]);
 }

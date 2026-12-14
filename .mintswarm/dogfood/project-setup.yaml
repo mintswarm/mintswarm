@@ -1,11 +1,14 @@
 # The project's setup while mintswarm is dogfooded: it stands in for the project record (design
-# #892 §4, §5.7) the plane will store, and is read from the checkout, never at a ref. Its two
-# readers are crates/config's load_project_setup, which is its schema, and
-# .mintswarm/dogfood/project-setup.py; each repository's work branch is the branch the factory
-# integrates into: config is read at its head, work is based on it and lands into it.
+# #892 §4, §5.7) the plane will store. The session scripts read it from the checkout, and the
+# runner tools at the commit they read the config at, or from a file they are given (Project
+# setup in .mintswarm/dogfood/README.md). Its two readers are crates/config's load_project_setup,
+# which is its schema, and .mintswarm/dogfood/project-setup.py; each repository's work branch is
+# the branch the factory integrates into: config is read at its head, work is based on it and
+# lands into it. Its required_ci names the CI checks github-actions posts on every pull request
+# into the work branch, which the keeper's merge guard requires ([gates] when absent, [] for none).
 project: mintswarm
 repositories:
-  - { repo_key: mintswarm--mintswarm, repo: mintswarm/mintswarm, work_branch: master }
+  - { repo_key: mintswarm--mintswarm, repo: mintswarm/mintswarm, work_branch: master, required_ci: [gates] }
 trackers:
   - { tracker_key: mintswarm--mintswarm, repo: mintswarm/mintswarm }
 locations:

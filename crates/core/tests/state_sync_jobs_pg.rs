@@ -44,17 +44,18 @@ use mintswarm_core::testing::tracker::{FakePulls, FakeTracker, FakeTrackerError}
 use mintswarm_core::tracker::Listing;
 use mintswarm_core::watch::{Normalised, ProjectAdmission, WEBHOOK_KIND, untrusted};
 use mintswarm_domain::field::{FieldChange, FieldError, FieldRead, FieldRef, FieldSource};
+use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::item_dag::pull::{PullKey, reconcile_pull_key};
 use mintswarm_domain::item_dag::{ItemKey, reconcile_key};
 use mintswarm_domain::queue::Retries;
 use mintswarm_domain::tracker::{
-    Artifact, ArtifactReads, AssignmentReason, Assignments, Collaborators, Comment, CommentEdits,
-    Comments, Cursor, Dependency, Direction, FieldHistory, Fields, Issue, IssueRead, IssueType,
-    Issues, Link, Links, Login, ParentIssue, PullDetail, Reactions, RepoRole, Statuses, SubItem,
-    TrackerBase,
+    Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CodeOwners, Collaborators,
+    Comment, CommentEdits, Comments, Cursor, Dependency, Direction, FieldHistory, Fields, Issue,
+    IssueRead, IssueType, Issues, Link, Links, Login, ParentIssue, PullDetail, Reactions, RepoRole,
+    Statuses, SubItem, TrackerBase,
 };
-use mintswarm_domain::vcs::BranchName;
+use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{IssueList, IssueQuery, PullSummary};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
@@ -387,6 +388,34 @@ impl ArtifactReads for Hooked {
         number: u64,
     ) -> Result<Artifact, Self::Error> {
         self.inner.read_artifact(issue, number).await
+    }
+}
+
+impl RepoReads for Hooked {
+    async fn branch_head(&self, branch: &BranchName) -> Result<RevId, RepoReadError> {
+        self.inner.branch_head(branch).await
+    }
+
+    async fn default_branch(&self) -> Result<BranchName, RepoReadError> {
+        self.inner.default_branch().await
+    }
+
+    async fn read_file(
+        &self,
+        rev: &RevId,
+        path: &RepoPath,
+    ) -> Result<Option<Vec<u8>>, RepoReadError> {
+        self.inner.read_file(rev, path).await
+    }
+}
+
+impl CodeOwners for Hooked {
+    async fn read_codeowners(&self, rev: RevId) -> Result<Option<CodeOwnersFile>, Self::Error> {
+        self.inner.read_codeowners(rev).await
+    }
+
+    async fn read_changed_files(&self, pr: PrNumber) -> Result<Vec<ChangedFile>, Self::Error> {
+        self.inner.read_changed_files(pr).await
     }
 }
 
@@ -1218,7 +1247,7 @@ impl World {
 }
 
 #[tokio::test]
-async fn a_sweep_plans_approvals_for_each_issue_and_the_pr_cause_for_each_factory_pr() {
+async fn a_sweep_plans_approvals_for_each_issue_and_the_pr_cause_for_each_open_pr() {
     let world = world().await;
     let fake = &world.p.tracker.inner;
     seed(fake, 7, true, QUEUED, &[]);
@@ -1230,7 +1259,9 @@ async fn a_sweep_plans_approvals_for_each_issue_and_the_pr_cause_for_each_factor
         .expect("the sweep is planned");
     let key = |number| evaluate_key(&world.p.project, &IssueNumber(number));
     until("the sweep's evaluations", async || {
-        world.row(&key(7)).await.is_some() && world.row(&key(40)).await.is_some()
+        world.row(&key(7)).await.is_some()
+            && world.row(&key(40)).await.is_some()
+            && world.row(&key(41)).await.is_some()
     })
     .await;
     let issue = world.row(&key(7)).await.expect("the issue's evaluate job");
@@ -1251,10 +1282,18 @@ async fn a_sweep_plans_approvals_for_each_issue_and_the_pr_cause_for_each_factor
     let keys: Vec<&String> = pr.payload.as_object().expect("an object").keys().collect();
     assert_eq!(keys, ["pull"], "{:?}", pr.payload);
     assert_eq!(pr.priority, SWEEP_PRIORITY);
-    assert!(
-        world.row(&key(41)).await.is_none(),
-        "a branch naming no issue"
-    );
+    let other = world
+        .row(&key(41))
+        .await
+        .expect("the evaluate job of a PR whose branch names no issue");
+    let keys: Vec<&String> = other
+        .payload
+        .as_object()
+        .expect("an object")
+        .keys()
+        .collect();
+    assert_eq!(keys, ["pull"], "{:?}", other.payload);
+    assert_eq!(other.priority, SWEEP_PRIORITY);
     until("the sweep's commit", async || {
         world.jobs("JOB_KIND_SWEEP_COMMIT").await == 1
     })

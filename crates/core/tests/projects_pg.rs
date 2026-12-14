@@ -1,7 +1,8 @@
 //! The project record's tables against Postgres, with `--features pg-tests`: the tables and
 //! indexes the migration creates, and `projects::reconcile` writing records from a
 //! `mintswarm.yaml` text, a second run writing nothing, a removed repository deleted, a changed
-//! target written, and the refusals of a shared repository and of an installation given two
+//! target written, the required CI checks stored with an absent key kept apart from an empty
+//! list, and the refusals of a shared repository and of an installation given two
 //! accounts or two roles.
 
 #![cfg(feature = "pg-tests")]
@@ -546,4 +547,84 @@ async fn an_installation_given_two_roles_is_refused_and_writes_nothing() {
         "{message}"
     );
     assert!(snapshot(&client).await.is_empty(), "nothing is written");
+}
+
+/// [`ONE_PROJECT`] with a third repository, `acme--widgets-docs`, of which the first lists no
+/// required CI checks, the second lists none at all and the third lists `ci_names`.
+fn required_ci_records(ci_names: &str) -> Vec<ProjectRecord> {
+    let docs = format!(
+        "        work_branch: trunk
+        required_ci: []
+      - repo_key: acme--widgets-docs
+        repo: acme/widgets-docs
+        installation_id: 42
+        work_branch: main
+        required_ci: {ci_names}
+"
+    );
+    let text = ONE_PROJECT.replace("        work_branch: trunk\n", &docs);
+    load_plane_config(&text, |_| None)
+        .expect("the settings load")
+        .projects
+}
+
+/// Each stored repository's key, `required_ci` and `xmin`, by repo key.
+async fn stored_required_ci(client: &Client) -> Vec<(String, Option<Vec<String>>, String)> {
+    client
+        .query(
+            "SELECT repo_key, required_ci, xmin::text FROM mintswarm.project_repositories \
+             ORDER BY repo_key",
+            &[],
+        )
+        .await
+        .expect("reads")
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_required_ci_is_stored_apart_from_absent_and_a_reordered_list_writes_one_row() {
+    let (_db, client, pool) = migrated().await;
+    let records = required_ci_records("[ci, gates]");
+    reconcile(&pool, &records).await.expect("reconciles");
+    let stored = stored_required_ci(&client).await;
+    let lists: Vec<(String, Option<Vec<String>>)> = stored
+        .iter()
+        .map(|(key, list, _)| (key.clone(), list.clone()))
+        .collect();
+    assert_eq!(
+        lists,
+        [
+            ("acme--widgets".to_owned(), None),
+            ("acme--widgets-cli".to_owned(), Some(Vec::new())),
+            (
+                "acme--widgets-docs".to_owned(),
+                Some(vec!["ci".to_owned(), "gates".to_owned()])
+            ),
+        ]
+    );
+
+    let again = reconcile(&pool, &records).await.expect("reconciles again");
+    assert_eq!(again, Reconciled::default());
+    assert_eq!(
+        stored_required_ci(&client).await,
+        stored,
+        "no row is written"
+    );
+
+    let reordered = reconcile(&pool, &required_ci_records("[gates, ci]"))
+        .await
+        .expect("reconciles the reordered list");
+    assert_eq!(
+        reordered,
+        Reconciled {
+            inserted: 0,
+            changed: 1
+        }
+    );
+    let after = stored_required_ci(&client).await;
+    assert_eq!(after[..2], stored[..2], "the other rows are not written");
+    assert_eq!(after[2].1, Some(vec!["gates".to_owned(), "ci".to_owned()]));
+    assert_ne!(after[2].2, stored[2].2, "the reordered row is written");
 }

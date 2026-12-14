@@ -5,8 +5,10 @@
 //! reads each read one resource, so a caller can re-read just that one before it acts. Review
 //! threads are read through GraphQL, since REST does not say whether a thread is resolved.
 //! [`GitHubReads::list_pulls`] lists open or closed pull requests as [`PullSummary`]s, most
-//! recently updated first, up to a number of pages, and [`GitHubReads::list_open_pulls_from`]
-//! the open ones from one head branch. [`GitHubReads::read_diff`] reads the files a comparison of
+//! recently updated first, up to a number of pages, [`GitHubReads::list_pulls_into`] those of
+//! any state into one base branch the same way, and [`GitHubReads::list_open_pulls_from`] the
+//! open ones from one head branch. [`GitHubReads::read_timed_check_runs`] reads every check run
+//! on a commit as a [`TimedCheckRun`], with the App that posted it and when it completed. [`GitHubReads::read_diff`] reads the files a comparison of
 //! a branch with a commit changes, each as a [`FilePatch`] with its patch, and
 //! [`GitHubReads::compare`] how a commit stands to a branch or commit, as a [`Comparison`].
 
@@ -107,6 +109,19 @@ pub struct PullSummary {
     pub closed_at: Option<String>,
     /// When it was last updated, as `YYYY-MM-DDTHH:MM:SSZ`.
     pub updated_at: String,
+}
+
+/// A check run with the App that posted it and when it completed, as
+/// [`GitHubReads::read_timed_check_runs`] reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimedCheckRun {
+    pub name: String,
+    /// The posting App's id, from `app.id`; `None` for a `null` app.
+    pub app_id: Option<u64>,
+    /// The posting App's slug, from `app.slug`; `None` for a `null` app.
+    pub app_slug: Option<String>,
+    /// When it completed, as `YYYY-MM-DDTHH:MM:SSZ`; `None` until it has.
+    pub completed_at: Option<String>,
 }
 
 impl GitHubReads {
@@ -315,6 +330,23 @@ impl GitHubReads {
             .collect()
     }
 
+    /// Every check run on commit `sha`, not only the latest of each name, with the App that
+    /// posted it and when it completed. A `completed_at` that is not `YYYY-MM-DDTHH:MM:SSZ` is
+    /// [`ReadError::Unexpected`].
+    pub async fn read_timed_check_runs(
+        &self,
+        token: &Token,
+        sha: &RevId,
+    ) -> Result<Vec<TimedCheckRun>, ReadError> {
+        let path = format!("{}/check-runs?filter=all", self.commit_path(&sha.0));
+        let endpoint = format!("GET {path}");
+        self.get_paged(token, &path, Some("check_runs"))
+            .await?
+            .iter()
+            .map(|run| map_timed_check_run(run, &endpoint))
+            .collect()
+    }
+
     /// The check suites on commit `sha`.
     pub async fn read_check_suites(
         &self,
@@ -446,6 +478,27 @@ impl GitHubReads {
             "{}/pulls?state={}&sort=updated&direction=desc",
             self.repo_path(),
             state.as_str()
+        );
+        let endpoint = format!("GET {path}");
+        self.get_paged_upto(token, &path, max_pages)
+            .await?
+            .iter()
+            .map(|pull| map_pull_summary(pull, &endpoint))
+            .collect()
+    }
+
+    /// The pull requests of any state whose base is `base`, most recently updated first, from at
+    /// most `max_pages` pages of [`PER_PAGE`], bounded as [`list_pulls`](Self::list_pulls) is.
+    pub async fn list_pulls_into(
+        &self,
+        token: &Token,
+        base: &BranchName,
+        max_pages: u32,
+    ) -> Result<Vec<PullSummary>, ReadError> {
+        let path = format!(
+            "{}/pulls?state=all&base={}&sort=updated&direction=desc",
+            self.repo_path(),
+            path_segment(&base.0)
         );
         let endpoint = format!("GET {path}");
         self.get_paged_upto(token, &path, max_pages)
@@ -668,6 +721,22 @@ fn map_check_run(body: &Value, endpoint: &str) -> Result<CheckRun, ReadError> {
         conclusion: opt_str_at(body, "conclusion", endpoint)?,
         app: app_slug(body, endpoint)?,
         suite,
+    })
+}
+
+fn map_timed_check_run(body: &Value, endpoint: &str) -> Result<TimedCheckRun, ReadError> {
+    let (app_id, app_slug) = match body.get("app") {
+        None | Some(Value::Null) => (None, None),
+        Some(app) => (
+            Some(u64_at(app, "id", endpoint)?),
+            opt_str_at(app, "slug", endpoint)?,
+        ),
+    };
+    Ok(TimedCheckRun {
+        name: str_at(body, "name", endpoint)?,
+        app_id,
+        app_slug,
+        completed_at: opt_utc_at(body, "completed_at", endpoint)?,
     })
 }
 

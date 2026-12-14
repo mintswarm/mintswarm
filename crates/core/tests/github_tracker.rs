@@ -14,7 +14,7 @@ use mintswarm_core::keeper_client::KeeperClient;
 use mintswarm_core::tracker::github::{
     GitHubClients, GitHubTracker, GitHubTrackerError, InstallationTokens,
 };
-use mintswarm_core::tracker::{Listing, ReadFailure, ReadFailureKind};
+use mintswarm_core::tracker::{CheckRunPosts, Listing, ReadFailure, ReadFailureKind};
 use mintswarm_domain::field::{
     FieldError, FieldFinding, FieldRead, FieldRef, FieldSource, FieldValue,
 };
@@ -28,10 +28,10 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
-    Clock, CommentClient, CommentError, ContentLimiter, Exhausted, Failure, FieldClient,
-    GitHubReads, GitHubRepoReads, IssueQuery, IssueState, IssueWrites, Kinds, MergeClient,
-    NOTE_MARKER, Permissions, PullWrites, RetryPolicy, ReviewWrites, StatusClient, Token,
-    TokenError, WriteError,
+    CheckRunContent, CheckRunState, CheckRunWrites, Clock, CommentClient, CommentError,
+    ContentLimiter, Exhausted, Failure, FieldClient, GitHubReads, GitHubRepoReads, IssueQuery,
+    IssueState, IssueWrites, Kinds, MergeClient, NOTE_MARKER, Permissions, PullWrites, RetryPolicy,
+    ReviewWrites, StatusClient, Token, TokenError, WriteError,
 };
 use mintswarm_rules::render::decision::refusal;
 use serde_json::Value;
@@ -40,6 +40,8 @@ use tokio::net::TcpListener;
 
 const TOKEN: &str = "ghs_tr4ckerT0kenV4lue";
 const BOT: &str = "mintswarm-dev-keeper[bot]";
+/// The keeper App's id, which its check run writes look their runs up by.
+const APP_ID: u64 = 4242;
 const ISSUE: IssueNumber = IssueNumber(7);
 const VALUES_PATH: &str = "/repos/acme/widgets/issues/7/issue-field-values";
 const ORG_FIELDS_PATH: &str = "/orgs/acme/issue-fields?per_page=100&page=1";
@@ -278,7 +280,10 @@ fn clients(responder: &Responder, clock: Clock, comments: RetryPolicy) -> GitHub
         pulls: PullWrites::new(base, "acme", "widgets", Arc::clone(&limiter))
             .unwrap()
             .with_retry(single_attempt()),
-        reviews: ReviewWrites::new(base, "acme", "widgets", limiter)
+        reviews: ReviewWrites::new(base, "acme", "widgets", Arc::clone(&limiter))
+            .unwrap()
+            .with_retry(single_attempt()),
+        checks: CheckRunWrites::new(base, "acme", "widgets", APP_ID, limiter)
             .unwrap()
             .with_retry(single_attempt()),
     }
@@ -1390,6 +1395,81 @@ async fn a_failed_merge_says_whether_it_may_have_landed() {
     assert_eq!(landed, [true, false]);
     assert!(!GitHubTracker::<FixedTokens>::may_have_landed(
         &GitHubTrackerError::Unsupported { operation: "merge" }
+    ));
+}
+
+/// A fork pull request's head, which the base repository's checks are posted on.
+const FORK_HEAD: &str = "fedcba9876543210fedcba9876543210fedcba98";
+
+#[tokio::test]
+async fn a_check_run_post_creates_the_run_on_the_given_commit_with_a_checks_token() {
+    let responder = Responder::start().await;
+    responder.reply(200, r#"{"total_count": 0, "check_runs": []}"#);
+    responder.reply(
+        201,
+        r#"{"id": 31, "status": "completed", "conclusion": "skipped",
+            "output": {"title": "Skipped", "summary": "No pipeline.", "annotations_count": 0}}"#,
+    );
+    let (tracker, asked) = recording_tracker(&responder);
+    tracker
+        .post_check_run(
+            RevId(FORK_HEAD.to_owned()),
+            "mintswarm/landing",
+            CheckRunState::Skipped,
+            &CheckRunContent::new("Skipped", "No pipeline."),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        asked.lock().expect("poisoned").clone(),
+        [CheckRunWrites::permissions()]
+    );
+    let requests = responder.requests();
+    assert_eq!(
+        summary(&requests),
+        [
+            format!(
+                "GET /repos/acme/widgets/commits/{FORK_HEAD}/check-runs?\
+                 check_name=mintswarm%2Flanding&app_id={APP_ID}&filter=latest"
+            ),
+            "POST /repos/acme/widgets/check-runs".to_owned(),
+        ]
+    );
+    assert_sent(&requests[1], "POST", "/repos/acme/widgets/check-runs");
+    let sent: Value = serde_json::from_str(&requests[1].body).unwrap();
+    assert_eq!(sent["name"], "mintswarm/landing");
+    assert_eq!(sent["head_sha"], FORK_HEAD);
+    assert_eq!(sent["status"], "completed");
+    assert_eq!(sent["conclusion"], "skipped");
+}
+
+#[tokio::test]
+async fn a_check_run_post_refused_with_422_is_for_good_and_a_500_is_not() {
+    let responder = Responder::start().await;
+    responder.reply(200, r#"{"total_count": 0, "check_runs": []}"#);
+    responder.reply(422, r#"{"message":"Validation Failed"}"#);
+    responder.reply(500, r#"{"message":"Server Error"}"#);
+    let tracker = tracker(&responder);
+    let mut for_good = Vec::new();
+    for _ in 0..2 {
+        let error = tracker
+            .post_check_run(
+                RevId(HEAD.to_owned()),
+                "mintswarm/landing",
+                CheckRunState::Skipped,
+                &CheckRunContent::new("Skipped", "No pipeline."),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, GitHubTrackerError::CheckRun(_)),
+            "{error:?}"
+        );
+        for_good.push(GitHubTracker::<FixedTokens>::refused_for_good(&error));
+    }
+    assert_eq!(for_good, [true, false]);
+    assert!(!GitHubTracker::<FixedTokens>::refused_for_good(
+        &GitHubTrackerError::Unsupported { operation: "post" }
     ));
 }
 

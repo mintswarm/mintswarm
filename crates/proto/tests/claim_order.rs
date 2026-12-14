@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use mintswarm_domain::ids::{JobId, ProjectId};
 use mintswarm_domain::priority::{Priority, ShareState};
 use mintswarm_proto::job::claim_order::{
-    ClaimCandidate, ClaimClass, PHASE_TWO_KINDS, admit, classify, level_of, merged, ranked,
+    ClaimCandidate, ClaimClass, PHASE_TWO_KINDS, admit, classify, level_of, ranked,
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::v1::{InteractionKind, JobKind};
@@ -225,100 +225,4 @@ fn entries_over_fifteen_claims_follow_8_4_2_1() {
         });
     }
     assert_eq!(sequence, "uhmluuhuuhmuuhu");
-}
-
-/// `candidate` in project `project`.
-fn in_project(project: &str, candidate: ClaimCandidate) -> ClaimCandidate {
-    ClaimCandidate {
-        project: Some(ProjectId(project.into())),
-        ..candidate
-    }
-}
-
-#[test]
-fn projects_merge_by_class_score_readiness_and_id() {
-    let share = ShareState::default();
-    let p = [
-        in_project("p", candidate("1", ClaimClass::PhaseOne, Priority::Low, 0)),
-        in_project("p", candidate("2", ClaimClass::Entry, Priority::Urgent, 0)),
-    ];
-    let q = [
-        in_project(
-            "q",
-            candidate("3", ClaimClass::PhaseOne, Priority::Urgent, 9),
-        ),
-        in_project(
-            "q",
-            candidate("4", ClaimClass::Continuation, Priority::Low, 9),
-        ),
-        in_project("q", candidate("5", ClaimClass::PhaseOne, Priority::Low, 5)),
-    ];
-    let order = merged(
-        vec![
-            (ranked(&p, &share, GUARD, now()), &share),
-            (ranked(&q, &share, GUARD, now()), &share),
-        ],
-        now(),
-    );
-    // q's continuation, then the urgent stage of q before p's low one, the two low stages by
-    // readiness, and p's entry last.
-    assert_eq!(ids(&order), ["4", "3", "1", "5", "2"]);
-}
-
-#[test]
-fn a_guarded_head_keeps_its_place_ahead_of_phase_one_across_projects() {
-    let share = ShareState::default();
-    let p = [
-        in_project("p", candidate("1", ClaimClass::PhaseOne, Priority::Low, 0)),
-        in_project(
-            "p",
-            entry_waited("2", Priority::High, GUARD + Duration::from_secs(60)),
-        ),
-    ];
-    let q = [in_project(
-        "q",
-        candidate("3", ClaimClass::PhaseOne, Priority::Medium, 0),
-    )];
-    let order = merged(
-        vec![
-            (ranked(&p, &share, GUARD, now()), &share),
-            (ranked(&q, &share, GUARD, now()), &share),
-        ],
-        now(),
-    );
-    // p's overdue head ranks with phase 1 by its score, ahead of q's medium stage.
-    assert_eq!(ids(&order), ["2", "3", "1"]);
-}
-
-#[test]
-fn each_project_keeps_its_own_order_in_the_merge() {
-    let share = ShareState::default();
-    let p: Vec<ClaimCandidate> = Priority::ALL
-        .iter()
-        .enumerate()
-        .map(|(n, &level)| {
-            in_project(
-                "p",
-                candidate(&format!("p{n}"), ClaimClass::Entry, level, 0),
-            )
-        })
-        .collect();
-    let q = [in_project(
-        "q",
-        candidate("q0", ClaimClass::Entry, Priority::Medium, 0),
-    )];
-    let p_order = ids(&ranked(&p, &share, GUARD, now()));
-    let order = merged(
-        vec![
-            (ranked(&p, &share, GUARD, now()), &share),
-            (ranked(&q, &share, GUARD, now()), &share),
-        ],
-        now(),
-    );
-    let p_in_merge: Vec<String> = ids(&order)
-        .into_iter()
-        .filter(|id| id.starts_with('p'))
-        .collect();
-    assert_eq!(p_in_merge, p_order);
-    assert_eq!(order.len(), 5);
 }

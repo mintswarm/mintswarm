@@ -11,12 +11,22 @@
 //!    included. A merge never follows from a comment: only the reviews decide.
 //! 2. A pull request that is merged already is the completion pass: when a keeper merge-ready
 //!    record names its head, its assignees are released and it is [`Outcome::Merged`], its head
-//!    branch read once, with no retry since the merge is older than this run (step 8);
+//!    branch read once, with no retry since the merge is older than this run (step 9);
 //!    otherwise it is [`Outcome::NotReady`]. Nothing else is posted.
 //! 3. A pull request that is not `merge_ready` gets the merge refusal ([`merge_refused`]) only
 //!    when a person's approval is in play, an open pull request with an `APPROVED` review whose
 //!    author is no bot, and is [`Outcome::NotReady`]. Nothing is minted.
-//! 4. A `merge_ready` pull request is read again, waiting as the land operation does while GitHub
+//! 4. The loop bound, for a pipeline pull request ([`is_pipeline_pull`] over
+//!    [`Request::bees`]) only: when the keeper's latest merge refusal at the head is the
+//!    one-reason refusal for [`Reason::NotMergeable`] or for [`Reason::LandingCheckNotPosted`],
+//!    and no person's `APPROVED` review was submitted after it, the run is
+//!    [`Outcome::NotReady`] with that reason, and nothing is read, posted, minted or merged.
+//!    Every keeper check-run write completes a check suite, which plans another evaluation, so
+//!    without it a refused merge would post, fail and set the check back again and again. A
+//!    newer approval lifts the bound for one run, and a push gives a new head whose refusals do
+//!    not match. A lifted run that fails the same way posts its refusal again, so the latest
+//!    refusal is dated at the last attempt and each newer approval buys exactly one attempt.
+//! 5. A `merge_ready` pull request is read again, waiting as the land operation does while GitHub
 //!    has not worked out whether it is mergeable. A head other than the evaluated one is
 //!    [`Outcome::HeadMoved`], refused with [`Reason::HeadNotApproved`]. Otherwise every fact
 //!    [`evaluate`] judges is read again: the linked issue and its `msw-state`, the reviews, the
@@ -24,31 +34,40 @@
 //!    base branch's current tip over the changed files), each approver's role, and the check runs,
 //!    the check suites and the statuses at the head, through the reader [`read`] shares. Only the
 //!    base config is kept from the
-//!    caller (the repository, the base branch, `tracker.ingest` and the `approve_pr` and
-//!    `merge` rows) with the empty `same_shape`. [`evaluate`] runs again on those fresh facts; its
+//!    caller (the repository, the base branch, its required CI checks, `tracker.ingest` and the
+//!    `approve_pr` and `merge` rows) with the empty `same_shape`. [`evaluate`] runs again on those fresh facts; its
 //!    reasons, and [`Reason::ChangedDuringChecks`] when a field of the pull request the land
 //!    operation compares changed or the base branch's tip is no longer [`Request::base_rev`], are
 //!    refused as [`Outcome::Refused`]. The keeper bypasses the
 //!    ruleset, so GitHub does not check its merge again: no record, token or merge follows a
 //!    fresh refusal.
-//! 5. The merge-ready record ([`merge_ready`]) names the head, the approving reviews and the
+//! 6. The merge-ready record ([`merge_ready`]) names the head, the approving reviews and the
 //!    checks guard 5 judges; it is not posted again when a keeper record already names the head.
-//! 6. One merge token, the squash merge pinned to the head and titled `TITLE (#PR)`, and the
-//!    token dropped, through the land operation's squash. A head that moved is
-//!    [`Outcome::HeadMoved`] and a merge GitHub refuses is [`Outcome::Refused`]
-//!    ([`Reason::NotMergeable`]), both with the merge refusal. A failure that may have landed is
-//!    answered by the read-back, never by a second merge.
-//! 7. The read-back: merged at the recorded head is [`Outcome::Merged`], and the pull request's
+//! 7. Through the land operation's squash, in this order: one merge token; on a pipeline pull
+//!    request, `mintswarm/landing` set to `success` on the head as the keeper
+//!    ([`landing_success`]), unless the keeper's own run in the re-read's check runs is already
+//!    `success`, with one retry; the squash merge pinned to the head and titled `TITLE (#PR)`;
+//!    and the token dropped. A post refused for good is [`Outcome::Refused`]
+//!    ([`Reason::LandingCheckNotPosted`]) with the merge refusal, and one that may clear is
+//!    [`MergeError::LandingCheck`], tried again by the queue; neither asks for a merge. A head
+//!    that moved is [`Outcome::HeadMoved`] and a merge GitHub refuses is [`Outcome::Refused`]
+//!    ([`Reason::NotMergeable`]), both with the merge refusal. After a post, a merge that lands
+//!    nothing sets the check back to its earlier state, or `action_required` when the head had
+//!    no keeper run. A failure that may have landed is answered by the read-back, never by a
+//!    second merge.
+//! 8. The read-back: merged at the recorded head is [`Outcome::Merged`], and the pull request's
 //!    assignees are released; merged at another head is [`Outcome::MergedAtOtherHead`], and they
 //!    are not.
-//! 8. Both merged outcomes carry what became of the head branch ([`HeadBranch`]), read as the
+//! 9. Both merged outcomes carry what became of the head branch ([`HeadBranch`]), read as the
 //!    land operation's squash reads it: deleted, kept at a commit, or unknown for a read that
 //!    failed. The merge stands whatever is found.
 //!
 //! A merge refusal is posted once per head and reason set: it is skipped only when the keeper's
 //! latest merge refusal at that head, the last of [`Facts::comments`] in host order, already has
-//! that body, compared with CRLF read as LF and trailing whitespace trimmed. Each reason is
-//! listed as its [`Reason::summary`].
+//! that body, compared with CRLF read as LF and trailing whitespace trimmed. The one exception is
+//! the repeat after a lifted loop bound (step 4), posted again with the same body. Each reason is
+//! listed as its [`Reason::summary`]; a missing required CI check's summary is followed by the
+//! missing names, `a required CI check is missing: <name>, <name>`.
 //!
 //! The job table (`mintswarm_proto::job::table`, from the `ReviewPr` wait) takes the outcome so:
 //!
@@ -61,7 +80,11 @@
 //!   `ReviewPr`, and the next evaluation decides.
 //!
 //! Each run also gives one JSON line ([`Report::line`]), whose `head_branch` is the head branch's
-//! fact for a merged outcome (`deleted`, `kept` or `unknown`) and `null` for any other.
+//! fact for a merged outcome (`deleted`, `kept` or `unknown`) and `null` for any other, and whose
+//! `landing_check` says what became of `mintswarm/landing` on the head: `kept`, `posted`,
+//! `restored`, `restore_failed`, `not_posted`, or `null` when the success post did not run. A
+//! restore that fails on an exit with an error shows only in the `landing_check_restore_failed`
+//! log event.
 
 use std::time::Duration;
 
@@ -88,6 +111,9 @@ use super::checks::{self, Facts, LinkedIssue, Reason, evaluate};
 use super::land::{
     HeadBranch, LandError, MergeTokens, Squashed, head_branch, settled, snapshot, squash,
 };
+use super::landing_success::{self, LandingCheck};
+use super::pipeline_pull::is_pipeline_pull;
+use crate::tracker::CheckRunPosts;
 
 /// What [`merge`] is asked to do.
 #[derive(Clone, Copy, Debug)]
@@ -104,6 +130,10 @@ pub struct Request<'a> {
     pub base_rev: &'a RevId,
     /// The wait between reads of a pull request whose mergeability is not known yet.
     pub retry_delay: Duration,
+    /// The bee's logins, which the pipeline pull request rule ([`is_pipeline_pull`]) compares the
+    /// author with: only a pipeline pull request gets the success post and the loop bound, so
+    /// with none nothing is posted and nothing bounded.
+    pub bees: &'a [Login],
 }
 
 /// The capabilities [`merge`] reads and writes through.
@@ -244,8 +274,10 @@ pub struct Report {
     pub posted: Vec<Posted>,
     /// `evaluator` (`keeper-merge`), `pr`, `head`, `merge_ready` (on the caller's facts),
     /// `reasons` (the outcome's), `outcome`, `recorded`, `posted` (each comment's kind), `hints`
-    /// (the Approve comments answered) and `head_branch` (the head branch's fact for a merged
-    /// outcome, else `null`).
+    /// (the Approve comments answered), `head_branch` (the head branch's fact for a merged
+    /// outcome, else `null`) and `landing_check` (what became of `mintswarm/landing` on the
+    /// head: `kept`, `posted`, `restored`, `restore_failed` or `not_posted`, and `null` when the
+    /// success post did not run).
     pub line: Value,
 }
 
@@ -277,6 +309,10 @@ pub enum MergeError<E: std::error::Error + 'static> {
         /// The head.
         head: RevId,
     },
+    /// The success post on a pipeline pull request's head failed after its retry in a way that
+    /// may clear; nothing was merged.
+    #[error("mintswarm/landing could not be set to success; nothing was merged: {0}")]
+    LandingCheck(String),
 }
 
 impl<E: std::error::Error + 'static> From<LandError<E>> for MergeError<E> {
@@ -312,15 +348,27 @@ impl<T: MergeTracker> Writer<'_, T> {
         Ok(())
     }
 
-    /// Posts the merge refusal at `head` for `reasons`, unless `own`'s latest refusal at that
-    /// head already has its body; whether it was posted.
+    /// Posts the merge refusal at `head` for `reasons`, the missing required CI check names
+    /// `missing_ci` after the summary of [`Reason::NoRequiredCiCheck`], unless `own`'s latest
+    /// refusal at that head already has its body and `force` does not hold; whether it was posted.
     async fn refuse(
         &mut self,
         own: &[&Comment],
         head: &RevId,
         reasons: &[Reason],
+        missing_ci: &[String],
+        force: bool,
     ) -> Result<bool, MergeError<T::Error>> {
-        let texts: Vec<&str> = reasons.iter().map(|reason| reason.summary()).collect();
+        let texts: Vec<String> = reasons
+            .iter()
+            .map(|reason| match reason {
+                Reason::NoRequiredCiCheck if !missing_ci.is_empty() => {
+                    format!("{}: {}", reason.summary(), missing_ci.join(", "))
+                }
+                _ => reason.summary().to_owned(),
+            })
+            .collect();
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
         let Some(body) = merge_refused(head, &texts) else {
             return Ok(false);
         };
@@ -328,7 +376,7 @@ impl<T: MergeTracker> Writer<'_, T> {
             .iter()
             .rev()
             .find(|comment| read_marker(&comment.body) == Some(Marker::MergeRefused(head.clone())));
-        if latest.is_some_and(|comment| normalised(&comment.body) == normalised(&body)) {
+        if !force && latest.is_some_and(|comment| normalised(&comment.body) == normalised(&body)) {
             return Ok(false);
         }
         self.post(body, Posted::Refusal).await?;
@@ -336,14 +384,17 @@ impl<T: MergeTracker> Writer<'_, T> {
     }
 }
 
-/// The base config a [`Read`] is judged against: the repository, the base branch,
-/// `tracker.ingest` and the `approve_pr` and `merge` rows of `tracker.actions`.
+/// The base config a [`Read`] is judged against: the repository, the base branch, the
+/// repository's required CI checks, `tracker.ingest` and the `approve_pr` and `merge` rows of
+/// `tracker.actions`.
 #[derive(Clone, Copy, Debug)]
 pub struct Config<'a> {
     /// The repository the plane serves, in `owner/name` form.
     pub repo: &'a str,
     /// The branch factory pull requests merge into.
     pub base: &'a BranchName,
+    /// The repository's required CI check names, which guard 5 requires from `github-actions`.
+    pub required_ci: &'a [String],
     /// `tracker.ingest`, which the linked issue must pass.
     pub ingest: &'a Trust,
     /// The `approve_pr` row of `tracker.actions`.
@@ -358,6 +409,7 @@ impl<'a> Config<'a> {
         Self {
             repo: facts.repo,
             base: facts.base,
+            required_ci: facts.required_ci,
             ingest: facts.ingest,
             approve_pr: facts.approve_pr,
             merge: facts.merge,
@@ -402,6 +454,7 @@ impl Read {
         Facts {
             repo: config.repo,
             base: config.base,
+            required_ci: config.required_ci,
             pull: &self.pull,
             linked: self.linked.as_ref().map(|(issue, state)| LinkedIssue {
                 issue,
@@ -561,7 +614,7 @@ pub async fn merge<T, M>(
     request: &Request<'_>,
 ) -> Result<Report, MergeError<T::Error>>
 where
-    T: MergeTracker,
+    T: MergeTracker + CheckRunPosts,
     M: MergeTokens<T>,
 {
     let facts = &request.facts;
@@ -593,7 +646,17 @@ where
             .await?;
         hints.push(hint.comment);
     }
-    let outcome = decide(tracker, tokens, request, &own, &first, &mut writer).await?;
+    let mut landing = None;
+    let outcome = decide(
+        tracker,
+        tokens,
+        request,
+        &own,
+        &first,
+        &mut writer,
+        &mut landing,
+    )
+    .await?;
     let line = json!({
         "evaluator": "keeper-merge",
         "pr": pull.number.0,
@@ -605,6 +668,7 @@ where
         "posted": writer.posted.iter().map(|posted| posted.name()).collect::<Vec<_>>(),
         "hints": hints,
         "head_branch": outcome.head_branch().map(HeadBranch::name),
+        "landing_check": landing,
     });
     Ok(Report {
         outcome,
@@ -613,7 +677,26 @@ where
     })
 }
 
-/// Steps 2 to 7 of [`merge`], after the hints.
+/// The reason of the keeper's latest merge refusal at `head` among `own`, and when it was
+/// posted, when its body is the one-reason refusal for [`Reason::NotMergeable`] or for
+/// [`Reason::LandingCheckNotPosted`]: the refusals that bound a pipeline pull request's merge.
+fn bounding_refusal<'c>(own: &[&'c Comment], head: &RevId) -> Option<(Reason, &'c str)> {
+    let latest = own
+        .iter()
+        .rev()
+        .find(|comment| read_marker(&comment.body) == Some(Marker::MergeRefused(head.clone())))?;
+    let body = normalised(&latest.body);
+    [Reason::NotMergeable, Reason::LandingCheckNotPosted]
+        .into_iter()
+        .find(|reason| {
+            merge_refused(head, &[reason.summary()])
+                .is_some_and(|refusal| normalised(&refusal) == body)
+        })
+        .map(|reason| (reason, latest.created_at.as_str()))
+}
+
+/// Steps 2 to 9 of [`merge`], after the hints, with what became of `mintswarm/landing` on the
+/// head set in `landing` for the JSON line.
 async fn decide<T, M>(
     tracker: &T,
     tokens: &M,
@@ -621,9 +704,10 @@ async fn decide<T, M>(
     own: &[&Comment],
     first: &checks::Outcome,
     writer: &mut Writer<'_, T>,
+    landing: &mut Option<&'static str>,
 ) -> Result<Outcome, MergeError<T::Error>>
 where
-    T: MergeTracker,
+    T: MergeTracker + CheckRunPosts,
     M: MergeTokens<T>,
 {
     let facts = &request.facts;
@@ -656,7 +740,10 @@ where
                 review.state == "APPROVED"
                     && !(review.author_is_bot || is_bot(&review.author.0, None))
             });
-        let refused = in_play && writer.refuse(own, head, &first.reasons).await?;
+        let refused = in_play
+            && writer
+                .refuse(own, head, &first.reasons, &first.missing_ci, false)
+                .await?;
         return Ok(Outcome::NotReady {
             reasons: first.reasons.clone(),
             refused,
@@ -666,13 +753,38 @@ where
         return Err(MergeError::UnrecordableHead { head: head.clone() });
     }
 
+    // The loop bound: a pipeline pull request's head whose last attempt GitHub refused, or whose
+    // success post was refused for good, waits for a person's newer approval or a push.
+    let mut lifted = false;
+    if is_pipeline_pull(pull, request.bees)
+        && let Some((reason, at)) = bounding_refusal(own, head)
+    {
+        let newer = facts.reviews.iter().any(|review| {
+            review.state == "APPROVED"
+                && !(review.author_is_bot || is_bot(&review.author.0, None))
+                && review
+                    .submitted_at
+                    .as_deref()
+                    .is_some_and(|submitted| submitted > at)
+        });
+        if !newer {
+            return Ok(Outcome::NotReady {
+                reasons: vec![reason],
+                refused: false,
+            });
+        }
+        lifted = true;
+    }
+
     // The re-read: the PR, then every fact evaluate judges, at the evaluated head.
     let tracker_error = MergeError::Tracker;
     let fresh = settled(tracker, &pull.number, request.retry_delay)
         .await
         .map_err(tracker_error)?;
     if &fresh.head != head {
-        writer.refuse(own, head, &[Reason::HeadNotApproved]).await?;
+        writer
+            .refuse(own, head, &[Reason::HeadNotApproved], &[], false)
+            .await?;
         return Ok(Outcome::HeadMoved {
             head: head.clone(),
             recorded: false,
@@ -693,7 +805,9 @@ where
         reasons.push(Reason::ChangedDuringChecks);
     }
     if !reasons.is_empty() {
-        writer.refuse(own, head, &reasons).await?;
+        writer
+            .refuse(own, head, &reasons, &again.missing_ci, false)
+            .await?;
         return Ok(Outcome::Refused {
             head: head.clone(),
             reasons,
@@ -729,19 +843,39 @@ where
         writer.post(record, Posted::Record).await?;
     }
 
-    // The merge with its own token, and the read-back.
-    match squash(
+    // The merge with its own token, the success post before it, and the read-back.
+    let before = is_pipeline_pull(&fresh.pull, request.bees)
+        .then(|| landing_success::before(&fresh.runs, request.keeper));
+    let (squashed, check) = squash(
         tracker,
         tokens,
         pr,
         head,
         &fresh.pull.title,
         request.retry_delay,
+        before,
     )
-    .await?
-    {
+    .await?;
+    *landing = check.map(LandingCheck::name);
+    match squashed {
+        Squashed::LandingNotPosted {
+            for_good: false,
+            detail,
+        } => Err(MergeError::LandingCheck(detail)),
+        Squashed::LandingNotPosted { for_good: true, .. } => {
+            *landing = Some("not_posted");
+            let reasons = vec![Reason::LandingCheckNotPosted];
+            writer.refuse(own, head, &reasons, &[], lifted).await?;
+            Ok(Outcome::Refused {
+                head: head.clone(),
+                reasons,
+                recorded: true,
+            })
+        }
         Squashed::HeadMoved => {
-            writer.refuse(own, head, &[Reason::HeadNotApproved]).await?;
+            writer
+                .refuse(own, head, &[Reason::HeadNotApproved], &[], false)
+                .await?;
             Ok(Outcome::HeadMoved {
                 head: head.clone(),
                 recorded: true,
@@ -749,7 +883,7 @@ where
         }
         Squashed::NotMergeable => {
             let reasons = vec![Reason::NotMergeable];
-            writer.refuse(own, head, &reasons).await?;
+            writer.refuse(own, head, &reasons, &[], lifted).await?;
             Ok(Outcome::Refused {
                 head: head.clone(),
                 reasons,

@@ -14,6 +14,7 @@ use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::migrations;
 use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_core::testing::registry::register_runner;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_domain::records::Mode;
@@ -1065,6 +1066,13 @@ async fn a_runner_takes_only_its_assigned_jobs() {
     let mut job = plane_job(1, JobKind::Implement);
     job.executor = Executor::Runner;
     let jobs = queue.insert(vec![job.clone(), job], vec![]).await.unwrap();
+    register_runner(
+        queue.pool(),
+        &ProjectId(PROJECT.into()),
+        &RunnerId("r1".into()),
+    )
+    .await
+    .unwrap();
     admin
         .execute(
             "UPDATE mintswarm.jobs SET assigned_runner = 'r1', assigned_at = now() WHERE id = $1",
@@ -2186,6 +2194,13 @@ const JOB_ATTEMPTS_ITEM_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261213110026_job_attempts_item.up.sql");
 const JOB_ATTEMPTS_ITEM_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261213110026_job_attempts_item.down.sql");
+/// The migration that adds a repository's required CI checks.
+const REQUIRED_CI_UP: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261213214145_project_repositories_required_ci.up.sql"
+);
+const REQUIRED_CI_DOWN: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261213214145_project_repositories_required_ci.down.sql"
+);
 
 /// The migration that admits the priority read among the service kinds of `jobs_service_kind`
 /// and lets `priority_from` name the issue a raised level came from.
@@ -2289,6 +2304,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        REQUIRED_CI_DOWN,
+        "the required CI checks' down migration",
+    )
+    .await;
     run_migration(
         &admin,
         JOB_ATTEMPTS_ITEM_DOWN,
@@ -2425,6 +2446,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
         &admin,
         JOB_ATTEMPTS_ITEM_UP,
         "the attempt log item index's up migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        REQUIRED_CI_UP,
+        "the required CI checks' up migration",
     )
     .await;
     assert_eq!(catalog(&admin).await, before);

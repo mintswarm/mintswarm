@@ -1,6 +1,7 @@
 //! The reads behind who approves (design B4, Q11): the tracker issue's owner, whether a sender
 //! is its approver, and whether a pull request's approvals cover its CODEOWNERS approval groups;
-//! and the one owner assignment every wait on the owner makes.
+//! and the one owner assignment every wait on the owner makes, to the owner or, on an unowned
+//! issue, to the root code owners.
 //!
 //! The owner is the tracker issue's owner, as [`mintswarm_rules::approver`] defines it, not the
 //! owner of a work item: owning a work item gives no right to approve it. This module reads
@@ -10,12 +11,12 @@ use std::collections::BTreeMap;
 
 use mintswarm_domain::approval::{self, ApprovalGroup};
 use mintswarm_domain::codeowners::{self, LineError};
-use mintswarm_domain::ids::{PrNumber, RevId};
+use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     AssignmentReason, Assignments, CodeOwners, Collaborators, Issue, Login, is_bot,
 };
 use mintswarm_rules::approver::{
-    self as rule, Approver, Cover, NotApprover, OwnerError, OwnerStep, OwnerWalk,
+    self as rule, Approver, Cover, IssueOwner, NotApprover, OwnerError, OwnerStep, OwnerWalk,
 };
 
 /// Why the owner of an issue could not be found or assigned.
@@ -27,19 +28,25 @@ pub enum ApproverError<E: std::error::Error + 'static> {
     /// The parent chain gives no owner.
     #[error(transparent)]
     Owner(OwnerError),
+    /// `issue` is unowned, and no base to read its root code owners at was given, or the
+    /// CODEOWNERS file there names none.
+    #[error("#{}: unowned, and no root code owners to assign", issue.0)]
+    NoAssignee { issue: IssueNumber },
 }
 
 /// The owner of `issue`, as the caller read it: its author when a person filed it, or else the
-/// author of the nearest person-filed ancestor, read one parent at a time.
+/// author of the nearest person-filed ancestor, read one parent at a time; with neither, the
+/// issue is unowned.
 pub async fn issue_owner<T: Collaborators>(
     tracker: &T,
     issue: &Issue,
-) -> Result<Login, ApproverError<T::Error>> {
+) -> Result<IssueOwner, ApproverError<T::Error>> {
     let (mut walk, mut step) =
         OwnerWalk::start(issue.number.clone(), &issue.author, issue.author_is_bot);
     loop {
         match step.map_err(ApproverError::Owner)? {
-            OwnerStep::Owner { owner, .. } => return Ok(owner),
+            OwnerStep::Owner { owner, .. } => return Ok(IssueOwner::Person(owner)),
+            OwnerStep::Unowned => return Ok(IssueOwner::Unowned),
             OwnerStep::ReadParent(number) => {
                 let parent = tracker
                     .read_parent(number)
@@ -66,32 +73,62 @@ pub fn owner_reason(reason: AssignmentReason) -> bool {
     }
 }
 
-/// Assigns `issue` to its owner for a wait of `reason`, and gives the owner.
+/// The root code owners under the CODEOWNERS file at `base`, a commit the caller pins, as
+/// [`rule::root_owners`] picks them; no file gives none.
+pub async fn root_owners<T: CodeOwners>(tracker: &T, base: RevId) -> Result<Vec<Login>, T::Error> {
+    Ok(tracker
+        .read_codeowners(base)
+        .await?
+        .map(|file| rule::root_owners(&codeowners::parse(&file.text).rules))
+        .unwrap_or_default())
+}
+
+/// Assigns `issue` for a wait of `reason` to its owner, or, when it is unowned, to its root
+/// code owners at `base`, and gives the logins assigned.
 ///
-/// The owner is `owner` when the caller already read it, or else read with [`issue_owner`];
-/// with no owner, no one is assigned. Callers pass owner reasons only, those for which
-/// [`owner_reason`] holds: a `pr` or `merge` wait waits on the code owners, not on the owner.
-pub async fn assign_owner<T: Collaborators + Assignments>(
+/// The owner is `owner` when the caller already read it, or else read with [`issue_owner`].
+/// With no owner, or unowned with no `base` or no root code owners there, no one is assigned.
+/// Callers pass owner reasons only, those for which [`owner_reason`] holds: a `pr` or `merge`
+/// wait waits on the code owners of the change, not on the owner.
+pub async fn assign_owner<T: Collaborators + Assignments + CodeOwners>(
     tracker: &T,
     issue: &Issue,
-    owner: Option<Login>,
+    owner: Option<IssueOwner>,
+    base: Option<RevId>,
     reason: AssignmentReason,
-) -> Result<Login, ApproverError<T::Error>> {
+) -> Result<Vec<Login>, ApproverError<T::Error>> {
     let owner = match owner {
         Some(owner) => owner,
         None => issue_owner(tracker, issue).await?,
     };
+    let logins = match owner {
+        IssueOwner::Person(login) => vec![login],
+        IssueOwner::Unowned => {
+            let no_assignee = || ApproverError::NoAssignee {
+                issue: issue.number.clone(),
+            };
+            let base = base.ok_or_else(no_assignee)?;
+            let logins = root_owners(tracker, base)
+                .await
+                .map_err(ApproverError::Tracker)?;
+            if logins.is_empty() {
+                return Err(no_assignee());
+            }
+            logins
+        }
+    };
     tracker
-        .assign(issue.number.clone(), vec![owner.clone()], reason)
+        .assign(issue.number.clone(), logins.clone(), reason)
         .await
         .map_err(ApproverError::Tracker)?;
-    Ok(owner)
+    Ok(logins)
 }
 
 /// Whether `sender`, a bot when `sender_is_bot`, is the approver of `issue`: the inner result
 /// is the rule's answer, the outer one whether the reads it needs succeeded.
 ///
-/// It reads the owner, then the sender's role with the login as given.
+/// It reads the owner, then the sender's role with the login as given. On an unowned issue any
+/// person with write access is the approver.
 pub async fn issue_approver<T: Collaborators>(
     tracker: &T,
     issue: &Issue,

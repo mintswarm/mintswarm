@@ -1,7 +1,8 @@
 //! The claim order on the Postgres harness: runner takes serve continuations, then phase-1
 //! stages by score, then phase-2 entries by the knee-weighted stride, charge the stride only at
 //! the grant, keep `phase2_ready_at`, honour the phase-2 guard in both dispatch steps and charge
-//! each pass once under concurrent claims.
+//! each pass once under concurrent claims. A take reads only its runner's own project, and an
+//! assigner pass decides each project against that project's runners.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -184,8 +185,33 @@ async fn backdate(admin: &Client, job: &JobId, minutes: i32) {
         .expect("the test database answers");
 }
 
-/// One take of up to `limit` of `runner`'s assignments: the granted jobs, in claim order.
+/// Registers `runner` to `project` unless it is registered already.
+async fn register(queue: &PgJobQueue, project: &str, runner: &str) {
+    let known = queue
+        .pool()
+        .get()
+        .await
+        .expect("the pool gives a connection")
+        .query_opt(
+            "SELECT 1 FROM mintswarm.runners WHERE runner_id = $1",
+            &[&runner],
+        )
+        .await
+        .expect("the test database answers")
+        .is_some();
+    if known {
+        return;
+    }
+    match register_runner(queue.pool(), &ProjectId(project.into()), &rid(runner)).await {
+        Ok(_) | Err(RegistryError::RunnerExists(_)) => {}
+        Err(error) => panic!("the runner registers: {error:?}"),
+    }
+}
+
+/// One take of up to `limit` of `runner`'s assignments, the runner registered to project `p`
+/// unless it is registered already: the granted jobs, in claim order.
 async fn claim(queue: &PgJobQueue, runner: &str, limit: u32) -> Vec<JobId> {
+    register(queue, PROJECT, runner).await;
     queue
         .take(
             TakeFilter {
@@ -237,10 +263,13 @@ fn stride(score: u64) -> i64 {
 /// A worker runner of project `p` with `free` free workers, registered, said hello and
 /// heartbeating.
 async fn join(queue: &PgJobQueue, runner: &str, free: u32) {
-    match register_runner(queue.pool(), &ProjectId(PROJECT.into()), &rid(runner)).await {
-        Ok(_) | Err(RegistryError::RunnerExists(_)) => {}
-        Err(error) => panic!("the runner registers: {error:?}"),
-    }
+    join_in(queue, PROJECT, runner, free).await;
+}
+
+/// A worker runner of `project` with `free` free workers, registered, said hello and
+/// heartbeating.
+async fn join_in(queue: &PgJobQueue, project: &str, runner: &str, free: u32) {
+    register(queue, project, runner).await;
     let info = RunnerInfo {
         runner: rid(runner),
         version: "0.1.0".into(),
@@ -481,7 +510,7 @@ async fn concurrent_claims_charge_each_pass_once() {
 }
 
 #[tokio::test]
-async fn one_projects_order_never_reorders_another() {
+async fn a_take_reads_only_its_own_projects_ready_jobs() {
     let (_db, queue, admin) = setup().await;
     let own = insert_for(&queue, &admin, "a", 1, JobKind::Implement, Priority::Low).await;
     let other = insert_in(
@@ -493,42 +522,46 @@ async fn one_projects_order_never_reorders_another() {
     )
     .await;
     set_assigned(&admin, &other, "a").await;
-    let other_stage = insert_in(&queue, OTHER_PROJECT, 2, JobKind::Analyse, Priority::Urgent).await;
-    set_assigned(&admin, &other_stage, "q-runner").await;
-    // Runner a holds one entry of each project; claiming both charges each project's own
-    // schedule only, and q's stage, assigned elsewhere, is neither taken nor charged.
-    let taken = claim(&queue, "a", 2).await;
-    assert_eq!(taken.len(), 2);
-    assert!(taken.contains(&own) && taken.contains(&other));
+    // Runner a serves p: q's urgent entry, though assigned to a, is not granted, stamped or
+    // charged.
+    assert_eq!(claim(&queue, "a", 2).await, std::slice::from_ref(&own));
     assert_eq!(pass_of(&admin, Priority::Low).await, stride(1));
-    assert_eq!(pass_of(&admin, Priority::Urgent).await, 0);
-    let q = share_rows(&admin, OTHER_PROJECT).await;
-    let urgent = q
-        .iter()
-        .find(|(name, ..)| name == "urgent")
-        .expect("q's schedule is saved");
-    assert_eq!(urgent.1, stride(8));
-    assert!(
-        q.iter()
-            .filter(|(name, ..)| name != "urgent")
-            .all(|row| row.1 == 0)
-    );
-    // An assigner pass reads both projects' schedules and writes neither.
+    let leased: Option<String> = admin
+        .query_one(
+            "SELECT lease_holder FROM mintswarm.jobs WHERE id = $1",
+            &[&key(&other)],
+        )
+        .await
+        .expect("the test database answers")
+        .get(0);
+    assert_eq!(leased, None);
+    assert_eq!(ready_at(&admin, &other).await, None);
+    assert!(share_rows(&admin, OTHER_PROJECT).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_assigner_pass_decides_each_project_against_its_own_runners() {
+    let (_db, queue, admin) = setup().await;
+    join_in(&queue, PROJECT, "a", 1).await;
+    join_in(&queue, OTHER_PROJECT, "b", 1).await;
+    let own = insert_in(&queue, PROJECT, 1, JobKind::Implement, Priority::Low).await;
+    let other = insert_in(
+        &queue,
+        OTHER_PROJECT,
+        1,
+        JobKind::Implement,
+        Priority::Urgent,
+    )
+    .await;
     let p = share_rows(&admin, PROJECT).await;
+    let q = share_rows(&admin, OTHER_PROJECT).await;
     queue
         .assign(assign_settings())
         .await
         .expect("the queue answers");
+    assert_eq!(assigned_to(&admin, &own).await.as_deref(), Some("a"));
+    assert_eq!(assigned_to(&admin, &other).await.as_deref(), Some("b"));
+    // The pass reads both projects' schedules and writes neither.
     assert_eq!(share_rows(&admin, PROJECT).await, p);
     assert_eq!(share_rows(&admin, OTHER_PROJECT).await, q);
-}
-
-#[tokio::test]
-async fn projects_merge_by_score_not_by_id() {
-    let (_db, queue, admin) = setup().await;
-    let low = insert_for(&queue, &admin, "a", 1, JobKind::Analyse, Priority::Low).await;
-    let urgent = insert_in(&queue, OTHER_PROJECT, 1, JobKind::Analyse, Priority::Urgent).await;
-    set_assigned(&admin, &urgent, "a").await;
-    assert_eq!(claim(&queue, "a", 1).await, std::slice::from_ref(&urgent));
-    assert_eq!(claim(&queue, "a", 1).await, std::slice::from_ref(&low));
 }

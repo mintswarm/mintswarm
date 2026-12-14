@@ -1,31 +1,41 @@
 //! The keeper's evaluation of one pull request from fresh reads, run by the number's `evaluate`
 //! job on the PR cause:
 //!
-//! 1. Read the pull request, waiting as the land operation does while GitHub has not worked out
-//!    whether an open one is mergeable. A pull request that is not found, or whose head branch
-//!    names no issue ([`checks::linked_issue`]), a glossary branch among them, is skipped, and
-//!    nothing else is read or written.
-//! 2. Read every fact the keeper's checks judge through [`merge::read`], and leave out the
+//! 1. Read the pull request once. A pull request that is not found is skipped, and a failed
+//!    read is tried again.
+//! 2. With the bee's logins known, a pull request that is not a pipeline pull request
+//!    ([`is_pipeline_pull`]) goes to the skipped poster ([`skipped::post`]), which ends the
+//!    evaluation. With none known the poster is off, and every pull request goes on.
+//! 3. A pull request whose head branch names no issue ([`checks::linked_issue`]), a glossary
+//!    branch among them, is skipped at once, and nothing else is read or written.
+//! 4. Only a linked pull request waits as the land operation does while GitHub has not worked
+//!    out whether an open one is mergeable, starting from the first read and reading again only
+//!    while its mergeability is unknown.
+//! 5. Read every fact the keeper's checks judge through [`merge::read`], and leave out the
 //!    conversation comments created before `approvals.since` by anyone but the plane's own
 //!    logins ([`Settings::counts`]).
-//! 3. Merge through [`merge::merge`], with a merge token the tracker mints for the one call
+//! 6. Merge through [`merge::merge`], with a merge token the tracker mints for the one call
 //!    ([`MergeTokens`]).
 //!
-//! Each evaluation gives one JSON line: [`merge::Report::line`] for a merge that ran, and
-//! otherwise `evaluator` (`keeper-merge`), `pr`, `outcome` (`skipped` or `failed`) and `detail`.
+//! Each evaluation gives one JSON line: the poster's `keeper-skipped` line, [`merge::Report::line`]
+//! for a merge that ran, and otherwise `evaluator` (`keeper-merge`), `pr`, `outcome` (`skipped`
+//! or `failed`) and `detail`.
 
 use std::time::Duration;
 
 use mintswarm_config::Action;
 use mintswarm_domain::ids::PrNumber;
+use mintswarm_domain::tracker::{Login, Reviews};
 use mintswarm_domain::vcs::BranchName;
 use serde_json::{Value, json};
 
 use super::checks;
-use super::land::{MergeTokens, settled};
+use super::land::{MergeTokens, settled_from};
 use super::merge::{self, Config, MergeError, MergeTracker, Request};
+use super::pipeline_pull::is_pipeline_pull;
+use super::skipped;
 use crate::state_sync::Settings;
-use crate::tracker::{ReadFailure, ReadFailureKind};
+use crate::tracker::{CheckRunPosts, ReadFailure, ReadFailureKind};
 
 /// The wait between reads of a pull request whose mergeability GitHub has not worked out, as
 /// `tool land`'s default.
@@ -42,17 +52,21 @@ pub struct Evaluation {
 }
 
 /// Evaluates pull request `pr` of `settings.repository` against `work_branch`, the branch
-/// factory pull requests merge into, as the module doc describes, waiting `retry_delay` between
-/// reads of a pull request whose mergeability is not known yet.
+/// factory pull requests merge into, `required_ci`, the repository's required CI check names,
+/// and `bees`, the bee's logins the pipeline pull request rule compares the author with, as the
+/// module doc describes, waiting `retry_delay` between reads of a pull request whose
+/// mergeability is not known yet.
 pub async fn evaluate<T>(
     tracker: &T,
     settings: &Settings,
     pr: PrNumber,
     work_branch: &BranchName,
+    required_ci: &[String],
+    bees: &[Login],
     retry_delay: Duration,
 ) -> Evaluation
 where
-    T: MergeTracker + MergeTokens<T>,
+    T: MergeTracker + MergeTokens<T> + CheckRunPosts,
     T::Error: ReadFailure,
 {
     let stop = |outcome: &str, detail: String, retry: bool| Evaluation {
@@ -64,19 +78,29 @@ where
             "detail": detail,
         }),
     };
-    let pull = match settled(tracker, &pr, retry_delay).await {
+    let first = match Reviews::read_pull(tracker, pr.clone()).await {
         Ok(pull) => pull,
         Err(error) if error.read_failure() == ReadFailureKind::NotFound => {
             return stop("skipped", "the pull request is not found".to_owned(), false);
         }
         Err(error) => return stop("failed", format!("pull request read: {error}"), true),
     };
-    let Some(linked) = checks::linked_issue(&pull.branch) else {
+    if !bees.is_empty() && !is_pipeline_pull(&first, bees) {
+        return skipped::post(tracker, settings, &first, work_branch).await;
+    }
+    let Some(linked) = checks::linked_issue(&first.branch) else {
         return stop(
             "skipped",
-            format!("the head branch {} names no issue", pull.branch.0),
+            format!("the head branch {} names no issue", first.branch.0),
             false,
         );
+    };
+    let pull = match settled_from(tracker, first, &pr, retry_delay).await {
+        Ok(pull) => pull,
+        Err(error) if error.read_failure() == ReadFailureKind::NotFound => {
+            return stop("skipped", "the pull request is not found".to_owned(), false);
+        }
+        Err(error) => return stop("failed", format!("pull request read: {error}"), true),
     };
     let state = settings.state.field_ref();
     let mut read = match merge::read(tracker, pull, Some(linked), &state, work_branch).await {
@@ -87,6 +111,7 @@ where
     let config = Config {
         repo: &settings.repository,
         base: work_branch,
+        required_ci,
         ingest: &settings.trust,
         approve_pr: settings.actions.get(Action::ApprovePr),
         merge: settings.actions.get(Action::Merge),
@@ -97,6 +122,7 @@ where
         state: &state,
         base_rev: &read.base_rev,
         retry_delay,
+        bees,
     };
     match merge::merge(tracker, tracker, &request).await {
         Ok(report) => Evaluation {

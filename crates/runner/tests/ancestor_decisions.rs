@@ -46,7 +46,8 @@ const REVERSAL: &str =
     "An approval stands until the plan changes, whatever happens to the issue after it.";
 
 /// The project setup file for the fixture's repository on `master`, with both locations at
-/// the definitions directory. It is written untracked, so no committed tree changes.
+/// the definitions directory. It is committed with each config, since the tool reads it at the
+/// base commit.
 fn setup() -> String {
     let location = mintswarm_config::DEFINITIONS_DIR;
     format!(
@@ -487,7 +488,11 @@ impl Fixture {
         let path = self.repo().join(".mintswarm/config.yaml");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
-        self.git(&["add", ".mintswarm/config.yaml"]);
+        self.git(&[
+            "add",
+            ".mintswarm/config.yaml",
+            mintswarm_config::SETUP_FILE,
+        ]);
         self.git(&["commit", "-q", "-m", "config"]);
         self.git(&["rev-parse", "HEAD"])
     }

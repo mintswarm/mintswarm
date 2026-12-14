@@ -115,7 +115,7 @@ fn decision(argv: &[OsString], cwd: &Path) -> Result<Report, Unusable> {
     let Some(head) = fresh.head().cloned() else {
         return Err(Unusable::new("the fresh object store holds no head"));
     };
-    let config = config_source(cwd, &fresh)?;
+    let config = config_source(&fresh)?;
     let binding = landing_decision_binding(fresh.store(), &config, fresh.base().clone(), head)
         .map_err(|error| error.unusable())?;
     drop(fresh);

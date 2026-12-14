@@ -30,15 +30,17 @@ use mintswarm_core::tracker::ReadFailure;
 use mintswarm_core::watch::{Normalised, Senders, WEBHOOK_KIND, normalise, untrusted};
 use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::field::{FieldChange, FieldError, FieldRead, FieldRef, FieldSource};
+use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CheckRun, CheckSuite,
-    Collaborators, CombinedStatus, Comment, CommentEdits, Comments, Cursor, Dependency, Direction,
-    FieldHistory, Fields, Issue, IssueRead, IssueType, Issues, Link, LinkKind, Links, Login,
-    ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers, Review, Statuses, SubItem,
-    TrackerBase,
+    CodeOwners, Collaborators, CombinedStatus, Comment, CommentEdits, Comments, Cursor, Dependency,
+    Direction, FieldHistory, Fields, Issue, IssueRead, IssueType, Issues, Link, LinkKind, Links,
+    Login, ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers, Review, Statuses,
+    SubItem, TrackerBase,
 };
-use mintswarm_domain::vcs::BranchName;
+use mintswarm_domain::vcs::{BranchName, RepoPath};
+use mintswarm_github::CheckRunState;
 use mintswarm_proto::job::queue::Carry;
 use mintswarm_proto::watch::v1::{
     Actor, GitHubWebhook, IssueDependency, ItemKind, ItemRef, Subject, WatchEvent, watch_event,
@@ -718,7 +720,9 @@ where
         + Reactions
         + CommentEdits
         + ArtifactReads
-        + FieldHistory,
+        + FieldHistory
+        + CodeOwners
+        + RepoReads,
     T::Error: ReadFailure,
 {
     let fake = Arc::new(fake);
@@ -1072,6 +1076,34 @@ impl FieldHistory for FailFirstBlocking {
         field: &FieldRef,
     ) -> Result<Vec<FieldChange>, Self::Error> {
         self.inner.read_field_history(issue, field).await
+    }
+}
+
+impl CodeOwners for FailFirstBlocking {
+    async fn read_codeowners(&self, rev: RevId) -> Result<Option<CodeOwnersFile>, Self::Error> {
+        self.inner.read_codeowners(rev).await
+    }
+
+    async fn read_changed_files(&self, pr: PrNumber) -> Result<Vec<ChangedFile>, Self::Error> {
+        self.inner.read_changed_files(pr).await
+    }
+}
+
+impl RepoReads for FailFirstBlocking {
+    async fn branch_head(&self, branch: &BranchName) -> Result<RevId, RepoReadError> {
+        self.inner.branch_head(branch).await
+    }
+
+    async fn default_branch(&self) -> Result<BranchName, RepoReadError> {
+        self.inner.default_branch().await
+    }
+
+    async fn read_file(
+        &self,
+        rev: &RevId,
+        path: &RepoPath,
+    ) -> Result<Option<Vec<u8>>, RepoReadError> {
+        self.inner.read_file(rev, path).await
     }
 }
 
@@ -1858,7 +1890,11 @@ async fn a_pull_entry_runs_the_keeper_to_a_merge() {
         keeper_settings(),
     )
     .with_approvals()
-    .with_keeper(BranchName("master".to_owned()))
+    .with_keeper(
+        BranchName("master".to_owned()),
+        vec!["gates".to_owned()],
+        Vec::new(),
+    )
     .with_sink(Arc::new(move |line: &str| {
         sink_lines
             .lock()
@@ -1881,6 +1917,54 @@ async fn a_pull_entry_runs_the_keeper_to_a_merge() {
         })
         .collect();
     assert_eq!(merged, vec![head]);
+}
+
+#[tokio::test]
+async fn a_pull_entry_posts_skipped_on_a_persons_pull_request_into_the_work_branch() {
+    let fake = Arc::new(tracker());
+    let head = seed_ready_pull(&fake, 41, 4);
+    let mut pull = fake.pull(&PrNumber(41)).unwrap();
+    pull.branch = BranchName("feature/a-person".to_owned());
+    pull.author = Some(Login(MAINTAINER.to_owned()));
+    fake.add_pull(pull);
+    let lines = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink_lines = Arc::clone(&lines);
+    let evaluator = Evaluator::new(
+        Arc::clone(&fake),
+        Arc::new(MemoryBlobs::new()),
+        keeper_settings(),
+    )
+    .with_approvals()
+    .with_keeper(
+        BranchName("master".to_owned()),
+        vec!["gates".to_owned()],
+        vec![Login("mintswarm-dev-bee[bot]".to_owned())],
+    )
+    .with_sink(Arc::new(move |line: &str| {
+        sink_lines
+            .lock()
+            .unwrap()
+            .push(serde_json::from_str(line).unwrap());
+    }));
+    let evaluated = evaluator.run(IssueNumber(41), &Entry::pull()).await;
+    assert!(!evaluated.retry, "{:?}", lines.lock().unwrap());
+    let lines = lines.lock().unwrap().clone();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["evaluator"], "keeper-skipped");
+    assert_eq!(lines[0]["outcome"], "posted", "{lines:?}");
+    let posted = fake.posted_check_runs();
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    assert_eq!(posted[0].sha, head);
+    assert_eq!(posted[0].name, "mintswarm/landing");
+    assert_eq!(posted[0].state, CheckRunState::Skipped);
+    assert!(
+        !fake
+            .writes()
+            .iter()
+            .any(|write| matches!(write, FakeWrite::Merge { .. })),
+        "{:?}",
+        fake.writes()
+    );
 }
 
 #[tokio::test]

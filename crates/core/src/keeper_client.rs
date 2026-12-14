@@ -23,8 +23,9 @@
 //! are in [`keeper::pr`](crate::keeper::pr).
 //!
 //! For the waits on an issue's owner, [`KeeperClient::read_issue`] reads an issue, and the client
-//! is a tracker: [`Collaborators`] for the owner walk and [`Assignments`] for the assignment and
-//! its release, through the same GitHub helpers as the plane's tracker.
+//! is a tracker: [`Collaborators`] for the owner walk, [`CodeOwners`] for the root code owners
+//! an unowned issue is assigned, and [`Assignments`] for the assignment and its release,
+//! through the same GitHub helpers as the plane's tracker.
 //!
 //! For filing a decomposition's children it is the tracker the `file_tickets` built-in runs on:
 //! [`Issues`] (an issue read, a child created with its type and labels, read back and linked
@@ -41,13 +42,13 @@ use std::ffi::OsString;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use mintswarm_config::LocationReader;
-use mintswarm_domain::hosting::RepoReadError;
+use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::project::Location;
 use mintswarm_domain::tracker::{
-    Artifact, ArtifactReads, AssignmentReason, Assignments, Collaborators, Comment, Cursor,
-    Dependency, Direction, Issue, IssueRead, IssueType, Issues, Link, Links, Login, ParentIssue,
-    RepoRole, SubItem, TrackerBase,
+    Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CodeOwners, Collaborators,
+    Comment, Cursor, Dependency, Direction, Issue, IssueRead, IssueType, Issues, Link, Links,
+    Login, ParentIssue, RepoRole, SubItem, TrackerBase,
 };
 use mintswarm_domain::vcs::RepoPath;
 use mintswarm_github::{
@@ -539,6 +540,24 @@ impl Collaborators for KeeperClient {
         Ok(self
             .reads
             .read_parent(&token, issue)
+            .await
+            .map_err(GitHubTrackerError::from)?)
+    }
+}
+
+impl CodeOwners for KeeperClient {
+    /// The CODEOWNERS file at `rev`, read as the plane's tracker reads it, with a token for
+    /// [`GitHubRepoReads::permissions`].
+    async fn read_codeowners(&self, rev: RevId) -> Result<Option<CodeOwnersFile>, Self::Error> {
+        let token = self.token(&GitHubRepoReads::permissions()).await?;
+        Ok(self.reads.repo_reads(&token).codeowners(&rev).await?)
+    }
+
+    async fn read_changed_files(&self, pr: PrNumber) -> Result<Vec<ChangedFile>, Self::Error> {
+        let token = self.write_token().await?;
+        Ok(self
+            .reads
+            .read_changed_files(&token, pr)
             .await
             .map_err(GitHubTrackerError::from)?)
     }

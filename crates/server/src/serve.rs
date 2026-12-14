@@ -4,10 +4,11 @@
 //! listen address. It then spawns the host task, which opens the watch log, ingests the
 //! receiver's deliveries into it, prunes it, follows its head and serves the API listener
 //! ([`ApiListener`]): the watch service and, once a read pool of its own opens on the job
-//! queue, the Control API's `ObserveService`, both over gRPC and the Control API over HTTP JSON
-//! too, through `mintswarm_transcode`. Only after that does it start the plane under its leader
-//! lock. So every instance, standby or leader, receives from its start, and ingests and serves
-//! the API once the stores open; Postgres coordinates them.
+//! queue, the Control API's `ObserveService`, both over gRPC, and the Control API and the
+//! watch's `Subscribe` over HTTP JSON too, through `mintswarm_transcode`. Only after that does
+//! it start the plane under its leader lock. So every instance, standby or leader, receives
+//! from its start, and ingests and serves the API once the stores open; Postgres coordinates
+//! them.
 //!
 //! The projects of the settings give the [`ProjectRoutes`], built on every instance before
 //! anything binds: a repository two projects name stops `serve`. Ingest classes a delivery's
@@ -101,17 +102,17 @@ use mintswarm_core::state_sync::Served;
 use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::watch::{
     GitHubTrustSource, Ingest, IngestError, KeeperConfigError, ProjectAdmission, ProjectSenders,
-    Retention, Senders, TrustReport, TrustSource, WatchLog, WatchService, follow_head,
+    Retention, Senders, TrustReport, TrustSource, WatchLog, WatchService, bee_configs, follow_head,
     keeper_config, prune_periodically, trust_loop,
 };
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::project::ProjectRecord;
+use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::tracker::Login;
-use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::status_page::StatusPageClient;
 use mintswarm_github::{
-    ClientError, Clock, ConfigError, JwtError, KeyStoreEnv, KeyStoreError, RetryPolicy,
+    AppConfig, ClientError, Clock, ConfigError, JwtError, KeyStoreEnv, KeyStoreError, RetryPolicy,
     TokenClient, TokenError, Tools, app_jwt, read_key,
 };
 use mintswarm_proto::control::v1::observe_service_server::ObserveServiceServer;
@@ -325,8 +326,9 @@ pub enum Report {
     StateSync {
         /// The project's id.
         project: String,
-        /// What happened: `loaded`, `off` (no evaluator), `hand_off_failed` (a delivery could
-        /// not be planned, so the project is marked for a sweep) or `sweep_failed` (a sweep
+        /// What happened: `loaded`, `off` (no evaluator), `skipped_poster_off` (no bee config
+        /// loaded, so the keeper's skipped poster posts nothing), `hand_off_failed` (a delivery
+        /// could not be planned, so the project is marked for a sweep) or `sweep_failed` (a sweep
         /// could not be planned, and is tried again).
         event: &'static str,
         /// Why, for every event but `loaded`.
@@ -891,9 +893,10 @@ pub fn observe_service(queue: PgJobQueue, admission: ProjectAdmission, git: GitH
     )
 }
 
-/// The API listener: the bound socket that answers `mintswarm.watch.v1` over gRPC and, with an
-/// observe service, the Control API's `ObserveService` over gRPC and over HTTP JSON at its
-/// annotated routes, through `mintswarm_transcode`.
+/// The API listener: the bound socket that answers `mintswarm.watch.v1` over gRPC and its
+/// `Subscribe` over HTTP JSON at its annotated route and, with an observe service, the Control
+/// API's `ObserveService` over gRPC and over HTTP JSON at its annotated routes, through
+/// `mintswarm_transcode`.
 pub struct ApiListener {
     listener: TcpListener,
     observe: Option<Pin<Box<dyn Future<Output = PgObserve> + Send>>>,
@@ -1145,13 +1148,19 @@ pub async fn trust_task(
 }
 
 /// The keeper App as `serve` holds it: its installation-token client, which mints from the
-/// private key held in the process's memory only, and its bot login.
+/// private key held in the process's memory only, its App id and bot login, and the bee's bot
+/// logins, which the pipeline pull request rule reads.
 #[derive(Debug, Clone)]
 pub struct Keeper {
     /// The keeper's installation-token client.
     pub tokens: Arc<TokenClient>,
+    /// The keeper's App id, which its check run writes are made as.
+    pub app_id: u64,
     /// The keeper's bot login, `<slug>[bot]`.
     pub bot: Login,
+    /// The bot login of each bee config that loads ([`bee_configs`]), in its order; empty when
+    /// none does, and the keeper's skipped poster is then off.
+    pub bees: Vec<Login>,
 }
 
 /// Why the keeper App could not be loaded, one variant per step of [`load_keeper`]. No variant
@@ -1182,7 +1191,8 @@ pub enum KeeperError {
 /// through `lookup` and the home of `key_env`, takes the key store the config names, reads the
 /// private key from it once with `tools`, checks that the key signs an App JWT at the current
 /// time, and builds the token client that mints from that key held in memory, as the App id.
-/// It sends no request. A key rotated in the store is used from the next start.
+/// It also reads the bee configs once with [`bee_configs`], for the bee's bot logins. It sends
+/// no request. A key rotated in the store, or a bee config changed, is used from the next start.
 pub async fn load_keeper(
     api_base: &str,
     lookup: impl Fn(&str) -> Option<OsString>,
@@ -1190,7 +1200,11 @@ pub async fn load_keeper(
     tools: &Tools,
 ) -> Result<Keeper, KeeperError> {
     let env = key_env.map_err(KeeperError::Env)?;
-    let (_, config) = keeper_config(lookup, &env.home).map_err(KeeperError::Config)?;
+    let (_, config) = keeper_config(&lookup, &env.home).map_err(KeeperError::Config)?;
+    let bees = bee_configs(&lookup, &env.home)
+        .iter()
+        .map(AppConfig::bot_login)
+        .collect();
     let store = config.key_store().map_err(KeeperError::KeyStore)?;
     let key = read_key(
         store,
@@ -1207,7 +1221,9 @@ pub async fn load_keeper(
         .map_err(KeeperError::Client)?;
     Ok(Keeper {
         tokens: Arc::new(tokens),
+        app_id: config.app_id,
         bot: config.bot_login(),
+        bees,
     })
 }
 
@@ -1230,16 +1246,30 @@ pub(crate) fn tracked_repository(project: &ProjectRecord) -> Option<String> {
         .map(|tracker| tracker.locator.clone())
 }
 
-/// The branch `project`'s factory pull requests in `repository` merge into: the work branch of
-/// its code repository `repository`, or of its first code repository when none is that one;
-/// `None` for a project with no code repository.
-pub(crate) fn work_branch(project: &ProjectRecord, repository: &str) -> Option<BranchName> {
+/// The setup `project`'s factory pull requests in `repository` are judged by, with the branch
+/// they merge into and the CI checks they must pass: the setup of its code repository
+/// `repository`, or of its first code repository when none is that one; `None` for a project
+/// with no code repository.
+pub(crate) fn repository_setup(project: &ProjectRecord, repository: &str) -> Option<ProjectSetup> {
     let repositories = project.repositories();
     repositories
         .iter()
         .find(|code| code.repository.eq_ignore_ascii_case(repository))
         .or_else(|| repositories.first())
-        .map(|code| code.setup.work_branch.clone())
+        .map(|code| code.setup.clone())
+}
+
+/// What the state sync keeps of `project`, which tracks `repository`: the repository, the work
+/// branch and required CI checks of [`repository_setup`], and its code repositories; `None` for
+/// a project with no code repository.
+pub(crate) fn tracked(project: &ProjectRecord, repository: String) -> Option<Tracked> {
+    let setup = repository_setup(project, &repository)?;
+    Some(Tracked {
+        required_ci: setup.required_ci(),
+        work_branch: setup.work_branch,
+        repository,
+        code_repositories: code_repositories(project),
+    })
 }
 
 /// `project`'s code repositories hosted on GitHub, the `repository` of each of
@@ -1540,7 +1570,9 @@ fn start_state_sync(
         let builder = GitHubBuilder::new(
             &setup.api_base,
             keeper.tokens,
+            keeper.app_id,
             keeper.bot,
+            keeper.bees,
             &setup.self_logins,
             queue,
         );
@@ -1772,15 +1804,7 @@ async fn serve_plane(
         .iter()
         .filter_map(|project| {
             let repository = repositories.get(project.id())?.clone();
-            let work_branch = work_branch(project, &repository)?;
-            Some((
-                project.id().clone(),
-                Tracked {
-                    repository,
-                    work_branch,
-                    code_repositories: code_repositories(project),
-                },
-            ))
+            Some((project.id().clone(), tracked(project, repository)?))
         })
         .collect();
     let state_sync = StateSyncSetup {
@@ -2139,7 +2163,7 @@ mod tests {
 
     use super::{
         ApiListener, Log, Lost, Report, STOP_MARGIN, ServeError, ServeSettings, Task,
-        code_repositories, finish, host, host_when_open, mint_source, run_with_log,
+        code_repositories, finish, host, host_when_open, mint_source, run_with_log, tracked,
     };
     use crate::webhooks::{self, DeliveryLog, Limits, Receiver, Secret, SecretSource};
 
@@ -2184,6 +2208,49 @@ mod tests {
             code_repositories(&config.projects[0]),
             ["acme/widgets", "Acme/Gadgets"]
         );
+    }
+
+    /// A project entry `id` of one repository `repo`, with `required_ci` appended to it.
+    fn one_repository_project(id: &str, repo: &str, required_ci: &str) -> String {
+        let key = repo.replace('/', "--");
+        format!(
+            "  - project_id: {id}
+    repositories:
+      - repo_key: {key}
+        repo: {repo}
+        work_branch: main
+{required_ci}    trackers:
+      - tracker_key: {key}
+        repo: {repo}
+        mapping: default
+    locations:
+      definitions:
+        repo: {repo}
+        ref: main
+        path: .mintswarm
+      settings:
+        repo: acme/settings
+        ref: mintswarm-settings
+        path: ''
+    decision_tracker: {key}
+"
+        )
+    }
+
+    #[test]
+    fn tracked_takes_the_required_ci_of_the_setup_or_its_default() {
+        let config = plane_config(&format!(
+            "projects:\n{}{}",
+            one_repository_project("widgets", "acme/widgets", "        required_ci: [ci]\n"),
+            one_repository_project("gadgets", "acme/gadgets", ""),
+        ));
+        let listed =
+            tracked(&config.projects[0], "acme/widgets".to_owned()).expect("a code repository");
+        assert_eq!(listed.required_ci, ["ci"]);
+        assert_eq!(listed.work_branch.0, "main");
+        let defaulted =
+            tracked(&config.projects[1], "acme/gadgets".to_owned()).expect("a code repository");
+        assert_eq!(defaulted.required_ci, ["gates"]);
     }
 
     #[test]

@@ -1918,8 +1918,11 @@ def test_keeper_helpers(tmp: Path):
     check("msw_state mints queued as the bee and every other value as the keeper; msw_short_title as the keeper", ok,
           f"exit {done.returncode}, {lines}, {done.stderr.strip()[-300:]}")  # fmt: skip
     servers = [line for line in lines if line.startswith("server ")]
-    check("msw_assign and msw_release pass the repository, the number and the reason to mintswarm-server",
-          servers == ["server assign --repo example/repo 1 plan", "server release --repo example/repo 5 pr"],
+    base = git(repo, "rev-parse", "HEAD").strip()
+    check("msw_assign passes the repository, the work branch's full commit id, the number and the reason, "
+          "and msw_release the repository, the number and the reason, to mintswarm-server",
+          servers == [f"server assign --repo example/repo --base {base} 1 plan",
+                      "server release --repo example/repo 5 pr"],
           str(servers))  # fmt: skip
 
 
@@ -2374,7 +2377,8 @@ def test_plan_package_facts(tmp: Path):
     want = ["request", "--repo", "example/repo", "--issue", "1", "--kind", "plan_approval", "--stage", "plan"]
     want += ["--url", "https://example.invalid/comment", "--time", "2026-12-03T10:00:00Z"]
     ok = done.returncode == 0 and facts(stub) == [want] and log.endswith("state 1 awaiting approval\n")
-    ok = ok and "server assign --repo example/repo 1 plan\n" in log
+    tip = git(repo, "rev-parse", "refs/remotes/origin/feat/1-x").strip()
+    ok = ok and f"server assign --repo example/repo --base {tip} 1 plan\n" in log
     check("plan-package assigns the owner as the keeper, then records the plan request at the package's created_at", ok,
           f"exit {done.returncode}, calls {facts(stub)}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
     package = (stub / "comments.md").read_text()
@@ -3006,6 +3010,7 @@ def test_check_templates(tmp: Path):
     sample = {name: CHECK_TEMPLATES / f"{name}.example.json" for name in ("session", "gates", "review", "landing")}
     answered = CHECK_TEMPLATES / "address-answered.example.json"
     progress = write(tmp, "progress.json", {"job": "mintswarm-1-x", "round": 2, "cap": 5, "state": "in_progress"})
+    approved = write(tmp, "approved.json", {"job": "mintswarm-1-x", "round": 2, "cap": 5, "state": "success"})
     session = json.loads(sample["session"].read_text())
     for template, bindings, want in (
         ("gates-title.md", {"session": sample["session"], "gates": sample["gates"]}, None),
@@ -3018,6 +3023,9 @@ def test_check_templates(tmp: Path):
         ("landing-floor-title.md", {"session": sample["session"]}, "Landing floor: require-human-paths hit"),
         ("landing-floor-title.md", {"session": progress}, "Landing: assessing"),
         ("landing-title.md", {"session": sample["session"], "landing": sample["landing"]}, None),
+        ("landing-approved-title.md", {"session": approved}, "Landing: approved"),
+        ("landing-approved-title.md", {"session": sample["session"]}, "Landing: changes requested"),
+        ("landing-approved-title.md", {"session": progress}, "Landing: awaiting approval"),
     ):  # fmt: skip
         done = render(tmp, template, **bindings)
         text = done.stdout

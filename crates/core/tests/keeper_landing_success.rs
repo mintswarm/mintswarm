@@ -1,0 +1,222 @@
+//! The keeper's success post against the fake tracker: which earlier state [`before`] reads from
+//! a head's check runs, and how [`post_success`] and [`restore`] retry. Cases check states, posts
+//! and outcome classes, never wording.
+// Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
+#![cfg(test)]
+
+use mintswarm_core::keeper::landing_success::{
+    Before, LandingCheck, before, is_keeper_landing, own_slug, post_success, restore,
+};
+use mintswarm_core::keeper::skipped::LANDING_CHECK;
+use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError};
+use mintswarm_domain::ids::{PrNumber, RevId};
+use mintswarm_domain::tracker::{CheckRun, Login};
+use mintswarm_github::CheckRunState;
+
+const KEEPER: &str = "mintswarm-dev-keeper[bot]";
+const KEEPER_APP: &str = "mintswarm-dev-keeper";
+const OTHER_KEEPER_APP: &str = "mintswarm-keeper";
+
+fn keeper() -> Login {
+    Login(KEEPER.to_owned())
+}
+
+fn head() -> RevId {
+    RevId("c".repeat(40))
+}
+
+fn landing(app: &str, status: &str, conclusion: Option<&str>) -> CheckRun {
+    CheckRun {
+        id: 1,
+        name: LANDING_CHECK.to_owned(),
+        status: status.to_owned(),
+        conclusion: conclusion.map(str::to_owned),
+        app: Some(app.to_owned()),
+        suite: Some(3),
+    }
+}
+
+fn done(app: &str, conclusion: &str) -> CheckRun {
+    landing(app, "completed", Some(conclusion))
+}
+
+#[test]
+fn the_own_slug_drops_the_bot_suffix() {
+    assert_eq!(own_slug(&keeper()), KEEPER_APP);
+    assert_eq!(own_slug(&Login("Keeper[BOT]".to_owned())), "Keeper");
+    assert_eq!(own_slug(&Login("keeper".to_owned())), "keeper");
+}
+
+#[test]
+fn before_reads_each_state_of_the_keepers_own_run() {
+    let cases = [
+        ("success", Before::Success),
+        ("failure", Before::State(CheckRunState::Failure)),
+        (
+            "action_required",
+            Before::State(CheckRunState::ActionRequired),
+        ),
+        ("neutral", Before::State(CheckRunState::Neutral)),
+        ("skipped", Before::State(CheckRunState::Skipped)),
+        ("cancelled", Before::State(CheckRunState::ActionRequired)),
+        ("timed_out", Before::State(CheckRunState::ActionRequired)),
+        ("stale", Before::State(CheckRunState::ActionRequired)),
+    ];
+    for (conclusion, expected) in cases {
+        assert_eq!(
+            before(&[done(KEEPER_APP, conclusion)], &keeper()),
+            expected,
+            "{conclusion}"
+        );
+    }
+    assert_eq!(
+        before(&[landing(KEEPER_APP, "in_progress", None)], &keeper()),
+        Before::State(CheckRunState::InProgress)
+    );
+    assert_eq!(
+        before(&[landing(KEEPER_APP, "queued", None)], &keeper()),
+        Before::State(CheckRunState::InProgress)
+    );
+}
+
+#[test]
+fn before_counts_only_the_keepers_own_run() {
+    // No run at all, a foreign App's run and another check's run are absent.
+    assert_eq!(before(&[], &keeper()), Before::Absent);
+    assert_eq!(
+        before(&[done("someone-else", "success")], &keeper()),
+        Before::Absent
+    );
+    let mut gates = done(KEEPER_APP, "success");
+    gates.name = "gates".to_owned();
+    assert_eq!(before(&[gates], &keeper()), Before::Absent);
+
+    // A merge.apps App's success beside the keeper's own failure: the keeper's own counts.
+    let both = [
+        done(OTHER_KEEPER_APP, "success"),
+        done(KEEPER_APP, "failure"),
+    ];
+    assert_eq!(
+        before(&both, &keeper()),
+        Before::State(CheckRunState::Failure)
+    );
+    // The merge.apps App's success alone is not the keeper's run.
+    assert_eq!(
+        before(&[done(OTHER_KEEPER_APP, "success")], &keeper()),
+        Before::Absent
+    );
+    // The keeper's own success is kept.
+    assert_eq!(
+        before(&[done(KEEPER_APP, "success")], &keeper()),
+        Before::Success
+    );
+}
+
+#[test]
+fn the_skipped_posters_matcher_takes_every_keeper_app() {
+    let apps = vec![KEEPER_APP.to_owned(), OTHER_KEEPER_APP.to_owned()];
+    assert!(is_keeper_landing(
+        &done(KEEPER_APP, "success"),
+        &keeper(),
+        &[]
+    ));
+    assert!(is_keeper_landing(
+        &done(OTHER_KEEPER_APP, "success"),
+        &keeper(),
+        &apps
+    ));
+    assert!(!is_keeper_landing(
+        &done(OTHER_KEEPER_APP, "success"),
+        &keeper(),
+        &[]
+    ));
+    let mut gates = done(OTHER_KEEPER_APP, "success");
+    gates.name = "gates".to_owned();
+    assert!(!is_keeper_landing(&gates, &keeper(), &apps));
+}
+
+#[tokio::test]
+async fn the_success_post_is_tried_once_more_on_a_failure_that_may_clear() {
+    let fake = FakeTracker::new(keeper());
+    fake.script_check_posts(vec![Some(false), None]);
+    post_success(&fake, &head()).await.unwrap();
+    let posts = fake.posted_check_runs();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].state, CheckRunState::Success);
+    assert_eq!(posts[0].name, LANDING_CHECK);
+    assert_eq!(posts[0].sha, head());
+
+    // Two failures that may clear: the second's error.
+    let fake = FakeTracker::new(keeper());
+    fake.script_check_posts(vec![Some(false), Some(false), None]);
+    let error = post_success(&fake, &head()).await.unwrap_err();
+    assert!(matches!(
+        error,
+        FakeTrackerError::CheckPostFailed { for_good: false }
+    ));
+    assert!(fake.posted_check_runs().is_empty());
+}
+
+#[tokio::test]
+async fn the_success_post_is_not_tried_again_when_refused_for_good() {
+    let fake = FakeTracker::new(keeper());
+    fake.script_check_posts(vec![Some(true), None]);
+    let error = post_success(&fake, &head()).await.unwrap_err();
+    assert!(matches!(
+        error,
+        FakeTrackerError::CheckPostFailed { for_good: true }
+    ));
+    assert!(fake.posted_check_runs().is_empty());
+    // The unused scripted answer accepts the next post: only one was tried.
+    post_success(&fake, &head()).await.unwrap();
+    assert_eq!(fake.posted_check_runs().len(), 1);
+}
+
+#[tokio::test]
+async fn the_restore_sets_the_earlier_state_or_action_required() {
+    let cases = [
+        (
+            Before::State(CheckRunState::Failure),
+            CheckRunState::Failure,
+        ),
+        (
+            Before::State(CheckRunState::InProgress),
+            CheckRunState::InProgress,
+        ),
+        (Before::Absent, CheckRunState::ActionRequired),
+    ];
+    for (earlier, expected) in cases {
+        let fake = FakeTracker::new(keeper());
+        let landing = restore(&fake, &PrNumber(1), &head(), earlier).await;
+        assert_eq!(landing, LandingCheck::Restored(expected), "{earlier:?}");
+        let posts = fake.posted_check_runs();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].state, expected);
+    }
+}
+
+#[tokio::test]
+async fn the_restore_is_tried_once_more_and_reports_a_failure() {
+    let fake = FakeTracker::new(keeper());
+    fake.script_check_posts(vec![Some(false), None]);
+    let landing = restore(&fake, &PrNumber(1), &head(), Before::Absent).await;
+    assert_eq!(
+        landing,
+        LandingCheck::Restored(CheckRunState::ActionRequired)
+    );
+    assert_eq!(fake.posted_check_runs().len(), 1);
+
+    let fake = FakeTracker::new(keeper());
+    fake.script_check_posts(vec![Some(false), Some(false)]);
+    let landing = restore(&fake, &PrNumber(1), &head(), Before::Absent).await;
+    assert_eq!(landing, LandingCheck::RestoreFailed);
+    assert_eq!(landing.name(), "restore_failed");
+    assert!(fake.posted_check_runs().is_empty());
+
+    // Refused for good: one try only.
+    let fake = FakeTracker::new(keeper());
+    fake.script_check_posts(vec![Some(true), None]);
+    let landing = restore(&fake, &PrNumber(1), &head(), Before::Absent).await;
+    assert_eq!(landing, LandingCheck::RestoreFailed);
+    assert!(fake.posted_check_runs().is_empty());
+}

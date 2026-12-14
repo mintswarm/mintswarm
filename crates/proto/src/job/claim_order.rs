@@ -8,11 +8,10 @@
 //! 3. phase-2 entries, in the order of the project's stride schedule ([`ShareState::ranked`]).
 //!
 //! The phase-2 guard lets the entry next in line go before the phase-1 stages once it has
-//! waited longer than the guard. [`ranked`] builds one project's list, [`merged`] merges the
-//! lists of several projects by class, score, readiness and id, and [`admit`] walks the result
-//! for one claim, skipping without a charge what the claimer may not take or what does not fit, so the
-//! caller charges only the entries it grants. No rule here reads a clock: the caller passes its
-//! own.
+//! waited longer than the guard. [`ranked`] builds one project's list, and [`admit`] walks it
+//! for one claim, skipping without a charge what the claimer may not take or what does not fit,
+//! so the caller charges only the entries it grants. No rule here reads a clock: the caller
+//! passes its own.
 
 use std::cmp::Reverse;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -168,68 +167,6 @@ pub fn ranked<'a>(
     }
     order.extend(phase_one);
     order.extend(entries);
-    order
-}
-
-/// One project's list as [`merged`] takes it: the list [`ranked`] gave and the stride schedule it
-/// was ranked under, whose scores weigh its heads.
-pub type ProjectList<'a, 's> = (Vec<&'a ClaimCandidate>, &'s ShareState);
-
-/// Several projects' ranked lists merged into one claim order, each project's own order kept.
-///
-/// At each step the list whose head goes first across projects gives its head, by, in order:
-///
-/// 1. its tier: a continuation, then a phase-1 stage or an entry the phase-2 guard moved ahead
-///    of its project's waiting phase-1 stages, then any other entry;
-/// 2. its priority score under its own project's schedule, higher first;
-/// 3. its readiness: `open_since` for a continuation or a phase-1 stage, `phase2_ready_at` for
-///    an entry, `now` when it has none;
-/// 4. its id, a decimal id by its value.
-///
-/// So no project goes ahead of another by its id. Fair share between projects is not decided
-/// here.
-pub fn merged<'a>(lists: Vec<ProjectList<'a, '_>>, now: SystemTime) -> Vec<&'a ClaimCandidate> {
-    let total = lists.iter().map(|(list, _)| list.len()).sum();
-    let mut next = vec![0_usize; lists.len()];
-    let mut order = Vec::with_capacity(total);
-    loop {
-        let head = lists
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (list, share))| {
-                let at = next[i];
-                let candidate = *list.get(at)?;
-                let tier = match candidate.class {
-                    ClaimClass::Continuation => 0,
-                    ClaimClass::PhaseOne => 1,
-                    ClaimClass::Entry
-                        if list[at + 1..]
-                            .iter()
-                            .any(|later| later.class == ClaimClass::PhaseOne) =>
-                    {
-                        1
-                    }
-                    ClaimClass::Entry => 2,
-                };
-                let ready = match candidate.class {
-                    ClaimClass::Entry => candidate.phase2_ready_at.unwrap_or(now),
-                    _ => candidate.open_since,
-                };
-                let key = (
-                    tier,
-                    Reverse(share.score(candidate.level)),
-                    ready,
-                    id_order(&candidate.job),
-                );
-                Some((key, i, candidate))
-            })
-            .min_by(|a, b| a.0.cmp(&b.0));
-        let Some((_, i, candidate)) = head else {
-            break;
-        };
-        next[i] += 1;
-        order.push(candidate);
-    }
     order
 }
 

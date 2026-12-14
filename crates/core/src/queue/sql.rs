@@ -395,7 +395,8 @@ pub(super) const KEPT_CLOCK: &str = concat!("SELECT ", clock!());
 /// and is ready but for its own `capacity` edge, as the assigner reads readiness: a runner job,
 /// `open` or `failed`, past `not_before`, not refused, not exhausted (`$1` the default
 /// `max_attempts`, `$2` and `$3` the per-kind overrides' kinds and maxima), in a work item that
-/// is not paused. A stamp is never moved: a retry, an expiry or a level change keeps it.
+/// is not paused and belongs to project `$5`, or to any project when `$5` is NULL. A stamp is
+/// never moved: a retry, an expiry or a level change keeps it.
 pub(super) const STAMP_PHASE2_READY: &str = concat!(
     "UPDATE mintswarm.jobs j SET phase2_ready_at = ",
     clock!(),
@@ -411,12 +412,14 @@ pub(super) const STAMP_PHASE2_READY: &str = concat!(
      FROM unnest($2::text[], $3::bigint[]) AS o(kind, max_attempts) \
      WHERE o.kind = j.kind), $1::bigint) \
      AND NOT EXISTS (SELECT 1 FROM mintswarm.job_blocks b \
-     WHERE b.blocked_id = j.id AND b.reason <> 'BLOCK_REASON_CAPACITY')"
+     WHERE b.blocked_id = j.id AND b.reason <> 'BLOCK_REASON_CAPACITY') \
+     AND ($5::text IS NULL OR (SELECT w.project_id FROM mintswarm.work_items w \
+     WHERE w.id = j.work_item_id) = $5::text)"
 );
 
 /// The candidates of a runner's take, at the kept clock: every runner job ready as [`TAKE`]
-/// reads readiness, of the kinds `$5` or any kind when NULL, in the projects of runner `$1`'s
-/// ready assignments, whoever it is assigned to. `$2` is the default `max_attempts`, `$3` and
+/// reads readiness, of the kinds `$5` or any kind when NULL, in project `$1`, the taking
+/// runner's own, whoever it is assigned to. `$2` is the default `max_attempts`, `$3` and
 /// `$4` the per-kind overrides' kinds and maxima, `$6` the phase-2 kinds and `$7` the implement
 /// kind. Each row gives the job's key, kind, project, priority, `open_since`,
 /// `phase2_ready_at`, assigned runner and whether its work item has started its phase 2, in no
@@ -438,12 +441,12 @@ pub(super) const TAKE_CANDIDATES: &str = concat!(
      AND j.refused_at IS NULL \
      AND j.attempts < coalesce(o.max_attempts, $2::bigint) \
      AND NOT EXISTS (SELECT 1 FROM mintswarm.job_blocks b WHERE b.blocked_id = j.id) \
+     AND coalesce(j.project_id, w.project_id) = $1::text \
      AND ($5::text[] IS NULL OR j.kind = ANY($5::text[]))) \
      SELECT r.id, r.kind, r.project, r.priority, r.open_since, r.phase2_ready_at, \
      r.assigned_runner, ",
     item_started!("r.work_item_id", "$6", "$7"),
-    " FROM ready r \
-     WHERE r.project IN (SELECT a.project FROM ready a WHERE a.assigned_runner = $1::text)"
+    " FROM ready r"
 );
 
 /// Grants the jobs `$1` as [`TAKE`] grants what it picks: `$2` the holder, `$3` the lease in
@@ -678,10 +681,11 @@ pub(super) const LOG_RECORD: &str = "INSERT INTO mintswarm.job_attempts \
       outcome, usage) \
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text::jsonb)";
 
-/// Locks the row of runner `$1` `FOR SHARE` and gives whether it is revoked; no row for a runner
-/// that is not registered. A revocation, which locks the row `FOR UPDATE`, therefore commits
+/// Locks the row of runner `$1` `FOR SHARE` and gives whether it is revoked and the project it
+/// registered to; no row for a runner that is not registered. A revocation, which locks the row `FOR UPDATE`, therefore commits
 /// either before the transaction that took this lock reads it or after that transaction ends.
-pub(super) const SHARE_RUNNER: &str = "SELECT r.revoked_at IS NOT NULL FROM mintswarm.runners r \
+pub(super) const SHARE_RUNNER: &str = "SELECT r.revoked_at IS NOT NULL, r.project_id \
+     FROM mintswarm.runners r \
      WHERE r.runner_id = $1::text FOR SHARE";
 
 /// Renews the leases fenced by the attempts `$1` and epochs `$2` that have not expired, by `$3`
@@ -808,9 +812,9 @@ pub(super) const ASSIGN_CANDIDATES: &str = concat!(
     " ORDER BY j.priority DESC, j.open_since, j.id"
 );
 
-/// The live runners at the kept clock, `$1` the liveness window in seconds: each one's id,
-/// project, mode, state, free and total workers, load, kept workers and capabilities, and
-/// whether it is throttled and whether its budget is used up.
+/// The live runners of project `$2` at the kept clock, `$1` the liveness window in seconds: each
+/// one's id, project, mode, state, free and total workers, load, kept workers and capabilities,
+/// and whether it is throttled and whether its budget is used up.
 pub(super) const LIVE_RUNNERS: &str = concat!(
     "SELECT r.runner_id, r.project_id, r.mode, r.state, r.workers_free, r.workers_total, \
      r.load::text, r.suspended_kept, r.capabilities::text, ",
@@ -819,13 +823,13 @@ pub(super) const LIVE_RUNNERS: &str = concat!(
     runner_budget_exhausted!(kept),
     " FROM mintswarm.runners r WHERE ",
     runner_live!(kept, "$1"),
-    " ORDER BY r.runner_id"
+    " AND r.project_id = $2::text ORDER BY r.runner_id"
 );
 
 /// Each runner's assignments it could claim now, at the kept clock, as [`TAKE`] would grant
 /// them: its `open` and `failed` runner jobs past `not_before`, not refused, not exhausted, in a
-/// work item that is not paused and blocked by nothing; `$1` the default `max_attempts`, `$2`
-/// and `$3` the per-kind overrides' kinds and maxima.
+/// work item that is not paused and blocked by nothing, of project `$4`; `$1` the default
+/// `max_attempts`, `$2` and `$3` the per-kind overrides' kinds and maxima.
 pub(super) const PENDING_ASSIGNMENTS: &str = concat!(
     "WITH overrides(kind, max_attempts) AS (\
      SELECT * FROM unnest($2::text[], $3::bigint[])) \
@@ -835,6 +839,7 @@ pub(super) const PENDING_ASSIGNMENTS: &str = concat!(
      WHERE j.executor = 'EXECUTOR_RUNNER' \
      AND j.status IN ('JOB_STATUS_OPEN', 'JOB_STATUS_FAILED') \
      AND j.assigned_runner IS NOT NULL \
+     AND coalesce(j.project_id, w.project_id) = $4::text \
      AND j.not_before <= ",
     clock!(),
     " AND NOT coalesce(w.paused, false) \

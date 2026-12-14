@@ -19,9 +19,13 @@
 //!   GitHub code repositories ([`StateSync::with_code_repositories`]), whose pull requests'
 //!   deliveries plan `reconcile_pull`. Approvals and the keeper are on: the hand-off reduces
 //!   deliveries for them ([`StateSync::with_approvals`]), the evaluators judge approval commands
-//!   ([`Evaluator::with_approvals`]) and evaluate each factory pull request against the
-//!   project's work branch ([`Evaluator::with_keeper`]), and neither judges nor answers a
-//!   comment created before `approvals.since`. [`keeper_tracker`] builds the
+//!   ([`Evaluator::with_approvals`]), reading an unowned issue's root code owners at the work
+//!   branch's head ([`Evaluator::with_work_branch`]), and evaluate each pull request against
+//!   the project's work branch ([`Evaluator::with_keeper`]): a pipeline pull request for a
+//!   merge, and any other
+//!   into the work branch for the skipped poster, which is off, with a `skipped_poster_off`
+//!   line, when no bee config loads. They neither judge nor answer a comment created before
+//!   `approvals.since`. [`keeper_tracker`] builds the
 //!   tracker as the keeper: each decision write state-sync makes, the value, its status and the
 //!   blocker note, mints a decision-write token, `issues` and `pull_requests` write and
 //!   `metadata` read, for the project's repository only.
@@ -66,21 +70,22 @@ use mintswarm_core::state_sync::rule::Cause;
 use mintswarm_core::state_sync::store::{CheckpointStore, PgCheckpoints};
 use mintswarm_core::state_sync::{Served, Settings};
 use mintswarm_core::tracker::github::{GitHubClients, GitHubTracker, InstallationTokens};
-use mintswarm_core::tracker::{Listing, ReadFailure};
+use mintswarm_core::tracker::{CheckRunPosts, Listing, ReadFailure};
 use mintswarm_core::watch::{
     AdmissionLookup, AdmissionSettings, HandOff, Normalised, ProjectAdmission,
 };
+use mintswarm_domain::hosting::RepoReads;
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
 use mintswarm_domain::item_dag::{ItemKey, reconcile_key};
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::tracker::{
-    ArtifactReads, Assignments, Collaborators, CommentEdits, Comments, FieldHistory, Fields,
-    Issues, Links, Login, Reactions, Statuses, TrackerBase,
+    ArtifactReads, Assignments, CodeOwners, Collaborators, CommentEdits, Comments, FieldHistory,
+    Fields, Issues, Links, Login, Reactions, Statuses, TrackerBase,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
-    ClientError, Clock, CommentClient, ContentLimiter, FieldClient, GitHubReads, IssueWrites,
-    MergeClient, PullWrites, RetryPolicy, ReviewWrites, StatusClient, TokenClient,
+    CheckRunWrites, ClientError, Clock, CommentClient, ContentLimiter, FieldClient, GitHubReads,
+    IssueWrites, MergeClient, PullWrites, RetryPolicy, ReviewWrites, StatusClient, TokenClient,
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::Coalesced;
@@ -156,6 +161,8 @@ where
         + CommentEdits
         + ArtifactReads
         + FieldHistory
+        + CodeOwners
+        + RepoReads
         + Listing
         + Send
         + Sync
@@ -216,6 +223,9 @@ pub struct Built<T, B, C> {
     pub keeper: Login,
     /// The plane's other own logins.
     pub peers: Vec<Login>,
+    /// The bee's bot logins, which the pipeline pull request rule reads; with none, the keeper's
+    /// skipped poster is off.
+    pub bees: Vec<Login>,
 }
 
 /// What [`ProjectBuilder::build`] gives for a builder `P`.
@@ -250,8 +260,10 @@ pub trait ProjectBuilder: Send + Sync + 'static {
 pub struct GitHubBuilder {
     api_base: String,
     tokens: Arc<TokenClient>,
+    app_id: u64,
     keeper: Login,
     peers: Vec<Login>,
+    bees: Vec<Login>,
     blobs: Arc<PgBlobs>,
     store: Arc<PgCheckpoints>,
 }
@@ -266,13 +278,15 @@ impl std::fmt::Debug for GitHubBuilder {
 }
 
 impl GitHubBuilder {
-    /// The builder on the API at `api_base`, minting with `tokens` as the keeper `keeper`, with
-    /// `self_logins` the plane's own logins (the keeper's is dropped from its peers), and the
-    /// queue's database.
+    /// The builder on the API at `api_base`, minting with `tokens` as the keeper `keeper`, the
+    /// App `app_id`, with `bees` the bee's bot logins, `self_logins` the plane's own logins (the
+    /// keeper's is dropped from its peers), and the queue's database.
     pub fn new(
         api_base: &str,
         tokens: Arc<TokenClient>,
+        app_id: u64,
         keeper: Login,
+        bees: Vec<Login>,
         self_logins: &[Login],
         queue: &PgJobQueue,
     ) -> Self {
@@ -284,8 +298,10 @@ impl GitHubBuilder {
         Self {
             api_base: api_base.to_owned(),
             tokens,
+            app_id,
             keeper,
             peers,
+            bees,
             blobs: Arc::new(PgBlobs::new(queue.pool().clone())),
             store: Arc::new(PgCheckpoints::new(queue.pool().clone())),
         }
@@ -299,10 +315,13 @@ impl GitHubBuilder {
 /// records and assignees, for the decision-write set
 /// ([`mintswarm_github::Permissions::decision_write`]). An approving review asks for
 /// [`mintswarm_github::ReviewWrites::permissions`], a review thread's reply or resolution for
-/// [`GitHubTracker::thread_permissions`], and a merge uses the token its caller passes in.
+/// [`GitHubTracker::thread_permissions`], a check run post for
+/// [`mintswarm_github::CheckRunWrites::permissions`], written as the App `app_id`, and a merge
+/// uses the token its caller passes in.
 pub fn keeper_tracker<T: InstallationTokens>(
     api_base: &str,
     tokens: Arc<T>,
+    app_id: u64,
     keeper: &Login,
     peers: &[Login],
     repository: &str,
@@ -311,7 +330,7 @@ pub fn keeper_tracker<T: InstallationTokens>(
     let (owner, repo) = repository
         .split_once('/')
         .ok_or_else(|| format!("the repository {repository:?} is not owner/name"))?;
-    let clients = clients(api_base, keeper, owner, repo, settings)
+    let clients = clients(api_base, app_id, keeper, owner, repo, settings)
         .map_err(|error| crate::serve::chain(&error))?;
     let own = std::iter::once(keeper.clone())
         .chain(peers.iter().cloned())
@@ -319,9 +338,11 @@ pub fn keeper_tracker<T: InstallationTokens>(
     Ok(GitHubTracker::new(api_base, owner, repo, tokens, clients).with_own_logins(own))
 }
 
-/// The clients of the keeper's tracker over `owner/repo` on the API at `api`, under `settings`.
+/// The clients of the keeper's tracker over `owner/repo` on the API at `api`, as the App
+/// `app_id`, under `settings`.
 fn clients(
     api: &str,
+    app_id: u64,
     keeper: &Login,
     owner: &str,
     repo: &str,
@@ -354,7 +375,8 @@ fn clients(
         writes: IssueWrites::new(api, owner, repo, Arc::clone(&limiter))?.with_retry(retry),
         merges: MergeClient::new(api, owner, repo)?.with_retry(retry),
         pulls: PullWrites::new(api, owner, repo, Arc::clone(&limiter))?.with_retry(retry),
-        reviews: ReviewWrites::new(api, owner, repo, limiter)?.with_retry(retry),
+        reviews: ReviewWrites::new(api, owner, repo, Arc::clone(&limiter))?.with_retry(retry),
+        checks: CheckRunWrites::new(api, owner, repo, app_id, limiter)?.with_retry(retry),
     })
 }
 
@@ -371,6 +393,7 @@ impl ProjectBuilder for GitHubBuilder {
         let tracker = keeper_tracker(
             &self.api_base,
             Arc::clone(&self.tokens),
+            self.app_id,
             &self.keeper,
             &self.peers,
             repository,
@@ -382,18 +405,24 @@ impl ProjectBuilder for GitHubBuilder {
             store: Arc::clone(&self.store),
             keeper: self.keeper.clone(),
             peers: self.peers.clone(),
+            bees: self.bees.clone(),
         })
     }
 }
 
-/// The repository a project tracks, the branch its factory pull requests merge into, and its
-/// code repositories, whose pull requests deliveries reconcile and the sweep lists.
+/// The repository a project tracks, the branch its factory pull requests merge into and the CI
+/// checks they must pass, and its code repositories, whose pull requests deliveries reconcile
+/// and the sweep lists.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tracked {
     /// The repository whose issues the project tracks, `owner/name`.
     pub repository: String,
     /// The work branch of the project's code repository.
     pub work_branch: BranchName,
+    /// The required CI check names of the project's code repository, as
+    /// [`ProjectSetup::required_ci`](mintswarm_domain::setup::ProjectSetup::required_ci) gives
+    /// them, which the keeper's merge guard requires from `github-actions`.
+    pub required_ci: Vec<String>,
     /// The project's code repositories hosted on GitHub, `owner/name`, as
     /// [`crate::serve::code_repositories`] gives them.
     pub code_repositories: Vec<String>,
@@ -407,7 +436,8 @@ pub struct LoadSetup<P: ProjectBuilder> {
     pub queue: PgJobQueue,
     /// Each project's loaded admission settings, which hold `tracker.state` and the rest.
     pub admission: ProjectAdmission,
-    /// The repository each project tracks, its work branch and its code repositories.
+    /// The repository each project tracks, its work branch and required CI checks, and its code
+    /// repositories.
     pub repositories: HashMap<ProjectId, Tracked>,
     /// `approvals.since` of the plane's settings: no comment created before it counts, unless
     /// one of the plane's own logins wrote it; `None` counts every comment.
@@ -483,8 +513,9 @@ async fn start_priority_reads<P: ProjectBuilder>(
 ///
 /// For each it reads the project's loaded settings, builds its tracker and stores with the
 /// builder, and sets its sweep (over its code repositories), commit entry and swept entry in the
-/// tables. With `tracker.state` it also sets its evaluators (approvals and the keeper on) and
-/// hand-off (approvals on), and reports a `loaded` [`Report::StateSync`] line; without it, it
+/// tables. With `tracker.state` it also sets its evaluators (approvals and the keeper on, the
+/// keeper's skipped poster with the built bee logins, and a `skipped_poster_off` line when there
+/// are none) and hand-off (approvals on), and reports a `loaded` [`Report::StateSync`] line; without it, it
 /// reports one `off` line and sets a reconcile-only hand-off ([`StateSync::reconcile_only`]),
 /// and its sweep plans no `evaluate`. Either hand-off plans `reconcile_pull` for the pull
 /// requests of its code repositories. Either way it plans the start sweep with [`plan_sweep`],
@@ -514,6 +545,7 @@ pub async fn load_projects<P>(
         + Listing
         + MergeTracker
         + MergeTokens<P::Tracker>
+        + CheckRunPosts
         + Send
         + Sync
         + 'static,
@@ -532,6 +564,7 @@ pub async fn load_projects<P>(
         let Some(Tracked {
             repository,
             work_branch,
+            required_ci,
             code_repositories,
         }) = setup.repositories.get(&project)
         else {
@@ -600,8 +633,20 @@ pub async fn load_projects<P>(
             },
         )
         .with_approvals()
-        .with_keeper(work_branch.clone())
+        .with_work_branch(work_branch.clone())
+        .with_keeper(work_branch.clone(), required_ci.clone(), built.bees.clone())
         .with_sink(Arc::clone(&setup.sink));
+        if built.bees.is_empty() {
+            report(&Report::StateSync {
+                project: project.0.clone(),
+                event: "skipped_poster_off",
+                error: Some(
+                    "no bee config loads, so no pull request is known to be the pipeline's and \
+                     the keeper posts no mintswarm/landing skipped"
+                        .to_owned(),
+                ),
+            });
+        }
         tables.evaluators.set(&project, evaluator);
         tables.hand_offs.set(
             &project,

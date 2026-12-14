@@ -108,6 +108,26 @@ describe("the module before it starts", () => {
   });
 });
 
+describe("the status pin", () => {
+  it("is cleared when the module starts", async () => {
+    const engine = new FakeEngine(new FakeHost());
+    const hooks = engine.hooks(register);
+    await hooks.start({});
+    expect(engine.statuses).toEqual([undefined]);
+  });
+
+  it("does not stop the start when the engine refuses to clear it", async () => {
+    const engine = new FakeEngine(new FakeHost());
+    engine.statusError = new Error("no status pin here");
+    const hooks = engine.hooks(register);
+    await hooks.start({});
+    expect(engine.statuses).toEqual([]);
+    expect(engine.tools.map((tool) => tool.name)).toEqual([ADD, REMOVE, WATCH_ADD, WATCH_REMOVE]);
+    expect(engine.registered).toContain(COMMAND);
+    expect(engine.host.logs.filter((text) => text.includes("could not start"))).toEqual([]);
+  });
+});
+
 describe("the tools", () => {
   it("are registered at the session's start with their schemas in the prompt", async () => {
     const { engine, entry } = await started();

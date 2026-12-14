@@ -6,19 +6,21 @@
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
+use std::collections::BTreeMap;
+
 use mintswarm_config::{
     AWAITING_APPROVAL, Action, ActionTable, ActionTrust, People, Stage, Trust, TrustMatch,
 };
 use mintswarm_core::approvals::judge::{
-    Approver, ApproverNotRead, Binding, Facts, Judged, Refusal, Verdict, decision_before, judge,
-    latest_package, needs_approver, placed,
+    Approver, ApproverNotRead, Binding, Facts, Judged, Refusal, Verdict, deciders, decision_before,
+    judge, latest_package, needs_approver, placed,
 };
 use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::field::{FieldChange, FieldChangeKind};
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{Comment, Issue, IssueType, Login, RepoRole};
 use mintswarm_rules::command::{BindingEntry, Command, Hint, PackageKind, binding_list};
-use mintswarm_rules::render::decision::{Marker, Ruling};
+use mintswarm_rules::render::decision::{self, Marker, Ruling};
 
 const BOT: &str = "mintswarm-dev-keeper[bot]";
 const OWNER: &str = "zmij";
@@ -811,9 +813,13 @@ fn a_targeted_reject_needs_the_approver_but_does_not_come_before_a_label() {
     let owner = Login(OWNER.to_owned());
     let targeted = [package(10, 0), comment(11, OWNER, 5, "reject analysis")];
     assert!(needs_approver(&targeted, &own));
-    assert!(!decision_before(&targeted, &own, Some(&owner), &at(9)));
+    let approver = Approver::Owner {
+        login: &owner,
+        role: RepoRole::Write,
+    };
+    assert!(!decision_before(&targeted, &own, &approver, &at(9)));
     let bare = [package(10, 0), comment(11, OWNER, 5, "reject")];
-    assert!(decision_before(&bare, &own, Some(&owner), &at(9)));
+    assert!(decision_before(&bare, &own, &approver, &at(9)));
 }
 
 #[test]
@@ -1097,4 +1103,179 @@ fn a_late_approve_after_a_newer_package_predates_it() {
         awaited_then("in review"),
     );
     assert_eq!(refusal_of(&case, 11), Refusal::Predates);
+}
+
+// An unowned issue: a bot filed it and no person-filed ancestor, so any person with write
+// access approves it.
+
+/// `entries` as the roles an unowned issue is judged with, for the whole test.
+fn unowned(entries: &[(&str, RepoRole)]) -> Approver<'static> {
+    let roles: BTreeMap<Login, RepoRole> = entries
+        .iter()
+        .map(|(login, role)| (Login((*login).to_owned()), *role))
+        .collect();
+    Approver::Unowned {
+        roles: Box::leak(Box::new(roles)),
+    }
+}
+
+/// The plane's no-owner refusal of `command`, as it posts it.
+fn no_owner_refusal(id: u64, minute: u32, command: u64) -> Comment {
+    bot_comment(
+        id,
+        BOT,
+        minute,
+        &decision::refusal(command, &Refusal::NoOwner.reason()),
+    )
+}
+
+#[test]
+fn any_person_with_write_access_approves_an_unowned_issue() {
+    let mut case = case(vec![package(10, 0), comment(11, "colleague", 5, "approve")]);
+    case.approver = Some(unowned(&[("colleague", RepoRole::Maintain)]));
+    assert_eq!(case.classes(), [(11, Class::Approve)]);
+}
+
+#[test]
+fn an_unowned_issue_refuses_a_person_without_write_access_and_a_bot() {
+    let mut case = case(vec![
+        package(10, 0),
+        comment(11, "reader", 5, "approve"),
+        comment(12, "stranger", 6, "approve"),
+        bot_comment(13, "helper[bot]", 7, "approve"),
+    ]);
+    case.approver = Some(unowned(&[
+        ("reader", RepoRole::Read),
+        ("helper[bot]", RepoRole::Admin),
+    ]));
+    assert_eq!(
+        case.classes(),
+        [
+            (11, Class::Check(4)),
+            (12, Class::Check(4)),
+            (13, Class::Check(1))
+        ]
+    );
+    assert_eq!(
+        refusal_of(&case, 12),
+        Refusal::NoWriteAccess(RepoRole::NoAccess),
+        "a login missing from the roles has no access"
+    );
+}
+
+#[test]
+fn a_no_owner_refused_approve_passes_once_the_issue_reads_as_unowned() {
+    let comments = vec![
+        package(10, 0),
+        comment(11, OWNER, 5, "approve"),
+        no_owner_refusal(12, 6, 11),
+    ];
+    let own = [Login(BOT.to_owned())];
+    assert_eq!(deciders(&comments, &own), [Login(OWNER.to_owned())]);
+    let mut case = case(comments);
+    case.approver = Some(unowned(&[(OWNER, RepoRole::Admin)]));
+    assert_eq!(case.classes(), [(11, Class::Approve)]);
+}
+
+#[test]
+fn a_no_owner_refusal_with_crlf_line_ends_is_judged_again() {
+    let mut refusal = no_owner_refusal(12, 6, 11);
+    refusal.body = refusal.body.replace('\n', "\r\n");
+    let mut case = case(vec![
+        package(10, 0),
+        comment(11, OWNER, 5, "approve"),
+        refusal,
+    ]);
+    case.approver = Some(unowned(&[(OWNER, RepoRole::Write)]));
+    assert_eq!(case.classes(), [(11, Class::Approve)]);
+}
+
+#[test]
+fn a_command_judged_again_and_refused_again_gives_no_outcome() {
+    // A newer package came after the approve: it stays answered, since check 7 refuses it.
+    let mut newer = case(vec![
+        package(10, 0),
+        comment(11, OWNER, 5, "approve"),
+        no_owner_refusal(12, 6, 11),
+        package(13, 7),
+    ]);
+    newer.approver = Some(unowned(&[(OWNER, RepoRole::Write)]));
+    assert_eq!(newer.classes(), []);
+
+    // The walk still gives no owner (a loop): refused by check 3 again, silently.
+    let mut looped = case(vec![
+        package(10, 0),
+        comment(11, OWNER, 5, "approve"),
+        no_owner_refusal(12, 6, 11),
+    ]);
+    looped.approver = Some(Approver::NoOwner);
+    assert_eq!(looped.classes(), []);
+}
+
+#[test]
+fn a_no_owner_refused_command_before_the_latest_package_stays_answered() {
+    let own = [Login(BOT.to_owned())];
+    let comments = vec![
+        package(10, 0),
+        comment(11, OWNER, 5, "approve"),
+        no_owner_refusal(12, 6, 11),
+        package(13, 7),
+    ];
+    // Check 7 can never pass for it, so it needs no approver read and has no decider.
+    assert!(!needs_approver(&comments, &own));
+    assert!(deciders(&comments, &own).is_empty());
+    let mut case = case(comments);
+    case.approver = Some(Approver::NotRead);
+    assert_eq!(case.classes(), [], "judged without the approver read");
+
+    // After the latest package, it is judged again and needs the approver.
+    let after = [
+        package(10, 0),
+        comment(11, OWNER, 5, "approve"),
+        no_owner_refusal(12, 6, 11),
+    ];
+    assert!(needs_approver(&after, &own));
+}
+
+#[test]
+fn a_command_answered_by_any_other_refusal_stays_answered() {
+    let other = bot_comment(
+        12,
+        BOT,
+        6,
+        &decision::refusal(11, &Refusal::NotOwner.reason()),
+    );
+    let mut case = case(vec![
+        package(10, 0),
+        comment(11, "colleague", 5, "approve"),
+        other,
+    ]);
+    case.approver = Some(unowned(&[("colleague", RepoRole::Write)]));
+    assert_eq!(case.classes(), []);
+
+    // A no-owner refusal and another answer: the other answer stands.
+    let mut both = self::case(vec![
+        package(10, 0),
+        comment(11, OWNER, 5, "approve"),
+        no_owner_refusal(12, 6, 11),
+        record(13, 7, 11),
+    ]);
+    both.approver = Some(unowned(&[(OWNER, RepoRole::Write)]));
+    assert_eq!(both.classes(), []);
+}
+
+#[test]
+fn on_an_unowned_issue_a_writers_command_comes_before_a_label() {
+    let own = [Login(BOT.to_owned())];
+    let comments = [package(10, 0), comment(11, "colleague", 5, "approve")];
+    let writer = unowned(&[("colleague", RepoRole::Write)]);
+    let reader = unowned(&[("colleague", RepoRole::Read)]);
+    assert!(decision_before(&comments, &own, &writer, &at(9)));
+    assert!(!decision_before(&comments, &own, &reader, &at(9)));
+    assert!(!decision_before(
+        &comments,
+        &own,
+        &Approver::NoOwner,
+        &at(9)
+    ));
 }

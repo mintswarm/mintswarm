@@ -391,13 +391,13 @@ pub(crate) fn id_order(id: &JobId) -> (bool, u64, &str) {
 /// assignments it could claim now in `pending` (those `take` would grant it), and the
 /// statistics.
 ///
-/// Candidates go in the order given: the store passes them in the claim order
-/// ([`claim_order::merged`](crate::job::claim_order::merged)), each project's ranked list merged
-/// with the others', so the free capacity goes to the jobs a claim would serve first. A runner's free capacity starts at its
-/// `workers_free` less
-/// its pending assignments and goes down by one with each job the pass gives it, and up by one
-/// with each claimable one it moves away, one with no `capacity` blocker. The balance may go
-/// below zero, so a move away first pays off a backlog, and scoring reads a negative balance as
+/// Candidates go in the order given: the store passes one project's candidates in its claim
+/// order ([`claim_order::ranked`](crate::job::claim_order::ranked)), with that project's live
+/// runners and their pending assignments, so the free capacity goes to the jobs a claim would
+/// serve first. A runner's free capacity starts at its `workers_free` less its pending
+/// assignments and goes down by one with each job the pass gives it, and up by one with each
+/// claimable one it moves away, one with no `capacity` blocker. The balance may go below zero,
+/// so a move away first pays off a backlog, and scoring reads a negative balance as
 /// zero. For each candidate:
 ///
 /// - unassigned, it goes to the best-scoring fitting runner;

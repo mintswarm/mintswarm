@@ -7,9 +7,9 @@
 //! `ls-tree`, blobs with `cat-file`, and the config parsed with [`parse_yaml`], section by section,
 //! never with the strict loader. The config's path is
 //! [`CONFIG_FILE`](mintswarm_config::CONFIG_FILE) under the definitions location's path of the
-//! setup file in the checkout, or under [`DEFINITIONS_DIR`] when the checkout holds no setup file;
-//! the setup file is the one file read from the working tree, and a setup file that is unusable, or
-//! whose definitions are out of the tree, is unusable input. No script under `.mintswarm/dogfood/`
+//! setup file at the commit, or under [`DEFINITIONS_DIR`] when the commit holds no setup file; no
+//! file is read from the working tree, and a setup file that is unusable, or whose definitions are
+//! out of the tree, is unusable input. No script under `.mintswarm/dogfood/`
 //! and no `yq` is run: agents-drift renders with [`render_agents`]'s renderer over a temporary copy
 //! of the commit's stage sources and agents.
 //!
@@ -54,7 +54,7 @@ use mintswarm_rules::readiness::{
 };
 use serde_json::Value;
 
-use super::project_setup::{SetupError, checkout_repository, config_file_under, record};
+use super::project_setup::{SetupError, checkout_repository, config_file_under, record_at};
 use super::{atomic_write, render_agents};
 use crate::exec::git::GitStore;
 
@@ -226,7 +226,7 @@ fn readiness(argv: &[OsString], cwd: &Path) -> Result<(Verdict, String), Unusabl
         });
     }
     let tree = Tree::new(entries);
-    let config_path = config_path(&checkout.top)?;
+    let config_path = config_path(store, &commit)?;
     let config = read_config(store, &commit, &tree, &config_path)?;
     let reads = GitReads {
         store,
@@ -258,12 +258,12 @@ fn readiness(argv: &[OsString], cwd: &Path) -> Result<(Verdict, String), Unusabl
     Ok((verdict, readiness::lines(&signals)))
 }
 
-/// The config's path, from the setup file in the checkout whose top is `top`:
+/// The config's path, from the setup file at `commit` in `store`:
 /// [`CONFIG_FILE`](mintswarm_config::CONFIG_FILE) under its definitions location's path, or under
-/// [`DEFINITIONS_DIR`] when the checkout holds no setup file; a setup file that is unusable, or
+/// [`DEFINITIONS_DIR`] when the commit holds no setup file; a setup file that is unusable, or
 /// whose definitions are out of the tree, is unusable.
-fn config_path(top: &Path) -> Result<String, Unusable> {
-    match record(top) {
+fn config_path(store: &GitStore, commit: &RevId) -> Result<String, Unusable> {
+    match record_at(store, commit, &commit.0) {
         Ok(record) => {
             checkout_repository(&record).map_err(Unusable::new)?;
             Ok(config_file_under(&record.definitions().path))

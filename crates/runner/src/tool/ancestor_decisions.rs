@@ -658,7 +658,7 @@ fn trusted_authors(cwd: &Path, base: &str) -> Result<HashSet<String>> {
     };
     let store = checkout.store;
     let base = checked_base(&store, base).map_err(|setup| setup_error(&setup, "--base"))?;
-    match config_at(&checkout.top, &store, &base).map_err(unusable)? {
+    match config_at(&store, &base).map_err(unusable)? {
         ConfigAt::Loaded { config, .. } => Ok(config
             .intake_trust()
             .authors

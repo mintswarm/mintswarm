@@ -132,7 +132,11 @@ impl Setup {
             String::from_utf8(output.stdout).unwrap().trim().to_owned()
         };
         git(&["-c", "init.defaultBranch=master", "init", "-q"]);
-        git(&["add", ".mintswarm/config.yaml"]);
+        git(&[
+            "add",
+            ".mintswarm/config.yaml",
+            ".mintswarm/dogfood/project-setup.yaml",
+        ]);
         git(&["commit", "-q", "-m", "config"]);
         let base = git(&["rev-parse", "HEAD"]);
         Setup {

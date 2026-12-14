@@ -32,7 +32,16 @@
 //! resolution is recorded, and resolves the seeded thread, unless the test made it refuse that
 //! thread with [`FakeTracker::refuse_thread`]. An approving review is recorded and added to the
 //! pull request's reviews, by the bot at the fake's current time. A test may make one login's
-//! permission read fail with [`FakeTracker::fail_permission`].
+//! permission read fail with [`FakeTracker::fail_permission`]. Pull request reads are counted
+//! ([`FakeTracker::pull_reads`]), and a test may make a commit's check run reads fail with
+//! [`FakeTracker::fail_check_reads`].
+//!
+//! It implements the keeper's [`CheckRunPosts`]: each post is recorded
+//! ([`FakeTracker::posted_check_runs`]) with the number of writes accepted before it
+//! ([`PostedCheckRun::writes_before`]), so a test can order it against a merge, and not seen by
+//! later check run reads. A test may queue the answers of the next posts with
+//! [`FakeTracker::script_check_posts`], answered first to last, and make every post after them
+//! fail, transiently or for good, with [`FakeTracker::fail_check_posts`].
 //!
 //! It implements [`RepoReads`] over the seeded files and the branch tips
 //! [`FakeTracker::set_branch_head`] sets, so a test can move the base branch. A test may script a
@@ -84,15 +93,15 @@ use mintswarm_domain::tracker::{ArtifactReads, Assignee, AssignmentReason, Assig
 use mintswarm_domain::tracker::{CommentReads, FieldHistory, ReviewApprovals, ThreadWrites};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
-    AssignedEvent, IssueList, IssueQuery, IssueState, PullState, PullSummary, Token, is_commit_id,
-    releasable,
+    AssignedEvent, CheckRunContent, CheckRunState, IssueList, IssueQuery, IssueState, PullState,
+    PullSummary, Token, is_commit_id, releasable,
 };
 
 use crate::executor::reconcile::NamedFieldReads;
 use crate::item_dag::sweep::PullListing;
 use crate::keeper::land::MergeTokens;
 use crate::tracker::github::comment_key;
-use crate::tracker::{Listing, ReadFailure, ReadFailureKind};
+use crate::tracker::{CheckRunPosts, Listing, ReadFailure, ReadFailureKind};
 use crate::watch::AdmissionSettings;
 
 /// The repository the fake's dependencies name, in `owner/name` form.
@@ -170,6 +179,21 @@ pub enum FakeWrite {
         title: String,
         token: Token,
     },
+}
+
+/// A check run post the fake accepted, as [`CheckRunPosts::post_check_run`] was given it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostedCheckRun {
+    /// The commit.
+    pub sha: RevId,
+    /// The run's name.
+    pub name: String,
+    /// Its state.
+    pub state: CheckRunState,
+    /// Its content.
+    pub content: CheckRunContent,
+    /// How many [`FakeTracker::writes`] entries there were when the post was accepted.
+    pub writes_before: usize,
 }
 
 /// A scripted answer to the next merge of a pull request, in place of the one its state gives.
@@ -305,6 +329,13 @@ pub enum FakeTrackerError {
         issue: IssueNumber,
         wait: Option<Duration>,
     },
+    /// The test made the commit's check run reads fail with [`FakeTracker::fail_check_reads`].
+    #[error("the check runs of {rev:?} cannot be read", rev = sha.0)]
+    CheckReadFailed { sha: RevId },
+    /// The test made check run posts fail with [`FakeTracker::fail_check_posts`]; `for_good`
+    /// is what [`CheckRunPosts::refused_for_good`] says of it. Nothing was posted.
+    #[error("the check run post failed")]
+    CheckPostFailed { for_good: bool },
 }
 
 impl ReadFailure for FakeTrackerError {
@@ -371,6 +402,17 @@ struct State {
     requested_reviewers: HashMap<PrNumber, RequestedReviewers>,
     changed_files: HashMap<PrNumber, Vec<ChangedFile>>,
     check_runs: HashMap<RevId, Vec<CheckRun>>,
+    /// The commits whose check run reads fail.
+    failing_check_reads: HashSet<RevId>,
+    /// The accepted check run posts, in order.
+    posted_check_runs: Vec<PostedCheckRun>,
+    /// Whether check run posts fail, and if so whether for good.
+    failing_check_posts: Option<bool>,
+    /// The scripted answers of the next check run posts, first to last: `None` accepts a post,
+    /// `Some(for_good)` fails it.
+    check_post_script: VecDeque<Option<bool>>,
+    /// How many times [`Reviews::read_pull`] was called, failed reads included.
+    pull_reads: usize,
     check_suites: HashMap<RevId, Vec<CheckSuite>>,
     commit_statuses: HashMap<RevId, CombinedStatus>,
     /// The repository's file texts, by commit and path.
@@ -695,6 +737,11 @@ impl FakeTracker {
                 requested_reviewers: HashMap::new(),
                 changed_files: HashMap::new(),
                 check_runs: HashMap::new(),
+                failing_check_reads: HashSet::new(),
+                posted_check_runs: Vec::new(),
+                failing_check_posts: None,
+                check_post_script: VecDeque::new(),
+                pull_reads: 0,
                 check_suites: HashMap::new(),
                 commit_statuses: HashMap::new(),
                 files: HashMap::new(),
@@ -1097,6 +1144,34 @@ impl FakeTracker {
             .get(pr)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Makes every check run read of `sha` fail with [`FakeTrackerError::CheckReadFailed`].
+    pub fn fail_check_reads(&self, sha: &RevId) {
+        self.state().failing_check_reads.insert(sha.clone());
+    }
+
+    /// Makes every following check run post fail with [`FakeTrackerError::CheckPostFailed`],
+    /// refused for good when `for_good` holds and transiently otherwise.
+    pub fn fail_check_posts(&self, for_good: bool) {
+        self.state().failing_check_posts = Some(for_good);
+    }
+
+    /// Queues `answers` to the next check run posts, answered first to last before
+    /// [`FakeTracker::fail_check_posts`] applies: `None` accepts a post, and `Some(for_good)`
+    /// fails it with [`FakeTrackerError::CheckPostFailed`].
+    pub fn script_check_posts(&self, answers: Vec<Option<bool>>) {
+        self.state().check_post_script.extend(answers);
+    }
+
+    /// Every accepted check run post, in order.
+    pub fn posted_check_runs(&self) -> Vec<PostedCheckRun> {
+        self.state().posted_check_runs.clone()
+    }
+
+    /// How many times [`Reviews::read_pull`] was called, failed reads included.
+    pub fn pull_reads(&self) -> usize {
+        self.state().pull_reads
     }
 
     /// The pull request `pr` as seeded, moved or merged.
@@ -1851,6 +1926,7 @@ impl Fields for FakeTracker {
 impl Reviews for FakeTracker {
     async fn read_pull(&self, pr: PrNumber) -> Result<PullDetail, Self::Error> {
         let mut state = self.state();
+        state.pull_reads += 1;
         let pull = state.pull(&pr).cloned()?;
         state.apply_next(ReadKind::Pull, Some(&pr), None);
         Ok(pull)
@@ -1892,6 +1968,9 @@ impl Reviews for FakeTracker {
 
     async fn read_check_runs(&self, sha: RevId) -> Result<Vec<CheckRun>, Self::Error> {
         let mut state = self.state();
+        if state.failing_check_reads.contains(&sha) {
+            return Err(FakeTrackerError::CheckReadFailed { sha });
+        }
         let runs = state.check_runs.get(&sha).cloned().unwrap_or_default();
         state.apply_next(ReadKind::Runs, None, Some(&sha));
         Ok(runs)
@@ -2121,6 +2200,44 @@ impl Merges for FakeTracker {
 
     fn may_have_landed(error: &FakeTrackerError) -> bool {
         matches!(error, FakeTrackerError::MergeLost { landed: true })
+    }
+}
+
+impl CheckRunPosts for FakeTracker {
+    /// Records the post, unless the next scripted answer fails it, or, with none queued, the
+    /// test made posts fail; a commit that is not a full commit id is
+    /// [`FakeTrackerError::InvalidRev`], as GitHub's client refuses it.
+    async fn post_check_run(
+        &self,
+        sha: RevId,
+        name: &str,
+        state: CheckRunState,
+        content: &CheckRunContent,
+    ) -> Result<(), Self::Error> {
+        let mut fake = self.state();
+        let failing = match fake.check_post_script.pop_front() {
+            Some(answer) => answer,
+            None => fake.failing_check_posts,
+        };
+        if let Some(for_good) = failing {
+            return Err(FakeTrackerError::CheckPostFailed { for_good });
+        }
+        if !is_commit_id(&sha.0) {
+            return Err(FakeTrackerError::InvalidRev { rev: sha });
+        }
+        let writes_before = fake.writes.len();
+        fake.posted_check_runs.push(PostedCheckRun {
+            sha,
+            name: name.to_owned(),
+            state,
+            content: content.clone(),
+            writes_before,
+        });
+        Ok(())
+    }
+
+    fn refused_for_good(error: &FakeTrackerError) -> bool {
+        matches!(error, FakeTrackerError::CheckPostFailed { for_good: true })
     }
 }
 

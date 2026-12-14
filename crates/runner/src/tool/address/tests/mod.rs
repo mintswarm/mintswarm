@@ -8,6 +8,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use mintswarm_config::SETUP_FILE;
 use mintswarm_domain::ArtefactKind;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
@@ -19,7 +20,7 @@ use super::{run_with, steps};
 use crate::tool::artefact::PIPELINE_STATE;
 use crate::tool::composite::tests::{
     ADA, BOT, BRANCH, Job, REVIEW, Ran, TITLE, artefacts, assert_exit, body, issue,
-    methods_and_paths, run, transcript,
+    methods_and_paths, refused_setup, run, transcript,
 };
 use crate::tool::ship::tests::{handoff_name, read_reply, script_from_pr};
 
@@ -282,6 +283,24 @@ async fn with_nothing_staged_no_commit_is_made() {
         ran.stdout
     );
     assert_eq!(ran.steps(), DOCUMENTED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setup_file_this_reader_refuses_in_the_job_still_addresses() {
+    let job = pushed("true");
+    job.commit(&[(SETUP_FILE, Some(refused_setup().as_str()))], BOT);
+    job.stage("fix.txt", "fixed\n");
+    let before = job.head();
+    let responder = Responder::start().await;
+    script_from_artefact(&responder, 1);
+    let ran = job.address(&responder.base, 1, &[]).await;
+    assert_exit(&ran, 0);
+    assert_eq!(ran.steps(), DOCUMENTED);
+    assert_eq!(job.parent(&job.head()), before);
+    assert!(
+        job.read(".mintswarm/job/inputs/base-config.yaml")
+            .contains("name: check")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

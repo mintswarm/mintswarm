@@ -1,6 +1,7 @@
 //! Approvals and the keeper in `serve`, over the in-memory tracker and a real database, with no
 //! session involved: an `Approve` issue comment the host ingests is recorded by the plane, an
-//! approving review on a ready factory pull request gets it squash-merged, a command posted
+//! approving review on a ready factory pull request gets `mintswarm/landing` set to `success`
+//! and is squash-merged, a command posted
 //! while `serve` was down is judged by the start sweep, and the built binary's `approvals`
 //! subcommand plans an issue's pair and a pull request's evaluation.
 //!
@@ -267,7 +268,8 @@ fn seed_ready_pull(fake: &FakeTracker, pr: u64, issue: u64) -> RevId {
         merged: false,
         merge_commit: None,
         changed_files: 1,
-        author: None,
+        // The bee's `mintswarm/` head: a pipeline pull request, which the keeper merges.
+        author: Some(login(BEE)),
         body: String::new(),
         created_at: "2026-12-12T08:00:00Z".to_owned(),
         merged_at: None,
@@ -353,6 +355,8 @@ impl ProjectBuilder for FakeBuilder {
             store: Arc::new(MemoryCheckpoints::new()),
             keeper: login(KEEPER),
             peers: vec![login(BEE)],
+            // As `serve` gives them from the bee's config.
+            bees: vec![login(BEE)],
         })
     }
 }
@@ -455,6 +459,7 @@ impl World {
                 Tracked {
                     repository: REPO.to_owned(),
                     work_branch: BranchName(WORK_BRANCH.to_owned()),
+                    required_ci: vec!["gates".to_owned()],
                     code_repositories: vec![],
                 },
             )]),
@@ -736,6 +741,14 @@ async fn an_approving_review_on_a_ready_pr_is_squash_merged() {
         .position(|write| matches!(write, FakeWrite::Merge { .. }))
         .expect("the merge");
     assert!(record < merge, "{writes:?}");
+    // A pipeline pull request gets no skipped post, but the success post on its head, before
+    // the merge.
+    let posts = world.fake.posted_check_runs();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert_eq!(posts[0].sha, head);
+    assert_eq!(posts[0].name, "mintswarm/landing");
+    assert_eq!(posts[0].state, mintswarm_github::CheckRunState::Success);
+    assert!(posts[0].writes_before <= merge, "{posts:?}");
     // The review planned the pull request's evaluate alone: no reconcile for it.
     let reconciles: i64 = world
         .admin

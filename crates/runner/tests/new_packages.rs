@@ -45,7 +45,8 @@ const PNPM_HEAD: &str = "lockfileVersion: '9.0'\n\
     packages:\n  left-pad@1.3.0:\n    resolution: { integrity: \"sha512-\u{e9}\" }\n";
 
 /// The project setup file for the fixture's repository on `master`, with both locations at
-/// the definitions directory. It is written untracked, so no committed tree changes.
+/// the definitions directory. Every fixture commit holds it ([`Fixture::commit`]), since the tool
+/// reads it at the base commit.
 fn setup() -> String {
     let location = mintswarm_config::DEFINITIONS_DIR;
     format!(
@@ -63,11 +64,11 @@ decision_tracker: acme--widgets
     )
 }
 
-/// Writes [`setup`] at the setup file's path under `repo`.
-fn write_setup(repo: &Path) {
+/// Writes `text` at the setup file's path in the working tree under `repo`.
+fn write_setup(repo: &Path, text: &str) {
     let path = repo.join(mintswarm_config::SETUP_FILE);
     fs::create_dir_all(path.parent().expect("a parent")).expect("the setup directory");
-    fs::write(path, setup()).expect("the setup file");
+    fs::write(path, text).expect("the setup file");
 }
 
 /// A temporary repository, its `HOME`, and a place for outputs.
@@ -87,7 +88,6 @@ impl Fixture {
             counter: std::cell::Cell::new(0),
         };
         fixture.git(&["init", "-q", "-b", "master"], b"");
-        write_setup(&fixture.repo());
         fixture
     }
 
@@ -163,8 +163,17 @@ impl Fixture {
         self.counter.get()
     }
 
-    /// A commit of `files` (path, mode, bytes) as the whole tree.
+    /// A commit of `files` (path, mode, bytes) and [`setup`] at the setup file's path as the
+    /// whole tree.
     fn commit(&self, files: &[(&str, &str, &[u8])]) -> String {
+        let setup = setup();
+        let mut files = files.to_vec();
+        files.push((mintswarm_config::SETUP_FILE, "100644", setup.as_bytes()));
+        self.commit_tree(&files)
+    }
+
+    /// A commit of `files` (path, mode, bytes) alone as the whole tree.
+    fn commit_tree(&self, files: &[(&str, &str, &[u8])]) -> String {
         let number = self.next();
         let index = self.dir.path().join(format!("index-{number}"));
         let mut records = Vec::new();
@@ -360,6 +369,39 @@ fn remote_tracking_base_reads_its_config() {
         serde_json::from_str(&fixture.packages_json().expect("written")).expect("JSON");
     assert_eq!(report["base"], base.as_str());
     assert_eq!(report["head"], head.as_str());
+}
+
+/// The setup file is read at the base commit: a working copy of it the runner refuses, or one
+/// that names another definitions location, does not matter.
+#[test]
+fn the_setup_file_is_read_at_the_base_not_from_the_worktree() {
+    let fixture = Fixture::new();
+    let base = fixture.commit_files(&[
+        (CONFIG, &config("agent")),
+        ("Cargo.lock", CARGO_BASE.as_bytes()),
+    ]);
+    let head = fixture.commit_files(&[
+        (CONFIG, &config("agent")),
+        ("Cargo.lock", CARGO_HEAD.as_bytes()),
+    ]);
+    write_setup(&fixture.repo(), &format!("{}unknown_key: 1\n", setup()));
+    let output = fixture.diff(&base, &head);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(fixture.packages_json().is_some());
+}
+
+/// A base commit without the setup file has no project record: exit 2 and no packages file,
+/// whatever the working tree holds.
+#[test]
+fn a_base_without_the_setup_file_exits_2() {
+    let fixture = Fixture::new();
+    let base = fixture.commit_tree(&[(CONFIG, "100644", config("agent").as_slice())]);
+    let head = fixture.commit_files(&[(CONFIG, &config("agent"))]);
+    write_setup(&fixture.repo(), &setup());
+    fixture.stale();
+    let output = fixture.diff(&base, &head);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(fixture.packages_json(), None);
 }
 
 #[test]

@@ -430,14 +430,16 @@ fn body_source<'a>(
     }
 }
 
-/// The seven detail values, each set only when the payload has it: `review_state`, for a
+/// The eight detail values, each set only when the payload has it: `review_state`, for a
 /// `pull_request_review`; `merged`, for a closed `pull_request`; `label`, for a `labeled` or
 /// `unlabeled` action; `check_conclusion`, for a completed `check_suite` or `check_run`;
 /// `pull_requests`, for a completed `check_suite`: the decimal numbers of
 /// `check_suite.pull_requests[].number` joined by `,`, set only when there is one;
 /// `head_branch`, for any `check_suite`: `check_suite.head_branch` when it passes
 /// [`branch_form`]; and `ref`, for a `push` whose `ref` is `refs/heads/<name>`: `<name>` when it
-/// passes [`branch_form`]. The branch names are form-checked only and stay untrusted text.
+/// passes [`branch_form`]; and `base_changed`, `true`, for a `pull_request` `edited` whose
+/// payload has `changes.base`, a retarget. The branch names are form-checked only and stay
+/// untrusted text.
 fn detail(
     event: &str,
     action: &str,
@@ -491,6 +493,13 @@ fn detail(
                 .and_then(|suite| text_at(suite.get("head_branch")))
                 .and_then(branch_form),
         );
+    }
+    if event == "pull_request" && action == "edited" {
+        let retarget = payload
+            .get("changes")
+            .and_then(|changes| changes.get("base"))
+            .is_some();
+        set("base_changed", retarget.then_some("true"));
     }
     if event == "push" {
         set(

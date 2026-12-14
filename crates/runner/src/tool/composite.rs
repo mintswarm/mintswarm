@@ -522,16 +522,24 @@ pub(crate) fn worktree(core: &mut Composite<'_>) -> StepResult {
 }
 
 /// The commit step: commits the staged work as the bot with the message `parts`, one paragraph
-/// each; nothing staged is nothing to do.
+/// each, the formatters' project record read at `origin/<work branch>`; nothing staged is nothing
+/// to do.
 pub(crate) fn commit(core: &mut Composite<'_>, parts: &[&str]) -> StepResult {
     let checkout = core.checkout()?;
     if !staged(&checkout).map_err(Stop::Failed)? {
         return Ok("nothing staged".to_owned());
     }
-    let argv: Vec<OsString> = parts
-        .iter()
-        .flat_map(|part| [OsString::from("-m"), OsString::from(part)])
-        .collect();
+    let argv: Vec<OsString> = [
+        OsString::from("--work-branch"),
+        OsString::from(&core.common.work),
+    ]
+    .into_iter()
+    .chain(
+        parts
+            .iter()
+            .flat_map(|part| [OsString::from("-m"), OsString::from(part)]),
+    )
+    .collect();
     let code = commit::run(&argv, &core.top, core.env, &mut core.err);
     tool_code("commit", code)?;
     let head = Composite::head(&core.checkout()?)?;
@@ -638,13 +646,16 @@ fn remove_stale_record(core: &Composite<'_>, destination: &str) -> Result<(), St
 }
 
 /// The base-config step: copies the project config's source document at the work branch head,
-/// unchanged, and writes its view's gates.
+/// unchanged, and writes its view's gates. The project record is read at the work branch head
+/// too, from the git store, never from the checkout's work tree, so a job that changes the setup
+/// file is read as the work branch sets the project up.
 pub(crate) fn base_config(core: &mut Composite<'_>) -> StepResult {
     let checkout = core.checkout()?;
     let work = core.work_head(&checkout)?;
     let branch = &core.common.work;
-    let record =
-        project_setup::record(&checkout.top).map_err(|error| Stop::Failed(error.to_string()))?;
+    let at = format!("origin/{branch}");
+    let record = project_setup::record_at(&checkout.store, &work, &at)
+        .map_err(|error| Stop::Failed(error.at(&at)))?;
     let config = project_setup::load_blocking(&checkout.store, &record, &work)
         .map_err(|error| Stop::Failed(format!("the project config at origin/{branch}: {error}")))?;
     let repository = project_setup::checkout_repository(&record).map_err(Stop::Failed)?;

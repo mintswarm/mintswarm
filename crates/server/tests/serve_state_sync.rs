@@ -185,6 +185,8 @@ impl ProjectBuilder for FakeBuilder {
             store: Arc::new(MemoryCheckpoints::new()),
             keeper: Login(KEEPER.to_owned()),
             peers: vec![Login(BEE.to_owned())],
+            // The builder loads no bee config, so the skipped poster is off.
+            bees: Vec::new(),
         })
     }
 }
@@ -308,6 +310,7 @@ impl World {
                 Tracked {
                     repository: REPO.to_owned(),
                     work_branch: BranchName("main".to_owned()),
+                    required_ci: vec!["gates".to_owned()],
                     code_repositories: vec![REPO.to_owned()],
                 },
             )]),
@@ -698,8 +701,11 @@ async fn each_ingested_delivery_reaches_the_hand_off() {
     assert_eq!(world.jobs("JOB_KIND_EVALUATE").await, 3);
     assert_eq!(
         world.state_sync_reports(),
-        [(PROJECT.to_owned(), "loaded")],
-        "nothing failed"
+        [
+            (PROJECT.to_owned(), "skipped_poster_off"),
+            (PROJECT.to_owned(), "loaded")
+        ],
+        "nothing failed, and the builder gives no bee logins"
     );
     let approvals = world.approvals_lines();
     assert!(
@@ -742,7 +748,13 @@ async fn a_project_is_swept_when_its_trust_loads() {
     })
     .await;
     assert_eq!(world.lines_of(3)[0]["cause"], "sweep");
-    assert_eq!(world.state_sync_reports(), [(PROJECT.to_owned(), "loaded")]);
+    assert_eq!(
+        world.state_sync_reports(),
+        [
+            (PROJECT.to_owned(), "skipped_poster_off"),
+            (PROJECT.to_owned(), "loaded")
+        ]
+    );
 }
 
 /// A [`MemoryWatchLog`] whose appends fail permanently.

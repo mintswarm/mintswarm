@@ -123,7 +123,11 @@ impl Repo {
             SETUP,
         )
         .unwrap();
-        git(&["add", ".mintswarm/config.yaml"]);
+        git(&[
+            "add",
+            ".mintswarm/config.yaml",
+            ".mintswarm/dogfood/project-setup.yaml",
+        ]);
         git(&["commit", "-q", "-m", "config"]);
         let commit = git(&["rev-parse", "HEAD"]);
         Repo {

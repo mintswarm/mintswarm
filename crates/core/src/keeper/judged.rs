@@ -20,9 +20,12 @@
 //! this order: it resolves the answered bot threads ([`resolve_answered`]), posts the keeper's
 //! approving review at the head, citing the record ([`ReviewApprovals::approve`]), posts the
 //! approval steer naming the head, the policy and the record ([`Comments::post_comment`]), and
-//! runs [`land::land`] unchanged, which finds that steer and squash-merges. The report carries
-//! the review and the steer whatever the merge's outcome: a guard that fails between the writes
-//! and the merge, such as a head that moves, leaves the pull request approved and unmerged.
+//! runs [`land::land`] unchanged, which finds that steer, mints the merge token, sets
+//! `mintswarm/landing` to `success` unless the keeper's own run is already `success` (as the
+//! session's judged verdict leaves it), and squash-merges, setting the check back if the merge
+//! lands nothing. The report carries the review and the steer whatever the merge's outcome: a
+//! guard that fails between the writes and the merge, such as a head that moves, leaves the pull
+//! request approved and unmerged.
 
 pub mod policy;
 
@@ -41,6 +44,7 @@ use super::checks::Refusal;
 use super::checks::steers::APPROVAL_MARKER;
 use super::land::{self, LandError, LandTracker, MergeTokens, Mode, Outcome};
 use super::threads::{Answered, Resolution, resolve_answered};
+use crate::tracker::CheckRunPosts;
 
 /// What [`approve_judged`] is asked to do.
 #[derive(Clone, Debug)]
@@ -49,6 +53,9 @@ pub struct Request<'a> {
     pub repo: &'a str,
     /// The work branch the pull request must target.
     pub base: &'a BranchName,
+    /// The repository's required CI check names, which the land operation's check guard
+    /// requires ([`land::Request::required_ci`]).
+    pub required_ci: &'a [String],
     /// The pull request.
     pub pr: PrNumber,
     /// The head to approve and land.
@@ -82,6 +89,7 @@ impl<'a> Request<'a> {
         land::Request {
             repo: self.repo,
             base: self.base,
+            required_ci: self.required_ci,
             pr: self.pr.clone(),
             sha: self.sha,
             mode: Mode::Issue {
@@ -124,9 +132,9 @@ pub struct Report {
 }
 
 /// The capabilities [`approve_judged`] reads and writes through.
-pub trait JudgedTracker: LandTracker + ReviewApprovals + Comments {}
+pub trait JudgedTracker: LandTracker + ReviewApprovals + Comments + CheckRunPosts {}
 
-impl<T> JudgedTracker for T where T: LandTracker + ReviewApprovals + Comments {}
+impl<T> JudgedTracker for T where T: LandTracker + ReviewApprovals + Comments + CheckRunPosts {}
 
 /// The approving review's body.
 pub fn review_body(policy: &Policy, record_url: &str) -> String {

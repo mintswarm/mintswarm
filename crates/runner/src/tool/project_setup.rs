@@ -7,13 +7,19 @@
 //! loaded config, or the definitions location's config file when it does not load, from
 //! [`config_at`].
 //!
-//! The record comes from the setup file ([`SETUP_FILE`]) in the checkout, through
-//! [`load_project_setup`] and
-//! [`ProjectDraft::into_record`](mintswarm_domain::project::ProjectDraft::into_record), or from a
-//! setup file at any path ([`record_from`]). The checkout's repository is the code repository whose
-//! work branch holds the definitions location in tree; a record whose definitions are out of tree
-//! is refused, since the git location reader serves in-tree locations only. Both locations are read
-//! at the one commit the tool reads at ([`pins`]), through the git location reader
+//! The record comes, through [`load_project_setup`] and
+//! [`ProjectDraft::into_record`](mintswarm_domain::project::ProjectDraft::into_record), from a
+//! setup file at a path the tool is given ([`record_from`]), or from the setup file
+//! ([`SETUP_FILE`]) at a commit of the git store ([`record_at`]), never from the checkout's
+//! working copy of it, so a job's own changes to it never decide how a tool reads the job: the
+//! `base-config` step and `tool commit --work-branch` read it at the work branch, `tool
+//! gate-select` and `tool gate-launch` at the merge base, and `tool field`, the fact item's config
+//! ([`base_config`](super::fact::item::base_config)), [`config_at`], [`config_source`], `tool
+//! landing-facts` and `tool readiness` at the commit they read the config at.
+//! The checkout's repository is the code repository whose work branch holds the definitions
+//! location in tree; a record whose definitions are out of tree is refused, since the git location
+//! reader serves in-tree locations only. Both locations are read at the one commit the tool reads
+//! at ([`pins`]), through the git location reader
 //! ([`load_blocking`]) or any other ([`load_blocking_with`]), such as the working-tree reader `tool
 //! gate-paths` reads through ([`WorkingTreeReader`]).
 //!
@@ -42,33 +48,38 @@ use crate::exec::git::{GitLocationReader, GitStore};
 /// Why the record could not be had.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SetupError {
-    /// The checkout holds no setup file.
+    /// The setup file is not there: not at the given path, or not in the commit's tree.
     Missing,
     /// The setup file cannot be read, or does not describe a project record.
     Unusable(String),
 }
 
-impl fmt::Display for SetupError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl SetupError {
+    /// The message for a record read at `at`, such as `origin/master` ([`record_at`]): `no
+    /// <setup file> at <at>` when the file is missing there, and the reader's own otherwise.
+    pub(crate) fn at(self, at: &str) -> String {
         match self {
-            Self::Missing => write!(f, "the checkout holds no {SETUP_FILE}"),
-            Self::Unusable(message) => f.write_str(message),
+            Self::Missing => format!("no {SETUP_FILE} at {at}"),
+            Self::Unusable(message) => message,
         }
     }
 }
 
-/// The project record of the setup file in the checkout whose work tree's top is `top`.
-pub(crate) fn record(top: &Path) -> Result<ProjectRecord, SetupError> {
-    record_from(&top.join(SETUP_FILE), SETUP_FILE)
+impl fmt::Display for SetupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => write!(f, "there is no {SETUP_FILE}"),
+            Self::Unusable(message) => f.write_str(message),
+        }
+    }
 }
 
 /// The project record of the setup file at `path`, which messages name as `shown`; a file that
 /// is not there is [`SetupError::Missing`], and a file that cannot be read otherwise is worded
 /// with [`read_phrase`].
 pub(crate) fn record_from(path: &Path, shown: &str) -> Result<ProjectRecord, SetupError> {
-    let text = match std::fs::read(path) {
-        Ok(bytes) => String::from_utf8(bytes)
-            .map_err(|_| SetupError::Unusable(format!("{shown} is not UTF-8")))?,
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(SetupError::Missing);
         }
@@ -79,6 +90,32 @@ pub(crate) fn record_from(path: &Path, shown: &str) -> Result<ProjectRecord, Set
             )));
         }
     };
+    record_of(bytes, shown)
+}
+
+/// The project record of the setup file ([`SETUP_FILE`]) at `commit` in `store`, read from the
+/// git store as a blob, never from a work tree; messages name it as `SETUP_FILE at <at>`, such as
+/// `origin/master`. A commit whose tree has no such file is [`SetupError::Missing`], and a git
+/// failure is logged and worded as `the VCS failed`.
+pub(crate) fn record_at(
+    store: &GitStore,
+    commit: &RevId,
+    at: &str,
+) -> Result<ProjectRecord, SetupError> {
+    let bytes = store
+        .read_blob(commit, &RepoPath(SETUP_FILE.as_bytes().to_vec()))
+        .map_err(|error| {
+            tracing::warn!(error = %error, "the VCS failed");
+            SetupError::Unusable("the VCS failed".to_owned())
+        })?
+        .ok_or(SetupError::Missing)?;
+    record_of(bytes, &format!("{SETUP_FILE} at {at}"))
+}
+
+/// The project record of the setup file's `bytes`, which messages name as `shown`.
+fn record_of(bytes: Vec<u8>, shown: &str) -> Result<ProjectRecord, SetupError> {
+    let text = String::from_utf8(bytes)
+        .map_err(|_| SetupError::Unusable(format!("{shown} is not UTF-8")))?;
     load_project_setup(&text)
         .map_err(|error| SetupError::Unusable(format!("{shown}: {error}")))?
         .into_record()
@@ -250,15 +287,15 @@ pub(crate) enum ConfigAt {
     },
 }
 
-/// The project config at `commit` of the checkout whose work tree's top is `top`, read through
-/// `store`, with the checkout's repository; or, when the loader refuses it, the definitions
-/// location's [`CONFIG_FILE`] with its bytes at `commit` and the loader's error, so a tool words
-/// a config that does not load as it reads it.
+/// The project config at `commit`, read through `store` with the project record of the setup
+/// file at `commit` ([`record_at`]), never the work tree's, with the checkout's repository; or,
+/// when the loader refuses it, the definitions location's [`CONFIG_FILE`] with its bytes at
+/// `commit` and the loader's error, so a tool words a config that does not load as it reads it.
 ///
-/// Refused, as its message: a setup file that is missing or unusable, a checkout repository that
+/// Refused, as its message: a setup file that is missing or unusable at `commit`, a checkout repository that
 /// cannot be found or no runtime, and a failed read of the config file.
-pub(crate) fn config_at(top: &Path, store: &GitStore, commit: &RevId) -> Result<ConfigAt, String> {
-    let record = record(top).map_err(|error| error.to_string())?;
+pub(crate) fn config_at(store: &GitStore, commit: &RevId) -> Result<ConfigAt, String> {
+    let record = record_at(store, commit, &commit.0).map_err(|error| error.at(&commit.0))?;
     match load_blocking(store, &record, commit) {
         Ok(config) => {
             let repository = checkout_repository(&record)?.clone();
@@ -281,21 +318,18 @@ pub(crate) fn config_at(top: &Path, store: &GitStore, commit: &RevId) -> Result<
     }
 }
 
-/// The path of the repository config's source document at `commit` of the checkout whose work
-/// tree's top is `top`, read through `store`: the one distinct source of the checkout
+/// The path of the repository config's source document at `commit`, read through `store` with the
+/// project record of the setup file at `commit` ([`record_at`]), never the work tree's: the one
+/// distinct source of the checkout
 /// repository's view, which the floors read and their records name.
 ///
 /// When the project config does not load, the path is the definitions location's
 /// [`CONFIG_FILE`], so a floor words a config that does not load itself. Refused, as its message:
-/// a setup file that is missing or unusable, a checkout repository that cannot be found or no
-/// runtime, a project config with no view of the checkout's repository, and a view built from
+/// a setup file that is missing or unusable at `commit`, a checkout repository that cannot be
+/// found or no runtime, a project config with no view of the checkout's repository, and a view built from
 /// several distinct source documents, naming each.
-pub(crate) fn config_source(
-    top: &Path,
-    store: &GitStore,
-    commit: &RevId,
-) -> Result<String, String> {
-    let record = record(top).map_err(|error| error.to_string())?;
+pub(crate) fn config_source(store: &GitStore, commit: &RevId) -> Result<String, String> {
+    let record = record_at(store, commit, &commit.0).map_err(|error| error.at(&commit.0))?;
     let config = match load_blocking(store, &record, commit) {
         Ok(config) => config,
         Err(LoadError::Setup(message)) => return Err(message),
@@ -498,5 +532,77 @@ mod tests {
     fn the_config_file_under_a_path_is_joined_to_it() {
         assert_eq!(config_file_under(".mintswarm"), ".mintswarm/config.yaml");
         assert_eq!(config_file_under(""), "config.yaml");
+    }
+
+    /// A config the loader takes, at [`SETUP_LOCATION`](crate::exec::git::tests::SETUP_LOCATION).
+    const CONFIG: &str = "tracker:
+  kind: github
+  kinds:
+    source: labels
+components:
+  runner:
+    paths: [\"src/**\"]
+pipeline:
+  plan:
+    approval:
+      mode: human
+      limits: { files: 10, lines: 500, new_files: 3 }
+  landing:
+    mode: human
+    footprint: { lines_factor: 1.5 }
+";
+
+    /// A scratch repository on `master` whose one commit holds the config and, with
+    /// `setup_committed`, the setup file for `acme/widgets`; after the commit, its work tree's
+    /// setup file holds `worktree_setup`. Its store and the commit.
+    fn scratch(dir: &Path, setup_committed: bool, worktree_setup: &str) -> (GitStore, RevId) {
+        use crate::exec::git::tests::{fixture_command, run_fixture, text, write_setup};
+        let git = |args: &[&str]| {
+            let mut command = fixture_command(None);
+            command.current_dir(dir);
+            text(&run_fixture(command, args, b""))
+        };
+        git(&["init", "-q", "-b", "master"]);
+        let config = dir.join(config_file_under(".mintswarm"));
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, CONFIG).unwrap();
+        git(&["add", "--", ".mintswarm/config.yaml"]);
+        if setup_committed {
+            write_setup(dir, "acme/widgets", "master");
+            git(&["add", "--", SETUP_FILE]);
+        }
+        git(&["commit", "-q", "-m", "base"]);
+        std::fs::create_dir_all(dir.join(SETUP_FILE).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(SETUP_FILE), worktree_setup).unwrap();
+        let checkout = GitStore::open_checkout(dir).unwrap();
+        (checkout.store, checkout.head.unwrap())
+    }
+
+    #[test]
+    fn the_config_at_a_commit_takes_the_setup_file_at_it_not_the_work_trees() {
+        use crate::exec::git::tests::setup_yaml;
+        let dir = tempfile::TempDir::new().unwrap();
+        // a working copy the runner refuses, as a job's that adds a setup key
+        let refused = format!("{}unknown_key: 1\n", setup_yaml("acme/widgets", "master"));
+        let (store, commit) = scratch(dir.path(), true, &refused);
+        assert!(record_from(&dir.path().join(SETUP_FILE), SETUP_FILE).is_err());
+        let Ok(ConfigAt::Loaded { repository, .. }) = config_at(&store, &commit) else {
+            panic!("the config at the commit loads");
+        };
+        assert_eq!(repository.repository, "acme/widgets");
+        assert_eq!(
+            config_source(&store, &commit).as_deref(),
+            Ok(".mintswarm/config.yaml")
+        );
+    }
+
+    #[test]
+    fn a_commit_without_the_setup_file_is_refused_whatever_the_work_tree_holds() {
+        use crate::exec::git::tests::setup_yaml;
+        let dir = tempfile::TempDir::new().unwrap();
+        let (store, commit) = scratch(dir.path(), false, &setup_yaml("acme/widgets", "master"));
+        assert!(record_from(&dir.path().join(SETUP_FILE), SETUP_FILE).is_ok());
+        assert!(config_at(&store, &commit).is_err());
+        assert!(config_source(&store, &commit).is_err());
     }
 }

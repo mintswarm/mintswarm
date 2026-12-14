@@ -1,7 +1,9 @@
 //! `mintswarm-server assign` and `release` against a scripted GitHub: `assign` posts the issue's
 //! owner, found up the parent chain for a bot-filed issue, for every owner reason; skips an owner
-//! already assigned; refuses `pr` and `merge` before any request; fails on an issue with no owner
-//! and on a login GitHub drops. `release` removes the assignments the keeper or the bee made and
+//! already assigned; refuses `pr` and `merge` before any request; assigns an unowned issue's root
+//! code owners from CODEOWNERS at `--base`, refuses a `--base` that is not a full commit id, and
+//! fails on an unowned issue with no `--base` or no root code owners, and on a login GitHub
+//! drops. `release` removes the assignments the keeper or the bee made and
 //! keeps those a person made, whatever the reason. Every request goes with the keeper's minted
 //! token, an inherited `MSW_TOKEN` is ignored, a keeper config that is the bee's is refused, and
 //! no secret leaks.
@@ -134,10 +136,23 @@ async fn run(
     reason: AssignmentReason,
     vars: &[(&str, OsString)],
 ) -> Outcome {
+    run_at(home, server, action, reason, vars, None).await
+}
+
+/// [`run`] with `base` as `--base`.
+async fn run_at(
+    home: &Home,
+    server: &Responder,
+    action: Action,
+    reason: AssignmentReason,
+    vars: &[(&str, OsString)],
+    base: Option<&str>,
+) -> Outcome {
     let request = assign::Request {
         repo: REPO.to_owned(),
         issue: 7,
         reason,
+        base: base.map(str::to_owned),
     };
     let vars: HashMap<&str, OsString> = vars.iter().cloned().collect();
     let lookup = |name: &str| vars.get(name).cloned();
@@ -448,6 +463,7 @@ async fn no_person_filed_ancestor_fails_and_posts_nothing() {
     .await;
     assert_failed(&outcome, Action::Assign, FAILED, "no owner");
     assert!(outcome.stderr.contains("#7"), "{:?}", outcome.stderr);
+    assert!(outcome.stderr.contains("--base"), "{:?}", outcome.stderr);
     assert!(
         posts(&outcome.requests).is_empty(),
         "{:?}",
@@ -668,5 +684,131 @@ async fn no_secret_reaches_the_output() {
     for (what, stdout, stderr) in &outputs {
         assert_no_leak(what, stdout, &needles);
         assert_no_leak(what, stderr, &needles);
+    }
+}
+
+const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// A contents reply holding `text` at `path`.
+fn contents(path: &str, text: &str) -> String {
+    serde_json::json!({
+        "type": "file",
+        "encoding": "base64",
+        "size": text.len(),
+        "name": path.rsplit('/').next().unwrap(),
+        "path": path,
+        "content": base64(text.as_bytes()),
+    })
+    .to_string()
+}
+
+/// Standard base64 with padding.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, byte)| n | u32::from(*byte) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[(n >> (18 - 6 * i) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Scripts an unowned issue 7, the bee's with no parent, and the read mint and CODEOWNERS
+/// read at [`BASE`] holding `codeowners`.
+fn script_unowned(server: &Responder, codeowners: &str) {
+    script_issue(server, &bee_login());
+    server.reply(404, r#"{"message": "Not Found"}"#);
+    script_mint(server, KEEPER_TOKEN);
+    server.reply(200, contents(".github/CODEOWNERS", codeowners));
+}
+
+#[tokio::test]
+async fn an_unowned_issue_with_base_assigns_its_root_code_owners() {
+    let home = home();
+    let server = Responder::start().await;
+    script_unowned(&server, "* @alice @octo/core @bob\n/docs/ @carol\n");
+    server.reply(200, issue_json(7, &bee_login(), &[]));
+    server.reply(201, issue_json(7, &bee_login(), &[OWNER, HELPER]));
+    let outcome = run_at(
+        &home,
+        &server,
+        Action::Assign,
+        AssignmentReason::Plan,
+        &[],
+        Some(BASE),
+    )
+    .await;
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    assert_eq!(outcome.stdout, format!("{OWNER}\n{HELPER}\n"));
+    assert_eq!(outcome.stderr, "");
+    let read = outcome
+        .requests
+        .iter()
+        .find(|request| request.path.contains("CODEOWNERS"))
+        .expect("a CODEOWNERS read");
+    assert!(read.path.contains(BASE), "{read:?}");
+    let posted = posts(&outcome.requests);
+    assert_eq!(posted.len(), 1, "{:?}", outcome.requests);
+    assert_eq!(json(&posted[0].body), assignees(&[OWNER, HELPER]));
+}
+
+#[tokio::test]
+async fn an_unowned_issue_with_no_root_code_owners_at_base_fails_and_posts_nothing() {
+    let home = home();
+    let server = Responder::start().await;
+    script_unowned(&server, "* @octo/core\n/docs/ @carol\n");
+    let outcome = run_at(
+        &home,
+        &server,
+        Action::Assign,
+        AssignmentReason::Plan,
+        &[],
+        Some(BASE),
+    )
+    .await;
+    assert_failed(&outcome, Action::Assign, FAILED, "no root code owners");
+    assert!(outcome.stderr.contains("#7"), "{:?}", outcome.stderr);
+    assert!(
+        outcome.stderr.contains("no one was assigned"),
+        "{:?}",
+        outcome.stderr
+    );
+    assert!(
+        posts(&outcome.requests).is_empty(),
+        "{:?}",
+        outcome.requests
+    );
+}
+
+#[tokio::test]
+async fn a_base_that_is_not_a_full_commit_id_is_refused_with_no_request() {
+    for base in ["master", "0123456", ""] {
+        let home = home();
+        let server = Responder::start().await;
+        let outcome = run_at(
+            &home,
+            &server,
+            Action::Assign,
+            AssignmentReason::Plan,
+            &[],
+            Some(base),
+        )
+        .await;
+        assert_failed(&outcome, Action::Assign, REFUSED, base);
+        assert!(outcome.stderr.contains("--base"), "{:?}", outcome.stderr);
+        assert!(
+            outcome.requests.is_empty(),
+            "{base}: {:?}",
+            outcome.requests
+        );
     }
 }
