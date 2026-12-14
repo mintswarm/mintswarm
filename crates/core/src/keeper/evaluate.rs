@@ -14,7 +14,10 @@
 //! 5. Read every fact the keeper's checks judge through [`merge::read`], and leave out the
 //!    conversation comments created before `approvals.since` by anyone but the plane's own
 //!    logins ([`Settings::counts`]).
-//! 6. Merge through [`merge::merge`], with a merge token the tracker mints for the one call
+//! 6. Read the heads the approved shape joins to the pull request's head
+//!    ([`HeadShapes::kept_chain`]) as `same_shape`, so an approval anchored at one of them
+//!    counts; with no store, or a read that fails, the list is empty.
+//! 7. Merge through [`merge::merge`], with a merge token the tracker mints for the one call
 //!    ([`MergeTokens`]).
 //!
 //! A merge that posted a refusal passes it out as the evaluation's [`Evaluation::refusal`].
@@ -35,6 +38,7 @@ use super::checks;
 use super::land::{MergeTokens, settled_from};
 use super::merge::{self, Config, MergeError, MergeTracker, Refusal, Request};
 use super::pipeline_pull::is_pipeline_pull;
+use super::shape::HeadShapes;
 use super::skipped;
 use crate::state_sync::Settings;
 use crate::tracker::{CheckRunPosts, ReadFailure, ReadFailureKind};
@@ -57,9 +61,13 @@ pub struct Evaluation {
 
 /// Evaluates pull request `pr` of `settings.repository` against `work_branch`, the branch
 /// factory pull requests merge into, `required_ci`, the repository's required CI check names,
-/// and `bees`, the bee's logins the pipeline pull request rule compares the author with, as the
-/// module doc describes, waiting `retry_delay` between reads of a pull request whose
-/// mergeability is not known yet.
+/// and `bees`, the bee's logins the pipeline pull request rule compares the author with, with the
+/// approved shape's chain read from `head_shapes` when given, as the module doc describes,
+/// waiting `retry_delay` between reads of a pull request whose mergeability is not known yet.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one input the evaluation reads"
+)]
 pub async fn evaluate<T>(
     tracker: &T,
     settings: &Settings,
@@ -67,6 +75,7 @@ pub async fn evaluate<T>(
     work_branch: &BranchName,
     required_ci: &[String],
     bees: &[Login],
+    head_shapes: Option<&dyn HeadShapes>,
     retry_delay: Duration,
 ) -> Evaluation
 where
@@ -121,8 +130,15 @@ where
         approve_pr: settings.actions.get(Action::ApprovePr),
         merge: settings.actions.get(Action::Merge),
     };
+    let same_shape = match head_shapes {
+        Some(store) => store
+            .kept_chain(&settings.repository, &read.pull.branch.0, &read.pull.head)
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
     let request = Request {
-        facts: read.facts(config),
+        facts: read.facts(config, &same_shape),
         keeper: &settings.bot,
         state: &state,
         base_rev: &read.base_rev,

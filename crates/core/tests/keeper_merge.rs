@@ -18,6 +18,7 @@ use mintswarm_core::keeper::checks::{Facts, LinkedIssue, Reason};
 use mintswarm_core::keeper::evaluate as keeper_evaluate;
 use mintswarm_core::keeper::land::{HeadBranch, MergeTokens};
 use mintswarm_core::keeper::merge::{MergeError, Outcome, Posted, Refusal, Report, Request, merge};
+use mintswarm_core::keeper::shape::{HeadShape, HeadShapes, MemoryHeadShapes};
 use mintswarm_core::keeper::skipped::LANDING_CHECK;
 use mintswarm_core::state_sync::Settings;
 use mintswarm_core::testing::tracker::{FakeMerge, FakeTracker, FakeTrackerError, FakeWrite};
@@ -1058,6 +1059,16 @@ async fn run_evaluate_requiring(
     settings: &Settings,
     required_ci: &[String],
 ) -> keeper_evaluate::Evaluation {
+    run_evaluate_with(fake, settings, required_ci, None).await
+}
+
+/// [`run_evaluate_requiring`] reading the approved shape's chain from `head_shapes`.
+async fn run_evaluate_with(
+    fake: &FakeTracker,
+    settings: &Settings,
+    required_ci: &[String],
+    head_shapes: Option<&dyn HeadShapes>,
+) -> keeper_evaluate::Evaluation {
     keeper_evaluate::evaluate(
         fake,
         settings,
@@ -1065,6 +1076,7 @@ async fn run_evaluate_requiring(
         &BranchName("master".to_owned()),
         required_ci,
         &[],
+        head_shapes,
         Duration::ZERO,
     )
     .await
@@ -1778,4 +1790,83 @@ async fn the_evaluation_passes_the_refusal_out() {
     let evaluation = run_evaluate(&fake, &settings(&passing(), None)).await;
     assert_eq!(evaluation.line["outcome"], "merged", "{evaluation:?}");
     assert_eq!(evaluation.refusal, None);
+}
+
+/// [`passing`] with the one approval anchored at `sha('c')`, two pushes before the head.
+fn approved_two_pushes_back() -> World {
+    let mut world = passing();
+    world.reviews = vec![review(1, OWNER, "APPROVED", APPROVED_AT, sha('c'))];
+    world
+}
+
+/// Records the pushes `c` to `b` and `b` to `a` of the world's branch, the second kept as
+/// `second_kept` says.
+async fn record_pushes(world: &World, shapes: &MemoryHeadShapes, second_kept: bool) {
+    for (previous, head, kept) in [(sha('c'), sha('b'), true), (sha('b'), head(), second_kept)] {
+        shapes
+            .record(HeadShape {
+                repository: REPO.to_owned(),
+                branch: world.pull.branch.0.clone(),
+                head: head.0,
+                previous_head: previous.0,
+                shape_kept: kept,
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_approval_at_an_older_commit_joined_by_kept_heads_merges() {
+    let world = approved_two_pushes_back();
+    let shapes = MemoryHeadShapes::new();
+    record_pushes(&world, &shapes, true).await;
+    let fake = fake_of(&world);
+    let evaluation = run_evaluate_with(
+        &fake,
+        &settings(&world, None),
+        &default_required_ci(),
+        Some(&shapes),
+    )
+    .await;
+    assert_eq!(evaluation.line["outcome"], "merged", "{evaluation:?}");
+    assert_eq!(merges(&fake), vec![(head(), format!("{TITLE} (#{PR})"))]);
+}
+
+#[tokio::test]
+async fn an_approval_at_an_older_commit_behind_a_changed_head_is_refused() {
+    let world = approved_two_pushes_back();
+    let shapes = MemoryHeadShapes::new();
+    record_pushes(&world, &shapes, false).await;
+    let fake = fake_of(&world);
+    let evaluation = run_evaluate_with(
+        &fake,
+        &settings(&world, None),
+        &default_required_ci(),
+        Some(&shapes),
+    )
+    .await;
+    assert_ne!(evaluation.line["outcome"], "merged", "{evaluation:?}");
+    assert!(evaluation.refusal.is_some(), "{evaluation:?}");
+    assert!(merges(&fake).is_empty());
+}
+
+#[tokio::test]
+async fn with_no_recorded_heads_an_older_approval_reads_as_without_a_store() {
+    let world = approved_two_pushes_back();
+    let fake = fake_of(&world);
+    let without = run_evaluate(&fake, &settings(&world, None)).await;
+    let fake = fake_of(&world);
+    let shapes = MemoryHeadShapes::new();
+    let empty = run_evaluate_with(
+        &fake,
+        &settings(&world, None),
+        &default_required_ci(),
+        Some(&shapes),
+    )
+    .await;
+    assert_eq!(empty.line, without.line);
+    assert_eq!(empty.refusal, without.refusal);
+    assert_ne!(empty.line["outcome"], "merged", "{empty:?}");
+    assert!(merges(&fake).is_empty());
 }

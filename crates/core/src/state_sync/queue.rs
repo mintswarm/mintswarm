@@ -43,7 +43,8 @@
 //! yet due evaluates only the other causes, and puts the marker back for the time left. A job
 //! that runs out of retries is re-opened [`PENDING_RETRY`] later, since no escalation can be
 //! raised for it. A pull request's cause runs the keeper's evaluation once
-//! [`Evaluator::with_keeper`] switches it on, and its `retry` fails the attempt as approvals'
+//! [`Evaluator::with_keeper`] switches it on, with the approved shape's chain read from the store
+//! [`Evaluator::with_head_shapes`] gives, and its `retry` fails the attempt as approvals'
 //! does. A merge refusal the keeper posted is appended to the watch log as a `plane.merge_refused`
 //! plane event once [`Evaluator::with_plane_events`] gives the appender; a failed append is
 //! reported in the keeper's line and fails nothing. An entry's `label` carries the sender of a `plan approved` label to the approvals
@@ -86,6 +87,7 @@ use crate::item_dag::trigger::{self, PickUp, Target, reconcile_job};
 use crate::keeper::evaluate as keeper_evaluate;
 use crate::keeper::land::MergeTokens;
 use crate::keeper::merge::MergeTracker;
+use crate::keeper::shape::HeadShapes;
 use crate::queue::{PgJobQueue, PgJobQueueError};
 use crate::tracker::{CheckRunPosts, ReadFailure};
 use crate::watch::{AppendOutcome, Normalised, PlaneEvents, merge_refused};
@@ -887,9 +889,13 @@ pub struct SettleNeed {
 }
 
 /// The keeper's evaluation of one pull request, set by [`Evaluator::with_keeper`]: a closure
-/// over the evaluator's tracker, so that only that builder needs the merge capabilities.
+/// over the evaluator's tracker, so that only that builder needs the merge capabilities. It
+/// takes the evaluator's head shapes store, when it has one.
 type KeeperHook = Arc<
-    dyn Fn(PrNumber) -> Pin<Box<dyn Future<Output = keeper_evaluate::Evaluation> + Send>>
+    dyn Fn(
+            PrNumber,
+            Option<Arc<dyn HeadShapes>>,
+        ) -> Pin<Box<dyn Future<Output = keeper_evaluate::Evaluation> + Send>>
         + Send
         + Sync,
 >;
@@ -905,6 +911,8 @@ pub struct Evaluator<T, B> {
     /// The branch whose head the root code owners of an unowned issue are read at.
     work_branch: Option<BranchName>,
     keeper: Option<KeeperHook>,
+    /// Where the keeper reads the approved shape's chain of kept heads.
+    head_shapes: Option<Arc<dyn HeadShapes>>,
     /// What the keeper's posted merge refusals are appended through.
     plane_events: Option<PlaneEvents>,
 }
@@ -955,6 +963,7 @@ where
             approvals: false,
             work_branch: None,
             keeper: None,
+            head_shapes: None,
             plane_events: None,
         }
     }
@@ -982,6 +991,14 @@ where
     #[must_use]
     pub fn with_plane_events(mut self, plane_events: PlaneEvents) -> Self {
         self.plane_events = Some(plane_events);
+        self
+    }
+
+    /// The evaluators whose keeper reads the approved shape's chain of kept heads from
+    /// `head_shapes` as `same_shape`. Without it, the keeper passes the empty list.
+    #[must_use]
+    pub fn with_head_shapes(mut self, head_shapes: Arc<dyn HeadShapes>) -> Self {
+        self.head_shapes = Some(head_shapes);
         self
     }
 
@@ -1033,7 +1050,7 @@ where
         if entry.pull
             && let Some(keeper) = &self.keeper
         {
-            let mut evaluation = keeper(PrNumber(issue.0)).await;
+            let mut evaluation = keeper(PrNumber(issue.0), self.head_shapes.clone()).await;
             let (state, error) = self.append_refusal(&evaluation).await;
             evaluation.line["plane_event"] = state;
             if let Some(error) = error {
@@ -1161,25 +1178,28 @@ where
         let work_branch = Arc::new(work_branch);
         let required_ci: Arc<[String]> = required_ci.into();
         let bees: Arc<[Login]> = bees.into();
-        self.keeper = Some(Arc::new(move |pr| {
-            let tracker = Arc::clone(&tracker);
-            let settings = Arc::clone(&settings);
-            let work_branch = Arc::clone(&work_branch);
-            let required_ci = Arc::clone(&required_ci);
-            let bees = Arc::clone(&bees);
-            Box::pin(async move {
-                keeper_evaluate::evaluate(
-                    &*tracker,
-                    &settings,
-                    pr,
-                    &work_branch,
-                    &required_ci,
-                    &bees,
-                    keeper_evaluate::RETRY_DELAY,
-                )
-                .await
-            })
-        }));
+        self.keeper = Some(Arc::new(
+            move |pr, head_shapes: Option<Arc<dyn HeadShapes>>| {
+                let tracker = Arc::clone(&tracker);
+                let settings = Arc::clone(&settings);
+                let work_branch = Arc::clone(&work_branch);
+                let required_ci = Arc::clone(&required_ci);
+                let bees = Arc::clone(&bees);
+                Box::pin(async move {
+                    keeper_evaluate::evaluate(
+                        &*tracker,
+                        &settings,
+                        pr,
+                        &work_branch,
+                        &required_ci,
+                        &bees,
+                        head_shapes.as_deref(),
+                        keeper_evaluate::RETRY_DELAY,
+                    )
+                    .await
+                })
+            },
+        ));
         self
     }
 }
