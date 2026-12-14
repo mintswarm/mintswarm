@@ -23,6 +23,10 @@
 //! a write interrupted after some batches, run again, sends only the rest. A count that matches
 //! no batch ends the write in [`CheckRunError::AnnotationsOutOfStep`], after its fields are set,
 //! rather than resend or drop annotations.
+//!
+//! A content may also set the run's buttons, as [`CheckRunAction`]s from the closed table
+//! [`CHECK_RUN_ACTIONS`]. GitHub's run object does not return a run's actions, so a run can
+//! never be found already holding them: a write whose content sets actions is always sent.
 
 use std::sync::Arc;
 
@@ -47,6 +51,69 @@ pub const MAX_SUMMARY_CHARS: usize = 65_535;
 
 /// The most annotations GitHub takes in one request.
 pub const ANNOTATION_BATCH: usize = 50;
+
+/// The most actions GitHub takes on one check run.
+pub const MAX_CHECK_RUN_ACTIONS: usize = 3;
+
+/// The most characters GitHub takes in an action's label.
+pub const MAX_ACTION_LABEL_CHARS: usize = 20;
+
+/// The most characters GitHub takes in an action's description.
+pub const MAX_ACTION_DESCRIPTION_CHARS: usize = 40;
+
+/// The most characters GitHub takes in an action's identifier.
+pub const MAX_ACTION_IDENTIFIER_CHARS: usize = 20;
+
+/// A button on a check run: its identifier, which a click names, its label and its description.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckRunAction {
+    /// The identifier a click names, at most [`MAX_ACTION_IDENTIFIER_CHARS`] characters.
+    pub identifier: &'static str,
+    /// The button's label, at most [`MAX_ACTION_LABEL_CHARS`] characters.
+    pub label: &'static str,
+    /// The button's description, at most [`MAX_ACTION_DESCRIPTION_CHARS`] characters.
+    pub description: &'static str,
+}
+
+impl CheckRunAction {
+    /// Runs the stage again on the pull request's head.
+    pub const RERUN: Self = Self {
+        identifier: "rerun",
+        label: "Re-run",
+        description: "Run this stage again on the PR head",
+    };
+
+    /// Addresses the findings and reviews one more round.
+    pub const CONTINUE: Self = Self {
+        identifier: "continue",
+        label: "Continue",
+        description: "Address and review one more round",
+    };
+
+    /// Accepts the findings, which is not an approval.
+    pub const ACCEPT: Self = Self {
+        identifier: "accept",
+        label: "Accept",
+        description: "Accept findings; not an approval",
+    };
+
+    /// The action in GitHub's shape.
+    fn to_json(self) -> Value {
+        serde_json::json!({
+            "label": self.label,
+            "description": self.description,
+            "identifier": self.identifier,
+        })
+    }
+}
+
+/// The closed table of the buttons a check run may carry, in order.
+pub const CHECK_RUN_ACTIONS: [CheckRunAction; 3] = [
+    CheckRunAction::RERUN,
+    CheckRunAction::CONTINUE,
+    CheckRunAction::ACCEPT,
+];
+
 /// The state a check run is set to: running, or done with a conclusion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckRunState {
@@ -154,6 +221,10 @@ pub struct CheckRunContent {
     pub details_url: Option<String>,
     /// The run's annotations, sent in batches of [`ANNOTATION_BATCH`].
     pub annotations: Vec<Annotation>,
+    /// The run's buttons, at most [`MAX_CHECK_RUN_ACTIONS`]: `None` leaves the run's buttons as
+    /// they are, an empty list clears them, and a list sets them. A content that sets them is
+    /// always written, since GitHub does not return a run's actions to compare.
+    pub actions: Option<Vec<CheckRunAction>>,
 }
 
 impl CheckRunContent {
@@ -168,8 +239,12 @@ impl CheckRunContent {
 
     /// Refuses a title longer than [`MAX_SUMMARY_CHARS`] ([`CheckRunError::TitleTooLong`]), a
     /// summary longer than it ([`CheckRunError::SummaryTooLong`]), a text longer than it
-    /// ([`CheckRunError::TextTooLong`]), and an annotation whose `start_line` is 0 or whose
-    /// `end_line` is below its `start_line` ([`CheckRunError::InvalidAnnotation`]).
+    /// ([`CheckRunError::TextTooLong`]), an annotation whose `start_line` is 0 or whose
+    /// `end_line` is below its `start_line` ([`CheckRunError::InvalidAnnotation`]), more than
+    /// [`MAX_CHECK_RUN_ACTIONS`] actions ([`CheckRunError::TooManyActions`]), and an action whose
+    /// identifier, label or description is longer than its limit
+    /// ([`CheckRunError::ActionIdentifierTooLong`], [`CheckRunError::ActionLabelTooLong`],
+    /// [`CheckRunError::ActionDescriptionTooLong`]), checked in that order for each action.
     pub fn check(&self) -> Result<(), CheckRunError> {
         let chars = self.title.chars().count();
         if chars > MAX_SUMMARY_CHARS {
@@ -191,10 +266,31 @@ impl CheckRunContent {
         if let Some(index) = self.annotations.iter().position(bad) {
             return Err(CheckRunError::InvalidAnnotation { index });
         }
+        let actions = self.actions.as_deref().unwrap_or_default();
+        if actions.len() > MAX_CHECK_RUN_ACTIONS {
+            return Err(CheckRunError::TooManyActions {
+                count: actions.len(),
+            });
+        }
+        for (index, action) in actions.iter().enumerate() {
+            let chars = action.identifier.chars().count();
+            if chars > MAX_ACTION_IDENTIFIER_CHARS {
+                return Err(CheckRunError::ActionIdentifierTooLong { index, chars });
+            }
+            let chars = action.label.chars().count();
+            if chars > MAX_ACTION_LABEL_CHARS {
+                return Err(CheckRunError::ActionLabelTooLong { index, chars });
+            }
+            let chars = action.description.chars().count();
+            if chars > MAX_ACTION_DESCRIPTION_CHARS {
+                return Err(CheckRunError::ActionDescriptionTooLong { index, chars });
+            }
+        }
         Ok(())
     }
 
-    /// The fields a write sets, with `status` and `conclusion` and without annotations.
+    /// The fields a write sets, with `status` and `conclusion` and without annotations; the
+    /// actions whenever the content sets them, an empty list included.
     fn fields(&self, status: &str, conclusion: Option<&str>) -> Value {
         let mut fields = serde_json::json!({
             "status": status,
@@ -211,6 +307,9 @@ impl CheckRunContent {
         }
         if let Some(details_url) = &self.details_url {
             fields["details_url"] = details_url.as_str().into();
+        }
+        if let Some(actions) = &self.actions {
+            fields["actions"] = actions.iter().map(|a| a.to_json()).collect();
         }
         fields
     }
@@ -263,6 +362,46 @@ pub enum CheckRunError {
     InvalidAnnotation {
         /// The annotation's place in the content, from 0.
         index: usize,
+    },
+    /// The content carries more than [`MAX_CHECK_RUN_ACTIONS`] actions, refused before any
+    /// request.
+    #[error("{count} actions are more than {MAX_CHECK_RUN_ACTIONS}")]
+    TooManyActions {
+        /// How many actions the content carries.
+        count: usize,
+    },
+    /// The identifier of the action at `index` is longer than [`MAX_ACTION_IDENTIFIER_CHARS`],
+    /// refused before any request.
+    #[error(
+        "action {index} has an identifier of {chars} characters, longer than {MAX_ACTION_IDENTIFIER_CHARS}"
+    )]
+    ActionIdentifierTooLong {
+        /// The action's place in the content, from 0.
+        index: usize,
+        /// The identifier's length in characters.
+        chars: usize,
+    },
+    /// The label of the action at `index` is longer than [`MAX_ACTION_LABEL_CHARS`], refused
+    /// before any request.
+    #[error(
+        "action {index} has a label of {chars} characters, longer than {MAX_ACTION_LABEL_CHARS}"
+    )]
+    ActionLabelTooLong {
+        /// The action's place in the content, from 0.
+        index: usize,
+        /// The label's length in characters.
+        chars: usize,
+    },
+    /// The description of the action at `index` is longer than
+    /// [`MAX_ACTION_DESCRIPTION_CHARS`], refused before any request.
+    #[error(
+        "action {index} has a description of {chars} characters, longer than {MAX_ACTION_DESCRIPTION_CHARS}"
+    )]
+    ActionDescriptionTooLong {
+        /// The action's place in the content, from 0.
+        index: usize,
+        /// The description's length in characters.
+        chars: usize,
     },
     /// The run's `annotations_count` matches no batch of the write's annotations, so the write
     /// neither resends nor drops any; its fields were set.
@@ -622,7 +761,9 @@ fn reply_count(reply: &Reply, start: usize, total: usize) -> Result<u64, CheckRu
 }
 
 /// Whether `run` already has `status`, `conclusion`, the content's title and summary, and the
-/// content's text, external id and details URL where it sets them.
+/// content's text, external id and details URL where it sets them. A content that sets actions
+/// is never the same: GitHub's run object does not return a run's actions, so they cannot be
+/// compared.
 fn same(run: &Value, status: &str, conclusion: Option<&str>, content: &CheckRunContent) -> bool {
     let text = |pointer: &str| run.pointer(pointer).and_then(Value::as_str);
     let unset_or = |pointer: &str, wanted: &Option<String>| {
@@ -630,7 +771,8 @@ fn same(run: &Value, status: &str, conclusion: Option<&str>, content: &CheckRunC
             .as_deref()
             .is_none_or(|wanted| text(pointer) == Some(wanted))
     };
-    text("/status") == Some(status)
+    content.actions.is_none()
+        && text("/status") == Some(status)
         && text("/conclusion") == conclusion
         && text("/output/title") == Some(content.title.as_str())
         && text("/output/summary") == Some(content.summary.as_str())

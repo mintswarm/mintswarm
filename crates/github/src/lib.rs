@@ -87,7 +87,9 @@
 //! external for a bot, with the permissions its owner's kind needs. [`CheckRunWrites`] creates a
 //! check run by name on a head commit with a [`CheckRunContent`], or updates the one the same App
 //! made, writing nothing when it already holds the content, and sends its annotations in batches
-//! that resume from the run's annotation count.
+//! that resume from the run's annotation count. A content may set the run's buttons from the
+//! closed table [`CHECK_RUN_ACTIONS`]; one that does is always written, since GitHub does not
+//! return a run's actions to compare.
 //!
 //! For the memory store's setup, three clients each declare what they need. [`GitDataWrites`]
 //! reads a branch's commit, with an absent branch as `None`, and creates an orphan branch: a
@@ -172,8 +174,10 @@ mod writes;
 pub use assignees::{AssignedEvent, releasable};
 pub use catalogue::GitHubFieldCatalogue;
 pub use check_runs::{
-    ANNOTATION_BATCH, Annotation, AnnotationLevel, CheckRunContent, CheckRunError, CheckRunOutcome,
-    CheckRunState, CheckRunWrite, CheckRunWrites, MAX_SUMMARY_CHARS,
+    ANNOTATION_BATCH, Annotation, AnnotationLevel, CHECK_RUN_ACTIONS, CheckRunAction,
+    CheckRunContent, CheckRunError, CheckRunOutcome, CheckRunState, CheckRunWrite, CheckRunWrites,
+    MAX_ACTION_DESCRIPTION_CHARS, MAX_ACTION_IDENTIFIER_CHARS, MAX_ACTION_LABEL_CHARS,
+    MAX_CHECK_RUN_ACTIONS, MAX_SUMMARY_CHARS,
 };
 pub use comments::{CommentClient, CommentError, PROBE_MARGIN, normalised_body};
 pub use config::{AppConfig, ConfigError, KeyStore};
