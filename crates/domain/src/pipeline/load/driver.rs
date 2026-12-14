@@ -5,6 +5,7 @@ use std::fmt;
 
 use super::assignment::AssignmentTable;
 use super::expand::{self, CallTable};
+use super::program::ProgramFile;
 use super::report::LoadReport;
 use super::routing::RoutingTable;
 use super::settings::VerdictCall;
@@ -190,6 +191,9 @@ pub struct Ir {
     pub assignment: AssignmentTable,
     /// Each pipeline's load report, by pipeline name; filled by the report phase.
     pub reports: BTreeMap<Name, LoadReport>,
+    /// Every file the merged namespace references and its listing serves, by the reference as
+    /// the namespace writes it; filled by phase 2.
+    pub files: BTreeMap<String, ProgramFile>,
 }
 
 impl Ir {
@@ -207,6 +211,7 @@ impl Ir {
             loops: LoopTable::default(),
             assignment: AssignmentTable::default(),
             reports: BTreeMap::new(),
+            files: BTreeMap::new(),
         }
     }
 }
