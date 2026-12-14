@@ -319,7 +319,7 @@ memories: { backend: github-branch, repo: acme/widgets, branch: mintswarm-memori
 decision_tracker: acme--widgets
 ```
 
-- `repositories`: your organisation repository and its work branch.
+- `repositories`: your organisation repository and its work branch, with an optional `required_ci`: the CI checks `github-actions` posts on every PR into the work branch, which the keeper requires (section 6). Without it the keeper requires `[gates]`, and `required_ci: []` requires no particular CI check.
 - `trackers`: the repository whose issues are your tracker, with the tracking role by default.
 - `locations`: your own repository, where `.mintswarm/` holds the definitions and settings.
 - `memories`: where the memory store will live. Nothing creates the branch yet (section 8).
@@ -510,7 +510,7 @@ Gates are the commands that check a change, run locally by the gates stage and o
 
 Give no `crates` and no `crate_inputs`: those select mintswarm's Rust gates through its Cargo workspace, and the shipped workflow ignores them. Selection is by path alone. `run_all` lists the files whose change runs every gate, such as your build files and lockfiles, and `toolchain` the probe commands whose output keys the local gate result cache, such as `node --version`.
 
-Keep one gate without `paths`, such as `whitespace` above, which runs `git diff --check` against the work branch with the shipped `project-setup.py`. A gate without `paths` runs on every PR, so every change is checked by at least one gate. The keeper requires only the `gates` aggregate (section 6), which succeeds also when no gate was selected.
+Keep one gate without `paths`, such as `whitespace` above, which runs `git diff --check` against the work branch with the shipped `project-setup.py`. A gate without `paths` runs on every PR, so every change is checked by at least one gate. The keeper requires only the checks the repository's `required_ci` names, the `gates` aggregate by default (section 6), which succeeds also when no gate was selected.
 
 ### Glossary
 
@@ -558,11 +558,11 @@ Its one job, `glossary`, runs on every PR. On a PR that is not from a `mintswarm
 
 The keeper's land operation, `mintswarm-server tool land`, merges only when the PR's head commit has:
 
-- the CI aggregate check, a `gates` check run by `github-actions`, which succeeds only when every gate CI selected for the change passed; the keeper requires no check per gate and reads no gate selection;
-- every run in the `gates` run's check suite made by `github-actions`;
+- a check run by `github-actions` for each name the repository's `required_ci` lists in the project setup file, `[gates]` when it lists none: the CI aggregate check `gates`, which succeeds only when every gate CI selected for the change passed; the keeper requires no check per gate and reads no gate selection;
+- every run in those runs' check suites made by `github-actions`;
 - for a glossary PR (`tool land --glossary`), a `glossary` check run by `github-actions`.
 
-Each of these must end in `success`, and so must every other check run, check suite and status on the head. It refuses `neutral` and every other conclusion, and refuses while any check is pending or failing. A `skipped` run or suite passes only outside the `gates` run's suite, as GitHub counts a skipped check as passing.
+Each of these must end in `success`, and so must every other check run, check suite and status on the head. It refuses `neutral` and every other conclusion, and refuses while any check is pending or failing. A `skipped` run or suite passes only outside the suites of the runs `required_ci` names, as GitHub counts a skipped check as passing. With `required_ci: []` no particular CI check is required, and every check present must still succeed.
 
 The keeper checks are left out: the check suites of the Apps `tracker.actions.merge.apps` lists, and their check runs, except the runs `tracker.actions.merge.required_checks` names. A named run must end in `success` when it is there; a named check with no run does not hold the merge back. Check runs by any other App are judged as above.
 

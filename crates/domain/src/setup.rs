@@ -5,6 +5,11 @@
 //! branch's head, work is based on it and lands into it. It defaults to the repository's default
 //! branch at setup time, but may be any branch the owner's flow needs. It is not a key of
 //! `.mintswarm/config.yaml`, which itself lives on the work branch.
+//!
+//! The **required CI checks** are the check names github-actions posts on every pull request
+//! into the work branch, which the keeper's merge guard requires to succeed. A setup that names
+//! none of its own has [`DEFAULT_REQUIRED_CI`]; an explicit empty list means that no particular
+//! CI check is required.
 
 use std::fmt;
 
@@ -16,7 +21,13 @@ use crate::vcs::BranchName;
 pub struct ProjectSetup {
     /// The branch the factory integrates into.
     pub work_branch: BranchName,
+    /// The required CI checks as the setup lists them, `None` when it names none of its own.
+    /// [`ProjectSetup::required_ci`] gives the names in force.
+    pub required_ci: Option<Vec<String>>,
 }
+
+/// The required CI checks of a setup that lists none of its own.
+pub const DEFAULT_REQUIRED_CI: &[&str] = &["gates"];
 
 /// Why a setup value is refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,7 +54,22 @@ impl ProjectSetup {
         if !BranchName::is_valid(&work_branch.0) {
             return Err(SetupError::InvalidWorkBranch(work_branch.0));
         }
-        Ok(Self { work_branch })
+        Ok(Self {
+            work_branch,
+            required_ci: None,
+        })
+    }
+
+    /// The required CI check names in force: the listed names, in order, or
+    /// [`DEFAULT_REQUIRED_CI`] when the setup lists none.
+    pub fn required_ci(&self) -> Vec<String> {
+        match &self.required_ci {
+            Some(names) => names.clone(),
+            None => DEFAULT_REQUIRED_CI
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+        }
     }
 
     /// The setup-time default: the repository's default branch as the work branch.

@@ -108,8 +108,8 @@ use mintswarm_core::watch::{
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::project::ProjectRecord;
+use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::tracker::Login;
-use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::status_page::StatusPageClient;
 use mintswarm_github::{
     AppConfig, ClientError, Clock, ConfigError, JwtError, KeyStoreEnv, KeyStoreError, RetryPolicy,
@@ -1246,16 +1246,30 @@ pub(crate) fn tracked_repository(project: &ProjectRecord) -> Option<String> {
         .map(|tracker| tracker.locator.clone())
 }
 
-/// The branch `project`'s factory pull requests in `repository` merge into: the work branch of
-/// its code repository `repository`, or of its first code repository when none is that one;
-/// `None` for a project with no code repository.
-pub(crate) fn work_branch(project: &ProjectRecord, repository: &str) -> Option<BranchName> {
+/// The setup `project`'s factory pull requests in `repository` are judged by, with the branch
+/// they merge into and the CI checks they must pass: the setup of its code repository
+/// `repository`, or of its first code repository when none is that one; `None` for a project
+/// with no code repository.
+pub(crate) fn repository_setup(project: &ProjectRecord, repository: &str) -> Option<ProjectSetup> {
     let repositories = project.repositories();
     repositories
         .iter()
         .find(|code| code.repository.eq_ignore_ascii_case(repository))
         .or_else(|| repositories.first())
-        .map(|code| code.setup.work_branch.clone())
+        .map(|code| code.setup.clone())
+}
+
+/// What the state sync keeps of `project`, which tracks `repository`: the repository, the work
+/// branch and required CI checks of [`repository_setup`], and its code repositories; `None` for
+/// a project with no code repository.
+pub(crate) fn tracked(project: &ProjectRecord, repository: String) -> Option<Tracked> {
+    let setup = repository_setup(project, &repository)?;
+    Some(Tracked {
+        required_ci: setup.required_ci(),
+        work_branch: setup.work_branch,
+        repository,
+        code_repositories: code_repositories(project),
+    })
 }
 
 /// `project`'s code repositories hosted on GitHub, the `repository` of each of
@@ -1790,15 +1804,7 @@ async fn serve_plane(
         .iter()
         .filter_map(|project| {
             let repository = repositories.get(project.id())?.clone();
-            let work_branch = work_branch(project, &repository)?;
-            Some((
-                project.id().clone(),
-                Tracked {
-                    repository,
-                    work_branch,
-                    code_repositories: code_repositories(project),
-                },
-            ))
+            Some((project.id().clone(), tracked(project, repository)?))
         })
         .collect();
     let state_sync = StateSyncSetup {
@@ -2157,7 +2163,7 @@ mod tests {
 
     use super::{
         ApiListener, Log, Lost, Report, STOP_MARGIN, ServeError, ServeSettings, Task,
-        code_repositories, finish, host, host_when_open, mint_source, run_with_log,
+        code_repositories, finish, host, host_when_open, mint_source, run_with_log, tracked,
     };
     use crate::webhooks::{self, DeliveryLog, Limits, Receiver, Secret, SecretSource};
 
@@ -2202,6 +2208,49 @@ mod tests {
             code_repositories(&config.projects[0]),
             ["acme/widgets", "Acme/Gadgets"]
         );
+    }
+
+    /// A project entry `id` of one repository `repo`, with `required_ci` appended to it.
+    fn one_repository_project(id: &str, repo: &str, required_ci: &str) -> String {
+        let key = repo.replace('/', "--");
+        format!(
+            "  - project_id: {id}
+    repositories:
+      - repo_key: {key}
+        repo: {repo}
+        work_branch: main
+{required_ci}    trackers:
+      - tracker_key: {key}
+        repo: {repo}
+        mapping: default
+    locations:
+      definitions:
+        repo: {repo}
+        ref: main
+        path: .mintswarm
+      settings:
+        repo: acme/settings
+        ref: mintswarm-settings
+        path: ''
+    decision_tracker: {key}
+"
+        )
+    }
+
+    #[test]
+    fn tracked_takes_the_required_ci_of_the_setup_or_its_default() {
+        let config = plane_config(&format!(
+            "projects:\n{}{}",
+            one_repository_project("widgets", "acme/widgets", "        required_ci: [ci]\n"),
+            one_repository_project("gadgets", "acme/gadgets", ""),
+        ));
+        let listed =
+            tracked(&config.projects[0], "acme/widgets".to_owned()).expect("a code repository");
+        assert_eq!(listed.required_ci, ["ci"]);
+        assert_eq!(listed.work_branch.0, "main");
+        let defaulted =
+            tracked(&config.projects[1], "acme/gadgets".to_owned()).expect("a code repository");
+        assert_eq!(defaulted.required_ci, ["gates"]);
     }
 
     #[test]

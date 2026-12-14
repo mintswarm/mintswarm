@@ -157,6 +157,8 @@ pub struct Request<'a> {
     pub repo: &'a str,
     /// The work branch the pull request must target.
     pub base: &'a BranchName,
+    /// The repository's required CI check names, which guard 5 requires from `github-actions`.
+    pub required_ci: &'a [String],
     /// The pull request.
     pub pr: PrNumber,
     /// The head the maintainer approved.
@@ -370,7 +372,14 @@ async fn check_rest<T: LandTracker>(
     let glossary = matches!(request.mode, Mode::Glossary);
     let runs = tracker.read_check_runs(request.sha.clone()).await?;
     let suites = tracker.read_check_suites(request.sha.clone()).await?;
-    check_runs(&runs, &suites, request.merge, glossary, reasons);
+    check_runs(
+        &runs,
+        &suites,
+        request.merge,
+        request.required_ci,
+        glossary,
+        reasons,
+    );
     check_statuses(&tracker.read_statuses(request.sha.clone()).await?, reasons);
     let mut threads = tracker.read_review_threads(request.pr.clone()).await?;
     for thread in &mut threads {

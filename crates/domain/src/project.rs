@@ -103,7 +103,7 @@ pub struct CodeRepository {
     pub repository: String,
     /// The installation the plane mints tokens from for this repository, when one is named.
     pub installation_id: Option<InstallationId>,
-    /// The repository's setup, with its work branch.
+    /// The repository's setup, with its work branch and required CI checks.
     pub setup: ProjectSetup,
 }
 

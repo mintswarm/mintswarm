@@ -1859,7 +1859,11 @@ async fn a_pull_entry_runs_the_keeper_to_a_merge() {
         keeper_settings(),
     )
     .with_approvals()
-    .with_keeper(BranchName("master".to_owned()), Vec::new())
+    .with_keeper(
+        BranchName("master".to_owned()),
+        vec!["gates".to_owned()],
+        Vec::new(),
+    )
     .with_sink(Arc::new(move |line: &str| {
         sink_lines
             .lock()
@@ -1902,6 +1906,7 @@ async fn a_pull_entry_posts_skipped_on_a_persons_pull_request_into_the_work_bran
     .with_approvals()
     .with_keeper(
         BranchName("master".to_owned()),
+        vec!["gates".to_owned()],
         vec![Login("mintswarm-dev-bee[bot]".to_owned())],
     )
     .with_sink(Arc::new(move |line: &str| {

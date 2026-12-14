@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use crate::record::{
     branch, field, location, mapping, mapping_name, memories, only_keys, optional_target,
-    owner_and_name, repo_key, string, tracker_key, tracker_role,
+    owner_and_name, repo_key, required_ci, string, tracker_key, tracker_role,
 };
 use crate::{Error, Path, parse_yaml};
 
@@ -44,8 +44,12 @@ const DEFAULT_MAPPING: &str = "default";
 ///
 /// - `project`: a non-empty string, the project's id and name.
 /// - `repositories`: a non-empty list of mappings with `repo_key` (a [`RepoKey`](mintswarm_domain::ids::RepoKey)), `repo`
-///   (`owner/name`) and `work_branch` (a valid branch name). A repo key or a `repo` already
-///   given, the latter compared in ASCII lower case, is refused at the later entry.
+///   (`owner/name`) and `work_branch` (a valid branch name), then `required_ci`, optional: a
+///   list of non-empty check names that github-actions posts on every pull request into the work
+///   branch, `[gates]` when absent
+///   ([`DEFAULT_REQUIRED_CI`](mintswarm_domain::setup::DEFAULT_REQUIRED_CI)), and `[]` meaning
+///   that no particular CI check is required. A repo key or a `repo` already given, the latter
+///   compared in ASCII lower case, is refused at the later entry.
 /// - `trackers`: a non-empty list of mappings with `tracker_key` (a
 ///   [`TrackerKey`](mintswarm_domain::ids::TrackerKey)) and `repo` (`owner/name`), both required,
 ///   then `role` (`tracking` or `source`, `tracking` when absent), `mapping` (a
@@ -159,13 +163,18 @@ fn repositories(value: &Value, path: &Path) -> Result<Vec<CodeRepository>, Error
     for (i, entry) in list(value, path)?.iter().enumerate() {
         let entry_path = path.index(i);
         let map = mapping(entry, &entry_path)?;
-        only_keys(map, &entry_path, &["repo_key", "repo", "work_branch"])?;
+        only_keys(
+            map,
+            &entry_path,
+            &["repo_key", "repo", "work_branch", "required_ci"],
+        )?;
         let key_path = entry_path.key("repo_key");
         let repo_key = repo_key(map, &entry_path)?;
         let repo_path = entry_path.key("repo");
         let repo = owner_and_name(field(map, &entry_path, "repo")?, &repo_path)?;
         let branch_path = entry_path.key("work_branch");
         let work_branch = branch(field(map, &entry_path, "work_branch")?, &branch_path)?;
+        let required_ci = required_ci(map, &entry_path)?;
         if repositories.iter().any(|seen| seen.repo_key == repo_key) {
             return Err(Error::schema(&key_path, "is a repo key already given"));
         }
@@ -175,8 +184,9 @@ fn repositories(value: &Value, path: &Path) -> Result<Vec<CodeRepository>, Error
         {
             return Err(Error::schema(&repo_path, "is a repository already given"));
         }
-        let setup = ProjectSetup::new(work_branch)
+        let mut setup = ProjectSetup::new(work_branch)
             .map_err(|_| Error::schema(&branch_path, "is not a valid branch name"))?;
+        setup.required_ci = required_ci;
         repositories.push(CodeRepository {
             repo_key,
             host: Host::Github,

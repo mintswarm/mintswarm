@@ -151,6 +151,7 @@ mod tests {
             installation_id: None,
             setup: ProjectSetup {
                 work_branch: BranchName("main".to_owned()),
+                required_ci: None,
             },
         }
     }
