@@ -28,7 +28,7 @@
 //! exception is the no-owner refusal (check 3, [`Refusal::NoOwner`]): a command whose only
 //! answers are that refusal is judged again, since the issue may since read as unowned, which
 //! any person with write access approves. Refused again, it gives no outcome, so it is never
-//! answered twice.
+//! answered twice. One not after the latest package stays answered, since check 7 refuses it.
 //!
 //! Check 5 asks whether the issue was `awaiting approval` when the command was posted, not when
 //! it is judged. While the value is `awaiting approval` it passes at once. Otherwise it replays
@@ -434,8 +434,11 @@ struct Open<'a> {
 }
 
 /// The commands of `comments` that are still to answer, in judging order: those no own
-/// comment answers, and those whose only answers are the no-owner refusal, judged again.
+/// comment answers, and those whose only answers are the no-owner refusal, judged again. A
+/// no-owner-refused command not after the latest package stays answered: check 7 refuses it
+/// against that package and any later one, so judging it again could never pass.
 fn open_commands<'a>(comments: &'a [Comment], self_logins: &[Login]) -> Vec<Open<'a>> {
+    let latest = latest_package(comments, self_logins).map(|package| order(package.comment));
     let sorted = sorted(comments);
     let mut answered = HashSet::new();
     let mut refused_no_owner = HashSet::new();
@@ -455,7 +458,9 @@ fn open_commands<'a>(comments: &'a [Comment], self_logins: &[Login]) -> Vec<Open
         .into_iter()
         .filter(|comment| {
             let record = is_own(&comment.author, self_logins) && is_plane_record(&comment.body);
-            !record && !answered.contains(&comment.id)
+            let stale = refused_no_owner.contains(&comment.id)
+                && latest.is_some_and(|latest| order(comment) <= latest);
+            !record && !stale && !answered.contains(&comment.id)
         })
         .filter_map(|comment| {
             let reading = command::read(&comment.body)?;

@@ -1192,7 +1192,7 @@ fn a_no_owner_refusal_with_crlf_line_ends_is_judged_again() {
 
 #[test]
 fn a_command_judged_again_and_refused_again_gives_no_outcome() {
-    // A newer package came after the approve: check 7 refuses it again, silently.
+    // A newer package came after the approve: it stays answered, since check 7 refuses it.
     let mut newer = case(vec![
         package(10, 0),
         comment(11, OWNER, 5, "approve"),
@@ -1210,6 +1210,31 @@ fn a_command_judged_again_and_refused_again_gives_no_outcome() {
     ]);
     looped.approver = Some(Approver::NoOwner);
     assert_eq!(looped.classes(), []);
+}
+
+#[test]
+fn a_no_owner_refused_command_before_the_latest_package_stays_answered() {
+    let own = [Login(BOT.to_owned())];
+    let comments = vec![
+        package(10, 0),
+        comment(11, OWNER, 5, "approve"),
+        no_owner_refusal(12, 6, 11),
+        package(13, 7),
+    ];
+    // Check 7 can never pass for it, so it needs no approver read and has no decider.
+    assert!(!needs_approver(&comments, &own));
+    assert!(deciders(&comments, &own).is_empty());
+    let mut case = case(comments);
+    case.approver = Some(Approver::NotRead);
+    assert_eq!(case.classes(), [], "judged without the approver read");
+
+    // After the latest package, it is judged again and needs the approver.
+    let after = [
+        package(10, 0),
+        comment(11, OWNER, 5, "approve"),
+        no_owner_refusal(12, 6, 11),
+    ];
+    assert!(needs_approver(&after, &own));
 }
 
 #[test]
