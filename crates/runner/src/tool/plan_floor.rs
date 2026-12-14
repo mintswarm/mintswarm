@@ -21,7 +21,7 @@ use mintswarm_rules::plan_floor;
 use super::plan_args::{self, Spec};
 use super::project_setup;
 use super::save_output::write_both;
-use crate::exec::git::{Documents, FreshStore, GitStore, plan_floor_bundle};
+use crate::exec::git::{Documents, FreshStore, plan_floor_bundle};
 
 /// The usage line, appended to the argument refusals.
 pub const USAGE: &str = "usage: mintswarm-runner tool plan-floor --worktree DIR --plan PATH --components NAMES \
@@ -41,13 +41,10 @@ const SPEC: Spec = Spec {
 /// The `tool.git` probe result the fresh store is opened with, until the runner probes git.
 pub(super) use crate::exec::git::unknown_git_probe as git_probe;
 
-/// The path of the config's source document at the base of `fresh`, from the project config of
-/// the checkout in `cwd` ([`project_setup::config_source`]); a refusal is unusable input.
-pub(super) fn config_source(cwd: &Path, fresh: &FreshStore) -> Result<String, Unusable> {
-    let checkout = GitStore::open_checkout(cwd)
-        .map_err(|error| Unusable::new(format!("cannot open the checkout: {error}")))?;
-    project_setup::config_source(&checkout.top, fresh.store(), &fresh.base().commit)
-        .map_err(Unusable::new)
+/// The path of the config's source document at the base of `fresh`, from the project config and
+/// the setup file at that base ([`project_setup::config_source`]); a refusal is unusable input.
+pub(super) fn config_source(fresh: &FreshStore) -> Result<String, Unusable> {
+    project_setup::config_source(fresh.store(), &fresh.base().commit).map_err(Unusable::new)
 }
 
 /// Delete `path` under `cwd` when it exists; `false` when it exists and cannot be deleted, a
@@ -100,7 +97,7 @@ fn floor(argv: &[OsString], cwd: &Path) -> Result<(String, Vec<String>, Outcome)
     };
     let fresh = FreshStore::from_checkout(cwd, args.required("--base"), &git_probe())
         .map_err(|error| error.unusable())?;
-    let config = config_source(cwd, &fresh)?;
+    let config = config_source(&fresh)?;
     let bundle = plan_floor_bundle(
         fresh.store(),
         &config,

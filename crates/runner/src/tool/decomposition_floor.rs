@@ -68,7 +68,7 @@ fn floor(argv: &[OsString], cwd: &Path) -> Result<(String, Outcome), Unusable> {
     let args = plan_args::parse(argv, &SPEC)?;
     let fresh = FreshStore::from_checkout(cwd, args.required("--base"), &git_probe())
         .map_err(|error| error.unusable())?;
-    let config = config_source(cwd, &fresh)?;
+    let config = config_source(&fresh)?;
     let bundle = decomposition_floor_bundle(
         fresh.store(),
         &config,

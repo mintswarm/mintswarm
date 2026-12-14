@@ -5,8 +5,9 @@
 //! [`PrSnapshot`](mintswarm_domain::cla::PrSnapshot)), the recorded signatures (`--signatures`, a
 //! [`ClaSignaturesData`]) and the commits seen before (`--commits`, a [`ClaCommitsSeen`]), each
 //! resolved against the worktree. It reads `contributions.cla` from the project config at the base
-//! commit, never from the worktree, through the project setup helpers, as [`super::pr_labels`]
-//! does. A commit not seen before is first seen now, by the system clock in UTC.
+//! commit, never from the worktree, through the project setup helpers with the setup file at that
+//! commit, as [`super::pr_labels`] does. A commit not seen before is first seen now, by the system
+//! clock in UTC.
 //!
 //! On success it prints the rule's [`ClaCheckOutput`](mintswarm_domain::cla::ClaCheckOutput) as
 //! JSON on stdout and exits 0; any unusable input, a config with no `contributions.cla` among
@@ -85,7 +86,7 @@ fn decide(argv: &[OsString], worktree: &Path) -> Result<String, Unusable> {
     let base = checked_base(store, args.required("--base"))
         .map_err(|setup| setup_error(&setup, "--base"))?;
 
-    let output = match config_at(&checkout.top, store, &base).map_err(Unusable::new)? {
+    let output = match config_at(store, &base).map_err(Unusable::new)? {
         ConfigAt::Loaded { config, repository } => {
             let cla = checkout_view(&config, &repository)
                 .map_err(Unusable::new)?

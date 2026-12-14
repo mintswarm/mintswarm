@@ -620,11 +620,12 @@ class Sandbox:
         self.repo.mkdir()
         self.cases.mkdir()
         self.git("init", "-q", "-b", "master")
-        # The project setup file the Rust floor tools read the project record from, untracked, so no committed tree
-        # changes: one repository on master, with both locations at .mintswarm.
+        # The project setup file the Rust floor tools read the project record from at the base, staged so the first
+        # commit holds it and every later one keeps it: one repository on master, with both locations at .mintswarm.
         setup = self.repo / SETUP_PATH
         setup.parent.mkdir(parents=True)
         setup.write_text(SETUP, encoding="utf-8")
+        self.git("add", SETUP_PATH)
         self.counter = 0
         self.series = ""
 

@@ -51,8 +51,8 @@ decision_tracker: acme--widgets
     )
 }
 
-/// A repository on `master` with the config and one file per component, an untracked setup file
-/// that git excludes, and a directory for the label files outside it.
+/// A repository on `master` with the setup file, the config and one file per component, and a
+/// directory for the label files outside it.
 struct Fixture {
     repo: TempDir,
     files: TempDir,
@@ -77,9 +77,7 @@ impl Fixture {
             .status()
             .expect("git init runs");
         assert!(status.success(), "git init");
-        let setup_file = mintswarm_config::SETUP_FILE;
-        fixture.write(".git/info/exclude", &format!("/{setup_file}\n"));
-        fixture.write(setup_file, &setup());
+        fixture.write(mintswarm_config::SETUP_FILE, &setup());
         for (path, text) in documents {
             fixture.write(path, text);
         }
@@ -261,6 +259,11 @@ fn worktree_changes_are_ignored() {
     fixture.write("crates/cli/x.rs", "staged\n");
     fixture.git(&["add", "crates/cli/x.rs"]);
     fixture.write("crates/cli/new.rs", "untracked\n");
+    // the setup file is read at the base too: a working copy the runner refuses does not matter
+    fixture.write(
+        mintswarm_config::SETUP_FILE,
+        &format!("{}unknown_key: 1\n", setup()),
+    );
     let after = fixture.run(&base, &[]);
     assert_eq!(after.status.code(), Some(0));
     assert_eq!(after.stdout, before.stdout);

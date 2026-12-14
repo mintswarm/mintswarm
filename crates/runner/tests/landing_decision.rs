@@ -1,6 +1,7 @@
 //! `tool landing-decision` run as the built binary in a sandbox repository whose
-//! `.mintswarm/dogfood/` holds only an untracked project setup file. For each landing mode the
-//! tags `<mode>-base` hold a config in that mode and `<mode>-head` edits the library on it;
+//! `.mintswarm/dogfood/` holds only the project setup file, committed at the root. For each
+//! landing mode the tags `<mode>-base` hold a config in that mode and `<mode>-head` edits the
+//! library on it;
 //! `unrelated` is a root commit of its own. The landing floor's verdict is written by
 //! `tool landing-floor` on the same case, so it is bound as the session's is.
 //!
@@ -143,7 +144,8 @@ fn landing(confidence: u32, band: &str) -> String {
 }
 
 /// The project setup file for the sandbox's repository on `master`, with both locations at the
-/// in-tree definitions directory. It is written untracked, so no committed tree changes.
+/// in-tree definitions directory. It is committed at the root, since the floor and the decision
+/// read it at the base commit.
 fn setup() -> String {
     let location = mintswarm_config::DEFINITIONS_DIR;
     format!(
@@ -178,7 +180,11 @@ impl Sandbox {
         sandbox.git(&["init", "-q", "-b", "master"]);
         sandbox.put(LIB, "fn a() {}\n");
         sandbox.put("scripts/lint.sh", "true\n");
-        sandbox.commit("start", &[LIB, "scripts/lint.sh"]);
+        sandbox.put(mintswarm_config::SETUP_FILE, &setup());
+        sandbox.commit(
+            "start",
+            &[LIB, "scripts/lint.sh", mintswarm_config::SETUP_FILE],
+        );
         for mode in MODES {
             sandbox.git(&["checkout", "-q", "master"]);
             sandbox.git(&["checkout", "-q", "-b", &format!("{mode}-base")]);
@@ -195,7 +201,6 @@ impl Sandbox {
 
         sandbox.git(&["checkout", "-q", "-f", "master"]);
         sandbox.git(&["clean", "-q", "-f", "-d", "-e", "cases"]);
-        sandbox.put(mintswarm_config::SETUP_FILE, &setup());
         sandbox.put(PLAN, &plan());
         assert_eq!(dogfood_entries(&sandbox), ["project-setup.yaml"]);
         sandbox
@@ -624,9 +629,9 @@ fn dogfood_entries(sandbox: &Sandbox) -> Vec<String> {
         .collect()
 }
 
-/// The command needs no dogfood script: its one input from `.mintswarm/dogfood/` is the untracked
-/// `project-setup.yaml`, which names where the config is read from (the approved plan, assumption
-/// q1).
+/// The command needs no dogfood script: its one input from `.mintswarm/dogfood/` is
+/// `project-setup.yaml` at the base, which names where the config is read from (the approved plan,
+/// assumption q1).
 #[test]
 fn works_with_no_dogfood_script() {
     let sandbox = Sandbox::new();
