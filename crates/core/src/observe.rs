@@ -29,7 +29,8 @@
 //!   releases grant jobs (#1798). The session is matched in its canonical text, the lower-case
 //!   hyphenated UUID; a session that is not a UUID is `FILTER_INVALID`. A page after a pending
 //!   directive resumes after that directive's job in the new snapshot's ranking, or from its
-//!   rank once the job is no longer pending, so a directive taken between pages skips none.
+//!   rank once the job is no longer pending, so one directive taken between two pages skips
+//!   none; more changes ahead of the cursor in the same gap may make a page skip or repeat one.
 //!
 //! A job's place follows §6: a work item's job names the tracker repository and its issue; a
 //! `reconcile` or `replan` job its payload's repository and its number; an `evaluate` job the
