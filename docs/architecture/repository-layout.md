@@ -135,6 +135,7 @@ mintswarm/
 │   ├── architecture/       # approved target architecture
 │   │   ├── approvals.md          # approval judging and binding
 │   │   ├── authentication.md     # auth contracts
+│   │   ├── console-mcp.md        # console MCP launch and tools
 │   │   ├── control-api.md        # Control API services and rules
 │   │   ├── field-maps.md         # field-role drift state
 │   │   ├── item-dag.md           # the work-item DAG store
