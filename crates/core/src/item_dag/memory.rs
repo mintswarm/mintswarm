@@ -8,6 +8,12 @@
 //! each answers from one read of the committed state, so it sees one moment. The store's clock
 //! is [`SystemTime::now`], read once when a transaction begins.
 //!
+//! A store made [`with_watch_log`](MemoryItemDag::with_watch_log) has a
+//! [`MemoryWatchLog`] attached. A transaction keeps the events it appends, and its commit,
+//! under the committed state's write guard, appends them all and only then publishes the state:
+//! a failed append returns [`TrackedItemsError::OutOfRange`] with the state unpublished. A
+//! rollback or a drop discards them, and so does a store with no log attached.
+//!
 //! The projects the Control API reads are seeded with [`MemoryItemDag::with_project`]; the
 //! store holds no other project table.
 
@@ -18,6 +24,7 @@ use std::time::SystemTime;
 use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::item_dag::pull::{PullKey, PullRowWrite};
 use mintswarm_domain::item_dag::{Depth, Edge, EdgeKind, ItemKey, ItemRow, ItemState, RowWrite};
+use mintswarm_proto::watch::v1::WatchEvent;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::{
@@ -28,6 +35,7 @@ use super::{
     with_edges, written_pull, written_row,
 };
 use crate::store::RowVersion;
+use crate::watch::MemoryWatchLog;
 
 /// A node row with its bookkeeping.
 #[derive(Clone, Debug)]
@@ -206,8 +214,10 @@ impl State {
     }
 
     /// Links the pull rows of `key`'s project whose `head_item` is its issue and that are
-    /// linked to nothing to `key`, raising their versions and stamping them.
-    fn link_pulls(&mut self, key: &ItemKey, now: SystemTime) {
+    /// linked to nothing to `key`, raising their versions and stamping them, and gives their
+    /// keys.
+    fn link_pulls(&mut self, key: &ItemKey, now: SystemTime) -> BTreeSet<PullKey> {
+        let mut linked = BTreeSet::new();
         for pull in self.pulls.values_mut() {
             let row = &mut pull.row;
             if row.key.project() == key.project()
@@ -217,20 +227,25 @@ impl State {
                 row.item = Some(key.clone());
                 pull.version = pull.version.next();
                 pull.reconciled_at = now;
+                linked.insert(row.key.clone());
             }
         }
+        linked
     }
 
     /// Clears the links of the pull rows linked to `key`, raising their versions and stamping
-    /// them.
-    fn unlink_pulls(&mut self, key: &ItemKey, now: SystemTime) {
+    /// them, and gives their keys.
+    fn unlink_pulls(&mut self, key: &ItemKey, now: SystemTime) -> BTreeSet<PullKey> {
+        let mut unlinked = BTreeSet::new();
         for pull in self.pulls.values_mut() {
             if pull.row.item.as_ref() == Some(key) {
                 pull.row.item = None;
                 pull.version = pull.version.next();
                 pull.reconciled_at = now;
+                unlinked.insert(pull.row.key.clone());
             }
         }
+        unlinked
     }
 
     fn write_pull(
@@ -475,13 +490,13 @@ impl State {
             }
         };
 
+        let mut written = Written::default();
         if written_row(&write).is_some_and(|row| row.depth == Depth::Full) {
-            self.link_pulls(&key, now);
+            written.linked = self.link_pulls(&key, now);
         }
 
-        let mut written = Written::default();
         let old_targets = if let RowWrite::Demote { state } = write.row {
-            self.unlink_pulls(&key, now);
+            written.unlinked = self.unlink_pulls(&key, now);
             let old_targets = self.take_outgoing(&key);
             if self.pointed_at(&key) {
                 let node = self.rows.get_mut(&key).ok_or(TrackedItemsError::NotFound)?;
@@ -550,11 +565,12 @@ impl State {
     }
 }
 
-/// The work-item DAG in memory. Clones share one store.
+/// The work-item DAG in memory. Clones share one store, and the watch log attached to it.
 #[derive(Clone, Debug, Default)]
 pub struct MemoryItemDag {
     committed: Arc<RwLock<State>>,
     writer: Arc<Mutex<()>>,
+    watch_log: Option<Arc<MemoryWatchLog>>,
 }
 
 impl MemoryItemDag {
@@ -586,6 +602,16 @@ impl MemoryItemDag {
         self
     }
 
+    /// The store with `log` attached: a transaction's [`append_events`](TrackedItems::append_events)
+    /// reach it when the transaction commits.
+    #[must_use]
+    pub fn with_watch_log(self, log: Arc<MemoryWatchLog>) -> Self {
+        Self {
+            watch_log: Some(log),
+            ..self
+        }
+    }
+
     fn read<T>(&self, read: impl FnOnce(&State) -> T) -> T {
         read(
             &self
@@ -597,13 +623,16 @@ impl MemoryItemDag {
 }
 
 /// A locked transaction of a [`MemoryItemDag`]: it holds the store's writer mutex, and works
-/// on a copy of the committed state that [`commit`](LockedItems::commit) publishes.
+/// on a copy of the committed state that [`commit`](LockedItems::commit) publishes. The events
+/// it appends wait in it until the commit.
 #[derive(Debug)]
 pub struct MemoryLockedItems {
     _writer: OwnedMutexGuard<()>,
     committed: Arc<RwLock<State>>,
     state: State,
     now: SystemTime,
+    watch_log: Option<Arc<MemoryWatchLog>>,
+    pending: Vec<(WatchEvent, SystemTime)>,
 }
 
 impl ItemDag for MemoryItemDag {
@@ -617,6 +646,8 @@ impl ItemDag for MemoryItemDag {
             committed: Arc::clone(&self.committed),
             state,
             now: SystemTime::now(),
+            watch_log: self.watch_log.clone(),
+            pending: Vec::new(),
         })
     }
 
@@ -693,14 +724,35 @@ impl TrackedItems for MemoryLockedItems {
     async fn delete_pull(&mut self, key: &PullKey) -> Result<bool, TrackedItemsError> {
         Ok(self.state.pulls.remove(key).is_some())
     }
+
+    async fn append_events(
+        &mut self,
+        events: Vec<WatchEvent>,
+        at: SystemTime,
+    ) -> Result<(), TrackedItemsError> {
+        if self.watch_log.is_some() {
+            self.pending
+                .extend(events.into_iter().map(|event| (event, at)));
+        }
+        Ok(())
+    }
 }
 
 impl LockedItems for MemoryLockedItems {
     async fn commit(self) -> Result<(), TrackedItemsError> {
-        *self
+        // Under the write guard, so a reader that sees an event and then reads the DAG waits
+        // until the state is in place; a failed append leaves the state unpublished.
+        let mut committed = self
             .committed
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = self.state;
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(log) = &self.watch_log {
+            for (event, at) in self.pending {
+                log.append_now(event, Vec::new(), None, at)
+                    .map_err(|error| TrackedItemsError::OutOfRange(error.to_string()))?;
+            }
+        }
+        *committed = self.state;
         Ok(())
     }
 

@@ -26,7 +26,17 @@
 //! - **Writes.** [`TrackedItems::write`] applies one [`ItemWrite`]: the row write by
 //!   `row_version`, the replacement of the row's outgoing edges, the stubs for absent targets,
 //!   the demotion of a full row, and the deletion of every stub no edge points at any more, in
-//!   that order and in the same transaction.
+//!   that order and in the same transaction. [`Written`] reports what the write did: the row's
+//!   version, the stubs it created, the rows it deleted, and the pull rows whose link it set
+//!   (`linked`) or cleared (`unlinked`).
+//! - **Watch events.** [`TrackedItems::append_events`] appends watch events in the locked
+//!   transaction, so they commit or roll back with its writes. In Postgres it takes the watch
+//!   log's `WATCH_LOG_LOCK_KEY` on the transaction's connection, after `JOB_QUEUE_LOCK_KEY`
+//!   and under the queue's lock wait, and holds it to the commit; nothing takes the queue's
+//!   lock while holding the watch log's. In memory the events wait in the transaction and the
+//!   commit appends them to the [`MemoryWatchLog`](crate::watch::MemoryWatchLog) attached by
+//!   [`MemoryItemDag::with_watch_log`], before it publishes the state; a rollback, a drop or a
+//!   store with no log attached discards them.
 //!
 //! - **Pull rows.** [`TrackedItems::write_pull`] applies one [`PullWrite`] to
 //!   `mintswarm.item_dag_pulls` by `row_version`, and [`TrackedItems::delete_pull`] deletes a
@@ -62,6 +72,7 @@ use mintswarm_domain::item_dag::pull::{PullKey, PullPhase, PullRow, PullRowWrite
 use mintswarm_domain::item_dag::{
     Depth, Edge, EdgeKind, ItemKey, ItemRow, ItemState, NodeKind, RowWrite, TrackedItem,
 };
+use mintswarm_proto::watch::v1::WatchEvent;
 
 use crate::queue::{TxError, TxFailure};
 use crate::store::RowVersion;
@@ -182,6 +193,10 @@ pub struct Written {
     pub created: BTreeSet<ItemKey>,
     /// The rows the write deleted.
     pub deleted: BTreeSet<ItemKey>,
+    /// The pull rows whose link to the row the write set, each raising its version.
+    pub linked: BTreeSet<PullKey>,
+    /// The pull rows whose link to the row the write cleared, each raising its version.
+    pub unlinked: BTreeSet<PullKey>,
 }
 
 /// A pull row as the store reads it: the row and the store's bookkeeping.
@@ -693,6 +708,15 @@ pub trait TrackedItems: Send {
         &mut self,
         key: &PullKey,
     ) -> impl Future<Output = Result<bool, TrackedItemsError>> + Send;
+
+    /// Appends `events`, in order and stamped `at`, to the watch log in this transaction, so
+    /// they are committed or rolled back with its writes: see the module documentation. An
+    /// empty list sends nothing and takes no lock.
+    fn append_events(
+        &mut self,
+        events: Vec<WatchEvent>,
+        at: SystemTime,
+    ) -> impl Future<Output = Result<(), TrackedItemsError>> + Send;
 }
 
 /// A locked transaction of an [`ItemDag`]. Dropping it without [`commit`](Self::commit) rolls

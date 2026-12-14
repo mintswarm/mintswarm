@@ -57,7 +57,8 @@ impl MemoryWatchLog {
         Cursor::new(self.epoch, id)
     }
 
-    fn append_now(
+    /// Appends `event` now, under the state's mutex, as [`WatchLog::append`] does.
+    pub(crate) fn append_now(
         &self,
         mut event: WatchEvent,
         payload: Vec<u8>,

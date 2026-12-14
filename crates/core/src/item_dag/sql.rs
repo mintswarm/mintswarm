@@ -295,23 +295,26 @@ pub(super) const DELETE_PULL: &str = concat!(
 );
 
 /// Links the pull rows of project `$1` whose `head_item` is issue `$3` and that are linked to
-/// nothing to the node row of `$2` and `$3`, raising their versions and stamping them.
+/// nothing to the node row of `$2` and `$3`, raising their versions and stamping them, and
+/// gives their keys.
 pub(super) const LINK_PULLS: &str = concat!(
     "UPDATE mintswarm.item_dag_pulls SET item_repository = $2, item_issue = $3, \
      reconciled_at = ",
     clock!(),
     ", row_version = row_version + 1 \
-     WHERE project_id = $1 AND head_item = $3 AND item_issue IS NULL"
+     WHERE project_id = $1 AND head_item = $3 AND item_issue IS NULL \
+     RETURNING repository, number"
 );
 
 /// Clears the links of the pull rows linked to the node row of a key, raising their versions
-/// and stamping them.
+/// and stamping them, and gives their keys.
 pub(super) const UNLINK_PULLS: &str = concat!(
     "UPDATE mintswarm.item_dag_pulls SET item_repository = NULL, item_issue = NULL, \
      reconciled_at = ",
     clock!(),
     ", row_version = row_version + 1 \
-     WHERE project_id = $1 AND item_repository = $2 AND item_issue = $3"
+     WHERE project_id = $1 AND item_repository = $2 AND item_issue = $3 \
+     RETURNING repository, number"
 );
 
 /// The active set of project `$1`: each row with `admitted` or `admissible` set, and each stub

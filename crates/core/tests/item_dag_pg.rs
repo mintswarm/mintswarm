@@ -1,7 +1,8 @@
 //! The work-item DAG specification, `mintswarm_core::testing::item_dag`, run against
 //! `PgItemDag`, and the Postgres store's own guarantees: the migration's keys, foreign keys and
-//! index, the cascade, every write path waiting for `JOB_QUEUE_LOCK_KEY`, and the lock-free
-//! reads not waiting for it.
+//! index, the cascade, every write path waiting for `JOB_QUEUE_LOCK_KEY`, the lock-free
+//! reads not waiting for it, and `append_events` waiting for `WATCH_LOG_LOCK_KEY` under the
+//! queue's lock wait.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -10,6 +11,7 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
@@ -26,9 +28,11 @@ use mintswarm_core::testing::item_dag::{
     key,
 };
 use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_core::watch::{Filter, ITEM_CHANGED_KIND, PgWatchLog, WATCH_LOG_LOCK_KEY, WatchLog};
 use mintswarm_domain::ids::{PrNumber, ProjectId};
 use mintswarm_domain::item_dag::pull::{PullKey, PullPhase};
 use mintswarm_domain::item_dag::{Edge, EdgeKind, ItemRow, ItemState, NodeKind, RowWrite};
+use mintswarm_proto::watch::v1::{Subject, WatchEvent, WatchFilter};
 use tokio_postgres::{Client, NoTls};
 
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -66,12 +70,7 @@ async fn setup() -> (TestDatabase, PgItemDag, Client) {
         ))
         .await
         .expect("the test database answers");
-    let pool = Pool::builder(Manager::new(db.config().clone(), NoTls))
-        .max_size(4)
-        .wait_timeout(Some(Duration::from_secs(5)))
-        .runtime(Runtime::Tokio1)
-        .build()
-        .expect("the pool settings are valid");
+    let pool = pool(&db);
     (db, PgItemDag::new(pool), admin)
 }
 
@@ -247,6 +246,35 @@ async fn a_demotion_that_deletes_the_row_clears_pull_links() {
 #[tokio::test]
 async fn a_link_to_no_full_row_is_invalid_and_delete_pull_reports_the_row() {
     spec::a_link_to_no_full_row_is_invalid_and_delete_pull_reports_the_row(postgres).await;
+}
+
+#[tokio::test]
+async fn item_writes_report_the_pull_rows_they_link_and_unlink() {
+    spec::item_writes_report_the_pull_rows_they_link_and_unlink(postgres).await;
+}
+
+/// A pool of up to four connections to `db`.
+fn pool(db: &TestDatabase) -> Pool {
+    Pool::builder(Manager::new(db.config().clone(), NoTls))
+        .max_size(4)
+        .wait_timeout(Some(Duration::from_secs(5)))
+        .runtime(Runtime::Tokio1)
+        .build()
+        .expect("the pool settings are valid")
+}
+
+/// The DAG of [`setup`] and a watch log on the same database.
+async fn postgres_with_watch_log() -> (PgItemDag, Arc<PgWatchLog>) {
+    let (db, dag, _) = setup().await;
+    let log = PgWatchLog::new(pool(&db))
+        .await
+        .expect("the watch log opens");
+    (dag, Arc::new(log))
+}
+
+#[tokio::test]
+async fn appended_events_reach_the_watch_log_on_commit_only() {
+    spec::appended_events_reach_the_watch_log_on_commit_only(postgres_with_watch_log).await;
 }
 
 #[tokio::test]
@@ -963,4 +991,105 @@ async fn page_reads_take_the_ends_of_the_time_range() {
         .await
         .unwrap_or_else(|error| panic!("the pull page at {micros}: {error}"));
     }
+}
+
+/// How many sessions hold or wait for [`WATCH_LOG_LOCK_KEY`], seen from `admin`.
+async fn lock_holders(admin: &Client) -> i64 {
+    let key = WATCH_LOG_LOCK_KEY as u64;
+    let high = i64::try_from(key >> 32).expect("the high half fits");
+    let low = i64::try_from(key & 0xffff_ffff).expect("the low half fits");
+    admin
+        .query_one(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' \
+             AND classid::bigint = $1 AND objid::bigint = $2 AND objsubid = 1",
+            &[&high, &low],
+        )
+        .await
+        .expect("pg_locks is readable")
+        .get(0)
+}
+
+async fn take_lock(admin: &Client) {
+    admin
+        .execute("SELECT pg_advisory_lock($1)", &[&WATCH_LOG_LOCK_KEY])
+        .await
+        .expect("the lock is taken");
+}
+
+async fn release_lock(admin: &Client) {
+    admin
+        .execute("SELECT pg_advisory_unlock($1)", &[&WATCH_LOG_LOCK_KEY])
+        .await
+        .expect("the lock is released");
+}
+
+/// A `plane.item_changed` event of issue `issue` in the project's repository.
+fn item_event(issue: u64) -> WatchEvent {
+    WatchEvent {
+        kind: ITEM_CHANGED_KIND.to_owned(),
+        subject: Some(Subject {
+            repository: "o/r".to_owned(),
+            number: issue,
+            ..Subject::default()
+        }),
+        ..WatchEvent::default()
+    }
+}
+
+/// A locked transaction of `dag` appending `event` and committing.
+fn append_call(dag: &PgItemDag, event: WatchEvent) -> Call {
+    let dag = dag.clone();
+    Box::pin(async move {
+        let mut tx = dag.begin().await?;
+        tx.append_events(vec![event], SystemTime::now()).await?;
+        tx.commit().await
+    })
+}
+
+#[tokio::test]
+async fn append_events_waits_for_the_watch_log_lock_under_the_queue_lock_wait() {
+    let (db, dag, admin) = setup().await;
+    let observer = self::admin(&db).await;
+    let log = PgWatchLog::new(pool(&db))
+        .await
+        .expect("the watch log opens");
+    let all = Filter::new(WatchFilter {
+        kinds: vec![ITEM_CHANGED_KIND.to_owned()],
+        ..WatchFilter::default()
+    })
+    .expect("a valid filter");
+
+    take_lock(&admin).await;
+    let handle = tokio::spawn(append_call(&dag, item_event(1)));
+    let begun = Instant::now();
+    while lock_holders(&observer).await < 2 {
+        assert!(begun.elapsed() < DEADLINE, "the append never waits");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let page = log.read_after(None, &all, 10, false).await.expect("a read");
+    assert!(page.events.is_empty(), "the append ran past the lock");
+    release_lock(&admin).await;
+    handle
+        .await
+        .expect("the append task ends")
+        .expect("the append commits once the lock is free");
+    let page = log.read_after(None, &all, 10, false).await.expect("a read");
+    assert_eq!(page.events.len(), 1);
+
+    // The queue's lock wait bounds the watch log's lock too: the borrowed append sets none of
+    // its own, so it fails well before the watch log's 10 s default.
+    let bounded = dag.with_lock_bounds(Duration::from_millis(200), Duration::from_secs(5));
+    take_lock(&admin).await;
+    let begun = Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(5), append_call(&bounded, item_event(2)))
+        .await
+        .expect("the append gives up in time");
+    assert!(
+        matches!(result, Err(TrackedItemsError::Lock(_))),
+        "expected a lock wait that ran out, got {result:?}"
+    );
+    assert!(begun.elapsed() < Duration::from_secs(2), "waited too long");
+    release_lock(&admin).await;
+    let page = log.read_after(None, &all, 10, false).await.expect("a read");
+    assert_eq!(page.events.len(), 1, "the failed append left an event");
 }

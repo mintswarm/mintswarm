@@ -3,10 +3,12 @@
 
 #![cfg(test)]
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use mintswarm_core::item_dag::{ItemDag, LockedItems, MemoryItemDag};
 use mintswarm_core::testing::item_dag::{self as spec};
+use mintswarm_core::watch::MemoryWatchLog;
 
 /// An empty store holding the specification's project.
 async fn memory() -> MemoryItemDag {
@@ -166,6 +168,22 @@ async fn a_demotion_that_deletes_the_row_clears_pull_links() {
 #[tokio::test]
 async fn a_link_to_no_full_row_is_invalid_and_delete_pull_reports_the_row() {
     spec::a_link_to_no_full_row_is_invalid_and_delete_pull_reports_the_row(memory).await;
+}
+
+#[tokio::test]
+async fn item_writes_report_the_pull_rows_they_link_and_unlink() {
+    spec::item_writes_report_the_pull_rows_they_link_and_unlink(memory).await;
+}
+
+/// The store of [`memory`] with a watch log attached.
+async fn memory_with_watch_log() -> (MemoryItemDag, Arc<MemoryWatchLog>) {
+    let log = Arc::new(MemoryWatchLog::new());
+    (memory().await.with_watch_log(Arc::clone(&log)), log)
+}
+
+#[tokio::test]
+async fn appended_events_reach_the_watch_log_on_commit_only() {
+    spec::appended_events_reach_the_watch_log_on_commit_only(memory_with_watch_log).await;
 }
 
 #[tokio::test]

@@ -43,6 +43,13 @@
 //! - [`a_demotion_to_a_stub_clears_pull_links`]
 //! - [`a_demotion_that_deletes_the_row_clears_pull_links`]
 //! - [`a_link_to_no_full_row_is_invalid_and_delete_pull_reports_the_row`]
+//! - [`item_writes_report_the_pull_rows_they_link_and_unlink`]
+//!
+//! The watch event case takes a factory that gives the store with the watch log its
+//! [`append_events`](TrackedItems::append_events) reach: the memory store made
+//! `with_watch_log`, or a Postgres watch log on the store's database.
+//!
+//! - [`appended_events_reach_the_watch_log_on_commit_only`]
 //!
 //! The sweep's project-wide cases read without the lock, and write rows of [`OTHER_PROJECT`]
 //! too, which neither read gives for [`PROJECT`]:
@@ -64,6 +71,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::hosting::Host;
@@ -76,6 +84,7 @@ use mintswarm_domain::item_dag::{
     RowWrite, Surface, TrackerFields,
 };
 use mintswarm_domain::tracker::{Assignee, Login};
+use mintswarm_proto::watch::v1::{WatchEvent, WatchFilter};
 
 use crate::item_dag::{
     ActiveItem, Bookkeeping, ItemCursor, ItemDag, ItemFilter, ItemQuery, ItemSelect, ItemWrite,
@@ -84,6 +93,8 @@ use crate::item_dag::{
     TrackedItemsError, Written,
 };
 use crate::store::RowVersion;
+use crate::watch::item_events::{item_changed, pull_changed};
+use crate::watch::{Filter, ITEM_CHANGED_KIND, PULL_CHANGED_KIND, WatchLog};
 
 /// The SQL text of the Postgres store's item page query, for a test that watches a reader
 /// wait in it.
@@ -1755,6 +1766,125 @@ where
     assert!(!tx.delete_pull(&pull_key(5)).await.expect("a second delete"));
     tx.commit().await.expect("commit of the delete");
     assert_eq!(read_pull(&dag, &pull_key(5)).await, None);
+}
+
+/// A write that inserts a full row reports the pull rows it links in `linked`, and a demotion
+/// reports the pull rows it unlinks in `unlinked`; neither reports a pull row it left alone.
+pub async fn item_writes_report_the_pull_rows_they_link_and_unlink<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    for row in [
+        pull_row(1, "feat/12-x", None),
+        pull_row(2, "mintswarm/12-y", None),
+        pull_row(3, "feat/13-x", None),
+    ] {
+        write_pull_alone(&dag, insert_pull(row, Mark::Now))
+            .await
+            .expect("a pull insert");
+    }
+    let inserted = seed(&dag, [insert(full_row(key(12)), [])]).await;
+    assert_eq!(
+        inserted[0].linked,
+        BTreeSet::from([pull_key(1), pull_key(2)])
+    );
+    assert!(inserted[0].unlinked.is_empty());
+    let demoted = seed(
+        &dag,
+        [ItemWrite::new(
+            key(12),
+            RowWrite::Demote {
+                state: ItemState::Closed,
+            },
+            Some(RowVersion::FIRST),
+        )],
+    )
+    .await;
+    assert!(demoted[0].linked.is_empty());
+    assert_eq!(
+        demoted[0].unlinked,
+        BTreeSet::from([pull_key(1), pull_key(2)])
+    );
+}
+
+/// The kinds and subject numbers of the plane item and pull events `log` holds, in log order.
+async fn plane_events<L: WatchLog>(log: &L) -> Vec<(String, u64)> {
+    let filter = Filter::new(WatchFilter {
+        kinds: vec![ITEM_CHANGED_KIND.to_owned(), PULL_CHANGED_KIND.to_owned()],
+        ..WatchFilter::default()
+    })
+    .expect("a valid filter");
+    log.read_after(None, &filter, 100, false)
+        .await
+        .expect("a watch log read")
+        .events
+        .into_iter()
+        .map(|event: WatchEvent| {
+            let number = event.subject.map_or(0, |subject| subject.number);
+            (event.kind, number)
+        })
+        .collect()
+}
+
+/// Events a locked transaction appends reach the watch log only when it commits, in the order
+/// appended, after the writes beside them; a rolled back or dropped transaction appends
+/// nothing.
+pub async fn appended_events_reach_the_watch_log_on_commit_only<D, L, F, Fut>(make: F)
+where
+    D: ItemDag,
+    L: WatchLog,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = (D, Arc<L>)>,
+{
+    let (dag, log) = make().await;
+    let log = &*log;
+    let events = || {
+        vec![
+            item_changed(&key(1)),
+            pull_changed(&pull_key(2), Some(&key(1))),
+        ]
+    };
+    let expected = vec![
+        (ITEM_CHANGED_KIND.to_owned(), 1),
+        (PULL_CHANGED_KIND.to_owned(), 2),
+    ];
+
+    let mut tx = begin(&dag).await;
+    tx.write(insert(full_row(key(1)), []))
+        .await
+        .expect("an insert");
+    tx.append_events(events(), SystemTime::now())
+        .await
+        .expect("an append");
+    assert!(plane_events(log).await.is_empty(), "seen before commit");
+    tx.commit().await.expect("commit");
+    assert_eq!(plane_events(log).await, expected);
+    assert!(read(&dag, &key(1)).await.is_some());
+
+    let mut tx = begin(&dag).await;
+    tx.append_events(events(), SystemTime::now())
+        .await
+        .expect("an append");
+    tx.rollback().await.expect("rollback");
+    assert_eq!(plane_events(log).await, expected, "a rollback appended");
+
+    {
+        let mut tx = begin(&dag).await;
+        tx.append_events(events(), SystemTime::now())
+            .await
+            .expect("an append");
+    }
+    assert_eq!(plane_events(log).await, expected, "a drop appended");
+
+    let mut tx = begin(&dag).await;
+    tx.append_events(Vec::new(), SystemTime::now())
+        .await
+        .expect("an empty append");
+    tx.commit().await.expect("commit");
+    assert_eq!(plane_events(log).await, expected);
 }
 
 /// `active_set` gives each admitted or admissible row, full, and each stub an admitted open row
