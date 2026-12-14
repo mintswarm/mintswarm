@@ -1,11 +1,13 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import manifest from "../package.json" with { type: "json" };
 import { FakeObserve } from "./fake-observe.js";
+import { fakeRunner, temporaryRoot } from "./harness.js";
 
 const packageDir = fileURLToPath(new URL("..", import.meta.url));
 const buildScript = fileURLToPath(new URL("../build.mjs", import.meta.url));
@@ -27,6 +29,9 @@ function environment(): Record<string, string> {
 describe("the console MCP bundle", () => {
   const fake = new FakeObserve();
   const client = new Client({ name: "stdio-test", version: "0.0.0" });
+  const root = temporaryRoot();
+  const binDir = join(root, "bin");
+  fakeRunner(binDir, { implement: 30, default: 3600 });
 
   beforeAll(async () => {
     execFileSync(process.execPath, [buildScript], { cwd: packageDir, stdio: "inherit" });
@@ -48,7 +53,8 @@ describe("the console MCP bundle", () => {
       new StdioClientTransport({
         command: process.execPath,
         args: [bundle],
-        env: { ...environment(), MSW_PLANE_URL: fake.url.href },
+        cwd: root,
+        env: { ...environment(), MSW_PLANE_URL: fake.url.href, MSW_BIN_DIR: binDir },
       }),
     );
     expect(client.getServerVersion()?.name).toBe(manifest.name);
@@ -58,7 +64,20 @@ describe("the console MCP bundle", () => {
     fake.reset();
     const result = await client.callTool({ name: "list_projects", arguments: {} });
     expect(result.isError).not.toBe(true);
-    expect(fake.calls.map((call) => call.method)).toEqual(["listProjects"]);
+    // The start renewal may land at any time after the connect, so it is left out.
+    expect(
+      fake.calls.map((call) => call.method).filter((method) => method !== "renewDirectives"),
+    ).toEqual(["listProjects"]);
+  });
+
+  it("runs tool wall-clock in the root's build/runner", () => {
+    expect(readFileSync(join(binDir, "runner-args"), "utf8").split("\n")).toEqual([
+      "--work-dir",
+      join(root, "build", "runner"),
+      "tool",
+      "wall-clock",
+      "",
+    ]);
   });
 
   it.each([
@@ -71,6 +90,7 @@ describe("the console MCP bundle", () => {
       env["MSW_PLANE_URL"] = value;
     }
     const result = spawnSync(process.execPath, [bundle], {
+      cwd: root,
       env,
       input: "",
       encoding: "utf8",
