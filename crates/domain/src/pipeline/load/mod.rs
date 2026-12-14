@@ -38,8 +38,9 @@
 //! call site that expands it ([`ProgramFrameKey`]); the namespace's actions, agents and custom
 //! kinds; each pipeline's trigger and state; each pipeline's load report; the context's resolved
 //! settings; and the manifest of every file the merged namespace references, each with the
-//! sha256 its listing gives. Its canonical bytes and their sha256 are what the pin, the check tool
-//! and the engine share.
+//! sha256 its listing gives. Its canonical bytes and their sha256 are what the pin and the engine
+//! share; the check tool's context leaves out the repository documents' keys, so its program
+//! differs from the pin's when a repository document holds them.
 
 mod assignment;
 mod driver;
