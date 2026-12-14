@@ -65,7 +65,8 @@ artefacts:
     outcome: verdict                               # the frontmatter field carrying the outcome
     template: "pipelines/templates/merge_triage.md"
     instructions: "pipelines/instructions/merge-triage-output.md"
-  # Stand-ins for the merge triage's inputs until the pipeline pack defines them.
+  # Markdown stand-ins for the merge triage's inputs, with no frontmatter check, until #1497 or
+  # #1248 gives them their shape and merge_work_branch produces them.
   conflict_resolutions: { format: markdown }
   work_branch_delta: { format: markdown }
 
