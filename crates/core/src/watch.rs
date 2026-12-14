@@ -124,7 +124,6 @@ impl From<WatchError> for tonic::Status {
     }
 }
 
-/// Whether `id` is a UUIDv7 with the RFC 4122 variant.
 /// `error` and its sources, joined by `: `.
 pub(crate) fn chain(error: &dyn std::error::Error) -> String {
     let mut text = error.to_string();
@@ -137,6 +136,7 @@ pub(crate) fn chain(error: &dyn std::error::Error) -> String {
     text
 }
 
+/// Whether `id` is a UUIDv7 with the RFC 4122 variant.
 fn is_v7(id: &Uuid) -> bool {
     id.get_version_num() == 7 && id.get_variant() == Variant::RFC4122
 }
