@@ -216,6 +216,7 @@ async fn run(fake: &FakeTracker, blobs: &PgBlobs) -> Value {
         fake,
         blobs,
         &settings(),
+        None,
         IssueNumber(fixture::ISSUE),
         ApprovalCause::Triggered,
         None,

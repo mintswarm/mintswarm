@@ -9,7 +9,8 @@
 //! 3. Open the wait: on a trusted issue, under [`ApprovalCause::Opened`], with a current
 //!    package not decided yet, and from the lifecycle window (after `blocked` and before
 //!    `awaiting approval` in `tracker.state.options` order), set `awaiting approval` and assign
-//!    the issue's owner for the package's kind.
+//!    the issue's owner for the package's kind; an unowned issue is assigned its root code
+//!    owners, read from CODEOWNERS at the head of the work branch.
 //! 4. A hand-set `plan approved`: on a trusted issue whose current package no plan approval
 //!    record decides, the value goes to another record's target when one decides the package;
 //!    a carried label sender that passes [`judge::judge_label`] has the package's listed
@@ -24,7 +25,8 @@
 //!    delivery's time is when the plane received it, an upper bound on when the label was set.
 //! 5. Only when [`judge::needs_approver`] says a person's `approve` or `reject` is still to
 //!    answer, or a label is judged, read the issue's owner up its parent chain, then the owner's
-//!    role; each is read once. Only when such a command is still to answer and the value the
+//!    role, or, on an unowned issue, the role of each person whose command or label is judged
+//!    ([`judge::deciders`]); each is read once. Only when such a command is still to answer and the value the
 //!    commands are judged with is not `awaiting approval`, read the `msw-state` history from the
 //!    tracker's timeline ([`FieldHistory`]), so check 5 judges the value at each command's time.
 //!    A failed history read fails the evaluation with nothing more written, and its job tries
@@ -52,13 +54,18 @@
 //! Each evaluation gives one JSON line. The number's `evaluate` job runs it after state-sync, so
 //! the value it reads is the one state-sync left.
 
+use std::collections::BTreeMap;
+
 use mintswarm_config::{AWAITING_APPROVAL, BLOCKED, PLAN_APPROVED};
 use mintswarm_domain::field::FieldChange;
+use mintswarm_domain::hosting::RepoReads;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{
-    ArtifactReads, AssignmentReason, Assignments, Collaborators, Comment, CommentEdits, Comments,
-    FieldHistory, Fields, Issue, Issues, Login, Reactions, RepoRole, Statuses,
+    ArtifactReads, AssignmentReason, Assignments, CodeOwners, Collaborators, Comment, CommentEdits,
+    Comments, FieldHistory, Fields, Issue, Issues, Login, Reactions, RepoRole, Statuses, is_bot,
 };
+use mintswarm_domain::vcs::BranchName;
+use mintswarm_rules::approver::IssueOwner;
 use mintswarm_rules::command::PackageKind;
 use mintswarm_rules::render::decision::Ruling;
 use serde_json::{Value, json};
@@ -114,10 +121,13 @@ const COMMAND_FIRST: &str =
 ///   other line.
 ///
 /// `blobs` is where the canonical bytes of an approval's listed artefacts are put.
+/// `work_branch` is the branch whose head CODEOWNERS is read at for the root code owners of an
+/// unowned issue; with none, opening an unowned issue's wait assigns no one.
 pub async fn evaluate<T, B>(
     tracker: &T,
     blobs: &B,
     settings: &Settings,
+    work_branch: Option<&BranchName>,
     issue: IssueNumber,
     cause: ApprovalCause,
     label: Option<&Sender>,
@@ -132,7 +142,9 @@ where
         + Reactions
         + CommentEdits
         + ArtifactReads
-        + FieldHistory,
+        + FieldHistory
+        + CodeOwners
+        + RepoReads,
     T::Error: ReadFailure,
     B: BlobStore,
 {
@@ -159,6 +171,7 @@ where
         tracker,
         blobs,
         settings,
+        work_branch,
         issue,
         cause,
         label,
@@ -187,13 +200,13 @@ where
     line
 }
 
-/// The issue's owner and the owner's role, each read once, at its first need.
+/// The issue's owner and the roles judged with, each read once, at its first need.
 #[derive(Default)]
 struct Reads {
     /// The owner: `None` until read, then `Some(None)` when the parent chain gives none.
-    owner: Option<Option<Login>>,
-    /// The owner's role, once read.
-    role: Option<RepoRole>,
+    owner: Option<Option<IssueOwner>>,
+    /// The roles read so far, by login as given.
+    roles: BTreeMap<Login, RepoRole>,
 }
 
 impl Reads {
@@ -202,47 +215,65 @@ impl Reads {
         &mut self,
         tracker: &T,
         issue: &Issue,
-    ) -> Result<Option<Login>, String> {
+    ) -> Result<Option<IssueOwner>, String> {
         if self.owner.is_none() {
             self.owner = Some(match issue_owner(tracker, issue).await {
                 Ok(owner) => Some(owner),
-                Err(ApproverError::Owner(_)) => None,
+                Err(ApproverError::Owner(_) | ApproverError::NoAssignee { .. }) => None,
                 Err(ApproverError::Tracker(error)) => return Err(format!("owner read: {error}")),
             });
         }
         Ok(self.owner.clone().flatten())
     }
 
-    /// The owner of `issue` and the owner's role, each read on its first need; `None` when the
-    /// parent chain gives no owner, and then no role is read.
+    /// Reads `login`'s role, unless it was read before.
+    async fn role<T: Collaborators>(&mut self, tracker: &T, login: &Login) -> Result<(), String> {
+        if !self.roles.contains_key(login) {
+            let role = tracker
+                .read_permission(login.clone())
+                .await
+                .map_err(|error| format!("role read: {error}"))?;
+            self.roles.insert(login.clone(), role);
+        }
+        Ok(())
+    }
+
+    /// The owner of `issue` and the roles the judge needs, each read on its first need: the
+    /// owner's, or, on an unowned issue, each of `people`'s. `None` when the parent chain gives
+    /// no owner, and then no role is read.
     async fn approver<T: Collaborators>(
         &mut self,
         tracker: &T,
         issue: &Issue,
-    ) -> Result<Option<(Login, RepoRole)>, String> {
+        people: &[Login],
+    ) -> Result<Option<IssueOwner>, String> {
         let Some(owner) = self.owner(tracker, issue).await? else {
             return Ok(None);
         };
-        let role = match self.role {
-            Some(role) => role,
-            None => {
-                let role = tracker
-                    .read_permission(owner.clone())
-                    .await
-                    .map_err(|error| format!("role read: {error}"))?;
-                self.role = Some(role);
-                role
+        match &owner {
+            IssueOwner::Person(login) => self.role(tracker, login).await?,
+            IssueOwner::Unowned => {
+                for login in people {
+                    self.role(tracker, login).await?;
+                }
             }
-        };
-        Ok(Some((owner, role)))
+        }
+        Ok(Some(owner))
     }
 }
 
-/// The judge's view of what [`Reads::approver`] gave.
-fn approver_of(approver: Option<&(Login, RepoRole)>) -> Approver<'_> {
-    match approver {
+/// The judge's view of the owner [`Reads::approver`] gave, with the roles it read.
+fn approver_of<'a>(
+    owner: Option<&'a IssueOwner>,
+    roles: &'a BTreeMap<Login, RepoRole>,
+) -> Approver<'a> {
+    match owner {
         None => Approver::NoOwner,
-        Some((login, role)) => Approver::Owner { login, role: *role },
+        Some(IssueOwner::Person(login)) => Approver::Owner {
+            login,
+            role: roles.get(login).copied().unwrap_or(RepoRole::NoAccess),
+        },
+        Some(IssueOwner::Unowned) => Approver::Unowned { roles },
     }
 }
 
@@ -275,22 +306,39 @@ fn opens_from(settings: &Settings, value: &str) -> bool {
     }
 }
 
-/// Assigns `issue`'s owner for a package of `kind`; with no owner, assigns no one and records
-/// the failure.
-async fn assign_owner<T: Collaborators + Assignments>(
+/// Assigns `issue`'s owner for a package of `kind`, or, when it is unowned, its root code
+/// owners at the head of `work_branch`; with no owner, or unowned with no work branch or no
+/// root code owners, assigns no one and records the failure.
+async fn assign_owner<T: Collaborators + Assignments + CodeOwners + RepoReads>(
     tracker: &T,
     issue: &Issue,
     reads: &mut Reads,
+    work_branch: Option<&BranchName>,
     kind: PackageKind,
     effects: &mut Effects,
 ) -> Result<(), String> {
+    const NO_OWNER: &str = "no owner to assign";
     let Some(owner) = reads.owner(tracker, issue).await? else {
-        effects.failures.push("no owner to assign".to_owned());
+        effects.failures.push(NO_OWNER.to_owned());
         return Ok(());
     };
-    approver::assign_owner(tracker, issue, Some(owner), reason_of(kind))
-        .await
-        .map_err(|error| format!("assignment: {error}"))?;
+    let base = match (&owner, work_branch) {
+        (IssueOwner::Unowned, Some(branch)) => Some(
+            tracker
+                .branch_head(branch)
+                .await
+                .map_err(|error| format!("work branch head read: {error}"))?,
+        ),
+        _ => None,
+    };
+    match approver::assign_owner(tracker, issue, Some(owner), base, reason_of(kind)).await {
+        Ok(_) => {}
+        Err(ApproverError::NoAssignee { .. }) => {
+            effects.failures.push(NO_OWNER.to_owned());
+            return Ok(());
+        }
+        Err(error) => return Err(format!("assignment: {error}")),
+    }
     effects.wrote.push("assign");
     Ok(())
 }
@@ -304,6 +352,7 @@ async fn run<T, B>(
     tracker: &T,
     blobs: &B,
     settings: &Settings,
+    work_branch: Option<&BranchName>,
     issue: IssueNumber,
     cause: ApprovalCause,
     label: Option<&Sender>,
@@ -320,7 +369,9 @@ where
         + Reactions
         + CommentEdits
         + ArtifactReads
-        + FieldHistory,
+        + FieldHistory
+        + CodeOwners
+        + RepoReads,
     T::Error: ReadFailure,
     B: BlobStore,
 {
@@ -385,7 +436,15 @@ where
         {
             return Ok(());
         }
-        assign_owner(tracker, &read.issue, &mut reads, package.kind, effects).await?;
+        assign_owner(
+            tracker,
+            &read.issue,
+            &mut reads,
+            work_branch,
+            package.kind,
+            effects,
+        )
+        .await?;
         AWAITING_APPROVAL.clone_into(&mut state);
     }
 
@@ -404,19 +463,27 @@ where
             let reason = match label {
                 None => Some(UNREAD_SENDER.to_owned()),
                 Some(sender) => {
-                    let approver = reads.approver(tracker, &read.issue).await?;
-                    let owner = approver.as_ref().map(|(login, _)| login);
+                    let mut people = judge::deciders(comments, &self_logins);
+                    if !sender.is_bot
+                        && !is_bot(&sender.login.0, None)
+                        && !people.contains(&sender.login)
+                    {
+                        people.push(sender.login.clone());
+                    }
+                    let owner = reads.approver(tracker, &read.issue, &people).await?;
+                    let approver = approver_of(owner.as_ref(), &reads.roles);
                     let facts = Facts {
                         issue: &read.issue,
                         comments,
                         trust: &settings.trust,
-                        approver: approver_of(approver.as_ref()),
+                        approver,
                         state: &state,
                         history: None,
                         actions: &settings.actions,
                         self_logins: &self_logins,
                     };
-                    let first = judge::decision_before(comments, &self_logins, owner, &sender.at);
+                    let first =
+                        judge::decision_before(comments, &self_logins, &approver, &sender.at);
                     match judge::judge_label(&facts, sender).map_err(|error| error.to_string())? {
                         _ if first => Some(COMMAND_FIRST.to_owned()),
                         Err(refusal) => Some(refusal.reason()),
@@ -489,7 +556,15 @@ where
                 if cause == ApprovalCause::Opened
                     && let Some(package) = current
                 {
-                    assign_owner(tracker, &read.issue, &mut reads, package.kind, effects).await?;
+                    assign_owner(
+                        tracker,
+                        &read.issue,
+                        &mut reads,
+                        work_branch,
+                        package.kind,
+                        effects,
+                    )
+                    .await?;
                 }
             }
         }
@@ -505,8 +580,9 @@ where
         None => (comments.as_slice(), state.as_str()),
     };
     let needed = needs_approver(seen, &self_logins);
-    let approver = if needed {
-        Some(reads.approver(tracker, &read.issue).await?)
+    let owner = if needed {
+        let people = judge::deciders(seen, &self_logins);
+        Some(reads.approver(tracker, &read.issue, &people).await?)
     } else {
         None
     };
@@ -532,9 +608,9 @@ where
         issue: &read.issue,
         comments: seen,
         trust: &settings.trust,
-        approver: approver
-            .as_ref()
-            .map_or(Approver::NotRead, |approver| approver_of(approver.as_ref())),
+        approver: owner.as_ref().map_or(Approver::NotRead, |owner| {
+            approver_of(owner.as_ref(), &reads.roles)
+        }),
         state: judged_state,
         history: history.as_deref(),
         actions: &settings.actions,

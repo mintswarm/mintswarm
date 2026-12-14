@@ -94,8 +94,9 @@ tracker:
       authors: [zmij]
     match: any                       # any | all
   # Who is trusted with each decision action; every action has a row with both keys.
-  # people: issue_owner (the issue's owner, with write access, not a bot; the approve_plan,
-  # approve_design and approve_decomposition rows), codeowners (approve_pr) or none (any row).
+  # people: issue_owner (the issue's owner, with write access, not a bot, or on an unowned issue
+  # any person with write access, not a bot; the approve_plan, approve_design and
+  # approve_decomposition rows), codeowners (approve_pr) or none (any row).
   # apps: App slugs, without "[bot]"; empty in every row but merge, so no App approves.
   # required_checks: optional, and only in the merge row: the names of the keeper checks (check
   # runs by the merge row's apps) that must succeed for a merge; the merge guard skips the

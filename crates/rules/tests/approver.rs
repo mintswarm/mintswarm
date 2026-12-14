@@ -13,7 +13,8 @@ use mintswarm_domain::codeowners;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{Login, ParentIssue, RepoRole, is_bot};
 use mintswarm_rules::approver::{
-    Approver, NotApprover, OwnerError, OwnerStep, OwnerWalk, cover, issue_approver,
+    Approver, IssueOwner, NotApprover, OwnerError, OwnerStep, OwnerWalk, cover, issue_approver,
+    root_owners,
 };
 
 const OWNER_CASES: &str = include_str!("fixtures/issue_owner.json");
@@ -49,12 +50,14 @@ fn seeded(fixture: &Value) -> BTreeMap<u64, Seeded> {
 fn expected(case: &Value) -> Result<OwnerStep, OwnerError> {
     let start = IssueNumber(case["start"].as_u64().unwrap());
     let number = |key: &str| IssueNumber(case[key].as_u64().unwrap());
+    if case["unowned"].as_bool() == Some(true) {
+        return Ok(OwnerStep::Unowned);
+    }
     match case["error"].as_str() {
         None => Ok(OwnerStep::Owner {
             owner: Login(case["owner"].as_str().unwrap().to_owned()),
             from: number("from"),
         }),
-        Some("no_person_ancestor") => Err(OwnerError::NoPersonAncestor { issue: start }),
         Some("loop") => Err(OwnerError::Loop {
             issue: start,
             at: number("at"),
@@ -104,12 +107,7 @@ fn a_finished_walk_answers_the_same_again() {
     assert_eq!(walk.parent(None), first);
     let (mut walk, _) = OwnerWalk::start(IssueNumber(1), &Login("ci[bot]".into()), false);
     let ended = walk.parent(None);
-    assert_eq!(
-        ended,
-        Err(OwnerError::NoPersonAncestor {
-            issue: IssueNumber(1)
-        })
-    );
+    assert_eq!(ended, Ok(OwnerStep::Unowned));
     let person = ParentIssue {
         number: IssueNumber(2),
         author: Some(Login("alice".into())),
@@ -124,7 +122,7 @@ fn login(name: &str) -> Login {
 
 #[test]
 fn only_the_owner_with_write_access_is_the_approver() {
-    let owner = login("Alice");
+    let owner = IssueOwner::Person(login("Alice"));
     for role in [RepoRole::Write, RepoRole::Maintain, RepoRole::Admin] {
         assert_eq!(issue_approver(&login("alice"), false, &owner, role), Ok(()));
         assert_eq!(issue_approver(&login("ALICE"), false, &owner, role), Ok(()));
@@ -148,16 +146,105 @@ fn a_bot_is_never_the_approver() {
         ("alice[BOT]", false),
         ("alice", true),
     ] {
-        let owner = login(sender.trim_end_matches("[bot]").trim_end_matches("[BOT]"));
+        let owner = IssueOwner::Person(login(
+            sender.trim_end_matches("[bot]").trim_end_matches("[BOT]"),
+        ));
         assert_eq!(
             issue_approver(&login(sender), flag, &owner, RepoRole::Admin),
             Err(NotApprover::Bot),
             "{sender}"
         );
+        assert_eq!(
+            issue_approver(&login(sender), flag, &IssueOwner::Unowned, RepoRole::Admin),
+            Err(NotApprover::Bot),
+            "{sender} on an unowned issue"
+        );
     }
     assert_eq!(
-        issue_approver(&login("ci[bot]"), false, &login("ci[bot]"), RepoRole::Admin),
+        issue_approver(
+            &login("ci[bot]"),
+            false,
+            &IssueOwner::Person(login("ci[bot]")),
+            RepoRole::Admin
+        ),
         Err(NotApprover::Bot)
+    );
+}
+
+#[test]
+fn any_person_with_write_access_approves_an_unowned_issue() {
+    for role in [RepoRole::Write, RepoRole::Maintain, RepoRole::Admin] {
+        for sender in ["alice", "bob"] {
+            assert_eq!(
+                issue_approver(&login(sender), false, &IssueOwner::Unowned, role),
+                Ok(()),
+                "{sender} {role:?}"
+            );
+        }
+    }
+    for role in [RepoRole::Triage, RepoRole::Read, RepoRole::NoAccess] {
+        assert_eq!(
+            issue_approver(&login("bob"), false, &IssueOwner::Unowned, role),
+            Err(NotApprover::NoWriteAccess(role))
+        );
+    }
+    // An owned issue still takes only its owner.
+    assert_eq!(
+        issue_approver(
+            &login("bob"),
+            false,
+            &IssueOwner::Person(login("alice")),
+            RepoRole::Admin
+        ),
+        Err(NotApprover::NotOwner)
+    );
+}
+
+fn root(text: &str) -> Vec<Login> {
+    let parsed = codeowners::parse(text);
+    assert_eq!(parsed.errors, [], "{text}");
+    root_owners(&parsed.rules)
+}
+
+fn logins(names: &[&str]) -> Vec<Login> {
+    names.iter().map(|name| login(name)).collect()
+}
+
+#[test]
+fn the_last_catch_all_rule_gives_the_root_owners() {
+    assert_eq!(root("* @alice @bob\n"), logins(&["alice", "bob"]));
+    assert_eq!(root("** @alice\n"), logins(&["alice"]));
+    assert_eq!(root("/** @alice\n"), logins(&["alice"]));
+    // The last catch-all wins; narrower rules after it do not matter.
+    assert_eq!(
+        root("* @alice\n/docs/ @dave\n** @bob @carol\n/crates/ @erin\n"),
+        logins(&["bob", "carol"])
+    );
+}
+
+#[test]
+fn teams_e_mails_and_bots_are_not_root_owners() {
+    assert_eq!(
+        root("* @org/team @alice dev@example.com @ci[bot] @bob\n"),
+        logins(&["alice", "bob"])
+    );
+    assert_eq!(root("* @org/team\n"), Vec::<Login>::new());
+    assert_eq!(root("* dev@example.com\n"), Vec::<Login>::new());
+    // A team-only catch-all after a person's gives none: the last one decides.
+    assert_eq!(root("* @alice\n* @org/team\n"), Vec::<Login>::new());
+}
+
+#[test]
+fn no_catch_all_rule_gives_no_root_owners() {
+    assert_eq!(root(""), Vec::<Login>::new());
+    assert_eq!(root("/docs/ @alice\n*.rs @bob\n"), Vec::<Login>::new());
+}
+
+#[test]
+fn a_root_owner_named_twice_counts_once() {
+    assert_eq!(
+        root("* @alice @bob @Alice @bob\n"),
+        logins(&["alice", "bob"])
     );
 }
 
