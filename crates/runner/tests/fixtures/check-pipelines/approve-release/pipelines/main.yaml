@@ -1,0 +1,33 @@
+# A set that imports @acme/base and calls a human action whose `who` names approve_release, which
+# is not among the config's tracker actions.
+version: 1
+
+imports:
+  - { pack: "@acme/base", from: "git+https://example.com/acme/pipelines", tag: "base/v0.1.0" }
+
+artefacts:
+  plan: {}
+
+actions:
+  write:
+    impl: { kind: agent, agent: reviewer }
+    outputs: { plan: plan }
+  approve:
+    impl:
+      kind: human
+      who: { action: approve_release }
+      prompt: |
+        Approve the plan.
+    inputs: { plan: plan }
+    outcomes: [approve, reject]
+    outcome:
+      reject: [stop]
+
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: write
+      - call: approve
+        with: { plan: write:plan }

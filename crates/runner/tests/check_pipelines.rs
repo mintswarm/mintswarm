@@ -1,0 +1,187 @@
+//! `mintswarm-runner tool check pipelines` on the fixture sets under `fixtures/check-pipelines/`:
+//! the valid set and an empty document set exit 0 with nothing printed; each invalid set exits 1
+//! with an error line naming the file, the entry and the call path; a human action's `who` is
+//! checked against the config's `tracker.actions`, and a `check_verdict` `$setting` reference
+//! against the config's settings, or against the `--settings` directory's when it is given;
+//! unusable input and bad arguments exit 2 with an empty stdout and one stderr line in the tool's
+//! own words.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use tempfile::TempDir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-runner");
+
+/// The fixture root, the working directory of every run.
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/check-pipelines")
+}
+
+/// `tool check pipelines` run in the fixture root with `args`.
+fn run(args: &[&str]) -> Output {
+    Command::new(BIN)
+        .args(["tool", "check", "pipelines"])
+        .args(args)
+        .current_dir(root())
+        .output()
+        .expect("mintswarm-runner runs")
+}
+
+/// The check of the set `set` with the fixture packs and the config of `config`.
+fn check_with_packs(set: &str, config: &str) -> Output {
+    run(&[
+        "--definitions",
+        set,
+        "--packs",
+        "packs",
+        "--config",
+        &format!("{config}/config.yaml"),
+    ])
+}
+
+/// The check of the set `set`, which imports nothing, with an empty packs directory, the config
+/// of `config` and the extra arguments `extra`.
+fn check_alone(set: &str, config: &str, extra: &[&str]) -> Output {
+    let empty = TempDir::new().expect("a temporary directory");
+    let packs = empty.path().to_str().expect("a UTF-8 path").to_owned();
+    let config = format!("{config}/config.yaml");
+    let mut args = vec!["--definitions", set, "--packs", &packs, "--config", &config];
+    args.extend(extra);
+    run(&args)
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8")
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8(output.stderr.clone()).expect("stderr is UTF-8")
+}
+
+fn assert_clean(output: &Output) {
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(output));
+    assert_eq!(stdout(output), "");
+}
+
+/// Exit 1 with a line naming `pipelines/main.yaml`, an entry, a call path and `code`.
+fn assert_error(output: &Output, code: &str) {
+    let out = stdout(output);
+    assert_eq!(output.status.code(), Some(1), "{out}{}", stderr(output));
+    let named = out.lines().any(|line| {
+        (line.starts_with("pipelines/main.yaml: pipeline ")
+            || line.starts_with("pipelines/main.yaml: action "))
+            && line
+                .find(": at ")
+                .zip(line.find(&format!(": {code}: ")))
+                .is_some_and(|(at, code)| at < code)
+    });
+    assert!(
+        named,
+        "no {code} line naming file, entry and call path: {out}"
+    );
+}
+
+/// Exit 2, an empty stdout and one `check pipelines: ` line on stderr.
+fn assert_unusable(output: &Output) {
+    let err = stderr(output);
+    assert_eq!(output.status.code(), Some(2), "{err}");
+    assert_eq!(stdout(output), "");
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(err.starts_with("check pipelines: "), "{err}");
+}
+
+#[test]
+fn a_valid_set_exits_0() {
+    assert_clean(&check_with_packs("approve-pr", "config"));
+}
+
+#[test]
+fn each_invalid_set_exits_1_naming_file_entry_and_call_path() {
+    assert_error(
+        &check_with_packs("approve-release", "config"),
+        "unknown_tracker_action",
+    );
+    assert_error(
+        &check_with_packs("missing-action", "config"),
+        "missing_name",
+    );
+    assert_error(
+        &check_alone("verdict", "config-without-knob", &[]),
+        "unknown_setting",
+    );
+}
+
+#[test]
+fn unusable_input_exits_2() {
+    assert_unusable(&check_with_packs("no-such-set", "config"));
+
+    let dir = TempDir::new().expect("a temporary directory");
+    let config = dir.path().join("config.yaml");
+    fs::write(&config, "tracker: [unclosed\n").expect("the config is written");
+    assert_unusable(&run(&[
+        "--definitions",
+        "approve-pr",
+        "--packs",
+        "packs",
+        "--config",
+        config.to_str().expect("a UTF-8 path"),
+    ]));
+}
+
+#[test]
+fn who_names_a_tracker_action_of_the_config() {
+    assert_eq!(
+        check_with_packs("approve-release", "config").status.code(),
+        Some(1)
+    );
+    assert_clean(&check_with_packs("approve-pr", "config"));
+}
+
+#[test]
+fn a_setting_reference_needs_the_knob() {
+    assert_eq!(
+        check_alone("verdict", "config-without-knob", &[])
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_clean(&check_alone("verdict", "config", &[]));
+}
+
+#[test]
+fn settings_resolve_against_the_settings_directory() {
+    assert_clean(&check_alone(
+        "verdict",
+        "config-without-knob",
+        &["--settings", "settings"],
+    ));
+}
+
+#[test]
+fn an_empty_document_set_exits_0() {
+    let dir = TempDir::new().expect("a temporary directory");
+    fs::create_dir_all(dir.path().join("pipelines/templates")).expect("the directory is made");
+    fs::write(dir.path().join("pipelines/templates/x.md"), "# X\n").expect("the file is written");
+    assert_clean(&check_alone(
+        dir.path().to_str().expect("a UTF-8 path"),
+        "config",
+        &[],
+    ));
+}
+
+#[test]
+fn usage_errors_exit_2() {
+    assert_unusable(&run(&["--definitions", "approve-pr", "--packs", "packs"]));
+    assert_unusable(&run(&[
+        "--definitions",
+        "approve-pr",
+        "--definitions",
+        "approve-release",
+        "--packs",
+        "packs",
+        "--config",
+        "config/config.yaml",
+    ]));
+}

@@ -1,0 +1,5 @@
+# A settings document holding the approval.plan knob that config-without-knob/config.yaml lacks.
+approval:
+  plan:
+    mode: judged
+    threshold: 80

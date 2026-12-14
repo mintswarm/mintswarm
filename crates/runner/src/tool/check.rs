@@ -1,8 +1,9 @@
 //! `mintswarm-runner tool check <name>`: the live checks, each a tool run as a gate that
 //! validates files given as arguments and reads nothing else: [`config`] checks a repository
 //! config and a project setup file, [`otlp_boundary`] checks that the generated OTLP types stay
-//! inside the paths the gate excepts, and [`sync`] checks that files which repeat one another
-//! agree.
+//! inside the paths the gate excepts, [`pipelines`] checks pipeline definitions and packs
+//! against a config's tracker actions and settings, and [`sync`] checks that files which repeat
+//! one another agree.
 //!
 //! The first operand names the check, and the check reads the rest. A missing or unknown name
 //! is one `check: ` line on stderr, exit 2 and nothing on stdout. Each check keeps the gate exit
@@ -14,6 +15,7 @@
 
 pub mod config;
 pub mod otlp_boundary;
+pub mod pipelines;
 pub mod sync;
 
 use std::ffi::OsString;
@@ -26,6 +28,8 @@ use mintswarm_rules::exit::{Outcome, Unusable};
 pub const USAGE: &str = "usage: mintswarm-runner tool check config --config FILE --setup FILE; \
                          mintswarm-runner tool check otlp-boundary --manifests PATH... \
                          --sources PATH... [--except PATH...]; \
+                         mintswarm-runner tool check pipelines --definitions DIR --packs DIR... \
+                         --config FILE [--settings DIR]; \
                          mintswarm-runner tool check sync --stages FILE --stage-dir DIR \
                          --agents DIR --runner-sources DIR --cargo-toml FILE --toolchain FILE \
                          --dockerignore FILE";
@@ -41,6 +45,7 @@ pub fn run(
     match argv.first().and_then(|name| name.to_str()) {
         Some("config") => config::run(&argv[1..], cwd, stdout, stderr),
         Some("otlp-boundary") => otlp_boundary::run(&argv[1..], cwd, stdout, stderr),
+        Some("pipelines") => pipelines::run(&argv[1..], cwd, stdout, stderr),
         Some("sync") => sync::run(&argv[1..], cwd, stdout, stderr),
         Some(name) => refuse(stderr, format!("unknown check {name:?}; {USAGE}")),
         None if argv.is_empty() => refuse(stderr, format!("names no check; {USAGE}")),

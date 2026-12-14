@@ -1,0 +1,134 @@
+//! `mintswarm-runner tool check pipelines --definitions DIR --packs DIR... --config FILE
+//! [--settings DIR]`: checks a project's pipeline definitions and the pipeline packs they may
+//! import with the pipeline loader, against the tracker action names and the settings tree of
+//! the project values it is given. It holds no project's own values: the action names and the
+//! settings come only from `--config` and `--settings`.
+//!
+//! # Inputs
+//!
+//! - `--definitions DIR`: the definitions directory, whose document set is every `.yaml` file
+//!   under its `pipelines/`.
+//! - `--packs DIR`: a directory of pipeline packs laid out as `<owner>/<pack>/`; it may repeat,
+//!   and the packs of every value are given to the loader in order.
+//! - `--config FILE`: the repository config, which must parse as YAML.
+//! - `--settings DIR`: the settings location's directory, read by `read_load_context`:
+//!   `settings.yaml` with its repository settings documents, or else its `config.yaml`. Without
+//!   it, the context comes from the directory holding `--config`, with `--config` itself
+//!   standing in for `config.yaml` there when that directory holds no `settings.yaml`.
+//!
+//! # Output
+//!
+//! On stdout come the loader's errors, one line each in its `Display` form: the file, the entry
+//! and the call path, then the code and the message. An empty document set is not compiled.
+//!
+//! It exits 1 with any error and 0 with none. A missing, repeated or unknown argument, a
+//! `--config` it cannot read or parse, or a definitions, packs or settings directory it cannot
+//! read, a file in one that is not YAML among them, is one `check pipelines: ` line on stderr,
+//! exit 2 and nothing on stdout.
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use mintswarm_config::{
+    PipelinesReadError, parse_yaml, read_definitions, read_load_context, read_packs,
+};
+use mintswarm_domain::pipeline::load::{LoadError, LoadInput, compile};
+use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
+
+use super::{path_flags, read};
+
+/// The usage line, appended to the argument refusals.
+pub const USAGE: &str = "usage: mintswarm-runner tool check pipelines --definitions DIR \
+                         --packs DIR... --config FILE [--settings DIR]";
+
+/// Runs the check on `argv`, the arguments after `tool check pipelines` exactly as given, in the
+/// working directory `cwd`. Failures to write either stream are ignored.
+pub fn run(
+    argv: &[OsString],
+    cwd: &Path,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Outcome {
+    match check(argv, cwd) {
+        Ok(errors) => {
+            for error in &errors {
+                let _ = writeln!(stdout, "{error}");
+            }
+            let _ = stdout.flush();
+            Ok(if errors.is_empty() {
+                Verdict::Clean
+            } else {
+                Verdict::Hit
+            })
+        }
+        Err(unusable) => {
+            let _ = writeln!(stderr, "check pipelines: {unusable}");
+            Err(unusable)
+        }
+    }
+}
+
+/// The loader's errors for the arguments `argv`, none when the set compiles or is empty.
+fn check(argv: &[OsString], cwd: &Path) -> Result<Vec<LoadError>, Unusable> {
+    let flags = path_flags(
+        argv,
+        &["--definitions", "--packs", "--config"],
+        &["--settings"],
+        USAGE,
+    )?;
+    let [definitions, packs, config, settings] = <[Vec<PathBuf>; 4]>::try_from(flags)
+        .map_err(|_| Unusable::new(format!("unexpected arguments; {USAGE}")))?;
+    for (name, values) in [
+        ("--definitions", &definitions),
+        ("--config", &config),
+        ("--settings", &settings),
+    ] {
+        if values.len() > 1 {
+            return Err(Unusable::new(format!("{name} given twice; {USAGE}")));
+        }
+    }
+    let definitions = cwd.join(&definitions[0]);
+    let config_path = cwd.join(&config[0]);
+    let settings = settings.first().map(|dir| cwd.join(dir));
+
+    let bytes = read(&config_path)?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| Unusable::new(format!("{} is not UTF-8", config_path.display())))?;
+    let config = parse_yaml(text).map_err(|error| {
+        Unusable::new(format!("{} is not YAML: {error}", config_path.display()))
+    })?;
+
+    let project = read_definitions(&definitions).map_err(unusable)?;
+    let mut given = Vec::new();
+    for dir in &packs {
+        given.extend(read_packs(&cwd.join(dir)).map_err(unusable)?);
+    }
+    let context = match &settings {
+        Some(dir) => read_load_context(dir, None),
+        None => {
+            let dir = config_path.parent().unwrap_or(cwd);
+            read_load_context(dir, Some(&config)).map_err(|error| match error {
+                PipelinesReadError::Split { source, .. } => PipelinesReadError::Split {
+                    path: config_path.clone(),
+                    source,
+                },
+                other => other,
+            })
+        }
+    }
+    .map_err(unusable)?;
+
+    if project.documents.is_empty() {
+        return Ok(Vec::new());
+    }
+    let input = LoadInput {
+        project,
+        packs: given,
+    };
+    Ok(compile(input, &context).err().unwrap_or_default())
+}
+
+fn unusable(error: PipelinesReadError) -> Unusable {
+    Unusable::new(error.to_string())
+}

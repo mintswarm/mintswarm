@@ -1,7 +1,9 @@
 //! `pipelines`: the worked example of the pipeline definition language, read through
 //! `parse_yaml`, deserialises into `domain::pipeline` section by section and as a whole, holds
 //! the forms the language spells, and carries the pack's four checks on its six check sites. `read_definitions` and `read_packs` read directories into the
-//! loader's input, and the worked example passes every phase the loader builds under the tracker
+//! loader's input, `read_load_context` reads a settings directory's `settings.yaml` and repository
+//! settings documents, or else splits its `config.yaml`, App slugs unmapped, preferring the
+//! former and refusing a directory with neither, and the worked example passes every phase the loader builds under the tracker
 //! action names of the conformance config, its `origin_run` refs read in the `implementation`
 //! pipeline, the one candidate origin, and its load report lists the safeguards each pipeline
 //! leaves out and a state for every non-sequence call path. The adversarial fixtures under
@@ -30,7 +32,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use mintswarm_config::{parse_yaml, read_definitions, read_packs};
+use mintswarm_config::{
+    PipelinesReadError, parse_yaml, read_definitions, read_load_context, read_packs,
+};
 use mintswarm_domain::pipeline::load::{
     CompiledProgram, Direction, DocumentSet, Driver, EntryCategory, EntryRef, Ir, LimitLevel,
     LoadContext, LoadError, LoadErrorCode, LoadFailure, LoadInput, PackInput, Phase, ProgramCall,
@@ -522,6 +526,102 @@ fn the_walk_skips_symbolic_links_and_nested_repositories() {
         .map(|(path, _)| path.as_str())
         .collect();
     assert_eq!(paths, ["pipelines/a.yaml"]);
+}
+
+const APPROVAL_PLAN: &str = "approval:\n  plan:\n    mode: judged\n    threshold: 80\n";
+
+/// `names` as a set of tracker action names.
+fn names(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+#[test]
+fn read_load_context_reads_the_settings_documents() {
+    let dir = scratch("load_context_documents");
+    write(
+        &dir,
+        "settings.yaml",
+        &format!("{APPROVAL_PLAN}actions:\n  approve_plan: {{ people: issue_owner }}\n"),
+    );
+    write(
+        &dir,
+        "repository-settings/a.yaml",
+        "actions:\n  merge: { people: none, apps: [keeper] }\n",
+    );
+    write(&dir, "repository-settings/notes.md", "# Notes\n");
+    let context = read_load_context(&dir, None).expect("the documents are read");
+    assert_eq!(context.tracker_actions, names(&["approve_plan", "merge"]));
+    assert_eq!(
+        context.settings["approval"]["plan"],
+        serde_json::json!({ "mode": "judged", "threshold": 80 })
+    );
+}
+
+/// A config whose `tracker.actions` names an App slug no pair maps, with an `approval` knob.
+const SPLIT_CONFIG: &str = "\
+tracker:
+  actions:
+    approve_plan: { people: issue_owner, apps: [] }
+    approve_design: { people: issue_owner, apps: [] }
+    approve_decomposition: { people: issue_owner, apps: [] }
+    approve_pr: { people: codeowners, apps: [] }
+    merge: { people: none, apps: [acme-merger] }
+approval:
+  plan:
+    mode: judged
+    threshold: 80
+";
+
+/// The action names [`SPLIT_CONFIG`] writes.
+const SPLIT_ACTIONS: [&str; 5] = [
+    "approve_decomposition",
+    "approve_design",
+    "approve_plan",
+    "approve_pr",
+    "merge",
+];
+
+#[test]
+fn read_load_context_splits_a_config_with_unmapped_slugs() {
+    let dir = scratch("load_context_config");
+    write(&dir, "config.yaml", SPLIT_CONFIG);
+    let context = read_load_context(&dir, None).expect("the config splits");
+    assert_eq!(context.tracker_actions, names(&SPLIT_ACTIONS));
+    assert_eq!(context.settings["approval"]["plan"]["threshold"], 80);
+
+    let given = parse_yaml(SPLIT_CONFIG).unwrap();
+    let empty = scratch("load_context_given");
+    assert_eq!(read_load_context(&empty, Some(&given)).unwrap(), context);
+}
+
+#[test]
+fn read_load_context_prefers_settings_yaml_over_config_yaml() {
+    let dir = scratch("load_context_both");
+    write(&dir, "config.yaml", SPLIT_CONFIG);
+    write(
+        &dir,
+        "settings.yaml",
+        "approval:\n  plan:\n    mode: human\n",
+    );
+    let context = read_load_context(&dir, None).expect("the documents are read");
+    assert!(context.tracker_actions.is_empty());
+    assert_eq!(context.settings["approval"]["plan"]["mode"], "human");
+}
+
+#[test]
+fn read_load_context_refuses_a_directory_without_settings() {
+    let dir = scratch("load_context_empty");
+    let error = read_load_context(&dir, None).expect_err("nothing to read");
+    assert!(
+        matches!(&error, PipelinesReadError::NoSettings { dir: named } if *named == dir),
+        "{error:?}"
+    );
+    write(&dir, "config.yaml", "unknown_key: 1\n");
+    let error = read_load_context(&dir, None).expect_err("the config does not split");
+    assert!(
+        matches!(error, PipelinesReadError::Split { .. }),
+        "{error:?}"
+    );
 }
 
 /// Every `@mintswarm/pipeline/<path>` reference in the worked example, as a pack path.
