@@ -873,6 +873,7 @@ pub(crate) fn push(core: &mut Composite<'_>, lease: Option<&str>) -> StepResult 
     let outcome = push::run_with(
         &argv,
         &core.top,
+        core.settings.work_dir,
         core.env,
         core.settings.remote_url,
         &mut core.out,

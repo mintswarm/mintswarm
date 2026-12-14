@@ -316,8 +316,9 @@ fn cannot_read(path: &Path, error: &std::io::Error) -> Unusable {
     ))
 }
 
-/// Runs `rpc` on a job tools client connected over `socket`, on a current-thread runtime.
-fn call<T, F, R>(socket: &Path, rpc: R) -> Result<T, Unusable>
+/// Runs `rpc` on a job tools client connected over `socket`, on a current-thread runtime; also
+/// `tool push`'s client for `ReportPush`.
+pub(crate) fn call<T, F, R>(socket: &Path, rpc: R) -> Result<T, Unusable>
 where
     R: FnOnce(JobToolsServiceClient<Channel>) -> F,
     F: Future<Output = Result<T, String>>,

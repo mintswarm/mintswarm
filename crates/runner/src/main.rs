@@ -1083,6 +1083,7 @@ fn main() -> ExitCode {
             push::run(
                 &argv,
                 &worktree,
+                &work_dir,
                 &|name| std::env::var_os(name),
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),

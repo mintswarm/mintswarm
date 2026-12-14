@@ -1,5 +1,6 @@
-//! `mintswarm-runner tool push`: pushing a job branch to GitHub as the bee, from the job
-//! worktree's repository, with `github/push.sh`'s refusals.
+//! `mintswarm-runner [--work-dir RUNNER_DIR] tool push`: pushing a job branch to GitHub as the
+//! bee, from the job worktree's repository, with `github/push.sh`'s refusals, and reporting the
+//! pushed head and whether it kept the approved shape to the runner daemon.
 //!
 //! ```text
 //! push BRANCH --repo OWNER/NAME --work-branch BRANCH [--force-with-lease=SHA] [--workflows-write]
@@ -39,6 +40,16 @@
 //! token, the bee config, a lease commit that is not a full id or not here, a workflows change
 //! without `--workflows-write`, and any other failure.
 //!
+//! **The shape report.** The old head is the `--force-with-lease` commit, or else the branch's
+//! head on GitHub read just before the push; a first push has none and reports nothing. After a
+//! push, the tool compares the old head with the pushed one by
+//! [`GitStore::shape_kept`], each from its merge base with `origin/<work branch>`, and reports
+//! the pair and the result with `ReportPush` on the daemon's job tools socket,
+//! `RUNNER_DIR/run/tools.sock`. The daemon passes it to the plane, which records it per pull
+//! head. A report that fails, the daemon not running included, writes one
+//! `push: shape not reported: ` line on stderr and changes neither the exit nor the `pushed`
+//! line.
+//!
 //! **Differences from `push.sh`.** The repository and the work branch are the explicit `--repo`
 //! and `--work-branch`, not `MSW_REPO` and the project setup file. A workflows change is not
 //! answered by minting a wider token but by exit 2 until `--workflows-write` is given. A
@@ -57,7 +68,11 @@ use mintswarm_domain::vcs::{BranchName, DiffOpts, Remote, RemoteHead, RepoPath, 
 use mintswarm_github::{BEE_CONFIG_VAR, BotIdentity};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 
+use mintswarm_proto::runner::local::v1::ReportPushRequest;
+
+use super::job_agent;
 use crate::exec::git::{BranchPush, GitError, GitStore};
+use crate::runner_dir::TOOLS_SOCKET;
 
 /// The usage line.
 pub const USAGE: &str = "usage: mintswarm-runner tool push --worktree DIR BRANCH --repo OWNER/NAME --work-branch BRANCH [--force-with-lease=SHA] [--workflows-write]";
@@ -75,16 +90,18 @@ pub const WORKFLOWS: &str = ".github/workflows";
 /// Reads one environment variable.
 pub type Lookup<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
-/// Runs `tool push` with the arguments after it, in the job's worktree `worktree`, with `lookup`
-/// reading the environment.
+/// Runs `tool push` with the arguments after it, in the job's worktree `worktree`, with the
+/// runner directory `work_dir`, whose daemon the shape is reported to, and `lookup` reading the
+/// environment.
 pub fn run(
     argv: &[OsString],
     worktree: &Path,
+    work_dir: &Path,
     lookup: Lookup<'_>,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
-    run_with(argv, worktree, lookup, None, stdout, stderr)
+    run_with(argv, worktree, work_dir, lookup, None, stdout, stderr)
 }
 
 /// [`run`], pushing to `url` in place of GitHub when given: for in-crate callers that push to a
@@ -93,12 +110,13 @@ pub fn run(
 pub(crate) fn run_with(
     argv: &[OsString],
     worktree: &Path,
+    work_dir: &Path,
     lookup: Lookup<'_>,
     url: Option<&str>,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
-    match push(argv, worktree, lookup, url, stdout, stderr) {
+    match push(argv, worktree, work_dir, lookup, url, stdout, stderr) {
         Ok(()) => Ok(Verdict::Clean),
         Err(Stop::Refused(message)) => {
             let _ = writeln!(stderr, "push: {message}");
@@ -199,6 +217,7 @@ fn valid_repo(repo: &str) -> bool {
 fn push(
     argv: &[OsString],
     cwd: &Path,
+    work_dir: &Path,
     lookup: Lookup<'_>,
     url: Option<&str>,
     stdout: &mut impl Write,
@@ -313,6 +332,15 @@ fn push(
         expires_at: String::new(),
         permissions: Vec::new(),
     };
+    let branch_name = BranchName(branch.clone());
+    let old_head = match &lease {
+        Some(lease) => Ok(Some(lease.clone())),
+        None => match store.remote_branch_head(&branch_name, &remote, &cred) {
+            Ok(RemoteHead::At(id)) => Ok(Some(id)),
+            Ok(RemoteHead::Absent) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        },
+    };
     let pushed = store
         .push_branch(
             &BranchName(branch.clone()),
@@ -325,6 +353,22 @@ fn push(
     match pushed {
         BranchPush::Pushed(id) => {
             let _ = writeln!(stdout, "pushed {branch} at {}", id.0);
+            let reported = old_head.and_then(|old| match old {
+                None => Ok(()),
+                Some(old) => report_shape(
+                    work_dir,
+                    ReportPushRequest {
+                        owner_name: args.repo.clone(),
+                        branch: branch.clone(),
+                        shape_kept: store.shape_kept(&old, &id, &base),
+                        previous_head: old.0,
+                        head: id.0,
+                    },
+                ),
+            });
+            if let Err(why) = reported {
+                let _ = writeln!(stderr, "push: shape not reported: {}", escape(&why));
+            }
             Ok(())
         }
         BranchPush::Stale(on_github) => {
@@ -349,6 +393,19 @@ fn push(
             Err(Stop::Refused(format!("git's reason: {}", escape(&reason))))
         }
     }
+}
+
+/// Sends `report` with `ReportPush` to the daemon on `work_dir`'s job tools socket; why not,
+/// when it fails.
+fn report_shape(work_dir: &Path, report: ReportPushRequest) -> Result<(), String> {
+    job_agent::call(&work_dir.join(TOOLS_SOCKET), |mut client| async move {
+        client
+            .report_push(report)
+            .await
+            .map(|_| ())
+            .map_err(|status| format!("ReportPush failed: {}: {}", status.code(), status.message()))
+    })
+    .map_err(|error| error.to_string())
 }
 
 /// The bee's bot identity, from `MSW_APP_CONFIG` or the default path under `HOME`.
