@@ -9,8 +9,8 @@
 //!   nothing is read or written.
 //! - The head's check runs are read first. A run named [`LANDING_CHECK`] by a keeper App, the
 //!   keeper's own (`settings.bot` without its `[bot]` suffix, ignoring ASCII case) or one
-//!   `tracker.actions.merge.apps` lists ([`is_keeper_landing`]), is `kept`: a judged landing is never
-//!   painted over.
+//!   `tracker.actions.merge.apps` lists ([`is_keeper_landing`]), is `kept`: a judged landing is
+//!   never painted over.
 //! - Otherwise the check is `posted` at [`CheckRunState::Skipped`] on the head commit itself,
 //!   with the state's fixed title ([`check_title`]) and [`SUMMARY`]; the commit is not checked
 //!   against the pull request, so a fork's head takes it as any other.
