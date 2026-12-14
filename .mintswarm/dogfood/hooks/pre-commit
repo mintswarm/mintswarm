@@ -34,4 +34,18 @@ if __name__ == "__main__":
     if done.returncode != 0 or not branch:
         print(f"pre-commit: cannot read the work branch: {done.stderr.strip()}", file=sys.stderr)
         sys.exit(2)
-    os.execvp("bash", ["bash", str(HELPER), "--head", f"origin/{branch}", "commit", "--worktree", ".", "--work-branch", branch, "--hook"])
+    os.execvp(
+        "bash",
+        [
+            "bash",
+            str(HELPER),
+            "--head",
+            f"origin/{branch}",
+            "commit",
+            "--worktree",
+            ".",
+            "--work-branch",
+            branch,
+            "--hook",
+        ],
+    )
