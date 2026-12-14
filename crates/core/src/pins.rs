@@ -87,6 +87,16 @@ pub trait PinHost: Send + Sync {
         rev: &RevId,
         path: &RepoPath,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, RepoReadError>> + Send;
+
+    /// The paths of every regular file under directory `dir` in commit `rev` of `repo`,
+    /// relative to `dir` and sorted; every file of the commit for an empty `dir`, and none for a
+    /// `dir` that is not there.
+    fn list_files(
+        &self,
+        repo: &HostedRepo,
+        rev: &RevId,
+        dir: &str,
+    ) -> impl Future<Output = Result<Vec<String>, RepoReadError>> + Send;
 }
 
 /// A [`LocationReader`] over a [`PinHost`] that keeps the bytes of each read, by sha256, for

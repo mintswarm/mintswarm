@@ -1,6 +1,7 @@
 //! A scripted [`PinHost`] for tests: branch heads and files set by the test, and answers that
 //! fail every read with a rate limit, or as inaccessible, until the test clears them. A missing
-//! document is a file the test never put, or removed.
+//! document is a file the test never put, or removed, and a directory lists the files the test
+//! put under it.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
@@ -135,5 +136,34 @@ impl PinHost for FakeHost {
                 path.0.clone(),
             ))
             .cloned())
+    }
+
+    async fn list_files(
+        &self,
+        repo: &HostedRepo,
+        rev: &RevId,
+        dir: &str,
+    ) -> Result<Vec<String>, RepoReadError> {
+        let mut state = self.state();
+        state.calls += 1;
+        if let Some(error) = &state.failure {
+            return Err(error.clone());
+        }
+        let repository = repo.repository.to_ascii_lowercase();
+        let prefix = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
+        let mut paths: Vec<String> = state
+            .files
+            .keys()
+            .filter(|(held, commit, _)| *held == repository && *commit == rev.0)
+            .filter_map(|(_, _, path)| std::str::from_utf8(path).ok())
+            .filter_map(|path| path.strip_prefix(prefix.as_str()))
+            .map(str::to_owned)
+            .collect();
+        paths.sort();
+        Ok(paths)
     }
 }
