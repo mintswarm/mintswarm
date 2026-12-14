@@ -38,7 +38,7 @@ fn config(extra: &str) -> String {
     )
 }
 
-/// The setup file the tool reads the project record from, untracked and excluded.
+/// The setup file the tool reads the project record from, at the merge base.
 const SETUP: &str = ".mintswarm/dogfood/project-setup.yaml";
 
 /// A setup file with one repository on `work` and both locations at `path`.
@@ -55,8 +55,7 @@ fn setup(path: &str) -> String {
     )
 }
 
-/// A repository whose first commit holds the config, `a/x` and `b/y`, with the setup file
-/// untracked and excluded.
+/// A repository whose first commit holds the setup file, the config, `a/x` and `b/y`.
 struct Fixture {
     repo: TempDir,
     /// The first commit.
@@ -78,8 +77,7 @@ impl Fixture {
         Fixture::with_setup(files, &setup(".mintswarm"))
     }
 
-    /// A repository whose first commit holds `files`, with the setup file `text` untracked and
-    /// excluded.
+    /// A repository whose first commit holds `files` and the setup file `text`.
     fn with_setup(files: &[(&str, &str)], text: &str) -> Fixture {
         let repo = TempDir::new().expect("a temporary repository");
         let status = Command::new("git")
@@ -93,7 +91,6 @@ impl Fixture {
             repo,
             root: String::new(),
         };
-        fixture.write(".git/info/exclude", &format!("/{SETUP}\n"));
         fixture.write(SETUP, text);
         for (path, text) in files {
             fixture.write(path, text);
@@ -1103,4 +1100,43 @@ fn a_checkout_leaves_a_path_only_selection_unchanged() {
             ),
         ]
     );
+}
+
+/// The fixture's setup file with a key on its repository entry that this reader refuses, as a
+/// change that adds a setup key leaves it.
+fn refused_setup() -> String {
+    let setup = setup(".mintswarm");
+    let refused = setup.replace("work_branch: work }", "work_branch: work, no_such_key: 1 }");
+    assert_ne!(refused, setup);
+    refused
+}
+
+#[test]
+fn a_setup_file_the_change_makes_unreadable_is_read_at_the_merge_base() {
+    let fixture = Fixture::new();
+    let base = fixture.lines();
+    fixture.write(SETUP, &refused_setup());
+    fixture.write("a/x", "changed\n");
+    fixture.git(&["add", SETUP, "a/x"]);
+    let head = fixture.commit("a setup key");
+    let selected = document(&fixture.run(&["--base", &base, "--head", &head]));
+    assert_eq!(
+        decisions(&selected)[1],
+        decision("alpha", true, "affected: a/x matches a/**")
+    );
+    // and a work tree setup file this reader refuses is never read
+    fixture.write(SETUP, "not: a setup\n");
+    document(&fixture.run(&["--base", &base, "--head", &head]));
+}
+
+#[test]
+fn a_merge_base_without_the_setup_file_is_unusable() {
+    let fixture = Fixture::new();
+    fixture.git(&["rm", "-q", "--cached", SETUP]);
+    let root = fixture.commit("no setup");
+    fixture.write("a/x", "changed\n");
+    fixture.git(&["add", "a/x"]);
+    let head = fixture.commit("change a");
+    assert!(fixture.dir().join(SETUP).is_file());
+    assert_unusable(&fixture.run(&["--base", &root, "--head", &head]), "no ");
 }

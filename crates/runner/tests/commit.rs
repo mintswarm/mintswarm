@@ -8,7 +8,8 @@
 //! there and fails, and a flattener that puts a file where a directory was. The hook cases install
 //! a `pre-commit` hook that runs `tool commit --worktree . --hook` and run a real `git commit`, also from a
 //! linked worktree. Each repository has a setup file for its branch `trunk` in its work tree,
-//! which [`Fixture::new`] commits with the config. Failures are checked by exit code and the
+//! which [`Fixture::new`] commits with the config; the tool reads it from git, at `HEAD` or at
+//! `origin/<branch>` with `--work-branch`, never from the work tree. Failures are checked by exit code and the
 //! tool's own wording, never by text git writes.
 
 use std::fs;
@@ -586,11 +587,21 @@ fn a_missing_bee_config_exits_2_and_changes_nothing() {
 #[test]
 fn usage_errors_exit_2() {
     let f = Fixture::new();
-    let cases: [&[&str]; 8] = [
+    let cases: [&[&str]; 11] = [
         &["--frob"],
         &["-m"],
         &["--config"],
         &["--config", "a", "--config", "b", "-m", "x"],
+        &["--work-branch"],
+        &[
+            "--work-branch",
+            "trunk",
+            "--work-branch",
+            "trunk",
+            "-m",
+            "x",
+        ],
+        &["--work-branch", "a..b", "-m", "x"],
         &["--hook", "-m", "x"],
         &["--hook", "--", "a.txt"],
         &["-m", "x", "--", ""],
@@ -957,4 +968,95 @@ fn a_config_given_that_does_not_parse_exits_2() {
         "unusable config",
     );
     assert_eq!(f.head(), head);
+}
+
+/// [`SETUP`] with a key on its repository entry that this reader refuses, as a job that adds a
+/// setup key leaves it.
+fn refused_setup() -> String {
+    let refused = SETUP.replace(
+        "work_branch: trunk }",
+        "work_branch: trunk, no_such_key: 1 }",
+    );
+    assert_ne!(refused, SETUP);
+    refused
+}
+
+#[test]
+fn a_setup_file_in_the_work_tree_that_this_reader_refuses_is_not_read() {
+    let f = Fixture::new();
+    f.write(SETUP_FILE, &refused_setup());
+    f.write("w.fmt", "lower\n");
+    let output = f.tool(&["-m", "x", "--", "w.fmt"]);
+    exits(&output, 0);
+    assert_eq!(f.committed("w.fmt"), "LOWER\n");
+}
+
+#[test]
+fn with_the_work_branch_the_setup_file_is_read_there_not_at_head() {
+    let f = Fixture::new();
+    f.git(&["update-ref", "refs/remotes/origin/trunk", "HEAD"]);
+    f.write(SETUP_FILE, &refused_setup());
+    f.git(&["add", SETUP_FILE]);
+    f.git(&["commit", "-q", "-m", "a setup key"]);
+    f.write("w.fmt", "lower\n");
+    let head = f.head();
+    refused(
+        &f.tool(&["-m", "x", "--", "w.fmt"]),
+        2,
+        "unusable config at HEAD",
+    );
+    assert_eq!(f.head(), head);
+    exits(
+        &f.tool(&["--work-branch", "trunk", "-m", "x", "--", "w.fmt"]),
+        0,
+    );
+    assert_eq!(f.committed("w.fmt"), "LOWER\n");
+}
+
+#[test]
+fn the_hook_reads_the_setup_file_at_the_work_branch() {
+    let f = Fixture::new();
+    f.git(&["update-ref", "refs/remotes/origin/trunk", "HEAD"]);
+    f.write(SETUP_FILE, &refused_setup());
+    f.git(&["add", SETUP_FILE]);
+    f.git(&["commit", "-q", "-m", "a setup key"]);
+    let hook = f.repo.join(".git/hooks/pre-commit");
+    fs::create_dir_all(hook.parent().expect("a hooks directory")).expect("the hooks directory");
+    fs::write(
+        &hook,
+        format!("#!/bin/sh\nexec \"{BIN}\" tool commit --worktree . --work-branch trunk --hook\n"),
+    )
+    .expect("the hook");
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("an executable hook");
+    f.write("h.fmt", "lower\n");
+    f.git(&["add", "h.fmt"]);
+    f.git(&["commit", "-q", "-m", "hooked"]);
+    assert_eq!(f.committed("h.fmt"), "LOWER\n");
+}
+
+#[test]
+fn a_work_branch_without_its_remote_ref_exits_2_and_commits_nothing() {
+    let f = Fixture::new();
+    let head = f.head();
+    f.write("w.fmt", "lower\n");
+    refused(
+        &f.tool(&["--work-branch", "trunk", "-m", "x", "--", "w.fmt"]),
+        2,
+        "unusable config at HEAD",
+    );
+    assert_eq!(f.head(), head);
+}
+
+#[test]
+fn a_work_branch_without_a_setup_file_runs_no_formatter() {
+    let f = Fixture::new();
+    f.git(&["rm", "-q", "--cached", SETUP_FILE]);
+    f.git(&["commit", "-q", "-m", "no setup"]);
+    f.git(&["update-ref", "refs/remotes/origin/trunk", "HEAD"]);
+    f.git(&["reset", "-q", "--hard", "HEAD~1"]);
+    f.write("z.fmt", "lower\n");
+    let output = f.tool(&["--work-branch", "trunk", "-m", "x", "--", "z.fmt"]);
+    exits(&output, 0);
+    assert_eq!(f.committed("z.fmt"), "lower\n");
+    assert!(!stderr(&output).contains("commit: running"));
 }

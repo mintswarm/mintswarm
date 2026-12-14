@@ -9,9 +9,11 @@
 //! base and head to head: both paths of a rename and every deleted path count. They are taken
 //! with `--all` too, so the `selection` block always counts them.
 //!
-//! The project record comes from the setup file in the checkout, and the project config is
-//! loaded through the git location reader (`project_setup`). The gate list, the commands and
-//! `paths` come from the checkout repository's view at the tree, and the paths of the view's
+//! The project record comes from the setup file at the merge base, read from the git store and
+//! never from the work tree, so a change to the setup file is read as the history it starts from
+//! sets the project up; the project config is loaded through the git location reader
+//! (`project_setup`). The gate list, the commands and `paths` come from the checkout
+//! repository's view at the tree, and the paths of the view's
 //! source documents are the paths whose change runs every gate; each gate's `crates` and
 //! `pipeline.gates.crate_inputs` come from the view at the merge base, read as no declarations
 //! when a document the merge base needs is missing there. `--checkout DIR` names a checkout of the
@@ -165,7 +167,7 @@ fn decide(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
         Some(tree) => checked_base(store, tree).map_err(|setup| setup_error(&setup, "--tree"))?,
     };
     let scope = JobScope::new(store, base, head).map_err(|setup| setup_error(&setup, ""))?;
-    let (config, sources, declarations, paths) = read_inputs(&repo.top, store, &scope, &tree)?;
+    let (config, sources, declarations, paths) = read_inputs(store, &scope, &tree)?;
 
     let checkout = args
         .get("--checkout")
@@ -241,7 +243,7 @@ pub(super) fn local(cwd: &Path, base: &str, cache: Option<&Path>) -> Result<Loca
         .ok_or_else(|| Unusable::new("HEAD is not a commit"))?;
     let scope =
         JobScope::new(store, base, head.clone()).map_err(|setup| setup_error(&setup, ""))?;
-    let (config, sources, declarations, paths) = read_inputs(&repo.top, store, &scope, &head)?;
+    let (config, sources, declarations, paths) = read_inputs(store, &scope, &head)?;
     let graph = if gate_select::needs_graph(&declarations, Mode::Diff) {
         Some(Graph::from_metadata(&checkout::metadata(
             &repo.top,
@@ -350,50 +352,57 @@ fn open(cwd: &Path) -> Result<Checkout, Unusable> {
 }
 
 /// The config at `tree` and the paths of its source documents, the declarations at the merge
-/// base of `scope`, and the paths its change touches, for the checkout whose top is `top`.
+/// base of `scope`, and the paths its change touches, with the project record read at the merge
+/// base ([`record_at`]).
 fn read_inputs(
-    top: &Path,
     store: &GitStore,
     scope: &JobScope,
     tree: &RevId,
 ) -> Result<(RepoConfig, Vec<String>, Declarations, Vec<String>), Unusable> {
-    let (config, sources) = view_at(top, store, tree, "the tree")?;
-    let declarations = declarations_at(top, store, &scope.merge_base)?;
+    let record = record_at(store, &scope.merge_base)?;
+    let (config, sources) = view_at(store, &record, tree, "the tree")?;
+    let declarations = declarations_at(store, &record, &scope.merge_base)?;
     let paths = changed::paths(store, scope)?;
     Ok((config, sources, declarations, paths))
 }
 
+/// The project record of the setup file at `merge_base`, read from the git store, never from the
+/// work tree. The merge base is the newest commit of the change's history that the base's
+/// history holds too, so a change to the setup file never decides how the change is read.
+pub(super) fn record_at(store: &GitStore, merge_base: &RevId) -> Result<ProjectRecord, Unusable> {
+    let at = "the merge base";
+    project_setup::record_at(store, merge_base, at).map_err(|error| Unusable::new(error.at(at)))
+}
+
 /// The checkout repository's config at `commit` and the distinct paths of its source documents,
-/// in order, for the checkout whose top is `top`; a project config that does not load is worded
-/// with `at`, such as `the tree`, as [`unloadable`] words it.
+/// in order, for `record`; a project config that does not load is worded with `at`, such as
+/// `the tree`, as [`unloadable`] words it.
 pub(super) fn view_at(
-    top: &Path,
     store: &GitStore,
+    record: &ProjectRecord,
     commit: &RevId,
     at: &str,
 ) -> Result<(RepoConfig, Vec<String>), Unusable> {
-    let record = project_setup::record(top).map_err(|error| Unusable::new(error.to_string()))?;
     let config =
-        load_blocking(store, &record, commit).map_err(|error| unloadable(at, &record, error))?;
-    let repository = checkout_repository(&record).map_err(Unusable::new)?;
+        load_blocking(store, record, commit).map_err(|error| unloadable(at, record, error))?;
+    let repository = checkout_repository(record).map_err(Unusable::new)?;
     let view = checkout_view(&config, repository).map_err(Unusable::new)?;
     Ok((view.config().clone(), source_paths(view.sources())))
 }
 
-/// The declarations of the checkout repository's config at `merge_base`, for the checkout whose
-/// top is `top`: none when a document the load needs is missing there, and otherwise as
-/// [`view_at`] reads them, worded at `the merge base`.
+/// The declarations of the checkout repository's config at `merge_base`, for `record`: none
+/// when a document the load needs is missing there, and otherwise as [`view_at`] reads them,
+/// worded at `the merge base`.
 fn declarations_at(
-    top: &Path,
     store: &GitStore,
+    record: &ProjectRecord,
     merge_base: &RevId,
 ) -> Result<Declarations, Unusable> {
-    let record = project_setup::record(top).map_err(|error| Unusable::new(error.to_string()))?;
-    match load_blocking(store, &record, merge_base) {
+    match load_blocking(store, record, merge_base) {
         Err(LoadError::Config(ProjectConfigError::Missing { .. })) => Ok(Declarations::default()),
-        Err(error) => Err(unloadable("the merge base", &record, error)),
+        Err(error) => Err(unloadable("the merge base", record, error)),
         Ok(config) => {
-            let repository = checkout_repository(&record).map_err(Unusable::new)?;
+            let repository = checkout_repository(record).map_err(Unusable::new)?;
             let view = checkout_view(&config, repository).map_err(Unusable::new)?;
             Ok(Declarations::from(view.config()))
         }

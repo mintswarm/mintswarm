@@ -2,7 +2,7 @@
 //! commits them as the bee's bot identity; the port of `commit.py`, with its `--hook` mode.
 //!
 //! ```text
-//! commit [-m MSG]... [--config PATH] [--hook] [-- PATHS...]
+//! commit [-m MSG]... [--config PATH] [--work-branch BRANCH] [--hook] [-- PATHS...]
 //! ```
 //!
 //! Run from anywhere in a work tree. Every git command inherits the process environment, so under
@@ -11,8 +11,9 @@
 //! `MSW_APP_CONFIG` and `HOME`, which name the bee's App config, and for `GIT_INDEX_FILE`, which
 //! the temporary-index check reads.
 //!
-//! **Command line.** An unknown argument, a flag without its value, `--config` given twice,
-//! `--hook` with `-m` or paths, or an empty path is a usage error, and so is a missing `-m`
+//! **Command line.** An unknown argument, a flag without its value, `--config` or
+//! `--work-branch` given twice, a `--work-branch` that is not a valid branch name, `--hook` with
+//! `-m` or paths, or an empty path is a usage error, and so is a missing `-m`
 //! outside a merge (no `git rev-parse --git-path MERGE_HEAD`).
 //!
 //! **The steps.**
@@ -29,16 +30,19 @@
 //!    one document that homes it, checked alone ([`load_formatters`], or [`document_formatters`]
 //!    with `--config`): no key outside that subtree is read or checked, and an entry's `gate` is
 //!    not matched against `pipeline.gates.run`. At `HEAD`, the record comes from the setup file
-//!    in the checkout and the document is read through the git location reader at the
-//!    definitions location: `repositories/<repo-key>.yaml` of the checkout's repository beside a
-//!    `definitions.yaml`, or else `config.yaml`; with `--config`, PATH itself is that document.
-//!    Without `HEAD`, without a setup file, or without a definitions document or the config file
-//!    that stands in for it, and for a null document (`~` or `null`), at `HEAD` or given by path,
+//!    at `refs/remotes/origin/<BRANCH>` with `--work-branch BRANCH`, and at `HEAD` without it,
+//!    read from the git store, never from the work tree, so a job that changes the setup file is
+//!    read as its work branch sets the project up; the document is read at `HEAD` through the
+//!    git location reader at the definitions location: `repositories/<repo-key>.yaml` of the
+//!    checkout's repository beside a `definitions.yaml`, or else `config.yaml`; with `--config`,
+//!    PATH itself is that document. Without `HEAD`, without a setup file at the commit the record
+//!    is read at, or without a definitions document or the config file that stands in for it, and for a null document (`~` or `null`), at `HEAD` or given by path,
 //!    no formatter runs. An empty document, one with no YAML in it, is refused, at `HEAD` and
 //!    given by path alike: only a null document reads as no formatters. Every other failure exits 2 with `unusable config at HEAD: …`, or
 //!    `unusable config: …` for PATH, so the hook refuses every commit while it lasts. Among them:
-//!    a setup file that cannot be read or is not a valid project record; a record whose
-//!    definitions location is not in the tree of a code repository's work branch; a
+//!    a `--work-branch` with no `refs/remotes/origin/<BRANCH>`; a setup file that cannot be read
+//!    or is not a valid project record; a record whose definitions location is not in the tree
+//!    of a code repository's work branch; a
 //!    `definitions.yaml` without the repository's document; and a document that does not parse,
 //!    or whose `pipeline`, `pipeline.gates` or `pipeline.gates.format` entry is malformed, the
 //!    error naming its key path. Those with a `paths` glob ([`Glob`]) that matches a staged path
@@ -76,6 +80,7 @@ use std::process::{Command, Stdio};
 use mintswarm_config::{
     DocumentKind, Formatter, LocationKind, ProjectConfigError, document_formatters, load_formatters,
 };
+use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{BEE_CONFIG_VAR, BotIdentity};
 use mintswarm_rules::glob::Glob;
 use sha2::{Digest, Sha256};
@@ -85,7 +90,7 @@ use super::tracker::runtime;
 use crate::exec::git::{GitLocationReader, GitStore};
 
 /// The usage line.
-pub const USAGE: &str = "usage: mintswarm-runner tool commit --worktree DIR [-m MSG]... [--config PATH] [--hook] [-- PATHS...]";
+pub const USAGE: &str = "usage: mintswarm-runner tool commit --worktree DIR [-m MSG]... [--config PATH] [--work-branch BRANCH] [--hook] [-- PATHS...]";
 
 /// The environment lookup the tool reads its own variables through.
 pub type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
@@ -121,6 +126,7 @@ pub fn run(argv: &[OsString], worktree: &Path, env: Env<'_>, stderr: &mut impl W
 struct Args {
     messages: Vec<OsString>,
     config: Option<PathBuf>,
+    work_branch: Option<String>,
     hook: bool,
     paths: Vec<OsString>,
 }
@@ -135,12 +141,23 @@ fn parse(argv: &[OsString]) -> Outcome<Args> {
                 args.paths = rest.cloned().collect();
                 break;
             }
-            "-m" | "--config" => {
+            "-m" | "--config" | "--work-branch" => {
                 let Some(value) = rest.next() else {
                     return unusable(format!("{flag} needs a value; {USAGE}"));
                 };
                 if flag == "-m" {
                     args.messages.push(value.clone());
+                } else if flag == "--work-branch" {
+                    if args.work_branch.is_some() {
+                        return unusable(format!("--work-branch is given twice; {USAGE}"));
+                    }
+                    let branch = value.to_str().filter(|branch| BranchName::is_valid(branch));
+                    let Some(branch) = branch else {
+                        return unusable(format!(
+                            "--work-branch is not a valid branch name; {USAGE}"
+                        ));
+                    };
+                    args.work_branch = Some(branch.to_owned());
                 } else if args.config.is_some() {
                     return unusable(format!("--config is given twice; {USAGE}"));
                 } else {
@@ -208,7 +225,10 @@ fn commit(args: &Args, cwd: &Path, env: Env<'_>, stderr: &mut impl Write) -> Out
     let chosen = if staged.is_empty() {
         Vec::new()
     } else {
-        select(&formatters(&top, args.config.as_deref())?, &staged)
+        select(
+            &formatters(&top, args.config.as_deref(), args.work_branch.as_deref())?,
+            &staged,
+        )
     };
     if !chosen.is_empty() {
         let shot = snapshot(&top, &staged)?;
@@ -338,10 +358,15 @@ fn git_path(top: &Path, name: &str) -> Outcome<PathBuf> {
     Ok(top.join(OsString::from_vec(found)))
 }
 
-/// The formatters of the config at `config`, or of the project config at `HEAD` without it.
-fn formatters(top: &Path, config: Option<&Path>) -> Outcome<Vec<Formatter>> {
+/// The formatters of the config at `config`, or of the project config at `HEAD` without it, its
+/// record read at `origin/<work_branch>` when given.
+fn formatters(
+    top: &Path,
+    config: Option<&Path>,
+    work_branch: Option<&str>,
+) -> Outcome<Vec<Formatter>> {
     let Some(path) = config else {
-        return head_formatters(top);
+        return head_formatters(top, work_branch);
     };
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
@@ -352,9 +377,10 @@ fn formatters(top: &Path, config: Option<&Path>) -> Outcome<Vec<Formatter>> {
 }
 
 /// The formatters of the checkout's repository, read at `HEAD` from the one document that homes
-/// `pipeline.gates.format`; none without `HEAD`, without a setup file in the checkout, or without
-/// a definitions document.
-fn head_formatters(top: &Path) -> Outcome<Vec<Formatter>> {
+/// `pipeline.gates.format`, with the project record read from the git store at
+/// `refs/remotes/origin/<work_branch>` when given and at `HEAD` otherwise; none without `HEAD`,
+/// without a setup file at that commit, or without a definitions document.
+fn head_formatters(top: &Path, work_branch: Option<&str>) -> Outcome<Vec<Formatter>> {
     let at_head = |message: String| unusable(format!("unusable config at HEAD: {message}"));
     let checkout = match GitStore::open_checkout(top) {
         Ok(checkout) => checkout,
@@ -363,7 +389,18 @@ fn head_formatters(top: &Path) -> Outcome<Vec<Formatter>> {
     let Some(head) = &checkout.head else {
         return Ok(Vec::new());
     };
-    let record = match project_setup::record(&checkout.top) {
+    let (setup, at) = match work_branch {
+        None => (head.clone(), "HEAD".to_owned()),
+        Some(branch) => {
+            let at = format!("origin/{branch}");
+            match checkout.store.branch_commit(&format!("refs/remotes/{at}")) {
+                Ok(Some(commit)) => (commit, at),
+                Ok(None) => return at_head(format!("no refs/remotes/{at}")),
+                Err(error) => return at_head(format!("cannot read refs/remotes/{at}: {error}")),
+            }
+        }
+    };
+    let record = match project_setup::record_at(&checkout.store, &setup, &at) {
         Ok(record) => record,
         Err(SetupError::Missing) => return Ok(Vec::new()),
         Err(error) => return at_head(error.to_string()),
