@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # new-job.sh ISSUE SLUG KIND : starts a job: the worktree and branch mintswarm/<issue>-<slug> from
-#   origin/<work branch>, inputs/issue.md, the parent's issue and the artefacts its keeper approval
-#   records bind (msw_parent_artefacts, by number), inputs/vcs.json, the
+#   origin/<work branch>, the holder record (msw_hold), inputs/issue.md, the parent's issue and
+#   the artefacts its keeper approval records bind (msw_parent_artefacts, by number),
+#   inputs/vcs.json, the
 #   Pipeline state artefact, the `analysing` state and the ancestor decisions. Copies the main
 #   checkout's build/ort and build/models into the worktree when it has them, so the job's runner
 #   builds and tests need no fetch.
@@ -79,6 +80,7 @@ for asset in ort models; do
 done
 job="$worktree/.mintswarm/job"
 mkdir -p "$job/inputs/artefacts" "$job/outputs"
+msw_hold "$job" "$MSW_REPO" "$issue" "$branch"
 issue_document "$issue" "$kind" "$job/inputs/issue.md"
 
 parent="$(msw_gh api "repos/{owner}/{repo}/issues/$issue/parent" --jq .number 2>/dev/null | grep -E '^[0-9]+$' || true)"
