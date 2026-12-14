@@ -1986,3 +1986,14 @@ terms:
     kind: "project"
     see: ["session watch set"]
     refs: ["docs/architecture/session-plugin.md", ".claude/skills/msw-new-job/SKILL.md"]
+
+  - term: "requested action"
+    aliases: ["check run action"]
+    definition: >-
+      A button that the App that created a check run adds to it, at most three per run, each
+      with a label, a description and an identifier; a click delivers a check_run webhook with
+      the action requested_action to that App, naming the identifier and the account that
+      clicked.
+    kind: "domain"
+    see: ["check run", "keeper check"]
+    refs: ["https://docs.github.com/en/rest/guides/using-the-rest-api-to-interact-with-checks"]
