@@ -954,3 +954,65 @@ fn approvals_refuses_with_exit_2_before_the_database() {
         assert!(output.stdout.is_empty(), "{args:?}");
     }
 }
+
+/// The `--` options a help text lists, each once.
+fn long_options(help: &str) -> std::collections::BTreeSet<String> {
+    help.split_whitespace()
+        .filter_map(|word| {
+            let word = word.trim_start_matches(|c: char| c != '-');
+            let option: String = word
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .collect();
+            (option.len() > 2 && option.starts_with("--")).then_some(option)
+        })
+        .collect()
+}
+
+#[test]
+fn check_run_takes_no_actions_option() {
+    let help = stdout_of(&["check-run", "--help"]);
+    let listed = long_options(&help);
+    let wanted: std::collections::BTreeSet<String> = [
+        "--repo",
+        "--name",
+        "--state",
+        "--sha",
+        "--title",
+        "--summary-file",
+        "--text-file",
+        "--external-id",
+        "--details-url",
+        "--annotations-file",
+        "--help",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(listed, wanted, "{help}");
+
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let output = in_dir(dir.path())
+        .args([
+            "check-run",
+            "--repo",
+            "acme/widgets",
+            "7",
+            "--name",
+            "cla",
+            "--state",
+            "success",
+            "--summary-file",
+            "summary.md",
+            "--actions",
+            "rerun",
+        ])
+        .output()
+        .expect("check-run runs");
+    assert_eq!(code(output.status), Some(USAGE));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.starts_with("mintswarm-server check-run: "),
+        "a usage error, not the command's own refusal: {stderr}"
+    );
+}
