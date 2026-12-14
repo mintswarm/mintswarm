@@ -7,7 +7,10 @@
 //! client and over HTTP JSON, through clients that hold nothing but the listener's address.
 //! A second test hosts a Postgres watch log on the same database, subscribes over gRPC until
 //! caught up, fills the DAG, and receives the `plane.item_changed` and `plane.pull_changed`
-//! events the handlers appended, through the head follower alone.
+//! events the handlers appended, through the head follower alone. A third hosts the Control
+//! API's services `api_services` builds over a database holding one offered job, and
+//! acknowledges it over gRPC, renews it over HTTP JSON and releases it over HTTP JSON, each
+//! naming its client in `x-mintswarm-client`.
 
 use std::process::{Command, Stdio};
 
@@ -62,17 +65,21 @@ mod pg_tests {
         Dependency, Direction, Issue, IssueType, Kinds, Login, PullDetail,
     };
     use mintswarm_domain::vcs::BranchName;
+    use mintswarm_proto::control::v1::control_service_client::ControlServiceClient;
     use mintswarm_proto::control::v1::observe_service_client::ObserveServiceClient;
     use mintswarm_proto::control::v1::{
-        GetItemRequest, Item, ListItemsRequest, ListItemsResponse, ListPullsRequest,
-        ListPullsResponse, PullPhase,
+        AcknowledgeDirectiveRequest, DirectiveState, GetItemRequest, Item, ListItemsRequest,
+        ListItemsResponse, ListPullsRequest, ListPullsResponse, PullPhase,
+        ReleaseDirectiveResponse, RenewDirectivesResponse, lease_state,
     };
     use mintswarm_proto::job::kind::Kind;
-    use mintswarm_proto::job::queue::{JobQueue, RetrySettings};
-    use mintswarm_proto::job::v1::JobKind;
+    use mintswarm_proto::job::queue::{
+        AssignSettings, JobQueue, NewJob, NewJobScope, NewWorkItem, RetrySettings,
+    };
+    use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus, WorkItemKind};
     use mintswarm_proto::watch::v1::watch_service_client::WatchServiceClient;
     use mintswarm_proto::watch::v1::{MarkKind, SubscribeRequest, WatchFilter, subscribe_response};
-    use mintswarm_server::serve::{ApiListener, host, observe_service};
+    use mintswarm_server::serve::{ApiListener, api_services, host};
     use mintswarm_server::webhooks::{Limits, Receiver, Secret, bind};
     use prost_reflect::DynamicMessage;
     use tokio::time::Instant;
@@ -473,12 +480,12 @@ mod pg_tests {
             .expect("a port");
         let addr = listener.local_addr().expect("bound");
         let reads = queue_on(&db).await;
-        let observe = async move { observe_service(reads, admission, GitHost::default()) };
+        let services = async move { api_services(reads, admission, GitHost::default()) };
         let hosted = tokio::spawn(host(
             Arc::new(MemoryWatchLog::new()),
             senders,
             deliveries,
-            ApiListener::with_observe(listener, observe),
+            ApiListener::with_api(listener, services),
             Retention::new(Duration::from_secs(86_400), 100).expect("valid retention"),
             None,
             |_| {},
@@ -593,6 +600,214 @@ mod pg_tests {
 
         receiver.close_queue();
         drop(stream);
+        tokio::time::timeout(DEADLINE, hosted)
+            .await
+            .expect("the host stops in time")
+            .expect("the host task ends")
+            .expect("the host stops cleanly");
+    }
+
+    /// The console session of the directive test.
+    const SESSION: &str = "0193b6f0-7c3e-7a52-9c1d-2f4e8a6b5c3d";
+
+    /// The client the directive test names.
+    const CLIENT: &str = "console-mcp";
+
+    /// The issue of the offered job.
+    const OFFERED: u64 = 7;
+
+    /// An implement job of issue [`OFFERED`], held back by the `capacity` job an assign pass
+    /// with no runner raises.
+    async fn offered_job(db: &TestDatabase) -> String {
+        let queue = queue_on(db).await;
+        let job = queue
+            .insert(
+                vec![NewJob {
+                    scope: NewJobScope::Item(NewWorkItem {
+                        project: project(),
+                        issue: IssueNumber(OFFERED),
+                        kind: WorkItemKind::Implementation,
+                        parent: None,
+                    }),
+                    kind: Kind::Job(JobKind::Implement),
+                    executor: Executor::Runner,
+                    requirements: serde_json::json!({}),
+                    payload: serde_json::json!({}),
+                    priority: 1,
+                    delay: Duration::ZERO,
+                    coalesce_key: None,
+                }],
+                Vec::new(),
+            )
+            .await
+            .expect("the job is inserted")
+            .remove(0);
+        let assigned = queue
+            .assign(AssignSettings {
+                assignment_timeout: Duration::from_secs(300),
+                liveness: Duration::from_secs(60),
+                retries: RetrySettings::default(),
+            })
+            .await
+            .expect("the assigner pass runs");
+        assert_eq!(
+            assigned.capacity_raised,
+            [job.clone()],
+            "the job is offered"
+        );
+        job.0
+    }
+
+    /// `POST path` on the API listener at `addr` with the ProtoJSON `body` and the client
+    /// header, decoded from ProtoJSON as the Control API message `name`.
+    async fn post(addr: SocketAddr, path: &str, body: String, name: &str) -> DynamicMessage {
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}{path}"))
+            .header("content-type", "application/json")
+            .header("x-mintswarm-client", CLIENT)
+            .body(body)
+            .send()
+            .await
+            .expect("the API listener answers HTTP");
+        let status = response.status().as_u16();
+        let text = response.text().await.expect("a body");
+        assert_eq!(status, 200, "POST {path}: {text}");
+        let descriptor = mintswarm_proto::descriptor_pool()
+            .expect("the descriptors decode")
+            .get_message_by_name(&format!("mintswarm.control.v1.{name}"))
+            .expect("a Control API message");
+        let mut json = serde_json::Deserializer::from_str(&text);
+        DynamicMessage::deserialize(descriptor, &mut json).expect("ProtoJSON")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn control_service_answers_over_grpc_and_http_json() {
+        let db = database().await;
+        let job = offered_job(&db).await;
+        let (admission, senders) = admission_and_senders();
+        let secret = Secret::new(b"an API listener test secret".to_vec()).expect("a secret");
+        let (receiver, deliveries) = Receiver::channel(secret, Limits::default());
+        let listener = bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("a port");
+        let addr = listener.local_addr().expect("bound");
+        let queue = queue_on(&db).await;
+        let services = async move { api_services(queue, admission, GitHost::default()) };
+        let hosted = tokio::spawn(host(
+            Arc::new(MemoryWatchLog::new()),
+            senders,
+            deliveries,
+            ApiListener::with_api(listener, services),
+            Retention::new(Duration::from_secs(86_400), 100).expect("valid retention"),
+            None,
+            |_| {},
+        ));
+
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .expect("a URL")
+            .connect()
+            .await
+            .expect("the API listener accepts connections");
+        let mut request = tonic::Request::new(AcknowledgeDirectiveRequest {
+            job: job.clone(),
+            session: SESSION.to_owned(),
+            request_id: "0193b6f0-7c3e-7a52-9c1d-00000000000a".to_owned(),
+        });
+        request.metadata_mut().insert(
+            "x-mintswarm-client",
+            CLIENT.parse().expect("a header value"),
+        );
+        let held = ControlServiceClient::new(channel)
+            .acknowledge_directive(request)
+            .await
+            .expect("AcknowledgeDirective is answered")
+            .into_inner();
+        assert_eq!(held.state(), DirectiveState::Held);
+        assert_eq!(
+            held.url,
+            format!("https://github.com/{REPO}/issues/{OFFERED}")
+        );
+
+        let renewed: RenewDirectivesResponse = post(
+            addr,
+            "/v1/directives:renew",
+            serde_json::json!({
+                "session": SESSION,
+                "fences": [{
+                    "job": job,
+                    "attempt": held.attempt,
+                    "leaseEpoch": held.lease_epoch.to_string(),
+                }],
+            })
+            .to_string(),
+            "RenewDirectivesResponse",
+        )
+        .await
+        .transcode_to()
+        .expect("a RenewDirectivesResponse");
+        assert!(
+            matches!(
+                renewed
+                    .leases
+                    .first()
+                    .and_then(|lease| lease.state.as_ref()),
+                Some(lease_state::State::Renewed(_))
+            ),
+            "{renewed:?}"
+        );
+        assert_eq!(renewed.renew_after_seconds, 20, "a third of the 60 s lease");
+
+        let released: ReleaseDirectiveResponse = post(
+            addr,
+            &format!("/v1/directives/{job}:release"),
+            serde_json::json!({
+                "session": SESSION,
+                "attempt": held.attempt,
+                "leaseEpoch": held.lease_epoch.to_string(),
+                "requestId": "0193b6f0-7c3e-7a52-9c1d-00000000000b",
+                "abandoned": {},
+            })
+            .to_string(),
+            "ReleaseDirectiveResponse",
+        )
+        .await
+        .transcode_to()
+        .expect("a ReleaseDirectiveResponse");
+        let after = released
+            .directive
+            .and_then(|directive| directive.job)
+            .expect("the job after the release");
+        assert_eq!(after.status, JobStatus::Failed as i32);
+
+        let (admin, connection) = db
+            .config()
+            .connect(NoTls)
+            .await
+            .expect("the test database accepts connections");
+        tokio::spawn(connection);
+        let clients: Vec<(String, Option<String>)> = admin
+            .query("SELECT rpc, client FROM mintswarm.actions ORDER BY id", &[])
+            .await
+            .expect("the test database answers")
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        assert_eq!(
+            clients,
+            [
+                (
+                    "/mintswarm.control.v1.ControlService/AcknowledgeDirective".to_owned(),
+                    Some(CLIENT.to_owned())
+                ),
+                (
+                    "/mintswarm.control.v1.ControlService/ReleaseDirective".to_owned(),
+                    Some(CLIENT.to_owned())
+                ),
+            ],
+            "both transports record the client"
+        );
+
+        receiver.close_queue();
         tokio::time::timeout(DEADLINE, hosted)
             .await
             .expect("the host stops in time")
