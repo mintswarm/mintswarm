@@ -511,7 +511,7 @@ const CONTROL_ROUTES: [(&str, &str); 3] = [
 
 /// Each error reason of #577's §6 with its code, and the calls whose
 /// `Errors` line names it.
-const REASONS: [(&str, &str, &[&str]); 6] = [
+const REASONS: [(&str, &str, &[&str]); 8] = [
     (
         "DIRECTIVE_NOT_FOUND",
         "NOT_FOUND",
@@ -531,6 +531,20 @@ const REASONS: [(&str, &str, &[&str]); 6] = [
     (
         "ARTEFACT_MISMATCH",
         "FAILED_PRECONDITION",
+        &["ReleaseDirective"],
+    ),
+    (
+        "REQUEST_INVALID",
+        "INVALID_ARGUMENT",
+        &[
+            "AcknowledgeDirective",
+            "RenewDirectives",
+            "ReleaseDirective",
+        ],
+    ),
+    (
+        "PUBLISHED_UNIMPLEMENTED",
+        "UNIMPLEMENTED",
         &["ReleaseDirective"],
     ),
     (
@@ -762,7 +776,8 @@ fn a_release_result_is_published_abandoned_or_timed_out() {
 #[test]
 fn each_error_reason_is_declared_with_its_code() {
     let header = comment("ControlService");
-    assert!(header.contains("not yet served"), "{header}");
+    assert!(header.contains("is served on the API listener"), "{header}");
+    assert!(!header.contains("not yet served"), "{header}");
     for (reason, code, calls) in REASONS {
         assert!(
             header.contains(&format!("`{reason}`, `{code}`")),

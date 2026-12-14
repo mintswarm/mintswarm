@@ -3,9 +3,9 @@
 //! It loads the webhook secret, binds both sockets and serves [`routes`], the health routes and the webhook receiver, on the
 //! listen address. It then spawns the host task, which opens the watch log, ingests the
 //! receiver's deliveries into it, prunes it, follows its head and serves the API listener
-//! ([`ApiListener`]): the watch service and, once a read pool of its own opens on the job
-//! queue, the Control API's `ObserveService`, both over gRPC, and the Control API and the
-//! watch's `Subscribe` over HTTP JSON too, through `mintswarm_transcode`. Only after that does
+//! ([`ApiListener`]): the watch service and, once a pool of its own opens on the job queue, the
+//! Control API's `ObserveService` and `ControlService`, all over gRPC, and the Control API and
+//! the watch's `Subscribe` over HTTP JSON too, through `mintswarm_transcode`. Only after that does
 //! it start the plane under its leader lock. So every instance, standby or leader, receives
 //! from its start, and ingests and serves the API once the stores open; Postgres coordinates
 //! them.
@@ -75,6 +75,7 @@ use axum::routing::get;
 use mintswarm_config::{GithubStatusSettings, PlaneConfig, QueueSettings, Trust};
 use mintswarm_core::assigner::{ASSIGN_TICK, Assigner, AssignerReport, DirectiveEvents};
 use mintswarm_core::blob::PgBlobs;
+use mintswarm_core::control::{self, CLIENT_HEADER, ControlService};
 use mintswarm_core::executor::github_status::GithubStatusPoll;
 use mintswarm_core::executor::pin::PinHandler;
 use mintswarm_core::executor::priority_read::{PriorityReadHandler, PriorityReads};
@@ -115,6 +116,7 @@ use mintswarm_github::{
     AppConfig, ClientError, Clock, ConfigError, JwtError, KeyStoreEnv, KeyStoreError, RetryPolicy,
     TokenClient, TokenError, Tools, app_jwt, read_key,
 };
+use mintswarm_proto::control::v1::control_service_server::ControlServiceServer;
 use mintswarm_proto::control::v1::observe_service_server::ObserveServiceServer;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{AssignSettings, RetrySettings};
@@ -916,20 +918,45 @@ pub fn observe_service(queue: PgJobQueue, admission: ProjectAdmission, git: GitH
     )
 }
 
+/// The Control API's services the API listener serves beside the watch.
+#[derive(Debug, Clone)]
+pub struct ApiServices {
+    /// The reads.
+    pub observe: PgObserve,
+    /// The directive writes.
+    pub control: ControlService,
+}
+
+/// The Control API's services over `queue`'s pool: [`observe_service`] and the `ControlService`
+/// over the same queue, failing released jobs under the executor's default retry settings,
+/// granting and renewing a console session's leases for [`control::session_lease`], and naming
+/// URLs on `git`.
+pub fn api_services(queue: PgJobQueue, admission: ProjectAdmission, git: GitHost) -> ApiServices {
+    ApiServices {
+        observe: observe_service(queue.clone(), admission, git.clone()),
+        control: ControlService::new(
+            queue,
+            RetrySettings::default(),
+            control::session_lease(),
+            git,
+        ),
+    }
+}
+
 /// The API listener: the bound socket that answers `mintswarm.watch.v1` over gRPC and its
-/// `Subscribe` over HTTP JSON at its annotated route and, with an observe service, the Control
-/// API's `ObserveService` over gRPC and over HTTP JSON at its annotated routes, through
-/// `mintswarm_transcode`.
+/// `Subscribe` over HTTP JSON at its annotated route and, with the Control API's services, its
+/// `ObserveService` and `ControlService` over gRPC and over HTTP JSON at their annotated routes,
+/// through `mintswarm_transcode`, which forwards the `x-mintswarm-client` header as metadata.
 pub struct ApiListener {
     listener: TcpListener,
-    observe: Option<Pin<Box<dyn Future<Output = PgObserve> + Send>>>,
+    services: Option<Pin<Box<dyn Future<Output = ApiServices> + Send>>>,
 }
 
 impl std::fmt::Debug for ApiListener {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ApiListener")
             .field("listener", &self.listener)
-            .field("observe", &self.observe.is_some())
+            .field("services", &self.services.is_some())
             .finish()
     }
 }
@@ -939,27 +966,29 @@ impl ApiListener {
     pub fn watch_only(listener: TcpListener) -> Self {
         Self {
             listener,
-            observe: None,
+            services: None,
         }
     }
 
-    /// `listener` serving the watch and the service `observe` resolves to, once the watch log
-    /// has opened and `observe` has resolved; calls wait in the listener's backlog until then.
-    pub fn with_observe(
+    /// `listener` serving the watch and the Control API's services `services` resolves to, once
+    /// the watch log has opened and `services` has resolved; calls wait in the listener's
+    /// backlog until then.
+    pub fn with_api(
         listener: TcpListener,
-        observe: impl Future<Output = PgObserve> + Send + 'static,
+        services: impl Future<Output = ApiServices> + Send + 'static,
     ) -> Self {
         Self {
             listener,
-            observe: Some(Box::pin(observe)),
+            services: Some(Box::pin(services)),
         }
     }
 }
 
-/// Serves `api` with `watch` until `stop` resolves: it waits for the observe service, if any,
-/// while racing `stop`, then builds the routes once and serves them through the transcoder,
-/// with the Control API's descriptors and identity. Fails with [`ServeError::Watch`] when the
-/// transcoder cannot be built or the listener fails.
+/// Serves `api` with `watch` until `stop` resolves: it waits for the Control API's services, if
+/// any, while racing `stop`, then builds the routes once and serves them through the
+/// transcoder, with the Control API's descriptors and identity, forwarding the
+/// `x-mintswarm-client` header. Fails with [`ServeError::Watch`] when the transcoder cannot be
+/// built or the listener fails.
 async fn serve_api<S: WatchLog + 'static>(
     api: ApiListener,
     watch: WatchService<S>,
@@ -971,17 +1000,20 @@ async fn serve_api<S: WatchLog + 'static>(
     };
     tokio::pin!(stop);
     let mut routes = Routes::new(WatchServiceServer::new(watch));
-    if let Some(observe) = api.observe {
-        let observe = tokio::select! {
-            observe = observe => observe,
+    if let Some(services) = api.services {
+        let services = tokio::select! {
+            services = services => services,
             () = &mut stop => return Ok(()),
         };
-        routes = routes.add_service(ObserveServiceServer::new(observe));
+        routes = routes
+            .add_service(ObserveServiceServer::new(services.observe))
+            .add_service(ControlServiceServer::new(services.control));
     }
     let pool = mintswarm_proto::descriptor_pool()
         .map_err(|error| api_failed("the API listener's descriptors are unusable", error.into()))?
         .clone();
     let service = Transcoder::new(pool, control_api::info())
+        .forwarded_headers([CLIENT_HEADER])
         .service(routes)
         .map_err(|error| {
             api_failed("the API listener's transcoder does not build", error.into())
@@ -1772,8 +1804,12 @@ async fn serve_plane(
     // Each project's priority scores, knee and guard order its runner takes and assigner passes.
     let priority = config.priority.clone();
     let open_queue = async move { open_queue.await.with_priority(priority) };
-    // The API listener's read pool: the executor's queue reports the wait already.
+    // The API listener's pool, under the same priority settings, so a session's take charges
+    // and its directive read ranks as a runner take does: the executor's queue reports the wait
+    // already.
     let open_reads = plane::open_job_queue(&database, OPEN_INTERVAL, |_| {})?;
+    let api_priority = config.priority.clone();
+    let open_reads = async move { open_reads.await.with_priority(api_priority) };
     let listener = webhooks::bind(config.listen)
         .await
         .map_err(ServeError::Listen)?;
@@ -1925,16 +1961,16 @@ async fn serve_plane(
         },
         write_report,
     );
-    let observe = {
+    let services = {
         let admission = admission.clone();
         let git = config.github.git.clone();
-        async move { observe_service(open_reads.await, admission, git) }
+        async move { api_services(open_reads.await, admission, git) }
     };
     let mut host = tokio::spawn(host_when_open(
         open,
         senders,
         deliveries,
-        ApiListener::with_observe(api_listener, observe),
+        ApiListener::with_api(api_listener, services),
         settings.retention,
         Some(relay),
         write_report,

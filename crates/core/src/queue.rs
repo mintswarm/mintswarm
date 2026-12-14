@@ -51,7 +51,7 @@ use std::time::{Duration, SystemTime};
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, ProjectId};
 use mintswarm_domain::item_dag::pull::PullPhase;
 use mintswarm_domain::priority::ShareState;
-use mintswarm_proto::job::queue::{Holder, Job};
+use mintswarm_proto::job::queue::{Holder, Job, OfferTake};
 use mintswarm_proto::job::v1::JobKind;
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 
@@ -228,6 +228,32 @@ pub struct ListedDirectives {
     pub share: ShareState,
     /// The project's phase-2 guard.
     pub guard: Duration,
+}
+
+/// What [`PgJobQueue::take_offered_in`] did, with the job's directive row after a grant or for a
+/// lease the holder already held, and the transaction's kept clock.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OfferedTake {
+    /// What the take did.
+    pub(crate) take: OfferTake,
+    /// The job after a grant, or as the holder holds it; `None` for a refusal.
+    pub(crate) row: Option<DirectiveRow>,
+    /// The kept clock of the transaction.
+    pub(crate) now: SystemTime,
+}
+
+/// The key a Control API write's action record is replayed by: the caller's identity, the RPC's
+/// full method name, the target job's id and the caller's request id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActionKey<'a> {
+    /// The caller's identity, the holder's text.
+    pub(crate) identity: &'a str,
+    /// The RPC's full method name.
+    pub(crate) rpc: &'a str,
+    /// The target job's id.
+    pub(crate) target: &'a str,
+    /// The caller's request id.
+    pub(crate) request_id: &'a str,
 }
 
 /// The job queue's lock-free reads for the Control API: each call runs in one snapshot and

@@ -14,8 +14,9 @@ use mintswarm_domain::queue::{Retries, RetryClass, RetryDecision};
 use mintswarm_proto::job::kind::{Kind, Step};
 use mintswarm_proto::job::queue::{
     AssignSettings, Assigned, AttemptFailure, AttemptRecord, Carry, Coalesced, Edge, EdgeEnd,
-    Expired, Expiry, Fenced, Holder, Job, JobQueue, JobScope, LoggedOutcome, MoveReason, NewEdge,
-    NewJob, NewJobScope, RetrySettings, RuleError, ServiceScope, Successors, TakeFilter, Taken,
+    Expired, Expiry, Fenced, HeldRenewal, Holder, Job, JobFence, JobQueue, JobScope, LoggedOutcome,
+    MoveReason, NewEdge, NewJob, NewJobScope, OfferTake, RetrySettings, RuleError, ServiceScope,
+    Successors, TakeFilter, Taken,
 };
 use mintswarm_proto::job::specified;
 use mintswarm_proto::job::v1;
@@ -588,6 +589,25 @@ impl JobQueue for Primitives {
     }
 
     async fn renew(&self, _: Vec<Fence>, _: Duration) -> Result<Vec<Fence>, Self::Error> {
+        unimplemented!()
+    }
+
+    async fn take_offered(
+        &self,
+        _: JobId,
+        _: Holder,
+        _: Duration,
+        _: RetrySettings,
+    ) -> Result<OfferTake, Self::Error> {
+        unimplemented!()
+    }
+
+    async fn renew_held(
+        &self,
+        _: Holder,
+        _: Vec<JobFence>,
+        _: Duration,
+    ) -> Result<HeldRenewal, Self::Error> {
         unimplemented!()
     }
 
