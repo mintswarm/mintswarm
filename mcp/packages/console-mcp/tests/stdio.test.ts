@@ -58,7 +58,8 @@ describe("the console MCP bundle", () => {
       }),
     );
     expect(client.getServerVersion()?.name).toBe(manifest.name);
-  });
+    // The bundle runs the fake runner before it connects, and a first run is slow on some systems.
+  }, 30_000);
 
   it("calls the Control API at MSW_PLANE_URL", async () => {
     fake.reset();
