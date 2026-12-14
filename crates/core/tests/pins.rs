@@ -442,6 +442,28 @@ async fn every_read_blob_is_stored() {
 }
 
 #[tokio::test]
+async fn a_kind_schema_is_read_before_the_first_compile_and_pinned_by_its_sha256() {
+    let project = one_repo();
+    let schema = r#"{ "type": "object" }"#;
+    let text = verdict_pipeline("").replace(
+        "  plan: {}\n",
+        "  plan: { frontmatter: { schema: kinds/plan.json } }\n",
+    );
+    let host = serve_program(&project, "judged", &text);
+    host.put_file("o/a", BASE_A, ".mintswarm/kinds/plan.json", schema);
+    let (pins, blobs) = pinned(&project, &host).await;
+    let (_, program) = stored_program(&pins, &blobs).await;
+    assert_eq!(
+        program.pointer("/manifest/kinds~1plan.json/sha256"),
+        Some(&Value::String(sha256_hex(schema.as_bytes())))
+    );
+    assert_eq!(
+        program.pointer("/outputs/write/plan/custom/frontmatter/schema"),
+        Some(&Value::String(sha256_hex(schema.as_bytes())))
+    );
+}
+
+#[tokio::test]
 async fn valid_definitions_store_the_program_under_its_sha256() {
     let project = one_repo();
     let text = verdict_pipeline("");
@@ -467,6 +489,7 @@ async fn valid_definitions_store_the_program_under_its_sha256() {
             .into_iter()
             .map(|(path, bytes)| (path.to_owned(), sha256_hex(bytes.as_bytes())))
             .collect(),
+            contents: Default::default(),
         },
         packs: Vec::new(),
     };

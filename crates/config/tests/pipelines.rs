@@ -39,12 +39,13 @@ use std::path::{Path, PathBuf};
 use mintswarm_config::{
     PipelinesReadError, parse_yaml, read_definitions, read_load_context, read_packs,
 };
+use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::pipeline::load::{
-    CompiledProgram, Direction, DocumentSet, Driver, EntryCategory, EntryRef, FileOrigin, Ir,
-    LimitLevel, LoadContext, LoadError, LoadErrorCode, LoadFailure, LoadInput, PackInput, Phase,
-    ProgramCall, ProgramFile, Reach, RepositorySettings, ResolvedSettings, RouteSource, Safeguard,
-    SourceFile, Target, compile, load,
+    CompiledProgram, Direction, DocumentSet, Driver, EntryCategory, EntryRef, FileOrigin,
+    FrontmatterCheck, Ir, KindCheck, LimitLevel, LoadContext, LoadError, LoadErrorCode,
+    LoadFailure, LoadInput, PackInput, Phase, ProgramCall, ProgramFile, Reach, RepositorySettings,
+    ResolvedSettings, RouteSource, Safeguard, Sha256, SourceFile, Target, compile, load,
 };
 use mintswarm_domain::pipeline::testing::{Ending, EventKind, FrameView, Run, Script, simulate};
 use mintswarm_domain::pipeline::{
@@ -434,6 +435,14 @@ fn read_definitions_selects_the_document_set() {
             "pipelines/sub/b.yaml",
         ]
     );
+    assert_eq!(
+        set.contents.keys().collect::<Vec<_>>(),
+        set.listing.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(set.contents["pipelines/readme.md"], b"# Pipelines\n");
+    for (path, bytes) in &set.contents {
+        assert_eq!(set.listing[path], sha256_hex(bytes), "{path}");
+    }
 }
 
 #[test]
@@ -471,6 +480,14 @@ fn read_packs_reads_the_listed_documents() {
             "pack.yaml"
         ]
     );
+    assert_eq!(
+        read.contents.keys().collect::<Vec<_>>(),
+        read.listing.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(read.contents["agents/a.md"], b"agent\n");
+    for (path, bytes) in &read.contents {
+        assert_eq!(read.listing[path], sha256_hex(bytes), "{path}");
+    }
 
     let project = DocumentSet {
         documents: vec![(
@@ -481,6 +498,7 @@ fn read_packs_reads_the_listed_documents() {
             .unwrap(),
         )],
         listing: [listed("pipelines/a.yaml")].into(),
+        contents: Default::default(),
     };
     let failure = load(
         LoadInput {
@@ -668,8 +686,14 @@ fn worked_example_context() -> LoadContext {
     LoadContext::default().with_tracker_actions(actions.keys().cloned())
 }
 
+/// The merge triage kind's schema, which the worked example's pack serves.
+const MERGE_TRIAGE_SCHEMA: &str = include_str!("fixtures/pipelines/merge_triage.schema.json");
+
+/// The pack path of [`MERGE_TRIAGE_SCHEMA`].
+const MERGE_TRIAGE_SCHEMA_PATH: &str = "kinds/merge_triage.schema.json";
+
 /// The input of the worked example `definitions`, with a pack `@mintswarm/pipeline` that holds
-/// every file it references and an empty document.
+/// every file it references, the merge triage schema with its real bytes, and an empty document.
 fn worked_example_input(definitions: &str) -> LoadInput {
     let project = DocumentSet {
         documents: vec![(
@@ -677,10 +701,20 @@ fn worked_example_input(definitions: &str) -> LoadInput {
             parse_yaml(definitions).expect("the worked example is YAML"),
         )],
         listing: [listed("pipelines/definitions.yaml")].into(),
+        contents: Default::default(),
     };
     let mut listing: BTreeMap<String, String> =
         ["pack.yaml", "definitions.yaml"].map(listed).into();
     listing.extend(pack_paths(definitions).iter().map(|path| listed(path)));
+    listing.insert(
+        MERGE_TRIAGE_SCHEMA_PATH.to_owned(),
+        sha256_hex(MERGE_TRIAGE_SCHEMA.as_bytes()),
+    );
+    let contents = [(
+        MERGE_TRIAGE_SCHEMA_PATH.to_owned(),
+        MERGE_TRIAGE_SCHEMA.as_bytes().to_vec(),
+    )]
+    .into();
     let pack = PackInput {
         owner: PackWord::parse("mintswarm").unwrap(),
         manifest: parse_yaml(PACK_YAML).unwrap(),
@@ -689,6 +723,7 @@ fn worked_example_input(definitions: &str) -> LoadInput {
             serde_json::json!({ "version": 1 }),
         )],
         listing,
+        contents,
     };
     LoadInput {
         project,
@@ -875,6 +910,7 @@ fn load_fixture(file: &str, text: &str) -> Result<Ir, LoadFailure> {
     let project = DocumentSet {
         documents: vec![(path.clone(), parse_yaml(text).expect("the fixture is YAML"))],
         listing: [listed(&path)].into(),
+        contents: Default::default(),
     };
     Driver::through(Phase::ASSIGNMENT).run(
         LoadInput {
@@ -1025,6 +1061,7 @@ fn the_four_call_construction_passes_phases_8_and_9() {
             parse_yaml(FOUR_CALL).expect("the fixture is YAML"),
         )],
         listing: [listed(&path)].into(),
+        contents: Default::default(),
     };
     Driver::through(Phase::SECURITY)
         .run(
@@ -1170,6 +1207,7 @@ fn fixture_input(file: &str, text: &str) -> LoadInput {
         project: DocumentSet {
             documents: vec![(path.clone(), parse_yaml(text).expect("the fixture is YAML"))],
             listing: [listed(&path)].into(),
+            contents: Default::default(),
         },
         packs: Vec::new(),
     }
@@ -1198,6 +1236,37 @@ fn the_worked_example_compiles() {
         "{sha256}"
     );
     assert_eq!(program.pipelines.len(), 7);
+}
+
+#[test]
+fn the_worked_example_gives_each_output_its_kind_check() {
+    let program = compile_worked_example(DEFINITIONS);
+    let template = &program.manifest["@mintswarm/pipeline/templates/merge_triage.md"];
+    assert_eq!(
+        program.outputs[&name("merge_triage")][&name("triage")],
+        KindCheck::Custom {
+            frontmatter: FrontmatterCheck::Schema(Sha256(sha256_hex(
+                MERGE_TRIAGE_SCHEMA.as_bytes()
+            ))),
+            template: Some(Sha256(template.sha256.clone())),
+            outcome: Some(name("verdict")),
+        }
+    );
+    assert_eq!(
+        program.outputs[&name("review")][&name("findings")],
+        KindCheck::Builtin(ArtefactKind::ReviewResult)
+    );
+    for (action, defined) in &program.actions {
+        for output in defined.outputs.keys() {
+            assert!(
+                program
+                    .outputs
+                    .get(action)
+                    .is_some_and(|checks| checks.contains_key(output)),
+                "{action}:{output}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1245,7 +1314,11 @@ fn split_worked_example(definitions: &str, split: usize) -> (Value, Value) {
 fn compile_documents(documents: Vec<(String, Value)>, listing: Vec<String>) -> CompiledProgram {
     let mut input = worked_example_input(DEFINITIONS);
     let listing = listing.iter().map(|path| listed(path)).collect();
-    input.project = DocumentSet { documents, listing };
+    input.project = DocumentSet {
+        documents,
+        listing,
+        contents: Default::default(),
+    };
     compile(input, &worked_example_context())
         .unwrap_or_else(|errors| panic!("the split worked example compiles: {errors:#?}"))
 }
@@ -1971,6 +2044,7 @@ fn different_sites_under_one_name_at_one_path_stay_two_occurrences() {
         project: DocumentSet {
             documents: vec![(a.clone(), first), (b.clone(), second)],
             listing: [listed(&a), listed(&b)].into(),
+            contents: Default::default(),
         },
         packs: Vec::new(),
     };
@@ -2015,7 +2089,12 @@ fn the_manifest_lists_every_referenced_file() {
         .into_iter()
         .filter(|path| !checks.contains(path))
         .map(|path| {
-            let file = ProgramFile::new(origin.clone(), path.as_str(), listed(&path).1);
+            let sha256 = if path == MERGE_TRIAGE_SCHEMA_PATH {
+                sha256_hex(MERGE_TRIAGE_SCHEMA.as_bytes())
+            } else {
+                listed(&path).1
+            };
+            let file = ProgramFile::new(origin.clone(), path.as_str(), sha256);
             (format!("@mintswarm/pipeline/{path}"), file)
         })
         .collect();

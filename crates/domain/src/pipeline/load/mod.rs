@@ -4,17 +4,19 @@
 //!
 //! The input is the project's documents and the given pipeline packs, each document already read
 //! into a `serde_json::Value` with the file listing beside it, each listed file with the sha256 of
-//! its bytes ([`LoadInput`]). The [`Driver`] runs
+//! its bytes and the bytes themselves ([`LoadInput`]). The [`Driver`] runs
 //! the phases in number order, the report phase last, and stops after the first phase that found
 //! errors. Phase 1 deserialises each document entry by entry; phase 2 refuses reserved names,
 //! merges the project and its imported packs into one namespace per category, writes each pack
-//! entry's local file references in full, lists the files the namespace references, and resolves
-//! calls, agents, file references and imports; phase 3 checks every call site's load-time values,
+//! entry's local file references in full, lists the files the namespace references, resolves
+//! calls, agents, file references and imports, and compiles every served custom kind's
+//! `frontmatter.schema` from its bytes, refusing one that is not JSON Schema 2020-12 or refers
+//! outside itself; phase 3 checks every call site's load-time values,
 //! refuses a cycle in sequence nesting, and expands each pipeline into the call-path table
 //! ([`CallTable`]), every `$param.<name>` substituted; phase 4 type-checks every call occurrence
 //! of the table against the namespace, the built-in signatures, the context's tracker action
-//! names and its factory settings, and resolves each built-in's mode and threshold arguments;
-//! phase 5 checks routing and resolves every call occurrence's routing per outcome and status
+//! names and its factory settings, resolves each built-in's mode and threshold arguments, and
+//! checks every kind's outcome field and every action's evidence declaration; phase 5 checks routing and resolves every call occurrence's routing per outcome and status
 //! into the routing table ([`RoutingTable`]); phase 6 checks termination: a guard on every
 //! backward transfer, counter rank, the shape of `exceeded` chains and an acyclic invocation
 //! graph, and records each call list's counters and ranks in the loop table ([`LoopTable`]);
@@ -36,7 +38,8 @@
 //! `check_verdict` arguments, and its guards and state once per call list it runs in
 //! ([`ProgramPlace`]); each call list's sites and counters, keyed by its path and the sequence
 //! call site that expands it ([`ProgramFrameKey`]); the namespace's actions, agents and custom
-//! kinds; each pipeline's trigger and state; each pipeline's load report; the context's resolved
+//! kinds; the [`KindCheck`] of every output of every namespace action and called built-in; each
+//! pipeline's trigger and state; each pipeline's load report; the context's resolved
 //! settings; and the manifest of every file the merged namespace references, each with the
 //! sha256 its listing gives. Its canonical bytes and their sha256 are what the pin and the engine
 //! share; the check tool's context leaves out the repository documents' keys, so its program
@@ -46,8 +49,10 @@ mod assignment;
 mod driver;
 mod expand;
 mod graph;
+mod kind_schemas;
 mod kinds;
 mod origins;
+mod outcomes;
 mod params;
 mod parse;
 mod program;
@@ -72,10 +77,11 @@ pub use driver::{
 };
 pub use expand::{CallTable, ExpandedCall};
 pub use graph::cycles;
+pub use kind_schemas::KindSchema;
 pub use program::{
-    CompiledProgram, FileOrigin, ProgramCall, ProgramEntry, ProgramFile, ProgramFrame,
-    ProgramFrameKey, ProgramGuard, ProgramPipeline, ProgramPlace, ProgramVerdict,
-    RepositorySettings, ResolvedSettings,
+    CompiledProgram, DataMessage, FileOrigin, FrontmatterCheck, KindCheck, ProgramCall,
+    ProgramEntry, ProgramFile, ProgramFrame, ProgramFrameKey, ProgramGuard, ProgramPipeline,
+    ProgramPlace, ProgramVerdict, RepositorySettings, ResolvedSettings, Sha256,
 };
 pub use report::{AutoCall, LeftOut, LoadReport, Safeguard, StatedCall};
 pub use routing::{Route, RouteSource, RoutedCall, Routing, RoutingTable};
@@ -86,6 +92,7 @@ pub use walk::{LimitLevel, Reach};
 
 use super::document::{PackName, PackWord, SemVer};
 use super::refs::CallPath;
+use super::schema::SchemaReference;
 
 /// Where a file comes from: the project's definitions location, or a given pipeline pack.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -142,17 +149,21 @@ impl fmt::Display for SourceFile {
     }
 }
 
-/// A set of documents, each a path and its value, with the listing of every file beside them.
+/// A set of documents, each a path and its value, with the listing of every file and the files'
+/// bytes beside them.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DocumentSet {
     /// The documents, each its path and its value.
     pub documents: Vec<(String, Value)>,
     /// Every file, its `/`-separated path to the lowercase hex sha256 of its bytes.
     pub listing: BTreeMap<String, String>,
+    /// The bytes of the listed files, by path; phase 2 reads a kind's `frontmatter.schema` from
+    /// here.
+    pub contents: BTreeMap<String, Vec<u8>>,
 }
 
-/// A given pipeline pack: its owner, its `pack.yaml`, its documents and its listing, paths
-/// relative to the pack's root.
+/// A given pipeline pack: its owner, its `pack.yaml`, its documents, its listing and its files'
+/// bytes, paths relative to the pack's root.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PackInput {
     /// The pack's owner, the first word of `@<owner>/<pack>`.
@@ -163,6 +174,8 @@ pub struct PackInput {
     pub documents: Vec<(String, Value)>,
     /// Every file, its `/`-separated path to the lowercase hex sha256 of its bytes.
     pub listing: BTreeMap<String, String>,
+    /// The bytes of the listed files, by path.
+    pub contents: BTreeMap<String, Vec<u8>>,
 }
 
 /// The loader's input: the project's documents and the given pipeline packs.
@@ -232,8 +245,16 @@ pub enum LoadErrorCode {
     DuplicateName,
     /// A call or a reference to a name nothing defines.
     MissingName,
-    /// A file reference absent from its listing.
+    /// A file reference absent from its listing, or a listed kind schema whose bytes the input
+    /// does not hold.
     MissingFile,
+    /// A listed file whose bytes do not hash to the sha256 its listing gives.
+    DigestMismatch,
+    /// A kind schema that is not a valid JSON Schema 2020-12 document: not JSON, another
+    /// dialect, refused by the meta-schema, or failing to build.
+    InvalidSchema,
+    /// A `$ref` or `$dynamicRef` of a kind schema that does not start with `#`.
+    ExternalRef,
     /// An import or a pack reference no given pack satisfies.
     MissingPack,
     /// Two given packs for one import, or two imports of one pack with different tags.
@@ -333,6 +354,23 @@ pub enum LoadErrorCode {
     DuplicateTrigger,
     /// A credential-bearing provider bound, directly or through inputs, to a `command` action.
     CredentialUnderCommand,
+    /// A kind's `outcome` field without an enum of strings at `properties.<field>.enum` of its
+    /// schema, or a kind with an `outcome` field and no schema frontmatter.
+    OutcomeEnum,
+    /// A value of a kind's outcome enum that an agent, command or human action outputting the
+    /// kind does not declare as an outcome.
+    UndeclaredOutcome,
+    /// An action with more than one required output whose kind has an outcome field.
+    OutcomeOutputs,
+    /// An `evidence` subject that names neither an input of the action nor a provider.
+    EvidenceSubject,
+    /// An `evidence` subject of none of the kinds the rule binds: an artefact, `pr_diff` or
+    /// `review_result`.
+    EvidenceKind,
+    /// An `evidence` `pass` outcome the action does not declare.
+    EvidenceOutcome,
+    /// An action output of a provided kind, which the plane supplies and no action writes.
+    ProvidedOutput,
 }
 
 impl LoadErrorCode {
@@ -347,6 +385,9 @@ impl LoadErrorCode {
             LoadErrorCode::DuplicateName => "duplicate_name",
             LoadErrorCode::MissingName => "missing_name",
             LoadErrorCode::MissingFile => "missing_file",
+            LoadErrorCode::DigestMismatch => "digest_mismatch",
+            LoadErrorCode::InvalidSchema => "invalid_schema",
+            LoadErrorCode::ExternalRef => "external_ref",
             LoadErrorCode::MissingPack => "missing_pack",
             LoadErrorCode::DuplicatePack => "duplicate_pack",
             LoadErrorCode::TagMismatch => "tag_mismatch",
@@ -393,6 +434,13 @@ impl LoadErrorCode {
             LoadErrorCode::AmbiguousTrigger => "ambiguous_trigger",
             LoadErrorCode::DuplicateTrigger => "duplicate_trigger",
             LoadErrorCode::CredentialUnderCommand => "credential_under_command",
+            LoadErrorCode::OutcomeEnum => "outcome_enum",
+            LoadErrorCode::UndeclaredOutcome => "undeclared_outcome",
+            LoadErrorCode::OutcomeOutputs => "outcome_outputs",
+            LoadErrorCode::EvidenceSubject => "evidence_subject",
+            LoadErrorCode::EvidenceKind => "evidence_kind",
+            LoadErrorCode::EvidenceOutcome => "evidence_outcome",
+            LoadErrorCode::ProvidedOutput => "provided_output",
         }
     }
 }
@@ -480,6 +528,8 @@ pub struct LoadError {
     pub call_path: CallPath,
     /// The other places it concerns, such as the other definitions of a duplicate name.
     pub related: Vec<(SourceFile, CallPath)>,
+    /// The schema reference it concerns: set on an `external_ref`, `None` on every other error.
+    pub reference: Option<SchemaReference>,
     /// What is wrong.
     pub message: String,
 }
@@ -493,6 +543,7 @@ impl LoadError {
             entry: None,
             call_path: CallPath(Vec::new()),
             related: Vec::new(),
+            reference: None,
             message: message.into(),
         }
     }
@@ -514,6 +565,12 @@ impl LoadError {
         self.related = related;
         self
     }
+
+    /// The error, about the schema reference `reference`.
+    pub fn with_reference(mut self, reference: SchemaReference) -> LoadError {
+        self.reference = Some(reference);
+        self
+    }
 }
 
 impl fmt::Display for LoadError {
@@ -526,6 +583,9 @@ impl fmt::Display for LoadError {
             write!(f, ": at {}", self.call_path)?;
         }
         write!(f, ": {}: {}", self.code, self.message)?;
+        if let Some(reference) = &self.reference {
+            write!(f, ": reference {reference}")?;
+        }
         for (file, path) in &self.related {
             if path.0.is_empty() {
                 write!(f, "; see {file}")?;

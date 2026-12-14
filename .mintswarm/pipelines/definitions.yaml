@@ -62,6 +62,7 @@ artefacts:
     template: "pipelines/templates/triage.md"   # one resolution per finding
   merge_triage:
     format: markdown
+    frontmatter: { schema: "pipelines/kinds/merge_triage.schema.json" }
     outcome: verdict                               # the frontmatter field carrying the outcome
     template: "pipelines/templates/merge_triage.md"
     instructions: "pipelines/instructions/merge-triage-output.md"

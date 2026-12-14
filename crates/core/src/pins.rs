@@ -538,6 +538,19 @@ fn has_imports(value: &serde_json::Value) -> bool {
         .is_some_and(|imports| !imports.is_empty())
 }
 
+/// The local `frontmatter.schema` references of the custom kinds of `documents`, which phase 2
+/// compiles from their bytes, so they are read before the first compile.
+fn schema_files(documents: &[(String, serde_json::Value)]) -> BTreeSet<String> {
+    documents
+        .iter()
+        .filter_map(|(_, value)| value.get("artefacts")?.as_object())
+        .flat_map(|kinds| kinds.values())
+        .filter_map(|kind| kind.get("frontmatter")?.get("schema")?.as_str())
+        .filter(|reference| !reference.starts_with('@'))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The sha256 every listed file has in the first compile, before any file it references is
 /// read. The loader reads a listing's sha256 only for a referenced file, the manifest's.
 const UNREAD: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -548,7 +561,9 @@ const UNREAD: &str = "0000000000000000000000000000000000000000000000000000000000
 /// set with imports before compiling. It compiles twice, with no packs: first against the
 /// listing with [`UNREAD`] for every file it has not read, then, after reading the files the
 /// first program's manifest serves from the project, against the listing with their sha256s.
-/// So the pin reads only the pipeline documents and the files the program references.
+/// The kind schemas ([`schema_files`]) are read before the first compile, since the loader
+/// compiles them from their bytes. So the pin reads only the pipeline documents and the files
+/// the program references, and the input holds the bytes of every file it read.
 async fn compile_definitions<H: PinHost>(
     host: &H,
     record: &ProjectRecord,
@@ -572,9 +587,11 @@ async fn compile_definitions<H: PinHost>(
         return Ok(None);
     }
     let mut documents = Vec::with_capacity(paths.len());
+    let mut contents: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for document in paths {
         let bytes = read_listed(host, &repo, pins, location, &document).await?;
         listing.insert(document.clone(), sha256_hex(&bytes));
+        contents.insert(document.clone(), bytes.clone());
         let Ok(text) = String::from_utf8(bytes) else {
             return Err(PinError::PipelineYaml {
                 document,
@@ -595,18 +612,27 @@ async fn compile_definitions<H: PinHost>(
     if !imports.is_empty() {
         return Err(PinError::Imports { documents: imports });
     }
+    for file in schema_files(&documents) {
+        if listing.get(&file).is_some_and(|sha256| sha256 == UNREAD) {
+            let bytes = read_listed(host, &repo, pins, location, &file).await?;
+            listing.insert(file.clone(), sha256_hex(&bytes));
+            contents.insert(file, bytes);
+        }
+    }
     let context = LoadContext::from_config(config);
-    let compile_with = |listing: &BTreeMap<String, String>| {
+    let compile_with = |listing: &BTreeMap<String, String>,
+                        contents: &BTreeMap<String, Vec<u8>>| {
         let input = LoadInput {
             project: DocumentSet {
                 documents: documents.clone(),
                 listing: listing.clone(),
+                contents: contents.clone(),
             },
             packs: Vec::new(),
         };
         compile(input, &context).map_err(PinError::Pipeline)
     };
-    let first = compile_with(&listing)?;
+    let first = compile_with(&listing, &contents)?;
     let referenced: BTreeSet<String> = first
         .manifest
         .values()
@@ -623,9 +649,10 @@ async fn compile_definitions<H: PinHost>(
     }
     for file in referenced {
         let bytes = read_listed(host, &repo, pins, location, &file).await?;
-        listing.insert(file, sha256_hex(&bytes));
+        listing.insert(file.clone(), sha256_hex(&bytes));
+        contents.insert(file, bytes);
     }
-    compile_with(&listing).map(Some)
+    compile_with(&listing, &contents).map(Some)
 }
 
 /// The bytes of `file`, listed under `location` at `pins.definitions`; a listed file absent

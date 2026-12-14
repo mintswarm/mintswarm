@@ -11,7 +11,9 @@
 //! built-in actions' signatures and the provider table by those reserved names.
 //!
 //! [`load`] is the pipeline loader: it checks a project's documents and their imported pipeline
-//! packs in numbered phases over one intermediate representation. [`testing`], behind the
+//! packs in numbered phases over one intermediate representation. [`schema`] compiles a custom
+//! kind's JSON Schema 2020-12 frontmatter schema, never retrieving a reference, and validates
+//! frontmatter values against it. [`testing`], behind the
 //! `test-fixtures` feature, simulates a call list's loop counters for tests.
 
 use std::fmt;
@@ -115,6 +117,7 @@ pub mod load;
 pub mod refs;
 pub mod reserved;
 pub mod scalar;
+pub mod schema;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod testing;
 pub mod trigger;
@@ -137,6 +140,7 @@ pub use refs::{
 };
 pub use reserved::CONTROL_WORDS;
 pub use scalar::{Duration, DurationUnit, ExitCode, ExitCodes, Name, Outcome, name_core};
+pub use schema::{PinnedSchema, SchemaError, SchemaReference, Violation};
 pub use trigger::{
     Author, Authors, CancelOn, CommentEvent, CommentIssue, CommentKind, CommentPr, CommentSubject,
     CommentTrigger, Concurrency, ConcurrencyPer, IssueTrigger, Limit, LimitPer, NonEmptyString,

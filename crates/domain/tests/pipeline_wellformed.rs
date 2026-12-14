@@ -71,6 +71,7 @@ fn run(actions: Value, pipelines: Value) -> Result<Ir, LoadFailure> {
             project: DocumentSet {
                 documents: vec![(FILE.to_owned(), document)],
                 listing: [(FILE.to_owned(), "0".repeat(64))].into(),
+                contents: Default::default(),
             },
             packs: Vec::new(),
         },
@@ -334,6 +335,7 @@ fn an_unassigned_sequence_output_names_each_instance_in_its_own_file() {
                     listing: [FILE, other]
                         .map(|path| (path.to_owned(), "0".repeat(64)))
                         .into(),
+                    contents: Default::default(),
                 },
                 packs: Vec::new(),
             },

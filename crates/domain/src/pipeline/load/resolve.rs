@@ -2,10 +2,14 @@
 //! category, and calls, action-valued parameters, agents and file references resolved. After the
 //! merge, each pack entry's local file references are written in full as pack references, and the
 //! files the merged namespace references are hashed into the program manifest ([`Ir::files`]).
+//! Last, every served kind schema is compiled ([`kind_schemas`]) into [`Ir::schemas`]. A file
+//! reference absent from its listing is `missing_file` on the referencing document, with the
+//! missing file as a related place.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::driver::{Defined, Ir, Namespace, ParsedDocument, ResolvedCall, Target};
+use super::kind_schemas;
 use super::program::{FileOrigin, ProgramFile};
 use super::{EntryCategory, EntryRef, LoadContext, LoadError, LoadErrorCode, Origin, SourceFile};
 use crate::pipeline::action::{Action, ActionImpl, ParamDecl};
@@ -40,9 +44,12 @@ pub(super) fn resolve(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
         resolve_files(ir, document, &imported, &mut errors);
         resolve_calls(document, &namespace, &mut calls, &mut errors);
     }
+    let (schemas, schema_errors) = kind_schemas::check(ir, &namespace, &files, &imported);
+    errors.extend(schema_errors);
     ir.namespace = namespace;
     ir.calls = calls;
     ir.files = files;
+    ir.schemas = schemas;
     errors
 }
 
@@ -475,8 +482,8 @@ fn resolve_files(
         Some(pack) => &ir.input.packs[pack].listing,
     };
     for (entry, reference) in references {
-        let (listing, path) = match reference {
-            FileRef::Local(local) => (own_listing, local.as_str()),
+        let (listing, origin, path) = match reference {
+            FileRef::Local(local) => (own_listing, &document.file.origin, local.as_str()),
             FileRef::Pack(pack) => {
                 let given = ir.packs.iter().find(|given| {
                     imported.contains(&given.input)
@@ -494,17 +501,26 @@ fn resolve_files(
                     );
                     continue;
                 };
-                (&ir.input.packs[given.input].listing, pack.path.as_str())
+                (
+                    &ir.input.packs[given.input].listing,
+                    &given.file.origin,
+                    pack.path.as_str(),
+                )
             }
         };
         if !listing.contains_key(path) {
+            let missing = SourceFile {
+                origin: origin.clone(),
+                path: path.to_owned(),
+            };
             errors.push(
                 LoadError::new(
                     LoadErrorCode::MissingFile,
                     document.file.clone(),
                     format!("`{reference}` is not in the listing"),
                 )
-                .with_entry(entry),
+                .with_entry(entry)
+                .with_related(vec![(missing, CallPath(Vec::new()))]),
             );
         }
     }

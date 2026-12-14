@@ -29,6 +29,51 @@ repository = "https://github.com/mintswarm/mintswarm"
 [profile.dev]
 incremental = false
 
+# jsonschema, the kind schema validator, and the larger crates it links: built without debug info
+# and at opt-level 1. Every test binary that links the pipeline loader links all of them, and at
+# the defaults they doubled each such binary's code and added half again to its debug info.
+# regex-automata, regex-syntax and num-bigint are shared with the workspace's other dependencies,
+# so every dev and test build loses their debug info.
+[profile.dev.package.jsonschema]
+debug = false
+opt-level = 1
+[profile.dev.package.jsonschema-graph]
+debug = false
+opt-level = 1
+[profile.dev.package.jsonschema-regex]
+debug = false
+opt-level = 1
+[profile.dev.package.jsonschema-value]
+debug = false
+opt-level = 1
+[profile.dev.package.referencing]
+debug = false
+opt-level = 1
+[profile.dev.package.fancy-regex]
+debug = false
+opt-level = 1
+[profile.dev.package.regex-automata]
+debug = false
+opt-level = 1
+[profile.dev.package.regex-syntax]
+debug = false
+opt-level = 1
+[profile.dev.package.num-bigint]
+debug = false
+opt-level = 1
+[profile.dev.package.email_address]
+debug = false
+opt-level = 1
+[profile.dev.package.fluent-uri]
+debug = false
+opt-level = 1
+[profile.dev.package.uuid-simd]
+debug = false
+opt-level = 1
+[profile.dev.package.unicode-general-category]
+debug = false
+opt-level = 1
+
 # The profile that 'dist' will build with
 [profile.dist]
 inherits = "release"
@@ -48,6 +93,9 @@ hmac = "0.13.0"
 http = "1.5.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+# The kind schemas of custom artefact kinds. No default features: no HTTP or file resolver, so no
+# reference is ever retrieved; the loader also builds it with a retriever that refuses every URI.
+jsonschema = { version = "=0.66.1", default-features = false }
 jsonwebtoken = "9.3.1" # first user: hold simple_asn1 0.6.3 and time 0.3.41 in Cargo.lock, or move the toolchain to 1.88
 minijinja = { version = "3.1", features = ["fuel", "loop_controls"] }
 lzma-rust2 = { version = "0.15.8", default-features = false, features = ["std"] }

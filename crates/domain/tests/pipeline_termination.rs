@@ -29,6 +29,7 @@ fn definitions(actions: Value, pipelines: Value) -> DocumentSet {
     DocumentSet {
         documents: vec![(FILE.to_owned(), document)],
         listing: [(FILE.to_owned(), "0".repeat(64))].into(),
+        contents: Default::default(),
     }
 }
 
