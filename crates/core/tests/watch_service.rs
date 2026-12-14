@@ -659,7 +659,7 @@ async fn server_info_reports_epoch_retention_and_oldest_cursor() {
     assert_eq!(empty.store_epoch, store.epoch().to_string());
     assert_eq!(empty.kinds, [WEBHOOK_KIND, MERGE_REFUSED_KIND]);
     assert_eq!(empty.protocol_minor, PROTOCOL_MINOR);
-    assert_eq!(empty.protocol_minor, 5);
+    assert_eq!(empty.protocol_minor, 6);
     assert_eq!(empty.server_version, env!("CARGO_PKG_VERSION"));
     let empty_retention = empty.retention.expect("retention is always set");
     assert_eq!(empty_retention.oldest_cursor, "");

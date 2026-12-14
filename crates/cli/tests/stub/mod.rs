@@ -12,9 +12,10 @@ use std::sync::{Arc, Mutex};
 
 use mintswarm_proto::control::v1::observe_service_server::{ObserveService, ObserveServiceServer};
 use mintswarm_proto::control::v1::{
-    GetItemRequest, GetJobRequest, GetPullRequest, Item, Job, ListItemsRequest, ListItemsResponse,
-    ListJobsRequest, ListJobsResponse, ListProjectsRequest, ListProjectsResponse, ListPullsRequest,
-    ListPullsResponse, ListStageRunsRequest, ListStageRunsResponse, Project, Pull, StageRun,
+    GetItemRequest, GetJobRequest, GetPullRequest, Item, Job, ListDirectivesRequest,
+    ListDirectivesResponse, ListItemsRequest, ListItemsResponse, ListJobsRequest, ListJobsResponse,
+    ListProjectsRequest, ListProjectsResponse, ListPullsRequest, ListPullsResponse,
+    ListStageRunsRequest, ListStageRunsResponse, Project, Pull, StageRun,
 };
 use prost::Message;
 use tokio::net::TcpListener;
@@ -223,6 +224,13 @@ impl ObserveService for Service {
     ) -> Result<Response<ListStageRunsResponse>, Status> {
         self.record(Logged::ListStageRuns(request.into_inner()));
         Ok(Response::new(runs()))
+    }
+
+    async fn list_directives(
+        &self,
+        _request: Request<ListDirectivesRequest>,
+    ) -> Result<Response<ListDirectivesResponse>, Status> {
+        Err(Status::unimplemented("the CLI has no directive command"))
     }
 }
 

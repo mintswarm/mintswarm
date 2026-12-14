@@ -32,6 +32,10 @@
 //!   call runs in one [`Snapshot`], a read-only snapshot that takes no lock, so it sees one
 //!   committed state of the queue and the attempt log. It stamps nothing and decides nothing:
 //!   the reader applies the queue's own rules, [`Job::ready`] among them, to what it read.
+//!   [`JobReads::directives`] reads, in one snapshot, what the directive read of design #577,
+//!   §5, judges: the project's open and failed work-item runner jobs and the jobs a console
+//!   session leases, with their edges and claim-order columns and the project's stored stride
+//!   schedule.
 //!
 //! [`JobQueue`]: mintswarm_proto::job::queue::JobQueue
 
@@ -46,6 +50,7 @@ use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, ProjectId};
 use mintswarm_domain::item_dag::pull::PullPhase;
+use mintswarm_domain::priority::ShareState;
 use mintswarm_proto::job::queue::{Holder, Job};
 use mintswarm_proto::job::v1::JobKind;
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
@@ -180,6 +185,51 @@ pub struct RunRow {
     pub ended: Option<(SystemTime, AttemptOutcomeKind)>,
 }
 
+/// Which jobs a [`JobReads::directives`] call reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectiveQuery {
+    /// The project.
+    pub project: ProjectId,
+    /// The holder whose leased runner jobs are read beside the open and failed ones; `None`
+    /// for none.
+    pub holder: Option<Holder>,
+}
+
+/// A runner job a [`JobReads::directives`] call read, with what the offer rule and the claim
+/// order read beside its listed columns.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirectiveRow {
+    /// The job with its listed columns.
+    pub listed: ListedJob,
+    /// Its `capacity` blocker, the lowest id when it has several; `None` when it has none.
+    pub capacity: Option<JobId>,
+    /// How many of its edges have another reason than `capacity`.
+    pub other_edges: u64,
+    /// When it became ready to enter phase 2, as stored; `None` until a pass stamped it.
+    pub phase2_ready_at: Option<SystemTime>,
+    /// Whether its work item has started its phase 2.
+    pub item_started: bool,
+    /// When its lease was granted; `None` while it is not leased.
+    pub granted_at: Option<SystemTime>,
+}
+
+/// What a [`JobReads::directives`] call read, in one snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListedDirectives {
+    /// Whether the project exists.
+    pub known: bool,
+    /// The snapshot's Postgres clock, `statement_timestamp()`, which readiness is judged on.
+    pub now: SystemTime,
+    /// The project's work-item runner jobs that are open or failed, and those leased by the
+    /// query's holder, in no particular order.
+    pub rows: Vec<DirectiveRow>,
+    /// The project's stride schedule: its stored passes over the base of its priority settings,
+    /// not yet observed with the read's entries.
+    pub share: ShareState,
+    /// The project's phase-2 guard.
+    pub guard: Duration,
+}
+
 /// The job queue's lock-free reads for the Control API: each call runs in one snapshot and
 /// takes no lock.
 pub trait JobReads: Send + Sync {
@@ -195,4 +245,12 @@ pub trait JobReads: Send + Sync {
         &self,
         query: &RunQuery,
     ) -> impl Future<Output = Result<ListedRuns, PgJobQueueError>> + Send;
+
+    /// The project's work-item runner jobs that are open or failed and those `query.holder`
+    /// leases, with their edges and claim-order columns, and the project's stride schedule and
+    /// phase-2 guard.
+    fn directives(
+        &self,
+        query: &DirectiveQuery,
+    ) -> impl Future<Output = Result<ListedDirectives, PgJobQueueError>> + Send;
 }

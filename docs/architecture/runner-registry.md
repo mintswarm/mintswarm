@@ -34,7 +34,7 @@ A registration token is a high-entropy secret the operator hands a new runner. T
 
 `PgRegistry::register(Registration { runner, token, public_key, host, protocol_minor, remotes })` runs in one READ COMMITTED transaction:
 
-1. It refuses a runner id that would read back as a plane instance's holder (`plane:…`), an id already stored, and a key that is not 32 bytes. The caller, the `Register` service, chooses the id.
+1. It refuses a runner id that would read back as a plane instance's or a console session's holder (`plane:…` or `session:…`), an id already stored, and a key that is not 32 bytes. The caller, the `Register` service, chooses the id.
 2. It uses the token.
 3. It checks every remote against the token's project, as [the remote rule](#the-remote-rule) says. A mismatch is `RegistryError::RepositoryMismatch` with the remote.
 4. It inserts the runner's row: `online`, with no workers and no instance holding its stream, the token's project and tags, and `last_seen` and `registered_at` at the plane's clock.

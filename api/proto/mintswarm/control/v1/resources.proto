@@ -8,12 +8,14 @@ import "mintswarm/runner/v1/events.proto";
 import "mintswarm/watch/v1/github.proto";
 
 // The resources of the Control API (design #578, §5 and §6): the projects,
-// their items and pull requests, and the plane's jobs and stage runs, as the
-// `ObserveService` reads return them.
+// their items and pull requests, the plane's jobs and stage runs, and the
+// directives of the session executors (design #577, §5), as the
+// `ObserveService` reads and the `ControlService` calls return them.
 //
 // Resource names follow `projects/{project}`,
 // `projects/{project}/items/{number}`,
-// `projects/{project}/pulls/{repository}/{number}` and `jobs/{job}`. Adding
+// `projects/{project}/pulls/{repository}/{number}`, `jobs/{job}` and
+// `directives/{job}`. Adding
 // fields or enum values is a minor change. A breaking change gets a `v2/`
 // package beside this one.
 //
@@ -349,4 +351,45 @@ message StageRun {
   google.protobuf.Timestamp ended_at = 9;
   // How the attempt ended; unset while it runs.
   mintswarm.runner.v1.AttemptOutcomeKind outcome = 10;
+}
+
+// Whether a directive is offered or held.
+enum DirectiveState {
+  // Not set; never sent.
+  DIRECTIVE_STATE_UNSPECIFIED = 0;
+  // Offered: a ready runner job of a work item held back only by its
+  // `capacity` interaction, whose requirements a Claude Code session meets.
+  DIRECTIVE_STATE_PENDING = 1;
+  // Held: a runner job leased by a console session, `session:<uuid>`.
+  DIRECTIVE_STATE_HELD = 2;
+}
+
+// A directive (design #577, §5): an offer of one ready runner job to the
+// session executors, or a runner job a console session holds. It is a read
+// model over the job queue, with no store of its own. Its id is the job's
+// id, and its name `directives/{job}`.
+message Directive {
+  // The job, as `GetJob` answers it.
+  Job job = 1;
+  // Whether the directive is offered or held.
+  DirectiveState state = 2;
+  // For a pending directive, its 1-based place in the plane's claim order
+  // among the project's pending directives; 0 for a held one.
+  uint32 rank = 3;
+  // The web URL of the job's item on the tracker.
+  string url = 4;
+  // The job's `model` requirement; empty when it has none.
+  string model = 5;
+  // The attempt id of the held lease, which with `job` and `lease_epoch`
+  // forms the directive's fence; empty while the directive is pending. The
+  // job's attempt count is `job.attempts`.
+  string attempt = 6;
+  // The held lease's epoch; 0 while the directive is pending.
+  uint64 lease_epoch = 7;
+  // When the held lease was granted; unset while the directive is pending.
+  google.protobuf.Timestamp granted_at = 8;
+  // True when a release granted the job to the session rather than an
+  // acknowledgement. Every directive is served false until releases grant
+  // jobs (#1798).
+  bool continued = 9;
 }

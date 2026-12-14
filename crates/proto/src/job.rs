@@ -1,7 +1,8 @@
 //! The job loop's and the job queue's rules over the job vocabulary, beside the generated
 //! `job/v1` package: the pipeline table, its planner and the counters and facts its guards read,
 //! the queue model in [`queue`], the assigner pass's rules in [`assignment`], the claim order
-//! both dispatch steps follow in [`claim_order`], the kind
+//! both dispatch steps follow in [`claim_order`], the offer rule of the session executor's
+//! directives in [`offer`], the kind
 //! projection in [`projection`] and the rules of the kind vocabulary in [`kind`].
 //!
 //! The generated `Executor`, `JobStatus`, `BlockReason`, `WorkItemKind`, `JobKind`,
@@ -21,6 +22,7 @@ pub mod assignment;
 pub mod claim_order;
 pub mod counters;
 pub mod kind;
+pub mod offer;
 pub mod planner;
 pub mod projection;
 pub mod queue;

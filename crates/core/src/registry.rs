@@ -165,7 +165,7 @@ pub enum RegistryError {
     /// The runner id is taken by a registered runner.
     #[error("runner {} is registered already", .0.0)]
     RunnerExists(RunnerId),
-    /// The runner id would read back as a plane instance's holder.
+    /// The runner id would read back as a plane instance's or a console session's holder.
     #[error("runner id {} is not valid", .0.0)]
     InvalidRunnerId(RunnerId),
     /// The public key is not 32 bytes.

@@ -1,5 +1,6 @@
 //! The claim order: the classes, phase 1's strict order, the stride over phase-2 entries, the
-//! phase-2 guard and the admission that charges only what it admits.
+//! phase-2 guard, the admission that charges only what it admits, and the observation of the
+//! entries every reading shares.
 
 #![cfg(test)]
 
@@ -8,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use mintswarm_domain::ids::{JobId, ProjectId};
 use mintswarm_domain::priority::{Priority, ShareState};
 use mintswarm_proto::job::claim_order::{
-    ClaimCandidate, ClaimClass, PHASE_TWO_KINDS, admit, classify, level_of, ranked,
+    ClaimCandidate, ClaimClass, PHASE_TWO_KINDS, admit, classify, level_of, observe_entries, ranked,
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::v1::{InteractionKind, JobKind};
@@ -225,4 +226,31 @@ fn entries_over_fifteen_claims_follow_8_4_2_1() {
         });
     }
     assert_eq!(sequence, "uhmluuhuuhmuuhu");
+}
+
+/// Only the entries are observed: a level whose only waiting jobs are phase-1 stages or
+/// continuations stays inactive, and nothing is charged.
+#[test]
+fn only_entries_are_observed() {
+    let candidates = [
+        candidate("1", ClaimClass::Entry, Priority::High, 0),
+        candidate("2", ClaimClass::PhaseOne, Priority::Low, 0),
+        candidate("3", ClaimClass::Continuation, Priority::Urgent, 0),
+    ];
+    let mut share = ShareState::default();
+    observe_entries(&mut share, &candidates);
+    assert!(share.class(Priority::High).active);
+    assert!(!share.class(Priority::Low).active);
+    assert!(!share.class(Priority::Urgent).active);
+    let mut direct = ShareState::default();
+    direct.observe(&[mintswarm_domain::priority::EntryCandidate {
+        job: JobId("1".into()),
+        level: Priority::High,
+        ready_at: 0,
+        size: mintswarm_domain::scale::Size::M,
+    }]);
+    assert_eq!(
+        share, direct,
+        "the same state as observing the entry itself"
+    );
 }

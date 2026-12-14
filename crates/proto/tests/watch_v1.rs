@@ -1,6 +1,7 @@
 //! The `mintswarm.watch.v1` code: its messages carry the design's fields,
-//! including the invalidation bodies, the merge refusal body, the plane item
-//! and pull bodies and the action reference, the tonic
+//! including the invalidation bodies, the merge refusal body, the plane item,
+//! pull and directive-pending bodies and the action reference, the body's
+//! field numbers, the tonic
 //! client and server are exported, a `WatchEvent` round-trips through prost
 //! with a known or an unknown body, the protos' comments state the cursor and
 //! id rules, the issue dependency's shape and the auth codes' meaning, no
@@ -16,10 +17,10 @@ use std::collections::HashMap;
 
 use mintswarm_proto::prost_types::{DescriptorProto, EnumDescriptorProto};
 use mintswarm_proto::watch::v1::{
-    ActionRef, Actor, ActorClass, ActorType, AttributeMatch, Forwarding, GapReason,
-    GetServerInfoRequest, GetServerInfoResponse, GitHubWebhook, IssueDependency, ItemChanged,
-    ItemKind, ItemRef, LinkChanged, ListWatchEventsRequest, ListWatchEventsResponse, Mark,
-    MarkKind, MergeRefused, Party, PartyMatch, PlaneItemChanged, PlanePullChanged, Retention,
+    ActionRef, Actor, ActorClass, ActorType, AttributeMatch, DirectivePending, Forwarding,
+    GapReason, GetServerInfoRequest, GetServerInfoResponse, GitHubWebhook, IssueDependency,
+    ItemChanged, ItemKind, ItemRef, LinkChanged, ListWatchEventsRequest, ListWatchEventsResponse,
+    Mark, MarkKind, MergeRefused, Party, PartyMatch, PlaneItemChanged, PlanePullChanged, Retention,
     RoleChanged, StartAt, Subject, SubscribeRequest, SubscribeResponse, UntrustedText, Verdict,
     WatchEvent, WatchFilter, subscribe_request, watch_event, watch_service_client,
     watch_service_server,
@@ -194,7 +195,7 @@ fn watch_event_with_a_github_body_round_trips() {
 }
 
 #[test]
-fn body_has_the_seven_cases() {
+fn body_has_the_eight_cases() {
     let bodies = [
         watch_event::Body::GithubWebhook(github_webhook()),
         watch_event::Body::LinkChanged(LinkChanged {
@@ -205,6 +206,7 @@ fn body_has_the_seven_cases() {
         watch_event::Body::MergeRefused(merge_refused()),
         watch_event::Body::PlaneItemChanged(PlaneItemChanged {}),
         watch_event::Body::PlanePullChanged(plane_pull_changed()),
+        watch_event::Body::DirectivePending(DirectivePending {}),
     ];
     let names: Vec<&str> = bodies
         .iter()
@@ -216,6 +218,7 @@ fn body_has_the_seven_cases() {
             watch_event::Body::MergeRefused(_) => "merge_refused",
             watch_event::Body::PlaneItemChanged(_) => "plane_item_changed",
             watch_event::Body::PlanePullChanged(_) => "plane_pull_changed",
+            watch_event::Body::DirectivePending(_) => "directive_pending",
         })
         .collect();
     assert_eq!(
@@ -227,9 +230,77 @@ fn body_has_the_seven_cases() {
             "item_changed",
             "merge_refused",
             "plane_item_changed",
-            "plane_pull_changed"
+            "plane_pull_changed",
+            "directive_pending"
         ]
     );
+}
+
+/// The bodies the work branch held before `DirectivePending`, each with its
+/// field number: none of them is renumbered.
+const EARLIER_BODIES: [(&str, u32); 7] = [
+    ("github_webhook", 20),
+    ("link_changed", 21),
+    ("role_changed", 22),
+    ("item_changed", 23),
+    ("merge_refused", 24),
+    ("plane_item_changed", 25),
+    ("plane_pull_changed", 26),
+];
+
+#[test]
+fn directive_pending_takes_a_new_number_and_no_body_is_renumbered() {
+    let event = message("mintswarm.watch.v1.WatchEvent");
+    let body = event
+        .oneofs()
+        .find(|oneof| oneof.name() == "body")
+        .expect("WatchEvent has the body oneof");
+    let numbers: HashMap<String, u32> = body
+        .fields()
+        .map(|field| (field.name().to_owned(), field.number()))
+        .collect();
+    for (name, number) in EARLIER_BODIES {
+        assert_eq!(numbers.get(name), Some(&number), "{name}");
+    }
+    let pending = *numbers
+        .get("directive_pending")
+        .expect("the body holds directive_pending");
+    assert!(
+        EARLIER_BODIES.iter().all(|(_, number)| pending > *number),
+        "directive_pending = {pending} is above every earlier body"
+    );
+    assert_eq!(numbers.len(), EARLIER_BODIES.len() + 1);
+    let DirectivePending {} = DirectivePending::default();
+    assert_eq!(
+        message("mintswarm.watch.v1.DirectivePending")
+            .fields()
+            .len(),
+        0,
+        "DirectivePending carries nothing"
+    );
+    assert_says(
+        &field_comment("mintswarm.watch.v1.WatchEvent.directive_pending", pending),
+        "`plane.directive_pending`",
+    );
+    let comment = comment("mintswarm.watch.v1.DirectivePending");
+    for phrase in [
+        "`subject.job_id`",
+        "`subject.number`",
+        "`ObserveService.ListDirectives`",
+    ] {
+        assert_says(&comment, phrase);
+    }
+}
+
+#[test]
+fn directive_pending_round_trips() {
+    let event = WatchEvent {
+        kind: "plane.directive_pending".to_owned(),
+        body: Some(watch_event::Body::DirectivePending(DirectivePending {})),
+        ..envelope()
+    };
+    let back = WatchEvent::decode(event.encode_to_vec().as_slice()).expect("decodes");
+    assert_eq!(back, event);
 }
 
 #[test]

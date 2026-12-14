@@ -18,11 +18,11 @@ use mintswarm_config::PrioritySettings;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
 use mintswarm_domain::item_dag::ItemKey;
 use mintswarm_domain::plane::Fence;
-use mintswarm_domain::priority::{EntryCandidate, ShareState};
+use mintswarm_domain::priority::ShareState;
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::assignment::{self, Candidate, RunnerPresence, StatsTable, capacity_key};
 use mintswarm_proto::job::claim_order::{
-    self, ClaimCandidate, ClaimClass, PHASE_TWO_KINDS, classify, level_of,
+    self, ClaimCandidate, PHASE_TWO_KINDS, classify, level_of,
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
@@ -38,7 +38,10 @@ use tokio_postgres::error::SqlState;
 
 use super::locked::{LockBounds, LockedTx, Snapshot, TxError, TxFailure};
 use super::rows::{self, from_bigint, get, job_id, job_key, json_text, to_bigint};
-use super::{DELAY_MAX, JobReads, JobSelect, ListedJobs, ListedRuns, RunQuery, sql};
+use super::{
+    DELAY_MAX, DirectiveQuery, JobReads, JobSelect, ListedDirectives, ListedJobs, ListedRuns,
+    RunQuery, sql,
+};
 
 /// Why a [`PgJobQueue`] call failed.
 #[derive(Debug, thiserror::Error)]
@@ -88,8 +91,8 @@ pub enum PgJobQueueError {
     /// Another job already holds the coalesce key.
     #[error("another job holds the coalesce key {0:?}")]
     DuplicateCoalesceKey(String),
-    /// A runner id that would read back as a plane instance.
-    #[error("the runner id {0:?} would read back as a plane instance")]
+    /// A runner id that would read back as a plane instance or a console session.
+    #[error("the runner id {0:?} would read back as a plane instance or a console session")]
     Holder(mintswarm_domain::ids::RunnerId),
     /// The database does not hold the queue's schema yet: the leader has not migrated it.
     #[error("the job queue's schema is not migrated yet")]
@@ -193,17 +196,7 @@ async fn observed_share(
 ) -> Result<ShareState, PgJobQueueError> {
     let stored = tx.query(sql::LOAD_PRIORITY_SHARE, &[&project.0]).await?;
     let mut state = rows::share_over(&settings.share_state(), &stored)?;
-    let entries: Vec<EntryCandidate> = candidates
-        .iter()
-        .filter(|candidate| candidate.class == ClaimClass::Entry)
-        .map(|candidate| EntryCandidate {
-            job: candidate.job.clone(),
-            level: candidate.level,
-            ready_at: 0,
-            size: mintswarm_domain::scale::Size::M,
-        })
-        .collect();
-    state.observe(&entries);
+    claim_order::observe_entries(&mut state, candidates);
     Ok(state)
 }
 
@@ -1758,6 +1751,65 @@ async fn read_stage_runs(
     Ok(ListedRuns { known, rows, more })
 }
 
+/// The directive read of `query` on the snapshot's connection `client`, the stride schedule
+/// laid over the base of `settings`.
+async fn read_directives(
+    client: &deadpool_postgres::Object,
+    query: &DirectiveQuery,
+    settings: &PrioritySettings,
+) -> Result<ListedDirectives, PgJobQueueError> {
+    let project = &query.project;
+    let head = client
+        .query_one(
+            &client.prepare_cached(sql::JOBS_PROJECT).await.map_err(pg)?,
+            &[&project.0],
+        )
+        .await
+        .map_err(pg)?;
+    let now: SystemTime = get(&head, 0)?;
+    let known: bool = get(&head, 1)?;
+    let tracker_repository: String = get(&head, 2)?;
+    if !known {
+        return Ok(ListedDirectives {
+            known,
+            now,
+            rows: Vec::new(),
+            share: settings.share_state(),
+            guard: settings.phase2_guard,
+        });
+    }
+    let holder = query.holder.as_ref().map(rows::holder_text).transpose()?;
+    let (phase_two, implement) = claim_kinds()?;
+    let statement = client
+        .prepare_cached(sql::DIRECTIVES_OF_PROJECT)
+        .await
+        .map_err(pg)?;
+    let rows = client
+        .query(&statement, &[&project.0, &holder, &phase_two, &implement])
+        .await
+        .map_err(pg)?
+        .iter()
+        .map(|row| rows::directive_row(row, tracker_repository.clone()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let stored = client
+        .query(
+            &client
+                .prepare_cached(sql::LOAD_PRIORITY_SHARE)
+                .await
+                .map_err(pg)?,
+            &[&project.0],
+        )
+        .await
+        .map_err(pg)?;
+    Ok(ListedDirectives {
+        known,
+        now,
+        rows,
+        share: rows::share_over(&settings.share_state(), &stored)?,
+        guard: settings.phase2_guard,
+    })
+}
+
 impl JobReads for PgJobQueue {
     async fn jobs(&self, select: &JobSelect) -> Result<ListedJobs, PgJobQueueError> {
         let snapshot = Snapshot::begin(&self.pool).await?;
@@ -1768,6 +1820,16 @@ impl JobReads for PgJobQueue {
     async fn stage_runs(&self, query: &RunQuery) -> Result<ListedRuns, PgJobQueueError> {
         let snapshot = Snapshot::begin(&self.pool).await?;
         let result = read_stage_runs(snapshot.client(), query).await;
+        snapshot.end(result).await
+    }
+
+    async fn directives(
+        &self,
+        query: &DirectiveQuery,
+    ) -> Result<ListedDirectives, PgJobQueueError> {
+        let settings = self.settings_of(&query.project);
+        let snapshot = Snapshot::begin(&self.pool).await?;
+        let result = read_directives(snapshot.client(), query, &settings).await;
         snapshot.end(result).await
     }
 }

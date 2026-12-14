@@ -3,7 +3,10 @@
 //! and page tokens, `NOT_FOUND` for unknown resources, the filters of `ListPulls`, and URLs on
 //! the configured git host. Its job reads over a seeded `FakeJobs`: the order and filters of
 //! `ListJobs`, readiness by the queue's rule, each class's repository, number and pull, `GetJob`
-//! of a plane-wide, unknown or malformed job, and paging.
+//! of a plane-wide, unknown or malformed job, and paging. Its directive read over the same
+//! fake: the pending directives in claim order with 1-based ranks, then the session's held
+//! ones, the session's canonical text, the offer rule's exclusions, paging, and `ListStageRuns`
+//! of a run a console session holds.
 
 #![cfg(test)]
 
@@ -11,20 +14,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use mintswarm_config::{ActionTable, Trust, TrustMatch};
+use mintswarm_config::{ActionTable, PrioritySettings, Trust, TrustMatch};
 use mintswarm_core::item_dag::{
     Bookkeeping, ItemDag, ItemWrite, LockedItems, Mark, MemoryItemDag, ProjectView, PullWrite,
     TrackedItems,
 };
 use mintswarm_core::observe::{ERROR_DOMAIN, ObserveService, PAGE_SIZE_DEFAULT, PAGE_SIZE_MAX};
 use mintswarm_core::queue::{
-    JobReads, JobSelect, ListedJob, ListedJobs, ListedRuns, PgJobQueueError, RunQuery,
+    DirectiveQuery, DirectiveRow, JobReads, JobSelect, ListedDirectives, ListedJob, ListedJobs,
+    ListedRuns, PgJobQueueError, RunQuery, RunRow,
 };
 use mintswarm_core::testing::item_dag::{PROJECT, full_row, key, project_view};
 use mintswarm_core::watch::{AdmissionSettings, ComponentLabels, ProjectAdmission};
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::{
-    AttemptId, IssueNumber, JobId, LeaseEpoch, PrNumber, ProjectId, RevId, RunnerId, WorkItemId,
+    AttemptId, ConsoleSessionId, IssueNumber, JobId, LeaseEpoch, PrNumber, ProjectId, RevId,
+    RunnerId, WorkItemId,
 };
 use mintswarm_domain::item_dag::pull::PullPhase;
 use mintswarm_domain::item_dag::pull::{PullFacts, PullKey, PullRow, PullRowWrite, PullState};
@@ -1136,10 +1141,13 @@ fn retries() -> RetrySettings {
 /// The store clock the fake job store reads.
 const NOW: u64 = 10_000;
 
-/// A job store of seeded rows: the projects it knows, and the live jobs, each with its project.
+/// A job store of seeded rows: the projects it knows, and the live jobs, each with its project;
+/// the directive rows its directive read selects from; and the stage runs it serves.
 #[derive(Clone, Default)]
 struct FakeJobs {
     state: Arc<Mutex<(BTreeSet<String>, Vec<ListedJob>)>>,
+    directives: Arc<Mutex<Vec<DirectiveRow>>>,
+    runs: Arc<Mutex<Vec<RunRow>>>,
 }
 
 impl FakeJobs {
@@ -1158,6 +1166,13 @@ impl FakeJobs {
 
     fn push(&self, row: ListedJob) {
         self.state.lock().unwrap().1.push(row);
+    }
+
+    /// The store with `rows` as the directive rows of [`PROJECT`].
+    fn with_directives(rows: impl IntoIterator<Item = DirectiveRow>) -> Self {
+        let jobs = Self::with(&[PROJECT], []);
+        *jobs.directives.lock().unwrap() = rows.into_iter().collect();
+        jobs
     }
 }
 
@@ -1194,8 +1209,42 @@ impl JobReads for FakeJobs {
     async fn stage_runs(&self, query: &RunQuery) -> Result<ListedRuns, PgJobQueueError> {
         Ok(ListedRuns {
             known: self.state.lock().unwrap().0.contains(&query.project.0),
-            rows: Vec::new(),
+            rows: self.runs.lock().unwrap().clone(),
             more: false,
+        })
+    }
+
+    /// The rows the Postgres read selects: the project's open and failed jobs, and those the
+    /// query's holder leases.
+    async fn directives(
+        &self,
+        query: &DirectiveQuery,
+    ) -> Result<ListedDirectives, PgJobQueueError> {
+        let settings = PrioritySettings::default();
+        let rows = self
+            .directives
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|row| row.listed.project.as_ref() == Some(&query.project))
+            .filter(|row| match row.listed.job.status {
+                JobStatus::Open | JobStatus::Failed => true,
+                JobStatus::Leased => row
+                    .listed
+                    .job
+                    .lease
+                    .as_ref()
+                    .is_some_and(|lease| Some(&lease.holder) == query.holder.as_ref()),
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        Ok(ListedDirectives {
+            known: self.state.lock().unwrap().0.contains(&query.project.0),
+            now: at(NOW),
+            rows,
+            share: settings.share_state(),
+            guard: settings.phase2_guard,
         })
     }
 }
@@ -2027,4 +2076,465 @@ async fn list_jobs_pages_and_refuses_foreign_tokens() {
             "PAGE_TOKEN_INVALID",
         );
     }
+}
+
+/// A console session id in its canonical text.
+const SESSION: &str = "0193b6f0-7c3e-7a52-9c1d-2f4e8a6b5c3d";
+
+fn session() -> Holder {
+    Holder::Session(ConsoleSessionId(SESSION.to_owned()))
+}
+
+/// A runner job `id` of `kind` for issue `issue`, blocked only by its `capacity` job, of
+/// `priority`, open since `since`.
+fn offered_row(id: u64, kind: JobKind, issue: u64, priority: i32, since: u64) -> DirectiveRow {
+    let mut listed = item_job(id, Kind::Job(kind), issue);
+    listed.job.priority = priority;
+    listed.job.open_since = at(since);
+    listed.blocked_by = vec![JobId((id + 10_000).to_string())];
+    DirectiveRow {
+        listed,
+        capacity: Some(JobId((id + 10_000).to_string())),
+        other_edges: 0,
+        phase2_ready_at: None,
+        item_started: false,
+        granted_at: None,
+    }
+}
+
+/// `row` leased by `holder` under attempt `attempt`, epoch 4, granted at 9 000.
+fn held_row(mut row: DirectiveRow, holder: Holder, attempt: &str) -> DirectiveRow {
+    row.listed.job.status = JobStatus::Leased;
+    row.listed.job.lease = Some(Lease {
+        holder: holder.clone(),
+        attempt: AttemptId(attempt.to_owned()),
+        expires_at: at(NOW + 60),
+    });
+    row.listed.job.last_executor = Some(holder);
+    row.listed.job.lease_epoch = LeaseEpoch(4);
+    row.listed.blocked_by = Vec::new();
+    row.capacity = None;
+    row.granted_at = Some(at(9_000));
+    row
+}
+
+fn directives_request() -> pb::ListDirectivesRequest {
+    pb::ListDirectivesRequest {
+        project: PROJECT.to_owned(),
+        session: SESSION.to_owned(),
+        ..pb::ListDirectivesRequest::default()
+    }
+}
+
+async fn list_directives(
+    service: &ObserveService<MemoryItemDag, FakeJobs>,
+    request: pb::ListDirectivesRequest,
+) -> pb::ListDirectivesResponse {
+    service
+        .list_directives(Request::new(request))
+        .await
+        .expect("a directive list")
+        .into_inner()
+}
+
+/// Each directive's job id, state and rank.
+fn served(response: &pb::ListDirectivesResponse) -> Vec<(u64, pb::DirectiveState, u32)> {
+    response
+        .directives
+        .iter()
+        .map(|directive| {
+            (
+                directive
+                    .job
+                    .as_ref()
+                    .expect("a job")
+                    .job
+                    .parse()
+                    .expect("a decimal id"),
+                directive.state(),
+                directive.rank,
+            )
+        })
+        .collect()
+}
+
+/// The pending directives' order: a continuation, then the phase-1 stages by score and then
+/// readiness, then the phase-2 entry; the session's held directives follow, by id.
+fn ranked_rows() -> Vec<DirectiveRow> {
+    let mut continuation = offered_row(1, JobKind::Review, 11, 0, 1_000);
+    continuation.item_started = true;
+    let entry = offered_row(2, JobKind::Implement, 12, 3, 1_000);
+    let low = offered_row(3, JobKind::Plan, 13, 0, 1_000);
+    let urgent_late = offered_row(4, JobKind::Analyse, 14, 3, 2_000);
+    let urgent_early = offered_row(5, JobKind::Design, 15, 3, 1_500);
+    let held_later = held_row(
+        offered_row(9, JobKind::Plan, 19, 0, 1_000),
+        session(),
+        "a-9",
+    );
+    let held_first = held_row(
+        offered_row(8, JobKind::Analyse, 18, 0, 1_000),
+        session(),
+        "a-8",
+    );
+    let foreign = held_row(
+        offered_row(7, JobKind::Plan, 17, 0, 1_000),
+        Holder::Session(ConsoleSessionId(
+            "0193b6f0-7c3e-7a52-9c1d-000000000000".to_owned(),
+        )),
+        "a-7",
+    );
+    vec![
+        entry,
+        low,
+        held_later,
+        urgent_late,
+        foreign,
+        continuation,
+        held_first,
+        urgent_early,
+    ]
+}
+
+#[tokio::test]
+async fn pending_directives_go_in_claim_order_then_the_sessions_held_ones() {
+    let service = jobs_service(FakeJobs::with_directives(ranked_rows()));
+    let response = list_directives(&service, directives_request()).await;
+    use pb::DirectiveState::{Held, Pending};
+    assert_eq!(
+        served(&response),
+        [
+            (1, Pending, 1),
+            (5, Pending, 2),
+            (4, Pending, 3),
+            (3, Pending, 4),
+            (2, Pending, 5),
+            (8, Held, 0),
+            (9, Held, 0),
+        ]
+    );
+    assert!(response.next_page_token.is_empty());
+    let pending = &response.directives[0];
+    assert_eq!(pending.url, "https://github.com/o/r/issues/11");
+    assert_eq!(pending.attempt, "");
+    assert_eq!(pending.lease_epoch, 0);
+    assert_eq!(pending.granted_at, None);
+    assert_eq!(pending.model, "");
+    let held = &response.directives[5];
+    assert_eq!(held.attempt, "a-8");
+    assert_eq!(held.lease_epoch, 4);
+    assert_eq!(held.granted_at, Some(Timestamp::from(at(9_000))));
+    assert_eq!(
+        held.job.as_ref().map(|job| job.lease_holder.as_str()),
+        Some(format!("session:{SESSION}").as_str())
+    );
+    assert!(
+        response
+            .directives
+            .iter()
+            .all(|directive| !directive.continued)
+    );
+
+    let only_held = list_directives(
+        &service,
+        pb::ListDirectivesRequest {
+            states: vec![Held as i32],
+            ..directives_request()
+        },
+    )
+    .await;
+    assert_eq!(served(&only_held), [(8, Held, 0), (9, Held, 0)]);
+    let no_session = list_directives(
+        &service,
+        pb::ListDirectivesRequest {
+            session: String::new(),
+            ..directives_request()
+        },
+    )
+    .await;
+    assert_eq!(
+        served(&no_session).len(),
+        5,
+        "no held directive without a session"
+    );
+}
+
+#[tokio::test]
+async fn a_session_matches_in_its_canonical_text_and_must_be_a_uuid() {
+    let service = jobs_service(FakeJobs::with_directives(ranked_rows()));
+    for form in [
+        SESSION.to_uppercase(),
+        format!("{{{SESSION}}}"),
+        SESSION.replace('-', ""),
+    ] {
+        let response = list_directives(
+            &service,
+            pb::ListDirectivesRequest {
+                session: form.clone(),
+                states: vec![pb::DirectiveState::Held as i32],
+                ..directives_request()
+            },
+        )
+        .await;
+        assert_eq!(
+            served(&response),
+            [
+                (8, pb::DirectiveState::Held, 0),
+                (9, pb::DirectiveState::Held, 0)
+            ],
+            "{form}"
+        );
+    }
+    for bad in ["not-a-uuid", "session:0193b6f0-7c3e-7a52-9c1d-2f4e8a6b5c3d"] {
+        let metadata = assert_status(
+            service
+                .list_directives(Request::new(pb::ListDirectivesRequest {
+                    session: bad.to_owned(),
+                    ..directives_request()
+                }))
+                .await,
+            Code::InvalidArgument,
+            "FILTER_INVALID",
+        );
+        assert_eq!(metadata.get("field").map(String::as_str), Some("session"));
+    }
+    assert_status(
+        service
+            .list_directives(Request::new(pb::ListDirectivesRequest {
+                states: vec![pb::DirectiveState::Unspecified as i32],
+                ..directives_request()
+            }))
+            .await,
+        Code::InvalidArgument,
+        "FILTER_INVALID",
+    );
+    assert_status(
+        service
+            .list_directives(Request::new(pb::ListDirectivesRequest {
+                project: "nowhere".to_owned(),
+                ..directives_request()
+            }))
+            .await,
+        Code::NotFound,
+        "PROJECT_NOT_FOUND",
+    );
+}
+
+#[tokio::test]
+async fn the_offer_rule_leaves_out_what_a_session_cannot_take() {
+    let mut paused = offered_row(1, JobKind::Plan, 11, 0, 1_000);
+    paused.listed.paused = true;
+    let mut waiting = offered_row(2, JobKind::Plan, 12, 0, 1_000);
+    waiting.listed.job.not_before = at(NOW + 1);
+    let mut refused = offered_row(3, JobKind::Plan, 13, 0, 1_000);
+    refused.listed.job.refused_at = Some(at(5_000));
+    let mut exhausted = offered_row(4, JobKind::Plan, 14, 0, 1_000);
+    exhausted.listed.job.status = JobStatus::Failed;
+    exhausted.listed.job.attempts = 3;
+    let mut probes = offered_row(5, JobKind::Plan, 15, 0, 1_000);
+    probes.listed.job.requirements = json!({ "probes": ["gpu"] });
+    let mut codex = offered_row(6, JobKind::Plan, 16, 0, 1_000);
+    codex.listed.job.requirements = json!({ "harness": "codex" });
+    let mut blocked = offered_row(7, JobKind::Plan, 17, 0, 1_000);
+    blocked.other_edges = 1;
+    let mut uncapped = offered_row(8, JobKind::Plan, 18, 0, 1_000);
+    uncapped.capacity = None;
+    let mut model = offered_row(9, JobKind::Plan, 19, 0, 1_000);
+    model.listed.job.requirements = json!({ "harness": "claude", "model": "opus" });
+    let service = jobs_service(FakeJobs::with_directives([
+        paused, waiting, refused, exhausted, probes, codex, blocked, uncapped, model,
+    ]));
+    let response = list_directives(&service, directives_request()).await;
+    assert_eq!(served(&response), [(9, pb::DirectiveState::Pending, 1)]);
+    assert_eq!(response.directives[0].model, "opus");
+}
+
+#[tokio::test]
+async fn directives_page_by_rank_then_by_job() {
+    let mut rows: Vec<DirectiveRow> = (1..=5)
+        .map(|id| offered_row(id, JobKind::Plan, id, 0, 1_000 + id))
+        .collect();
+    rows.extend((6..=8).map(|id| {
+        held_row(
+            offered_row(id, JobKind::Plan, id, 0, 1_000),
+            session(),
+            &format!("a-{id}"),
+        )
+    }));
+    let service = jobs_service(FakeJobs::with_directives(rows));
+    let mut seen = Vec::new();
+    let mut token = String::new();
+    let mut pages = 0;
+    loop {
+        let page = list_directives(
+            &service,
+            pb::ListDirectivesRequest {
+                page_size: 3,
+                page_token: token.clone(),
+                ..directives_request()
+            },
+        )
+        .await;
+        seen.extend(served(&page));
+        pages += 1;
+        if page.next_page_token.is_empty() {
+            break;
+        }
+        token = page.next_page_token;
+    }
+    use pb::DirectiveState::{Held, Pending};
+    assert_eq!(pages, 3);
+    assert_eq!(
+        seen,
+        [
+            (1, Pending, 1),
+            (2, Pending, 2),
+            (3, Pending, 3),
+            (4, Pending, 4),
+            (5, Pending, 5),
+            (6, Held, 0),
+            (7, Held, 0),
+            (8, Held, 0),
+        ]
+    );
+    let first = list_directives(
+        &service,
+        pb::ListDirectivesRequest {
+            page_size: 1,
+            ..directives_request()
+        },
+    )
+    .await;
+    assert_status(
+        service
+            .list_directives(Request::new(pb::ListDirectivesRequest {
+                session: String::new(),
+                page_token: first.next_page_token,
+                ..directives_request()
+            }))
+            .await,
+        Code::InvalidArgument,
+        "PAGE_TOKEN_INVALID",
+    );
+}
+
+#[tokio::test]
+async fn a_stage_run_held_by_a_session_serves_no_runner() {
+    let jobs = FakeJobs::with(&[PROJECT], []);
+    jobs.runs.lock().unwrap().push(RunRow {
+        attempt: AttemptId("a-1".to_owned()),
+        job: JobId("1".to_owned()),
+        project: ProjectId(PROJECT.to_owned()),
+        item: Some(IssueNumber(7)),
+        kind: JobKind::Plan,
+        holder: session(),
+        started_at: at(9_000),
+        ended: None,
+    });
+    let service = jobs_service(jobs);
+    let runs = service
+        .list_stage_runs(Request::new(pb::ListStageRunsRequest {
+            project: PROJECT.to_owned(),
+            ..pb::ListStageRunsRequest::default()
+        }))
+        .await
+        .expect("a stage-run list")
+        .into_inner();
+    assert_eq!(runs.stage_runs.len(), 1);
+    assert_eq!(runs.stage_runs[0].attempt, "a-1");
+    assert_eq!(runs.stage_runs[0].runner, "");
+}
+
+/// Pages one directive list `page_size` at a time, calling `between` after each page with the
+/// store, and gives every directive served.
+async fn page_through(
+    service: &ObserveService<MemoryItemDag, FakeJobs>,
+    jobs: &FakeJobs,
+    page_size: i32,
+    mut between: impl FnMut(&FakeJobs, usize),
+) -> Vec<(u64, pb::DirectiveState, u32)> {
+    let mut seen = Vec::new();
+    let mut token = String::new();
+    for page_number in 1.. {
+        let page = list_directives(
+            service,
+            pb::ListDirectivesRequest {
+                page_size,
+                page_token: token.clone(),
+                ..directives_request()
+            },
+        )
+        .await;
+        seen.extend(served(&page));
+        between(jobs, page_number);
+        if page.next_page_token.is_empty() {
+            break;
+        }
+        token = page.next_page_token;
+    }
+    seen
+}
+
+/// Leases job `id` of the store to another runner, as a take between pages would.
+fn take_between(jobs: &FakeJobs, id: u64) {
+    let mut rows = jobs.directives.lock().unwrap();
+    let row = rows
+        .iter_mut()
+        .find(|row| row.listed.job.id.0 == id.to_string())
+        .expect("the row");
+    *row = held_row(
+        row.clone(),
+        Holder::Runner(RunnerId("r1".to_owned())),
+        "a-r",
+    );
+}
+
+#[tokio::test]
+async fn a_directive_taken_between_pages_skips_no_other() {
+    use pb::DirectiveState::Pending;
+    let rows = || -> Vec<DirectiveRow> {
+        (1..=5)
+            .map(|id| offered_row(id, JobKind::Plan, id, 0, 1_000 + id))
+            .collect()
+    };
+    // An earlier-ranked directive is taken after the first page.
+    let jobs = FakeJobs::with_directives(rows());
+    let service = jobs_service(jobs.clone());
+    let seen = page_through(&service, &jobs, 2, |jobs, page| {
+        if page == 1 {
+            take_between(jobs, 1);
+        }
+    })
+    .await;
+    assert_eq!(
+        seen,
+        [
+            (1, Pending, 1),
+            (2, Pending, 2),
+            (3, Pending, 2),
+            (4, Pending, 3),
+            (5, Pending, 4),
+        ],
+        "3 is served at its new rank, not skipped"
+    );
+    // The cursor's own directive is taken after the first page.
+    let jobs = FakeJobs::with_directives(rows());
+    let service = jobs_service(jobs.clone());
+    let seen = page_through(&service, &jobs, 2, |jobs, page| {
+        if page == 1 {
+            take_between(jobs, 2);
+        }
+    })
+    .await;
+    assert_eq!(
+        seen,
+        [
+            (1, Pending, 1),
+            (2, Pending, 2),
+            (3, Pending, 2),
+            (4, Pending, 3),
+            (5, Pending, 4),
+        ],
+        "the page resumes from the cursor's rank"
+    );
 }
