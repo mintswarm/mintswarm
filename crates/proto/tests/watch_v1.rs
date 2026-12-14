@@ -1,5 +1,6 @@
 //! The `mintswarm.watch.v1` code: its messages carry the design's fields,
-//! including the invalidation bodies and the action reference, the tonic
+//! including the invalidation bodies, the merge refusal body and the action
+//! reference, the tonic
 //! client and server are exported, a `WatchEvent` round-trips through prost
 //! with a known or an unknown body, the protos' comments state the cursor and
 //! id rules, the issue dependency's shape and the auth codes' meaning, no
@@ -18,7 +19,7 @@ use mintswarm_proto::watch::v1::{
     ActionRef, Actor, ActorClass, ActorType, AttributeMatch, Forwarding, GapReason,
     GetServerInfoRequest, GetServerInfoResponse, GitHubWebhook, IssueDependency, ItemChanged,
     ItemKind, ItemRef, LinkChanged, ListWatchEventsRequest, ListWatchEventsResponse, Mark,
-    MarkKind, Party, PartyMatch, Retention, RoleChanged, StartAt, Subject, SubscribeRequest,
+    MarkKind, MergeRefused, Party, PartyMatch, Retention, RoleChanged, StartAt, Subject, SubscribeRequest,
     SubscribeResponse, UntrustedText, Verdict, WatchEvent, WatchFilter, subscribe_request,
     watch_event, watch_service_client, watch_service_server,
 };
@@ -192,7 +193,7 @@ fn watch_event_with_a_github_body_round_trips() {
 }
 
 #[test]
-fn body_has_the_four_cases() {
+fn body_has_the_five_cases() {
     let bodies = [
         watch_event::Body::GithubWebhook(github_webhook()),
         watch_event::Body::LinkChanged(LinkChanged {
@@ -200,6 +201,7 @@ fn body_has_the_four_cases() {
         }),
         watch_event::Body::RoleChanged(RoleChanged {}),
         watch_event::Body::ItemChanged(ItemChanged {}),
+        watch_event::Body::MergeRefused(merge_refused()),
     ];
     let names: Vec<&str> = bodies
         .iter()
@@ -208,6 +210,7 @@ fn body_has_the_four_cases() {
             watch_event::Body::LinkChanged(_) => "link_changed",
             watch_event::Body::RoleChanged(_) => "role_changed",
             watch_event::Body::ItemChanged(_) => "item_changed",
+            watch_event::Body::MergeRefused(_) => "merge_refused",
         })
         .collect();
     assert_eq!(
@@ -216,7 +219,8 @@ fn body_has_the_four_cases() {
             "github_webhook",
             "link_changed",
             "role_changed",
-            "item_changed"
+            "item_changed",
+            "merge_refused"
         ]
     );
 }
@@ -261,6 +265,64 @@ fn invalidation_kinds_are_documented() {
     ] {
         assert_says(&item, field);
     }
+}
+
+fn merge_refused() -> MergeRefused {
+    MergeRefused {
+        head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+        reasons: vec!["NotMergeable".to_owned(), "HeadNotApproved".to_owned()],
+        issue: 1815,
+        head_branch: Some(untrusted("mintswarm/1815-refusal-event")),
+        comment_id: 7_703_570_331,
+    }
+}
+
+#[test]
+fn merge_refused_has_exactly_its_fields() {
+    let MergeRefused {
+        head_sha,
+        reasons,
+        issue,
+        head_branch,
+        comment_id,
+    } = merge_refused();
+    let _: String = head_sha;
+    let _: Vec<String> = reasons;
+    let _: u64 = issue;
+    let _: Option<UntrustedText> = head_branch;
+    let _: u64 = comment_id;
+    assert_eq!(
+        message("mintswarm.watch.v1.MergeRefused").fields().len(),
+        5,
+        "MergeRefused has exactly five fields"
+    );
+}
+
+#[test]
+fn merge_refused_round_trips_and_is_documented() {
+    let event = WatchEvent {
+        kind: "plane.merge_refused".to_owned(),
+        body: Some(watch_event::Body::MergeRefused(merge_refused())),
+        ..envelope()
+    };
+    let back = WatchEvent::decode(event.encode_to_vec().as_slice()).expect("decodes");
+    assert_eq!(back, event);
+    assert_says(
+        &field_comment("mintswarm.watch.v1.WatchEvent.merge_refused", 24),
+        "`plane.merge_refused`",
+    );
+    let body = comment("mintswarm.watch.v1.MergeRefused");
+    for phrase in ["`ACTOR_TYPE_PLANE`", "`ACTOR_CLASS_PLANE`", "subject"] {
+        assert_says(&body, phrase);
+    }
+    assert_says(
+        &field_comment("mintswarm.watch.v1.MergeRefused.head_branch", 4),
+        "untrusted",
+    );
+    assert_says(
+        &field_comment("mintswarm.watch.v1.Subject.job_id", 5),
+        "`plane.merge_refused`",
+    );
 }
 
 #[test]
