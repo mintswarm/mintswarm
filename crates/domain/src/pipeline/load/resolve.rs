@@ -1,15 +1,18 @@
 //! Phase 2: reserved names refused, imports matched to the given packs, one namespace per
-//! category, and calls, action-valued parameters, agents and file references resolved.
+//! category, and calls, action-valued parameters, agents and file references resolved. After the
+//! merge, each pack entry's local file references are written in full as pack references, and the
+//! files the merged namespace references are hashed into the program manifest ([`Ir::files`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::driver::{Defined, Ir, Namespace, ParsedDocument, ResolvedCall, Target};
-use super::{EntryCategory, EntryRef, LoadContext, LoadError, LoadErrorCode, SourceFile};
+use super::program::{FileOrigin, ProgramFile};
+use super::{EntryCategory, EntryRef, LoadContext, LoadError, LoadErrorCode, Origin, SourceFile};
 use crate::pipeline::action::{Action, ActionImpl, ParamDecl};
-use crate::pipeline::agent::FrontmatterDecl;
+use crate::pipeline::agent::{Agent, CustomKind, FrontmatterDecl};
 use crate::pipeline::call::{CallSite, Chain, ChainEntry};
 use crate::pipeline::document::{Import, PackName, Pipeline, Tag};
-use crate::pipeline::refs::{CallPath, FileRef, ParamArg, ParamValue};
+use crate::pipeline::refs::{CallPath, FileRef, PackRef, ParamArg, ParamValue};
 use crate::pipeline::reserved::{self, BUILTIN_ACTIONS};
 use crate::pipeline::scalar::Name;
 
@@ -29,7 +32,8 @@ pub(super) fn resolve(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
         refuse_reserved(document, &mut errors);
         refuse_pack_imports(document, &mut errors);
     }
-    let namespace = merge(&scope, &mut errors);
+    let mut namespace = merge(&scope, &mut errors);
+    let files = qualify_and_list(ir, &mut namespace, &imported);
     let mut calls = Vec::new();
     for document in &scope {
         resolve_agents(document, &namespace, &mut errors);
@@ -38,7 +42,114 @@ pub(super) fn resolve(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
     }
     ir.namespace = namespace;
     ir.calls = calls;
+    ir.files = files;
     errors
+}
+
+/// The file positions of an agent: its fragments.
+fn agent_files(agent: &mut Agent) -> impl Iterator<Item = &mut FileRef> {
+    agent.fragments.iter_mut()
+}
+
+/// The file positions of an action: an agent action's fragments.
+fn action_files(action: &mut Action) -> impl Iterator<Item = &mut FileRef> {
+    match &mut action.impl_ {
+        ActionImpl::Agent { fragments, .. } => Some(fragments.iter_mut()),
+        _ => None,
+    }
+    .into_iter()
+    .flatten()
+}
+
+/// The file positions of a custom kind: its frontmatter schema, template and instructions.
+fn kind_files(kind: &mut CustomKind) -> impl Iterator<Item = &mut FileRef> {
+    let schema = match &mut kind.frontmatter {
+        Some(FrontmatterDecl::Schema(schema)) => Some(schema),
+        _ => None,
+    };
+    [kind.template.as_mut(), kind.instructions.as_mut(), schema]
+        .into_iter()
+        .flatten()
+}
+
+/// Calls `visit` with every file position of every namespace entry and the file that defines
+/// the entry.
+fn visit_files(namespace: &mut Namespace, visit: &mut impl FnMut(&SourceFile, &mut FileRef)) {
+    for defined in namespace.agents.values_mut() {
+        agent_files(&mut defined.value).for_each(|r| visit(&defined.file, r));
+    }
+    for defined in namespace.actions.values_mut() {
+        action_files(&mut defined.value).for_each(|r| visit(&defined.file, r));
+    }
+    for defined in namespace.kinds.values_mut() {
+        kind_files(&mut defined.value).for_each(|r| visit(&defined.file, r));
+    }
+}
+
+/// Writes every local file reference of a pack entry in full, `@<owner>/<pack>/<path>`, so that
+/// each reference that reaches a pack file is a pack reference, and returns the files the merged
+/// namespace references, by the reference as it now writes them ([`serve`]).
+fn qualify_and_list(
+    ir: &Ir,
+    namespace: &mut Namespace,
+    imported: &BTreeSet<usize>,
+) -> BTreeMap<String, ProgramFile> {
+    let mut files = BTreeMap::new();
+    visit_files(namespace, &mut |file, reference| {
+        if let (Origin::Pack { name, .. }, FileRef::Local(local)) = (&file.origin, &*reference) {
+            *reference = FileRef::Pack(PackRef {
+                owner: name.owner.to_string(),
+                pack: name.pack.to_string(),
+                path: local.as_str().to_owned(),
+            });
+        }
+        if let Some(served) = serve(ir, imported, file, reference) {
+            files.insert(reference.to_string(), served);
+        }
+    });
+    files
+}
+
+/// The file that serves `reference`, written in an entry `file` defines: a local reference of a
+/// project entry is the project's file; a pack file is the project's
+/// `pipelines/overrides/<owner>/<pack>/<path>` when the project lists it, else the imported pack's
+/// file. `None` when no imported pack or no listing serves it; the per-document checks report it.
+fn serve(
+    ir: &Ir,
+    imported: &BTreeSet<usize>,
+    file: &SourceFile,
+    reference: &FileRef,
+) -> Option<ProgramFile> {
+    let project = &ir.input.project.listing;
+    match reference {
+        FileRef::Local(local) if file.origin == Origin::Project => project
+            .get(local.as_str())
+            .map(|sha256| ProgramFile::new(FileOrigin::Project, local.as_str(), sha256)),
+        FileRef::Local(_) => None,
+        FileRef::Pack(pack) => {
+            let overridden = format!(
+                "pipelines/overrides/{}/{}/{}",
+                pack.owner, pack.pack, pack.path
+            );
+            if let Some(sha256) = project.get(&overridden) {
+                return Some(ProgramFile::new(FileOrigin::Project, overridden, sha256));
+            }
+            let given = ir.packs.iter().find(|given| {
+                imported.contains(&given.input)
+                    && given.owner.as_str() == pack.owner
+                    && given.manifest.name.as_str() == pack.pack
+            })?;
+            let sha256 = ir.input.packs.get(given.input)?.listing.get(&pack.path)?;
+            let origin = FileOrigin::Pack {
+                name: PackName {
+                    owner: given.owner.clone(),
+                    pack: given.manifest.name.clone(),
+                },
+                version: given.manifest.version,
+            };
+            Some(ProgramFile::new(origin, pack.path.as_str(), sha256))
+        }
+    }
 }
 
 fn reserved_name(file: &SourceFile, entry: EntryRef, name: &str, what: &str) -> LoadError {

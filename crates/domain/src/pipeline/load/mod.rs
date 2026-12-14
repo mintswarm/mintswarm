@@ -3,11 +3,13 @@
 //! representation ([`Ir`]).
 //!
 //! The input is the project's documents and the given pipeline packs, each document already read
-//! into a `serde_json::Value` with the file listing beside it ([`LoadInput`]). The [`Driver`] runs
+//! into a `serde_json::Value` with the file listing beside it, each listed file with the sha256 of
+//! its bytes ([`LoadInput`]). The [`Driver`] runs
 //! the phases in number order, the report phase last, and stops after the first phase that found
 //! errors. Phase 1 deserialises each document entry by entry; phase 2 refuses reserved names,
-//! merges the project and its imported packs into one namespace per category, and resolves calls,
-//! agents, file references and imports; phase 3 checks every call site's load-time values,
+//! merges the project and its imported packs into one namespace per category, writes each pack
+//! entry's local file references in full, lists the files the namespace references, and resolves
+//! calls, agents, file references and imports; phase 3 checks every call site's load-time values,
 //! refuses a cycle in sequence nesting, and expands each pipeline into the call-path table
 //! ([`CallTable`]), every `$param.<name>` substituted; phase 4 type-checks every call occurrence
 //! of the table against the namespace, the built-in signatures, the context's tracker action
@@ -34,8 +36,10 @@
 //! `check_verdict` arguments, and its guards and state once per call list it runs in
 //! ([`ProgramPlace`]); each call list's sites and counters, keyed by its path and the sequence
 //! call site that expands it ([`ProgramFrameKey`]); the namespace's actions, agents and custom
-//! kinds; each pipeline's trigger and state; and each pipeline's load report. Its canonical bytes
-//! and their sha256 are what the pin, the check tool and the engine share.
+//! kinds; each pipeline's trigger and state; each pipeline's load report; the context's resolved
+//! settings; and the manifest of every file the merged namespace references, each with the
+//! sha256 its listing gives. Its canonical bytes and their sha256 are what the pin, the check tool
+//! and the engine share.
 
 mod assignment;
 mod driver;
@@ -68,8 +72,9 @@ pub use driver::{
 pub use expand::{CallTable, ExpandedCall};
 pub use graph::cycles;
 pub use program::{
-    CompiledProgram, ProgramCall, ProgramEntry, ProgramFrame, ProgramFrameKey, ProgramGuard,
-    ProgramPipeline, ProgramPlace, ProgramVerdict,
+    CompiledProgram, FileOrigin, ProgramCall, ProgramEntry, ProgramFile, ProgramFrame,
+    ProgramFrameKey, ProgramGuard, ProgramPipeline, ProgramPlace, ProgramVerdict,
+    RepositorySettings, ResolvedSettings,
 };
 pub use report::{AutoCall, LeftOut, LoadReport, Safeguard, StatedCall};
 pub use routing::{Route, RouteSource, RoutedCall, Routing, RoutingTable};
@@ -168,8 +173,9 @@ pub struct LoadInput {
     pub packs: Vec<PackInput>,
 }
 
-/// What the loader reads besides its input. Later phases add fields; `crates/config` builds it
-/// from a project's config.
+/// What the loader reads besides its input: the tracker action names and the settings tree the
+/// checks read, and the resolved settings [`compile`] copies into the program. Later phases add
+/// fields; `crates/config` builds it from a project's config.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LoadContext {
@@ -179,6 +185,9 @@ pub struct LoadContext {
     /// The factory settings tree, `settings.yaml` as read, which a `$setting.<path>` argument
     /// names; null when none is given.
     pub settings: Value,
+    /// The settings the compiled program reads: `pipeline.agent`, `pipeline.non_production` and
+    /// the `pipeline.gates` keys, each from its home document; empty when none is given.
+    pub resolved: ResolvedSettings,
 }
 
 impl LoadContext {
@@ -194,6 +203,12 @@ impl LoadContext {
     /// The context with `settings` as its factory settings tree, in place of the one it held.
     pub fn with_settings(mut self, settings: Value) -> LoadContext {
         self.settings = settings;
+        self
+    }
+
+    /// The context with `resolved` as the settings the program reads, in place of those it held.
+    pub fn with_resolved_settings(mut self, resolved: ResolvedSettings) -> LoadContext {
+        self.resolved = resolved;
         self
     }
 }
@@ -556,10 +571,16 @@ pub fn load(input: LoadInput, context: &LoadContext) -> Result<Ir, LoadFailure> 
 }
 
 /// Compiles `input`: loads it through the standard phases ([`load`]) and builds the
-/// [`CompiledProgram`] from the IR, or returns every error of the phase that stopped the load.
+/// [`CompiledProgram`] from the IR, with the context's resolved settings and the manifest of the
+/// referenced files, each hashed by its listing, or returns every error of the phase that
+/// stopped the load.
 pub fn compile(input: LoadInput, context: &LoadContext) -> Result<CompiledProgram, Vec<LoadError>> {
     load(input, context)
-        .map(|ir| CompiledProgram::from_ir(&ir))
+        .map(|ir| {
+            let mut program = CompiledProgram::from_ir(&ir);
+            program.settings = context.resolved.clone();
+            program
+        })
         .map_err(|failure| failure.errors)
 }
 

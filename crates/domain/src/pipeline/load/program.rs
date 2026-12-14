@@ -1,7 +1,7 @@
 //! The compiled program: the one checked form of a project's pipeline definitions, built from
 //! the IR once every phase has passed, with its canonical bytes and their sha256.
 //!
-//! The program holds seven maps:
+//! The program holds seven maps and two parts:
 //!
 //! - **`calls`:** one [`ProgramEntry`] per call path of the routing table, with each occurrence
 //!   at that path: its substituted call site (bindings, `rounds`, `timeouts`, `timeout`), its
@@ -14,7 +14,12 @@
 //! - **`pipelines`:** each pipeline's trigger and state;
 //! - **`actions`**, **`agents`** and **`kinds`:** every namespace definition of each category, by
 //!   name, as written;
-//! - **`reports`:** each pipeline's [`LoadReport`].
+//! - **`reports`:** each pipeline's [`LoadReport`];
+//! - **`settings`:** the settings it reads, `pipeline.agent`, `pipeline.non_production` and the
+//!   `pipeline.gates` keys, each from its home document, the repository keys per repository
+//!   ([`ResolvedSettings`]);
+//! - **`manifest`:** every file the merged namespace references, by the reference as the program
+//!   writes it, with the origin, path and sha256 of the file that serves it ([`ProgramFile`]).
 //!
 //! An occurrence is one site, reach and limit level at a path, but two sequences that meet at one
 //! path, a call-list row and a chain call, can hold an identical site. What the site, its called
@@ -23,8 +28,10 @@
 //! the holding call list decides, the counters behind its guards and the enclosing sequence's
 //! state, is kept per call list, keyed by the frame that holds the occurrence.
 //!
-//! Source file paths, pack origins and the imports that resolved them stay out, so moving a
-//! definition between files leaves the bytes unchanged. The bytes are the program's JSON in the
+//! Definitions are held without the files that define them, so moving a definition between files
+//! leaves the bytes unchanged. A pack-local file reference is written in full, and the manifest
+//! names each referenced file's origin, path and sha256, so moving a referenced file or changing
+//! its bytes changes them. The bytes are the program's JSON in the
 //! canonical form ([`canonical_json`]); each list whose order comes from the walk is sorted by its
 //! items' canonical bytes, so input order cannot reach them, while call-list order, chain order
 //! and counter rank, which are meaning, stay as they are.
@@ -32,6 +39,7 @@
 use std::collections::BTreeMap;
 
 use serde::Serialize;
+use serde_json::Value;
 
 use super::driver::{Defined, Ir};
 use super::expand::ExpandedCall;
@@ -44,9 +52,11 @@ use super::termination::{CallListLoops, Counter};
 use super::walk::{self, LimitLevel, Occurrence, Reach, Slot};
 use super::{EntryCategory, EntryRef};
 use crate::digest::{canonical_json, sha256_hex};
+use crate::ids::RepoKey;
 use crate::pipeline::action::{Action, ActionImpl, WorkState};
 use crate::pipeline::agent::{Agent, CustomKind};
 use crate::pipeline::call::CallSite;
+use crate::pipeline::document::{PackName, SemVer};
 use crate::pipeline::refs::CallPath;
 use crate::pipeline::scalar::Name;
 use crate::pipeline::trigger::Trigger;
@@ -73,6 +83,88 @@ pub struct CompiledProgram {
     pub kinds: BTreeMap<Name, CustomKind>,
     /// Each pipeline's load report, by name.
     pub reports: BTreeMap<Name, LoadReport>,
+    /// The settings it reads, resolved from the settings and repository documents.
+    pub settings: ResolvedSettings,
+    /// Every file the namespace's definitions reference, by the reference as the program writes
+    /// it, a pack-local reference in full.
+    pub manifest: BTreeMap<String, ProgramFile>,
+}
+
+/// The settings a program reads, resolved from the project's settings and repository documents,
+/// each value as written. A key the documents leave out or write as null is absent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct ResolvedSettings {
+    /// `pipeline.agent` of `settings.yaml`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Value>,
+    /// The keys of `pipeline.gates` homed in `settings.yaml`, by key.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub gates: BTreeMap<String, Value>,
+    /// The keys homed in each repository document, by repository; a repository with none is
+    /// absent.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub repositories: BTreeMap<RepoKey, RepositorySettings>,
+}
+
+/// The settings a program reads from one repository document, each value as written.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct RepositorySettings {
+    /// `pipeline.non_production`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub non_production: Option<Value>,
+    /// The keys of `pipeline.gates` homed in the repository document, by key.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub gates: BTreeMap<String, Value>,
+}
+
+impl RepositorySettings {
+    /// Whether it holds no key.
+    pub fn is_empty(&self) -> bool {
+        self.non_production.is_none() && self.gates.is_empty()
+    }
+}
+
+/// Where a referenced file is served from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum FileOrigin {
+    /// The project's definitions location.
+    Project,
+    /// An imported pipeline pack, at its version.
+    Pack {
+        /// The pack, `@<owner>/<pack>`.
+        name: PackName,
+        /// Its release version.
+        version: SemVer,
+    },
+}
+
+/// A file the program references: the origin that serves it, its path there and the sha256 of
+/// its bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct ProgramFile {
+    /// Where it is served from: the project for a local reference and for an overridden pack
+    /// file, else the pack.
+    pub origin: FileOrigin,
+    /// Its `/`-separated path in its origin.
+    pub path: String,
+    /// The lowercase hex sha256 of its bytes, as its origin's listing gives it.
+    pub sha256: String,
+}
+
+impl ProgramFile {
+    /// The file `path` of `origin`, whose bytes hash to `sha256`.
+    pub fn new(origin: FileOrigin, path: impl Into<String>, sha256: impl Into<String>) -> Self {
+        ProgramFile {
+            origin,
+            path: path.into(),
+            sha256: sha256.into(),
+        }
+    }
 }
 
 /// The entry of one call path: every occurrence at it, sorted by their canonical bytes.
@@ -207,7 +299,8 @@ fn collect_calls<'a>(call: &'a ExpandedCall, calls: &mut Vec<&'a ExpandedCall>) 
 }
 
 impl CompiledProgram {
-    /// The program of `ir`, which every phase has passed.
+    /// The program of `ir`, which every phase has passed, with default resolved settings;
+    /// [`super::compile`] sets them from its context.
     pub fn from_ir(ir: &Ir) -> CompiledProgram {
         let namespace = &ir.namespace;
         let mut expanded = Vec::new();
@@ -355,6 +448,8 @@ impl CompiledProgram {
             agents: values(&namespace.agents),
             kinds: values(&namespace.kinds),
             reports,
+            settings: ResolvedSettings::default(),
+            manifest: ir.files.clone(),
         }
     }
 
