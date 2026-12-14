@@ -1067,7 +1067,7 @@ describe("the watch set", () => {
     expect(readEntry(host.store.get("session/s-1"), 0)).not.toHaveProperty("live_at");
   });
 
-  it("routes by snapshots up to 15 s old that err toward delivery", async () => {
+  it("routes by snapshots up to 15 s old, read again before an event is held back", async () => {
     const [ha, hb] = hosts();
     // A has not caught up yet, so it has written no stamp.
     const a = await session(ha, "a", {}, { toasts: true }, false);
@@ -1095,18 +1095,45 @@ describe("the watch set", () => {
     expect(hb.toasts).toHaveLength(3);
     await a.write(comment());
     expect(ha.toasts).toHaveLength(2);
-    // t0 + 20 s: A turns its toasts off and drops its stamp; B's snapshot is still the old one.
+    // t0 + 20 s: A turns its toasts off and drops its stamp. B's snapshot is still the old one,
+    // but it would hold the comment back, so B reads the peers again first and delivers it.
     await a.write(comment());
     expect(ha.toasts).toHaveLength(3);
     await advance(4_000, ha, hb);
     await a.supervisor.set("toasts", false);
     await b.write(comment());
-    expect(hb.toasts).toHaveLength(3);
-    // t0 + 31 s: B reads the peers again; A no longer counts.
+    expect(hb.toasts).toHaveLength(4);
+    // t0 + 31 s: A still does not count.
     await advance(11_000, ha, hb);
     await b.write(comment());
-    expect(hb.toasts).toHaveLength(4);
-    await b.write(comment(99));
     expect(hb.toasts).toHaveLength(5);
+    await b.write(comment(99));
+    expect(hb.toasts).toHaveLength(6);
+  });
+
+  it("reads the peers again before holding an event back, so it never rests on a stale snapshot", async () => {
+    const [ha, hb] = hosts();
+    const a = await session(ha, "a", {}, { toasts: true });
+    const b = await session(hb, "b");
+    const holders: ListenerLine = { holders: [held("a", 7)] };
+    await a.write(holders);
+    await a.write(heartbeat);
+    await b.write(holders);
+    // B's snapshot sees A live, and holds A's item back on a read made just now.
+    await b.write(comment());
+    expect(hb.toasts).toHaveLength(0);
+    const reads = (): number => hb.calls.filter((name) => name === "storeKeys").length;
+    const before = reads();
+    // One second on, A switches its toasts off; B's cached snapshot would still count A.
+    await advance(1_000, ha, hb);
+    await a.supervisor.set("toasts", false);
+    await b.write(comment());
+    expect(hb.toasts).toHaveLength(1);
+    expect(reads()).toBe(before + 1);
+    // An event no peer watches is delivered from the cached snapshot, with no read.
+    const cached = reads();
+    await b.write(comment(99));
+    expect(hb.toasts).toHaveLength(2);
+    expect(reads()).toBe(cached);
   });
 });

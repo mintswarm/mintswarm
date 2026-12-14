@@ -562,6 +562,8 @@ export interface EventSpec {
   readonly headBranch?: string;
   /** A check suite's pull requests, put in the `pull_requests` attribute. */
   readonly pullRequests?: readonly number[];
+  /** Whether the subject is a pull request rather than an issue. */
+  readonly pull?: boolean;
 }
 
 /** A `github.webhook` event in the listener's JSON form. */
@@ -587,9 +589,9 @@ export function webhook(spec: EventSpec): WatchEventJson {
     kind: spec.kind ?? "github.webhook",
     subject: {
       repository: spec.repository ?? "example/project",
-      itemKind: "ITEM_KIND_ISSUE",
+      itemKind: spec.pull === true ? "ITEM_KIND_PULL_REQUEST" : "ITEM_KIND_ISSUE",
       number,
-      url: `https://github.com/${spec.repository ?? "example/project"}/issues/${number}`,
+      url: `https://github.com/${spec.repository ?? "example/project"}/${spec.pull === true ? "pull" : "issues"}/${number}`,
       title: { text: spec.title ?? "A title" },
     },
     actor: {

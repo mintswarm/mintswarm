@@ -38,7 +38,7 @@ import {
   type LineState,
   type Setting,
 } from "./entry";
-import { PEERS_MS, heldBy, peerSets, pruneLearnt, urlKey, type Peer } from "./watch";
+import { PEERS_MS, heldBy, peerSets, peersHeld, pruneLearnt, urlKey, type Peer } from "./watch";
 import type { StatusView } from "./attention";
 import {
   TOAST_PREFIX,
@@ -922,13 +922,22 @@ export class Supervisor {
         );
         return;
       }
-      const peers = await this.readPeers();
-      const now = this.host.now();
-      result = handleEvent(this.line, line.event, facts, now, {
-        ids: this.ids(),
-        holders: this.holders,
-        peers: peerSets(peers, this.holders, now),
-      });
+      const event = line.event;
+      const route = (peers: readonly Peer[]) => {
+        const now = this.host.now();
+        return handleEvent(this.line, event, facts, now, {
+          ids: this.ids(),
+          holders: this.holders,
+          peers: peerSets(peers, this.holders, now),
+          peersHeld: peersHeld(peers, this.holders, now),
+        });
+      };
+      result = route(await this.readPeers());
+      if (result.heldBack === true && this.peers?.at !== this.host.now()) {
+        // Holding an event back rests on a fresh read: a cached snapshot may still count a peer
+        // that has stopped watching, while a stale snapshot can only err toward delivery.
+        result = route(await this.readPeers(true));
+      }
     } else {
       result = handleMark(this.line, line.mark, this.host.now());
     }
@@ -971,11 +980,12 @@ export class Supervisor {
 
   /**
    * The peers' entries, read from the store again once `PEERS_MS` have passed since the last
-   * read. A failed read leaves no peers, so every event is delivered, and is logged.
+   * read, or whenever `fresh` is set. A failed read leaves no peers, so every event is delivered,
+   * and is logged.
    */
-  private async readPeers(): Promise<readonly Peer[]> {
+  private async readPeers(fresh = false): Promise<readonly Peer[]> {
     const now = this.host.now();
-    if (this.peers !== undefined && now - this.peers.at < PEERS_MS) {
+    if (!fresh && this.peers !== undefined && now - this.peers.at < PEERS_MS) {
       return this.peers.list;
     }
     const list: Peer[] = [];

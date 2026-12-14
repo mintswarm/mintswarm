@@ -14,7 +14,7 @@ import type {
 } from "./api";
 import { digestToast, gapLine, gapToast, promptLine, toastText } from "./render";
 import { decide, deliver } from "./rules";
-import { eventKeys, learn, routes, urlKey, watchSet, type Routing } from "./watch";
+import { eventKeys, learn, mayBeOwnPull, routes, urlKey, watchSet, type Routing } from "./watch";
 
 /** The store key prefix of a session's entry. */
 export const SESSION_PREFIX = "session/";
@@ -312,6 +312,8 @@ export interface LineResult {
   readonly toasts: readonly string[];
   /** Whether a prompt line was added to `pending`. */
   readonly prompted: boolean;
+  /** Set when the event was passed over because only live peers watch it. */
+  readonly heldBack?: true;
 }
 
 /** `entry` with a new cursor, when `cursor` is not empty, and the liveness stamp. */
@@ -324,7 +326,8 @@ function withCursor(entry: Entry, cursor: string | undefined, now: number): Entr
 /**
  * Handles one event: an event already in `recent` is passed over; any other goes through the
  * rules, then, with `routing`, its check suite's pull requests are learnt and an event that only
- * live peers watch is passed over; otherwise its toast is shown or held while catching up, and its
+ * live peers watch, and that is not about a pull request that may be this session's own job's
+ * not learnt yet, is passed over and marked `heldBack`; otherwise its toast is shown or held while catching up, and its
  * prompt line goes into `pending`. The cursor and `recent` move on either way.
  */
 export function handleEvent(
@@ -344,8 +347,16 @@ export function handleEvent(
   if (routing !== undefined) {
     entry = learn(entry, event, routing.ids, routing.holders);
     const own = watchSet(entry, routing.ids, routing.holders);
-    if (!routes(decision, eventKeys(event), own, routing.peers)) {
-      return { state: { ...state, entry: { ...entry, recent } }, toasts: [], prompted: false };
+    if (
+      !routes(decision, eventKeys(event), own, routing.peers) &&
+      !mayBeOwnPull(event, entry, routing.ids, routing.holders, routing.peersHeld)
+    ) {
+      return {
+        state: { ...state, entry: { ...entry, recent } },
+        toasts: [],
+        prompted: false,
+        heldBack: true,
+      };
     }
   }
   const delivery = deliver(decision.outcome, entry.toasts === true, entry.prompts === true);

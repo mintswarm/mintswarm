@@ -78,8 +78,8 @@ export function heldBy(ids: readonly string[], holders: readonly HolderRecord[])
   return holders.filter((record) => ids.includes(record.session));
 }
 
-/** The session's watch set: its held jobs' items, learnt pull requests, attention and hand items. */
-export function watchSet(
+/** The session's held items: its held jobs' issues and branches and the pull requests learnt on them. */
+export function heldKeys(
   entry: Entry,
   ids: readonly string[],
   holders: readonly HolderRecord[],
@@ -92,6 +92,16 @@ export function watchSet(
   for (const pull of entry.learnt ?? []) {
     keys.add(itemKey(pull.repository, pull.number));
   }
+  return keys;
+}
+
+/** The session's watch set: its held items, its attention list and its hand-added items. */
+export function watchSet(
+  entry: Entry,
+  ids: readonly string[],
+  holders: readonly HolderRecord[],
+): Set<string> {
+  const keys = heldKeys(entry, ids, holders);
   for (const item of [...(entry.attention ?? []), ...(entry.watch ?? [])]) {
     const key = urlKey(item.url);
     if (key !== undefined) {
@@ -124,11 +134,61 @@ export function peerSets(
     .map((peer) => watchSet(peer.entry, peer.ids, holders));
 }
 
-/** What routing needs besides the entry: this session's ids, the holder records, the peers' sets. */
+/** The held items of the live peers among `peers`, in one set. */
+export function peersHeld(
+  peers: readonly Peer[],
+  holders: readonly HolderRecord[],
+  now: number,
+): Set<string> {
+  const keys = new Set<string>();
+  for (const peer of peers.filter((p) => isLive(p.entry, now))) {
+    for (const key of heldKeys(peer.entry, peer.ids, holders)) {
+      keys.add(key);
+    }
+  }
+  return keys;
+}
+
+/**
+ * What routing needs besides the entry: this session's ids, the holder records, the live peers'
+ * watch sets, and the live peers' held items.
+ */
 export interface Routing {
   readonly ids: readonly string[];
   readonly holders: readonly HolderRecord[];
   readonly peers: readonly ReadonlySet<string>[];
+  readonly peersHeld: ReadonlySet<string>;
+}
+
+/**
+ * Whether an event's pull request may be this session's own job's, not learnt yet: the event is
+ * about a pull request no live peer holds, and one of this session's held branches has no pull
+ * request learnt on it. Such an event reaches this session whatever a peer's attention list or
+ * hand-added items say, until its job's pull request is learnt.
+ */
+export function mayBeOwnPull(
+  event: WatchEventJson,
+  entry: Entry,
+  ids: readonly string[],
+  holders: readonly HolderRecord[],
+  held: ReadonlySet<string>,
+): boolean {
+  const repository = event.subject?.repository ?? "";
+  const number = Number.parseInt(event.subject?.number ?? "0", 10);
+  if (
+    event.subject?.itemKind !== "ITEM_KIND_PULL_REQUEST" ||
+    repository === "" ||
+    !(number > 0) ||
+    held.has(itemKey(repository, number))
+  ) {
+    return false;
+  }
+  const learnt = new Set(
+    (entry.learnt ?? []).map((pull) => branchKey(pull.repository, pull.branch)),
+  );
+  return heldBy(ids, holders).some(
+    (record) => !learnt.has(branchKey(record.repository, record.branch)),
+  );
 }
 
 /**

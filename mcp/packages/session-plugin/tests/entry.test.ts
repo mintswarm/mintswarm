@@ -18,7 +18,7 @@ import {
   withoutLive,
   type LineState,
 } from "../hooks/entry";
-import { watchSet, type Routing } from "../hooks/watch";
+import { heldKeys, watchSet, type Routing } from "../hooks/watch";
 import { maintainerComment, webhook } from "./fake-mod";
 
 const NOW = 1_800_000_000_000;
@@ -296,13 +296,18 @@ describe("the watch set in the entry", () => {
   const REPO = "example/project";
   const held = [{ session: "s-1", repository: REPO, issue: 7, branch: "mintswarm/7-x" }];
   const peerHeld = [{ session: "peer", repository: REPO, issue: 7, branch: "mintswarm/7-x" }];
-  const peer = watchSet(
-    { ...emptyEntry(NOW), learnt: [{ repository: REPO, branch: "mintswarm/7-x", number: 12 }] },
-    ["peer"],
-    peerHeld,
-  );
-  const away: Routing = { ids: ["s-1"], holders: peerHeld, peers: [peer] };
-  const home: Routing = { ids: ["s-1"], holders: held, peers: [peer] };
+  const peerEntry = {
+    ...emptyEntry(NOW),
+    learnt: [{ repository: REPO, branch: "mintswarm/7-x", number: 12 }],
+  };
+  const peer = watchSet(peerEntry, ["peer"], peerHeld);
+  const away: Routing = {
+    ids: ["s-1"],
+    holders: peerHeld,
+    peers: [peer],
+    peersHeld: heldKeys(peerEntry, ["peer"], peerHeld),
+  };
+  const home: Routing = { ids: ["s-1"], holders: held, peers: [peer], peersHeld: new Set() };
   const events = [
     webhook({
       id: "e-1",
@@ -321,6 +326,7 @@ describe("the watch set in the entry", () => {
       action: "submitted",
       actorClass: "ACTOR_CLASS_MAINTAINER",
       number: 12,
+      pull: true,
     }),
     maintainerComment({ id: "e-3", cursor: "epoch.3" }),
     webhook({ id: "e-4", cursor: "epoch.4", event: "issues", action: "closed" }),
@@ -377,6 +383,63 @@ describe("the watch set in the entry", () => {
     }
     expect(line.entry.pending.map((pending) => pending.id)).toEqual(["e-1", "e-2", "e-3", "e-4"]);
     expect(line.entry.learnt).toEqual([{ repository: REPO, branch: "mintswarm/7-x", number: 12 }]);
+  });
+
+  it("delivers the events on a held job's pull request not learnt yet that a peer's attention item covers", () => {
+    const watcher = {
+      ...emptyEntry(NOW),
+      attention: [{ url: "https://github.com/example/project/pull/12", why: "review", at: 1 }],
+    };
+    const routing = (peerLearnt: readonly number[]): Routing => {
+      const peerEntry = {
+        ...watcher,
+        learnt: peerLearnt.map((number) => ({ repository: REPO, branch: "mintswarm/8-y", number })),
+      };
+      const holders = [
+        ...held,
+        { session: "peer", repository: REPO, issue: 8, branch: "mintswarm/8-y" },
+      ];
+      return {
+        ids: ["s-1"],
+        holders,
+        peers: [watchSet(peerEntry, ["peer"], holders)],
+        peersHeld: heldKeys(peerEntry, ["peer"], holders),
+      };
+    };
+    const review = webhook({
+      id: "r-1",
+      event: "pull_request_review",
+      action: "submitted",
+      actorClass: "ACTOR_CLASS_MAINTAINER",
+      number: 12,
+      pull: true,
+    });
+    const at = (learnt: readonly number[]) =>
+      state({
+        prompts: true,
+        learnt: learnt.map((number) => ({ repository: REPO, branch: "mintswarm/7-x", number })),
+      });
+    // Not learnt yet: the review on what may be the held job's pull request is delivered.
+    expect(handleEvent(at([]), review, facts, NOW, routing([])).prompted).toBe(true);
+    // The peer holds pull request 12 as its own job's: it is not this session's.
+    const theirs = handleEvent(at([]), review, facts, NOW, routing([12]));
+    expect(theirs.prompted).toBe(false);
+    expect(theirs.heldBack).toBe(true);
+    // The held job's pull request is learnt as 13, so 12 is only the peer's attention item.
+    expect(handleEvent(at([13]), review, facts, NOW, routing([])).heldBack).toBe(true);
+    // An issue the peer watches is no pull request, so it stays the peer's.
+    const comment = maintainerComment({ id: "c-1", number: 9 });
+    const watching = {
+      ...emptyEntry(NOW),
+      attention: [{ url: "https://github.com/example/project/issues/9", why: "x", at: 1 }],
+    };
+    const issue: Routing = {
+      ids: ["s-1"],
+      holders: held,
+      peers: [watchSet(watching, ["peer"], held)],
+      peersHeld: new Set(),
+    };
+    expect(handleEvent(at([]), comment, facts, NOW, issue).heldBack).toBe(true);
   });
 
   it("keeps a hand-watched item until it is removed, and never removes a derived one", () => {
